@@ -109,6 +109,7 @@ import {
 	type CopyBoundChange,
 	fenceUnfencedCopies,
 	readCopyBounds,
+	readCopyFence,
 	readOriginStateEpoch,
 	writeCopyBounds,
 } from '../../resources/subscriptionCheckpoint.ts';
@@ -4372,13 +4373,28 @@ export function persistMergedCopyBounds(
 }
 
 /**
- * Where a copy's skipped log ends: the copy start, or a relayed origin's anchor above it, from which this node resumes
- * that origin's log (`drainCopyOriginAnchors`).
+ * Where a copy's skipped log ends: the copy start, a relayed origin's anchor above it, from which this node resumes
+ * that origin's log (`drainCopyOriginAnchors`), or the leader's own fence when a copy filled it too.
  */
-export function copyFenceFor(copyStart: number, originAnchors?: ReadonlyMap<string, number>): number {
+export function copyFenceFor(
+	copyStart: number,
+	originAnchors?: ReadonlyMap<string, number>,
+	leaderFence?: unknown
+): number {
 	let fence = copyStart;
 	for (const anchor of originAnchors?.values() ?? []) if (anchor > fence) fence = anchor;
+	if (typeof leaderFence === 'number' && Number.isFinite(leaderFence) && leaderFence > fence) fence = leaderFence;
 	return fence;
+}
+
+/** The fence a copy from this node passes on: an unreadable or unknown one is taken as now. */
+function leaderCopyFence(dbisDB: DbisStore | undefined): number {
+	try {
+		const fence = dbisDB ? readCopyFence(dbisDB) : 0;
+		return Number.isFinite(fence) ? fence : Date.now();
+	} catch {
+		return Date.now();
+	}
 }
 
 const fencedRoots = new WeakSet<object>();
@@ -8128,7 +8144,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						fence > 0 ? fence : undefined
 					);
 					if (advanced) logger.debug?.(connectionId, 'committed copy bounds for', databaseName, reserved);
-					if (pass !== copyPassToken) continue;
+					if (pass !== copyPassToken || connectionSuperseded() || wsClosed) continue;
 					if (fence > committedFence) committedFence = fence;
 					loadPersistedCopyBounds();
 					for (const [originId, bound] of reserved) {
@@ -9252,8 +9268,20 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							)
 						);
 						loadPersistedCopyBounds();
-						if (copyApplyActive() && supportsCheckpointFloors())
-							reserveCopyStartBounds(copyModeStartTime, copyFenceFor(copyModeStartTime, copyOriginAnchors));
+						if (copyApplyActive() && supportsCheckpointFloors()) {
+							reserveCopyStartBounds(
+								copyModeStartTime,
+								copyFenceFor(copyModeStartTime, copyOriginAnchors, message[4]?.copyFence)
+							);
+							// a copy that applies no row still skipped the log below its start
+							if (!(await persistCopyBounds()) || wsClosed || connectionSuperseded()) {
+								if (!connectionSuperseded()) {
+									wsClosed = true;
+									ws.close(1011, 'Copy fence persistence failed');
+								}
+								return;
+							}
+						}
 						if (
 							copyStartHoldDatabaseForTest &&
 							copyStartHoldDatabaseForTest === databaseName &&
@@ -11359,6 +11387,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													anchoredInLogOrder && boundaryLogName === logName && anchorKey !== 0
 														? new Map([...(relayedAnchors ?? []), [getThisNodeName(), copyStartTime]])
 														: relayedAnchors;
+												const copyStartOptions = {
+													...(sendingProjection && { shardingProjection: true }),
+													copyFence: leaderCopyFence(getDatabaseStores().dbisDB),
+												};
 												// Tell the follower a bulk copy is starting, its anchor, and the copy-cursor version, so it tracks
 												// a resume cursor a later leader can validate before trusting the skip or the anchor.
 												ws.send(
@@ -11369,15 +11401,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 																	copyStartTime,
 																	COPY_ORDER_VERSION,
 																	Object.fromEntries(copyAnchors),
-																	sendingProjection ? { shardingProjection: true } : undefined,
+																	copyStartOptions,
 																]
-															: [
-																	COPY_START,
-																	copyStartTime,
-																	COPY_ORDER_VERSION,
-																	undefined,
-																	sendingProjection ? { shardingProjection: true } : undefined,
-																]
+															: [COPY_START, copyStartTime, COPY_ORDER_VERSION, undefined, copyStartOptions]
 													)
 												);
 												// Test-only (#453): one-shot stall here leaves the follower in copy mode with no

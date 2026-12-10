@@ -5,17 +5,17 @@
  * skipped (below its copy fence) with 410.
  */
 import { suite, test, before, after } from 'node:test';
-import { ok, equal, deepEqual } from 'node:assert/strict';
+import { ok, strictEqual as equal, deepStrictEqual as deepEqual } from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
+import { startHarper, killHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
 import {
-	startHarper,
-	killHarper,
-	teardownHarper,
-	getNextAvailableLoopbackAddress,
-	targz,
-} from '@harperfast/integration-testing';
-import { sendOperation, waitForCondition, restartNode, stopNodeProcess } from './clusterShared.mjs';
+	sendOperation,
+	waitForCondition,
+	restartNode,
+	stopNodeProcess,
+	stopAndTeardownNodes,
+} from './clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
@@ -106,7 +106,7 @@ function connected(node, peers) {
 	}, `${node.hostname} connected to ${peers} peer(s)`);
 }
 
-/** An SSE stream of the table on `node`; `status` is 0 until the response starts, which waits for a first frame. */
+/** An SSE stream of the table on `node`: the response starts with its first frame, so the table must hold a record. */
 async function connect(node, lastEventId) {
 	const controller = new AbortController();
 	const headers = { Authorization: authOf(node), Accept: 'text/event-stream' };
@@ -192,9 +192,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 	});
 
 	after(async () => {
-		await Promise.all(
-			[ctx.nodeA, ctx.nodeB, ctx.nodeC].map((node) => node && teardownHarper({ harper: node }).catch(() => {}))
-		);
+		await stopAndTeardownNodes([ctx.nodeA, ctx.nodeB, ctx.nodeC]);
 	});
 
 	test('resumes on another node with exactly the changes after the id', async () => {
@@ -227,6 +225,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 		// the application declares the table again as it loads: a new incarnation, created after the drop
 		await restartNode(ctx.nodeA);
 		await restReady(ctx.nodeA);
+		await put(ctx.nodeA, 'n0');
 		const stream = await connect(ctx.nodeA);
 		equal(stream.status, 200);
 		await put(ctx.nodeA, 'n1');
@@ -286,18 +285,18 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 				!(await holds(ctx.nodeC, 'g2', signal)),
 			'the copy to C'
 		);
-		// a copy's bounds settle once its rows are durable; the fence must hold after that and a restart
-		await delay(5_000);
-		await restartNode(ctx.nodeC);
-		await restReady(ctx.nodeC);
-		await connected(ctx.nodeC, 1);
-
 		const onSource = await connect(ctx.nodeA, skipped);
 		equal(onSource.status, 200, 'the id resumes where the history is complete');
 		await onSource.idOf('g2', 'delete');
 		onSource.close();
-		const refused = await connect(ctx.nodeC, skipped);
-		equal(refused.status, 410, 'C holds no log of the put and delete of g2');
+		// a copy's bounds settle to what it copied once its rows are durable; only the fence still covers g2, and a
+		// restart, which fences any copy that has none, must not be what refuses it
+		await delay(5_000);
+		equal((await connect(ctx.nodeC, skipped)).status, 410, 'C holds no log of the put and delete of g2');
+		await restartNode(ctx.nodeC);
+		await restReady(ctx.nodeC);
+		await connected(ctx.nodeC, 1);
+		equal((await connect(ctx.nodeC, skipped)).status, 410, 'after a restart');
 
 		await put(ctx.nodeA, 'g3');
 		const after = await stream.idOf('g3');

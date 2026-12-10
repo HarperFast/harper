@@ -27,7 +27,7 @@ export interface SubscriptionCheckpoint {
 export const ORIGIN_ID = Symbol.for('subscription-origin');
 const SEQ_KEY = Symbol.for('seq');
 export const COPY_BOUND_KEY = Symbol.for('copyBound');
-export const COPY_FENCE_KEY = Symbol.for('copyFence');
+const COPY_FENCE_KEY = Symbol.for('copyFence');
 const EPOCH_BUFFER = 'origin-state-epoch';
 const epochWords = new WeakMap<object, Int32Array>();
 
@@ -283,7 +283,7 @@ function copyBoundPeers(dbisDb: any): Set<number> {
  */
 export async function fenceUnfencedCopies(rootStore: any, now: number): Promise<number> {
 	const dbisDb = rootStore?.dbisDb;
-	if (typeof dbisDb?.getRange !== 'function') return 0;
+	if (typeof dbisDb?.getKeys !== 'function') return 0;
 	let fenced = 0;
 	for (const peerId of copyBoundPeers(dbisDb)) {
 		if (dbisDb.getSync([COPY_FENCE_KEY, peerId]) !== undefined) continue;

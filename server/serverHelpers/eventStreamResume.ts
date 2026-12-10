@@ -37,11 +37,16 @@ function logKeyScope(tableClass: any, portable: boolean): string | undefined {
 	const table = createHash('sha256')
 		.update(
 			portable
-				? `${tableClass.databaseName}\0${tableClass.tableName}\0${tableIncarnation(tableClass) ?? `?${getThisNodeName()}`}`
+				? `${tableClass.databaseName}\0${tableClass.tableName}\0${tableIncarnation(tableClass) ?? unplacedIncarnation(tableClass)}`
 				: `${tableClass.tableName}\0${tableClass.storageGeneration ?? ''}`
 		)
 		.digest('hex');
 	return portable ? `@${table.slice(0, 16)}` : `@${generation}.${table.slice(0, 16)}`;
+}
+
+/** No other node issues it, and no other state of the table here. */
+function unplacedIncarnation(tableClass: any): string {
+	return `?${getThisNodeName()}\0${tableClass.storageGeneration ?? ''}\0${tableClass.createdTime ?? ''}`;
 }
 
 function idOfAnotherStream(): ClientError {

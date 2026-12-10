@@ -1330,19 +1330,21 @@ export function pendingOrRecordedDropTime(databaseName: string, tableName: strin
  * shown to postdate that drop (no stamp, a drop still applying, or a class the catalog has since replaced).
  */
 export function tableIncarnation(table: {
-	databaseName: string;
 	tableName: string;
 	dbisDB: any;
 	primaryKey?: string;
 	createdTime?: number;
 }): string | undefined {
-	const droppedTime = pendingOrRecordedDropTime(table.databaseName, table.tableName);
-	if (droppedTime === undefined) return '0';
-	const row = primaryCatalogRowFor(table)?.value;
-	const createdTime = row?.createdTime;
-	if (!row || row.dropping || !(createdTime > droppedTime)) return;
-	if (Number.isFinite(table.createdTime) && table.createdTime !== createdTime) return;
-	return String(droppedTime);
+	try {
+		const row = primaryCatalogRowFor(table)?.value;
+		if (!row || row.dropping) return;
+		const droppedTime = table.dbisDB.getSync(droppedRowKey(table.tableName))?.droppedTime;
+		if (!Number.isFinite(droppedTime)) return '0';
+		if (!(row.createdTime > droppedTime) || table.createdTime !== row.createdTime) return;
+		return String(droppedTime);
+	} catch (error) {
+		logger.warn(`Could not read which incarnation of ${table.tableName} this node holds`, error);
+	}
 }
 /** Right before a completion path removes the live tombstone at `tombstoneKey`; RocksDB callers hold the catalog lock. */
 export function promoteTombstoneToDropMarker(

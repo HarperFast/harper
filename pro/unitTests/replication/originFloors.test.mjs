@@ -48,6 +48,11 @@ describe('copyFenceFor', () => {
 			T + 50
 		);
 	});
+	it("takes a leader's own fence above both, and ignores one that is not a position", () => {
+		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), T + 80), T + 80);
+		assert.strictEqual(copyFenceFor(T, undefined, T - 80), T);
+		for (const invalid of [Infinity, NaN, '9', undefined]) assert.strictEqual(copyFenceFor(T, undefined, invalid), T);
+	});
 });
 
 describe('cursorBelowFloor', () => {
