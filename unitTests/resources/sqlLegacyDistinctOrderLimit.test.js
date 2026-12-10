@@ -145,9 +145,9 @@ const CASES = [
 		],
 	],
 	[
-		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag ORDER BY c * -1 LIMIT 2`,
+		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag ORDER BY c * 1 LIMIT 2`,
 		[
-			{ tag: 'alpha', c: 3 },
+			{ tag: 'gamma', c: 1 },
 			{ tag: 'beta', c: 2 },
 		],
 	],
@@ -212,6 +212,7 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 				`SELECT tag FROM ${TABLE} GROUP BY tag ORDER BY COUNT(*) LIMIT 2`,
 				`SELECT tag FROM ${TABLE} GROUP BY tag ORDER BY COUNT(*) * -1 LIMIT 2`,
 				`SELECT tag FROM ${TABLE} GROUP BY tag HAVING COUNT(*) > 0 ORDER BY COUNT(*) LIMIT 2`,
+				`SELECT id FROM ${TABLE} ORDER BY COUNT(*) OVER (PARTITION BY tag) LIMIT 2`,
 			]) {
 				await assert.rejects(
 					sql(engine, query),

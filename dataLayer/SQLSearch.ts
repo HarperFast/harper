@@ -994,7 +994,7 @@ class SQLSearch {
 			if (node instanceof sqlAst.AggrValue) selected.add(node.toString());
 		}
 		for (const node of astNodes(expression)) {
-			if (node instanceof sqlAst.AggrValue && !node.over && !selected.has(node.toString())) {
+			if (node instanceof sqlAst.AggrValue && !selected.has(node.toString())) {
 				throw new ClientError('An aggregate in ORDER BY must also be in the select list');
 			}
 		}
@@ -1100,9 +1100,8 @@ class SQLSearch {
 		let offset = '';
 		if (this._limitsFirstPass()) {
 			if (this.statement.order) {
-				//because of the alasql bug with orderby (CORE-929), we need to add the ORDER BY column to the select with the
-				// alias to ensure it's available for sorting in the first pass. A user alias could repeat another key's name
-				// or a primary key's `<table>.<key>` name, overwriting it, so the alias is positional.
+				// A user alias could repeat another sort key's name or a primary key's `<table>.<key>` name and overwrite
+				// it, so sort keys are named by position
 				const firstPassOrder = this.statement.order.map((ob, index) => {
 					const sortName = generatedName(`order ${index}`);
 					const column = ob.initial_select_column;
