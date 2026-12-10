@@ -206,6 +206,17 @@ function reportIsolatedFailure(application: string, error: Error, message: strin
 	reportDedicatedWorker(application, () => componentLifecycle.workerFailed(application, error, message));
 }
 
+// The failure marks are this thread's record of the worker, so a running worker clears them even when a later report
+// on the application's key means its public status is no longer this thread's to replace.
+export function markDedicatedWorkerRunning(application: string): void {
+	componentLifecycle.completed(application);
+	if (dedicatedWorkerOwnsStatus(application)) {
+		reportDedicatedWorker(application, () =>
+			componentLifecycle.loaded(application, `Dedicated worker for '${application}' is running`)
+		);
+	}
+}
+
 function dedicatedWorkerOwnsStatus(application: string): boolean {
 	const current = statusForComponent(application).get();
 	return !current || current.lastChecked === dedicatedWorkerReports.get(application);
@@ -277,11 +288,7 @@ function watchDedicatedStart(application: string, slot: IsolatedSlot): Promise<b
 		),
 	])
 		.then(() => {
-			if (isolatedSlots.get(application) === slot && dedicatedWorkerOwnsStatus(application)) {
-				reportDedicatedWorker(application, () =>
-					componentLifecycle.loaded(application, `Dedicated worker for '${application}' is running`)
-				);
-			}
+			if (isolatedSlots.get(application) === slot) markDedicatedWorkerRunning(application);
 			return true;
 		})
 		.catch(async (error) => {
@@ -329,6 +336,7 @@ async function reconcileIsolatedWorkersNow(only?: string, refused = false): Prom
 		if (wanted.has(application) || refusedIsolated.has(application)) continue;
 		if (only !== undefined && application !== only) continue;
 		if (dedicatedWorkerOwnsStatus(application)) componentLifecycle.cleared(application);
+		else componentLifecycle.completed(application); // no longer isolated: its worker's failure no longer stands
 		dedicatedWorkerReports.delete(application);
 	}
 	const stopping = [];

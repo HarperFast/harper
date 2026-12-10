@@ -73,6 +73,17 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.notStrictEqual(componentStatusRegistry.getStatus('isolated-app')?.loadFailed, true);
 		});
 
+		it('clears a dedicated worker failure when the worker runs, even after another report on its key', async () => {
+			const { markDedicatedWorkerRunning } = require('#src/server/threads/socketRouter');
+			lifecycle.workerFailed('isolated-app', new Error('did not become ready in time'));
+			statusForComponent('isolated-app').warning('reported by someone else in between');
+			markDedicatedWorkerRunning('isolated-app');
+			const entry = componentStatusRegistry.getStatus('isolated-app');
+			assert.notStrictEqual(entry?.loadFailedOnWorker, true);
+			assert.notStrictEqual(entry?.loadFailed, true);
+			assert.strictEqual(entry?.status, 'warning', 'the later report is not replaced');
+		});
+
 		it('ignores errors that are not load failures', async () => {
 			componentStatusRegistry.setStatus('database.write-queue-overloaded', 'error', 'busy', undefined, 'log');
 			componentStatusRegistry.setStatus('system.memory', 'error', '97%', undefined, 'health-check');
