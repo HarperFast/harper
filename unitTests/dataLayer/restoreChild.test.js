@@ -724,6 +724,13 @@ describe('restore child exec arguments', function () {
 		);
 	});
 
+	it('takes the next argument as the heap size whatever it is, as V8 does', function () {
+		assert.deepStrictEqual(childExecArgv(['--max-old-space-size', '-0', '--max_old_space_size', '-0', '-r', 'x']), [
+			'-r',
+			'x',
+		]);
+	});
+
 	it("takes an escaped script that starts with - as -e's value", function () {
 		assert.deepStrictEqual(childExecArgv(['-e', '\\-1', '--enable-source-maps']), ['--enable-source-maps']);
 	});

@@ -2,7 +2,8 @@
 
 const assert = require('node:assert');
 const env = require('#src/utility/environment/environmentManager');
-const configUtils = require('#src/config/configUtils');
+const { spawnSync } = require('node:child_process');
+const { join } = require('node:path');
 const { CONFIG_PARAMS, HDB_SETTINGS_NAMES } = require('#src/utility/hdbTerms');
 
 describe('environmentManager setProperty() of the root path', function () {
@@ -13,8 +14,6 @@ describe('environmentManager setProperty() of the root path', function () {
 	});
 
 	afterEach(function () {
-		// a clear dropped mocha.init's override; it is recorded again against the configured root, not the cleared one
-		configUtils.updateConfigObject(CONFIG_PARAMS.ROOTPATH, originalRoot);
 		env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, originalRoot);
 	});
 
@@ -27,12 +26,28 @@ describe('environmentManager setProperty() of the root path', function () {
 	}
 
 	it('clears getHdbBasePath() with the configured root, whichever alias clears it', function () {
-		for (const alias of [HDB_SETTINGS_NAMES.HDB_ROOT_KEY, CONFIG_PARAMS.ROOTPATH]) {
-			env.setProperty(alias, '/harper-root-to-clear');
-			env.setProperty(alias, undefined);
-			assert.strictEqual(env.getHdbBasePath(), undefined, alias);
-			assert.strictEqual(env.get(CONFIG_PARAMS.ROOTPATH), undefined, alias);
-		}
+		// in a fresh process: a clear here would drop mocha.init's override of the root, which nothing can record again as it was
+		const script = `
+			const env = require('#src/utility/environment/environmentManager');
+			const results = {};
+			for (const alias of ['HDB_ROOT', 'rootPath', 'ROOTPATH']) {
+				env.setProperty('HDB_ROOT', '/harper-root-to-clear');
+				env.setProperty(alias, undefined);
+				results[alias] = [env.getHdbBasePath() ?? null, env.get('rootPath') ?? null];
+			}
+			process.stdout.write(JSON.stringify(results));
+		`;
+		const child = spawnSync(process.execPath, ['-e', script], {
+			cwd: join(__dirname, '../../..'),
+			encoding: 'utf8',
+			timeout: 30000,
+		});
+		assert.strictEqual(child.status, 0, child.stderr);
+		assert.deepStrictEqual(JSON.parse(child.stdout), {
+			HDB_ROOT: [null, null],
+			rootPath: [null, null],
+			ROOTPATH: [null, null],
+		});
 	});
 
 	it('moves getHdbBasePath() when another process replays the recorded overrides', function () {

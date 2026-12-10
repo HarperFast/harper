@@ -89,19 +89,20 @@ export function restoreChildSlotLockPath(): string {
 }
 
 // What the child must not inherit: code to run in place of its script, the parent's heap size, and its
-// debugger, each with its value. Node takes a value from the next argument only when it does not start
-// with `-` (so `--print --eval <script>` is two flags), and another `--inspect` flag's only after `=`.
-const DROPPED_FLAGS = new Set([
-	'-e',
-	'--eval',
-	'-p',
-	'--print',
-	'-pe',
-	'--max-old-space-size',
-	'--max-old-space-size-percentage',
-	'--inspect-port',
-	'--debug-port',
-	'--inspect-publish-uid',
+// debugger, each with its value. Without `=`, V8 takes the next argument as the heap size whatever it is,
+// while Node takes it only when it does not start with `-` (so `--print --eval <script>` is two flags).
+// Another `--inspect` flag takes a value only after `=`.
+const DROPPED_FLAGS = new Map<string, 'v8' | 'node'>([
+	['-e', 'node'],
+	['--eval', 'node'],
+	['-p', 'node'],
+	['--print', 'node'],
+	['-pe', 'node'],
+	['--max-old-space-size', 'v8'],
+	['--max-old-space-size-percentage', 'node'],
+	['--inspect-port', 'node'],
+	['--debug-port', 'node'],
+	['--inspect-publish-uid', 'node'],
 ]);
 
 /** The parent's runtime flags, minus its heap size, debugger, and any code it was told to evaluate. */
@@ -112,12 +113,12 @@ export function childExecArgv(parentExecArgv: string[]): string[] {
 		const equals = arg.indexOf('=');
 		let name = equals === -1 ? arg : arg.slice(0, equals);
 		if (name.startsWith('--')) name = '--' + name.slice(2).replaceAll('_', '-');
-		const dropped = DROPPED_FLAGS.has(name);
-		if (!dropped && !name.startsWith('--inspect')) {
+		const parser = DROPPED_FLAGS.get(name);
+		if (!parser && !name.startsWith('--inspect')) {
 			kept.push(arg);
 			continue;
 		}
-		if (dropped && equals === -1 && !parentExecArgv[i + 1]?.startsWith('-')) i++;
+		if (parser && equals === -1 && (parser === 'v8' || !parentExecArgv[i + 1]?.startsWith('-'))) i++;
 	}
 	return kept;
 }
