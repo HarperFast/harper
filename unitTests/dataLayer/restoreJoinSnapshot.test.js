@@ -17,9 +17,11 @@ const { clearThisNodeName } = require('#src/server/nodeName');
 const { getThisNodeId, exportIdMapping } = require('#src/resources/nodeIdMapping');
 const { persistOriginClosedFloor, readSnapshotJoin } = require('#src/resources/auditStore');
 const { certifyOriginFloor } = require('#src/resources/originClosedFloor');
-const { backupDirForDatabase, createBackupStream } = require('#src/dataLayer/rocksdbBackup');
+const { backupDirForDatabase, createBackupStream, restoreStagedOnline } = require('#src/dataLayer/rocksdbBackup');
 const {
 	restoreJoinSnapshot,
+	restoreStagedArchive,
+	stageArchive,
 	databasesReservedByRestore,
 	SnapshotJoinBlocked,
 } = require('#src/dataLayer/restoreArchive');
@@ -217,6 +219,57 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		assert.strictEqual(readSnapshotJoin(Items.auditStore).source, SOURCE);
 		assert.strictEqual(readRestoreReceipt(dir).kind, 'absent');
 		assert.strictEqual(databasesReservedByRestore().includes(name), false);
+		assert.deepStrictEqual(stagingLeft(name), []);
+	});
+
+	it('keeps anything else from creating the database while its archive arrives', async function () {
+		const archive = await sourceArchive();
+		const name = target();
+		useNodeName(JOINER);
+		let attempted = false;
+		const restored = await restoreJoinSnapshot(
+			name,
+			() => {
+				attempted = true;
+				assert.throws(() => table(definition(name)), /being restored or dropped/);
+				return Readable.from([archive]);
+			},
+			identity
+		);
+		assert.ok(attempted);
+		assert.strictEqual(restored.adopted, false);
+		assert.strictEqual((await getDatabases()[name].Items.get('a')).label, 'from-source');
+	});
+
+	it('leaves a database created after its archive was staged, and removes what it staged', async function () {
+		const archive = await sourceArchive();
+		const name = target();
+		useNodeName(JOINER);
+		const databaseDir = resolveDatabasePath(name);
+		const { stagingDir } = await stageArchive(Readable.from([archive]), {
+			databaseName: name,
+			databaseDir,
+			blobRoots: getBlobPathsForDatabaseName(name),
+			acceptIncompatible: false,
+			restoredFrom: 'test',
+		});
+		const Items = table(definition(name));
+		await Items.put({ id: 'mine', label: 'kept' });
+		await assert.rejects(
+			restoreStagedArchive(
+				{
+					databaseName: name,
+					databaseDir,
+					stagingId: basename(stagingDir),
+					acceptUnverifiedBlobs: false,
+					join: identity,
+				},
+				(staged) => restoreStagedOnline(name, databaseDir, { ...staged, newDatabaseOnly: true })
+			),
+			/was created while its snapshot was restored/
+		);
+		assert.strictEqual((await Items.get('mine')).label, 'kept');
+		assert.strictEqual(readRestoreReceipt(databaseDir).kind, 'absent');
 		assert.deepStrictEqual(stagingLeft(name), []);
 	});
 

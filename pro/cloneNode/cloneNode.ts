@@ -522,10 +522,9 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// auth has no way to talk to the leader before replication is up, so we skip there and rely on
 	// the existing self-bootstrap (cert-auth users are bootstrapping inside an already-clustered
 	// environment that has the cluster CA chain).
-	if (!usingCertAuth) {
-		await cloneSnapshots(leaderStatus?.node_name, shardedDatabases);
-		await cloneSchemas(shardedDatabases);
-	}
+	// with certificate auth nothing is restored, but a restore an earlier credential attempt left unfinished still stops setup
+	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases);
+	if (!usingCertAuth) await cloneSchemas(shardedDatabases);
 
 	// Base set node request
 	type SetNodeRequest = {

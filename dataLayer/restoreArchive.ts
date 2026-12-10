@@ -37,6 +37,7 @@ import {
 import type { BackupArchiveManifest } from './backupArchiveManifest.ts';
 import { interruptedArchiveRestoreReceipt, readRestoreReceipt } from './restoreReceipt.ts';
 import { runRestoreChild } from './restoreChildRunner.ts';
+import { acquireRestoreLock, releaseRestoreLock, type RestoreLock } from './restoreMarker.ts';
 import {
 	admitOverEarlierReceipt,
 	finishOutstandingRestore,
@@ -448,8 +449,16 @@ export async function restoreJoinSnapshot(
 ): Promise<{ adopted: boolean; restart?: () => void }> {
 	const { databaseDir, blobRoots } = archiveTarget(databaseName);
 	const { restoreStagedOnline } = await import('./rocksdbBackup.ts');
+	// Held from the existence check until the publish claims the database, so nothing creates it meanwhile: a
+	// node its cluster already named starts replicating, and would copy the database, while the snapshot downloads.
+	let fence: RestoreLock | undefined;
+	const lowerFence = () => {
+		if (fence) releaseRestoreLock(fence);
+		fence = undefined;
+	};
 	const publish = async (staged: StagedRestoreSource) => {
 		try {
+			lowerFence();
 			const published = await restoreStagedOnline(databaseName, databaseDir, staged);
 			return published instanceof JobCompletion ? published.afterRecorded : undefined;
 		} catch (error) {
@@ -474,21 +483,32 @@ export async function restoreJoinSnapshot(
 	}
 	const loaded = getDatabases()[databaseName];
 	const table: any = loaded && Object.values(loaded)[0];
-	if (table || existsSync(databaseDir)) {
-		const joined = table?.auditStore && readSnapshotJoin(table.auditStore);
-		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) return { adopted: true };
-		throw new ClientError(`Database '${databaseName}' already exists here`, 409);
+	const joined = table?.auditStore && readSnapshotJoin(table.auditStore);
+	if (joined?.source === identity.sourceName && joined.node === identity.nodeName) return { adopted: true };
+	const exists = () => new ClientError(`Database '${databaseName}' already exists here`, 409);
+	if (table) throw exists();
+	try {
+		fence = acquireRestoreLock(databaseDir);
+	} catch (error: any) {
+		// only an open or a creation of this database holds the lock against a claim
+		if (error.statusCode === 409) throw exists();
+		throw error;
 	}
-	const { stagingDir } = await stageArchive(await archive(), {
-		databaseName,
-		databaseDir,
-		blobRoots,
-		acceptIncompatible: false,
-		restoredFrom: joinArchiveLabel(identity),
-	});
-	const restart = await restoreStagedArchive(
-		{ databaseName, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false, join: identity },
-		publish
-	);
-	return { adopted: false, restart };
+	try {
+		if (existsSync(databaseDir)) throw exists();
+		const { stagingDir } = await stageArchive(await archive(), {
+			databaseName,
+			databaseDir,
+			blobRoots,
+			acceptIncompatible: false,
+			restoredFrom: joinArchiveLabel(identity),
+		});
+		const restart = await restoreStagedArchive(
+			{ databaseName, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false, join: identity },
+			(staged) => publish({ ...staged, newDatabaseOnly: true })
+		);
+		return { adopted: false, restart };
+	} finally {
+		lowerFence();
+	}
 }

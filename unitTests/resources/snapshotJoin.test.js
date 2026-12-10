@@ -180,7 +180,7 @@ describe('Joining a cluster from a copy of another node’s database', function 
 	it('keeps the id the source minted for a node its cluster named before it joined', async () => {
 		let joinerId;
 		const copy = await sourceCopy({
-			prepare: async (Node, dbis) => {
+			prepare: async (Node) => {
 				joinerId = getIdOfRemoteNode(JOINER, Node.auditStore);
 				// the source opens a log for a named peer before anything arrives from it
 				Node.auditStore.rootStore.useLog(JOINER);
@@ -201,12 +201,6 @@ describe('Joining a cluster from a copy of another node’s database', function 
 					],
 					'test purge bounds'
 				);
-				await dbis.put([SEQ, joinerId], { seqId: 1, nodes: [] });
-				const peerRow = await dbis.get([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)]);
-				await dbis.put([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)], {
-					...peerRow,
-					nodes: [...peerRow.nodes, { id: joinerId }],
-				});
 			},
 		});
 		assert.deepStrictEqual(readdirSync(join(copy.path, 'transaction_logs', JOINER)), ['txn.purged']);
@@ -227,12 +221,6 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		const Node = openTable(copy.name);
 		assert.strictEqual(getThisNodeId(Node.auditStore), joinerId);
 		assert.deepStrictEqual(exportIdMapping(Node.auditStore), { [SOURCE]: 0, [PEER]: copy.peerId, [JOINER]: joinerId });
-		const dbis = Node.dbisDB ?? Node.auditStore.rootStore.dbisDb;
-		assert.strictEqual(await dbis.get([SEQ, joinerId]), undefined);
-		assert.deepStrictEqual(
-			(await dbis.get([SEQ, copy.peerId])).nodes.map((node) => node.id),
-			[copy.peerId]
-		);
 		await Node.put('mine', { id: 'mine', value: 'from-clone' });
 		const mine = entriesIn(Node, 'local');
 		assert.strictEqual(mine.length, 1);
@@ -329,6 +317,30 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		it('a joining name the copy holds logged writes for', async () => {
 			await refused(await sourceCopy(), { nodeName: PEER }, /holds a log join-peer wrote to/);
 		});
+		it('a joining name the source has received from', async () => {
+			const copy = await sourceCopy({
+				prepare: (Node, dbis) => dbis.put([SEQ, getIdOfRemoteNode(JOINER, Node.auditStore)], { seqId: 1, nodes: [] }),
+			});
+			await refused(copy, {}, /holds what the source received from join-/);
+		});
+		it('a joining name a peer relayed writes of', async () => {
+			const copy = await sourceCopy({
+				prepare: async (Node, dbis) => {
+					const peerId = getIdOfRemoteNode(PEER, Node.auditStore);
+					const peerRow = await dbis.get([SEQ, peerId]);
+					await dbis.put([SEQ, peerId], {
+						...peerRow,
+						nodes: [...peerRow.nodes, { id: getIdOfRemoteNode(JOINER, Node.auditStore) }],
+					});
+				},
+			});
+			await refused(copy, {}, /holds what the source received from join-/);
+		});
+		it('a copy with no log of its own', async () => {
+			const copy = await sourceCopy();
+			rmSync(join(copy.path, 'transaction_logs', 'local'), { recursive: true });
+			await assert.rejects(stampSnapshotJoin(copy.path, identity()), /holds no log of its own/);
+		});
 		it('a joining name whose log the source has purged empty', async function () {
 			if (!isRocksDB) return this.skip();
 			const copy = await sourceCopy();
@@ -368,7 +380,7 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		it('state the caller names as in flight', async () => {
 			await refused(await sourceCopy(), { refusedKeys: ['joinTestNodeLocal'] }, /joinTestNodeLocal work in flight/);
 		});
-		for (const name of ['local', 'LOCAL', '', '.hidden', 'a/b', 'a\\b', 'a:b', 'a\0b']) {
+		for (const name of ['local', 'LOCAL', '', '.hidden', 'a/b', 'a\\b', 'a:b', 'a\0b', '__proto__']) {
 			it(`the node name ${JSON.stringify(name)}`, async () => {
 				const copy = await sourceCopy();
 				await refused(copy, { nodeName: name }, /cannot name/);

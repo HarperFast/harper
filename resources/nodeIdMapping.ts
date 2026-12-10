@@ -43,6 +43,11 @@ export function assertStoredOwnNodeId(rootStore: any) {
  * before it clones), else one nothing in the copy carries. Throws when the copy cannot say which id is the
  * source's.
  */
+/** The id the mapping in `stored` already holds for `nodeName`, if any. */
+export function mintedIdOf(stored: any, nodeName: string): number | undefined {
+	const nameToId = (stored ? unpack(stored) : null)?.remoteNameToId;
+	return nameToId && Object.hasOwn(nameToId, nodeName) ? nameToId[nodeName] : undefined;
+}
 export function mappingForJoiningNode(stored: any, sourceName: string, nodeName: string) {
 	const record = stored ? unpack(stored) : null;
 	if (!record?.remoteNameToId) throw new Error('The copy has no node id mapping');
@@ -50,7 +55,7 @@ export function mappingForJoiningNode(stored: any, sourceName: string, nodeName:
 	const nameToId: Record<string, number> = record.remoteNameToId;
 	if (nameToId[sourceName] !== sourceId)
 		throw new Error(`The copy's own node id ${sourceId} is not mapped to ${sourceName}`);
-	const minted = Object.hasOwn(nameToId, nodeName) ? nameToId[nodeName] : undefined;
+	const minted = mintedIdOf(stored, nodeName);
 	if (minted === sourceId) throw new Error(`Node name ${nodeName} holds the copy's own node id`);
 	const ownNodeId = minted ?? nextNodeId(nameToId);
 	if (ownNodeId > MAX_OWN_NODE_ID) throw new Error(`The copy has no node id left below ${MAX_OWN_NODE_ID}`);

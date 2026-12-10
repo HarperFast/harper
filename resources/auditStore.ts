@@ -38,7 +38,7 @@ import {
 	timestampAbove,
 } from './originClosedFloor.ts';
 import { isReadOnlyMode, nonReplicatingCatalogTables, openCatalogStore, openRocksDatabase } from './databases.ts';
-import { mappingForJoiningNode } from './nodeIdMapping.ts';
+import { mappingForJoiningNode, mintedIdOf } from './nodeIdMapping.ts';
 import { positionBefore } from './subscriptionCheckpoint.ts';
 
 /**
@@ -2024,7 +2024,13 @@ export function readSnapshotJoin(store: any): SnapshotJoin | undefined {
 }
 
 function assertLogName(name: string): void {
-	if (typeof name !== 'string' || !name || name.startsWith('.') || /[\\/:\0]/.test(name) || /^local$/i.test(name))
+	if (
+		typeof name !== 'string' ||
+		!name ||
+		name.startsWith('.') ||
+		/[\\/:\0]/.test(name) ||
+		/^(local|__proto__)$/i.test(name)
+	)
 		throw new SnapshotJoinRefused(`${JSON.stringify(name)} cannot name a node's transaction log`);
 }
 
@@ -2032,10 +2038,11 @@ function catalogueRange(key: symbol) {
 	return { start: key, end: [key, Buffer.from([0xff])] };
 }
 
-// A log that was only opened holds its purge watermark file and nothing else; one written to keeps its state
-// file after every segment is purged.
-function logWasWritten(logDirectory: string): boolean {
-	return existsSync(logDirectory) && readdirSync(logDirectory).some((name) => name !== 'txn.purged');
+// A log that was only opened holds its purge watermark file, recording nothing purged, and nothing else; one
+// written to keeps its state file, and a watermark, after every segment is purged.
+function logWasWritten(rootStore: any, logDirectory: string, name: string): boolean {
+	if (!existsSync(logDirectory)) return false;
+	return readdirSync(logDirectory).some((file) => file !== 'txn.purged') || purgeWatermark(rootStore, name) !== 0;
 }
 
 /**
@@ -2064,7 +2071,15 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 			if (!joined) {
 				if (existsSync(handedOver))
 					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName}`);
-				if (logWasWritten(named)) throw new SnapshotJoinRefused(`The copy holds a log ${nodeName} wrote to`);
+				// with no log of its own a rerun could not tell the adopted log below from the source's
+				if (!existsSync(local)) throw new SnapshotJoinRefused('The copy holds no log of its own');
+				if (logWasWritten(root, named, nodeName))
+					throw new SnapshotJoinRefused(`The copy holds a log ${nodeName} wrote to`);
+				const mintedId = mintedIdOf(root.getBinarySync(REMOTE_NODE_IDS_KEY), nodeName);
+				if (mintedId !== undefined)
+					for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY)))
+						if (key[1] === mintedId || value?.nodes?.some?.((node: any) => node?.id === mintedId))
+							throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
 				const nodeLocalTables = nonReplicatingCatalogTables(catalogue);
 				if (nodeLocalTables.length > 0)
 					throw new SnapshotJoinRefused(`The copy holds tables that do not replicate: ${nodeLocalTables.join(', ')}`);
@@ -2128,14 +2143,13 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				if (existsSync(join(boundaries, nodeName))) renameSync(join(boundaries, nodeName), join(boundaries, 'local'));
 				renameSync(named, local);
 			}
-			const { sourceId, ownNodeId, floor } = joined!;
+			const { sourceId, floor } = joined!;
 			catalogue.transactionSync(() => {
 				for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY))) {
 					// what a peer relayed back of a node's own writes is never read while they are its own
-					const kept = value?.nodes?.filter?.((node: any) => node?.id !== sourceId && node?.id !== ownNodeId);
+					const kept = value?.nodes?.filter?.((node: any) => node?.id !== sourceId);
 					if (kept && kept.length !== value.nodes.length) catalogue.putSync(key, { seqId: value.seqId, nodes: kept });
 				}
-				catalogue.removeSync([SEQ_KEY, ownNodeId]);
 				catalogue.putSync([SEQ_KEY, sourceId], { seqId: positionBefore(floor), nodes: [] });
 				for (const name of identity.nodeLocalKeys ?? [])
 					for (const { key } of catalogue.getRange(catalogueRange(Symbol.for(name)))) catalogue.removeSync(key);
