@@ -24,7 +24,7 @@ import {
 import { createApiClient } from '../apiTests/utils/client.mjs';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'read-only-mode-ttl');
-// The writable server's expiresAt sweep removes a row as soon as it expires, so the seed expires after the restart.
+// The writable server's first read of an expired row removes it, so the seed expires after the restart.
 const SEED_EXPIRES_IN_MS = 5_000;
 // Read-only startup fails on Windows (#2853)
 const skipSuite = process.platform === 'win32';

@@ -230,7 +230,6 @@ export {
 	isDedicatedWorker,
 	markBranchStorePath,
 	ownsStoreMaintenance,
-	ownsStoreExpiration,
 	workersForApplication,
 	stopWorker,
 	stopWorkersForExit,
@@ -347,11 +346,6 @@ function markBranchStorePath(path?: any, isBranch: any = true) {
 function ownsStoreMaintenance(storePath?: any) {
 	if (workerData?.isolatedApplication !== undefined) return branchStorePaths.has(storePath);
 	return getWorkerIndex() === getWorkerCount() - 1;
-}
-/** The "worker 0" counterpart: expiration eviction for `storePath`. */
-function ownsStoreExpiration(storePath?: any) {
-	if (workerData?.isolatedApplication !== undefined) return branchStorePaths.has(storePath);
-	return getWorkerIndex() === 0;
 }
 /**
  * Whether a singleton set up by APPLICATION CODE runs here (a caching table's `sourcedFrom`

@@ -188,6 +188,9 @@ describe('a draining worker stops accepting MQTT connections', () => {
 			send: (message) => sent.push(message),
 			close: (code) => closes.push(code),
 			on: (event, handler) => (handlers[event] = handler),
+			removeListener: (event, handler) => {
+				if (handlers[event] === handler) delete handlers[event];
+			},
 		};
 		const asObject = { 'sec-websocket-protocol': 'mqtt' };
 		const request = { headers: { asObject, get: (name) => asObject[name.toLowerCase()] } };
@@ -253,6 +256,10 @@ describe('a draining worker stops accepting MQTT connections', () => {
 			close: (code, reason) => closes.push({ code, reason }),
 			send: () => {},
 			on: () => {},
+			// closed as soon as close() is called, as a uWS socket is
+			get readyState() {
+				return closes.length ? 3 : 1;
+			},
 		};
 		const asObject = { 'sec-websocket-protocol': 'mqtt' };
 		const request = { headers: { asObject, get: (name) => asObject[name.toLowerCase()] } };

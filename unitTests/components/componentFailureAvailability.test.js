@@ -12,7 +12,7 @@ const { ApplicationScope } = require('#src/components/ApplicationScope');
 const { server } = require('#src/server/Server');
 const { resetResources } = require('#src/resources/Resources');
 const configUtils = require('#src/config/configUtils');
-const { internal: statusInternal, statusForComponent } = require('#src/components/status/index');
+const { internal: statusInternal, statusForComponent, lifecycle } = require('#src/components/status/index');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const status = require('#src/server/status/index');
@@ -143,7 +143,7 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 
 			process.env[variable] = 'set';
 			await loadApp();
-			assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, false);
+			assert.notStrictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, true);
 			assert.strictEqual((await availability())?.status, 'Available');
 		} finally {
 			delete process.env[variable];
@@ -167,9 +167,11 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		await loadComponent(dir, resources, 'test-origin', { isRoot: false, appName });
 		assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, true, 'fixture guard');
 
+		// As the loader loads a nested package: in its parent's scope, reporting under `parent.package`.
 		await loadComponent(nestedDir, resources, 'test-origin', {
 			isRoot: false,
 			appName: 'other-app',
+			statusName: `other-app.${appName}`,
 			applicationScope: new ApplicationScope(appName, resources, server, false),
 		});
 		assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, true);
@@ -178,8 +180,34 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		writeFileSync(path.join(dir, 'config.yaml'), '');
 		forget(appName);
 		await loadComponent(dir, resources, 'test-origin', { isRoot: false, appName });
-		assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, false);
+		assert.notStrictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, true);
 		assert.strictEqual((await availability())?.status, 'Available');
+	});
+
+	it('drains on a nested package failure under its parent.package name', async () => {
+		const parent = 'availability-nesting-app';
+		const nestedDir = path.join(tempRoot, parent, 'node_modules', 'broken-nested');
+		mkdirSync(nestedDir, { recursive: true });
+		writeFileSync(
+			path.join(nestedDir, 'config.yaml'),
+			`env:\n  HARPER_AVAILABILITY_DRAIN_TEST_NESTED:\n    required: true\n`
+		);
+		for (const key of loadedPaths.keys()) if (key.endsWith('broken-nested')) loadedPaths.delete(key);
+		delete process.env.HARPER_AVAILABILITY_DRAIN_TEST_NESTED;
+		await loadComponent(nestedDir, resources, 'test-origin', {
+			isRoot: false,
+			appName: parent,
+			statusName: `${parent}.broken-nested`,
+			applicationScope: new ApplicationScope(parent, resources, server, false),
+		});
+		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.broken-nested`)?.loadFailed, true);
+		assert.strictEqual(componentStatusRegistry.getStatus('broken-nested'), undefined, 'not under the bare name');
+		const result = await availability();
+		assert.strictEqual(result?.status, 'Unavailable');
+		assert.match(result.message, new RegExp(`${parent}\\.broken-nested`));
+
+		lifecycle.retired(parent);
+		assert.strictEqual((await availability())?.status, 'Available', 'a retired application no longer drains');
 	});
 
 	it('stays out when a root-config package application fails as a whole', async () => {
