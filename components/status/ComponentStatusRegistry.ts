@@ -78,6 +78,7 @@ export class ComponentStatusRegistry {
 			const next = new ComponentStatus(status, sanitizedMessage, sanitizedError, source);
 			if (existing?.loadedAt) next.loadedAt = existing.loadedAt;
 			if (existing?.loadFailed) next.loadFailed = true;
+			if (existing?.loadFailedOnWorker) next.loadFailedOnWorker = true;
 			this.statusMap.set(componentName, next);
 		}
 	}
@@ -147,14 +148,17 @@ export class ComponentStatusRegistry {
 	public markLoadSucceeded(componentName: string): void {
 		const entry = this.statusMap.get(componentName);
 		if (entry?.loadFailed) entry.loadFailed = false;
+		if (entry?.loadFailedOnWorker) entry.loadFailedOnWorker = false;
 	}
 
 	/**
 	 * Mark component as failed to load
 	 */
-	public markFailed(componentName: string, error: Error | string, message?: string): void {
+	public markFailed(componentName: string, error: Error | string, message?: string, onWorker = false): void {
 		this.setStatus(componentName, COMPONENT_STATUS_LEVELS.ERROR, message, error);
-		this.statusMap.get(componentName)!.loadFailed = true;
+		const entry = this.statusMap.get(componentName)!;
+		entry.loadFailed = true;
+		if (onWorker) entry.loadFailedOnWorker = true;
 		this.markLoadEnded(componentName);
 	}
 

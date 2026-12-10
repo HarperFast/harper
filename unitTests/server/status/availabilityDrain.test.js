@@ -63,6 +63,16 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual((await freshAvailability())?.status, 'Available');
 		});
 
+		it('a dedicated worker failure main records holds until the worker reports running', async () => {
+			lifecycle.workerFailed('isolated-app', new Error('did not become ready in time'));
+			assert.strictEqual(componentStatusRegistry.getStatus('isolated-app')?.loadFailedOnWorker, true);
+			statusForComponent('isolated-app').healthy('reported anyway');
+			assert.strictEqual(componentStatusRegistry.getStatus('isolated-app')?.loadFailedOnWorker, true);
+			lifecycle.loaded('isolated-app', 'Dedicated worker is running');
+			assert.notStrictEqual(componentStatusRegistry.getStatus('isolated-app')?.loadFailedOnWorker, true);
+			assert.notStrictEqual(componentStatusRegistry.getStatus('isolated-app')?.loadFailed, true);
+		});
+
 		it('ignores errors that are not load failures', async () => {
 			componentStatusRegistry.setStatus('database.write-queue-overloaded', 'error', 'busy', undefined, 'log');
 			componentStatusRegistry.setStatus('system.memory', 'error', '97%', undefined, 'health-check');
@@ -127,6 +137,17 @@ describe('availability with drainOnLoadFailure', () => {
 			await availability();
 			await delay(0);
 			assert.strictEqual((await availability())?.status, 'Available');
+		});
+
+		it('counts a failure main recorded for a worker even when the node has HTTP workers', async () => {
+			setThreadCount(2);
+			threadStatuses = [
+				['isolated-app@main', entry('error', { loadFailed: true, loadFailedOnWorker: true })],
+				['app@worker-1', entry('healthy')],
+			];
+			const result = await availability();
+			assert.strictEqual(result?.status, 'Unavailable');
+			assert.strictEqual(result.message, 'Failed to load: isolated-app');
 		});
 
 		it('counts a failure main recorded when main serves requests', async () => {

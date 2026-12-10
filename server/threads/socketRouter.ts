@@ -203,7 +203,7 @@ function reportDedicatedWorker(application: string, report: () => void) {
 }
 
 function reportIsolatedFailure(application: string, error: Error, message: string) {
-	reportDedicatedWorker(application, () => componentLifecycle.failed(application, error, message));
+	reportDedicatedWorker(application, () => componentLifecycle.workerFailed(application, error, message));
 }
 
 function dedicatedWorkerOwnsStatus(application: string): boolean {
@@ -257,7 +257,7 @@ function reportIsolatedRefusal(name: string, refusal: string) {
 		`Application '${name}' is isolated but gets no dedicated worker: ${refusal}; it is not loaded anywhere`
 	);
 	harperLogger.error(error.message);
-	reportDedicatedWorker(name, () => componentLifecycle.failed(name, error, `Component '${name}' failed to load`));
+	reportDedicatedWorker(name, () => componentLifecycle.workerFailed(name, error, `Component '${name}' failed to load`));
 }
 
 /**
