@@ -476,6 +476,38 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/held2:1', 'expiring/7:1']);
 		});
 
+		it('reads the log once for a transaction spanning a held topic on another table and an evicted one', async () => {
+			restartedAt(writeHead());
+			const logKey = originClock();
+			const frame = () => {
+				const context = { source: {}, sourceApply: true, timestamp: logKey };
+				return transaction(context, async () => {
+					const held = await Topics.getResource('spanning/held', context);
+					held._writePublish('spanning/held', { n: 1 }, { isNotification: true, nodeId: peer, version: logKey });
+					const evicted = await Expiring.getResource('expiring/8', context);
+					evicted._writePublish('expiring/8', { n: 1 }, { isNotification: true, nodeId: peer, version: logKey });
+				});
+			};
+			await frame();
+			await evict('expiring/8');
+			const read = [];
+			const getRange = Topics.auditStore.getRange;
+			Topics.auditStore.getRange = function (options) {
+				if (options?.exactStart) read.push(options.includeLogPosition);
+				return getRange.call(this, options);
+			};
+			try {
+				await frame();
+			} finally {
+				Topics.auditStore.getRange = getRange;
+			}
+			await drainExpiring();
+			await drain();
+			assert.deepEqual(read, [true]);
+			assert.deepEqual(deliveries, ['expiring/8:1']);
+			assert.deepEqual(received, ['spanning/held:1']);
+		});
+
 		it('reads positions only from a log holding pre-restart entries', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/6', n: 1 }]);

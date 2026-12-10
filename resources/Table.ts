@@ -15977,8 +15977,7 @@ export function makeTable(options): TableResourceClass {
 		const originKey = `${nodeId}:${txnLogKey}`;
 		let read = byOriginKey.get(originKey);
 		if (!read) byOriginKey.set(originKey, (read = {}));
-		// only a table that can drop a record sees a message no record vouches for, so only it reads positions,
-		// up front, so that one later in the origin transaction reuses the read
+		// only a table that can drop a record sees a message no record vouches for and needs the trust bound
 		const dropsRecords = unvouched || evictsRecords() || !audit;
 		if (dropsRecords && !read.trustResolved) {
 			read.markedFrom = abortMarkedFrom(auditStore, nodeId);
@@ -15986,7 +15985,11 @@ export function makeTable(options): TableResourceClass {
 		}
 		const { markedFrom } = read;
 		if (unvouched && markedFrom === null) return false;
-		const withPositions = dropsRecords && Boolean(markedFrom);
+		// positions cost no measurable time, so a read of an untrusted log takes them for any later message in the
+		// origin transaction, on this table or another
+		const withPositions = read.trustResolved
+			? Boolean(markedFrom)
+			: auditStore.abortMarkedHistory?.baseline.has(auditStore.logById(nodeId).name) === true;
 		if (read.logged === undefined || (withPositions && read.logged && !read.withPositions)) {
 			read.logged = loggedMessagesAt(txnLogKey, nodeId, withPositions);
 			read.withPositions = withPositions;
