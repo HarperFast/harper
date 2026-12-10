@@ -1390,7 +1390,7 @@ async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly st
 			existsLocally: Object.keys(databases[dbName] ?? {}).length > 0,
 		});
 		if (refusal) {
-			log(`Database '${dbName}' is copied, not restored from a snapshot: ${refusal}`);
+			log(`Database '${dbName}' is not restored from a snapshot: ${refusal}`);
 			continue;
 		}
 		const started = Date.now();

@@ -421,11 +421,13 @@ export class SnapshotJoinBlocked extends Error {}
 const joinArchiveLabel = (identity: SnapshotJoinIdentity) =>
 	`snapshot of ${identity.sourceName} for ${identity.nodeName}`;
 
-/** Databases whose destination an unfinished restore reserves, so only finishing or withdrawing it can create them. */
+/** Databases an unfinished restore reserves. Throws when a receipt cannot be read: it reserves a database it cannot name. */
 export function databasesReservedByRestore(): string[] {
 	const reserved: string[] = [];
-	for (const { read } of scanRestoreReceipts())
+	for (const { file, read } of scanRestoreReceipts()) {
+		if (read.kind === 'unreadable') throw new SnapshotJoinBlocked(`The restore receipt ${file} cannot be read`);
 		if (read.kind === 'valid' && read.receipt.state !== 'committed') reserved.push(read.receipt.database);
+	}
 	return reserved;
 }
 
