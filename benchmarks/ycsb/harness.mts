@@ -134,6 +134,12 @@ function keyWidth(config: BenchmarkConfig): number {
 	return Math.max(10, String(config.records + config.reps * config.opsPerWorkload).length);
 }
 
+/** Results record a launcher inside the checkout by its repository path, so runs compare across machines; one outside it keeps its absolute path. */
+export function harperBinForMeta(repoRoot: string, harperBin: string): string {
+	const fromRoot = relative(repoRoot, harperBin);
+	return isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith(`..${sep}`) ? harperBin : fromRoot;
+}
+
 /**
  * Picks the median run by throughput from a set of repetitions of the same
  * workload. Returning a whole rep (rather than computing each metric's median
@@ -143,12 +149,6 @@ function keyWidth(config: BenchmarkConfig): number {
  * lower-middle (the more conservative throughput), avoiding any averaging of two
  * runs' incompatible latency blocks.
  */
-/** Results record a launcher inside the checkout by its repository path, so runs compare across machines; one outside it keeps its absolute path. */
-export function harperBinForMeta(repoRoot: string, harperBin: string): string {
-	const fromRoot = relative(repoRoot, harperBin);
-	return isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith(`..${sep}`) ? harperBin : fromRoot;
-}
-
 export function medianByThroughput(reps: PhaseResult[]): PhaseResult {
 	const sorted = [...reps].sort((a, b) => a.throughput - b.throughput);
 	return sorted[Math.floor((sorted.length - 1) / 2)];
