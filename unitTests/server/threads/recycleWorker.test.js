@@ -86,6 +86,65 @@ describe('recycleWorker', () => {
 		if (!started) assert.strictEqual(worker.wasShutdown, false);
 	});
 
+	describe('when the replacement waits for the exit (an isolated application worker, on every platform)', () => {
+		let timeout;
+		beforeEach(() => {
+			timeout = getTerminateTimeout();
+			setTerminateTimeout(50);
+		});
+		afterEach(() => setTerminateTimeout(timeout));
+		const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+		it('starts it on the exit, once', async () => {
+			const worker = track(stalledWorker({ application: 'app' }));
+			recycleWorker(worker, 'test');
+			assert.strictEqual(worker.replacements, 0);
+			worker.emit('exit');
+			assert.strictEqual(worker.replacements, 1);
+			await delay(100);
+			assert.strictEqual(worker.replacements, 1, 'the fallback timer was cleared');
+		});
+
+		it('starts it after the termination timeout when no exit comes', async () => {
+			const worker = track(stalledWorker({ application: 'app' }));
+			recycleWorker(worker, 'test');
+			await delay(150);
+			assert.strictEqual(worker.replacements, 1);
+		});
+
+		it('leaves a still-running worker to restart on its own exit when the start throws', async () => {
+			const worker = track(
+				stalledWorker({
+					application: 'app',
+					startUnexpectedReplacement() {
+						throw new Error('no threads left');
+					},
+				})
+			);
+			recycleWorker(worker, 'test');
+			await delay(150);
+			assert.strictEqual(worker.wasShutdown, false);
+		});
+
+		it('retries a bounded number of times when the worker has already exited', async () => {
+			let attempts = 0;
+			const worker = track(
+				stalledWorker({
+					application: 'app',
+					startUnexpectedReplacement() {
+						attempts++;
+						throw new Error('no threads left');
+					},
+				})
+			);
+			recycleWorker(worker, 'test');
+			workers.splice(workers.indexOf(worker), 1);
+			worker.emit('exit');
+			await delay(400);
+			assert.strictEqual(attempts, 3);
+		});
+	});
+
 	it('reports what it would refuse', () => {
 		assert.strictEqual(canRecycleWorker(track(stalledWorker())), true);
 		assert.strictEqual(canRecycleWorker(stalledWorker()), false);

@@ -91,6 +91,7 @@ let threadTerminationTimeout = process.env.DEV_MODE === 'true' || process.env.DE
 // still holds: its EADDRINUSE would be swallowed and the port left unbound once the old worker exits (this
 // silently killed worker-owned listeners like MQTT on macOS after every component-reload restart).
 const platformCanPreStartReplacement = process.platform !== 'win32' && process.platform !== 'darwin' && !isBun;
+const RECYCLE_START_ATTEMPTS = 3;
 const RESTART_TYPE = 'restart';
 const RESTART_PROGRESS_HEARTBEAT_MS = 15000;
 const REQUEST_THREAD_INFO = 'request_thread_info';
@@ -511,15 +512,23 @@ function recycleWorker(worker: any, reason: string): boolean {
 		}
 	} else {
 		let started = false;
+		let attempts = 0;
 		const start = () => {
 			if (started) return;
 			started = true;
 			clearTimeout(fallback);
+			attemptStart();
+		};
+		const attemptStart = () => {
 			if (processShuttingDown) return;
 			try {
 				worker.startUnexpectedReplacement();
 			} catch (error) {
 				harperLogger.error(`Could not start a replacement for recycled worker thread ${worker.threadId}`, error);
+				// Still running: its own exit then restarts it like a crash, and it can be recycled again.
+				if (workers.includes(worker)) worker.wasShutdown = false;
+				// Already gone, so nothing else will refill its slot.
+				else if (++attempts < RECYCLE_START_ATTEMPTS) setTimeout(attemptStart, threadTerminationTimeout).unref();
 			}
 		};
 		const fallback = setTimeout(start, threadTerminationTimeout).unref();

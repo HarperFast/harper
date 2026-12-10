@@ -1,14 +1,10 @@
 /**
- * A node whose only replication worker stops yielding has no sibling to move its subscriptions to, so before
- * harper#5189 it waited for an external restart. This proves the main thread recycles that worker once it has
- * been silent for WORKER_RECYCLE_SILENCE_MS, and that the subscription comes back on the replacement.
- *
- * The subscriber runs `threads.count: 2`, whose default dedicated replication pool is one worker, and
- * preloads the stall injector with a stall far longer than the recycle threshold. The HTTP workers and the
- * main thread stay responsive, so cluster_status keeps answering and the reconcile runs.
+ * A node whose only replication worker stops yielding has no sibling to move its subscriptions to
+ * (harper#5189). The subscriber runs one dedicated replication worker and a stall far longer than the recycle
+ * threshold; its HTTP workers and main thread stay responsive, so cluster_status answers and the reconcile runs.
  */
 import { suite, test, before, after } from 'node:test';
-import { ok, notEqual } from 'node:assert/strict';
+import assert from 'node:assert';
 import {
 	startHarper,
 	teardownHarper,
@@ -140,8 +136,8 @@ suite('Sole replication worker recycle (harper#5189)', { timeout: 600_000 }, (ct
 				description: 'the subscription to reconnect on the replacement of the recycled replication worker',
 			}
 		);
-		notEqual(recovered.threadId, owning.threadId);
-		ok(
+		assert.notStrictEqual(recovered.threadId, owning.threadId);
+		assert.ok(
 			new RegExp(`Recycling worker thread ${owning.threadId}:`).test(await readLog(subscriber)),
 			'the subscriber must log that it recycled the stalled replication worker'
 		);

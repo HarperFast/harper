@@ -2111,13 +2111,12 @@ export async function startOnMainThread(options) {
 		});
 		if (!worker) return;
 		const silence = Math.round((sinceLastWorkerReport(worker, now) ?? 0) / 1000);
-		if (
-			recycleWorker(
-				worker,
-				`replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`
-			)
-		)
-			lastRecycleAt = now;
+		// A failed start counts too, so a persistent failure is retried once per cooldown, not every tick.
+		lastRecycleAt = now;
+		recycleWorker(
+			worker,
+			`replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`
+		);
 	}
 	function reconcileWorkers(onCadence = true) {
 		const now = Date.now();
