@@ -88,24 +88,24 @@ export function restoreChildSlotLockPath(): string {
 	return join(getHdbBasePath(), RESTORE_CHILD_SLOT_FILE);
 }
 
-// What the child must not inherit: code to run in place of its script, the parent's heap size, and its
-// debugger, each with its value. Without `=`, V8 takes the next argument as the heap size whatever it is,
-// while Node takes it only when it does not start with `-` (so `--print --eval <script>` is two flags).
-// Another `--inspect` flag takes a value only after `=`.
-const DROPPED_FLAGS = new Map<string, 'v8' | 'node'>([
-	['-e', 'node'],
-	['--eval', 'node'],
-	['-p', 'node'],
-	['--print', 'node'],
-	['-pe', 'node'],
-	['--max-old-space-size', 'v8'],
-	['--max-old-space-size-percentage', 'node'],
-	['--inspect-port', 'node'],
-	['--debug-port', 'node'],
-	['--inspect-publish-uid', 'node'],
+// What the child must not inherit: code to run in place of its script, a heap percentage (which would
+// override the child's own heap size), and its debugger, each with its value. Node takes a value from the
+// next argument only when it does not start with `-` (so `--print --eval <script>` is two flags), and
+// another `--inspect` flag's only after `=`. The parent's `--max-old-space-size` is kept: V8 takes the last
+// one, the child's own, and its operand need not follow it (`--max_old_space_size --conditions=x -0`).
+const DROPPED_FLAGS = new Set([
+	'-e',
+	'--eval',
+	'-p',
+	'--print',
+	'-pe',
+	'--max-old-space-size-percentage',
+	'--inspect-port',
+	'--debug-port',
+	'--inspect-publish-uid',
 ]);
 
-/** The parent's runtime flags, minus its heap size, debugger, and any code it was told to evaluate. */
+/** The parent's runtime flags, minus its heap percentage, debugger, and any code it was told to evaluate. */
 export function childExecArgv(parentExecArgv: string[]): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < parentExecArgv.length; i++) {
@@ -113,12 +113,12 @@ export function childExecArgv(parentExecArgv: string[]): string[] {
 		const equals = arg.indexOf('=');
 		let name = equals === -1 ? arg : arg.slice(0, equals);
 		if (name.startsWith('--')) name = '--' + name.slice(2).replaceAll('_', '-');
-		const parser = DROPPED_FLAGS.get(name);
-		if (!parser && !name.startsWith('--inspect')) {
+		const dropped = DROPPED_FLAGS.has(name);
+		if (!dropped && !name.startsWith('--inspect')) {
 			kept.push(arg);
 			continue;
 		}
-		if (parser && equals === -1 && (parser === 'v8' || !parentExecArgv[i + 1]?.startsWith('-'))) i++;
+		if (dropped && equals === -1 && !parentExecArgv[i + 1]?.startsWith('-')) i++;
 	}
 	return kept;
 }

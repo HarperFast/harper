@@ -662,7 +662,7 @@ describeUnlessLmdb('restore child', function () {
 describe('restore child exec arguments', function () {
 	const { childExecArgv } = require('#src/dataLayer/restoreChildRunner');
 
-	it('drops code the parent was told to evaluate, its heap size and its debugger, and keeps the rest', function () {
+	it('drops code the parent was told to evaluate, its heap percentage and its debugger, and keeps the rest', function () {
 		assert.deepStrictEqual(
 			childExecArgv([
 				'--conditions=typestrip',
@@ -672,7 +672,7 @@ describe('restore child exec arguments', function () {
 				'-p',
 				'2',
 				'--print=3',
-				'--max-old-space-size=8192',
+				'--max-old-space-size-percentage=90',
 				'--inspect=9229',
 				'--enable-source-maps',
 			]),
@@ -680,11 +680,8 @@ describe('restore child exec arguments', function () {
 		);
 	});
 
-	it('drops the value of a space-separated heap size or inspector port with its flag', function () {
-		assert.deepStrictEqual(
-			childExecArgv(['--max-old-space-size', '4096', '--inspect-port', '9230', '--enable-source-maps']),
-			['--enable-source-maps']
-		);
+	it('drops the value of a space-separated inspector port with its flag', function () {
+		assert.deepStrictEqual(childExecArgv(['--inspect-port', '9230', '--enable-source-maps']), ['--enable-source-maps']);
 	});
 
 	it('drops the space-separated value of every dropped flag that takes one, and keeps a kept flag with its value', function () {
@@ -724,11 +721,21 @@ describe('restore child exec arguments', function () {
 		);
 	});
 
-	it('takes the next argument as the heap size whatever it is, as V8 does', function () {
-		assert.deepStrictEqual(childExecArgv(['--max-old-space-size', '-0', '--max_old_space_size', '-0', '-r', 'x']), [
-			'-r',
-			'x',
-		]);
+	it("keeps the parent's heap size wherever its operand is, and the child's own heap size wins", function () {
+		const parent = ['--max_old_space_size', '--conditions=typestrip', '-0'];
+		assert.deepStrictEqual(childExecArgv(parent), parent);
+		const child = spawnSync(
+			process.execPath,
+			[
+				...childExecArgv(parent),
+				'--max-old-space-size=300',
+				'-e',
+				'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))',
+			],
+			{ encoding: 'utf8', timeout: CHILD_START_MS }
+		);
+		assert.strictEqual(child.status, 0, child.stderr);
+		assert.ok(Number(child.stdout) < 1024 * 1024 * 1024, `heap limit ${child.stdout}`);
 	});
 
 	it("takes an escaped script that starts with - as -e's value", function () {
@@ -738,7 +745,6 @@ describe('restore child exec arguments', function () {
 	it('reads underscores in a flag name as Node does', function () {
 		assert.deepStrictEqual(
 			childExecArgv([
-				'--max_old_space_size=8192',
 				'--max_old_space_size_percentage',
 				'50',
 				'--inspect_publish_uid',

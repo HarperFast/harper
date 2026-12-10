@@ -3,7 +3,6 @@
 const assert = require('node:assert');
 const env = require('#src/utility/environment/environmentManager');
 const { spawnSync } = require('node:child_process');
-const { join } = require('node:path');
 const { CONFIG_PARAMS, HDB_SETTINGS_NAMES } = require('#src/utility/hdbTerms');
 
 describe('environmentManager setProperty() of the root path', function () {
@@ -27,8 +26,9 @@ describe('environmentManager setProperty() of the root path', function () {
 
 	it('clears getHdbBasePath() with the configured root, whichever alias clears it', function () {
 		// in a fresh process: a clear here would drop mocha.init's override of the root, which nothing can record again as it was
+		// resolved here, so the child loads the module this run does without this run's conditions
 		const script = `
-			const env = require('#src/utility/environment/environmentManager');
+			const env = require(${JSON.stringify(require.resolve('#src/utility/environment/environmentManager'))});
 			const results = {};
 			for (const alias of ['HDB_ROOT', 'rootPath', 'ROOTPATH']) {
 				env.setProperty('HDB_ROOT', '/harper-root-to-clear');
@@ -37,11 +37,7 @@ describe('environmentManager setProperty() of the root path', function () {
 			}
 			process.stdout.write(JSON.stringify(results));
 		`;
-		const child = spawnSync(process.execPath, ['-e', script], {
-			cwd: join(__dirname, '../../..'),
-			encoding: 'utf8',
-			timeout: 30000,
-		});
+		const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000 });
 		assert.strictEqual(child.status, 0, child.stderr);
 		assert.deepStrictEqual(JSON.parse(child.stdout), {
 			HDB_ROOT: [null, null],
