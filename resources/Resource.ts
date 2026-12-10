@@ -1189,6 +1189,7 @@ function putAdmittedElements(
 			const target = elementTarget(element[primaryKey]);
 			targets.push(target);
 			const admit = (resource: any) => {
+				live();
 				const exists = (presences[index] = resource.doesExist() !== false);
 				live();
 				const verdict = admitElement(resource, element, request, exists);
@@ -1210,7 +1211,6 @@ function putAdmittedElements(
 function batchLiveness(request: Context): () => void {
 	const transaction = (request as any).transaction;
 	if (!transaction) return () => {};
-	// the request's own scope is joinable until something ends it, the collection's policy included
 	if (!isJoinableScope(transaction)) throw batchEndedError();
 	const state = transaction.open;
 	return () => {

@@ -166,6 +166,8 @@ A `PUT` that creates its record needs the role's `insert` permission on the tabl
 - the write fails with `409` and its transaction is aborted, and retrying it checks the new state;
 - if Harper cannot mark the aborted attempt in the transaction log, it fails with `500` and `retryable: false` instead, since that attempt may still apply after a restart.
 
+A node that stops after a refused write's first attempt reached the transaction log, and before its abort was marked, can apply that write when it restarts.
+
 A denied permission is still `403`, and a failed precondition is still `412`, checked first. A write is not held to its authorization on a table with a source or a residency policy, against a change made on another node, once its transaction has committed writes to another database or written to a table's source, or, with `storage.rocks.transactionLogAbortMarkers: false`, when its first commit attempt was logged before the change was seen.
 
 ### POST

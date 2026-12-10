@@ -176,6 +176,16 @@ export class LMDBTransaction extends DatabaseTransaction {
 	removeWrite(operation: TransactionWrite) {
 		// a later write to the key must not count a removed one as its predecessor
 		this.detachWrite(operation);
+		if (this.presenceBindings !== undefined) this.retireBinding(operation);
+	}
+
+	// Neither ifVersion nor transaction undoes a row already written when a later one throws, so every
+	// bound write is checked before any row is written.
+	private checkBoundWrites(): void {
+		const attempt = {};
+		for (const write of this.writes) {
+			if (this.boundPresence(write) !== undefined) this.checkBoundPresence(write, attempt, 0);
+		}
 	}
 
 	/**
@@ -291,17 +301,6 @@ export class LMDBTransaction extends DatabaseTransaction {
 		let committedLogPosition: number | undefined;
 		let writeIndex = 0;
 		this.writes = this.writes.filter((write) => write); // filter out removed entries
-		let attempt: object | undefined;
-		// Neither ifVersion nor transaction undoes a row already written when a later one throws, so every
-		// bound write is checked before any row is written.
-		const checkBound = (reload: boolean) => {
-			attempt ??= {};
-			for (const write of this.writes) {
-				if (this.boundPresence(write) === undefined) continue;
-				if (reload) write.entry = write.store.getEntry(write.key);
-				this.checkBoundPresence(write, attempt, 0);
-			}
-		};
 		const doWrite = (write) => {
 			let completion;
 			write.stagedAudit = 'none';
@@ -341,7 +340,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 					nextCondition();
 				}
 			} else {
-				if (this.presenceBindings !== undefined) checkBound(false);
+				if (this.presenceBindings !== undefined) this.checkBoundWrites();
 				for (const write of this.writes) {
 					doWrite(write);
 				}
@@ -382,12 +381,10 @@ export class LMDBTransaction extends DatabaseTransaction {
 				const transactionResolution = runTransaction.call(store, () => {
 					const auditStore = store.rootStore.auditStore;
 					const beforePosition = requiresAbortableCommit ? latestAuditPosition(auditStore) : undefined;
-					if (this.presenceBindings !== undefined) checkBound(true);
-					for (const write of this.writes) {
-						// we load latest data while in the transaction
-						write.entry = write.store.getEntry(write.key);
-						doWrite(write);
-					}
+					// we load latest data while in the transaction
+					for (const write of this.writes) write.entry = write.store.getEntry(write.key);
+					if (this.presenceBindings !== undefined) this.checkBoundWrites();
+					for (const write of this.writes) doWrite(write);
 					this.refuseUnconfirmable();
 					if (this.confirmationCount) {
 						const afterPosition = latestAuditPosition(auditStore);
@@ -408,7 +405,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 				if (resolution) {
 					const chainRoot = this.root ?? this;
 					if (
-						(this.next !== undefined || !options?.doneWriting) &&
+						(this.next != null || !options?.doneWriting) &&
 						!chainRoot.landedWrites &&
 						this.writes.some((write) => write?.saved)
 					)

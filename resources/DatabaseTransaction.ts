@@ -1182,7 +1182,6 @@ export class DatabaseTransaction implements Transaction {
 	// Initialized here, not declared: a transaction that gained them mid-life would give its class a second
 	// shape, and every write after a bound one would pay for the polymorphic lookups.
 	presenceBindings: Map<object, Map<unknown, boolean>> | undefined = undefined;
-	// the writes whose presence check one commit attempt (handle and retry) has taken
 	presenceChecked: { attempt: object; retry: number; writes: Set<TransactionWrite> } | undefined = undefined;
 	// on the chain root: part of this transaction took effect (a link committed or a source was written), so refusing a later write would not undo it
 	landedWrites = false;
@@ -3408,9 +3407,10 @@ export class DatabaseTransaction implements Transaction {
 	bindPresence(store: object, key: Id, present: boolean): void {
 		const keyId = writeKeyId(key);
 		for (let write = this.writesByKey?.get(store)?.get(keyId); write; write = write.priorWrite) {
-			if (write.dropped || !this.ownedWrites?.has(write)) continue;
+			// an unstaged draft is not what the authorization read
+			if (write.dropped || !write.stagedEntry || !this.ownedWrites?.has(write)) continue;
 			// the authorization saw this transaction's own change to the record, which no concurrent create or delete alters
-			if (write.stagedEntry && !write.stagedEntry.unchanged) return;
+			if (!write.stagedEntry.unchanged) return;
 			break;
 		}
 		let forStore = (this.presenceBindings ??= new Map()).get(store);
@@ -3433,23 +3433,29 @@ export class DatabaseTransaction implements Transaction {
 		// a later write's entry is an earlier one's staged state, unless that one staged nothing this attempt
 		for (let prior = operation.priorWrite; prior; prior = prior.priorWrite)
 			if (checked.writes.has(prior) && prior.skipped !== true) return;
+		if (
+			(operation.entry?.value != null) !== expected &&
+			!(this.root ?? this).landedWrites &&
+			!(transaction && !abortMarkersEnabled() && hasDurableLog(transaction))
+		)
+			throw presenceChangedError();
+		// only a write that passed vouches for the key's later writes
 		checked.writes.add(operation);
-		if ((operation.entry?.value != null) === expected || (this.root ?? this).landedWrites) return;
-		if (transaction && !abortMarkersEnabled() && hasDurableLog(transaction)) return;
-		throw presenceChangedError();
 	}
 
 	boundPresence(operation: TransactionWrite): boolean | undefined {
 		return this.presenceBindings?.get(operation.store)?.get(operation.keyId ?? writeKeyId(operation.key));
 	}
 
-	// a binding retires with the last write of its key, so a later batch is held only to its own authorization
-	private retireBinding(write: TransactionWrite): void {
+	protected retireBinding(write: TransactionWrite): void {
+		this.presenceChecked?.writes.delete(write);
 		if (write.key === undefined) return;
 		const keyId = writeKeyId(write.key);
 		if (this.writesByKey?.get(write.store)?.has(keyId)) return;
 		const forStore = this.presenceBindings.get(write.store);
-		if (forStore?.delete(keyId) && forStore.size === 0) this.presenceBindings.delete(write.store);
+		if (!forStore?.delete(keyId) || forStore.size > 0) return;
+		this.presenceBindings.delete(write.store);
+		if (this.presenceBindings.size === 0) this.presenceBindings = this.presenceChecked = undefined;
 	}
 
 	// a skipped write (one a newer version beat) changed nothing, but a log entry is applied by replay
@@ -4060,7 +4066,7 @@ export class DatabaseTransaction implements Transaction {
 							const chainRoot = this.root ?? this;
 							if (
 								stagedWrites > 0 &&
-								(this.next !== undefined || !options.doneWriting) &&
+								(this.next != null || !options.doneWriting) &&
 								!isImmediateCommit &&
 								!chainRoot.landedWrites &&
 								this.appliedAnything(transaction)
