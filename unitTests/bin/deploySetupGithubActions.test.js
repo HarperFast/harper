@@ -439,23 +439,21 @@ jobs:
 			);
 			assert.match(problemsOf(grouped), /checks out the pull request's head \(ref: /);
 			assert.match(problemsOf(grouped), /a step checks out the pull request's head/);
-			// A sibling's GITHUB_ENV write shows only after the group, so it cannot change what the checkout reads.
-			const sibling = '          - run: echo "PR_REF=main" >> "$GITHUB_ENV"\n';
+			// A sibling's GITHUB_ENV write shows only after the group, so it cannot change the job's SHA for the checkout.
+			const sibling = '          - run: echo "SHA=main" >> "$GITHUB_ENV"\n';
 			const groupCheckout =
-				'          - uses: actions/checkout@v5\n            env:\n              PR_REF: ${{ github.event.pull_request.head.sha }}\n' +
-				'            with:\n              ref: ${{ env.PR_REF }}\n';
+				'          - uses: actions/checkout@v5\n            with:\n              ref: ${{ env.SHA }}\n';
 			for (const group of [`${sibling}${groupCheckout}`, `${groupCheckout}${sibling}`]) {
 				assert.match(
 					problemsOf(withDeployStep(`      - parallel:\n${group}`)),
 					/checks out the pull request's head \(ref: /
 				);
 			}
-			assert.doesNotMatch(
-				problemsOf(
-					withDeployStep(`      - run: echo "PR_REF=main" >> "$GITHUB_ENV"\n      - parallel:\n${groupCheckout}`)
-				),
-				/\(ref: /
+			const earlierWrite = withDeployStep(
+				`      - run: echo "SHA=main" >> "$GITHUB_ENV"\n      - parallel:\n${groupCheckout}`
 			);
+			assert.doesNotMatch(problemsOf(earlierWrite), /\(ref: /);
+			assert.match(check(earlierWrite).unsafe.join('\n'), /checkout ref \(\$\{\{ env\.SHA \}\}\)/);
 			for (const run of ['gh pr checkout "$PR"', 'git fetch origin pull/$PR/head && git checkout FETCH_HEAD']) {
 				assert.match(
 					problemsOf(withDeployStep(`      - run: ${run}\n`)),
