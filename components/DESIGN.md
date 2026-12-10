@@ -861,11 +861,11 @@ differ while the code matches. This prevents nothing, and a restart can still re
 ## A dangling symlink silently truncates the deploy tarball (`components/packageComponent.ts`)
 
 With `dereference: true`, tar-fs `stat`s every walked entry, and its `statAll` loop treats an `ENOENT` from a
-walk-discovered entry as end-of-stream: `pack.finalize()` drops everything still queued, and the deploy reported
-success. `scanPackageDirectory()` pre-walks the tree for dangling symlinks, recursing into symlinked
-directories as tar-fs does, and `tar.pack({ ignore })` checks that set with `Set.has()`: tar-fs calls `ignore`
-synchronously, on the server's event loop too. Only the CLI's `skip_local_env` `stat`s there.
-Circular symlinks stay unguarded, as in tar-fs.
+walk-discovered entry as end-of-stream: `pack.finalize()` silently drops everything still queued, and the deploy
+reported success. `scanPackageDirectory()` pre-walks the tree for dangling symlinks, recursing through valid symlinked
+directories as tar-fs does, and `tar.pack({ ignore })` checks that set with `Set.has()`, since tar-fs calls `ignore`
+synchronously on a path that also runs on the server's event loop. Circular directory symlinks stay unguarded, as in
+tar-fs itself.
 
 **A deploy warns when an entry point its config declares did not arrive** (`components/declaredEntryPoints.ts`, #1719).
 Before the swap (`validateCandidate`), it names each `jsResource`/`graphqlSchema` `files` pattern in the component's
@@ -879,7 +879,7 @@ including each `package:` sub-component under an application's `node_modules`, r
 Followed, each link packs the whole install. The application's own link is skipped by name (harper#2487); a nested one is
 skipped only when it resolves to `PACKAGE_ROOT` (harper#3207), because a nested real `harper` under a package nothing loads
 as a component is that package's dependency, and the target does not reinstall a shipped `node_modules`.
-`scanPackageDirectory()` finds them in its async walk, so `tar-fs`'s synchronous `ignore` does no I/O on the server and the size
+`scanPackageDirectory()` finds them in its async walk, so the size
 estimate leaves out exactly what the packer does. A scan is not a snapshot: a link created or replaced between the scan
 and the pack is classified by the tree the scan saw. A `harperdb` link to `PACKAGE_ROOT` cannot be omitted: the loader only repairs an existing one, and `installApplication` skips installing when `node_modules` exists (harper#2577).
 It ships as an empty 0755 directory the loader relinks, injected after the walk (`finalize: false` plus `finish`), because rewriting the link in `map` would keep its absolute `linkname` with a `/`-joined name; a directory entry over a live link would follow it.
