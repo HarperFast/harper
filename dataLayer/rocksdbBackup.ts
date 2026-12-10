@@ -1611,7 +1611,7 @@ export async function verifyBackupFiles(
  * `blobRoots` when the backup restores blobs.
  */
 export function assertTargetClaimable(
-	target: { databaseDir: string; databaseName: string; inPlace: boolean; blobRoots?: string[] },
+	target: { databaseDir: string; databaseName: string; inPlace: boolean; blobRoots: string[] },
 	backupDir: string,
 	preexisting: boolean
 ): void {
@@ -1628,7 +1628,7 @@ export function assertTargetClaimable(
 					(recorded.kind === 'valid' && resolve(recorded.receipt.backup_dir) === resolve(backupDir));
 		if (ours) return;
 	}
-	const occupied = [target.databaseDir, ...(target.blobRoots ?? [])].find((path) => !isMissingOrEmptyDir(path));
+	const occupied = [target.databaseDir, ...target.blobRoots].find((path) => !isMissingOrEmptyDir(path));
 	if (occupied === undefined) return;
 	throw new ClientError(
 		`target_database '${target.databaseName}' already exists at ${occupied}; restoring into it would destroy it — choose a new name, or restore in place by omitting target_database`
@@ -1641,6 +1641,7 @@ function isMissingOrEmptyDir(path: string): boolean {
 		dir = opendirSync(path);
 	} catch (error) {
 		if (error.code === 'ENOENT') return true;
+		if (error.code === 'ENOTDIR') return false;
 		throw error;
 	}
 	try {

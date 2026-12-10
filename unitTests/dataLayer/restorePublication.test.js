@@ -502,8 +502,43 @@ describeUnlessLmdb('restore publication', function () {
 		});
 	});
 
+	/**
+	 * What a restore's process leaves when it dies after recording its claim and before its child marks
+	 * the target: the receipt and source pin as they stood when the child was started, and no lock.
+	 */
+	async function abandonClaim(fixture, route) {
+		const receiptFile = restoreReceiptPath(fixture.dir);
+		const pinFile = join(backupPinsDir(fixture.backupDir), `${restorePinId(fixture.dir)}.json`);
+		let left;
+		// a living process releases its claim on the way out; only these files are what a dead one leaves
+		const restoreRunner = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async () => {
+			left = { receipt: readFileSync(receiptFile), pin: readFileSync(pinFile) };
+			throw new Error('the restoring process died');
+		});
+		try {
+			if (route === 'offline') await closeDatabase(fixture.name);
+			await assert.rejects(
+				route === 'offline'
+					? restoreBackupOffline(fixture.name, fixture.backupId)
+					: restoreBackup({ ...SU, database: fixture.name, backup_id: fixture.backupId }),
+				/the restoring process died/
+			);
+		} finally {
+			restoreRunner();
+		}
+		await closeDatabase(fixture.name);
+		writeFileSync(receiptFile, left.receipt);
+		writeFileSync(pinFile, left.pin);
+		const receipt = receiptOf(fixture.dir);
+		assert.deepStrictEqual([receipt.route, receipt.state], [route, 'applying']);
+		assert.strictEqual(receipt.source_pin_id, restorePinId(fixture.dir));
+		assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
+		assert.strictEqual(checkRestoreState(fixture.dir), 'pending', 'precondition: the claim reserves the database');
+		return receipt;
+	}
+
 	describe('claim admission', function () {
-		/** Runs a restore whose child dies just after the marker is published, as a crash mid-purge does. */
+		/** The child fails once the marker is published, so the target is left blocked as an interrupted purge leaves it. */
 		async function dieAfterMarking(restore) {
 			const died = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async (command, args, options) => {
 				options.beforeDestruction();
@@ -572,7 +607,6 @@ describeUnlessLmdb('restore publication', function () {
 			const second = (await createBackup({ database: fixture.name })).backup_id;
 			await closeDatabase(fixture.name);
 			await dieAfterMarking(() => restoreBackupOffline(fixture.name, first));
-			// a rerun from another backup that dies too pins its own source under a minted id
 			await dieAfterMarking(() => restoreBackupOffline(fixture.name, second));
 			const minted = receiptOf(fixture.dir).source_pin_id;
 			assert.notStrictEqual(minted, restorePinId(fixture.dir), 'precondition: the rerun minted its pin');
@@ -615,23 +649,7 @@ describeUnlessLmdb('restore publication', function () {
 			const fixture = await seededDatabase();
 			const first = fixture.backupId;
 			const second = (await createBackup({ database: fixture.name })).backup_id;
-			const receiptFile = restoreReceiptPath(fixture.dir);
-			const pinFile = join(backupPinsDir(fixture.backupDir), `${restorePinId(fixture.dir)}.json`);
-			await closeDatabase(fixture.name);
-			// what a process that died after recording its claim and before marking the target leaves behind
-			let left;
-			const died = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async () => {
-				left = { receipt: readFileSync(receiptFile), pin: readFileSync(pinFile) };
-				throw new Error('the restoring process died');
-			});
-			try {
-				await assert.rejects(restoreBackupOffline(fixture.name, first), /the restoring process died/);
-			} finally {
-				died();
-			}
-			writeFileSync(receiptFile, left.receipt);
-			writeFileSync(pinFile, left.pin);
-			assert.strictEqual(restoreMarkerPresent(fixture.dir), false, 'precondition: nothing marked the target');
+			await abandonClaim(fixture, 'offline');
 
 			await dieAfterMarking(() => restoreBackupOffline(fixture.name, second));
 			const receipt = receiptOf(fixture.dir);
@@ -647,6 +665,22 @@ describeUnlessLmdb('restore publication', function () {
 
 			await restoreBackupOffline(fixture.name, second);
 			assert.deepStrictEqual(pinsOf(fixture), []);
+		});
+
+		it("releases a marker-less claim's pins with its own when a rerun over it fails before replacing anything", async function () {
+			const fixture = await seededDatabase();
+			const second = (await createBackup({ database: fixture.name })).backup_id;
+			await abandonClaim(fixture, 'offline');
+
+			const repair = breakBackup(fixture, second);
+			try {
+				await assert.rejects(restoreBackupOffline(fixture.name, second), /failed verification/);
+			} finally {
+				repair();
+			}
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(pinsOf(fixture), [], 'the target was never touched, so no pin protects anything');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
 		});
 
 		it('retires every other pin when one of them cannot be released', async function () {
@@ -799,41 +833,6 @@ describeUnlessLmdb('restore publication', function () {
 			assert.strictEqual((await job(jobId)).status, JOB_STATUS_ENUM.COMPLETE);
 			assert.deepStrictEqual(await snapshot(loadedItems(withJob.name)), withJob.backedUp);
 		});
-
-		/**
-		 * What a restore's process leaves when it dies after recording its claim and before its child marks
-		 * the target: the receipt and source pin as they stood when the child was started, and no lock.
-		 */
-		async function abandonClaim(fixture, route) {
-			const receiptFile = restoreReceiptPath(fixture.dir);
-			const pinFile = join(backupPinsDir(fixture.backupDir), `${restorePinId(fixture.dir)}.json`);
-			let left;
-			// a living process releases its claim on the way out; only these files are what a dead one leaves
-			const restoreRunner = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async () => {
-				left = { receipt: readFileSync(receiptFile), pin: readFileSync(pinFile) };
-				throw new Error('the restoring process died');
-			});
-			try {
-				if (route === 'offline') await closeDatabase(fixture.name);
-				await assert.rejects(
-					route === 'offline'
-						? restoreBackupOffline(fixture.name, fixture.backupId)
-						: restoreBackup({ ...SU, database: fixture.name, backup_id: fixture.backupId }),
-					/the restoring process died/
-				);
-			} finally {
-				restoreRunner();
-			}
-			await closeDatabase(fixture.name);
-			writeFileSync(receiptFile, left.receipt);
-			writeFileSync(pinFile, left.pin);
-			const receipt = receiptOf(fixture.dir);
-			assert.deepStrictEqual([receipt.route, receipt.state], [route, 'applying']);
-			assert.strictEqual(receipt.source_pin_id, restorePinId(fixture.dir));
-			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
-			assert.strictEqual(checkRestoreState(fixture.dir), 'pending', 'precondition: the claim reserves the database');
-			return receipt;
-		}
 
 		for (const route of ['online', 'offline']) {
 			it(`drops an ${route} restore abandoned before it marked its target, with its pin, beside a committed one it finishes`, async function () {

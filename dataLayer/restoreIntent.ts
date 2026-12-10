@@ -15,7 +15,7 @@ import { resolveDatabasePath } from '../resources/databases.ts';
 import { getStorageSpaceStats } from '../server/storageReclamation.ts';
 import { DeferredJobCompletion, JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
-import { pinBackup, readBackupPins, withBackupRepositoryLock } from './backupRepository.ts';
+import { pinBackup, withBackupRepositoryLock } from './backupRepository.ts';
 import { type BackupManifest, readAllManifests, readBackupManifest } from './backupManifest.ts';
 import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed, nearestExistingAncestor } from './blobBackup.ts';
 import {
@@ -47,6 +47,7 @@ import {
 	type ApplyOptions,
 	finishCommittedRestore,
 	finishOutstandingRestore,
+	inheritedPins,
 	interruptedArchiveRestore,
 	releaseReceiptPins,
 	removeReceiptStaging,
@@ -61,7 +62,6 @@ import {
 	isRocksDbLockError,
 	listBackupsInDir,
 	resolveCompleteBackup,
-	restorePinId,
 	restoreSourceHint,
 } from './rocksdbBackup.ts';
 
@@ -287,15 +287,6 @@ function restartAfterWithdrawal(
 	return { restarting: keptOffBy === undefined, keptOffBy };
 }
 
-function inheritedPins(backupDir: string, databaseDir: string, earlier: RestoreReceipt | undefined): string[] {
-	const ids = new Set(
-		[restorePinId(databaseDir), earlier?.source_pin_id, ...(earlier?.superseded_pin_ids ?? [])].filter(Boolean)
-	);
-	return readBackupPins(backupDir)
-		.filter((pin) => ids.has(pin.pin_id))
-		.map((pin) => pin.pin_id);
-}
-
 /** A rollback copy in another repository is one this request's repository can neither resolve nor release. */
 function rollbackCopyToInherit(earlier: RestoreReceipt | undefined, backupDir: string): RestoreReceipt | undefined {
 	return earlier?.route === 'on_restart' &&
@@ -432,7 +423,7 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 				const sourcePinId = staged ? undefined : `restore-intent-${planned.operation_id}`;
 				// the displaced restore's source stays pinned until this one commits: until then it may be the
 				// blocked database's only usable recovery source
-				const superseded = inheritedPins(backupDir, databaseDir, displaced);
+				const superseded = inheritedPins(backupDir, databaseDir, displaced).map((pin) => pin.pin_id);
 				if (sourcePinId) {
 					pinBackup(
 						backupDir,

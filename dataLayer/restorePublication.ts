@@ -175,11 +175,10 @@ export function releaseReceiptPins(receipt: RestoreReceipt): void {
 	};
 	const sourcePinId = receipt.source_pin_id;
 	// Only a pin this receipt's backup holds: another restore of the same target pins the same id.
-	if (sourcePinId && readBackupPin(receipt.backup_dir, sourcePinId)?.backup_id === receipt.backup_id)
-		retire(sourcePinId);
+	if (readBackupPin(receipt.backup_dir, sourcePinId)?.backup_id === receipt.backup_id) retire(sourcePinId);
 	// immutable_source pins nothing of its own, but still retires what the attempts it took over pinned
 	for (const superseded of pinIdsOf(receipt.superseded_pin_ids)) retire(superseded);
-	if (receipt.pre_restore_pin_id) retire(receipt.pre_restore_pin_id);
+	if (typeof receipt.pre_restore_pin_id === 'string') retire(receipt.pre_restore_pin_id);
 }
 
 /**
@@ -194,8 +193,12 @@ export function inheritedPins(
 ): BackupPin[] {
 	const ids = new Set([restorePinId(databaseDir)]);
 	if (earlier && resolve(earlier.backup_dir) === resolve(backupDir)) {
-		for (const id of [earlier.source_pin_id, earlier.pre_restore_pin_id, ...pinIdsOf(earlier.superseded_pin_ids)])
-			if (typeof id === 'string') ids.add(id);
+		for (const id of pinIdsOf([
+			earlier.source_pin_id,
+			earlier.pre_restore_pin_id,
+			...pinIdsOf(earlier.superseded_pin_ids),
+		]))
+			ids.add(id);
 	}
 	return [...ids].map((id) => readBackupPin(backupDir, id)).filter((pin) => pin !== undefined);
 }
@@ -716,7 +719,8 @@ async function abandonOrRelease(
 		clearRestoringMarker(lock);
 		// the receipt first: a pin left behind lapses on its own, an applying receipt reserves the database
 		removeRestoreReceipt(lock, receipt.operation_id);
-		if (pinId) unpinBackup(request.backupDir, pinId);
+		// nothing marked or replaced the target, so neither this claim's pin nor those it took over protect anything
+		releaseReceiptPins(receipt);
 	} catch (cleanupError) {
 		logger.error(`Could not release the claim of the failed restore of '${request.targetDatabase}'`, cleanupError);
 	} finally {

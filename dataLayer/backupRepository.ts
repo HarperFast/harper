@@ -1,6 +1,6 @@
 'use strict';
 
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileLockRelease, tryFileLock } from '@harperfast/rocksdb-js';
@@ -181,10 +181,17 @@ export function readBackupPins(backupDir: string): BackupPin[] {
 	return pins;
 }
 
-/** One pin by id, without listing the repository's other pins; undefined when it is not held. */
-export function readBackupPin(backupDir: string, pinId: string): BackupPin | undefined {
-	if (!PIN_ID_PATTERN.test(pinId)) return undefined;
-	return readPinFile(pinPath(backupDir, pinId), pinId);
+export function readBackupPin(backupDir: string, pinId: unknown): BackupPin | undefined {
+	if (typeof pinId !== 'string' || !PIN_ID_PATTERN.test(pinId)) return undefined;
+	const path = pinPath(backupDir, pinId);
+	try {
+		// as the listing skips them: reading a FIFO would block
+		if (!lstatSync(path).isFile())
+			return { pin_id: pinId, backup_id: Number.NaN, reason: 'unreadable pin', created_at: 0 };
+	} catch (error: any) {
+		if (error?.code === 'ENOENT') return undefined;
+	}
+	return readPinFile(path, pinId);
 }
 
 function readPinFile(path: string, pinId: string): BackupPin | undefined {

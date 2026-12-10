@@ -1671,7 +1671,7 @@ describe('rocksdbBackup', function () {
 			try {
 				lock.source = restoreSourceId(sourceA);
 				markRestoreDestructive(lock);
-				const request = { databaseDir: target, databaseName: 'claimable', inPlace: false };
+				const request = { databaseDir: target, databaseName: 'claimable', inPlace: false, blobRoots: [] };
 				assert.throws(
 					() => assertTargetClaimable(request, sourceC, true),
 					(error) => error.statusCode === 400 && /already exists/.test(error.message),
