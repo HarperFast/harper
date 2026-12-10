@@ -12,6 +12,9 @@ const { waitFor } = require('../waitFor.js');
 const { releaseRestoreChildSlot } = require('../restoreChildGuard.js');
 const { writeUnsupportedTableFormat } = require('./fixtures/backupFiles.js');
 const { closeDatabase, table } = require('#src/resources/databases');
+const { createBlob, getBlobPathsForDatabaseName, isSaving } = require('#src/resources/blob');
+const { getConfigOverrides, getHdbBasePath, setProperty } = require('#src/utility/environment/environmentManager');
+const { HDB_SETTINGS_NAMES } = require('#src/utility/hdbTerms');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { backupDirForDatabase, createBackupOffline } = require('#src/dataLayer/rocksdbBackup');
 const { readBackupManifest } = require('#src/dataLayer/backupManifest');
@@ -360,6 +363,94 @@ describeUnlessLmdb('restore child', function () {
 		});
 	});
 
+	describe("the parent's view of the instance", function () {
+		function withParentExecArgv(extra, run) {
+			const savedExecArgv = process.execArgv;
+			process.execArgv = [...savedExecArgv, ...extra];
+			try {
+				return run();
+			} finally {
+				process.execArgv = savedExecArgv;
+			}
+		}
+
+		it('proves the blobs where it restored them, not where its own configuration puts them', async function () {
+			const name = `${SOURCE}blobs`;
+			const Files = table({
+				table: 'Files',
+				database: name,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'data', type: 'Blob' },
+				],
+			});
+			// over the file-storage threshold, so the backup snapshots it as a file
+			const data = createBlob(Buffer.alloc(128 * 1024, 'b'));
+			await Files.put({ id: 1, data });
+			await isSaving(data);
+			await Files.primaryStore.rootStore.flush();
+			await closeDatabase(name);
+			const repository = backupDirForDatabase(name);
+			try {
+				const { backup_id: id } = await createBackupOffline(name);
+				const target = targetWithSentinel('blob-roots-target');
+				const blobRoot = join(tempDir, 'blob-roots-target-blobs');
+				assert.notDeepStrictEqual(getBlobPathsForDatabaseName('restorechildtarget'), [blobRoot]);
+				const receipt = writeReceipt(target, { source_database: name, backup_dir: repository, backup_id: id });
+				const evidence = await runRestoreChild(
+					'apply-and-prove',
+					{
+						...applyArgs(target),
+						sourceDatabase: name,
+						backupDir: repository,
+						backupId: id,
+						manifest: await readBackupManifest(repository, id),
+						blobRoots: [blobRoot],
+					},
+					{ databasePath: target, receipt: { databasePath: target, operationId: receipt.operation_id, attempt: 1 } }
+				);
+				assert.strictEqual(evidence.blobs.references, 1);
+				assert.strictEqual(evidence.blobs.blob_integrity, 'verified');
+				assert.deepStrictEqual(evidence.blobs.failures, []);
+			} finally {
+				rmSync(repository, { recursive: true, force: true });
+			}
+		});
+
+		it("takes the root path the parent set in-process as its own, as the parent's worker threads do", function () {
+			const root = join(tempDir, 'parent-root');
+			const previousRoot = getHdbBasePath();
+			setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, root);
+			let configOverrides;
+			try {
+				configOverrides = getConfigOverrides();
+			} finally {
+				setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, previousRoot);
+			}
+			const spec = { configOverrides, blockCacheSize: 8 * 1024 * 1024, writeBufferManagerSize: 8 * 1024 * 1024 };
+			const child = spawnSync(
+				process.execPath,
+				[...process.execArgv, require.resolve('./fixtures/restoreChildEnvironment.cjs')],
+				{
+					env: { ...process.env, HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec) },
+					encoding: 'utf8',
+				}
+			);
+			assert.strictEqual(child.status, 0, child.stderr);
+			assert.deepStrictEqual(JSON.parse(child.stdout), {
+				hdbBasePath: root,
+				blobPaths: [join(root, 'blobs', 'restorechildtarget')],
+			});
+		});
+
+		it('starts under a parent flag whose value is the next argument', async function () {
+			const result = await withParentExecArgv(['--inspect-publish-uid', 'stderr'], () =>
+				runRestoreChild('verify', verifyArgs())
+			);
+			assert.deepStrictEqual(result, { ok: true });
+		});
+	});
+
 	(isPosix ? describe : describe.skip)('bounded lifetime', function () {
 		let stalledRuns = 0;
 		function runStalledExit(args, options, lateMessage) {
@@ -591,6 +682,58 @@ describe('restore child exec arguments', function () {
 		assert.deepStrictEqual(
 			childExecArgv(['--max-old-space-size', '4096', '--inspect-port', '9230', '--enable-source-maps']),
 			['--enable-source-maps']
+		);
+	});
+
+	it('drops the space-separated value of every dropped flag that takes one, and keeps a kept flag with its value', function () {
+		assert.deepStrictEqual(
+			childExecArgv([
+				'--max-old-space-size-percentage',
+				'50',
+				'--inspect-publish-uid',
+				'stderr',
+				'--debug-port',
+				'9231',
+				'--conditions',
+				'typestrip',
+				'-pe',
+				'process.version',
+			]),
+			['--conditions', 'typestrip']
+		);
+	});
+
+	it('takes the next argument as a value only when it does not start with -, as Node does', function () {
+		assert.deepStrictEqual(
+			childExecArgv([
+				'--print',
+				'--eval',
+				'1',
+				'-p',
+				'-e',
+				'2',
+				'-p',
+				'--conditions=typestrip',
+				'--inspect',
+				'-r',
+				'x',
+			]),
+			['--conditions=typestrip', '-r', 'x']
+		);
+	});
+
+	it('reads underscores in a flag name as Node does', function () {
+		assert.deepStrictEqual(
+			childExecArgv([
+				'--max_old_space_size=8192',
+				'--max_old_space_size_percentage',
+				'50',
+				'--inspect_publish_uid',
+				'stderr',
+				'--inspect_port=9230',
+				'--enable_source_maps',
+			]),
+			['--enable_source_maps']
 		);
 	});
 });

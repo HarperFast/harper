@@ -125,7 +125,10 @@ export function setProperty(propName: string, value: any) {
 		});
 	}
 
-	if (installPropsToSave[propName]) {
+	// getHdbBasePath() reads HDB_ROOT, which every root path alias must move, the canonical one included
+	if (canonicalName === hdbTerms.CONFIG_PARAMS.ROOTPATH) {
+		installProps[hdbTerms.HDB_SETTINGS_NAMES.HDB_ROOT_KEY] = value;
+	} else if (installPropsToSave[propName]) {
 		installProps[propName] = value;
 	}
 
@@ -342,12 +345,7 @@ function loadConfig(force: boolean) {
 		// except the ones the re-read itself changed, which the config file wins.
 		if (force) reapplyAllOverrides();
 
-		// Sync installProps' HDB_ROOT from the config's rootPath *after* any override replay
-		// above (not before): setProperty() records a rootPath override under its canonical
-		// CONFIG_PARAM_MAP name, not under HDB_ROOT_KEY, so replaying it doesn't retrigger this
-		// same side effect below in setProperty() — this sync is what makes getHdbBasePath()
-		// track an isolated rootPath override instead of staying pinned to whatever the pre-replay
-		// disk read produced.
+		// a config re-read from disk moves the root too; an override replayed above already did
 		const configHdbRoot = configUtils.getConfigValue(hdbTerms.HDB_SETTINGS_NAMES.HDB_ROOT_KEY);
 		// Only overwrite if we actually got a value from config
 		if (configHdbRoot !== undefined) {

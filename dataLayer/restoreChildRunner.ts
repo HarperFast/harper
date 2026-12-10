@@ -88,24 +88,37 @@ export function restoreChildSlotLockPath(): string {
 	return join(getHdbBasePath(), RESTORE_CHILD_SLOT_FILE);
 }
 
-// flags that would run their own code in place of the child's script
-const SCRIPT_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+// What the child must not inherit: code to run in place of its script, the parent's heap size, and its
+// debugger, each with its value. Node takes a value from the next argument only when it does not start
+// with `-` (so `--print --eval <script>` is two flags), and another `--inspect` flag's only after `=`.
+const DROPPED_FLAGS = new Set([
+	'-e',
+	'--eval',
+	'-p',
+	'--print',
+	'-pe',
+	'--max-old-space-size',
+	'--max-old-space-size-percentage',
+	'--inspect-port',
+	'--debug-port',
+	'--inspect-publish-uid',
+]);
 
 /** The parent's runtime flags, minus its heap size, debugger, and any code it was told to evaluate. */
 export function childExecArgv(parentExecArgv: string[]): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < parentExecArgv.length; i++) {
 		const arg = parentExecArgv[i];
-		if (SCRIPT_FLAGS.has(arg)) {
-			i++;
+		const equals = arg.indexOf('=');
+		let name = equals === -1 ? arg : arg.slice(0, equals);
+		// as Node reads a long flag's name
+		if (name.startsWith('--')) name = '--' + name.slice(2).replaceAll('_', '-');
+		const dropped = DROPPED_FLAGS.has(name);
+		if (!dropped && !name.startsWith('--inspect')) {
+			kept.push(arg);
 			continue;
 		}
-		if (/^(--eval|--print)=/.test(arg) || arg.startsWith('--max-old-space-size') || arg.startsWith('--inspect')) {
-			// the space-separated form carries its value as the next argument, which must go too
-			if ((arg === '--max-old-space-size' || arg === '--inspect-port') && i + 1 < parentExecArgv.length) i++;
-			continue;
-		}
-		kept.push(arg);
+		if (dropped && equals === -1 && !parentExecArgv[i + 1]?.startsWith('-')) i++;
 	}
 	return kept;
 }

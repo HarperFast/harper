@@ -360,9 +360,7 @@ describe('Test environmentManager module', () => {
 		});
 
 		it('syncs installProps HDB_ROOT from config AFTER replaying overrides, not from the pre-replay disk read', () => {
-			// setProperty() records a rootPath override under its canonical name, not HDB_ROOT_KEY, so
-			// replaying it doesn't retrigger the installProps side effect in setProperty() itself —
-			// getHdbBasePath() tracks an overridden rootPath only if this sync runs after replay.
+			// the sync from config must not put back the pre-replay disk value over a replayed override
 			const update_config_object = sandbox.stub(config_utils, 'updateConfigObject');
 			sandbox.stub(config_utils, 'initConfig');
 			const get_config_value = sandbox.stub(config_utils, 'getConfigValue').returns('/isolated/root');
