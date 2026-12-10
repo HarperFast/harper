@@ -1,8 +1,4 @@
-/**
- * Reclaims the blob files decode minted for a record the leading-duplicate fast-skip dropped. Every taker of a
- * minted blob holds a claim and each skipped record releases its own; a file goes only once its save has settled,
- * every claim is released, and its transfer can no longer hand it to another record.
- */
+// Why a skipped record's minted blob is reclaimed by claim count: replication/DESIGN.md, non-obvious behavior 8.
 
 interface TrackedBlob {
 	stream: object;
@@ -17,7 +13,6 @@ interface SkippedBlobReclaimer<B extends object> {
 	claim(blob: B): void;
 	release(blob: B): void;
 	settled(blob: B): void;
-	/** Re-check reclaims that were waiting for their transfer to retire. */
 	sweep(): void;
 }
 
