@@ -224,6 +224,7 @@ export {
 	forceWorkerExit,
 	forceUwsWorkersToExit,
 	recycleWorker,
+	canRecycleWorker,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
@@ -478,46 +479,59 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 	}));
 }
 
+/** Whether recycleWorker would act on `worker`: a managed worker not already stopping, past neither guard below. */
+function canRecycleWorker(worker: any): boolean {
+	return (
+		!processShuttingDown &&
+		workers.includes(worker) &&
+		!worker.wasShutdown &&
+		// Terminating a uWebSockets.js worker from outside aborts the process (forceWorkerExit).
+		!worker.usesUwsBackend &&
+		worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS
+	);
+}
+
 /**
- * Replace a worker whose event loop has stopped turning over, without waiting on it (harper#5189). terminate()
- * cannot interrupt a thread blocked in native code, so its exit may never come: where the platform lets a
- * replacement share its predecessor's ports, the replacement starts at once; elsewhere it waits for the exit
- * at most threadTerminationTimeout, then starts anyway. Counted against the unexpected-restart limit and held
- * behind an armed release, like a crash restart. Refuses a uWebSockets.js worker, which terminating from
- * outside aborts the process. Returns whether the recycle started.
+ * Replace a worker whose event loop has stopped turning over, and terminate it without waiting for its exit,
+ * which a thread blocked in native code never reaches. See server/threads/DESIGN.md. Returns whether the
+ * recycle started.
  */
 function recycleWorker(worker: any, reason: string): boolean {
-	if (processShuttingDown || !workers.includes(worker) || worker.wasShutdown) return false;
-	if (worker.usesUwsBackend) {
-		harperLogger.warn(`Not recycling worker thread ${worker.threadId} (${reason}): it serves uWebSockets.js sockets`);
-		return false;
-	}
-	if (worker.unexpectedRestarts >= MAX_UNEXPECTED_RESTARTS) {
-		harperLogger
-			.status({ problem: 'threads.restart-limit' })
-			.error(
-				`Not recycling worker thread ${worker.threadId} (${reason}): it has been restarted ${worker.unexpectedRestarts} times`
-			);
-		return false;
-	}
+	if (!canRecycleWorker(worker)) return false;
 	// Its exit, whenever it comes, must not start a second replacement.
 	worker.wasShutdown = true;
 	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
-	if (platformCanPreStartReplacement) worker.startUnexpectedReplacement();
-	else {
+	if (platformCanPreStartReplacement && !worker.application) {
+		try {
+			worker.startUnexpectedReplacement();
+		} catch (error) {
+			worker.wasShutdown = false;
+			harperLogger.error(`Could not start a replacement for worker thread ${worker.threadId}`, error);
+			return false;
+		}
+	} else {
 		let started = false;
 		const start = () => {
 			if (started) return;
 			started = true;
 			clearTimeout(fallback);
-			if (!processShuttingDown) worker.startUnexpectedReplacement();
+			if (processShuttingDown) return;
+			try {
+				worker.startUnexpectedReplacement();
+			} catch (error) {
+				harperLogger.error(`Could not start a replacement for recycled worker thread ${worker.threadId}`, error);
+			}
 		};
 		const fallback = setTimeout(start, threadTerminationTimeout).unref();
 		worker.once('exit', start);
 	}
-	Promise.resolve(forceWorkerExit(worker)).catch((error) =>
-		harperLogger.warn(`Terminating recycled worker thread ${worker.threadId} failed`, error)
-	);
+	try {
+		Promise.resolve(forceWorkerExit(worker)).catch((error) =>
+			harperLogger.warn(`Terminating recycled worker thread ${worker.threadId} failed`, error)
+		);
+	} catch (error) {
+		harperLogger.warn(`Terminating recycled worker thread ${worker.threadId} failed`, error);
+	}
 	return true;
 }
 

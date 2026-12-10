@@ -1,7 +1,3 @@
-/**
- * A sole replication worker that stopped yielding has no sibling to take its subscriptions, so the reconcile
- * recycles it once it has been silent long enough (harper#5189).
- */
 import assert from 'node:assert';
 import { WORKER_RECYCLE_SILENCE_MS, WORKER_SILENCE_THRESHOLD_MS } from '#src/pro/replication/replicationWorkers';
 import { pickWorkerToRecycle, WORKER_RECYCLE_COOLDOWN_MS } from '#src/pro/replication/subscriptionManager';
@@ -18,6 +14,7 @@ function pick(overrides = {}) {
 		lastRecycleAt: undefined,
 		dedicatedPool: true,
 		silenceOf: () => WORKER_RECYCLE_SILENCE_MS,
+		canRecycle: (worker) => !worker.wasShutdown,
 		...overrides,
 	});
 }
@@ -42,6 +39,16 @@ describe('pickWorkerToRecycle', () => {
 	it('recycles at most once per cooldown', () => {
 		assert.strictEqual(pick({ lastRecycleAt: NOW - WORKER_RECYCLE_COOLDOWN_MS + 1 }), undefined);
 		assert.strictEqual(pick({ lastRecycleAt: NOW - WORKER_RECYCLE_COOLDOWN_MS }), sole);
+	});
+	it('skips a recycled predecessor that never exited, so its stalled replacement is picked', () => {
+		const predecessor = { threadId: 4, wasShutdown: true };
+		assert.strictEqual(pick({ confirmedSilent: [predecessor, sole], pool: [predecessor, sole] }), sole);
+	});
+	it('picks nothing it could not recycle, rather than retrying a refusal every tick', () => {
+		assert.strictEqual(pick({ canRecycle: () => false }), undefined);
+	});
+	it('treats a worker with no report age as not silent', () => {
+		assert.strictEqual(pick({ silenceOf: () => undefined }), undefined);
 	});
 	it('picks one worker when every worker is silent', () => {
 		const other = { threadId: 3 };

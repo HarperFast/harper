@@ -13,6 +13,7 @@ import {
 	getWorkerCount,
 	sinceLastWorkerReport,
 	recycleWorker,
+	canRecycleWorker,
 } from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
 import { isWorkerSilent, replicationWorkers, WORKER_RECYCLE_SILENCE_MS } from './replicationWorkers.ts';
@@ -292,11 +293,17 @@ export function pickWorkerToRecycle(args: {
 	lastRecycleAt: number | undefined;
 	dedicatedPool: boolean;
 	silenceOf: (worker: any, now: number) => number | undefined;
+	canRecycle: (worker: any) => boolean;
 }): any {
-	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf } = args;
+	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf, canRecycle } = args;
 	if (!dedicatedPool) return undefined;
 	if (lastRecycleAt !== undefined && now - lastRecycleAt < WORKER_RECYCLE_COOLDOWN_MS) return undefined;
-	return confirmedSilent.find((worker) => pool.includes(worker) && silenceOf(worker, now) >= WORKER_RECYCLE_SILENCE_MS);
+	// A predecessor already recycled but never exited is still silent and in the pool; it must not shadow its
+	// replacement once that stalls too.
+	return confirmedSilent.find(
+		(worker) =>
+			pool.includes(worker) && canRecycle(worker) && (silenceOf(worker, now) ?? 0) >= WORKER_RECYCLE_SILENCE_MS
+	);
 }
 
 // The workers a subscription may be placed on or dispatched to right now: live membership (read fresh, so an
@@ -2100,6 +2107,7 @@ export async function startOnMainThread(options) {
 			lastRecycleAt,
 			dedicatedPool: isWorkerPoolActive(THREAD_TYPES.REPLICATION),
 			silenceOf: sinceLastWorkerReport,
+			canRecycle: canRecycleWorker,
 		});
 		if (!worker) return;
 		const silence = Math.round((sinceLastWorkerReport(worker, now) ?? 0) / 1000);

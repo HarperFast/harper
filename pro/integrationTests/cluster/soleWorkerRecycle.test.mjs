@@ -6,9 +6,6 @@
  * The subscriber runs `threads.count: 2`, whose default dedicated replication pool is one worker, and
  * preloads the stall injector with a stall far longer than the recycle threshold. The HTTP workers and the
  * main thread stay responsive, so cluster_status keeps answering and the reconcile runs.
- *
- * Without the fix the sole worker is kept and its re-drives suppressed, so the subscription never reconnects
- * on another thread and the wait times out.
  */
 import { suite, test, before, after } from 'node:test';
 import { ok, notEqual } from 'node:assert/strict';
@@ -47,7 +44,8 @@ function nodeConfig(hostname) {
 		config: {
 			analytics: { aggregatePeriod: -1 },
 			logging: { colors: false, console: true, level: 'debug' },
-			replication: { securePort: hostname + ':9933', databases: [DB] },
+			// Pinned: CI's cluster legs set replication.threads, which would replace the threads.count default.
+			replication: { securePort: hostname + ':9933', databases: [DB], threads: 1 },
 		},
 	};
 }

@@ -2,7 +2,13 @@
 
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
-const { recycleWorker, workers } = require('#src/server/threads/manageThreads');
+const {
+	recycleWorker,
+	canRecycleWorker,
+	workers,
+	setTerminateTimeout,
+	getTerminateTimeout,
+} = require('#src/server/threads/manageThreads');
 
 // Stands in for a started worker whose event loop has stopped: terminate() resolves without an exit unless
 // the test fires one, as for a thread blocked in native code.
@@ -45,27 +51,47 @@ describe('recycleWorker', () => {
 		assert.strictEqual(recycleWorker(worker, 'test'), true);
 		assert.strictEqual(worker.wasShutdown, true, 'its eventual exit must not auto-restart it');
 		assert.strictEqual(worker.terminated, 1);
-		// Where the platform cannot share ports the replacement waits for the exit; fire it either way.
 		worker.emit('exit');
 		assert.strictEqual(worker.replacements, 1);
 	});
 
-	it('starts the replacement even if the stalled worker never exits', async function () {
-		if (process.platform !== 'darwin' && process.platform !== 'win32' && !globalThis.Bun) {
-			const worker = track(stalledWorker());
-			recycleWorker(worker, 'test');
-			assert.strictEqual(worker.replacements, 1, 'pre-start platforms do not wait on the exit');
-			return;
-		}
-		this.timeout(40_000);
+	it('starts the replacement even if the stalled worker never exits', async () => {
 		const worker = track(stalledWorker());
-		recycleWorker(worker, 'test');
-		assert.strictEqual(worker.replacements, 0, 'waits for the exit to free its ports first');
-		const deadline = Date.now() + 35_000;
-		while (worker.replacements === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
-		assert.strictEqual(worker.replacements, 1, 'starts anyway once the termination timeout passes');
-		worker.emit('exit');
-		assert.strictEqual(worker.replacements, 1, 'a late exit does not start a second one');
+		const preStarts = process.platform !== 'darwin' && process.platform !== 'win32' && !globalThis.Bun;
+		const timeout = getTerminateTimeout();
+		setTerminateTimeout(50);
+		try {
+			recycleWorker(worker, 'test');
+			if (!preStarts) assert.strictEqual(worker.replacements, 0, 'waits for the exit to free its ports first');
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			assert.strictEqual(worker.replacements, 1);
+			worker.emit('exit');
+			assert.strictEqual(worker.replacements, 1, 'a late exit does not start a second one');
+		} finally {
+			setTerminateTimeout(timeout);
+		}
+	});
+
+	it('contains a replacement that fails to start', () => {
+		const worker = track(
+			stalledWorker({
+				startUnexpectedReplacement() {
+					throw new Error('no threads left');
+				},
+			})
+		);
+		const started = recycleWorker(worker, 'test');
+		assert.doesNotThrow(() => worker.emit('exit'));
+		// Where the replacement starts at once, its failure leaves the worker eligible for a later attempt.
+		if (!started) assert.strictEqual(worker.wasShutdown, false);
+	});
+
+	it('reports what it would refuse', () => {
+		assert.strictEqual(canRecycleWorker(track(stalledWorker())), true);
+		assert.strictEqual(canRecycleWorker(stalledWorker()), false);
+		assert.strictEqual(canRecycleWorker(track(stalledWorker({ wasShutdown: true }))), false);
+		assert.strictEqual(canRecycleWorker(track(stalledWorker({ usesUwsBackend: true }))), false);
+		assert.strictEqual(canRecycleWorker(track(stalledWorker({ unexpectedRestarts: 50 }))), false);
 	});
 
 	it('refuses a worker it does not manage, or one already shut down', () => {
