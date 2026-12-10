@@ -60,7 +60,8 @@ total a short response already sent, or else the chunk as the whole body. The ch
 `totalSize` and must not be empty (a
 bodyless response, as for `HEAD`, ends with `endWithoutBody(totalSize)`), a response it left short
 must be finished with `tryEnd` at the same `totalSize`, and an app cannot be changed from a
-callback that its own `close()` runs; each throws otherwise.
+callback that its own `close()` runs, and no app can gain a route while a route or upgrade handler
+runs synchronously (uWebSockets is walking its routes then); each throws otherwise.
 
 The `ArrayBuffer` passed to a WebSocket `message` or `close` handler, or to an `onData` callback, is
 a copy that stays intact after the call. uWebSockets.js lends its receive memory instead and detaches
@@ -106,7 +107,8 @@ package loads only the platform package its version pins.
 
 `deps/VERSION` records the uWebSockets commit vendored and the patches in `deps/patches` applied to
 it, which fix closing or upgrading a socket from inside its own callbacks, pause and resume,
-`App.close`, libuv refusing a socket, and parts of request framing. `sh scripts/updateUWebSockets.sh <tag or commit>` replaces `deps/` and
+`App.close`, libuv refusing a socket, Unix socket paths too long for the platform, and parts of
+request framing. `sh scripts/updateUWebSockets.sh <tag or commit>` replaces `deps/` and
 reapplies the patches; remove a patch once upstream carries its fix. CI also runs the tests under
 AddressSanitizer with `scripts/asanTest.sh`, where reading a closed socket's state fails.
 
@@ -117,7 +119,9 @@ AddressSanitizer with `scripts/asanTest.sh`, where reading a closed socket's sta
 2. After it merges, run the **Publish uWS binding** workflow on `main`. It builds and tests every
    target, publishes the platform packages and then this package under a temporary dist-tag,
    installs the release from the registry on every platform, then moves `latest` and tags the commit
-   `uws-v<version>`.
+   `uws-v<version>`. If a run fails after publishing anything, re-run its failed jobs rather than
+   starting another: a new run builds the newest commit of `main`, and each archive records the
+   commit it was built from, so its bytes differ from what is already published.
 
 The workflow authenticates with npm trusted publishing, which npm adds only to a package that
 exists. Before the first release that ships a new package name (a new target, say), publish a
