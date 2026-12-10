@@ -348,7 +348,11 @@ export function proxiedSubscriptionKey(database: string, url: string, subscripti
 
 // Drop it from the registry, which fences its later reports, and have its owner close it. clearStatus keeps
 // that teardown off the relaying peer's shared status.
-export function retireProxiedSubscription(subscription: ProxiedSubscription, liveWorkers: readonly any[]): void {
+export function retireProxiedSubscription(
+	subscription: ProxiedSubscription,
+	liveWorkers: readonly any[],
+	unsubscribe: (request: any) => void = unsubscribeFromNode
+): void {
 	const key = proxiedSubscriptionKey(subscription.database, subscription.url, subscription.node.url);
 	if (proxiedSubscriptions.get(key) === subscription) proxiedSubscriptions.delete(key);
 	clearTimeout(subscription.relocateTimer);
@@ -359,7 +363,7 @@ export function retireProxiedSubscription(subscription: ProxiedSubscription, liv
 		nodes: [subscription.node],
 		clearStatus: true,
 	};
-	if (subscription.onMain) unsubscribeFromNode(request);
+	if (subscription.onMain) unsubscribe(request);
 	else if (subscription.worker && liveWorkers.includes(subscription.worker)) subscription.worker.postMessage(request);
 }
 
@@ -384,6 +388,7 @@ export function retireProxiedSubscriptions(matches: (subscription: ProxiedSubscr
 /** The proxied subscriptions relayed through `url` for `database`, which its entry's nodes list may have lost. */
 export function relayedProxiedSubscriptions(database: string, url: string): ProxiedSubscription[] {
 	const relayed: ProxiedSubscription[] = [];
+	if (proxiedSubscriptions.size === 0) return relayed;
 	for (const subscription of proxiedSubscriptions.values())
 		if (subscription.database === database && subscription.url === url) relayed.push(subscription);
 	return relayed;
@@ -422,7 +427,8 @@ export function chooseFailoverRelay(args: {
 		const name = nodeNames[(from + step) % nodeNames.length];
 		if (excluded.has(name)) continue;
 		const entry = entryFor(name);
-		if (!entry || entry.connected === false || entry.nodes?.[0]?.shard !== shard || !canRelay(name)) continue;
+		if (!entry || entry.connected === false || entry.unsubscribed) continue;
+		if (entry.nodes?.[0]?.shard !== shard || !canRelay(name)) continue;
 		return { name, entry };
 	}
 }
@@ -443,6 +449,7 @@ export function passRelayedOnward(
 		liveWorkers: readonly any[];
 	}
 ): number {
+	if (subscriptions.length === 0) return 0;
 	const { relayFor, place, skip, retireWithoutRelay, liveWorkers } = options;
 	let placed = 0;
 	for (const subscription of subscriptions) {
@@ -1177,31 +1184,24 @@ export function removeRestoredNodeFromFailoverEntry(
 	failOverConnections: ReplicationConnectionStatus,
 	restoredNode: { name: string },
 	database: string,
-	unsubscribe: (request: any) => void = unsubscribeFromNode
+	unsubscribe: (request: any) => void = unsubscribeFromNode,
+	liveWorkers: readonly any[] = replicationWorkers()
 ) {
 	const failOverNodes = failOverConnections.nodes;
 	const filtered = failOverNodes.filter((node) => {
 		if (!node) return false;
 		if (node.name !== restoredNode.name) return true;
-		const request: { type: string; database: string; url: string; nodes: any[]; clearStatus?: boolean } = {
-			type: 'unsubscribe-from-node',
-			database,
-			url: failOverConnections.url,
-			nodes: [node],
-		};
 		const proxied = node.url
 			? proxiedSubscriptions.get(proxiedSubscriptionKey(database, failOverConnections.url, node.url))
 			: undefined;
+		// The registry knows a proxy's owner; node.worker names its latest placement only.
 		if (proxied) {
-			clearTimeout(proxied.relocateTimer);
-			proxiedSubscriptions.delete(proxiedSubscriptionKey(database, failOverConnections.url, node.url));
-			// Keeps its teardown off the relaying peer's shared status, as retireProxiedSubscription does.
-			request.clearStatus = true;
+			retireProxiedSubscription(proxied, liveWorkers, unsubscribe);
+			return false;
 		}
-		// The registry knows the proxy's owner; node.worker names its latest placement only.
-		const owner = proxied ? proxied.worker : node.worker;
+		const request = { type: 'unsubscribe-from-node', database, url: failOverConnections.url, nodes: [node] };
 		// single-threaded instances have no worker assigned; unsubscribe directly on this thread
-		if (owner && !proxied?.onMain) owner.postMessage(request);
+		if (node.worker) node.worker.postMessage(request);
 		else unsubscribe(request);
 		return false;
 	});
@@ -1973,11 +1973,13 @@ export async function startOnMainThread(options) {
 				// explicit unsubscribe so restoring membership can schedule subscribe-to-node again.
 				if (existingEntry) existingEntry.unsubscribed = true;
 				subscribeSetupScheduler.cancel(getNodeURL(node), databaseName);
-				const relayedByDisabled = [...proxiedSubscriptions.values()].filter(
-					(subscription) => subscription.database === databaseName && subscription.connectingNode.name === node.name
-				);
 				// Only a peer that stopped replicating hands its relayed origins on; this node stopping moves nothing.
-				if (selfNodeRow?.replicates) handOnward(relayedByDisabled);
+				if (selfNodeRow?.replicates)
+					handOnward(
+						[...proxiedSubscriptions.values()].filter(
+							(subscription) => subscription.database === databaseName && subscription.connectingNode.name === node.name
+						)
+					);
 				retireProxiedSubscriptions(
 					(subscription) =>
 						subscription.database === databaseName &&
@@ -2079,7 +2081,6 @@ export async function startOnMainThread(options) {
 					connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
 					hasMovedNodes = true;
 				}
-				// The relay's list loses a proxied node once that proxy connects, so the registry supplies the rest.
 				if (!isProxiedReport(connection)) {
 					const placed = passRelayedOnward(relayedProxiedSubscriptions(connection.database, connection.url), {
 						relayFor: () => failoverWorkerEntry,
@@ -2178,8 +2179,6 @@ export async function startOnMainThread(options) {
 				removeRestoredNodeFromFailoverEntry(failOverConnections, restoredNode, connection.database);
 			}
 		}
-		// A proxied subscription of the restored node can be missing from the relay's list, which its own connect
-		// report reset; the registry still has it.
 		if (!isProxiedReport(connection))
 			retireProxiedSubscriptions(
 				(subscription) =>
@@ -2228,11 +2227,13 @@ export async function startOnMainThread(options) {
 	}
 	// A removed or disabled relay's origins go to the relay a normal failover would pick from it.
 	function handOnward(subscriptions: readonly ProxiedSubscription[]) {
-		const nodeNames = Array.from(nodeMap.keys()).sort();
+		if (subscriptions.length === 0) return;
+		const members = Array.from(nodeMap.keys());
 		passRelayedOnward(subscriptions, {
 			relayFor: ({ database, node, connectingNode }) =>
 				chooseFailoverRelay({
-					nodeNames,
+					// A removed relay keeps its place in the order, so the walk starts where a normal failover's would.
+					nodeNames: (members.includes(connectingNode.name) ? [...members] : [...members, connectingNode.name]).sort(),
 					fromName: connectingNode.name,
 					shard: shardingFailoverShard(database, node.shard),
 					excluded: new Set([node.name, connectingNode.name]),

@@ -149,16 +149,27 @@ describe('proxied subscription retirement', () => {
 		const node = { name: 'failed', url: failedUrl };
 		Object.defineProperty(node, 'worker', { value: other, configurable: true });
 		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), { ...record(owner), node });
-		removeRestoredNodeFromFailoverEntry({ url: peerUrl, nodes: [{ name: 'peer' }, node] }, node, database, () => {});
+		removeRestoredNodeFromFailoverEntry({ url: peerUrl, nodes: [{ name: 'peer' }, node] }, node, database, () => {}, [
+			owner,
+			other,
+		]);
 		assert.strictEqual(owner.posted.length, 1);
 		assert.strictEqual(other.posted.length, 0);
 	});
 	it('is dropped when a restored node is removed from its relay’s list', () => {
 		const node = { name: 'failed', url: failedUrl };
-		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), record(undefined));
+		// A main-thread fallback session is torn down in place.
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), {
+			...record(undefined),
+			onMain: true,
+		});
 		const requests = [];
-		removeRestoredNodeFromFailoverEntry({ url: peerUrl, nodes: [{ name: 'peer' }, node] }, node, database, (request) =>
-			requests.push(request)
+		removeRestoredNodeFromFailoverEntry(
+			{ url: peerUrl, nodes: [{ name: 'peer' }, node] },
+			node,
+			database,
+			(request) => requests.push(request),
+			[]
 		);
 		assert.strictEqual(proxiedSubscriptions.size, 0);
 		assert.strictEqual(requests[0].clearStatus, true, 'its teardown must stay off the relay’s shared status');
@@ -217,6 +228,12 @@ describe('chooseFailoverRelay', () => {
 		assert.strictEqual(choose({ excluded: new Set(['b', 'd']) }), 'a');
 		assert.strictEqual(choose({ canRelay: (name) => name !== 'd' }), 'a');
 		assert.strictEqual(choose({ shard: 3 }), undefined);
+	});
+	it('skips a peer this node has unsubscribed from, whether or not its disconnect was reported', () => {
+		const unsubscribed = { ...entries, d: { ...entries.d, unsubscribed: true } };
+		assert.strictEqual(choose({ entryFor: (name) => unsubscribed[name] }), 'a');
+		const neverReported = { ...entries, d: { ...entries.d, connected: undefined, unsubscribed: true } };
+		assert.strictEqual(choose({ entryFor: (name) => neverReported[name] }), 'a');
 	});
 });
 
