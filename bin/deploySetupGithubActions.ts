@@ -955,7 +955,12 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	};
 	let verdict: boolean | undefined = false;
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
+	const named = new RegExp(String.raw`\bvars\s*(?:\.\s*${name}\b|\[\s*'${name}'\s*\])`, 'i');
 	for (const job of jobs as any[]) {
+		// A reusable workflow's steps are in another file: all that shows is whether the variable is handed to it.
+		if (typeof job?.uses === 'string' && !literallyFalse(job) && named.test(JSON.stringify(job.with ?? {}))) {
+			verdict = undefined;
+		}
 		if (!Array.isArray(job?.steps) || literallyFalse(job)) continue;
 		const ignoreCase = envNamesIgnoreCase(job);
 		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];

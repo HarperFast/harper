@@ -1119,6 +1119,14 @@ jobs:
 			assert.strictEqual(passesTargetToDeployAction(stepEnvKey, NAME), undefined);
 		});
 
+		it('cannot tell what a reusable workflow does with the variable it is handed', () => {
+			const reusable = (condition = '') =>
+				`on: pull_request_target\njobs:\n  deploy:\n${condition}    uses: ./.github/workflows/deploy.yaml\n    with:\n      target: \${{ vars.${NAME} }}\n`;
+			assert.strictEqual(passesTargetToDeployAction(reusable(), NAME), undefined);
+			assert.strictEqual(passesTargetToDeployAction(reusable('    if: false\n'), NAME), false);
+			assert.strictEqual(passesTargetToDeployAction(reusable().replace(NAME, 'OTHER_NAME'), NAME), false);
+		});
+
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
 			for (const value of ['https://other.example.com/', "''", '']) {
 				const shadowed = withStepEnv(viaWorkflowEnv('${{ env.PREVIEW_URL }}'), `PREVIEW_URL: ${value}`);
