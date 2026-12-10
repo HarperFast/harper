@@ -315,6 +315,12 @@ describe('Joining a cluster from a copy of another node’s database', function 
 				rmSync(join(copy.path, 'transaction_logs', SOURCE), { recursive: true, force: true });
 			}
 		});
+		it('a base copy pass the source reserved and never settled', async () => {
+			const copy = await sourceCopy({
+				prepare: (Node, dbis) => dbis.put([Symbol.for('copyBound'), 1, 'reserved', 'pass'], { 1: 5 }),
+			});
+			await refused(copy, {}, /base copy that was never settled/);
+		});
 		it('a base copy the source had in flight', async () => {
 			const copy = await sourceCopy({
 				prepare: (Node, dbis) => dbis.put([Symbol.for('copyCursor'), 1], { copyStartTime: 1 }),

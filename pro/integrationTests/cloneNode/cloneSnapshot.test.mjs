@@ -49,13 +49,32 @@ function waitForAvailable(node) {
 	);
 }
 
-async function startClone(ctx, leader) {
+// A host manager writes the joining node's row to every member before the node clones, so each member has
+// already numbered it and tried to reach it when the snapshot is taken.
+async function nameToMembers(hostname, members) {
+	for (const member of members) {
+		await sendOperation(member, {
+			operation: 'upsert',
+			database: 'system',
+			table: 'hdb_nodes',
+			records: [{ name: hostname, url: `ws://${hostname}:9933`, replicates: true }],
+		});
+		await waitForCondition(async () => (await readLog(member)).includes(`Failed to connect to ws://${hostname}:9933`), {
+			timeoutMs: 60_000,
+			pollMs: 500,
+			description: `${member.hostname} to try reaching ${hostname}`,
+		});
+	}
+}
+
+async function startClone(ctx, leader, namedTo = []) {
 	const token = await sendOperation(leader, {
 		operation: 'create_authentication_tokens',
 		username: leader.admin.username,
 		password: leader.admin.password,
 	});
 	const cloneCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+	await nameToMembers(cloneCtx.harper.hostname, namedTo);
 	await startHarper(cloneCtx, {
 		config: nodeConfig(cloneCtx.harper.hostname),
 		env: {
@@ -181,7 +200,7 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 		await waitForSameRows([ctx.leader, ctx.member], expected, 'the leader and the first member to agree');
 	});
 
-	test('a clone joins a writing cluster from the snapshot and every node converges', async () => {
+	test('a clone its members already name joins a writing cluster from the snapshot and every node converges', async () => {
 		let writing = true;
 		let sequence = 0;
 		const writers = [ctx.leader, ctx.member].map(async (node, index) => {
@@ -195,7 +214,7 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 			}
 		});
 		try {
-			ctx.clone = await startClone(ctx, ctx.leader);
+			ctx.clone = await startClone(ctx, ctx.leader, [ctx.leader, ctx.member]);
 			await waitForAvailable(ctx.clone);
 		} finally {
 			writing = false;

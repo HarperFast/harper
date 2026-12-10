@@ -2072,7 +2072,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				}
 				for (const { key } of catalogue.getRange(catalogueRange(COPY_BOUND_KEY)))
 					if (Array.isArray(key) && key[2] === 'reserved')
-						throw new SnapshotJoinRefused('The source had a base copy in flight');
+						throw new SnapshotJoinRefused('The source holds a base copy that was never settled');
 				commitAuditMetadata(
 					root,
 					(read) => {
