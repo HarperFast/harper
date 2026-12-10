@@ -28,8 +28,8 @@
  *     backfill updates and deletes also work.
  *
  * Vector search is exercised via the HTTP QUERY method (RFC-draft, supported by
- * Harper's REST layer) with a JSON body, which flows into Table.search() without
- * the mapCondition stripping done by search_by_conditions. The body shape is:
+ * Harper's REST layer) with a JSON body, which flows into Table.search(). The
+ * body shape is:
  *   { sort: { attribute: <attr>, target: <vector>, distance: 'cosine' } }
  * or for threshold queries:
  *   { conditions: [{ attribute: <attr>, comparator: 'le', value: <n>, target: <vector> }] }

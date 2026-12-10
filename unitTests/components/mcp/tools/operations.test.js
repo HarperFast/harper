@@ -411,6 +411,36 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 		assert.ok(expandedAllow.length >= 5, `expected DEFAULT_ALLOW to expand to >= 5 ops, got ${expandedAllow.length}`);
 	});
 
+	it('search_by_conditions advertises modern and legacy conditions, groups, vector thresholds and sort', () => {
+		const { conditions, sort } = OPERATION_INPUT_SCHEMAS.search_by_conditions.properties;
+		const condition = conditions.items;
+		assert.equal(condition.required, undefined);
+		for (const key of [
+			'attribute',
+			'comparator',
+			'value',
+			'search_attribute',
+			'search_type',
+			'search_value',
+			'conditions',
+		])
+			assert.ok(condition.properties[key], key);
+		for (const key of ['target', 'distance', 'ef', 'filterExpansion']) {
+			assert.ok(condition.properties[key], `condition ${key}`);
+			assert.ok(sort.properties[key], `sort ${key}`);
+		}
+		// a path through relationships, as the operation takes one
+		for (const attribute of [
+			condition.properties.attribute,
+			condition.properties.search_attribute,
+			sort.properties.attribute,
+		])
+			assert.deepEqual(attribute.type, ['string', 'array']);
+		for (const field of ['comparator', 'search_type'])
+			for (const comparator of ['less_than_equal', 'lt', 'le', 'gt', 'ge', 'ne', 'eq', 'matches'])
+				assert.ok(condition.properties[field].enum.includes(comparator), `${field} ${comparator}`);
+	});
+
 	it('every DEFAULT_ALLOW operation has an entry in OPERATION_INPUT_SCHEMAS', () => {
 		const missing = expandedAllow.filter((name) => !(name in OPERATION_INPUT_SCHEMAS));
 		assert.deepEqual(missing, [], `Operations on DEFAULT_ALLOW without an input schema: ${missing.join(', ')}`);

@@ -130,9 +130,9 @@ Two bounds keep that from becoming a new problem. `ef` drives a synchronous trav
 every admitted candidate in a sorted array with an O(len) insert, so a limit-derived `ef` is capped
 at `LIMIT_EF_MAX`; without it, ordinary deep pagination (`offset` in the millions) would walk the
 whole graph on the event loop, which is worse than the truncation being fixed. And schema-level or
-per-query `ef` values stay authoritative: each is an explicit cost ceiling, so it bounds the result
-set rather than being raised by the limit. Only automatically scaled indexes widen toward
-`LIMIT_EF_MAX` to satisfy a larger bounded request.
+per-query `ef` values bound the result set rather than being raised by the limit; a per-query one
+is held to `LIMIT_EF_MAX` (or a larger schema `ef`), its visits to `QUERY_VISITS_MAX` (or the index's own, if more). Only
+automatically scaled indexes widen toward `LIMIT_EF_MAX` to satisfy a larger bounded request.
 
 `LIMIT_EF_MAX` is the _only_ bound on the widening — deliberately not also the graph size. Clamping
 there is tempting and costs more than it saves: the memoized size reads low while a table grows, so

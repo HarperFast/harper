@@ -845,6 +845,8 @@ let results = Document.search(
 
 Raise `filterExpansion` (or `ef`) to trade latency for recall under selective function predicates. Condition-based filters rarely need tuning: very selective conditions are automatically diverted to the exact-scan strategy instead of graph traversal.
 
+<VersionBadge type="changed" version="v5.5.0" /> A query's own `filterExpansion` buys at most 98,304 visits (an `ef` of 4,096 at the default expansion of 24), or the visits the index's own `filterExpansion` spends at that `ef`, if that is more. To go further, set `filterExpansion` on the index.
+
 ### Filtering by Distance Threshold
 
 To return only records whose distance to a target vector is below a threshold, place `target` directly on the condition (alongside `comparator` and `value`). This returns matches within the threshold without using `sort`:
@@ -861,6 +863,18 @@ let results = Document.search({
 ```
 
 This form is useful when you want to bound result quality by a similarity cutoff rather than ranking by similarity.
+
+<VersionBadge type="changed" version="v5.5.0" /> The operations API's `search_by_conditions` takes the same condition, spelled `less_than` or `less_than_equal` there, with its `target`, `distance`, `ef` and `filterExpansion`:
+
+```json
+{
+	"operation": "search_by_conditions",
+	"database": "data",
+	"table": "Document",
+	"get_attributes": ["title"],
+	"conditions": [{ "attribute": "textEmbeddings", "comparator": "less_than", "value": 0.1, "target": [0.1, 0.2, 0.3] }]
+}
+```
 
 <VersionBadge type="changed" version="v5.4.0" /> A threshold condition can sit beside other conditions and inside [relationship conditions](../resources/resource-api.md#conditions-on-a-to-many-relationship), on a path such as `['product', 'textEmbeddings']` or in `products[...]`. When another condition drives the search, each candidate is checked against its exact distance in the condition's metric, so every returned record is within the threshold. When the threshold drives the search, it is answered by the index and, like a vector sort, returns at most `ef` candidates. Wherever it sits, a threshold condition needs `target` and an `lt` or `le` comparator; any other comparator with `target` is rejected with a 400.
 
@@ -926,7 +940,7 @@ let results = Document.search({
 ```
 
 - `distance` — overrides the index's distance function for this query: `"cosine"`, `"euclidean"`, or `"dotProduct"` (`dotProduct` <VersionBadge version="v5.1.0" />).
-- `ef` <VersionBadge version="v5.1.0" /> — overrides the search exploration budget for this query. Higher values improve recall at the cost of latency.
+- `ef` <VersionBadge version="v5.1.0" /> — overrides the search exploration budget for this query. Higher values improve recall at the cost of latency. <VersionBadge type="changed" version="v5.5.0" /> A query's `ef` is held to 4,096, or to the index's `efConstructionSearch` (or `efConstruction`) if that is higher; a lower `ef` is used as given.
 
 <VersionBadge type="changed" version="v5.1.0" /> — When a query passes no `ef` and the index does not explicitly configure `efConstructionSearch` (or `efConstruction`), the search budget auto-scales with the size of the index, so recall holds as the table grows instead of decaying with a fixed budget.
 
