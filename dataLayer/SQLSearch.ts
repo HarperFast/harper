@@ -64,6 +64,8 @@ interface SelectAST {
 	group?: any[];
 	limit?: any;
 	offset?: any;
+	distinct?: boolean;
+	distinctOn?: any[];
 	toString(): string;
 }
 
@@ -892,6 +894,12 @@ class SQLSearch {
 				orderBy.is_ordinal = false;
 			}
 
+			if (!(orderBy.expression instanceof sqlAst.Column)) {
+				orderBy.is_computed = true;
+				this._bindOrderByAliasOperands(orderBy.expression);
+				return;
+			}
+
 			let foundColumn = this.statement.columns.filter((col) => {
 				const colExpression = col.aggregatorid ? col.expression : col;
 				const colAlias = col.aggregatorid ? col.as_orig : colExpression.as_orig;
@@ -916,8 +924,9 @@ class SQLSearch {
 			let selectColumn = foundColumn[0];
 
 			//These values are used in later steps to help evaluate how best to treat the order by statement in our logic
-			orderBy.is_func = !!selectColumn.funcid;
 			orderBy.is_aggregator = !!selectColumn.aggregatorid;
+			orderBy.is_computed =
+				!orderBy.is_aggregator && Boolean(selectColumn.as) && !(selectColumn instanceof sqlAst.Column);
 
 			if (!selectColumn.as) {
 				orderBy.initial_select_column = Object.assign(new sqlAst.Column(), orderBy.expression);
@@ -935,29 +944,65 @@ class SQLSearch {
 				aliasExpression.toString = () => selectColumn.as;
 				orderBy.expression = aliasExpression;
 			}
-			if (!orderBy.is_aggregator) {
-				const targetObj = orderBy.is_func ? new sqlAst.FuncValue() : new sqlAst.Column();
-				orderBy.initial_select_column = Object.assign(targetObj, selectColumn);
+			if (!orderBy.is_aggregator && !orderBy.is_computed) {
+				orderBy.initial_select_column = Object.assign(new sqlAst.Column(), selectColumn);
 			}
 		});
 	}
 
 	/**
-	 * This ensures that the non-aggregator columns included in the order by statement are included in the table data for the
-	 * first pass of alasql
+	 * The in-memory engine resolves a select alias only when it is a whole ORDER BY item; an operand inside an
+	 * expression reads the source row. So each operand that names a select alias, and no table column (as in
+	 * `_findColumn`, a column wins), is replaced with the select item it names, in parentheses.
+	 * @private
+	 */
+	_bindOrderByAliasOperands(expression) {
+		const replacements = [];
+		for (const node of astNodes(expression)) {
+			for (const key in node) {
+				if (!Object.hasOwn(node, key)) continue;
+				const operand = node[key];
+				if (!(operand instanceof sqlAst.Column) || operand.tableid) continue;
+				const name = operand.columnid_orig;
+				if (this.all_table_attributes.some((attribute) => attribute.attribute === name)) continue;
+				const selectColumn = this.statement.columns.find((col) => col.as_orig === name);
+				if (selectColumn) replacements.push({ node, key, selectColumn });
+			}
+		}
+		for (const { node, key, selectColumn } of replacements) {
+			node[key] = new sqlAst.UniOp({ right: clone(selectColumn) });
+		}
+	}
+
+	/**
+	 * Fetches, in the first pass, the table column each plain-column ORDER BY item sorts on
 	 * @private
 	 */
 	_addNonAggregatorsToFetchColumns() {
-		const nonAggrOrderByCols = this.statement.order.filter((ob) => !ob.is_aggregator && !ob.is_ordinal);
-		const nonAggrColumnids = nonAggrOrderByCols.map((ob) => {
-			if (ob.is_func) {
-				const colIdArg = ob.initial_select_column.args.filter((arg) => !!arg.columnid_orig);
-				return { columnid: colIdArg[0].columnid_orig };
-			} else {
-				return { columnid: ob.expression.columnid_orig };
-			}
-		});
-		this._addFetchColumns(nonAggrColumnids);
+		this._addFetchColumns(
+			this.statement.order
+				.filter((ob) => !ob.is_aggregator && !ob.is_ordinal && !ob.is_computed)
+				.map((ob) => ob.initial_select_column)
+		);
+	}
+
+	/**
+	 * The first pass may cut rows with LIMIT and OFFSET only when the final pass turns each row it receives into at most
+	 * one output row (no aggregate, GROUP BY, DISTINCT or DISTINCT ON) and sorts by the table columns the first pass
+	 * sorts by; otherwise a row the final result needs is gone before the final pass runs.
+	 * @private
+	 */
+	_limitsFirstPass(): boolean {
+		return Boolean(
+			this.statement.limit &&
+			!this.has_aggregator &&
+			!this.statement.group &&
+			!this.has_ordinal &&
+			!this.statement.joins &&
+			!this.statement.distinct &&
+			!this.statement.distinctOn &&
+			!this.statement.order?.some((ob) => ob.is_aggregator || ob.is_computed)
+		);
 	}
 
 	/**
@@ -1029,36 +1074,25 @@ class SQLSearch {
 		whereClause = whereClause.replace(/NOT\(NULL\)/g, 'NOT NULL');
 
 		let orderClause = '';
-		//the only time we need to include the order by statement in the first pass is when there are no aggregators,
-		// no ordinals in order by, and/or no group by statements AND there is a LIMIT because final sorting will be done on
-		// the data that is returned from the 2nd alasql pass
-		if (
-			this.statement.order &&
-			!this.has_ordinal &&
-			!this.has_aggregator &&
-			!this.statement.group &&
-			this.statement.limit
-		) {
-			orderClause = 'ORDER BY ' + this.statement.order.toString();
-			//because of the alasql bug with orderby (CORE-929), we need to add the ORDER BY column to the select with the
-			// alias to ensure it's available for sorting in the first pass
-			this.statement.order.forEach((ob) => {
-				if (ob.is_func) {
-					select.push(ob.initial_select_column.toString());
-				} else if (ob.initial_select_column.tableid) {
-					select.push(
-						`${ob.initial_select_column.tableid}.${ob.initial_select_column.columnid} AS ${ob.expression.columnid}`
-					);
-				} else {
-					select.push(`${ob.initial_select_column.columnid} AS ${ob.expression.columnid}`);
-				}
-			});
-		}
-
 		let limit = '';
 		let offset = '';
-		if (!this.has_aggregator && !this.statement.group && !this.has_ordinal && !this.statement.joins) {
-			limit = this.statement.limit ? 'LIMIT ' + this.statement.limit : '';
+		// The order only matters to this pass when it decides which rows the limit keeps; the final pass sorts again
+		if (this._limitsFirstPass()) {
+			if (this.statement.order) {
+				orderClause = 'ORDER BY ' + this.statement.order.toString();
+				//because of the alasql bug with orderby (CORE-929), we need to add the ORDER BY column to the select with the
+				// alias to ensure it's available for sorting in the first pass
+				this.statement.order.forEach((ob) => {
+					if (ob.initial_select_column.tableid) {
+						select.push(
+							`${ob.initial_select_column.tableid}.${ob.initial_select_column.columnid} AS ${ob.expression.columnid}`
+						);
+					} else {
+						select.push(`${ob.initial_select_column.columnid} AS ${ob.expression.columnid}`);
+					}
+				});
+			}
+			limit = 'LIMIT ' + this.statement.limit;
 			offset = this.statement.offset ? 'OFFSET ' + this.statement.offset : '';
 		}
 
@@ -1261,7 +1295,7 @@ class SQLSearch {
 
 		if (this.statement.order) {
 			this.statement.order.forEach((ob) => {
-				if (ob.is_ordinal) {
+				if (!ob.initial_select_column) {
 					return;
 				}
 				const found = this.statement.columns.filter((col) => {
@@ -1288,13 +1322,7 @@ class SQLSearch {
 
 		//if we processed the offset in first sql pass it will force it again which will cause no records to be returned
 		// this deletes the offset and also the limit if they were already run in the first pass
-		if (
-			!this.has_aggregator &&
-			!this.statement.group &&
-			!this.has_ordinal &&
-			this.statement.limit &&
-			!this.statement.joins
-		) {
+		if (this._limitsFirstPass()) {
 			delete this.statement.limit;
 			delete this.statement.offset;
 		}
