@@ -53,19 +53,25 @@ output build=true
 shipped=(native/uws ':(exclude)native/uws/test' .github/workflows/uws-build.yml)
 [[ -n $(git diff --name-only "$base" HEAD -- "${shipped[@]}") ]] || exit 0
 version=$(jq -r .version native/uws/package.json) || fail 'could not read native/uws/package.json'
-package=@harperfast/uws@$version
-# npm prints nothing for a version the package lacks, and reports E404 for a package not published yet.
-if published=$(npm view "$package" version --json 2> /dev/null); then
-	[[ -n "$published" ]] || exit 0
-elif [[ $(jq -r '.error.code? // empty' <<< "$published" 2> /dev/null) == E404 ]]; then
-	exit 0
-else
-	fail "could not read $package from the registry"
-fi
-source=$(npm view "$package" gitHead) || fail "could not read the gitHead of $package"
-[[ "$source" =~ ^[0-9a-f]{40}$ ]] || fail "$package names no commit it was built from — raise version in native/uws/package.json"
-git cat-file -e "$source^{commit}" 2> /dev/null || git fetch --quiet --no-tags --depth=1 origin "$source" ||
-	fail "could not fetch $source, the commit $package was built from"
-differs=$(git diff --name-only "$source" HEAD -- "${shipped[@]}") || fail "could not compare HEAD with $source"
-[[ -z "$differs" ]] || fail "$package is published, built from $source, and this pull request ships other files under it:" \
-	"$(tr '\n' ' ' <<< "$differs")— raise version in native/uws/package.json"
+# The facade and its platform packages (native/uws/scripts/targets.mts): a publish that failed part way
+# leaves some of them published.
+packages=(uws uws-darwin-arm64 uws-darwin-x64 uws-linux-arm64-glibc uws-linux-arm64-musl uws-linux-x64-glibc
+	uws-linux-x64-musl uws-win32-x64)
+for name in "${packages[@]}"; do
+	package=@harperfast/$name@$version
+	# npm prints nothing for a version the package lacks, and reports E404 for a package not published yet.
+	if published=$(npm view "$package" version --json 2> /dev/null); then
+		[[ -n "$published" ]] || continue
+	elif [[ $(jq -r '.error.code? // empty' <<< "$published" 2> /dev/null) == E404 ]]; then
+		continue
+	else
+		fail "could not read $package from the registry"
+	fi
+	source=$(npm view "$package" gitHead) || fail "could not read the gitHead of $package"
+	[[ "$source" =~ ^[0-9a-f]{40}$ ]] || fail "$package names no commit it was built from — raise version in native/uws/package.json"
+	git cat-file -e "$source^{commit}" 2> /dev/null || git fetch --quiet --no-tags --depth=1 origin "$source" ||
+		fail "could not fetch $source, the commit $package was built from"
+	differs=$(git diff --name-only "$source" HEAD -- "${shipped[@]}") || fail "could not compare HEAD with $source"
+	[[ -z "$differs" ]] || fail "$package is published, built from $source, and this pull request ships other files under it:" \
+		"$(tr '\n' ' ' <<< "$differs")— raise version in native/uws/package.json"
+done

@@ -46,3 +46,4 @@ jobs:
       - run: npm run check:unit-partition
       - run: npm run check:pro-boundary
       - run: npm run check:harper-pack
+      - run: npm run typecheck:uws

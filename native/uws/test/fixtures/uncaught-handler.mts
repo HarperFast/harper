@@ -11,6 +11,14 @@ const app = uws
 	.get('/throw', () => {
 		throw new Error('boom');
 	})
+	.route('get', '/batch-throw', () => {
+		throw new Error('batch');
+	})
+	.ws('/ws-throw', {
+		upgrade() {
+			throw new Error('upgrade');
+		},
+	})
 	.route('get', '/reject', async () => {
 		await Promise.resolve();
 		throw new Error('later');
@@ -38,26 +46,28 @@ const app = uws
 	.get('/ok', (res) => res.end('ok'));
 app.listen('127.0.0.1', 0, async (socket) => {
 	const port = uws.us_socket_local_port(socket as uws.ListenSocket);
-	const throwing = connect(port, '127.0.0.1', () => throwing.write('GET /throw HTTP/1.1\r\nHost: x\r\n\r\n'));
-	while (reported.length === 0) {
-		await new Promise((resolve) => setTimeout(resolve, 5));
-	}
-	throwing.destroy();
-	const outcome = (path: string) =>
+	const outcome = (path: string, headers = '') =>
 		new Promise<string>((resolve) => {
-			const client = connect(port, '127.0.0.1', () => client.write(`GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`));
+			const client = connect(port, '127.0.0.1', () =>
+				client.write(`GET ${path} HTTP/1.1\r\nHost: x\r\n${headers}\r\n`)
+			);
 			let data = '';
 			client.on('data', (chunk) => (data += chunk));
 			client.on('close', () => resolve(data === '' ? 'closed' : 'answered'));
 		});
-	const rejecting: string[] = [];
-	for (const path of ['/reject', '/getter', '/subscribe', '/inert-call', '/ended']) {
-		rejecting.push(await outcome(path));
+	const upgrade =
+		'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n';
+	const outcomes: string[] = [];
+	for (const [path, headers] of [['/throw'], ['/batch-throw'], ['/ws-throw', upgrade]]) {
+		outcomes.push(await outcome(path!, headers));
 	}
-	while (reported.length < 6) {
+	for (const path of ['/reject', '/getter', '/subscribe', '/inert-call', '/ended']) {
+		outcomes.push(await outcome(path));
+	}
+	while (reported.length < 8) {
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 	const body = await (await fetch(`http://127.0.0.1:${port}/ok`)).text();
-	console.log(`${reported.join(',')} ${rejecting} then ${body}`);
+	console.log(`${reported.join(',')} ${outcomes} then ${body}`);
 	app.close();
 });

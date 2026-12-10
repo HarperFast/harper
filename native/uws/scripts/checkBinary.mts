@@ -1,7 +1,8 @@
 /**
  * Checks a built `uws.node` for what a prebuilt binary must not carry: V8 C++ symbols (harper's
  * native-addon guard admits Mach-O and PE files unscanned, so this check is the only one), glibc
- * symbol versions above the 2.31 floor, and shared libraries beyond the platform's C runtime.
+ * symbol versions above the 2.31 floor, shared libraries beyond the platform's C runtime, and on Linux,
+ * exports beyond the Node-API entry points.
  *
  * @example node scripts/checkBinary.mts linux-x64-glibc build/Release/uws.node
  */
@@ -9,6 +10,7 @@ import { TARGETS, type Target } from './targets.mts';
 import { spawnSync } from 'node:child_process';
 
 const GLIBC_FLOOR = [2, 31];
+const NODE_API_EXPORTS = new Set(['napi_register_module_v1', 'node_api_module_get_api_version_v1']);
 
 const [target, binary] = process.argv.slice(2) as [Target, string];
 if (!TARGETS.includes(target) || !binary) {
@@ -27,10 +29,20 @@ const problems: string[] = [];
 const [platform, , libc] = target.split('-');
 
 if (platform === 'linux') {
-	const undefinedV8 = run('readelf', ['--dyn-syms', '-W'])
-		.split('\n')
-		.filter((line) => / UND /.test(line) && /\b_ZN2v8/.test(line));
+	const symbols = run('readelf', ['--dyn-syms', '-W']).split('\n');
+	const undefinedV8 = symbols.filter((line) => / UND /.test(line) && /\b_ZN2v8/.test(line));
 	problems.push(...undefinedV8.map((line) => `undefined V8 symbol: ${line.trim()}`));
+	for (const line of symbols) {
+		const [, , , , bind, visibility, section, name] = line.trim().split(/\s+/);
+		if (
+			/^(GLOBAL|WEAK)$/.test(bind ?? '') &&
+			visibility === 'DEFAULT' &&
+			section !== 'UND' &&
+			!NODE_API_EXPORTS.has(name!)
+		) {
+			problems.push(`exports ${name}`);
+		}
+	}
 	const versions = run('readelf', ['-V', '-W']);
 	for (const [, major, minor] of versions.matchAll(/GLIBC_(\d+)\.(\d+)/g)) {
 		if (Number(major) > GLIBC_FLOOR[0] || (Number(major) === GLIBC_FLOOR[0] && Number(minor) > GLIBC_FLOOR[1])) {
@@ -81,4 +93,6 @@ if (platform === 'linux') {
 if (problems.length) {
 	throw new Error(`${binary} (${target}):\n  ${problems.join('\n  ')}`);
 }
-console.log(`${binary} (${target}): no V8 symbols, no shared libraries beyond the C runtime`);
+console.log(
+	`${binary} (${target}): no V8 symbols, no shared libraries beyond the C runtime${platform === 'linux' ? ', no exports beyond Node-API' : ''}`
+);
