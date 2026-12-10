@@ -184,25 +184,51 @@ function recordLoadFailure(
 	if (application !== undefined) applicationsToReload.add(application);
 }
 
-function clearLoaderReports(appName: string): void {
+// Keys a retried application had written over another application's status, kept until its reload shows whether it still
+// writes them: one it no longer writes is released then, so a parent that keeps failing does not reload the other each scan.
+const coveredByRetry = new Map<string, Map<string, { owner: string; recorded: Date }>>();
+// Applications whose status was released from under another application during this scan, loaded again once it settles.
+const coveredToReload = new Set<string>();
+
+function clearLoaderReports(appName: string, retrying = false): void {
 	applicationsToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
 	const otherApplications = applicationsExtending(appName);
+	const covered = new Map<string, { owner: string; recorded: Date }>();
 	for (const [key, recorded] of reports ?? []) {
 		if (statusForComponent(key).get()?.lastChecked !== recorded) continue;
 		// `shop`'s nested `eu` can write over the application `shop.eu`, whose cached load will not write it again
 		const owner = otherApplications
 			.filter((other) => key === other || key.startsWith(other + '.'))
 			.sort((a, b) => b.length - a.length)[0];
-		// One that cannot load again here keeps what it reported itself, and its own entry unless the cleared application's
-		// failure stands there, rather than losing them until restart.
-		if (owner !== undefined && !reloadableHere(owner)) {
-			if (key === owner ? statusForComponent(key).get()?.status !== STATUS.ERROR : loaderReports.get(owner)?.has(key))
-				continue;
-		}
-		componentLifecycle.cleared(key);
-		if (owner !== undefined && (key === owner || loaderReports.get(owner)?.has(key))) applicationsToReload.add(owner);
+		if (owner === undefined) componentLifecycle.cleared(key);
+		else if (retrying) covered.set(key, { owner, recorded });
+		else releaseCoveredKey(key, owner);
+	}
+	if (covered.size > 0) coveredByRetry.set(appName, covered);
+}
+
+function releaseCoveredKey(key: string, owner: string): void {
+	// One that cannot load again here keeps what it reported itself, and its own entry unless the cleared application's
+	// failure stands there, rather than losing them until restart.
+	if (!reloadableHere(owner)) {
+		if (key === owner ? statusForComponent(key).get()?.status !== STATUS.ERROR : loaderReports.get(owner)?.has(key))
+			return;
+	}
+	componentLifecycle.cleared(key);
+	if (key === owner || loaderReports.get(owner)?.has(key)) {
+		applicationsToReload.add(owner);
+		coveredToReload.add(owner);
+	}
+}
+
+/** After a retried application's reload: release what it covered before and did not write again. */
+function settleCovered(appName: string): void {
+	const covered = coveredByRetry.get(appName);
+	coveredByRetry.delete(appName);
+	for (const [key, { owner, recorded }] of covered ?? []) {
+		if (statusForComponent(key).get()?.lastChecked === recorded) releaseCoveredKey(key, owner);
 	}
 }
 
@@ -230,7 +256,8 @@ function forgetLoadedPaths(appName: string): void {
  */
 function retryIfFailed(appName: string): void {
 	if (!reloadableHere(appName) || !applicationsToReload.has(appName)) return;
-	clearLoaderReports(appName);
+	coveredToReload.delete(appName);
+	clearLoaderReports(appName, true);
 	forgetLoadedPaths(appName);
 }
 
@@ -528,16 +555,38 @@ export async function loadComponentDirectories(
 			if (!applicationsInLastScan.has(appName)) retireApplication(appName);
 		});
 	}
-	// Before any load, and until none is left: a retry can queue another application whose status it cleared, which must
-	// load in this same scan wherever the directory lists it.
+	// Before any load, and until none is left: retiring an application can queue another whose status it cleared, which
+	// must load in this same scan wherever the directory lists it.
 	const retried = new Set<string>();
 	for (let queued = [...applicationsToReload]; queued.length > 0;) {
 		for (const appName of queued) {
 			retried.add(appName);
-			if (applicationsInLastScan.has(appName)) retryIfFailed(appName);
+			// one with a load still in flight retries in its own turn, once that load is done with what it would clear
+			if (applicationsInLastScan.has(appName) && !componentLoadTails.has(appName)) retryIfFailed(appName);
 		}
 		queued = [...applicationsToReload].filter((appName) => !retried.has(appName));
 	}
+	const loadApplication = (appName: string): Promise<void> | undefined => {
+		if (!placedOnThisThread(appName)) return;
+		const appFolder = join(getComponentsRoot(), appName);
+		const mountResult = tryRootConfigMount(appName);
+		if (!mountResult.ok) return;
+		return serializeComponentLoad(appName, async () => {
+			retryIfFailed(appName);
+			await loadComponent(appFolder, cycleResources, HDB_ROOT_DIR_NAME, {
+				isRoot: false,
+				autoReload: false,
+				appName,
+				mount: mountResult.mount,
+				branchedDatabases: rootConfigBranchedDatabases(appName),
+			});
+			settleCovered(appName);
+		}).catch((error) => {
+			const loadError = error instanceof Error ? error : new Error(String(error));
+			noteBootFailure(appName, appName, loadError);
+			recordLoadFailure(appName, appName, loadError, `Component '${appName}' failed to load`);
+		});
+	};
 	const deferComponentLoad = (appName: string) => {
 		// It may load once its preparation settles, after this thread has reported what it loaded, and under whatever
 		// config is live then: so it is recorded now, unchecked, since an extra entry only widens a restart.
@@ -573,6 +622,7 @@ export async function loadComponentDirectories(
 						branchedDatabases: rootConfigBranchedDatabases(appName),
 						collectLoadedModules: loadedModules,
 					});
+					settleCovered(appName);
 					if (stillWaiting()) loaderLoaded(appName, appName, `Application '${appName}' loaded`);
 					await readyComponentModules(loadedModules, readyComponentPromises);
 				})
@@ -616,26 +666,8 @@ export async function loadComponentDirectories(
 			);
 			continue;
 		}
-		if (!placedOnThisThread(appName)) continue;
-		const appFolder = join(getComponentsRoot(), appName);
-		const mountResult = tryRootConfigMount(appName);
-		if (!mountResult.ok) continue;
-		cfsLoaded.push(
-			serializeComponentLoad(appName, async () => {
-				retryIfFailed(appName);
-				return loadComponent(appFolder, cycleResources, HDB_ROOT_DIR_NAME, {
-					isRoot: false,
-					autoReload: false,
-					appName,
-					mount: mountResult.mount,
-					branchedDatabases: rootConfigBranchedDatabases(appName),
-				});
-			}).catch((error) => {
-				const loadError = error instanceof Error ? error : new Error(String(error));
-				noteBootFailure(appName, appName, loadError);
-				recordLoadFailure(appName, appName, loadError, `Component '${appName}' failed to load`);
-			})
-		);
+		const load = loadApplication(appName);
+		if (load) cfsLoaded.push(load);
 	}
 	for (const [appName, recoveryError] of unreportedFailedRecoveries) {
 		noteBootFailure(appName, appName, recoveryError);
@@ -654,7 +686,7 @@ export async function loadComponentDirectories(
 			cfsLoaded.push(
 				serializeComponentLoad(hdbAppFolder, async () => {
 					retryIfFailed(basename(hdbAppFolder));
-					return loadComponent(hdbAppFolder, cycleResources, hdbAppFolder, {
+					await loadComponent(hdbAppFolder, cycleResources, hdbAppFolder, {
 						isRoot: false,
 						autoReload: Boolean(process.env.DEV_MODE),
 						// The directory arg above stays the absolute path -- that's a real filesystem
@@ -664,13 +696,18 @@ export async function loadComponentDirectories(
 						mount: mountResult.mount,
 						branchedDatabases: rootConfigBranchedDatabases(basename(hdbAppFolder)),
 					});
+					settleCovered(basename(hdbAppFolder));
 				})
 			);
 		}
 	}
-	return await Promise.all(cfsLoaded).then(() => {
-		watchesSetup = true;
-	});
+	await Promise.all(cfsLoaded);
+	// an application released from under another during the scan, after its own turn in the scan had passed
+	const directoryApplications = new Set(applicationEntries.map((entry) => entry.name));
+	const released = [...coveredToReload].filter((appName) => directoryApplications.has(appName));
+	coveredToReload.clear();
+	await Promise.all(released.map((appName) => loadApplication(appName)));
+	watchesSetup = true;
 }
 
 export const TRUSTED_RESOURCE_PLUGINS: any = {

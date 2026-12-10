@@ -397,6 +397,37 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-under'), STATUS.HEALTHY);
 	});
 
+	it('does not reload an application on every scan while another keeps failing over it', async () => {
+		const shop = await application('status-loop', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-loop.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		const loaded = registry.getStatus('status-loop.eu.statusLoadsProbe').lastChecked;
+
+		await scan();
+		await scan();
+
+		assert.equal(registry.getStatus('status-loop.eu.statusLoadsProbe').lastChecked, loaded, 'not loaded again');
+		assert.equal(statusOf('status-loop.eu'), STATUS.ERROR, "the failing parent's failure still shows");
+	});
+
+	it('leaves an application whose load is still in flight for that load to finish before retrying it', async () => {
+		let release;
+		const gate = new Promise((resolve) => (release = resolve));
+		plugin('statusSlowProbe', { startOnMainThread: () => gate });
+		await application('status-inflight', 'statusThrowsProbe: {}\nstatusSlowProbe: {}\n');
+		const first = scan();
+		await waitFor(() => statusOf('status-inflight.statusThrowsProbe') === STATUS.ERROR, 5000);
+
+		const second = scan();
+		await new Promise((resolve) => setTimeout(resolve, 1000));
+
+		assert.equal(statusOf('status-inflight.statusThrowsProbe'), STATUS.ERROR, 'not cleared under the running load');
+		release();
+		await first;
+		await second;
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
