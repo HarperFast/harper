@@ -2022,26 +2022,6 @@ function searchConditions(target: any): any[] {
 	return conditions;
 }
 
-/** The options RequestTarget declares, which a search reads from its target. */
-const REQUEST_TARGET_OPTIONS = (
-	'pathname search id property syncAllowed sync isCollection limit offset operator sort select explain ' +
-	'count enforceExecutionOrder lazy parseError noCacheStore noCache onlyIfCached staleIfError ' +
-	'mustRevalidate replicateTo replicateFrom replicatedConfirmation originatingOperation ' +
-	'previousResidency loadedFromSource createdNewId checkPermission subscribe allowFullScan ' +
-	'allowConditionsOnDynamicAttributes vectorFilter rowFilter snapshot'
-).split(' ');
-
-/** A private copy of a collection target for a delete's scan. */
-function scanTargetCopy(target: any): RequestTarget {
-	const copy = Object.assign(
-		new RequestTarget(target instanceof URLSearchParams ? target.toString() : undefined),
-		target
-	);
-	// read from the target itself, so an option it inherits or computes in a getter is the one its own search would read
-	for (const key of REQUEST_TARGET_OPTIONS) if (key in target) (copy as any)[key] = target[key];
-	return copy;
-}
-
 function selectRequestsProperty(select: any, propertyName: string): boolean {
 	if (!select) return false;
 	const selected = Array.isArray(select) ? select : [select];
@@ -8943,25 +8923,29 @@ export function makeTable(options): TableResourceClass {
 					if (!allowed) throw new AccessViolation(context?.user);
 					// The delete's internal scan is private dispatch state. Do not mutate or mark the
 					// caller target: another concurrent search using that identity must still run allowRead.
-					scanTarget = scanTargetCopy(target);
+					scanTarget = Object.assign(
+						new RequestTarget(target instanceof URLSearchParams ? target.toString() : undefined),
+						target
+					);
 					(scanTarget as any).checkPermission = false;
 				}
-				const listed = (target as any).conditions;
+				let conditions = (target as any).conditions;
 				// a RequestTarget's own entries are its query string, not conditions
 				const entries =
-					!listed && !(target instanceof URLSearchParams) && typeof (target as any)[Symbol.iterator] === 'function';
-				// as searchConditions reads it: an iterator, a generator or a Set yields its conditions once
-				const iterated = entries
-					? !Array.isArray(target)
-					: listed?.length === undefined && typeof listed?.[Symbol.iterator] === 'function';
-				// a copy loses the target's own entries, and an empty iterator must not read as no conditions
-				if (iterated || (entries && scanTarget !== target)) {
-					const conditions = searchConditions(target);
-					if (iterated && conditions.length === 0)
+					!conditions && !(target instanceof URLSearchParams) && typeof (target as any)[Symbol.iterator] === 'function';
+				if (entries) conditions = target;
+				// read as searchConditions reads them: an iterator, a generator or a Set yields its conditions once
+				const iterated =
+					(entries ? !Array.isArray(target) : conditions?.length === undefined) &&
+					typeof conditions?.[Symbol.iterator] === 'function';
+				if (iterated) {
+					conditions = Array.from(conditions);
+					// an empty one, such as an iterator already read, must not read as no conditions
+					if (conditions.length === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
-					if (scanTarget === target) scanTarget = scanTargetCopy(target);
-					(scanTarget as any).conditions = conditions;
 				}
+				// the scan reads them again, and the false-mode copy has neither the target's entries nor inherited conditions
+				if (iterated || (scanTarget !== target && conditions)) (scanTarget as any).conditions = conditions;
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;

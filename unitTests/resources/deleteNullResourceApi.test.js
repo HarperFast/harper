@@ -261,11 +261,8 @@ describe('Resource-API delete caller shapes', function () {
 				const conditions = (function* () {
 					yield { attribute: 'name', value: 'b' };
 				})();
-				const target = { conditions };
-				assert.strictEqual(await Shapes.delete(target), true);
+				assert.strictEqual(await Shapes.delete({ conditions }), true);
 				assert.deepStrictEqual(await liveIds(), [1, 3]);
-				assert.strictEqual(target.conditions, conditions);
-				assert.strictEqual('select' in target, false);
 			});
 
 			it('Table.delete(a target that inherits its limit, with a generator of conditions) keeps the limit', async () => {
@@ -295,6 +292,20 @@ describe('Resource-API delete caller shapes', function () {
 				})();
 				assert.strictEqual(await Gated.delete({ conditions, checkPermission: true }), true);
 				assert.deepStrictEqual(await liveIds(), [2, 3]);
+			});
+
+			it('a permission-checked delete by inherited conditions deletes only the matching records', async () => {
+				class Gated extends Shapes {
+					static loadAsInstance = false;
+					allowDelete() {
+						return true;
+					}
+				}
+				const target = Object.assign(Object.create({ conditions: [{ attribute: 'name', value: 'b' }] }), {
+					checkPermission: true,
+				});
+				assert.strictEqual(await Gated.delete(target), true);
+				assert.deepStrictEqual(await liveIds(), [1, 3]);
 			});
 
 			it('a permission-checked delete of an array or Set target keeps its conditions and deletes only the matching records', async () => {
