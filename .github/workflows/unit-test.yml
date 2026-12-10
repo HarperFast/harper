@@ -411,6 +411,10 @@ jobs:
     needs: uws-changes
     if: needs.uws-changes.outputs.build == 'true'
     uses: ./.github/workflows/uws-build.yml
+    # A dispatched run keeps its archives: it builds the dispatched commit itself, where a pull request
+    # builds its merge commit, so their gitHead names a commit that stays in the history.
+    with:
+      upload: ${{ github.event_name == 'workflow_dispatch' }}
 
   unit-test-result:
     name: Unit Test

@@ -38,25 +38,28 @@ describe('uws-changes.sh', function () {
 		git('add', '.');
 		git('commit', '-qm', 'change');
 	}
-	// `published`: npm prints the version; `absent`: E404; `broken`: another registry error.
-	function registry(state) {
+	// `published` at a commit: npm prints the version and that gitHead; `unpublished`: the package lacks the
+	// version; `absent`: E404, no such package; `broken`: another registry error.
+	function registry(state, gitHead = '') {
 		const bin = join(dir, 'bin');
 		mkdirSync(bin, { recursive: true });
 		const npm = join(bin, 'npm');
 		writeFileSync(
 			npm,
 			`#!/bin/sh
-case ${state} in
-	published) echo '"0.1.0"' ;;
-	absent) echo '{"error":{"code":"E404"}}'; exit 1 ;;
+case "${state} $*" in
+	published*gitHead) echo '${gitHead}' ;;
+	published*) echo '"0.1.0"' ;;
+	unpublished*) ;;
+	absent*) echo '{"error":{"code":"E404"}}'; exit 1 ;;
 	*) echo '{"error":{"code":"E500"}}'; exit 1 ;;
 esac
 `
 		);
 		chmodSync(npm, 0o755);
 	}
-	function run(event, state = 'published') {
-		registry(state);
+	function run(event, state = 'published', gitHead = git('rev-parse', 'HEAD^1').trim()) {
+		registry(state, gitHead);
 		const output = join(dir, 'output');
 		writeFileSync(output, '');
 		const result = spawnSync('bash', [SCRIPT, event], {
@@ -89,18 +92,37 @@ esac
 		assert.strictEqual(result.build, 'true');
 	});
 
-	it('refuses a change to what ships while the version is published', () => {
+	it('refuses a change to what ships under a version built from another commit', () => {
 		pullRequest({ 'native/uws/src/index.ts': 'changed\n' });
 		const result = run('pull_request', 'published');
 		assert.strictEqual(result.status, 1);
-		assert.match(result.stderr, /@harperfast\/uws@0\.1\.0 is already published.*native\/uws\/src\/index\.ts/);
+		assert.match(
+			result.stderr,
+			/@harperfast\/uws@0\.1\.0 is published, built from [0-9a-f]{40}.*native\/uws\/src\/index\.ts/
+		);
 	});
 
-	it('accepts that change once the version is not on the registry', () => {
+	it('accepts the change a published version was built from', () => {
 		pullRequest({ 'native/uws/src/index.ts': 'changed\n' });
-		const result = run('pull_request', 'absent');
+		const result = run('pull_request', 'published', git('rev-parse', 'HEAD').trim());
 		assert.strictEqual(result.status, 0, result.stderr);
 		assert.strictEqual(result.build, 'true');
+	});
+
+	it('refuses a published version that names no commit', () => {
+		pullRequest({ 'native/uws/src/index.ts': 'changed\n' });
+		const result = run('pull_request', 'published', '');
+		assert.strictEqual(result.status, 1);
+		assert.match(result.stderr, /@harperfast\/uws@0\.1\.0 names no commit it was built from/);
+	});
+
+	it('accepts a change to what ships under a version npm does not have', () => {
+		pullRequest({ 'native/uws/src/index.ts': 'changed\n' });
+		for (const state of ['unpublished', 'absent']) {
+			const result = run('pull_request', state);
+			assert.strictEqual(result.status, 0, `${state}: ${result.stderr}`);
+			assert.strictEqual(result.build, 'true', state);
+		}
 	});
 
 	it('fails when the registry cannot be read', () => {
