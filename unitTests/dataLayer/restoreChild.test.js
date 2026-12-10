@@ -721,15 +721,22 @@ describe('restore child exec arguments', function () {
 		);
 	});
 
-	it("keeps the parent's heap size wherever its operand is, and the child's own wins even where flags may not contradict", function () {
+	it("keeps the parent's heap size wherever its operand is, and drops its contradiction checks so the child's own wins", function () {
 		const parent = [
 			'--abort-on-contradictory-flags',
-			'--exit-on-contradictory-flags',
+			'--exit_on_contradictory_flags',
 			'--max_old_space_size',
 			'--conditions=typestrip',
 			'-0',
+			'--allow-overwriting-for-next-flag',
+			'--enable-source-maps',
 		];
-		assert.deepStrictEqual(childExecArgv(parent), parent);
+		assert.deepStrictEqual(childExecArgv(parent), [
+			'--max_old_space_size',
+			'--conditions=typestrip',
+			'-0',
+			'--enable-source-maps',
+		]);
 		// the runner's own NODE_OPTIONS could move the limit this measures
 		const probe = { timeout: CHILD_START_MS, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } };
 		const heapLimit = 'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))';
@@ -737,14 +744,6 @@ describe('restore child exec arguments', function () {
 		assert.strictEqual(child.status, 0, child.stderr);
 		const limit = Number(child.stdout);
 		assert.ok(limit > 0 && limit < 1024 * 1024 * 1024, `heap limit ${child.stdout}`);
-	});
-
-	it('reuses an overwrite allowance the parent left pending instead of spending it on a second one', function () {
-		assert.deepStrictEqual(childExecArgv(['--max-old-space-size=4096', '--allow_overwriting_for_next_flag'], 300), [
-			'--max-old-space-size=4096',
-			'--allow_overwriting_for_next_flag',
-			'--max-old-space-size=300',
-		]);
 	});
 
 	it("takes an escaped script that starts with - as -e's value", function () {
