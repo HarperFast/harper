@@ -974,10 +974,6 @@ class SQLSearch {
 		}
 	}
 
-	/**
-	 * Fetches, in the first pass, the table column each plain-column ORDER BY item sorts on
-	 * @private
-	 */
 	_addNonAggregatorsToFetchColumns() {
 		this._addFetchColumns(
 			this.statement.order
@@ -1076,7 +1072,6 @@ class SQLSearch {
 		let orderClause = '';
 		let limit = '';
 		let offset = '';
-		// The order only matters to this pass when it decides which rows the limit keeps; the final pass sorts again
 		if (this._limitsFirstPass()) {
 			if (this.statement.order) {
 				orderClause = 'ORDER BY ' + this.statement.order.toString();
@@ -1085,10 +1080,10 @@ class SQLSearch {
 				this.statement.order.forEach((ob) => {
 					if (ob.initial_select_column.tableid) {
 						select.push(
-							`${ob.initial_select_column.tableid}.${ob.initial_select_column.columnid} AS ${ob.expression.columnid}`
+							`${ob.initial_select_column.tableid}.${ob.initial_select_column.columnid} AS ${ob.initial_select_column.as}`
 						);
 					} else {
-						select.push(`${ob.initial_select_column.columnid} AS ${ob.expression.columnid}`);
+						select.push(`${ob.initial_select_column.columnid} AS ${ob.initial_select_column.as}`);
 					}
 				});
 			}

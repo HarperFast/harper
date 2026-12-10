@@ -49,6 +49,13 @@ const CASES = [
 		],
 	],
 	[
+		`SELECT id, score AS [sort key] FROM ${TABLE} ORDER BY [sort key] DESC LIMIT 2`,
+		[
+			{ 'id': 'r6', 'sort key': 60 },
+			{ 'id': 'r5', 'sort key': 50 },
+		],
+	],
+	[
 		`SELECT id, TRIM(label) AS u FROM ${TABLE} ORDER BY u LIMIT 2`,
 		[
 			{ id: 'r6', u: 'apple' },
@@ -218,6 +225,13 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 				],
 			],
 			[`SELECT id FROM ${TABLE} ORDER BY tag DESC, id LIMIT 2`, [{ id: 'r6' }, { id: 'r4' }]],
+			[
+				`SELECT id, score AS [sort key] FROM ${TABLE} ORDER BY [sort key] DESC LIMIT 2`,
+				[
+					{ 'id': 'r6', 'sort key': 60 },
+					{ 'id': 'r5', 'sort key': 50 },
+				],
+			],
 			[
 				`SELECT id, score FROM ${TABLE} ORDER BY score LIMIT 2 OFFSET 1`,
 				[
