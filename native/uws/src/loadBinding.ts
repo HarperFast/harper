@@ -6,13 +6,29 @@ import { dirname, join } from 'node:path';
 const PACKAGE_NAME = '@harperfast/uws';
 const BINDING_FILENAME = 'uws.node';
 
+function diagnosticReport(): object | undefined {
+	// Node 20.13 added excludeNetwork; its type declarations do not name it.
+	const reporter = process.report as (NodeJS.ProcessReport & { excludeNetwork?: boolean }) | undefined;
+	if (!reporter) {
+		return undefined;
+	}
+	// A report otherwise looks up the peer name of each open socket, which can wait on DNS.
+	const excludeNetwork = reporter.excludeNetwork;
+	reporter.excludeNetwork = true;
+	try {
+		return reporter.getReport();
+	} finally {
+		reporter.excludeNetwork = excludeNetwork;
+	}
+}
+
 function isMusl(): boolean {
 	try {
 		return readFileSync('/usr/bin/ldd', 'utf8').includes('musl');
 	} catch {
 		// Not every image ships /usr/bin/ldd (Docker Hardened Images, distroless).
 	}
-	const report = process.report?.getReport() as
+	const report = diagnosticReport() as
 		{ header?: { glibcVersionRuntime?: string }; sharedObjects?: string[] } | undefined;
 	if (report?.header?.glibcVersionRuntime) {
 		return false;
