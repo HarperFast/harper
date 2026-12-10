@@ -1021,8 +1021,9 @@ class SQLSearch {
 	 * @private
 	 */
 	_limitsFirstPass(): boolean {
+		// The in-memory engine treats LIMIT 0 as no limit
 		return Boolean(
-			this.statement.limit &&
+			this.statement.limit?.value &&
 			!this.has_aggregator &&
 			!this.statement.group &&
 			!this.has_ordinal &&
@@ -1268,8 +1269,7 @@ class SQLSearch {
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
 					// get() hides a row that expired after the first pass's scan read it, and a row can be deleted between
-					// passes. Dropping it is right before the page is cut; a page the first pass already cut would come
-					// back short with nothing to refill it, so that still fails.
+					// passes. It can be dropped only while the page is not cut yet: nothing refills a cut page.
 					if (theRow == null) {
 						if (limitsFirstPass) throw new ServerError('A row on the first pass page was removed before it was read');
 						delete this.data[schemaTable].__mergedData[theId];

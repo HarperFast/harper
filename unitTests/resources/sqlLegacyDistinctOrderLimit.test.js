@@ -265,10 +265,18 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 				{ tag: 'b', secret: 's2' },
 			]
 		);
-		// A page the first pass already cut cannot be refilled, so it fails rather than come back short
 		await expireOne();
 		await assert.rejects(
-			sql('legacy', 'SELECT id, secret FROM test.SqlLegacyDistinctOrderLimitExpiring ORDER BY tag DESC LIMIT 1')
+			sql('legacy', 'SELECT id, secret FROM test.SqlLegacyDistinctOrderLimitExpiring ORDER BY tag DESC LIMIT 1'),
+			{ message: 'There was a problem performing this search. Please check the logs and try again.' }
+		);
+		await expireOne();
+		assert.deepStrictEqual(
+			await sql('legacy', 'SELECT id, secret FROM test.SqlLegacyDistinctOrderLimitExpiring ORDER BY tag LIMIT 0'),
+			[
+				{ id: 'live1', secret: 's1' },
+				{ id: 'live2', secret: 's2' },
+			]
 		);
 	});
 
