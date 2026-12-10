@@ -307,7 +307,7 @@ function checkPullRequestCheckout(name: string, job: any, workflow: any, problem
 		unsafe.push(`that the reusable workflow job "${name}" calls never checks out the pull request's head`);
 		return;
 	}
-	const steps = asList(job?.steps) as any[];
+	const steps = everyStep(asList(job?.steps) as any[]);
 	const scripts = steps.map((step) => (typeof step?.run === 'string' ? step.run : ''));
 	const headCheckout =
 		`job "${name}" holds an identity token and a step checks out the pull request's head, so a PR's code would ` +
@@ -899,6 +899,8 @@ const LINUX_OR_MACOS_IMAGES = new Set([
 	'macos-26-large',
 	'macos-26-xlarge',
 	'macos-26-intel',
+	'xcode-27',
+	'xcode-27-xlarge',
 ]);
 
 /** Windows runners read env names ignoring case, Linux and macOS ones exactly (`VarUtil.EnvironmentVariableKeyComparer`). */
@@ -914,9 +916,10 @@ const exactKey = (mapping: unknown, name: string) =>
 	mapping && typeof mapping === 'object' && Object.hasOwn(mapping, name) ? name : undefined;
 
 /**
- * The revisions the starter workflow has pinned (v1.0.1, v1.1.0). Both are composite actions, so neither has a pre
- * hook, and both take the same `target` (https, or http to a loopback host, no userinfo). Add a revision here only
- * after reading that it is still composite and takes the same target. Keep it in step with `DEPLOY_ACTION` and
+ * The revisions the starter workflow has pinned (v1.0.1, v1.1.0). Both are composite actions whose one nested action,
+ * actions/setup-node@949feb2, has no pre hook either, and both take the same `target` (https, or http to a loopback
+ * host, no userinfo). Add a revision here only after reading that neither it nor an action it runs has a pre hook, and
+ * that it takes the same target. Keep it in step with `DEPLOY_ACTION` and
  * `EARLIER_DEPLOY_ACTIONS` in `previewSetup.ts`: a pin missing here only turns the proof into a "Not verified" note.
  */
 const PINNED_DEPLOY_ACTIONS = new Set([
@@ -924,13 +927,13 @@ const PINNED_DEPLOY_ACTIONS = new Set([
 	'harperfast/deploy-action@d4abfe2dc005ddc3a2466695daac2836dbb8836b',
 ]);
 
-// The step kinds other than `uses` and `parallel` (`steps-item` in actions/languageservices' workflow schema). None
-// runs an action; `parallel` holds more steps.
+// Of the step kinds (`steps-item` in actions/languageservices' workflow schema), these run no action. An entry of any
+// other shape, or a `parallel` whose steps are not a list, may hold one, so no proof may look past it.
 const ACTIONLESS_STEP_KEYS = ['run', 'wait', 'wait-all', 'cancel'];
 const mayHoldAction = (step: any) =>
 	step !== null && typeof step === 'object' && !('uses' in step) && !ACTIONLESS_STEP_KEYS.some((key) => key in step);
 
-/** The job's steps with each `parallel` group's steps in its place; a group that isn't a list stays as it is. */
+/** The job's steps, with the steps of each `parallel` group in its place. */
 function everyStep(steps: unknown[], seen = new Set<unknown>()): any[] {
 	seen.add(steps);
 	return steps.flatMap((step: any) =>
@@ -999,17 +1002,19 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 					? isPinnedDeployAction(step)
 					: step !== null && typeof step === 'object' && !('uses' in step) && !mayHoldAction(step)
 			);
-		const firstToRun = job.steps.findIndex((step: any) => !literallyFalse(step));
+		// A step in a group runs alongside the others, so only a top-level step can be the first to run.
+		const firstToRun = job.steps.find((step: any) => !literallyFalse(step));
+		const steps = everyStep(job.steps);
 		const results = new Set(
 			readings.map((keyOf) => {
 				let reading: boolean | undefined = false;
-				for (const [index, step] of job.steps.entries()) {
+				for (const step of steps) {
 					if (mayHoldAction(step)) reading = undefined;
 					if (!isDeployAction(step) || literallyFalse(step)) continue;
 					const scopes = [step.env, job.env, workflow?.env];
 					const found = opaqueMapping(step.with)
 						? undefined
-						: passes(actionInput(step, 'target'), scopes, keyOf, settled && index === firstToRun);
+						: passes(actionInput(step, 'target'), scopes, keyOf, settled && step === firstToRun);
 					if (found === true) return true;
 					if (found === undefined) reading = undefined;
 				}

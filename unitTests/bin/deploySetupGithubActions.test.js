@@ -433,6 +433,12 @@ jobs:
 				'      - uses: actions/checkout@v5\n        with:\n          repository: ${{ github.event.pull_request.head.repo.full_name }}\n'
 			);
 			assert.match(problemsOf(fork), /checks out the pull request's head \(repository/);
+			const grouped = withDeployStep(
+				'      - parallel:\n          - parallel:\n              - uses: actions/checkout@v5\n                with:\n' +
+					'                  ref: ${{ github.event.pull_request.head.sha }}\n          - run: gh pr checkout "$PR"\n'
+			);
+			assert.match(problemsOf(grouped), /checks out the pull request's head \(ref: /);
+			assert.match(problemsOf(grouped), /a step checks out the pull request's head/);
 			for (const run of ['gh pr checkout "$PR"', 'git fetch origin pull/$PR/head && git checkout FETCH_HEAD']) {
 				assert.match(
 					problemsOf(withDeployStep(`      - run: ${run}\n`)),
@@ -1013,6 +1019,7 @@ jobs:
 				['macos-26', false],
 				['macos-26-intel', false],
 				['macos-26-large', false],
+				['xcode-27', false],
 				['windows-2025-vs2026', true],
 				['windows-11-vs2026-arm', true],
 				['ubuntu-28.04', undefined],
@@ -1177,12 +1184,22 @@ jobs:
 			);
 			assert.notStrictEqual(grouped, starter);
 			assert.strictEqual(passesTargetToDeployAction(grouped, NAME), true);
-			const onlyGrouped = starter.replace(
-				/^ {6}- name: (?:Deploy|Remove) the preview\n(?: {8,}.*\n)*/gm,
-				'      - parallel:\n          - uses: HarperFast/deploy-action@v1\n'
+			// A deploy step inside a group is read where it is, though never as the first step to run.
+			const inGroup = (content) =>
+				content.replace(
+					/^ {6}- name: (?:Deploy|Remove) the preview\n(?: {8,}.*\n)*/gm,
+					(step) => `      - parallel:\n${step.replace(/^(?=.)/gm, '    ')}`
+				);
+			assert.notStrictEqual(inGroup(starter), starter);
+			assert.strictEqual(passesTargetToDeployAction(inGroup(starter), NAME), true);
+			assert.strictEqual(
+				passesTargetToDeployAction(inGroup(viaWorkflowEnv('${{ env.PREVIEW_URL }}')), NAME),
+				undefined
 			);
-			assert.notStrictEqual(onlyGrouped, starter);
-			assert.strictEqual(passesTargetToDeployAction(onlyGrouped, NAME), undefined);
+			const runsOnly =
+				'on: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - parallel:\n' +
+				'          - run: npm test\n          - run: npx harper deploy\n';
+			assert.strictEqual(passesTargetToDeployAction(runsOnly, NAME), false);
 		});
 
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
