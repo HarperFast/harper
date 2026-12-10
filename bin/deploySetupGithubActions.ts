@@ -955,9 +955,10 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	};
 	let verdict: boolean | undefined = false;
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
-	const named = new RegExp(String.raw`\bvars\s*(?:\.\s*${name}\b|\[\s*'${name}'\s*\])`, 'i');
+	// The variable by name, or `vars` itself handed over or indexed by a computed name.
+	const named = new RegExp(String.raw`\bvars\s*(?:\.\s*${name}\b|\[\s*'${name}'\s*\]|\[(?!\s*')|[,)])`, 'i');
 	for (const job of jobs as any[]) {
-		// A reusable workflow's steps are in another file: all that shows is whether the variable is handed to it.
+		// A reusable workflow's steps are in another file: setup can only note a `with:` that hands it the variable.
 		if (typeof job?.uses === 'string' && !literallyFalse(job) && named.test(JSON.stringify(job.with ?? {}))) {
 			verdict = undefined;
 		}
@@ -974,6 +975,8 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 			readings.map((keyOf) => {
 				let reading: boolean | undefined = false;
 				for (const [index, step] of job.steps.entries()) {
+					// An entry with neither `uses` nor `run`, such as a group of steps, could hold the action.
+					if (step && typeof step === 'object' && !('uses' in step) && !('run' in step)) reading = undefined;
 					if (!isDeployAction(step) || literallyFalse(step)) continue;
 					const scopes = [step.env, job.env, workflow?.env];
 					const found = opaqueMapping(step.with)

@@ -1125,6 +1125,26 @@ jobs:
 			assert.strictEqual(passesTargetToDeployAction(reusable(), NAME), undefined);
 			assert.strictEqual(passesTargetToDeployAction(reusable('    if: false\n'), NAME), false);
 			assert.strictEqual(passesTargetToDeployAction(reusable().replace(NAME, 'OTHER_NAME'), NAME), false);
+			assert.strictEqual(
+				passesTargetToDeployAction(reusable().replace(`vars.${NAME}`, "vars[format('{0}', 'X')]"), NAME),
+				undefined
+			);
+			assert.strictEqual(
+				passesTargetToDeployAction(reusable().replace(`vars.${NAME}`, 'toJSON(vars)'), NAME),
+				undefined
+			);
+			const grouped = starter.replace(
+				/^ {6}- name: (Deploy|Remove) the preview\n/m,
+				(step) => `      - parallel:\n          - name: x\n            run: echo\n${step}`
+			);
+			assert.notStrictEqual(grouped, starter);
+			assert.strictEqual(passesTargetToDeployAction(grouped, NAME), true);
+			const onlyGrouped = starter.replace(
+				/^ {6}- name: (?:Deploy|Remove) the preview\n(?: {8,}.*\n)*/gm,
+				'      - parallel:\n          - uses: HarperFast/deploy-action@v1\n'
+			);
+			assert.notStrictEqual(onlyGrouped, starter);
+			assert.strictEqual(passesTargetToDeployAction(onlyGrouped, NAME), undefined);
 		});
 
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
