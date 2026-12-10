@@ -141,6 +141,16 @@ describe('proxied subscription retirement', () => {
 		retireProxiedSubscriptions((subscription) => subscription.node.name === 'failed');
 		assert.deepStrictEqual([...proxiedSubscriptions.values()], [kept]);
 	});
+	it('is torn down on the worker the registry names, not the node’s latest placement', () => {
+		const owner = recordingWorker();
+		const other = recordingWorker();
+		const node = { name: 'failed', url: failedUrl };
+		Object.defineProperty(node, 'worker', { value: other, configurable: true });
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), { ...record(owner), node });
+		removeRestoredNodeFromFailoverEntry({ url: peerUrl, nodes: [{ name: 'peer' }, node] }, node, database, () => {});
+		assert.strictEqual(owner.posted.length, 1);
+		assert.strictEqual(other.posted.length, 0);
+	});
 	it('is dropped when a restored node is removed from its relay’s list', () => {
 		const node = { name: 'failed', url: failedUrl };
 		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), record(undefined));

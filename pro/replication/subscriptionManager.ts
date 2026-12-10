@@ -1128,8 +1128,10 @@ export function removeRestoredNodeFromFailoverEntry(
 			// Keeps its teardown off the relaying peer's shared status, as retireProxiedSubscription does.
 			request.clearStatus = true;
 		}
+		// The registry knows the proxy's owner; node.worker names its latest placement only.
+		const owner = proxied ? proxied.worker : node.worker;
 		// single-threaded instances have no worker assigned; unsubscribe directly on this thread
-		if (node.worker) node.worker.postMessage(request);
+		if (owner && !proxied?.onMain) owner.postMessage(request);
 		else unsubscribe(request);
 		return false;
 	});
@@ -1907,7 +1909,8 @@ export async function startOnMainThread(options) {
 						subscription.database === databaseName &&
 						(subscription.node.name === node.name || subscription.connectingNode.name === node.name)
 				);
-				failOverOnward(relayedByDisabled);
+				// Only a peer that stopped replicating hands its relayed origins on; this node stopping moves nothing.
+				if (selfNodeRow?.replicates) failOverOnward(relayedByDisabled);
 				if (existingEntry) {
 					clearTimeout(existingEntry.reDriveTimer);
 					existingEntry.reDriveTimer = undefined;
@@ -2107,8 +2110,8 @@ export async function startOnMainThread(options) {
 			retireProxiedSubscriptions(
 				(subscription) =>
 					subscription.database === connection.database &&
-					subscription.node.url === restoredNode.url &&
-					subscription.url !== restoredNode.url
+					subscription.node.name === restoredNode.name &&
+					subscription.connectingNode.name !== restoredNode.name
 			);
 	};
 	function connectToNextWorker(node: any, database: string, connectingNode = node) {
