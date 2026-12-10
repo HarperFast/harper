@@ -10708,14 +10708,26 @@ export function makeTable(options): TableResourceClass {
 					if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 					const checkActive = getReadTransactionGuard(readTxn);
 					checkActive?.();
+					// On a table with residency the key is read as get() reads it, so a key another node owns loads from
+					// that node and a baseline hold refuses, before the source is asked
+					const read: MaybePromise<Entry> =
+						residencyPolicy || TableResource.getResidencyById
+							? loadLocalRecord(
+									standIn.key,
+									context,
+									{ transaction: readTxn, ensureLoaded: true },
+									false,
+									identityEntry
+								)
+							: localEntry === true
+								? undefined
+								: localEntry;
 					return when(
-						ensureLoadedFromSource(
-							source,
-							standIn.key,
-							localEntry === true ? undefined : localEntry,
-							context
-						) as MaybePromise<Entry>,
-						(loaded) => {
+						when(read, (entry: Entry): MaybePromise<Entry> => {
+							const loading = ensureLoadedFromSource(source, standIn.key, entry ?? undefined, context);
+							return loading === undefined ? entry : (loading as MaybePromise<Entry>);
+						}),
+						(loaded: Entry) => {
 							if (selectionStopped) return SKIP;
 							if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 							checkActive?.();
