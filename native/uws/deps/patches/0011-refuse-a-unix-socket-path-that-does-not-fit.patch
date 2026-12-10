@@ -1,0 +1,26 @@
+Listening on or connecting to a Unix socket path longer than sockaddr_un holds copied past the end of
+it. Such a path is now refused, as any other socket that cannot be created is.
+
+--- a/uSockets/src/bsd.c
++++ b/uSockets/src/bsd.c
+@@ -549,6 +549,10 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_listen_socket(const char *host, int port, int
+ #include <stddef.h>
+ LIBUS_SOCKET_DESCRIPTOR bsd_create_listen_socket_unix(const char *path, int options) {
+ 
++    if (strlen(path) >= sizeof(((struct sockaddr_un *) 0)->sun_path)) {
++        return LIBUS_SOCKET_ERROR;
++    }
++
+     LIBUS_SOCKET_DESCRIPTOR listenFd = LIBUS_SOCKET_ERROR;
+ 
+     listenFd = bsd_create_socket(AF_UNIX, SOCK_STREAM, 0);
+@@ -752,6 +756,9 @@ LIBUS_SOCKET_DESCRIPTOR bsd_create_connect_socket_unix(const char *server_path,
+     struct sockaddr_un server_address;
+     memset(&server_address, 0, sizeof(server_address));
+     server_address.sun_family = AF_UNIX;
++    if (strlen(server_path) >= sizeof(server_address.sun_path)) {
++        return LIBUS_SOCKET_ERROR;
++    }
+     strcpy(server_address.sun_path, server_path);
+     int size = offsetof(struct sockaddr_un, sun_path) + strlen(server_address.sun_path);
+ 

@@ -40,6 +40,7 @@ describe('closing a connection inside its own callback', () => {
 	let routed = 0;
 	let framed = 0;
 	let parked: uws.HttpResponse | undefined;
+	let pausedUpload: uws.HttpResponse | undefined;
 	const big = Buffer.alloc(64 * 1024 * 1024, 'a');
 
 	app.post('/close-on-data', (res, req) => {
@@ -94,6 +95,18 @@ describe('closing a connection inside its own callback', () => {
 		res.onWritable((offset) => res.tryEnd(big.subarray(offset), big.length)[0]);
 		res.pause();
 		parked = res;
+	});
+	app.post('/paused-upload', (res) => {
+		res.onAborted(() => (pausedUpload = undefined));
+		res.onData((chunk, last) => {
+			seen.uploadBytes = ((seen.uploadBytes as number) ?? 0) + chunk.byteLength;
+			if (last) {
+				res.end();
+			}
+		});
+		res.pause();
+		seen.uploadWrite = res.write(big);
+		pausedUpload = res;
 	});
 	app.get('/pause-resume', (res) => {
 		res.pause();
@@ -292,6 +305,21 @@ describe('closing a connection inside its own callback', () => {
 		socket.destroy();
 		await waitFor(() => closed['/late-upgrade'] === 1);
 		assert.strictEqual(opened['/late-upgrade'], 1);
+	});
+
+	it('reads no upload while paused, even after a short write', async () => {
+		const client = connect(port, '127.0.0.1');
+		client.pause();
+		client.on('error', () => {});
+		client.write('POST /paused-upload HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n');
+		await waitFor(() => pausedUpload !== undefined);
+		assert.strictEqual(seen.uploadWrite, false, 'expected backpressure');
+		client.write('abcd');
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.strictEqual(seen.uploadBytes ?? 0, 0);
+		pausedUpload!.resume();
+		await waitFor(() => seen.uploadBytes === 4);
+		client.destroy();
 	});
 
 	it('resumes a paused response with the events it paused with, whatever other sockets paused', async () => {
