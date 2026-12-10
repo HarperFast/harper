@@ -567,15 +567,16 @@ private:
                 /* RFC 9112 6.3: chunked must be the final transfer coding, else respond 400 and close.
                  * A second Transfer-Encoding field would continue the list, so refuse that too. */
                 std::string_view finalCoding = transferEncodingString;
+                /* RFC 9110 5.6.1: a list's empty elements are ignored */
+                while (finalCoding.length() && (finalCoding.back() == ',' || finalCoding.back() == ' ' || finalCoding.back() == '\t')) {
+                    finalCoding.remove_suffix(1);
+                }
                 size_t lastComma = finalCoding.rfind(',');
                 if (lastComma != std::string_view::npos) {
                     finalCoding.remove_prefix(lastComma + 1);
                 }
                 while (finalCoding.length() && (finalCoding.front() == ' ' || finalCoding.front() == '\t')) {
                     finalCoding.remove_prefix(1);
-                }
-                while (finalCoding.length() && (finalCoding.back() == ' ' || finalCoding.back() == '\t')) {
-                    finalCoding.remove_suffix(1);
                 }
                 /* Transfer-coding names are case-insensitive (RFC 9112 7); the app still reads the value as sent */
                 if (finalCoding.length() != 7) {

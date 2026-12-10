@@ -98,6 +98,9 @@ struct State {
 	std::vector<Listener> listeners;
 	uint64_t nextListenerId = 1;
 	uWS::HttpRequest *currentReq = nullptr;
+	// uWebSockets walks an app's routes until the route handler returns, and the promise reactions a
+	// hook queues run before the hook returns, so a route added from either would change that walk.
+	int routing = 0;
 	bool tearingDown = false;
 	std::vector<char> scratch = std::vector<char>(64 * 1024);
 };
@@ -585,7 +588,19 @@ void closeUnfinished(Res *res, uint32_t slot, uint32_t gen) {
 	if (res && S->res[slot].gen == gen && S->res[slot].res == res) res->close();
 }
 
+struct RoutingScope {
+	RoutingScope() { S->routing++; }
+	~RoutingScope() { S->routing--; }
+};
+
+bool refuseRouteWhileRouting(napi_env env) {
+	if (!S->routing) return false;
+	throwError(env, "uWS.App cannot add a route while uWebSockets dispatches a request; add it from a later event loop turn");
+	return true;
+}
+
 void dispatchRequest(uint32_t routeId, int mode, bool includeAddress, Res *res, uWS::HttpRequest *req) {
+	RoutingScope routing;
 	napi_env env = S->env;
 	uint32_t gen;
 	uint32_t slot = allocRes(res, gen);
@@ -649,7 +664,7 @@ napi_value AppRoute(napi_env env, napi_callback_info info) {
 	Args<6> a(env, info);
 	uint32_t appId;
 	uWS::App *app = appFromId(env, a[0], appId);
-	if (!app) return nullptr;
+	if (!app || refuseRouteWhileRouting(env)) return nullptr;
 	int method = (int)getNumber(env, a[1]);
 	ScratchScope scope;
 	Bytes pattern = readBytes(env, a[2]);
@@ -720,7 +735,7 @@ napi_value AppWs(napi_env env, napi_callback_info info) {
 	Args<11> a(env, info);
 	uint32_t appId;
 	uWS::App *app = appFromId(env, a[0], appId);
-	if (!app) return nullptr;
+	if (!app || refuseRouteWhileRouting(env)) return nullptr;
 	ScratchScope scope;
 	Bytes pattern = readBytes(env, a[1]);
 	if (!pattern.ok) return nullptr;
@@ -737,6 +752,7 @@ napi_value AppWs(napi_env env, napi_callback_info info) {
 	bool customUpgrade = getBool(env, a[8]);
 	// uWebSockets gives each WebSocket route its own context, so the route records it once.
 	b.upgrade = [routeId, appId, customUpgrade, recorded = false](Res *res, uWS::HttpRequest *req, us_socket_context_t *context) mutable {
+		RoutingScope routing;
 		if (!recorded) {
 			S->appContexts[appId].push_back(context);
 			recorded = true;

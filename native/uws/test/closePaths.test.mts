@@ -42,6 +42,7 @@ describe('closing a connection inside its own callback', () => {
 	let parked: uws.HttpResponse | undefined;
 	let pausedUpload: uws.HttpResponse | undefined;
 	let pausedOnData: uws.HttpResponse | undefined;
+	let parkedUpgrade: (() => void) | undefined;
 	const big = Buffer.alloc(64 * 1024 * 1024, 'a');
 
 	app.post('/close-on-data', (res, req) => {
@@ -97,6 +98,12 @@ describe('closing a connection inside its own callback', () => {
 		res.pause();
 		parked = res;
 	});
+	app.get('/finish-parked-upgrade', (res) => {
+		const upgrade = parkedUpgrade;
+		parkedUpgrade = undefined;
+		upgrade?.();
+		res.end('finished');
+	});
 	app.post('/pause-on-data', (res) => {
 		res.onAborted(() => (pausedOnData = undefined));
 		let bytes = 0;
@@ -105,7 +112,7 @@ describe('closing a connection inside its own callback', () => {
 			if (pausedOnData !== undefined) {
 				seen.readWhilePaused = ((seen.readWhilePaused as number) ?? 0) + 1;
 			} else if (chunk.byteLength === 512 * 1024) {
-				// A read that fills uSockets' receive buffer is followed at once by another.
+				// uSockets reads again at once after a read that fills its receive buffer, unless paused.
 				pausedOnData = res;
 				res.pause();
 			}
@@ -152,6 +159,17 @@ describe('closing a connection inside its own callback', () => {
 					const key = req.getHeader('sec-websocket-key');
 					res.onAborted(() => {});
 					res.onData((_chunk, last) => last && res.upgrade({}, key, '', '', context));
+				},
+				message: (ws: uws.WebSocket<unknown>, message: ArrayBuffer) => ws.send(message),
+			},
+		],
+		[
+			'/parked-upgrade',
+			{
+				upgrade(res: uws.HttpResponse, req: uws.HttpRequest, context: uws.UpgradeContext) {
+					const key = req.getHeader('sec-websocket-key');
+					res.onAborted(() => (parkedUpgrade = undefined));
+					parkedUpgrade = () => res.upgrade({}, key, '', '', context);
 				},
 				message: (ws: uws.WebSocket<unknown>, message: ArrayBuffer) => ws.send(message),
 			},
@@ -237,6 +255,11 @@ describe('closing a connection inside its own callback', () => {
 			'POST /transfer-encoding HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Gzip;Q=X, Chunked\r\nConnection: close\r\n\r\n0\r\n\r\n',
 		]);
 		assert.match(reply, /\r\n\r\nGzip;Q=X, Chunked$/);
+		// A list's empty elements are ignored, so a trailing comma still ends in chunked.
+		const trailing = await exchange(port, [
+			'POST /transfer-encoding HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, \r\nConnection: close\r\n\r\n0\r\n\r\n',
+		]);
+		assert.match(trailing, /^HTTP\/1.1 200 [^]*\r\n\r\nchunked,$/);
 	});
 
 	it('ignores an empty line before a request line', async () => {
@@ -305,6 +328,29 @@ describe('closing a connection inside its own callback', () => {
 		}
 		await waitFor(() => closed['/data-upgrade'] === 1);
 		assert.strictEqual(opened['/data-upgrade'], 1);
+		await stillServes();
+	});
+
+	it('finishes a parked upgrade from the handler of another connection, and answers that request too', async () => {
+		const ws = new WebSocket(`ws://127.0.0.1:${port}/parked-upgrade`);
+		try {
+			await waitFor(() => parkedUpgrade !== undefined);
+			const opened = new Promise<void>((resolve, reject) => {
+				ws.onopen = () => resolve();
+				ws.onerror = ws.onclose = () => reject(new Error('the WebSocket closed before it opened'));
+			});
+			const reply = await exchange(port, [
+				'GET /finish-parked-upgrade HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
+			]);
+			assert.match(reply, /\r\n\r\nfinished$/);
+			await opened;
+			ws.send('echo');
+			const message = await new Promise<MessageEvent>((resolve) => (ws.onmessage = resolve));
+			assert.strictEqual(message.data instanceof Blob ? await message.data.text() : message.data, 'echo');
+		} finally {
+			ws.onclose = null;
+			ws.close();
+		}
 		await stillServes();
 	});
 

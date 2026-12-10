@@ -1,0 +1,58 @@
+The parser recorded only that some socket of the context was being parsed, so upgrading another
+socket's response then (a deferred upgrade finished from this socket's handler, say) was taken as an
+upgrade of the socket being parsed, which stopped its parse and returned the other socket in its
+place. The context now records which socket it is parsing, and only that socket's upgrade counts.
+
+--- a/src/HttpContext.h
++++ b/src/HttpContext.h
+@@ -143,7 +143,7 @@ private:
+             ((AsyncSocket<SSL> *) s)->cork();
+ 
+             /* Mark that we are inside the parser now */
+-            httpContextData->isParsingHttp = true;
++            httpContextData->parsingSocket = s;
+ 
+             // clients need to know the cursor after http parse, not servers!
+             // how far did we read then? we need to know to continue with websocket parsing data? or?
+@@ -276,7 +276,7 @@ private:
+             });
+ 
+             /* Mark that we are no longer parsing Http */
+-            httpContextData->isParsingHttp = false;
++            httpContextData->parsingSocket = nullptr;
+ 
+             /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
+             if (returnedSocket == FULLPTR) {
+--- a/src/HttpContextData.h
++++ b/src/HttpContextData.h
+@@ -48,7 +48,8 @@ private:
+     /* This is the default router for default SNI or non-SSL */
+     HttpRouter<RouterData> router;
+     void *upgradedWebSocket = nullptr;
+-    bool isParsingHttp = false;
++    /* The socket being parsed: an upgrade of any other leaves its parse alone */
++    void *parsingSocket = nullptr;
+ 
+     /* If we are main acceptor, distribute to these apps */
+     std::vector<void *> childApps;
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -345,6 +345,8 @@ public:
+ 
+         /* Before we adopt and potentially change socket, check if we are corked */
+         bool wasCorked = Super::isCorked();
++        HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
++        bool wasParsing = httpContextData->parsingSocket == this;
+ 
+         /* Adopting a socket invalidates it, do not rely on it directly to carry any data */
+         WebSocket<SSL, true, UserData> *webSocket = (WebSocket<SSL, true, UserData> *) us_socket_context_adopt_socket(SSL,
+@@ -359,8 +361,7 @@ public:
+         webSocket->init(perMessageDeflate, compressOptions, std::move(backpressure));
+ 
+         /* We should only mark this if inside the parser; if upgrading "async" we cannot set this */
+-        HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
+-        if (httpContextData->isParsingHttp) {
++        if (wasParsing) {
+             /* We need to tell the Http parser that we changed socket */
+             httpContextData->upgradedWebSocket = webSocket;
+         }

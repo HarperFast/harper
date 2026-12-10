@@ -328,7 +328,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
                 }
             }
 
-            if (events & LIBUS_SOCKET_READABLE) {
+            /* The writable handler may have paused reading since the poll reported these events */
+            if ((events & LIBUS_SOCKET_READABLE) && (us_poll_events(&s->p) & LIBUS_SOCKET_READABLE)) {
                 /* Contexts may prioritize down sockets that are currently readable, e.g. when SSL handshake has to be done.
                  * SSL handshakes are CPU intensive, so we limit the number of handshakes per loop iteration, and move the rest
                  * to the low-priority queue */
