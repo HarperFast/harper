@@ -1,0 +1,156 @@
+'use strict';
+
+const testUtils = require('../testUtils');
+testUtils.preTestPrep();
+
+const assert = require('node:assert');
+const { existsSync, readdirSync, rmSync } = require('node:fs');
+const { dirname, basename } = require('node:path');
+const { Readable } = require('node:stream');
+const { closeDatabase, getDatabases, resolveDatabasePath, table } = require('#src/resources/databases');
+const { getBlobPathsForDatabaseName } = require('#src/resources/blob');
+const { setAnalyticsEnabled } = require('#src/resources/analytics/write');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { clearThisNodeName } = require('#src/server/nodeName');
+const { getThisNodeId, exportIdMapping } = require('#src/resources/nodeIdMapping');
+const { persistOriginClosedFloor, readSnapshotJoin } = require('#src/resources/auditStore');
+const { certifyOriginFloor } = require('#src/resources/originClosedFloor');
+const { backupDirForDatabase, createBackupStream } = require('#src/dataLayer/rocksdbBackup');
+const { restoreJoinSnapshot } = require('#src/dataLayer/restoreArchive');
+const { restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
+const { restoringMarkerPath } = require('#src/dataLayer/restoreMarker');
+
+const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
+const SOURCE = 'snapshot-source';
+const JOINER = 'snapshot-joiner';
+
+describeUnlessLmdb('Restoring another node’s archive as a joining node’s database', function () {
+	this.timeout(180000);
+	const previousHostname = env.get(CONFIG_PARAMS.NODE_HOSTNAME);
+	const created = [];
+	let sequence = 0;
+
+	before(async function () {
+		testUtils.setupTestDBPath();
+		setMainIsWorker(true);
+		setAnalyticsEnabled(false);
+		await testUtils.ensureSystemTables();
+	});
+	afterEach(async function () {
+		for (const name of created.splice(0)) {
+			await closeDatabase(name).catch(() => {});
+			const dir = resolveDatabasePath(name);
+			rmSync(dir, { recursive: true, force: true });
+			rmSync(restoreReceiptPath(dir), { force: true });
+			rmSync(restoringMarkerPath(dir), { force: true });
+			for (const root of getBlobPathsForDatabaseName(name)) rmSync(root, { recursive: true, force: true });
+			rmSync(backupDirForDatabase(name), { recursive: true, force: true });
+		}
+		useNodeName(previousHostname);
+	});
+	after(function () {
+		setAnalyticsEnabled(true);
+	});
+
+	function useNodeName(name) {
+		env.setProperty(CONFIG_PARAMS.NODE_HOSTNAME, name);
+		clearThisNodeName();
+	}
+	const definition = (database, extra) => ({
+		table: 'Items',
+		database,
+		audit: true,
+		attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'label' }],
+		...extra,
+	});
+
+	/** The archive of a database the source node wrote, with the source's database closed again. */
+	async function sourceArchive({ floor = true, replicate } = {}) {
+		useNodeName(SOURCE);
+		const name = `join_source_${process.pid}_${++sequence}`;
+		created.push(name);
+		const Items = table(definition(name, replicate === undefined ? undefined : { replicate }));
+		await Items.put({ id: 'a', label: 'from-source' });
+		if (floor) {
+			const rootStore = Items.auditStore.rootStore;
+			let certified = certifyOriginFloor(rootStore);
+			for (let retry = 0; certified === null && retry < 100; retry++) certified = certifyOriginFloor(rootStore);
+			persistOriginClosedFloor(Items.auditStore, certified);
+		}
+		const chunks = [];
+		for await (const chunk of createBackupStream(Items.primaryStore.rootStore, name, true, false)) chunks.push(chunk);
+		assert.strictEqual(await closeDatabase(name, { requireClosed: true }), true);
+		return Buffer.concat(chunks);
+	}
+	function target() {
+		const name = `join_target_${process.pid}_${++sequence}`;
+		created.push(name);
+		return name;
+	}
+	const identity = { sourceName: SOURCE, nodeName: JOINER };
+	const stagingLeft = (name) => {
+		const dir = resolveDatabasePath(name);
+		return readdirSync(dirname(dir)).filter((entry) => entry !== basename(dir) && entry.includes(basename(dir)));
+	};
+
+	it('creates the database with the source’s rows under this node’s own id', async function () {
+		const archive = await sourceArchive();
+		const name = target();
+		useNodeName(JOINER);
+		assert.deepStrictEqual(await restoreJoinSnapshot(name, () => Readable.from([archive]), identity), {
+			adopted: false,
+		});
+		const Items = getDatabases()[name].Items;
+		assert.strictEqual((await Items.get('a')).label, 'from-source');
+		const mapping = exportIdMapping(Items.auditStore);
+		assert.strictEqual(mapping[SOURCE], 0);
+		assert.strictEqual(getThisNodeId(Items.auditStore), mapping[JOINER]);
+		assert.ok(mapping[JOINER] > 0);
+		assert.strictEqual(readSnapshotJoin(Items.auditStore).source, SOURCE);
+		assert.deepStrictEqual(stagingLeft(name), []);
+	});
+
+	it('keeps a database an earlier attempt joined from the same node, without asking for the archive', async function () {
+		const archive = await sourceArchive();
+		const name = target();
+		useNodeName(JOINER);
+		await restoreJoinSnapshot(name, () => Readable.from([archive]), identity);
+		const again = await restoreJoinSnapshot(
+			name,
+			() => assert.fail('the archive must not be requested again'),
+			identity
+		);
+		assert.deepStrictEqual(again, { adopted: true });
+		await assert.rejects(
+			restoreJoinSnapshot(name, () => assert.fail('requested'), { ...identity, sourceName: 'another-node' }),
+			/already exists/
+		);
+	});
+
+	for (const [label, options, pattern] of [
+		['records no origin-closed floor', { floor: false }, /no origin-closed floor/],
+		['holds a table that does not replicate', { replicate: false }, /do not replicate: Items/],
+	]) {
+		it(`leaves nothing behind when the archive ${label}`, async function () {
+			const archive = await sourceArchive(options);
+			const name = target();
+			useNodeName(JOINER);
+			await assert.rejects(restoreJoinSnapshot(name, () => Readable.from([archive]), identity), pattern);
+			assert.strictEqual(existsSync(resolveDatabasePath(name)), false);
+			assert.strictEqual(getDatabases()[name], undefined);
+			assert.deepStrictEqual(stagingLeft(name), []);
+		});
+	}
+
+	it('refuses a database that already exists here, before reading the archive', async function () {
+		const name = target();
+		useNodeName(JOINER);
+		table(definition(name));
+		await assert.rejects(
+			restoreJoinSnapshot(name, () => assert.fail('requested'), identity),
+			/already exists/
+		);
+	});
+});

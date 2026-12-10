@@ -1,0 +1,95 @@
+import assert from 'node:assert';
+import { createServer } from 'node:http';
+import { encode } from 'cbor-x';
+import { requestLeaderSnapshot, snapshotCloneRefusal, snapshotJoinIdentity } from '#src/pro/cloneNode/snapshotClone';
+
+describe('snapshotCloneRefusal', () => {
+	const replicated = { Items: { name: 'Items' }, Orders: { name: 'Orders', replicate: true } };
+	const database = (changes) => ({ describe: replicated, sharded: false, existsLocally: false, ...changes });
+
+	it('tries the snapshot for a database whose every table replicates', () => {
+		assert.strictEqual(snapshotCloneRefusal(database()), undefined);
+	});
+	for (const [label, changes, pattern] of [
+		['already exists here', { existsLocally: true }, /already exists/],
+		['is sharded', { sharded: true }, /sharded/],
+		['has no tables', { describe: {} }, /no tables/],
+		[
+			'holds a table that does not replicate',
+			{ describe: { ...replicated, Local: { name: 'Local', replicate: false } } },
+			/^Local does not replicate$/,
+		],
+		[
+			'holds several tables that do not replicate',
+			{ describe: { A: { replicate: false }, B: { replicate: false } } },
+			/^A, B do not replicate$/,
+		],
+	]) {
+		it(`copies a database that ${label}`, () => {
+			assert.match(snapshotCloneRefusal(database(changes)), pattern);
+		});
+	}
+});
+
+describe('snapshotJoinIdentity', () => {
+	it('names the leader as the source and never lets a sharded database through', () => {
+		const identity = snapshotJoinIdentity('leader', 'clone');
+		assert.strictEqual(identity.sourceName, 'leader');
+		assert.strictEqual(identity.nodeName, 'clone');
+		assert.ok(identity.refusedKeys.includes('shardingOwnedCopyPending'));
+		assert.ok(identity.nodeLocalKeys.includes('ownOriginRecovery'));
+	});
+});
+
+describe('requestLeaderSnapshot', () => {
+	let server;
+	let answer;
+	let received;
+	before(async () => {
+		server = createServer((request, response) => {
+			const chunks = [];
+			request.on('data', (chunk) => chunks.push(chunk));
+			request.on('end', () => {
+				received = JSON.parse(Buffer.concat(chunks).toString());
+				answer(response);
+			});
+		});
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+	});
+	after(() => new Promise((resolve) => server.close(resolve)));
+	const target = () => ({
+		url: `http://127.0.0.1:${server.address().port}`,
+		authorization: 'Bearer test',
+		rejectUnauthorized: false,
+	});
+
+	for (const contentType of ['application/gzip', 'application/x-tar']) {
+		it(`returns the ${contentType} archive as it streams`, async () => {
+			answer = (response) => {
+				response.writeHead(200, { 'Content-Type': contentType });
+				response.end('archive-bytes');
+			};
+			const stream = await requestLeaderSnapshot(target(), 'data');
+			const chunks = [];
+			for await (const chunk of stream) chunks.push(chunk);
+			assert.strictEqual(Buffer.concat(chunks).toString(), 'archive-bytes');
+			assert.deepStrictEqual(received, { operation: 'get_backup', database: 'data' });
+		});
+	}
+
+	it('rejects with the leader’s reason when it refuses', async () => {
+		answer = (response) => {
+			response.writeHead(400, { 'Content-Type': 'application/cbor' });
+			response.end(encode({ error: 'get_backup needs a RocksDB database' }));
+		};
+		await assert.rejects(requestLeaderSnapshot(target(), 'data'), /400.*get_backup needs a RocksDB database/);
+	});
+
+	it('rejects an answer that is not an archive', async () => {
+		answer = (response) => {
+			response.writeHead(200, { 'Content-Type': 'application/cbor' });
+			response.end(encode({ message: 'queued' }));
+		};
+		await assert.rejects(requestLeaderSnapshot(target(), 'data'), /did not answer get_backup with an archive/);
+	});
+});
