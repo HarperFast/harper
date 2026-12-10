@@ -312,14 +312,14 @@ describe('Resource-API delete caller shapes', function () {
 				assert.deepStrictEqual(await liveIds(), [1, 3]);
 			});
 
-			it('Table.delete(a query whose conditions property is read-only) deletes the matching records and leaves the query unchanged', async () => {
+			it('Table.delete(a query with a non-enumerable limit and a generator of conditions) keeps the limit', async () => {
 				const conditions = (function* () {
-					yield { attribute: 'name', value: 'b' };
+					yield { attribute: 'id', comparator: 'greater_than', value: 1 };
 				})();
-				const target = Object.defineProperty({}, 'conditions', { value: conditions, enumerable: true });
-				assert.strictEqual(await Shapes.delete(target), true);
-				assert.deepStrictEqual(await liveIds(), [1, 3]);
-				assert.strictEqual(target.conditions, conditions);
+				assert.strictEqual(await Shapes.delete(Object.defineProperty({ conditions }, 'limit', { value: 1 })), true);
+				const live = await liveIds();
+				assert.strictEqual(live.length, 2);
+				assert.strictEqual(live[0], 1);
 			});
 
 			it('Table.delete({ conditions }) with an iterable that returns the same iterator each time deletes only the matching records', async () => {

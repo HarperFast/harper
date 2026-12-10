@@ -8938,29 +8938,16 @@ export function makeTable(options): TableResourceClass {
 					iterated = !Array.isArray(target);
 				}
 				if (iterated) {
-					// read once into the list the scan uses, leaving the caller's target unchanged
-					conditions = Array.from(conditions);
-					if (conditions.length === 0)
+					// the built-in Set iterator reads afresh each time, so such a Set stays for a reused query to change;
+					// reading may spend any other source, so the scan gets the list read
+					const reread = utilTypes.isSet(conditions) && conditions[Symbol.iterator] === Set.prototype[Symbol.iterator];
+					if (!reread) conditions = Array.from(conditions);
+					if (reread ? conditions[Symbol.iterator]().next().done : conditions.length === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
-					if (scanTarget === target) {
-						// own options stay own, for a search override that spreads its target; inherited ones stay inherited
-						const prototype = Object.getPrototypeOf(target);
-						scanTarget = Object.assign(
-							target instanceof URLSearchParams ? new RequestTarget(target.toString()) : Object.create(prototype),
-							target
-						);
-						if (Object.getPrototypeOf(scanTarget) !== prototype) Object.setPrototypeOf(scanTarget, prototype);
-					}
+					if (!reread) (scanTarget as any).conditions = conditions;
 				}
-				// the false-mode copy has neither the target's entries nor inherited conditions; defined, since an
-				// inherited read-only conditions refuses assignment
-				if (scanTarget !== target && conditions)
-					Object.defineProperty(scanTarget, 'conditions', {
-						value: conditions,
-						writable: true,
-						enumerable: true,
-						configurable: true,
-					});
+				// the false-mode copy has neither the target's entries nor inherited conditions
+				if (scanTarget !== target && conditions) (scanTarget as any).conditions = conditions;
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;
