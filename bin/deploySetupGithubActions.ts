@@ -1009,16 +1009,16 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
 		// What a step inherits holds for the first step that runs, on a GitHub-hosted runner (no job-start hook), in a job
 		// whose actions have no pre hook to run before it.
+		const steps = everyStep(job.steps);
 		const settled =
 			ignoreCase !== undefined &&
-			everyStep(job.steps).every((step: any) =>
+			steps.every((step: any) =>
 				typeof step?.uses === 'string'
 					? isPinnedDeployAction(step)
 					: step !== null && typeof step === 'object' && !('uses' in step) && !mayHoldAction(step)
 			);
 		// A step in a group runs alongside the others, so only a top-level step can be the first to run.
 		const firstToRun = job.steps.find((step: any) => !literallyFalse(step));
-		const steps = everyStep(job.steps);
 		const results = new Set(
 			readings.map((keyOf) => {
 				let reading: boolean | undefined = false;
