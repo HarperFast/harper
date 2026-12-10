@@ -436,7 +436,19 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 		])
 			assert.deepEqual(attribute.type, ['string', 'array']);
 		for (const field of ['comparator', 'search_type'])
-			for (const comparator of ['less_than_equal', 'lt', 'le', 'gt', 'ge', 'ne', 'eq', 'matches'])
+			for (const comparator of [
+				'less_than_equal',
+				'lessThan',
+				'<=',
+				'lt',
+				'le',
+				'gt',
+				'ge',
+				'ne',
+				'eq',
+				'in',
+				'matches',
+			])
 				assert.ok(condition.properties[field].enum.includes(comparator), `${field} ${comparator}`);
 	});
 

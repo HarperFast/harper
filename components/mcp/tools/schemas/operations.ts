@@ -19,6 +19,7 @@
  * — better than silently dropping them from the tool surface.
  */
 import { FULL_TEXT_COMPARATORS } from '../../../../resources/indexes/fullTextQueryProtocol.ts';
+import { ALTERNATE_COMPARATOR_NAMES } from '../../../../resources/search.ts';
 
 /** Permissive default for any opted-in operation that doesn't have a hand-curated schema yet. */
 export const PERMISSIVE_SCHEMA: object = {
@@ -28,23 +29,21 @@ export const PERMISSIVE_SCHEMA: object = {
 };
 
 const SEARCH_COMPARATORS = [
-	'equals',
-	'contains',
-	'starts_with',
-	'ends_with',
-	'greater_than',
-	'greater_than_equal',
-	'less_than',
-	'less_than_equal',
-	'lt',
-	'le',
-	'gt',
-	'ge',
-	'ne',
-	'eq',
-	'between',
-	'not_equal',
-	...FULL_TEXT_COMPARATORS,
+	...new Set([
+		'equals',
+		'contains',
+		'starts_with',
+		'ends_with',
+		'between',
+		'in',
+		'lt',
+		'le',
+		'gt',
+		'ge',
+		'ne',
+		...Object.keys(ALTERNATE_COMPARATOR_NAMES),
+		...FULL_TEXT_COMPARATORS,
+	]),
 ];
 const ATTRIBUTE_PATH = {
 	type: ['string', 'array'],
@@ -233,7 +232,6 @@ export const OPERATION_INPUT_SCHEMAS: Record<string, object> = {
 					attribute: ATTRIBUTE_PATH,
 					descending: { type: 'boolean' },
 					...VECTOR_SEARCH_PROPERTIES,
-					// a sort is forwarded unchecked, and the index reads a 0 as unset
 					ef: { type: 'integer', minimum: 0, description: 'The search exploration budget; 0 means unset.' },
 					filterExpansion: {
 						type: 'number',

@@ -198,18 +198,14 @@ describe('search_by_conditions on a vector index', () => {
 			[{ attribute: ['books', 'score'], comparator: 'less_than', value: '8', target: [1] }],
 		])
 			assert.deepEqual(await shelves(conditions), ['near'], JSON.stringify(conditions));
-		// a group the planner runs on the searched table (no attribute; search_attribute names no relationship there)
-		// classifies its leaves on it too: a stray target on the shelf's scalar vec is dropped, not checked
 		const stray = { attribute: 'vec', comparator: 'less_than', value: 0.5, target: 'not a vector' };
 		const hidden = Object.defineProperty({}, 'attribute', { value: 'books' }); // the planner's copy drops it
 		for (const group of [{ attribute: null }, { search_attribute: 'books' }, hidden]) {
 			const conditions = [Object.assign(group, { conditions: [{ attribute: 'id', value: 'near' }, stray] })];
 			assert.deepEqual(await shelves(conditions), [], JSON.stringify(conditions));
-			// the shelf's score is its HNSW attribute, so a threshold there keeps its target (no shelf has a score)
 			const scored = [Object.assign(group, { conditions: [threshold({ attribute: 'score' })] })];
 			assert.deepEqual(await shelves(scored), [], JSON.stringify(scored));
 		}
-		// a group that appears twice is classified where each copy runs, and the caller's group is left as it was
 		const shared = { conditions: [threshold()] };
 		for (const conditions of [
 			[{ attribute: 'books', conditions: [shared] }, shared],
@@ -282,8 +278,6 @@ describe('search_by_conditions on a vector index', () => {
 			);
 		await Vectors.put('f', { tag: 'counted', count: 7, details: { count: 7, score: 7 }, vec: [1, 1, 0] });
 		try {
-			// a stray target does not stop the value's coercion to the attribute's type, under any comparator,
-			// on an object's property as on the record's own
 			for (const condition of [
 				{ attribute: 'count', comparator: 'equals', value: '7', target: [1] },
 				{ attribute: ['details', 'count'], comparator: 'less_than', value: '8', target: [1] },

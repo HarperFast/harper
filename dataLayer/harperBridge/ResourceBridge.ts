@@ -120,6 +120,18 @@ function vectorAttribute(table: any, attribute: unknown): boolean {
 	const name = path[path.length - 1];
 	return owner?.attributes?.find((candidate: any) => candidate.name === name)?.indexed?.type === 'HNSW';
 }
+// resolved on first use, since only a leaf with a target needs the table its relationship group runs on
+function relatedOwner(owner: () => any, attribute: unknown): () => any {
+	let related: any;
+	let resolved = false;
+	return () => {
+		if (!resolved) {
+			related = relatedTable(owner(), attribute);
+			resolved = true;
+		}
+		return related;
+	};
+}
 function relatedTable(table: any, attribute: unknown): any {
 	if (!isAttributePath(attribute)) return;
 	for (const name of typeof attribute === 'string' ? [attribute] : attribute) {
@@ -170,19 +182,21 @@ export class ResourceBridge extends BridgeMethods {
 			throw new ClientError(`Table ${searchObject.table} not found`);
 		}
 
-		if (Array.isArray(searchObject.conditions)) searchObject.conditions = searchObject.conditions.map(mapTopCondition);
-		function mapTopCondition(condition: Condition) {
-			return condition == null || typeof condition !== 'object' ? condition : mapCondition(condition, table);
+		if (Array.isArray(searchObject.conditions)) {
+			const owner = () => table;
+			searchObject.conditions = searchObject.conditions.map((condition) =>
+				condition == null || typeof condition !== 'object' ? condition : mapCondition(condition, owner)
+			);
 		}
-		function mapCondition(condition: Condition, owner: any) {
+		function mapCondition(condition: Condition, owner: () => any) {
 			if (condition == null || typeof condition !== 'object')
 				throw new ClientError('Each condition in a group must be an object');
 			if ('conditions' in condition && condition.conditions) {
 				if (!Array.isArray(condition.conditions)) throw new ClientError("A group's conditions must be an array");
 				// a copy of the group's own keys, which the planner reads, leaving the caller's group as it was for
-				// any other place it appears; with an attribute, its conditions run on the related table
+				// any other place it appears
 				const group: any = { ...condition };
-				const related = group.attribute == null ? owner : relatedTable(owner, group.attribute);
+				const related = group.attribute == null ? owner : relatedOwner(owner, group.attribute);
 				group.conditions = condition.conditions.map((child) => mapCondition(child, related));
 				return group;
 			} else {
@@ -204,9 +218,9 @@ export class ResourceBridge extends BridgeMethods {
 						: { waitForIndexMilliseconds: c.waitForIndexMilliseconds }),
 				};
 				if (c.target !== undefined) {
-					const threshold = vectorThreshold(c, owner);
+					const threshold = vectorThreshold(c, owner());
 					if (threshold) {
-						mapped.comparator = threshold; // the spelling the index reads
+						mapped.comparator = threshold;
 						mapped.target = c.target;
 						if (c.distance !== undefined) mapped.distance = c.distance;
 						if (c.ef !== undefined) mapped.ef = c.ef;
