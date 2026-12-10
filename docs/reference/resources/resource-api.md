@@ -191,7 +191,7 @@ Given a query, it deletes every record the query selects. With no conditions, or
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-When an iterator, generator or `Set` of conditions yields none, as an iterator already read does, the delete is a `400` and no record is deleted. Before v5.5.0, such a delete read as one with no conditions. A delete whose `conditions` property cannot be set to the list read, such as a read-only one, is also a `400`.
+When an iterator, generator or `Set` of conditions yields none, as an iterator already read does, the delete is a `400` and no record is deleted. Before v5.5.0, such a delete read as one with no conditions. Where the query's `conditions` is to be set to the list read but cannot be, such as a read-only property, the delete is also a `400`.
 
 This is called for HTTP DELETE requests, and can be overridden to implement a custom `DELETE` handler:
 
