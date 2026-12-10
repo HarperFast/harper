@@ -520,7 +520,8 @@ function recycleWorker(worker: any, reason: string): boolean {
 			attemptStart();
 		};
 		const attemptStart = () => {
-			if (processShuttingDown) return;
+			// stopWorker may have retired it for good while this start waited.
+			if (processShuttingDown || worker.wasPermanentlyStopped) return;
 			try {
 				worker.startUnexpectedReplacement();
 			} catch (error) {
@@ -529,6 +530,10 @@ function recycleWorker(worker: any, reason: string): boolean {
 				if (workers.includes(worker)) worker.wasShutdown = false;
 				// Already gone, so nothing else will refill its slot.
 				else if (++attempts < RECYCLE_START_ATTEMPTS) setTimeout(attemptStart, threadTerminationTimeout).unref();
+				else
+					harperLogger
+						.status({ problem: 'threads.recycle-failed' })
+						.error(`Gave up replacing recycled worker thread ${worker.threadId}; its slot stays empty until a restart`);
 			}
 		};
 		const fallback = setTimeout(start, threadTerminationTimeout).unref();

@@ -126,6 +126,14 @@ describe('recycleWorker', () => {
 			assert.strictEqual(worker.wasShutdown, false);
 		});
 
+		it('does not start one for a worker stopped for good while it waited', () => {
+			const worker = track(stalledWorker({ application: 'app' }));
+			recycleWorker(worker, 'test');
+			worker.wasPermanentlyStopped = true;
+			worker.emit('exit');
+			assert.strictEqual(worker.replacements, 0);
+		});
+
 		it('retries a bounded number of times when the worker has already exited', async () => {
 			let attempts = 0;
 			const worker = track(
