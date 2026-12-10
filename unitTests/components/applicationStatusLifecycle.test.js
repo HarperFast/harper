@@ -321,14 +321,29 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-dropped-probe.statusAlsoLoadsProbe'), STATUS.HEALTHY);
 	});
 
-	it('keeps a nested package failure that an application with the dotted name would report over', async () => {
-		const shop = await application('status-dot', 'eu:\n  package: eu\n');
-		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
-		await application('status-dot.eu', 'statusLoadsProbe: {}\n');
+	it("keeps an application's failure that another application's skipped nested package shares a key with", async () => {
+		await application('status-dot.eu', 'branchedDatabases: [data]\n');
+		await scan();
+		assert.equal(statusOf('status-dot.eu'), STATUS.ERROR, 'precondition');
 
+		await application('status-dot', 'eu:\n  package: eu\n  loadComponent: dev-only\n');
 		await scan();
 
 		assert.equal(statusOf('status-dot.eu'), STATUS.ERROR);
+	});
+
+	it("keeps the status of an application that a removed one's nested package shared a key with", async () => {
+		const shop = await application('status-dotted', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		await application('status-dotted.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+
+		await fs.rm(shop, { recursive: true, force: true });
+		await scan();
+
+		assert.equal(statusOf('status-dotted.eu'), STATUS.HEALTHY);
+		assert.equal(statusOf('status-dotted.eu.statusLoadsProbe'), STATUS.HEALTHY);
 	});
 
 	it('retires a removed application and everything under it on the next scan', async () => {

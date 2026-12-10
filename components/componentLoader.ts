@@ -90,8 +90,7 @@ let watchesSetup;
 let resources;
 const componentLoadTails = new Map<string, Promise<void>>();
 let applicationsInLastScan = new Set<string>();
-// Sticky: a thread that once ran plugins keeps serving what that load set up, even when a later cycle's resources say
-// otherwise (an HTTP restart on a node with no worker threads).
+// A thread that ran plugins keeps serving that load, whatever a later cycle's resources say.
 let pluginsRunOnThisThread = false;
 // Hoisted or symlinked packages resolve outside their application's directory, so containment cannot find them.
 const pathsLoadedByApplication = new Map<string, Set<string>>();
@@ -128,10 +127,7 @@ function flattenLoadFailure(key: string, error: unknown): BootLoadFailure {
 	return { key, name: 'Error', message: String(error) };
 }
 
-// Every status the loader wrote, by the application whose load wrote it and by revision (every status write replaces
-// `lastChecked`), unlike health a component reports through `statusForComponent`. A load overwrites or clears only what
-// its own application's loads wrote and still stands, and a failure among them sends a cached application back through
-// a load.
+// Every status the loader wrote, by owning application and revision (every status write replaces `lastChecked`).
 const loaderReports = new Map<string, Map<string, Date>>();
 const failedApplications = new Set<string>();
 
@@ -145,7 +141,7 @@ function recordLoaderReport(application: string | undefined, componentStatusName
 // A load writes where nothing has reported, over its own application's reports, and over load outcomes no other
 // application's load owns; never over what a component reported (`statusForComponent`, logs, health checks), nor over
 // another application's report under a key both can name (`shop.eu` is also `shop`'s nested package `eu`). A root
-// plugin's load (no application) keeps writing as it always has.
+// plugin's load has no application to own anything.
 function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
 	if (!current || application === undefined) return true;
@@ -164,6 +160,7 @@ function loaderLoading(application: string | undefined, componentStatusName: str
 }
 
 function loaderLoaded(application: string | undefined, componentStatusName: string, message: string): void {
+	if (!loaderMayWrite(application, componentStatusName)) return;
 	componentLifecycle.loaded(componentStatusName, message);
 	recordLoaderReport(application, componentStatusName);
 }
@@ -172,8 +169,7 @@ function loaderLoaded(application: string | undefined, componentStatusName: stri
 // replaced by the automatic success status.
 function markLoadedUnlessReported(application: string | undefined, componentStatusName: string, message: string): void {
 	const current = statusForComponent(componentStatusName).get()?.status;
-	if (current !== undefined && current !== STATUS.LOADING) return;
-	if (loaderMayWrite(application, componentStatusName)) loaderLoaded(application, componentStatusName, message);
+	if (current === undefined || current === STATUS.LOADING) loaderLoaded(application, componentStatusName, message);
 }
 
 function recordLoadFailure(
@@ -187,15 +183,22 @@ function recordLoadFailure(
 	if (application !== undefined) failedApplications.add(application);
 }
 
-/** Clears what `appName`'s loads reported and still stands; returns whether any of it was a failure. */
-function clearLoaderReports(appName: string): boolean {
-	const failed = failedApplications.delete(appName);
+function clearLoaderReports(appName: string): void {
+	failedApplications.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
+	const otherApplications = applicationsExtending(appName);
 	for (const [key, recorded] of reports ?? []) {
+		if (otherApplications.some((other) => key === other || key.startsWith(other + '.'))) continue;
 		if (statusForComponent(key).get()?.lastChecked === recorded) componentLifecycle.cleared(key);
 	}
-	return failed;
+}
+
+// Application names can contain dots, so `shop.eu` is an application of its own, not part of `shop`.
+function applicationsExtending(appName: string): string[] {
+	return [...applicationsInLastScan, ...Object.keys(getConfigObj() ?? {})].filter((other) =>
+		other.startsWith(appName + '.')
+	);
 }
 
 function forgetLoadedPaths(appName: string): void {
@@ -224,10 +227,7 @@ function isRootConfigPackage(appName: string): boolean {
 function retireApplication(appName: string): void {
 	clearLoaderReports(appName);
 	if (!pluginsRunOnThisThread && !isRootConfigPackage(appName)) forgetLoadedPaths(appName);
-	const otherApplications = [...applicationsInLastScan, ...Object.keys(getConfigObj() ?? {})].filter((other) =>
-		other.startsWith(appName + '.')
-	);
-	componentLifecycle.retired(appName, otherApplications);
+	componentLifecycle.retired(appName, applicationsExtending(appName));
 }
 
 /**
@@ -1041,6 +1041,7 @@ export async function loadComponent(
 	applicationScope.runtimeRoot ??= resolvedFolder;
 	applicationScope.allowedPath ??= realpathSync(componentDirectory);
 	if (providedLoadedComponents) loadedComponents = providedLoadedComponents;
+	if (resources?.isWorker) pluginsRunOnThisThread = true;
 	const statusName = options.statusName ?? basename(componentDirectory);
 	const ownsApplicationStatus = !isRoot && !options.applicationScope;
 	if (ownsApplicationStatus) loaderLoading(loadingApplication, statusName, `Application '${statusName}' is loading`);
