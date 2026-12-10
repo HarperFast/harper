@@ -60,11 +60,9 @@ private:
         AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
 
         if (toggle) {
-            /* Pause */
-            int events = us_poll_events(p);
-            if (events) {
-                asyncSocketData->pausedEvents = events;
-            }
+            /* Pause, adding to what an earlier pause saved: a short write since then polls for
+             * writable alone */
+            asyncSocketData->pausedEvents |= us_poll_events(p);
             us_poll_change(p, loop, 0);
         } else {
             /* Resume, keeping any writable interest a failed write added while paused, and keep the
