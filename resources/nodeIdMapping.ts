@@ -37,17 +37,17 @@ export function assertStoredOwnNodeId(rootStore: any) {
 	const ownNodeId = ownNodeIdOf(record);
 	if (ownNodeId !== 0) refuseNameHeldByAnotherId(record.remoteNameToId, getThisNodeName(), ownNodeId);
 }
+/** The id the mapping in `stored` already holds for `nodeName`, if any. */
+export function mintedIdOf(stored: any, nodeName: string): number | undefined {
+	const nameToId = (stored ? unpack(stored) : null)?.remoteNameToId;
+	return nameToId && Object.hasOwn(nameToId, nodeName) ? nameToId[nodeName] : undefined;
+}
 /**
  * The mapping a copy of `sourceName`'s database holds once `nodeName` owns it: every name keeps its id, and
  * `nodeName` takes the id the source already minted for it (a cluster names a joining node to its members
  * before it clones), else one nothing in the copy carries. Throws when the copy cannot say which id is the
  * source's.
  */
-/** The id the mapping in `stored` already holds for `nodeName`, if any. */
-export function mintedIdOf(stored: any, nodeName: string): number | undefined {
-	const nameToId = (stored ? unpack(stored) : null)?.remoteNameToId;
-	return nameToId && Object.hasOwn(nameToId, nodeName) ? nameToId[nodeName] : undefined;
-}
 export function mappingForJoiningNode(stored: any, sourceName: string, nodeName: string) {
 	const record = stored ? unpack(stored) : null;
 	if (!record?.remoteNameToId) throw new Error('The copy has no node id mapping');

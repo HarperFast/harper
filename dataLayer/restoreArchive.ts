@@ -449,8 +449,8 @@ export async function restoreJoinSnapshot(
 ): Promise<{ adopted: boolean; restart?: () => void }> {
 	const { databaseDir, blobRoots } = archiveTarget(databaseName);
 	const { restoreStagedOnline } = await import('./rocksdbBackup.ts');
-	// Held from the existence check until the publish claims the database, so nothing creates it meanwhile: a
-	// node its cluster already named starts replicating, and would copy the database, while the snapshot downloads.
+	// Held from the existence check until the publish, which takes the same lock itself and refuses a database
+	// created in the hand-off: a node its cluster already named replicates while the snapshot downloads.
 	let fence: RestoreLock | undefined;
 	const lowerFence = () => {
 		if (fence) releaseRestoreLock(fence);

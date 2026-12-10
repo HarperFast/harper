@@ -358,19 +358,7 @@ export async function cloneNode(): Promise<void> {
 			// returns success-with-warning. Replay is cheap and safe — ensureNode upserts by node name,
 			// and a base copy already running resumes from its durable cursor rather than restarting.
 			writeSyncStartedMarker({ startedAt: syncStartedAt, replicationEstablished: false });
-			try {
-				await establishReplicationSetup(syncStartedAt, resumeMarker);
-			} catch (error) {
-				// setup stopped before its own worker restart: the workers running still hold new databases off
-				if (process.env[CLONE_SNAPSHOT_HOLD_ENV]) {
-					delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
-					const { restartWorkers } = await import('../../server/threads/manageThreads.js');
-					await restartWorkers().catch((restartError: unknown) =>
-						log(`Could not restart workers after clone setup failed: ${restartError}`, 'error')
-					);
-				}
-				throw error;
-			}
+			await establishReplicationSetup(syncStartedAt, resumeMarker);
 			writeSyncStartedMarker({
 				startedAt: syncStartedAt,
 				replicationEstablished: true,
@@ -543,7 +531,8 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	try {
 		await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases);
 	} finally {
-		// the workers restarted below start without it
+		// The workers restarted below start without it. If setup stops before that restart, the workers running
+		// keep holding, which leaves the next start's snapshot possible.
 		delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
 	}
 	if (!usingCertAuth) await cloneSchemas(shardedDatabases);

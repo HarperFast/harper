@@ -336,6 +336,15 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			});
 			await refused(copy, {}, /holds what the source received from join-/);
 		});
+		it('a joining name the source copied rows of', async () => {
+			const copy = await sourceCopy({
+				prepare: async (Node, dbis) => {
+					const joinerId = getIdOfRemoteNode(JOINER, Node.auditStore);
+					await dbis.put([Symbol.for('copyBound'), getIdOfRemoteNode(PEER, Node.auditStore)], { [joinerId]: 900 });
+				},
+			});
+			await refused(copy, {}, /holds what the source received from join-/);
+		});
 		it('a copy with no log of its own', async () => {
 			const copy = await sourceCopy();
 			rmSync(join(copy.path, 'transaction_logs', 'local'), { recursive: true });

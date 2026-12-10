@@ -2087,9 +2087,13 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 					for (const _row of catalogue.getRange(catalogueRange(Symbol.for(name))))
 						throw new SnapshotJoinRefused(`The source had ${name} work in flight`);
 				}
-				for (const { key } of catalogue.getRange(catalogueRange(COPY_BOUND_KEY)))
+				for (const { key, value } of catalogue.getRange(catalogueRange(COPY_BOUND_KEY))) {
 					if (Array.isArray(key) && key[2] === 'reserved')
 						throw new SnapshotJoinRefused('The source holds a base copy that was never settled');
+					// rows of that name that arrived by copy leave no log and no seq row
+					if (mintedId !== undefined && value && Object.hasOwn(value, mintedId))
+						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
+				}
 				commitAuditMetadata(
 					root,
 					(read) => {
