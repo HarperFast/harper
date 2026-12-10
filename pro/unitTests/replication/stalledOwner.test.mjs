@@ -154,6 +154,91 @@ describe('trustWorkerSilence', () => {
 	});
 });
 
+// harper#5328 items 5 and 6: report ages are wall-clock and measured at main-thread receipt, so a forward clock
+// step or a main-thread stall of 30s or more makes every healthy worker read silent at once. Both also open a gap
+// past two reconcile intervals between ticks, which is what the consumer refuses to confirm on.
+describe('silence tracking across a clock step and a main-thread stall', () => {
+	const INTERVAL = 5_000; // subscriptionManager.ts RECONCILE_INTERVAL_MS
+	// updateSilenceTracking's on-cadence path, built from the same exported pieces.
+	function tracker() {
+		let previouslySilent = [];
+		let lastTickAt;
+		return (liveWorkers, now) => {
+			const { silentNow, confirmed } = confirmSilentWorkers({
+				liveWorkers,
+				previouslySilent,
+				now,
+				trusted: trustWorkerSilence(lastTickAt, now),
+				isSilent: isWorkerSilent,
+			});
+			previouslySilent = silentNow;
+			lastTickAt = now;
+			return confirmed;
+		};
+	}
+	const worker = (threadId, updated) => ({ name: 'http', threadId, resources: { updated } });
+
+	it('confirms no healthy worker when the clock steps forward past the silence threshold', () => {
+		const tick = tracker();
+		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
+		const stalled = worker(3, NOW - 500);
+		const pool = [...healthy, stalled];
+		assert.deepStrictEqual(tick(pool, NOW), []);
+		for (const w of healthy) w.resources.updated = NOW + INTERVAL - 500;
+		assert.deepStrictEqual(tick(pool, NOW + INTERVAL), []);
+		// The clock jumps 40s just before the next tick: every last report now reads ~40s old.
+		const step = 40_000;
+		const stepped = NOW + 2 * INTERVAL + step;
+		assert.ok(
+			healthy.every((w) => isWorkerSilent(w, stepped)),
+			'the step makes healthy workers read silent'
+		);
+		assert.deepStrictEqual(tick(pool, stepped), [], 'the tick after the step is not trusted');
+		// Reports stamped on the new clock arrive before the next on-cadence tick.
+		for (const w of healthy) w.resources.updated = stepped + INTERVAL - 500;
+		assert.deepStrictEqual(tick(pool, stepped + INTERVAL), []);
+		assert.deepStrictEqual(tick(pool, stepped + 2 * INTERVAL), [stalled], 'a really stalled worker still confirms');
+	});
+
+	it('confirms no healthy worker after a main-thread stall past the silence threshold', () => {
+		const tick = tracker();
+		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
+		assert.deepStrictEqual(tick(healthy, NOW), []);
+		// Main blocks for 40s. The workers keep posting, but the reports sit unreceived, so their stamps stay put,
+		// and the late timer tick can run before the queue drains.
+		const resumed = NOW + 40_000;
+		assert.ok(
+			healthy.every((w) => isWorkerSilent(w, resumed)),
+			'the stall makes healthy workers read silent'
+		);
+		assert.deepStrictEqual(tick(healthy, resumed), [], 'the tick after the stall is not trusted');
+		for (const w of healthy) w.resources.updated = resumed + 10;
+		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
+		assert.deepStrictEqual(tick(healthy, resumed + 2 * INTERVAL), []);
+	});
+
+	it('confirms nothing even when the reports are still stale on the tick after the lag', () => {
+		// Two consecutive stale readings would confirm on their own; the untrusted lag tick restarts the count.
+		const tick = tracker();
+		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
+		assert.deepStrictEqual(tick(healthy, NOW), []);
+		const resumed = NOW + 40_000;
+		assert.deepStrictEqual(tick(healthy, resumed), []);
+		assert.ok(healthy.every((w) => isWorkerSilent(w, resumed + INTERVAL)));
+		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
+		for (const w of healthy) w.resources.updated = resumed + INTERVAL + 10;
+		assert.deepStrictEqual(tick(healthy, resumed + 2 * INTERVAL), []);
+	});
+
+	it('leaves no trusted gap long enough for a healthy worker to read silent', () => {
+		// The longest trusted gap plus a missed 1s report interval stays under the threshold, so any lag that
+		// could make a healthy worker read silent also makes the tick untrusted.
+		assert.ok(2 * INTERVAL + 1_000 < WORKER_SILENCE_THRESHOLD_MS);
+		assert.strictEqual(trustWorkerSilence(NOW, NOW + 2 * INTERVAL), true);
+		assert.strictEqual(trustWorkerSilence(NOW, NOW + 2 * INTERVAL + 1), false);
+	});
+});
+
 describe('a confirmed-silent owner through the stale-worker path', () => {
 	const stalled = silent(1);
 	const live = reporting(2);
