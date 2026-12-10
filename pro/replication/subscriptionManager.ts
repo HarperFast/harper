@@ -1185,7 +1185,7 @@ export function removeRestoredNodeFromFailoverEntry(
 	restoredNode: { name: string },
 	database: string,
 	unsubscribe: (request: any) => void = unsubscribeFromNode,
-	liveWorkers: readonly any[] = replicationWorkers()
+	liveWorkers?: readonly any[]
 ) {
 	const failOverNodes = failOverConnections.nodes;
 	const filtered = failOverNodes.filter((node) => {
@@ -1196,7 +1196,7 @@ export function removeRestoredNodeFromFailoverEntry(
 			: undefined;
 		// The registry knows a proxy's owner; node.worker names its latest placement only.
 		if (proxied) {
-			retireProxiedSubscription(proxied, liveWorkers, unsubscribe);
+			retireProxiedSubscription(proxied, liveWorkers ?? replicationWorkers(), unsubscribe);
 			return false;
 		}
 		const request = { type: 'unsubscribe-from-node', database, url: failOverConnections.url, nodes: [node] };
@@ -2167,19 +2167,20 @@ export async function startOnMainThread(options) {
 				const relayed = relayedProxiedSubscriptions(connection.database, failOverConnections.url);
 				for (const node of failOverNodes) connectToNextWorker(node, connection.database);
 				// Each proxy the down relay held moves to the restored peer before it is retired, so no origin is dropped.
-				passRelayedOnward(relayed, {
-					relayFor: () => mainWorkerEntry,
-					place: connectToNextWorker,
-					skip: ({ node }) => node.url === restoredNode.url,
-					retireWithoutRelay: false,
-					liveWorkers: replicationWorkers(),
-				});
+				if (relayed.length > 0)
+					passRelayedOnward(relayed, {
+						relayFor: () => mainWorkerEntry,
+						place: connectToNextWorker,
+						skip: ({ node }) => node.url === restoredNode.url,
+						retireWithoutRelay: false,
+						liveWorkers: replicationWorkers(),
+					});
 			} else {
 				// remove the restored node from any other connections list of node
 				removeRestoredNodeFromFailoverEntry(failOverConnections, restoredNode, connection.database);
 			}
 		}
-		if (!isProxiedReport(connection))
+		if (proxiedSubscriptions.size > 0 && !isProxiedReport(connection))
 			retireProxiedSubscriptions(
 				(subscription) =>
 					subscription.database === connection.database &&
