@@ -237,6 +237,38 @@ describe('@table settings re-assert on existing tables', () => {
 		assert.strictEqual(await acceptsUndeclaredProperty(Tbl, 2), true);
 	});
 
+	it('keeps sealed on sealed: null, and rejects a sealed value that is not a boolean', async function () {
+		await loadGQLSchema(`
+		type NoPkSealNull @table(database: "settings_reassert", sealed: true) {
+			value: String
+		}`);
+		const Tbl = databases.settings_reassert.NoPkSealNull;
+		await loadGQLSchema(`
+		type NoPkSealNull @table(database: "settings_reassert", sealed: null) {
+			value: String
+		}`);
+		await commitCatalog(Tbl);
+		assert.strictEqual(primaryDescriptor(Tbl).sealed, true);
+		assert.strictEqual(await acceptsUndeclaredProperty(Tbl, 1), false);
+
+		for (const value of ['"True"', '1']) {
+			await assert.rejects(
+				loadGQLSchema(`
+				type NoPkSealNull @table(database: "settings_reassert", sealed: ${value}) {
+					value: String
+				}`),
+				(error) => error.statusCode === 400 && /must be true or false/.test(error.message)
+			);
+		}
+		assert.strictEqual(await acceptsUndeclaredProperty(Tbl, 2), false);
+
+		await loadGQLSchema(`
+		type NoPkSealNullAfterSealed @sealed @table(database: "settings_reassert", sealed: null) {
+			value: String
+		}`);
+		assert.strictEqual(await acceptsUndeclaredProperty(databases.settings_reassert.NoPkSealNullAfterSealed, 1), false);
+	});
+
 	it('keeps sealed when a re-declaration drops @sealed', async function () {
 		await loadGQLSchema(`
 		type NoPkSealKept @table(database: "settings_reassert") @sealed {
