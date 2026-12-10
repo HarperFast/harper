@@ -272,7 +272,8 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 
 // A thread slow to answer must not stall a health probe once a result is cached.
 function currentLoadFailures(): string | undefined | Promise<string | undefined> {
-	if (!loadFailures) return refreshLoadFailures().then(({ message }) => message);
+	// A result no complete collection has confirmed is not served: the read waits, as the first one does.
+	if (!loadFailures || !Number.isFinite(loadFailures.at)) return refreshLoadFailures().then(({ message }) => message);
 	if (!loadFailuresRefresh && performance.now() - loadFailures.at > LOAD_FAILURES_TTL_MS)
 		refreshLoadFailures().catch((error) => statusLogger.warn?.('Could not refresh component load failures', error));
 	return loadFailures.message;

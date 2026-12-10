@@ -207,17 +207,27 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual((await availability())?.status, 'Available');
 		});
 
-		it('refreshes on the next read after a first collection some thread did not answer', async () => {
+		it('waits for a collection on the next read after a first collection some thread did not answer', async () => {
 			complete = false;
 			assert.strictEqual((await freshAvailability())?.status, 'Available');
 			assert.strictEqual(collections, 1);
 
 			complete = true;
 			threadStatuses = [['app.jsResource@worker-1', entry('error', { loadFailed: true })]];
-			assert.strictEqual((await availability())?.status, 'Available', 'served while refreshing');
+			assert.strictEqual((await availability())?.status, 'Unavailable', 'not the partial result');
 			assert.strictEqual(collections, 2);
-			await delay(0);
-			assert.strictEqual((await availability())?.status, 'Unavailable');
+		});
+
+		it('keeps waiting while no collection has been complete, then serves the cached result', async () => {
+			complete = false;
+			await freshAvailability();
+			await availability();
+			assert.strictEqual(collections, 2, 'each read collects again');
+
+			complete = true;
+			await availability();
+			await availability();
+			assert.strictEqual(collections, 3, 'cached once a collection was complete');
 		});
 
 		it('a summary during a refresh joins it rather than collecting again', async () => {
