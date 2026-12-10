@@ -193,7 +193,7 @@ describe('closing a connection inside its own callback', () => {
 		// A size line ends in CRLF, after the size or after an extension.
 		assert.match(await exchange(port, [request('4\nabcd\r\n0\r\n\r\n') + routedRequest]), /^HTTP\/1.1 400 /);
 		assert.match(await exchange(port, [request('4;a=b\nabcd\r\n0\r\n\r\n') + routedRequest]), /^HTTP\/1.1 400 /);
-		// Fourteen hex digits fill the size bits, which then had no room for the CRLF.
+		// Fourteen hex digits fill the size bits, leaving no room for the two bytes of the CRLF.
 		assert.match(await exchange(port, [request('ffffffffffffff\r\nab') + routedRequest]), /^HTTP\/1.1 400 /);
 		assert.strictEqual(routed, 0);
 		await stillServes();
@@ -307,7 +307,7 @@ describe('closing a connection inside its own callback', () => {
 		assert.strictEqual(opened['/late-upgrade'], 1);
 	});
 
-	it('reads no upload while paused, even after a short write', async () => {
+	it('reads no upload while paused, even after a short write, and reads it once resumed', async () => {
 		const client = connect(port, '127.0.0.1');
 		client.pause();
 		client.on('error', () => {});
@@ -317,6 +317,8 @@ describe('closing a connection inside its own callback', () => {
 		client.write('abcd');
 		await new Promise((resolve) => setTimeout(resolve, 100));
 		assert.strictEqual(seen.uploadBytes ?? 0, 0);
+		// Pausing again before the write drains must keep what the first pause saved.
+		pausedUpload!.pause();
 		pausedUpload!.resume();
 		await waitFor(() => seen.uploadBytes === 4);
 		client.destroy();
