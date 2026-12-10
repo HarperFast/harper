@@ -8930,22 +8930,23 @@ export function makeTable(options): TableResourceClass {
 					(scanTarget as any).checkPermission = false;
 				}
 				let conditions = (target as any).conditions;
+				let iterated = false;
+				if (conditions) iterated = conditions.length === undefined && typeof conditions[Symbol.iterator] === 'function';
 				// a RequestTarget's own entries are its query string, not conditions
-				const entries =
-					!conditions && !(target instanceof URLSearchParams) && typeof (target as any)[Symbol.iterator] === 'function';
-				if (entries) conditions = target;
-				// read as searchConditions reads them: an iterator, a generator or a Set yields its conditions once
-				const iterated =
-					(entries ? !Array.isArray(target) : conditions?.length === undefined) &&
-					typeof conditions?.[Symbol.iterator] === 'function';
-				if (iterated) {
-					conditions = Array.from(conditions);
-					// an empty one, such as an iterator already read, must not read as no conditions
-					if (conditions.length === 0)
-						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
+				else if (!(target instanceof URLSearchParams) && typeof (target as any)[Symbol.iterator] === 'function') {
+					conditions = target;
+					iterated = !Array.isArray(target);
 				}
-				// the scan reads them again, and the false-mode copy has neither the target's entries nor inherited conditions
-				if (iterated || (scanTarget !== target && conditions)) (scanTarget as any).conditions = conditions;
+				if (iterated) {
+					const listed = Array.from(conditions);
+					// an empty one, such as an iterator already read, must not read as no conditions
+					if (listed.length === 0)
+						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
+					// that read spends an iterator, so the scan gets the list; a Set it reads again
+					if (typeof conditions.next === 'function') (scanTarget as any).conditions = conditions = listed;
+				}
+				// the false-mode copy has neither the target's entries nor inherited conditions
+				if (scanTarget !== target && conditions) (scanTarget as any).conditions = conditions;
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;

@@ -280,6 +280,17 @@ describe('Resource-API delete caller shapes', function () {
 				assert.deepStrictEqual(await liveIds(), [1, 2]);
 			});
 
+			it('a query reused with its Set of conditions changed deletes by the current conditions', async () => {
+				const conditions = new Set([{ attribute: 'name', value: 'b' }]);
+				const target = { conditions };
+				assert.strictEqual(await Shapes.delete(target), true);
+				assert.deepStrictEqual(await liveIds(), [1, 3]);
+				conditions.clear();
+				conditions.add({ attribute: 'name', value: 'c' });
+				assert.strictEqual(await Shapes.delete(target), true);
+				assert.deepStrictEqual(await liveIds(), [1]);
+			});
+
 			it('a permission-checked delete by a generator that yields a condition deletes only the matching records', async () => {
 				class Gated extends Shapes {
 					static loadAsInstance = false;
