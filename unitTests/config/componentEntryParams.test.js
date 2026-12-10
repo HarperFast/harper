@@ -121,6 +121,25 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.deepStrictEqual(config.http_exporter, { port: 9970 });
 		});
 
+		it('never nests a port under the models settings or into a root list', () => {
+			const templatePath = path.join(rootPath, 'template.yaml');
+			fs.writeFileSync(
+				templatePath,
+				YAML.stringify({ models: { generative: { host: 'x' } }, seqapp: [{ port: 9000 }] })
+			);
+
+			const staged = stageInstallConfig(
+				{ rootpath: rootPath, models_generative_port: 9001, seqapp_0_port: 9002 },
+				templatePath
+			);
+
+			const config = staged.configDoc.toJSON();
+			assert.deepStrictEqual(config.models, { generative: { host: 'x' } });
+			assert.deepStrictEqual(config.models_generative, { port: 9001 });
+			assert.deepStrictEqual(config.seqapp, [{ port: 9000 }]);
+			assert.deepStrictEqual(config.seqapp_0, { port: 9002 });
+		});
+
 		it('still nests registered params that end in _port', () => {
 			const written = writeFlattened({ http: { port: 9931 }, operationsApi: { network: { port: 9935 } } });
 

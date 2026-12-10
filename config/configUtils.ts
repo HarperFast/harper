@@ -1333,8 +1333,11 @@ function configParamPath(configParam: string, configDoc: _YAML.Document, args: o
 
 /** A map carrying `package` is a component entry an older `_` split nested (`prometheus.exporter`), not settings. */
 function isComponentSettingsMap(configDoc: _YAML.Document, component: string, nestedKeys: string[]): boolean {
-	for (let depth = 1; depth <= nestedKeys.length; depth++) {
-		const node = configDoc.getIn([component, ...nestedKeys.slice(0, depth)], true);
+	if (SET_CONFIGURATION_ONLY_PARAMS.has(component)) return false;
+	let node = configDoc.get(component, true);
+	if (!YAML.isMap(node)) return false;
+	for (const key of nestedKeys) {
+		node = node.get(key, true);
 		if (!YAML.isMap(node) || node.has('package')) return false;
 	}
 	return true;
