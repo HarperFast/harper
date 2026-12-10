@@ -21,6 +21,7 @@ import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed, nearestEx
 import {
 	acquireRestoreLock,
 	databaseDropMarkerPresent,
+	incompleteDropRefusal,
 	releaseRestoreLock,
 	restoreMarkerPresent,
 	restoreSourceId,
@@ -136,10 +137,9 @@ async function assertRoomForPreRestoreBackup(databaseName: string, databaseDir: 
 
 function claimTarget(databaseName: string, databaseDir: string): RestoreLock {
 	const lock = acquireRestoreLockFor(databaseName, databaseDir);
-	// as claimRestore refuses: a drop that has begun owns the directory until it finishes
 	if (databaseDropMarkerPresent(databaseDir)) {
 		releaseRestoreLock(lock);
-		throw new ClientError(`Database '${databaseName}' has an incomplete drop; retry drop_database first`, 409);
+		throw incompleteDropRefusal(databaseName);
 	}
 	return lock;
 }

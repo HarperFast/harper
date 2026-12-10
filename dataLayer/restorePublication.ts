@@ -17,7 +17,7 @@ import logger from '../utility/logging/harper_logger.ts';
 import { databaseRoots, resetDatabases } from '../resources/databases.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
-import { pinBackup, unpinBackup, readBackupPins } from './backupRepository.ts';
+import { pinBackup, readBackupPin, unpinBackup, type BackupPin } from './backupRepository.ts';
 import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed } from './blobBackup.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import {
@@ -166,18 +166,42 @@ export async function removeReceiptStaging(receipt: RestoreReceipt): Promise<voi
 }
 
 export function releaseReceiptPins(receipt: RestoreReceipt): void {
+	const retire = (pinId: string) => {
+		try {
+			unpinBackup(receipt.backup_dir, pinId);
+		} catch (error) {
+			logger.error(`Could not release backup pin ${pinId} of the restore of '${receipt.database}'`, error);
+		}
+	};
 	const sourcePinId = receipt.source_pin_id;
+	// Only a pin this receipt's backup holds: another restore of the same target pins the same id.
+	if (sourcePinId && readBackupPin(receipt.backup_dir, sourcePinId)?.backup_id === receipt.backup_id)
+		retire(sourcePinId);
 	// immutable_source pins nothing of its own, but still retires what the attempts it took over pinned
-	if (!sourcePinId && !receipt.superseded_pin_ids?.length && !receipt.pre_restore_pin_id) return;
-	try {
-		// Only a pin this receipt's backup holds: another restore of the same target pins the same id.
-		const pin = sourcePinId && readBackupPins(receipt.backup_dir).find((candidate) => candidate.pin_id === sourcePinId);
-		if (pin && pin.backup_id === receipt.backup_id) unpinBackup(receipt.backup_dir, sourcePinId!);
-		for (const superseded of receipt.superseded_pin_ids ?? []) unpinBackup(receipt.backup_dir, superseded);
-		if (receipt.pre_restore_pin_id) unpinBackup(receipt.backup_dir, receipt.pre_restore_pin_id);
-	} catch (error) {
-		logger.error(`Could not release the source pin of the restore of '${receipt.database}'`, error);
+	for (const superseded of pinIdsOf(receipt.superseded_pin_ids)) retire(superseded);
+	if (receipt.pre_restore_pin_id) retire(receipt.pre_restore_pin_id);
+}
+
+/**
+ * The pins an earlier attempt on this target holds on `backupDir`, which a claim taking it over keeps
+ * until it commits. Only the earlier receipt's own ids are read, and only when it used this repository;
+ * the target's deterministic id stands in for a marker that predates receipts.
+ */
+export function inheritedPins(
+	backupDir: string,
+	databaseDir: string,
+	earlier: RestoreReceipt | undefined
+): BackupPin[] {
+	const ids = new Set([restorePinId(databaseDir)]);
+	if (earlier && resolve(earlier.backup_dir) === resolve(backupDir)) {
+		for (const id of [earlier.source_pin_id, earlier.pre_restore_pin_id, ...pinIdsOf(earlier.superseded_pin_ids)])
+			if (typeof id === 'string') ids.add(id);
 	}
+	return [...ids].map((id) => readBackupPin(backupDir, id)).filter((pin) => pin !== undefined);
+}
+
+function pinIdsOf(ids: unknown): string[] {
+	return Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : [];
 }
 
 export async function settleRestoreJob(receipt: RestoreReceipt, status: string, message?: string): Promise<void> {
@@ -390,18 +414,8 @@ async function claimStagedSource(request: PublishRestoreRequest): Promise<Claime
 			return;
 		}
 		const earlier = admitOverEarlierReceipt(databaseDir, targetDatabase, request.route);
-		const inherited = new Set(
-			[
-				restorePinId(databaseDir),
-				earlier?.source_pin_id,
-				earlier?.pre_restore_pin_id,
-				...(earlier?.superseded_pin_ids ?? []),
-			].filter(Boolean)
-		);
 		// retired once this attempt commits, marker or not: a terminal receipt left none and still holds pins
-		const supersededPinIds = readBackupPins(backupDir)
-			.filter((pin) => inherited.has(pin.pin_id))
-			.map((pin) => pin.pin_id);
+		const supersededPinIds = inheritedPins(backupDir, databaseDir, earlier).map((pin) => pin.pin_id);
 		receipt = writeRestoreReceipt(claimLock, {
 			...newRestoreReceipt({
 				route: request.route,
@@ -454,7 +468,12 @@ async function claimManagedSource(request: PublishRestoreRequest): Promise<Claim
 			const claimed = beginRestoreForDatabase(databaseDir, targetDatabase, backupDir, (preexisting, claimLock) => {
 				const earlier = admitOverEarlierReceipt(databaseDir, targetDatabase, request.route);
 				assertTargetClaimable(
-					{ databaseDir, databaseName: targetDatabase, inPlace: request.inPlace },
+					{
+						databaseDir,
+						databaseName: targetDatabase,
+						inPlace: request.inPlace,
+						blobRoots: selected.manifest.blobs ? request.blobRoots : [],
+					},
 					backupDir,
 					preexisting
 				);
@@ -477,17 +496,7 @@ async function claimManagedSource(request: PublishRestoreRequest): Promise<Claim
 				// An interrupted attempt's source stays pinned until this one proves its own: until then the
 				// earlier backup may be the blocked database's only usable recovery source. A pin on this
 				// attempt's own backup is reused; the rest are retired once this attempt commits.
-				const inherited = new Set(
-					[
-						restorePinId(databaseDir),
-						earlier?.source_pin_id,
-						earlier?.pre_restore_pin_id,
-						...(earlier?.superseded_pin_ids ?? []),
-					].filter(Boolean)
-				);
-				// immutable_source writes nothing in the repository, so it neither reuses nor retires a pin there;
-				// the earlier pins lapse on their own once nothing marks or records the target
-				const held = preexisting && pinId ? readBackupPins(backupDir).filter((pin) => inherited.has(pin.pin_id)) : [];
+				const held = preexisting || earlier ? inheritedPins(backupDir, databaseDir, earlier) : [];
 				const same = pinId ? held.find((pin) => pin.backup_id === selected.backupId) : undefined;
 				const supersededPinIds = held.filter((pin) => pin !== same).map((pin) => pin.pin_id);
 				if (pinId) {
