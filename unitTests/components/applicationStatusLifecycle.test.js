@@ -322,6 +322,11 @@ describe('application status across directory scans', function () {
 	});
 
 	it("keeps an application's failure that another application's skipped nested package shares a key with", async () => {
+		const devMode = process.env.DEV_MODE;
+		delete process.env.DEV_MODE;
+		after(() => {
+			if (devMode !== undefined) process.env.DEV_MODE = devMode;
+		});
 		await application('status-dot.eu', 'branchedDatabases: [data]\n');
 		await scan();
 		assert.equal(statusOf('status-dot.eu'), STATUS.ERROR, 'precondition');
@@ -355,7 +360,6 @@ describe('application status across directory scans', function () {
 
 		await fs.rm(shop, { recursive: true, force: true });
 		await scan();
-		await scan();
 
 		assert.equal(statusOf('status-over.eu'), STATUS.HEALTHY);
 	});
@@ -368,8 +372,18 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-under.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
 
 		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n');
-		await scan();
-		await scan();
+		// list the application whose status was written over first, so its own load comes before the retry that frees it
+		const fsSync = require('node:fs');
+		const readdirSync = fsSync.readdirSync;
+		fsSync.readdirSync = (dir, options) => {
+			const entries = readdirSync(dir, options);
+			return dir === componentsRoot ? entries.slice().reverse() : entries;
+		};
+		try {
+			await scan();
+		} finally {
+			fsSync.readdirSync = readdirSync;
+		}
 
 		assert.equal(statusOf('status-under.eu'), STATUS.HEALTHY);
 		assert.equal(statusOf('status-under'), STATUS.HEALTHY);
@@ -448,6 +462,32 @@ describe('application status on a thread that has run plugins', function () {
 		if (sharedLoader) require.cache[LOADER] = sharedLoader;
 		else delete require.cache[LOADER];
 		registry.reset();
+	});
+
+	it("leaves an application's status that it cannot reload here when a removed application had written it", async () => {
+		const root = configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT);
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedLoadsProbe = {};
+		const shop = path.join(root, 'status-served-shop');
+		const shopEu = path.join(root, 'status-served-shop.eu');
+		await fs.mkdir(path.join(shop, 'node_modules', 'eu'), { recursive: true });
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'eu:\n  package: eu\n');
+		await fs.writeFile(path.join(shop, 'node_modules', 'eu', 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+		try {
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			// added after `status-served-shop`'s nested `eu` already reported under its name
+			await fs.mkdir(shopEu, { recursive: true });
+			await fs.writeFile(path.join(shopEu, 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			assert.equal(registry.getStatus('status-served-shop.eu')?.status, STATUS.HEALTHY, 'precondition');
+
+			await fs.rm(shop, { recursive: true, force: true });
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+
+			assert.equal(registry.getStatus('status-served-shop.eu')?.status, STATUS.HEALTHY);
+		} finally {
+			await fs.rm(shop, { recursive: true, force: true });
+			await fs.rm(shopEu, { recursive: true, force: true });
+		}
 	});
 
 	it('does not load a failed application again when a later cycle passes non-worker resources', async () => {

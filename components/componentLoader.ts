@@ -191,21 +191,24 @@ function clearLoaderReports(appName: string): void {
 	const otherApplications = applicationsExtending(appName);
 	for (const [key, recorded] of reports ?? []) {
 		if (statusForComponent(key).get()?.lastChecked !== recorded) continue;
-		componentLifecycle.cleared(key);
-		// written over another application's own status (`shop`'s nested `eu` over the application `shop.eu`), which its
-		// cached load will not write again
+		// `shop`'s nested `eu` can write over the application `shop.eu`, whose cached load will not write it again
 		const owner = otherApplications
 			.filter((other) => key === other || key.startsWith(other + '.'))
 			.sort((a, b) => b.length - a.length)[0];
-		if (owner !== undefined) applicationsToReload.add(owner);
+		if (owner !== undefined && !reloadableHere(owner)) continue;
+		componentLifecycle.cleared(key);
+		if (owner !== undefined && (key === owner || loaderReports.get(owner)?.has(key))) applicationsToReload.add(owner);
 	}
 }
 
 // Application names can contain dots, so `shop.eu` is an application of its own, not part of `shop`.
 function applicationsExtending(appName: string): string[] {
-	return [...applicationsInLastScan, ...Object.keys(getConfigObj() ?? {})].filter((other) =>
-		other.startsWith(appName + '.')
-	);
+	const applications = new Set([...applicationsInLastScan, ...Object.keys(getConfigObj() ?? {})]);
+	return [...applications].filter((other) => other.startsWith(appName + '.'));
+}
+
+function reloadableHere(appName: string): boolean {
+	return !pluginsRunOnThisThread && !isRootConfigPackage(appName);
 }
 
 function forgetLoadedPaths(appName: string): void {
@@ -221,7 +224,7 @@ function forgetLoadedPaths(appName: string): void {
  * first load in place.
  */
 function retryIfFailed(appName: string): void {
-	if (pluginsRunOnThisThread || isRootConfigPackage(appName) || !applicationsToReload.has(appName)) return;
+	if (!reloadableHere(appName) || !applicationsToReload.has(appName)) return;
 	clearLoaderReports(appName);
 	forgetLoadedPaths(appName);
 }
@@ -233,7 +236,7 @@ function isRootConfigPackage(appName: string): boolean {
 
 function retireApplication(appName: string): void {
 	clearLoaderReports(appName);
-	if (!pluginsRunOnThisThread && !isRootConfigPackage(appName)) forgetLoadedPaths(appName);
+	if (reloadableHere(appName)) forgetLoadedPaths(appName);
 	componentLifecycle.retired(appName, applicationsExtending(appName));
 }
 
@@ -519,6 +522,16 @@ export async function loadComponentDirectories(
 		void serializeComponentLoad(appName, async () => {
 			if (!applicationsInLastScan.has(appName)) retireApplication(appName);
 		});
+	}
+	// Before any load, and until none is left: a retry can queue another application whose status it cleared, which must
+	// load in this same scan wherever the directory lists it.
+	const retried = new Set<string>();
+	for (let queued = [...applicationsToReload]; queued.length > 0;) {
+		for (const appName of queued) {
+			retried.add(appName);
+			if (applicationsInLastScan.has(appName)) retryIfFailed(appName);
+		}
+		queued = [...applicationsToReload].filter((appName) => !retried.has(appName));
 	}
 	const deferComponentLoad = (appName: string) => {
 		// It may load once its preparation settles, after this thread has reported what it loaded, and under whatever
