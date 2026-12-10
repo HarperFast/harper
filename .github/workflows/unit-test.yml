@@ -380,12 +380,7 @@ jobs:
           unitTests/resources/nativeFullTextIndexUpgradeCrash.test.js
           --forbid-pending --fail-zero
 
-  # The one required check for this workflow: branch protection names this job rather than the
-  # legs, so legs can be added or renamed without touching the ruleset. `always()` rather than
-  # `!cancelled()`, because a skipped required check reads as passing. Every job above runs
-  # unconditionally, so `success` is the only passing result.
-  # Builds the uWS binding only when a run changes it (or on a schedule or dispatch), and refuses a pull
-  # request that changes what its packages ship under an already published version.
+  # Builds the uWS binding only when a run changes it, or on a schedule or dispatch (.github/DESIGN.md).
   uws-changes:
     name: uWS binding changes
     runs-on: ubuntu-latest
@@ -416,6 +411,11 @@ jobs:
     with:
       upload: ${{ github.event_name == 'workflow_dispatch' }}
 
+  # The one required check for this workflow: branch protection names this job rather than the
+  # legs, so legs can be added or renamed without touching the ruleset. `always()` rather than
+  # `!cancelled()`, because a skipped required check reads as passing. Every job above but `uws` runs
+  # unconditionally, so `success` is the only passing result, and `uws` may skip only when
+  # `uws-changes` passed and found nothing to build.
   unit-test-result:
     name: Unit Test
     if: always()
@@ -428,7 +428,6 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
           UWS_BUILD: ${{ needs.uws-changes.outputs.build }}
           UWS_RESULT: ${{ needs.uws.result }}
-        # The uWS build may be skipped, and only when uws-changes passed and found nothing to build.
         run: |
           echo "$RESULTS"
           excused=

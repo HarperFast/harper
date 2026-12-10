@@ -99,11 +99,18 @@ jobs:
             name=$(tar -xzOf "$archive" package/package.json | jq -r .name)
             version=$(tar -xzOf "$archive" package/package.json | jq -r .version)
             [ "$version" = "$VERSION" ] || { echo "::error::$archive is $name@$version, not $VERSION"; exit 1; }
-            if [ "$name" = @harperfast/uws ]; then echo "$name $archive" > facade.txt; else echo "$name $archive" >> platforms.txt; fi
+            if [ "$name" = @harperfast/uws ]; then echo "$name $archive" >> facade.txt; else echo "$name $archive" >> platforms.txt; fi
             count=$((count + 1))
           done
-          if [ "$count" -ne 8 ] || [ ! -s facade.txt ]; then
+          if [ "$count" -ne 8 ] || [ "$(wc -l < facade.txt)" -ne 1 ]; then
             echo "::error::expected 7 platform archives and the facade, found $count"
+            exit 1
+          fi
+          read -r _ facade < facade.txt
+          pinned=$(tar -xzOf "$facade" package/package.json |
+            jq -r --arg version "$VERSION" '.optionalDependencies | to_entries[] | select(.value == $version) | .key' | sort)
+          if [ "$pinned" != "$(cut -d' ' -f1 platforms.txt | sort)" ]; then
+            echo "::error::the platform archives are not the seven packages the facade pins at $VERSION: $pinned"
             exit 1
           fi
           cat platforms.txt facade.txt
@@ -138,6 +145,16 @@ jobs:
         run: |
           read -r name archive < facade.txt
           .github/scripts/release-npm.sh publish "$name" "$VERSION" "$archive"
+
+      # The verify legs install it from the registry the moment this job ends.
+      - name: Wait for the registry to serve the facade
+        timeout-minutes: 15
+        run: |
+          while read -r name archive; do
+            integrity=sha512-$(openssl dgst -sha512 -binary "$archive" | base64 -w0)
+            until [ "$(npm view "$name@$VERSION" dist.integrity 2> /dev/null)" = "$integrity" ]; do sleep 10; done
+            echo "the registry serves $name@$VERSION"
+          done < facade.txt
 
   verify:
     name: Install from the registry

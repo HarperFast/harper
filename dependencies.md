@@ -78,10 +78,10 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 
 ## uWebSockets and uSockets (vendored in `native/uws/deps`), node-gyp (devDependency)
 
-- Need for usage: `native/uws` builds `@harperfast/uws`, a Node-API binding over the uWebSockets C++ server, to replace the uWebSockets.js binary. uWebSockets and the uSockets commit it pins are copied in as plain files, only the sources `binding.gyp` compiles plus both licenses; `native/uws/deps/VERSION` names both commits and `native/uws/scripts/updateUWebSockets.sh` reproduces the tree from a release tag. node-gyp 13.1.0, already in the lock through `re2`, builds it.
+- Need for usage: `native/uws` builds `@harperfast/uws`, a Node-API binding over the uWebSockets C++ server, to replace the uWebSockets.js binary. uWebSockets and the uSockets commit it pins are copied in as plain files, only their `src` directories and both licenses; `native/uws/deps/VERSION` names both commits and `native/uws/scripts/updateUWebSockets.sh` reproduces the tree from a release tag. node-gyp 13.1.0, already in the lock through `re2`, builds it.
 - Size/memory cost: ~750 KB of C and C++ source in the repository, none of it in harper's npm package (`build-tools/check-harper-pack.mts` forbids `native/`). Each published platform package is 0.1–0.6 MB.
 - Security: The same library uWebSockets.js wraps, built without TLS (`LIBUS_NO_SSL`).
-- Binary compilation: Only in CI (`.github/workflows/uws-build.yml`), published as seven `@harperfast/uws-<platform>` packages; nothing compiles on install.
+- Binary compilation: Only in CI (`.github/workflows/uws-build.yml`), published as seven `@harperfast/uws-<platform>` packages (macOS arm64 and x64, Linux arm64 and x64 on glibc 2.31+ and on musl, Windows x64; no Windows arm64); nothing compiles on install.
 - Eventual removal: Not planned; it replaces uWebSockets.js.
 
 ## ws

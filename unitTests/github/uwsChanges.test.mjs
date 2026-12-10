@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 
@@ -38,8 +38,9 @@ describe('uws-changes.sh', function () {
 		git('add', '.');
 		git('commit', '-qm', 'change');
 	}
-	// `published` at a commit: npm prints the version and that gitHead; `unpublished`: the package lacks the
-	// version; `absent`: E404, no such package; `broken`: another registry error.
+	// `published` at a commit: npm prints the version and that gitHead; `platform-only`: the same, but the
+	// facade lacks the version; `unpublished`: the package lacks the version; `absent`: E404, no such
+	// package; `broken`: another registry error.
 	function registry(state, gitHead = '') {
 		const bin = join(dir, 'bin');
 		mkdirSync(bin, { recursive: true });
@@ -48,6 +49,9 @@ describe('uws-changes.sh', function () {
 			npm,
 			`#!/bin/sh
 case "${state} $*" in
+	platform-only*@harperfast/uws@*) ;;
+	platform-only*gitHead) echo '${gitHead}' ;;
+	platform-only*) echo '"0.1.0"' ;;
 	published*gitHead) echo '${gitHead}' ;;
 	published*) echo '"0.1.0"' ;;
 	unpublished*) ;;
@@ -100,6 +104,19 @@ esac
 			result.stderr,
 			/@harperfast\/uws@0\.1\.0 is published, built from [0-9a-f]{40}.*native\/uws\/src\/index\.ts/
 		);
+	});
+
+	it('refuses that change when a publish left only platform packages at the version', () => {
+		pullRequest({ 'native/uws/src/index.ts': 'changed\n' });
+		const result = run('pull_request', 'platform-only');
+		assert.strictEqual(result.status, 1);
+		assert.match(result.stderr, /@harperfast\/uws-darwin-arm64@0\.1\.0 is published, built from/);
+	});
+
+	it('names every package publishing writes', async () => {
+		const { TARGETS } = await import('../../native/uws/scripts/targets.mts');
+		const listed = /^packages=\(([^)]*)\)/m.exec(readFileSync(SCRIPT, 'utf8'))[1].split(/\s+/).filter(Boolean);
+		assert.deepStrictEqual(listed, ['uws', ...TARGETS.map((target) => `uws-${target}`)]);
 	});
 
 	it('accepts the change a published version was built from', () => {

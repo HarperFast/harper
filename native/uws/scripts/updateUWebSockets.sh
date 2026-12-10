@@ -1,6 +1,6 @@
 #!/bin/sh
 # Replaces deps/ with a uWebSockets release tag and the uSockets commit that tag pins, keeping only
-# the sources binding.gyp compiles and both licenses, and records both commits in deps/VERSION.
+# their src directories and both licenses, and records both commits in deps/VERSION.
 # Rerunning it at the recorded tag reproduces deps/ exactly.
 #
 #   sh scripts/updateUWebSockets.sh v20.78.0

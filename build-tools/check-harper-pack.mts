@@ -51,7 +51,7 @@ if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
 	const files = packed ? packedFiles(packed) : packFiles(repo);
 	const found = forbiddenPackFiles(files);
 	if (found.length) {
-		console.error(`The harper package must not contain pro files:\n  ${found.join('\n  ')}`);
+		console.error(`The harper package must not contain pro/ or native/ files:\n  ${found.join('\n  ')}`);
 		process.exitCode = 1;
 	} else {
 		console.log(`harper package: ${files.length} files, none from pro/ or native/`);

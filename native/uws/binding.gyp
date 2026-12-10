@@ -55,8 +55,15 @@
 				[
 					'OS=="linux"',
 					{
-						# One binary per architecture and libc for every distribution: no shared libstdc++.
-						'ldflags': ['-static-libstdc++', '-static-libgcc', '-s'],
+						# One binary per architecture and libc for every distribution: no shared libstdc++. The
+						# binary exports only Node-API's entry points, or the process's own libstdc++ would bind
+						# in place of the static copy.
+						'ldflags': [
+							'-static-libstdc++',
+							'-static-libgcc',
+							'-Wl,--version-script=<(module_root_dir)/src/binding/exports.map',
+							'-s',
+						],
 					},
 				],
 				[

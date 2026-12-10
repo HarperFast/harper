@@ -487,7 +487,7 @@ uWS::App *appFromId(napi_env env, napi_value value, uint32_t &id) {
 }
 
 // Every response gets one before JavaScript runs: uWebSockets terminates the process when a handler
-// returns without responding or attaching an abort handler (HttpContext.h:215-222).
+// returns without responding or attaching an abort handler (HttpContext's request handler).
 void installAbortHandler(Res *res, uint32_t slot, uint32_t gen) {
 	res->onAborted([slot, gen]() {
 		if (slot >= S->res.size() || S->res[slot].gen != gen) return;
@@ -576,6 +576,12 @@ void refuse(Res *res) {
 	res->end({}, true);
 }
 
+// A handler that threw, or one never called, leaves nothing to finish its response, and uWebSockets
+// turns the socket's timeout off while a response is pending: close it, which runs its abort handler.
+void closeUnfinished(Res *res, uint32_t slot, uint32_t gen) {
+	if (S->res[slot].gen == gen) res->close();
+}
+
 void dispatchRequest(uint32_t routeId, int mode, bool includeAddress, Res *res, uWS::HttpRequest *req) {
 	napi_env env = S->env;
 	uint32_t gen;
@@ -591,17 +597,15 @@ void dispatchRequest(uint32_t routeId, int mode, bool includeAddress, Res *res, 
 	if (mode == MODE_COMPAT) {
 		napi_value argv[2] = {num(env, routeId), h};
 		S->currentReq = req;
-		callHook(H_REQUEST, 2, argv);
+		if (!callHook(H_REQUEST, 2, argv)) closeUnfinished(res, slot, gen);
 		S->currentReq = nullptr;
 	} else {
 		std::string_view query = req->getQuery();
 		napi_value addr = includeAddress ? copyBytes(env, res->getRemoteAddress()) : undef(env);
-		if (addr) {
-			napi_value argv[7] = {num(env, routeId), h, latin1(env, req->getCaseSensitiveMethod()), str(env, req->getUrl()),
-				query.data() ? str(env, query) : undef(env),
-				mode == MODE_BATCH_ARRAY ? headersArray(env, req) : headersBlock(env, req), addr};
-			callHook(H_REQUEST_BATCH, 7, argv);
-		}
+		napi_value argv[7] = {num(env, routeId), h, latin1(env, req->getCaseSensitiveMethod()), str(env, req->getUrl()),
+			query.data() ? str(env, query) : undef(env),
+			mode == MODE_BATCH_ARRAY ? headersArray(env, req) : headersBlock(env, req), addr};
+		if (!addr || !callHook(H_REQUEST_BATCH, 7, argv)) closeUnfinished(res, slot, gen);
 	}
 	napi_close_handle_scope(env, scope);
 }
@@ -757,7 +761,7 @@ napi_value AppWs(napi_env env, napi_callback_info info) {
 		napi_type_tag_object(env, token, &UPGRADE_CONTEXT_TAG);
 		napi_value argv[3] = {num(env, routeId), num(env, packHandle(slot, gen)), token};
 		S->currentReq = req;
-		callHook(H_WS_UPGRADE, 3, argv);
+		if (!callHook(H_WS_UPGRADE, 3, argv)) closeUnfinished(res, slot, gen);
 		S->currentReq = nullptr;
 		napi_close_handle_scope(env, scope);
 	};
