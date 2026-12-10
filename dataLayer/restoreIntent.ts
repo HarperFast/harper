@@ -423,7 +423,9 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 				const sourcePinId = staged ? undefined : `restore-intent-${planned.operation_id}`;
 				// the displaced restore's source stays pinned until this one commits: until then it may be the
 				// blocked database's only usable recovery source
-				const superseded = inheritedPins(backupDir, databaseDir, displaced).map((pin) => pin.pin_id);
+				const superseded = inheritedPins(backupDir, databaseDir, displaced)
+					.map((pin) => pin.pin_id)
+					.filter((pinId) => pinId !== rollbackCopy?.pre_restore_pin_id);
 				if (sourcePinId) {
 					pinBackup(
 						backupDir,

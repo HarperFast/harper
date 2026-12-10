@@ -1,7 +1,8 @@
 'use strict';
 
 const assert = require('node:assert');
-const { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+const { execFileSync } = require('node:child_process');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -11,6 +12,7 @@ const {
 	backupPinsDir,
 	managementLockPath,
 	pinBackup,
+	readBackupPin,
 	readBackupPins,
 	unpinBackup,
 	withBackupRepositoryLock,
@@ -161,6 +163,40 @@ describe('backupRepository', function () {
 		it('is a no-op to unpin something that was never pinned', function () {
 			unpinBackup(backupDir, 'never-pinned');
 			assert.deepStrictEqual(readBackupPins(backupDir), []);
+		});
+
+		describe('readBackupPin', function () {
+			it('reads one pin by id, and nothing for an id that is absent or malformed', function () {
+				pinBackup(backupDir, 'restore-abc', 7, 'restore');
+				assert.deepStrictEqual(
+					[readBackupPin(backupDir, 'restore-abc')?.backup_id, readBackupPin(backupDir, 'restore-xyz')],
+					[7, undefined]
+				);
+				assert.strictEqual(readBackupPin(backupDir, undefined), undefined);
+				assert.strictEqual(readBackupPin(backupDir, '../restore-abc'), undefined);
+			});
+
+			it('fails closed on a pin file it cannot parse, as the listing does', function () {
+				mkdirSync(backupPinsDir(backupDir), { recursive: true });
+				writeFileSync(join(backupPinsDir(backupDir), 'torn.json'), '{"backup_id":');
+				assert.ok(Number.isNaN(readBackupPin(backupDir, 'torn').backup_id));
+			});
+
+			it('skips what the listing skips: a symlink or a FIFO at the pin name', function () {
+				if (process.platform === 'win32') this.skip();
+				pinBackup(backupDir, 'restore-abc', 7, 'restore');
+				const pins = backupPinsDir(backupDir);
+				symlinkSync(join(pins, 'restore-abc.json'), join(pins, 'linked.json'));
+				execFileSync('mkfifo', [join(pins, 'fifo.json')]);
+				assert.deepStrictEqual(
+					readBackupPins(backupDir).map((pin) => pin.pin_id),
+					['restore-abc']
+				);
+				assert.deepStrictEqual(
+					[readBackupPin(backupDir, 'linked'), readBackupPin(backupDir, 'fifo')],
+					[undefined, undefined]
+				);
+			});
 		});
 
 		it('fails closed on a pin file it cannot parse, blocking every id', function () {

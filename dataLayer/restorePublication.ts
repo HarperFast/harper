@@ -166,16 +166,18 @@ export async function removeReceiptStaging(receipt: RestoreReceipt): Promise<voi
 }
 
 export function releaseReceiptPins(receipt: RestoreReceipt): void {
-	const retire = (pinId: string) => {
+	const retire = (pinId: string, heldBy?: number) => {
 		try {
+			// Only a pin this receipt's backup holds: another restore of the same target pins the same id.
+			if (heldBy !== undefined && readBackupPin(receipt.backup_dir, pinId)?.backup_id !== heldBy) return;
 			unpinBackup(receipt.backup_dir, pinId);
 		} catch (error) {
 			logger.error(`Could not release backup pin ${pinId} of the restore of '${receipt.database}'`, error);
 		}
 	};
-	const sourcePinId = receipt.source_pin_id;
-	// Only a pin this receipt's backup holds: another restore of the same target pins the same id.
-	if (readBackupPin(receipt.backup_dir, sourcePinId)?.backup_id === receipt.backup_id) retire(sourcePinId);
+	if (typeof receipt.source_pin_id === 'string' && Number.isInteger(receipt.backup_id)) {
+		retire(receipt.source_pin_id, receipt.backup_id);
+	}
 	// immutable_source pins nothing of its own, but still retires what the attempts it took over pinned
 	for (const superseded of pinIdsOf(receipt.superseded_pin_ids)) retire(superseded);
 	if (typeof receipt.pre_restore_pin_id === 'string') retire(receipt.pre_restore_pin_id);

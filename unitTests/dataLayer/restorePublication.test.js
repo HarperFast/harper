@@ -538,7 +538,7 @@ describeUnlessLmdb('restore publication', function () {
 	}
 
 	describe('claim admission', function () {
-		/** The child fails once the marker is published, so the target is left blocked as an interrupted purge leaves it. */
+		/** Stands in for a restore that dies once the marker is published: the target is left blocked, its files untouched. */
 		async function dieAfterMarking(restore) {
 			const died = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async (command, args, options) => {
 				options.beforeDestruction();
@@ -704,6 +704,18 @@ describeUnlessLmdb('restore publication', function () {
 			} finally {
 				rmSync(pinFile('stuck'), { recursive: true, force: true });
 			}
+		});
+
+		it('retires no source pin for a receipt that names none, such as an archive restore', async function () {
+			const fixture = await seededDatabase();
+			await withBackupRepositoryLock(fixture.backupDir, fixture.name, async () => {
+				pinBackup(fixture.backupDir, 'undefined', fixture.backupId, 'test', fixture.dir);
+			});
+			releaseReceiptPins({ database: fixture.name, backup_dir: fixture.backupDir, staging_dir: fixture.dir });
+			assert.deepStrictEqual(
+				pinsOf(fixture).map((pin) => pin.pin_id),
+				['undefined']
+			);
 		});
 
 		describe('into a target_database another repository left marked', function () {

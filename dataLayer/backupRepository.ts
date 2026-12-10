@@ -1,6 +1,16 @@
 'use strict';
 
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import {
+	accessSync,
+	closeSync,
+	constants,
+	existsSync,
+	fstatSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileLockRelease, tryFileLock } from '@harperfast/rocksdb-js';
@@ -183,21 +193,28 @@ export function readBackupPins(backupDir: string): BackupPin[] {
 
 export function readBackupPin(backupDir: string, pinId: unknown): BackupPin | undefined {
 	if (typeof pinId !== 'string' || !PIN_ID_PATTERN.test(pinId)) return undefined;
-	const path = pinPath(backupDir, pinId);
+	let fd: number;
 	try {
-		// as the listing skips them: reading a FIFO would block
-		if (!lstatSync(path).isFile())
-			return { pin_id: pinId, backup_id: Number.NaN, reason: 'unreadable pin', created_at: 0 };
+		// as the listing skips anything but a regular file: no-follow, and nonblocking since reading a FIFO would block
+		fd = openSync(
+			pinPath(backupDir, pinId),
+			constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0)
+		);
 	} catch (error: any) {
-		if (error?.code === 'ENOENT') return undefined;
+		if (error?.code === 'ENOENT' || error?.code === 'ELOOP') return undefined;
+		return unreadablePin(pinId);
 	}
-	return readPinFile(path, pinId);
+	try {
+		return fstatSync(fd).isFile() ? readPinFile(fd, pinId) : undefined;
+	} finally {
+		closeSync(fd);
+	}
 }
 
-function readPinFile(path: string, pinId: string): BackupPin | undefined {
+function readPinFile(file: string | number, pinId: string): BackupPin | undefined {
 	let parsed: any;
 	try {
-		parsed = JSON.parse(readFileSync(path, 'utf8'));
+		parsed = JSON.parse(readFileSync(file, 'utf8'));
 		if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
 			throw new Error('pin file is not an object');
 		}
@@ -211,7 +228,7 @@ function readPinFile(path: string, pinId: string): BackupPin | undefined {
 		// something claimed a backup: fail closed against every id, because a torn pin file must not
 		// become permission to delete whatever it was protecting.
 		if (error?.code === 'ENOENT') return undefined;
-		return { pin_id: pinId, backup_id: Number.NaN, reason: 'unreadable pin', created_at: 0 };
+		return unreadablePin(pinId);
 	}
 	return {
 		pin_id: pinId,
@@ -220,6 +237,10 @@ function readPinFile(path: string, pinId: string): BackupPin | undefined {
 		created_at: parsed.created_at ?? 0,
 		database_path: typeof parsed.database_path === 'string' ? parsed.database_path : undefined,
 	};
+}
+
+function unreadablePin(pinId: string): BackupPin {
+	return { pin_id: pinId, backup_id: Number.NaN, reason: 'unreadable pin', created_at: 0 };
 }
 
 /**
