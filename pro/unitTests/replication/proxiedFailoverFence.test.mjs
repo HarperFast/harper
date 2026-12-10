@@ -1,8 +1,3 @@
-/**
- * A REPLICATION_FAILOVER subscription proxied through another peer reports on that peer's entry, so it is
- * fenced by its own assignment from the proxied registry, and the reconcile re-places one whose worker exited
- * or stopped yielding (harper#5189).
- */
 import assert from 'node:assert';
 import {
 	findStrandedProxiedSubscriptions,
@@ -10,9 +5,11 @@ import {
 	isRetiredSessionReport,
 	proxiedSubscriptionKey,
 	proxiedSubscriptions,
+	relayedProxiedSubscriptions,
 	removeRestoredNodeFromFailoverEntry,
 	retireProxiedSubscription,
 	retireProxiedSubscriptions,
+	withRelayedNodes,
 } from '#src/pro/replication/subscriptionManager';
 
 const peerUrl = 'wss://peer:9933';
@@ -149,5 +146,33 @@ describe('proxied subscription retirement', () => {
 		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), record(undefined));
 		removeRestoredNodeFromFailoverEntry({ url: peerUrl, nodes: [{ name: 'peer' }, node] }, node, database, () => {});
 		assert.strictEqual(proxiedSubscriptions.size, 0);
+	});
+});
+
+describe('nodes relayed through a peer', () => {
+	const database = 'data';
+	const relayedRecord = (url, nodeName) => ({
+		database,
+		url,
+		node: { name: nodeName, url: `wss://${nodeName}:9933` },
+		connectingNode: {},
+		worker: undefined,
+		assignment: 1,
+	});
+	afterEach(() => proxiedSubscriptions.clear());
+
+	it('come from the registry, by database and relay', () => {
+		const viaPeer = relayedRecord(peerUrl, 'a');
+		proxiedSubscriptions.set('1', viaPeer);
+		proxiedSubscriptions.set('2', relayedRecord(failedUrl, 'b'));
+		proxiedSubscriptions.set('3', { ...relayedRecord(peerUrl, 'c'), database: 'other' });
+		assert.deepStrictEqual(relayedProxiedSubscriptions(database, peerUrl), [viaPeer]);
+	});
+	it('fill in what the relay’s reset list lost, without duplicating what it kept', () => {
+		const peer = { name: 'peer' };
+		const kept = { name: 'a' };
+		const lost = relayedRecord(peerUrl, 'b');
+		const merged = withRelayedNodes([peer, kept], [relayedRecord(peerUrl, 'a'), lost]);
+		assert.deepStrictEqual(merged, [peer, kept, lost.node]);
 	});
 });

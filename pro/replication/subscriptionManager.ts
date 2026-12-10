@@ -367,8 +367,33 @@ export function retireProxiedSubscriptions(matches: (subscription: ProxiedSubscr
 	if (proxiedSubscriptions.size === 0) return;
 	const liveWorkers = replicationWorkers();
 	for (const subscription of proxiedSubscriptions.values()) {
-		if (matches(subscription)) retireProxiedSubscription(subscription, liveWorkers);
+		if (!matches(subscription)) continue;
+		try {
+			retireProxiedSubscription(subscription, liveWorkers);
+		} catch (error) {
+			logger.warn(
+				'Error retiring a proxied failover subscription',
+				subscription.database,
+				subscription.node.name,
+				error
+			);
+		}
 	}
+}
+
+/** The proxied subscriptions relayed through `url` for `database`, which its entry's nodes list may have lost. */
+export function relayedProxiedSubscriptions(database: string, url: string): ProxiedSubscription[] {
+	const relayed: ProxiedSubscription[] = [];
+	for (const subscription of proxiedSubscriptions.values())
+		if (subscription.database === database && subscription.url === url) relayed.push(subscription);
+	return relayed;
+}
+
+/** `nodes` plus the relayed subscriptions' nodes it is missing, by name. */
+export function withRelayedNodes(nodes: any[], relayed: readonly ProxiedSubscription[]): any[] {
+	const merged = [...nodes];
+	for (const { node } of relayed) if (!merged.some((existing) => existing?.name === node.name)) merged.push(node);
+	return merged;
 }
 
 /** The proxied subscriptions whose worker is not in `pool`: exited, never placed, or stopped yielding. */
@@ -1964,7 +1989,11 @@ export async function startOnMainThread(options) {
 				const { nodes } = failoverWorkerEntry;
 				// record which node we are now redirecting to
 				let hasMovedNodes = false;
-				for (const node of existingWorkerEntry.nodes) {
+				// The relay's list loses a proxied node once that proxy connects, so the registry supplies the rest.
+				const relayed = isProxiedReport(connection)
+					? []
+					: relayedProxiedSubscriptions(connection.database, connection.url);
+				for (const node of withRelayedNodes(existingWorkerEntry.nodes, relayed)) {
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;
@@ -1976,11 +2005,7 @@ export async function startOnMainThread(options) {
 					connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
 					hasMovedNodes = true;
 				}
-				// What this peer relayed now goes through the next one; the registry cannot rely on the list just reset.
-				if (!isProxiedReport(connection))
-					retireProxiedSubscriptions(
-						(subscription) => subscription.database === connection.database && subscription.url === connection.url
-					);
+				retireProxiedSubscriptions((subscription) => relayed.includes(subscription));
 				existingWorkerEntry.nodes = [existingWorkerEntry.nodes[0]]; // only keep our own subscription
 				if (!hasMovedNodes) {
 					logger.info(`Disconnected node ${connection.name} has no nodes to fail over to ${nextNodeName}`);
@@ -2010,6 +2035,10 @@ export async function startOnMainThread(options) {
 			logger.info('Ignoring a connect reported by a retired owner of', connection.database, connection.url);
 			return;
 		}
+		if (connection.newSocket && isProxiedReport(connection))
+			logger.debug?.(
+				`Proxied failover subscription ${connection.database} ${connection.subscriptionUrl} via ${connection.url} connected on worker ${connection.threadId}`
+			);
 		mainWorkerEntry.connected = true;
 		if (connectReportAdvancesGeneration(mainWorkerEntry, connection))
 			advanceConnectGeneration(mainWorkerEntry, Date.now(), RECEIVE_STALL_THRESHOLD_MS);
@@ -2050,11 +2079,9 @@ export async function startOnMainThread(options) {
 				connection.url === restoredNode.url
 			) {
 				// if it is not connected and has extra nodes, grab them
-				retireProxiedSubscriptions(
-					(subscription) =>
-						subscription.database === connection.database && subscription.url === failOverConnections.url
-				);
-				for (const node of failOverNodes) connectToNextWorker(node, connection.database);
+				const relayed = relayedProxiedSubscriptions(connection.database, failOverConnections.url);
+				for (const node of withRelayedNodes(failOverNodes, relayed)) connectToNextWorker(node, connection.database);
+				retireProxiedSubscriptions((subscription) => relayed.includes(subscription));
 			} else {
 				// remove the restored node from any other connections list of node
 				removeRestoredNodeFromFailoverEntry(failOverConnections, restoredNode, connection.database);
@@ -2099,7 +2126,14 @@ export async function startOnMainThread(options) {
 				`Placed proxied failover subscription ${database}/${node.name} via ${connectingNode.name} on worker ${worker?.threadId}`
 			);
 		}
-		const target = dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode);
+		let target: ReturnType<typeof dispatchSubscriptionRequest>;
+		try {
+			target = dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode);
+		} catch (error) {
+			const key = proxied && proxiedSubscriptionKey(database, url, node.url);
+			if (proxied && proxiedSubscriptions.get(key) === proxied) proxiedSubscriptions.delete(key);
+			throw error;
+		}
 		if (proxied) proxied.onMain = target === 'main';
 		if (target === 'deferred')
 			logger.warn('No replication workers available to fail over', database, 'to node', connectingNode.name);
@@ -2122,7 +2156,7 @@ export async function startOnMainThread(options) {
 				retireProxiedSubscription(subscription, replicationWorkers());
 				continue;
 			}
-			subscription.relocateTimer = setTimeout(() => relocateProxiedSubscription(subscription), delay);
+			subscription.relocateTimer = setTimeout(() => relocateProxiedSubscription(subscription), delay).unref();
 			delay += RECONNECT_STAGGER_MS;
 			(scheduled ??= []).push(`${database}/${node.name} via ${connectingNode.name}`);
 		}

@@ -159,6 +159,17 @@ suite('Proxied failover subscription relocation (harper#5189)', { timeout: 450_0
 			}
 		);
 		assert.notStrictEqual(replacedOn, proxiedOn.threadId, 'the proxied subscription must move off the stalled worker');
+		await waitForCondition(
+			async () =>
+				new RegExp(`Proxied failover subscription ${DB} \\S+ via \\S+ connected on worker ${replacedOn}\\b`).test(
+					await readLog(subscriber)
+				),
+			{
+				timeoutMs: CONNECT_TIMEOUT_MS,
+				pollMs: POLL_MS,
+				description: 'the relocated proxied subscription to open its socket on the replacement worker',
+			}
+		);
 
 		// The resumed worker drains its retirement; B's own link must be unaffected.
 		const resumeDeadline = stallArmedAt + SELF_RESUME_MS + 3_000;
