@@ -408,6 +408,11 @@ export function recordProxiedPlacement(placement: ProxiedSubscription, liveWorke
 	else clearTimeout(previous.relocateTimer);
 }
 
+/** A relayed origin whose failover window has ended is not placed again; every hand-off retires it instead. */
+export function relayedOriginExpired({ node }: { node: { endTime?: number } }, now = Date.now()): boolean {
+	return (node.endTime ?? Infinity) < now;
+}
+
 /**
  * The relay a failover moves to: the first connected entry after `fromName` in the sorted node-name order every
  * node shares, in the same failover shard, that may relay the database. The normal (disconnect) failover and the
@@ -2085,7 +2090,8 @@ export async function startOnMainThread(options) {
 					const placed = passRelayedOnward(relayedProxiedSubscriptions(connection.database, connection.url), {
 						relayFor: () => failoverWorkerEntry,
 						place: connectToNextWorker,
-						skip: ({ node }) => nodes.some((n) => n.name === node.name) || node.endTime < Date.now(),
+						skip: (subscription) =>
+							nodes.some((n) => n.name === subscription.node.name) || relayedOriginExpired(subscription),
 						retireWithoutRelay: false,
 						liveWorkers: replicationWorkers(),
 					});
@@ -2245,6 +2251,9 @@ export async function startOnMainThread(options) {
 				logger.info(`Failing over ${database} for ${node.name} to ${relayNode.name}`);
 				connectToNextWorker(node, database, relayNode);
 			},
+			// Expired origins are retired, not placed, as the disconnect path does. One already on the chosen relay is
+			// placed again harmlessly: recordProxiedPlacement keeps a same-owner connection and retires another owner's.
+			skip: (subscription) => relayedOriginExpired(subscription),
 			retireWithoutRelay: true,
 			liveWorkers: replicationWorkers(),
 		});

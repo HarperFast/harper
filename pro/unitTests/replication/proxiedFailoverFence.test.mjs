@@ -12,6 +12,7 @@ import {
 	chooseFailoverRelay,
 	passRelayedOnward,
 	recordProxiedPlacement,
+	relayedOriginExpired,
 } from '#src/pro/replication/subscriptionManager';
 
 const peerUrl = 'wss://peer:9933';
@@ -313,6 +314,28 @@ describe('handing relayed proxies on', () => {
 			liveWorkers: [],
 		});
 		assert.strictEqual(proxiedSubscriptions.size, 0);
+	});
+	it('treats an origin past its failover endTime as expired, and one without an endTime as live', () => {
+		assert.strictEqual(relayedOriginExpired({ node: { endTime: 1_000 } }, 2_000), true);
+		assert.strictEqual(relayedOriginExpired({ node: { endTime: 3_000 } }, 2_000), false);
+		assert.strictEqual(relayedOriginExpired({ node: {} }, 2_000), false);
+	});
+	it('retires an expired relayed origin on a removed relay without placing it', () => {
+		const owner = recordingWorker();
+		const expired = relayedVia(owner, 'a');
+		expired.node.endTime = Date.now() - 1;
+		const live = relayedVia(undefined, 'b');
+		const placed = [];
+		passRelayedOnward([expired, live], {
+			relayFor: relayEntry,
+			place: (node) => placed.push(node.name),
+			skip: (subscription) => relayedOriginExpired(subscription),
+			retireWithoutRelay: true,
+			liveWorkers: [owner],
+		});
+		assert.deepStrictEqual(placed, ['b']);
+		assert.strictEqual(proxiedSubscriptions.size, 0);
+		assert.strictEqual(owner.posted.length, 1, 'the expired proxy is torn down on its owner');
 	});
 	it('retires a skipped record without placing it (moved already, expired, or the restored node itself)', () => {
 		const subscription = relayedVia(undefined, 'a');
