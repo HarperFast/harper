@@ -39,7 +39,9 @@ export function assertStoredOwnNodeId(rootStore: any) {
 }
 /**
  * The mapping a copy of `sourceName`'s database holds once `nodeName` owns it: every name keeps its id, and
- * `nodeName` takes an id nothing in the copy carries. Throws when the copy cannot say which id is the source's.
+ * `nodeName` takes the id the source already minted for it (a cluster names a joining node to its members
+ * before it clones), else one nothing in the copy carries. Throws when the copy cannot say which id is the
+ * source's.
  */
 export function mappingForJoiningNode(stored: any, sourceName: string, nodeName: string) {
 	const record = stored ? unpack(stored) : null;
@@ -48,9 +50,8 @@ export function mappingForJoiningNode(stored: any, sourceName: string, nodeName:
 	const nameToId: Record<string, number> = record.remoteNameToId;
 	if (nameToId[sourceName] !== sourceId)
 		throw new Error(`The copy's own node id ${sourceId} is not mapped to ${sourceName}`);
-	if (nameToId[nodeName] !== undefined)
-		throw new Error(`Node name ${nodeName} already has node id ${nameToId[nodeName]} in the copy`);
-	const ownNodeId = nextNodeId(nameToId);
+	if (nameToId[nodeName] === sourceId) throw new Error(`Node name ${nodeName} holds the copy's own node id`);
+	const ownNodeId = nameToId[nodeName] ?? nextNodeId(nameToId);
 	if (ownNodeId > MAX_OWN_NODE_ID) throw new Error(`The copy has no node id left below ${MAX_OWN_NODE_ID}`);
 	nameToId[nodeName] = ownNodeId;
 	return { sourceId, ownNodeId, mapping: pack({ ...record, ownNodeId, nodeName }) };

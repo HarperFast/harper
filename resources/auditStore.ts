@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, renameSync, statfsSync } from 'node:fs';
+import { existsSync, readdirSync, renameSync, rmSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { readKey, writeKey } from 'ordered-binary';
 import { pack, unpack } from 'msgpackr';
@@ -2032,6 +2032,10 @@ function catalogueRange(key: symbol) {
 	return { start: key, end: [key, Buffer.from([0xff])] };
 }
 
+function holdsLogSegments(logDirectory: string): boolean {
+	return existsSync(logDirectory) && readdirSync(logDirectory).some((name) => name.endsWith('.txnlog'));
+}
+
 /**
  * Makes the copy of `sourceName`'s database at `path`, which nothing has opened, the database of `nodeName`
  * joining the source's cluster: the source's ids and rows stay as they are, its `local` log becomes the log of
@@ -2047,6 +2051,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 	const logs = join(path, 'transaction_logs');
 	const local = join(logs, 'local');
 	const handedOver = join(logs, sourceName);
+	const named = join(logs, nodeName);
 	const root = openRocksDatabase(path, { disableWAL: false });
 	try {
 		const catalogue = openCatalogStore(root as any);
@@ -2055,8 +2060,9 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 			let joined = readSnapshotJoin(root);
 			if (joined?.source !== sourceName || joined.node !== nodeName) joined = undefined;
 			if (!joined) {
-				if (existsSync(handedOver) || existsSync(join(logs, nodeName)))
-					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName} or ${nodeName}`);
+				if (existsSync(handedOver))
+					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName}`);
+				if (holdsLogSegments(named)) throw new SnapshotJoinRefused(`The copy holds writes logged for ${nodeName}`);
 				const nodeLocalTables = nonReplicatingCatalogTables(catalogue);
 				if (nodeLocalTables.length > 0)
 					throw new SnapshotJoinRefused(`The copy holds tables that do not replicate: ${nodeLocalTables.join(', ')}`);
@@ -2095,7 +2101,9 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 						const recorded = bounds === undefined ? undefined : unpack(bounds);
 						if (recorded?.logs || recorded?.positions) {
 							for (const byName of [recorded.logs, recorded.positions]) {
-								if (!byName || !Object.hasOwn(byName, 'local')) continue;
+								if (!byName) continue;
+								delete byName[nodeName];
+								if (!Object.hasOwn(byName, 'local')) continue;
 								byName[sourceName] = byName.local;
 								delete byName.local;
 							}
@@ -2112,13 +2120,17 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				if (existsSync(join(boundaries, 'local'))) renameSync(join(boundaries, 'local'), join(boundaries, sourceName));
 				renameSync(local, handedOver);
 			}
-			const { sourceId, floor } = joined!;
+			// the source opened an empty log for this node when the cluster named it; this node's own log is `local`
+			for (const unused of [named, join(logs, '.append-boundaries', nodeName)])
+				if (existsSync(unused) && !holdsLogSegments(unused)) rmSync(unused, { recursive: true });
+			const { sourceId, ownNodeId, floor } = joined!;
 			catalogue.transactionSync(() => {
 				for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY))) {
-					// what a peer relayed back of the source's own writes was never read while they were its own
-					const kept = value?.nodes?.filter?.((node: any) => node?.id !== sourceId);
+					// what a peer relayed back of a node's own writes is never read while they are its own
+					const kept = value?.nodes?.filter?.((node: any) => node?.id !== sourceId && node?.id !== ownNodeId);
 					if (kept && kept.length !== value.nodes.length) catalogue.putSync(key, { seqId: value.seqId, nodes: kept });
 				}
+				catalogue.removeSync([SEQ_KEY, ownNodeId]);
 				catalogue.putSync([SEQ_KEY, sourceId], { seqId: positionBefore(floor), nodes: [] });
 				for (const name of identity.nodeLocalKeys ?? [])
 					for (const { key } of catalogue.getRange(catalogueRange(Symbol.for(name)))) catalogue.removeSync(key);

@@ -1,5 +1,5 @@
 const assert = require('node:assert');
-const { mkdirSync, readdirSync, rmSync } = require('node:fs');
+const { mkdirSync, readdirSync, rmSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { pack, unpack } = require('msgpackr');
 const { setupTestDBPath } = require('../testUtils.js');
@@ -177,6 +177,42 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		assert.strictEqual(history[0].value?.value, 'from-source');
 	});
 
+	it('keeps the id the source minted for a node its cluster named before it joined', async () => {
+		let joinerId;
+		const copy = await sourceCopy({
+			prepare: async (Node, dbis) => {
+				joinerId = getIdOfRemoteNode(JOINER, Node.auditStore);
+				await dbis.put([SEQ, joinerId], { seqId: 1, nodes: [] });
+				const peerRow = await dbis.get([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)]);
+				await dbis.put([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)], { ...peerRow, nodes: [...peerRow.nodes, { id: joinerId }] });
+			},
+		});
+		// the source opens a log for a named peer before anything arrives from it
+		const unused = join(copy.path, 'transaction_logs', JOINER);
+		mkdirSync(unused, { recursive: true });
+		writeFileSync(join(unused, 'txn.purged'), Buffer.alloc(8));
+
+		const joined = await stampSnapshotJoin(copy.path, identity());
+		assert.strictEqual(joined.ownNodeId, joinerId);
+		assert.deepStrictEqual(logNames(copy.name), [PEER, SOURCE]);
+		await stampDatabaseDirectory(copy.path, { carriesLog: true });
+
+		useNodeName(JOINER);
+		const Node = openTable(copy.name);
+		assert.strictEqual(getThisNodeId(Node.auditStore), joinerId);
+		assert.deepStrictEqual(exportIdMapping(Node.auditStore), { [SOURCE]: 0, [PEER]: copy.peerId, [JOINER]: joinerId });
+		const dbis = Node.dbisDB ?? Node.auditStore.rootStore.dbisDb;
+		assert.strictEqual(await dbis.get([SEQ, joinerId]), undefined);
+		assert.deepStrictEqual(
+			(await dbis.get([SEQ, copy.peerId])).nodes.map((node) => node.id),
+			[copy.peerId]
+		);
+		await Node.put('mine', { id: 'mine', value: 'from-clone' });
+		const mine = entriesIn(Node, 'local');
+		assert.strictEqual(mine.length, 1);
+		assert.strictEqual(mine[0].nodeId, joinerId);
+	});
+
 	it('starts the source at a plain position below its floor and writes no certification', async () => {
 		const copy = await sourceCopy();
 		await stampSnapshotJoin(copy.path, identity());
@@ -264,8 +300,8 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		it('a source name the copy does not hold its own id under', async () => {
 			await refused(await sourceCopy(), { sourceName: 'someone-else' }, /not mapped to someone-else/);
 		});
-		it('a joining name the copy already numbers', async () => {
-			await refused(await sourceCopy(), { nodeName: PEER }, /already (has node id|holds a log)/);
+		it('a joining name the copy holds logged writes for', async () => {
+			await refused(await sourceCopy(), { nodeName: PEER }, /holds writes logged for/);
 		});
 		it('a copy that already holds a log named for the source', async () => {
 			const copy = await sourceCopy();
