@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796891002036,
+  "lastUpdate": 1796893986563,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -33807,6 +33807,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw write ops",
             "value": 5674,
+            "unit": "ops"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "6fe8d66822d2fe6b8e1454188cc60415489937a1",
+          "message": "Base fake WebSockets in mqttPublishOrder and connectionMetricListeners tests on EventEmitter (#5358)\n\n* Base fake WebSockets in mqttPublishOrder and connectionMetricListeners tests on EventEmitter\n\nPR #5321 made the MQTT WebSocket listener swap its pre-verdict holdFrame\nhandler for onMessage via ws.removeListener once authentication settles.\nmqttPublishOrder.test.js (merged in PR #5215 just before #5321) and\nconnectionMetricListeners.test.js used hand-rolled fake sockets with only\n.on(), causing all 11 tests in mqttPublishOrder.test.js to fail on main\nwith ws.removeListener is not a function.\n\nBase both fake sockets on Node's EventEmitter and track readyState so they\nmatch the EventEmitter surface of real ws and UwsWebSocket sockets.\n\nDispatch-Task: harper-main-red-mqtt-publish-order-fake-ws\nCo-Authored-By: Gemini <noreply@google.com>\n\n* Match ws CLOSING readyState transition and single close emission in fake WebSockets\n\nKeep readyState at 2 (CLOSING) on close()/terminate() until the 'close'\nevent sets 3 (CLOSED), and guard terminate() so an already-closed socket\ndoes not emit 'close' a second time.\n\nDispatch-Task: harper-main-red-mqtt-publish-order-fake-ws\nCo-Authored-By: Gemini <noreply@google.com>\n\n---------\n\nCo-authored-by: Gemini <noreply@google.com>",
+          "timestamp": "2026-12-10T00:36:58Z",
+          "url": "https://github.com/HarperFast/harper/commit/6fe8d66822d2fe6b8e1454188cc60415489937a1"
+        },
+        "date": 1796893980699,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "indexed-write baseline",
+            "value": 24004,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed3",
+            "value": 16045,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed5",
+            "value": 9877,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "ttl-churn total inserts",
+            "value": 15687936,
+            "unit": "records"
+          },
+          {
+            "name": "concurrent-rw read ops",
+            "value": 9342,
+            "unit": "ops"
+          },
+          {
+            "name": "concurrent-rw write ops",
+            "value": 2894,
             "unit": "ops"
           }
         ]
