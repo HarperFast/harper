@@ -3,7 +3,7 @@ const { mkdirSync, readdirSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { pack, unpack } = require('msgpackr');
 const { setupTestDBPath } = require('../testUtils.js');
-const { table, closeDatabase, resolveDatabasePath } = require('#src/resources/databases');
+const { table, closeDatabase, openRocksDatabase, resolveDatabasePath } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const env = require('#src/utility/environment/environmentManager');
@@ -223,18 +223,25 @@ describe('Joining a cluster from a copy of another node’s database', function 
 				),
 		});
 		await stampSnapshotJoin(copy.path, identity());
+		// as the stamp left it: an open store keeps its bounds current
+		const root = openRocksDatabase(copy.path, { disableWAL: false });
+		let bounds;
+		try {
+			bounds = unpack(root.getBinarySync(PURGE_BOUNDS));
+		} finally {
+			root.close();
+		}
+		assert.deepStrictEqual(bounds.logs[SOURCE], [7, 5, 9]);
+		assert.deepStrictEqual(bounds.logs[PEER], [1, 5, 2]);
+		assert.deepStrictEqual(bounds.positions[SOURCE], [1, 20]);
+		assert.strictEqual('local' in bounds.logs, false);
+		assert.strictEqual('local' in bounds.positions, false);
 		await stampDatabaseDirectory(copy.path, { carriesLog: true });
 		useNodeName(JOINER);
 		const Node = openTable(copy.name);
 		const dbis = Node.auditStore.rootStore.dbisDb;
 		assert.strictEqual(dbis.getSync(NODE_LOCAL), undefined);
 		assert.strictEqual(dbis.getSync([NODE_LOCAL, PEER]), undefined);
-		const bounds = unpack(Node.auditStore.getBinary(PURGE_BOUNDS));
-		assert.deepStrictEqual(bounds.logs[SOURCE], [7, 5, 9]);
-		assert.deepStrictEqual(bounds.logs[PEER], [1, 5, 2]);
-		assert.deepStrictEqual(bounds.positions[SOURCE], [1, 20]);
-		assert.strictEqual('local' in bounds.logs, false);
-		assert.strictEqual('local' in bounds.positions, false);
 	});
 
 	it('is the same join when run again, and refuses another source', async () => {

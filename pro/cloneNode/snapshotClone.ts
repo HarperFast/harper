@@ -1,4 +1,5 @@
 import type { IncomingMessage } from 'node:http';
+import { coerce, gte } from 'semver';
 import type { Readable } from 'node:stream';
 import type { SnapshotJoinIdentity } from '../../resources/auditStore.ts';
 import { OPERATIONS_ENUM } from '../../utility/hdbTerms.ts';
@@ -53,6 +54,17 @@ export function snapshotCloneRefusal(database: {
 	return undefined;
 }
 
+/**
+ * Whether the leader's snapshot can become this node's database: its release line must be this node's or newer,
+ * since an earlier one writes a database this build's join does not accept, and that is only found after the
+ * whole archive has arrived.
+ */
+export function leaderSnapshotJoins(leaderVersion: string | undefined, ownVersion: string): boolean {
+	const leader = coerce(leaderVersion ?? '');
+	const own = coerce(ownVersion);
+	return leader !== null && own !== null && gte(leader, `${own.major}.${own.minor}.0`);
+}
+
 /** The leader's `get_backup` of one database as it streams; rejects with the leader's reason when it refuses. */
 export async function requestLeaderSnapshot(target: LeaderHTTPTarget, database: string): Promise<Readable> {
 	const response: IncomingMessage = await postToLeader(target, { operation: OPERATIONS_ENUM.GET_BACKUP, database });
@@ -60,6 +72,11 @@ export async function requestLeaderSnapshot(target: LeaderHTTPTarget, database: 
 	if (statusCode >= 200 && statusCode < 300 && /\b(gzip|x-tar)\b/.test(response.headers['content-type'] ?? '')) {
 		return response;
 	}
-	const answered = await readLeaderResponse(response);
-	throw new Error(`The leader did not answer get_backup with an archive: ${JSON.stringify(answered).slice(0, 200)}`);
+	if (statusCode >= 200 && statusCode < 300) {
+		// an engine or release that answers with something else may be streaming a whole database
+		response.destroy();
+		throw new Error(`The leader did not answer get_backup with an archive (${response.headers['content-type']})`);
+	}
+	await readLeaderResponse(response);
+	throw new Error(`The leader refused get_backup with status ${statusCode}`);
 }

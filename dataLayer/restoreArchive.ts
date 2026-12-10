@@ -7,6 +7,7 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { ClientError } from '../utility/errors/hdbError.ts';
+import { JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
 import { getDatabases, resolveDatabasePath } from '../resources/databases.ts';
@@ -423,18 +424,20 @@ export async function restoreJoinSnapshot(
 	databaseName: string,
 	archive: () => Readable | Promise<Readable>,
 	identity: SnapshotJoinIdentity
-): Promise<{ adopted: boolean }> {
+): Promise<{ adopted: boolean; restart?: () => void }> {
 	const { databaseDir, blobRoots } = archiveTarget(databaseName);
 	const { restoreStagedOnline } = await import('./rocksdbBackup.ts');
 	const read = readRestoreReceipt(databaseDir);
 	if (read.kind === 'valid' && interruptedArchiveRestoreReceipt(read.receipt)) {
 		const earlier = read.receipt;
-		await restoreStagedOnline(databaseName, databaseDir, {
+		const finished = await restoreStagedOnline(databaseName, databaseDir, {
 			stagingDir: earlier.staging_dir!,
 			restoredFrom: earlier.restored_from ?? 'archive',
 			archiveSha256: earlier.archive_sha256 ?? '',
 			resume: true,
 		});
+		// this boot started without components because of that restore, and only a restart loads them
+		if (finished instanceof JobCompletion) return { adopted: true, restart: finished.afterRecorded };
 	}
 	const loaded = getDatabases()[databaseName];
 	const table: any = loaded && Object.values(loaded)[0];
@@ -450,9 +453,9 @@ export async function restoreJoinSnapshot(
 		acceptIncompatible: false,
 		restoredFrom: `snapshot of ${identity.sourceName}`,
 	});
-	await restoreStagedArchive(
+	const restored = await restoreStagedArchive(
 		{ databaseName, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false, join: identity },
 		(staged) => restoreStagedOnline(databaseName, databaseDir, staged)
 	);
-	return { adopted: false };
+	return { adopted: false, restart: restored instanceof JobCompletion ? restored.afterRecorded : undefined };
 }

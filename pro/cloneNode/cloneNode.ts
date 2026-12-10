@@ -19,7 +19,7 @@ import yaml from 'yaml';
 import * as envMgr from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { isHdbInstalled } from '../../utility/installation.js';
-import { PRODUCT_NAME } from '../../utility/packageUtils.js';
+import { PRODUCT_NAME, packageJson } from '../../utility/packageUtils.js';
 import { getConfiguration, flattenConfig, createConfigFile, updateConfigValue } from '../../config/configUtils.js';
 import { composeConfigFromEnv } from '../../config/harperConfigEnvVars.ts';
 import assignCMDENVVariables from '../../utility/assignCmdEnvVariables.js';
@@ -40,7 +40,12 @@ import {
 import { fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
 import { ApplicationCloneError, cloneFilesystemOnlyApplications, streamsPackages } from './applicationClone.ts';
 import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
-import { requestLeaderSnapshot, snapshotCloneRefusal, snapshotJoinIdentity } from './snapshotClone.ts';
+import {
+	leaderSnapshotJoins,
+	requestLeaderSnapshot,
+	snapshotCloneRefusal,
+	snapshotJoinIdentity,
+} from './snapshotClone.ts';
 import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader } from './leaderRequest.ts';
 import { assertResumedShard, chooseCloneShard, CloneShardRefusedError, requireLeaderMaps } from './cloneShard.ts';
 import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
@@ -1358,6 +1363,11 @@ async function cloneApplications(): Promise<void> {
 async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly string[]): Promise<void> {
 	if (skipSnapshot || typeof leaderName !== 'string' || !leaderName) return;
 	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return;
+	const version = await leaderVersion();
+	if (!leaderSnapshotJoins(version, packageJson.version)) {
+		log(`Databases are copied, not restored from a snapshot: the leader runs ${version ?? 'an unknown release'}`);
+		return;
+	}
 	let allDb: Record<string, any>;
 	try {
 		allDb = await leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL });
@@ -1383,8 +1393,9 @@ async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly st
 			continue;
 		}
 		const started = Date.now();
+		let restart: (() => void) | undefined;
 		try {
-			const { adopted } = await restoreJoinSnapshot(
+			const { adopted, ...restored } = await restoreJoinSnapshot(
 				dbName,
 				() => requestLeaderSnapshot(leaderHTTPTarget(), dbName),
 				identity
@@ -1394,8 +1405,14 @@ async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly st
 					? `Database '${dbName}' was already restored from the leader's snapshot`
 					: `Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`
 			);
+			restart = restored.restart;
 		} catch (err) {
 			log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
+		}
+		if (restart) {
+			restart();
+			// the next start replays setup with the database in place
+			throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
 		}
 	}
 }

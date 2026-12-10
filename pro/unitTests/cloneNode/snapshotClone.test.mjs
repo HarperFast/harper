@@ -1,7 +1,12 @@
 import assert from 'node:assert';
 import { createServer } from 'node:http';
 import { encode } from 'cbor-x';
-import { requestLeaderSnapshot, snapshotCloneRefusal, snapshotJoinIdentity } from '#src/pro/cloneNode/snapshotClone';
+import {
+	leaderSnapshotJoins,
+	requestLeaderSnapshot,
+	snapshotCloneRefusal,
+	snapshotJoinIdentity,
+} from '#src/pro/cloneNode/snapshotClone';
 
 describe('snapshotCloneRefusal', () => {
 	const replicated = { Items: { name: 'Items' }, Orders: { name: 'Orders', replicate: true } };
@@ -27,6 +32,24 @@ describe('snapshotCloneRefusal', () => {
 	]) {
 		it(`copies a database that ${label}`, () => {
 			assert.match(snapshotCloneRefusal(database(changes)), pattern);
+		});
+	}
+});
+
+describe('leaderSnapshotJoins', () => {
+	for (const [leader, own, expected] of [
+		['5.5.0', '5.5.0', true],
+		['5.5.0', '5.5.3', true],
+		['5.6.1', '5.5.3', true],
+		['6.0.0', '5.5.3', true],
+		['5.5.0-beta.2', '5.5.0', true],
+		['5.4.9', '5.5.0', false],
+		['4.7.39', '5.5.0', false],
+		[undefined, '5.5.0', false],
+		['not a version', '5.5.0', false],
+	]) {
+		it(`${expected ? 'tries' : 'skips'} the snapshot of a ${leader} leader on a ${own} clone`, () => {
+			assert.strictEqual(leaderSnapshotJoins(leader, own), expected);
 		});
 	}
 });
@@ -85,11 +108,15 @@ describe('requestLeaderSnapshot', () => {
 		await assert.rejects(requestLeaderSnapshot(target(), 'data'), /400.*get_backup needs a RocksDB database/);
 	});
 
-	it('rejects an answer that is not an archive', async () => {
+	it('rejects an answer that is not an archive without reading it', async () => {
+		let closed;
+		const closedEarly = new Promise((resolve) => (closed = resolve));
 		answer = (response) => {
-			response.writeHead(200, { 'Content-Type': 'application/cbor' });
-			response.end(encode({ message: 'queued' }));
+			response.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+			response.write(Buffer.alloc(1024));
+			response.on('close', closed);
 		};
 		await assert.rejects(requestLeaderSnapshot(target(), 'data'), /did not answer get_backup with an archive/);
+		await closedEarly;
 	});
 });

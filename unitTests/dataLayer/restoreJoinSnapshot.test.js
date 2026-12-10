@@ -4,7 +4,7 @@ const testUtils = require('../testUtils');
 testUtils.preTestPrep();
 
 const assert = require('node:assert');
-const { existsSync, readdirSync, rmSync } = require('node:fs');
+const { existsSync, readdirSync, renameSync, rmSync } = require('node:fs');
 const { dirname, basename } = require('node:path');
 const { Readable } = require('node:stream');
 const { closeDatabase, getDatabases, resolveDatabasePath, table } = require('#src/resources/databases');
@@ -19,7 +19,9 @@ const { persistOriginClosedFloor, readSnapshotJoin } = require('#src/resources/a
 const { certifyOriginFloor } = require('#src/resources/originClosedFloor');
 const { backupDirForDatabase, createBackupStream } = require('#src/dataLayer/rocksdbBackup');
 const { restoreJoinSnapshot } = require('#src/dataLayer/restoreArchive');
-const { restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
+const { readRestoreReceipt, restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
+const { readStagedRecord } = require('#src/dataLayer/archiveStaging');
+const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
 const { restoringMarkerPath } = require('#src/dataLayer/restoreMarker');
 
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
@@ -99,9 +101,9 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		const archive = await sourceArchive();
 		const name = target();
 		useNodeName(JOINER);
-		assert.deepStrictEqual(await restoreJoinSnapshot(name, () => Readable.from([archive]), identity), {
-			adopted: false,
-		});
+		const restored = await restoreJoinSnapshot(name, () => Readable.from([archive]), identity);
+		assert.strictEqual(restored.adopted, false);
+		assert.strictEqual(restored.restart, undefined);
 		const Items = getDatabases()[name].Items;
 		assert.strictEqual((await Items.get('a')).label, 'from-source');
 		const mapping = exportIdMapping(Items.auditStore);
@@ -122,7 +124,7 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 			() => assert.fail('the archive must not be requested again'),
 			identity
 		);
-		assert.deepStrictEqual(again, { adopted: true });
+		assert.strictEqual(again.adopted, true);
 		await assert.rejects(
 			restoreJoinSnapshot(name, () => assert.fail('requested'), { ...identity, sourceName: 'another-node' }),
 			/already exists/
@@ -137,12 +139,45 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 			const archive = await sourceArchive(options);
 			const name = target();
 			useNodeName(JOINER);
-			await assert.rejects(restoreJoinSnapshot(name, () => Readable.from([archive]), identity), pattern);
+			await assert.rejects(
+				restoreJoinSnapshot(name, () => Readable.from([archive]), identity),
+				pattern
+			);
 			assert.strictEqual(existsSync(resolveDatabasePath(name)), false);
 			assert.strictEqual(getDatabases()[name], undefined);
 			assert.deepStrictEqual(stagingLeft(name), []);
 		});
 	}
+
+	it('finishes an attempt that died while installing the database, from what it staged', async function () {
+		const archive = await sourceArchive();
+		const name = target();
+		const dir = resolveDatabasePath(name);
+		useNodeName(JOINER);
+		const original = restoreChildRunnerModule.runRestoreChild;
+		restoreChildRunnerModule.runRestoreChild = async (command, args, options) => {
+			if (command !== 'apply-and-prove') return original(command, args, options);
+			options.beforeDestruction();
+			const engine = readStagedRecord(args.stagingDir).parts[0];
+			renameSync(engine.staged, engine.destination);
+			throw new Error('The restore child running apply-and-prove exited on SIGKILL without a result');
+		};
+		try {
+			await assert.rejects(restoreJoinSnapshot(name, () => Readable.from([archive]), identity));
+		} finally {
+			restoreChildRunnerModule.runRestoreChild = original;
+		}
+		assert.strictEqual(readRestoreReceipt(dir).receipt?.state, 'applying');
+		assert.strictEqual(getDatabases()[name], undefined, 'the half-installed database stays blocked');
+
+		const finished = await restoreJoinSnapshot(name, () => assert.fail('requested'), identity);
+		assert.strictEqual(finished.adopted, true);
+		const Items = getDatabases()[name].Items;
+		assert.strictEqual((await Items.get('a')).label, 'from-source');
+		assert.strictEqual(readSnapshotJoin(Items.auditStore).source, SOURCE);
+		assert.strictEqual(readRestoreReceipt(dir).kind, 'absent');
+		assert.deepStrictEqual(stagingLeft(name), []);
+	});
 
 	it('refuses a database that already exists here, before reading the archive', async function () {
 		const name = target();
