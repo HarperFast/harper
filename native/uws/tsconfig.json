@@ -10,7 +10,8 @@
 		"verbatimModuleSyntax": false,
 		"noEmit": true,
 		"types": ["node"],
-		"skipLibCheck": true
+		"skipLibCheck": true,
+		"rootDirs": ["src", "dist"]
 	},
 	"include": ["src", "test", "scripts"]
 }
