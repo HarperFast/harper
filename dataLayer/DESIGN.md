@@ -275,8 +275,8 @@ database directory and next to each blob root), and installed by rename (harper#
 
 ## RocksDB managed backups: blob snapshots (`dataLayer/blobBackup.ts`)
 
-`immutable_source` takes no management lock and writes nothing in the repository
-(`withBackupRepositoryReadAccess`): the operator asserts nothing modifies it until the restore
+`immutable_source` takes no management lock and creates no pin in the repository
+(`withBackupRepositoryReadAccess`); its commit still tries to remove the pins it took over: the operator asserts nothing modifies it until the restore
 finishes, and the marker's source line proves a rerun's ownership. rocksdb-js `backups.restore`
 tolerates its shared `.backup.lock` only on `EROFS`. Delete and purge reconcile Harper's files even
 after an engine failure.

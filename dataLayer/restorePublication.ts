@@ -185,23 +185,19 @@ export function releaseReceiptPins(receipt: RestoreReceipt): void {
 
 /**
  * The pins an earlier attempt on this target holds on `backupDir`, which a claim taking it over keeps
- * until it commits. Only the earlier receipt's own ids are read, and only when it used this repository;
- * the target's deterministic id stands in for a marker that predates receipts.
+ * until it commits. Only the earlier receipt's own ids are read, which are unique to its operation, so a
+ * repository reached through another path still finds them; the target's deterministic id stands in for a
+ * marker that predates receipts.
  */
 export function inheritedPins(
 	backupDir: string,
 	databaseDir: string,
 	earlier: RestoreReceipt | undefined
 ): BackupPin[] {
-	const ids = new Set([restorePinId(databaseDir)]);
-	if (earlier && resolve(earlier.backup_dir) === resolve(backupDir)) {
-		for (const id of pinIdsOf([
-			earlier.source_pin_id,
-			earlier.pre_restore_pin_id,
-			...pinIdsOf(earlier.superseded_pin_ids),
-		]))
-			ids.add(id);
-	}
+	const ids = new Set([
+		restorePinId(databaseDir),
+		...pinIdsOf([earlier?.source_pin_id, earlier?.pre_restore_pin_id, ...pinIdsOf(earlier?.superseded_pin_ids)]),
+	]);
 	return [...ids].map((id) => readBackupPin(backupDir, id)).filter((pin) => pin !== undefined);
 }
 

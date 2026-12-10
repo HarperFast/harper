@@ -3,6 +3,7 @@
 const assert = require('node:assert');
 const { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { execFileSync } = require('node:child_process');
+const { createServer } = require('node:net');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -182,20 +183,35 @@ describe('backupRepository', function () {
 				assert.ok(Number.isNaN(readBackupPin(backupDir, 'torn').backup_id));
 			});
 
-			it('skips what the listing skips: a symlink or a FIFO at the pin name', function () {
+			it('skips what the listing skips: a symlink, a FIFO or a socket at the pin name', async function () {
 				if (process.platform === 'win32') this.skip();
+				// a socket path must fit in sun_path (104 bytes on macOS), which the usual temp root overruns
+				const shortRoot = mkdtempSync('/tmp/hp-');
+				const backupDir = join(shortRoot, 'b');
 				pinBackup(backupDir, 'restore-abc', 7, 'restore');
 				const pins = backupPinsDir(backupDir);
 				symlinkSync(join(pins, 'restore-abc.json'), join(pins, 'linked.json'));
 				execFileSync('mkfifo', [join(pins, 'fifo.json')]);
-				assert.deepStrictEqual(
-					readBackupPins(backupDir).map((pin) => pin.pin_id),
-					['restore-abc']
-				);
-				assert.deepStrictEqual(
-					[readBackupPin(backupDir, 'linked'), readBackupPin(backupDir, 'fifo')],
-					[undefined, undefined]
-				);
+				const server = createServer();
+				await new Promise((resolve) => server.listen(join(pins, 'socket.json'), resolve));
+				try {
+					assert.deepStrictEqual(
+						readBackupPins(backupDir).map((pin) => pin.pin_id),
+						['restore-abc']
+					);
+					// in a child with a deadline: a blocking open of the FIFO would hang this process past any mocha timeout
+					const probe = `const { readBackupPin } = require('#src/dataLayer/backupRepository');
+						console.log(JSON.stringify(['linked', 'fifo', 'socket'].map((id) => readBackupPin(process.argv[1], id) ?? null)));`;
+					const read = execFileSync(process.execPath, [...process.execArgv, '-e', probe, backupDir], {
+						cwd: join(__dirname, '..', '..'),
+						timeout: 20000,
+						encoding: 'utf8',
+					});
+					assert.deepStrictEqual(JSON.parse(read), [null, null, null]);
+				} finally {
+					server.close();
+					rmSync(shortRoot, { recursive: true, force: true });
+				}
 			});
 		});
 

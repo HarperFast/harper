@@ -58,6 +58,7 @@ const {
 	scanRestoreReceipts,
 } = require('#src/dataLayer/restorePublication');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
+const backupRepositoryModule = require('#js/dataLayer/backupRepository');
 const { runRestoreChild } = restoreChildRunnerModule;
 
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
@@ -425,17 +426,13 @@ describeUnlessLmdb('restore publication', function () {
 			await closeDatabase(fixture.name);
 			const repair = breakBackup(fixture);
 			const pinFile = join(backupPinsDir(fixture.backupDir), `${restorePinId(fixture.dir)}.json`);
-			// The claim has pinned the source by the time it starts the child: a directory put in the pin's
-			// place there makes releasing the pin fail as a real unlink does.
-			const restoreRunner = replaceExport(restoreChildRunnerModule, 'runRestoreChild', (...args) => {
-				rmSync(pinFile);
-				mkdirSync(join(pinFile, 'occupied'), { recursive: true });
-				return runRestoreChild(...args);
+			const unpinFails = replaceExport(backupRepositoryModule, 'unpinBackup', () => {
+				throw Object.assign(new Error('EACCES: permission denied, unlink'), { code: 'EACCES' });
 			});
 			try {
 				await assert.rejects(restoreBackupOffline(fixture.name, fixture.backupId), /failed verification/);
 			} finally {
-				restoreRunner();
+				unpinFails();
 				repair();
 			}
 

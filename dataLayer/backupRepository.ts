@@ -6,6 +6,7 @@ import {
 	constants,
 	existsSync,
 	fstatSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
@@ -193,21 +194,29 @@ export function readBackupPins(backupDir: string): BackupPin[] {
 
 export function readBackupPin(backupDir: string, pinId: unknown): BackupPin | undefined {
 	if (typeof pinId !== 'string' || !PIN_ID_PATTERN.test(pinId)) return undefined;
+	const path = pinPath(backupDir, pinId);
 	let fd: number;
 	try {
 		// as the listing skips anything but a regular file: no-follow, and nonblocking since reading a FIFO would block
-		fd = openSync(
-			pinPath(backupDir, pinId),
-			constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0)
-		);
-	} catch (error: any) {
-		if (error?.code === 'ENOENT' || error?.code === 'ELOOP') return undefined;
-		return unreadablePin(pinId);
+		fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+	} catch {
+		return regularFileAt(path) ? unreadablePin(pinId) : undefined;
 	}
 	try {
 		return fstatSync(fd).isFile() ? readPinFile(fd, pinId) : undefined;
+	} catch {
+		return unreadablePin(pinId);
 	} finally {
 		closeSync(fd);
+	}
+}
+
+/** Whether anything but a missing entry, a link or a special file is there; unknown counts as a file. */
+function regularFileAt(path: string): boolean {
+	try {
+		return lstatSync(path).isFile();
+	} catch (error: any) {
+		return error?.code !== 'ENOENT';
 	}
 }
 
