@@ -314,7 +314,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 				const id = await later.idOf(first);
 				ok(PORTABLE_ID.test(id), `an id for ${first}: ${id}`);
 				await put(ctx.nodeA, second);
-				await later.idOf(second);
+				ok(PORTABLE_ID.test(await later.idOf(second)), `an id for ${second}`);
 				issued = { id, first, second };
 			} catch {
 				await delay(2_000);

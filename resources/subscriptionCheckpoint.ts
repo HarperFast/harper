@@ -224,26 +224,38 @@ export async function writeCopyBounds(
 	};
 	let changed = false;
 	if (rootStore instanceof RocksDatabase) {
-		await dbisDb.withLock([COPY_BOUND_KEY, peerId], async () => {
-			const { row, removals, fenceRow } = plan();
-			if (!row && removals.length === 0 && !fenceRow) return;
-			const transaction = new RocksTransaction(dbisDb.store);
-			try {
-				if (row) dbisDb.putSync(rowKey, row, { transaction });
-				if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
-				for (const key of removals) dbisDb.removeSync(key, { transaction });
-				await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
-				// copied rows are applied once this resolves, and they must not outlast the fence that refuses their gap
-				if (fenceRow && typeof rootStore.syncWal === 'function') await rootStore.syncWal();
-			} catch (error) {
-				// a staged or rejected transaction stays open and would pin a snapshot
-				try {
-					transaction.abort();
-				} catch {}
-				throw error;
-			}
-			changed = true;
-		});
+		let committed = false;
+		try {
+			await dbisDb.withLock([COPY_BOUND_KEY, peerId], async () => {
+				const { row, removals, fenceRow } = plan();
+				if (row || removals.length > 0 || fenceRow) {
+					const transaction = new RocksTransaction(dbisDb.store);
+					try {
+						if (row) dbisDb.putSync(rowKey, row, { transaction });
+						if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
+						for (const key of removals) dbisDb.removeSync(key, { transaction });
+						await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
+						committed = true;
+					} catch (error) {
+						// a staged or rejected transaction stays open and would pin a snapshot
+						try {
+							transaction.abort();
+						} catch {}
+						throw error;
+					}
+					changed = true;
+				}
+				// copied rows are applied once this resolves and must not outlast the fence that refuses their gap; a
+				// fence an earlier write committed and failed to sync is synced here
+				if (fence !== undefined && typeof rootStore.syncWal === 'function') await rootStore.syncWal();
+			});
+		} catch (error) {
+			// a commit whose sync then failed is still visible, so its readers recheck
+			if (committed) Atomics.add(epoch, 0, 1);
+			throw error;
+		}
+		Atomics.add(epoch, 0, 1);
+		return changed;
 	} else {
 		// one started inside another write transaction commits with that one, or, inside an executing batch, after it
 		// while that batch waits on this

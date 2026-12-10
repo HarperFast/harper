@@ -11396,12 +11396,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													anchoredInLogOrder && boundaryLogName === logName && anchorKey !== 0
 														? new Map([...(relayedAnchors ?? []), [getThisNodeName(), copyStartTime]])
 														: relayedAnchors;
+												const copyFence = await leaderCopyFence(
+													getDatabaseStores().dbisDB,
+													(auditStore ?? getDatabaseStores().auditStore)?.rootStore
+												);
+												if (closed || wsClosed) return;
 												const copyStartOptions = {
 													...(sendingProjection && { shardingProjection: true }),
-													copyFence: await leaderCopyFence(
-														getDatabaseStores().dbisDB,
-														(auditStore ?? getDatabaseStores().auditStore)?.rootStore
-													),
+													copyFence,
 												};
 												// Tell the follower a bulk copy is starting, its anchor, and the copy-cursor version, so it tracks
 												// a resume cursor a later leader can validate before trusting the skip or the anchor.
