@@ -950,6 +950,30 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		assert.deepEqual(puts, []);
 		assert.equal((await WriteTable.get('batch-abort-1')).title, 'stored');
 	});
+	it('an array put whose transaction the collection policy ends writes no row', async function () {
+		const puts = [];
+		class EndingCollection extends WriteTable {
+			allowCreate(user, record, context) {
+				if (this.isCollection) context.transaction.abort();
+				return super.allowCreate(user, record, context);
+			}
+			allowUpdate(user, record, context) {
+				if (this.isCollection) context.transaction.abort();
+				return super.allowUpdate(user, record, context);
+			}
+			put(record, target) {
+				puts.push(record.id);
+				return super.put(record, target);
+			}
+		}
+		await assert.rejects(
+			async () =>
+				EndingCollection.put([{ id: 'batch-collection-ended', title: 'new' }], { user: both_grants, authorize: true }),
+			/transaction ended/
+		);
+		assert.deepEqual(puts, []);
+		assert.ok(!(await WriteTable.get('batch-collection-ended')));
+	});
 	it('an array put whose loader ends the transaction runs no policy for that row', async function () {
 		await WriteTable.put('batch-loader', { title: 'stored' });
 		const policies = [];

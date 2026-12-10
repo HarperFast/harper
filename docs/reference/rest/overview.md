@@ -185,7 +185,7 @@ Partially update a record, merging only the provided properties (CRDT-style upda
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-A `PATCH` to a record that does not exist creates it, and so needs the role's `insert` permission, like a `PUT` that creates its record. A `PATCH` to an existing record needs `update`. The rules under [PUT](#put) for an invalidated record, a table with a source and a `loadAsInstance = false` class apply here too.
+A `PATCH` to a record that does not exist creates it, and so needs the role's `insert` permission, like a `PUT` that creates its record. A `PATCH` to an existing record needs `update`. The rules under [PUT](#put) for an invalidated record, a table with a source, a `loadAsInstance = false` class, insert attribute permissions, and a record created or deleted after the write was authorized (`409`, or a non-retryable `500`) apply here too.
 
 <VersionBadge version="v4.3.0" />
 

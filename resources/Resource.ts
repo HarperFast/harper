@@ -1189,8 +1189,8 @@ function putAdmittedElements(
 			const target = elementTarget(element[primaryKey]);
 			targets.push(target);
 			const admit = (resource: any) => {
-				live();
 				const exists = (presences[index] = resource.doesExist() !== false);
+				live();
 				const verdict = admitElement(resource, element, request, exists);
 				return verdict ? verdict.then(() => resource) : resource;
 			};
@@ -1210,12 +1210,17 @@ function putAdmittedElements(
 function batchLiveness(request: Context): () => void {
 	const transaction = (request as any).transaction;
 	if (!transaction) return () => {};
+	// the request's own scope is joinable until something ends it, the collection's policy included
+	if (!isJoinableScope(transaction)) throw batchEndedError();
 	const state = transaction.open;
 	return () => {
-		if ((request as any).transaction !== transaction || transaction.open !== state)
-			throw new ServerError('The transaction ended before this PUT wrote all of its records', 500);
+		if ((request as any).transaction !== transaction || transaction.open !== state) throw batchEndedError();
 		transaction.assertWritable?.();
 	};
+}
+
+function batchEndedError(): ServerError {
+	return new ServerError('The transaction ended before this PUT wrote all of its records', 500);
 }
 
 function putElements(

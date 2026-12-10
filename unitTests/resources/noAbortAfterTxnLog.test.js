@@ -3685,7 +3685,11 @@ describe('Transactions are never aborted once durably written to the transaction
 				},
 			},
 		};
-		function interposeCreate(target, recordId) {
+		function interposeCreate(
+			target,
+			recordId,
+			interposed = () => putWithTimestamp(target, { id: recordId, writer: 'interposer', count: 1 }, Date.now() - 5_000)
+		) {
 			const targetDb = target.primaryStore.store.db;
 			const originalCommit = Transaction.prototype.commit;
 			const tracked = {};
@@ -3694,7 +3698,7 @@ describe('Transactions are never aborted once durably written to the transaction
 					return originalCommit.apply(this, args);
 				if (tracked.id === undefined) {
 					tracked.id = this.id;
-					await putWithTimestamp(target, { id: recordId, writer: 'interposer', count: 1 }, Date.now() - 5_000);
+					await interposed();
 					tracked.firstOutcome = await originalCommit.apply(this, args);
 					tracked.loggedFirst = this.logWritten();
 					return tracked.firstOutcome;
@@ -3837,6 +3841,27 @@ describe('Transactions are never aborted once durably written to the transaction
 				await AuditedA.put({ id: recordId, writer: 'trusted', count: 1 }, context);
 				await AuditedA.patch(recordId, { writer: 'update-only' }, { ...context, user: updateOnly, authorize: true });
 				await AuditedA.put({ id: contended, writer: 'trusted', count: 1 }, context);
+			});
+			assert.strictEqual(tracked.firstOutcome, RETRY_NOW_VALUE, 'premise: a real native conflict');
+			assert.strictEqual(AuditedA.primaryStore.getEntry(recordId).value.writer, 'update-only');
+		});
+
+		it('does not hold a trusted replacement to a later authorization that saw it', async function () {
+			setAbortMarkersForTests(true);
+			pendingRestores.push(() => setAbortMarkersForTests(false));
+			const recordId = id('bound-replaced');
+			await putWithTimestamp(AuditedA, { id: recordId, writer: 'seed', count: 1 }, Date.now() - 10_000);
+			const tracked = interposeCreate(AuditedA, recordId, () => {
+				const deleting = {};
+				return transaction(deleting, async () => {
+					deleting.transaction.timestamp = Date.now() - 5_000;
+					await AuditedA.delete(recordId, deleting);
+				});
+			});
+			const context = {};
+			await transaction(context, async () => {
+				await AuditedA.put({ id: recordId, writer: 'trusted', count: 1 }, context);
+				await AuditedA.patch(recordId, { writer: 'update-only' }, { ...context, user: updateOnly, authorize: true });
 			});
 			assert.strictEqual(tracked.firstOutcome, RETRY_NOW_VALUE, 'premise: a real native conflict');
 			assert.strictEqual(AuditedA.primaryStore.getEntry(recordId).value.writer, 'update-only');

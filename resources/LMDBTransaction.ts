@@ -291,12 +291,14 @@ export class LMDBTransaction extends DatabaseTransaction {
 		let committedLogPosition: number | undefined;
 		let writeIndex = 0;
 		this.writes = this.writes.filter((write) => write); // filter out removed entries
-		const attempt = {};
+		let attempt: object | undefined;
 		// Neither ifVersion nor transaction undoes a row already written when a later one throws, so every
 		// bound write is checked before any row is written.
 		const checkBound = (reload: boolean) => {
+			attempt ??= {};
 			for (const write of this.writes) {
-				if (reload && write.key != null) write.entry = write.store.getEntry(write.key);
+				if (this.boundPresence(write) === undefined) continue;
+				if (reload) write.entry = write.store.getEntry(write.key);
 				this.checkBoundPresence(write, attempt, 0);
 			}
 		};
@@ -405,7 +407,12 @@ export class LMDBTransaction extends DatabaseTransaction {
 			return resolution.then((resolution) => {
 				if (resolution) {
 					const chainRoot = this.root ?? this;
-					if (!chainRoot.landedWrites && this.writes.some((write) => write?.saved)) chainRoot.landedWrites = true;
+					if (
+						(this.next !== undefined || !options?.doneWriting) &&
+						!chainRoot.landedWrites &&
+						this.writes.some((write) => write?.saved)
+					)
+						chainRoot.landedWrites = true;
 					if (this.next) {
 						completions.push(this.next.commit({ ...options, continuation: true }));
 					}
