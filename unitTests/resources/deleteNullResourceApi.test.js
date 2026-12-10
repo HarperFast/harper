@@ -291,6 +291,24 @@ describe('Resource-API delete caller shapes', function () {
 				assert.deepStrictEqual(await liveIds(), [1, 2]);
 			});
 
+			it('Table.delete({ conditions }) with a Set whose iterator is one shared cursor deletes only the matching records', async () => {
+				const conditions = new Set([{ attribute: 'name', value: 'b' }]);
+				const cursor = conditions.values();
+				conditions[Symbol.iterator] = () => cursor;
+				assert.strictEqual(await Shapes.delete({ conditions }), true);
+				assert.deepStrictEqual(await liveIds(), [1, 3]);
+			});
+
+			it('Table.delete(a query whose conditions property is read-only) deletes the matching records and leaves the query unchanged', async () => {
+				const conditions = (function* () {
+					yield { attribute: 'name', value: 'b' };
+				})();
+				const target = Object.defineProperty({}, 'conditions', { value: conditions, enumerable: true });
+				assert.strictEqual(await Shapes.delete(target), true);
+				assert.deepStrictEqual(await liveIds(), [1, 3]);
+				assert.strictEqual(target.conditions, conditions);
+			});
+
 			it('Table.delete({ conditions }) with an iterable that returns the same iterator each time deletes only the matching records', async () => {
 				const iterator = [{ attribute: 'name', value: 'b' }].values();
 				assert.strictEqual(await Shapes.delete({ conditions: { [Symbol.iterator]: () => iterator } }), true);

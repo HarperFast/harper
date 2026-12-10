@@ -8932,21 +8932,30 @@ export function makeTable(options): TableResourceClass {
 				let conditions = (target as any).conditions;
 				let iterated = false;
 				if (conditions) iterated = conditions.length === undefined && typeof conditions[Symbol.iterator] === 'function';
-				// a RequestTarget's own entries are its query string, not conditions
+				// a RequestTarget's entries are query-string pairs, not condition objects
 				else if (!(target instanceof URLSearchParams) && typeof (target as any)[Symbol.iterator] === 'function') {
 					conditions = target;
 					iterated = !Array.isArray(target);
 				}
 				if (iterated) {
-					// the scan reads a Set again; reading may spend any other source, so the scan gets its list
-					const reread = utilTypes.isSet(conditions);
-					if (!reread) conditions = Array.from(conditions);
-					if (reread ? conditions[Symbol.iterator]().next().done : conditions.length === 0)
+					// read once into the list the scan uses, leaving the caller's target unchanged
+					conditions = Array.from(conditions);
+					if (conditions.length === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
-					if (!reread) (scanTarget as any).conditions = conditions;
+					if (scanTarget === target)
+						scanTarget =
+							target instanceof URLSearchParams
+								? Object.assign(new RequestTarget(target.toString()), target)
+								: Object.create(target);
 				}
 				// the false-mode copy has neither the target's entries nor inherited conditions
-				if (scanTarget !== target && conditions) (scanTarget as any).conditions = conditions;
+				if (scanTarget !== target && conditions)
+					Object.defineProperty(scanTarget, 'conditions', {
+						value: conditions,
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					});
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;
