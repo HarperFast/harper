@@ -241,6 +241,9 @@ describe('closing a connection inside its own callback', () => {
 			'Content-Length: 1\r\nContent-Length: 2',
 			'Transfer-Encoding: gzip',
 			'Transfer-Encoding: xchunked',
+			'Transfer-Encoding: chunked, chunked',
+			'Transfer-Encoding: chunked;x=1',
+			'Transfer-Encoding: ;x, chunked',
 			'Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip',
 		]) {
 			const reply = await exchange(port, [`POST /framing HTTP/1.1\r\nHost: x\r\n${framing}\r\n\r\nx`]);
