@@ -307,14 +307,23 @@ function checkPullRequestCheckout(name: string, job: any, workflow: any, problem
 		unsafe.push(`that the reusable workflow job "${name}" calls never checks out the pull request's head`);
 		return;
 	}
-	const steps = everyStep(asList(job?.steps) as any[]);
+	// A step sees what the entries before its own top-level one wrote: a group's steps run alongside each other.
+	const steps: any[] = [];
+	const seesScriptsBefore: number[] = [];
+	for (const entry of asList(job?.steps) as any[]) {
+		const start = steps.length;
+		for (const step of everyStep([entry])) {
+			steps.push(step);
+			seesScriptsBefore.push(start);
+		}
+	}
 	const scripts = steps.map((step) => (typeof step?.run === 'string' ? step.run : ''));
 	const headCheckout =
 		`job "${name}" holds an identity token and a step checks out the pull request's head, so a PR's code would ` +
 		'run with the preview identity';
 	for (const [index, step] of steps.entries()) {
 		const scopes = [step, job, workflow];
-		const earlierScripts = scripts.slice(0, index).join('\n');
+		const earlierScripts = scripts.slice(0, seesScriptsBefore[index]).join('\n');
 		if (typeof step?.uses === 'string' && /^actions\/checkout@/i.test(step.uses.trim())) {
 			for (const field of ['ref', 'repository']) {
 				const value = actionInput(step, field);
@@ -933,12 +942,17 @@ const ACTIONLESS_STEP_KEYS = ['run', 'wait', 'wait-all', 'cancel'];
 const mayHoldAction = (step: any) =>
 	step !== null && typeof step === 'object' && !('uses' in step) && !ACTIONLESS_STEP_KEYS.some((key) => key in step);
 
-/** The job's steps, with the steps of each `parallel` group in its place. */
-function everyStep(steps: unknown[], seen = new Set<unknown>()): any[] {
-	seen.add(steps);
-	return steps.flatMap((step: any) =>
-		Array.isArray(step?.parallel) && !seen.has(step.parallel) ? everyStep(step.parallel, seen) : [step]
+/**
+ * A group that holds itself through a YAML alias stays an entry of its own, which `mayHoldAction` then counts as able
+ * to hold any action, so no proof is drawn from steps it could not list.
+ */
+function everyStep(steps: unknown[], enclosing = new Set<unknown>()): any[] {
+	enclosing.add(steps);
+	const flat = steps.flatMap((step: any) =>
+		Array.isArray(step?.parallel) && !enclosing.has(step.parallel) ? everyStep(step.parallel, enclosing) : [step]
 	);
+	enclosing.delete(steps);
+	return flat;
 }
 
 const literallyFalse = (entry: any) => /^false$/i.test(withoutEnclosingParentheses(jobCondition(entry)));
