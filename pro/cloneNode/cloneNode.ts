@@ -84,6 +84,7 @@ import {
  *   a spare shard owning no slots
  * - CLONE_SSH_KEYS: Clone SSH keys from leader (default: true)
  * - CLONE_JWT_KEYS: Clone JWT keys from leader (default: true)
+ * - CLONE_SKIP_SNAPSHOT: Copy every database row by row instead of restoring the leader's snapshot (default: false)
  * - ALLOW_SELF_SIGNED: Allow self-signed certificates to be used for authentication (default: false)
  * - CLONE_SYNC_TIMEOUT: Sync stall timeout in milliseconds — the clone fails only if no replication
  *   data arrives for this long, not on total elapsed time. Intended for minutes-scale values;
@@ -190,6 +191,7 @@ const replicationPort: string =
 const requestedShard: string | undefined = values['shard'] || process.env.CLONE_SHARD;
 const skipSSHKeys: boolean = values['skip-ssh-keys'] ?? process.env.CLONE_SKIP_SSH_KEYS === 'true';
 const skipJWTKeys: boolean = values['skip-jwt-keys'] ?? process.env.CLONE_SKIP_JWT_KEYS === 'true';
+const skipSnapshot: boolean = process.env.CLONE_SKIP_SNAPSHOT === 'true';
 const forceClone: boolean = values['force-clone'] ?? process.env.FORCE_CLONE === 'true';
 const allowSelfSigned: boolean = values['allow-self-signed'] ?? process.env.ALLOW_SELF_SIGNED === 'true';
 const nodeHostname: string =
@@ -1354,7 +1356,7 @@ async function cloneApplications(): Promise<void> {
  * leaves that database to the base copy.
  */
 async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly string[]): Promise<void> {
-	if (typeof leaderName !== 'string' || !leaderName) return;
+	if (skipSnapshot || typeof leaderName !== 'string' || !leaderName) return;
 	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return;
 	let allDb: Record<string, any>;
 	try {
