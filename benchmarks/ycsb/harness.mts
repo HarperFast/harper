@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import {
 	WORKLOADS,
 	KeyState,
@@ -143,6 +143,12 @@ function keyWidth(config: BenchmarkConfig): number {
  * lower-middle (the more conservative throughput), avoiding any averaging of two
  * runs' incompatible latency blocks.
  */
+/** Results record a launcher inside the checkout by its repository path, so runs compare across machines; one outside it keeps its absolute path. */
+export function harperBinForMeta(repoRoot: string, harperBin: string): string {
+	const fromRoot = relative(repoRoot, harperBin);
+	return isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith(`..${sep}`) ? harperBin : fromRoot;
+}
+
 export function medianByThroughput(reps: PhaseResult[]): PhaseResult {
 	const sorted = [...reps].sort((a, b) => a.throughput - b.throughput);
 	return sorted[Math.floor((sorted.length - 1) / 2)];

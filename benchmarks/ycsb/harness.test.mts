@@ -4,7 +4,8 @@
  */
 import { test } from 'node:test';
 import { strictEqual, throws } from 'node:assert';
-import { medianByThroughput, parseOptions } from './harness.mts';
+import { join } from 'node:path';
+import { harperBinForMeta, medianByThroughput, parseOptions } from './harness.mts';
 import type { PhaseResult } from './workload.mts';
 
 function rep(throughput: number): PhaseResult {
@@ -63,4 +64,17 @@ test('dependent-read workloads refuse a field length that cannot hold the link',
 	);
 	strictEqual(parseOptions(['--workloads=C', '--field-length=16']).config.fieldLength, 16);
 	strictEqual(parseOptions(['--workloads=inspect,c', '--field-length=23']).config.workloads.join(), 'inspect,C');
+});
+
+test('harperBinForMeta keeps a launcher outside the checkout absolute', () => {
+	const root = join('/', 'repo');
+	strictEqual(
+		harperBinForMeta(root, join(root, 'dist', 'pro', 'bin', 'harper.js')),
+		join('dist', 'pro', 'bin', 'harper.js')
+	);
+	strictEqual(harperBinForMeta(root, join(root, '..x', 'harper.js')), join('..x', 'harper.js'));
+	strictEqual(
+		harperBinForMeta(root, join('/', 'other', 'dist', 'bin', 'harper.js')),
+		join('/', 'other', 'dist', 'bin', 'harper.js')
+	);
 });
