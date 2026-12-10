@@ -1,5 +1,5 @@
 const assert = require('node:assert');
-const { mkdirSync, readdirSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readdirSync, rmSync, utimesSync } = require('node:fs');
 const { join } = require('node:path');
 const { pack, unpack } = require('msgpackr');
 const { setupTestDBPath } = require('../testUtils.js');
@@ -182,6 +182,25 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		const copy = await sourceCopy({
 			prepare: async (Node, dbis) => {
 				joinerId = getIdOfRemoteNode(JOINER, Node.auditStore);
+				// the source opens a log for a named peer before anything arrives from it
+				Node.auditStore.rootStore.useLog(JOINER);
+				await commitAuditMetadata(
+					Node.auditStore,
+					() => [
+						[
+							PURGE_BOUNDS,
+							pack({
+								epoch: 0,
+								trackedFrom: 0,
+								cutoff: 0,
+								observedAt: 5,
+								logs: { local: [7, 5, 9], [JOINER]: [3, 5, 4] },
+								positions: {},
+							}),
+						],
+					],
+					'test purge bounds'
+				);
 				await dbis.put([SEQ, joinerId], { seqId: 1, nodes: [] });
 				const peerRow = await dbis.get([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)]);
 				await dbis.put([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)], {
@@ -190,14 +209,18 @@ describe('Joining a cluster from a copy of another node’s database', function 
 				});
 			},
 		});
-		// the source opens a log for a named peer before anything arrives from it
-		const unused = join(copy.path, 'transaction_logs', JOINER);
-		mkdirSync(unused, { recursive: true });
-		writeFileSync(join(unused, 'txn.purged'), Buffer.alloc(8));
+		assert.deepStrictEqual(readdirSync(join(copy.path, 'transaction_logs', JOINER)), ['txn.purged']);
 
 		const joined = await stampSnapshotJoin(copy.path, identity());
 		assert.strictEqual(joined.ownNodeId, joinerId);
-		assert.deepStrictEqual(logNames(copy.name), [PEER, SOURCE]);
+		assert.deepStrictEqual(logNames(copy.name), [PEER, SOURCE, 'local']);
+		const root = openRocksDatabase(copy.path, { disableWAL: false });
+		try {
+			const { logs } = unpack(root.getBinarySync(PURGE_BOUNDS));
+			assert.deepStrictEqual(logs, { [SOURCE]: [7, 5, 9], local: [3, 5, 4] });
+		} finally {
+			root.close();
+		}
 		await stampDatabaseDirectory(copy.path, { carriesLog: true });
 
 		useNodeName(JOINER);
@@ -304,7 +327,22 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			await refused(await sourceCopy(), { sourceName: 'someone-else' }, /not mapped to someone-else/);
 		});
 		it('a joining name the copy holds logged writes for', async () => {
-			await refused(await sourceCopy(), { nodeName: PEER }, /holds writes logged for/);
+			await refused(await sourceCopy(), { nodeName: PEER }, /holds a log join-peer wrote to/);
+		});
+		it('a joining name whose log the source has purged empty', async function () {
+			if (!isRocksDB) return this.skip();
+			const copy = await sourceCopy();
+			useNodeName(SOURCE);
+			let Node = openTable(copy.name);
+			const aged = Date.now() - Node.auditStore.rootStore.useLog('local').getStats().config.retentionMs - 86_400_000;
+			assert.strictEqual(await closeDatabase(copy.name, { requireClosed: true }), true);
+			const peerLog = join(copy.path, 'transaction_logs', PEER);
+			for (const file of readdirSync(peerLog))
+				if (file.endsWith('.txnlog')) utimesSync(join(peerLog, file), aged / 1000, aged / 1000);
+			Node = openTable(copy.name);
+			assert.strictEqual(Node.auditStore.rootStore.useLog(PEER).getStats().fileCount, 0, 'precondition: purged');
+			assert.strictEqual(await closeDatabase(copy.name, { requireClosed: true }), true);
+			await refused(copy, { nodeName: PEER }, /holds a log join-peer wrote to/);
 		});
 		it('a copy that already holds a log named for the source', async () => {
 			const copy = await sourceCopy();

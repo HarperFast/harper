@@ -50,8 +50,9 @@ export function mappingForJoiningNode(stored: any, sourceName: string, nodeName:
 	const nameToId: Record<string, number> = record.remoteNameToId;
 	if (nameToId[sourceName] !== sourceId)
 		throw new Error(`The copy's own node id ${sourceId} is not mapped to ${sourceName}`);
-	if (nameToId[nodeName] === sourceId) throw new Error(`Node name ${nodeName} holds the copy's own node id`);
-	const ownNodeId = nameToId[nodeName] ?? nextNodeId(nameToId);
+	const minted = Object.hasOwn(nameToId, nodeName) ? nameToId[nodeName] : undefined;
+	if (minted === sourceId) throw new Error(`Node name ${nodeName} holds the copy's own node id`);
+	const ownNodeId = minted ?? nextNodeId(nameToId);
 	if (ownNodeId > MAX_OWN_NODE_ID) throw new Error(`The copy has no node id left below ${MAX_OWN_NODE_ID}`);
 	nameToId[nodeName] = ownNodeId;
 	return { sourceId, ownNodeId, mapping: pack({ ...record, ownNodeId, nodeName }) };

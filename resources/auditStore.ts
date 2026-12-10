@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync, renameSync, rmSync, statfsSync } from 'node:fs';
+import { existsSync, readdirSync, renameSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { readKey, writeKey } from 'ordered-binary';
 import { pack, unpack } from 'msgpackr';
@@ -2032,8 +2032,10 @@ function catalogueRange(key: symbol) {
 	return { start: key, end: [key, Buffer.from([0xff])] };
 }
 
-function holdsLogSegments(logDirectory: string): boolean {
-	return existsSync(logDirectory) && readdirSync(logDirectory).some((name) => name.endsWith('.txnlog'));
+// A log that was only opened holds its purge watermark file and nothing else; one written to keeps its state
+// file after every segment is purged.
+function logWasWritten(logDirectory: string): boolean {
+	return existsSync(logDirectory) && readdirSync(logDirectory).some((name) => name !== 'txn.purged');
 }
 
 /**
@@ -2062,7 +2064,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 			if (!joined) {
 				if (existsSync(handedOver))
 					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName}`);
-				if (holdsLogSegments(named)) throw new SnapshotJoinRefused(`The copy holds writes logged for ${nodeName}`);
+				if (logWasWritten(named)) throw new SnapshotJoinRefused(`The copy holds a log ${nodeName} wrote to`);
 				const nodeLocalTables = nonReplicatingCatalogTables(catalogue);
 				if (nodeLocalTables.length > 0)
 					throw new SnapshotJoinRefused(`The copy holds tables that do not replicate: ${nodeLocalTables.join(', ')}`);
@@ -2102,10 +2104,11 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 						if (recorded?.logs || recorded?.positions) {
 							for (const byName of [recorded.logs, recorded.positions]) {
 								if (!byName) continue;
-								delete byName[nodeName];
-								if (!Object.hasOwn(byName, 'local')) continue;
-								byName[sourceName] = byName.local;
+								if (Object.hasOwn(byName, 'local')) byName[sourceName] = byName.local;
 								delete byName.local;
+								// what the source recorded of this node's log is now a record of its own
+								if (Object.hasOwn(byName, nodeName)) byName.local = byName[nodeName];
+								delete byName[nodeName];
 							}
 							writes.push([LOG_PURGE_BOUNDS_KEY, pack(recorded)]);
 						}
@@ -2114,15 +2117,17 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 					'snapshot join'
 				);
 			}
+			// retired-segment markers sit beside the logs, by log name
+			const boundaries = join(logs, '.append-boundaries');
 			if (existsSync(local) && !existsSync(handedOver)) {
-				// retired-segment markers sit beside the logs, by log name
-				const boundaries = join(logs, '.append-boundaries');
 				if (existsSync(join(boundaries, 'local'))) renameSync(join(boundaries, 'local'), join(boundaries, sourceName));
 				renameSync(local, handedOver);
 			}
-			// the source opened an empty log for this node when the cluster named it; this node's own log is `local`
-			for (const unused of [named, join(logs, '.append-boundaries', nodeName)])
-				if (existsSync(unused) && !holdsLogSegments(unused)) rmSync(unused, { recursive: true });
+			// the log the source opened for this node when the cluster named it is this node's own, with its watermark
+			if (existsSync(named) && !existsSync(local)) {
+				if (existsSync(join(boundaries, nodeName))) renameSync(join(boundaries, nodeName), join(boundaries, 'local'));
+				renameSync(named, local);
+			}
 			const { sourceId, ownNodeId, floor } = joined!;
 			catalogue.transactionSync(() => {
 				for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY))) {
