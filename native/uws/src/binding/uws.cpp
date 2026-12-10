@@ -581,7 +581,8 @@ void refuse(Res *res) {
 // and uWebSockets turns the socket's timeout off while a response is pending: close it, which runs its
 // abort handler.
 void closeUnfinished(Res *res, uint32_t slot, uint32_t gen) {
-	if (S->res[slot].gen == gen && S->res[slot].res == res) res->close();
+	// A slot retired at the last generation keeps that generation with no response.
+	if (res && S->res[slot].gen == gen && S->res[slot].res == res) res->close();
 }
 
 void dispatchRequest(uint32_t routeId, int mode, bool includeAddress, Res *res, uWS::HttpRequest *req) {

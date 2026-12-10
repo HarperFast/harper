@@ -559,14 +559,6 @@ private:
             /* Validate the body framing before dispatch, so the app never sees a request refused for it */
             uint64_t contentLength = 0;
             if (transferEncodingString.data() != nullptr) {
-                /* Transfer-coding names are case-insensitive (RFC 9112 7), so lowercase the value */
-                for (unsigned int i = 0; i < transferEncodingString.length(); i++) {
-                    char &c = ((char *) transferEncodingString.data())[i];
-                    if (c >= 'A' && c <= 'Z') {
-                        c |= 32;
-                    }
-                }
-
                 /* RFC 9112 6.3: chunked must be the final transfer coding, else respond 400 and close.
                  * A second Transfer-Encoding field would continue the list, so refuse that too. */
                 std::string_view finalCoding = transferEncodingString;
@@ -580,8 +572,14 @@ private:
                 while (finalCoding.length() && (finalCoding.back() == ' ' || finalCoding.back() == '\t')) {
                     finalCoding.remove_suffix(1);
                 }
-                if (finalCoding != "chunked") {
+                /* Transfer-coding names are case-insensitive (RFC 9112 7); the app still reads the value as sent */
+                if (finalCoding.length() != 7) {
                     return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                }
+                for (unsigned int i = 0; i < 7; i++) {
+                    if ((finalCoding[i] | 32) != "chunked"[i]) {
+                        return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                    }
                 }
                 for (HttpRequest::Header *h = req->headers; (++h)->key.length(); ) {
                     if (h->key == "transfer-encoding" && h->value.data() != transferEncodingString.data()) {
@@ -647,7 +645,8 @@ private:
             } else if (contentLengthString.data() != nullptr) {
                 remainingStreamingBytes = contentLength;
 
-                if (!CONSUME_MINIMALLY) {
+                /* Nothing after a minimal consume finishes an empty body, so finish it here */
+                if (!CONSUME_MINIMALLY || !remainingStreamingBytes) {
                     unsigned int emittable = (unsigned int) std::min<uint64_t>(remainingStreamingBytes, length);
                     void *returnedUser = dataHandler(user, std::string_view(data, emittable), remainingStreamingBytes - emittable);
                     if (returnedUser != user) {

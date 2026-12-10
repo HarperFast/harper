@@ -110,7 +110,7 @@ jobs:
 
       - name: Build
         if: ${{ env.BUILD == 'true' && !matrix.image }}
-        run: npm run build:uws
+        run: npm --prefix native/uws run build
 
       - name: Find dumpbin
         if: ${{ env.BUILD == 'true' && runner.os == 'Windows' }}
@@ -129,7 +129,7 @@ jobs:
 
       - name: Test on Node.js 24
         if: ${{ env.BUILD == 'true' && !matrix.image }}
-        run: npm run test:uws
+        run: npm --prefix native/uws test
 
       - name: Pack and install outside the checkout
         if: ${{ env.BUILD == 'true' && !matrix.image }}
@@ -149,7 +149,7 @@ jobs:
 
       - name: Test on Node.js 22.18.0
         if: ${{ env.BUILD == 'true' && !matrix.image }}
-        run: npm run test:uws
+        run: npm --prefix native/uws test
 
       - name: Setup Node.js 26
         if: ${{ env.BUILD == 'true' && !matrix.image }}
@@ -161,7 +161,7 @@ jobs:
 
       - name: Test on Node.js 26
         if: ${{ env.BUILD == 'true' && !matrix.image }}
-        run: npm run test:uws
+        run: npm --prefix native/uws test
 
       - name: Upload the platform archive
         if: ${{ env.BUILD == 'true' && inputs.upload }}

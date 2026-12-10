@@ -82,8 +82,8 @@ example with `buffer.slice(0)`.
   bytes. `res.respond(statusAndHeaders, body)` and `res.respondHeaders(status, headers, body)` write
   a whole response in one native call.
 - **Stricter HTTP/1.1 framing.** A request whose `Content-Length` is invalid, or whose final
-  `Transfer-Encoding` is not exactly `chunked`, gets a 400 before any handler sees it, as does a
-  chunk-size line with no digits.
+  `Transfer-Encoding` is not `chunked`, gets a 400 before any handler sees it. A chunk-size line with no
+  digits, or ending in a bare LF, gets a 400 when it arrives, which can be after the handler ran.
 - **Failed handlers.** Unlike uWebSockets.js, a route or upgrade handler that throws or returns a
   promise that rejects, or an `onData` or `onWritable` callback that throws, has a response it left
   pending closed; the error still reaches `uncaughtException` or `unhandledRejection`.
