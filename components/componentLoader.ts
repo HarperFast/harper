@@ -129,7 +129,8 @@ function flattenLoadFailure(key: string, error: unknown): BootLoadFailure {
 
 // Every status the loader wrote, by owning application and revision (every status write replaces `lastChecked`).
 const loaderReports = new Map<string, Map<string, Date>>();
-const failedApplications = new Set<string>();
+// Applications to load again on the next scan: one that failed, or one whose status another application's load wrote over.
+const applicationsToReload = new Set<string>();
 
 function recordLoaderReport(application: string | undefined, componentStatusName: string): void {
 	if (application === undefined) return;
@@ -180,17 +181,23 @@ function recordLoadFailure(
 ): void {
 	componentLifecycle.failed(componentStatusName, error, message);
 	recordLoaderReport(application, componentStatusName);
-	if (application !== undefined) failedApplications.add(application);
+	if (application !== undefined) applicationsToReload.add(application);
 }
 
 function clearLoaderReports(appName: string): void {
-	failedApplications.delete(appName);
+	applicationsToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
 	const otherApplications = applicationsExtending(appName);
 	for (const [key, recorded] of reports ?? []) {
-		if (otherApplications.some((other) => key === other || key.startsWith(other + '.'))) continue;
-		if (statusForComponent(key).get()?.lastChecked === recorded) componentLifecycle.cleared(key);
+		if (statusForComponent(key).get()?.lastChecked !== recorded) continue;
+		componentLifecycle.cleared(key);
+		// written over another application's own status (`shop`'s nested `eu` over the application `shop.eu`), which its
+		// cached load will not write again
+		const owner = otherApplications
+			.filter((other) => key === other || key.startsWith(other + '.'))
+			.sort((a, b) => b.length - a.length)[0];
+		if (owner !== undefined) applicationsToReload.add(owner);
 	}
 }
 
@@ -214,7 +221,7 @@ function forgetLoadedPaths(appName: string): void {
  * first load in place.
  */
 function retryIfFailed(appName: string): void {
-	if (pluginsRunOnThisThread || isRootConfigPackage(appName) || !failedApplications.has(appName)) return;
+	if (pluginsRunOnThisThread || isRootConfigPackage(appName) || !applicationsToReload.has(appName)) return;
 	clearLoaderReports(appName);
 	forgetLoadedPaths(appName);
 }

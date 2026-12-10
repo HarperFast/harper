@@ -346,6 +346,35 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-dotted.eu.statusLoadsProbe'), STATUS.HEALTHY);
 	});
 
+	it("restores an application's own status once a removed application's nested failure over it is cleared", async () => {
+		const shop = await application('status-over', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-over.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-over.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		await fs.rm(shop, { recursive: true, force: true });
+		await scan();
+		await scan();
+
+		assert.equal(statusOf('status-over.eu'), STATUS.HEALTHY);
+	});
+
+	it("restores an application's own status once a retried application no longer writes its nested failure over it", async () => {
+		const shop = await application('status-under', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-under.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-under.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n');
+		await scan();
+		await scan();
+
+		assert.equal(statusOf('status-under.eu'), STATUS.HEALTHY);
+		assert.equal(statusOf('status-under'), STATUS.HEALTHY);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
