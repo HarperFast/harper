@@ -1,6 +1,10 @@
 import assert from 'node:assert';
 import { WORKER_RECYCLE_SILENCE_MS, WORKER_SILENCE_THRESHOLD_MS } from '#src/pro/replication/replicationWorkers';
-import { pickWorkerToRecycle, WORKER_RECYCLE_COOLDOWN_MS } from '#src/pro/replication/subscriptionManager';
+import {
+	MAX_RECYCLED_STILL_RUNNING,
+	pickWorkerToRecycle,
+	WORKER_RECYCLE_COOLDOWN_MS,
+} from '#src/pro/replication/subscriptionManager';
 
 const NOW = 1_700_000_000_000;
 const sole = { threadId: 1 };
@@ -15,6 +19,7 @@ function pick(overrides = {}) {
 		dedicatedPool: true,
 		silenceOf: () => WORKER_RECYCLE_SILENCE_MS,
 		canRecycle: (worker) => !worker.wasShutdown,
+		recycledStillRunning: 0,
 		...overrides,
 	});
 }
@@ -49,6 +54,10 @@ describe('pickWorkerToRecycle', () => {
 	});
 	it('treats a worker with no report age as not silent', () => {
 		assert.strictEqual(pick({ silenceOf: () => undefined }), undefined);
+	});
+	it('stops recycling while too many recycled predecessors never exited', () => {
+		assert.strictEqual(pick({ recycledStillRunning: MAX_RECYCLED_STILL_RUNNING }), undefined);
+		assert.strictEqual(pick({ recycledStillRunning: MAX_RECYCLED_STILL_RUNNING - 1 }), sole);
 	});
 	it('picks one worker when every worker is silent', () => {
 		const other = { threadId: 3 };

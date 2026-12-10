@@ -226,6 +226,7 @@ export {
 	forceUwsWorkersToExit,
 	recycleWorker,
 	canRecycleWorker,
+	recycledWorkersStillRunning,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
@@ -480,6 +481,11 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 	}));
 }
 
+/** Recycled workers that have not exited: a thread blocked in native code stays here for the process's life. */
+function recycledWorkersStillRunning(): number {
+	return workers.filter((worker) => worker.recycled).length;
+}
+
 /** Whether recycleWorker would act on `worker`: a managed worker not already stopping, past neither guard below. */
 function canRecycleWorker(worker: any): boolean {
 	return (
@@ -501,6 +507,7 @@ function recycleWorker(worker: any, reason: string): boolean {
 	if (!canRecycleWorker(worker)) return false;
 	// Its exit, whenever it comes, must not start a second replacement.
 	worker.wasShutdown = true;
+	worker.recycled = true;
 	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
 	if (platformCanPreStartReplacement && !worker.application) {
 		try {
@@ -1746,8 +1753,13 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		// Re-read: the handler may have begun process shutdown.
 		if (exitedUnexpectedly(worker) && options.autoRestart !== false && options.shouldAutoRestart?.(worker) !== false) {
 			// if this wasn't an intentional shutdown, restart now (unless we have tried too many times)
-			if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) worker.startUnexpectedReplacement();
-			else {
+			if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) {
+				try {
+					worker.startUnexpectedReplacement();
+				} catch (error) {
+					harperLogger.error(`Could not restart worker thread ${exitedThreadId}`, error);
+				}
+			} else {
 				harperLogger
 					.status({ problem: 'threads.restart-limit' })
 					.error(`Thread has been restarted ${worker.unexpectedRestarts} times and will not be restarted`);

@@ -14,6 +14,7 @@ import {
 	sinceLastWorkerReport,
 	recycleWorker,
 	canRecycleWorker,
+	recycledWorkersStillRunning,
 } from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
 import { isWorkerSilent, replicationWorkers, WORKER_RECYCLE_SILENCE_MS } from './replicationWorkers.ts';
@@ -279,6 +280,7 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 // At most one recycle per this window: a replacement that wedges the same way again (a deterministic native
 // hang) must not churn threads, each of which may never exit.
 export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
+export const MAX_RECYCLED_STILL_RUNNING = 2;
 let lastRecycleAt: number | undefined;
 
 /**
@@ -294,9 +296,13 @@ export function pickWorkerToRecycle(args: {
 	dedicatedPool: boolean;
 	silenceOf: (worker: any, now: number) => number | undefined;
 	canRecycle: (worker: any) => boolean;
+	recycledStillRunning: number;
 }): any {
-	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf, canRecycle } = args;
+	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf, canRecycle, recycledStillRunning } =
+		args;
 	if (!dedicatedPool) return undefined;
+	// Each never-exiting predecessor keeps its thread, heap and listener; a hang every replacement hits stops here.
+	if (recycledStillRunning >= MAX_RECYCLED_STILL_RUNNING) return undefined;
 	if (lastRecycleAt !== undefined && now - lastRecycleAt < WORKER_RECYCLE_COOLDOWN_MS) return undefined;
 	// A predecessor already recycled but never exited is still silent and in the pool; it must not shadow its
 	// replacement once that stalls too.
@@ -2108,6 +2114,7 @@ export async function startOnMainThread(options) {
 			dedicatedPool: isWorkerPoolActive(THREAD_TYPES.REPLICATION),
 			silenceOf: sinceLastWorkerReport,
 			canRecycle: canRecycleWorker,
+			recycledStillRunning: recycledWorkersStillRunning(),
 		});
 		if (!worker) return;
 		const silence = Math.round((sinceLastWorkerReport(worker, now) ?? 0) / 1000);
