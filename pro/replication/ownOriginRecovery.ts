@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getDatabases } from '../../resources/databases.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
-import { getNodeNameForId } from '../../resources/nodeIdMapping.ts';
+import { getNodeNameForId, getThisNodeId } from '../../resources/nodeIdMapping.ts';
 import { getLogPurgeBounds, readOriginClosedFloor } from '../../resources/auditStore.ts';
 import { isValidFloor, ORIGIN_FLOOR_TICK_MS } from '../../resources/originClosedFloor.ts';
 import { isReadOnlyMode } from '../../resources/readOnlyMode.ts';
@@ -167,12 +167,13 @@ export function nextEpoch(
 
 function peersWithCursors(dbisDB: any, auditStore: any): string[] {
 	const names = new Set<string>();
+	const ownId = getThisNodeId(auditStore);
 	for (const { key } of dbisDB.getRange({
 		start: Symbol.for('seq'),
 		end: [Symbol.for('seq'), Buffer.from([0xff])],
 	})) {
 		const id = key?.[1];
-		if (typeof id !== 'number' || id === 0) continue;
+		if (typeof id !== 'number' || id === ownId) continue;
 		const name = getNodeNameForId(auditStore, id, true);
 		if (name) names.add(name);
 	}
