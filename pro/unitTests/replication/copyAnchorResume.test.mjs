@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import {
 	classifyResumeAnchor,
+	copyTailSaveTracked,
 	findLastCommittedLogKey,
 	isCopyResumeOrderCompatible,
 	lastCommittedLogKeyExact,
@@ -232,5 +233,30 @@ describe('classifyResumeAnchor', () => {
 			},
 		};
 		expect(classifyResumeAnchor(throwing, 1000, 'local')).to.equal('unreadable');
+	});
+});
+
+describe('copyTailSaveTracked', () => {
+	const SOURCE = 1;
+	const RELAYED = 2;
+	const bound = 5000;
+
+	it("stops tracking the source's live saves once its bound closes its window, though the clock window stays open", () => {
+		// a single-origin link: no relayed frame ever arrives to close the clock window
+		expect(copyTailSaveTracked(false, SOURCE, Date.now() + 60_000, false, bound, SOURCE)).to.equal(false);
+		expect(copyTailSaveTracked(false, SOURCE, Date.now() + 60_000, true, bound, SOURCE)).to.equal(true);
+	});
+
+	it('tracks a relayed origin by the clock window, and every origin by it when the source sent no bound', () => {
+		expect(copyTailSaveTracked(false, RELAYED, 1000, false, bound, SOURCE)).to.equal(true);
+		expect(copyTailSaveTracked(false, RELAYED, 0, true, bound, SOURCE)).to.equal(false);
+		expect(copyTailSaveTracked(false, SOURCE, 1000, false, undefined, SOURCE)).to.equal(true);
+		expect(copyTailSaveTracked(false, SOURCE, 0, false, undefined, SOURCE)).to.equal(false);
+	});
+
+	it('tracks a walk save while either window is open', () => {
+		expect(copyTailSaveTracked(true, RELAYED, 0, true, bound, SOURCE)).to.equal(true);
+		expect(copyTailSaveTracked(true, SOURCE, 1000, false, bound, SOURCE)).to.equal(true);
+		expect(copyTailSaveTracked(true, SOURCE, 0, false, bound, SOURCE)).to.equal(false);
 	});
 });

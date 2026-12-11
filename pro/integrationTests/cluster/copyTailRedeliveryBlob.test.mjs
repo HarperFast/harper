@@ -4,7 +4,7 @@
  * A writes one record in a transaction held open while other records commit, so A's log appends that lower-keyed
  * entry after its highest key and the copy's tail delivers it. The first suite commits it before the copy, so the
  * tail re-delivers a row the walk copied; the second commits a newer version of an existing row after the copy has
- * finished, so its failed save sits below the resume cursor and must be reported as a hole.
+ * finished, so its failed save sits below the resume cursor and the next reconnect must re-send it.
  */
 
 import { suite, test, before, after } from 'node:test';
