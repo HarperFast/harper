@@ -3152,29 +3152,6 @@ export function isCopyResumeOrderCompatible(copyOrder: number | undefined, order
  * 0 when the log holds no committed entry at all. Undefined when it could not be read cleanly, which
  * leaves the caller on the wall-clock anchor.
  */
-/**
- * The largest committed key in `logName`, or undefined when it cannot be bounded: `findLastCommittedLogKey` lands within
- * about a millisecond of it, so the entries from there are read forward. Capped, since a key above the bound a copy
- * tail sends would close the follower's tie window early.
- */
-export function lastCommittedLogKeyExact(auditStore: any, logName: string, maxScan = 10_000): number | undefined {
-	const near = findLastCommittedLogKey(auditStore, logName);
-	if (!near) return undefined;
-	let max = near;
-	let scanned = 0;
-	try {
-		const range: any = auditStore.getRange({ log: logName, start: Math.max(1, near - 1), snapshot: false });
-		for (const entry of range) {
-			if (entry.txnLogKey > max) max = entry.txnLogKey;
-			if (++scanned >= maxScan) return undefined;
-		}
-		if (range.failedLogs?.size > 0 || range.corruptFrameStop?.breaks > 0) return undefined;
-	} catch {
-		return undefined;
-	}
-	return isValidFrameTxnLogKey(max) ? max : undefined;
-}
-
 export function findLastCommittedLogKey(auditStore: any, logName: string, now = Date.now()): number | undefined {
 	const firstKeyFrom = (start: number): number | undefined => {
 		const range: any = auditStore.getRange({ log: logName, start, snapshot: false });
@@ -3209,6 +3186,46 @@ export function findLastCommittedLogKey(auditStore: any, logName: string, now = 
 		logger.warn?.('could not read the last committed log entry', logName, error);
 		return undefined;
 	}
+}
+
+/**
+ * Whether a blob save is tracked for a copy-tail tie (replication/DESIGN.md note 8): a walk save while either window
+ * is open, a log frame's save only while its own origin's window is, so a link whose relayed-origin clock window never
+ * sees a closing frame stops tracking once the source's bound closes its window.
+ */
+export function copyTailSaveTracked(
+	isCopyFrame: boolean,
+	originId: number | undefined,
+	tieBelowKey: number,
+	sourceOpen: boolean,
+	sourceBound: number | undefined,
+	sourceOriginId: number | undefined
+): boolean {
+	if (isCopyFrame) return tieBelowKey !== 0 || sourceOpen;
+	return sourceBound !== undefined && originId === sourceOriginId ? sourceOpen : tieBelowKey !== 0;
+}
+
+/**
+ * The largest committed key in `logName`, or undefined when it cannot be bounded: `findLastCommittedLogKey` lands within
+ * about a millisecond of it, so the entries from there are read forward. Capped, since a key above the bound a copy
+ * tail sends would close the follower's tie window early.
+ */
+export function lastCommittedLogKeyExact(auditStore: any, logName: string, maxScan = 10_000): number | undefined {
+	const near = findLastCommittedLogKey(auditStore, logName);
+	if (!near) return undefined;
+	let max = near;
+	let scanned = 0;
+	try {
+		const range: any = auditStore.getRange({ log: logName, start: Math.max(1, near - 1), snapshot: false });
+		for (const entry of range) {
+			if (entry.txnLogKey > max) max = entry.txnLogKey;
+			if (++scanned >= maxScan) return undefined;
+		}
+		if (range.failedLogs?.size > 0 || range.corruptFrameStop?.breaks > 0) return undefined;
+	} catch {
+		return undefined;
+	}
+	return isValidFrameTxnLogKey(max) ? max : undefined;
 }
 
 /**
@@ -6977,6 +6994,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	let copyTailSourceBound: number | undefined;
 	// the copy source's own frames, once it sent a bound: they close the window by that bound alone
 	let copyTailSourceOpen = false;
+	const copyTailWindowOpen = (isCopyFrame: boolean, originId: number | undefined) =>
+		copyTailSaveTracked(
+			isCopyFrame,
+			originId,
+			copyTailTieBelowKey,
+			copyTailSourceOpen,
+			copyTailSourceBound,
+			copySourceOriginId
+		);
 	// Not yet readable when the tail's re-delivery of them can arrive.
 	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
 	function releaseQueuedCopyRows(queued: any[]) {
@@ -13870,7 +13896,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// A copy-frame blob gates the copy cursor by walk position; a gapped settle clamps the
 			// watermark from this frame onward while earlier frames keep banking (#699).
 			copyWatermark.trackBlob(copyFrameIndex);
-			const savingFileId = copyTailTieBelowKey || copyTailSourceOpen ? getFileId(localBlob) : undefined;
+			const savingFileId = copyTailWindowOpen(copyFrameIndex !== undefined, originId)
+				? getFileId(localBlob)
+				: undefined;
 			if (savingFileId) blobSavesInFlight.set(savingFileId, (blobSavesInFlight.get(savingFileId) ?? 0) + 1);
 			let copyBlobGapped = false;
 			let saveFailed = false;
