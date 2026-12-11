@@ -96,6 +96,9 @@ RUN <<-EOF
   fi
 EOF
 
+# npm skips an optional dependency it cannot install, so check that the uWS binding loads.
+RUN (cd "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" && node -e "require('@harperfast/uws').App().close()")
+
 # Set after the install steps so the build runs on glibc; see build-tools/DESIGN.md.
 # A preload the loader cannot resolve only warns and falls back to glibc, so check
 # that node's malloc binds to jemalloc, then that node and harper run under it.

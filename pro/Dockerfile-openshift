@@ -79,6 +79,9 @@ RUN --mount=type=bind,from=build,source=/usr/src/harper-pro,target=/tmp/harper-p
     node /tmp/harper-pro-source/build-tools/bundleDependencies.ts installed \
         "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" /tmp/harper-pro-source/node_modules/.cache/harper-pro-package-lock.json
 
+# npm skips an optional dependency it cannot install, so check that the uWS binding loads.
+RUN (cd "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" && node -e "require('@harperfast/uws').App().close()")
+
 # Red Hat Container Certification (RHCC) requires license files under /licenses.
 COPY pro/LICENSE.md /licenses/LICENSE.md
 
