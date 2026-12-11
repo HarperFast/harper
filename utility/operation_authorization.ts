@@ -16,6 +16,7 @@ import * as search from '../dataLayer/search.ts';
 import * as schema from '../dataLayer/schema.ts';
 import * as schemaDescribe from '../dataLayer/schemaDescribe.ts';
 import * as delete_ from '../dataLayer/delete.ts';
+import { invalidateRecords } from '../resources/invalidateOperation.ts';
 import readAuditLog from '../dataLayer/readAuditLog.ts';
 import getBackup from '../dataLayer/getBackup.ts';
 import * as rocksdbBackup from '../dataLayer/rocksdbBackup.ts';
@@ -206,6 +207,12 @@ requiredPermissions.set(
 	new permission(false, [READ_PERM], terms.OPERATIONS_ENUM.DESCRIBE_TABLE)
 );
 requiredPermissions.set(delete_.deleteRecord.name, new permission(false, [DELETE_PERM], terms.OPERATIONS_ENUM.DELETE));
+// update: a refresh writes the reloaded record, and `Resource.invalidate` dispatches as an update; read: the
+// result reports which ids the cache holds
+requiredPermissions.set(
+	invalidateRecords.name,
+	new permission(false, [READ_PERM, UPDATE_PERM], terms.OPERATIONS_ENUM.INVALIDATE)
+);
 requiredPermissions.set(user.addUser.name, new permission(true, [], terms.OPERATIONS_ENUM.ADD_USER));
 requiredPermissions.set(user.alterUser.name, new permission(true, [], terms.OPERATIONS_ENUM.ALTER_USER));
 requiredPermissions.set(user.dropUser.name, new permission(true, [], terms.OPERATIONS_ENUM.DROP_USER));
@@ -1103,6 +1110,25 @@ export function verifyPerms(requestJson: any, operation: any, options?: { apiOpe
 		return permsResponse.handleUnauthorizedItem(HDB_ERROR_MSGS.PUT_WITH_ATTRIBUTE_PERMS(operationSchema, table));
 	}
 	checkAttributePerms(recordAttrs, attrPermissions, op, table, operationSchema, permsResponse, action);
+	// the keys it acts on reveal which records match, so a selection needs what a search returning those keys needs
+	if (op === invalidateRecords.name && requestJson.conditions !== undefined && attrPermissions.size > 0) {
+		const primaryKey = getDatabases()[operationSchema]?.[table]?.primaryKey;
+		if (primaryKey === undefined) {
+			return permsResponse.handleUnauthorizedItem(HDB_ERROR_MSGS.UNKNOWN_OP_AUTH_ERROR(op, operationSchema, table));
+		}
+		const selectionAttributes = conditionAttributesOf(requestJson.conditions);
+		selectionAttributes.add(primaryKey);
+		const searchName = search.searchByConditions.name;
+		checkAttributePerms(
+			selectionAttributes,
+			attrPermissions,
+			searchName,
+			table,
+			operationSchema,
+			permsResponse,
+			undefined
+		);
+	}
 
 	//This result value will be null if no perms issues were found in checkAttributePerms
 	return permsResponse.getPermsResponse();
@@ -1115,6 +1141,19 @@ function normalizeSearchRequest(requestJson: any) {
 	}
 	normalizeConditionAttributes(requestJson.conditions);
 	stripPermissionControls(requestJson.get_attributes);
+}
+
+/** Runs before validation: a leaf whose `attribute` is not a string is refused by the validator, not checked here. */
+function conditionAttributesOf(conditions: any): Set<string> {
+	const attributes = new Set<string>();
+	const pending = Array.isArray(conditions) ? [...conditions] : [];
+	while (pending.length > 0) {
+		const condition = pending.pop();
+		if (!condition || typeof condition !== 'object') continue;
+		if (Array.isArray(condition.conditions)) for (const child of condition.conditions) pending.push(child);
+		else if (typeof condition.attribute === 'string') attributes.add(condition.attribute);
+	}
+	return attributes;
 }
 
 function normalizeConditionAttributes(conditions: any) {

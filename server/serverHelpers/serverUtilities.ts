@@ -4,6 +4,7 @@ import * as bulkLoad from '../../dataLayer/bulkLoad.ts';
 import * as schema from '../../dataLayer/schema.ts';
 import * as schemaDescribe from '../../dataLayer/schemaDescribe.ts';
 import * as delete_ from '../../dataLayer/delete.ts';
+import { invalidateRecords, lacksCachingTable } from '../../resources/invalidateOperation.ts';
 import readAuditLog from '../../dataLayer/readAuditLog.ts';
 import * as user from '../../security/user.ts';
 import * as role from '../../security/role.ts';
@@ -52,8 +53,11 @@ import * as previewOperations from '../../components/previewOperations.ts';
 import { contextStorage } from '../../resources/transaction.ts';
 import {
 	announceRegisteredOperation,
+	APPLICATION_STATE_MISSING,
 	forwardToMainThread,
 	getRemoteOperationFunction,
+	lacksApplicationState,
+	runOnApplicationWorker,
 	setLocalOperationDispatch,
 } from './registeredOperations.ts';
 import { runWithOperationAuthorizationBypass } from './operationAuthorizationState.ts';
@@ -128,6 +132,8 @@ const UNLOGGABLE_FIELDS_BY_OPERATION = new Map<string, ReadonlySet<string>>([
 	['set_configuration', new Set(['models', terms.STUDIO_CONFIG_PARAMS.NAVIGATION, terms.STUDIO_CONFIG_PARAMS.LANDING])],
 	['add_ssh_key', new Set(['key'])],
 	['update_ssh_key', new Set(['key'])],
+	// a condition's value can be personal data, such as an email address
+	[terms.OPERATIONS_ENUM.INVALIDATE, new Set(['conditions'])],
 	// fields mode: the visible operation text, whose sealed leaves would print as ciphertext
 	[terms.OPERATIONS_ENUM.ENCRYPTED_OPERATION, new Set(['op'])],
 	// a pull source: a signed URL, a SAS or keys; restore_backup refuses one, but logs before it does
@@ -294,6 +300,9 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 	}
 
 	const { operation_function, job_operation_function } = getOpResult;
+	// the permission check translates a role against the global schema, which a worker that serves no operations API
+	// has not set
+	if (forwarded && !(global as any).hdb_schema) globalSchema.setSchemaDataToGlobal();
 
 	const isSqlOperation = json.operation === terms.OPERATIONS_ENUM.SQL;
 	// `verifyPerms` derives the tables it checks from the object it is handed, so the caller-supplied
@@ -445,7 +454,7 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 				operationLog.warn(
 					`User '${operation_json.hdb_user?.username}' is not permitted to ${operation_json.operation}`
 				);
-				throw handleHDBError(
+				const denial = handleHDBError(
 					new Error(),
 					verifyPermsResult,
 					hdbErrors.HTTP_STATUS_CODES.FORBIDDEN,
@@ -453,6 +462,10 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 					false,
 					true
 				);
+				// a worker of an older release, or without an isolated application, can lack the table it checks against
+				if (forwarded && lacksApplicationState(operation_function, operation_json))
+					denial.code = APPLICATION_STATE_MISSING;
+				throw denial;
 			}
 
 			// The check above authorizes invoking the operation, but for a non-SQL export it returns
@@ -745,6 +758,12 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 	opFuncMap.set(terms.OPERATIONS_ENUM.DESCRIBE_TABLE, new OperationFunctionObject(schemaDescribe.describeTable));
 	opFuncMap.set(terms.OPERATIONS_ENUM.DESCRIBE_ALL, new OperationFunctionObject(schemaDescribe.describeAll));
 	opFuncMap.set(terms.OPERATIONS_ENUM.DELETE, new OperationFunctionObject(delete_.deleteRecord));
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.INVALIDATE,
+		new OperationFunctionObject(
+			runOnApplicationWorker(terms.OPERATIONS_ENUM.INVALIDATE, invalidateRecords, lacksCachingTable)
+		)
+	);
 	opFuncMap.set(terms.OPERATIONS_ENUM.ADD_USER, new OperationFunctionObject(user.addUser));
 	opFuncMap.set(terms.OPERATIONS_ENUM.ALTER_USER, new OperationFunctionObject(user.alterUser));
 	opFuncMap.set(terms.OPERATIONS_ENUM.DROP_USER, new OperationFunctionObject(user.dropUser));

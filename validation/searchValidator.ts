@@ -6,6 +6,7 @@ import { hdbSchemaTable, checkValidTable, hdbTable, hdbDatabase } from './common
 import { ClientError, handleHDBError, hdbErrors } from '../utility/errors/hdbError.ts';
 import { getDatabases } from '../resources/databases.ts';
 import { FULL_TEXT_COMPARATORS, FULL_TEXT_POSITIVE_COMPARATORS } from '../resources/indexes/fullTextQueryProtocol.ts';
+import { STORED_VALUE_COMPARATORS, conditionOperator, conditionValue } from './conditionSchema.ts';
 
 const { HTTP_STATUS_CODES } = hdbErrors;
 const MAX_SELECT_DEPTH = 64;
@@ -112,19 +113,7 @@ function collectUnknownAttributes(
 		}
 	}
 }
-const SEARCH_BY_CONDITIONS_COMPARATORS = [
-	'equals',
-	'contains',
-	'starts_with',
-	'ends_with',
-	'greater_than',
-	'greater_than_equal',
-	'less_than',
-	'less_than_equal',
-	'between',
-	'not_equal',
-	...FULL_TEXT_COMPARATORS,
-] as const;
+const SEARCH_BY_CONDITIONS_COMPARATORS = [...STORED_VALUE_COMPARATORS, ...FULL_TEXT_COMPARATORS] as const;
 
 const searchByValueSchema = Joi.object({
 	database: hdbDatabase,
@@ -163,7 +152,7 @@ const searchByConditionsSchema = Joi.object({
 	database: hdbDatabase,
 	schema: hdbDatabase,
 	table: hdbTable,
-	operator: Joi.string().valid('and', 'or').default('and').lowercase(),
+	operator: conditionOperator,
 	offset: Joi.number().integer().min(0),
 	limit: Joi.number().integer().min(1),
 	get_attributes: Joi.array().min(1).items(Joi.alternatives(hdbSchemaTable, Joi.object())).optional(),
@@ -175,7 +164,7 @@ const searchByConditionsSchema = Joi.object({
 		.min(1)
 		.items(
 			Joi.alternatives(
-				Joi.object({ operator: Joi.string().valid('and', 'or').default('and').lowercase(), conditions: Joi.array() }),
+				Joi.object({ operator: conditionOperator, conditions: Joi.array() }),
 				Joi.object({
 					attribute: Joi.alternatives(hdbSchemaTable, Joi.array().min(1)),
 					comparator: Joi.string()
@@ -189,18 +178,7 @@ const searchByConditionsSchema = Joi.object({
 					includeHighlights: Joi.bool().optional(),
 					maxIndexLagMilliseconds: Joi.number().min(0).optional(),
 					waitForIndexMilliseconds: Joi.number().min(0).max(30_000).optional(),
-					value: Joi.when('comparator', {
-						switch: [
-							{ is: 'equals', then: Joi.any() },
-							{
-								is: 'between',
-								then: Joi.array()
-									.items(Joi.alternatives([Joi.string(), Joi.number()]))
-									.length(2),
-							},
-						],
-						otherwise: Joi.alternatives(Joi.string(), Joi.number()),
-					}).required(),
+					value: conditionValue,
 				})
 			)
 		)

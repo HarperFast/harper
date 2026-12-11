@@ -233,15 +233,16 @@ Operations for inserting, updating, deleting, and querying records using NoSQL.
 
 Detailed documentation: [REST Querying Reference](../rest/querying.md)
 
-| Operation              | Description                                                               | Role Required |
-| ---------------------- | ------------------------------------------------------------------------- | ------------- |
-| `insert`               | Inserts one or more records                                               | any           |
-| `update`               | Updates one or more records by primary key                                | any           |
-| `upsert`               | Inserts or updates records                                                | any           |
-| `delete`               | Deletes records by primary key                                            | any           |
-| `search_by_id`         | Retrieves records by primary key                                          | any           |
-| `search_by_value`      | Retrieves records matching a value on any attribute                       | any           |
-| `search_by_conditions` | Retrieves records matching complex conditions with sorting and pagination | any           |
+| Operation              | Description                                                                             | Role Required |
+| ---------------------- | --------------------------------------------------------------------------------------- | ------------- |
+| `insert`               | Inserts one or more records                                                             | any           |
+| `update`               | Updates one or more records by primary key                                              | any           |
+| `upsert`               | Inserts or updates records                                                              | any           |
+| `delete`               | Deletes records by primary key                                                          | any           |
+| `invalidate`           | Invalidates or refreshes cached records of a caching table by primary key or conditions | any           |
+| `search_by_id`         | Retrieves records by primary key                                                        | any           |
+| `search_by_value`      | Retrieves records matching a value on any attribute                                     | any           |
+| `search_by_conditions` | Retrieves records matching complex conditions with sorting and pagination               | any           |
 
 ### `insert`
 
@@ -296,6 +297,83 @@ Deletes records by primary key values.
 ```
 
 Each item of `ids` (or its alias `hash_values`) is a primary key value: a string, a number, or, for a composite key, an array of key parts. Any other item, such as `null` or an object, is rejected with a `400` and no record is deleted.
+
+### `invalidate`
+
+<VersionBadge version="v5.5.0" />
+
+Invalidates cached records of a caching table (a table with a source, see [`sourcedFrom`](../resources/resource-api.md#sourcedfromresource-options)), selected by primary key or by conditions, so they are reloaded from the source. It requires `read` and `update` permission on the table.
+
+```json
+{
+	"operation": "invalidate",
+	"database": "dev",
+	"table": "ProductCache",
+	"ids": ["sku-1", "sku-2"]
+}
+```
+
+Each cached record is invalidated as [`invalidate()`](../resources/resource-api.md#invalidatetarget-requesttarget--id-context) does: the next read of it waits for the source.
+
+To refresh records from the source while still answering reads with the cached copies, set `refresh` to `true`:
+
+```json
+{
+	"operation": "invalidate",
+	"database": "dev",
+	"table": "ProductCache",
+	"ids": ["sku-1", "sku-2"],
+	"refresh": true
+}
+```
+
+The operation then reloads each record from the source and responds once every reloaded record is stored, so a read after the response no longer gets the old cached copy of an id in `refreshed_hashes`. Until then, a read of a record that still has a cached copy gets that copy without waiting; a record that was already invalidated, or whose copy expires meanwhile, waits for the reload. A reload already in progress for a record, started by an earlier read, is waited out and the record is loaded again, since that reload may have read the source before the request. A record the source returns nothing for is removed from the cache. These records are not reloaded, and are listed in `failed_hashes`:
+
+- a record the source fails or declines to load, including a source error such as a `404` and a failed connection; it keeps its cached copy, and the error is logged
+- a record written, deleted, invalidated or evicted by something else during its reload, which keeps that write
+- a record this node does not keep, because it is outside the record's residency
+- a record the refresh did not reach: once it has run for most of the Operations API's [`network.timeout`](../configuration/options.md#operationsapi), it starts no reload, stops waiting for a reload already in progress, and gives up a reload still waiting its turn for the source without calling it
+
+A refresh reloads the records on the node that runs the operation; other nodes of a cluster may keep their cached copies.
+
+`ids` (or its alias `hash_values`) takes primary key values, as for [`delete`](#delete). An id that the table holds no record for is listed in `skipped_hashes` and is not loaded; without `refresh`, so is an id whose record is already invalidated. The operation treats every record of a caching table as a copy of its source, so invalidating a record the source does not have discards it. A table is rejected with a `400` unless its own source can load a record; an intermediate source, such as a replicated table's peers, does not count. A server in read-only mode rejects the operation with a `405`.
+
+To act on the records that match conditions without listing their ids, give `conditions`, and optionally `operator`, in place of `ids`, in the form [`search_by_conditions`](#search_by_conditions) takes:
+
+```json
+{
+	"operation": "invalidate",
+	"database": "dev",
+	"table": "ProductCache",
+	"conditions": [{ "attribute": "category", "comparator": "equals", "value": "toys" }],
+	"refresh": true
+}
+```
+
+The conditions are matched against the copies this node stores, without calling the source, and only a record with a complete cached copy is selected; an expired copy is matched on its stored values. A record that is already invalidated or evicted is not selected, since what it keeps stored is only its indexed attributes. So invalidating by conditions and then refreshing by the same conditions does not reach the records the first request invalidated: refresh those by `ids`, or let reads reload them. Selecting finishes before any record changes, and the operation acts on the records that matched then. Every match is selected, with no limit, and the response lists each selected id.
+
+A condition can test only the table's own stored attributes, including the primary key, with the comparators `equals`, `contains`, `starts_with`, `ends_with`, `greater_than`, `greater_than_equal`, `less_than`, `less_than_equal`, `between` and `not_equal`, and conditions can be nested in groups such as `{ "operator": "or", "conditions": [...] }`. These are rejected with a `400`:
+
+- a condition on a relationship or computed attribute, a full-text comparator, or a group that names a related table
+- the search controls `limit`, `offset`, `sort`, `get_attributes` and `select`
+- a request with both `ids` and `conditions`, or with neither
+
+Selecting by conditions also requires `read` permission on each attribute the conditions test and on the primary key, as a search for those keys would. It does not require access to `search_by_conditions`: a role or token allowed `invalidate` learns from the response which keys match. If selecting has not finished once the operation has run for most of the Operations API's [`network.timeout`](../configuration/options.md#operationsapi), the operation fails with a `503` and changes nothing.
+
+Without `refresh`, records are invalidated in batches of 1,000, each committed on its own. When a batch fails after an earlier one committed, the response lists the committed ids in `invalidated_hashes` and the rest in `failed_hashes`, and the error is logged; when the first batch fails, the operation fails and invalidates nothing. A batch that committed on this node but that replication did not confirm is not a failure, the first batch included: its ids are listed in `invalidated_hashes` and again in `unconfirmed_hashes`, which the response has only then, and the operation starts no more batches, listing the ids it did not reach in `failed_hashes`. Once the operation has run for most of the Operations API's `network.timeout`, it starts no more batches and lists the ids it did not reach in `failed_hashes`. Repeating the request is safe, since an id whose record is already invalidated is skipped. A repeated selection by conditions is evaluated again, so it also reaches records that were reloaded or began to match since the first request; to retry only what a partial response reported, send its `failed_hashes` as `ids`.
+
+Response:
+
+```json
+{
+	"message": "2 of 2 records successfully refreshed",
+	"refreshed_hashes": ["sku-1", "sku-2"],
+	"skipped_hashes": [],
+	"failed_hashes": []
+}
+```
+
+Without `refresh`, the response lists the invalidated ids in `invalidated_hashes` in place of `refreshed_hashes`.
 
 ### `search_by_id`
 

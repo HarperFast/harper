@@ -303,6 +303,249 @@ describe('Test serverUtilities.js module ', () => {
 			}
 		});
 
+		// Other suites in this process leave the main thread counted as a worker, which runs the handler in place.
+		function onMainThreadWithoutApplications() {
+			const wasWorker = manageThreads.getWorkerCount() !== undefined;
+			manageThreads.setMainIsWorker(false);
+			return () => manageThreads.setMainIsWorker(wasWorker);
+		}
+
+		// each Date.now() call a step later, so a send stamped on its own would carry its own time
+		function withSteppingClock(run, step = 100) {
+			const now = Date.now;
+			let clock = now();
+			Date.now = () => (clock += step);
+			return Promise.resolve()
+				.then(run)
+				.finally(() => {
+					Date.now = now;
+				});
+		}
+
+		it('keeps one send time across the workers a registered operation tries', async function () {
+			const operationName = 'test_remote_send_time';
+			const sentMessages = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sentMessages.push(message);
+					return false;
+				},
+			};
+			try {
+				registeredOperations.operationRegisteredHandler({ message: { name: operationName, originator: 9_000_031 } });
+				registeredOperations.operationRegisteredHandler({ message: { name: operationName, originator: 9_000_032 } });
+				const forward = registeredOperations.getRemoteOperationFunction(operationName, false);
+				await withSteppingClock(() =>
+					assert.rejects(forward({ operation: operationName }), /no worker thread is available/)
+				);
+				assert.strictEqual(sentMessages.length, 2);
+				assert.strictEqual(sentMessages[1].message.sentAt, sentMessages[0].message.sentAt);
+			} finally {
+				global.threads = originalThreads;
+			}
+		});
+
+		it('keeps one send time across the application workers an operation falls back to', async function () {
+			const sentMessages = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sentMessages.push(message);
+					return false;
+				},
+			};
+			const fakeWorkers = [9_000_041, 9_000_042].map((threadId) => ({ name: 'http', admitted: true, threadId }));
+			manageThreads.workers.push(...fakeWorkers);
+			const restoreMainThread = onMainThreadWithoutApplications();
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_send_time', () => {
+					throw new Error('ran on the main thread');
+				});
+				await withSteppingClock(() =>
+					assert.rejects(onWorker({ operation: 'test_application_send_time' }), /no worker thread is available/)
+				);
+				assert.strictEqual(sentMessages.length, 2);
+				assert.strictEqual(sentMessages[1].message.sentAt, sentMessages[0].message.sentAt);
+			} finally {
+				for (const worker of fakeWorkers) manageThreads.workers.splice(manageThreads.workers.indexOf(worker), 1);
+				restoreMainThread();
+				global.threads = originalThreads;
+			}
+		});
+
+		it('sends no hop once the wait that began with the first send has run out', async function () {
+			const sentMessages = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sentMessages.push(message);
+					return true;
+				},
+			};
+			const fakeWorker = { name: 'http', admitted: true, threadId: 9_000_051 };
+			manageThreads.workers.push(fakeWorker);
+			const restoreMainThread = onMainThreadWithoutApplications();
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_send_budget', () => {
+					throw new Error('ran on the main thread');
+				});
+				// each clock reading past the whole forwarding timeout
+				const refused = withSteppingClock(
+					() => assert.rejects(onWorker({ operation: 'test_application_send_budget' }), /Timed out waiting/),
+					1_000_000
+				);
+				let waiting;
+				await Promise.race([
+					refused,
+					new Promise((_resolve, reject) => {
+						waiting = setTimeout(() => reject(new Error('the hop was sent and is still waiting')), 1000);
+					}),
+				]).finally(() => clearTimeout(waiting));
+				assert.strictEqual(sentMessages.length, 0);
+			} finally {
+				manageThreads.workers.splice(manageThreads.workers.indexOf(fakeWorker), 1);
+				restoreMainThread();
+				global.threads = originalThreads;
+			}
+		});
+
+		it('gives up with no routing code once every application worker lacks the state', async function () {
+			const { ITC_EVENT_TYPES } = require('#src/utility/hdbTerms');
+			const sent = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(threadId, message) {
+					sent.push({ threadId, message });
+					return true;
+				},
+			};
+			const fakeWorkers = [9_000_061, 9_000_062].map((threadId) => ({ name: 'http', admitted: true, threadId }));
+			manageThreads.workers.push(...fakeWorkers);
+			const restoreMainThread = onMainThreadWithoutApplications();
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_missing_everywhere', () => {
+					throw new Error('ran on the main thread');
+				});
+				const pending = onWorker({ operation: 'test_application_missing_everywhere' });
+				for (let hop = 0; hop < 2; hop++) {
+					await waitFor(() => sent.length > hop);
+					const { threadId, message } = sent[hop];
+					await manageThreads.broadcast(
+						{
+							type: ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE,
+							message: {
+								requestId: message.message.requestId,
+								originator: threadId,
+								error: { message: 'no such table here', statusCode: 404, code: 'APPLICATION_STATE_MISSING' },
+							},
+						},
+						true
+					);
+				}
+				await assert.rejects(pending, (error) => {
+					assert.strictEqual(error.statusCode, 404);
+					assert.strictEqual(error.code, undefined);
+					return true;
+				});
+			} finally {
+				for (const worker of fakeWorkers) manageThreads.workers.splice(manageThreads.workers.indexOf(worker), 1);
+				restoreMainThread();
+				global.threads = originalThreads;
+			}
+		});
+
+		it('answers with what the worker that found the table said, after workers that refused or lacked it', async function () {
+			const { ITC_EVENT_TYPES } = require('#src/utility/hdbTerms');
+			const sent = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(threadId, message) {
+					sent.push({ threadId, message });
+					return true;
+				},
+			};
+			const fakeWorkers = [9_000_071, 9_000_072, 9_000_073].map((threadId) => ({
+				name: 'http',
+				admitted: true,
+				threadId,
+			}));
+			manageThreads.workers.push(...fakeWorkers);
+			const restoreMainThread = onMainThreadWithoutApplications();
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_best_answer', () => {
+					throw new Error('ran on the main thread');
+				});
+				const pending = onWorker({ operation: 'test_application_best_answer' });
+				const answers = [
+					{ message: 'not permitted', statusCode: 403 },
+					{ message: 'not a caching table', statusCode: 400 },
+					{ message: 'no such table here', statusCode: 404 },
+				];
+				for (let hop = 0; hop < answers.length; hop++) {
+					await waitFor(() => sent.length > hop);
+					const { threadId, message } = sent[hop];
+					await manageThreads.broadcast(
+						{
+							type: ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE,
+							message: {
+								requestId: message.message.requestId,
+								originator: threadId,
+								error: { ...answers[hop], code: 'APPLICATION_STATE_MISSING' },
+							},
+						},
+						true
+					);
+				}
+				await assert.rejects(pending, (error) => {
+					assert.strictEqual(error.statusCode, 400);
+					assert.strictEqual(error.message, 'not a caching table');
+					return true;
+				});
+			} finally {
+				for (const worker of fakeWorkers) manageThreads.workers.splice(manageThreads.workers.indexOf(worker), 1);
+				restoreMainThread();
+				global.threads = originalThreads;
+			}
+		});
+
+		it('refuses a hop whose posting used up the rest of the wait, rather than wait past it', async function () {
+			const sentMessages = [];
+			const originalThreads = global.threads;
+			const now = Date.now;
+			let clock = now();
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sentMessages.push(message);
+					// cloning a large body takes the whole forwarding timeout
+					clock += 10_000_000;
+					return true;
+				},
+			};
+			const fakeWorker = { name: 'http', admitted: true, threadId: 9_000_071 };
+			manageThreads.workers.push(fakeWorker);
+			const restoreMainThread = onMainThreadWithoutApplications();
+			Date.now = () => clock;
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_slow_post', () => {
+					throw new Error('ran on the main thread');
+				});
+				let waiting;
+				await Promise.race([
+					assert.rejects(onWorker({ operation: 'test_application_slow_post' }), /Timed out waiting/),
+					new Promise((_resolve, reject) => {
+						waiting = setTimeout(() => reject(new Error('the hop is still waiting')), 1000);
+					}),
+				]).finally(() => clearTimeout(waiting));
+				assert.strictEqual(sentMessages.length, 1);
+			} finally {
+				Date.now = now;
+				manageThreads.workers.splice(manageThreads.workers.indexOf(fakeWorker), 1);
+				restoreMainThread();
+				global.threads = originalThreads;
+			}
+		});
+
 		it('carries a sealed body’s log view beside the body, never in it', async function () {
 			const { setOperationLogView } = require('#src/utility/operationLogView');
 			const operationName = 'test_remote_log_view';
@@ -1666,6 +1909,12 @@ describe('redactForOperationLog', () => {
 			assert.deepStrictEqual(clean, { operation, name: 'deploy' });
 			assert.ok(!/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(JSON.stringify(clean)));
 		}
+	});
+
+	it("leaves invalidate's condition values out, as they can be personal data", () => {
+		const conditions = [{ attribute: 'email', comparator: 'equals', value: 'someone@example.com' }];
+		const clean = redactForOperationLog({ operation: 'invalidate', table: 'Customer', conditions, refresh: true });
+		assert.deepStrictEqual(clean, { operation: 'invalidate', table: 'Customer', refresh: true });
 	});
 
 	it('handles operation names that collide with object prototype properties', () => {
