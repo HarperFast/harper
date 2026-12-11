@@ -187,6 +187,7 @@ const coveredToReload = new Set<string>();
 
 function clearLoaderReports(appName: string, retrying = false): void {
 	applicationsToReload.delete(appName);
+	coveredToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
 	const otherApplications = applicationsExtending(appName);
@@ -252,7 +253,6 @@ function forgetLoadedPaths(appName: string): void {
  */
 function retryIfFailed(appName: string): void {
 	if (!reloadableHere(appName) || !applicationsToReload.has(appName)) return;
-	coveredToReload.delete(appName);
 	clearLoaderReports(appName, true);
 	forgetLoadedPaths(appName);
 }
@@ -706,7 +706,6 @@ export async function loadComponentDirectories(
 	try {
 		await Promise.all(cfsLoaded);
 	} finally {
-		// even when a load rejected the scan: a retry that never reached its load must not leave its parked keys
 		for (const appName of [...coveredByRetry.keys()]) if (!loadInFlight(appName)) settleCovered(appName);
 	}
 	// the listing predates the awaited loads, so an application may have gone meanwhile

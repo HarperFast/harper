@@ -500,6 +500,33 @@ describe('application status across directory scans', function () {
 		assert.equal(registry.getStatus('status-gone.eu'), undefined);
 	});
 
+	it('loads a returning application once, though it was released while gone', async () => {
+		const shop = await application('status-again', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		const shopEu = await application('status-again.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		plugin('statusRemovesAgainProbe', {
+			startOnMainThread() {
+				require('node:fs').rmSync(shopEu, { recursive: true, force: true });
+			},
+		});
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusRemovesAgainProbe: {}\n');
+		await scan();
+		await scan();
+
+		let loads = 0;
+		plugin('statusCountsThrowsProbe', {
+			startOnMainThread() {
+				loads++;
+				throw new Error('threw at load');
+			},
+		});
+		await application('status-again.eu', 'statusCountsThrowsProbe: {}\n');
+		await scan();
+
+		assert.equal(loads, 1);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
