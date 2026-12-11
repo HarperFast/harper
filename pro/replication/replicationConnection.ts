@@ -12944,6 +12944,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		for (const [_id, { reject }] of awaitingResponse) {
 			reject?.(new Error(`Connection closed ${reasonBuffer?.toString()} ${code}`));
 		}
+		// An answer still awaiting its stored-row check finds its entry gone and drains instead of writing.
+		awaitingResponse.clear();
 		if (Object.keys(repairDeclines).length > 0)
 			logger.warn?.(connectionId, 'blob repair declines for this connection', repairDeclines);
 		logger.debug?.(connectionId, 'closed', code, reasonBuffer?.toString());

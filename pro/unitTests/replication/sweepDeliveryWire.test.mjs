@@ -520,6 +520,36 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(await isBlobComplete(target), false, 'an answer to a timed-out request still wrote the stored file');
 	});
 
+	it('never starts an in-place write for an answer whose link closed while the stored row was being read', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		unlinkSync(getFilePathForBlob(target));
+		let rowRead;
+		const heldRowRead = {
+			tableId: Images.tableId,
+			tableName: Images.tableName,
+			primaryStore: {
+				getEntry: (key) => new Promise((resolve) => (rowRead = () => resolve(Images.primaryStore.getEntry(key)))),
+			},
+		};
+		const pending = session.getRecord({ ...repairOf(target, answer), table: heldRowRead });
+		reply(answer, chunks);
+		await until(() => rowRead, 'the stored-row read');
+		socket.close();
+		await assert.rejects(pending, /Connection closed/);
+		const lockKey = getFileId(target) + ':blob';
+		const store = Images.primaryStore.rootStore;
+		rowRead();
+		let locked = false;
+		for (let turn = 0; turn < 50 && !locked; turn++) {
+			await Promise.resolve();
+			if (store.tryLock(lockKey)) store.unlock(lockKey);
+			else locked = true;
+		}
+		assert.equal(locked, false, 'an answer on a closed link took the stored file lock');
+		assert.equal(await isBlobComplete(target), false);
+	});
+
 	it('still fails every waiting request when the link closes with a timed-out one in the map', async () => {
 		const { answer } = await servedAnswer();
 		const target = await storedBlob();
