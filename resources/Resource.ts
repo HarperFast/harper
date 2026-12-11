@@ -190,6 +190,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 			function handleSelect(result) {
 				let select;
 				if ((select = query?.select) && result != null && !result.selectApplied) {
+					resource.constructor._refuseScopedRelationships?.(select, request);
 					const transform = transformForSelect(select, resource.constructor);
 					if (Array.isArray(result)) {
 						return recordAppliedSelect(request, select, true, settleAll(result.map(transform)));
@@ -419,6 +420,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 				when(authorizeSearchResult(result, request?.user), (result: any) => {
 					const select = (request as any).select;
 					if (select && request.hasOwnProperty('select') && result != null && !result.selectApplied) {
+						resource.constructor._refuseScopedRelationships?.(select, request);
 						const transform = transformForSelect(select, resource.constructor);
 						return recordAppliedSelect(
 							request,
@@ -1283,6 +1285,8 @@ function registerLiveSubscriptionForContext(
 	const evaluate = sharedDecision
 		? readEvaluator(resource.allowRead, undefined, admittedTarget, context)
 		: readEvaluator(resource.allowRead, resource, admittedTarget, context);
+	// an identity provider's principal as its provider and role define it now
+	let providerPrincipal = user;
 	const handle = registerLiveSubscription({
 		subscription,
 		username,
@@ -1291,6 +1295,7 @@ function registerLiveSubscriptionForContext(
 		// A principal with no record provenance (a component's server.getUser on a path that does not track it)
 		// can't be checked for staleness at admission, so every tick rechecks it.
 		identityOnly: sharedDecision && (user._scopedToken || hasRecordProvenance(user, admitted)),
+		recordlessRoleId: user._identityProvider === true ? user.role?.id : undefined,
 		recheck: async (pass) => {
 			let fresh: any;
 			let viewer: any;
@@ -1298,13 +1303,16 @@ function registerLiveSubscriptionForContext(
 				// A scoped token's identity IS its embedded role, and a component's server.getUser built a
 				// recordless principal from its credential — never re-resolve either username against
 				// hdb_user (it may not exist, or may name an unrelated principal created later). Expiry
-				// (authExpiresAt above) and closing are their only revocation besides allowRead, and an identity
-				// provider's change ends its principal's subscriptions as it does its requests.
+				// (authExpiresAt above) and closing are their only revocation besides allowRead. An identity
+				// provider's change ends its principal's subscriptions as it does its requests, and its role is read again.
 				if (user._identityProvider === true) {
 					providerTokens ??= await import('../security/authn/jwtProviders/providerTokens.ts');
-					if (!providerTokens.isCurrentProviderPrincipal(user)) return false;
+					const current = providerTokens.currentProviderPrincipal(providerPrincipal);
+					if (!current) return false;
+					if (current !== providerPrincipal && context) (context as any).user = current;
+					providerPrincipal = current;
 				}
-				fresh = viewer = user;
+				fresh = viewer = providerPrincipal;
 			} else {
 				// Re-read current user state from hdb_user/hdb_role, once per username per pass, so a dropped
 				// or role-stripped user no longer authorizes.
@@ -1343,8 +1351,11 @@ function registerLiveSubscriptionForContext(
 	});
 	let stale: boolean;
 	try {
-		// a latched principal with no role would otherwise deliver until its first recheck
-		stale = !fixedPrincipal && ((latched && !user.role) || !isCurrentUser(user, admitted));
+		// a latched principal with no role would otherwise deliver until its first recheck; a provider's principal may
+		// have been verified before a change whose recheck has already run
+		stale = fixedPrincipal
+			? user._identityProvider === true
+			: (latched && !user.role) || !isCurrentUser(user, admitted);
 	} catch {
 		stale = true;
 	}

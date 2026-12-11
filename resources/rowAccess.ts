@@ -274,14 +274,16 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 	if (node.kind === 'attribute') {
 		// negating a list claim would match every row the list leaves out, all of them when it is empty
 		if (node.negated && refersToList(node.value, user)) return false;
-		// a missing member may drop out of a plain `in` list; anywhere else (a negated list, a range bound) it would
-		// widen or break the term, so the term fails closed
-		if (
-			'list' in node.value &&
-			(node.negated || node.comparator !== 'in') &&
-			node.value.list.some((each) => bindValue(each, user) === MISSING)
-		)
-			return false;
+		if ('list' in node.value) {
+			for (const each of node.value.list) {
+				const member = bindValue(each, user);
+				// a list or object would nest in the list, or change a range's arity
+				if (member !== null && typeof member === 'object') return false;
+				// a missing member may drop out of a plain `in` list; anywhere else (a negated list, a range bound) it
+				// would widen or break the term
+				if (member === MISSING && (node.negated || node.comparator !== 'in')) return false;
+			}
+		}
 		const bound = bindValue(node.value, user);
 		if (bound === MISSING) return false;
 		let comparator = node.comparator;
@@ -324,16 +326,19 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 	return { operator: node.operator, conditions };
 }
 
-const principalKeys = new WeakMap<object, string>();
+const principalKeys = new WeakMap<object, { id: unknown; key: string }>();
 
 /**
  * What binding reads from `user`, as a string: equal for every copy of one principal, since a request gets its own
- * copy from the auth cache or rebuilds it from a session.
+ * copy from the auth cache or rebuilds it from a session. Kept per claims object, which the auth cache's copies share.
  */
 export function rowAccessPrincipalKey(user: any): string {
-	let key = principalKeys.get(user);
-	if (key === undefined) principalKeys.set(user, (key = JSON.stringify([user.id, user.claims ?? null])));
-	return key;
+	const claims = user.claims;
+	if (claims == null || typeof claims !== 'object') return JSON.stringify([user.id, claims ?? null]);
+	let entry = principalKeys.get(claims);
+	if (entry === undefined || entry.id !== user.id)
+		principalKeys.set(claims, (entry = { id: user.id, key: JSON.stringify([user.id, claims]) }));
+	return entry.key;
 }
 
 /**

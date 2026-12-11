@@ -42,6 +42,7 @@ import { LATENCY_SAMPLE_STRIDE, MQTT_REASON, markClose, type BacklogTotals } fro
 const SETTLED: Promise<void> = Promise.resolve();
 const AWAITING_ACKS_HIGH_WATER_MARK = 100;
 const PROVIDER_LOAD_WAIT_MS = 30_000;
+const PROVIDER_RETRY_WAIT_MS = 10 * 60_000;
 /** Inbound QoS 2 exchanges a client may hold open, advertised in the v5 CONNACK. */
 export const RECEIVE_MAXIMUM = 1000;
 /**
@@ -194,11 +195,24 @@ onStartup(() => {
 	(async () => {
 		await whenComponentsLoaded;
 		await delay(2000);
-		if (!stopping && (await replayOrphanedWills(() => stopping))) Atomics.store(replayState(), 0, 1);
+		if (await recoverOrphanedWills(() => stopping)) Atomics.store(replayState(), 0, 1);
 	})()
 		.catch((error) => warn('MQTT will recovery failed', error))
 		.finally(unregister);
 });
+
+/** Startup will recovery; true once every orphaned will is settled. */
+export async function recoverOrphanedWills(
+	stopping: () => boolean,
+	providerWaitMs = PROVIDER_LOAD_WAIT_MS,
+	retryWaitMs = PROVIDER_RETRY_WAIT_MS
+): Promise<boolean> {
+	if (stopping()) return false;
+	if (await replayOrphanedWills(stopping, providerWaitMs)) return true;
+	// a will kept because this thread had not read the providers is replayed once it has
+	if (stopping() || (await whenProvidersLoaded(0)) || !(await whenProvidersLoaded(retryWaitMs))) return false;
+	return !stopping() && replayOrphanedWills(stopping, providerWaitMs);
+}
 
 export async function replayOrphanedWills(stopping = () => false, providerWaitMs = PROVIDER_LOAD_WAIT_MS) {
 	if (!processIncarnation) return false;

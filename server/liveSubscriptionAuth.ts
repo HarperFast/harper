@@ -39,6 +39,8 @@ interface PrincipalGroup {
 	entries: Set<LiveSubscription>;
 	/** The role id the user's hdb_user record named when last read. */
 	roleId?: unknown;
+	/** The role a principal with no hdb_user record holds (an identity provider's), read from no record. */
+	recordlessRoleId?: unknown;
 }
 
 interface LiveSubscription {
@@ -46,6 +48,7 @@ interface LiveSubscription {
 	/** JWT `exp` (seconds since epoch) of the credential the subscription was opened with, if any. */
 	authExpiresAt?: number;
 	identityOnly: boolean;
+	recordlessRoleId?: unknown;
 	/** Returns true if the principal is still authorized for this subscription. */
 	recheck: (pass: RecheckPass) => Promise<boolean>;
 	/** The subscription a revocation ends, unless `revoke` tears it down instead. */
@@ -197,12 +200,14 @@ function stopIfIdle(): void {
 
 /** Reads the role id the username's hdb_user record names; a group whose read failed is a holder of every role. */
 function indexRole(group: PrincipalGroup): void {
-	let roleId: unknown;
-	try {
-		securityUser ??= userRuntimeModule;
-		roleId = securityUser!.userRecordVersions(group.username).roleId;
-	} catch {
-		roleId = ANY_ROLE;
+	let roleId = group.recordlessRoleId;
+	if (roleId === undefined) {
+		try {
+			securityUser ??= userRuntimeModule;
+			roleId = securityUser!.userRecordVersions(group.username).roleId;
+		} catch {
+			roleId = ANY_ROLE;
+		}
 	}
 	setRole(group, roleId);
 }
@@ -225,8 +230,12 @@ function setRole(group: PrincipalGroup, roleId: unknown): void {
 function track(entry: LiveSubscription): void {
 	let group = groups.get(entry.username);
 	if (!group) {
-		group = { username: entry.username, entries: new Set() };
+		group = { username: entry.username, entries: new Set(), recordlessRoleId: entry.recordlessRoleId };
 		groups.set(entry.username, group);
+		indexRole(group);
+	} else if (entry.recordlessRoleId !== group.recordlessRoleId) {
+		// one name's tokens may map to different roles
+		group.recordlessRoleId = ANY_ROLE;
 		indexRole(group);
 	}
 	group.entries.add(entry);
@@ -273,12 +282,14 @@ function untrack(entry: LiveSubscription): boolean {
  *
  * `identityOnly` declares that `recheck`'s decision reads nothing but the principal's hdb_user and
  * hdb_role records, so certified change notifications cover it and the periodic pass need not.
+ * `recordlessRoleId` names the role of a principal no hdb_user record backs, so a change to it is rechecked too.
  */
 export function registerLiveSubscription(
 	opts: {
 		username: string;
 		authExpiresAt?: number;
 		identityOnly?: boolean;
+		recordlessRoleId?: string;
 		recheck: (pass: RecheckPass) => Promise<boolean>;
 	} & (
 		| { subscription: any; revoke?: undefined }
@@ -287,13 +298,14 @@ export function registerLiveSubscription(
 		| { subscription?: any; revoke: () => void | Promise<void> }
 	)
 ): LiveSubscriptionHandle {
-	const { subscription, username, authExpiresAt, identityOnly, recheck, revoke } = opts;
+	const { subscription, username, authExpiresAt, identityOnly, recordlessRoleId, recheck, revoke } = opts;
 	if (!revoke && (!subscription || typeof subscription !== 'object' || subscription.closed)) return NOOP_HANDLE;
 
 	const entry: LiveSubscription = {
 		username,
 		authExpiresAt,
 		identityOnly: identityOnly === true,
+		recordlessRoleId,
 		recheck,
 		subscription: revoke ? undefined : subscription,
 		revoke,

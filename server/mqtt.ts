@@ -9,12 +9,19 @@ import {
 	SERIALIZING,
 	SessionEndedError,
 } from './DurableSubscriptionsSession.ts';
-import { certificatePrincipal, getTrackedUser, localPrincipal, type UserProvenance } from '../security/user.ts';
+import {
+	certificatePrincipal,
+	getTrackedUser,
+	isCurrentUser,
+	localPrincipal,
+	type UserProvenance,
+} from '../security/user.ts';
 import {
 	authenticateProviderToken,
 	decodeProviderToken,
 	isCurrentProviderPrincipal,
 	isProviderPrincipal,
+	userChangeCount,
 } from '../security/authn/jwtProviders/providerTokens.ts';
 import { getDeserializer } from './serverHelpers/contentTypes.ts';
 import {
@@ -930,10 +937,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		lastReadStraddled = midPacket;
 	}
-	// closed at its next packet or delivery once its provider changes: the client reconnects with its token, verified
-	// under the provider as it is now
+	let seenUserChanges: number | undefined;
+	// closed at its next packet or delivery once its provider or role changes: the client reconnects with its token,
+	// verified under the provider and role as they are now
 	function providerChanged(): boolean {
-		if (!isProviderPrincipal(user) || isCurrentProviderPrincipal(user)) return false;
+		if (!isProviderPrincipal(user)) return false;
+		if (isCurrentProviderPrincipal(user)) {
+			const userChanges = userChangeCount();
+			if (userChanges === seenUserChanges) return false;
+			seenUserChanges = userChanges;
+			if (isCurrentUser(user)) return false;
+		}
 		if (!closing) closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
 		return true;
 	}
@@ -1074,7 +1088,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			if (typeof (encoded as any)?.then === 'function') {
 				const serialized: any = resolveSharedPayload(encoding, message, request, version).then(
 					(payload) =>
-						disconnected || aborted
+						disconnected || aborted || closing || providerChanged()
 							? false
 							: deliver(topic, payload, encoding, messageId, subscription, dup, latencySample),
 					failDelivery

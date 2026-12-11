@@ -9,6 +9,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { compileRowAccess, bindRowAccess } = require('#src/resources/rowAccess');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { contextStorage } = require('#src/resources/transaction');
+const { Resource } = require('#src/resources/Resource');
 
 const ATTRIBUTES = [
 	{ name: 'id', isPrimaryKey: true },
@@ -166,6 +167,11 @@ describe('@rowAccess (#5166)', () => {
 		it('fails a range closed when a bound is missing', () => {
 			const upTo = compileRowAccess({ read: 'level=between=(1,$user.claims.max)' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(upTo, 'read', principal('u1')), false);
+			// a list in a list literal would change the range's arity
+			for (const max of [[], [2, 10], { value: 2 }])
+				assert.strictEqual(bindRowAccess(upTo, 'read', principal('u1', { max })), false, JSON.stringify(max));
+			const listed = compileRowAccess({ read: 'tenantId=in=(t0,$user.claims.tenants)' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(listed, 'read', principal('u1', { tenants: ['t1'] })), false);
 			assert.deepStrictEqual(bindRowAccess(upTo, 'read', principal('u1', { max: 5 })), {
 				attribute: 'level',
 				comparator: 'between',
@@ -180,7 +186,7 @@ describe('@rowAccess (#5166)', () => {
 	});
 
 	describe('on a table', function () {
-		let Notes, Owners, Sourced, Shelves, Profiles, Upstream;
+		let Notes, Owners, Sourced, Shelves, Profiles, Upstream, WriteOnly, Missing;
 		const alice = principal('alice', { tenant: 't1' });
 		const bob = principal('bob', { tenant: 't2' });
 		const admin = { username: 'admin', role: { permission: { super_user: true } } };
@@ -222,6 +228,14 @@ describe('@rowAccess (#5166)', () => {
 					ownerId: String @indexed
 					notes: String
 				}
+				type RowAccessWriteOnly @table(database: "row_access_test") @rowAccess(write: "ownerId==$user.id") {
+					id: ID @primaryKey
+					ownerId: String @indexed
+				}
+				type RowAccessMissing @table(database: "row_access_test") @rowAccess(write: "ownerId==$user.id") {
+					id: ID @primaryKey
+					ownerId: String @indexed
+				}
 				type RowAccessProfile @table(database: "row_access_test") @rowAccess(read: "id==$user.id", write: "id==$user.id") {
 					id: ID @primaryKey
 					notes: String
@@ -236,6 +250,8 @@ describe('@rowAccess (#5166)', () => {
 			Shelves = databases.row_access_test.RowAccessShelf;
 			Profiles = databases.row_access_test.RowAccessProfile;
 			Upstream = databases.row_access_test.RowAccessUpstream;
+			WriteOnly = databases.row_access_test.RowAccessWriteOnly;
+			Missing = databases.row_access_test.RowAccessMissing;
 			await Shelves.put('alice', { featuredId: 'a1' });
 			Owners = databases.row_access_test.RowAccessOwner;
 			Sourced = databases.row_access_test.RowAccessSourced;
@@ -371,6 +387,17 @@ describe('@rowAccess (#5166)', () => {
 			}
 			const owner = await Owners.get({ id: 'bob', select: ['id', 'notes'] }, { user: admin });
 			assert.strictEqual(owner.notes.length, 1);
+			// an instance-mode table, whose select Resource.get applies after the instance's get
+			const loadAsInstance = Owners.loadAsInstance;
+			Owners.loadAsInstance = true;
+			try {
+				await assert.rejects(
+					async () => Owners.get({ id: 'bob', select: ['id', { name: 'notes', select: ['id'] }] }, { user: bob }),
+					(error) => error.statusCode === 403
+				);
+			} finally {
+				Owners.loadAsInstance = loadAsInstance;
+			}
 		});
 
 		it('refuses a property set that reaches a scoped table through an unscoped one', async () => {
@@ -442,6 +469,11 @@ describe('@rowAccess (#5166)', () => {
 				{ id: 'alice', featuredId: 'a1' }
 			);
 			assert.strictEqual(contextStorage.run({ user: admin }, () => plain(record)).notes.length, 2);
+			// a wildcard select copies the record's properties, its relationship getters included
+			const [copied] = await collect(Shelves.search({ select: ['*', 'id'] }, { user: reader }));
+			assert.ok(!('featured' in copied) && !('notes' in copied), Object.keys(copied).join());
+			const [adminCopy] = await collect(Shelves.search({ select: ['*', 'id'] }, { user: admin }));
+			assert.ok('featured' in adminCopy);
 		});
 
 		it('refuses a condition or sort through a relationship into a scoped table', async () => {
@@ -528,6 +560,37 @@ describe('@rowAccess (#5166)', () => {
 			}
 			assert.deepStrictEqual(calls.at(-1), ['put', 's11']);
 			assert.strictEqual((await Upstream.get('s11'))?.notes, 'edited');
+		});
+
+		it('refuses a source write when neither the cache nor the source can supply the row', async () => {
+			const calls = [];
+			class WriteOnlySource extends Resource {
+				put() {
+					calls.push('put');
+				}
+			}
+			WriteOnly.sourcedFrom(WriteOnlySource);
+			await assert.rejects(
+				async () => WriteOnly.put('w1', { ownerId: 'bob' }, { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			assert.deepStrictEqual(calls, []);
+		});
+
+		it('takes a source that reports a missing row as not found as having none', async () => {
+			const calls = [];
+			Missing.sourcedFrom({
+				get: () => {
+					throw Object.assign(new Error('not found'), { statusCode: 404 });
+				},
+				put: (id) => calls.push(id),
+			});
+			await Missing.put('m1', { ownerId: 'bob' }, { user: bob });
+			await assert.rejects(
+				async () => Missing.put('m2', { ownerId: 'alice' }, { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			assert.deepStrictEqual(calls, ['m1']);
 		});
 
 		it('checks a patch that creates a row by the key it will have', async () => {

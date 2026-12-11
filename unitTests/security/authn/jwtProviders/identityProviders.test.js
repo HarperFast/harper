@@ -370,7 +370,12 @@ describe('identity providers (#5166)', function () {
 		});
 
 		it('replays an orphaned will as the provider principal, never by name, and drops it once the provider changes', async () => {
-			const { replayLastWill, replayOrphanedWills, getSession } = require('#src/server/DurableSubscriptionsSession');
+			const {
+				replayLastWill,
+				replayOrphanedWills,
+				recoverOrphanedWills,
+				getSession,
+			} = require('#src/server/DurableSubscriptionsSession');
 			const { server } = require('#src/server/Server');
 			const Resources = require('#src/resources/Resources');
 			const { table } = require('#src/resources/databases');
@@ -437,6 +442,19 @@ describe('identity providers (#5166)', function () {
 				});
 				assert.strictEqual(await replayOrphanedWills(() => false, 20), true);
 				assert.strictEqual((await Topic.get('idp-will-kept'))?.value, 6);
+
+				// startup recovery replays a kept will once the providers load, within the same process
+				const retried = await willRow('idp-will-retried', 7);
+				await databases.system.hdb_session_will.put({ ...retried, processIncarnation: 'previous-process' });
+				resetProviderRegistry();
+				const recovering = recoverOrphanedWills(() => false, 20, 10_000);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.strictEqual((await Topic.get('idp-will-retried'))?.value, undefined);
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ roles: { default: publisherRole } }) }], {
+					prefetch: false,
+				});
+				assert.strictEqual(await recovering, true);
+				assert.strictEqual((await Topic.get('idp-will-retried'))?.value, 7);
 
 				const stale = await willRow('idp-will-stale', 4);
 				applyProviderRows(
@@ -717,6 +735,29 @@ describe('identity providers (#5166)', function () {
 				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 5 }) }], { prefetch: false });
 				await waitFor(() => subscription.closed, { message: 'the subscription stayed open' });
 			});
+
+			it('refuses one by a principal verified before its provider changed', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const user = await verify(sign());
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 7 }) }], { prefetch: false });
+				await assert.rejects(
+					async () => Notes.subscribe({ omitCurrent: true }, undefined, { user, authorize: true }),
+					(error) => error.statusCode === 403
+				);
+			});
+
+			it('ends it once its role no longer grants the read', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const user = await verify(sign());
+				const subscription = await Notes.subscribe({ omitCurrent: true }, undefined, { user, authorize: true });
+				const granted = await databases.system.hdb_role.get(APP_ROLE);
+				try {
+					await databases.system.hdb_role.put({ id: APP_ROLE, role: APP_ROLE, permission: { super_user: false } });
+					await waitFor(() => subscription.closed, { message: 'the subscription kept its old role' });
+				} finally {
+					await databases.system.hdb_role.put({ ...granted });
+				}
+			});
 		});
 
 		describe('over MQTT', () => {
@@ -830,6 +871,34 @@ describe('identity providers (#5166)', function () {
 					1,
 					'one DISCONNECT, however many packets follow'
 				);
+			});
+
+			it('closes a connection at its next packet once its role changes', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const client = await connect({ username: 'acme', password: sign() });
+				assert.strictEqual(client.connack.reasonCode, 0);
+				const ping = () =>
+					client.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
+				const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+				ping();
+				assert.strictEqual(disconnect(), undefined, 'an unchanged role keeps it open');
+				const granted = await databases.system.hdb_role.get(APP_ROLE);
+				try {
+					await databases.system.hdb_role.put({
+						...granted,
+						permission: { ...granted.permission, idp_unused: { tables: {} } },
+					});
+					await waitFor(
+						() => {
+							ping();
+							return disconnect();
+						},
+						{ message: 'no DISCONNECT after the role changed' }
+					);
+					assert.strictEqual(disconnect().reasonCode, 0x87);
+				} finally {
+					await databases.system.hdb_role.put({ ...granted });
+				}
 			});
 
 			it('sends nothing to a connection that closed while its token was verified', async () => {

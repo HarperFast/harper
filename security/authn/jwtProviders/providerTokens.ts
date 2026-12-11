@@ -11,7 +11,7 @@ import jwt, { type JwtPayload } from 'jsonwebtoken';
 import { getSigningKey, normalizeIssuer, peekSigningKey } from '../oidc/jwks.ts';
 import { getIdentityProvider, hasIdentityProviders, providersForIssuer } from './providerRegistry.ts';
 import type { IdentityProvider } from './providerConfig.ts';
-import { providerPrincipal, type User } from '../../user.ts';
+import { isCurrentUser, onUserChange, providerPrincipal, type User } from '../../user.ts';
 import { credentialRejectionError } from '../../credentialRejection.ts';
 import { hdbErrors } from '../../../utility/errors/hdbError.ts';
 import { loggerWithTag } from '../../../utility/logging/logger.ts';
@@ -154,6 +154,31 @@ export function storedProviderPrincipal(user: ProviderPrincipal) {
 export function isCurrentProviderPrincipal(user: ProviderPrincipal): boolean {
 	const provider = getIdentityProvider(user.provider);
 	return provider?.enabled === true && provider.revision === user.providerRevision;
+}
+
+/**
+ * `user` as its provider and role define it now: `user` itself when neither changed, rebuilt with its role as it is
+ * when that changed, and `undefined` once its provider changed or its role is gone.
+ */
+export function currentProviderPrincipal(user: ProviderPrincipal): ProviderPrincipal | undefined {
+	if (!isCurrentProviderPrincipal(user)) return undefined;
+	if (isCurrentUser(user)) return user;
+	const roleId = user.role?.id;
+	if (typeof roleId !== 'string') return undefined;
+	return buildProviderPrincipal(getIdentityProvider(user.provider)!, user.id, roleId, user.claims, user.authExpiresAt);
+}
+
+let userChanges = 0;
+let watchingUserChanges = false;
+/** A count that moves when a user or role record changes, so a holder of a principal rechecks its role only then. */
+export function userChangeCount(): number {
+	if (!watchingUserChanges) {
+		watchingUserChanges = true;
+		onUserChange(() => {
+			userChanges++;
+		});
+	}
+	return userChanges;
 }
 
 /**
