@@ -304,7 +304,7 @@ describe('a query loads each entry from its source at most once', function () {
 			});
 		}
 
-		it('a query stopped while the resident node answers asks the origin nothing', async function () {
+		it('a query closed while the resident node answers asks the origin nothing', async function () {
 			await seed();
 			let answer;
 			answering = new Promise((resolve) => (answer = resolve));
