@@ -507,7 +507,11 @@ function replacementStillWanted(worker: any): boolean {
 // A replacement start that throws is retried with backoff for as long as the slot is still wanted, within the
 // worker's restart budget, so a transient failure cannot leave the slot empty for the life of the process.
 const MAX_REPLACEMENT_RETRY_MS = 5 * 60_000;
-function startReplacementWithRetry(worker: any, onExhausted: (error: unknown) => void, attempt = 0): void {
+function startReplacementWithRetry(
+	worker: any,
+	onExhausted: (error: unknown, failedStarts: number) => void,
+	attempt = 0
+): void {
 	if (!replacementStillWanted(worker)) return;
 	// A start held behind a release retries through here too, with the caller's exhaustion handling.
 	worker.replacementExhausted = onExhausted;
@@ -518,7 +522,7 @@ function startReplacementWithRetry(worker: any, onExhausted: (error: unknown) =>
 	} catch (error) {
 		if (worker.unexpectedRestarts + attempt + 1 >= MAX_UNEXPECTED_RESTARTS) {
 			harperLogger.error(`Could not start a replacement for worker thread ${threadId}`, error);
-			onExhausted(error);
+			onExhausted(error, attempt + 1);
 			return;
 		}
 		const delay = Math.min(threadTerminationTimeout * 2 ** attempt, MAX_REPLACEMENT_RETRY_MS);
@@ -1777,10 +1781,11 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		if (exitedUnexpectedly(worker) && options.autoRestart !== false && options.shouldAutoRestart?.(worker) !== false) {
 			// if this wasn't an intentional shutdown, restart now (unless we have tried too many times)
 			worker.exitedThreadId = exitedThreadId;
-			const exhausted = () => {
+			const exhausted = (_error?: unknown, failedStarts = 0) => {
+				const restarts = worker.unexpectedRestarts + failedStarts;
 				harperLogger
 					.status({ problem: 'threads.restart-limit' })
-					.error(`Thread has been restarted ${worker.unexpectedRestarts} times and will not be restarted`);
+					.error(`Thread has been restarted or failed to restart ${restarts} times and will not be restarted`);
 				options.onRestartExhausted?.(worker);
 			};
 			if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) startReplacementWithRetry(worker, exhausted);

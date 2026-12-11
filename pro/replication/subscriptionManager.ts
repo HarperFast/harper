@@ -2103,8 +2103,8 @@ export async function startOnMainThread(options) {
 		// A refused worker that recovered or left clears the status it raised.
 		for (const worker of refusedRecycleReported) {
 			if (confirmedSilentWorkers.includes(worker) && replicationPool.includes(worker)) continue;
+			if (refusedRecycleReported.size === 1) logger.status({ resolves: 'replication.recycle-refused' });
 			refusedRecycleReported.delete(worker);
-			if (refusedRecycleReported.size === 0) logger.status({ resolves: 'replication.recycle-refused' });
 		}
 		if (!isWorkerPoolActive(THREAD_TYPES.REPLICATION)) return;
 		for (const worker of confirmedSilentWorkers) {
@@ -2113,13 +2113,13 @@ export async function startOnMainThread(options) {
 			if ((sinceLastWorkerReport(worker, now) ?? 0) < WORKER_RECYCLE_SILENCE_MS) continue;
 			const reason = lastingRecycleRefusal(worker);
 			if (!reason) continue;
-			refusedRecycleReported.add(worker);
 			logger
 				.status({ problem: 'replication.recycle-refused' })
 				.error(
 					`Replication worker thread ${worker.threadId} stopped yielding and will not be recycled (${reason}); ` +
 						`only a process restart recovers its subscriptions`
 				);
+			refusedRecycleReported.add(worker);
 		}
 	}
 	function recycleKeptSilentWorker(replicationPool: any[], now: number) {
@@ -2141,11 +2141,13 @@ export async function startOnMainThread(options) {
 			return;
 		}
 		const silence = Math.round((sinceLastWorkerReport(worker, now) ?? 0) / 1000);
-		lastRecycleAt = now;
-		recycleWorker(
-			worker,
-			`replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`
-		);
+		if (
+			recycleWorker(
+				worker,
+				`replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`
+			)
+		)
+			lastRecycleAt = now;
 	}
 	function reconcileWorkers(onCadence = true) {
 		const now = Date.now();
