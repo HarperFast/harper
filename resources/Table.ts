@@ -6552,7 +6552,7 @@ export function makeTable(options): TableResourceClass {
 			const refuseCallerOwned = ({ keyId, aliasKeyIds }) => {
 				const callerRoot = caller?.transaction?.root ?? caller?.transaction;
 				for (const ownedId of [keyId, ...aliasKeyIds]) {
-					for (let link = caller?.transaction; link; link = link.next) {
+					for (let link = callerRoot; link; link = link.next) {
 						if (link.recordLockFor?.(primaryStore, ownedId) || link.pendingLockFor?.(primaryStore, ownedId))
 							throw new ClientError('withKeysLocked would wait on a lock its caller holds', 409);
 						if (link.hasPendingWriteTo?.(primaryStore, ownedId)) throw pendingWriteLockError();

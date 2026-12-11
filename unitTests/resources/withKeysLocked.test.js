@@ -660,6 +660,38 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			assert.ok(await Orders.get(key), "the hook's own write commits with the transaction");
 		});
 
+		it('refuses a write from a source hook after the hook aborted the transaction', async () => {
+			const Sourced = table({
+				table: 'WithKeysLockedSourcedAbort',
+				database: 'test',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }],
+			});
+			const [key, siblingKey] = [id(), id()];
+			let sibling, afterAbort;
+			Sourced.sourcedFrom({
+				get() {},
+				async patch(key, record, context) {
+					await Promise.resolve();
+					context.transaction.abort();
+					afterAbort = await Promise.resolve()
+						.then(() => sibling.patch({ n: 2 }))
+						.then(
+							() => 'landed',
+							(error) => error.statusCode
+						);
+				},
+			});
+			await assert.rejects(
+				Counters.withKeysLocked([key], async (context) => {
+					sibling = await Counters.update(siblingKey, context);
+					const target = await Sourced.update(key, context);
+					target.n = 3;
+				})
+			);
+			assert.strictEqual(afterAbort, 409);
+			assert.strictEqual(await Counters.get(siblingKey), null);
+		});
+
 		it('refuses a write that arrives once its commit has been submitted', async () => {
 			const key = id();
 			const strayKey = id();
@@ -714,7 +746,7 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 					[key],
 					async (context) => {
 						await Counters.get(key, context);
-						await delay(150); // the lease running out
+						await delay(150);
 						return 'stale';
 					},
 					{ lease: 100 }

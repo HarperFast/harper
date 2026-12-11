@@ -717,8 +717,8 @@ commit while the callback runs, so that commit cannot be refused, and aborts an 
 lapsed. Every path that hands a context a fresh transaction starts from an empty or released slot, so the root stays
 in its context's slot until the transaction settles (`keyLockPinned`: `releaseContext` keeps it, `transaction()`
 refuses to replace it; `unpinKeyLocks` then releases it). `admitRequestWrite` refuses a write once the root is no
-longer open, with the scope's own reason (`keyLockScopeEndedError`), except from a hook the final commit awaits
-(`currentCommitHook`), and the call rejects even if the callback returns. A callback that only read has no
+longer open, with the scope's own reason (`keyLockScopeEndedError`); the final commit runs its pre-commit hooks while
+the root is still open, so their writes are part of it. The call rejects even if the callback returns. A callback that only read has no
 submission to fence, so the call also checks each lease when the callback returns. A nested call is refused: its
 transaction would commit before the outer decision, and its keys would be taken out of canonical order.
 `recordLockFor` consults them, so a node-scoped `lock()` on a declared key re-enters instead of waiting on itself. A write on a
