@@ -9719,8 +9719,37 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							awaitingResponse.delete(message[1]);
 							const drained = drainOnlyRequests.indexOf(message[1]);
 							if (drained > -1) drainOnlyRequests.splice(drained, 1);
-							if (entry?.value && tableDecoders[tableId]?.decoder)
-								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
+							// Consumed like any sweep answer minus the in-place write: a peer coalesces one file's transfer
+							// across the records that reference it, so a live delivery may share these chunks and adopt
+							// the fresh file. The file goes unless a delivery or the stored row took it.
+							const decoder = tableDecoders[tableId];
+							if (wsClosed || !entry?.value || !decoder?.decoder || peerGenerationRefused(decoder)) break;
+							let lateBlobs: any[] | undefined;
+							decodeBlobsWithWrites(
+								() => decoder.decoder.decode(entry.value),
+								auditStore?.rootStore,
+								(remoteBlob) => {
+									const localBlob = receiveBlobs(remoteBlob, key, undefined, undefined, decoder.name, undefined, true);
+									(lateBlobs ??= []).push(localBlob);
+									return localBlob;
+								}
+							);
+							if (lateBlobs)
+								scheduleNotKeptCleanup(async () => {
+									let retained: Set<string> | undefined;
+									try {
+										retained = collectRetainedFileIds((await requestedTable?.primaryStore.getEntry(key))?.value);
+									} catch {
+										// the table is gone: no row of it can hold these files
+									}
+									for (const blob of lateBlobs) {
+										try {
+											if (sweepMintedBlobs?.has(blob) && !retained?.has(getFileId(blob))) deleteBlob(blob);
+										} catch (error) {
+											logger.debug?.(connectionId, 'Could not clean up a late answer blob of', key, error);
+										}
+									}
+								});
 							break;
 						}
 						if (entry?.error) reject(new Error(entry.error));
@@ -14929,7 +14958,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					? setTimeout(() => {
 							if (awaitingResponse.has(requestId)) {
 								// Only what the drain needs, not the request and its repair targets.
-								awaitingResponse.set(requestId, { drainOnly: true, tableId, key: request.id });
+								awaitingResponse.set(requestId, { drainOnly: true, tableId, key: request.id, table: request.table });
 								drainOnlyRequests.push(requestId);
 								if (drainOnlyRequests.length > MAX_DRAIN_ONLY_REQUESTS)
 									awaitingResponse.delete(drainOnlyRequests.shift());

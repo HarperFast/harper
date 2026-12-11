@@ -559,6 +559,31 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		await assert.rejects(waiting, /Connection closed/);
 	});
 
+	it("gives a live delivery that shares a late answer's transfer every byte", async () => {
+		const { answer, chunks: served } = await servedAnswer();
+		// split the last chunk so the live record lands mid-transfer
+		const [type, meta, bytes] = served.at(-1);
+		const half = Math.floor(bytes.length / 2);
+		const chunks = [
+			...served.slice(0, -1),
+			[type, { ...meta, finished: false }, bytes.subarray(0, half)],
+			[type, meta, bytes.subarray(half)],
+		];
+		const target = await storedBlob();
+		await assert.rejects(session.getRecord({ ...repairOf(target, answer), timeoutMs: 20 }), /did not answer/);
+		reply(answer, []); // the late answer's record
+		socket.emit('message', encode(chunks[0]));
+		const live = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
+		reply(answer, []); // a live delivery coalesced onto the same transfer
+		for (const chunk of chunks.slice(1)) socket.emit('message', encode(chunk));
+		let adopted;
+		findBlobsInObject((await live).value, (found) => (adopted = found));
+		const deadline = Date.now() + 3000;
+		while (!(await isBlobComplete(adopted)) && Date.now() < deadline)
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(await isBlobComplete(adopted), true, "the late answer's drain cost the live delivery its bytes");
+	});
+
 	it("lets a healthy donor repair the file after another donor's request timed out", async () => {
 		const { answer, chunks } = await servedAnswer();
 		const target = await storedBlob();
