@@ -9723,33 +9723,46 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// across the records that reference it, so a live delivery may share these chunks and adopt
 							// the fresh file. The file goes unless a delivery or the stored row took it.
 							const decoder = tableDecoders[tableId];
-							if (wsClosed || !entry?.value || !decoder?.decoder || peerGenerationRefused(decoder)) break;
+							if (wsClosed || !entry?.value || !decoder?.decoder) break;
+							// the slot may name another table by now; its decoder cannot read this record
+							if (requestedTable && decoder.name !== requestedTable.tableName) break;
+							if (peerGenerationRefused(decoder)) {
+								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, decoder);
+								break;
+							}
 							let lateBlobs: any[] | undefined;
+							const lateSaves: Promise<unknown>[] = [];
 							decodeBlobsWithWrites(
 								() => decoder.decoder.decode(entry.value),
 								auditStore?.rootStore,
 								(remoteBlob) => {
 									const localBlob = receiveBlobs(remoteBlob, key, undefined, undefined, decoder.name, undefined, true);
 									(lateBlobs ??= []).push(localBlob);
+									const saving = sweepSaves?.get(localBlob);
+									if (saving) lateSaves.push(saving);
 									return localBlob;
 								}
 							);
+							// The cleanup delay starts once the bytes are in, so a long transfer a live delivery joins late
+							// is not queued for deletion while it is still arriving.
 							if (lateBlobs)
-								scheduleNotKeptCleanup(async () => {
-									let retained: Set<string> | undefined;
-									try {
-										retained = collectRetainedFileIds((await requestedTable?.primaryStore.getEntry(key))?.value);
-									} catch {
-										// the table is gone: no row of it can hold these files
-									}
-									for (const blob of lateBlobs) {
+								void Promise.allSettled(lateSaves).then(() =>
+									scheduleNotKeptCleanup(async () => {
+										let retained: Set<string> | undefined;
 										try {
-											if (sweepMintedBlobs?.has(blob) && !retained?.has(getFileId(blob))) deleteBlob(blob);
-										} catch (error) {
-											logger.debug?.(connectionId, 'Could not clean up a late answer blob of', key, error);
+											retained = collectRetainedFileIds((await requestedTable?.primaryStore.getEntry(key))?.value);
+										} catch {
+											// the table is gone: no row of it can hold these files
 										}
-									}
-								});
+										for (const blob of lateBlobs) {
+											try {
+												if (sweepMintedBlobs?.has(blob) && !retained?.has(getFileId(blob))) deleteBlob(blob);
+											} catch (error) {
+												logger.debug?.(connectionId, 'Could not clean up a late answer blob of', key, error);
+											}
+										}
+									})
+								);
 							break;
 						}
 						if (entry?.error) reject(new Error(entry.error));
@@ -9776,27 +9789,31 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											// when they can be safely deleted (we might be able to use a WeakRef with CleanupRegistry).
 											// For now, this should give us plenty of time and provide adequate cleanup measures.
 											// A concurrent fetch of the same record shares these files, so only the ones the
-											// row does not reference by then go.
-											scheduleNotKeptCleanup(async () => {
-												let retained: Set<string> | undefined;
-												try {
-													retained = collectRetainedFileIds((await requestedTable?.primaryStore.getEntry(key))?.value);
-												} catch {
-													// the table is gone: no row of it can hold these files
-												}
-												for (const blob of blobsToDelete) {
+											// row does not reference by then go. A sweep's delay starts once its saves settle.
+											void Promise.allSettled(repair ? (sweepSettles ?? []) : []).then(() =>
+												scheduleNotKeptCleanup(async () => {
+													let retained: Set<string> | undefined;
 													try {
-														if (
-															!retained?.has(getFileId(blob)) &&
-															!inPlaceRepairedBlobs.has(blob) &&
-															(!repair || sweepMintedBlobs?.has(blob))
-														)
-															deleteBlob(blob);
-													} catch (error) {
-														logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
+														retained = collectRetainedFileIds(
+															(await requestedTable?.primaryStore.getEntry(key))?.value
+														);
+													} catch {
+														// the table is gone: no row of it can hold these files
 													}
-												}
-											});
+													for (const blob of blobsToDelete) {
+														try {
+															if (
+																!retained?.has(getFileId(blob)) &&
+																!inPlaceRepairedBlobs.has(blob) &&
+																(!repair || sweepMintedBlobs?.has(blob))
+															)
+																deleteBlob(blob);
+														} catch (error) {
+															logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
+														}
+													}
+												})
+											);
 										}
 									});
 								},

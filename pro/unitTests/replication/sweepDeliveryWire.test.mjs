@@ -570,18 +570,38 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 			[type, meta, bytes.subarray(half)],
 		];
 		const target = await storedBlob();
-		await assert.rejects(session.getRecord({ ...repairOf(target, answer), timeoutMs: 20 }), /did not answer/);
-		reply(answer, []); // the late answer's record
-		socket.emit('message', encode(chunks[0]));
-		const live = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
-		reply(answer, []); // a live delivery coalesced onto the same transfer
-		for (const chunk of chunks.slice(1)) socket.emit('message', encode(chunk));
+		const expected = Buffer.from(await target.bytes());
 		let adopted;
-		findBlobsInObject((await live).value, (found) => (adopted = found));
-		const deadline = Date.now() + 3000;
-		while (!(await isBlobComplete(adopted)) && Date.now() < deadline)
-			await new Promise((resolve) => setTimeout(resolve, 20));
-		assert.equal(await isBlobComplete(adopted), true, "the late answer's drain cost the live delivery its bytes");
+		await withCapturedCleanup(async () => {
+			await assert.rejects(session.getRecord({ ...repairOf(target, answer), timeoutMs: 20 }), /did not answer/);
+			reply(answer, []); // the late answer's record
+			socket.emit('message', encode(chunks[0]));
+			const live = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
+			reply(answer, []); // a live delivery coalesced onto the same transfer
+			for (const chunk of chunks.slice(1)) socket.emit('message', encode(chunk));
+			findBlobsInObject((await live).value, (found) => (adopted = found));
+			await until(() => isBlobComplete(adopted), "the live delivery's blob");
+		});
+		assert.ok(Buffer.from(await adopted.bytes()).equals(expected), 'the live delivery got different bytes');
+		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(adopted)).pendingReclamation;
+		assert.equal(queued, false, "the late answer's cleanup queued a file a live delivery adopted");
+	});
+
+	it("starts a late answer's cleanup delay only once its bytes are in", async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const scheduled = [];
+		scheduleNotKeptCleanupForTest((cleanup) => scheduled.push(cleanup));
+		try {
+			await assert.rejects(session.getRecord({ ...repairOf(target, answer), timeoutMs: 20 }), /did not answer/);
+			reply(answer, []);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			assert.equal(scheduled.length, 0, 'the cleanup delay started while the transfer was still arriving');
+			for (const chunk of chunks) socket.emit('message', encode(chunk));
+			await until(() => scheduled.length === 1, 'the cleanup to be scheduled after the save');
+		} finally {
+			scheduleNotKeptCleanupForTest();
+		}
 	});
 
 	it("lets a healthy donor repair the file after another donor's request timed out", async () => {
