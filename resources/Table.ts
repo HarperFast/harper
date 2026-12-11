@@ -11505,18 +11505,30 @@ export function makeTable(options): TableResourceClass {
 					}
 				} else {
 					if (count && !startTime) startTime = 0;
-					let entry = this.#entry;
-					let localTime = entry?.localTime;
-					if (!entry) {
+					let entry: Entry | undefined;
+					let localTime: number | undefined;
+					if (!(request.omitCurrent && startTime === undefined)) {
+						// Read once the listener is registered: a commit broadcast before that reached no listener, so only
+						// this read delivers it. The instance's own entry was loaded before authorization, and may be staged.
+						if (!isRocksDB) {
+							// a read of a closing LMDB store arms a reset timer that throws outside this subscription
+							const status = (primaryStore.rootStore ?? primaryStore).status;
+							if (status === 'closing' || status === 'closed') throw new DatabaseClosingError(databaseName);
+							// LMDB answers from the snapshot of an earlier read until its read transaction is reset
+							primaryStore.resetReadTxn?.();
+						}
 						entry = primaryStore.getEntry(thisId);
 						localTime = entry?.localTime;
-					} else if (localTime === PENDING_LOCAL_TIME) {
-						// we can't use the pending commit because it doesn't have the local audit time yet,
-						// so try to retrieve the previous/committed record
-						primaryStore.cache?.delete(thisId);
-						entry = primaryStore.getEntry(thisId);
-						logger.trace?.('re-retrieved record', localTime, this.#entry?.localTime);
-						localTime = entry?.localTime;
+						if (localTime === PENDING_LOCAL_TIME) {
+							// we can't use the pending commit because it doesn't have the local audit time yet,
+							// so try to retrieve the previous/committed record
+							primaryStore.cache?.delete(thisId);
+							entry = primaryStore.getEntry(thisId);
+							logger.trace?.('re-retrieved record', localTime, entry?.localTime);
+							localTime = entry?.localTime;
+						}
+						// the value is shared with the record cache
+						freezeRecord(entry?.value);
 					}
 					let nodeId = entry?.nodeId;
 					// the head locates history; with no startTime (and no count) none is read below
