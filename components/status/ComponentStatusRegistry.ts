@@ -158,7 +158,9 @@ export class ComponentStatusRegistry {
 		this.setStatus(componentName, COMPONENT_STATUS_LEVELS.ERROR, message, error);
 		const entry = this.statusMap.get(componentName)!;
 		entry.loadFailed = true;
-		entry.loadFailedOnWorker = onWorker;
+		// Kept through main's own later failure on the key: only the worker running, or the application no longer
+		// being wanted, ends a worker's failure.
+		if (onWorker) entry.loadFailedOnWorker = true;
 		this.markLoadEnded(componentName);
 	}
 

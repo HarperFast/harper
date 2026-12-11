@@ -275,8 +275,7 @@ async function readFailedClosedApplications(): Promise<Map<string, Error> | unde
 	}
 }
 
-// Logged once, but marked again whenever the mark is gone: main's own record of the same refusal on a root reload
-// replaces it.
+// Logged once, but marked again whenever the mark is gone, as after a retry clears the entry.
 export function reportIsolatedRefusal(name: string, refusal: string) {
 	const logged = refusedIsolated.has(name);
 	if (logged && statusForComponent(name).get()?.loadFailedOnWorker) return;

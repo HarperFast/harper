@@ -162,19 +162,35 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.match(result.message, /iso-refused-live/);
 		});
 
-		it('marks a refusal again after main records the same refusal as its own failure', async () => {
+		it('marks a refusal again once its mark is gone', async () => {
 			router().reportIsolatedRefusal('iso-refused-twice', 'its live release is refused');
+			// A retry clears the entry, and a root reload then records the refusal as main's own failure.
+			lifecycle.cleared('iso-refused-twice');
 			lifecycle.failed('iso-refused-twice', new Error('root reload refused the release'));
 			assert.strictEqual((await freshAvailability())?.status, 'Available', 'fixture guard: main-only failure');
 			router().reportIsolatedRefusal('iso-refused-twice', 'its live release is refused');
 			assert.strictEqual((await freshAvailability())?.status, 'Unavailable');
 		});
 
-		it("main's own later failure on the key does not keep the worker mark", async () => {
+		it('keeps a refusal draining through a root reload and a reconcile scoped to another application', async () => {
+			router().reportIsolatedRefusal('iso-refused-a', 'its live release is refused');
+			lifecycle.failed('iso-refused-a', new Error('root reload recorded the refusal'));
+			router().setPoolSizeForTests(1);
+			try {
+				await router().reconcileIsolatedWorkers('iso-other-b');
+			} finally {
+				router().setPoolSizeForTests(0);
+			}
+			const result = await freshAvailability();
+			assert.strictEqual(result?.status, 'Unavailable');
+			assert.match(result.message, /iso-refused-a/);
+		});
+
+		it("keeps a worker's failure through main's own later failure on the key", async () => {
 			lifecycle.workerFailed('iso-then-main', new Error('dedicated worker did not start'));
-			lifecycle.failed('iso-then-main', new Error('main load failed'));
-			assert.strictEqual(componentStatusRegistry.getStatus('iso-then-main')?.loadFailedOnWorker, false);
-			assert.strictEqual((await freshAvailability())?.status, 'Available', 'only main recorded it');
+			lifecycle.failed('iso-then-main', new Error('a root reload recorded the same refusal'));
+			assert.strictEqual(componentStatusRegistry.getStatus('iso-then-main')?.loadFailedOnWorker, true);
+			assert.strictEqual((await freshAvailability())?.status, 'Unavailable');
 		});
 
 		it('only the current slot coming up clears the failure', async () => {
@@ -393,10 +409,14 @@ describe('availability with drainOnLoadFailure', () => {
 			await waitFor(() => collections > 0, { timeout: 5000, message: 'the refresh must start collecting' });
 			heldCollection = undefined;
 			status.resetLoadFailuresCache();
+			const deadline = new AbortController();
 			const fresh = await Promise.race([
 				availability(),
-				delay(2000).then(() => assert.fail('a read after the reset joined the held collection')),
-			]);
+				delay(2000, undefined, { signal: deadline.signal }).then(
+					() => assert.fail('a read after the reset joined the held collection'),
+					() => {}
+				),
+			]).finally(() => deadline.abort());
 			assert.strictEqual(fresh?.status, 'Available');
 
 			held.resolve({
