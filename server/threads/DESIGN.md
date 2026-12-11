@@ -121,8 +121,7 @@ The guard installs when its module loads, and must be the first module of each t
 
 For the same reason, `nativeAddonAbi.ts` imports only Node builtins; the guard also uses the builtin-only `packageUtils.js` runtime-path helper. Out of scope:
 `NODE_OPTIONS` preloads. They run in the main thread before Harper's entry module, where no Harper
-code can precede them. `createUwsServer` checks the uWS binary itself, because `uws.js` rethrows
-any load error as a misleading "supports only Node.js versions" message.
+code can precede them.
 
 ## `threads.v8Flags` is applied once, before the first Harper worker (`server/threads/v8Flags.ts`)
 

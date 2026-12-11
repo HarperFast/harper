@@ -65,7 +65,7 @@ describe('locatePlatformBinding', () => {
 					'-e',
 					`require('node:module').createRequire(${JSON.stringify(join(root, 'package.json'))}).resolve(${JSON.stringify(`${platformPackageName()}/package.json`)})`,
 				],
-				{ encoding: 'utf8', env }
+				{ encoding: 'utf8', env, timeout: 30_000 }
 			);
 			if (ambient.status === 0) {
 				t.skip(`an ancestor of ${root} supplies ${platformPackageName()}`);
@@ -78,7 +78,7 @@ describe('locatePlatformBinding', () => {
 					'-e',
 					`require(${JSON.stringify(LOADER)}).locatePlatformBinding(${JSON.stringify(root)})`,
 				],
-				{ encoding: 'utf8', env }
+				{ encoding: 'utf8', env, timeout: 30_000 }
 			);
 			assert.notStrictEqual(child.status, 0);
 			assert.match(child.stderr, new RegExp(`${platformPackageName()} is not installed`));
