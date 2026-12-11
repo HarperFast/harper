@@ -17721,7 +17721,7 @@ export function makeTable(options): TableResourceClass {
 		alreadyRetained?: Set<string>,
 		transaction?: any,
 		releaseBlobs?: ReturnType<typeof captureBlobReclamation>
-	): Set<string> | undefined {
+	): Set<string> | null | undefined {
 		if (!residencyPolicy || !audit || !(entry?.metadataFlags & REPLICA)) return;
 		const candidates = collectRetainedFileIds(entry.value) ?? new Set<string>();
 		for (const file of alreadyRetained ?? []) candidates.delete(file);
@@ -17757,6 +17757,7 @@ export function makeTable(options): TableResourceClass {
 		};
 		batch();
 		if (next.done) return retained;
+		const releasesForCaller = !!releaseBlobs;
 		releaseBlobs ??= captureBlobReclamation(entry.value);
 		const finish = () => {
 			void trackMaintenanceCommit(
@@ -17773,7 +17774,8 @@ export function makeTable(options): TableResourceClass {
 		};
 		if (transaction) (transaction.replicaCommitNotifications ??= new Set()).add(finish);
 		else finish();
-		return new Set([...retained, ...candidates]);
+		// null: this walk makes the caller's one release when it finishes
+		return releasesForCaller ? null : new Set([...retained, ...candidates]);
 	}
 
 	function noteReplicaStored(): void {
@@ -17788,8 +17790,9 @@ export function makeTable(options): TableResourceClass {
 		return () => {
 			const live = primaryStore.getEntry(replaced.key);
 			const retained = collectRetainedFileIds(live?.value) ?? new Set<string>();
-			for (const file of retainedAuditBlobFiles(replaced.key, replaced, retained, undefined, releaseBlobs) ?? [])
-				retained.add(file);
+			const auditRetained = retainedAuditBlobFiles(replaced.key, replaced, retained, undefined, releaseBlobs);
+			if (auditRetained === null) return;
+			for (const file of auditRetained ?? []) retained.add(file);
 			releaseBlobs(retained);
 		};
 	}
