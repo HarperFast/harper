@@ -779,34 +779,40 @@ jobs:
 
   # `preflight --submit` forwards docker-config.json, registry credentials included, to Red Hat Connect, so this job
   # holds only a pull-only Docker Hub token (scoped to harperfast/harper-pro-openshift), never the push token the
-  # other jobs use. It runs only when REDHAT_CERTIFY_ENABLED is 'pull-only', not 'true': a run of an older ref or a
-  # re-run of an earlier run still checks 'true' and would send the push token. To enable certification, set the
-  # variables REDHAT_CERTIFY_ENABLED=pull-only, REDHAT_CERTIFICATION_COMPONENT_ID and DOCKERHUB_OPENSHIFT_PULL_USERNAME
-  # (an organization access token authenticates as the organization, not a user) and the secrets REDHAT_PYXIS_KEY and
-  # DOCKERHUB_OPENSHIFT_PULL_TOKEN. The job fails without either DOCKERHUB_OPENSHIFT_PULL_* value; nothing falls back.
+  # other jobs use. To enable certification, set the variables REDHAT_CERTIFY_ENABLED=pull-only,
+  # REDHAT_CERTIFICATION_COMPONENT_ID and DOCKERHUB_OPENSHIFT_PULL_USERNAME (an organization access token
+  # authenticates as the organization, not a user) and the secrets REDHAT_PYXIS_KEY and DOCKERHUB_OPENSHIFT_PULL_TOKEN.
+  # An older ref or a re-run of an earlier run still checks REDHAT_CERTIFY_ENABLED == 'true' and would send the push
+  # token; 'pull-only' stops those, and this job fails on 'true' so the switch is not missed. It also fails without
+  # either DOCKERHUB_OPENSHIFT_PULL_* value; nothing falls back.
   certify-openshift:
     name: Certify harperfast/harper-pro-openshift
     needs: [plan, pro-image-tags]
-    if: ${{ !cancelled() && needs.pro-image-tags.result != 'skipped' && needs.plan.outputs.dry-run == 'false' && vars.REDHAT_CERTIFY_ENABLED == 'pull-only' }}
+    if: ${{ !cancelled() && needs.pro-image-tags.result != 'skipped' && needs.plan.outputs.dry-run == 'false' && (vars.REDHAT_CERTIFY_ENABLED == 'pull-only' || vars.REDHAT_CERTIFY_ENABLED == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions: {}
     steps:
-      - name: Require the pull-only Docker Hub credentials
+      - name: Require the pull-only opt-in and Docker Hub credentials
         env:
+          REDHAT_CERTIFY_ENABLED: ${{ vars.REDHAT_CERTIFY_ENABLED }}
           DOCKERHUB_OPENSHIFT_PULL_USERNAME: ${{ vars.DOCKERHUB_OPENSHIFT_PULL_USERNAME }}
           DOCKERHUB_OPENSHIFT_PULL_TOKEN: ${{ secrets.DOCKERHUB_OPENSHIFT_PULL_TOKEN }}
         run: |
-          missing=false
+          failed=false
+          if [[ "${REDHAT_CERTIFY_ENABLED}" != pull-only ]]; then
+            echo "::error::REDHAT_CERTIFY_ENABLED is '${REDHAT_CERTIFY_ENABLED}': set it to 'pull-only' to certify with the pull-only Docker Hub credentials"
+            failed=true
+          fi
           if [[ -z "${DOCKERHUB_OPENSHIFT_PULL_USERNAME}" ]]; then
             echo '::error::DOCKERHUB_OPENSHIFT_PULL_USERNAME is not set (repository variable): Red Hat certification needs the pull-only Docker Hub credentials'
-            missing=true
+            failed=true
           fi
           if [[ -z "${DOCKERHUB_OPENSHIFT_PULL_TOKEN}" ]]; then
             echo '::error::DOCKERHUB_OPENSHIFT_PULL_TOKEN is not set (secret): Red Hat certification needs the pull-only Docker Hub credentials'
-            missing=true
+            failed=true
           fi
-          if [[ "$missing" == true ]]; then
+          if [[ "$failed" == true ]]; then
             exit 1
           fi
       # Installed directly, pinned and checksum-verified, so this secret-bearing path is deterministic. The

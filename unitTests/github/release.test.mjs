@@ -1018,9 +1018,13 @@ done
 		describe('certify-openshift', function () {
 			const certify = jobs['certify-openshift'];
 			const step = (name) => certify.steps.find((candidate) => candidate.name === name);
-			const guard = step('Require the pull-only Docker Hub credentials');
+			const guard = step('Require the pull-only opt-in and Docker Hub credentials');
 			const submit = step('Submit the image to Red Hat Connect');
-			const pull = { DOCKERHUB_OPENSHIFT_PULL_USERNAME: 'harperfast', DOCKERHUB_OPENSHIFT_PULL_TOKEN: 'pull-token' };
+			const pull = {
+				REDHAT_CERTIFY_ENABLED: 'pull-only',
+				DOCKERHUB_OPENSHIFT_PULL_USERNAME: 'harperfast',
+				DOCKERHUB_OPENSHIFT_PULL_TOKEN: 'pull-token',
+			};
 			const push = { DOCKERHUB_USERNAME: 'push-bot', DOCKERHUB_TOKEN: 'push-token' };
 
 			function runStep(target, env) {
@@ -1045,6 +1049,7 @@ done
 					[...new Set(references)].sort(),
 					['secrets.DOCKERHUB_OPENSHIFT_PULL_TOKEN', 'vars.DOCKERHUB_OPENSHIFT_PULL_USERNAME'].sort()
 				);
+				assert.strictEqual(guard.env.REDHAT_CERTIFY_ENABLED, '${{ vars.REDHAT_CERTIFY_ENABLED }}');
 				for (const target of [guard, submit]) {
 					assert.strictEqual(
 						target.env.DOCKERHUB_OPENSHIFT_PULL_USERNAME,
@@ -1057,15 +1062,17 @@ done
 				}
 			});
 
-			it('runs only on the opt-in value that older refs and their re-runs do not check', () => {
-				assert.match(certify.if, /vars\.REDHAT_CERTIFY_ENABLED == 'pull-only'/);
-				assert.doesNotMatch(certify.if, /REDHAT_CERTIFY_ENABLED == 'true'/);
-			});
-
 			it('fails before downloading anything, naming each missing value, with no fallback to the push token', () => {
+				assert.match(
+					certify.if,
+					/vars\.REDHAT_CERTIFY_ENABLED == 'pull-only' \|\| vars\.REDHAT_CERTIFY_ENABLED == 'true'/
+				);
 				assert.strictEqual(certify.steps[0], guard);
 				assert.strictEqual(runStep(guard, { ...pull, ...push }).status, 0);
 				const cases = [
+					// Older refs and re-runs still check 'true' and would send the push token, so this job fails on it
+					// rather than skip: the variable has to be switched.
+					[{ REDHAT_CERTIFY_ENABLED: 'true' }, ['REDHAT_CERTIFY_ENABLED']],
 					[{ DOCKERHUB_OPENSHIFT_PULL_USERNAME: '' }, ['DOCKERHUB_OPENSHIFT_PULL_USERNAME']],
 					[{ DOCKERHUB_OPENSHIFT_PULL_TOKEN: '' }, ['DOCKERHUB_OPENSHIFT_PULL_TOKEN']],
 					[
