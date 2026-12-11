@@ -194,33 +194,30 @@ namespace uWS {
             
             // Standard-compliant Trailer parsing state machine
             if (state & STATE_TRAILER_MODE) {
+                /* Trailer field lines parse as header fields do (RFC 9112 Section 5) */
                 while (data.length()) {
                     unsigned char c = (unsigned char) data.data()[0];
                     data.remove_prefix(1);
 
                     if (chunkSize(state) == 0) {
-                        // Start of line: \r means final empty line, else a field name begins
                         if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 1;
                         else if (isValidTokenChar(c)) state = (state & ~STATE_SIZE_MASK) | 4;
                         else { state = STATE_IS_ERROR; return std::nullopt; }
                     } else if (chunkSize(state) == 1) {
                         // Expecting \n of final empty line: only now is the body complete
                         if (c == '\n') {
-                            state = 0; 
+                            state = 0;
                             return std::string_view(nullptr, 0);
                         }
                         state = STATE_IS_ERROR;
                         return std::nullopt;
                     } else if (chunkSize(state) == 4) {
-                        // Inside a field name, which a colon ends (RFC 9112 Section 5)
                         if (c == ':') state = (state & ~STATE_SIZE_MASK) | 2;
                         else if (!isValidTokenChar(c)) { state = STATE_IS_ERROR; return std::nullopt; }
                     } else if (chunkSize(state) == 2) {
-                        // Inside a field value, wait for \r; no other control character belongs there
                         if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 3;
                         else if ((c < 0x20 && c != '\t') || c == 0x7F) { state = STATE_IS_ERROR; return std::nullopt; }
                     } else if (chunkSize(state) == 3) {
-                        // Expecting \n to terminate the field line
                         if (c == '\n') state = (state & ~STATE_SIZE_MASK) | 0;
                         else { state = STATE_IS_ERROR; return std::nullopt; }
                     }
