@@ -157,7 +157,9 @@ async function* mergeAnalyticsFromPeers(
 		// A peer that predates `bucket_ms` ignores it and returns stored rows, so every peer's rows are
 		// folded here too; rows a peer already bucketed fold into themselves.
 		if (req.bucket_ms) {
-			for await (const row of bucketResults(rows, req.bucket_ms, false))
+			// only a peer that bucketed returns every row on a bucket edge; a raw row's bucketRows is a measure
+			const bucketed = rows.length > 0 && rows.every((row) => Number.isFinite(row?.id) && row.id % req.bucket_ms === 0);
+			for await (const row of bucketResults(rows, req.bucket_ms, false, bucketed))
 				yield projectBucketedRow(row, req.get_attributes);
 		} else yield* rows;
 	}
@@ -203,8 +205,6 @@ function projectBucketedRow(row: Metric, getAttributes: string[] | undefined): M
 interface BucketAccumulator {
 	row: Metric;
 	latest: number;
-	// rows at or before this time belong to a cumulative regime the bucket has already left
-	boundary: number;
 	rows: number;
 	sums: Record<string, number>;
 	weights: Record<string, number>;
@@ -215,24 +215,31 @@ interface BucketAccumulator {
 /**
  * Folds rows into one per (`bucketMs` epoch bucket, node, series), as described in DESIGN.md. Rows are
  * stored rows (`id` = [time, nodeId]) or a peer's response (`id` = time, with `node`). With
- * `ordered`, the rows must arrive in time order; otherwise every bucket is held until the end.
+ * `ordered`, the rows must arrive in time order; otherwise they are all read and sorted first, since a
+ * cumulative switch folds differently out of order. `bucketed` marks peer rows whose `bucketRows` is a weight.
  */
 export async function* bucketResults(
 	rows: AsyncIterable<Metric> | Iterable<Metric>,
 	bucketMs: number,
-	ordered: boolean
+	ordered: boolean,
+	bucketed = false
 ): AsyncGenerator<Metric> {
+	if (!ordered) {
+		const held: Metric[] = [];
+		for await (const input of rows) if (Number.isFinite(rowTime(input))) held.push(input);
+		held.sort((a, b) => rowTime(a) - rowTime(b));
+		rows = held;
+	}
 	const open = new Map<string, BucketAccumulator>();
 	let openBucket: number | undefined;
 	const keyParts: unknown[] = [];
 	for await (const input of rows) {
-		if (input === null || typeof input !== 'object') continue;
-		const stored = Array.isArray(input.id);
-		const time: number = stored ? input.id[0] : input.id;
+		const time = rowTime(input);
 		if (!Number.isFinite(time)) continue;
+		const stored = Array.isArray(input.id);
 		const nodeKey = stored ? input.id[1] : input.node;
 		const bucket = Math.floor(time / bucketMs) * bucketMs;
-		if (ordered && bucket !== openBucket) {
+		if (bucket !== openBucket) {
 			for (const accumulator of open.values()) yield finishBucket(accumulator);
 			open.clear();
 			openBucket = bucket;
@@ -246,7 +253,6 @@ export async function* bucketResults(
 			accumulator = {
 				row: { id: stored ? [bucket, nodeKey] : bucket },
 				latest: -Infinity,
-				boundary: -Infinity,
 				rows: 0,
 				sums: Object.create(null),
 				weights: Object.create(null),
@@ -255,10 +261,14 @@ export async function* bucketResults(
 			};
 			open.set(key, accumulator);
 		}
-		// a peer row that sits on a bucket edge is a folded one; a pre-bucket_ms peer's raw rows are not
-		foldIntoBucket(accumulator, input, time, !stored && time === bucket);
+		foldIntoBucket(accumulator, input, time, bucketed && !stored);
 	}
 	for (const accumulator of open.values()) yield finishBucket(accumulator);
+}
+
+function rowTime(input: Metric): number {
+	if (input === null || typeof input !== 'object') return NaN;
+	return Array.isArray(input.id) ? input.id[0] : input.id;
 }
 
 // Harper's BigInt.prototype.toJSON throws
@@ -267,16 +277,12 @@ function keyPart(value: unknown) {
 }
 
 function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: number, folded: boolean) {
-	if (time <= accumulator.boundary) return;
 	const weight = folded && Number.isFinite(input.bucketRows) && input.bucketRows > 0 ? input.bucketRows : 1;
 	const isLatest = time >= accumulator.latest;
 	if (isLatest) accumulator.latest = time;
 	const cumulative = input.cumulative === true;
 	const switched = cumulative !== (accumulator.row.cumulative === true);
-	if (switched && !isLatest && accumulator.rows > 0) {
-		accumulator.boundary = Math.max(accumulator.boundary, time);
-		return;
-	}
+	if (switched && !isLatest && accumulator.rows > 0) return;
 	if (switched && isLatest) {
 		accumulator.row = { id: accumulator.row.id };
 		accumulator.sums = Object.create(null);

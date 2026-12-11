@@ -674,7 +674,7 @@ describe('bucketResults', () => {
 		assert.equal(single.ratio, 1 / 4);
 
 		const peerRow = { id: HOUR, metric: 'm', node: 'peer', count: 50, total: 10, ratio: 1, bucketRows: 2 };
-		const [refolded] = await collect(bucketResults([peerRow], HOUR, false));
+		const [refolded] = await collect(bucketResults([peerRow], HOUR, false, true));
 		assert.equal(refolded.ratio, 1);
 		assert.equal(refolded.bucketRows, 2);
 	});
@@ -731,16 +731,20 @@ describe('bucketResults', () => {
 		assert.equal(folded.bucketRows, 2);
 	});
 
-	it('keeps a cumulative regime boundary when rows arrive newest first', async () => {
-		const rows = [
-			{ id: [HOUR + 2, 1], metric: 'm', value: 3 },
-			{ id: [HOUR + 1, 1], metric: 'm', cumulative: true, value: '2' },
-			{ id: [HOUR, 1], metric: 'm', value: 1 },
-		];
+	it('folds a cumulative switch the same whatever order unordered rows arrive in', async () => {
+		const newest = { id: [HOUR + 2, 1], metric: 'm', value: 3 };
+		const switchRow = { id: [HOUR + 1, 1], metric: 'm', cumulative: true, value: '2' };
+		const oldest = { id: [HOUR, 1], metric: 'm', value: 1 };
 
-		const folded = await collect(bucketResults(rows, HOUR, false));
+		for (const rows of [
+			[newest, switchRow, oldest],
+			[switchRow, newest, oldest],
+			[oldest, newest, switchRow],
+		]) {
+			const folded = await collect(bucketResults(rows, HOUR, false));
 
-		assert.deepEqual(folded, [{ id: [HOUR, 1], metric: 'm', value: 3, bucketRows: 1 }]);
+			assert.deepEqual(folded, [{ id: [HOUR, 1], metric: 'm', value: 3, bucketRows: 1 }]);
+		}
 	});
 
 	it('skips a malformed element instead of failing the stream', async () => {
@@ -768,6 +772,8 @@ describe('getOp (bucket_ms, replicated)', () => {
 				results: [
 					{ id: HOUR + 1, metric: 'm', node: 'old-peer', value: 1, count: 10, total: 5, ratio: 0.5 },
 					{ id: HOUR + 2, metric: 'm', node: 'old-peer', value: 3, count: 90, total: 0, ratio: 0 },
+					// a raw row that happens to sit on a bucket edge does not make the response a bucketed one
+					{ id: HOUR, metric: 'm', node: 'old-peer', value: 2, bucketRows: 50 },
 					null,
 				],
 			},
@@ -815,7 +821,7 @@ describe('getOp (bucket_ms, replicated)', () => {
 		assert.equal('coalesce_time' in forwarded[0], false);
 		assert.ok(forwarded[0].get_attributes.includes('metric') && forwarded[0].get_attributes.includes('count'));
 		assert.deepEqual(rows, [
-			{ id: HOUR, node: 'old-peer', value: 2, ratio: 0.05, bucketRows: 2 },
+			{ id: HOUR, node: 'old-peer', value: 2, ratio: 0.05, bucketRows: 3 },
 			{ id: HOUR, node: 'new-peer', value: 4, bucketRows: 60 },
 		]);
 	});
