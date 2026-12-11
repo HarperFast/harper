@@ -5,6 +5,10 @@
  * reports cannot move the entry its replacement now owns.
  */
 import assert from 'node:assert';
+import { createRequire } from 'node:module';
+import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
+import { subscribeToNode, unsubscribeFromNode } from '#src/pro/replication/replicator';
 import {
 	isWorkerSilent,
 	replicationWorkers,
@@ -25,6 +29,7 @@ import {
 	CONNECTION_STATE_POSITION,
 	LAST_ERROR_CODE_POSITION,
 	LAST_LIVENESS_TIME_POSITION,
+	NodeReplicationConnection,
 	stampWorkerExitDown,
 	WORKER_EXIT_ERROR_CODE,
 	WORKER_STALLED_ERROR_CODE,
@@ -67,8 +72,16 @@ describe('confirmSilentWorkers', () => {
 		assert.deepStrictEqual(second.confirmed, [stalled]);
 	});
 	it('restarts the count when a worker reports in between', () => {
-		const stalled = silent(1);
-		assert.deepStrictEqual(confirm([stalled], [reporting(1)]).confirmed, []);
+		const worker = silent(1);
+		const first = confirm([worker], []);
+		assert.deepStrictEqual(first.silentNow, [worker]);
+		worker.resources.updated = NOW - 1_000;
+		const mid = confirm([worker], first.silentNow);
+		assert.deepStrictEqual(mid.silentNow, []);
+		worker.resources.updated = NOW - WORKER_SILENCE_THRESHOLD_MS;
+		const third = confirm([worker], mid.silentNow);
+		assert.deepStrictEqual(third.silentNow, [worker]);
+		assert.deepStrictEqual(third.confirmed, []);
 	});
 	it('confirms nothing on an untrusted tick and clears the previous observation', () => {
 		const stalled = silent(1);
@@ -149,6 +162,89 @@ describe('trustWorkerSilence', () => {
 	});
 });
 
+// harper#5328 items 5 and 6: report ages are wall-clock and measured at main-thread receipt, so a forward clock
+// step or a main-thread stall of 30s or more makes every healthy worker read silent at once. Both also open a gap
+// past two reconcile intervals between ticks, which is what the consumer refuses to confirm on.
+describe('silence tracking across a clock step and a main-thread stall', () => {
+	const INTERVAL = 5_000; // subscriptionManager.ts RECONCILE_INTERVAL_MS
+	// updateSilenceTracking is private; this repeats its on-cadence path.
+	function tracker() {
+		let previouslySilent = [];
+		let lastTickAt;
+		return (liveWorkers, now) => {
+			const { silentNow, confirmed } = confirmSilentWorkers({
+				liveWorkers,
+				previouslySilent,
+				now,
+				trusted: trustWorkerSilence(lastTickAt, now),
+				isSilent: isWorkerSilent,
+			});
+			previouslySilent = silentNow;
+			lastTickAt = now;
+			return confirmed;
+		};
+	}
+	const worker = (threadId, updated) => ({ name: 'http', threadId, resources: { updated } });
+
+	it('confirms no healthy worker when the clock steps forward past the silence threshold', () => {
+		const tick = tracker();
+		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
+		const stalled = worker(3, NOW - 500);
+		const pool = [...healthy, stalled];
+		assert.deepStrictEqual(tick(pool, NOW), []);
+		for (const w of healthy) w.resources.updated = NOW + INTERVAL - 500;
+		assert.deepStrictEqual(tick(pool, NOW + INTERVAL), []);
+		const step = 40_000;
+		const stepped = NOW + 2 * INTERVAL + step;
+		assert.ok(
+			healthy.every((w) => isWorkerSilent(w, stepped)),
+			'the step makes healthy workers read silent'
+		);
+		assert.deepStrictEqual(tick(pool, stepped), [], 'the tick after the step is not trusted');
+		for (const w of healthy) w.resources.updated = stepped + INTERVAL - 500;
+		assert.deepStrictEqual(tick(pool, stepped + INTERVAL), []);
+		assert.deepStrictEqual(tick(pool, stepped + 2 * INTERVAL), [stalled], 'a really stalled worker still confirms');
+	});
+
+	it('confirms no healthy worker after a main-thread stall past the silence threshold', () => {
+		const tick = tracker();
+		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
+		assert.deepStrictEqual(tick(healthy, NOW), []);
+		// Main blocks for 40s. The workers keep posting, but the reports sit unreceived, so their stamps stay put,
+		// and the late timer tick can run before the queue drains.
+		const resumed = NOW + 40_000;
+		assert.ok(
+			healthy.every((w) => isWorkerSilent(w, resumed)),
+			'the stall makes healthy workers read silent'
+		);
+		assert.deepStrictEqual(tick(healthy, resumed), [], 'the tick after the stall is not trusted');
+		for (const w of healthy) w.resources.updated = resumed + 10;
+		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
+		assert.deepStrictEqual(tick(healthy, resumed + 2 * INTERVAL), []);
+	});
+
+	it('confirms nothing even when the reports are still stale on the tick after the lag', () => {
+		// Two consecutive stale readings would confirm on their own; the untrusted lag tick restarts the count.
+		const tick = tracker();
+		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
+		assert.deepStrictEqual(tick(healthy, NOW), []);
+		const resumed = NOW + 40_000;
+		assert.deepStrictEqual(tick(healthy, resumed), []);
+		assert.ok(healthy.every((w) => isWorkerSilent(w, resumed + INTERVAL)));
+		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
+		for (const w of healthy) w.resources.updated = resumed + INTERVAL + 10;
+		assert.deepStrictEqual(tick(healthy, resumed + 2 * INTERVAL), []);
+	});
+
+	it('leaves no trusted gap long enough for a healthy worker to read silent', () => {
+		// The longest trusted gap plus a missed 1s report interval stays under the threshold, so any lag that
+		// could make a healthy worker read silent also makes the tick untrusted.
+		assert.ok(2 * INTERVAL + 1_000 < WORKER_SILENCE_THRESHOLD_MS);
+		assert.strictEqual(trustWorkerSilence(NOW, NOW + 2 * INTERVAL), true);
+		assert.strictEqual(trustWorkerSilence(NOW, NOW + 2 * INTERVAL + 1), false);
+	});
+});
+
 describe('a confirmed-silent owner through the stale-worker path', () => {
 	const stalled = silent(1);
 	const live = reporting(2);
@@ -221,5 +317,116 @@ describe('isRetiredSessionReport', () => {
 	it('accepts every report for an entry that has no assignment, and for no entry at all', () => {
 		assert.strictEqual(isRetiredSessionReport({}, { assignment: 6 }), false);
 		assert.strictEqual(isRetiredSessionReport(undefined, { assignment: 6 }), false);
+	});
+});
+
+describe('a placed connection’s reports against the retired-owner fence', () => {
+	// The dist module object, whose report handlers the connection reads at call time.
+	const subscriptionManager = createRequire(import.meta.url)('#src/pro/replication/subscriptionManager');
+	const realConnect = NodeReplicationConnection.prototype.connect;
+	const saved = {};
+	let created;
+	let reports;
+	let requests;
+	let caseId = 0;
+
+	beforeEach(() => {
+		created = [];
+		reports = [];
+		requests = [];
+		// Stubbed, not real: subscribeToNode would otherwise dial an unreachable peer, and the report handlers
+		// are only assigned by startOnMainThread.
+		NodeReplicationConnection.prototype.connect = function () {
+			created.push(this);
+			return Promise.resolve();
+		};
+		for (const handler of ['connectedToNode', 'disconnectedFromNode']) {
+			saved[handler] = subscriptionManager[handler];
+			subscriptionManager[handler] = (report) => reports.push({ handler, ...report });
+		}
+	});
+	afterEach(async () => {
+		NodeReplicationConnection.prototype.connect = realConnect;
+		try {
+			for (const request of requests) await unsubscribeFromNode(request);
+		} finally {
+			Object.assign(subscriptionManager, saved);
+		}
+	});
+
+	function place(assignment) {
+		const id = ++caseId;
+		const request = {
+			url: `wss://fence-a-${id}:9933`,
+			nodes: [{ url: `wss://fence-b-${id}:9933`, name: `fence-b-${id}` }],
+			database: 'data',
+			assignment,
+		};
+		subscribeToNode(request);
+		requests.push(request);
+		return created.at(-1);
+	}
+
+	function assertFenced(report) {
+		assert.strictEqual(report.assignment, 6);
+		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 7 }, report), true);
+		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 6 }, report), false);
+	}
+
+	it('carries its placement’s assignment on a disconnect report', () => {
+		const connection = place(6);
+		connection.isConnected = true;
+		connection.reportDisconnected(false);
+		assert.deepStrictEqual(
+			reports.map(({ handler }) => handler),
+			['disconnectedFromNode']
+		);
+		assertFenced(reports[0]);
+	});
+
+	// The close reports asynchronously, so let it land while the handlers are still captured: skipped for a
+	// socket that has already closed, and a socket still open after 2s is terminated, so this cannot hang.
+	async function unsubscribeAndSettle(connection, request) {
+		const socket = connection.socket;
+		const closed = socket && socket.readyState !== socket.CLOSED ? once(socket, 'close').catch(() => {}) : undefined;
+		try {
+			await unsubscribeFromNode(request);
+		} finally {
+			if (closed) {
+				let timer;
+				const timedOut = await Promise.race([
+					closed.then(() => false),
+					new Promise((resolve) => (timer = setTimeout(resolve, 2_000, true))),
+				]);
+				clearTimeout(timer);
+				if (timedOut) {
+					socket.terminate();
+					await closed;
+				}
+			}
+		}
+	}
+
+	it('carries its placement’s assignment on a connect report', async () => {
+		const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+		try {
+			await once(server, 'listening');
+			const connection = place(6);
+			try {
+				connection.url = `ws://127.0.0.1:${server.address().port}`;
+				await realConnect.call(connection);
+				const deadline = Date.now() + 2_000;
+				while (!reports.some(({ handler }) => handler === 'connectedToNode')) {
+					assert.ok(Date.now() < deadline, 'the connection did not report its connect edge');
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				assertFenced(reports.find(({ handler }) => handler === 'connectedToNode'));
+			} finally {
+				await unsubscribeAndSettle(connection, requests.pop());
+			}
+		} finally {
+			for (const client of server.clients) client.terminate();
+			server.close();
+		}
 	});
 });

@@ -17,7 +17,9 @@ const exitedThreadIds = [];
 onThreadExit((threadId) => exitedThreadIds.push(threadId));
 
 parentPort.on('message', (message) => {
-	if (message.type === 'send-probe') {
+	if (message.type === 'fixture-block') {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+	} else if (message.type === 'send-probe') {
 		broadcastWithAcknowledgement({ type: 'diagnostic-probe' }, message.timeout).then(() =>
 			parentPort.postMessage({ type: 'probe-settled' })
 		);

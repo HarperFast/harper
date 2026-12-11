@@ -238,7 +238,6 @@ export function trustWorkerSilence(lastTickAt: number | undefined, now: number):
 /**
  * The live workers confirmed to have stopped yielding: silent on this reconcile tick AND the previous one,
  * so a single post-pause tick reading stale report ages cannot evict a healthy worker. An untrusted tick
- * (the main thread's own tick cadence slipped more than two reconcile intervals, per trustWorkerSilence)
  * confirms nothing and restarts the count. See harper#4923.
  */
 export function confirmSilentWorkers(args: {
@@ -263,11 +262,9 @@ export function poolMinusSilent(pool: any[], silent: any[]): any[] {
 
 /**
  * Whether a wedged entry's re-drive is suppressed because its owner is confirmed non-yielding with nowhere to
- * relocate to (harper#4923 Expected item 2: do not re-fire indefinitely on a dead worker). A silent worker
- * never drains its port, so re-driving it cannot reconnect. The owner must be BOTH confirmed silent AND still
- * in the pool: poolMinusSilent keeps a silent worker only when dropping it would empty the pool, i.e. it is
- * the node's sole replication worker or every worker is silent. A silent owner that still has a responsive
- * sibling is dropped from the pool and relocated by the stale path, so it is not suppressed here. Suppressing
+ * relocate to (harper#4923): a silent worker never drains its port, so re-driving it cannot reconnect. A
+ * silent owner is still in the pool only when poolMinusSilent had to keep it (sole replication worker, or
+ * every worker silent); one with a responsive sibling is relocated by the stale path instead. Suppressing
  * stops the indefinite re-fire without the false eviction a fire-count escalation would cause on a slow hold.
  */
 export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly any[], pool: readonly any[]): boolean {
@@ -283,10 +280,8 @@ function placementPool(): any[] {
 // Refresh the confirmed non-yielding set from this reconcile tick and the previous one, and return the pool
 // to place on this tick. The only writer of the tracking state the other callers read through placementPool.
 function updateSilenceTracking(liveWorkers: any[], now: number, onCadence: boolean): any[] {
-	// Only the interval timer advances the two-tick confirmation and the clock it is judged against. The
-	// worker-exit handler calls in between (off cadence) to rebind an exited owner at once, which hasDeadOwner
-	// catches on its own; it must not count as a confirmation tick or re-arm trust, or two exits handled
-	// before queued reports drain could confirm healthy workers silent (harper#4923).
+	// Only the interval timer advances the two-tick confirmation and its trust clock: two worker exits handled
+	// off cadence before queued reports drain must not confirm healthy workers silent (harper#4923).
 	if (!onCadence) return poolMinusSilent(liveWorkers, confirmedSilentWorkers);
 	const { silentNow, confirmed } = confirmSilentWorkers({
 		liveWorkers,
@@ -2033,7 +2028,7 @@ export async function startOnMainThread(options) {
 					if (reason) (unstamped ??= []).push(`${databaseName}/${nodeName} ${reason}`);
 				})
 			)
-				reconcileWorkers(false); // off cadence: rebind this exited owner now without advancing silence tracking
+				reconcileWorkers(false); // off cadence, see updateSilenceTracking
 			reportUnstamped('worker exit', unstamped);
 		});
 	}
@@ -2272,20 +2267,16 @@ export async function startOnMainThread(options) {
 					const worker = entry.worker;
 					const nodes = entry.nodes;
 					if (!worker || !nodes) continue;
-					// An owner dropped from the placement pool is reassigned by the stale path (findStaleNodeUrls →
-					// staleNodesToReassign, applied after this loop), so leave it to that path rather than record a
-					// pointless fire against it here.
+					// An owner dropped from the placement pool is reassigned by the stale path after this loop.
 					if (!replicationPool.includes(worker)) continue;
-					// Suppress a re-drive to an owner the pool had to keep (isSuppressedSilentReDrive). Stamp
-					// disconnectedAt as a real re-drive would so findWedgedNodeUrls backs off to its normal cadence,
-					// and count only when we claimed the entry — a pending re-drive timer already owns it.
+					// Stamp disconnectedAt as a real re-drive would, so findWedgedNodeUrls backs off to its cadence;
+					// an entry we cannot claim is already owned by a pending re-drive timer.
 					if (isSuppressedSilentReDrive(worker, confirmedSilentWorkers, replicationPool)) {
 						if (claimRecovery(entry, 'disconnectedAt', reconcileNow)) suppressedSilentNoTarget++;
 						continue;
 					}
 					if (!claimRecovery(entry, 'disconnectedAt', reconcileNow)) continue;
-					// W1 T1 (#431): record the fire and what the truth + earlier layers said at this moment,
-					// annotated with the owner's report silence when it has stopped yielding (harper#4923).
+					// W1 T1 (#431): record the fire and what the truth + earlier layers said at this moment.
 					const ownerSilence = isWorkerSilent(worker, reconcileNow)
 						? ` owner=no report for ${Math.round((sinceLastWorkerReport(worker, reconcileNow) ?? 0) / 1000)}s`
 						: '';
