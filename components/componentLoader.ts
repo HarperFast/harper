@@ -132,6 +132,13 @@ function markLoadedUnlessReported(componentStatusName: string, message: string):
 	if (current === undefined || current === STATUS.LOADING) componentLifecycle.loaded(componentStatusName, message);
 }
 
+// Only a plugin's own load succeeding ends a load failure; an application-only entry shares its key with a
+// nested package load whose failure must stand.
+function markPluginLoaded(componentStatusName: string, message: string): void {
+	markLoadedUnlessReported(componentStatusName, message);
+	componentLifecycle.completed(componentStatusName);
+}
+
 // Failures the loader itself recorded, by the application whose load recorded them, unlike health a component reports
 // through `statusForComponent`: only these send a cached application back through a load, and only these are cleared
 // then. Each is remembered by its revision: every status write replaces `lastChecked`.
@@ -148,6 +155,14 @@ function recordLoadFailure(
 	let failures = loaderFailures.get(application);
 	if (!failures) loaderFailures.set(application, (failures = new Map()));
 	failures.set(componentStatusName, statusForComponent(componentStatusName).get()!.lastChecked);
+}
+
+// A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so this
+// clears a failure only when no other application's load recorded it. The colliding application's own end-of-load
+// status write still clears it, until the loader writes only the statuses it owns (#5388).
+function markApplicationLoaded(application: string | undefined, statusName: string): void {
+	for (const [owner, failures] of loaderFailures) if (owner !== application && failures.has(statusName)) return;
+	componentLifecycle.completed(statusName);
 }
 
 function clearLoaderFailures(appName: string): boolean {
@@ -1050,7 +1065,10 @@ export async function loadComponent(
 		}
 
 		// Empty non-root configurations declare no plugins to load.
-		if (!config) return undefined;
+		if (!config) {
+			if (ownsApplicationStatus) markApplicationLoaded(loadingApplication, statusName);
+			return undefined;
+		}
 
 		// #629 (Phase 2 of #510): populate the model-backend registry from the root
 		// config's `models:` block before any user `handleApplication(scope)` runs,
@@ -1340,7 +1358,7 @@ export async function loadComponent(
 					}
 
 					// Mark component as loaded after successful handleApplication call
-					markLoadedUnlessReported(componentStatusName, `Component '${componentStatusName}' loaded successfully`);
+					markPluginLoaded(componentStatusName, `Component '${componentStatusName}' loaded successfully`);
 					noteBootExecuted(entryApplication);
 
 					continue;
@@ -1441,7 +1459,7 @@ export async function loadComponent(
 				}
 
 				// Mark component as healthy after successful loading
-				markLoadedUnlessReported(componentStatusName, `Component '${componentStatusName}' loaded successfully`);
+				markPluginLoaded(componentStatusName, `Component '${componentStatusName}' loaded successfully`);
 				noteBootExecuted(entryApplication);
 			} catch (thrown) {
 				const error = loadFailure(
@@ -1510,6 +1528,7 @@ export async function loadComponent(
 				applicationScope
 			);
 			loadedPaths.set(resolvedFolder, extensionModule);
+			if (ownsApplicationStatus) markApplicationLoaded(loadingApplication, statusName);
 			return extensionModule;
 		}
 		const componentFunctionalityValues = Object.values(componentFunctionality);
@@ -1522,6 +1541,8 @@ export async function loadComponent(
 			(getWorkerIndex() === 0 ? console : harperLogger).error(errorMessage);
 			recordLoadFailure(loadingApplication, statusName, errorMessage);
 			noteBootFailure(loadingApplication, statusName, errorMessage);
+		} else if (ownsApplicationStatus) {
+			markApplicationLoaded(loadingApplication, statusName);
 		}
 
 		for (const [componentName, functionality] of Object.entries(componentFunctionality)) {

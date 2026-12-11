@@ -4,12 +4,14 @@ import { loggerWithTag } from '../../utility/logging/logger.ts';
 import { validateStatus } from '../../validation/statusValidator.ts';
 import { type StatusId, type StatusValueMap, type StatusRecord, DEFAULT_STATUS_ID } from './definitions.ts';
 import { internal as statusInternal, type AggregatedComponentStatus } from '../../components/status/index.ts';
-import type { ComponentStatusAbnormality } from '../../components/status/types.ts';
+import type { ComponentStatusAbnormality, ComponentStatusSummary } from '../../components/status/types.ts';
 import { buildHierarchy, type StatusNode } from '../../components/status/hierarchy.ts';
 import { restartNeeded } from '../../components/requestRestart.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import { onMessageByType, workers } from '../threads/manageThreads.ts';
-import { ITC_EVENT_TYPES, THREAD_TYPES } from '../../utility/hdbTerms.ts';
+import { configuredHttpThreadCount } from '../threads/workerPools.ts';
+import { CONFIG_PARAMS, ITC_EVENT_TYPES, THREAD_TYPES } from '../../utility/hdbTerms.ts';
+import * as env from '../../utility/environment/environmentManager.ts';
 
 export { clearStatus as clear, getStatus as get, setStatus as set };
 
@@ -103,7 +105,7 @@ function serializeAbnormalities(
 }
 
 interface AllStatusSummary {
-	systemStatus: Promise<AsyncIterable<StatusRecord>>;
+	systemStatus: Promise<AsyncIterable<StatusRecord>> | StatusRecord[];
 	componentStatus: AggregatedComponentStatusWithName[];
 	components?: Record<string, StatusNode>;
 	restartRequired: boolean;
@@ -173,8 +175,10 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 	statusLogger.debug?.('getAllStatus');
 	const statusRecords = getStatusTable().search([]);
 
-	// Get aggregated component statuses from all threads
-	const aggregatedStatuses = await statusInternal.query.allThreads();
+	const collection = drainOnLoadFailure() ? await refreshLoadFailures() : undefined;
+	const aggregatedStatuses = collection
+		? statusInternal.StatusAggregator.aggregate(collection.statuses)
+		: await statusInternal.query.allThreads();
 	const componentStatusArray: AggregatedComponentStatusWithName[] = Array.from(aggregatedStatuses.entries()).map(
 		([name, status]) => ({
 			name,
@@ -188,15 +192,102 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 
 	// Get restart flag status
 	const restartRequired = restartNeeded();
+	const failureMessage = collection?.message;
 
 	const summary: AllStatusSummary = {
-		systemStatus: statusRecords as Promise<AsyncIterable<StatusRecord>>,
+		systemStatus: failureMessage
+			? await systemStatusWithAvailability(statusRecords, failureMessage)
+			: (statusRecords as Promise<AsyncIterable<StatusRecord>>),
 		componentStatus: componentStatusArray,
 		restartRequired,
 	};
 	if (components === true) summary.components = buildHierarchy(aggregatedStatuses);
 	if (middleware === true) summary.middlewareChains = await getMiddlewareChains();
 	return summary;
+}
+
+function drainOnLoadFailure(): boolean {
+	return env.get(CONFIG_PARAMS.STATUS_DRAINONLOADFAILURE) === true;
+}
+
+function loadFailureMessage(failed: string[]): string | undefined {
+	return failed.length === 0 ? undefined : `Failed to load: ${failed.join(', ')}`;
+}
+
+function resolveAvailability(
+	stored: StatusRecord<'availability'> | undefined,
+	failureMessage: string | undefined
+): StatusRecord<'availability'> | undefined {
+	if (stored?.status === 'Unavailable' || !failureMessage) return stored;
+	return { id: 'availability', status: 'Unavailable', message: failureMessage };
+}
+
+async function systemStatusWithAvailability(
+	statusRecords: unknown,
+	failureMessage: string | undefined
+): Promise<StatusRecord[]> {
+	const records: StatusRecord[] = [];
+	let availabilityIndex = -1;
+	for await (const record of statusRecords as AsyncIterable<StatusRecord>) {
+		if (record.id === 'availability') availabilityIndex = records.length;
+		records.push(record);
+	}
+	const availability = resolveAvailability(records[availabilityIndex] as StatusRecord<'availability'>, failureMessage);
+	if (!availability) return records;
+	if (availabilityIndex === -1) records.push(availability);
+	else records[availabilityIndex] = availability;
+	return records;
+}
+
+const LOAD_FAILURES_TTL_MS = 2000;
+let loadFailures: { failed: string[]; message: string | undefined; at: number } | undefined;
+type LoadFailureCollection = { statuses: Map<string, ComponentStatusSummary>; message: string | undefined };
+let loadFailuresRefresh: Promise<LoadFailureCollection> | undefined;
+
+// A collection some thread did not answer cannot show that thread recovered.
+function refreshLoadFailures(): Promise<LoadFailureCollection> {
+	if (loadFailuresRefresh) return loadFailuresRefresh;
+	const refresh: Promise<LoadFailureCollection> = statusInternal.crossThreadCollector
+		.collectReport(statusInternal.componentStatusRegistry)
+		.then(({ statuses, complete }) => {
+			const collected = statusInternal.failedLoads(statuses, configuredHttpThreadCount() === 0);
+			if (loadFailuresRefresh !== refresh) return { statuses, message: loadFailureMessage(collected) };
+			const failed = complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
+			const message = loadFailureMessage(failed);
+			// Until one collection has had an answer from every thread, nothing is known of the threads that
+			// did not answer, so a result that found no failure is not trusted for the TTL.
+			loadFailures = {
+				failed,
+				message,
+				at: complete || failed.length > 0 || Number.isFinite(loadFailures?.at) ? performance.now() : -Infinity,
+			};
+			return { statuses, message };
+		})
+		.finally(() => {
+			if (loadFailuresRefresh === refresh) loadFailuresRefresh = undefined;
+		});
+	loadFailuresRefresh = refresh;
+	return refresh;
+}
+
+// A thread slow to answer must not stall a health probe once a result is cached.
+function currentLoadFailures(): string | undefined | Promise<string | undefined> {
+	if (!loadFailures || !Number.isFinite(loadFailures.at)) return refreshLoadFailures().then(({ message }) => message);
+	if (!loadFailuresRefresh && performance.now() - loadFailures.at > LOAD_FAILURES_TTL_MS)
+		refreshLoadFailures().catch((error) => statusLogger.warn?.('Could not refresh component load failures', error));
+	return loadFailures.message;
+}
+
+export function resetLoadFailuresCache(): void {
+	loadFailures = undefined;
+	loadFailuresRefresh = undefined;
+}
+
+// Reads the other threads because the ones that serve requests are not necessarily this one.
+async function getAvailabilityStatus(): Promise<StatusRecord<'availability'> | undefined> {
+	const stored = (await getStatusTable().get('availability')) as StatusRecord<'availability'> | undefined;
+	if (stored?.status === 'Unavailable') return stored;
+	return resolveAvailability(stored, await currentLoadFailures());
 }
 
 function getStatus({
@@ -210,6 +301,7 @@ function getStatus({
 	}
 
 	statusLogger.debug?.('getStatus', id);
+	if (id === 'availability' && drainOnLoadFailure()) return getAvailabilityStatus() as Promise<StatusRecord>;
 	return getStatusTable().get(id) as unknown as Promise<StatusRecord>;
 }
 

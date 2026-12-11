@@ -152,11 +152,22 @@ export const lifecycle = {
 		componentStatusRegistry.markLoaded(componentName, message);
 	},
 
+	completed(componentName: string): void {
+		componentStatusRegistry.markLoadSucceeded(componentName);
+	},
+
 	/**
 	 * Mark component as failed to load
 	 */
 	failed(componentName: string, error: Error | string, message?: string): void {
 		componentStatusRegistry.markFailed(componentName, error, message);
+	},
+
+	/**
+	 * Mark a component failed on behalf of a worker that cannot report it, such as a dedicated worker that did not start
+	 */
+	workerFailed(componentName: string, error: Error | string, message?: string): void {
+		componentStatusRegistry.markFailed(componentName, error, message, true);
 	},
 
 	cleared(componentName: string): void {
