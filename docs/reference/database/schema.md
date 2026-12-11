@@ -83,6 +83,7 @@ Optional arguments:
 | `eviction`               | `Int`     | `0`                                    | Additional seconds after `expiration` before a record is physically removed                                          |
 | `scanInterval`           | `Int`     | `(expiration + eviction) / 4`          | Seconds between eviction scans                                                                                       |
 | `replicate`              | `Boolean` | true                                   | Enable replication of this table                                                                                     |
+| `sealed`                 | `Boolean` | `false`                                | Reject properties not declared in the type, like [`@sealed`](#sealed); `false` unseals an existing table             |
 | `replicaExpiration`      | `Float`   | `3600`                                 | Seconds to keep a [local residency replica](#replicaexpiration-and-replicarefreshfraction); `0` stops new admissions |
 | `replicaRefreshFraction` | `Float`   | `0.5`                                  | Fraction of `replicaExpiration` after which a read of a replica renews its lifetime; `1` never renews                |
 | `audit`                  | `Boolean` | `logging.auditLog` for ordinary tables | Enable the table's transaction log; new tables with `@fullText` require explicit `true`                              |
@@ -280,6 +281,17 @@ Prevents records from including any properties beyond those explicitly declared 
 
 ```graphql
 type StrictRecord @table @sealed {
+	id: Long @primaryKey
+	name: String
+}
+```
+
+<VersionBadge type="changed" version="v5.5.0" /> Sealing or unsealing an existing table takes effect on the thread that declares it as soon as the schema loads, and on other threads when they next refresh the table. Before v5.5.0 it took effect the next time the table was loaded from disk.
+
+Removing `@sealed` leaves a table sealed. To unseal it, replace `@table @sealed` with `@table(sealed: false)`. When a type carries both, the later directive wins, so `@table(sealed: false) @sealed` stays sealed.
+
+```graphql
+type StrictRecord @table(sealed: false) {
 	id: Long @primaryKey
 	name: String
 }

@@ -2333,6 +2333,7 @@ function initStores(
 			// Absent means unchanged, not `replicates`: NON_REPLICATING_SYSTEM_TABLES sets `replicate = false`
 			// on the live class and stores nothing, so an unconditional refresh would clear that override.
 			if (typeof primaryAttribute.replicate === 'boolean') table.replicate = primaryAttribute.replicate;
+			if (typeof primaryAttribute.sealed === 'boolean') table._setSealed(primaryAttribute.sealed);
 			table.fullTextIndexes = fullTextIndexes;
 			table.fullTextFields = fullTextFields;
 			table.fullTextIndexGenerations = fullTextIndexGenerations;
@@ -6076,6 +6077,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 	if (!target.branch) requestComputedIndexRepair(Table);
 
 	if (typeof replicate === 'boolean' && origin !== 'cluster') Table.replicate = replicate;
+	if (typeof sealed === 'boolean' && origin !== 'cluster') Table._setSealed(sealed);
 	Table.origin = origin;
 	// scope-private: replication and other global subscribers must not learn of a branch class
 	if ((hasChanges || refreshRelationshipAttributes) && !target.branch) {
@@ -6138,7 +6140,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			(schemaDefinedMismatch ||
 				primaryKeyChanged ||
 				(typeof audit === 'boolean' && audit !== attributeDescriptor.audit) ||
-				(sealed !== undefined && sealed !== attributeDescriptor.sealed) ||
+				(typeof sealed === 'boolean' && sealed !== attributeDescriptor.sealed) ||
 				(replicate !== undefined && replicate !== attributeDescriptor.replicate) ||
 				ttlChanged(expiration, attributeDescriptor.expiration) ||
 				ttlChanged(eviction, attributeDescriptor.eviction) ||
@@ -6153,6 +6155,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			if (namesOneTtlField) inheritedTtl = savedTtlOf(currentPrimaryAttribute);
 			const updatedPrimaryAttribute = { ...currentPrimaryAttribute };
 			if (typeof audit === 'boolean') {
+				// false waits for the next load: an open subscription reads its events from the audit log
 				if (audit) Table.enableAuditing();
 				updatedPrimaryAttribute.audit = audit;
 			}
@@ -6178,7 +6181,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				replicaRefreshFractionOf(replicaRefreshFraction);
 				updatedPrimaryAttribute.replicaRefreshFraction = replicaRefreshFraction;
 			}
-			if (sealed !== undefined) updatedPrimaryAttribute.sealed = sealed;
+			if (typeof sealed === 'boolean') updatedPrimaryAttribute.sealed = sealed;
 			if (replicate !== undefined) updatedPrimaryAttribute.replicate = replicate;
 			if (attribute.type) updatedPrimaryAttribute.type = attribute.type;
 			if (attribute.isPrimaryKey) copyFields(updatedPrimaryAttribute, attribute, PRIMARY_KEY_DECLARED_FIELDS);

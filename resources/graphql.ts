@@ -276,7 +276,10 @@ async function processGraphQLSchema(
 						for (const arg of directive.arguments) {
 							if (arg.name.value === 'residency' || arg.name.value === 'sharded')
 								throw new ClientError('Use the @sharded directive', 400);
-							typeDef[arg.name.value] = coerceDirectiveValue(arg.value);
+							const value = coerceDirectiveValue(arg.value);
+							// a null sealed means not given: it keeps an earlier @sealed and the table's current setting
+							if (arg.name.value === 'sealed' && value === null) continue;
+							typeDef[arg.name.value] = value;
 						}
 						// @table is the canonical schema-defined declaration; pass the flag explicitly so
 						// the existing-Table re-assert in databases.ts::table() fires on every reload.
@@ -288,6 +291,16 @@ async function processGraphQLSchema(
 						// Boolean directive args arrive as actual booleans; tolerate string forms too.
 						if (typeDef.randomAccessFields !== undefined)
 							typeDef.randomAccessFields = typeDef.randomAccessFields === true || typeDef.randomAccessFields === 'true';
+						if (typeDef.sealed !== undefined) {
+							if (
+								typeDef.sealed !== true &&
+								typeDef.sealed !== false &&
+								typeDef.sealed !== 'true' &&
+								typeDef.sealed !== 'false'
+							)
+								throw new ClientError(`@table(sealed) on ${typeName} must be true or false`, 400);
+							typeDef.sealed = typeDef.sealed === true || typeDef.sealed === 'true';
+						}
 						typeDef.expiration ??= null;
 						typeDef.eviction ??= null;
 						// schema is authoritative for the TTL and cacheControl: null (vs undefined) clears a removed directive on reload;
