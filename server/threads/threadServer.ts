@@ -136,8 +136,12 @@ process.on('uncaughtException', reportUncaughtException);
 // (e.g. a cache-update commit error when the caller has already resolved) will kill the
 // worker thread. Mirror the uncaughtException behavior: log and continue.
 process.on('unhandledRejection', (reason: any) => {
-	if (reason?.isHandled) return;
-	harperLogger.error('unhandledRejection', reason);
+	try {
+		if (reason?.isHandled) return;
+		harperLogger.error('unhandledRejection', reason);
+	} catch {
+		harperLogger.error('unhandledRejection: a value whose properties could not be read');
+	}
 });
 export { globals };
 export { listenOnDomainSocket, listenOnUwsServer };
