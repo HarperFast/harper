@@ -33,13 +33,12 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 	let tempRoot;
 	let resources;
 	let releaseHang;
-	let originalThreadCount;
+	const originalThreadCount = env.get(CONFIG_PARAMS.THREADS_COUNT);
 
 	before(async () => {
 		componentStatusRegistry.reset();
 		env.setProperty(CONFIG_PARAMS.STATUS_DRAINONLOADFAILURE, true);
 		// This process is the only thread, as with `threads.count: 0`, so main's failures count.
-		originalThreadCount = env.get(CONFIG_PARAMS.THREADS_COUNT);
 		env.setProperty(CONFIG_PARAMS.THREADS_COUNT, 0);
 		tempRoot = mkdtempSync(path.join(tmpdir(), 'harper-availability-drain-'));
 		resources = resetResources();
