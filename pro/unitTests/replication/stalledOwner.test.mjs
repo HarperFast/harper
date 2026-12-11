@@ -72,8 +72,16 @@ describe('confirmSilentWorkers', () => {
 		assert.deepStrictEqual(second.confirmed, [stalled]);
 	});
 	it('restarts the count when a worker reports in between', () => {
-		const stalled = silent(1);
-		assert.deepStrictEqual(confirm([stalled], [reporting(1)]).confirmed, []);
+		const worker = silent(1);
+		const first = confirm([worker], []);
+		assert.deepStrictEqual(first.silentNow, [worker]);
+		worker.resources.updated = NOW - 1_000;
+		const mid = confirm([worker], first.silentNow);
+		assert.deepStrictEqual(mid.silentNow, []);
+		worker.resources.updated = NOW - WORKER_SILENCE_THRESHOLD_MS;
+		const third = confirm([worker], mid.silentNow);
+		assert.deepStrictEqual(third.silentNow, [worker]);
+		assert.deepStrictEqual(third.confirmed, []);
 	});
 	it('confirms nothing on an untrusted tick and clears the previous observation', () => {
 		const stalled = silent(1);
@@ -159,7 +167,7 @@ describe('trustWorkerSilence', () => {
 // past two reconcile intervals between ticks, which is what the consumer refuses to confirm on.
 describe('silence tracking across a clock step and a main-thread stall', () => {
 	const INTERVAL = 5_000; // subscriptionManager.ts RECONCILE_INTERVAL_MS
-	// updateSilenceTracking's on-cadence path, built from the same exported pieces.
+	// updateSilenceTracking is private; this repeats its on-cadence path.
 	function tracker() {
 		let previouslySilent = [];
 		let lastTickAt;
@@ -186,7 +194,6 @@ describe('silence tracking across a clock step and a main-thread stall', () => {
 		assert.deepStrictEqual(tick(pool, NOW), []);
 		for (const w of healthy) w.resources.updated = NOW + INTERVAL - 500;
 		assert.deepStrictEqual(tick(pool, NOW + INTERVAL), []);
-		// The clock jumps 40s just before the next tick: every last report now reads ~40s old.
 		const step = 40_000;
 		const stepped = NOW + 2 * INTERVAL + step;
 		assert.ok(
@@ -194,7 +201,6 @@ describe('silence tracking across a clock step and a main-thread stall', () => {
 			'the step makes healthy workers read silent'
 		);
 		assert.deepStrictEqual(tick(pool, stepped), [], 'the tick after the step is not trusted');
-		// Reports stamped on the new clock arrive before the next on-cadence tick.
 		for (const w of healthy) w.resources.updated = stepped + INTERVAL - 500;
 		assert.deepStrictEqual(tick(pool, stepped + INTERVAL), []);
 		assert.deepStrictEqual(tick(pool, stepped + 2 * INTERVAL), [stalled], 'a really stalled worker still confirms');
@@ -329,7 +335,7 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		reports = [];
 		requests = [];
 		// Stubbed, not real: subscribeToNode would otherwise dial an unreachable peer, and the report handlers
-		// are only assigned by startOnMainThread. Placement still seeds the replicator's cache as in production.
+		// are only assigned by startOnMainThread.
 		NodeReplicationConnection.prototype.connect = function () {
 			created.push(this);
 			return Promise.resolve();
@@ -378,24 +384,39 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		assertFenced(reports[0]);
 	});
 
+	// The close reports asynchronously, so let it land while the handlers are still captured. Bounded, and
+	// skipped for a socket that has already closed, so a failed case cannot hang here.
+	async function unsubscribeAndSettle(connection, request) {
+		const socket = connection.socket;
+		const closed =
+			socket && socket.readyState !== socket.CLOSED
+				? Promise.race([once(socket, 'close'), new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => {})
+				: undefined;
+		try {
+			await unsubscribeFromNode(request);
+		} finally {
+			await closed;
+		}
+	}
+
 	it('carries its placement’s assignment on a connect report', async () => {
 		const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-		await once(server, 'listening');
-		const connection = place(6);
 		try {
-			connection.url = `ws://127.0.0.1:${server.address().port}`;
-			await realConnect.call(connection);
-			const deadline = Date.now() + 2_000;
-			while (!reports.some(({ handler }) => handler === 'connectedToNode')) {
-				assert.ok(Date.now() < deadline, 'the connection did not report its connect edge');
-				await new Promise((resolve) => setTimeout(resolve, 10));
+			await once(server, 'listening');
+			const connection = place(6);
+			try {
+				connection.url = `ws://127.0.0.1:${server.address().port}`;
+				await realConnect.call(connection);
+				const deadline = Date.now() + 2_000;
+				while (!reports.some(({ handler }) => handler === 'connectedToNode')) {
+					assert.ok(Date.now() < deadline, 'the connection did not report its connect edge');
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				assertFenced(reports.find(({ handler }) => handler === 'connectedToNode'));
+			} finally {
+				await unsubscribeAndSettle(connection, requests.pop());
 			}
-			assertFenced(reports.find(({ handler }) => handler === 'connectedToNode'));
 		} finally {
-			// The close reports asynchronously, so let it land while the handlers are still captured.
-			const closed = connection.socket && once(connection.socket, 'close');
-			await unsubscribeFromNode(requests.pop());
-			await closed;
 			for (const client of server.clients) client.terminate();
 			server.close();
 		}

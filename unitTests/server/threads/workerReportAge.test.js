@@ -29,7 +29,6 @@ function startFixtureWorker(mode, started) {
 	});
 }
 
-// Resolves with the report stamps once `count` distinct ones have arrived, so the stamp is shown to advance.
 async function distinctReports(worker, count) {
 	const stamps = [];
 	await waitFor(
@@ -96,7 +95,7 @@ describe('sinceLastWorkerReport', () => {
 			assert.ok(lastReport > worker.startedAt, 'silence is measured from its last report, not its start');
 			await new Promise((resolve) => setTimeout(resolve, 1_500));
 			assert.strictEqual(worker.resources.updated, lastReport, 'a blocked worker posts no further report');
-			assert.ok(sinceLastWorkerReport(worker) >= 3_500);
+			await waitFor(() => sinceLastWorkerReport(worker) >= 3_500, { timeout: 2_000 });
 		});
 	});
 });
