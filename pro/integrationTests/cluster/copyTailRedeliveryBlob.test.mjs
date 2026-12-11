@@ -93,13 +93,19 @@ const sharedConfig = (host, level = 'warn') => ({
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 
 /** A with the deterministic blob source, B with the image reader and the blob fault injector. */
-async function startPair(ctx, { failSaves, slowMs }) {
+async function startPair(ctx, { failSaves, slowMs, gapReconnectMs }) {
 	ctx.faultDir = await mkdtemp(join(tmpdir(), 'harper-copy-tail-'));
 	const nodeA = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 	const nodeB = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 	await startHarper(nodeA, { config: sharedConfig(nodeA.harper.hostname), env: { HARPER_NO_FLUSH_ON_EXIT: true } });
 	await setupHarperWithFixture(nodeB, join(import.meta.dirname, 'fixture-large-location-image'), {
-		config: { ...sharedConfig(nodeB.harper.hostname, 'trace'), threads: workerFaultInjectorThreads({ count: 1 }) },
+		config: {
+			...sharedConfig(nodeB.harper.hostname, 'trace'),
+			...(gapReconnectMs && {
+				replication: { securePort: nodeB.harper.hostname + ':9933', blobGapReconnectMs: gapReconnectMs },
+			}),
+			threads: workerFaultInjectorThreads({ count: 1 }),
+		},
 		env: {
 			HARPER_NO_FLUSH_ON_EXIT: true,
 			HARPER_TEST_BLOB_FAULT_DIR: ctx.faultDir,
@@ -287,18 +293,18 @@ suite('Copy tail re-delivery keeps the blob the walk copied (#936)', { timeout: 
 const LATE_ID = 10;
 
 suite(
-	'A failed save below the resume cursor is reported as a hole (#4894)',
+	'A newer write whose save fails after the copy is re-sent, not left dangling (#4894)',
 	{ timeout: 600000, skip: isLMDB },
 	(ctx) => {
 		before(async () => {
-			await startPair(ctx, { failSaves: [`${LATE_ID}:2`], slowMs: 0 });
+			await startPair(ctx, { failSaves: [`${LATE_ID}:2`], slowMs: 0, gapReconnectMs: 3000 });
 			const A = ctx.nodes[0];
 			for (let id = 0; id < BLOB_RECORDS - 1; id++) await seedCommitted(A, id, id + 1);
 		});
 
 		after(() => stopPair(ctx));
 
-		test('the record stays dangling and the route reports it, not a complete history', async () => {
+		test('the reconnect re-sends the lower-keyed write and records no hole', async () => {
 			const [A, B] = ctx.nodes;
 			const release = await holdWrite(ctx, A, LATE_ID);
 			// keyed above the held write, so the copy's anchor sits above it
@@ -317,20 +323,25 @@ suite(
 			});
 			await release();
 			await assertAppendedAfterAnchor(A, LATE_ID);
-			const holePattern = new RegExp(`for record ${LATE_ID} failed below the resume cursor`);
-			await waitForCondition(async () => holePattern.test(await readLog(B)), {
+			// No floor for A yet, so the gap's reconnect resumes A's log in append order past the last applied
+			// entry, which re-sends the failed write although its key is below the cursor.
+			await waitForCondition(async () => (await readdir(ctx.faultDir)).some((name) => name.startsWith('failed-')), {
+				timeoutMs: 60000,
+				pollMs: 500,
+				description: () => `the late write's save on B to fail`,
+			});
+			let missing;
+			await waitForCondition(async () => (missing = await missingReferencedPayloadIds(B, BLOB_RECORDS)).length === 0, {
 				timeoutMs: 120000,
 				pollMs: 2000,
-				description: () => `B to report record ${LATE_ID}'s failed save below the resume cursor`,
+				description: () => `every record to serve its payload on B (missing: ${missing})`,
 			});
-			let holed;
-			await waitForCondition(
-				async () => {
-					const response = await fetch(`${B.httpURL}/RouteHoles?peer=${encodeURIComponent(A.hostname)}`);
-					holed = response.ok ? await response.json() : [];
-					return holed.includes(A.hostname);
-				},
-				{ timeoutMs: 60000, pollMs: 1000, description: () => `B's route from A to record a hole (holed: ${holed})` }
+			const response = await fetch(`${B.httpURL}/RouteHoles?peer=${encodeURIComponent(A.hostname)}`);
+			const holed = response.ok ? await response.json() : [];
+			ok(!holed.includes(A.hostname), `B recorded a hole for A although the reconnect re-sends the write: [${holed}]`);
+			ok(
+				!/failed below the resume cursor/.test(await readLog(B)),
+				'B reported a below-cursor hole for a write its reconnect re-sends'
 			);
 			const injected = (await readdir(ctx.faultDir)).filter((name) => name.startsWith('failed-'));
 			ok(injected.length === 1, `expected exactly the late write's save to fail, got [${injected}]`);

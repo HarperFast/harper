@@ -19,6 +19,7 @@ import {
 	classifyResumeAnchor,
 	findLastCommittedLogKey,
 	isCopyResumeOrderCompatible,
+	lastCommittedLogKeyExact,
 } from '#src/pro/replication/replicationConnection';
 
 // Through `require`, not `import`: rocksdb-js decorates the native `TransactionLog` prototype at load,
@@ -43,6 +44,22 @@ const storeOver = (log) => ({
 });
 
 describe('the base-copy resume boundary, against a real transaction log', () => {
+	it('bounds a copy tail by the largest committed key, not the first one at or above the clock', async () =>
+		withDatabase(async (db, log) => {
+			const now = Math.floor(Date.now());
+			for (const [offset, payload] of [
+				[1000, 'SOON'],
+				[2000, 'LATER'],
+			])
+				await db.transaction((txn) => {
+					txn.setTimestamp(now + offset);
+					log.addEntry(Buffer.from(payload), txn.id);
+				});
+			expect(findLastCommittedLogKey(storeOver(log), 'local', now)).to.equal(now + 1000);
+			expect(lastCommittedLogKeyExact(storeOver(log), 'local')).to.equal(now + 2000);
+			expect(lastCommittedLogKeyExact(storeOver(log), 'local', 1)).to.equal(undefined);
+		}));
+
 	it('a timestamp anchor drops a transaction created before it and committed after it', async () =>
 		withDatabase(async (db, log) => {
 			let release;
