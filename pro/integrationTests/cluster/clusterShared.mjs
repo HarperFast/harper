@@ -261,6 +261,16 @@ export function workerFaultInjectorThreads(threads) {
 }
 
 /**
+ * `threads` config that preloads workerStallInjector.mjs on every worker thread so a test can block (and
+ * later release) a chosen worker's event loop. Armed by HARPER_TEST_WORKER_STALL=1; see that module.
+ *
+ * @param {Object} [threads] - other `threads` config to keep
+ */
+export function workerStallInjectorThreads(threads) {
+	return { ...threads, preload: [...(threads?.preload ?? []), join(import.meta.dirname, 'workerStallInjector.mjs')] };
+}
+
+/**
  * Wait until a node's main process is no longer `previousPid` — for a caller that issues `restart`
  * itself because it must act inside the shutdown window (`restartNode` otherwise).
  *
