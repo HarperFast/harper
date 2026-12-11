@@ -780,6 +780,7 @@ export function freezeRecord(value: any): void {
 	if (value !== null && typeof value === 'object' && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer))
 		Object.freeze(value);
 }
+const identityEntry = (entry: Entry) => entry;
 // Returns a read-only VIEW of `record` for application predicate evaluation
 // without mutating the original. Locally-loaded records are already frozen by loadLocalRecord, so
 // this is a no-op there; the source-revalidation path hands back the SAME object its deferred
@@ -10620,48 +10621,37 @@ export function makeTable(options): TableResourceClass {
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
 			let sortLoaded: WeakSet<Entry>;
-			let residentAnswers: WeakSet<Entry>;
+			let residentAnswers: WeakMap<Entry, Id>;
 			// loadResidentRecord flags the answers the local read loaded from a resident node
-			const noteResident = (entry: Entry, _id: Id, resident?: boolean) => {
-				if (resident && entry) (residentAnswers ??= new WeakSet()).add(entry);
-				return entry;
-			};
-			// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so the
-			// source is asked once more for it; every other answer is final.
-			const refreshesFromSource = (answer: Entry) => hasSourceGet && !includeExpired && hasExpired(answer);
-			const refreshFromSource = (answer: Entry, id: Id) => {
-				const refreshing = ensureLoadedFromSource(
-					source,
-					id,
-					answer,
-					context,
-					staleResource(resourceClass, context, answer, answer.deref ? answer.deref() : answer.value),
-					undefined,
-					false
-				);
-				return refreshing?.then ? refreshing : answer;
-			};
-			const loadForSelect = (entry: Entry, staleHook?: any) => {
-				const resident = needsResidentLoad(entry, context);
-				// captured before yielding, as loadResidentRecord does
-				const checkActive = resident && hasSourceGet ? getReadTransactionGuard(readTxn) : undefined;
-				const loading = ensureLoadedFromSource(
-					source,
-					entry.key ?? entry,
-					entry,
-					context,
-					staleHook,
-					undefined,
-					resident
-				);
-				if (!resident || !hasSourceGet || !loading?.then) return loading;
-				return loading.then((loaded: Entry) => {
-					if (selectionStopped || !refreshesFromSource(loaded)) return loaded;
-					checkActive?.();
-					if (readTxn?.isDone) return undefined;
-					return refreshFromSource(loaded, loaded.key ?? entry.key);
+			const noteResident = sourceLoad
+				? (entry: Entry, id: Id, resident?: boolean) => {
+						if (resident && entry) (residentAnswers ??= new WeakMap()).set(entry, id);
+						return entry;
+					}
+				: identityEntry;
+			const loadForSelect =
+				(hasSourceGet || sourceLoad) &&
+				((entry: Entry, staleHook?: any) => {
+					const resident = needsResidentLoad(entry, context);
+					// captured before yielding, as loadResidentRecord does
+					const checkActive = resident && hasSourceGet ? getReadTransactionGuard(readTxn) : undefined;
+					const loading = ensureLoadedFromSource(
+						source,
+						entry.key ?? entry,
+						entry,
+						context,
+						staleHook,
+						undefined,
+						resident
+					);
+					if (!resident || !hasSourceGet || !loading?.then) return loading;
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || !refreshesFromSource(loaded, includeExpired)) return loaded;
+						checkActive?.();
+						if (readTxn?.isDone) return undefined;
+						return refreshFromSource(resourceClass, context, loaded, loaded.key ?? entry.key);
+					});
 				});
-			};
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
@@ -10699,7 +10689,8 @@ export function makeTable(options): TableResourceClass {
 							};
 						}
 						const loadingFromSource = residentAnswers?.has(entry)
-							? refreshesFromSource(entry) && refreshFromSource(entry, entry.key)
+							? refreshesFromSource(entry, includeExpired) &&
+								refreshFromSource(resourceClass, context, entry, entry.key ?? residentAnswers.get(entry))
 							: loadForSelect(
 									entry,
 									staleKept?.has(entry) ? KEEP_STALE : staleResource(resourceClass, context, entry, record)
@@ -17379,6 +17370,23 @@ export function makeTable(options): TableResourceClass {
 	}
 	function hasExpired(entry: Partial<Entry> | undefined): boolean {
 		return entry?.expiresAt != undefined && entry.expiresAt < Date.now();
+	}
+	// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so a query
+	// asks the source once more for it; every other answer a query gets is final.
+	function refreshesFromSource(answer: Entry | undefined, includeExpired: boolean): boolean {
+		return hasSourceGet && !includeExpired && hasExpired(answer);
+	}
+	function refreshFromSource(resourceClass, context: Context, answer: Entry, id: Id) {
+		const refreshing = ensureLoadedFromSource(
+			resourceClass.source,
+			id,
+			answer,
+			context,
+			staleResource(resourceClass, context, answer, answer.deref ? answer.deref() : answer.value),
+			undefined,
+			false
+		);
+		return refreshing?.then ? refreshing : answer;
 	}
 	function needsResidentLoad(entry: Partial<Entry> | undefined, context: Context | undefined): boolean {
 		return Boolean(
