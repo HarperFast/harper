@@ -1,6 +1,7 @@
 /**
  * Benchmark: the commit broadcast's per-record delivery cost (notifyFromTransactionData), with collection subscribers
- * that take transactions, as opted-out subscribers alone and sharing each pass with `wholeTransactions` subscribers.
+ * that take transactions, as opted-out subscribers alone, sharing each pass with `wholeTransactions` subscribers, and
+ * sharing it with `reportProgress` consumers (which track each record's key whether or not anything opts in).
  *
  * Subscribers are registered with addSubscription and a counting listener, so the measurement is the broadcaster's
  * own work (log read, routing, transaction tracking), not the table's event building. Passes are held while a round's
@@ -9,7 +10,8 @@
  * The same file runs against a build without the option: `wholeTransactions` is then an ignored option, so a mixed
  * round measures N + M opted-out subscribers.
  *
- * Run via: `npx mocha unitTests/resources/transactionBroadcastWholeTransactions.bench.js`
+ * Run via: `npx mocha unitTests/resources/transactionBroadcastWholeTransactions.bench.js`; for one-record
+ * transactions, `BENCH_TRANSACTIONS=5000 BENCH_RECORDS_PER_TRANSACTION=1`.
  */
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
@@ -20,6 +22,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 
 const OPTED_OUT = Number(process.env.BENCH_OPTED_OUT) || 20;
 const OPTED_IN = Number(process.env.BENCH_OPTED_IN) || 4;
+const PROGRESS = Number(process.env.BENCH_PROGRESS) || 2;
 const TRANSACTIONS = Number(process.env.BENCH_TRANSACTIONS) || 500;
 const RECORDS_PER_TRANSACTION = Number(process.env.BENCH_RECORDS_PER_TRANSACTION) || 50;
 const ROUNDS = Number(process.env.BENCH_ROUNDS) || 15;
@@ -68,11 +71,12 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		return subscriptions;
 	}
 
-	async function round(optedIn) {
+	async function round(optedIn, progress = 0) {
 		const counter = { delivered: 0 };
 		const subscriptions = [
 			...subscribe(OPTED_OUT, undefined, counter),
 			...subscribe(optedIn, { wholeTransactions: true }, counter),
+			...subscribe(progress, { reportProgress: true }, counter),
 		];
 		const registry = subscriptions[0].subscriptions.tables.envs;
 		try {
@@ -85,7 +89,7 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 					}
 				});
 			}
-			const subscribers = OPTED_OUT + optedIn;
+			const subscribers = OPTED_OUT + optedIn + progress;
 			// every record, plus the release write, to every subscriber
 			const expected = (TRANSACTIONS * RECORDS_PER_TRANSACTION + 1) * subscribers;
 			registry.passYielded = registry.notifyScheduled = false;
@@ -108,15 +112,18 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		}
 	}
 
-	it(`delivers ${TRANSACTIONS}x${RECORDS_PER_TRANSACTION} records to ${OPTED_OUT} opted-out subscribers, alone and with ${OPTED_IN} opted-in`, async function () {
+	it(`delivers ${TRANSACTIONS}x${RECORDS_PER_TRANSACTION} records to ${OPTED_OUT} opted-out subscribers, alone, with ${OPTED_IN} opted-in and with ${PROGRESS} progress consumers`, async function () {
 		// warm-up
 		await round(0);
 		await round(OPTED_IN);
+		await round(0, PROGRESS);
 		const alone = [];
 		const mixed = [];
+		const progress = [];
 		for (let i = 0; i < ROUNDS; i++) {
 			alone.push(await round(0));
 			mixed.push(await round(OPTED_IN));
+			progress.push(await round(0, PROGRESS));
 		}
 		const report = (name, results) => {
 			const perDelivery = results.map((r) => (r.cpuMs * 1e6) / r.deliveries);
@@ -131,5 +138,6 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		};
 		report(`${OPTED_OUT} opted-out alone`, alone);
 		report(`${OPTED_OUT} opted-out + ${OPTED_IN} wholeTransactions`, mixed);
+		report(`${OPTED_OUT} opted-out + ${PROGRESS} reportProgress`, progress);
 	});
 });
