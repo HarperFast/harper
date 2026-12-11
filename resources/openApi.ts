@@ -10,6 +10,7 @@ import {
 	attributeToSchema,
 	isProgrammaticSchema,
 	isUndeclaredRequiredAttribute,
+	markDeprecated,
 	projectPropertiesToAttributes,
 	resolveAttributes,
 	resolveDeclaredType,
@@ -146,7 +147,7 @@ export function generateJsonApi(resources: Resources, serverHttpURL: string) {
 				}
 				if (entry) {
 					if (prop.description) entry.description = prop.description;
-					defProps[prop.name] = entry;
+					defProps[prop.name] = deprecatedSchema(entry, prop);
 				}
 				if (prop.nullable === false) {
 					defRequired.push(prop.name);
@@ -222,6 +223,10 @@ export function generateJsonApi(resources: Resources, serverHttpURL: string) {
 				}
 				if (type === 'array' && attr.description && (relationship || def)) {
 					props[name].description = attr.description;
+				}
+				if ((relationship || def) && attr.deprecated && !attr.isPrimaryKey) {
+					if (attr.description && !props[name].description) props[name].description = attr.description;
+					props[name] = deprecatedSchema(props[name], attr);
 				}
 				if (!isUndeclaredRequiredAttribute(attr)) queryParamsArray.push(new Parameter(name, 'query', props[name]));
 			}
@@ -611,6 +616,16 @@ function Type(type, format?) {
 	}
 }
 
+/** OpenAPI 3.0.3 ignores the siblings of a `$ref`, so a deprecated reference is wrapped to carry them. */
+function deprecatedSchema(schema: any, attribute: AttributeLike): any {
+	if (!attribute.deprecated || attribute.isPrimaryKey) return schema;
+	if (schema.$ref) {
+		const { $ref, ...siblings } = schema;
+		schema = { allOf: [{ $ref }], ...siblings };
+	}
+	return markDeprecated(schema, attribute.deprecated);
+}
+
 function Ref(ref: string) {
 	this.$ref = `#/components/schemas/${ref}`;
 }
@@ -624,6 +639,8 @@ function Parameter(name, i, type) {
 	this.name = name;
 	this.in = i;
 	this.schema = type;
+	// a Parameter Object has its own `deprecated`; OpenAPI does not infer it from the schema's
+	if (type?.deprecated) this.deprecated = true;
 }
 
 /**

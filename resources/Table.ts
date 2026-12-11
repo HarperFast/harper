@@ -359,7 +359,11 @@ import {
 	recordAppliedSelect,
 	type ColumnsList,
 } from '../server/serverHelpers/contentTypes.ts';
-import { type JsonSchemaFragment, projectAttributesToProperties } from './jsonSchemaTypes.ts';
+import {
+	type AttributeDeprecation,
+	type JsonSchemaFragment,
+	projectAttributesToProperties,
+} from './jsonSchemaTypes.ts';
 import {
 	persistedFullTextIndexNames,
 	type FullTextDefinition,
@@ -385,6 +389,7 @@ export type Attribute = {
 	computedFromHash?: string;
 	embed?: { source: string; model: string };
 	decide?: DecideConfig;
+	deprecated?: AttributeDeprecation;
 	version?: any;
 	properties?: Array<Attribute>;
 	elements?: Attribute;

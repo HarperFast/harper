@@ -564,6 +564,30 @@ type Customer @table {
 
 `@hidden` is a metadata-visibility directive, not access control: `attribute_permissions` on roles remains the field-level data-access enforcement mechanism. To prevent a role from reading a field value, configure `attribute_permissions` as a whitelist: list every permitted field and omit the restricted field (or list it with `read: false`). Also account for the [filter side-channel on exported Resources](../users-and-roles/overview.md#filter-side-channel-for-read-restricted-attributes).
 
+### `@deprecated`
+
+<VersionBadge version="v5.5.0" />
+
+Marks a field as deprecated, so API consumers and generated clients can move off it before it is removed. This is the GraphQL specification's `@deprecated` directive, with an optional `sunset` argument added by Harper.
+
+```graphql
+type Product @table @export {
+	sku: String! @primaryKey
+	title: String
+	name: String @deprecated(reason: "renamed to title", sunset: "2027-06-01")
+	legacyCode: String @deprecated
+}
+```
+
+- `reason` - Optional. Why the field is deprecated and what to use instead.
+- `sunset` - Optional. The date after which the field may be removed, as an ISO 8601 date such as `2027-06-01`.
+
+An argument given as `null` is the same as leaving it out, and a `@deprecated` with no `reason` stores none: Harper does not fill in the specification's default text. Harper's `schema.graphql` declares the `sunset` argument, so editors that validate against it accept it.
+
+The field reads, writes, and indexes as before. The declaration is kept on the attribute as `deprecated: { reason, sunset }` in `Table.attributes`, and survives restarts. A node that has the table only from a cluster peer's definition keeps the deprecation it first received; a later change reaches it when that node loads the schema itself, as with a field's description. A table's own fields also carry it in [`Table.properties`](../resources/resource-api.md#static-properties-recordstring-jsonschemafragment), as `deprecated: true` with `deprecationReason` and `sunset`. The [OpenAPI document](#openapi-specification) and MCP tool schemas mark the property `deprecated: true` and append the reason and sunset to its description; the OpenAPI document also marks the field's query parameter `deprecated`.
+
+A `sunset` that is not a valid date fails the schema load. Other mistakes are logged as warnings with the field and its location, and the rest of the declaration applies: an argument other than `reason` and `sunset` is ignored, as is a `reason` that is not a string, and a repeated argument or directive keeps the first. On the primary key, which clients must keep sending, `@deprecated` is ignored with a warning.
+
 ## Relationships
 
 <VersionBadge version="v4.3.0" />
