@@ -1,0 +1,183 @@
+/**
+ * Shape and validation of a trusted JWT identity provider (#5166): an issuer whose signed tokens authenticate end
+ * users as recordless principals. Providers live only in the replicated system.hdb_identity_provider table, as OIDC
+ * trust policies do; `add_identity_provider` and every read of a row go through `normalizeProvider`.
+ */
+
+import type { Algorithm } from 'jsonwebtoken';
+import { ClientError } from '../../../utility/errors/hdbError.ts';
+import { normalizeIssuer } from '../oidc/jwks.ts';
+
+/** Asymmetric only: `none` and HS* are never accepted, so a public key can never serve as an HMAC secret. */
+export const SUPPORTED_ALGORITHMS: readonly Algorithm[] = Object.freeze([
+	'RS256',
+	'RS384',
+	'RS512',
+	'PS256',
+	'PS384',
+	'PS512',
+	'ES256',
+	'ES384',
+	'ES512',
+]);
+
+/** The name prefixes each principal's username, so it is restricted to characters that cannot forge the separator. */
+export const PROVIDER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+/** The local name a claim is copied to on `context.user.claims`, and how a `$user.claims.<name>` reference names it. */
+const CLAIM_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const DEFAULT_CLOCK_TOLERANCE_SECONDS = 60;
+const MAX_CLOCK_TOLERANCE_SECONDS = 300;
+const MAX_AUDIENCES = 16;
+const MAX_CLAIMS = 64;
+const MAX_ROLE_MAPPINGS = 256;
+const MAX_STRING = 512;
+
+export interface IdentityProvider {
+	name: string;
+	/** Normalized: no trailing slash. Both spellings are accepted from a token's `iss`. */
+	issuer: string;
+	audience: string[];
+	algorithms: Algorithm[];
+	jwksUri?: string;
+	/** The claim whose value becomes `context.user.id`. */
+	idClaim: string;
+	/** Local name -> token claim name, copied to `context.user.claims`. */
+	claims: Record<string, string>;
+	roleClaim?: string;
+	/** Provider value -> Harper role id, in priority order: the first value the token carries wins. */
+	roleMap: [string, string][];
+	defaultRole?: string;
+	clockTolerance: number;
+	enabled: boolean;
+}
+
+function fail(name: string, message: string): never {
+	throw new ClientError(`Identity provider '${name}': ${message}`);
+}
+
+function plainObject(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function boundedString(name: string, field: string, value: unknown): string {
+	if (typeof value !== 'string' || value === '') fail(name, `'${field}' must be a non-empty string`);
+	if (value.length > MAX_STRING) fail(name, `'${field}' must be at most ${MAX_STRING} characters`);
+	return value;
+}
+
+/**
+ * Validates one provider definition and returns its normalized form. Throws `ClientError` naming the provider and
+ * the field, so a mistake in `add_identity_provider` is reported to its author rather than as a 401 at request time.
+ */
+export function normalizeProvider(name: unknown, definition: unknown): IdentityProvider {
+	if (typeof name !== 'string' || !PROVIDER_NAME_PATTERN.test(name)) {
+		throw new ClientError(`Identity provider name '${String(name)}' must be 1-64 letters, numbers, '_' or '-'`);
+	}
+	if (!plainObject(definition)) fail(name, 'definition must be an object');
+	const issuer = (() => {
+		try {
+			return normalizeIssuer(definition.issuer);
+		} catch (error) {
+			fail(name, (error as Error).message);
+		}
+	})();
+
+	const rawAudience = definition.audience;
+	const audience = (Array.isArray(rawAudience) ? rawAudience : [rawAudience]).map((value) =>
+		boundedString(name, 'audience', value)
+	);
+	if (audience.length === 0) fail(name, "'audience' is required");
+	if (audience.length > MAX_AUDIENCES) fail(name, `'audience' may list at most ${MAX_AUDIENCES} values`);
+
+	const rawAlgorithms = definition.algorithms;
+	if (!Array.isArray(rawAlgorithms) || rawAlgorithms.length === 0) {
+		fail(name, `'algorithms' is required: a list drawn from ${SUPPORTED_ALGORITHMS.join(', ')}`);
+	}
+	for (const algorithm of rawAlgorithms) {
+		if (!SUPPORTED_ALGORITHMS.includes(algorithm)) {
+			fail(name, `algorithm '${String(algorithm)}' is not supported; use ${SUPPORTED_ALGORITHMS.join(', ')}`);
+		}
+	}
+	const algorithms = [...new Set(rawAlgorithms as Algorithm[])];
+
+	let jwksUri: string | undefined;
+	if (definition.jwksUri != null) {
+		jwksUri = boundedString(name, 'jwksUri', definition.jwksUri);
+		let url: URL;
+		try {
+			url = new URL(jwksUri);
+		} catch {
+			fail(name, `'jwksUri' is not a valid URL`);
+		}
+		if (url.protocol !== 'https:') fail(name, `'jwksUri' must be an https URL`);
+	}
+
+	const principal = definition.principal ?? {};
+	if (!plainObject(principal)) fail(name, "'principal' must be an object");
+	const idClaim = principal.id == null ? 'sub' : boundedString(name, 'principal.id', principal.id);
+	const claims: Record<string, string> = {};
+	if (principal.claims != null) {
+		if (!plainObject(principal.claims)) fail(name, "'principal.claims' must map local names to claim names");
+		const entries = Object.entries(principal.claims);
+		if (entries.length > MAX_CLAIMS) fail(name, `'principal.claims' may list at most ${MAX_CLAIMS} claims`);
+		for (const [localName, claimName] of entries) {
+			if (!CLAIM_NAME_PATTERN.test(localName)) {
+				fail(name, `claim name '${localName}' must be an identifier (letters, numbers and '_')`);
+			}
+			claims[localName] = boundedString(name, `principal.claims.${localName}`, claimName);
+		}
+	}
+
+	const roles = definition.roles ?? {};
+	if (!plainObject(roles)) fail(name, "'roles' must be an object");
+	const roleClaim = roles.claim == null ? undefined : boundedString(name, 'roles.claim', roles.claim);
+	const roleMap: [string, string][] = [];
+	if (roles.map != null) {
+		if (!plainObject(roles.map)) fail(name, "'roles.map' must map provider values to Harper role names");
+		const entries = Object.entries(roles.map);
+		if (entries.length > MAX_ROLE_MAPPINGS) fail(name, `'roles.map' may list at most ${MAX_ROLE_MAPPINGS} entries`);
+		if (entries.length > 0 && !roleClaim) fail(name, "'roles.map' needs 'roles.claim' to name the claim it reads");
+		for (const [providerValue, role] of entries) {
+			roleMap.push([providerValue, boundedString(name, `roles.map.${providerValue}`, role)]);
+		}
+	}
+	const defaultRole = roles.default == null ? undefined : boundedString(name, 'roles.default', roles.default);
+	if (!defaultRole && roleMap.length === 0) {
+		fail(name, "needs 'roles.default' or 'roles.map', so every principal it admits has a Harper role");
+	}
+
+	let clockTolerance = DEFAULT_CLOCK_TOLERANCE_SECONDS;
+	if (definition.clockTolerance != null) {
+		const value = definition.clockTolerance;
+		if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_CLOCK_TOLERANCE_SECONDS) {
+			fail(name, `'clockTolerance' must be an integer number of seconds from 0 to ${MAX_CLOCK_TOLERANCE_SECONDS}`);
+		}
+		clockTolerance = value;
+	}
+	if (definition.enabled !== undefined && typeof definition.enabled !== 'boolean') {
+		// a string 'false' would read as enabled: a revocation switch fails closed instead
+		fail(name, "'enabled' must be a boolean");
+	}
+
+	return {
+		name,
+		issuer,
+		audience,
+		algorithms,
+		jwksUri,
+		idClaim,
+		claims,
+		roleClaim,
+		roleMap,
+		defaultRole,
+		clockTolerance,
+		enabled: definition.enabled !== false,
+	};
+}
+
+/** The Harper role ids a provider can assign, for checking that each exists. */
+export function providerRoles(provider: IdentityProvider): string[] {
+	const roles = new Set(provider.roleMap.map(([, role]) => role));
+	if (provider.defaultRole) roles.add(provider.defaultRole);
+	return [...roles];
+}

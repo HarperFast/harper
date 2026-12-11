@@ -1,0 +1,208 @@
+/**
+ * The identity providers this thread trusts (#5166): the rows of the replicated system.hdb_identity_provider table,
+ * the single source of truth, as hdb_oidc_trust is for OIDC trust policies. Each thread keeps its own copy and its
+ * own signing-key cache, and re-reads the table whenever a row changes, so a provider added from Studio or Fabric
+ * applies on every node without a restart.
+ */
+
+import { getDatabases, onUpdatedTable } from '../../../resources/databases.ts';
+import { contextStorage } from '../../../resources/transaction.ts';
+import * as terms from '../../../utility/hdbTerms.ts';
+import { loggerWithTag } from '../../../utility/logging/logger.ts';
+import { normalizeProvider, type IdentityProvider } from './providerConfig.ts';
+import { prefetchSigningKeys, setJwksUri } from '../oidc/jwks.ts';
+
+const logger = loggerWithTag('identity-provider');
+export const PROVIDER_TABLE = terms.SYSTEM_TABLE_NAMES.IDENTITY_PROVIDER_TABLE_NAME;
+const SUBSCRIPTION_RETRY_MS = 1000;
+const RECONCILE_INTERVAL_MS = 60_000;
+
+let tableProviders = new Map<string, IdentityProvider>();
+let activeProviders = new Map<string, IdentityProvider>();
+/** Enabled providers by normalized issuer, in name order so a lookup is deterministic. */
+let providersByIssuer = new Map<string, IdentityProvider[]>();
+let prefetchKeys = true;
+
+/** The enabled providers for a token's (normalized) issuer, or undefined when none is configured for it. */
+export function providersForIssuer(issuer: string): readonly IdentityProvider[] | undefined {
+	return providersByIssuer.get(issuer);
+}
+
+/** Whether any provider is enabled, so a request with no provider configured skips the provider path entirely. */
+export function hasIdentityProviders(): boolean {
+	return providersByIssuer.size > 0;
+}
+
+/** The active definition of a provider, enabled or not. */
+export function getIdentityProvider(name: string): IdentityProvider | undefined {
+	return activeProviders.get(name);
+}
+
+/** The definition a stored row describes; the row's `id` is the provider's name. */
+export function rowDefinition(row: any): Record<string, unknown> {
+	return {
+		issuer: row.issuer,
+		audience: row.audience,
+		algorithms: row.algorithms,
+		jwksUri: row.jwksUri ?? undefined,
+		principal: row.principal ?? undefined,
+		roles: row.roles ?? undefined,
+		clockTolerance: row.clockTolerance ?? undefined,
+		enabled: row.enabled,
+	};
+}
+
+function parseRows(rows: Iterable<any>): Map<string, IdentityProvider> {
+	const providers = new Map<string, IdentityProvider>();
+	for (const row of rows) {
+		try {
+			providers.set(row.id, normalizeProvider(row.id, rowDefinition(row)));
+		} catch (error) {
+			// a row can arrive by replication from a node that validated it differently, or by a direct write
+			logger.warn?.(`Ignoring system.${PROVIDER_TABLE} row: ${(error as Error).message}`);
+		}
+	}
+	return providers;
+}
+
+/** Replaces the active set, and points each issuer's key cache at its provider's `jwksUri`. */
+function rebuild(): void {
+	const merged = tableProviders;
+	const byIssuer = new Map<string, IdentityProvider[]>();
+	const jwksUris = new Map<string, string | undefined>();
+	for (const provider of [...merged.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+		if (!provider.enabled) continue;
+		const list = byIssuer.get(provider.issuer);
+		if (list) list.push(provider);
+		else byIssuer.set(provider.issuer, [provider]);
+		if (!jwksUris.has(provider.issuer)) jwksUris.set(provider.issuer, provider.jwksUri);
+		else if (jwksUris.get(provider.issuer) !== provider.jwksUri) {
+			logger.warn?.(
+				`Identity provider '${provider.name}' names a different jwksUri for ${provider.issuer} than another provider of that issuer; using the first`
+			);
+		}
+	}
+	const previousIssuers = new Set(providersByIssuer.keys());
+	activeProviders = merged;
+	providersByIssuer = byIssuer;
+	for (const [issuer, jwksUri] of jwksUris) {
+		setJwksUri(issuer, jwksUri);
+		if (prefetchKeys) void prefetchSigningKeys(issuer);
+	}
+	for (const issuer of previousIssuers) if (!byIssuer.has(issuer)) setJwksUri(issuer, undefined);
+}
+
+/**
+ * Replaces the active set with the providers `rows` describe, as a re-read of the table does. A test seam:
+ * `prefetch: false` skips fetching keys, for a test that serves them itself.
+ */
+export function applyProviderRows(rows: Iterable<any>, options: { prefetch?: boolean } = {}): void {
+	if (options.prefetch !== undefined) prefetchKeys = options.prefetch;
+	tableProviders = parseRows(rows);
+	rebuild();
+}
+
+interface TableWatch {
+	reading: boolean;
+	dirty: boolean;
+	subscribedTable?: any;
+	subscription?: Promise<any>;
+	timer?: ReturnType<typeof setInterval>;
+	tableListener?: { remove(): void };
+}
+let watch: TableWatch | undefined;
+
+/** Starts following the table. Idempotent; called once per thread at startup. */
+export function startProviderRegistry(): void {
+	if (watch) return;
+	watch = { reading: false, dirty: false };
+	watch.timer = setInterval(reconcile, RECONCILE_INTERVAL_MS).unref();
+	watch.tableListener = onUpdatedTable((table: any) => {
+		if (table.databaseName === terms.SYSTEM_SCHEMA_NAME && table.tableName === PROVIDER_TABLE) reconcile();
+	}) as any;
+	reconcile();
+}
+
+/** Stops following the table and forgets every provider; for tests. */
+export function resetProviderRegistry(): void {
+	if (watch) {
+		clearInterval(watch.timer);
+		watch.tableListener?.remove?.();
+		watch.subscription?.then(
+			(opened: any) => opened?.end?.(),
+			() => {}
+		);
+	}
+	watch = undefined;
+	tableProviders = new Map();
+	prefetchKeys = true;
+	rebuild();
+}
+
+function reconcile(): void {
+	const current = watch;
+	if (!current) return;
+	if (current.reading) {
+		current.dirty = true;
+		return;
+	}
+	current.reading = true;
+	current.dirty = false;
+	let table: any;
+	// outside any request context, whose transaction snapshot the read would otherwise use
+	contextStorage
+		.exit(async () => {
+			table = getDatabases().system?.[PROVIDER_TABLE];
+			if (!table) return [];
+			subscribe(current, table);
+			const rows: any[] = [];
+			for await (const row of table.search([])) rows.push(row);
+			return rows;
+		})
+		.then(
+			(rows: any[]) => {
+				current.reading = false;
+				if (watch !== current) return;
+				if (getDatabases().system?.[PROVIDER_TABLE] !== table) current.dirty = true;
+				else {
+					tableProviders = parseRows(rows);
+					rebuild();
+				}
+				if (current.dirty) reconcile();
+			},
+			(error: Error) => {
+				current.reading = false;
+				logger.warn?.(`Could not read system.${PROVIDER_TABLE}; keeping the last providers`, error);
+				if (current.dirty && watch === current) reconcile();
+			}
+		);
+}
+
+function subscribe(current: TableWatch, table: any): void {
+	if (current.subscribedTable === table) return;
+	const previous = current.subscription;
+	current.subscribedTable = table;
+	const subscription = (async () => table.subscribe({ omitCurrent: true, listener: () => reconcile() }))();
+	current.subscription = subscription;
+	const lost = () => {
+		if (current.subscription === subscription) current.subscribedTable = undefined;
+	};
+	subscription.then(
+		(opened: any) => {
+			const closed = () => {
+				lost();
+				setTimeout(reconcile, SUBSCRIPTION_RETRY_MS).unref();
+			};
+			if (opened?.closed) closed();
+			else opened?.on?.('close', closed);
+		},
+		(error: Error) => {
+			lost();
+			logger.warn?.(`Could not subscribe to system.${PROVIDER_TABLE}; relying on periodic re-reads`, error);
+		}
+	);
+	previous?.then(
+		(opened: any) => opened?.end?.(),
+		() => {}
+	);
+}

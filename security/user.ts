@@ -23,6 +23,7 @@ export {
 	findAndValidateUser,
 	getUserImpl,
 	getUserWithRole,
+	providerPrincipal,
 	isCurrentUser,
 	hasReadRecordChanged,
 	canRetryChangedUser,
@@ -669,6 +670,40 @@ function deepFreeze<T>(value: T): T {
 	Object.freeze(value);
 	for (const key of Object.keys(value)) deepFreeze(value[key]);
 	return value;
+}
+
+/** Why `providerPrincipal` could not build a principal, for the caller's log; never shown to the client. */
+export type ProviderPrincipalFailure = 'missing-role' | 'privileged-role';
+
+/**
+ * A principal for an identity-provider token (#5166): no hdb_user record behind it, and the stored role `roleId`.
+ * Its provenance records no user record (so it is recordless, and a record created later under its name is another
+ * principal's) and the role's version, so a change to the role re-resolves a cached principal. A provider can never
+ * grant `super_user` or `cluster_user`: those roles are refused rather than mapped.
+ */
+function providerPrincipal(
+	username: string,
+	roleId: string,
+	fields: Record<string, unknown>
+): User | ProviderPrincipalFailure {
+	const roleEntry = readEntry(systemStore(ROLE_TABLE_NAME), roleId);
+	const role = derivedRole(roleId, roleEntry);
+	if (!role) return 'missing-role';
+	if (role.permission?.super_user || (role.permission as any)?.cluster_user) return 'privileged-role';
+	const user: User = {
+		...fields,
+		username,
+		active: true,
+		role: { ...role, permission: { ...role.permission } },
+	};
+	(user as any)[PROVENANCE] = {
+		username,
+		userStamp: null,
+		roleId,
+		roleStamp: stampOf(roleEntry),
+		recordless: true,
+	} satisfies UserProvenance;
+	return user;
 }
 
 function getUserWithRole(username: string): User | undefined {

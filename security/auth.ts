@@ -22,6 +22,15 @@ import {
 	decodeJWT,
 } from './tokenAuthentication.ts';
 import { runBearerValidators, principalFromClaim } from './bearerValidators.ts';
+import {
+	authenticateProviderToken,
+	decodeProviderToken,
+	isProviderPrincipal,
+	principalFromStored,
+	storedProviderPrincipal,
+	type ProviderPrincipal,
+} from './authn/jwtProviders/providerTokens.ts';
+import { hasIdentityProviders, startProviderRegistry } from './authn/jwtProviders/providerRegistry.ts';
 import { table, type Table } from '../resources/databases.ts';
 import { v4 as uuid } from 'uuid';
 import * as env from '../utility/environment/environmentManager.ts';
@@ -101,6 +110,7 @@ onStartup(() => {
 		envFlag(process.env.DEV_MODE);
 	LOG_AUTH_SUCCESSFUL = env.get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGSUCCESSFUL) ?? false;
 	LOG_AUTH_FAILED = env.get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGFAILED) ?? false;
+	startProviderRegistry();
 	_sessionTable = table<Table>({
 		table: 'hdb_session',
 		database: 'system',
@@ -297,7 +307,7 @@ export async function authentication(request, nextHandler) {
 				authorizationCache.delete(authorization);
 				cachedUser = undefined;
 			}
-			if (request.isOperationsServer && (cachedUser as any)?._bearerValidator) {
+			if (request.isOperationsServer && ((cachedUser as any)?._bearerValidator || isProviderPrincipal(cachedUser))) {
 				cachedUser = undefined;
 			}
 			if (cachedUser?.role) {
@@ -364,6 +374,16 @@ export async function authentication(request, nextHandler) {
 						case 'Bearer': {
 							const decoded = decodeJWT(credentials);
 							const hasActiveValidators = !request.isOperationsServer && getBearerValidators().length > 0;
+							// A token whose issuer is a configured identity provider is that provider's to accept or refuse
+							// (#5166); Harper's own tokens carry no `iss`. A dedicated operations port never admits one.
+							if (!request.isOperationsServer && hasIdentityProviders()) {
+								const providerUser = await authenticateProviderToken(credentials, decoded);
+								if (providerUser) {
+									username = providerUser.username;
+									newUser = providerUser;
+									break;
+								}
+							}
 							try {
 								newUser = await validateOperationToken(credentials, hasActiveValidators);
 								// Capture the token's expiry so a live subscription opened with this bearer
@@ -455,6 +475,12 @@ export async function authentication(request, nextHandler) {
 			}
 
 			request.user = newUser;
+		} else if (session?.identityPrincipal) {
+			// a session an identity-provider token started (#5166) holds its principal, since there is no record to
+			// resolve by name; rebuilt with the provider and role as they are now, and anonymous once the token's exp
+			// passes, whatever the row's own expiry
+			const principal = principalFromStored(session.identityPrincipal);
+			if (principal && principal.authExpiresAt * 1000 > Date.now()) request.user = principal;
 		} else if (session?.user) {
 			try {
 				// or should this be cached in the session?
@@ -474,10 +500,27 @@ export async function authentication(request, nextHandler) {
 			request.user = localPrincipal();
 		}
 		if (ENABLE_SESSIONS) {
-			sessionState = { request, headers, sessionId, origin, responseHeaders, response: undefined };
+			sessionState = {
+				request,
+				headers,
+				sessionId,
+				origin,
+				responseHeaders,
+				response: undefined,
+				storedIdentityPrincipal: session?.identityPrincipal,
+			};
 			// bound rather than closures assigned to a property: security/DESIGN.md
 			request.session.update = updateSession.bind(sessionState);
 			request.login = loginWithSession.bind(sessionState);
+			// The exchange for browser transports that cannot send an Authorization header (EventSource, WebSocket):
+			// a request authenticated by a provider's Bearer token that asks for a session gets one holding its principal.
+			if (
+				authorization &&
+				isProviderPrincipal(request.user) &&
+				headers['x-hdb-session']?.toLowerCase?.() === 'create'
+			) {
+				await startProviderSession.call(sessionState, request.user);
+			}
 		}
 		const response = await nextHandler(request);
 		if (sessionState) sessionState.response = response;
@@ -588,6 +631,8 @@ interface SessionState {
 	// the authentication middleware's pending response headers until it has applied them
 	responseHeaders: any[] | null;
 	response: any;
+	/** The identity-provider principal the loaded session holds, the only value an update may keep (#5166). */
+	storedIdentityPrincipal?: unknown;
 }
 
 function updateSession(this: SessionState, updatedSession) {
@@ -642,19 +687,40 @@ function updateSession(this: SessionState, updatedSession) {
 		}
 	}
 	updatedSession.id = this.sessionId;
+	let expiresAt = expires ? Date.now() + convertToMS(expires) : undefined;
+	// A provider principal is only ever written by startProviderSession: an update that carries the field (by spreading
+	// the session) keeps the stored one, so a value from request data can never become a principal. Its row expires
+	// with the token.
+	if (Object.hasOwn(updatedSession, 'identityPrincipal')) {
+		updatedSession.identityPrincipal = this.storedIdentityPrincipal;
+		const tokenExpiresAt = (this.storedIdentityPrincipal as any)?.authExpiresAt * 1000;
+		if (Number.isFinite(tokenExpiresAt)) expiresAt = Math.min(expiresAt ?? tokenExpiresAt, tokenExpiresAt);
+		if (updatedSession.identityPrincipal === undefined) delete updatedSession.identityPrincipal;
+	}
 	// trust in the transport must not become a cookie that works from anywhere else
 	if (
 		isLocalPrincipal(updatedSession.user) ||
 		(isLocalPrincipal(request.user) && updatedSession.user === request.user.username)
 	)
 		delete updatedSession.user;
-	return getSessionTable().put(updatedSession, {
-		expiresAt: expires ? Date.now() + convertToMS(expires) : undefined,
-	});
+	return getSessionTable().put(updatedSession, { expiresAt });
+}
+
+/** Starts (or replaces) this request's session as one holding an identity-provider principal. */
+function startProviderSession(this: SessionState, user: ProviderPrincipal) {
+	this.storedIdentityPrincipal = storedProviderPrincipal(user);
+	return updateSession.call(this, { identityPrincipal: this.storedIdentityPrincipal });
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
 	const request = this.request;
+	// an identity provider's token logs in as its recordless principal (#5166)
+	const providerPayload = token ? decodeProviderToken(token) : undefined;
+	if (providerPayload) {
+		const providerUser = await authenticateProviderToken(token, providerPayload);
+		request.user = providerUser;
+		return startProviderSession.call(this, providerUser);
+	}
 	const user: any = (request.user = token
 		? await validateLoginToken(token)
 		: await server.authenticateUser(username, password, request));

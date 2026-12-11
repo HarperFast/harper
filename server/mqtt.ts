@@ -10,6 +10,11 @@ import {
 	SessionEndedError,
 } from './DurableSubscriptionsSession.ts';
 import { certificatePrincipal, getTrackedUser, localPrincipal, type UserProvenance } from '../security/user.ts';
+import {
+	authenticateProviderToken,
+	decodeProviderToken,
+	isProviderPrincipal,
+} from '../security/authn/jwtProviders/providerTokens.ts';
 import { getDeserializer } from './serverHelpers/contentTypes.ts';
 import {
 	getSharedMessageEncoding,
@@ -781,6 +786,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let aborted = false;
 	// set once closeConnection ends the transport, so a publish settling later writes no acknowledgement after the end
 	let closing = false;
+	// an identity-provider principal's token has no other revocation than its expiry, which ends the connection
+	let authExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
@@ -922,7 +929,19 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		lastReadStraddled = midPacket;
 	}
+	function armAuthExpiry(expiresAt: number) {
+		clearTimeout(authExpiryTimer);
+		// setTimeout holds at most 2^31-1 ms; a later expiry re-arms when that fires
+		const remaining = Math.min(Math.max(expiresAt * 1000 - Date.now(), 0), 0x7fffffff);
+		authExpiryTimer = setTimeout(() => {
+			if (expiresAt * 1000 > Date.now()) return armAuthExpiry(expiresAt);
+			// 0xA0, Maximum connect time: the client reconnects with a fresh token
+			closeConnection(Object.assign(new Error('Authentication expired'), { mqttReasonCode: 0xa0 }));
+		}, remaining);
+		authExpiryTimer.unref?.();
+	}
 	function onClose() {
+		clearTimeout(authExpiryTimer);
 		// not pooled: one held mid-packet has that packet's bytes, which a socket outliving its close would also keep
 		parser = undefined;
 		numberOfConnections--;
@@ -1101,11 +1120,18 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					const requestProblemInformation = packet.properties?.requestProblemInformation;
 					sendProblemInformation = requestProblemInformation !== false && requestProblemInformation !== 0;
 					maximumPacketSize = packet.properties?.maximumPacketSize;
-					if (packet.username) {
+					// an identity provider's JWT is accepted as the password; the username is not read (#5166)
+					const providerPayload = packet.password ? decodeProviderToken(packet.password.toString()) : undefined;
+					if (packet.username || providerPayload) {
 						try {
-							const admission: { provenance?: UserProvenance } = {};
-							user = await getTrackedUser(packet.username, packet.password.toString(), request, admission);
-							userProvenance = admission.provenance;
+							if (providerPayload) {
+								user = await authenticateProviderToken(packet.password.toString(), providerPayload);
+								userProvenance = undefined;
+							} else {
+								const admission: { provenance?: UserProvenance } = {};
+								user = await getTrackedUser(packet.username, packet.password.toString(), request, admission);
+								userProvenance = admission.provenance;
+							}
 							if (get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGSUCCESSFUL)) {
 								authEventLog.notify?.({
 									username: user?.username,
@@ -1141,6 +1167,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						recordActionBinary(false, 'connection', 'mqtt', 'connect');
 						return refuseWithConnack(CONNACK_REFUSALS.badCredentials, MQTT_REASON.AUTHENTICATION_REQUIRED);
 					}
+					if (isProviderPrincipal(user)) armAuthExpiry(user.authExpiresAt);
 					const refuseConnect = (error, fallback?) => {
 						mqttLog.error?.(error);
 						emitMqttEvent(mqttSettings, 'auth-failed', packet, socket, error);

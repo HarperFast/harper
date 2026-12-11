@@ -25,6 +25,11 @@ import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { isLocalPrincipal, localPrincipal, type UserProvenance } from '../security/user.ts';
 import {
+	isProviderPrincipal,
+	principalFromStored,
+	storedProviderPrincipal,
+} from '../security/authn/jwtProviders/providerTokens.ts';
+import {
 	ORIGIN_ID,
 	admitCheckpoint,
 	positionBefore,
@@ -321,11 +326,13 @@ export async function getSession({
 						permission: stripRuntimePermissionState(user.role.permission),
 					},
 				}
-			: user?._bearerValidator
-				? { username: user.username, authExpiresAt: user.authExpiresAt }
-				: isLocalPrincipal(user)
-					? { username: user.username, _localPrincipal: true }
-					: { username: user?.username };
+			: isProviderPrincipal(user)
+				? storedProviderPrincipal(user)
+				: user?._bearerValidator
+					? { username: user.username, authExpiresAt: user.authExpiresAt }
+					: isLocalPrincipal(user)
+						? { username: user.username, _localPrincipal: true }
+						: { username: user?.username };
 		// Must be durably persisted before CONNACK is sent (getSession() resolving is what lets
 		// mqtt.ts send CONNACK). Otherwise a client that connects and then disconnects abruptly
 		// (no DISCONNECT packet) can race ahead of this write: SubscriptionsSession.disconnect()
@@ -1173,6 +1180,9 @@ class SubscriptionsSession {
 	async publishWill(willId: [string, string], confirmations?: number, signal?: AbortSignal) {
 		const will = await getLastWill().get(willId, {});
 		if (signal?.aborted) return false;
+		// an identity-provider will acts as its principal rebuilt now, and is dropped when it can no longer be built
+		const providerUser = will?.user?._identityProvider ? principalFromStored(will.user) : undefined;
+		if (will?.user?._identityProvider && !providerUser) return true;
 		if (will && !isWillFromExpiredScopedToken(will) && !isPastBearerExpiry(will.user)) {
 			const contextFor = (replicatedConfirmation?: number) => {
 				const context = this.createContext();
@@ -1181,6 +1191,7 @@ class SubscriptionsSession {
 				// A scoped will authorizes under its own embedded role, never the disconnecting
 				// session's user (which may be a later same-clientId reconnect).
 				if (will.user?._scopedToken) context.user = will.user;
+				else if (providerUser) context.user = providerUser;
 				else if (isLocalPrincipal(will.user)) context.user = localPrincipal();
 				return context;
 			};

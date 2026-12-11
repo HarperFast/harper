@@ -63,6 +63,12 @@ const FAILED_REFRESH_BACKOFF_MS = 30_000;
  */
 let cacheGeneration = 0;
 
+/**
+ * Key-set URLs configured explicitly for an issuer (an `authentication.providers` entry's `jwksUri`), used instead
+ * of discovery. Not cleared by `clearJwksCache`: they are configuration, not cached state.
+ */
+const explicitJwksUris = new Map<string, string>();
+
 /** Drops all cached key sets. Exported for tests and for an operator forcing a re-read. */
 export function clearJwksCache(): void {
 	cacheGeneration++;
@@ -70,6 +76,30 @@ export function clearJwksCache(): void {
 	inFlightLoads.clear();
 	unknownKidRefetchAt.clear();
 	failedRefreshAt.clear();
+}
+
+/**
+ * Fetches an issuer's keys from `jwksUri` instead of discovering it; `undefined` restores discovery. A changed URL
+ * drops the issuer's cached keys, so keys fetched from the old one are not served under the new configuration.
+ */
+export function setJwksUri(issuer: string, jwksUri: string | undefined): void {
+	const normalizedIssuer = normalizeIssuer(issuer);
+	if (jwksUri !== undefined) {
+		let url: URL;
+		try {
+			url = new URL(jwksUri);
+		} catch {
+			throw new ClientError(`jwksUri is not a valid URL: ${jwksUri}`);
+		}
+		if (url.protocol !== 'https:') throw new ClientError('jwksUri must be an https URL');
+	}
+	if (explicitJwksUris.get(normalizedIssuer) === jwksUri) return;
+	if (jwksUri === undefined) explicitJwksUris.delete(normalizedIssuer);
+	else explicitJwksUris.set(normalizedIssuer, jwksUri);
+	cacheGeneration++;
+	issuerKeyCache.delete(normalizedIssuer);
+	inFlightLoads.delete(normalizedIssuer);
+	failedRefreshAt.delete(normalizedIssuer);
 }
 
 /**
@@ -175,7 +205,7 @@ function toSigningKey(jwk: any): KeyObject | undefined {
 async function fetchIssuerKeys(issuer: string): Promise<IssuerKeys> {
 	// Sampled before the first await, so any clear during the fetch is detectable at the end.
 	const generation = cacheGeneration;
-	const jwksUri = await discoverJwksUri(issuer);
+	const jwksUri = explicitJwksUris.get(issuer) ?? (await discoverJwksUri(issuer));
 	const jwks = await fetchJson(jwksUri);
 	if (!Array.isArray(jwks?.keys)) throw new ServerError(`JWKS at ${jwksUri} has no keys array`);
 
@@ -203,6 +233,48 @@ function loadIssuerKeys(issuer: string): Promise<IssuerKeys> {
 	inFlightLoads.set(issuer, load);
 	return load;
 }
+
+/**
+ * The cached key for `kid`, without waiting on the network: the per-request fast path for configured providers.
+ * Undefined when no cached set has the key, and the caller falls back to `getSigningKey`, whose unknown-`kid`
+ * refetch is rate limited. A set past its TTL but inside the stale grace is still served, and a background
+ * refresh starts unless one is in flight or a recent one failed, so a request never waits on a routine refresh.
+ */
+export function peekSigningKey(issuer: string, kid: unknown, now: number = Date.now()): KeyObject | undefined {
+	if (typeof kid !== 'string' || kid === '') return undefined;
+	const normalizedIssuer = normalizeIssuer(issuer);
+	const cached = issuerKeyCache.get(normalizedIssuer);
+	if (!cached) return undefined;
+	const age = now - cached.fetchedAt;
+	if (age >= STALE_KEY_GRACE_MS) return undefined;
+	const key = cached.keys.get(kid);
+	if (key && age >= JWKS_CACHE_TTL_MS) refreshInBackground(normalizedIssuer, now);
+	return key;
+}
+
+/**
+ * Loads an issuer's keys ahead of the first token (at startup, or when a provider is configured), so that token
+ * is verified from the cache. A failure is logged and recorded like a failed refresh; it never throws.
+ */
+export function prefetchSigningKeys(issuer: string): Promise<void> {
+	return refreshInBackground(normalizeIssuer(issuer), Date.now());
+}
+
+function refreshInBackground(normalizedIssuer: string, now: number): Promise<void> {
+	if (inFlightLoads.has(normalizedIssuer)) return inFlightLoads.get(normalizedIssuer)!.then(noop, noop);
+	if (now - (failedRefreshAt.get(normalizedIssuer) ?? 0) < FAILED_REFRESH_BACKOFF_MS) return Promise.resolve();
+	return loadIssuerKeys(normalizedIssuer).then(
+		() => {
+			failedRefreshAt.delete(normalizedIssuer);
+		},
+		(error) => {
+			failedRefreshAt.set(normalizedIssuer, now);
+			logger.warn?.(`Could not refresh signing keys for ${normalizedIssuer}: ${(error as Error).message}`);
+		}
+	);
+}
+
+function noop() {}
 
 /** Resolves the public key an issuer used to sign a token, by `kid`. */
 /**

@@ -46,6 +46,8 @@ import * as deploymentOperations from '../../components/deploymentOperations.ts'
 import * as releaseOperations from '../../components/releaseOperations.ts';
 import * as secretOperations from '../../components/secretOperations.ts';
 import * as trustPolicyOperations from '../../security/authn/oidc/trustPolicyOperations.ts';
+import * as identityProviderOperations from '../../security/authn/jwtProviders/providerOperations.ts';
+import { isProviderPrincipal } from '../../security/authn/jwtProviders/providerTokens.ts';
 import * as networkAccess from '../../security/networkAccess.ts';
 import * as tokenExchange from '../../security/authn/oidc/tokenExchange.ts';
 import * as previewOperations from '../../components/previewOperations.ts';
@@ -274,6 +276,14 @@ export function isJobOperation(operation: string): boolean {
 }
 
 export function chooseOperation(json: OperationRequestBody, bypassAuth = false, forwarded = false) {
+	// An identity-provider principal (#5166) is an application end user: it reaches data through the Resource API,
+	// where @rowAccess binds it, and never through operations, whose search, SQL and admin paths do not.
+	if (!bypassAuth && isProviderPrincipal(json.hdb_user)) {
+		throw new ClientError(
+			`Operation '${json.operation}' is not available to identity-provider principals`,
+			hdbErrors.HTTP_STATUS_CODES.FORBIDDEN
+		);
+	}
 	// a pull's job worker gets its credentials from the main thread's spawn, so the job is created there
 	if (!forwarded && !isMainThread && isArchivePull(json)) return forwardToMainThread(json.operation, bypassAuth);
 	let getOpResult: OperationFunctionObject;
@@ -906,6 +916,18 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 	opFuncMap.set(
 		terms.OPERATIONS_ENUM.DROP_OIDC_TRUST,
 		new OperationFunctionObject(trustPolicyOperations.dropOidcTrust)
+	);
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.ADD_IDENTITY_PROVIDER,
+		new OperationFunctionObject(identityProviderOperations.addIdentityProvider)
+	);
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.LIST_IDENTITY_PROVIDERS,
+		new OperationFunctionObject(identityProviderOperations.listIdentityProviders)
+	);
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.DROP_IDENTITY_PROVIDER,
+		new OperationFunctionObject(identityProviderOperations.dropIdentityProvider)
 	);
 	opFuncMap.set(
 		terms.OPERATIONS_ENUM.EXCHANGE_OIDC_TOKEN,
