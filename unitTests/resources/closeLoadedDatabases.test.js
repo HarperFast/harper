@@ -643,30 +643,30 @@ describe('RocksDB handle release', function () {
 	it('closeDatabase disposes each table’s background work, and a reopen registers it once', async function () {
 		this.timeout(30000);
 		const databaseName = 'close_disposes_tables';
-		const intervals = [];
+		const timers = [];
 		const cleared = new Set();
-		// a synchronous window, so only this table's interval can be captured
-		const capturingExpirationIntervals = (load) => {
-			const originalSetInterval = global.setInterval;
-			global.setInterval = (...args) => {
-				const interval = originalSetInterval(...args);
-				if (new Error().stack.includes('runRecordExpirationEviction')) intervals.push(interval);
-				return interval;
+		// a synchronous window, so only this table's cleanup timer can be captured
+		const capturingCleanupTimers = (load) => {
+			const originalSetTimeout = global.setTimeout;
+			global.setTimeout = (...args) => {
+				const timer = originalSetTimeout(...args);
+				if (new Error().stack.includes('scheduleCleanup')) timers.push(timer);
+				return timer;
 			};
 			try {
 				return load();
 			} finally {
-				global.setInterval = originalSetInterval;
+				global.setTimeout = originalSetTimeout;
 			}
 		};
-		const originalClearInterval = global.clearInterval;
-		global.clearInterval = (interval) => {
-			cleared.add(interval);
-			return originalClearInterval(interval);
+		const originalClearTimeout = global.clearTimeout;
+		global.clearTimeout = (timer) => {
+			cleared.add(timer);
+			return originalClearTimeout(timer);
 		};
 		setMainIsWorker(true);
 		try {
-			const Expiring = capturingExpirationIntervals(() =>
+			const Expiring = capturingCleanupTimers(() =>
 				table({
 					table: 'expiring',
 					database: databaseName,
@@ -678,27 +678,27 @@ describe('RocksDB handle release', function () {
 				})
 			);
 			await Expiring.dbisDB.committed;
-			assert.strictEqual(intervals.length, 1, 'the record-expiration interval was not started');
+			assert.strictEqual(timers.length, 1, 'the cleanup scan of the @expiresAt table was not armed');
 			const { auditStore } = Expiring.primaryStore.rootStore;
 			assert.strictEqual(typeof auditStore.deleteCallbacks?.[Expiring.tableId], 'function');
 
 			assert.strictEqual(await closeDatabase(databaseName), true);
 
-			assert(cleared.has(intervals[0]), 'the record-expiration interval outlived the close');
+			assert(cleared.has(timers[0]), 'the cleanup timer outlived the close');
 			assert.strictEqual(auditStore.deleteCallbacks[Expiring.tableId], undefined);
 			assert.throws(
 				() => Expiring.getResource('any', {}),
 				(error) => error.code === 'DATABASE_CLOSING' && error.retryable === true
 			);
 
-			intervals.length = 0;
-			const Reopened = capturingExpirationIntervals(() => resetDatabases()[databaseName].expiring);
+			timers.length = 0;
+			const Reopened = capturingCleanupTimers(() => resetDatabases()[databaseName].expiring);
 			assert.notStrictEqual(Reopened, Expiring);
-			assert.strictEqual(intervals.length, 1);
+			assert.strictEqual(timers.length, 1);
 			const reopenedCallbacks = Reopened.primaryStore.rootStore.auditStore.deleteCallbacks;
 			assert.deepStrictEqual(Object.keys(reopenedCallbacks), [String(Reopened.tableId)]);
 		} finally {
-			global.clearInterval = originalClearInterval;
+			global.clearTimeout = originalClearTimeout;
 			setMainIsWorker(false);
 			await closeDatabase(databaseName);
 		}

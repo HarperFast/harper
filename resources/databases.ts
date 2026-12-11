@@ -126,9 +126,9 @@ import {
 	fullTextClearInProgress,
 	fullTextRetirementInProgress,
 } from './derivedIndexRegistry.ts';
-import { totalmem } from 'node:os';
 import { RocksIndexStore } from './RocksIndexStore.ts';
 import {
+	availableMemory,
 	resolveRecordCacheSize,
 	resolveRocksArenaBlockSize,
 	resolveRocksMemoryConfig,
@@ -489,7 +489,7 @@ function sizeVerificationTable(): void {
 	const verificationTableEntries = resolveVerificationTableEntries({
 		recordCacheSize: resolveRecordCacheSize(envGet(CONFIG_PARAMS.STORAGE_RECORDCACHESIZE)),
 		threadCount: plannedTableThreadCount(),
-		availableMemory: Math.min(process.constrainedMemory?.() || Infinity, totalmem()),
+		availableMemory: availableMemory(),
 	});
 	try {
 		RocksDatabase.config({ verificationTableEntries });
@@ -538,7 +538,7 @@ export function openRocksDatabase(path: string, options: RocksDatabaseOptions & 
 			configuredCostToCache: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERCOSTTOCACHE),
 			configuredAllowStall: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERALLOWSTALL),
 			configuredFlushPolicy: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERFLUSHPOLICY),
-			availableMemory: Math.min(process.constrainedMemory?.() ?? Infinity, totalmem()),
+			availableMemory: availableMemory(),
 		}),
 		transactionLogAbortMarkers: latchAbortMarkers(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGABORTMARKERS)),
 		transactionLogWriteIntents: latchWriteIntents(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGWRITEINTENTS)),
@@ -4676,6 +4676,13 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 	let releaseExclusiveLock: (() => void) | undefined;
 
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
+	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
+	const storedExpiresAt = () => {
+		if (Table?.attributes.some((attribute: any) => attribute.expiresAt)) return true;
+		for (const { value } of attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? [])
+			if (value?.expiresAt === true) return true;
+		return false;
+	};
 	const persistedPrimaryDescriptor = (catalog: any) => {
 		const declaredPrimaryKey = attributes.find((attribute) => attribute.isPrimaryKey)?.name ?? Table?.primaryKey;
 		if (declaredPrimaryKey) {
@@ -4752,7 +4759,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				attribute.name = attribute.attribute;
 				attribute.indexed = true;
 			} else attribute.attribute = attribute.name;
-			if (attribute.expiresAt) attribute.indexed = true;
 			if (attribute.indexed?.type === 'HNSW' && origin !== 'cluster') {
 				const existingAttribute = Table?.attributes.find((existing: any) => existing.name === attribute.name);
 				const persistedIndexed =
@@ -5512,6 +5518,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			primaryKeyAttribute.tableId = primaryStore.tableId;
 			if (generation) primaryKeyAttribute.generation = generation;
 			else delete primaryKeyAttribute.generation;
+			if (declaresExpiresAt) primaryKeyAttribute.expiryScan = true;
 			Table = makeTable({
 				isBranch: Boolean(target.branch),
 				primaryStore,
@@ -6088,7 +6095,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		((expiration === 0 || eviction === 0) && (Table.expirationMS || Table.evictionMS)) ||
 		replicaExpiration !== undefined ||
 		replicaRefreshFraction !== undefined ||
-		attributes.some((attribute) => attribute.expiresAt)
+		declaresExpiresAt
 	)
 		Table.setTTLExpiration({
 			expiration,
@@ -6137,6 +6144,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				ttlChanged(eviction, attributeDescriptor.eviction) ||
 				(replicaExpiration != null && replicaExpiration !== attributeDescriptor.replicaExpiration) ||
 				(replicaRefreshFraction != null && replicaRefreshFraction !== attributeDescriptor.replicaRefreshFraction) ||
+				(!attributeDescriptor.expiryScan && (declaresExpiresAt || storedExpiresAt())) ||
 				attribute.type !== attributeDescriptor.type)
 		) {
 			exclusiveLock();
@@ -6148,11 +6156,14 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				if (audit) Table.enableAuditing();
 				updatedPrimaryAttribute.audit = audit;
 			}
-			// Rows already stamped under a TTL being cleared keep their expiry, and only a cleanup scan removes
-			// them: a load of a table marked this way keeps the daily scan a table without a TTL would not arm.
+			// Rows already stamped under a TTL being cleared, or by an @expiresAt field, keep their expiry, and only a
+			// cleanup scan removes them: a load of a table marked this way keeps the daily scan a table without a TTL
+			// would not arm, also after the directive is removed.
 			if (
 				(expiration === 0 && savedTtlSeconds(currentPrimaryAttribute.expiration)) ||
-				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction))
+				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction)) ||
+				declaresExpiresAt ||
+				storedExpiresAt()
 			)
 				updatedPrimaryAttribute.expiryScan = true;
 			if (expiration) updatedPrimaryAttribute.expiration = expiration;

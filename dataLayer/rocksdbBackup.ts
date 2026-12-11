@@ -426,6 +426,18 @@ export async function assertBackupStillPresent(
 }
 
 /**
+ * How many blob roots an engine-only backup's records can address, as configuration lists them now.
+ * A `storage.blobPaths` no blob can be stored under (`true`, say) records the unknown count.
+ */
+function engineOnlyRootCount(databaseName: string): number {
+	try {
+		return getBlobPathsForDatabaseName(databaseName).length;
+	} catch {
+		return 0;
+	}
+}
+
+/**
  * Publish a backup's completion manifest after the engine backup and (when included) blob snapshot
  * are durable. On failure, best-effort roll back the just-created engine backup, its partial blob
  * snapshot, and any manifest so an incomplete backup never lingers as usable.
@@ -438,7 +450,7 @@ async function finalizeBackup(
 	preRestoreFor?: string
 ): Promise<void> {
 	try {
-		const blobRoots = getBlobPathsForDatabaseName(databaseName);
+		const blobRoots = blobs ? getBlobPathsForDatabaseName(databaseName) : [];
 		// Before the snapshot so gigabytes are not copied for a backup already gone, and after it
 		// because that copy is the longest stretch an outside writer could remove it in.
 		await assertBackupStillPresent(backupDir, backupId, databaseName);
@@ -455,7 +467,7 @@ async function finalizeBackup(
 			buildArchiveManifest({
 				databaseName,
 				blobs,
-				blobRootCount: blobs ? blobRoots.length : 0,
+				blobRootCount: blobs ? blobRoots.length : engineOnlyRootCount(databaseName),
 				roles: await collectDatabaseRoleNames(databaseName),
 			}),
 			preRestoreFor
@@ -1135,7 +1147,7 @@ async function streamBackupArchive(
 		const manifest = buildArchiveManifest({
 			databaseName,
 			blobs: !excludeBlobs,
-			blobRootCount: blobRoots.length,
+			blobRootCount: excludeBlobs ? engineOnlyRootCount(databaseName) : blobRoots.length,
 			roles: await collectDatabaseRoleNames(databaseName),
 		});
 		await writeWithBackpressure(

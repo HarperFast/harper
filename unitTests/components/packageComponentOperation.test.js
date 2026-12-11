@@ -96,6 +96,18 @@ describe('package_component (handler)', () => {
 			});
 		});
 
+		it('keeps local env files even when asked to leave them out, since it copies what a node runs', async () => {
+			const localEnv = path.join(ROOT, PROJECT, '.env.local');
+			fs.outputFileSync(localEnv, 'LOCAL=1\n');
+			try {
+				const request = { project: PROJECT, stream: true, skip_node_modules: true, skip_local_env: true };
+				const extracted = await extractToTree(await operations.packageComponent(request));
+				assert.equal(extracted['.env.local'], 'LOCAL=1\n');
+			} finally {
+				fs.removeSync(localEnv);
+			}
+		});
+
 		it('honors skip_node_modules: false by including the node_modules tree', async () => {
 			const stream = await operations.packageComponent({ project: PROJECT, stream: true, skip_node_modules: false });
 			const extracted = await extractToTree(stream);

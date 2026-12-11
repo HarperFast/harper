@@ -53,6 +53,7 @@ import _typestrip_fs_extra from 'fs-extra';
 const { ensureDirSync } = _typestrip_fs_extra;
 import { get as envGet, getHdbBasePath } from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS, MAX_SET_TIMEOUT_MS } from '../utility/hdbTerms.ts';
+import { ServerError } from '../utility/errors/hdbError.ts';
 import { join, dirname } from 'node:path';
 import { logger } from '../utility/logging/logger.ts';
 import { resolveWatchTarget } from '../utility/watchPath.ts';
@@ -2824,9 +2825,9 @@ export function getRootBlobPathsForDB(store: RootDatabase) {
  * have more than one blob root.
  */
 export function getBlobPathsForDatabaseName(databaseName: string): string[] {
-	const blobPaths: string[] = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+	const blobPaths: string | string[] = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
 	if (blobPaths) {
-		return blobPaths.map((path) => join(path, databaseName));
+		return (Array.isArray(blobPaths) ? blobPaths : [blobPaths]).map((path) => join(path, databaseName));
 	}
 	return [join(getHdbBasePath(), 'blobs', databaseName)];
 }
@@ -2869,9 +2870,15 @@ export async function rimrafSteadily(path: string): Promise<unknown[]> {
 }
 function getFilePath({ storageIndex, fileId, store }: StorageInfo): string {
 	const blobStoragePaths = getRootBlobPathsForDB(store);
+	const root = blobStoragePaths[storageIndex];
+	if (root === undefined) {
+		throw new ServerError(
+			`Blob ${fileId} is stored under blob path index ${storageIndex}, but database '${(store as any)?.databaseName}' has ${blobStoragePaths.length} blob path(s); restore the storage.blobPaths entries it was written with`
+		);
+	}
 	return join(
 		// Use a hierarchy of directories to store the file by id, to avoid to many entries in a single directory. This uses 4096 files or directories per parent directory
-		blobStoragePaths[storageIndex],
+		root,
 		fileId.slice(-9, -6) || '0',
 		fileId.slice(-6, -3) || '0',
 		fileId.length <= 9 ? fileId.slice(-3) : fileId.slice(0, -9) + fileId.slice(-3) // after 68 billion entries, we effectively wrap around and start reusing directories again, assuming the most the entries have been deleted
@@ -4095,6 +4102,20 @@ export interface BlobReferenceAssessment {
 const REPORTED_BLOB_FAILURES = 20;
 
 /**
+ * A record key for an error message. `JSON.stringify` cannot take a BigInt, even with a replacer:
+ * Harper's `BigInt.prototype.toJSON` (server/serverHelpers/JSONStream.ts) throws before it runs.
+ */
+function formatKey(key: unknown): string {
+	if (typeof key === 'bigint') return `${key}n`;
+	if (Array.isArray(key)) return `[${key.map(formatKey).join(',')}]`;
+	try {
+		return JSON.stringify(key);
+	} catch {
+		return String(key);
+	}
+}
+
+/**
  * Decodes every record of every table and resolves each file-backed blob reference, for a restore that
  * must not publish a generation it cannot read. Unlike {@link findIncompleteBlobRefs}, a record that
  * cannot be decoded is an error rather than a skip. `resolvePath` moves each reference's path before its
@@ -4122,6 +4143,7 @@ export async function assessBlobReferences(
 		const table = database[tableName];
 		let scanned = 0;
 		let entry: any;
+		let inEntry = false;
 		const entries = table.primaryStore.getRange({ versions: true, snapshot: false })[Symbol.iterator]();
 		try {
 			// strict only for the synchronous read of each entry: the scan yields between entries, and
@@ -4129,6 +4151,7 @@ export async function assessBlobReferences(
 			for (let step = decodeStrictly(() => entries.next()); !step.done; step = decodeStrictly(() => entries.next())) {
 				entry = step.value;
 				scanned++;
+				inEntry = true;
 				const value = entry.value;
 				if (entry.metadataFlags & HAS_BLOBS && value) {
 					const references: { path: string; size?: number }[] = [];
@@ -4152,13 +4175,16 @@ export async function assessBlobReferences(
 						}
 					}
 				}
+				inEntry = false;
 				if (++i % 1000 === 0) await rest();
 			}
 		} catch (error) {
-			throw new Error(
-				`Could not read record ${scanned + 1} of table ${tableName}${entry ? ` (after id ${JSON.stringify(entry.key)})` : ''} while checking its blob references`,
-				{ cause: error }
-			);
+			// the caller reports only this message
+			const reason = error instanceof ServerError ? `: ${error.message}` : '';
+			const where = inEntry
+				? `record ${scanned} of table ${tableName} (id ${formatKey(entry.key)})`
+				: `record ${scanned + 1} of table ${tableName}${entry ? ` (after id ${formatKey(entry.key)})` : ''}`;
+			throw new Error(`Could not read ${where} while checking its blob references${reason}`, { cause: error });
 		} finally {
 			entries.return?.();
 		}

@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import {
 	WORKLOADS,
 	KeyState,
@@ -132,6 +132,12 @@ function keyWidth(config: BenchmarkConfig): number {
 	// forward, so budget for every rep being all-inserts (the pessimistic bound) — keeps key
 	// formatting consistent even if a future workload inserts far more than today's ≤5%.
 	return Math.max(10, String(config.records + config.reps * config.opsPerWorkload).length);
+}
+
+/** Results record a launcher inside the checkout by its repository path, so runs compare across machines; one outside it keeps its absolute path. */
+export function harperBinForMeta(repoRoot: string, harperBin: string): string {
+	const fromRoot = relative(repoRoot, harperBin);
+	return isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith(`..${sep}`) ? harperBin : fromRoot;
 }
 
 /**

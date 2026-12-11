@@ -130,7 +130,10 @@ restored generation is usable.
   → prove, so a native abort on untrusted data costs only the child. It takes the instance slot and the
   target's `<key>.child.lock`, waits for `authorize`, and exits untouched if its receipt names another
   attempt. It sends `destroying` and waits for the marker before its purge, so the marker exists
-  exactly when destruction may have begun.
+  exactly when destruction may have begun. A child whose IPC channel is open never exits on its own,
+  and its exit can stall in native teardown (RocksDB retrying a close that failed), so the runner
+  kills one that has not exited `EXIT_AFTER_OUTCOME_MS` after it reported; the run still settles from
+  `exit`, so a retry never meets the child's locks.
 - **Receipts (`<key>.intent`).** Written under the lock before anything destructive; `committed`, with
   the evidence, before the marker clears; deleted last, only by its `operation_id`. Clearing the marker
   is the publication boundary: before it a failure leaves the target blocked and rerunnable; after it
@@ -295,7 +298,16 @@ engine's backup misses them; every backup operation handles them alongside (`exc
 snapshot is copied, so `<backupDir>/manifests/<backupId>.json`, recording the blob policy, is written
 atomically only after both phases are durable; a failed snapshot rolls the engine backup back. A
 backup with no manifest is incomplete: `list_backups` hides it and `verify_backup`/`restore_backup`
-reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. Engine/blob
+reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. An
+engine-only backup or archive still records the source's `blob_root_count`, since its records address
+those roots by index and nothing else in it says how many there were. The count is the layout the
+producer reads from configuration (`engineOnlyRootCount`), not the highest `storageIndex` in the data:
+a source whose `storage.blobPaths` was shortened can record a short count. A managed restore of it then
+fails its proof naming the index after replacing the database; an archive restore fails before its
+swap. An open handle's resolved roots would raise the count only for `get_backup`, whose archives
+already prove before swapping. Admission refuses a higher count
+than the target's before anything is replaced (`assertBlobSnapshotRestorable`, `admitManifest`, and
+`verifyStagedSwap` again at apply). A recorded 0 is read as unknown: backups made before this say it. Engine/blob
 point-in-time skew remains best-effort: blob writes are not frozen.
 
 **Archive manifest (`dataLayer/backupArchiveManifest.ts`).** `harper-backup.json` is every
