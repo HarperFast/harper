@@ -29,15 +29,17 @@ export interface AuditEntry {
 // as-is and audits them after the handler, so a field the tool rejects is still logged. Mirrors what
 // the REST operations log strips unconditionally (UNLOGGABLE_OPERATION_FIELDS).
 const SECRET_VALUE_FIELDS: ReadonlySet<string> = new Set(['value', 'values', 'envelope']);
+const RESTORE_SOURCE_FIELDS: ReadonlySet<string> = new Set(['source', 'archive_source']);
 // Per tool, not global: `value`/`values` are ordinary params on many other operations.
 const REDACTION_FIELDS_BY_TOOL = new Map<string, ReadonlySet<string>>([
 	['set_secret', SECRET_VALUE_FIELDS],
 	['set_env_value', SECRET_VALUE_FIELDS],
 	['add_ssh_key', new Set(['key'])],
 	['update_ssh_key', new Set(['key'])],
-	// a pull source carries a signed URL or SAS in fields the credential pattern does not match
-	['restore_backup_archive', new Set(['source'])],
-	['restore_backup', new Set(['source'])],
+	// a pull source carries a signed URL or SAS in fields the credential pattern does not match;
+	// client-supplied archive_source is refused by the handler, but MCP audits arguments afterwards
+	['restore_backup_archive', RESTORE_SOURCE_FIELDS],
+	['restore_backup', RESTORE_SOURCE_FIELDS],
 ]);
 const REDACTION_PLACEHOLDER = '[redacted]';
 const MAX_REDACTION_DEPTH = 10;

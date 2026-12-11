@@ -799,10 +799,15 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			);
 		});
 
-		it('keeps the source out of the operations log for both operations', function () {
+		it('keeps source and archive_source out of the operations log for both operations', function () {
 			for (const operation of ['restore_backup', 'restore_backup_archive']) {
-				assertNoSecret(redactForOperationLog({ operation, database: 'x', source: sources.s3() }), operation);
-				assertNoSecret(redactForOperationLog({ operation, database: 'x', source: sources.url() }), operation);
+				for (const field of ['source', 'archive_source', 'ARCHIVE_SOURCE']) {
+					for (const kind of ['s3', 'url', 'azure', 'azure sas']) {
+						const clean = redactForOperationLog({ operation, database: 'x', [field]: sources[kind]() });
+						assertNoSecret(clean, `${operation} ${field} ${kind}`);
+						assert.deepStrictEqual(clean, { operation, database: 'x' }, `${operation} ${field} ${kind}`);
+					}
+				}
 			}
 		});
 	});
