@@ -17,11 +17,11 @@ export function listen(app: uws.TemplatedApp): Promise<{ port: number; socket: u
 }
 
 /** Polls until `condition` holds, failing after `timeoutMs`. */
-export async function waitFor(condition: () => boolean, timeoutMs = 5000): Promise<void> {
+export async function waitFor(condition: () => boolean, timeoutMs = 5000, state?: () => string): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (!condition()) {
 		if (Date.now() > deadline) {
-			throw new Error(`condition not met within ${timeoutMs} ms: ${condition}`);
+			throw new Error(`condition not met within ${timeoutMs} ms: ${condition}${state ? ` (${state()})` : ''}`);
 		}
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
