@@ -187,3 +187,111 @@ describe('sqlTranslator unsupported INSERT forms (#1965)', function () {
 		}
 	}
 });
+
+describe('sqlTranslator statement variant detection', function () {
+	const { setupTestDBPath } = require('../testUtils');
+	const { table } = require('#src/resources/databases');
+	const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+
+	it('derives the variant from the parsed AST across whitespace, comments, and parenthesized SELECTs', function () {
+		const cases = [
+			['SELECT\n id FROM dev.t', 'select'],
+			['SELECT\r\n\tid FROM dev.t', 'select'],
+			['SELECT\tid FROM dev.t', 'select'],
+			['INSERT\nINTO dev.t (id) VALUES (1)', 'insert'],
+			['INSERT\tINTO dev.t (id) VALUES (1)', 'insert'],
+			['UPDATE\ndev.t SET a = 1', 'update'],
+			['UPDATE\tdev.t SET a = 1', 'update'],
+			['DELETE\nFROM dev.t WHERE id = 1', 'delete'],
+			['DELETE\tFROM dev.t WHERE id = 1', 'delete'],
+			['-- comment\nSELECT id FROM dev.t', 'select'],
+			['/* block comment */ UPDATE dev.t SET a = 1', 'update'],
+			['(SELECT id FROM dev.t)', 'select'],
+			['EXPLAIN SELECT id FROM dev.t', 'explain'],
+			['EXPLAIN\nDELETE FROM dev.t', 'explain'],
+		];
+		for (const [sql, expected] of cases) {
+			const parsed = sqlTranslator.convertSQLToAST(sql);
+			assert.strictEqual(parsed.variant, expected, `unexpected variant for ${JSON.stringify(sql)}`);
+		}
+	});
+
+	describe('multi-line and tab-separated CRUD across sql.engine modes', function () {
+		const DB = 'dev_multiline_variant';
+		const TABLE = 'item';
+		let ItemTable;
+		let originalEngine;
+
+		before(function () {
+			setupTestDBPath();
+			setMainIsWorker(true);
+			ItemTable = table({
+				table: TABLE,
+				database: DB,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'label', indexed: true },
+				],
+			});
+		});
+
+		beforeEach(function () {
+			originalEngine = process.env.HARPER_SQL_ENGINE;
+		});
+
+		afterEach(function () {
+			if (originalEngine === undefined) delete process.env.HARPER_SQL_ENGINE;
+			else process.env.HARPER_SQL_ENGINE = originalEngine;
+		});
+
+		function execSql(sql) {
+			return operationAuthorizationState.runWithOperationAuthorizationBypass(
+				true,
+				() =>
+					new Promise((resolve, reject) => {
+						sqlTranslator.evaluateSQL(
+							{ sql, hdb_user: { username: 'admin', role: { permission: { super_user: true } } } },
+							(err, res) => (err ? reject(err) : resolve(res))
+						);
+					})
+			);
+		}
+
+		it('keeps EXPLAIN statements out of executable variants without mutating rows', async function () {
+			await ItemTable.put('keep_explain', { id: 'keep_explain', label: 'untouched' });
+			for (const engine of ['auto', 'legacy']) {
+				process.env.HARPER_SQL_ENGINE = engine;
+				for (const sql of [
+					`EXPLAIN SELECT id FROM ${DB}.${TABLE} WHERE id = 'keep_explain'`,
+					`EXPLAIN\nDELETE FROM ${DB}.${TABLE} WHERE id = 'keep_explain'`,
+				]) {
+					await assert.rejects(() => execSql(sql), /unsupported SQL type explain/);
+				}
+			}
+			assert.deepStrictEqual({ ...(await ItemTable.get('keep_explain')) }, { id: 'keep_explain', label: 'untouched' });
+		});
+
+		for (const engine of ['auto', 'new', 'legacy']) {
+			for (const [sepName, sep] of [
+				['newline', '\n'],
+				['tab', '\t'],
+			]) {
+				it(`runs ${sepName}-separated INSERT/SELECT/UPDATE/DELETE under sql.engine=${engine}`, async function () {
+					process.env.HARPER_SQL_ENGINE = engine;
+					const id = `${engine}_${sepName}`;
+
+					await execSql(`INSERT${sep}INTO ${DB}.${TABLE} (id, label) VALUES ('${id}', 'initial')`);
+					const afterInsert = await execSql(`SELECT${sep}id, label FROM ${DB}.${TABLE} WHERE id = '${id}'`);
+					assert.deepStrictEqual(afterInsert, [{ id, label: 'initial' }]);
+
+					await execSql(`UPDATE${sep}${DB}.${TABLE} SET label = 'updated' WHERE id = '${id}'`);
+					const afterUpdate = await execSql(`SELECT${sep}id, label FROM ${DB}.${TABLE} WHERE id = '${id}'`);
+					assert.deepStrictEqual(afterUpdate, [{ id, label: 'updated' }]);
+
+					await execSql(`DELETE${sep}FROM ${DB}.${TABLE} WHERE id = '${id}'`);
+					assert.strictEqual(await ItemTable.get(id), null);
+				});
+			}
+		}
+	});
+});
