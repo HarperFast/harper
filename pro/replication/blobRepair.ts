@@ -340,6 +340,14 @@ function hasDonorLink(gap: BlobBackfillRequest): boolean {
 	return hasRepairLinkForDB(gap.database, gap.sourceNode);
 }
 
+const gapListeners = new Set<(gap: BlobBackfillRequest) => void>();
+
+/** Observe the gaps this worker announces (metrics, tests). Returns the function that stops observing. */
+export function onBlobGapAnnounced(listener: (gap: BlobBackfillRequest) => void): () => void {
+	gapListeners.add(listener);
+	return () => gapListeners.delete(listener);
+}
+
 /**
  * Announce a gap this worker detected: queue it here and hand it to the main thread, which relays it to
  * every other worker holding a link of the database — links are placed across workers, so the donor
@@ -347,6 +355,7 @@ function hasDonorLink(gap: BlobBackfillRequest): boolean {
  */
 export function announceBlobGap(gap: BlobBackfillRequest): void {
 	try {
+		for (const listener of gapListeners) listener(gap);
 		// a worker linked only to the source leaves the gap to the workers the relay reaches
 		const admitted = hasDonorLink(gap) ? scheduleBlobBackfill(gap) : 'relayed';
 		if (admitted !== 'duplicate' && admitted !== 'cooling')

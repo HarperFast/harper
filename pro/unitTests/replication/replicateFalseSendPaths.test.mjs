@@ -22,6 +22,7 @@ import {
 } from '#src/pro/replication/replicationConnection';
 import { setReplicator } from '#src/pro/replication/replicator';
 import { getThisNodeName } from '#src/server/nodeName';
+import { onBlobGapAnnounced } from '#src/pro/replication/blobRepair';
 
 const SUBSCRIPTION_REQUEST = 129;
 const TABLE_FIXED_STRUCTURE = 132;
@@ -709,6 +710,43 @@ describe('replicate: false on the receive path (harper-pro#883)', function () {
 
 	afterEach(() => {
 		socket?.close(1000);
+	});
+
+	it('announces a backfill gap for a blob its source cannot send, once the record has been stored (harper#2134)', async () => {
+		const table = tables.ReplicateFalseBlobs;
+		await table.put({ id: 'gap-donor', payload: createBlob(BLOB_BYTES) });
+		const donorRow = table.primaryStore.getEntry('gap-donor');
+		const announcedBlobs = [];
+		const encodedRecord = Buffer.from(
+			encodeCopyRecordValue(table.primaryStore, donorRow.value, (blob) => announcedBlobs.push(blob))
+		);
+		const fileId = getFileId(announcedBlobs[0]);
+		assert.ok(fileId, 'premise: the record carries a file-backed blob');
+		const gaps = [];
+		const stop = onBlobGapAnnounced((gap) => gaps.push({ ...gap, stored: !!table.primaryStore.getEntry(gap.id) }));
+		try {
+			socket = new FakeSocket();
+			replicateOverWS(socket, {}, { replicates: true });
+			socket.emit('message', encode([NODE_NAME, 'peer-a', 'data', [], buildLocalCapabilities(90_000, false, true)]));
+			await settle(socket, 1);
+			socket.emit('message', encode([NODE_NAME_TO_ID_MAP, { 'peer-a': 0 }, ['peer-a']]));
+			socket.emit('message', structureFrame(table, 41));
+			// the source reports the blob gone, ahead of the record that references it
+			socket.emit(
+				'message',
+				encode([BLOB_CHUNK, { fileId, finished: true, error: 'gone at source', errorCode: 'ENOENT' }, Buffer.alloc(0)])
+			);
+			socket.emit('message', oldSenderFrame(table, 41, { id: 'gap-row' }, { encodedRecord, extendedType: HAS_BLOBS }));
+			for (let turn = 0; turn < 200 && !gaps.length; turn++) await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(gaps.length, 1, 'one gap is announced for the record');
+			assert.equal(gaps[0].table, table.tableName);
+			assert.equal(gaps[0].id, 'gap-row');
+			assert.equal(gaps[0].sourceNode, 'peer-a');
+			assert.equal(gaps[0].stored, true, 'the gap is announced only once the record is stored');
+			assert.deepEqual(socket.closes, []);
+		} finally {
+			stop();
+		}
 	});
 
 	it("drops a pre-fix sender's row for a table this node declares replicate: false, and applies the replicated one", async () => {

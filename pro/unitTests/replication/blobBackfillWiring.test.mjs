@@ -2,10 +2,12 @@ import assert from 'node:assert';
 import { createFrameGapGate, runExclusiveBackfill } from '#src/pro/replication/blobBackfill';
 import { relayBlobBackfill } from '#src/pro/replication/subscriptionManager';
 import {
+	joinedRepairOutcome,
 	repairExpectation,
 	repairExpectationMet,
 	repairPublishAllowed,
 } from '#src/pro/replication/replicationConnection';
+import { BlobRepairSupersededError } from '#src/resources/blob';
 
 const gap = (id) => ({ database: 'data', table: 'Thing', id, version: 5, sourceNode: 'A' });
 
@@ -228,5 +230,16 @@ describe('repairPublishAllowed: a repair publishes for any record that needs its
 			'the joining record references the target and must not be left on an unpublished file'
 		);
 		assert.strictEqual(asked, false);
+	});
+});
+
+describe('joinedRepairOutcome: a delivery that joined a refused repair is backfilled, not held (harper#2134)', () => {
+	it('backfills when the repair was refused because its own record moved off the file', () => {
+		assert.strictEqual(joinedRepairOutcome(new BlobRepairSupersededError()), 'backfill');
+	});
+
+	it('holds the cursor for any other failure of the shared transfer', () => {
+		assert.strictEqual(joinedRepairOutcome(new Error('stream torn down')), 'hold');
+		assert.strictEqual(joinedRepairOutcome(undefined), 'hold');
 	});
 });

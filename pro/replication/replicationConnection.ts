@@ -282,6 +282,7 @@ import {
 	registerBlobReceiveInFlight,
 	unregisterBlobReceiveInFlight,
 	BLOB_UNAVAILABLE_STATUS,
+	BlobRepairSupersededError,
 } from '../../resources/blob.ts';
 import { PassThrough, Transform, pipeline, type Readable } from 'node:stream';
 import { createInflate } from 'node:zlib';
@@ -2547,6 +2548,15 @@ export function repairPublishAllowed(
 	rowStillReferences: () => boolean
 ): boolean {
 	return streams.some((stream) => stream.joinedByDelivery) || rowStillReferences();
+}
+
+/**
+ * What a delivery that joined a repair transfer does when that transfer fails. A publish refused because
+ * the repair's own record moved off the file leaves the joining record on an unrepaired file whose chunks
+ * are spent: it is backfilled like an advance-past. Any other failure holds the cursor so a reconnect re-streams.
+ */
+export function joinedRepairOutcome(error: unknown): 'backfill' | 'hold' {
+	return error instanceof BlobRepairSupersededError ? 'backfill' : 'hold';
 }
 
 /** A donor serves a repair request's bytes only for the copy it named; any other copy is answered by name alone. */
@@ -13605,6 +13615,23 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					if (repairFetch) {
 						// the fetch's caller reports its outcome; a donor that lacks the bytes is not link divergence
 						logger.debug?.(connectionId, `Blob ${blobId} repair fetch from ${remoteNodeName} failed`, err);
+						return;
+					}
+					if (joinedRepairFetch && joinedRepairOutcome(err) === 'backfill') {
+						// joined after the repair's publish was refused: its chunks are spent, so this record's file is
+						// backfilled like an advance-past rather than holding the cursor for a reconnect
+						logger.warn?.(
+							connectionId,
+							`Blob ${blobId} for record ${id} joined a repair that was refused; queuing a backfill of local file ${getFileId(localBlob)}`
+						);
+						if (frame !== undefined && tableName !== undefined)
+							frameGaps.gap(frame, {
+								database: databaseName,
+								table: tableName,
+								id,
+								version,
+								sourceNode: remoteNodeName,
+							});
 						return;
 					}
 					if (isReplicationConnectionClosedError(err)) {
