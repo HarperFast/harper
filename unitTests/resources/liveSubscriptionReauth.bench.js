@@ -7,6 +7,7 @@
  * - a backstop sweep of every subscription
  * - the work one hdb_user write triggers (its notification and the recheck pass it schedules)
  * - the work one hdb_role write triggers
+ * and, at registration, the heap each subscription keeps.
  *
  * Uses only APIs that predate the scaling change (`_sweepNow`, `onUserChange`), so the same file runs
  * against an older build for a before/after comparison.
@@ -27,6 +28,11 @@ const SUBSCRIPTIONS_PER_USER = Number(process.env.REAUTH_BENCH_SUBS_PER_USER) ||
 const ROLES = 50;
 const ROUNDS = 3;
 const TABLE_NAME = 'ReauthBench';
+// every user subscribes to the same topics (MQTT fan-out), or with REAUTH_BENCH_UNIQUE_TOPICS each to its own
+const UNIQUE_TOPICS = Boolean(process.env.REAUTH_BENCH_UNIQUE_TOPICS);
+// with REAUTH_BENCH_ATTRIBUTES, the role reads all but one of that many attributes, so allowRead writes a select
+const ATTRIBUTES = Array.from({ length: Number(process.env.REAUTH_BENCH_ATTRIBUTES) || 0 }, (_, i) => `attribute_${i}`);
+const topic = (userIndex, n) => (UNIQUE_TOPICS ? `topic-${userIndex}-${n}` : `topic-${n}`);
 
 const roleId = (index) => `reauth_bench_role_${index}`;
 const username = (index) => `reauth_bench_user_${index}`;
@@ -39,7 +45,18 @@ function benchRole(index) {
 			super_user: false,
 			test: {
 				tables: {
-					[TABLE_NAME]: { read: true, insert: false, update: false, delete: false, attribute_permissions: [] },
+					[TABLE_NAME]: {
+						read: true,
+						insert: false,
+						update: false,
+						delete: false,
+						attribute_permissions: ATTRIBUTES.map((name, i) => ({
+							attribute_name: name,
+							read: i > 0,
+							insert: false,
+							update: false,
+						})),
+					},
 				},
 			},
 		},
@@ -135,7 +152,7 @@ describe('Benchmark: live subscription re-authorization at scale', function () {
 		const Table = table({
 			table: TABLE_NAME,
 			database: 'test',
-			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }, ...ATTRIBUTES.map((name) => ({ name }))],
 		});
 		Bench = class extends Table {
 			subscribe() {
@@ -148,17 +165,24 @@ describe('Benchmark: live subscription re-authorization at scale', function () {
 		}
 		await testUtils.seedUsers(users);
 
+		// garbage left by seeding the users would otherwise be freed during registration, hiding subscription heap
+		global.gc();
+		const heapBefore = process.memoryUsage().heapUsed;
 		const registrationStart = performance.now();
 		for (let index = 0; index < USERS; index++) {
 			const user = await userModule.findAndValidateUser(username(index), undefined, false);
 			for (let n = 0; n < SUBSCRIPTIONS_PER_USER; n++) {
-				await Bench.subscribe(`topic-${n}`, undefined, countingContext(user));
+				await Bench.subscribe(topic(index, n), undefined, countingContext(user));
 			}
 		}
+		const registrationTime = performance.now() - registrationStart;
+		global.gc();
+		const heapPerSubscription = (process.memoryUsage().heapUsed - heapBefore) / USERS / SUBSCRIPTIONS_PER_USER;
 		const registered = _liveSubscriptionCount();
 		assert.strictEqual(registered, USERS * SUBSCRIPTIONS_PER_USER);
 		console.log(
-			`\n  ${registered} subscriptions across ${USERS} users and ${ROLES} roles registered in ${(performance.now() - registrationStart).toFixed(0)} ms`
+			`\n  ${registered} subscriptions across ${USERS} users and ${ROLES} roles registered in ${registrationTime.toFixed(0)} ms, ` +
+				`${heapPerSubscription.toFixed(0)} bytes of heap each (with its stand-in subscription and context)`
 		);
 	});
 

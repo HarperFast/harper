@@ -664,7 +664,7 @@ function isLocalPrincipal(user: any): boolean {
 	return user?._localPrincipal === true && user.username === LOCAL_USERNAME;
 }
 
-function deepFreeze<T>(value: T): T {
+export function deepFreeze<T>(value: T): T {
 	if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
 	Object.freeze(value);
 	for (const key of Object.keys(value)) deepFreeze(value[key]);

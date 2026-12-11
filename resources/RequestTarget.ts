@@ -172,4 +172,25 @@ export class RequestTarget extends URLSearchParams {
 		this.conditions?.push({ attribute: name, value });
 	}
 }
+function refuseAdmittedWrite(): never {
+	throw new TypeError('An admitted target is read-only; a recheck clones it');
+}
+
+/**
+ * A live subscription's admitted target, kept for re-authorization; Resource.ts shares one between identical
+ * admissions. Freezing leaves a URLSearchParams's entries writable through its methods, so an admitted target refuses them on
+ * its prototype; a route parameter of the same name is an own property that hides the method, and stays data.
+ */
+export class AdmittedTarget extends RequestTarget {
+	append(_name: string, _value: string): never {
+		refuseAdmittedWrite();
+	}
+	delete(_name: string): never {
+		refuseAdmittedWrite();
+	}
+	set(_name: string, _value: string): never {
+		refuseAdmittedWrite();
+	}
+}
+
 export type RequestTargetOrId = RequestTarget | Id;
