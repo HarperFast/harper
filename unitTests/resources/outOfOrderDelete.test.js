@@ -247,13 +247,17 @@ for (const loadAsInstance of [true, false]) {
 			for (let i = 1; i <= 1010; i++) await T.patch(id, { seq: i }, { timestamp: timestamp + 10 + i });
 			const originalWarn = logger.warn;
 			const warnings = [];
-			logger.warn = (message) => warnings.push(message);
+			logger.warn = (message, detail) => warnings.push({ message, detail });
 			try {
 				await T.delete(id, { timestamp: timestamp + 5 });
 			} finally {
 				logger.warn = originalWarn;
 			}
-			assert(warnings.some((message) => /exceeded depth cap; skipping the late delete/.test(message)));
+			assert(
+				warnings.some(
+					({ message, detail }) => /exceeded depth cap; skipping the late delete/.test(message) && detail?.id === id
+				)
+			);
 			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, label: 'orig', seq: 1010 });
 			assert.strictEqual(auditEntries(T, id).filter((entry) => entry.type === 'delete').length, 0);
 		});

@@ -8738,7 +8738,9 @@ export function makeTable(options): TableResourceClass {
 										? asDelete
 											? 'Out-of-order audit reconciliation exceeded depth cap; skipping the late delete'
 											: 'Out-of-order audit reconciliation exceeded depth cap; reconciling against collected updates only'
-										: 'Out-of-order audit identity probe reached its limit; reconciling available history only',
+										: asDelete
+											? 'Out-of-order audit identity probe reached its limit; skipping the late delete'
+											: 'Out-of-order audit identity probe reached its limit; reconciling available history only',
 									{
 										table: tableName,
 										id,
@@ -9575,13 +9577,11 @@ export function makeTable(options): TableResourceClass {
 						const slot = residencySlot ?? calculateResidencySlot(id);
 						captureResidencyOwners(write, slot, options?.isReplay, localShardingWrite, transaction);
 					}
-					// a newer message keeps the flag of the row beneath it, so in order the tombstone ends with the delete's
-					const rowLocalOnly = options?.localOnly ? LOCAL_ONLY : 0;
 					const stagedRemoval = {
 						value: undefined,
 						localTime: isCopyApply ? txnTime : txnLogKey,
 						nodeId: writerNodeId,
-						metadataFlags: rowLocalOnly,
+						metadataFlags: options?.localOnly ? LOCAL_ONLY : 0,
 						residencySlot,
 					};
 					if (
@@ -9607,7 +9607,7 @@ export function makeTable(options): TableResourceClass {
 							null,
 							existingEntry,
 							resequenced ? existingEntry.version : txnTime,
-							resequenced ? rowLocalOnly : isRocksDB && audit ? FULL_WRITE_HEAD : 0,
+							!resequenced && isRocksDB && audit ? FULL_WRITE_HEAD : 0,
 							isCopyApply ? false : audit,
 							{
 								user: (context as any)?.user,
@@ -9625,8 +9625,7 @@ export function makeTable(options): TableResourceClass {
 										? [{ version: txnLogKey, nodeId: writerNodeId }]
 										: undefined,
 								receivedIdentityRefs: resequenced?.receivedIdentityRefs,
-								localOnly: resequenced ? undefined : options?.localOnly,
-								auditLocalOnly: resequenced ? options?.localOnly : undefined,
+								localOnly: options?.localOnly,
 								copiedDeleteBoundary:
 									isCopyApply && audit
 										? outranksBoundary(txnTime, writerNodeId, existingEntry?.copiedDeleteBoundary)
