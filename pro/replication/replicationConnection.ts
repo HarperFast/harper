@@ -13698,8 +13698,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// The key the next subscription request resumes the copy source's own log from, with that request's gates: a floor
 	// counts only while the peer certifies floors and no revocation is pending; append order past the last applied
 	// entry (undefined: every entry appended after it is re-sent whatever its key) needs, besides those, a sender that
-	// honours it, which only a source that sent a COPY_COMPLETE bound has shown. Any other case is the key start,
-	// which is never above what the request uses, so a doubt records a hole rather than skipping one.
+	// honours it, which only a source that sent a COPY_COMPLETE bound has shown. Append order unproven, it takes the
+	// request's key start, so a doubt records a hole rather than skipping one.
 	function ownLogResumeStart(originId: number): number | undefined {
 		const routeId = routeRowId();
 		const row = routeId !== undefined ? readDbisCursorSync(getDatabaseStores().dbisDB, 'seq', routeId) : undefined;
