@@ -4,7 +4,7 @@ import _logger from '../utility/logging/harper_logger.ts';
 const logger = _logger;
 import {
 	configValidator,
-	effectiveHttpConfigValidator,
+	effectiveConfigValidator,
 	getDomainSocketPathLengthWarning,
 	isLegacySqlApplicationEntry,
 	REQUIRED_ROOT_CONFIG_KEYS,
@@ -934,68 +934,67 @@ export function ensureBuiltInComponentConfigKeys(): string[] {
 }
 
 /**
- * If in memory config obj is undefined or init is being forced,
- * read and parses the Harper config file and add to config object.
- * @param force
+ * The config a start would load: the file, upgrade backfill and env layers, validated. Without `commit` it writes
+ * nothing to disk, which is how a running process asks whether its replacement would start.
  */
-export function initConfig(force = false) {
-	if (flatConfigObj === undefined || force) {
-		let bootPropsFilePath;
-		if (!hdbUtils.noBootFile()) {
-			bootPropsFilePath = hdbUtils.getPropsFilePath();
-			try {
-				fs.accessSync(bootPropsFilePath, fs.constants.F_OK | fs.constants.R_OK);
-			} catch (err) {
-				logger.error(err);
-				throw handleHDBError(
-					new Error(),
-					`Harper properties file at path ${bootPropsFilePath} does not exist`,
-					HTTP_STATUS_CODES.BAD_REQUEST
-				);
-			}
-		}
-
-		const configFilePath = getConfigFilePath(bootPropsFilePath);
-		let configDoc;
-
-		// if this is true, user is upgrading from version prior to 4.0.0. We need to initialize existing
-		// params.
-		if (configFilePath.includes('config/settings.js')) {
-			try {
-				initOldConfig(configFilePath);
-				return;
-			} catch (initErr) {
-				// If user has an old boot prop file but hdb is not installed init old config will throw ENOENT error.
-				// We want to squash that error so that new version of HDB can be installed.
-				if (initErr.code !== hdbTerms.NODE_ERROR_CODES.ENOENT) throw initErr;
-			}
-		}
+function loadBootConfigDoc(commit: boolean) {
+	let bootPropsFilePath;
+	if (!hdbUtils.noBootFile()) {
+		bootPropsFilePath = hdbUtils.getPropsFilePath();
 		try {
-			configDoc = parseYamlDoc(configFilePath);
+			fs.accessSync(bootPropsFilePath, fs.constants.F_OK | fs.constants.R_OK);
 		} catch (err) {
-			if (err.code === hdbTerms.NODE_ERROR_CODES.ENOENT) {
-				logger.trace(`Harper config file not found at ${configFilePath}. 
-				This can occur during early stages of install where the config file has not yet been created`);
-				return;
-			} else {
-				logger.error(err);
-				throw handleHDBError(
-					new Error(),
-					`Error reading Harper config file at ${configFilePath}`,
-					HTTP_STATUS_CODES.INTERNAL_SERVER_ERROR
-				);
-			}
-		}
-
-		if (configDoc.errors?.length > 0) {
-			throw new ServerError(
-				`Error parsing ${configFilePath}: YAMLParseError ${formatConfigParseErrorDetails(configDoc.errors[0])}`
+			logger.error(err);
+			throw handleHDBError(
+				new Error(),
+				`Harper properties file at path ${bootPropsFilePath} does not exist`,
+				HTTP_STATUS_CODES.BAD_REQUEST
 			);
 		}
+	}
 
-		const installing = process.argv[2]?.toLowerCase() === hdbTerms.SERVICE_ACTIONS_ENUM.INSTALL;
-		checkForUpdatedConfig(configDoc, installing ? undefined : configFilePath);
+	const configFilePath = getConfigFilePath(bootPropsFilePath);
+	let configDoc;
 
+	// if this is true, user is upgrading from version prior to 4.0.0. We need to initialize existing
+	// params.
+	if (configFilePath.includes('config/settings.js')) {
+		try {
+			if (commit) initOldConfig(configFilePath);
+			return;
+		} catch (initErr) {
+			// If user has an old boot prop file but hdb is not installed init old config will throw ENOENT error.
+			// We want to squash that error so that new version of HDB can be installed.
+			if (initErr.code !== hdbTerms.NODE_ERROR_CODES.ENOENT) throw initErr;
+		}
+	}
+	try {
+		configDoc = parseYamlDoc(configFilePath);
+	} catch (err) {
+		if (err.code === hdbTerms.NODE_ERROR_CODES.ENOENT) {
+			logger.trace(`Harper config file not found at ${configFilePath}. 
+				This can occur during early stages of install where the config file has not yet been created`);
+			return;
+		} else {
+			logger.error(err);
+			throw handleHDBError(
+				new Error(),
+				`Error reading Harper config file at ${configFilePath}`,
+				HTTP_STATUS_CODES.INTERNAL_SERVER_ERROR
+			);
+		}
+	}
+
+	if (configDoc.errors?.length > 0) {
+		throw new ServerError(
+			`Error parsing ${configFilePath}: YAMLParseError ${formatConfigParseErrorDetails(configDoc.errors[0])}`
+		);
+	}
+
+	const installing = process.argv[2]?.toLowerCase() === hdbTerms.SERVICE_ACTIONS_ENUM.INSTALL;
+	checkForUpdatedConfig(configDoc, installing || !commit ? undefined : configFilePath);
+
+	if (commit) {
 		// Config-shaping env vars delivered via component .env files (loadEnv) cannot take effect —
 		// warn loudly instead of silently no-opping (#1513; components must not shape instance config)
 		try {
@@ -1015,14 +1014,32 @@ export function initConfig(force = false) {
 		} catch (error) {
 			logger.warn(`Could not scan component .env files for config vars: ${error.message}`);
 		}
+	}
 
-		// Apply HARPER_DEFAULT_CONFIG, HARPER_CONFIG and HARPER_SET_CONFIG environment variables
-		applyRuntimeEnvVarConfig(configDoc, installing ? null : configFilePath, {
-			deferStateCommit: installing,
-		});
+	// Apply HARPER_DEFAULT_CONFIG, HARPER_CONFIG and HARPER_SET_CONFIG environment variables
+	applyRuntimeEnvVarConfig(configDoc, installing || !commit ? null : configFilePath, {
+		deferStateCommit: installing || !commit,
+	});
 
-		// Validates config doc and if required sets default values for some parameters.
-		validateConfig(configDoc);
+	// Validates config doc and if required sets default values for some parameters.
+	validateConfig(configDoc);
+	return configDoc;
+}
+
+/** Throws what the next start would throw on the root config, leaving this process's config and the file as they are. */
+export function assertBootConfigLoads() {
+	if (!loadBootConfigDoc(false)) throw new ServerError(`Cannot read the root config at ${getConfigFilePath()}`);
+}
+
+/**
+ * If in memory config obj is undefined or init is being forced,
+ * read and parses the Harper config file and add to config object.
+ * @param force
+ */
+export function initConfig(force = false) {
+	if (flatConfigObj === undefined || force) {
+		const configDoc = loadBootConfigDoc(true);
+		if (!configDoc) return;
 		const parsedConfig = configDoc.toJSON();
 		(server as any).config = parsedConfig;
 		flatConfigObj = setActiveConfig(parsedConfig);
@@ -1164,7 +1181,7 @@ function validateConfig(configDoc, skipFsValidation = false) {
 	}
 
 	const validation = configValidator(configJson, skipFsValidation);
-	const error = validation.error ?? effectiveHttpConfigValidator(flattenConfig(configDoc.toJSON())).error;
+	const error = validation.error ?? effectiveConfigValidator(flattenConfig(configDoc.toJSON())).error;
 	if (error) {
 		throw handleHDBError(
 			new Error(),
@@ -1791,6 +1808,8 @@ export async function setConfiguration(setConfigJson) {
 		if (pinnedBy && pinnedBy !== 'HARPER_DEFAULT_CONFIG')
 			throw new ClientError(`Cannot set models: ${pinnedBy} defines models. Change that variable first.`, 409);
 	}
+	// Validation then checks storage.rocks.compression against this build's codecs, not every name rocksdb-js defines.
+	await import('../utility/rocksCompressionSupport.ts');
 	try {
 		// Imported lazily: the publication lock's module loads this one.
 		const { withRootConfigPublicationLock } = await import('../components/rootConfigPublication.ts');

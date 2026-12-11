@@ -89,7 +89,7 @@ export function generateSerialNumber() {
 
 onMessageFromWorkers(async (message) => {
 	if (message.type === hdbTerms.ITC_EVENT_TYPES.RESTART) {
-		envManager.initSync(true);
+		if (!envManager.reloadOrKeepSync()) return;
 		// This will also call loadCertificates
 		await reviewSelfSignedCert();
 	}

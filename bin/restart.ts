@@ -11,11 +11,14 @@ import {
 	decodeRestartScope,
 	getRunningIsolatedApplications,
 	onMessageByType,
+	requestFromMainThread,
+	answerMainThreadRequests,
 	shutdownWorkersNow,
 } from '../server/threads/manageThreads.ts';
-import { ClientError, handleHDBError, hdbErrors } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError, handleHDBError, hdbErrors } from '../utility/errors/hdbError.ts';
 const { HTTP_STATUS_CODES } = hdbErrors;
 import * as envMgr from '../utility/environment/environmentManager.ts';
+import { assertBootConfigLoads } from '../config/configUtils.ts';
 import * as path from 'node:path';
 import { rmSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -37,15 +40,20 @@ const INVALID_SERVICE_ERR = 'Invalid service';
 // setTimeout fires at once past a signed 32-bit delay
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const ISOLATED_TOPOLOGY_REQUEST_TIMEOUT_MS = 5000;
+const CONFIG_CHECK_TIMEOUT_MS = 30_000;
 
 let calledFromCli;
 
-export { restart, restartService, activateDeploymentOnPeers, restartEachPeer };
+export { restart, restartService, activateDeploymentOnPeers, restartEachPeer, assertRestartConfigLoads };
 
 // Add ITC event listener to main thread which will be called from child that receives restart request.
 if (isMainThread) {
+	answerMainThreadRequests(hdbTerms.ITC_EVENT_TYPES.RESTART_CONFIG_CHECK, assertRestartConfigLoads);
 	onMessageByType(hdbTerms.ITC_EVENT_TYPES.RESTART, async (message, port) => {
+		let refusal: string | undefined;
 		try {
+			// a deploy's or drop's restart message keeps its own policy: it goes ahead on main's copy of the config
+			if (message.checkConfig) await assertRestartConfigLoads();
 			// `scope` stays in its wire form ('' pool, a name, absent = all) until restartService decodes it once
 			if (message.workerType)
 				await restartService({
@@ -53,11 +61,50 @@ if (isMainThread) {
 					scope: message.scope,
 					scopeFallback: message.scopeFallback,
 				});
-			else restart({ operation: 'restart', drain: message.drain === true });
+			else await restart({ operation: 'restart', drain: message.drain === true });
+		} catch (error) {
+			refusal = error?.message ?? String(error);
+			hdbLogger.error(refusal);
 		} finally {
-			port.postMessage({ type: 'restart-complete' });
+			port.postMessage({ type: 'restart-complete', refusal });
 		}
 	});
+}
+
+/**
+ * Refuses a restart whose replacement could not load the root config, which may have been edited since this process
+ * validated it. Main decides: only it tells an operator's edit from an env default it applied, so a worker's own
+ * reading of the same file can differ.
+ */
+async function assertRestartConfigLoads() {
+	if (!isMainThread) {
+		try {
+			await requestFromMainThread(hdbTerms.ITC_EVENT_TYPES.RESTART_CONFIG_CHECK, {}, CONFIG_CHECK_TIMEOUT_MS);
+		} catch (error) {
+			throw error.statusCode === HTTP_STATUS_CODES.BAD_REQUEST
+				? new ClientError(error.message)
+				: new ServerError(error.message, error.statusCode);
+		}
+		return;
+	}
+	let reason: string;
+	let statusCode: number;
+	try {
+		// the codec check then covers this build's codecs, not every name rocksdb-js defines
+		await import('../utility/rocksCompressionSupport.ts');
+		assertBootConfigLoads();
+		return;
+	} catch (error) {
+		// the validator throws a bare string for a config with no rootPath
+		if (typeof error === 'string') [reason, statusCode] = [error, HTTP_STATUS_CODES.BAD_REQUEST];
+		else if (error?.statusCode) [reason, statusCode] = [error.http_resp_msg ?? error.message, error.statusCode];
+		else {
+			hdbLogger.error('Could not check the root config before restarting', error);
+			reason = 'see the log';
+		}
+	}
+	const message = `${PRODUCT_NAME} was not restarted because its configuration cannot be loaded: ${reason}`;
+	throw statusCode === HTTP_STATUS_CODES.BAD_REQUEST ? new ClientError(message) : new ServerError(message, statusCode);
 }
 
 /**
@@ -76,6 +123,8 @@ async function restart(req: any) {
 	}
 
 	if (calledFromCli) return restartFromCli();
+
+	await assertRestartConfigLoads();
 
 	if (isMainThread) {
 		hdbLogger.notify(RESTART_RESPONSE);
@@ -139,6 +188,7 @@ async function restart(req: any) {
 		parentPort.postMessage({
 			type: hdbTerms.ITC_EVENT_TYPES.RESTART,
 			drain: req.drain === true,
+			checkConfig: true,
 		});
 	}
 
@@ -427,7 +477,7 @@ async function restartService(req: any) {
 		}
 	}
 	if (typeof requestedScope === 'string' && requestedScope !== '*' && req.scopeFallback === undefined) {
-		envMgr.initSync(true);
+		envMgr.reloadSync();
 		const { isIsolatedApplication } = await import('../server/threads/isolatedApplications.ts');
 		const configured = isIsolatedApplication(requestedScope);
 		const runningApplications = configured
@@ -467,15 +517,18 @@ async function restartService(req: any) {
 			workerType: service,
 			scope: req.scope, // wire form, forwarded as received
 			scopeFallback: req.scopeFallback,
+			checkConfig: true,
 		});
 		parentPort.ref(); // don't let the parent thread exit until we're done
-		await new Promise<void>((resolve) => {
-			parentPort.on('message', (msg) => {
-				if (msg.type === 'restart-complete') {
-					resolve();
-					parentPort.unref();
-				}
-			});
+		await new Promise<void>((resolve, reject) => {
+			const onMessage = (msg) => {
+				if (msg.type !== 'restart-complete') return;
+				parentPort.off('message', onMessage);
+				parentPort.unref();
+				if (msg.refusal) reject(new Error(msg.refusal));
+				else resolve();
+			};
+			parentPort.on('message', onMessage);
 		});
 		if (req.replicated) {
 			const thisNode = getThisNodeName();

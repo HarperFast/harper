@@ -8,7 +8,8 @@ function runReplicatedRestart(workerData) {
 	return new Promise((resolve, reject) => {
 		const worker = new Worker(join(__dirname, 'fixtures', 'replicatedRestartHarness.cjs'), { workerData });
 		worker.on('message', (message) => {
-			if (message.type === 'restart') worker.postMessage({ type: 'restart-complete' });
+			if (message.type === 'restart')
+				worker.postMessage({ type: 'restart-complete', refusal: message.checkConfig && workerData.mainRefusal });
 			else {
 				resolve(message);
 				worker.terminate();
@@ -35,6 +36,15 @@ describe('a replicated restart_service job', function () {
 			{ node: 'peer-a', message: 'restarted peer-a' },
 			{ node: 'peer-b', error: 'Error: connect ECONNREFUSED 10.0.0.2:9933' },
 		]);
+	});
+
+	it('fails, restarting no peer, when the main thread refuses the restart for its config', async () => {
+		const outcome = await runReplicatedRestart({
+			mainRefusal: 'Harper was not restarted: storage.reclamation.interval',
+		});
+		assert.strictEqual(outcome.completed, undefined);
+		assert.strictEqual(outcome.failed.message, 'Harper was not restarted: storage.reclamation.interval');
+		assert.strictEqual(outcome.failed.result, undefined, 'no peer was asked to restart');
 	});
 
 	it('completes once a peer that refused for back-pressure restarts on retry', async () => {
