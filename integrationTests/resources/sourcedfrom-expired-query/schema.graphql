@@ -1,4 +1,5 @@
 type ExpiringCache @table @export {
 	id: ID @primaryKey
 	name: String @indexed
+	fetch: Int
 }
