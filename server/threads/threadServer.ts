@@ -14,6 +14,7 @@ export const whenComponentsLoaded: any = new Promise<any>((resolve) => {
 });
 
 import harperLogger from '../../utility/logging/harper_logger.ts';
+import { recordTlsRefusal } from '../mqttMetrics.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import * as terms from '../../utility/hdbTerms.ts';
 import { server, STOP_ACCEPTING } from '../Server.ts';
@@ -940,6 +941,8 @@ function onSocket(listener?: any, options?: any) {
 		);
 		socketServer = secureSocketServer;
 		created.push(secureSocketServer);
+		// a handshake that fails never reaches the listener, so it is counted here
+		if (options.usageType === 'mqtt') secureSocketServer.on('tlsClientError', recordTlsRefusal);
 		secureSocketServer.appliedCiphers = effectiveCiphers ?? null;
 		secureSocketServer.verifiesClientCerts = Boolean(options.mtls);
 		secureSocketServer.mtlsRequired = Boolean(options.mtls?.required);
