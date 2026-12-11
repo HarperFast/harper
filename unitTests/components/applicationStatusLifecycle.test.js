@@ -455,6 +455,51 @@ describe('application status across directory scans', function () {
 		assert.equal(registry.getStatus('status-gate.eu')?.message, refusal.message);
 	});
 
+	it("releases a retried application's parked keys when another load rejects the scan", async () => {
+		const shop = await application('status-reject', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-reject.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-reject.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		const runHdbApp = process.env.RUN_HDB_APP;
+		process.env.RUN_HDB_APP = path.join(os.tmpdir(), 'harper-status-missing-app');
+		try {
+			await assert.rejects(
+				componentLoader.loadComponentDirectories(
+					new Map(),
+					{ isWorker: false, set() {} },
+					new WeakMap(),
+					undefined,
+					new Map([['status-reject', new Error('release of status-reject was rejected')]])
+				)
+			);
+		} finally {
+			if (runHdbApp === undefined) delete process.env.RUN_HDB_APP;
+			else process.env.RUN_HDB_APP = runHdbApp;
+		}
+
+		assert.notEqual(statusOf('status-reject.eu'), STATUS.ERROR, "the refused application's failure is released");
+	});
+
+	it('does not load a released application whose directory went away during the scan', async () => {
+		const shop = await application('status-gone', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		const shopEu = await application('status-gone.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-gone.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		plugin('statusRemovesProbe', {
+			startOnMainThread() {
+				require('node:fs').rmSync(shopEu, { recursive: true, force: true });
+			},
+		});
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusRemovesProbe: {}\n');
+		await scan();
+
+		assert.equal(registry.getStatus('status-gone.eu'), undefined);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();

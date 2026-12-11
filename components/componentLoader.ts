@@ -127,9 +127,8 @@ function flattenLoadFailure(key: string, error: unknown): BootLoadFailure {
 	return { key, name: 'Error', message: String(error) };
 }
 
-// Every status the loader wrote, by owning application and revision (every status write replaces `lastChecked`).
+// Revisions are `lastChecked`, which every status write replaces.
 const loaderReports = new Map<string, Map<string, Date>>();
-// Applications to load again on the next scan: one that failed, or one whose status another application's load wrote over.
 const applicationsToReload = new Set<string>();
 
 function recordLoaderReport(application: string | undefined, componentStatusName: string): void {
@@ -139,10 +138,8 @@ function recordLoaderReport(application: string | undefined, componentStatusName
 	reports.set(componentStatusName, statusForComponent(componentStatusName).get()!.lastChecked);
 }
 
-// A load writes where nothing has reported, over its own application's reports, and over load outcomes no other
-// application's load owns; never over what a component reported (`statusForComponent`, logs, health checks), nor over
-// another application's report under a key both can name (`shop.eu` is also `shop`'s nested package `eu`). A root
-// plugin's load (no application) is exempt from all of this and writes unconditionally.
+// Not over what a component reported itself, nor over another application's report under a key both can name
+// (`shop.eu` is also `shop`'s nested package `eu`).
 function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
 	if (!current || application === undefined) return true;
@@ -184,10 +181,8 @@ function recordLoadFailure(
 	if (application !== undefined) applicationsToReload.add(application);
 }
 
-// Keys a retried application had written over another application's status, kept until its reload shows whether it still
-// writes them: one it no longer writes is released then, so a parent that keeps failing does not reload the other each scan.
+// Released only after the retried application's reload, so a parent that keeps failing does not reload the other each scan.
 const coveredByRetry = new Map<string, Map<string, { owner: string; recorded: Date }>>();
-// Applications whose status was released from under another application during this scan, loaded again once it settles.
 const coveredToReload = new Set<string>();
 
 function clearLoaderReports(appName: string, retrying = false): void {
@@ -198,7 +193,6 @@ function clearLoaderReports(appName: string, retrying = false): void {
 	const covered = new Map<string, { owner: string; recorded: Date }>();
 	for (const [key, recorded] of reports ?? []) {
 		if (statusForComponent(key).get()?.lastChecked !== recorded) continue;
-		// `shop`'s nested `eu` can write over the application `shop.eu`, whose cached load will not write it again
 		const owner = otherApplications
 			.filter((other) => key === other || key.startsWith(other + '.'))
 			.sort((a, b) => b.length - a.length)[0];
@@ -227,7 +221,6 @@ function releaseCoveredKey(key: string, owner: string): void {
 	}
 }
 
-/** After a retried application's reload: release what it covered before and did not write again. */
 function settleCovered(appName: string): void {
 	const covered = coveredByRetry.get(appName);
 	coveredByRetry.delete(appName);
@@ -236,7 +229,6 @@ function settleCovered(appName: string): void {
 	}
 }
 
-// Application names can contain dots, so `shop.eu` is an application of its own, not part of `shop`.
 function applicationsExtending(appName: string): string[] {
 	const applications = new Set([...applicationsInLastScan, ...Object.keys(getConfigObj() ?? {})]);
 	return [...applications].filter((other) => other.startsWith(appName + '.'));
@@ -711,17 +703,23 @@ export async function loadComponentDirectories(
 			);
 		}
 	}
-	await Promise.all(cfsLoaded);
-	// a retried application that did not reach its load this scan (placement, mount, refusal, a throw) releases what it
-	// had parked; one still loading keeps it for that load
-	for (const appName of [...coveredByRetry.keys()]) if (!loadInFlight(appName)) settleCovered(appName);
-	// an application released from under another during the scan, after its own turn in the scan had passed, and only
-	// one the scan would load: not refused, not awaiting or failing recovery
+	try {
+		await Promise.all(cfsLoaded);
+	} finally {
+		// even when a load rejected the scan: a retry that never reached its load must not leave its parked keys
+		for (const appName of [...coveredByRetry.keys()]) if (!loadInFlight(appName)) settleCovered(appName);
+	}
+	// the listing predates the awaited loads, so an application may have gone meanwhile
 	const directoryApplications = new Set(applicationEntries.map((entry) => entry.name));
 	const released = [...coveredToReload].filter(
-		(appName) => directoryApplications.has(appName) && !failClosed?.has(appName) && !failedRecoveries.has(appName)
+		(appName) =>
+			directoryApplications.has(appName) &&
+			!failClosed?.has(appName) &&
+			!failedRecoveries.has(appName) &&
+			existsSync(join(getComponentsRoot(), appName))
 	);
-	coveredToReload.clear();
+	// an overlapping scan may hold entries this one's gates leave out
+	for (const appName of released) coveredToReload.delete(appName);
 	await Promise.all(released.map((appName) => loadApplication(appName)));
 	watchesSetup = true;
 }
