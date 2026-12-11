@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796973217264,
+  "lastUpdate": 1796977403784,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -41938,6 +41938,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 3807.37,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Chris Barber",
+            "username": "cb1kenobi",
+            "email": "chris@harperdb.io"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "8c4bdcad9ec9017ad925f06f235ffab921a39a7a",
+          "message": "Restore a backup archive pulled from a URL, S3 or Azure Blob Storage (#5373)\n\n* Add httpsGet and the acquisition scope for pulling a backup archive\n\n`utility/httpsGet.ts` is the one HTTPS client the archive sources share. It\nchecks every address against the IANA special-purpose registries before\nconnecting (private ranges only when allowed), pins the connection to the\nadmitted address with SNI and Host set to the name, sends the path and query\nexactly as written, follows https-only redirects only when asked, and never\ncarries headers across one. `redactUrl` keeps a URL's origin and a short hash.\n\n`AcquisitionScope` owns an acquisition's deadline, idle timer and sockets, and\n`settle()` tears them down before staging is removed.\n\nPart of #2639.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Pull a restore archive from a URL, S3 or Azure Blob Storage\n\n`restore_backup_archive` takes a `source` naming where to fetch a\n`get_backup` archive. The request is validated and admitted on the main\nthread, queued as a `restore_backup` job built from an allowlist of fields\n(the source is recorded only as a redacted `archive_source`), and the source\nwith its credentials is handed to that one job worker's spawn data. The job\nstreams the archive into the existing staging path, so everything past the\nbyte stream is #4442's code.\n\n- Adapters (`dataLayer/archiveSources/`): `url` (follows redirects), `s3`\n  (the optional `@aws-sdk/client-s3`, with a request handler that sends\n  through `httpsGet`, an explicit endpoint and one attempt) and `azure`\n  (Shared Key signed with `node:crypto`, or a SAS).\n- A pull asked of a worker thread is forwarded to main; a forwarded\n  `ClientError` keeps its class and status.\n- A job worker holding a credential is not replaced by a rolling restart.\n- A failure reports the source's description and an HTTP status or a fixed\n  code, never a remote message.\n- `storage.restorePull.{allowPrivateNetworks,timeout,idleTimeout}`.\n- `source` is redacted from the operations log.\n\nPart of #2639.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Pull a restore archive from the CLI with `restore_backup source=`\n\n`harper restore_backup database=<db> source=<uri>` sends\n`restore_backup_archive` with the source object the URI stands for:\n`https://…` (a URL, or an Azure blob with `HARPER_SOURCE_ACCOUNT_KEY` set),\n`s3://bucket/key` with `region=` and the `HARPER_SOURCE_*` key variables, or\n`azure://account/container/blob`. Keys come from the environment so they stay\nout of shell history.\n\n`source=` with `file`, `cancel` or `resume` is refused before anything is\nsent, and with Harper stopped it is refused rather than falling through to a\nmanaged restore. The redacted request keeps only a source URL's origin and\nmasks the new secret fields.\n\nPart of #2639.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Read an Azure blob URL with a SAS in the environment as an azure source\n\n`source=https://<account>.blob.core.windows.net/...` became an azure source\nonly with `HARPER_SOURCE_ACCOUNT_KEY`; with `HARPER_SOURCE_SAS` alone it went\nout as a url source with no credential. Both set now reach the server as both,\nwhich refuses the pair instead of picking one.\n\nPart of #2639.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Test pulling a restore archive end to end, and on the Windows gate\n\n`integrationTests/database/restore-pull-sources.test.ts` runs each source\nagainst a built server and an HTTPS double that checks each request's\nsignature, routed through a `threads.preloadRequire` module: the pending job\nrow holds only the redacted source, a worker-originated pull runs on main,\nthe CLI pulls from S3 with keys from the environment, a store's refusal fails\nthe job alone, and no secret reaches the log at trace level. Skipped under\nBun (no worker preloads) and on Windows, like the upload suite.\n\nThe worker fixtures move to `.cjs` so `test:unit:server`'s `*.js` glob does\nnot load them as suites, and `unitTests/dataLayer/archiveSources/` joins the\nWindows gate's scope.\n\nPart of #2639.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Document pulling a restore archive from a URL, S3 or Azure\n\n- `docs/reference/backups/operations.md`: the `source` forms and fields,\n  the CLI forms and their environment variables, what is and is not kept,\n  the address policy, the timeouts, the errors and the AWS SDK requirement.\n- `docs/reference/configuration/options.md`: `storage.restorePull.*`.\n- A 5.5 release-note fragment.\n- `dependencies.md`: the restore pull's use of `@aws-sdk/client-s3`, its\n  structural request handler, `maxAttempts: 1`, and the SDK versions it was\n  verified against (3.0.0 and 3.1184.0).\n- `dataLayer/DESIGN.md`: the invariant that a source's credentials never\n  reach a durable record, and the symbols that hold it.\n\nPart of #2639.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Look up DNS through the module object so type-stripped tests see a patched lookup\n\nA bound `lookup` import is fixed at load under type stripping, so the\nrebinding test's patched resolver was never called there. The startup\ndependency positive control is skipped under type stripping, where ES modules\nnever reach `require.cache` and the detection cannot see them.\n\nPart of #2639.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Keep a pull source out of the MCP audit log\n\nrestore_backup_archive and restore_backup are MCP tools, and the audit\nentry masks only keys matching the credential pattern, so source.url (a\nsigned URL) and source.sas were logged verbatim. Redact the whole source\nfor both tools, as the operations log already does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Address review findings on pulling a restore archive\n\n- Refuse a request that sends both payload and source with a 400, before\n  a worker would forward it (a Readable cannot be cloned to main).\n- Fail the feed at once for a source that errored or closed before it\n  was handed over, and settle the scope over an already-closed resource.\n- Re-arm one idle timer per chunk with refresh() instead of a new timer.\n- Encode the Azure container in the signed path, and decode it (and\n  refuse a malformed escape) in the CLI's https form.\n- Never echo a credentials field name that is not a plain identifier.\n- Drop exports with no importer and comments that restate the code; say\n  in the docs that archive content is reported as for an upload.\n- Add resetPreloadModules so preloadSafeMode does not inherit preload\n  modules cached by an earlier spawn in the same process.\n- Bound test waits on stream close and guard teardown against a failed\n  setup.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Fill the pull-source doc gaps and stop calling a pulled archive an upload\n\n- The CLI's azure:// form takes endpoint_suffix=, so an Azure cloud other\n  than core.windows.net no longer needs the blob-URL form; a blob URL with\n  endpoint_suffix= is refused, since it names its own.\n- source=s3:// and source=azure:// without their HARPER_SOURCE_* variables\n  are refused before anything is sent, naming the variables to set.\n- The space, whole-archive and one-at-a-time refusals say \"archive\", not\n  \"upload\", since a pulled archive reaches them too.\n- The missing-AWS-SDK 501 names the missing package instead of \"S3\n  export/import\".\n- Docs: the \" at <endpoint>\" description suffix, endpoint_suffix= on the\n  CLI, and the credential refusals.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Address the closing review's minor findings on pulling a restore archive\n\n- End the feed at once when the source had already ended before its\n  listeners were attached, instead of idling to IDLE_TIMEOUT.\n- Refuse a SAS holding a character the request path cannot carry, as a\n  400 before queuing, instead of a retryable 503 from the job.\n- Percent-decode the container and blob of an azure:// URI, as the\n  https:// blob form already does.\n- Destroy a supplied payload when a request carrying both a payload and\n  a source is refused.\n- Reuse one rebuilt error class per forwarded name.\n- Narrow the credential guarantee in dataLayer/DESIGN.md and the release\n  note to what operations.md already says: what the archive itself\n  carries is recorded as an upload's is. The design note becomes a\n  subsection of Restore publication, which keeps the root DESIGN.md\n  index within its byte ceiling.\n- Drop two narrating comments.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Close a supplied payload on every restore_backup_archive refusal before dispatch\n\nThe staging_id and archive_source refusals, and the non-super-user 403 in\nrestoreBackupFromSource, left a programmatic caller's stream open; a payload\nwhose destroy is not a function turned the 400 into a 500. One helper now\ndisposes of a stream payload before each of those refusals, and the pull\nhelper refuses a payload before checking the user.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Refuse a non-200 S3 response in the transport, as the url and azure sources do\n\nThe S3 handler passed any 2xx through and handed other bodies to the SDK's\nerror parser, whose classification depends on the SDK version. It now refuses\nanything but 200 through refuseStatus, so a 403 behind an HTML-serving proxy\nis reported as HTTP 403 rather than a retryable transport error. The design\nnote's heading now says what its body says: Harper writes no source\ncredential to a durable record.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Resolve an S3 source's default endpoint from its region's partition, and only resolve the SDK at admission\n\nThe hard-coded `https://s3.<region>.amazonaws.com` sent China and EU sovereign regions to the wrong\npartition, and an explicit endpoint made AWS_USE_DUALSTACK_ENDPOINT in the environment fail every\npull. The SDK's partition rules now choose the default, with configured endpoint URLs, FIPS and\ndual-stack turned off explicitly so nothing ambient applies.\n\nAdmission ran on the main thread and loaded the whole S3 SDK only to report a missing one;\n`assertAwsSdkInstalled` resolves it from the same two roots without loading it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Send an Azure blob URL environment credential only to an Azure cloud's own endpoint\n\nAn https blob URL becomes an azure source, and picks up HARPER_SOURCE_SAS or\nHARPER_SOURCE_ACCOUNT_KEY, only on core.windows.net, core.chinacloudapi.cn or\ncore.usgovcloudapi.net; any other suffix stays a url source. Also corrects the\nhttpsGet test-transport comment and the dataLayer design note on a job that\nloses its worker.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T04:52:24Z",
+          "url": "https://github.com/HarperFast/harper/commit/8c4bdcad9ec9017ad925f06f235ffab921a39a7a"
+        },
+        "date": 1796977398105,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 4981.87,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 18459.36,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 15614.76,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 6012.88,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 5044.8,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 3919.75,
             "unit": "ops/sec"
           }
         ]
