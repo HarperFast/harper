@@ -6,6 +6,7 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 
 import {
+	server,
 	verifyCertificate,
 	credentialRejectionError,
 	type PeerCertificate,
@@ -29,14 +30,27 @@ const rejected: true = tagged.credentialRejection;
 // @ts-expect-error the rejection tag is read-only
 tagged.credentialRejection = true;
 
-declare const request: {
-	deferredCredentialRejection?: DeferredCredentialRejection;
-	authenticationRejectedInPlace?: AuthenticationRejectedInPlace;
-};
-const deferred = request.deferredCredentialRejection;
-const inPlace: { status: number; message: string } | undefined = request.authenticationRejectedInPlace;
-if (deferred) {
-	const strategy: string = deferred.strategy;
-	// @ts-expect-error the deferred record is immutable
-	deferred.status = 403;
-}
+// the shipped Request declaration, as an http listener receives it
+server.http?.((request, next) => {
+	const deferred: DeferredCredentialRejection | undefined = request.deferredCredentialRejection;
+	const inPlace: AuthenticationRejectedInPlace | undefined = request.authenticationRejectedInPlace;
+	// @ts-expect-error authentication owns the record
+	request.deferredCredentialRejection = undefined;
+	if (deferred) {
+		const strategy: string = deferred.strategy;
+		// @ts-expect-error the deferred record is immutable
+		deferred.status = 403;
+	}
+	return next(request);
+});
+
+// the server.socket admission the verifyCertificate JSDoc describes
+const mtls = { required: true, certificateVerification: { crl: { enabled: true } } };
+server.socket?.(
+	(socket) => {
+		if (!('getPeerCertificate' in socket) || !socket.authorized) return socket.destroy();
+		socket.on('error', () => {});
+		verifyCertificate(socket.getPeerCertificate(true), mtls).catch(() => socket.destroy());
+	},
+	{ securePort: 6380, mtls }
+);

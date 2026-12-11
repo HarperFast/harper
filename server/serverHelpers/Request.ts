@@ -52,9 +52,9 @@ export class Request<Body = any> {
 	public newLocation?: string;
 	public isWebSocket?: boolean;
 	public user?: any; // User object can be attached during authentication
-	/** Set by authentication when it deferred a rejected credential to the route owner; never reassignable. */
+	/** Set by authentication when it deferred a rejected credential to the route owner. */
 	declare readonly deferredCredentialRejection?: DeferredCredentialRejection;
-	/** Set by authentication when it answered a 401 in place; never reassignable. */
+	/** Set by authentication when it answered a 401 in place. */
 	declare readonly authenticationRejectedInPlace?: AuthenticationRejectedInPlace;
 	public response: {
 		status?: number;

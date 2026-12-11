@@ -1,17 +1,13 @@
-// `harper` resolves through two independent lists — the package's exports and the object
-// `getHarperExports` builds for a VM compartment — so a value on only one fails at component load, and
-// a second copy of a module carries second copies of its state (#2715).
 const assert = require('node:assert');
 const { join } = require('node:path');
 const { scopedImport } = require('#src/security/jsLoader');
 const harper = require('#src/index');
 const { verifyCertificate } = require('#src/security/certificateVerification/index');
+const { markCredentialRejection, credentialRejectionError } = require('#src/security/credentialRejection');
 
-const PLUGIN_PARITY_EXPORTS = { verifyCertificate };
-// The credential-rejection producers (only security/auth.ts turns a principal-resolution failure into a
-// decision); the settle/assert wrappers, since a plugin reads `request.deferredCredentialRejection` and
-// `request.authenticationRejectedInPlace` itself; and the drain registry, which plugins will reach
-// through a scope-owned API instead (#3317).
+const PLUGIN_PARITY_EXPORTS = { verifyCertificate, markCredentialRejection, credentialRejectionError };
+// The drain registry stays internal until plugins get a scope-owned API (#3317); a plugin reads the
+// rejection records directly rather than through the settle/assert wrappers (harper#2906 review).
 const INTERNAL_ONLY = [
 	'deferCredentialRejection',
 	'markAuthenticationRejectedInPlace',
@@ -30,7 +26,6 @@ const PACKAGE_ONLY = new Set([
 describe("the 'harper' module a plugin imports (#2715)", () => {
 	let compartment;
 	before(async () => {
-		// what `require('harperdb')` resolves to inside a VM compartment: the getHarperExports object
 		compartment = await scopedImport(join(__dirname, 'jsLoader', 'fixtures', 'uses-harperdb.cjs'), {
 			mode: 'vm-current-context',
 			allowedPath: '',
@@ -66,6 +61,9 @@ describe("the 'harper' module a plugin imports (#2715)", () => {
 		for (const name of Object.keys(harper)) {
 			if (name.startsWith('_') || PACKAGE_ONLY.has(name)) continue;
 			assert.ok(name in compartment, `'harper' in a compartment lacks '${name}': add it to getHarperExports`);
+			// a getHarperExports placeholder key holds undefined, which `in` alone would accept
+			if (harper[name] !== undefined)
+				assert.notStrictEqual(compartment[name], undefined, `'harper' in a compartment has '${name}' as undefined`);
 		}
 	});
 

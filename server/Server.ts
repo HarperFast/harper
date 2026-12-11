@@ -1,4 +1,5 @@
 import type { Server as NetServer, Socket } from 'node:net';
+import type { TLSSocket } from 'node:tls';
 import { _assignPackageExport } from '../globals.js';
 import type { Value } from '../resources/analytics/write.ts';
 import type { Resources } from '../resources/Resources.ts';
@@ -67,7 +68,7 @@ export interface BearerValidatorEntry {
  * incoming connections and requests.
  */
 export interface Server {
-	socket?(listener: (socket: Socket) => void, options: ServerOptions): void;
+	socket?(listener: (socket: Socket | TLSSocket) => void, options: ServerOptions): void;
 	http?(listener: HttpListener, options?: HttpOptions): void;
 	request?(listener: HttpListener, options?: HttpOptions): void;
 	ws?(
@@ -140,7 +141,8 @@ interface Node {
 export interface ServerOptions {
 	port?: number;
 	securePort?: number;
-	mtls?: boolean;
+	/** `true`, or an object with `required` and the `certificateVerification` that `verifyCertificate` reads */
+	mtls?: boolean | { required?: boolean; certificateVerification?: boolean | Record<string, any> };
 	usageType?: string;
 	/** Worker type that exclusively binds these ports when its dedicated pool runs (e.g. 'replication') */
 	threadType?: string;

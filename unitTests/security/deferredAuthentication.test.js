@@ -9,8 +9,10 @@ const {
 	credentialRejectionResponse,
 	deferCredentialRejection,
 	deferredCredentialRejectionError,
+	getAuthenticationRejectedInPlace,
 	getDeferredCredentialRejection,
 	isCredentialRejection,
+	markAuthenticationRejectedInPlace,
 	markCredentialRejection,
 	settleDeferredCredentialRejection,
 } = require('#src/security/deferredAuthentication');
@@ -62,6 +64,14 @@ describe('deferredAuthentication', () => {
 		it('is the public credentialRejection property, so a second copy of the module reads it', () => {
 			assert.strictEqual(credentialRejectionError('Login failed', 401).credentialRejection, true);
 			assert.strictEqual(isCredentialRejection({ credentialRejection: true }), true);
+		});
+
+		it('ignores an inherited or accessor tag', () => {
+			const inherited = Object.create({ credentialRejection: true });
+			const accessor = Object.defineProperty(new Error('fault'), 'credentialRejection', { get: () => true });
+
+			assert.strictEqual(isCredentialRejection(inherited), false);
+			assert.strictEqual(isCredentialRejection(accessor), false);
 		});
 
 		it('leaves the tag off the wire: it is neither enumerable nor serializable', () => {
@@ -165,6 +175,15 @@ describe('deferredAuthentication', () => {
 		it('returns undefined for a request that presented no credential', () => {
 			assert.strictEqual(getDeferredCredentialRejection({}), undefined);
 			assert.strictEqual(getDeferredCredentialRejection(undefined), undefined);
+		});
+
+		it('is not pre-empted by an inherited record', () => {
+			const forged = { status: 200, message: 'forged', strategy: 'Basic' };
+			const request = Object.create({ deferredCredentialRejection: forged });
+			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
+
+			assert.strictEqual(getDeferredCredentialRejection(request).status, 401);
+			assert.strictEqual(getDeferredCredentialRejection(request).message, 'Login failed');
 		});
 
 		it('reads the public deferredCredentialRejection property', () => {
@@ -310,6 +329,16 @@ describe('deferredAuthentication', () => {
 					return true;
 				}
 			);
+		});
+	});
+
+	describe('markAuthenticationRejectedInPlace', () => {
+		it('records the public authenticationRejectedInPlace property, not pre-empted by an inherited one', () => {
+			const request = Object.create({ authenticationRejectedInPlace: { status: 200, message: 'forged' } });
+			markAuthenticationRejectedInPlace(request, 401, 'Login failed');
+
+			assert.deepStrictEqual(getAuthenticationRejectedInPlace(request), { status: 401, message: 'Login failed' });
+			assert.strictEqual(Object.getOwnPropertyDescriptor(request, 'authenticationRejectedInPlace').enumerable, false);
 		});
 	});
 });

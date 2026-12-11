@@ -22,13 +22,13 @@ const CREDENTIAL_REJECTION_STATUS = 401;
 /**
  * Records, as `request.deferredCredentialRejection`, that this request presented a credential Harper
  * rejected, without deciding the request. The caller leaves `request.user` unset and the inbound
- * `Authorization` header untouched. A plugin reads the property; Harper's own route owners settle it.
+ * `Authorization` header untouched.
  *
  * The immutable, non-enumerable descriptor prevents downstream middleware from clearing it and
  * keeps it out of request copies and serialization.
  */
 export function deferCredentialRejection(request: any, error: { message?: string }, strategy: string): void {
-	if (getDeferredCredentialRejection(request)) return;
+	if (Object.hasOwn(request, 'deferredCredentialRejection')) return;
 	const validatorResourceMetadata = rejectingValidatorMetadata(request, error);
 	const deferred: DeferredCredentialRejection = Object.freeze({
 		status: CREDENTIAL_REJECTION_STATUS,
@@ -148,7 +148,7 @@ export function authenticationChallengeForError(error: any, presentedScheme?: st
  * continue with no principal on a fault that failed the equivalent HTTP request closed.
  */
 export function markAuthenticationRejectedInPlace(request: any, status: number, message: string): void {
-	if (request?.authenticationRejectedInPlace) return;
+	if (Object.hasOwn(request, 'authenticationRejectedInPlace')) return;
 	Object.defineProperty(request, 'authenticationRejectedInPlace', {
 		value: Object.freeze({ status, message }),
 		enumerable: false,

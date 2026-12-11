@@ -44,10 +44,12 @@ const MAX_WARNED_LEAVES = 10_000;
  * Revocation is checked only for a certificate TLS already accepted: call it once `socket.authorized`
  * is true and `getPeerCertificate(true)` returned a subject, and reject a missing or unauthorized
  * certificate on an mTLS-required listener yourself, before this. `valid: true` with
- * `status: 'disabled'` means no revocation method is configured, not that the client was verified;
- * `valid: false` means refuse the connection. The promise can reject on a certificate that does not
- * parse or a fault in the check, and nothing catches that for a socket listener: catch it, close the
- * socket and attach no protocol handlers, so an undecided connection never serves commands.
+ * `status: 'disabled'` means no revocation method is configured, or that `certificateVerification` failed
+ * validation (logged at error), not that the client was verified; `valid: false` means refuse the
+ * connection. Attach the socket's `error` listener before awaiting, since a slow CRL or OCSP fetch leaves
+ * time for a reset. The promise can reject on a certificate that does not parse or a fault in the check,
+ * and nothing catches that for a socket listener: catch it, close the socket and attach no protocol
+ * handlers, so an undecided connection never serves commands.
  *
  * @param peerCertificate - `socket.getPeerCertificate(true)` from the TLS connection
  * @param mtlsConfig - the listener's `mtls` option (`true`, or the object carrying
@@ -170,7 +172,7 @@ function unresolvedIssuerResult(
 	reason: string
 ): CertificateVerificationResult {
 	const valid = failureMode !== 'fail-closed';
-	const leafKey = peerCertificate.fingerprint256 ?? peerCertificate.subject?.CN ?? '';
+	const leafKey = peerCertificate.fingerprint256 ?? String(peerCertificate.subject?.CN ?? '');
 	if (!warnedUnresolvedLeaves.has(leafKey)) {
 		if (warnedUnresolvedLeaves.size >= MAX_WARNED_LEAVES) warnedUnresolvedLeaves.clear();
 		warnedUnresolvedLeaves.add(leafKey);

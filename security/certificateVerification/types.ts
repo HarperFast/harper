@@ -13,7 +13,8 @@ export type FailureMode = 'fail-open' | 'fail-closed';
 
 export interface PeerCertificate {
 	subject?: {
-		CN?: string;
+		// an array when the certificate repeats the attribute, as Node's DetailedPeerCertificate types it
+		CN?: string | string[];
 		[key: string]: any;
 	};
 	raw?: Buffer;
