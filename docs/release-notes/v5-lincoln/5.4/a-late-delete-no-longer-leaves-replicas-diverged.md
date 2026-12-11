@@ -4,7 +4,7 @@ section: Replication
 
 ### A Delete That Arrives Late No Longer Leaves Replicas Diverged
 
-When one node deleted a record and another node patched or incremented it a moment later, a node that received the patch first ignored the delete. That node kept the record's fields from before the delete, the blob they referenced and their index entries, while the other nodes held only what the patch wrote. From v5.4.4, on a RocksDB table with an audit log, the late delete removes what came before it and keeps the newer patches, so every node ends with the same record.
+When one node deleted a record and another node patched or incremented it a moment later, a node that received the patch first ignored the delete. That node kept the record's fields from before the delete, the blob they referenced and their index entries, while the other nodes held only what the patch wrote. On a RocksDB table with an audit log, the late delete now removes what came before it and keeps the newer patches, so every node ends with the same record.
 
 The delete is still ignored, as before, in these cases:
 
