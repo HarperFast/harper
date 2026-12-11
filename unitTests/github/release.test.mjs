@@ -1057,6 +1057,11 @@ done
 				}
 			});
 
+			it('runs only on the opt-in value that older refs and their re-runs do not check', () => {
+				assert.match(certify.if, /vars\.REDHAT_CERTIFY_ENABLED == 'pull-only'/);
+				assert.doesNotMatch(certify.if, /REDHAT_CERTIFY_ENABLED == 'true'/);
+			});
+
 			it('fails before downloading anything, naming each missing value, with no fallback to the push token', () => {
 				assert.strictEqual(certify.steps[0], guard);
 				assert.strictEqual(runStep(guard, { ...pull, ...push }).status, 0);

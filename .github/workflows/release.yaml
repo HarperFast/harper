@@ -779,14 +779,15 @@ jobs:
 
   # `preflight --submit` forwards docker-config.json, registry credentials included, to Red Hat Connect, so this job
   # holds only a pull-only Docker Hub token (scoped to harperfast/harper-pro-openshift), never the push token the
-  # other jobs use. To enable certification, set the variables REDHAT_CERTIFY_ENABLED=true,
-  # REDHAT_CERTIFICATION_COMPONENT_ID and DOCKERHUB_OPENSHIFT_PULL_USERNAME (an organization access token
-  # authenticates as the organization, not a user) and the secrets REDHAT_PYXIS_KEY and
+  # other jobs use. It runs only when REDHAT_CERTIFY_ENABLED is 'pull-only', not 'true': a run of an older ref or a
+  # re-run of an earlier run still checks 'true' and would send the push token. To enable certification, set the
+  # variables REDHAT_CERTIFY_ENABLED=pull-only, REDHAT_CERTIFICATION_COMPONENT_ID and DOCKERHUB_OPENSHIFT_PULL_USERNAME
+  # (an organization access token authenticates as the organization, not a user) and the secrets REDHAT_PYXIS_KEY and
   # DOCKERHUB_OPENSHIFT_PULL_TOKEN. The job fails without either DOCKERHUB_OPENSHIFT_PULL_* value; nothing falls back.
   certify-openshift:
     name: Certify harperfast/harper-pro-openshift
     needs: [plan, pro-image-tags]
-    if: ${{ !cancelled() && needs.pro-image-tags.result != 'skipped' && needs.plan.outputs.dry-run == 'false' && vars.REDHAT_CERTIFY_ENABLED == 'true' }}
+    if: ${{ !cancelled() && needs.pro-image-tags.result != 'skipped' && needs.plan.outputs.dry-run == 'false' && vars.REDHAT_CERTIFY_ENABLED == 'pull-only' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions: {}
