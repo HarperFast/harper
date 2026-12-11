@@ -70,7 +70,7 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 ## @harperfast/uws (optional dependency)
 
 - Need for usage: The optional HTTP/WebSocket backend (#914), off by default behind HARPER_UWS_UDS (plaintext UDS behind symphony) and HARPER_UWS_HTTP (direct plaintext TCP), and loaded only when one is set. Built in this repository from `native/uws` (below).
-- Size/memory cost: The JavaScript package is about 54 KB unpacked, plus one platform package of 0.3–1.3 MB.
+- Size/memory cost: The JavaScript package is about 54 KB unpacked, plus one platform package: 0.1–0.5 MB to download, 0.3–1.3 MB installed.
 - Security: First-party Apache-2.0 package published from this repository with npm provenance. Harper exact-pins it, and it exact-pins each platform package to its own version.
 - Transitive dependencies: Only its exact-version platform packages, one per supported platform; no JavaScript dependency tree.
 - Overlap: Overlaps `ws` (WebSockets) and the Node/Bun HTTP paths; this is an alternative transport, not an addition.
@@ -79,7 +79,7 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 ## uWebSockets and uSockets (vendored in `native/uws/deps`), node-gyp (devDependency)
 
 - Need for usage: `native/uws` builds `@harperfast/uws`, a Node-API binding over the uWebSockets C++ server. uWebSockets and the uSockets commit it pins are copied in as plain files, only their `src` directories and both licenses; `native/uws/deps/VERSION` names both commits and `native/uws/scripts/updateUWebSockets.sh` reproduces the tree from a release tag. node-gyp 13.1.0, already in the lock through `re2`, builds it.
-- Size/memory cost: ~750 KB of C and C++ source in the repository, none of it in harper's npm package (`build-tools/check-harper-pack.mts` forbids `native/`). Each published platform package is 0.1–0.6 MB.
+- Size/memory cost: ~750 KB of C and C++ source in the repository, none of it in harper's npm package (`build-tools/check-harper-pack.mts` forbids `native/`). Each published platform package is 0.1–0.5 MB to download and 0.3–1.3 MB installed.
 - Security: The same library uWebSockets.js wraps, built without TLS (`LIBUS_NO_SSL`).
 - Binary compilation: Only in CI (`.github/workflows/uws-build.yml`), published as seven `@harperfast/uws-<platform>` packages (macOS arm64 and x64, Linux arm64 and x64 on glibc 2.31+ and on musl, Windows x64; no Windows arm64); nothing compiles on install.
 - Eventual removal: With `@harperfast/uws`.
