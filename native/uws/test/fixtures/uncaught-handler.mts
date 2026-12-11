@@ -1,6 +1,7 @@
 /* oxlint-disable unicorn/no-thenable -- these handlers return thenables on purpose */
 import * as uws from '../../dist/index.js';
 import { connect } from 'node:net';
+import { tryEndBackedUp } from '../helpers.mts';
 
 const big = Buffer.alloc(64 * 1024 * 1024, 'a');
 const reported: string[] = [];
@@ -55,7 +56,7 @@ const app = uws
 		throw new Error('ended');
 	})
 	.get('/writable-throw', (res) => {
-		if (res.tryEnd(big, big.length)[1]) {
+		if (tryEndBackedUp(res, big)[1]) {
 			throw new Error('tryEnd sent the whole body at once');
 		}
 		res.onWritable(() => {

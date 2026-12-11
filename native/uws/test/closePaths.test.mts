@@ -1,4 +1,4 @@
-import { listen, uws, waitFor } from './helpers.mts';
+import { listen, tryEndBackedUp, uws, waitFor } from './helpers.mts';
 import assert from 'node:assert';
 import { connect } from 'node:net';
 import { after, before, describe, it } from 'node:test';
@@ -96,7 +96,7 @@ describe('closing a connection inside its own callback', () => {
 			parked = undefined;
 			seen.parkedAborted = true;
 		});
-		const first = res.tryEnd(big, big.length);
+		const first = tryEndBackedUp(res, big);
 		seen.parkedFirst = first;
 		if (first[1]) {
 			return;
