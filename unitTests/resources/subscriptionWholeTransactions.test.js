@@ -1,0 +1,612 @@
+// `wholeTransactions`: a startTime replay ends with `replayed` once every transaction it began is complete, and a
+// record that cannot be handed over whole ends the subscription instead (harper#5427).
+require('../testUtils');
+const assert = require('assert');
+const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor.js');
+const { table } = require('#src/resources/databases');
+const { transaction } = require('#src/resources/transaction');
+const { raiseAuditFloor } = require('#src/resources/auditStore');
+const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { fenceWholeTransactions } = require('#src/resources/transactionBroadcast');
+const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+
+const AUDIT_FLOOR_KEY = Symbol.for('audit-floor');
+const floorBytes = (value) => new Uint8Array(new Float64Array([value]).buffer);
+
+function stageHeldTransaction(write) {
+	let release;
+	const mayCommit = new Promise((resolve) => (release = resolve));
+	let staged;
+	const isStaged = new Promise((resolve) => (staged = resolve));
+	const context = {};
+	const committed = transaction(context, async () => {
+		await write(context);
+		staged();
+		await mayCommit;
+	});
+	return { isStaged, release, committed };
+}
+
+function applyFromOrigin(T, id, record, nodeId, logKey) {
+	const context = { source: {}, sourceApply: true, timestamp: logKey };
+	return transaction(context, async () => {
+		const resource = await T.getResource(id, context);
+		return resource._writeUpdate(id, record, true, { isNotification: true, nodeId, version: logKey });
+	});
+}
+
+const writeTransaction = (T, ids) =>
+	transaction({}, async (context) => {
+		for (const id of ids) await T.put(id, { name: String(id) }, context);
+	});
+
+function shape(events) {
+	return events.map((event) =>
+		event instanceof Error
+			? `error:${event.statusCode}`
+			: event.type === 'end_txn' || event.type === 'replayed'
+				? event.type
+				: event.id
+	);
+}
+
+// Yields `entry` before the range's own entries on the next pass, as a decode failure or a lost id would.
+function injectEntry(range, entry) {
+	const original = range[Symbol.iterator];
+	let pending = true;
+	range[Symbol.iterator] = function () {
+		const iterator = original.call(range);
+		return {
+			next() {
+				if (!pending) return iterator.next();
+				pending = false;
+				return { done: false, value: entry };
+			},
+		};
+	};
+	return () => delete range[Symbol.iterator];
+}
+
+describe('wholeTransactions subscriptions', () => {
+	let tableSequence = 0;
+	let databaseSequence = 0;
+	const ownDatabase = () => `subWholeTxn${++databaseSequence}`;
+	function freshTable(database = ownDatabase()) {
+		return table({
+			table: `SubWholeTxn${++tableSequence}`,
+			database,
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+			audit: true,
+		});
+	}
+	const opened = [];
+	function subscribe(T, request) {
+		const events = [];
+		const subscribing = T.subscribe({
+			isCollection: true,
+			wholeTransactions: true,
+			...request,
+			listener: (event) => {
+				events.push(event);
+				request.listener?.(event);
+			},
+		});
+		return subscribing.then((subscription) => {
+			opened.push(subscription);
+			return { subscription, events };
+		});
+	}
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+	});
+	afterEach(() => {
+		for (const subscription of opened.splice(0)) subscription.end();
+	});
+
+	it('is refused on LMDB', async function () {
+		const T = freshTable();
+		if (T.auditStore.reusableIterable) return this.skip();
+		await assert.rejects(T.subscribe({ isCollection: true, startTime: 0, wholeTransactions: true }), {
+			statusCode: 409,
+		});
+	});
+
+	describe('on RocksDB', () => {
+		beforeEach(function () {
+			if (!freshTable().auditStore.reusableIterable) this.skip();
+		});
+
+		it('ends a replay with replayed, through its last transaction, taking startTime 0 as a position', async () => {
+			const T = freshTable();
+			await writeTransaction(T, ['a', 'b']);
+			await writeTransaction(T, ['c']);
+			// as a checked resume: a database that began after the epoch has no history from 0
+			await assert.rejects(T.subscribe({ isCollection: true, startTime: 0, wholeTransactions: true }), {
+				statusCode: 410,
+			});
+			T.auditStore.putSync(AUDIT_FLOOR_KEY, floorBytes(0));
+			const { subscription, events } = await subscribe(T, { startTime: 0 });
+			assert.deepEqual(shape(events), ['a', 'b', 'c', 'replayed']);
+			assert.equal(events[3].through, events[2].localTime);
+			assert.equal(subscription.replayedThrough, events[2].localTime);
+			// live transactions follow with their own delimiters
+			await writeTransaction(T, ['d', 'e']);
+			await waitFor(() => events.length === 7);
+			assert.deepEqual(shape(events), ['a', 'b', 'c', 'replayed', 'd', 'e', 'end_txn']);
+			assert.equal(events[4].beginTxn, true);
+		});
+
+		it('sends replayed for an empty replay, through the requested start', async () => {
+			const T = freshTable();
+			const startTime = Date.now();
+			const { events } = await subscribe(T, { startTime });
+			assert.deepEqual(events, [{ type: 'replayed', through: startTime }]);
+		});
+
+		it('passes replayed through an event filter as a control event', async () => {
+			const T = freshTable();
+			const startTime = Date.now() - 1;
+			await writeTransaction(T, ['kept', 'dropped']);
+			const { events } = await subscribe(T, { startTime, eventFilter: (event) => event.id === 'kept' });
+			assert.deepEqual(shape(events), ['kept', 'replayed']);
+		});
+
+		it('delivers a record a later write replaced, as part of its transaction', async () => {
+			const T = freshTable();
+			const startTime = Date.now() - 1;
+			await writeTransaction(T, ['a', 'b']);
+			await T.put('a', { name: 'replaced' });
+			const { events } = await subscribe(T, { startTime });
+			assert.deepEqual(shape(events), ['a', 'b', 'a', 'replayed']);
+			assert.equal(events[0].value.name, 'a');
+			assert.equal(events[2].value.name, 'replaced');
+		});
+
+		it('refuses the requests it cannot serve whole', async () => {
+			const T = freshTable();
+			await T.put('record', { name: 'record' });
+			const refusals = [
+				[{ startTime: 0, isCollection: false, id: 'record' }, 400],
+				[{ startTime: undefined }, 400],
+				[{ startTime: Infinity }, 400],
+				[{ startTime: 0, crossThreads: false }, 400],
+				[{ startTime: 0, previousCount: 2 }, 400],
+				[{ startTime: 0, reportProgress: true }, 400],
+			];
+			for (const [request, statusCode] of refusals) {
+				await assert.rejects(
+					T.subscribe({ isCollection: true, wholeTransactions: true, ...request }),
+					(error) => error.statusCode === statusCode,
+					JSON.stringify(request)
+				);
+			}
+			const prior = setAbortMarkersForTests(false);
+			try {
+				await assert.rejects(T.subscribe({ isCollection: true, startTime: 0, wholeTransactions: true }), {
+					statusCode: 409,
+				});
+			} finally {
+				setAbortMarkersForTests(prior ?? true);
+			}
+		});
+
+		it('refuses a start below the retained history', async () => {
+			const T = freshTable();
+			await T.put('a', { name: 'a' });
+			const first = T.primaryStore.getEntry('a').localTime;
+			await T.put('b', { name: 'b' });
+			raiseAuditFloor(T.auditStore, T.primaryStore.getEntry('b').localTime);
+			await assert.rejects(
+				T.subscribe({ isCollection: true, startTime: first - 1, wholeTransactions: true }),
+				(error) => error.statusCode === 410
+			);
+		});
+
+		it('completes a transaction the replay bound split before replayed: prefix, suffix, end_txn, replayed', async () => {
+			const T = freshTable();
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const startTime = Date.now() - 1;
+			try {
+				// no pass runs while these are set, so the broadcast stands wherever the test leaves it
+				registry.passYielded = registry.notifyScheduled = true;
+				await writeTransaction(T, [0, 1, 2, 3, 4, 5, 6, 7]);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const { subscription, events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), [0, 1, 2, 3], 'replayed came before the split transaction completed');
+				assert.ok(subscription.replayedThrough < events[0].localTime);
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('later', { name: 'later' });
+				await waitFor(() => events.some((event) => event.id === 'later'));
+				await waitFor(() => events.at(-1).type === 'end_txn');
+				assert.deepEqual(shape(events), [0, 1, 2, 3, 4, 5, 6, 7, 'end_txn', 'replayed', 'later', 'end_txn']);
+				for (const event of events.slice(4, 8)) assert.ok(!event.beginTxn, 'the suffix carried beginTxn');
+				assert.equal(events[9].through, subscription.replayedThrough);
+				assert.equal(events[10].beginTxn, true);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('completes a split transaction whose rest is on another table, with no event of its own', async () => {
+			const database = ownDatabase();
+			const T = freshTable(database);
+			const Other = freshTable(database);
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const startTime = Date.now() - 1;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await transaction({}, async (context) => {
+					for (const id of [0, 1]) await T.put(id, { name: 'mine' }, context);
+					for (const id of [2, 3]) await Other.put(id, { name: 'other' }, context);
+				});
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				for (let read = 0; read < 2;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const { events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), [0, 1]);
+				// no write: the hold stands in for a yielded pass, whose continuation a commit notification runs
+				registry.passYielded = registry.notifyScheduled = false;
+				registry.auditStore.rootStore.notify('committed');
+				await waitFor(() => events.length >= 4, { message: () => JSON.stringify(shape(events)) });
+				assert.deepEqual(shape(events), [0, 1, 'end_txn', 'replayed']);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('orders a split transaction after a later transaction from another log: prefix, other, suffix, end_txn, replayed', async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-peer', T.auditStore);
+			const startTime = Date.now() - 1;
+			const late = stageHeldTransaction(async (context) => {
+				for (let i = 0; i < 8; i++) await T.put(i, { name: 'late' }, context);
+			});
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			try {
+				await late.isStaged;
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				late.release();
+				await late.committed;
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const { events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), [0, 1, 2, 3, 'peer']);
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('later', { name: 'later' });
+				await waitFor(() => events.some((event) => event.id === 'later'));
+				await waitFor(() => events.at(-1).type === 'end_txn');
+				assert.deepEqual(shape(events), [0, 1, 2, 3, 'peer', 4, 5, 6, 7, 'end_txn', 'replayed', 'later', 'end_txn']);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+				late.release();
+				await late.committed.catch(() => {});
+			}
+		});
+
+		it('refuses a transaction the bound tore rather than split', async () => {
+			const T = freshTable();
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const range = registry.auditStore.subscriptionLogRange;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				const startTime = Date.now() - 1;
+				await writeTransaction(T, [0, 1, 2, 3]);
+				const broadcast = range[Symbol.iterator]();
+				for (let read = 0; read < 2;) if (broadcast.next().value.tableId === T.tableId) read++;
+				// the rest of the transaction is not where the broadcast reads next
+				range.nextKeyOf = () => undefined;
+				const { subscription, events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), [0, 1, 'error:410']);
+				assert.ok(subscription.closed);
+			} finally {
+				delete range.nextKeyOf;
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('keeps every completion signal after whole transactions while a bulk load commits across the resume', async () => {
+			const T = freshTable();
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const startTime = Date.now() - 1;
+			const ids = [];
+			const write = (prefix, size) => {
+				const batch = [];
+				for (let i = 0; i < size; i++) batch.push(`${prefix}-${i}`);
+				ids.push(...batch);
+				return writeTransaction(T, batch);
+			};
+			// history long enough that the replay yields while the load commits; each load transaction is longer
+			// than a broadcast pass reads before it yields
+			for (let i = 0; i < 6; i++) await write(`before${i}`, 100);
+			const subscribing = subscribe(T, { startTime });
+			const load = [];
+			for (let i = 0; i < 4; i++) load.push(write(`load${i}`, 400));
+			const { events } = await subscribing;
+			await Promise.all(load);
+			await T.put('sentinel', { name: 'sentinel' });
+			ids.push('sentinel');
+			await waitFor(() => events.some((event) => event.id === 'sentinel'), { timeout: 20_000 });
+			// the replay may itself read the sentinel, which then has no end_txn after it
+			await waitFor(() => events.some((event) => event.type === 'replayed') && events.at(-1).id == null, {
+				message: () => JSON.stringify(shape(events).slice(-8)),
+			});
+			assert.ok(!events.some((event) => event instanceof Error), String(events.find((e) => e instanceof Error)));
+			assert.equal(events.filter((event) => event.type === 'replayed').length, 1);
+			const delivered = events.filter((event) => event.id != null).map((event) => event.id);
+			assert.equal(delivered.length, ids.length, 'a record was not delivered exactly once');
+			assert.deepEqual(new Set(delivered), new Set(ids));
+			const perTransaction = new Map();
+			for (const event of events) {
+				if (event.id != null) perTransaction.set(event.localTime, (perTransaction.get(event.localTime) ?? 0) + 1);
+			}
+			const seen = new Map();
+			events.forEach((event, position) => {
+				if (event.id != null) return void seen.set(event.localTime, (seen.get(event.localTime) ?? 0) + 1);
+				for (const [key, count] of seen) {
+					assert.equal(count, perTransaction.get(key), `${event.type} at ${position} followed part of ${key}`);
+				}
+			});
+		});
+
+		describe('failing closed', () => {
+			async function liveSubscribers(T) {
+				const optedOut = [];
+				const out = await T.subscribe({
+					isCollection: true,
+					omitCurrent: true,
+					supportsTransactions: true,
+					listener: (event) => optedOut.push(event),
+				});
+				opened.push(out);
+				const whole = await subscribe(T, { startTime: Date.now() });
+				assert.deepEqual(shape(whole.events), ['replayed']);
+				return { optedOut, whole, registry: whole.subscription.subscriptions.tables.envs };
+			}
+
+			it('ends on a broadcast iterator that throws, refuses new ones until the registry is idle, and leaves others as they were', async () => {
+				const T = freshTable();
+				const { optedOut, whole } = await liveSubscribers(T);
+				const range = T.auditStore.subscriptionLogRange;
+				range[Symbol.iterator] = () => ({
+					next() {
+						throw new Error('injected iterator failure');
+					},
+				});
+				try {
+					await T.put('unread', { name: 'unread' });
+					await waitFor(() => whole.subscription.closed);
+				} finally {
+					delete range[Symbol.iterator];
+				}
+				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
+				await assert.rejects(T.subscribe({ isCollection: true, startTime: Date.now(), wholeTransactions: true }), {
+					statusCode: 503,
+				});
+				await T.put('after', { name: 'after' });
+				await waitFor(() => optedOut.at(-1)?.type === 'end_txn' && optedOut.some((event) => event.id === 'after'));
+				assert.deepEqual(
+					shape(optedOut).filter((id) => id !== 'end_txn'),
+					['unread', 'after']
+				);
+				for (const subscription of opened.splice(0)) subscription.end();
+				const again = await subscribe(T, { startTime: T.primaryStore.getEntry('after').localTime });
+				assert.deepEqual(shape(again.events), ['replayed']);
+			});
+
+			it('ends when the broadcast iterator cannot be created', async () => {
+				const T = freshTable();
+				const { whole } = await liveSubscribers(T);
+				const range = T.auditStore.subscriptionLogRange;
+				range[Symbol.iterator] = () => {
+					throw new Error('injected construction failure');
+				};
+				try {
+					await T.put('unread', { name: 'unread' });
+					await waitFor(() => whole.subscription.closed);
+				} finally {
+					delete range[Symbol.iterator];
+				}
+				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
+			});
+
+			it('ends at the next transaction once a log fails, while an opted-out subscriber still delivers', async () => {
+				const T = freshTable();
+				const { optedOut, whole, registry } = await liveSubscribers(T);
+				const range = T.auditStore.subscriptionLogRange;
+				try {
+					registry.notifyScheduled = true;
+					await writeTransaction(T, ['a1', 'a2']);
+					await writeTransaction(T, ['b1']);
+					range.failedLogs.add('unreadable');
+					registry.notifyScheduled = false;
+					await writeTransaction(T, ['c1']);
+					await waitFor(() => whole.subscription.closed && optedOut.at(-1)?.type === 'end_txn');
+					await assert.rejects(T.subscribe({ isCollection: true, startTime: Date.now(), wholeTransactions: true }), {
+						statusCode: 503,
+					});
+				} finally {
+					range.failedLogs.delete('unreadable');
+					registry.notifyScheduled = false;
+				}
+				assert.deepEqual(shape(whole.events), ['replayed', 'a1', 'a2', 'error:410']);
+				assert.deepEqual(shape(optedOut), ['a1', 'a2', 'b1', 'c1', 'end_txn']);
+			});
+
+			it('ends on an entry that could not be decoded, and on one whose id could not be', async () => {
+				for (const unreadable of [{ type: undefined, tableId: undefined }, { type: 'put' }]) {
+					const T = freshTable();
+					const { optedOut, whole } = await liveSubscribers(T);
+					const key = Date.now() - 1000;
+					const restore = injectEntry(T.auditStore.subscriptionLogRange, {
+						tableId: T.tableId,
+						recordId: undefined,
+						version: key,
+						txnLogKey: key,
+						endTxn: true,
+						...unreadable,
+					});
+					try {
+						await T.put('after', { name: 'after' });
+						await waitFor(() => whole.subscription.closed && optedOut.some((event) => event.id === 'after'));
+					} finally {
+						restore();
+					}
+					assert.deepEqual(shape(whole.events), ['replayed', 'error:410'], JSON.stringify(unreadable));
+				}
+			});
+
+			it('ends every subscription on a shared failure, also when one of them throws on the error', async () => {
+				const T = freshTable();
+				const throwing = await subscribe(T, {
+					startTime: Date.now(),
+					listener: (event) => {
+						if (event instanceof Error) throw new Error('listener failed on the error');
+					},
+				});
+				const { whole } = await liveSubscribers(T);
+				const key = Date.now() - 1000;
+				const restore = injectEntry(T.auditStore.subscriptionLogRange, { version: key, txnLogKey: key, endTxn: true });
+				try {
+					await T.put('after', { name: 'after' });
+					await waitFor(() => throwing.subscription.closed && whole.subscription.closed);
+				} finally {
+					restore();
+				}
+				assert.deepEqual(shape(throwing.events), ['replayed', 'error:410']);
+				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
+			});
+
+			it('ends with a generic error when its listener throws, sending nothing more', async () => {
+				const T = freshTable();
+				const { subscription, events } = await subscribe(T, {
+					startTime: Date.now(),
+					listener: (event) => {
+						if (event.id === 'boom') throw new Error('an internal detail');
+					},
+				});
+				await writeTransaction(T, ['boom', 'next']);
+				await waitFor(() => subscription.closed);
+				await T.put('after', { name: 'after' });
+				assert.deepEqual(shape(events), ['replayed', 'boom', 'error:500']);
+				const failure = events.at(-1);
+				assert.ok(!failure.message.includes('internal detail'));
+				assert.equal(failure.cause.message, 'an internal detail');
+				assert.ok(!Object.keys(failure).includes('cause'));
+			});
+
+			it('ends on a live reload marker', async () => {
+				const T = freshTable();
+				const { whole } = await liveSubscribers(T);
+				// above the subscription's start, which gates a reload as it does a record
+				const key = Date.now() + 60_000;
+				const restore = injectEntry(T.auditStore.subscriptionLogRange, {
+					type: 'reload',
+					tableId: T.tableId,
+					recordId: null,
+					version: key,
+					txnLogKey: key,
+					endTxn: true,
+				});
+				try {
+					await T.put('after', { name: 'after' });
+					await waitFor(() => whole.subscription.closed);
+				} finally {
+					restore();
+				}
+				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
+			});
+		});
+
+		it('delivers a write once to a subscription whose replayed listener subscribes again', async () => {
+			const T = freshTable();
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			let again;
+			try {
+				// committed, but no pass reads it before the registration that follows replayed, so the replay,
+				// bounded by the broadcast, does not either
+				const startTime = Date.now() - 1;
+				registry.passYielded = registry.notifyScheduled = true;
+				await T.put('pending', { name: 'pending' });
+				const { events } = await subscribe(T, {
+					startTime,
+					listener: (event) => {
+						if (event.type !== 'replayed') return;
+						// this registration drains the log, handing the pending write to the subscription being replayed
+						registry.passYielded = false;
+						again ??= T.subscribe({ isCollection: true, omitCurrent: true });
+					},
+				});
+				opened.push(await again);
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('sentinel', { name: 'sentinel' });
+				await waitFor(() => events.some((event) => event.id === 'sentinel'));
+				const ids = shape(events).filter((id) => id !== 'end_txn');
+				assert.deepEqual(ids, ['replayed', 'pending', 'sentinel']);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+	});
+
+	describe('fenceWholeTransactions', () => {
+		function stubbed(nextKey) {
+			const registry = {
+				pendingTxnSubscribers: null,
+				notifyScheduled: true,
+				auditStore: { subscriptionLogRange: { failedLogs: new Set(), nextKeyOf: () => nextKey } },
+			};
+			const subscription = { subscriptions: { tables: { envs: registry } }, txnInProgress: 3 };
+			registry.pendingTxnSubscribers = [subscription];
+			return { registry, subscription };
+		}
+		const replayed = () => {};
+
+		it('hands nothing off with no open transaction, clearing a dropped enrollment', () => {
+			const { registry, subscription } = stubbed(5);
+			assert.equal(fenceWholeTransactions(subscription, [], replayed), false);
+			assert.equal(subscription.txnInProgress, null);
+			assert.deepEqual(registry.pendingTxnSubscribers, []);
+			assert.equal(registry.owedReplays, undefined);
+		});
+
+		it('owes replayed past a split transaction whose rest the broadcast reads next', () => {
+			const { registry, subscription } = stubbed(5);
+			assert.equal(fenceWholeTransactions(subscription, [{ logName: 'a', key: 5 }], replayed), true);
+			assert.equal(subscription.txnInProgress, 5);
+			assert.deepEqual(registry.pendingTxnSubscribers, []);
+			assert.equal(registry.owedReplays.get(subscription).key, 5);
+		});
+
+		it('refuses a torn transaction, two open at different keys, a tie, and a failed range', () => {
+			assert.throws(() => fenceWholeTransactions(stubbed(6).subscription, [{ logName: 'a', key: 5 }], replayed), {
+				statusCode: 410,
+			});
+			const open = (keys) => keys.map((key, i) => ({ logName: `log${i}`, key }));
+			assert.throws(() => fenceWholeTransactions(stubbed(5).subscription, open([5, 7]), replayed), {
+				statusCode: 410,
+			});
+			assert.throws(() => fenceWholeTransactions(stubbed(5).subscription, open([5, 5]), replayed), {
+				statusCode: 503,
+			});
+			const failed = stubbed(5);
+			failed.registry.auditStore.subscriptionLogRange.failedLogs.add('unreadable');
+			assert.throws(() => fenceWholeTransactions(failed.subscription, [], replayed), { statusCode: 410 });
+		});
+	});
+});

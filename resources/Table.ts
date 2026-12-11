@@ -127,6 +127,9 @@ import {
 	certifiedFloors,
 	certifiedThrough,
 	completedReplayThrough,
+	deliveryFailure,
+	failWholeTransactions,
+	fenceWholeTransactions,
 	isDispatching,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
@@ -1060,6 +1063,8 @@ const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
+const INCOMPLETE_TRANSACTION_REFUSAL =
+	'A transaction after this resume position is incomplete in the transaction log; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
 const STRIP_BATCH_SIZE = 100;
 const STRIP_MAX_ATTEMPTS = 20;
@@ -2463,6 +2468,8 @@ type SubscriberState = {
 	/** How far live events held during the replay have outrun what the consumer took, as of `pendingTaken`. */
 	pendingLag: number;
 	pendingTaken: number;
+	/** Ended rather than handed part of a transaction: a reload or a listener failure ends it too. */
+	wholeTransactions: boolean;
 };
 
 type ProgressState = {
@@ -2574,7 +2581,7 @@ function subscriptionEventFilter(
 		}
 	};
 	return (event: any): boolean => {
-		if (event.type === 'end_txn' || event.type === 'reload') return true;
+		if (event.type === 'end_txn' || event.type === 'reload' || event.type === 'replayed') return true;
 		if (event.value != null) freezeRecord(event.value);
 		if (eventFilter && !evaluateFilter(eventFilter, frozenRecordView(event), 'eventFilter')) return false;
 		const hasAuthoritativeRow =
@@ -2584,6 +2591,18 @@ function subscriptionEventFilter(
 		if (!hasAuthoritativeRow) return !rowScoped && Boolean(eventFilter);
 		return evaluateFilter(rowFilter, event.value, 'rowFilter');
 	};
+}
+
+/**
+ * A `wholeTransactions` replay reads each log in order, so an entry of a log whose last entry did not end its
+ * transaction and has another key means that transaction is incomplete. Records this entry's transaction.
+ */
+function incompleteTransactionRefusal(openByLog: Map<string, number>, auditRecord: any): Error | undefined {
+	const open = openByLog.get(auditRecord.logName);
+	if (open !== undefined && open !== auditRecord.txnLogKey)
+		return new ResumeHistoryUnavailableError(INCOMPLETE_TRANSACTION_REFUSAL);
+	if (auditRecord.endTxn) openByLog.delete(auditRecord.logName);
+	else openByLog.set(auditRecord.logName, auditRecord.txnLogKey);
 }
 
 // the log store ends a failed or corrupt log's iteration quietly and records it on the range
@@ -11435,6 +11454,34 @@ export function makeTable(options): TableResourceClass {
 							: new DatabaseGenerationChangedError();
 				if (refusal) throw refusal;
 			}
+			const wholeTransactions = request.wholeTransactions === true;
+			if (wholeTransactions) {
+				if (!isRocksDB) throw new ClientError('wholeTransactions is supported on RocksDB only', 409);
+				// without its marker an aborted batch reads as committed, so a key and endTxn would not identify one commit
+				if (!abortMarkersEnabled())
+					throw new ClientError('wholeTransactions requires transaction log abort markers', 409);
+				if (!(request.isCollection ?? thisId == null))
+					throw new ClientError('wholeTransactions requires a collection subscription');
+				if (typeof request.startTime !== 'number' || !Number.isFinite(request.startTime))
+					throw new ClientError('wholeTransactions requires a finite startTime');
+				if (
+					(request as any).crossThreads === false ||
+					request.previousCount != null ||
+					request.reportProgress ||
+					request.resume !== undefined
+				) {
+					throw new ClientError(
+						'wholeTransactions can not be combined with crossThreads: false, previousCount, reportProgress or resume'
+					);
+				}
+				if (!resuming) {
+					const refusal = resumeRefusal(auditStore, undefined, request.startTime);
+					if (refusal) throw refusal;
+				}
+				request.supportsTransactions = true;
+				// a record a later write replaced belongs to its transaction as much as the others
+				request.includeSuperseded = true;
+			}
 			if (!audit) {
 				// Turning auditing on is a schema write, and a branch's Table classes carry the base's
 				// logical name: without this a subscribe through a branched application would enable
@@ -11469,6 +11516,7 @@ export function makeTable(options): TableResourceClass {
 				replaySent: 0,
 				pendingLag: 0,
 				pendingTaken: 0,
+				wholeTransactions,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -11527,14 +11575,15 @@ export function makeTable(options): TableResourceClass {
 			// Each check compares the floor with the position the replay had reached at the previous check: a
 			// prune raises the floor before it deletes anything below it, so a pass means nothing unread was deleted.
 			let resumeCheckedThrough = request.startTime;
-			const checkResume = resuming
-				? (refusal?: Error): boolean => {
-						refusal ??= portableRefusal
-							? portableRefusal(resumeCheckedThrough)
-							: resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
-						return refusal ? refuseReplay(subscription, tableName, refusal) : true;
-					}
-				: undefined;
+			const checkResume =
+				resuming || wholeTransactions
+					? (refusal?: Error): boolean => {
+							refusal ??= portableRefusal
+								? portableRefusal(resumeCheckedThrough)
+								: resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
+							return refusal ? refuseReplay(subscription, tableName, refusal) : true;
+						}
+					: undefined;
 			// request.reportProgress, not reportingProgress: an LMDB consumer keeps positions it gets no certificate for
 			const replayRefusesReload =
 				checkResume !== undefined ||
@@ -11669,7 +11718,7 @@ export function makeTable(options): TableResourceClass {
 					}
 				} else if (isCollection) {
 					// a collection should retrieve all descendant ids
-					if (startTime || resuming) {
+					if (startTime || resuming || wholeTransactions) {
 						if (count)
 							throw new ClientError('startTime and previousCount can not be combined for a table level subscription');
 						// start time specified, get the audit history for this time range. We drop real-time
@@ -11691,7 +11740,9 @@ export function makeTable(options): TableResourceClass {
 							exclusiveStart: true,
 							snapshot: false, // no need for a snapshot, audits don't change
 							until: liveRange,
+							includeLogName: wholeTransactions,
 						});
+						const openByLog = wholeTransactions ? new Map<string, number>() : undefined;
 						const recordCursor = (key: number) => {
 							// live delivery finishes a transaction the bound split, so a resume must start below it
 							const open = replayRange.openTransactionFloor?.();
@@ -11731,6 +11782,12 @@ export function makeTable(options): TableResourceClass {
 									break;
 								}
 								const auditRecord = next.value;
+								if (openByLog) {
+									// a log fails at the refill after its last good entry, so nothing read since is delivered
+									const refusal =
+										unreadableLogRefusal(replayRange) ?? incompleteTransactionRefusal(openByLog, auditRecord);
+									if (refusal) return void refuseReplay(subscription, tableName, refusal);
+								}
 								if (++recordsSinceYield >= REPLAY_YIELD_INTERVAL) {
 									recordsSinceYield = 0;
 									await rest();
@@ -11800,6 +11857,24 @@ export function makeTable(options): TableResourceClass {
 									}
 								}
 								handledTxnLogKey = auditRecord.txnLogKey;
+							}
+							if (wholeTransactions) {
+								// the fence, in the turn the read reported done: the handoff is complete before any listener runs
+								if (handledTxnLogKey !== undefined) recordCursor(handledTxnLogKey);
+								if (!checkResume!(unreadableLogRefusal(replayRange))) return;
+								const through = subscription.replayedThrough ?? request.startTime;
+								const sendReplayed = () => void send({ type: 'replayed', through });
+								let owed: boolean;
+								try {
+									owed = fenceWholeTransactions(subscription, replayRange.openTransactions(), sendReplayed);
+								} catch (refusal) {
+									return void refuseReplay(subscription, tableName, refusal);
+								}
+								state.dropDuringReplay = false;
+								settleResume?.(isActive());
+								// last, so a listener that subscribes again from it gets later events after it
+								if (!owed) sendReplayed();
+								return;
 							}
 							// the finished cursor reads no more commits, so live ones wait behind the scan
 							if (state.reloadPending) state.pendingRealTimeQueue = [];
@@ -14055,13 +14130,18 @@ export function makeTable(options): TableResourceClass {
 		if (state.dropDuringReplay) return;
 		try {
 			if (isLockControlType(auditRecord.type)) return;
-			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {
-				// back-filled rows have no history, so no later position or certificate can pass the marker
-				if ((state.closesOnGap && !state.resendsReloadInBand) || state.endsAtReload)
-					return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
-				fenceReload(state, txnLogKey);
-				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
-				return scheduleReloadResnapshot(state);
+			if (auditRecord.type === 'reload') {
+				// the back-filled rows have no transactions to deliver
+				if (state.wholeTransactions)
+					return void failWholeTransactions(this, new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
+				if (!state.rawEvents && databaseName !== 'system') {
+					// back-filled rows have no history, so no later position or certificate can pass the marker
+					if ((state.closesOnGap && !state.resendsReloadInBand) || state.endsAtReload)
+						return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
+					fenceReload(state, txnLogKey);
+					if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
+					return scheduleReloadResnapshot(state);
+				}
 			}
 			const event = this.sharesLiveEvents
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
@@ -14095,8 +14175,10 @@ export function makeTable(options): TableResourceClass {
 			}
 		} catch (error) {
 			logger.error?.(error);
-			// a later position or certificate cannot pass an event it failed to deliver
-			if (state.closesOnGap) this.close(error);
+			// a later position or certificate cannot pass an event it failed to deliver, nor a transaction be
+			// delivered without it
+			if (state.wholeTransactions) failWholeTransactions(this, deliveryFailure(error));
+			else if (state.closesOnGap) this.close(error);
 		}
 	}
 	/**
