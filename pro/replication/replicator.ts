@@ -615,14 +615,22 @@ export function isReusableConnection(connection?: NodeReplicationConnection): bo
 	return !!connection && !connection.isFinished && !connection.intentionallyUnsubscribed;
 }
 
+/** Whether this thread holds a link of the database to a node other than `excludedNode`, connected or reconnecting. */
+export function hasRepairLinkForDB(dbName: string, excludedNode?: string): boolean {
+	for (const dbConnections of connections.values()) {
+		const conn = dbConnections.get(dbName);
+		if (isReusableConnection(conn) && conn.nodeName !== excludedNode) return true;
+	}
+	return false;
+}
+
 /**
  * Returns active subscription connections for the given database, for use by the blob repair sweep.
  * Uses subscription connections (not retrieval connections) so that tableSubscriptionToReplicator
  * is valid inside receiveBlobs — retrieval connections created without a subscription would
- * crash with a TypeError at replicationConnection.ts:receiveBlobs. A side effect is that a
- * blob-save failure during repair sets hasBlobGap on the subscription connection; this stalls
- * lastDurableSequenceId advancement until the next reconnect, which is the same recovery path
- * as any normal blob-save failure (#368).
+ * crash with a TypeError at replicationConnection.ts:receiveBlobs. A repair fetch's save failure is
+ * reported to the repair alone (harper#2134): it neither latches hasBlobGap nor touches the durable
+ * watermark of the subscription it borrows.
  */
 export function getRepairConnectionsForDB(dbName: string): NodeReplicationConnection[] {
 	const result: NodeReplicationConnection[] = [];
