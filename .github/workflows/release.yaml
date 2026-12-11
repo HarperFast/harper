@@ -777,7 +777,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Preflight's Docker Hub pull logs in to avoid anonymous rate limits.
+  # `preflight --submit` hands the registry credentials in docker-config.json to Red Hat Connect, so this job
+  # gets a pull-only Docker Hub token scoped to harperfast/harper-pro-openshift and never the push token the
+  # other jobs use. To enable certification, set the repository variables REDHAT_CERTIFY_ENABLED=true,
+  # REDHAT_CERTIFICATION_COMPONENT_ID and DOCKERHUB_OPENSHIFT_PULL_USERNAME (what the token authenticates
+  # as: an organization access token uses the organization name, not a user), and the secrets
+  # REDHAT_PYXIS_KEY and DOCKERHUB_OPENSHIFT_PULL_TOKEN. A missing one fails the job: nothing falls back.
   certify-openshift:
     name: Certify harperfast/harper-pro-openshift
     needs: [plan, pro-image-tags]
@@ -786,6 +791,23 @@ jobs:
     timeout-minutes: 20
     permissions: {}
     steps:
+      - name: Require the pull-only Docker Hub credentials
+        env:
+          DOCKERHUB_OPENSHIFT_PULL_USERNAME: ${{ vars.DOCKERHUB_OPENSHIFT_PULL_USERNAME }}
+          DOCKERHUB_OPENSHIFT_PULL_TOKEN: ${{ secrets.DOCKERHUB_OPENSHIFT_PULL_TOKEN }}
+        run: |
+          missing=false
+          if [[ -z "${DOCKERHUB_OPENSHIFT_PULL_USERNAME}" ]]; then
+            echo '::error::DOCKERHUB_OPENSHIFT_PULL_USERNAME is not set (repository variable): Red Hat certification needs the pull-only Docker Hub credentials'
+            missing=true
+          fi
+          if [[ -z "${DOCKERHUB_OPENSHIFT_PULL_TOKEN}" ]]; then
+            echo '::error::DOCKERHUB_OPENSHIFT_PULL_TOKEN is not set (secret): Red Hat certification needs the pull-only Docker Hub credentials'
+            missing=true
+          fi
+          if [[ "$missing" == true ]]; then
+            exit 1
+          fi
       # Installed directly, pinned and checksum-verified, so this secret-bearing path is deterministic. The
       # runner is amd64; update PREFLIGHT_SHA256 with the version.
       - name: Install OpenShift preflight
@@ -801,13 +823,13 @@ jobs:
           preflight version
       - name: Submit the image to Red Hat Connect
         env:
-          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_OPENSHIFT_PULL_USERNAME: ${{ vars.DOCKERHUB_OPENSHIFT_PULL_USERNAME }}
+          DOCKERHUB_OPENSHIFT_PULL_TOKEN: ${{ secrets.DOCKERHUB_OPENSHIFT_PULL_TOKEN }}
           PYXIS_API_TOKEN: ${{ secrets.REDHAT_PYXIS_KEY }}
           CERTIFICATION_COMPONENT_ID: ${{ vars.REDHAT_CERTIFICATION_COMPONENT_ID }}
           IMAGE: registry.hub.docker.com/harperfast/harper-pro-openshift:${{ needs.plan.outputs.version }}
         run: |
-          auth=$(printf '%s:%s' "${DOCKERHUB_USERNAME}" "${DOCKERHUB_TOKEN}" | base64 -w0)
+          auth=$(printf '%s:%s' "${DOCKERHUB_OPENSHIFT_PULL_USERNAME}" "${DOCKERHUB_OPENSHIFT_PULL_TOKEN}" | base64 -w0)
           jq -n --arg auth "$auth" '{auths: {"https://index.docker.io/v1/": {auth: $auth}, "registry.hub.docker.com": {auth: $auth}}}' > docker-config.json
           echo "preflighting $IMAGE (component ${CERTIFICATION_COMPONENT_ID})"
           preflight check container "$IMAGE" \
