@@ -1449,6 +1449,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			if (admission === REFUSED) return;
 			refuseConnection(connection, reason);
 			admission = REFUSED;
+			// a peer that has already left is sent nothing
+			if (disconnected) return;
 			try {
 				generateAndSendPacket({ cmd: 'connack', ...refusal });
 			} finally {

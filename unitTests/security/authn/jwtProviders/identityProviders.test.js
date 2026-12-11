@@ -747,6 +747,33 @@ describe('identity providers (#5166)', function () {
 				);
 				assert.strictEqual(listener.mqtt.sessions.size, sessionsBefore);
 			});
+
+			it('sends no refusal to a connection that closed while its token was verified', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				clearJwksCache();
+				let releaseKeys;
+				let fetchStarted = false;
+				const keysReleased = new Promise((resolve) => (releaseKeys = resolve));
+				const answer = globalThis.fetch;
+				globalThis.fetch = async (url) => {
+					fetchStarted = true;
+					await keysReleased;
+					return answer(url);
+				};
+				const client = await connect({
+					username: 'acme',
+					password: sign({}, { key: otherKey, kid: 'key-1' }),
+					awaitConnack: false,
+				});
+				await waitFor(() => fetchStarted, { message: 'the key fetch never started' });
+				client.socket.handlers.close();
+				releaseKeys();
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				assert.deepStrictEqual(
+					client.parse().map((packet) => packet.cmd),
+					[]
+				);
+			});
 		});
 
 		it('refuses every operation to a provider principal', async () => {
