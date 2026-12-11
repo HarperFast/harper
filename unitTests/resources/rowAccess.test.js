@@ -320,6 +320,33 @@ describe('@rowAccess (#5166)', () => {
 			);
 		});
 
+		it('sends a scoped collection subscriber no current rows', async () => {
+			const scoped = [];
+			const unscoped = [];
+			const scopedSubscription = await Notes.subscribe(
+				{ isCollection: true, listener: (event) => scoped.push(event) },
+				undefined,
+				{ user: bob }
+			);
+			const unscopedSubscription = await Notes.subscribe(
+				{ isCollection: true, listener: (event) => unscoped.push(event) },
+				undefined,
+				{ user: admin }
+			);
+			try {
+				await waitFor(() => unscoped.some((event) => event.id === 'b1'), { message: 'no current rows for admin' });
+				await Notes.put('c1', { ownerId: 'bob', shared: false, notes: 'after subscribing' });
+				await waitFor(() => scoped.some((event) => event.id === 'c1'), { message: 'no event for c1' });
+				assert.deepStrictEqual(
+					scoped.map((event) => event.id),
+					['c1']
+				);
+			} finally {
+				scopedSubscription.end?.();
+				unscopedSubscription.end?.();
+			}
+		});
+
 		it('delivers only rows in scope to a subscription', async () => {
 			const events = [];
 			const subscription = await Notes.subscribe(

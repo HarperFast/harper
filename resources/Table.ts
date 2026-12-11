@@ -11639,7 +11639,9 @@ export function makeTable(options): TableResourceClass {
 								(event) => (event.localTime ?? event.version) > cursorMaxTime
 							);
 						}
-					} else if (!request.omitCurrent) {
+					} else if (!request.omitCurrent && !inReadScope) {
+						// Not for a @rowAccess-scoped principal (#5166), which reads the current rows with a scoped query and
+						// subscribes from that point, or asks for history by startTime or previousCount.
 						// The latest record-time the cursor saw, tombstones included; only includeSuperseded
 						// subscribers without progress reporting gate on it (audit-log time domain).
 						let cursorMaxTime = 0;
