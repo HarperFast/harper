@@ -780,7 +780,6 @@ export function freezeRecord(value: any): void {
 	if (value !== null && typeof value === 'object' && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer))
 		Object.freeze(value);
 }
-const identityEntry = (entry: Entry) => entry;
 // Returns a read-only VIEW of `record` for application predicate evaluation
 // without mutating the original. Locally-loaded records are already frozen by loadLocalRecord, so
 // this is a no-op there; the source-revalidation path hands back the SAME object its deferred
@@ -10621,8 +10620,27 @@ export function makeTable(options): TableResourceClass {
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
 			let sortLoaded: WeakSet<Entry>;
+			let residentAnswers: WeakSet<Entry>;
+			// loadResidentRecord flags the answers the local read loaded from a resident node
+			const noteResident = (entry: Entry, _id: Id, resident?: boolean) => {
+				if (resident && entry) (residentAnswers ??= new WeakSet()).add(entry);
+				return entry;
+			};
 			// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so the
 			// source is asked once more for it; every other answer is final.
+			const refreshesFromSource = (answer: Entry) => hasSourceGet && !includeExpired && hasExpired(answer);
+			const refreshFromSource = (answer: Entry, id: Id) => {
+				const refreshing = ensureLoadedFromSource(
+					source,
+					id,
+					answer,
+					context,
+					staleResource(resourceClass, context, answer, answer.deref ? answer.deref() : answer.value),
+					undefined,
+					false
+				);
+				return refreshing?.then ? refreshing : answer;
+			};
 			const loadForSelect = (entry: Entry, staleHook?: any) => {
 				const resident = needsResidentLoad(entry, context);
 				// captured before yielding, as loadResidentRecord does
@@ -10638,19 +10656,10 @@ export function makeTable(options): TableResourceClass {
 				);
 				if (!resident || !hasSourceGet || !loading?.then) return loading;
 				return loading.then((loaded: Entry) => {
-					if (selectionStopped || includeExpired || !hasExpired(loaded)) return loaded;
+					if (selectionStopped || !refreshesFromSource(loaded)) return loaded;
 					checkActive?.();
 					if (readTxn?.isDone) return undefined;
-					const refreshing = ensureLoadedFromSource(
-						source,
-						loaded.key ?? entry.key,
-						loaded,
-						context,
-						staleResource(resourceClass, context, loaded, loaded.deref ? loaded.deref() : loaded.value),
-						undefined,
-						false
-					);
-					return refreshing?.then ? refreshing : loaded;
+					return refreshFromSource(loaded, loaded.key ?? entry.key);
 				});
 			};
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
@@ -10669,7 +10678,7 @@ export function makeTable(options): TableResourceClass {
 							context,
 							this?.isSync ? syncLoadOptions : asyncLoadOptions,
 							this?.isSync,
-							identityEntry
+							noteResident
 						);
 						if ((entry as any)?.then) return (entry as any).then(transform.bind(this));
 						record = entry?.value;
@@ -10689,10 +10698,12 @@ export function makeTable(options): TableResourceClass {
 								message: 'This entry has expired',
 							};
 						}
-						const swrResource = staleKept?.has(entry)
-							? KEEP_STALE
-							: staleResource(resourceClass, context, entry, record);
-						const loadingFromSource = loadForSelect(entry, swrResource);
+						const loadingFromSource = residentAnswers?.has(entry)
+							? refreshesFromSource(entry) && refreshFromSource(entry, entry.key)
+							: loadForSelect(
+									entry,
+									staleKept?.has(entry) ? KEEP_STALE : staleResource(resourceClass, context, entry, record)
+								);
 						if (loadingFromSource?.then) {
 							return loadingFromSource.then((loaded: Entry) => sourceAnswered.call(this, loaded));
 						}
@@ -14360,7 +14371,7 @@ export function makeTable(options): TableResourceClass {
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
 		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
-			return withEntry(options.transaction?.isDone ? null : loaded, id);
+			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
 	}
 	function withLocalEntry(entry, id, context, options, withEntry) {
