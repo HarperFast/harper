@@ -6349,6 +6349,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			drainCopyOriginAnchors();
 			const copyNodeId = copyFromNodeId;
 			inCopyMode = false;
+			logger.debug?.(connectionId, `bulk copy finalized from ${remoteNodeName} (db: "${databaseName}")`);
 			copyWasResumed = false;
 			copyResumedWithWidening = false;
 			if (hadCopyOriginAnchors || pendingRouteState.size > 0 || copyPassPendingRestore) {
@@ -9335,9 +9336,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// than leaving the timer to wake the event loop until the commit drain finishes (#453).
 						copyProgressWatchdog?.stop();
 						copyCompleteAt = performance.now();
+						logger.debug?.(connectionId, `bulk copy complete from ${remoteNodeName} (db: "${databaseName}")`);
 						maybeFinishCopy();
 						if (inCopyMode) copyFinalizeWatchdog?.reset();
-						logger.debug?.(connectionId, 'bulk copy complete from', remoteNodeName);
 						break;
 					case CONFIRMATION_MARKER: {
 						if (!Number.isSafeInteger(data) || data <= 0 || projectionCopy) break;
