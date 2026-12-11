@@ -1004,6 +1004,22 @@ For true 64-bit integers — IDs, counters, or timestamps that can exceed 2^53 �
 
 Arrays of a type are expressed with `[Type]` syntax (e.g., `[Float]` for a vector).
 
+### Bytes in JSON and CSV
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+JSON and CSV have no binary type. `export_local` and `export_to_s3` write each binary property of a record, and each binary element of an array property, as `{"$base64": "<base64 text>"}`, and an empty value as `{"$base64": ""}`, so an empty value stays distinct from `null`. In CSV the cell holds that JSON text.
+
+Every write to a `Bytes` attribute (`insert`, `update`, `upsert`, REST, `csv_data_load`, `csv_file_load`, `csv_url_load`, `import_from_s3`) decodes the form, so an export loads back with the same bytes. A write also accepts the forms earlier exports used, `{"type": "Buffer", "data": [65, 66]}` and `{"0": 65, "1": 66}`. A malformed `$base64` string, a byte outside 0–255, or any other object is rejected with a `400`. A CSV load decodes a cell that is one of these forms before it writes any row, so a malformed cell fails the whole load.
+
+A plain string written to a `Bytes` attribute is still stored as its UTF-8 bytes. It is not decoded as base64, even when it is valid base64.
+
+Only declared `Bytes` attributes decode the form on import (a `[Bytes]` attribute decodes each element). A binary value in an `Any` attribute is exported in the same form but loads back as the object. A binary value nested in an object property is exported in an older form, `{"type": "Buffer", "data": [...]}` for a `Buffer` and `{"0": 65, ...}` (`{}` when empty) for another `Uint8Array`. A `Bytes` property of that object decodes these forms when the table is defined in code and the object attribute lists its properties, for example `{ name: 'envelope', type: 'Object', properties: [{ name: 'payload', type: 'Bytes' }] }`. A nested type declared in a GraphQL schema (`type Envelope { payload: Bytes }` used as a field of a `@table` type) does not decode them yet: the nested attribute carries no properties at runtime ([harper#4155](https://github.com/HarperFast/harper/issues/4155)), so the write stores the object as given.
+
+A `Bytes` primary key is not decoded on import, because an object is never accepted as a record id.
+
+A CSV cell that is exactly one of these forms, including `{}` for empty bytes, is decoded in a CSV load, so a cell that held the literal text of one of them is now loaded as the bytes it encodes.
+
 ### Blob Type
 
 <VersionBadge version="v4.5.0" />

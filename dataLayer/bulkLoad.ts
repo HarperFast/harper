@@ -29,7 +29,7 @@ import PermissionResponseObject from '../security/data_objects/PermissionRespons
 import { verifyBulkLoadAttributePerms as _verifyBulkLoadAttributePerms } from '../utility/operation_authorization.ts';
 const verifyBulkLoadAttributePerms = _verifyBulkLoadAttributePerms;
 import { databases } from '../resources/databases.ts';
-import { coerceType } from '../resources/Table.ts';
+import { coerceType, decodeBytesCell } from '../resources/Table.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 
 const CSV_NO_RECORDS_MSG = 'No records parsed from csv file.';
@@ -590,9 +590,13 @@ function createTransformMap(schema, table) {
 	const attributes = (databases[schema][table] as any).attributes;
 	let mapOfTransforms = new Map(); // I don't know if this should be a Map, but this just makes a map of attributes with type coercions that we want
 	for (let attribute of attributes) {
-		if (attribute.type && !attribute.computed && !attribute.relationship)
-			mapOfTransforms.set(attribute.name, (value) => coerceType(value, attribute)); // here is
-		// the transform to use
+		if (attribute.type && !attribute.computed && !attribute.relationship) {
+			const isBytes =
+				attribute.type === 'Bytes' || (attribute.type === 'array' && attribute.elements?.type === 'Bytes');
+			mapOfTransforms.set(attribute.name, (value) =>
+				isBytes ? decodeBytesCell(coerceType(value, attribute), attribute) : coerceType(value, attribute)
+			);
+		}
 	}
 	return mapOfTransforms;
 }

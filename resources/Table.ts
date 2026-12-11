@@ -12242,6 +12242,8 @@ export function makeTable(options): TableResourceClass {
 							case 'Bytes':
 								if (!(value instanceof Uint8Array)) {
 									if (typeof value === 'string') return Buffer.from(value);
+									const decoded = decodeBytesObject(value);
+									if (decoded) return decoded;
 									addError(
 										name,
 										'type',
@@ -18056,6 +18058,89 @@ export function coerceType(value: any, attribute: any, name?: string): any {
 		error.statusCode = 400;
 		throw error;
 	}
+}
+const BASE64_CHARACTERS = /^[A-Za-z0-9+/]*$/;
+/**
+ * The bytes of a JSON form of a Bytes value, or undefined if the value is not one. The forms are what export writes,
+ * `{"$base64": "..."}`, and the two a Buffer or Uint8Array serialized to before that:
+ * `{"type":"Buffer","data":[...]}` and `{"0": 65, "1": 66, ...}`. A string is not decoded here: it is the UTF-8 text of the bytes.
+ */
+function decodeBytesObject(value: any): Buffer | undefined {
+	if (!value || typeof value !== 'object') return;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return;
+	const keys = Object.keys(value);
+	if (keys.length === 1 && keys[0] === '$base64') return decodeBase64(value.$base64);
+	let numbers = value;
+	let length = keys.length;
+	if (length === 2 && value.type === 'Buffer' && Array.isArray(value.data)) {
+		numbers = value.data;
+		length = numbers.length;
+	}
+	// a sparse array is caught at its ends before it can size an allocation
+	if (length > 0 && !(isOwnByte(numbers, 0) && isOwnByte(numbers, length - 1))) return;
+	// n keys that are all 0..n-1; each value is read once, so the bytes are the ones that were checked
+	const bytes = Buffer.allocUnsafe(length);
+	for (let i = 0; i < length; i++) {
+		if (!Object.prototype.propertyIsEnumerable.call(numbers, i)) return;
+		const byte = numbers[i];
+		if (!isByte(byte)) return;
+		bytes[i] = byte;
+	}
+	return bytes;
+}
+function isOwnByte(numbers: any, index: number) {
+	return Object.prototype.propertyIsEnumerable.call(numbers, index) && isByte(numbers[index]);
+}
+/**
+ * The value of a CSV cell for a Bytes attribute: an exported cell (a JSON form of Bytes, or a JSON array of them for an
+ * array of Bytes) is decoded, any other text stays text. A cell that is meant as a form but malformed throws, so the load
+ * fails before it writes a row.
+ */
+export function decodeBytesCell(value: any, attribute: any): any {
+	if (typeof value !== 'string') return value;
+	const text = value.trim();
+	const elementCell = attribute.type === 'array' && attribute.elements?.type === 'Bytes';
+	if (elementCell ? !(text.startsWith('[') && text.endsWith(']')) : !(text.startsWith('{') && text.endsWith('}')))
+		return value;
+	let parsed;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return value;
+	}
+	const decodeForm = (form: any) => {
+		if (form == null && attribute.elements?.nullable === false)
+			throw new ClientError(`Property ${attribute.name} does not allow null elements`);
+		if (form == null) return form;
+		// as a Bytes write stores text, and out of reach of the file loader's JSON autocast
+		if (typeof form === 'string') return Buffer.from(form);
+		const decoded = decodeBytesObject(form);
+		if (!decoded) throw new ClientError(`Invalid Bytes value ${stringify(form)} in attribute ${attribute.name}`);
+		return decoded;
+	};
+	if (elementCell) return Array.isArray(parsed) ? parsed.map(decodeForm) : value;
+	// an object that is none of the forms is ordinary text
+	return isBytesForm(parsed) ? decodeForm(parsed) : value;
+}
+function isBytesForm(value: any) {
+	return (
+		Object.hasOwn(value, '$base64') ||
+		(value.type === 'Buffer' && 'data' in value) ||
+		Object.hasOwn(value, '0') ||
+		Object.keys(value).length === 0
+	);
+}
+// a scan rather than a regex over the groups, which overflows the stack on a multi-megabyte value
+function decodeBase64(text: any): Buffer | undefined {
+	if (typeof text !== 'string') return;
+	const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+	if (padding ? text.length % 4 !== 0 : text.length % 4 === 1) return;
+	if (!BASE64_CHARACTERS.test(padding ? text.slice(0, -padding) : text)) return;
+	return Buffer.from(text, 'base64');
+}
+function isByte(value: any): boolean {
+	return Number.isInteger(value) && value >= 0 && value <= 255;
 }
 // This is a simple function to throw on NaNs that can come out of parseInt, parseFloat, etc.
 function rejectNaN(value: number) {

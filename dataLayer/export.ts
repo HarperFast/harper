@@ -159,6 +159,7 @@ export async function saveToLocal(filePath: string, sourceDataFormat: string, da
 			true
 		);
 	}
+	data = encodeBytes(data, sourceDataFormat === JSON_TEXT);
 
 	if (sourceDataFormat === JSON_TEXT) {
 		// so a failure never leaves a partial file at the path; an existing file keeps its mode, and a symlink
@@ -271,7 +272,7 @@ export async function export_to_s3(exportObject: any) {
 
 	if (exportObject.format === CSV) {
 		s3Name = exportObject.s3.key + '.csv';
-		stream.pipeline(toCsvStream(data, data.getColumns?.()), passThrough, () => {});
+		stream.pipeline(toCsvStream(encodeBytes(data, false), data.getColumns?.()), passThrough, () => {});
 	} else if (exportObject.format === JSON_TEXT) {
 		s3Name = exportObject.s3.key + '.json';
 		// Initialize an empty read stream.
@@ -286,7 +287,8 @@ export async function export_to_s3(exportObject: any) {
 		let dataLength = data.length;
 		let chunk = '';
 		// Loop through the data and build chunks to push to the read stream.
-		for (const [index, record] of data.entries()) {
+		for (const [index, row] of data.entries()) {
+			const record = encodeBytesInRecord(row, true);
 			let stringChunk = index === dataLength - 1 ? JSON.stringify(record) : JSON.stringify(record) + ',';
 			chunk += stringChunk;
 
@@ -318,6 +320,88 @@ export async function export_to_s3(exportObject: any) {
 		params: { Bucket: exportObject.s3.bucket, Key: s3Name, Body: passThrough },
 	});
 	return parallelUpload.done();
+}
+
+// JSON and CSV have no binary type: a Bytes value is exported as {"$base64": "..."}, which Bytes writes decode
+// serialized: scan the JSON a record serializes to (JSON output) rather than its own fields (CSV picks its columns from them)
+function encodeBytes(records: any, serialized: boolean) {
+	if (!records || typeof records !== 'object') return records;
+	const asyncIterator = records[Symbol.asyncIterator];
+	if (!asyncIterator && !records[Symbol.iterator]) return encodeBytesInRecord(records, serialized);
+	const encoded: any = asyncIterator
+		? { [Symbol.asyncIterator]: () => encodeAsyncSteps(records[Symbol.asyncIterator](), serialized) }
+		: {
+				*[Symbol.iterator]() {
+					for (const record of records) yield encodeBytesInRecord(record, serialized);
+				},
+			};
+	if (records.getColumns) encoded.getColumns = () => records.getColumns();
+	Object.defineProperty(encoded, 'pendingAuth', { get: () => records.pendingAuth });
+	return encoded;
+}
+
+// maps each step without adding a promise to a step the source already has in hand
+function encodeAsyncSteps(iterator: any, serialized: boolean) {
+	const encodeStep = (step: any) => {
+		if (step.done) return step;
+		try {
+			return { done: false, value: encodeBytesInRecord(step.value, serialized) };
+		} catch (error) {
+			// the consumer stops reading after a failed step and never calls return; the step's own error is the one to report
+			try {
+				Promise.resolve(iterator.return?.()).catch(() => {});
+			} catch {}
+			throw error;
+		}
+	};
+	const mapper: any = {
+		next() {
+			const step = iterator.next();
+			return typeof step.then === 'function' ? step.then(encodeStep) : encodeStep(step);
+		},
+		return: (value?: any) => iterator.return?.(value) ?? { done: true, value },
+	};
+	// the consumer calls throw when it has one, and then does not call return, so it must reach the source's cleanup
+	mapper.throw = (error?: any) =>
+		iterator.throw ? iterator.throw(error) : Promise.resolve(mapper.return()).then(() => Promise.reject(error));
+	return mapper;
+}
+
+function encodeBytesInRecord(record: any, serialized: boolean) {
+	if (typeof record?.then === 'function') return record.then((row: any) => encodeBytesInRecord(row, serialized));
+	if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
+	let source = record;
+	if (serialized && typeof record.toJSON === 'function') source = record.toJSON();
+	if (!source || typeof source !== 'object' || Array.isArray(source)) return source;
+	let copied = false;
+	for (const key of Object.keys(source)) {
+		const value = source[key];
+		let replacement;
+		if (value instanceof Uint8Array) replacement = toTagged(value);
+		else if (Array.isArray(value) && value.some((element) => element instanceof Uint8Array))
+			replacement = indexedCopy(value, (element) => (element instanceof Uint8Array ? toTagged(element) : element));
+		else continue;
+		// toJSON can return the record itself or a frozen object
+		if (!copied) {
+			source = { ...source };
+			// a hook that returned the record would be called again by the serializer
+			if (typeof source.toJSON === 'function') delete source.toJSON;
+			copied = true;
+		}
+		source[key] = replacement;
+	}
+	return source;
+}
+
+// indexed, so a subclass's species or iterator cannot change what is copied
+function indexedCopy(array: any[], map: (element: any) => any) {
+	const copy = new Array(array.length);
+	for (let i = 0; i < array.length; i++) copy[i] = map(array[i]);
+	return copy;
+}
+
+function toTagged(bytes: Uint8Array) {
+	return { $base64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64') };
 }
 
 /**
