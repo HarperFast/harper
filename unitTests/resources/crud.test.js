@@ -327,6 +327,16 @@ describe('CRUD operations with the Resource API', () => {
 				/declined/
 			);
 			assert.equal(await CRUDTable.get('create-rolled-back'), null);
+			await CRUDTable.delete('create-independent');
+			await assert.rejects(
+				transaction({}, async () => {
+					await transaction({}, () => CRUDTable.create({ id: 'create-independent', relatedId: 1, name }));
+					throw new Error('declined');
+				}),
+				/declined/
+			);
+			assert.equal((await CRUDTable.get('create-independent'))?.name, name);
+			await CRUDTable.delete('create-no-response');
 			const context = {};
 			await transaction(context, () => CRUDTable.create({ id: 'create-no-response', relatedId: 1, name }));
 			if (CRUDTable.loadAsInstance !== false) assert.equal(context.createdResource, undefined);
