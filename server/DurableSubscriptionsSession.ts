@@ -126,7 +126,13 @@ function replayState() {
 	));
 }
 
-async function settleOrphan(id: string | [string, string], publish: boolean, stopping?: () => boolean) {
+/** Whether the orphaned will `id` was settled; 'kept' when its replay left it stored for a later recovery. */
+async function settleOrphan(
+	id: string | [string, string],
+	publish: boolean,
+	stopping?: () => boolean,
+	providerWaitMs?: number
+): Promise<boolean | 'kept'> {
 	const wills = getLastWill();
 	const store = wills.primaryStore;
 	const key = [Symbol.for('mqtt-recover-will'), ...(Array.isArray(id) ? id : [id])];
@@ -156,8 +162,8 @@ async function settleOrphan(id: string | [string, string], publish: boolean, sto
 		if (stopping?.()) return false;
 		const row = await wills.get(id, {});
 		if (!row || stopping?.() || row.processIncarnation === processIncarnation) return false;
-		if (publish) await replayLastWill(row, stopping);
-		else await wills.delete(id, {});
+		if (publish) return (await replayLastWill(row, stopping, providerWaitMs)) || 'kept';
+		await wills.delete(id, {});
 		return true;
 	} finally {
 		store.unlock(key);
@@ -194,7 +200,7 @@ onStartup(() => {
 		.finally(unregister);
 });
 
-export async function replayOrphanedWills(stopping = () => false) {
+export async function replayOrphanedWills(stopping = () => false, providerWaitMs = PROVIDER_LOAD_WAIT_MS) {
 	if (!processIncarnation) return false;
 	const clustered = listReplicationPeers().length > 0;
 	let dropped = 0;
@@ -203,7 +209,9 @@ export async function replayOrphanedWills(stopping = () => false) {
 		if (stopping()) return false;
 		if (row.processIncarnation === processIncarnation) continue;
 		try {
-			if ((await settleOrphan(row.id, !clustered, stopping)) && clustered) dropped++;
+			const settled = await settleOrphan(row.id, !clustered, stopping, providerWaitMs);
+			if (settled === 'kept') complete = false;
+			else if (settled && clustered) dropped++;
 		} catch (error) {
 			complete = false;
 			warn('Failed to recover an MQTT will', error);
@@ -213,8 +221,13 @@ export async function replayOrphanedWills(stopping = () => false) {
 	return complete && !stopping();
 }
 
-export async function replayLastWill(will: any, stopping?: () => boolean): Promise<void> {
-	if (stopping?.()) return;
+/** Publishes or drops `will`, and reports whether it did; false when it is kept for a later recovery. */
+export async function replayLastWill(
+	will: any,
+	stopping?: () => boolean,
+	providerWaitMs = PROVIDER_LOAD_WAIT_MS
+): Promise<boolean> {
+	if (stopping?.()) return false;
 	const data = will.data;
 	const message = { ...will };
 	if (message.user?._scopedToken) {
@@ -226,9 +239,9 @@ export async function replayLastWill(will: any, stopping?: () => boolean): Promi
 	} else if (message.user?._identityProvider) {
 		// an identity-provider principal has no record to look up by name: rebuild it, or drop the will; until this
 		// thread has read the providers, every one looks dropped, so the will is kept for a later recovery
-		if (!(await whenProvidersLoaded(PROVIDER_LOAD_WAIT_MS)) || stopping?.()) {
+		if (!(await whenProvidersLoaded(providerWaitMs)) || stopping?.()) {
 			if (!stopping?.()) warn('Keeping an identity-provider will: the providers have not loaded');
-			return;
+			return false;
 		}
 		const principal = isPastBearerExpiry(message.user) ? undefined : principalFromStored(message.user);
 		if (principal) {
@@ -244,11 +257,12 @@ export async function replayLastWill(will: any, stopping?: () => boolean): Promi
 		const persistedUser = message.user;
 		if (persistedUser?.username) message.user = await (server as any).getUser(persistedUser.username);
 		// The lookup can outlast the bearer or the worker.
-		if (stopping?.()) return;
+		if (stopping?.()) return false;
 		if (isPastBearerExpiry(persistedUser)) warn('Dropping will from an expired bearer token');
 		else await publishStoredWill(message, data, message);
 	}
 	await getLastWill().delete(will.id, {});
+	return true;
 }
 
 /**

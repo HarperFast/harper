@@ -371,6 +371,7 @@ import {
 	bindRowAccess,
 	compileRowAccess,
 	isRowScopedUser,
+	rowAccessPrincipalKey,
 	type BoundRowAccess,
 	type CompiledRowAccess,
 	type RowAccessDefinition,
@@ -457,6 +458,8 @@ const MAX_CONCURRENT_HISTORY_REMOVALS = 10;
 const MAX_CONCURRENT_LMDB_HISTORY_REMOVALS = 1000;
 // Every self-committing commit scans its link's in-flight writes, so unbounded overlap is quadratic in rows.
 const MAX_CONCURRENT_QUERY_DELETES = 16;
+// principals whose bound @rowAccess rules each table keeps; the oldest goes first
+const ROW_ACCESS_CACHE_SIZE = 1000;
 // RocksDB-only: number of eviction/tombstone removals coalesced into a single transaction commit.
 // Each evict otherwise pays a full transaction commit, so batching amortizes that cost. LMDB already
 // coalesces async writes per event turn (eventTurnBatching), so it keeps the per-record path.
@@ -661,12 +664,25 @@ export function ignoreAlreadyDropped(error: any): void {
 function checkBeforeSource<Result>(
 	hook: (() => Result) | undefined,
 	rowWriteCheck: ((existing: any, next: any) => void) | undefined,
-	images: () => [existing: any, next: any]
-): (() => Result) | undefined {
+	cached: () => any,
+	images: (existing: any) => [existing: any, next: any],
+	source: any,
+	id: Id,
+	context: any
+): (() => Result | Promise<Result>) | undefined {
 	if (!hook || !rowWriteCheck) return hook;
 	return () => {
-		const [existing, next] = images();
-		rowWriteCheck(existing, next);
+		const existing = cached();
+		// the cache need not hold the row the source has, and a write must not reach a row it could not read
+		if (existing == null && source?.get && !(source.get.reliesOnPrototype && !source.prototype?.get)) {
+			return Promise.resolve(source.get(id, { requestContext: context, source, noCacheStore: true })).then(
+				(upstream) => {
+					rowWriteCheck(...images(upstream != null && typeof upstream === 'object' ? upstream : null));
+					return hook();
+				}
+			);
+		}
+		rowWriteCheck(...images(existing));
 		return hook();
 	};
 }
@@ -2721,7 +2737,7 @@ export function makeTable(options): TableResourceClass {
 	let enumerableAttributeNames: string[] = [];
 	const enumerableRelationDefs = new Set<any>();
 	// per principal: the bound row scopes and their compiled predicates, rebuilt when the table's @rowAccess changes
-	const rowAccessCache = new WeakMap<object, { rowAccess: any; [kind: string]: any }>();
+	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
 	let enumerableRelationshipNames: string[] = [];
 	let readableInFullMark = 0;
 	let readableInFullProvenMark = 0;
@@ -2795,6 +2811,9 @@ export function makeTable(options): TableResourceClass {
 		Object.defineProperty(structPrototype, 'toJSON', {
 			configurable: true,
 			value() {
+				const omitted =
+					enumerableRelationshipNames.length > 0 ? scopedRelationshipsFor(contextStorage.getStore()?.user) : undefined;
+				const names = omitted ? enumNames.filter((name) => !omitted.has(name)) : enumNames;
 				if (isCyclic === undefined) {
 					isCyclic = detectCyclicEnumerable(tableClass);
 					if (isCyclic && getWorkerIndex() === 0)
@@ -2812,7 +2831,7 @@ export function makeTable(options): TableResourceClass {
 					// treats an own stored key (already copied above) as taking precedence over its getter.
 					const json = {};
 					for (const key of Object.keys(this)) json[key] = this[key];
-					for (const name of enumNames) if (!(name in json)) json[name] = this[name];
+					for (const name of names) if (!(name in json)) json[name] = this[name];
 					return json;
 				}
 				// guarded path: track (tableClass, id) on the current serialization path and fully resolve
@@ -2844,7 +2863,7 @@ export function makeTable(options): TableResourceClass {
 					}
 					const json = {};
 					for (const key of Object.keys(this)) json[key] = resolveStructForJSON(this[key]);
-					for (const name of enumNames) if (!(name in json)) json[name] = resolveStructForJSON(this[name]);
+					for (const name of names) if (!(name in json)) json[name] = resolveStructForJSON(this[name]);
 					return json;
 				} finally {
 					if (added) ids!.delete(idKey);
@@ -3547,7 +3566,9 @@ export function makeTable(options): TableResourceClass {
 				const relatedTable = propertyResolvers?.[attribute?.name ?? attribute]?.definition?.tableClass;
 				if (!relatedTable) continue;
 				if (relatedTable._rowScope(context, 'read') !== true) throw new AccessViolation(context.user);
-				if (typeof attribute === 'object') relatedTable._refuseScopedRelationships(attribute.select, context);
+				// a property set (`owner{notes{id}}`) is its own select list
+				if (typeof attribute === 'object')
+					relatedTable._refuseScopedRelationships(Array.isArray(attribute) ? attribute : attribute.select, context);
 			}
 		}
 		/**
@@ -7554,14 +7575,24 @@ export function makeTable(options): TableResourceClass {
 						return false;
 					}
 				},
-				before: checkBeforeSource(writeToSource(), rowWriteCheck, () => {
-					const next = fullUpdate ? recordUpdate : updateAndFreeze(this, recordUpdate, !tracksInstance);
-					// a patch that creates the row has no key until the commit fills it in
-					return [
-						write.entry?.value,
-						next && primaryKey && next[primaryKey] == null ? { ...next, [primaryKey]: id } : next,
-					];
-				}),
+				before: checkBeforeSource(
+					writeToSource(),
+					rowWriteCheck,
+					() => write.entry?.value,
+					(existing) => {
+						// merged onto the base the commit uses: in false mode the stored row, not this instance
+						const next = fullUpdate
+							? recordUpdate
+							: (this.constructor as any).loadAsInstance === false
+								? updateAndFreeze(existing, recordUpdate)
+								: updateAndFreeze(this, recordUpdate, !tracksInstance);
+						// a patch that creates the row has no key until the commit fills it in
+						return [existing, next && primaryKey && next[primaryKey] == null ? { ...next, [primaryKey]: id } : next];
+					},
+					(this.constructor as any).source,
+					id,
+					context
+				),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -9179,7 +9210,11 @@ export function makeTable(options): TableResourceClass {
 						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
 						: undefined,
 					rowWriteCheck,
-					() => [write.entry?.value, null]
+					() => write.entry?.value,
+					(existing) => [existing, null],
+					(this.constructor as any).source,
+					id,
+					context
 				),
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
@@ -9570,13 +9605,10 @@ export function makeTable(options): TableResourceClass {
 			const readScope = TableResource.rowAccess ? TableResource._rowScope(context, 'read') : true;
 			if (readScope !== true) {
 				if (operator === 'or' && conditions.length > 1) conditions = [{ operator: 'or', conditions }];
-				// a scope that binds to nothing plans as one primary-key lookup ('0' coerces to any key type), which the
-				// row filter then refuses, rather than a scan of every row for one that never matches
-				conditions.push(
-					readScope === false
-						? { attribute: primaryKey, comparator: 'equals', value: '0' }
-						: cloneConditions([readScope])[0]
-				);
+				// a scope that binds to nothing leads the query, an enforced order included, as one primary-key lookup
+				// ('0' coerces to any key type) the row filter then refuses, rather than a scan for a row that never matches
+				if (readScope === false) conditions.unshift({ attribute: primaryKey, comparator: 'equals', value: '0' });
+				else conditions.push(cloneConditions([readScope])[0]);
 				operator = 'and';
 				const inScope = TableResource._rowPredicate(context, 'read');
 				const applicationFilter = rowFilter;
@@ -12133,7 +12165,11 @@ export function makeTable(options): TableResourceClass {
 						? (this.constructor as any).source.publish.bind((this.constructor as any).source, id, message, context)
 						: undefined,
 					rowWriteCheck,
-					() => [write.entry?.value, write.entry?.value == null ? publishedRow(message, id) : null]
+					() => write.entry?.value,
+					(existing) => [existing, existing == null ? publishedRow(message, id) : null],
+					(this.constructor as any).source,
+					id,
+					context
 				),
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.skipped = false;
@@ -14897,6 +14933,16 @@ export function makeTable(options): TableResourceClass {
 	function rowScoped(table: any, user: User): boolean {
 		return Boolean(table.rowAccess) && table._rowScope({ user }, 'read') !== true;
 	}
+	/** The @enumerable relationships a record serialized for `user` leaves out, as a REST default read does. */
+	function scopedRelationshipsFor(user: any): Set<string> | undefined {
+		if (!isRowScopedUser(user)) return undefined;
+		let omitted: Set<string> | undefined;
+		for (const name of enumerableRelationshipNames) {
+			const relatedTable = propertyResolvers?.[name]?.definition?.tableClass;
+			if (relatedTable && rowScoped(relatedTable, user)) (omitted ??= new Set()).add(name);
+		}
+		return omitted;
+	}
 	/** Refuses a condition or sort path that reaches, through a relationship, a table whose @rowAccess scopes the principal. */
 	function refuseScopedConditionPaths(conditions: any[], sort: any, context: any, prefix?: any[]): void {
 		for (const condition of conditions) {
@@ -14923,8 +14969,13 @@ export function makeTable(options): TableResourceClass {
 		}
 	}
 	function rowAccessCacheFor(user: object, rowAccess: any) {
-		let cached = rowAccessCache.get(user);
-		if (cached?.rowAccess !== rowAccess) rowAccessCache.set(user, (cached = { rowAccess }));
+		const key = rowAccessPrincipalKey(user);
+		let cached = rowAccessCache.get(key);
+		if (cached?.rowAccess !== rowAccess) {
+			if (!cached && rowAccessCache.size >= ROW_ACCESS_CACHE_SIZE)
+				rowAccessCache.delete(rowAccessCache.keys().next().value);
+			rowAccessCache.set(key, (cached = { rowAccess }));
+		}
 		return cached;
 	}
 	function listEnumerableRelationships(select: any[], user: User, checkPermission: any, context: Context): void {

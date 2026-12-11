@@ -13,6 +13,7 @@ import { certificatePrincipal, getTrackedUser, localPrincipal, type UserProvenan
 import {
 	authenticateProviderToken,
 	decodeProviderToken,
+	isCurrentProviderPrincipal,
 	isProviderPrincipal,
 } from '../security/authn/jwtProviders/providerTokens.ts';
 import { getDeserializer } from './serverHelpers/contentTypes.ts';
@@ -929,6 +930,13 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		lastReadStraddled = midPacket;
 	}
+	// closed at its next packet or delivery once its provider changes: the client reconnects with its token, verified
+	// under the provider as it is now
+	function providerChanged(): boolean {
+		if (!isProviderPrincipal(user) || isCurrentProviderPrincipal(user)) return false;
+		if (!closing) closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
+		return true;
+	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);
 		// setTimeout holds at most 2^31-1 ms; a later expiry re-arms when that fires
@@ -1057,6 +1065,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				);
 				return false;
 			}
+			if (providerChanged()) return false;
 			// Every subscriber of a topic serializes the same message to the same bytes, so the
 			// payload is encoded once per (message, content type) and reused across all of them.
 			const encoding = getSharedMessageEncoding(message, request, version);
@@ -1103,6 +1112,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			// no CONNECT yet, or one that was refused or is still checking its credentials
 			return refuse('Received packet before connection was established', reading);
 		}
+		if (command !== 'connect' && command !== 'disconnect' && providerChanged()) return;
 		if (draining) {
 			if (command === 'connect') return refuseDrainingConnect(connection, packet.protocolVersion, disconnected);
 			if (connection.drainingWill && command === 'publish') return;
@@ -1449,8 +1459,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			if (admission === REFUSED) return;
 			refuseConnection(connection, reason);
 			admission = REFUSED;
-			// a peer that has already left is sent nothing
-			if (disconnected) return;
+			// nothing may follow a DISCONNECT, or reach a peer that has left
+			if (disconnected || closing) return;
 			try {
 				generateAndSendPacket({ cmd: 'connack', ...refusal });
 			} finally {

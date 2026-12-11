@@ -1207,6 +1207,8 @@ function hasPermissionControl(value: any, seen = new WeakSet<object>()): boolean
 }
 
 let securityUser: typeof import('../security/user.ts') | undefined;
+// loaded only once a provider principal subscribes
+let providerTokens: typeof import('../security/authn/jwtProviders/providerTokens.ts') | undefined;
 // module-level, so the closure each subscription keeps holds nothing more for it
 function recordProvenBy(error: unknown, username: string): boolean {
 	return securityUser!.isInactiveUserRejection(error) || securityUser!.userRecordVersions(username).userStamp !== null;
@@ -1296,7 +1298,12 @@ function registerLiveSubscriptionForContext(
 				// A scoped token's identity IS its embedded role, and a component's server.getUser built a
 				// recordless principal from its credential — never re-resolve either username against
 				// hdb_user (it may not exist, or may name an unrelated principal created later). Expiry
-				// (authExpiresAt above) and closing are their only revocation besides allowRead.
+				// (authExpiresAt above) and closing are their only revocation besides allowRead, and an identity
+				// provider's change ends its principal's subscriptions as it does its requests.
+				if (user._identityProvider === true) {
+					providerTokens ??= await import('../security/authn/jwtProviders/providerTokens.ts');
+					if (!providerTokens.isCurrentProviderPrincipal(user)) return false;
+				}
 				fresh = viewer = user;
 			} else {
 				// Re-read current user state from hdb_user/hdb_role, once per username per pass, so a dropped

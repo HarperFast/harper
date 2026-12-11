@@ -31,7 +31,12 @@ import {
 	storedProviderPrincipal,
 	type ProviderPrincipal,
 } from './authn/jwtProviders/providerTokens.ts';
-import { hasIdentityProviders, startProviderRegistry } from './authn/jwtProviders/providerRegistry.ts';
+import {
+	hasIdentityProviders,
+	onProvidersChanged,
+	startProviderRegistry,
+} from './authn/jwtProviders/providerRegistry.ts';
+import { recheckLiveSubscriptions } from '../server/liveSubscriptionAuth.ts';
 import { table, type Table } from '../resources/databases.ts';
 import { v4 as uuid } from 'uuid';
 import * as env from '../utility/environment/environmentManager.ts';
@@ -112,6 +117,7 @@ onStartup(() => {
 	LOG_AUTH_SUCCESSFUL = env.get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGSUCCESSFUL) ?? false;
 	LOG_AUTH_FAILED = env.get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGFAILED) ?? false;
 	startProviderRegistry();
+	onProvidersChanged(recheckLiveSubscriptions);
 	_sessionTable = table<Table>({
 		table: 'hdb_session',
 		database: 'system',
@@ -713,7 +719,7 @@ function updateSession(this: SessionState, updatedSession) {
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
 	const previous = { principal: this.storedIdentityPrincipal, sessionId: this.sessionId };
 	const queuedHeaders = this.responseHeaders?.length;
-	// updateSession writes only the principal this state holds
+	// updateSession takes the principal from this state, never from the update data
 	this.storedIdentityPrincipal = storedProviderPrincipal(user);
 	// a fresh id, so a session id planted before authentication never becomes an authenticated one
 	this.sessionId = undefined;
@@ -722,12 +728,13 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	} catch (error) {
 		this.storedIdentityPrincipal = previous.principal;
 		this.sessionId = previous.sessionId;
-		// no cookie for a session that was never stored
 		if (queuedHeaders !== undefined) this.responseHeaders.length = queuedHeaders;
 		throw error;
 	}
-	// a later update in this request spreads request.session, so it must hold what was stored
+	// a later update in this request spreads request.session, so it must hold what was stored, and no user the
+	// session it replaced was logged in as
 	Object.assign(this.request.session, { id: this.sessionId, identityPrincipal: this.storedIdentityPrincipal });
+	delete this.request.session.user;
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {

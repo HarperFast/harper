@@ -559,6 +559,11 @@ function expireDue(): void {
 	if (expiryHeap.length > 0) armExpiryTimer(expiresAtMs(expiryHeap[0]));
 }
 
+/** Rechecks every subscription, as a change no notification names (an identity provider's) requires. */
+export function recheckLiveSubscriptions(): void {
+	onUserChanged();
+}
+
 /** Test-only: current number of tracked subscriptions. */
 export function _liveSubscriptionCount(): number {
 	return trackedCount;

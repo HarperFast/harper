@@ -24,6 +24,12 @@ let providersByIssuer = new Map<string, IdentityProvider[]>();
 let prefetchKeys = true;
 let loaded = false;
 let loadWaiters: (() => void)[] = [];
+const changeListeners = new Set<() => void>();
+
+/** Calls `listener` after a provider is changed, disabled or dropped on this thread. */
+export function onProvidersChanged(listener: () => void): void {
+	changeListeners.add(listener);
+}
 
 function markLoaded(): void {
 	loaded = true;
@@ -34,11 +40,16 @@ function markLoaded(): void {
 export function whenProvidersLoaded(timeoutMs: number): Promise<boolean> {
 	if (loaded) return Promise.resolve(true);
 	return new Promise((resolve) => {
-		const timer = setTimeout(() => resolve(false), timeoutMs);
-		loadWaiters.push(() => {
+		const wake = () => {
 			clearTimeout(timer);
 			resolve(true);
-		});
+		};
+		const timer = setTimeout(() => {
+			loadWaiters = loadWaiters.filter((waiter) => waiter !== wake);
+			resolve(false);
+		}, timeoutMs);
+		timer.unref?.();
+		loadWaiters.push(wake);
 	});
 }
 
@@ -94,8 +105,21 @@ function rebuild(): void {
 		if (list) list.push(provider);
 		else byIssuer.set(provider.issuer, [provider]);
 	}
+	const previous = activeProviders;
 	activeProviders = merged;
 	providersByIssuer = byIssuer;
+	for (const [name, before] of previous) {
+		const after = merged.get(name);
+		if (after?.revision === before.revision && after.enabled === before.enabled) continue;
+		for (const listener of changeListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn?.('An identity-provider change listener failed', error);
+			}
+		}
+		break;
+	}
 	if (prefetchKeys) {
 		for (const providers of byIssuer.values()) {
 			for (const provider of providers)

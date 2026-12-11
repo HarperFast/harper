@@ -5,7 +5,7 @@ const { generateKeyPairSync } = require('node:crypto');
 const jwt = require('jsonwebtoken');
 const testUtils = require('../../../testUtils.js');
 const { waitFor } = require('../../../waitFor');
-const { databases } = require('#src/resources/databases');
+const { databases, table } = require('#src/resources/databases');
 const { Headers } = require('#src/server/serverHelpers/Headers');
 const { runStartup } = require('#src/utility/lifecycle');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -94,6 +94,20 @@ describe('identity providers (#5166)', function () {
 				/key '42' would lose its place/,
 			],
 			['a role map pair that is not a pair', 'acme', { roles: { claim: 'groups', map: [['42']] } }, /pair/],
+			[
+				'a role map value listed twice',
+				'acme',
+				{
+					roles: {
+						claim: 'groups',
+						map: [
+							['admins', APP_ROLE],
+							['admins', SUPPORT_ROLE],
+						],
+					},
+				},
+				/more than once/,
+			],
 		]) {
 			it(`refuses ${label}`, () => {
 				assert.throws(
@@ -356,7 +370,7 @@ describe('identity providers (#5166)', function () {
 		});
 
 		it('replays an orphaned will as the provider principal, never by name, and drops it once the provider changes', async () => {
-			const { replayLastWill, getSession } = require('#src/server/DurableSubscriptionsSession');
+			const { replayLastWill, replayOrphanedWills, getSession } = require('#src/server/DurableSubscriptionsSession');
 			const { server } = require('#src/server/Server');
 			const Resources = require('#src/resources/Resources');
 			const { table } = require('#src/resources/databases');
@@ -408,8 +422,21 @@ describe('identity providers (#5166)', function () {
 				applyProviderRows([{ id: 'acme', ...providerDefinition({ roles: { default: publisherRole } }) }], {
 					prefetch: false,
 				});
-				await replaying;
+				assert.strictEqual(await replaying, true);
 				assert.strictEqual((await Topic.get('idp-will-pending'))?.value, 5);
+
+				// one whose providers never load is kept, and recovery is not reported complete
+				const kept = await willRow('idp-will-kept', 6);
+				await databases.system.hdb_session_will.put({ ...kept, processIncarnation: 'previous-process' });
+				resetProviderRegistry();
+				assert.strictEqual(await replayOrphanedWills(() => false, 20), false);
+				assert.ok(await databases.system.hdb_session_will.get(kept.id), 'the will is kept for a later recovery');
+				assert.strictEqual((await Topic.get('idp-will-kept'))?.value, undefined);
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ roles: { default: publisherRole } }) }], {
+					prefetch: false,
+				});
+				assert.strictEqual(await replayOrphanedWills(() => false, 20), true);
+				assert.strictEqual((await Topic.get('idp-will-kept'))?.value, 6);
 
 				const stale = await willRow('idp-will-stale', 4);
 				applyProviderRows(
@@ -592,6 +619,21 @@ describe('identity providers (#5166)', function () {
 				await databases.system.hdb_session.delete(sessionId);
 			});
 
+			it('carries no earlier login into the session a token starts', async () => {
+				let sessionId;
+				await authentication(request({}), async (authenticated) => {
+					authenticated.session.user = 'admin';
+					await authenticated.login(undefined, '', sign());
+					await authenticated.session.update({ ...authenticated.session });
+					sessionId = authenticated.session.id;
+					return { status: 200, headers: new Headers() };
+				});
+				const stored = await databases.system.hdb_session.get(sessionId);
+				assert.strictEqual(stored.identityPrincipal.provider, 'acme');
+				assert.strictEqual(stored.user, undefined);
+				await databases.system.hdb_session.delete(sessionId);
+			});
+
 			it('sends no session cookie when the session cannot be stored', async () => {
 				const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 				let failure;
@@ -633,6 +675,47 @@ describe('identity providers (#5166)', function () {
 				const { user, response } = await authenticate(req);
 				assert.strictEqual(user, undefined);
 				assert.strictEqual(response.status, 401);
+			});
+		});
+
+		describe('on a live subscription', () => {
+			let Notes;
+
+			before(async () => {
+				Notes = table({
+					database: 'idp_live',
+					table: 'IdpLiveNotes',
+					attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'notes' }],
+				});
+				const read = { read: true, insert: false, update: false, delete: false, attribute_permissions: [] };
+				await databases.system.hdb_role.put({
+					id: APP_ROLE,
+					role: APP_ROLE,
+					permission: { super_user: false, idp_live: { tables: { IdpLiveNotes: read } } },
+				});
+			});
+
+			after(async () => {
+				await databases.system.hdb_role.put({ id: APP_ROLE, role: APP_ROLE, permission: { super_user: false } });
+			});
+
+			it('ends it once its provider changes', async () => {
+				const user = await verify(sign());
+				const subscription = await Notes.subscribe({ omitCurrent: true }, undefined, { user, authorize: true });
+				assert.strictEqual(subscription.closed, false);
+				// an unrelated provider changing leaves it open
+				applyProviderRows(
+					[
+						{ id: 'acme', ...providerDefinition() },
+						{ id: 'other', ...providerDefinition({ issuer: 'https://other.example.com' }) },
+					],
+					{ prefetch: false }
+				);
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.strictEqual(subscription.closed, false);
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 5 }) }], { prefetch: false });
+				await waitFor(() => subscription.closed, { message: 'the subscription stayed open' });
 			});
 		});
 
@@ -721,6 +804,32 @@ describe('identity providers (#5166)', function () {
 					message: 'no DISCONNECT at expiry',
 				});
 				assert.strictEqual(client.parse().find((packet) => packet.cmd === 'disconnect').reasonCode, 0xa0);
+			});
+
+			it('closes a connection at its next packet or delivery once its provider changes', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const publisher = await connect({ username: 'acme', password: sign() });
+				const subscriber = await connect({ username: 'acme', password: sign() });
+				assert.strictEqual(publisher.connack.reasonCode, 0);
+				assert.strictEqual(subscriber.connack.reasonCode, 0);
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 5 }) }], { prefetch: false });
+				for (let i = 0; i < 2; i++)
+					publisher.socket.handlers.message(
+						mqttPacket.generate({ cmd: 'publish', topic: 'idp-changed', payload: 'x', qos: 0 }, { protocolVersion: 5 })
+					);
+				assert.strictEqual(subscriber.session.listener('idp-changed', { value: 'x' }, 1, {}), false);
+				for (const client of [publisher, subscriber]) {
+					await waitFor(() => client.parse().find((packet) => packet.cmd === 'disconnect'), {
+						message: 'no DISCONNECT after the provider changed',
+					});
+					assert.strictEqual(client.parse().find((packet) => packet.cmd === 'disconnect').reasonCode, 0x87);
+					assert.ok(client.socket.closes > 0);
+				}
+				assert.strictEqual(
+					publisher.parse().filter((packet) => packet.cmd === 'disconnect').length,
+					1,
+					'one DISCONNECT, however many packets follow'
+				);
 			});
 
 			it('sends nothing to a connection that closed while its token was verified', async () => {

@@ -218,6 +218,11 @@ function bindValue(value: RuleValue, user: any): unknown {
 	return list;
 }
 
+function refersToList(value: RuleValue, user: any): boolean {
+	if ('ref' in value) return Array.isArray(resolveRef(value.ref, user));
+	return 'list' in value && value.list.some((each) => refersToList(each, user));
+}
+
 function compareUserValue(userValue: unknown, comparator: string, literal: unknown): boolean {
 	const matches = (one: unknown): boolean => {
 		switch (comparator) {
@@ -255,9 +260,11 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 		const resolved = resolveRef(node.ref, user);
 		if (resolved === MISSING) return false;
 		// a value no comparison applies to (an object, or a list compared by other than membership) fails the term
-		// closed before any negation, which would otherwise turn the failed comparison into a match
+		// closed before any negation, which would otherwise turn the failed comparison into a match; a negated list
+		// claim fails too, as in an attribute term
 		const comparable = Array.isArray(resolved)
-			? resolved.every(isScalar) &&
+			? !node.negated &&
+				resolved.every(isScalar) &&
 				(node.comparator === 'eq' || node.comparator === 'equals' || node.comparator === 'in')
 			: isScalar(resolved);
 		if (!comparable) return false;
@@ -265,6 +272,8 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 		return node.negated ? !result : result;
 	}
 	if (node.kind === 'attribute') {
+		// negating a list claim would match every row the list leaves out, all of them when it is empty
+		if (node.negated && refersToList(node.value, user)) return false;
 		// a missing member may drop out of a plain `in` list; anywhere else (a negated list, a range bound) it would
 		// widen or break the term, so the term fails closed
 		if (
@@ -313,6 +322,18 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 	if (conditions.length === 0) return !isOr;
 	if (conditions.length === 1) return conditions[0];
 	return { operator: node.operator, conditions };
+}
+
+const principalKeys = new WeakMap<object, string>();
+
+/**
+ * What binding reads from `user`, as a string: equal for every copy of one principal, since a request gets its own
+ * copy from the auth cache or rebuilds it from a session.
+ */
+export function rowAccessPrincipalKey(user: any): string {
+	let key = principalKeys.get(user);
+	if (key === undefined) principalKeys.set(user, (key = JSON.stringify([user.id, user.claims ?? null])));
+	return key;
 }
 
 /**

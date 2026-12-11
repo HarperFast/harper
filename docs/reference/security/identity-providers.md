@@ -85,7 +85,7 @@ There is no `hdb_user` record behind it, and none is created. The role decides w
 
 - It cannot use the operations API. The operations API does not accept provider tokens (`401`), and an operation reached any other way is refused with `403`, so a provider principal cannot create tokens, users or roles, or run SQL.
 - It stops being authenticated when the token expires, after the provider's `clockTolerance`. A session or MQTT connection opened with the token ends then too.
-- Changing, disabling or dropping its provider ends it for new requests: requests with the token are verified again under the new definition, and sessions and MQTT wills started under the old one are no longer honored. A subscription or MQTT connection already open keeps the role it opened with until the token expires.
+- Changing, disabling or dropping its provider ends it: requests with the token are verified again under the new definition, sessions and MQTT wills started under the old one are no longer honored, and open subscriptions end. An MQTT connection is closed at its next packet or delivery, with reason code `0x87` (Not authorized), and the client reconnects with its token.
 
 ## Browsers and sessions
 

@@ -8,6 +8,7 @@ const { loadGQLSchema } = require('#src/resources/graphql');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { compileRowAccess, bindRowAccess } = require('#src/resources/rowAccess');
 const { RequestTarget } = require('#src/resources/RequestTarget');
+const { contextStorage } = require('#src/resources/transaction');
 
 const ATTRIBUTES = [
 	{ name: 'id', isPrimaryKey: true },
@@ -149,6 +150,19 @@ describe('@rowAccess (#5166)', () => {
 			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: 'member' })), true);
 		});
 
+		it('fails a negated comparison against a list claim closed, an empty list included', () => {
+			for (const rule of ['tenantId=not_in=$user.claims.tenants', 'tenantId=not_equals=$user.claims.tenants']) {
+				const compiled = compileRowAccess({ read: rule }, ATTRIBUTES);
+				for (const tenants of [[], ['t1'], ['t1', 't2']])
+					assert.strictEqual(bindRowAccess(compiled, 'read', principal('u1', { tenants })), false, rule);
+				assert.strictEqual(typeof bindRowAccess(compiled, 'read', principal('u1', { tenants: 't1' })), 'object', rule);
+			}
+			const notBanned = compileRowAccess({ read: '$user.claims.roles=not_in=(banned)' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: ['member'] })), false);
+			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: [] })), false);
+			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: 'member' })), true);
+		});
+
 		it('fails a range closed when a bound is missing', () => {
 			const upTo = compileRowAccess({ read: 'level=between=(1,$user.claims.max)' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(upTo, 'read', principal('u1')), false);
@@ -166,7 +180,7 @@ describe('@rowAccess (#5166)', () => {
 	});
 
 	describe('on a table', function () {
-		let Notes, Owners, Sourced, Shelves, Profiles;
+		let Notes, Owners, Sourced, Shelves, Profiles, Upstream;
 		const alice = principal('alice', { tenant: 't1' });
 		const bob = principal('bob', { tenant: 't2' });
 		const admin = { username: 'admin', role: { permission: { super_user: true } } };
@@ -196,7 +210,17 @@ describe('@rowAccess (#5166)', () => {
 				type RowAccessOwner @table(database: "row_access_test") {
 					id: ID @primaryKey
 					name: String
+					shelfId: ID
 					notes: [RowAccessNote] @relationship(to: ownerId)
+					shelf: RowAccessShelf @relationship(from: shelfId)
+				}
+				type RowAccessUpstream @table(database: "row_access_test") @rowAccess(
+					read: "ownerId==$user.id",
+					write: "ownerId==$user.id"
+				) {
+					id: ID @primaryKey
+					ownerId: String @indexed
+					notes: String
 				}
 				type RowAccessProfile @table(database: "row_access_test") @rowAccess(read: "id==$user.id", write: "id==$user.id") {
 					id: ID @primaryKey
@@ -211,10 +235,11 @@ describe('@rowAccess (#5166)', () => {
 			`);
 			Shelves = databases.row_access_test.RowAccessShelf;
 			Profiles = databases.row_access_test.RowAccessProfile;
+			Upstream = databases.row_access_test.RowAccessUpstream;
 			await Shelves.put('alice', { featuredId: 'a1' });
 			Owners = databases.row_access_test.RowAccessOwner;
 			Sourced = databases.row_access_test.RowAccessSourced;
-			await Owners.put('bob', { name: 'Bob' });
+			await Owners.put('bob', { name: 'Bob', shelfId: 'alice' });
 			Notes = databases.row_access_test.RowAccessNote;
 			assert.ok(Notes.rowAccess, 'the directive reaches the table class');
 			await Notes.put('a1', { ownerId: 'alice', shared: false, notes: 'alice private' });
@@ -258,6 +283,15 @@ describe('@rowAccess (#5166)', () => {
 					plan.conditions.map(({ attribute, comparator }) => [attribute, comparator]),
 					[['id', 'equals']],
 					'a single key lookup, not a scan'
+				);
+				const ordered = await NoShared.search(
+					{ conditions: [{ attribute: 'shared', value: true }], enforceExecutionOrder: true, explain: true },
+					{ user: nobody }
+				);
+				assert.deepStrictEqual(
+					ordered.conditions[0] && [ordered.conditions[0].attribute, ordered.conditions[0].comparator],
+					['id', 'equals'],
+					'the key lookup leads an enforced order'
 				);
 				await NoShared.put('0', { ownerId: 'nobody', shared: true });
 				assert.deepStrictEqual(await collect(NoShared.search({ conditions: [] }, { user: nobody })), []);
@@ -339,9 +373,28 @@ describe('@rowAccess (#5166)', () => {
 			assert.strictEqual(owner.notes.length, 1);
 		});
 
+		it('refuses a property set that reaches a scoped table through an unscoped one', async () => {
+			// `shelf{featured{id}}`, as the query parser gives it: a named list of the properties selected
+			const propertySet = () => ['id', Object.assign([Object.assign(['id'], { name: 'featured' })], { name: 'shelf' })];
+			await assert.rejects(
+				async () => Owners.get({ id: 'bob', select: propertySet() }, { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			await assert.rejects(
+				async () => collect(Owners.search({ select: propertySet() }, { user: bob })),
+				(error) => error.statusCode === 403
+			);
+			const owner = await Owners.get({ id: 'bob', select: propertySet() }, { user: admin });
+			assert.strictEqual(owner.shelf.featured.id, 'a1');
+		});
+
 		it("compiles a principal's row predicate once per rule set", () => {
 			const predicate = Notes._rowPredicate({ user: bob }, 'read');
 			assert.strictEqual(Notes._rowPredicate({ user: bob }, 'read'), predicate);
+			// a request's own copy of the principal, as the auth cache or a session gives it
+			assert.strictEqual(Notes._rowPredicate({ user: { ...bob } }, 'read'), predicate);
+			assert.strictEqual(Notes._rowPredicate({ user: principal('bob', { tenant: 't2' }) }, 'read'), predicate);
+			assert.notStrictEqual(Notes._rowPredicate({ user: principal('bob', { tenant: 't3' }) }, 'read'), predicate);
 			assert.notStrictEqual(Notes._rowPredicate({ user: alice }, 'read'), predicate);
 			const rowAccess = Notes.rowAccess;
 			try {
@@ -379,9 +432,16 @@ describe('@rowAccess (#5166)', () => {
 			assert.deepStrictEqual(plain(await collect(Shelves.search(listing, { user: reader }))), [
 				{ id: 'alice', featuredId: 'a1' },
 			]);
-			const shelf = plain(await Shelves.get('alice', { user: admin }));
+			const record = await Shelves.get('alice', { user: admin });
+			const shelf = plain(record);
 			assert.strictEqual(shelf.featured.id, 'a1', 'an unscoped principal still gets the relationship');
 			assert.strictEqual(shelf.notes.length, 2);
+			// a resource serializing a record while it serves the principal, whoever read it
+			assert.deepStrictEqual(
+				contextStorage.run({ user: reader }, () => plain(record)),
+				{ id: 'alice', featuredId: 'a1' }
+			);
+			assert.strictEqual(contextStorage.run({ user: admin }, () => plain(record)).notes.length, 2);
 		});
 
 		it('refuses a condition or sort through a relationship into a scoped table', async () => {
@@ -432,6 +492,42 @@ describe('@rowAccess (#5166)', () => {
 			assert.deepStrictEqual(calls, []);
 			await Sourced.put('s3', { ownerId: 'bob' }, { user: bob });
 			assert.deepStrictEqual(calls, [['put', 's3']]);
+		});
+
+		it('checks a source write against the row the source holds when the cache does not', async () => {
+			const calls = [];
+			const upstream = { s9: { id: 's9', ownerId: 'alice', notes: 'alice upstream' } };
+			Upstream.sourcedFrom({
+				get: (id) => upstream[id],
+				put: (id) => calls.push(['put', id]),
+				delete: (id) => calls.push(['delete', id]),
+				publish: (id) => calls.push(['publish', id]),
+			});
+			for (const write of [
+				() => Upstream.put('s9', { ownerId: 'bob' }, { user: bob }),
+				() => Upstream.delete('s9', { user: bob }),
+				() => Upstream.publish('s9', { ownerId: 'bob' }, { user: bob }),
+			]) {
+				await assert.rejects(
+					async () => write(),
+					(error) => error.statusCode === 403,
+					write.toString()
+				);
+			}
+			assert.deepStrictEqual(calls, []);
+			await Upstream.put('s10', { ownerId: 'bob' }, { user: bob });
+			assert.deepStrictEqual(calls, [['put', 's10']]);
+			// in false mode a patch is checked as the stored row with the patch applied, as the commit stores it
+			await Upstream.put('s11', { ownerId: 'bob', notes: 'bob' }, { user: bob });
+			const loadAsInstance = Upstream.loadAsInstance;
+			Upstream.loadAsInstance = false;
+			try {
+				await Upstream.patch('s11', { notes: 'edited' }, { user: bob });
+			} finally {
+				Upstream.loadAsInstance = loadAsInstance;
+			}
+			assert.deepStrictEqual(calls.at(-1), ['put', 's11']);
+			assert.strictEqual((await Upstream.get('s11'))?.notes, 'edited');
 		});
 
 		it('checks a patch that creates a row by the key it will have', async () => {

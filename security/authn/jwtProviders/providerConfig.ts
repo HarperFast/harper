@@ -24,8 +24,9 @@ const SUPPORTED_ALGORITHMS: readonly Algorithm[] = Object.freeze([
 
 /** The name prefixes each principal's username, so it is restricted to characters that cannot forge the separator. */
 const PROVIDER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-/** The local name a claim is copied to on `context.user.claims`, and how a `$user.claims.<name>` reference names it. */
+/** A key an object lists before its other keys, whatever order it was written in. */
 const INTEGER_KEY = /^(0|[1-9][0-9]*)$/;
+/** The local name a claim is copied to on `context.user.claims`, and how a `$user.claims.<name>` reference names it. */
 const CLAIM_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const DEFAULT_CLOCK_TOLERANCE_SECONDS = 60;
 const MAX_CLOCK_TOLERANCE_SECONDS = 300;
@@ -155,7 +156,11 @@ export function normalizeProvider(name: unknown, definition: unknown): IdentityP
 		} else fail(name, "'roles.map' must map provider values to Harper role names");
 		if (entries.length > MAX_ROLE_MAPPINGS) fail(name, `'roles.map' may list at most ${MAX_ROLE_MAPPINGS} entries`);
 		if (entries.length > 0 && !roleClaim) fail(name, "'roles.map' needs 'roles.claim' to name the claim it reads");
+		const seen = new Set<string>();
 		for (const [providerValue, role] of entries) {
+			// stored as an object where it can be, which keeps only the last role of a value
+			if (seen.has(providerValue)) fail(name, `'roles.map' lists the value '${providerValue}' more than once`);
+			seen.add(providerValue);
 			roleMap.push([providerValue, boundedString(name, `roles.map.${providerValue}`, role)]);
 		}
 	}
@@ -194,7 +199,6 @@ export function normalizeProvider(name: unknown, definition: unknown): IdentityP
 	return { ...provider, revision: createHash('sha256').update(JSON.stringify(provider)).digest('base64url') };
 }
 
-/** The Harper role ids a provider can assign, for checking that each exists. */
 /** `roles.map` as stored and listed: an object unless a key is integer-like, which only the pair list keeps in place. */
 export function roleMapRecord(roleMap: readonly [string, string][]): Record<string, string> | [string, string][] {
 	return roleMap.some(([providerValue]) => INTEGER_KEY.test(providerValue))
@@ -202,6 +206,7 @@ export function roleMapRecord(roleMap: readonly [string, string][]): Record<stri
 		: Object.fromEntries(roleMap);
 }
 
+/** The Harper role ids a provider can assign, for checking that each exists. */
 export function providerRoles(provider: IdentityProvider): string[] {
 	const roles = new Set(provider.roleMap.map(([, role]) => role));
 	if (provider.defaultRole) roles.add(provider.defaultRole);
