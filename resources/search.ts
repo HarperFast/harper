@@ -3,7 +3,7 @@ import { when } from '../utility/when.ts';
 import { OVERFLOW_MARKER, MAX_SEARCH_KEY_LENGTH, SEARCH_TYPES } from '../utility/lmdb/terms.ts';
 import { compareKeys, MAXIMUM_KEY, writeKey } from 'ordered-binary';
 import { SKIP, ExtendedIterable } from '@harperfast/extended-iterable';
-import { INVALIDATED, EVICTED, freezeRecord } from './Table.ts';
+import { INVALIDATED, EVICTED, freezeRecord, uncachedEntry } from './Table.ts';
 import type { DirectCondition, Id } from './ResourceInterface.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { lastMetadata } from './RecordEncoder.ts';
@@ -177,6 +177,13 @@ export function executeConditions(
 			disableSnapshot: request.snapshot === false,
 			leaseHost: filtered,
 			covered,
+			// not a join's related table: a stand-in must not reach its join map
+			readsUncachedKey:
+				request.ensureLoaded !== false &&
+				request.fillsUncachedKeys !== false &&
+				context?.replicateFrom !== false &&
+				!context?.onlyIfCached &&
+				table.isCaching,
 			minResults:
 				request.limit === 0 ? 0 : request.limit !== undefined ? (request.offset || 0) + request.limit : undefined,
 			resultOffset: request.offset || 0,
@@ -1118,6 +1125,7 @@ export function searchByIndex(
 		leaseHost?: any;
 		leaseContext?: any;
 		covered?: CoveredSelect;
+		readsUncachedKey?: boolean;
 	} = {}
 ): AsyncIterable<Id | { key: Id; value: any }> {
 	// A stale positional caller passes `allowFullScan` here. Type checking only covers .ts callers, so
@@ -1135,6 +1143,7 @@ export function searchByIndex(
 		disableSnapshot,
 		leaseHost,
 		covered,
+		readsUncachedKey,
 	} = options;
 	const leaseContext = options.leaseContext ?? context;
 	const group: any = isRelationshipGroup(searchCondition) ? searchCondition : undefined;
@@ -1371,17 +1380,20 @@ export function searchByIndex(
 				throw new ClientError(`Unknown query comparator "${comparator}"`);
 		}
 	let filter;
+	let truncated = false;
 	if (typeof start === 'string' && start.length > MAX_SEARCH_KEY_LENGTH) {
 		// if the key is too long, we need to truncate it and filter the results
 		start = start.slice(0, MAX_SEARCH_KEY_LENGTH) + OVERFLOW_MARKER;
 		exclusiveStart = false;
 		filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+		truncated = true;
 	}
 	if (typeof end === 'string' && end.length > MAX_SEARCH_KEY_LENGTH) {
 		// if the key is too long, we need to truncate it and filter the results
 		end = end.slice(0, MAX_SEARCH_KEY_LENGTH) + OVERFLOW_MARKER;
 		inclusiveEnd = true;
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+		truncated = true;
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
 	if (reverse) {
@@ -1438,6 +1450,16 @@ export function searchByIndex(
 			recordRead(entry);
 			return entry;
 		};
+		// The exact lookup reads a key whole, where a truncated range's bounds sort above the stored long key
+		if (scansOneIndexedValue && value != null && (readsUncachedKey || truncated)) {
+			const entry = index.getEntry(value, { transaction });
+			const found = entry ? toEntry(entry) : SKIP;
+			const results: any = new ExtendedIterable(
+				found !== SKIP ? [found] : readsUncachedKey ? [uncachedEntry(value, entry ?? undefined)] : []
+			);
+			results.hasEntries = true;
+			return results;
+		}
 		let budget: EventLoopBudget;
 		const results = index.getRange(rangeOptions).map(function (entry) {
 			if (this?.isSync) return toEntry(entry);

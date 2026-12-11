@@ -42,7 +42,7 @@ export function compileToPhysical(plan: LogicalPlan): PhysicalOp {
 	return lower(plan, planHasJoin(plan));
 }
 
-function lower(plan: LogicalPlan, qualified: boolean): PhysicalOp {
+function lower(plan: LogicalPlan, qualified: boolean, cacheOnly = false): PhysicalOp {
 	switch (plan.kind) {
 		case 'Scan': {
 			const { conditions, operator, residual } = whereToConditions(plan.pushedFilter, plan.boundTable?.attributes);
@@ -58,29 +58,40 @@ function lower(plan: LogicalPlan, qualified: boolean): PhysicalOp {
 				!indexDriven &&
 				(sortDrivesIndex(plan.pushedSort, plan.boundTable?.attributes) ||
 					(!plan.pushedSort && getSqlEngineConfig().allowFullScan));
-			let op = physicalIndexScan(plan, { conditions, operator, allowFullScan });
 			const combinedResidual = mergeResidual(residual, plan.residualFilter);
+			let op = physicalIndexScan(plan, {
+				conditions,
+				operator,
+				allowFullScan,
+				cacheOnly: cacheOnly || Boolean(combinedResidual),
+			});
 			// Residual is single-table; compile it in bare space before qualifying.
 			if (combinedResidual) op = physicalFilter(op, combinedResidual, false);
 			if (qualified && plan.alias) op = physicalQualify(op, plan.alias);
 			return op;
 		}
 		case 'Filter':
-			return physicalFilter(lower(plan.input, qualified), plan.predicate, qualified);
+			return physicalFilter(lower(plan.input, qualified, true), plan.predicate, qualified);
 		case 'Project':
-			return physicalProject(lower(plan.input, qualified), plan.projections, qualified);
+			return physicalProject(lower(plan.input, qualified, cacheOnly), plan.projections, qualified);
 		case 'Sort':
-			return physicalSort(lower(plan.input, qualified), plan.keys, qualified);
+			return physicalSort(lower(plan.input, qualified, cacheOnly), plan.keys, qualified);
 		case 'Limit':
-			return physicalLimit(lower(plan.input, qualified), plan.limit, plan.offset);
+			return physicalLimit(lower(plan.input, qualified, cacheOnly), plan.limit, plan.offset);
 		case 'Distinct':
-			return physicalDistinct(lower(plan.input, qualified));
+			return physicalDistinct(lower(plan.input, qualified, cacheOnly));
 		case 'Aggregate': {
 			const { maxHashRows } = getSqlEngineConfig();
-			return physicalHashAggregate(lower(plan.input, qualified), plan.groupKeys, plan.aggs, maxHashRows, qualified);
+			return physicalHashAggregate(
+				lower(plan.input, qualified, cacheOnly),
+				plan.groupKeys,
+				plan.aggs,
+				maxHashRows,
+				qualified
+			);
 		}
 		case 'Join':
-			return lowerJoin(plan);
+			return lowerJoin(plan, cacheOnly);
 		case 'Insert':
 		case 'Update':
 		case 'Delete':
@@ -88,13 +99,13 @@ function lower(plan: LogicalPlan, qualified: boolean): PhysicalOp {
 	}
 }
 
-function lowerJoin(join: LogicalJoin): PhysicalOp {
+function lowerJoin(join: LogicalJoin, cacheOnly = false): PhysicalOp {
 	const { maxHashRows } = getSqlEngineConfig();
 	const analysis = analyzeJoin(join);
 	if (!analysis) {
 		throw new EngineUnsupportedError('join right side is not a single base table');
 	}
-	const left = lower(join.left, true);
+	const left = lower(join.left, true, cacheOnly);
 	const rightNullKeys = qualifiedAttrKeys(analysis.rightScan);
 	const joinType: 'inner' | 'left' = join.type === 'left' ? 'left' : 'inner';
 
@@ -124,7 +135,7 @@ function lowerJoin(join: LogicalJoin): PhysicalOp {
 		});
 	}
 
-	const right = lower(join.right, true);
+	const right = lower(join.right, true, true);
 
 	if (join.strategy === 'hash') {
 		return physicalHashJoin(left, right, {
