@@ -499,6 +499,122 @@ describe('mcp/tools/operations — handler dispatch', () => {
 		assert.equal(captured.operation, 'describe_table');
 	});
 
+	describe('credential fields of system.hdb_user (#4017)', () => {
+		const userRow = {
+			username: 'admin',
+			password: '$argon2id$x',
+			hash: 'h',
+			hash_function: 'argon2id',
+			refresh_token: 'r',
+		};
+		const ctx = { user: SUPER, profile: 'operations', sessionId: 's' };
+
+		function dispatch(ops) {
+			const calls = [];
+			const entries = Object.entries(ops).map(([name, result]) => [
+				name,
+				async (body) => {
+					calls.push(body);
+					return result;
+				},
+			]);
+			_setChooseOperationForTest((body) => entries.find(([name]) => name === body.operation)[1]);
+			_setProcessLocalTransactionForTest(async ({ body }, fn) => fn(body));
+			_setOperationFunctionMapForTest(makeOpMap(entries));
+			registerOperationsTools();
+			return calls;
+		}
+
+		function assertNoCredentials(res) {
+			assert.equal(res.isError, undefined, res.content[0].text);
+			for (const field of ['password', 'hash', 'hash_function', 'refresh_token', 'argon2id']) {
+				assert.ok(!res.content[0].text.includes(field), `${field} leaked: ${res.content[0].text}`);
+			}
+		}
+
+		it('drops the credential fields from search_* on system.hdb_user and keeps the rest of the row', async () => {
+			dispatch({ search_by_value: [{ ...userRow }], search_by_conditions: [{ ...userRow }] });
+			for (const op of ['search_by_value', 'search_by_conditions']) {
+				const res = await getTool(op).handler({ database: 'system', table: 'hdb_user' }, ctx);
+				assertNoCredentials(res);
+				assert.deepEqual(JSON.parse(res.content[0].text), [{ username: 'admin' }]);
+			}
+		});
+
+		it('covers the legacy schema alias and any letter case of the names', async () => {
+			dispatch({ search_by_value: [{ ...userRow }] });
+			for (const args of [
+				{ schema: 'system', table: 'hdb_user' },
+				{ database: ' System ', table: 'HDB_USER' },
+			]) {
+				assertNoCredentials(await getTool('search_by_value').handler(args, ctx));
+			}
+		});
+
+		it('drops them from the record images in read_audit_log on system.hdb_user', async () => {
+			dispatch({
+				read_audit_log: [
+					{ operation: 'insert', ids: ['admin'], records: [{ ...userRow }], original_records: [{ ...userRow }] },
+				],
+			});
+			const res = await getTool('read_audit_log').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assertNoCredentials(res);
+			assert.equal(JSON.parse(res.content[0].text)[0].records[0].username, 'admin');
+		});
+
+		it('drops them from a streamed read_audit_log result as well', async () => {
+			dispatch({
+				read_audit_log: (async function* () {
+					yield { operation: 'put', ids: ['admin'], records: [{ ...userRow }] };
+				})(),
+			});
+			const res = await getTool('read_audit_log').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assertNoCredentials(res);
+			assert.deepEqual(res.structuredContent.results[0].records, [{ username: 'admin' }]);
+		});
+
+		it('drops them from sql that names hdb_user once an operator allows sql', async () => {
+			envOverrides.mcp_operations_allow = ['sql', 'search_by_value'];
+			dispatch({ sql: [{ ...userRow }] });
+			assertNoCredentials(await getTool('sql').handler({ sql: 'SELECT * FROM system.hdb_user' }, ctx));
+		});
+
+		it('still returns every other system table, and other tables that have a password column', async () => {
+			const calls = dispatch({ search_by_value: [{ id: 1, password: 'kept' }] });
+			for (const args of [
+				{ database: 'system', table: 'hdb_role' },
+				{ database: 'system', table: 'hdb_nodes' },
+				{ database: 'data', table: 'hdb_user' },
+				{ database: 'data', table: 'accounts' },
+			]) {
+				const res = await getTool('search_by_value').handler(args, ctx);
+				assert.deepEqual(JSON.parse(res.content[0].text), [{ id: 1, password: 'kept' }], JSON.stringify(args));
+			}
+			assert.equal(calls.length, 4);
+		});
+
+		it('reads records through toJSON, and keeps rows that have nothing to drop', async () => {
+			const record = { toJSON: () => ({ ...userRow, created: new Date(0) }) };
+			const clean = { username: 'reader', active: true };
+			dispatch({ search_by_value: [record, clean], search_by_conditions: [clean] });
+			const res = await getTool('search_by_value').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assertNoCredentials(res);
+			assert.deepEqual(JSON.parse(res.content[0].text), [
+				{ username: 'admin', created: new Date(0).toJSON() },
+				{ username: 'reader', active: true },
+			]);
+			const untouched = await getTool('search_by_conditions').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assert.deepEqual(untouched.structuredContent.results, [{ username: 'reader', active: true }]);
+		});
+
+		it('leaves a result that is not JSON-representable alone', async () => {
+			dispatch({ search_by_value: undefined });
+			const res = await getTool('search_by_value').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assert.equal(res.isError, undefined);
+			assert.equal(res.content[0].text, 'null');
+		});
+	});
+
 	it('strips caller-supplied bypass_auth/bypassAuth before dispatch (GHSA-7h8h-wq7f-qx65)', async () => {
 		let captured;
 		_setChooseOperationForTest((body) => {
