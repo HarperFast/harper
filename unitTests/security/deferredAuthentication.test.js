@@ -9,8 +9,10 @@ const {
 	credentialRejectionResponse,
 	deferCredentialRejection,
 	deferredCredentialRejectionError,
+	getAuthenticationRejectedInPlace,
 	getDeferredCredentialRejection,
 	isCredentialRejection,
+	markAuthenticationRejectedInPlace,
 	markCredentialRejection,
 	settleDeferredCredentialRejection,
 } = require('#src/security/deferredAuthentication');
@@ -51,21 +53,42 @@ describe('deferredAuthentication', () => {
 			assert.strictEqual(isCredentialRejection(null), false);
 		});
 
-		it('cannot be forged from outside the module', () => {
-			const forged = {
-				'credentialRejection': true,
-				'harper.credentialRejection': true,
-				[Symbol.for('harper.credentialRejection')]: true,
-			};
+		it('cannot be cleared once set', () => {
+			const error = credentialRejectionError('Login failed', 401);
 
-			assert.strictEqual(isCredentialRejection(forged), false);
+			assert.strictEqual(Reflect.set(error, 'credentialRejection', false), false);
+			assert.strictEqual(Reflect.deleteProperty(error, 'credentialRejection'), false);
+			assert.strictEqual(isCredentialRejection(markCredentialRejection(error)), true);
+		});
+
+		it('is the public credentialRejection property, so a second copy of the module reads it', () => {
+			assert.strictEqual(credentialRejectionError('Login failed', 401).credentialRejection, true);
+			assert.strictEqual(isCredentialRejection({ credentialRejection: true }), true);
+		});
+
+		it('ignores an inherited or accessor tag', () => {
+			const inherited = Object.create({ credentialRejection: true });
+			const accessor = Object.defineProperty(new Error('fault'), 'credentialRejection', { get: () => true });
+
+			assert.strictEqual(isCredentialRejection(inherited), false);
+			assert.strictEqual(isCredentialRejection(accessor), false);
+		});
+
+		it('treats an error whose descriptor trap throws as a fault', () => {
+			const trapped = new Proxy(new Error('fault'), {
+				getOwnPropertyDescriptor() {
+					throw new Error('trap');
+				},
+			});
+
+			assert.strictEqual(isCredentialRejection(trapped), false);
 		});
 
 		it('leaves the tag off the wire: it is neither enumerable nor serializable', () => {
 			const error = credentialRejectionError('Login failed', 401);
 
 			assert.deepStrictEqual(Object.keys(error), ['statusCode']);
-			assert.deepStrictEqual(Object.getOwnPropertySymbols({ ...error }), []);
+			assert.strictEqual({ ...error }.credentialRejection, undefined);
 			assert.strictEqual(JSON.stringify({ ...error }), '{"statusCode":401}');
 		});
 	});
@@ -75,24 +98,18 @@ describe('deferredAuthentication', () => {
 			const request = { headers: { authorization: 'Basic d3A6c2VjcmV0' } };
 			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
 
-			const stateSymbol = Object.getOwnPropertySymbols(request).find(
-				(symbol) => symbol.description === 'harper.deferredCredentialRejection'
-			);
-			assert.ok(stateSymbol, 'the deferred state should be recorded under its own symbol');
-			const descriptor = Object.getOwnPropertyDescriptor(request, stateSymbol);
+			const descriptor = Object.getOwnPropertyDescriptor(request, 'deferredCredentialRejection');
+			assert.ok(descriptor, 'the deferred state should be an own property of the request');
 			assert.strictEqual(descriptor.enumerable, false);
 		});
 
 		it('cannot be cleared or changed by downstream middleware using reflection', () => {
 			const request = requestAccepting('application/json');
 			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
-			const stateSymbol = Object.getOwnPropertySymbols(request).find(
-				(symbol) => symbol.description === 'harper.deferredCredentialRejection'
-			);
 
-			Reflect.deleteProperty(request, stateSymbol);
-			Reflect.set(request, stateSymbol, undefined);
-			const state = request[stateSymbol];
+			Reflect.deleteProperty(request, 'deferredCredentialRejection');
+			Reflect.set(request, 'deferredCredentialRejection', undefined);
+			const state = request.deferredCredentialRejection;
 			if (state) Reflect.set(state, 'status', 200);
 
 			const settled = settleDeferredCredentialRejection(request);
@@ -106,8 +123,7 @@ describe('deferredAuthentication', () => {
 
 			const copied = { ...request };
 
-			assert.deepStrictEqual(Object.getOwnPropertySymbols(copied), []);
-			assert.strictEqual(getDeferredCredentialRejection(copied), undefined);
+			assert.strictEqual(copied.deferredCredentialRejection, undefined);
 		});
 
 		it('stays out of Object.keys and JSON.stringify', () => {
@@ -171,14 +187,94 @@ describe('deferredAuthentication', () => {
 			assert.strictEqual(getDeferredCredentialRejection(undefined), undefined);
 		});
 
-		it('cannot be forged through a string or well-known symbol key', () => {
-			const forged = {
-				'deferredCredentialRejection': { status: 401, message: 'forged', strategy: 'Basic' },
-				'harper.deferredCredentialRejection': { status: 401, message: 'forged', strategy: 'Basic' },
-				[Symbol.for('harper.deferredCredentialRejection')]: { status: 401, message: 'forged', strategy: 'Basic' },
-			};
+		it('is not pre-empted by an inherited record', () => {
+			const forged = { status: 200, message: 'forged', strategy: 'Basic' };
+			const request = Object.create({ deferredCredentialRejection: forged });
+			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
+
+			assert.strictEqual(getDeferredCredentialRejection(request).status, 401);
+			assert.strictEqual(getDeferredCredentialRejection(request).message, 'Login failed');
+		});
+
+		it('replaces a value set on the request before authentication', () => {
+			const request = { deferredCredentialRejection: undefined };
+			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
+
+			assert.strictEqual(getDeferredCredentialRejection(request).status, 401);
+		});
+
+		it('reads only a record Harper wrote', () => {
+			const forged = { deferredCredentialRejection: { status: 401, message: 'x', strategy: 'Basic' } };
+			const recorded = {};
+			deferCredentialRejection(recorded, credentialRejectionError('Login failed', 401), 'Basic');
 
 			assert.strictEqual(getDeferredCredentialRejection(forged), undefined);
+			assert.strictEqual(getDeferredCredentialRejection(Object.create(forged)), undefined);
+			assert.strictEqual(getDeferredCredentialRejection(undefined), undefined);
+		});
+
+		it("does not take another request's record as this request's decision", () => {
+			const first = {};
+			deferCredentialRejection(first, credentialRejectionError('Login failed', 401), 'Basic');
+			const copied = { deferredCredentialRejection: first.deferredCredentialRejection };
+			const inherited = Object.create(first);
+			const lockedButWritable = Object.defineProperty({}, 'deferredCredentialRejection', {
+				value: first.deferredCredentialRejection,
+				configurable: false,
+				writable: true,
+			});
+
+			assert.strictEqual(getDeferredCredentialRejection(lockedButWritable), undefined);
+			const frozenCopy = Object.freeze({ deferredCredentialRejection: first.deferredCredentialRejection });
+			assert.strictEqual(getDeferredCredentialRejection(frozenCopy), undefined);
+			for (const request of [copied, inherited]) {
+				assert.strictEqual(getDeferredCredentialRejection(request), undefined);
+				deferCredentialRejection(request, credentialRejectionError('invalid token', 401), 'Bearer');
+				assert.strictEqual(getDeferredCredentialRejection(request).strategy, 'Bearer');
+				assert.strictEqual(getDeferredCredentialRejection(request).message, 'invalid token');
+			}
+			assert.strictEqual(getDeferredCredentialRejection(first).strategy, 'Basic');
+		});
+
+		it('never runs an accessor in the slot, and replaces it', () => {
+			const request = {};
+			Object.defineProperty(request, 'deferredCredentialRejection', {
+				get() {
+					throw new Error('accessor ran');
+				},
+				configurable: true,
+			});
+
+			assert.strictEqual(getDeferredCredentialRejection(request), undefined);
+			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
+			assert.strictEqual(getDeferredCredentialRejection(request).status, 401);
+		});
+
+		it('fails closed when the request cannot report its own slot', () => {
+			const request = new Proxy(
+				{},
+				{
+					getOwnPropertyDescriptor() {
+						throw new Error('descriptor trap');
+					},
+				}
+			);
+
+			assert.throws(() => getDeferredCredentialRejection(request), /descriptor trap/);
+		});
+
+		it('fails closed when the slot was locked before authentication', () => {
+			const request = {};
+			Object.defineProperty(request, 'deferredCredentialRejection', { value: undefined, configurable: false });
+
+			assert.throws(() => deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic'));
+		});
+
+		it('reads the public deferredCredentialRejection property', () => {
+			const request = {};
+			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
+
+			assert.strictEqual(getDeferredCredentialRejection(request), request.deferredCredentialRejection);
 		});
 	});
 
@@ -317,6 +413,40 @@ describe('deferredAuthentication', () => {
 					return true;
 				}
 			);
+		});
+	});
+
+	describe('markAuthenticationRejectedInPlace', () => {
+		it('records the public authenticationRejectedInPlace property, not pre-empted by an earlier value', () => {
+			const request = Object.create({ authenticationRejectedInPlace: { status: 200, message: 'forged' } });
+			request.authenticationRejectedInPlace = { status: 200, message: 'set before authentication' };
+			markAuthenticationRejectedInPlace(request, 401, 'Login failed');
+
+			assert.deepStrictEqual(getAuthenticationRejectedInPlace(request), { status: 401, message: 'Login failed' });
+			assert.strictEqual(Object.getOwnPropertyDescriptor(request, 'authenticationRejectedInPlace').enumerable, false);
+		});
+
+		it("does not take another request's record as this request's decision", () => {
+			const first = {};
+			markAuthenticationRejectedInPlace(first, 401, 'Login failed');
+			const copied = { authenticationRejectedInPlace: first.authenticationRejectedInPlace };
+
+			assert.strictEqual(getAuthenticationRejectedInPlace(copied), undefined);
+			assert.strictEqual(getAuthenticationRejectedInPlace(Object.create(first)), undefined);
+		});
+
+		it('never runs an accessor in the slot, and replaces it', () => {
+			const request = {};
+			Object.defineProperty(request, 'authenticationRejectedInPlace', {
+				get() {
+					throw new Error('accessor ran');
+				},
+				configurable: true,
+			});
+
+			assert.strictEqual(getAuthenticationRejectedInPlace(request), undefined);
+			markAuthenticationRejectedInPlace(request, 401, 'Login failed');
+			assert.deepStrictEqual(getAuthenticationRejectedInPlace(request), { status: 401, message: 'Login failed' });
 		});
 	});
 });

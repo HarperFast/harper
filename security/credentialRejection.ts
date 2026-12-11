@@ -1,24 +1,37 @@
 import { ClientError } from '../utility/errors/hdbError.ts';
 
-// Explicit provenance prevents internal faults with a 4xx status from being deferred as rejected credentials.
-const CREDENTIAL_REJECTION = Symbol('harper.credentialRejection');
-
-export function markCredentialRejection<E extends object>(error: E): E {
-	Object.defineProperty(error, CREDENTIAL_REJECTION, {
-		value: true,
-		enumerable: false,
-		configurable: true,
-		writable: false,
-	});
-	return error;
+/**
+ * An error carrying its own `credentialRejection: true` is a credential Harper, or a `server.getUser`
+ * override, rejected, as opposed to an internal fault. Authentication defers a rejection to the route
+ * owner and fails an internal fault closed; a 4xx status alone never means rejection.
+ */
+export interface CredentialRejection {
+	readonly credentialRejection: true;
 }
 
-export function credentialRejectionError(message: string, statusCode: number): ClientError {
+export function markCredentialRejection<E extends object>(error: E): E & CredentialRejection {
+	Object.defineProperty(error, 'credentialRejection', {
+		value: true,
+		enumerable: false,
+		configurable: false,
+		writable: false,
+	});
+	return error as E & CredentialRejection;
+}
+
+export function credentialRejectionError(message: string, statusCode: number): ClientError & CredentialRejection {
 	return markCredentialRejection(new ClientError(message, statusCode));
 }
 
+// An own data property only: an inherited tag (a polluted prototype) or a getter must not turn an internal
+// fault into a deferred rejection that carries its raw message.
 export function isCredentialRejection(error: unknown): boolean {
-	return (error as Record<symbol, unknown> | null | undefined)?.[CREDENTIAL_REJECTION] === true;
+	if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return false;
+	try {
+		return Object.getOwnPropertyDescriptor(error, 'credentialRejection')?.value === true;
+	} catch {
+		return false;
+	}
 }
 
 // Keyed by the request, paired with the error: a rejection object can be shared (frozen, module-level) across

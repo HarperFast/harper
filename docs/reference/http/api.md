@@ -95,6 +95,17 @@ A `Request` object is passed to HTTP middleware handlers and direct static REST 
 | `authorized`      | boolean \| undefined                                                  | Whether the client's certificate passed TLS verification — Node's `socket.authorized`. On a directly-terminated connection this is verification against Harper's configured certificate authorities (`tls.certificateAuthority`, or a certificate record marked as an authority — see [Certificate Verification](../security/certificate-verification.md)); behind Harper Fabric's proxy-protocol UDS mirror it instead reflects Symphony's own, separately configured client CA, forwarded as a single trust bit (see [Trust and mTLS](#connection-info)). `false` for an unverified or absent client certificate on either path, including a mirrored connection where the proxy verified the client but omitted its oversized chain. `undefined` on a plain (non-TLS, non-mirrored) connection, and always `undefined` on Bun and uWebSockets. <VersionBadge type="changed" version="v5.2.0" />                                                                                                                                                                                                                                                                               |
 | `peerCertificate` | object \| null                                                        | The client's TLS peer certificate — Node's `socket.getPeerCertificate(true)`, cached after the first read. On a direct connection this is Node's full certificate object. `issuerCertificate` is present only when Node can resolve the issuer, so it's absent on a resumed TLS session, on Node.js 26.8.0/26.8.1, and when the issuer is in neither the client's sent chain nor Harper's trusted CAs (for example, an unverified client when mTLS is optional) — check it before reading its fields; behind the Fabric UDS mirror it's a smaller object parsed from the forwarded chain (subject, issuer, subjectaltname, validity, serial number, fingerprints, `raw`, `issuerCertificate` — no `pubkey`, `bits`, `modulus`, `ca`, or `ext_key_usage`, though `raw` can be re-parsed for those). An empty object (`{}`) if no certificate was presented, if the proxy verified the certificate but omitted the chain, or if the forwarded leaf fails to parse (rare, but possible even when `authorized` is `true`); `null` on a connection with no TLS/mTLS support at this layer, and always `null` on Bun and uWebSockets. <VersionBadge type="changed" version="v5.2.0" /> |
 
+### Authentication records
+
+<VersionBadge version="v5.5.0" />
+
+When authentication does not decide a request itself, it leaves a read-only record on the request for the middleware or route that owns it:
+
+- `request.deferredCredentialRejection` - `{ status, message, strategy, validatorResourceMetadata? }`, set when the request presented a credential Harper rejected (an unknown user, a bad password, an invalid token) and the decision was left to the route owner. `request.user` is unset and the `Authorization` header is untouched. A route that requires authentication should answer with `status` and `message`, and with a `WWW-Authenticate` challenge for `strategy`: `Bearer realm="Harper", error="invalid_token"` for `Bearer`, otherwise `Basic realm="Harper"`. `validatorResourceMetadata` is present when a [bearer validator](#serverregisterbearervalidatorvalidator-options) rejected the token: the protected-resource metadata URL it declared, or `null` if it declared none.
+- `request.authenticationRejectedInPlace` - `{ status, message }`, set when authentication answered `401` itself. A WebSocket or other upgrade only awaits the HTTP chain, so it reads this to close the connection with that message.
+
+Both are non-enumerable, so they are left out of request copies and serialization. A tagged error from [`server.registerBearerValidator`](#serverregisterbearervalidatorvalidator-options) or a `server.getUser` override (`credentialRejectionError` or `markCredentialRejection`) carries `error.credentialRejection === true`.
+
 ### Connection info
 
 <VersionBadge version="v5.2.0" />
@@ -293,6 +304,41 @@ Node.js connection listener as in [`net.createServer`](https://nodejs.org/api/ne
 ### `SocketServer`
 
 A Node.js [`net.Server`](https://nodejs.org/api/net.html#class-netserver) or [`tls.Server`](https://nodejs.org/api/tls.html#class-tlsserver) instance.
+
+### Verifying client certificates
+
+<VersionBadge version="v5.5.0" />
+
+`verifyCertificate(peerCertificate, mtls)`, exported from `harper`, checks a client certificate's revocation status the way Harper's own HTTP and MQTT listeners do: CRL first, then OCSP, under the `certificateVerification` settings of the `mtls` option (see [Certificate Verification](../security/certificate-verification.md)). It resolves to `{ valid, status, method }`.
+
+Call it only for a certificate TLS already accepted, once `socket.authorized` is `true` and `socket.getPeerCertificate(true)` returned a subject. Reject a missing or unauthorized certificate on an mTLS-required listener yourself, before this.
+
+- `valid: false` means refuse the connection.
+- `status: 'disabled'` means no revocation method is configured, or the `certificateVerification` settings failed validation (logged at error). It does not mean the client was verified; to refuse a client whose revocation status was not checked, also refuse `status: 'disabled'`. Harper's own listeners admit it.
+- The promise can reject on a fault in the check. Catch it and close the socket, so an undecided connection never serves commands. Missing certificate data, or revocation extensions or an issuer Harper cannot read or find, can leave revocation unchecked; the promise then resolves to the verdict `failureMode` sets.
+- The socket can close while the check runs. Check `socket.destroyed` before starting the protocol, and again after any later `await` before registering per-connection state, or that state misses its cleanup.
+
+Attach the socket's `error` listener before awaiting, because a slow CRL or OCSP fetch leaves time for the client to reset the connection.
+
+```js
+import { server, verifyCertificate } from 'harper';
+
+const mtls = { required: true, certificateVerification: true };
+server.socket(
+	(socket) => {
+		socket.on('error', () => socket.destroy());
+		if (!('getPeerCertificate' in socket) || !socket.authorized) return socket.destroy();
+		const certificate = socket.getPeerCertificate(true);
+		if (!certificate?.subject) return socket.destroy();
+		verifyCertificate(certificate, mtls)
+			.then(({ valid, status }) =>
+				valid && status !== 'disabled' && !socket.destroyed ? startProtocol(socket) : socket.destroy()
+			)
+			.catch(() => socket.destroy());
+	},
+	{ securePort: 6380, mtls }
+);
+```
 
 ---
 
