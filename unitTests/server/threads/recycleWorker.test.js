@@ -6,7 +6,7 @@ const {
 	recycleWorker,
 	canRecycleWorker,
 	recycleRefusal,
-	restartWorkers,
+	startReplacementWithRetry,
 	workers,
 	setTerminateTimeout,
 	getTerminateTimeout,
@@ -33,6 +33,8 @@ function stalledWorker(overrides = {}) {
 	return worker;
 }
 
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 describe('recycleWorker', () => {
 	let tracked = [];
 	function track(worker) {
@@ -48,13 +50,12 @@ describe('recycleWorker', () => {
 		tracked = [];
 	});
 
-	it('marks the worker shut down, terminates it without waiting, and starts one replacement', () => {
+	it('terminates the worker and leaves its replacement to the crash restart that its exit takes', () => {
 		const worker = track(stalledWorker());
 		assert.strictEqual(recycleWorker(worker, 'test'), true);
-		assert.strictEqual(worker.wasShutdown, true, 'its eventual exit must not auto-restart it');
 		assert.strictEqual(worker.terminated, 1);
-		worker.emit('exit');
-		assert.strictEqual(worker.replacements, 1);
+		assert.notStrictEqual(worker.wasShutdown, true, 'its exit must count as unexpected, so the crash path restarts it');
+		assert.strictEqual(worker.replacements, 0, 'never a replacement beside a worker that has not exited');
 	});
 
 	it('never starts a replacement beside a worker that does not exit', async () => {
@@ -63,144 +64,91 @@ describe('recycleWorker', () => {
 		setTerminateTimeout(50);
 		try {
 			recycleWorker(worker, 'test');
-			await new Promise((resolve) => setTimeout(resolve, 200));
-			assert.strictEqual(worker.replacements, 0, 'it would share the stuck thread’s listener, ports and locks');
-			worker.emit('exit');
-			assert.strictEqual(worker.replacements, 1, 'replaced once it does exit');
+			await delay(150);
+			assert.strictEqual(worker.replacements, 0);
 		} finally {
 			setTerminateTimeout(timeout);
 		}
 	});
 
-	it('contains a replacement that fails to start', () => {
-		const worker = track(
-			stalledWorker({
-				startUnexpectedReplacement() {
-					throw new Error('no threads left');
-				},
-			})
-		);
-		recycleWorker(worker, 'test');
-		assert.doesNotThrow(() => worker.emit('exit'));
-	});
-
-	describe('once the recycled worker exits', () => {
-		let timeout;
-		beforeEach(() => {
-			timeout = getTerminateTimeout();
-			setTerminateTimeout(50);
-		});
-		afterEach(() => setTerminateTimeout(timeout));
-		const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-		it('starts it on the exit, once', async () => {
-			const worker = track(stalledWorker({ application: 'app' }));
-			recycleWorker(worker, 'test');
-			assert.strictEqual(worker.replacements, 0);
-			worker.emit('exit');
-			assert.strictEqual(worker.replacements, 1);
-			await delay(100);
-			assert.strictEqual(worker.replacements, 1, 'the fallback timer was cleared');
-		});
-
-		it('does not start one for a worker stopped for good while it waited', () => {
-			const worker = track(stalledWorker({ application: 'app' }));
-			recycleWorker(worker, 'test');
-			worker.wasPermanentlyStopped = true;
-			worker.emit('exit');
-			assert.strictEqual(worker.replacements, 0);
-		});
-
-		it('keeps retrying with backoff once the worker has exited, until a start succeeds', async () => {
-			let attempts = 0;
-			let started = 0;
-			const worker = track(
-				stalledWorker({
-					application: 'app',
-					startUnexpectedReplacement() {
-						if (++attempts < 3) throw new Error('no threads left');
-						started++;
-					},
-				})
-			);
-			recycleWorker(worker, 'test');
-			workers.splice(workers.indexOf(worker), 1);
-			worker.emit('exit');
-			await delay(500);
-			assert.strictEqual(attempts, 3);
-			assert.strictEqual(started, 1);
-		});
-
-		it('starts nothing once its pool stops restarting workers while it waited', () => {
-			let refused = false;
-			const worker = track(stalledWorker({ autoRestartRefused: () => refused }));
-			recycleWorker(worker, 'test');
-			refused = true;
-			worker.emit('exit');
-			assert.strictEqual(worker.replacements, 0);
-		});
-
-		it('is not cancelled by a stop scoped to another application', async () => {
-			const worker = track(stalledWorker({ name: 'replication-test-pool' }));
-			recycleWorker(worker, 'test');
-			await restartWorkers('replication-test-pool', Infinity, false, null, 'some-other-app');
-			assert.notStrictEqual(worker.recycleCancelled, true);
-			worker.emit('exit');
-			assert.strictEqual(worker.replacements, 1);
-		});
-
-		it('starts nothing for a pool stopped before the recycled worker exits', async () => {
-			const worker = track(stalledWorker({ name: 'replication-test-pool' }));
-			recycleWorker(worker, 'test');
-			await restartWorkers('replication-test-pool', Infinity, false, null, undefined);
-			assert.strictEqual(worker.recycleCancelled, true, 'the stop cancels the pending replacement');
-			worker.emit('exit');
-			await delay(150);
-			assert.strictEqual(worker.replacements, 0);
-		});
+	it('recycles a worker once', () => {
+		const worker = track(stalledWorker());
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		assert.strictEqual(recycleWorker(worker, 'test'), false);
+		assert.strictEqual(worker.terminated, 1);
 	});
 
 	it('names why it refuses', () => {
 		assert.strictEqual(recycleRefusal(track(stalledWorker())), undefined);
+		assert.match(recycleRefusal(stalledWorker()), /not a worker this thread manages/);
+		assert.match(recycleRefusal(track(stalledWorker({ wasShutdown: true }))), /already stopping/);
 		assert.match(recycleRefusal(track(stalledWorker({ usesUwsBackend: true }))), /uWebSockets/);
 		assert.match(recycleRefusal(track(stalledWorker({ unexpectedRestarts: 50 }))), /restart budget/);
 		assert.match(recycleRefusal(track(stalledWorker({ autoRestartRefused: () => true }))), /does not restart workers/);
-	});
-
-	it('reports what it would refuse', () => {
-		assert.strictEqual(canRecycleWorker(track(stalledWorker())), true);
-		assert.strictEqual(canRecycleWorker(stalledWorker()), false);
-		assert.strictEqual(canRecycleWorker(track(stalledWorker({ wasShutdown: true }))), false);
 		assert.strictEqual(canRecycleWorker(track(stalledWorker({ usesUwsBackend: true }))), false);
-		assert.strictEqual(canRecycleWorker(track(stalledWorker({ unexpectedRestarts: 50 }))), false);
 	});
 
-	it('refuses a worker it does not manage, or one already shut down', () => {
-		const untracked = stalledWorker();
-		assert.strictEqual(recycleWorker(untracked, 'test'), false);
-		const stopping = track(stalledWorker({ wasShutdown: true }));
-		assert.strictEqual(recycleWorker(stopping, 'test'), false);
-		assert.strictEqual(stopping.terminated, 0);
-	});
-
-	it('refuses a uWebSockets.js worker, which terminating would abort the process', () => {
+	it('refuses without terminating', () => {
 		const worker = track(stalledWorker({ usesUwsBackend: true }));
 		assert.strictEqual(recycleWorker(worker, 'test'), false);
 		assert.strictEqual(worker.terminated, 0);
-		assert.notStrictEqual(worker.wasShutdown, true);
+	});
+});
+
+describe('startReplacementWithRetry', () => {
+	let timeout;
+	beforeEach(() => {
+		timeout = getTerminateTimeout();
+		setTerminateTimeout(20);
+	});
+	afterEach(() => setTerminateTimeout(timeout));
+
+	it('retries a start that throws, with backoff, until one succeeds', async () => {
+		let attempts = 0;
+		let started = 0;
+		const worker = stalledWorker({
+			startUnexpectedReplacement() {
+				if (++attempts < 3) throw new Error('no threads left');
+				started++;
+			},
+		});
+		startReplacementWithRetry(worker, () => assert.fail('not exhausted'));
+		await delay(200);
+		assert.strictEqual(attempts, 3);
+		assert.strictEqual(started, 1);
 	});
 
-	it('refuses a worker past the unexpected-restart limit', () => {
-		const worker = track(stalledWorker({ unexpectedRestarts: 50 }));
-		assert.strictEqual(recycleWorker(worker, 'test'), false);
-		assert.strictEqual(worker.terminated, 0);
+	it('stops retrying once its pool no longer restarts workers', async () => {
+		let attempts = 0;
+		let refused = false;
+		const worker = stalledWorker({
+			autoRestartRefused: () => refused,
+			startUnexpectedReplacement() {
+				attempts++;
+				refused = true;
+				throw new Error('no threads left');
+			},
+		});
+		startReplacementWithRetry(worker, () => {});
+		await delay(200);
+		assert.strictEqual(attempts, 1);
 	});
 
-	it('recycles a worker once: a second call is refused', () => {
-		const worker = track(stalledWorker());
-		assert.strictEqual(recycleWorker(worker, 'test'), true);
-		assert.strictEqual(recycleWorker(worker, 'test'), false);
-		worker.emit('exit');
-		assert.strictEqual(worker.replacements, 1);
+	it('does not start for a worker stopped for good', () => {
+		const worker = stalledWorker({ wasPermanentlyStopped: true });
+		startReplacementWithRetry(worker, () => {});
+		assert.strictEqual(worker.replacements, 0);
+	});
+
+	it('reports exhaustion once the restart budget is spent', () => {
+		let exhausted = 0;
+		const worker = stalledWorker({
+			unexpectedRestarts: 49,
+			startUnexpectedReplacement() {
+				throw new Error('no threads left');
+			},
+		});
+		startReplacementWithRetry(worker, () => exhausted++);
+		assert.strictEqual(exhausted, 1);
 	});
 });

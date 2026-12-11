@@ -221,6 +221,7 @@ export {
 	canRecycleWorker,
 	recycleRefusal,
 	lastingRecycleRefusal,
+	startReplacementWithRetry,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
@@ -479,7 +480,7 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 function recycleRefusal(worker: any): string | undefined {
 	if (processShuttingDown) return 'the process is shutting down';
 	if (!workers.includes(worker)) return 'it is not a worker this thread manages';
-	if (worker.wasShutdown) return 'it is already stopping';
+	if (worker.wasShutdown || worker.recycled) return 'it is already stopping';
 	// Terminating a uWebSockets.js worker from outside aborts the process (forceWorkerExit).
 	if (worker.usesUwsBackend) return 'it serves uWebSockets.js sockets';
 	// Bun can only ask a worker to exit, which one that stopped yielding never reads.
@@ -490,7 +491,7 @@ function recycleRefusal(worker: any): string | undefined {
 
 /** A refusal that lasts, so a process restart is the only recovery: not a stop or shutdown already under way. */
 function lastingRecycleRefusal(worker: any): string | undefined {
-	if (processShuttingDown || !workers.includes(worker) || worker.wasShutdown) return undefined;
+	if (processShuttingDown || !workers.includes(worker) || worker.wasShutdown || worker.recycled) return undefined;
 	return recycleRefusal(worker);
 }
 
@@ -500,12 +501,7 @@ function canRecycleWorker(worker: any): boolean {
 
 /** A deferred replacement runs long after it was decided: the slot may have been stopped or its pool may no longer restart. */
 function replacementStillWanted(worker: any): boolean {
-	return !(
-		processShuttingDown ||
-		worker.wasPermanentlyStopped ||
-		worker.recycleCancelled ||
-		worker.autoRestartRefused?.()
-	);
+	return !(processShuttingDown || worker.wasPermanentlyStopped || worker.autoRestartRefused?.());
 }
 
 // A replacement start that throws is retried with backoff for as long as the slot is still wanted, within the
@@ -530,17 +526,15 @@ function startReplacementWithRetry(worker: any, onExhausted: (error: unknown) =>
 }
 
 /**
- * Terminate a worker whose event loop has stopped turning over and replace it once it exits. See
+ * Terminate a worker whose event loop has stopped turning over; its exit takes the crash restart. See
  * server/threads/DESIGN.md. Returns whether the recycle started.
  */
 function recycleWorker(worker: any, reason: string): boolean {
 	if (!canRecycleWorker(worker)) return false;
-	// Its exit must not take the crash-restart path; the replacement below takes its place.
-	worker.wasShutdown = true;
 	worker.recycled = true;
 	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
-	// Only once it has exited: a thread blocked in native code keeps its listener, its ports and any storage locks,
-	// which a replacement beside it would share or block on.
+	// Replaced by the crash restart once it exits, never beside it: a thread blocked in native code keeps its
+	// listener, its ports and any storage locks.
 	const notExited = setTimeout(() => {
 		harperLogger
 			.status({ problem: 'threads.recycle-stuck' })
@@ -549,17 +543,7 @@ function recycleWorker(worker: any, reason: string): boolean {
 					`in native code; it is replaced only once it exits, and a process restart recovers it now`
 			);
 	}, threadTerminationTimeout).unref();
-	worker.once('exit', () => {
-		clearTimeout(notExited);
-		startReplacementWithRetry(worker, (error) =>
-			harperLogger
-				.status({ problem: 'threads.recycle-failed' })
-				.error(
-					`Gave up replacing recycled worker thread ${worker.threadId}; its slot stays empty until a restart`,
-					error
-				)
-		);
-	});
+	worker.once('exit', () => clearTimeout(notExited));
 	try {
 		Promise.resolve(forceWorkerExit(worker)).catch((error) =>
 			harperLogger.warn(`Terminating recycled worker thread ${worker.threadId} failed`, error)
@@ -2079,13 +2063,7 @@ async function replaceWorkers(
 			if (processShuttingDown && startReplacementThreads) break;
 			// A refusal ends the rollout wherever it was decided, including by a crash restart's canary.
 			if (certification?.decision && refusesRelease(certification.decision)) break;
-			if (name && !typeMatches(name, worker.name)) continue; // filter by type, if specified
-			if (worker.wasShutdown) {
-				// A stop of this pool must not be undone by a recycle's pending replacement.
-				const inScope = application === '*' || worker.application === application || (withPool && !worker.application);
-				if (worker.recycled && !startReplacementThreads && inScope) worker.recycleCancelled = true;
-				continue;
-			}
+			if ((name && !typeMatches(name, worker.name)) || worker.wasShutdown) continue; // filter by type, if specified
 			// exited on its own since the snapshot; its exit handler restarts it (or holds that start for a decision)
 			if (!workers.includes(worker)) continue;
 			if (application !== '*' && worker.application !== application && !(withPool && !worker.application)) continue;
