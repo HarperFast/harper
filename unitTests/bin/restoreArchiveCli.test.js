@@ -529,8 +529,10 @@ describe('restore_backup file= from the CLI', () => {
 				operation: 'restore_backup_archive',
 				source: { type: 's3', credentials: { secret_access_key: 'SECRET' } },
 				archive_source: { type: 'url', url: 'https://store.example/x.tar.gz?X-Amz-Signature=SECRET' },
+				ARCHIVE_SOURCE: 'https://store.example/redeem/SECRET/orders.tar.gz?sig=SECRET',
 			});
 			assert.ok(!JSON.stringify(sent).includes('SECRET'));
+			assert.match(sent.ARCHIVE_SOURCE, /^https:\/\/store\.example/);
 		});
 	});
 });
