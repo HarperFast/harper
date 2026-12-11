@@ -11476,8 +11476,9 @@ export function makeTable(options): TableResourceClass {
 							if (handledTxnLogKey !== undefined) recordCursor(handledTxnLogKey);
 							if (checkResume && !checkResume(unreadableLogRefusal(replayRange))) return;
 						} finally {
-							// replay is done, we can start sending real-time messages again
-							state.dropDuringReplay = false;
+							// replay is done, we can start sending real-time messages again; a whole-transactions replay
+							// opens the gate only at its fence, so one that fails takes no live event before its error
+							if (!wholeTransactions) state.dropDuringReplay = false;
 							// an LMDB range releases its cursor and read transaction here
 							if (!replayEnded) replayIterator.return?.();
 						}

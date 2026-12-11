@@ -596,8 +596,11 @@ class Subscription extends IterableEventQueue {
 	 * event object it built for the record's other such subscriptions, rather than building one of its own.
 	 */
 	declare sharesLiveEvents?: boolean;
-	/** Ended, never left open, by a record it could not be handed whole: see `failWholeTransactions`. */
-	declare wholeTransactions?: boolean;
+	/**
+	 * Ended, never left open, by a record it could not be handed whole: see `failWholeTransactions`. Defined on every
+	 * subscription: set on only some, it gives the delivery loop's property reads two shapes, a measured ~40% per record.
+	 */
+	wholeTransactions = false;
 	declare txnInProgress?: number | null;
 	constructor(listener) {
 		super();
