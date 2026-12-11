@@ -214,3 +214,13 @@ describe('threadServer bindsDomainSocketHere — a mirror its pool owns', () => 
 		assert.strictEqual(bindsDomainSocketHere(socketPath, { isPerThreadSocket: true }), true);
 	});
 });
+
+describe('reportUncaughtException', () => {
+	const { reportUncaughtException } = require('#src/server/threads/threadServer');
+
+	it('reports any thrown value, null and undefined included, without throwing itself', () => {
+		for (const value of [null, undefined, 0, 'text', Symbol('thrown'), new Error('boom')]) {
+			assert.doesNotThrow(() => reportUncaughtException(value));
+		}
+	});
+});

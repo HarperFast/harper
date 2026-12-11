@@ -118,13 +118,15 @@ function initializeInspector() {
 if (debugThreads !== undefined && !isMainThread) initializeInspector();
 onStartup(initializeInspector);
 
-process.on('uncaughtException', (error: any) => {
-	if (error.isHandled) return;
-	if (error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED') return; // that's what network connections do
-	if (error.message === 'write EIO') return; // that means the terminal is closed
+// Any value can be thrown, null included; a throw from this listener would end the thread.
+export function reportUncaughtException(error: any) {
+	if (error?.isHandled) return;
+	if (error?.code === 'ECONNRESET' || error?.code === 'ECONNREFUSED') return; // that's what network connections do
+	if (error?.message === 'write EIO') return; // that means the terminal is closed
 	harperLogger.status({ problem: 'threads.uncaught-exception', expires: 120 });
 	harperLogger.error('uncaughtException', error);
-});
+}
+process.on('uncaughtException', reportUncaughtException);
 // In both Node.js 15+ and Bun, an unhandled promise rejection exits the worker unless a
 // handler is registered. Without this, any async path that rejects without being caught
 // (e.g. a cache-update commit error when the caller has already resolved) will kill the
@@ -634,7 +636,6 @@ function listenOnPorts() {
 			})
 		);
 	}
-	// uWS (#914): start the servers http.ts registered for HARPER_UWS_UDS mirrors and HARPER_UWS_HTTP ports.
 	const uwsServeConfigs = httpComponent.uwsServeConfigs;
 	if (uwsServeConfigs) {
 		for (const key in uwsServeConfigs) {
@@ -645,7 +646,7 @@ function listenOnPorts() {
 	return Promise.all(listening);
 }
 
-/** Binds one uWS server, which bridges each request through httpChain[port] via UwsRequest; undefined when this thread does not bind it. */
+/** Undefined when this thread does not bind the uWS server. */
 function listenOnUwsServer(key: string, cfg: any) {
 	if (!shouldStartUwsListenerHere(cfg)) return; // dedicated worker: its own mirrors only
 	if (!shouldBindListenerHere(key)) {
