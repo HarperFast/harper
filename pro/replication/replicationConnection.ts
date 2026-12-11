@@ -9714,10 +9714,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const { resolve, reject, tableId, key, table: requestedTable, repair } = pending;
 						const entry = message[2];
 						let inPlaceTargets = !pending.drainOnly && repair && entry && sweepRepairTargets(entry, repair);
-						if (inPlaceTargets && !(await storedRowStillMatches(requestedTable, key, repair)))
-							inPlaceTargets = undefined;
-						// The request may have timed out while the stored row was read.
-						if (pending.drainOnly || awaitingResponse.get(message[1]) !== pending) {
+						let rowWasRead = false;
+						if (inPlaceTargets) {
+							rowWasRead = true;
+							if (!(await storedRowStillMatches(requestedTable, key, repair))) inPlaceTargets = undefined;
+						}
+						// The request may have timed out, or the link closed, while the stored row was read.
+						if (pending.drainOnly || (rowWasRead && awaitingResponse.get(message[1]) !== pending)) {
 							awaitingResponse.delete(message[1]);
 							const drained = drainOnlyRequests.indexOf(message[1]);
 							if (drained > -1) drainOnlyRequests.splice(drained, 1);
@@ -9792,7 +9795,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											// For now, this should give us plenty of time and provide adequate cleanup measures.
 											// A concurrent fetch of the same record shares these files, so only the ones the
 											// row does not reference by then go. A sweep's delay starts once its saves settle.
-											void Promise.allSettled(repair ? (sweepSettles ?? []) : []).then(() =>
+											const cleanup = () =>
 												scheduleNotKeptCleanup(async () => {
 													let retained: Set<string> | undefined;
 													try {
@@ -9814,8 +9817,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 															logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
 														}
 													}
-												})
-											);
+												});
+											if (repair) void Promise.allSettled(sweepSettles ?? []).then(cleanup);
+											else cleanup();
 										}
 									});
 								},
@@ -13617,7 +13621,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// Outside the stream: no cursor hold, budget charge, withheld marker or copy failure.
 						logger.warn?.(connectionId, `Blob repair fetch of ${blobId} for record ${id} failed`, err);
 						stream.sweepFailed = true;
-						if (sweepMintedBlobs?.has(localBlob)) deleteBlob(localBlob);
+						try {
+							if (sweepMintedBlobs?.has(localBlob)) deleteBlob(localBlob);
+						} catch (deleteError) {
+							logger.debug?.(connectionId, 'Could not clean up a failed sweep save of', id, deleteError);
+						}
 						return;
 					}
 					if (isReplicationConnectionClosedError(err)) {
@@ -15009,7 +15017,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					repair: request.blobRepairOnly && request.repairTargets ? request : undefined,
 					resolve(entry) {
 						const { table, entry: existingEntry, blobRepairOnly, repairTargets } = request;
-						clearTimeout(timer);
+						if (timer) clearTimeout(timer);
 						// we can immediately resolve this because the data is available.
 						resolve(entry);
 						if (blobRepairOnly || !entry) return Promise.resolve(Boolean(blobRepairOnly) && !repairTargets);
@@ -15018,10 +15026,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							return false;
 						});
 					},
-					reject(error) {
-						clearTimeout(timer);
-						reject(error);
-					},
+					reject: timer
+						? (error) => {
+								clearTimeout(timer);
+								reject(error);
+							}
+						: reject,
 				});
 			});
 		},
