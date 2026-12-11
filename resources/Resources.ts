@@ -1,4 +1,3 @@
-import * as ErrorResourceRuntimeModule from './ErrorResource.ts';
 import { transaction } from './transaction.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { ServerError } from '../utility/errors/hdbError.ts';
@@ -101,6 +100,51 @@ function matchSegments(routeSegments: RouteSegment[], urlSegments: string[]): { 
 	return params;
 }
 
+function hasPathConflict(existingResource: any, incomingResource: any): boolean {
+	if (existingResource === incomingResource) return false;
+	return (
+		existingResource.databaseName !== incomingResource.databaseName ||
+		existingResource.tableName !== incomingResource.tableName ||
+		existingResource.primaryStore?.path !== incomingResource.primaryStore?.path ||
+		// Reserved paths (e.g. the /v1 gateway's fixed routes): two non-table Resources
+		// both have undefined databaseName/tableName/primaryStore, so without this a later app
+		// registration would silently replace the reserved entry — and its auth gate —
+		// with no startup error. The identity check above keeps same-class
+		// re-registration idempotent.
+		existingResource.reservedPath === true
+	);
+}
+
+/**
+ * Resolve a registration against an existing entry at the same path.
+ * Returns `false` when an existing ErrorResource stays in place as a sticky blocker,
+ * or `true` when `entry` should be stored (possibly rewritten to a conflict ErrorResource).
+ */
+function resolvePathCollision(
+	path: string,
+	existingEntry: ResourceEntry,
+	entry: ResourceEntry,
+	resource: any,
+	force?: boolean
+): boolean {
+	if (force) return true;
+	if (existingEntry.Resource.isError === true) {
+		if (existingEntry.Resource !== resource && resource.isError !== true) {
+			logger.error(new ServerError(`Conflicting paths for ${path}`));
+		}
+		return false;
+	}
+	if (hasPathConflict(existingEntry.Resource, resource)) {
+		// Fail closed with a 500 ErrorResource across all exportTypes so neither app's
+		// route silently writes to or reads from the wrong store.
+		const error = new ServerError(`Conflicting paths for ${path}`);
+		logger.error(error);
+		entry.Resource = new ErrorResource(error);
+		entry.exportTypes = undefined;
+	}
+	return true;
+}
+
 /**
  * This is the global set of all resources that have been registered on this server.
  */
@@ -129,7 +173,6 @@ export class Resources extends Map<string, ResourceEntry> {
 	// @ts-expect-error override with different signature
 	set(path: string, resource: any, exportTypes?: { [key: string]: boolean }, force?: boolean): void {
 		if (!resource) throw new Error('Must provide a resource');
-		this.registrationVersion++;
 		if (path.startsWith('/')) path = path.replace(/^\/+/, '');
 		const entry = {
 			Resource: resource,
@@ -143,27 +186,10 @@ export class Resources extends Map<string, ResourceEntry> {
 			return;
 		}
 		const existingEntry = super.get(path);
-		if (
-			existingEntry &&
-			existingEntry.Resource !== resource &&
-			(existingEntry.Resource.databaseName !== resource.databaseName ||
-				existingEntry.Resource.tableName !== resource.tableName ||
-				// Reserved paths (e.g. the /v1 gateway's fixed routes): two non-table Resources
-				// both have undefined databaseName/tableName, so without this a later app
-				// registration would silently replace the reserved entry — and its auth gate —
-				// with no startup error. The identity check above keeps same-class
-				// re-registration idempotent.
-				existingEntry.Resource.reservedPath === true) &&
-			!force
-		) {
-			// there was a conflict in endpoint paths. We don't want this to be ignored, so we log it
-			// and create an error resource to make sure it is reported in any attempt to access this path.
-			// it was be a 500 error; clearly a server error (not client error), unfortunate that the 5xx errors
-			// don't provide anything more descriptive.
-			const error = new ServerError(`Conflicting paths for ${path}`);
-			logger.error(error);
-			entry.Resource = new ErrorResource(error);
+		if (existingEntry && !resolvePathCollision(path, existingEntry, entry, resource, force)) {
+			return;
 		}
+		this.registrationVersion++;
 		super.set(path, entry);
 		// now mark any entries that have sub paths so we can efficiently route forward
 		for (const [path] of this) {
@@ -214,21 +240,14 @@ export class Resources extends Map<string, ResourceEntry> {
 		const existingIndex = this.paramRoutes.findIndex((route) => route.pattern === path);
 		if (existingIndex > -1) {
 			const existing = this.paramRoutes[existingIndex];
-			if (
-				!force &&
-				(existing.entry.Resource.databaseName !== resource.databaseName ||
-					existing.entry.Resource.tableName !== resource.tableName)
-			) {
-				// conflicting registrations for the same parameterised path; surface it like the static-path conflict
-				const error = new ServerError(`Conflicting paths for ${path}`);
-				logger.error(error);
-				const { ErrorResource } = ErrorResourceRuntimeModule;
-				compiled.entry.Resource = new ErrorResource(error);
+			if (!resolvePathCollision(path, existing.entry, compiled.entry, resource, force)) {
+				return;
 			}
 			this.paramRoutes[existingIndex] = compiled;
 		} else {
 			this.paramRoutes.push(compiled);
 		}
+		this.registrationVersion++;
 		this.paramRoutes.sort((a, b) => {
 			const shared = Math.min(a.segments.length, b.segments.length);
 			for (let i = 0; i < shared; i++) {
