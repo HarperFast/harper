@@ -13,7 +13,7 @@ const crypto = require('node:crypto');
 const { parse } = require('#src/sqlTranslator/parser/parser');
 const golden = require('./fixtures/parserGolden.json');
 const { generateStatements, mutateStatements } = require('./fixtures/sqlFuzz');
-const { tokenize } = require('#src/sqlTranslator/parser/lexer');
+const { tokenize, uncomment } = require('#src/sqlTranslator/parser/lexer');
 
 function canonical(node) {
 	if (node === undefined) return '<undef>';
@@ -202,6 +202,144 @@ describe('SQL parser', function () {
 			const statement = first(sql);
 			assert.strictEqual(first(statement.toString()).toString(), statement.toString());
 			assert.match(statement.toString(), /ESCAPE '!'/);
+		});
+
+		it('writes ARRAY and CASE expressions that parse back to the same expression', function () {
+			for (const expression of [
+				'ARRAY[1,2,3]',
+				'ARRAY[a, b]',
+				"ARRAY[a + 1, 'x', ARRAY[b]]",
+				"CASE WHEN a = 1 THEN 'x' END",
+				"CASE WHEN a = 1 THEN 'x' ELSE 'y' END",
+				"CASE WHEN a = 1 THEN 'x' WHEN a = 2 THEN 'y' END",
+				"CASE WHEN a = 1 THEN 'x' WHEN a = 2 THEN 'y' WHEN b THEN c ELSE d END",
+				"CASE a WHEN 1 THEN 'x' END",
+				"CASE a WHEN 1 THEN 'x' ELSE b END",
+				"CASE a WHEN 1 THEN 'x' WHEN 2 THEN 'y' ELSE CASE WHEN b THEN 1 ELSE 2 END END",
+			]) {
+				const column = first(`SELECT ${expression} AS v FROM dev.t`).columns[0];
+				const again = first(`SELECT ${column.toString()} AS v FROM dev.t`).columns[0];
+				assert.deepStrictEqual(canonical(again), canonical(column), expression);
+			}
+		});
+	});
+
+	describe('comments', function () {
+		it('are removed outside quoted text', function () {
+			assert.strictEqual(uncomment("SELECT a /* b */, 'c' -- d\nFROM t"), "SELECT a , 'c' \nFROM t");
+			assert.strictEqual(uncomment('SELECT [a /* b */] FROM t'), 'SELECT [a /* b */] FROM t');
+		});
+
+		it('leave the text before a line comment that ends the statement', function () {
+			assert.strictEqual(uncomment('DELETE FROM dev.t WHERE id = 12--x'), 'DELETE FROM dev.t WHERE id = 12');
+			assert.strictEqual(uncomment('SELECT a FROM dev.dog--'), 'SELECT a FROM dev.dog');
+			assert.strictEqual(where('SELECT a FROM dev.t WHERE id = 12--x').right.value, 12);
+		});
+
+		it('are removed from every short text exactly where the lexer does not read a string', function () {
+			const expected = (input) => {
+				let out = '';
+				let at = 0;
+				while (at < input.length) {
+					if (input[at] === "'" || input[at] === '"') {
+						const token = tokenize(input.slice(at))[0];
+						if (!token.type.endsWith('STRING')) return out + input.slice(at);
+						out += input.slice(at, at + token.end);
+						at += token.end;
+					} else if (input[at] === '`') {
+						const token = tokenize(input.slice(at))[0];
+						const length = token.type === 'BRALITERAL' || token.type === 'JAVASCRIPT' ? token.end : 1;
+						out += input.slice(at, at + length);
+						at += length;
+					} else if (input.startsWith('/*x*/', at)) {
+						at += 5;
+					} else if (input.startsWith('--', at)) {
+						while (at < input.length && input[at] !== '\n') at++;
+					} else {
+						out += input[at++];
+					}
+				}
+				return out;
+			};
+			const mismatches = [];
+			const visit = (pieces, text, left) => {
+				if (uncomment(text) !== expected(text)) mismatches.push(text);
+				if (left > 0) for (const piece of pieces) visit(pieces, text + piece, left - 1);
+			};
+			visit(["'", '"', '\\', 'a', '\n', '/*x*/', '--y'], '', 7);
+			visit(["'", '"', '`', 'a', '\n', '/*x*/', '--y'], '', 7);
+			assert.deepStrictEqual(mismatches, []);
+		});
+
+		it('are kept in a string after an odd run of backslashes and a quote', function () {
+			for (const body of ["a\\\\\\'/*x*/", "a\\\\\\'--x", "\\\\\\\\\\'/*x*/ --y"]) {
+				const sql = `INSERT INTO dev.t (id, v) VALUES (1, '${body}')`;
+				assert.strictEqual(uncomment(sql), sql);
+				assert.match(first(sql).values[0][1].value, /'(\/\*x\*\/|--x)/);
+			}
+		});
+
+		it('are removed after a bracketed name ending in a backslash', function () {
+			assert.strictEqual(uncomment('SELECT [a\\] /* c */ FROM t'), 'SELECT [a\\]  FROM t');
+		});
+
+		it('are removed inside ARRAY[...], which is not a bracketed name', function () {
+			assert.strictEqual(first('SELECT ARRAY[/* c */ 1] AS v FROM t').columns[0].toString(), 'ARRAY[1]');
+			assert.strictEqual(first('SELECT array[1, -- c\n 2] AS v FROM t').columns[0].toString(), 'ARRAY[1,2]');
+			assert.strictEqual(uncomment("SELECT ARRAY['/* c */', [a--b]] FROM t"), "SELECT ARRAY['/* c */', [a--b]] FROM t");
+			assert.strictEqual(uncomment('ARRAY[/* c */1]'), 'ARRAY[1]');
+			assert.strictEqual(uncomment('SELECT AR/**/RAY[/* c */1] FROM t'), 'SELECT ARRAY[1] FROM t');
+			assert.strictEqual(uncomment('SELECT @/**/[/* c */ 1] FROM t'), 'SELECT @[ 1] FROM t');
+		});
+
+		it('are kept in a bracketed name that follows a name ending in ARRAY', function () {
+			for (const sql of [
+				'SELECT xARRAY[/* c */] FROM t',
+				'SELECT a1ARRAY[a--b] FROM t',
+				'SELECT `ARRAY[/* c */]` FROM t',
+			]) {
+				assert.strictEqual(uncomment(sql), sql);
+			}
+			assert.strictEqual(uncomment('SELECT x/**/ARRAY[/* c */] FROM t'), 'SELECT xARRAY[/* c */] FROM t');
+			assert.strictEqual(tokenize('xARRAY[/* c */]')[1].type, 'BRALITERAL');
+		});
+
+		it('are removed after a backticked name that holds a quote, and kept in the strings after it', function () {
+			assert.strictEqual(
+				uncomment('UPDATE dev.t SET `a"b` = 1, c = \'"/*\' WHERE id = 1 OR c = \'*/\' -- "\n/* " */'),
+				"UPDATE dev.t SET `a\"b` = 1, c = '\"/*' WHERE id = 1 OR c = '*/' \n"
+			);
+			const update = first("UPDATE dev.t SET `a\"b` = 1, c = '\"/*' WHERE id = 1 OR c = '*/'");
+			assert.strictEqual(update.columns[0].column.columnid, 'a"b');
+			assert.strictEqual(update.columns[1].expression.value, '"/*');
+			assert.strictEqual(update.where.op, 'OR');
+		});
+
+		it('are kept in a backticked JavaScript literal, and removed after a backtick that opens no token', function () {
+			assert.strictEqual(uncomment('SELECT ``a--b "`` /* c */ FROM t'), 'SELECT ``a--b "``  FROM t');
+			assert.strictEqual(uncomment("SELECT ` 'a' /* c */ FROM t"), "SELECT ` 'a'  FROM t");
+			assert.strictEqual(uncomment('SELECT 1 AS `a--b`, `c` -- d'), 'SELECT 1 AS `a--b`, `c` ');
+			assert.strictEqual(uncomment('SELECT 1 /* c */ ` -- d'), 'SELECT 1  ` ');
+		});
+
+		it('are kept in a backticked name from a bracket to the closing backtick', function () {
+			for (const sql of ['SELECT `x[\\]/*c*/` FROM t', 'SELECT `a[b]/*c*/d` FROM t']) {
+				assert.strictEqual(uncomment(sql), sql);
+				assert.strictEqual(first(sql).columns[0].columnid, sql.slice(8, -8));
+			}
+		});
+
+		it('are removed after a backticked name that holds an unmatched bracket', function () {
+			assert.strictEqual(
+				uncomment('SELECT `a[b` AS [c], ARRAY[/* c */ 1], 2 AS `ARRAY[/* d */]` FROM t'),
+				'SELECT `a[b` AS [c], ARRAY[ 1], 2 AS `ARRAY[/* d */]` FROM t'
+			);
+		});
+
+		it('are removed after a string that ends at its last escaped quote', function () {
+			const sql = "INSERT INTO dev.t (id, v) VALUES (1, 'a\\\\\\') /* c */";
+			assert.strictEqual(uncomment(sql), "INSERT INTO dev.t (id, v) VALUES (1, 'a\\\\\\') ");
+			assert.strictEqual(first(sql).values[0][1].value, 'a' + '\\'.repeat(3));
 		});
 	});
 

@@ -9,6 +9,7 @@ const write = _write;
 import clone from 'clone';
 import * as memoryEngine from '../sqlTranslator/memoryEngine/index.ts';
 import { parse } from '../sqlTranslator/parser/parser.ts';
+import { isLiteralData } from '../sqlTranslator/legacySqlText.ts';
 import * as util from 'node:util';
 
 const pGetTableSchema = util.promisify(globalSchema.getTableSchema);
@@ -57,7 +58,7 @@ function createUpdateRecord(columns: any[]) {
 		let record = {};
 
 		columns.forEach((column) => {
-			if ('value' in column.expression) {
+			if (isLiteralData(column.expression)) {
 				record[column.column.columnid] = column.expression.value ?? null;
 			} else {
 				record[column.column.columnid] = memoryEngine.compile(

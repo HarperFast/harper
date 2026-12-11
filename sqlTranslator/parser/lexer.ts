@@ -154,9 +154,11 @@ type Rule = RegExp | ((input: string, at: number) => number);
 
 // Rules tried before any keyword, in order. A RegExp is sticky, so it matches only at the current offset.
 const LEADING_RULES: [Rule, string | null][] = [
+	// uncomment()'s backtickedEnd() follows this rule and the backticked BRALITERAL rule.
 	[/``([^`])+``/y, 'JAVASCRIPT'],
 	[/\[\?\]/y, 'BRAQUESTION'],
 	[/@\[/y, 'ATLBRA'],
+	// uncomment()'s opensArray() follows this rule.
 	[/ARRAY\[/iy, 'ARRAYLBRA'],
 	[/\[([^\]'])*?\]/y, 'BRALITERAL'],
 	[/`([^`'])*?`/y, 'BRALITERAL'],
@@ -334,20 +336,70 @@ export function tokenize(input: string): Token[] {
 	return tokens;
 }
 
+// quotedPart() pairs backslashes from the left, so a quote after an even run of them closes the string.
+function closesQuote(chars: string[], at: number): boolean {
+	let backslashes = 0;
+	while (chars[at - 1 - backslashes] === '\\') backslashes++;
+	return backslashes % 2 === 0;
+}
+
+const UNCOMMENT_PAD = 2;
+const ARRAY_WORD = 'ARRAY';
+
+function keptIndexBefore(chars: string[], at: number): number {
+	let i = at - 1;
+	while (i >= UNCOMMENT_PAD && chars[i] === '') i--;
+	return i;
+}
+
+function opensArray(chars: string[], at: number): boolean {
+	let i = at;
+	for (let matched = ARRAY_WORD.length - 1; matched >= 0; matched--) {
+		i = keptIndexBefore(chars, i);
+		if (i < UNCOMMENT_PAD || chars[i].toUpperCase() !== ARRAY_WORD[matched]) return false;
+	}
+	i = keptIndexBefore(chars, i);
+	return i < UNCOMMENT_PAD || !WORD_START.test(chars[i]);
+}
+
+// The last index of the JAVASCRIPT or backticked BRALITERAL token that starts at `at`, or `at` when neither rule matches.
+function backtickedEnd(chars: string[], at: number): number {
+	const last = chars.length - 1 - UNCOMMENT_PAD;
+	if (chars[at + 1] === '`') {
+		let end = at + 2;
+		while (end <= last && chars[end] !== '`') end++;
+		if (end > at + 2 && end < last && chars[end + 1] === '`') return end + 1;
+	}
+	for (let end = at + 1; end <= last && chars[end] !== "'"; end++) {
+		if (chars[end] === '`') return end;
+	}
+	return at;
+}
+
 /**
  * Removes `--` line comments and `/* *\/` block comments outside quoted text, as AlaSQL did before parsing.
- * Single and double quotes and `[...]` (not `@[`) quote; backticks do not.
+ * Single and double quotes quote, ending where the lexer ends them, and so do the backticked spans the lexer reads
+ * as one token. `[` (not `@[` or `ARRAY[`) quotes up to the next `]`.
  */
 export function uncomment(sql: string): string {
 	const chars = ('__' + sql + '__').split('');
 	let quote = false;
 	let quoteSign = '';
+	let escapedQuote = -1;
 	let blockComment = false;
 	let lineComment = false;
 	for (let i = 0, l = chars.length; i < l; i++) {
-		const unescaped = chars[i - 1] !== '\\' || chars[i - 2] === '\\';
 		if (quote) {
-			if (chars[i] === quoteSign && unescaped) quote = false;
+			if (chars[i] === quoteSign) {
+				if (quoteSign === ']') quote = false;
+				else if (closesQuote(chars, i)) quote = false;
+				else escapedQuote = i;
+			}
+			// A string with no closing quote ends at its last escaped one, as quotedPart() ends it.
+			if (quote && i === l - 1 && escapedQuote >= 0) {
+				quote = false;
+				i = escapedQuote;
+			}
 		} else if (blockComment) {
 			if (chars[i] === '*' && chars[i + 1] === '/') {
 				chars[i] = chars[i + 1] = '';
@@ -357,14 +409,18 @@ export function uncomment(sql: string): string {
 				chars[i] = '';
 			}
 		} else if (lineComment) {
-			if (chars[i + 1] === '\n' || chars[i + 1] === '\r' || chars.length - 2 === i) lineComment = false;
+			if (chars[i + 1] === '\n' || chars[i + 1] === '\r' || chars.length - 1 - UNCOMMENT_PAD === i) lineComment = false;
 			chars[i] = '';
 		} else if (chars[i] === '"' || chars[i] === "'") {
 			quote = true;
 			quoteSign = chars[i];
-		} else if (chars[i] === '[' && chars[i - 1] !== '@') {
+			escapedQuote = -1;
+		} else if (chars[i] === '`') {
+			i = backtickedEnd(chars, i);
+		} else if (chars[i] === '[' && chars[keptIndexBefore(chars, i)] !== '@' && !opensArray(chars, i)) {
 			quote = true;
 			quoteSign = ']';
+			escapedQuote = -1;
 		} else if (chars[i] === '-' && chars[i + 1] === '-') {
 			chars[i] = '';
 			lineComment = true;
