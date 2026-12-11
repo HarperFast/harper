@@ -1,5 +1,8 @@
 const assert = require('node:assert');
 const { Readable } = require('node:stream');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+const os = require('node:os');
 const {
 	registerOperationsTools,
 	DEFAULT_ALLOW,
@@ -12,7 +15,7 @@ const {
 } = require('#src/components/mcp/tools/operations');
 const { listTools, getTool, _resetRegistryForTest } = require('#src/components/mcp/toolRegistry');
 const env = require('#js/utility/environment/environmentManager');
-const { existsSync, readFileSync } = require('node:fs');
+const { existsSync, mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const harperLogger = require('#src/utility/logging/harper_logger');
 const { handleHDBError } = require('#src/utility/errors/hdbError');
 const PermissionResponseObject = require('#src/security/data_objects/PermissionResponseObject').default;
@@ -411,6 +414,51 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 		assert.ok(expandedAllow.length >= 5, `expected DEFAULT_ALLOW to expand to >= 5 ops, got ${expandedAllow.length}`);
 	});
 
+	it('search_by_conditions advertises modern and legacy conditions, groups, vector thresholds and sort', () => {
+		const { conditions, sort } = OPERATION_INPUT_SCHEMAS.search_by_conditions.properties;
+		const condition = conditions.items;
+		assert.equal(condition.required, undefined);
+		for (const key of [
+			'attribute',
+			'comparator',
+			'value',
+			'search_attribute',
+			'search_type',
+			'search_value',
+			'conditions',
+		])
+			assert.ok(condition.properties[key], key);
+		for (const key of ['target', 'distance', 'ef', 'filterExpansion']) {
+			assert.ok(condition.properties[key], `condition ${key}`);
+			assert.ok(sort.properties[key], `sort ${key}`);
+		}
+		for (const attribute of [
+			condition.properties.attribute,
+			condition.properties.search_attribute,
+			sort.properties.attribute,
+		])
+			assert.deepEqual(attribute.type, ['string', 'array']);
+		for (const field of ['comparator', 'search_type'])
+			for (const comparator of [
+				'less_than_equal',
+				'lessThan',
+				'<=',
+				'lt',
+				'le',
+				'gt',
+				'ge',
+				'ne',
+				'eq',
+				'in',
+				'not_in',
+				'gtlt',
+				'not_equals',
+				'not_includes',
+				'matches',
+			])
+				assert.ok(condition.properties[field].enum.includes(comparator), `${field} ${comparator}`);
+	});
+
 	it('every DEFAULT_ALLOW operation has an entry in OPERATION_INPUT_SCHEMAS', () => {
 		const missing = expandedAllow.filter((name) => !(name in OPERATION_INPUT_SCHEMAS));
 		assert.deepEqual(missing, [], `Operations on DEFAULT_ALLOW without an input schema: ${missing.join(', ')}`);
@@ -432,6 +480,33 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 		// We can't introspect that programmatically without parsing the file; this stub
 		// keeps the requirement visible in the test surface as a reminder for reviewers.
 		assert.ok(Object.keys(OPERATION_DESCRIPTIONS).length >= 45, 'catalog should have authored coverage');
+	});
+});
+
+describe('mcp/tools/operations — module load', () => {
+	// the input schemas load inside search.ts's import cycle, so they may read only what is initialized by then
+	it('loads through the package entry in a fresh process', function () {
+		this.timeout(120000);
+		// its own root, so it neither contends for this run's database lock nor writes into it
+		const root = mkdtempSync(path.join(os.tmpdir(), 'mcp-entry-'));
+		try {
+			const result = spawnSync(
+				process.execPath,
+				[...process.execArgv, '-e', "require('#src/index'); console.log('loaded')"],
+				{
+					cwd: path.join(__dirname, '../../../..'),
+					env: { ...process.env, ROOTPATH: root },
+					encoding: 'utf8',
+					timeout: 110000,
+				}
+			);
+			assert.ifError(result.error);
+			assert.strictEqual(result.signal, null, result.stderr);
+			// a startup module handles an uncaught error, so the exit status alone does not show that the require threw
+			assert.match(result.stdout, /^loaded$/m, result.stderr);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
 

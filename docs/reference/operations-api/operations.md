@@ -330,7 +330,7 @@ Also takes `limit`, `offset`, and `sort`, including a vector sort. <VersionBadge
 
 ### `search_by_conditions`
 
-Returns records matching one or more conditions. Supports `operator` (`and`/`or`), `offset`, `limit`, nested `conditions` groups, and `sort` with multi-level tie-breaking. A condition that pairs an `attribute` with nested `conditions` (the Resource API's [relationship groups](../resources/resource-api.md#conditions-on-a-to-many-relationship)) is not supported. Full-text conditions use comparators such as `matches` and `matches_prefix`; see [full-text query execution](../resources/query-optimization.md#full-text-search-work-and-paging) for paging costs and limits. Conditions match null and omitted values by the rules in [Null and Omitted Values](../rest/querying.md#null-and-omitted-values).
+Returns records matching one or more conditions. Supports `operator` (`and`/`or`), `offset`, `limit`, nested `conditions` groups, and `sort` with multi-level tie-breaking. A condition that pairs a relationship `attribute` with nested `conditions` runs them on the related table, as the Resource API's [relationship groups](../resources/resource-api.md#conditions-on-a-to-many-relationship) do. Full-text conditions use comparators such as `matches` and `matches_prefix`; see [full-text query execution](../resources/query-optimization.md#full-text-search-work-and-paging) for paging costs and limits. Conditions match null and omitted values by the rules in [Null and Omitted Values](../rest/querying.md#null-and-omitted-values).
 
 ```json
 {
@@ -347,6 +347,20 @@ Returns records matching one or more conditions. Supports `operator` (`and`/`or`
 Full-text conditions (Added in: v5.3.0):
 
 Conditions can query a declared full-text index with the `matches`, `matches_all`, `matches_phrase`, `matches_prefix`, `matches_fuzzy`, and `matches_fuzzy_prefix` comparators and their `not_` forms. A negated full-text condition requires a non-negated condition on the same full-text index. The Operations API preserves advanced condition options such as source `fields`, `includeHighlights`, `maxIndexLagMilliseconds`, and `waitForIndexMilliseconds`. It preserves the [v5.4 fuzzy controls](../full-text-search/querying.md#fuzzy-controls-in-v54), `fuzzyDistance` and `fuzzyTranspositions`, and the v5.4 [`should` and `boost` relevance controls](../full-text-search/querying.md#query-time-relevance-controls). See [Querying Full-Text Indexes](../full-text-search/querying.md#operations-api).
+
+Vector conditions (Added in: v5.5.0):
+
+On a vector (HNSW) attribute, a `less_than` or `less_than_equal` condition with a `target` vector returns the records within `value` of it, and keeps the condition's `distance`, `ef` and `filterExpansion`. A `target` under any other comparator is a 400; a top-level `sort` on the vector orders by distance instead. On such a threshold, the Operations API refuses a malformed `target`, `distance`, `ef` or `filterExpansion` before it searches; REST and `search()` leave it to the vector index, which ignores some, such as an `ef` or `filterExpansion` of 0, rather than refusing them. See [Filtering by Distance Threshold](../database/schema.md#filtering-by-distance-threshold).
+
+```json
+{
+	"operation": "search_by_conditions",
+	"database": "dev",
+	"table": "Document",
+	"get_attributes": ["title"],
+	"conditions": [{ "attribute": "embedding", "comparator": "less_than", "value": 0.3, "target": [0.1, 0.2, 0.3] }]
+}
+```
 
 ---
 

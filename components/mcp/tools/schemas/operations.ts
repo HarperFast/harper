@@ -18,12 +18,58 @@
  * `{ type: 'object' }` schema and a runtime-validates-as-it-goes posture
  * — better than silently dropping them from the tool surface.
  */
+import { FULL_TEXT_COMPARATORS } from '../../../../resources/indexes/fullTextQueryProtocol.ts';
+import { ALTERNATE_COMPARATOR_NAMES, NEGATABLE_BASE_COMPARATORS } from '../../../../resources/comparatorNames.ts';
 
 /** Permissive default for any opted-in operation that doesn't have a hand-curated schema yet. */
 export const PERMISSIVE_SCHEMA: object = {
 	type: 'object',
 	additionalProperties: true,
 	description: 'Free-form arguments — Harper validates server-side and returns a structured error if invalid.',
+};
+
+const COMPARATOR_SPELLINGS = [
+	'equals',
+	'contains',
+	'starts_with',
+	'ends_with',
+	'between',
+	'gele',
+	'gelt',
+	'gtle',
+	'gtlt',
+	'in',
+	'lt',
+	'le',
+	'gt',
+	'ge',
+	'ne',
+	...Object.keys(ALTERNATE_COMPARATOR_NAMES),
+];
+const SEARCH_COMPARATORS = [
+	...new Set([
+		...COMPARATOR_SPELLINGS,
+		...COMPARATOR_SPELLINGS.filter((name) =>
+			NEGATABLE_BASE_COMPARATORS.has(ALTERNATE_COMPARATOR_NAMES[name] ?? name)
+		).map((name) => `not_${name}`),
+		...FULL_TEXT_COMPARATORS,
+	]),
+];
+const ATTRIBUTE_PATH = {
+	type: ['string', 'array'],
+	items: { type: 'string' },
+	minItems: 1,
+	description: 'An attribute name, or an array naming a path through relationships.',
+};
+const VECTOR_SEARCH_PROPERTIES = {
+	target: { type: 'array', items: { type: 'number' }, description: 'The vector to measure distance from.' },
+	distance: { type: 'string', enum: ['cosine', 'euclidean', 'dotProduct'] },
+	ef: { type: 'integer', minimum: 1, description: 'The search exploration budget.' },
+	filterExpansion: {
+		type: 'number',
+		exclusiveMinimum: 0,
+		description: 'The visit-budget multiplier for a filtered search.',
+	},
 };
 
 /**
@@ -171,17 +217,37 @@ export const OPERATION_INPUT_SCHEMAS: Record<string, object> = {
 			operator: { type: 'string', enum: ['and', 'or'], description: 'How to combine conditions. Defaults to "and".' },
 			conditions: {
 				type: 'array',
+				description:
+					'Each item is a condition (`attribute`, `comparator`, `value`; legacy: `search_attribute`, `search_type`, `search_value`) or a group (`operator`, `conditions`). On a vector attribute, `less_than` or `less_than_equal` with a `target` keeps the records within `value` of it.',
 				items: {
 					type: 'object',
 					properties: {
-						search_attribute: { type: 'string' },
-						search_type: {
-							type: 'string',
-							enum: ['equals', 'contains', 'starts_with', 'ends_with', 'greater_than', 'less_than', 'between'],
-						},
+						attribute: ATTRIBUTE_PATH,
+						comparator: { type: 'string', enum: SEARCH_COMPARATORS },
+						value: {},
+						search_attribute: ATTRIBUTE_PATH,
+						search_type: { type: 'string', enum: SEARCH_COMPARATORS },
 						search_value: {},
+						...VECTOR_SEARCH_PROPERTIES,
+						operator: { type: 'string', enum: ['and', 'or'] },
+						conditions: { type: 'array', items: { type: 'object' }, description: 'The conditions of a nested group.' },
 					},
-					required: ['search_attribute', 'search_type', 'search_value'],
+				},
+			},
+			sort: {
+				type: 'object',
+				description:
+					'Orders the results by `attribute`; on a vector attribute, by distance from `target`. The vector keys are checked strictly only on a condition.',
+				properties: {
+					attribute: ATTRIBUTE_PATH,
+					descending: { type: 'boolean' },
+					...VECTOR_SEARCH_PROPERTIES,
+					ef: { type: 'integer', minimum: 0, description: 'The search exploration budget; 0 means unset.' },
+					filterExpansion: {
+						type: 'number',
+						minimum: 0,
+						description: 'The visit-budget multiplier for a filtered search; 0 means unset.',
+					},
 				},
 			},
 			get_attributes: { type: 'array', items: { type: 'string' } },

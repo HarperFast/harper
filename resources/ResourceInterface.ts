@@ -224,13 +224,15 @@ export type FullTextScoringClause = {
 	fuzzyTranspositions?: boolean;
 };
 
+/** On a vector attribute, a threshold condition's value is a distance. */
+type VectorThreshold<Value> = Value extends ArrayLike<number> ? number : never;
 interface TypedDirectCondition<Record extends object, Property extends keyof Record> {
 	attribute?: keyof Record | Array<keyof Record> | string | string[];
 	search_attribute?: keyof Record | Array<keyof Record> | string | string[];
 	comparator?: Comparator;
 	search_type?: Comparator;
-	value?: Record[Property] | Record[Property][];
-	search_value?: Record[Property] | Record[Property][];
+	value?: Record[Property] | Record[Property][] | VectorThreshold<Record[Property]>;
+	search_value?: Record[Property] | Record[Property][] | VectorThreshold<Record[Property]>;
 	/** Optional source-field restriction for a named full-text index. */
 	fields?: string[];
 	/** Scale this full-text clause score without changing match eligibility; finite float32 0–100. */
@@ -247,6 +249,14 @@ interface TypedDirectCondition<Record extends object, Property extends keyof Rec
 	maxIndexLagMilliseconds?: number;
 	/** Wait for coverage of prior committed writes, up to 30,000 ms; 0 (default) does not wait. */
 	waitForIndexMilliseconds?: number;
+	/** With an `lt` or `le` comparator on an HNSW-indexed attribute, the vector whose distance `value` bounds. */
+	target?: number[];
+	/** On an HNSW-indexed attribute, overrides the index's distance function for this condition. */
+	distance?: 'cosine' | 'euclidean' | 'dotProduct';
+	/** On an HNSW-indexed attribute, overrides the search exploration budget for this condition. */
+	ef?: number;
+	/** On an HNSW-indexed attribute, the visit-budget multiplier for a filtered search. */
+	filterExpansion?: number;
 	/**
 	 * If true, the condition is negated. Phase 1: filter-only — forces a
 	 * full scan unless paired with another indexed condition.

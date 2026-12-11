@@ -41,6 +41,7 @@ import { SchemaEventMsg } from '../../server/threads/itc.ts';
 import { asyncSetTimeout } from '../../utility/common_utils.ts';
 import { transaction } from '../../resources/transaction.ts';
 import { searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
+import { ALTERNATE_COMPARATOR_NAMES } from '../../resources/comparatorNames.ts';
 import type {
 	Condition,
 	Query,
@@ -78,6 +79,78 @@ export type SearchByConditionsRequest = Query &
 		operator?: Operator;
 	};
 
+const DISTANCES = new Set(['cosine', 'euclidean', 'dotProduct']);
+// A condition on an attribute with no HNSW index keeps none of the vector keys: a target would stop the value's
+// coercion to the attribute's type.
+function vectorThreshold(condition: DirectCondition, table: any): 'lt' | 'le' | undefined {
+	if (!vectorAttribute(table, condition.attribute ?? condition.search_attribute)) return;
+	const comparator = condition.comparator ?? condition.search_type;
+	const threshold = typeof comparator === 'string' && (ALTERNATE_COMPARATOR_NAMES[comparator] ?? comparator);
+	// dropping the target would drop its distance limit with it, and `sort` applies none
+	if (threshold !== 'lt' && threshold !== 'le')
+		throw new ClientError(
+			'A condition with a target needs a less_than or less_than_equal comparator; order by distance with sort'
+		);
+	const { target, distance, ef, filterExpansion } = condition;
+	const length = Array.isArray(target) ? target.length : 0;
+	if (!(length > 0 && everyIndex(target, length, Number.isFinite)))
+		throw new ClientError('A condition target must be a non-empty array of numbers');
+	const value = condition.value !== undefined ? condition.value : condition.search_value;
+	if (typeof value !== 'number' || Number.isNaN(value))
+		throw new ClientError('A vector threshold needs a number as its value');
+	if (distance !== undefined && !DISTANCES.has(distance))
+		throw new ClientError(
+			`Unknown distance ${typeof distance === 'string' ? `"${distance}"` : typeof distance}; use cosine, euclidean or dotProduct`
+		);
+	if (ef !== undefined && !(Number.isInteger(ef) && ef > 0))
+		throw new ClientError('A condition ef must be a positive integer');
+	if (filterExpansion !== undefined && !(Number.isFinite(filterExpansion) && filterExpansion > 0))
+		throw new ClientError('A condition filterExpansion must be a positive number');
+	return threshold;
+}
+// A path reaches a table's own HNSW attribute only through relationships: the planner runs such a leaf on
+// the related table's index, and scans a path through an object's properties as plain values.
+function vectorAttribute(table: any, attribute: unknown): boolean {
+	if (!isAttributePath(attribute)) return false;
+	const path = typeof attribute === 'string' ? [attribute] : attribute;
+	const owner = path.length > 1 ? relatedTable(table, path.slice(0, -1)) : table;
+	const name = path[path.length - 1];
+	return owner?.attributes?.find((candidate: any) => candidate.name === name)?.indexed?.type === 'HNSW';
+}
+// only a leaf with a target needs the table its relationship group runs on
+function relatedOwner(owner: () => any, attribute: unknown): () => any {
+	let related: any;
+	let resolved = false;
+	return () => {
+		if (!resolved) {
+			related = relatedTable(owner(), attribute);
+			resolved = true;
+		}
+		return related;
+	};
+}
+function relatedTable(table: any, attribute: unknown): any {
+	if (!isAttributePath(attribute)) return;
+	for (const name of typeof attribute === 'string' ? [attribute] : attribute) {
+		const relationship = table?.attributes?.find((candidate: any) => candidate.name === name);
+		table = relationship?.relationship
+			? relationship.definition?.tableClass || relationship.elements?.definition?.tableClass
+			: undefined;
+	}
+	return table;
+}
+function isAttributePath(attribute: unknown): attribute is string | string[] {
+	if (typeof attribute === 'string') return true;
+	if (!Array.isArray(attribute)) return false;
+	const length = attribute.length;
+	return length > 0 && everyIndex(attribute, length, (name) => typeof name === 'string');
+}
+// unlike Array.prototype.every, this visits holes, which an in-process caller can pass
+function everyIndex(array: unknown[], length: number, test: (element: unknown) => boolean): boolean {
+	for (let i = 0; i < length; i++) if (!test(array[i])) return false;
+	return true;
+}
+
 function afterOpening(results: any) {
 	const opening = searchOpening(results);
 	return opening
@@ -106,15 +179,27 @@ export class ResourceBridge extends BridgeMethods {
 			throw new ClientError(`Table ${searchObject.table} not found`);
 		}
 
-		searchObject.conditions = searchObject.conditions.map(mapCondition);
-		function mapCondition(condition: Condition) {
+		if (Array.isArray(searchObject.conditions)) {
+			const owner = () => table;
+			searchObject.conditions = searchObject.conditions.map((condition) =>
+				condition == null || typeof condition !== 'object' ? condition : mapCondition(condition, owner)
+			);
+		}
+		function mapCondition(condition: Condition, owner: () => any) {
+			if (condition == null || typeof condition !== 'object')
+				throw new ClientError('Each condition in a group must be an object');
 			if ('conditions' in condition && condition.conditions) {
-				condition.conditions = condition.conditions.map(mapCondition);
-				return condition;
+				if (!Array.isArray(condition.conditions)) throw new ClientError("A group's conditions must be an array");
+				// a copy of the group's own keys, which the planner reads, leaving the caller's group as it was for
+				// any other place it appears
+				const group: any = { ...condition };
+				const related = group.attribute == null ? owner : relatedOwner(owner, group.attribute);
+				group.conditions = condition.conditions.map((child) => mapCondition(child, related));
+				return group;
 			} else {
 				const c = condition as DirectCondition;
 				validateFullTextScoringOptions(c, fullTextComparatorMode(c.comparator ?? c.search_type));
-				return {
+				const mapped: any = {
 					attribute: c.attribute ?? c.search_attribute,
 					comparator: c.comparator ?? c.search_type,
 					value: c.value !== undefined ? c.value : c.search_value, // null is valid value
@@ -129,6 +214,17 @@ export class ResourceBridge extends BridgeMethods {
 						? null
 						: { waitForIndexMilliseconds: c.waitForIndexMilliseconds }),
 				};
+				if (c.target !== undefined) {
+					const threshold = vectorThreshold(c, owner());
+					if (threshold) {
+						mapped.comparator = threshold;
+						mapped.target = c.target;
+						if (c.distance !== undefined) mapped.distance = c.distance;
+						if (c.ef !== undefined) mapped.ef = c.ef;
+						if (c.filterExpansion !== undefined) mapped.filterExpansion = c.filterExpansion;
+					}
+				}
+				return mapped;
 			}
 		}
 

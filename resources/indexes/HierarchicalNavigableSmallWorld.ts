@@ -111,9 +111,14 @@ const ROUTING_EF = 1;
 // Ceiling on the ef a query's own `offset + limit` can ask for. `limit` is unprivileged and set on
 // every request, so this bounds what a caller can make one thread do synchronously: layer 0 holds
 // `ef` candidates in a sorted array with an O(len) insert. Kept within a small multiple of the
-// index's own auto-scaled ceiling so the worst case stays the same order. Schema and per-query ef
-// pins are authoritative cost ceilings; only an automatically scaled index widens from `limit`.
+// index's own auto-scaled ceiling so the worst case stays the same order. A schema ef pin is an
+// authoritative cost ceiling; only an automatically scaled index widens from `limit`. A per-query
+// `ef` is set by the caller too, so it is held to this ceiling unless the schema pins a larger ef.
 const LIMIT_EF_MAX = 2 * AUTO_EF_CEILING;
+const DEFAULT_FILTER_EXPANSION = 24;
+// Ceiling on the visits a query's own `filterExpansion` can buy: each is a synchronous record load and
+// predicate evaluation.
+const QUERY_VISITS_MAX = LIMIT_EF_MAX * DEFAULT_FILTER_EXPANSION;
 // Rerank candidates per row a bounded nearest-neighbor query consumes, with a floor: each
 // candidate costs a record load and an exact distance, so the rerank must not scale with ef.
 const RERANK_FACTOR = 4;
@@ -471,11 +476,11 @@ export class HierarchicalNavigableSmallWorld {
 	random: () => number = Math.random;
 	// Visit-budget multiplier for predicate-aware traversal (#1241). Under-filled filtered searches
 	// stop after the resolved budget ef * filterExpansion visits; automatic search ef contributes at
-	// most AUTO_EF_MAX, while explicit schema/query ef remains authoritative. A filter that fills its
+	// most AUTO_EF_MAX, while a schema ef, or a query ef within its ceiling, is authoritative. A filter that fills its
 	// candidate list terminates naturally before this bound. Raising the multiplier mainly trades
 	// latency for recall on selective function predicates; 24 fills to roughly 4% selectivity before
 	// the budget binds. Per-query override via the search options.
-	filterExpansion = 24;
+	filterExpansion = DEFAULT_FILTER_EXPANSION;
 	// Whether the schema pinned filterExpansion. An explicit pin is an authoritative cost ceiling and
 	// keeps its exact meaning on every path; only an index that never set it gets the
 	// selectivity-derived budget an allow-set makes measurable.
@@ -1974,11 +1979,19 @@ export class HierarchicalNavigableSmallWorld {
 		if (!Array.isArray(target)) throw new ClientError('The target vector must be an array');
 
 		const txnOptions = context.transaction; // should have a nested RocksDB transaction
-		// Resolve search ef: per-query ef wins; else use the schema-pinned value (from either ef option);
-		// otherwise auto-scale with the graph size so recall holds as the table grows.
+		// Resolve search ef: per-query ef wins, up to LIMIT_EF_MAX or a larger schema pin; else use the
+		// schema-pinned value (from either ef option); otherwise auto-scale with the graph size so recall
+		// holds as the table grows.
 		let effectiveEf = this.efConstructionSearch;
 		const explicitEf = ef !== undefined && ef > 0;
-		if (explicitEf) effectiveEf = ef;
+		// a schema ef stored before schema options were checked may not be a number
+		if (explicitEf)
+			effectiveEf = Math.min(
+				ef,
+				this.efSearchConfigured && Number.isFinite(effectiveEf) && effectiveEf > LIMIT_EF_MAX
+					? effectiveEf
+					: LIMIT_EF_MAX
+			);
 		else if (!this.efSearchConfigured) effectiveEf = autoScaleEf(this.approximateNodeCount());
 		// The ef the index chose for itself, before any limit-derived widening. The filter budget below
 		// stays calibrated against this rather than against what a caller's `limit` asked for.
@@ -2005,10 +2018,16 @@ export class HierarchicalNavigableSmallWorld {
 		// AUTO_EF_MAX: every budgeted visit is a synchronous record load + predicate evaluation, so the
 		// second-regime search ef (up to AUTO_EF_CEILING) must not silently quadruple the filtered
 		// worst case — the recall decision and the filtered-scan budget are separate decisions. Callers
-		// wanting a deeper filtered search set an explicit ef or filterExpansion, and own the cost.
+		// wanting a deeper filtered search set an explicit ef or filterExpansion, within their ceilings.
 		const budgetEf = explicitEf || this.efSearchConfigured ? resolvedEf : Math.min(resolvedEf, AUTO_EF_MAX);
-		const predicateMaxVisits =
-			budgetEf * (filterExpansion && filterExpansion > 0 ? filterExpansion : this.filterExpansion);
+		const indexVisits = budgetEf * this.filterExpansion;
+		let queryVisits: number | undefined;
+		if (filterExpansion && filterExpansion > 0) {
+			const ceiling = Number.isFinite(indexVisits) && indexVisits > QUERY_VISITS_MAX ? indexVisits : QUERY_VISITS_MAX;
+			const requested = budgetEf * filterExpansion;
+			queryVisits = Number.isFinite(requested) && requested > 0 && requested < ceiling ? requested : ceiling;
+		}
+		const predicateMaxVisits = queryVisits ?? indexVisits;
 		const allowedKeys =
 			filter && candidateKeys ? this.collectCandidateKeys(candidateKeys, resolvedEf, predicateMaxVisits) : undefined;
 		const allowDecides = Boolean(allowedKeys?.complete);
@@ -2038,19 +2057,14 @@ export class HierarchicalNavigableSmallWorld {
 					};
 			// Only a filter the set DECIDES gets the derived budget: an admitted visit on the residual
 			// path still costs a record decode, so that path keeps today's ceiling. A positive per-query
-			// or any schema-configured filterExpansion is an authoritative cost ceiling and is used
-			// exactly as given; a per-query 0 still means unset.
+			// filterExpansion, within its ceiling, or a schema-configured one is an authoritative cost
+			// ceiling and is used as given.
 			if (allowDecides) {
-				const configured =
-					filterExpansion && filterExpansion > 0
-						? filterExpansion
-						: this.filterExpansionConfigured
-							? this.filterExpansion
-							: undefined;
 				state.maxVisits =
-					configured === undefined
-						? this.allowSetVisitBudget(allowedKeys.keys.size, predicateMaxVisits, budgetEf)
-						: budgetEf * configured;
+					queryVisits ??
+					(this.filterExpansionConfigured
+						? indexVisits
+						: this.allowSetVisitBudget(allowedKeys.keys.size, predicateMaxVisits, budgetEf));
 			}
 		}
 		const rerankK =
