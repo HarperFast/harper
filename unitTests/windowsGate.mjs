@@ -114,7 +114,7 @@ const EXCLUDED = [
 	'unitTests/validation/fileLoadValidator.test.js',
 
 	// --- Native/HTTP layer ---------------------------------------------------------
-	// uWebSockets.js is not exercised on Windows, and Headers.test.js exits non-zero
+	// uWS is not exercised on Windows, and Headers.test.js exits non-zero
 	// after its own assertions pass (30 passing / 0 failing).
 	'unitTests/server/serverHelpers/Headers.test.js',
 	'unitTests/server/serverHelpers/uwsServer.test.js',

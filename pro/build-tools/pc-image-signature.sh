@@ -5,14 +5,13 @@
 # that tag. Both call THIS script so their hashes agree byte-for-byte — do not
 # reimplement the formula in either workflow.
 #
-# Usage: pc-image-signature.sh <node-exact> <uws-source-commit> <pprof-version>
+# Usage: pc-image-signature.sh <node-exact> <pprof-version>
 #   node-exact          e.g. 24.18.0 (no leading v)
-#   uws-source-commit   the source_commit of the pinned uWebSockets.js archive
 #   pprof-version       @datadog/pprof version from package-lock.json
 set -euo pipefail
 
-if [ "$#" -ne 3 ]; then
-	echo "usage: $0 <node-exact> <uws-source-commit> <pprof-version>" >&2
+if [ "$#" -ne 2 ]; then
+	echo "usage: $0 <node-exact> <pprof-version>" >&2
 	exit 2
 fi
 
@@ -29,4 +28,4 @@ sha256() {
 	fi
 }
 
-printf 'node=%s;uws=%s;pprof=%s' "$1" "$2" "$3" | sha256 | cut -c1-16
+printf 'node=%s;pprof=%s' "$1" "$2" | sha256 | cut -c1-16

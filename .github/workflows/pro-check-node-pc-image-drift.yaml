@@ -2,8 +2,7 @@ name: Pro Check Node Pointer-Compression Image Drift
 
 # Daily check that the published harperfast/node-pointer-compression:<major> base
 # image still matches the repo's pins. It recomputes the build-input signature —
-# the exact Node patch of the pinned major, the uWebSockets.js source_commit, and
-# the @datadog/pprof version — and probes Docker Hub for the sig-<hash> tag that
+# the exact Node patch of the pinned major and the @datadog/pprof version — and probes Docker Hub for the sig-<hash> tag that
 # pro-publish-node-pc-image.yaml records. If that tag is absent (a pin changed, or a
 # new patch of the pinned Node major shipped) it dispatches that workflow to
 # rebuild; otherwise it is a no-op, so running daily is cheap. Only the majors the
@@ -73,7 +72,6 @@ jobs:
           ref: ${{ matrix.ref }}
           sparse-checkout: |
             pro/build-tools/pc-image-signature.sh
-            package.json
             package-lock.json
           sparse-checkout-cone-mode: false
       - name: Login to Docker Hub
@@ -89,25 +87,14 @@ jobs:
           # Exact Node patch for the pinned major — what a rebuild would bake in.
           node_exact=$(docker run --rm "node:${MAJOR}" node -p 'process.versions.node')
 
-          # uWebSockets.js source_commit: the archive commit pinned in package.json,
-          # then the source_commit file at the root of that archive.
-          uws_url=$(jq -r '.dependencies["uWebSockets.js"] // .devDependencies["uWebSockets.js"] // .optionalDependencies["uWebSockets.js"] // empty' package.json)
-          uws_archive=$(printf '%s' "$uws_url" | sed -nE 's#.*/archive/([0-9a-f]{40})\.tar\.gz#\1#p')
-          if [ -z "$uws_archive" ]; then
-            echo "::error::could not parse uWebSockets.js archive commit from package.json ('${uws_url}')"; exit 1
-          fi
-          if ! uws_commit=$(curl -fsSL "https://raw.githubusercontent.com/uNetworking/uWebSockets.js/${uws_archive}/source_commit" | tr -d '[:space:]') || [ -z "$uws_commit" ]; then
-            echo "::error::could not fetch source_commit for uWebSockets.js archive ${uws_archive}"; exit 1
-          fi
-
           # @datadog/pprof version from the lockfile.
           pprof_version=$(jq -r '.packages["node_modules/@datadog/pprof"].version // empty' package-lock.json)
           if [ -z "$pprof_version" ]; then
             echo "::error::could not read @datadog/pprof version from package-lock.json"; exit 1
           fi
 
-          sig=$(pro/build-tools/pc-image-signature.sh "$node_exact" "$uws_commit" "$pprof_version")
-          echo "desired: node=${node_exact} uws=${uws_commit} pprof=${pprof_version} sig=${sig}"
+          sig=$(pro/build-tools/pc-image-signature.sh "$node_exact" "$pprof_version")
+          echo "desired: node=${node_exact} pprof=${pprof_version} sig=${sig}"
 
           # Probe Docker Hub for the sig tag (public repo — the read needs no auth).
           code=$(curl -s -o "$RUNNER_TEMP/sig.json" -w '%{http_code}' \
@@ -115,7 +102,6 @@ jobs:
           echo "sig-${sig} probe -> HTTP ${code}"
 
           {
-            echo "uws_commit=${uws_commit}"
             echo "pprof_version=${pprof_version}"
             echo "sig=${sig}"
           } >> "$GITHUB_OUTPUT"
@@ -170,11 +156,10 @@ jobs:
         if: steps.drift.outputs.up-to-date == 'false' && steps.inflight.outputs.skip == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          UWS_COMMIT: ${{ steps.drift.outputs.uws_commit }}
           PPROF_VERSION: ${{ steps.drift.outputs.pprof_version }}
         run: |
           set -euo pipefail
-          echo "dispatching pro-publish-node-pc-image.yaml from ${REF}: node=${MAJOR} uws=${UWS_COMMIT} pprof=${PPROF_VERSION}"
+          echo "dispatching pro-publish-node-pc-image.yaml from ${REF}: node=${MAJOR} pprof=${PPROF_VERSION}"
           # workflow_dispatch/repository_dispatch are the documented exceptions to
           # GITHUB_TOKEN recursion prevention, so this triggers the run (needs the
           # actions:write permission above). `gh workflow run` exits non-zero if the
@@ -184,5 +169,4 @@ jobs:
             --repo "${{ github.repository }}" \
             --ref "${REF}" \
             -f node-version="${MAJOR}" \
-            -f uws-source-commit="${UWS_COMMIT}" \
             -f pprof-version="${PPROF_VERSION}"

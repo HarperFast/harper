@@ -56,7 +56,7 @@ function* walk(dir) {
 
 function loadableHere(file) {
 	// Portable separator between name segments in prebuild file/dir conventions:
-	// uws_linux_x64_137.node, prebuilds/linux-x64/..., node.abi137.glibc.node
+	// uws-linux-x64-glibc/uws.node, prebuilds/linux-x64/..., node.abi137.glibc.node
 	const norm = file.replaceAll('\\', '/');
 	if (otherPlatforms.some((p) => norm.includes(p))) return false;
 	if (otherArches.some((a) => new RegExp(`[-_/.]${a}([-_./]|$)`).test(norm))) return false;

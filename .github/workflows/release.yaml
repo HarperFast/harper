@@ -745,7 +745,7 @@ jobs:
             RUN_IMAGE=harperfast/node-pointer-compression:${{ steps.default.outputs.node-version }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=harperfast/harper-pro${{ env.PUSH == 'true' && ',push-by-digest=true,name-canonical=true,push=true' || '' }}
-      - name: Check pointer compression and the rebuilt uWS before any tag names the image
+      - name: Check pointer compression and uWS before any tag names the image
         if: env.PUSH == 'true'
         env:
           IMAGE: harperfast/harper-pro@${{ steps.build.outputs.digest }}
@@ -754,13 +754,10 @@ jobs:
             if (process.config.variables.v8_enable_pointer_compression !== 1) {
               console.error("pointer compression NOT enabled"); process.exit(1);
             }
-            const uws = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/uWebSockets.js";
-            if (!require("fs").existsSync(uws + "/.pointer-compression-build")) {
-              console.error("uWS pointer-compression marker missing"); process.exit(1);
-            }
-            const app = require(uws).App();
+            const uws = require.resolve("@harperfast/uws", { paths: ["/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro"] });
+            require(uws).App().close();
             console.log("pointer compression enabled, heap limit:",
-              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS loads and constructs");
+              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; uWS loads and constructs");
           '
       - name: Export digest
         if: env.PUSH == 'true'

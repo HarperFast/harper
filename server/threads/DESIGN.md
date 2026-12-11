@@ -23,7 +23,7 @@ no longer exists, and the published path is never absent between an unlink and a
   before any worker binds.
 - The operations API's primary domain socket keeps the direct bind on purpose: `bin/cliOperations.ts`
   reads that file's presence as "Harper is running", so its unlink on close is load-bearing.
-- The uWS mirror (`HARPER_UWS_UDS`) keeps its direct bind: measured on uWebSockets.js 20.68.0,
+- The uWS mirror (`HARPER_UWS_UDS`) keeps its direct bind: as `threadServerListenOnPorts.test.js` checks,
   `app.close()` never unlinks a `listen_unix` path, so it is not exposed. Bun restarts are
   non-overlapping, so the Bun mirror is not exposed either.
 - A mirror's `.yaml` is published only by the worker whose bind is the socket on disk.

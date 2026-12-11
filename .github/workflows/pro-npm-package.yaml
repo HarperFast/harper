@@ -55,7 +55,7 @@ jobs:
           grep -qx 'package/node_modules/fastify/package.json' package-contents.txt
           for unexpected in npm-shrinkwrap.json node_modules/re2/package.json node_modules/@datadog/pprof/package.json \
             node_modules/argon2/package.json node_modules/@harperfast/rocksdb-js/package.json node_modules/lmdb/package.json \
-            node_modules/uWebSockets.js/package.json; do
+            node_modules/@harperfast/uws/package.json; do
             if grep -qx "package/$unexpected" package-contents.txt; then
               echo "The release must not contain $unexpected" >&2
               exit 1

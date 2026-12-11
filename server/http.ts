@@ -76,7 +76,7 @@ export const universalHeaders: [string, string][] = [];
 // Bun-specific: stores fetch handler configs per port, used by threadServer.js to call Bun.serve()
 export const bunServeConfigs: Record<string | number, any> = {};
 // uWS backend (#914): stores { socketPath, secure, handler } configs keyed by UDS path. When
-// HARPER_UWS_UDS is set, the per-worker UDS mirror is served by uWebSockets.js instead of a Node
+// HARPER_UWS_UDS is set, the per-worker UDS mirror is served by uWS (@harperfast/uws) instead of a Node
 // http server; threadServer.js consumes these and calls createUwsServer(). Symphony must forward
 // client identity via X-Forwarded-For (not the PROXY protocol) on these sockets, as the Bun path does.
 export const uwsServeConfigs: Record<string, any> = {};
@@ -601,7 +601,7 @@ export function httpServer(listener, options) {
 			// On Bun, store non-function listeners (e.g. Fastify's http.Server) for fallback delegation
 			registerFallbackServer(port, listener);
 		} else if ((httpServers[port] as any)?.uws) {
-			// uWS HTTP path (#914, HARPER_UWS_HTTP): the port is backed by uWebSockets.js, not a Node
+			// uWS HTTP path (#914, HARPER_UWS_HTTP): the port is backed by uWS, not a Node
 			// http server, so a raw non-function listener (e.g. Fastify's http.Server via
 			// server.http(fastify.server)) must NOT go through registerServer() — that would put it in
 			// SERVERS and threadServer would bind a Node http server competing with uWS on the same TCP
@@ -869,7 +869,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 		// TODO: These should all come from httpOptions or operationsApiOptions
 		const serverPrefix = isOperationsServer ? 'operationsApi_network' : (usageType ?? 'http');
 		// uWS plaintext-HTTP path (#914, HARPER_UWS_HTTP): back a non-secure TCP HTTP port with
-		// uWebSockets.js directly instead of a Node http server. This is the flag used to run the
+		// uWS directly instead of a Node http server. This is the flag used to run the
 		// integration suite through uWS (no symphony/UDS needed). WebSocket upgrades are wired on this
 		// path via onWebSocket's uWS branch; it's opt-in and separate from HARPER_UWS_UDS.
 		const lastColon = String(port).lastIndexOf(':');
@@ -1166,7 +1166,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			if (threadType) claimListener(udsPath, threadType);
 
 			if (process.env.HARPER_UWS_UDS) {
-				// uWS backend (#914): serve the UDS mirror with uWebSockets.js instead of a Node http
+				// uWS backend (#914): serve the UDS mirror with uWS instead of a Node http
 				// server. threadServer.js consumes uwsServeConfigs and calls createUwsServer(). uWS does
 				// not parse the PROXY protocol, so symphony must use sourceAddressHeader: 'xForwardedFor'
 				// for this socket (the same mode it uses for the Bun path).

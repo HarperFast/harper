@@ -2,8 +2,8 @@
  * Unit tests for the uWS UDS adapter (server/serverHelpers/uwsServer.ts, #914).
  *
  * Exercises the request-construction and response-serialization paths of createUwsServer over a
- * real Unix domain socket, without booting Harper. uWebSockets.js is an optional peer (installed
- * by CI); when it isn't installed for the current platform, the whole suite skips.
+ * real Unix domain socket, without booting Harper. @harperfast/uws is an optional dependency; when it
+ * isn't installed for the current platform, the whole suite skips.
  */
 const assert = require('node:assert');
 const http = require('node:http');
@@ -41,7 +41,7 @@ let createUwsServer;
 let HarperHeaders;
 let uwsAvailable = true;
 try {
-	require('uWebSockets.js');
+	require('@harperfast/uws');
 	({ createUwsServer } = require('#src/server/serverHelpers/uwsServer'));
 	({ Headers: HarperHeaders } = require('#src/server/serverHelpers/Headers'));
 } catch {
