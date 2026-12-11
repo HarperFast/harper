@@ -167,7 +167,6 @@ describe('Sharding wire headers', () => {
 			'previousVersion',
 			'extendedType',
 			'logName',
-			// where the entry ends in the log that read it, which a reframed copy has no equivalent of
 			'logPosition',
 			'txnLogKey',
 			'endTxn',

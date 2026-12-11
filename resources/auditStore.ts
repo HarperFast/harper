@@ -1902,7 +1902,6 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 			const { fileCount, currentSequenceNumber: sequence, nextLogPosition } = rootStore.useLog(name).getStats();
 			if (fileCount === 0) continue;
 			baseline.set(name, sequence);
-			// a reopened log appends to its current file, past every entry an earlier process wrote there
 			from.set(name, { sequence, offset: nextLogPosition?.sequence === sequence ? nextLogPosition.offset : Infinity });
 		}
 		auditStore.abortMarkedHistory = { baseline, from, recheckAt: new Map<string, number>() };
