@@ -564,12 +564,13 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		};
 		const first = session.getRecord({ ...repairOf(target, answer), table: heldRowRead });
 		const firstId = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1)[1];
-		const second = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true, timeoutMs: 50 });
-		const secondId = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1)[1];
 		socket.emit('message', encode([GET_RECORD_RESPONSE, firstId, answer]));
 		await until(() => rowRead, 'the first answer to hold the receive queue');
-		socket.emit('message', encode([GET_RECORD_RESPONSE, secondId, answer])); // answered on time, queued here
-		await new Promise((resolve) => setTimeout(resolve, 200));
+		// sent and answered while the queue is held, so every expiry sees this node's backlog
+		const second = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true, timeoutMs: 100 });
+		const secondId = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1)[1];
+		socket.emit('message', encode([GET_RECORD_RESPONSE, secondId, answer]));
+		await new Promise((resolve) => setTimeout(resolve, 250)); // past its deadline, well inside five of them
 		rowRead();
 		for (const chunk of chunks) socket.emit('message', encode(chunk));
 		assert.ok((await second)?.value, "a peer that answered on time was timed out by this node's backlog");

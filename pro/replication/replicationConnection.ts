@@ -5889,7 +5889,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			options.connection?.nodeName ??
 			options.connection?.nodeSubscriptions?.[0]?.name);
 	const awaitingResponse = new Map();
-	// Timed-out record requests kept only to drop a late answer's blob chunks, oldest first.
+	// Timed-out record requests kept only to consume a late answer without an in-place write, oldest first.
 	const drainOnlyRequests: number[] = [];
 	let receivingDataFromNodeIds = [];
 	let requestedNodeNames: string[] = [];
@@ -14971,33 +14971,37 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				const message = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
 				ws.send(encode(message));
 				lastMessageTime = performance.now();
-				// The caller stops waiting, and the entry turns drain-only: a late answer drops its blob chunks rather
-				// than write anything (an in-place write would hold the file's lock against the next donor).
-				const sentAt = performance.now();
-				const expire = () => {
-					// Frames this node has received but not yet processed may hold the answer: the deadline is
-					// the peer's, not this node's backlog. Bounded, so a busy link cannot hold a silent peer forever.
-					if (
-						receiveQueue.queuedFrames > 0 &&
-						performance.now() - sentAt < request.timeoutMs * REPAIR_FETCH_BACKLOG_GRACE
-					) {
-						timer = setTimeout(expire, request.timeoutMs).unref();
-						return;
-					}
-					if (awaitingResponse.has(requestId)) {
-						// Only what the drain needs, not the request and its repair targets.
-						awaitingResponse.set(requestId, { drainOnly: true, tableId, key: request.id, table: request.table });
-						drainOnlyRequests.push(requestId);
-						if (drainOnlyRequests.length > MAX_DRAIN_ONLY_REQUESTS) awaitingResponse.delete(drainOnlyRequests.shift());
-					}
-					reject(
-						Object.assign(
-							new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`),
-							{ timedOut: true }
-						)
-					);
-				};
-				let timer = request.timeoutMs ? setTimeout(expire, request.timeoutMs).unref() : undefined;
+				// The caller stops waiting, and the entry turns drain-only: a late answer is saved fresh, never in
+				// place (an in-place write would hold the file's lock against the next donor).
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				if (request.timeoutMs) {
+					const sentAt = performance.now();
+					const expire = () => {
+						// Frames this node has received but not yet processed may hold the answer: the deadline is
+						// the peer's, not this node's backlog. Bounded, so a busy link cannot hold a silent peer forever.
+						if (
+							receiveQueue.queuedFrames > 0 &&
+							performance.now() - sentAt < request.timeoutMs * REPAIR_FETCH_BACKLOG_GRACE
+						) {
+							timer = setTimeout(expire, request.timeoutMs).unref();
+							return;
+						}
+						if (awaitingResponse.has(requestId)) {
+							// Only what the drain needs, not the request and its repair targets.
+							awaitingResponse.set(requestId, { drainOnly: true, tableId, key: request.id, table: request.table });
+							drainOnlyRequests.push(requestId);
+							if (drainOnlyRequests.length > MAX_DRAIN_ONLY_REQUESTS)
+								awaitingResponse.delete(drainOnlyRequests.shift());
+						}
+						reject(
+							Object.assign(
+								new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`),
+								{ timedOut: true }
+							)
+						);
+					};
+					timer = setTimeout(expire, request.timeoutMs).unref();
+				}
 				awaitingResponse.set(requestId, {
 					tableId,
 					key: request.id,
