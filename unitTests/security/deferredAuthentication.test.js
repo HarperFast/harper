@@ -225,6 +225,8 @@ describe('deferredAuthentication', () => {
 			});
 
 			assert.strictEqual(getDeferredCredentialRejection(lockedButWritable), undefined);
+			const frozenCopy = Object.freeze({ deferredCredentialRejection: first.deferredCredentialRejection });
+			assert.strictEqual(getDeferredCredentialRejection(frozenCopy), undefined);
 			for (const request of [copied, inherited]) {
 				assert.strictEqual(getDeferredCredentialRejection(request), undefined);
 				deferCredentialRejection(request, credentialRejectionError('invalid token', 401), 'Bearer');

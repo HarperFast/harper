@@ -55,7 +55,13 @@ function record(request: any, key: RecordKey, value: object): void {
 function harperRecord<T extends object>(request: any, key: RecordKey): T | undefined {
 	if (request === null || (typeof request !== 'object' && typeof request !== 'function')) return undefined;
 	const descriptor = Object.getOwnPropertyDescriptor(request, key);
-	if (!descriptor || descriptor.configurable || descriptor.writable || !harperRecords[key].has(descriptor.value))
+	if (
+		!descriptor ||
+		descriptor.enumerable ||
+		descriptor.configurable ||
+		descriptor.writable ||
+		!harperRecords[key].has(descriptor.value)
+	)
 		return undefined;
 	return descriptor.value;
 }
