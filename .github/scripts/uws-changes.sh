@@ -77,6 +77,10 @@ for name in "${packages[@]}"; do
 	fi
 	source=$(npm view "$package" gitHead) || fail "could not read the gitHead of $package"
 	[[ "$source" =~ ^[0-9a-f]{40}$ ]] || fail "$package names no commit it was built from — raise version in native/uws/package.json"
+	# One version is one source commit, even where two commits ship the same files.
+	[[ -z "${built_from:-}" || "$source" == "$built_from" ]] ||
+		fail "the packages of $version were built from $built_from and from $source — raise version in native/uws/package.json"
+	built_from=$source
 	git cat-file -e "$source^{commit}" 2> /dev/null || git fetch --quiet --no-tags --depth=1 origin "$source" ||
 		fail "could not fetch $source, the commit $package was built from"
 	differs=$(git diff --name-only "$source" HEAD -- "${shipped[@]}") || fail "could not compare HEAD with $source"

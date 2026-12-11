@@ -88,6 +88,9 @@ example with `buffer.slice(0)`.
   `Transfer-Encoding` more than once, gets a 400
   before any handler sees it. A chunk-size line with no
   digits, or ending in a bare LF, gets a 400 when it arrives, which can be after the handler ran.
+  A chunked body's last `onData` call comes only after its trailer section, whose field lines must
+  parse as headers do; a malformed one gets a 400 before that call. Before 0.1.1, as in
+  uWebSockets.js, the last call came first.
 - **Failed handlers.** Unlike uWebSockets.js, a route or upgrade handler that throws or returns a
   promise that rejects, or an `onData` or `onWritable` callback that throws, has a response it left
   pending closed; the error still reaches `uncaughtException` or `unhandledRejection`, even when the

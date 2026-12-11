@@ -88,7 +88,6 @@ jobs:
           # Exact Node patch for the pinned major — what a rebuild would bake in.
           node_exact=$(docker run --rm "node:${MAJOR}" node -p 'process.versions.node')
 
-          # Harper serves uWS through @harperfast/uws, a Node-API binding that needs no rebuild here, but
           # harper-pro v5.4 builds its pc image FROM :26 and copies this uWebSockets.js build out of it,
           # so the base keeps building the last archive Harper pinned until v5.4 stops releasing.
           uws_archive=624987739d4da0acb628aaf2a10fc43e7ce27c5c
