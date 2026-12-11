@@ -922,6 +922,20 @@ export function describeTtlValue(value: unknown): string {
 }
 const TEST_WRITE_KEY_BUFFER = Buffer.allocUnsafeSlow(8192);
 const MAX_KEY_BYTES = 1978;
+const NO_LOCK_LINK = { recordLockFor: () => undefined };
+function copyIdPart(part: any): any {
+	if (Array.isArray(part)) return part.map(copyIdPart);
+	if (!(part instanceof Uint8Array)) return part;
+	// through the base class, so a subclass's own slice() cannot hand back shared storage
+	const bytes = Buffer.from(new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
+	return Buffer.isBuffer(part) ? bytes : new Uint8Array(bytes);
+}
+function keyLockHoldError(): ClientError {
+	return new ClientError(
+		'A withKeysLocked lock is released when its callback returns, so it can not become a hold',
+		409
+	);
+}
 const EVENT_HIGH_WATER_MARK = 100;
 const REPLAY_YIELD_INTERVAL = 100; // yield to the event loop every N records during subscription replay
 const UNREACHED_LOG_POLL_MS = 100;
@@ -1708,6 +1722,31 @@ interface TableResourceClass {
 	 * ImmediateTransaction, which releases no record locks.
 	 */
 	lock(target?: RequestTargetOrId | RecordLockOptions, options?: RecordLockOptions, context?: any): Promise<any>;
+	/**
+	 * Runs `callback` in a new transaction once this node holds the exclusive lock of every id, and
+	 * releases them when that transaction settles. Ids are locked in one canonical order, so callers
+	 * declaring the same keys in any order cannot deadlock, and every read in the callback sees what
+	 * the previous holder committed. Table writes made in the callback, through `context` or the
+	 * ambient context, commit with it atomically when their table is in this table's database; a
+	 * write to another database commits separately, after it, and is not covered by the locks.
+	 *
+	 * The transaction is independent of any enclosing one, whose own writes are not part of it. It
+	 * carries the caller's user, session, `authorize` and cancellation `signal`, and commits once, when
+	 * the callback returns: a commit from inside the callback is refused with 400. Node scope only
+	 * (any other `scope` is refused with 400); excludes `lock()` on the same keys. `timeout` bounds the
+	 * wait for all the ids together and `lease` how long each lock outlives a holder that dies; a
+	 * transaction submitted after any lease ran out is aborted with 409, and once submitted, as with
+	 * `lock()`, a commit that stalls past the commit-conflict budget no longer holds the locks. A
+	 * caller already holding one of the ids, or with a pending write to one, gets 409 rather than
+	 * waiting on itself. A callback left idle past `storage.maxTransactionOpenTime` is aborted with
+	 * 422 once a lease has lapsed, or at once if it has uncommitted writes. An empty `ids` runs the
+	 * callback as an ordinary transaction, with no locks and no commit refusal.
+	 */
+	withKeysLocked<T>(
+		ids: Id[],
+		callback: (context: Context) => T | Promise<T>,
+		options?: Pick<RecordLockOptions, 'timeout' | 'lease' | 'scope'>
+	): Promise<T>;
 	operation(operation: any, context: any): any;
 	/** @internal */
 	_prepareRelationshipSelection(
@@ -6447,6 +6486,136 @@ export function makeTable(options): TableResourceClass {
 			const resource = new TableResource(id, resolvedContext);
 			return resource.lock(target, options);
 		}
+		static async withKeysLocked<T>(
+			ids: Id[],
+			callback: (context: Context) => T | Promise<T>,
+			options?: Pick<RecordLockOptions, 'timeout' | 'lease' | 'scope'>
+		): Promise<T> {
+			if (!isRocksDB) throw new ClientError('Record locks are not supported on LMDB', 501);
+			if (!Array.isArray(ids)) throw new ClientError('withKeysLocked takes an array of ids', 400);
+			if (isReadOnlyMode()) throw readOnlyModeError();
+			if (options != null && typeof options !== 'object')
+				throw new ClientError('withKeysLocked options must be an object', 400);
+			if (options?.scope !== undefined && options.scope !== 'node')
+				throw new ClientError('withKeysLocked locks are node-scoped', 400);
+			const { timeout, lease } = resolveLockOptions(
+				{ timeout: options?.timeout, lease: options?.lease, scope: 'node' },
+				false
+			);
+			// One native lock (`lockAttemptKey`) can cover two record keys: for a non-string `x`, `x` and `[x]`
+			// (`[[x]]` encodes as `[x]`). Ordering and self-checks follow the lock, so both are checked.
+			const lockIdOf = (id: Id) => writeKeyId(lockAttemptKey(tableId, id).slice(2)) as string;
+			const declared = new Map<string, { id: Id; keyId: string; aliasKeyIds: unknown[]; lockKey: any[] }>();
+			for (const id of ids) {
+				checkValidId(id);
+				const keyId = writeKeyId(id) as string;
+				const lockId = lockIdOf(id);
+				const existing = declared.get(lockId);
+				if (existing && existing.keyId !== keyId)
+					throw new ClientError('withKeysLocked ids must not include both an id and a one-element array of it', 400);
+				if (existing) continue;
+				const sharers: Id[] = [id];
+				let inner: any = id;
+				while (Array.isArray(inner) && inner.length === 1) sharers.push((inner = inner[0]));
+				if (!Array.isArray(inner)) sharers.push([inner]);
+				const aliasKeyIds = [
+					...new Set(sharers.filter((sharer) => lockIdOf(sharer) === lockId).map((sharer) => writeKeyId(sharer))),
+				].filter((recordKey) => recordKey !== keyId);
+				const ownId = copyIdPart(id);
+				declared.set(lockId, { id: ownId, keyId, aliasKeyIds, lockKey: lockAttemptKey(tableId, ownId) });
+			}
+			const caller: any = contextStorage.getStore();
+			const condition = caller?.[WRITE_CONDITION];
+			// REST binds an own verb's optional condition by `recordId`; a table's prepare sets `id`.
+			const conditionId = condition?.id ?? condition?.recordId;
+			const conditionTargetsDeclaredId =
+				conditionId !== undefined &&
+				condition.Resource?.primaryStore === primaryStore &&
+				ids.some((id) => writeKeyId(id) === writeKeyId(conditionId));
+			if (condition && !condition.consumed && (!condition.optional || conditionTargetsDeclaredId))
+				throw new ClientError(
+					'The resource did not apply the write precondition: withKeysLocked does not carry it into its transaction',
+					501
+				);
+			const callerRoot = caller?.transaction?.root ?? caller?.transaction;
+			for (const { keyId, aliasKeyIds } of declared.values()) {
+				for (const ownedId of [keyId, ...aliasKeyIds]) {
+					for (let link = caller?.transaction; link; link = link.next) {
+						if (link.recordLockFor?.(primaryStore, ownedId) || link.pendingLockFor?.(primaryStore, ownedId))
+							throw new ClientError('withKeysLocked would wait on a lock its caller holds', 409);
+						if (link.hasPendingWriteTo?.(primaryStore, ownedId)) throw pendingWriteLockError();
+					}
+					// a hold whose link a mid-scope commit detached is still the caller's
+					for (const detached of callerRoot?.detachedRecordLocks?.values() ?? []) {
+						const held = detached.get(primaryStore)?.get(ownedId);
+						if (held && !held.isExpired())
+							throw new ClientError('withKeysLocked would wait on a lock its caller holds', 409);
+					}
+				}
+			}
+			const signal: AbortSignal | undefined = caller?.signal;
+			const deadline = performance.now() + timeout;
+			const handles: RecordLockHandle[] = [];
+			const idOf = new Map<RecordLockHandle, Id>();
+			try {
+				for (const lockId of [...declared.keys()].sort()) {
+					if (signal?.aborted) throw requestAbortedError();
+					const { id, keyId, lockKey } = declared.get(lockId);
+					const handle = await acquireRecordKey(
+						NO_LOCK_LINK,
+						primaryStore,
+						lockKey,
+						keyId,
+						Math.max(0, deadline - performance.now()),
+						lease,
+						false,
+						signal
+					);
+					handles.push(handle);
+					idOf.set(handle, id);
+				}
+				if (signal?.aborted) throw requestAbortedError();
+				const lapsedWaiting = handles.find((handle) => handle.isExpired());
+				if (lapsedWaiting) throw lockNotHeldError(lapsedWaiting);
+				// Claimed before the transaction exists, so every local key it reserves, an unlocked write's
+				// included, is above each admitted version (resources/record-locks.md).
+				for (const handle of handles) {
+					const floor = admissionFloor((primaryStore as any).getEntry(idOf.get(handle))?.version, undefined);
+					if (floor === undefined) continue;
+					const admitted = admissionStamp(tableRootStore, floor, handle.acquiredAt);
+					handle.noteCandidateFloor(admitted.claimed ? admitted.stamp : admitted.floor);
+				}
+				const lapsed = handles.find((handle) => handle.isExpired());
+				if (lapsed) throw lockNotHeldError(lapsed);
+				const context: Context = {
+					user: caller?.user,
+					session: caller?.session,
+					authorize: caller?.authorize,
+					signal: caller?.signal,
+				} as Context;
+				return await transaction(context, async () => {
+					if (handles.length === 0) return callback(context);
+					const scope = txnForContext(context);
+					scope.enlistKeyLocks(
+						handles,
+						[...declared.values()].flatMap(({ aliasKeyIds }) => aliasKeyIds)
+					);
+					try {
+						return await callback(context);
+					} finally {
+						scope.keyLockCallbackOpen = false;
+					}
+				});
+			} finally {
+				for (const handle of handles) {
+					try {
+						handle.release();
+					} catch (error) {
+						harperLogger.debug?.('releasing a withKeysLocked lock', error);
+					}
+				}
+			}
+		}
 		/**
 		 * Acquire an exclusive lock on this record (or on `target`'s) and return it ready for updates
 		 * (harper#483, Phase 0: exclusive across every worker thread of this node). The lock is held
@@ -6539,6 +6708,7 @@ export function makeTable(options): TableResourceClass {
 					if (closure) return Promise.reject(closure);
 				}
 				if (resolved.hold && !held.hold) {
+					if (link.keyLocks?.get(keyId) === held) return Promise.reject(keyLockHoldError());
 					held.upgradeToHold(resolved.lease);
 					// The scoped phase eagerly staged a TransactionWrite (see #reloadLocked); hold
 					// staging is deferred and explicit-save-only, so an unsaved scoped write left
@@ -6576,6 +6746,10 @@ export function makeTable(options): TableResourceClass {
 					scope: resolved.scopeRequested ? resolved.scope : undefined,
 				});
 			};
+			if (link.keyLockStore === primaryStore && link.keyLockAliases?.has(keyId))
+				return Promise.reject(
+					new ClientError('lock() can not take a withKeysLocked lock its caller holds under another record key', 409)
+				);
 			const scoped = link.recordLockFor(primaryStore, keyId);
 			if (scoped && !scoped.isExpired()) {
 				const violation = scopeViolation(scoped, resolved, databaseName);
@@ -6588,6 +6762,7 @@ export function makeTable(options): TableResourceClass {
 				const joined = this.#stagedWrite()?.lockHandle === scoped;
 				if (!joined && this.#hasStagedWriteFor(keyId)) return Promise.reject(pendingWriteLockError());
 				if (resolved.hold && !scoped.hold) {
+					if (link.keyLocks?.get(keyId) === scoped) return Promise.reject(keyLockHoldError());
 					// Upgrade scoped → hold: flip the existing handle object to hold mode so every
 					// instance that already references this handle stays valid.  Retiring and creating a
 					// new handle would invalidate those other references (their save() would then throw
@@ -6649,6 +6824,7 @@ export function makeTable(options): TableResourceClass {
 							const joined = this.#stagedWrite()?.lockHandle === acquired;
 							if (!joined && this.#hasStagedWriteFor(keyId)) throw pendingWriteLockError();
 							if (resolved.hold && !acquired.hold) {
+								if (registeredOn.keyLocks?.get(keyId) === acquired) throw keyLockHoldError();
 								acquired.upgradeToHold(resolved.lease);
 								detachScopedUpgradeWrite(registeredOn, keyId, acquired);
 							}
@@ -6995,6 +7171,7 @@ export function makeTable(options): TableResourceClass {
 				return Promise.resolve(false);
 			const link = txnForContext(context);
 			detachScopedUpgradeWrite(link, writeKeyId(this.getId()), handle, true);
+			if (link.keyLocks?.get(handle.keyId) === handle) return Promise.resolve(false);
 			link.unregisterRecordLock(handle);
 			return Promise.resolve(handle.release());
 		}

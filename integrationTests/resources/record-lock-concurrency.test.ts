@@ -122,6 +122,23 @@ suite(`record locks serialize across ${WORKERS} workers`, { skip: skipSuite }, (
 		strictEqual(overlaps.length, 0, `holder intervals never overlap:\n${overlaps.slice(0, 5).join('\n')}`);
 	});
 
+	test('withKeysLocked transfers between two keys exactly, whichever order they are declared in', async () => {
+		const N = 64;
+		const results = await Promise.all(
+			Array.from({ length: N }, (_, i) => post('KeysLockedTransfer', { from: 'from', to: 'to', reversed: i % 2 === 1 }))
+		);
+		const failed = results.filter((result) => result.status !== 200);
+		strictEqual(failed.length, 0, `every transfer succeeded: ${JSON.stringify(failed.slice(0, 3))}`);
+		strictEqual(
+			new Set(results.map((result) => result.body.source)).size,
+			N,
+			'every holder read the balance its predecessor committed'
+		);
+		strictEqual((await get('from')).body?.n, -N);
+		strictEqual((await get('to')).body?.n, N);
+		ok(new Set(results.map((result) => result.body.worker)).size > 1, 'holders came from more than one worker thread');
+	});
+
 	test('a plain write to a held record proceeds immediately; an abandoned holder expires with the record intact', async () => {
 		// Phase 0: plain writes are never gated on a held lock.
 		const id = 'held';

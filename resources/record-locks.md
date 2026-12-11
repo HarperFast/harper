@@ -683,6 +683,43 @@ The coordinator ignores the entry on receipt, and every `isLockControlType` excl
 on the lock deadline. The harper-pro operation and drain are harper-pro `replication/recordLockFreshness.ts`
 (harper-pro#822); a recovery marker with no barrier fails closed.
 
+### `withKeysLocked`: every declared key, before the transaction exists (`Table`/`DatabaseTransaction`)
+
+`Table.withKeysLocked(ids, callback)` (harper#2707) is how a plugin holding its own keyspace runs a decision over
+several keys. It is not built on `lock()`, because `lock()` reloads the record and stages a write while acquiring.
+A second key would then be acquired with writes already staged, and its ordering would be best-effort.
+`withKeysLocked` instead takes each id's native key lock (`acquireRecordKey`) in the order of its lock key, so callers
+naming the same keys in any order cannot deadlock. The order and the self-wait checks follow the lock key, not the
+record key: for a non-string `x`, `x` and `[x]` are distinct records but one lock (`lockAttemptKey`), so each declared id
+is checked under both record keys, and `keyLockAliases` makes a `lock()` on the other one refuse rather than wait. It then opens a fresh transaction and runs the callback.
+
+The transaction's version comes from the ordinary path: a fresh `DatabaseTransaction` has no timestamp, so its
+first write takes a native, origin-floor-admitted key from `reserveLocalKey`. That happens after the last lock is
+held, so every holder's writes outversion the previous holder's. An explicit timestamp would be wrong:
+`reserveLocalKey` keeps an explicit value as the record version even below a recovered floor, where it loses to
+last-write-wins. A record whose version is ahead of the local clock (a future timestamp or tombstone) is covered
+the way `lock()` covers it (harper#2540): after the last lock is held, each key's `admissionFloor` is claimed through
+`admissionStamp` before the transaction exists, so every local key the transaction reserves, an unlocked write's
+included, is above every admitted version. A floor beyond `storage.maxLockClockSkew` refuses the call.
+
+The handles are enlisted (`enlistKeyLocks`) on the link `txnForContext` claims for the locked table's database, so
+that database commits first, before any chained one is submitted. They live in `keyLocks`, not `recordLocks`, and
+`commit()` refuses any application commit while the callback runs (`keyLockCallbackOpen`), written or not: a written
+one makes part of the decision durable early, and an empty one still lands a later link's writes, ends the scope
+(`endsScopeUnwritten`, which `keyLocks` also blocks) or moves the read snapshot. The `next` links holding another
+database's writes are not lease-fenced, so such a write is not covered by the locks. `lock(..., { hold: true })` on a
+declared key is refused with 409, since the scope's exit releases the handle a hold would outlive it with, and a joined
+`unlock()` detaches its instance without releasing the key. The open-transaction monitor skips its read-only close-out
+commit while the callback runs, so that commit cannot be refused, and aborts an idle scope once a key's lease has
+lapsed; `transaction()` then refuses to give the callback's context a fresh, unlocked transaction.
+`recordLockFor` consults them, so `lock()` on a declared key re-enters instead of waiting on itself. A write on a
+declared key, including a static `put` with no handle of its own, takes the key's handle in `save()` and is
+lease-fenced and held for commit like a `lock()` write.
+Keys that were only read are checked before both submission paths (`lapsedLock`, and the iterator-replay re-save)
+and retained for commit too. A key lock is never released before its scope's last submission, so these checks
+treat release like lapse. After submission the guarantee is `lock()`'s: commit holds last until the commit
+settles, or until `commitConflictBudget` for an overdue logged commit.
+
 ## Phase 1 design: amortized per-record ownership
 
 Design note for harper#2498 / harper-pro#822 (Phase 1 of harper#483). It replaces the

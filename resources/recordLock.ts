@@ -11,6 +11,7 @@ import {
 import * as envMngr from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { parseDurationMs } from '../utility/common_utils.ts';
+import { requestAbortedError } from './DatabaseTransaction.ts';
 
 /**
  * Exclusive per-record locks (harper#483).
@@ -600,7 +601,8 @@ export async function acquireRecordKey(
 	keyId: unknown,
 	waitMs: number,
 	lease?: number,
-	hold = false
+	hold = false,
+	signal?: AbortSignal
 ): Promise<RecordLockHandle> {
 	const existing = txn.recordLockFor(store, keyId);
 	if (existing && !existing.isExpired()) return existing;
@@ -614,6 +616,7 @@ export async function acquireRecordKey(
 	let wakeResolve: (() => void) | undefined;
 	let hasCallback = false;
 	while (true) {
+		if (signal?.aborted) throw requestAbortedError();
 		const onUnlocked = hasCallback
 			? undefined
 			: () => {
@@ -633,11 +636,14 @@ export async function acquireRecordKey(
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ClientError(`Record is locked and was not released in time`, 423);
 		await new Promise<void>((resolve) => {
-			const t = setTimeout(resolve, remaining).unref();
-			wakeResolve = () => {
-				clearTimeout(t);
+			const wake = () => {
+				clearTimeout(timer);
+				signal?.removeEventListener('abort', wake);
 				resolve();
 			};
+			const timer = setTimeout(wake, remaining).unref();
+			signal?.addEventListener('abort', wake);
+			wakeResolve = wake;
 		});
 		wakeResolve = undefined;
 	}
