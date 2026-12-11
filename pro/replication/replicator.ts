@@ -840,6 +840,7 @@ export function subscribeToNode(request: any) {
 		// The session reads it when building SUBSCRIPTION_REQUEST's excluded list; only overwrite when the
 		// request carries one, so a re-subscribe from a path without the set keeps the last known value.
 		if (request.exclusionOrigins) connection.exclusionOrigins = request.exclusionOrigins;
+		if (request.assignment !== undefined) connection.assignment = request.assignment;
 		connection.subscribe(
 			request.nodes.filter((node) => {
 				return shouldReplicateFromNode(node, request.database);
