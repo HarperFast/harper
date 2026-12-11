@@ -58,6 +58,8 @@ import {
 	SEARCH_AUTHORIZATION,
 	SEARCH_OPENING,
 	WRITE_CONDITION,
+	recordCreations,
+	BIND_ADMISSION,
 	transformForSelect,
 	nestedSelectTransform,
 	defaultAllowReads,
@@ -1492,6 +1494,7 @@ interface TableResourceInstance<Record extends object = any> {
 	getUpdatedTime(): number;
 	[ASSERT_TRACKED_WRITABLE](generation?: WriteGeneration): void;
 	[GET_TRACKED_WRITE_GENERATION](): WriteGeneration;
+	[BIND_ADMISSION](user: User, exists: boolean): void;
 	post(target: RequestTargetOrId, newRecord: Partial<Record & RecordObject>): Promise<Record & Partial<RecordObject>>;
 	get isCollection(): boolean;
 	connect(
@@ -5454,6 +5457,20 @@ export function makeTable(options): TableResourceClass {
 					readAdmissionDepth--;
 				}
 			}
+		}
+
+		[BIND_ADMISSION](user: User, exists: boolean): void {
+			if (this.isCollection || residencyPolicy) return;
+			const permission = getTablePermissions(user);
+			if (
+				permission?.insert &&
+				permission.update &&
+				!(permission.attribute_permissions?.length > 0) &&
+				this.allowCreate === TableResource.prototype.allowCreate &&
+				this.allowUpdate === TableResource.prototype.allowUpdate
+			)
+				return;
+			txnForContext(this.getContext())?.bindPresence(primaryStore, this.getId(), exists);
 		}
 
 		/**
@@ -14400,15 +14417,16 @@ export function makeTable(options): TableResourceClass {
 		resource: TableResource<Record>,
 		user: User,
 		newData: Record | Promise<Record>,
-		context: Context
+		context: Context,
+		createsRecord?: boolean
 	): boolean | Promise<boolean> {
-		if (resource.isCollection) {
+		if (resource.isCollection || createsRecord || recordCreations.has(resource)) {
 			const tablePermission = getTablePermissions(user);
 			if (tablePermission?.insert) {
 				const attribute_permissions = tablePermission.attribute_permissions;
 				if (attribute_permissions?.length > 0) {
 					if (typeof (newData as any)?.then === 'function')
-						return (newData as any).then((data: Record) => allowTableCreate(resource, user, data, context));
+						return (newData as any).then((data: Record) => allowTableCreate(resource, user, data, context, true));
 					if (Array.isArray(newData)) return false;
 					const attrsForType = attributesAsObject(attribute_permissions, 'insert');
 					for (const key in materialized(newData)) {

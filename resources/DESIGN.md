@@ -39,7 +39,7 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 
 ## Array PUT is a collection dispatch that settles every element before it fails
 
-Each element gets its own target (`elementTargetFactory`) without `checkPermission` (it would stage as data). `settleElements`, never `Promise.all`, so a slow element cannot leave a partial PUT; the earliest-index error wins. Gap: static-mode classes get the array unguarded (`arrayPutCallerImpact.test.js`).
+Each element gets its own target (`elementTargetFactory`) without `checkPermission` (it would stage as data). `settleElements`, not `Promise.all`: no slow element leaves a partial PUT; the earliest-index error wins, admission's first. Gap: static-mode classes get the array unguarded (`arrayPutCallerImpact.test.js`).
 
 ## Sharding resolves fixed slots through an authoritative database map
 

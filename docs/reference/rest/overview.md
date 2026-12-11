@@ -159,6 +159,17 @@ Content-Type: application/json
 
 Creates or replaces the record with primary key `123`.
 
+<VersionBadge type="changed" version="v5.5.0" />
+
+A `PUT` that creates its record needs the role's `insert` permission on the table, as a `POST` does, and its attribute permissions for insert. A `PUT` that replaces an existing record needs `update`, and a partial record an invalidation leaves in place, as it does for indexed attributes or a residency policy, counts as existing, even for a key that never held a record. A `PUT` to the table with an array body writes each record by its primary key: it needs `insert`, and also `update` for each record that already exists. On a table with a source, a record this node has not cached may exist at the source, so a `PUT` or `PATCH` to it can need `update` instead. A table class that sets `static loadAsInstance = false` and inherits `put` and `patch` still checks `update` for both. When whether the record exists decided the permission (for a role without both `insert` and `update`, a role with attribute permissions, or any role on a table class that overrides `allowCreate` or `allowUpdate`), the write is held to what its authorization saw. If another request on this node creates or deletes the record before the write lands:
+
+- the write fails with `409` and its transaction is aborted, and retrying it checks the new state;
+- if Harper cannot mark the aborted attempt in the transaction log, it fails with `500` and `retryable: false` instead, since that attempt may still apply after a restart.
+
+A node that stops after a refused write's first attempt reached the transaction log, and before its abort was marked, can apply that write when it restarts.
+
+A denied permission is still `403`, and a failed precondition is still `412`, checked first. A write is not held to its authorization on a table with a source or a residency policy, against a change made on another node, once its transaction has committed writes to another database or written to a table's source, or, with `storage.rocks.transactionLogAbortMarkers: false`, when its first commit attempt was logged before the change was seen.
+
 ### POST
 
 Create a new record, or trigger a custom action. Handled by the resource's `post(data)` method. The new record's primary key is returned in the `Location` response header — the value the body supplied, if it carried the primary-key property, and otherwise a Harper-assigned key.
@@ -173,6 +184,10 @@ Content-Type: application/json
 ### PATCH
 
 Partially update a record, merging only the provided properties (CRDT-style update). Unspecified properties are preserved.
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+A `PATCH` to a record that does not exist creates it, and so needs the role's `insert` permission, like a `PUT` that creates its record. A `PATCH` to an existing record needs `update`. The rules under [PUT](#put) for an invalidated record, a table with a source, a `loadAsInstance = false` class, insert attribute permissions, and a record created or deleted after the write was authorized (`409`, or a non-retryable `500`) apply here too.
 
 <VersionBadge version="v4.3.0" />
 

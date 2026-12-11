@@ -2,21 +2,22 @@
 
 This directory contains single-node storage and throughput benchmarks for Harper.
 
-| Benchmark           | File                                                 | What it measures                                                                                            |
-| ------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| YCSB                | `ycsb/`                                              | Standard CRUD workloads (A–F) across the REST interface                                                     |
-| HNSW search         | `hnsw-search.js`                                     | In-memory vector index search latency and recall                                                            |
-| Full-text analytics | `fulltext-analytics.mjs`                             | Paired collection-disabled/enabled cost through real Tables, native indexes and analytics persistence       |
-| **Indexed-write**   | `indexed-write/`                                     | Write throughput at 0 / 3 / 5 secondary indexes (**ST-2**)                                                  |
-| **TTL-churn**       | `ttl-churn/`                                         | Storage size stability under continuous insert-with-TTL (**ST-1**)                                          |
-| **Concurrent R+W**  | `concurrent-rw/`                                     | Read p99 under mixed concurrent writes on a highly-indexed table (**ST-5**)                                 |
-| Hot-key commit      | `hot-key-commit/`                                    | Commit throughput, latency and retries per commit when audited transactions contend on a few keys           |
-| **SQL engine A/B**  | `sql-engine/`                                        | New (Resource-API) vs legacy SQL engine latency, per query shape                                            |
-| **Compression**     | `compression/`                                       | RocksDB codec comparison: on-disk size and throughput per codec                                             |
-| WebSocket scale     | [`ws-scale/`](ws-scale/README.md)                    | Memory and CPU per WebSocket connection, subscription and delivered message; write rates that drive fan-out |
-| Lockdown            | `lockdown/`                                          | Per-mode `applications.lockdown` cost in a worker: holey-array string building, msgpackr decode             |
-| Full-text admission | [`full-text-admission.cjs`](full-text-admission.cjs) | Table query preparation with optional scoring and per-field authorization                                   |
-| Ops-API event loop  | [`ops-event-loop/`](ops-event-loop/README.md)        | Longest main-thread event-loop block per operations-API read over the domain socket; worker REST cost       |
+| Benchmark           | File                                                           | What it measures                                                                                                |
+| ------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| YCSB                | `ycsb/`                                                        | Standard CRUD workloads (A–F) across the REST interface                                                         |
+| HNSW search         | `hnsw-search.js`                                               | In-memory vector index search latency and recall                                                                |
+| Full-text analytics | `fulltext-analytics.mjs`                                       | Paired collection-disabled/enabled cost through real Tables, native indexes and analytics persistence           |
+| **Indexed-write**   | `indexed-write/`                                               | Write throughput at 0 / 3 / 5 secondary indexes (**ST-2**)                                                      |
+| **TTL-churn**       | `ttl-churn/`                                                   | Storage size stability under continuous insert-with-TTL (**ST-1**)                                              |
+| **Concurrent R+W**  | `concurrent-rw/`                                               | Read p99 under mixed concurrent writes on a highly-indexed table (**ST-5**)                                     |
+| Hot-key commit      | `hot-key-commit/`                                              | Commit throughput, latency and retries per commit when audited transactions contend on a few keys               |
+| **SQL engine A/B**  | `sql-engine/`                                                  | New (Resource-API) vs legacy SQL engine latency, per query shape                                                |
+| **Compression**     | `compression/`                                                 | RocksDB codec comparison: on-disk size and throughput per codec                                                 |
+| WebSocket scale     | [`ws-scale/`](ws-scale/README.md)                              | Memory and CPU per WebSocket connection, subscription and delivered message; write rates that drive fan-out     |
+| Lockdown            | `lockdown/`                                                    | Per-mode `applications.lockdown` cost in a worker: holey-array string building, msgpackr decode                 |
+| Full-text admission | [`full-text-admission.cjs`](full-text-admission.cjs)           | Table query preparation with optional scoring and per-field authorization                                       |
+| Ops-API event loop  | [`ops-event-loop/`](ops-event-loop/README.md)                  | Longest main-thread event-loop block per operations-API read over the domain socket; worker REST cost           |
+| Write authorization | [`write-authorization.bench.js`](write-authorization.bench.js) | Authorized single-record writes, publish, and array PUT per row; `npx mocha` it on a base and a candidate build |
 
 The three new benchmarks (ST-1, ST-2, ST-5) address gaps called out in §6.3 of the
 Harper Release Testing Strategy and §5 of the v5 Integration Test Plan.

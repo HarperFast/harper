@@ -1023,6 +1023,16 @@ function abortedWithoutLog(transaction: RocksTransaction | null | undefined, err
 	return !hasDurableLog(transaction, error) || (transaction as RocksTransactionWithRetry).abortMarked === true;
 }
 
+const PRESENCE_CHANGED = Symbol('presenceChanged');
+function presenceChangedError(): ClientError {
+	const error = new ClientError(
+		'The record was created or deleted after this request was authorized; retry the request',
+		409
+	);
+	(error as any)[PRESENCE_CHANGED] = true;
+	return error;
+}
+
 // A first attempt stages its log batch; a retry reuses it, unless the attempt it retries wrote none.
 function stagesLog(transaction: RocksTransaction): boolean {
 	const txn = transaction as RocksTransactionWithRetry;
@@ -1169,6 +1179,12 @@ export class DatabaseTransaction implements Transaction {
 	ownedWrites?: WeakSet<TransactionWrite>;
 	// Conservative until the batch clears: detaching a write may leave this set.
 	declare hasExclusiveWrites?: boolean;
+	// Initialized here, not declared: a transaction that gained them mid-life would give its class a second
+	// shape, and every write after a bound one would pay for the polymorphic lookups.
+	presenceBindings: Map<object, Map<unknown, boolean>> | undefined = undefined;
+	presenceChecked: { attempt: object; retry: number; writes: Set<TransactionWrite> } | undefined = undefined;
+	// on the chain root: part of this transaction took effect (a link committed or a source was written), so refusing a later write would not undo it
+	landedWrites = false;
 	// the last staged write per store and key, used to chain repeat writes to the same key (linkWrite)
 	declare writesByKey?: Map<any, Map<unknown, TransactionWrite>>;
 	completions: Promise<void>[] = []; // the set of outstanding async operations to complete
@@ -2392,6 +2408,7 @@ export class DatabaseTransaction implements Transaction {
 				write.releaseResidencyMapFence?.();
 				if (fromAbort && !write.saved) write.dropped = true;
 				this.detachWrite(write);
+				if (this.presenceBindings !== undefined) this.retireBinding(write);
 			}
 			this.writes = this.writes.filter((write) => write);
 			this.validated = this.writes.reduce((acc, w, idx) => (w?.saved ? idx + 1 : acc), 0);
@@ -2414,6 +2431,7 @@ export class DatabaseTransaction implements Transaction {
 			this.ownedWrites?.delete(write);
 		}
 		this.writes = [];
+		if (this.presenceBindings) this.presenceBindings = this.presenceChecked = undefined;
 		if (this.hasExclusiveWrites) this.hasExclusiveWrites = false;
 		if (this.requiresOwnerConfirmation) this.requiresOwnerConfirmation = false;
 		this.validated = 0;
@@ -3125,6 +3143,7 @@ export class DatabaseTransaction implements Transaction {
 				operation.saved = true;
 				// before the hooks: a same-key write one makes synchronously reads it to tell this commit from another
 				if (shouldStampStagedOn) operation.stagedOn = transaction;
+				if (operation.before) (this.root ?? this).landedWrites = true;
 				let result: Promise<void> = (operation.before && runCommitHook(this, operation)) as Promise<void>;
 				if (result?.then) this.stageCompletion(result, transaction);
 				result = operation.beforeIntermediate?.() as Promise<void>;
@@ -3146,6 +3165,8 @@ export class DatabaseTransaction implements Transaction {
 				if (wasSaved && operation.loggedBase !== undefined) operation.loggedBase = undefined;
 			}
 			try {
+				if (this.presenceBindings !== undefined)
+					this.checkBoundPresence(operation, transaction, txnRetries, transaction);
 				completion = operation.commit(
 					writeVersion,
 					operation.entry,
@@ -3375,6 +3396,72 @@ export class DatabaseTransaction implements Transaction {
 	 */
 	commitAttemptDoomedByPoison(): boolean {
 		return !this.nativeCommitSubmitted && !this.poisonedMidCommit && Boolean(this.timedOut || this.disconnected);
+	}
+
+	assertWritable(): void {
+		if (this.timedOut || this.postSubmitPoisoned) throw transactionOpenTooLongError();
+		if (this.disconnected) throw requestAbortedError();
+		this.admitRequestWrite();
+	}
+
+	bindPresence(store: object, key: Id, present: boolean): void {
+		const keyId = writeKeyId(key);
+		for (let write = this.writesByKey?.get(store)?.get(keyId); write; write = write.priorWrite) {
+			// an unstaged draft is not what the authorization read
+			if (write.dropped || !write.stagedEntry || !this.ownedWrites?.has(write)) continue;
+			// the authorization saw this transaction's own change to the record, which no concurrent create or delete alters
+			if (!write.stagedEntry.unchanged) return;
+			break;
+		}
+		let forStore = (this.presenceBindings ??= new Map()).get(store);
+		if (!forStore) this.presenceBindings.set(store, (forStore = new Map()));
+		if (!forStore.has(keyId)) forStore.set(keyId, present);
+	}
+
+	/** Refuses only while the refusal undoes everything: nothing has landed and no replayable log is left. */
+	checkBoundPresence(
+		operation: TransactionWrite,
+		attempt: object,
+		retry: number,
+		transaction?: RocksTransaction
+	): void {
+		const expected = this.boundPresence(operation);
+		if (expected === undefined) return;
+		let checked = this.presenceChecked;
+		if (checked?.attempt !== attempt || checked.retry !== retry)
+			this.presenceChecked = checked = { attempt, retry, writes: new Set() };
+		// a later write's entry is an earlier one's staged state, unless that one staged nothing this attempt
+		for (let prior = operation.priorWrite; prior; prior = prior.priorWrite)
+			if (checked.writes.has(prior) && prior.skipped !== true) return;
+		if (
+			(operation.entry?.value != null) !== expected &&
+			!(this.root ?? this).landedWrites &&
+			!(transaction && !abortMarkersEnabled() && hasDurableLog(transaction))
+		)
+			throw presenceChangedError();
+		// only a write that passed vouches for the key's later writes
+		checked.writes.add(operation);
+	}
+
+	boundPresence(operation: TransactionWrite): boolean | undefined {
+		return this.presenceBindings?.get(operation.store)?.get(operation.keyId ?? writeKeyId(operation.key));
+	}
+
+	protected retireBinding(write: TransactionWrite): void {
+		this.presenceChecked?.writes.delete(write);
+		if (write.key === undefined) return;
+		const keyId = writeKeyId(write.key);
+		if (this.writesByKey?.get(write.store)?.has(keyId)) return;
+		const forStore = this.presenceBindings.get(write.store);
+		if (!forStore?.delete(keyId) || forStore.size > 0) return;
+		this.presenceBindings.delete(write.store);
+		if (this.presenceBindings.size === 0) this.presenceBindings = this.presenceChecked = undefined;
+	}
+
+	// a skipped write (one a newer version beat) changed nothing, but a log entry is applied by replay
+	private appliedAnything(transaction: RocksTransaction): boolean {
+		for (const write of this.writes) if (write?.saved && !write.skipped) return true;
+		return hasDurableLog(transaction) || transaction.logWritten();
 	}
 
 	/**
@@ -3693,7 +3780,22 @@ export class DatabaseTransaction implements Transaction {
 					this.writes[0]?.store ?? this.db,
 					this.startedFrom
 				);
-			this.abort(false, true, transaction);
+			const presenceChanged = (error as any)?.[PRESENCE_CHANGED] === true && transaction !== undefined;
+			try {
+				this.abort(false, true, transaction);
+			} catch (abortError) {
+				if (!presenceChanged) throw abortError;
+				harperLogger.debug?.('cleaning up a write refused for a presence change', abortError);
+			}
+			if (presenceChanged && !abortedWithoutLog(transaction)) {
+				const unknownOutcome = new ServerError(
+					'The record was created or deleted after this request was authorized, and its write was aborted' +
+						unknownOutcomeNote(transaction),
+					500
+				);
+				(unknownOutcome as any).retryable = false;
+				throw unknownOutcome;
+			}
 			throw error;
 		}
 		if (!isImmediateCommit) {
@@ -3960,6 +4062,16 @@ export class DatabaseTransaction implements Transaction {
 								(committedTransaction as RocksTransactionWithRetry | undefined)?.immediateCommit
 							);
 							this.setHandleCommitted(transaction);
+							// only where a later write of this transaction can follow: nothing reads it otherwise
+							const chainRoot = this.root ?? this;
+							if (
+								stagedWrites > 0 &&
+								(this.next != null || !options.doneWriting) &&
+								!isImmediateCommit &&
+								!chainRoot.landedWrites &&
+								this.appliedAnything(transaction)
+							)
+								chainRoot.landedWrites = true;
 							releaseLocalKey(transaction);
 							// onCommit may be async (e.g. RocksTransactionLogStore emits 'aftercommit'). Surface a
 							// rejection — or a synchronous throw — via logging rather than failing the commit, since

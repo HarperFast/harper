@@ -7,6 +7,7 @@ const { Resource } = require('#src/resources/Resource');
 const { transaction } = require('#src/resources/transaction');
 const { GenericTrackedObject } = require('#src/resources/tracked');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { waitFor } = require('../waitFor');
 // might want to enable an iteration with NATS being assigned as a source
 describe('Permissions through Resource API', () => {
 	let TestTable, restricted_user, authorized_role, attribute_authorized_role;
@@ -739,6 +740,528 @@ describe('Bare collection POST authorization', () => {
 			);
 		}
 	});
+});
+
+describe('A PUT or PATCH that creates its record needs insert', () => {
+	let WriteTable, CachedTable, insert_user, update_only_user, title_update_only_user, key_denied_user, both_grants;
+	const atSource = new Map();
+	before(async function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		const attributes = [{ name: 'id', isPrimaryKey: true }, { name: 'title' }];
+		WriteTable = table({ table: 'CreatingWriteTable', database: 'test', attributes });
+		CachedTable = table({ table: 'CreatingCachedTable', database: 'test', attributes });
+		CachedTable.sourcedFrom({
+			get: (id) => atSource.get(id),
+			put: (id, record) => {
+				atSource.set(id, { ...record });
+			},
+		});
+		const perms = (insert, update) => {
+			const access = { read: true, insert, update, delete: false };
+			return {
+				role: { permission: { test: { tables: { CreatingWriteTable: access, CreatingCachedTable: access } } } },
+			};
+		};
+		insert_user = perms(true, false);
+		update_only_user = perms(false, true);
+		both_grants = perms(true, true);
+		title_update_only_user = perms(true, true);
+		key_denied_user = perms(true, false);
+		key_denied_user.role.permission.test.tables.CreatingWriteTable = {
+			...key_denied_user.role.permission.test.tables.CreatingWriteTable,
+			attribute_permissions: [
+				{ attribute_name: 'id', read: true, insert: false, update: false },
+				{ attribute_name: 'title', read: true, insert: true, update: false },
+			],
+		};
+		title_update_only_user.role.permission.test.tables.CreatingWriteTable = {
+			...title_update_only_user.role.permission.test.tables.CreatingWriteTable,
+			attribute_permissions: [
+				{ attribute_name: 'id', read: true, insert: true, update: true },
+				{ attribute_name: 'title', read: true, insert: false, update: true },
+			],
+		};
+		await WriteTable.put('existing', { title: 'stored' });
+	});
+
+	const shapes = {
+		'an instance table': () => WriteTable,
+		'an allowCreate that awaits before calling super': () =>
+			class extends WriteTable {
+				async allowCreate(user, data, context) {
+					await new Promise((resolve) => setTimeout(resolve, 1));
+					return super.allowCreate(user, data, context);
+				}
+			},
+	};
+	for (const [shape, tableFor] of Object.entries(shapes)) {
+		for (const method of ['put', 'patch']) {
+			const key = `${method}-${shape.replace(/\W+/g, '-')}`;
+			it(`${method} by an update-only user does not create a missing record, on ${shape}`, async function () {
+				const id = `absent-${key}`;
+				await assert.rejects(
+					async () => tableFor()[method](id, { title: 'created' }, { user: update_only_user, authorize: true }),
+					/Unauthorized/
+				);
+				assert.equal(await WriteTable.get(id), undefined);
+			});
+			it(`${method} by an update-only user changes an existing record, on ${shape}`, async function () {
+				await tableFor()[method]('existing', { title: key }, { user: update_only_user, authorize: true });
+				assert.equal((await WriteTable.get('existing')).title, key);
+			});
+			it(`${method} by an insert-only user creates a missing record, on ${shape}`, async function () {
+				const id = `new-${key}`;
+				await tableFor()[method](id, { title: 'created' }, { user: insert_user, authorize: true });
+				assert.equal((await WriteTable.get(id)).title, 'created');
+			});
+			it(`${method} by an insert-only user does not change an existing record, on ${shape}`, async function () {
+				const before = (await WriteTable.get('existing')).title;
+				await assert.rejects(
+					async () => tableFor()[method]('existing', { title: 'replaced' }, { user: insert_user, authorize: true }),
+					/Unauthorized/
+				);
+				assert.equal((await WriteTable.get('existing')).title, before);
+			});
+		}
+	}
+
+	it('an array put by an insert-only user does not replace an existing record', async function () {
+		await WriteTable.put('batch-existing', { title: 'stored' });
+		await assert.rejects(
+			async () =>
+				WriteTable.put(
+					[
+						{ id: 'batch-new', title: 'created' },
+						{ id: 'batch-existing', title: 'replaced' },
+					],
+					{ user: insert_user, authorize: true }
+				),
+			/Unauthorized/
+		);
+		assert.equal((await WriteTable.get('batch-existing')).title, 'stored');
+		assert.equal(await WriteTable.get('batch-new'), undefined);
+	});
+	it('an array put by an insert-only user creates missing records', async function () {
+		await WriteTable.put(
+			[
+				{ id: 'batch-created-1', title: 'one' },
+				{ id: 'batch-created-2', title: 'two' },
+			],
+			{ user: insert_user, authorize: true }
+		);
+		assert.equal((await WriteTable.get('batch-created-1')).title, 'one');
+		assert.equal((await WriteTable.get('batch-created-2')).title, 'two');
+	});
+	it('an array put by an insert-only user naming one new record twice creates it', async function () {
+		await WriteTable.put(
+			[
+				{ id: 'batch-twice', title: 'first' },
+				{ id: 'batch-twice', title: 'second' },
+			],
+			{ user: insert_user, authorize: true }
+		);
+		assert.equal((await WriteTable.get('batch-twice')).title, 'second');
+	});
+	it('an array put by a user with insert and update creates and replaces records', async function () {
+		await WriteTable.put('batch-both', { title: 'stored' });
+		const both_user = {
+			role: {
+				permission: {
+					test: { tables: { CreatingWriteTable: { read: true, insert: true, update: true, delete: false } } },
+				},
+			},
+		};
+		await WriteTable.put(
+			[
+				{ id: 'batch-both', title: 'replaced' },
+				{ id: 'batch-both-new', title: 'created' },
+			],
+			{ user: both_user, authorize: true }
+		);
+		assert.equal((await WriteTable.get('batch-both')).title, 'replaced');
+		assert.equal((await WriteTable.get('batch-both-new')).title, 'created');
+	});
+	it('an array put by an insert-only user does not write a record only the source holds', async function () {
+		atSource.set('batch-at-source', { id: 'batch-at-source', title: 'origin' });
+		await assert.rejects(
+			async () =>
+				CachedTable.put([{ id: 'batch-at-source', title: 'replaced' }], { user: insert_user, authorize: true }),
+			/Unauthorized/
+		);
+		assert.equal(atSource.get('batch-at-source').title, 'origin');
+	});
+
+	it('an array put refused for one element writes no element to the source', async function () {
+		class RowPolicy extends CachedTable {
+			allowUpdate(user, record) {
+				return record.title !== 'denied';
+			}
+		}
+		const both_user = {
+			role: {
+				permission: {
+					test: { tables: { CreatingCachedTable: { read: true, insert: true, update: true, delete: false } } },
+				},
+			},
+		};
+		await assert.rejects(
+			async () =>
+				RowPolicy.put(
+					[
+						{ id: 'batch-source-allowed', title: 'allowed' },
+						{ id: 'batch-source-denied', title: 'denied' },
+					],
+					{ user: both_user, authorize: true }
+				),
+			/Unauthorized/
+		);
+		assert.equal(atSource.has('batch-source-allowed'), false);
+		assert.equal(atSource.has('batch-source-denied'), false);
+	});
+
+	it('an array put whose transaction a row policy aborts runs no later policy or put', async function () {
+		await WriteTable.put('batch-abort-1', { title: 'stored' });
+		await WriteTable.put('batch-abort-2', { title: 'stored' });
+		const policies = [];
+		const puts = [];
+		class AbortingPolicy extends WriteTable {
+			allowUpdate(user, record, context) {
+				policies.push(record.id);
+				context.transaction.abort();
+				return true;
+			}
+			put(record, target) {
+				puts.push(record.id);
+				return super.put(record, target);
+			}
+		}
+		await assert.rejects(
+			AbortingPolicy.put(
+				[
+					{ id: 'batch-abort-1', title: 'replaced' },
+					{ id: 'batch-abort-2', title: 'replaced' },
+				],
+				{ user: both_grants, authorize: true }
+			),
+			/transaction ended/
+		);
+		assert.deepEqual(policies, ['batch-abort-1']);
+		assert.deepEqual(puts, []);
+		assert.equal((await WriteTable.get('batch-abort-1')).title, 'stored');
+	});
+	it('an array put whose transaction the collection policy ends writes no row', async function () {
+		const puts = [];
+		class EndingCollection extends WriteTable {
+			allowCreate(user, record, context) {
+				if (this.isCollection) context.transaction.abort();
+				return super.allowCreate(user, record, context);
+			}
+			allowUpdate(user, record, context) {
+				if (this.isCollection) context.transaction.abort();
+				return super.allowUpdate(user, record, context);
+			}
+			put(record, target) {
+				puts.push(record.id);
+				return super.put(record, target);
+			}
+		}
+		await assert.rejects(
+			async () =>
+				EndingCollection.put([{ id: 'batch-collection-ended', title: 'new' }], { user: both_grants, authorize: true }),
+			/transaction ended/
+		);
+		assert.deepEqual(puts, []);
+		assert.ok(!(await WriteTable.get('batch-collection-ended')));
+	});
+	it('an array put whose loader ends the transaction runs no policy for that row', async function () {
+		await WriteTable.put('batch-loader', { title: 'stored' });
+		const policies = [];
+		class EndingLoader extends WriteTable {
+			static getResource(target, request, options) {
+				request.transaction.timedOut = true;
+				return super.getResource(target, request, options);
+			}
+			allowUpdate(user, record) {
+				policies.push(record.id);
+				return true;
+			}
+		}
+		await assert.rejects(
+			EndingLoader.put([{ id: 'batch-loader', title: 'replaced' }], { user: both_grants, authorize: true }),
+			/maximum open-transaction time/
+		);
+		assert.deepEqual(policies, []);
+		assert.equal((await WriteTable.get('batch-loader')).title, 'stored');
+	});
+	it('an array put whose transaction times out during an element policy runs no put', async function () {
+		await WriteTable.put('batch-held', { title: 'stored' });
+		let release;
+		const held = new Promise((resolve) => (release = resolve));
+		let heldContext;
+		const puts = [];
+		class HeldPolicy extends WriteTable {
+			async allowUpdate(user, record, context) {
+				heldContext = context;
+				await held;
+				return true;
+			}
+			put(record, target) {
+				puts.push(record.id);
+				return super.put(record, target);
+			}
+		}
+		const both_user = {
+			role: {
+				permission: {
+					test: { tables: { CreatingWriteTable: { read: true, insert: true, update: true, delete: false } } },
+				},
+			},
+		};
+		const batch = HeldPolicy.put([{ id: 'batch-held', title: 'replaced' }], { user: both_user, authorize: true });
+		let settled = false;
+		batch.then(
+			() => (settled = true),
+			() => (settled = true)
+		);
+		try {
+			await waitFor(() => heldContext || settled, { message: 'the batch never reached the row policy' });
+			assert.ok(heldContext, 'the batch settled without checking the row policy');
+			heldContext.transaction.timedOut = true;
+		} finally {
+			release();
+		}
+		await assert.rejects(batch, /maximum open-transaction time/);
+		assert.deepEqual(puts, []);
+		assert.equal((await WriteTable.get('batch-held')).title, 'stored');
+	});
+
+	describe('a record created or deleted between authorization and the write', () => {
+		const both_user = {
+			role: {
+				permission: {
+					test: { tables: { CreatingWriteTable: { read: true, insert: true, update: true, delete: false } } },
+				},
+			},
+		};
+		// hold the request at `hook` until the competing write has committed, then let it write
+		async function race(Held, hook, write, compete) {
+			let release;
+			const held = new Promise((resolve) => (release = resolve));
+			let reached = false;
+			class Holding extends Held {}
+			const original = Held.prototype[hook];
+			Holding.prototype[hook] = async function (...args) {
+				reached = true;
+				await held;
+				return original.apply(this, args);
+			};
+			const pending = write(Holding);
+			let settled = false;
+			pending.then(
+				() => (settled = true),
+				() => (settled = true)
+			);
+			try {
+				await waitFor(() => reached || settled, { message: 'the request never reached its hold' });
+				assert.ok(reached, 'the request settled before reaching its hold');
+				await compete();
+			} finally {
+				release();
+			}
+			return pending;
+		}
+		const conflict = (error) => error.statusCode === 409;
+
+		it('an insert-only put does not replace a record created after it was authorized', async function () {
+			await assert.rejects(
+				race(
+					WriteTable,
+					'allowCreate',
+					(Held) => Held.put('race-created', { title: 'insert-only' }, { user: insert_user, authorize: true }),
+					() => WriteTable.put('race-created', { title: 'concurrent', keep: 'yes' })
+				),
+				conflict
+			);
+			const stored = await WriteTable.get('race-created');
+			assert.equal(stored.title, 'concurrent');
+			assert.equal(stored.keep, 'yes');
+		});
+		it('an update-only patch does not recreate a record deleted after it was authorized', async function () {
+			await WriteTable.put('race-deleted', { title: 'stored' });
+			await assert.rejects(
+				race(
+					WriteTable,
+					'allowUpdate',
+					(Held) => Held.patch('race-deleted', { title: 'patched' }, { user: update_only_user, authorize: true }),
+					() => WriteTable.delete('race-deleted')
+				),
+				conflict
+			);
+			assert.equal(await WriteTable.get('race-deleted'), undefined);
+		});
+		it('an insert-only array put does not replace a record created after it was admitted', async function () {
+			await assert.rejects(
+				race(
+					WriteTable,
+					'put',
+					(Held) => Held.put([{ id: 'race-batch', title: 'insert-only' }], { user: insert_user, authorize: true }),
+					() => WriteTable.put('race-batch', { title: 'concurrent' })
+				),
+				conflict
+			);
+			assert.equal((await WriteTable.get('race-batch')).title, 'concurrent');
+		});
+		it('an insert-only array put refused for a later row writes none of its rows', async function () {
+			await assert.rejects(
+				race(
+					WriteTable,
+					'put',
+					(Held) =>
+						Held.put(
+							[
+								{ id: 'race-rows-1', title: 'insert-only' },
+								{ id: 'race-rows-2', title: 'insert-only' },
+							],
+							{ user: insert_user, authorize: true }
+						),
+					() => WriteTable.put('race-rows-2', { title: 'concurrent' })
+				),
+				conflict
+			);
+			assert.equal(await WriteTable.get('race-rows-1'), undefined);
+			assert.equal((await WriteTable.get('race-rows-2')).title, 'concurrent');
+		});
+		it('an override that updates the instance before super.put is held to the presence it was authorized against', async function () {
+			class Drafting extends WriteTable {
+				put(record, target) {
+					this.update({ title: 'draft' });
+					return super.put(record, target);
+				}
+			}
+			await WriteTable.put('race-draft', { title: 'stored' });
+			await assert.rejects(
+				race(
+					Drafting,
+					'allowUpdate',
+					(Held) => Held.put('race-draft', { title: 'replaced' }, { user: update_only_user, authorize: true }),
+					() => WriteTable.delete('race-draft')
+				),
+				conflict
+			);
+			assert.equal(await WriteTable.get('race-draft'), undefined);
+		});
+		it('an override that publishes to the record before super.put is still held to its presence', async function () {
+			class Publishing extends WriteTable {
+				async put(record, target) {
+					await WriteTable.publish(this.getId(), { title: 'note' }, this.getContext());
+					return super.put(record, target);
+				}
+			}
+			await assert.rejects(
+				race(
+					Publishing,
+					'allowCreate',
+					(Held) => Held.put('race-published', { title: 'insert-only' }, { user: insert_user, authorize: true }),
+					() => WriteTable.put('race-published', { title: 'concurrent' })
+				),
+				conflict
+			);
+			assert.equal((await WriteTable.get('race-published')).title, 'concurrent');
+		});
+		it('an insert-only put that follows a source write in its transaction lands', async function () {
+			class SourceFirst extends WriteTable {
+				async put(record, target) {
+					await CachedTable.put('race-upstream', { title: 'upstream' }, this.getContext());
+					return super.put(record, target);
+				}
+			}
+			await race(
+				SourceFirst,
+				'put',
+				(Held) => Held.put('race-after-source', { title: 'insert-only' }, { user: insert_user, authorize: true }),
+				() => WriteTable.put('race-after-source', { title: 'concurrent' })
+			);
+			assert.equal(atSource.get('race-upstream')?.title, 'upstream');
+		});
+		it('a denied put leaves no binding on the transaction that catches it', async function () {
+			const context = {};
+			await transaction(context, async () => {
+				await assert.rejects(
+					async () =>
+						WriteTable.put(
+							'race-denied',
+							{ title: 'update-only' },
+							{ ...context, user: update_only_user, authorize: true }
+						),
+					(error) => error.statusCode === 403
+				);
+				await transaction({}, (other) => WriteTable.put('race-denied', { title: 'concurrent' }, other));
+				await WriteTable.put('race-denied', { title: 'trusted' }, context);
+			});
+		});
+		it('a role with insert and update is refused when the class refuses the update its create became', async function () {
+			class CreateOnly extends WriteTable {
+				allowUpdate() {
+					return false;
+				}
+			}
+			await assert.rejects(
+				race(
+					CreateOnly,
+					'put',
+					(Held) => Held.put('race-policy', { title: 'created' }, { user: both_user, authorize: true }),
+					() => WriteTable.put('race-policy', { title: 'concurrent' })
+				),
+				conflict
+			);
+			assert.equal((await WriteTable.get('race-policy')).title, 'concurrent');
+		});
+		it('a role with insert and update is not refused when a record is created after it was authorized', async function () {
+			// held after authorization: a hook on allowCreate would be a class policy, which binds
+			await race(
+				WriteTable,
+				'put',
+				(Held) => Held.put('race-upsert', { title: 'both' }, { user: both_user, authorize: true }),
+				() => WriteTable.put('race-upsert', { title: 'concurrent' })
+			);
+		});
+	});
+
+	for (const method of ['put', 'patch']) {
+		it(`${method} creating a record checks the role's insert attribute permissions`, async function () {
+			const id = `restricted-${method}`;
+			const context = { user: title_update_only_user, authorize: true };
+			await assert.rejects(async () => WriteTable[method](id, { title: 'created' }, context), /Unauthorized/);
+			assert.equal(await WriteTable.get(id), undefined);
+			const title = `titled by ${method}`;
+			await WriteTable[method]('existing', { title }, { user: title_update_only_user, authorize: true });
+			assert.equal((await WriteTable.get('existing')).title, title);
+		});
+		it(`${method} creating a record checks the key's insert permission only when the body carries the key`, async function () {
+			const id = `url-key-${method}`;
+			await WriteTable[method](id, { title: 'created' }, { user: key_denied_user, authorize: true });
+			assert.equal((await WriteTable.get(id)).title, 'created');
+			const bodyId = `body-key-${method}`;
+			await assert.rejects(
+				async () =>
+					WriteTable[method](bodyId, { id: bodyId, title: 'created' }, { user: key_denied_user, authorize: true }),
+				/Unauthorized/
+			);
+			assert.equal(await WriteTable.get(bodyId), undefined);
+		});
+		it(`${method} to a record its source holds but this node has not cached still needs update`, async function () {
+			const id = `at-source-${method}`;
+			atSource.set(id, { id, title: 'origin' });
+			await assert.rejects(
+				async () => CachedTable[method](id, { title: 'replaced' }, { user: insert_user, authorize: true }),
+				/Unauthorized/
+			);
+			assert.equal(atSource.get(id).title, 'origin');
+			await CachedTable[method](id, { title: 'updated' }, { user: update_only_user, authorize: true });
+			assert.equal(atSource.get(id).title, 'updated');
+		});
+	}
 });
 
 describe('Attribute permissions that omit the primary key (harper#3284)', () => {
@@ -1647,6 +2170,14 @@ describe('Attribute permissions on a keyless table (harper#3284)', () => {
 			/Unauthorized/
 		);
 	});
+
+	for (const method of ['put', 'patch']) {
+		it(`a ${method} creating a keyless record needs no primary-key grant`, async function () {
+			const id = `keyless-${method}`;
+			await Keyless[method](id, { title: 'created' }, { user, authorize: true });
+			assert.equal((await Keyless.get(id)).title, 'created');
+		});
+	}
 
 	it('a sealed table accepts a restricted full put when the role lists an undeclared attribute', async function () {
 		const Sealed = table({

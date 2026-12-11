@@ -387,6 +387,39 @@ suite('put: create-or-replace over the operations API', { skip: skipSuite }, () 
 		ok((await read('Dog', 'nar-absent')) == null, 'the denied request must not have created anything');
 	});
 
+	test('REST PUT and PATCH need insert to create a record, and update to change one', async () => {
+		await insert('Dog', [{ id: 'rest-1', name: 'Penny', breed: 'Mutt' }]);
+		const dogPermission = (insert: boolean, update: boolean) => ({
+			data: { tables: { Dog: { read: true, insert, update, delete: false, attribute_permissions: [] } } },
+		});
+		const updateOnly = await addScopedRole('rest_update_only', dogPermission(false, true), 'rest_update_only_user');
+		const insertOnly = await addScopedRole('rest_insert_only', dogPermission(true, false), 'rest_insert_only_user');
+		const rest = (method: 'put' | 'patch', path: string, headers: Record<string, string>, body: object) =>
+			request(client.restURL)[method](path).set(headers).send(body).timeout(8_000);
+		const describeResponse = (r: { status: number; text?: string }) => `${r.status} ${r.text ?? ''}`.trim();
+
+		for (const method of ['put', 'patch'] as const) {
+			const absent = `rest-absent-${method}`;
+			const created = await rest(method, `/Dog/${absent}`, updateOnly, { id: absent, name: 'Created' });
+			strictEqual(created.status, 403, `${method} creating a record needs insert; got ${describeResponse(created)}`);
+			ok((await read('Dog', absent)) == null, `the denied ${method} must not have created anything`);
+
+			const name = `Changed by ${method}`;
+			const changed = await rest(method, '/Dog/rest-1', updateOnly, { id: 'rest-1', name, breed: 'Mutt' });
+			ok(changed.status < 300, `${method} changing a record needs only update; got ${describeResponse(changed)}`);
+			strictEqual((await read('Dog', 'rest-1')).name, name);
+
+			const fresh = `rest-new-${method}`;
+			const inserted = await rest(method, `/Dog/${fresh}`, insertOnly, { id: fresh, name: 'New' });
+			ok(inserted.status < 300, `${method} creating a record needs only insert; got ${describeResponse(inserted)}`);
+			strictEqual((await read('Dog', fresh))?.name, 'New');
+
+			const replaced = await rest(method, '/Dog/rest-1', insertOnly, { id: 'rest-1', name: 'Replaced', breed: 'Mutt' });
+			strictEqual(replaced.status, 403, `${method} changing a record needs update; got ${describeResponse(replaced)}`);
+			strictEqual((await read('Dog', 'rest-1')).name, name, `the denied ${method} must not have changed anything`);
+		}
+	});
+
 	// Replication catch-up switches on the operation the history reports. `put` has to survive as the
 	// originating operation: the physical write type is `put` for an `upsert` that created a record
 	// too, so the type alone cannot tell them apart, and catch-up replaying a `put` as an `upsert`
