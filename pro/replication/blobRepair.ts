@@ -354,8 +354,14 @@ export function onBlobGapAnnounced(listener: (gap: BlobBackfillRequest) => void)
  * is usually elsewhere. Never throws into the receive path.
  */
 export function announceBlobGap(gap: BlobBackfillRequest): void {
+	for (const listener of gapListeners) {
+		try {
+			listener(gap);
+		} catch (error) {
+			logger.debug?.('A blob gap listener threw', error);
+		}
+	}
 	try {
-		for (const listener of gapListeners) listener(gap);
 		// a worker linked only to the source leaves the gap to the workers the relay reaches
 		const admitted = hasDonorLink(gap) ? scheduleBlobBackfill(gap) : 'relayed';
 		if (admitted !== 'duplicate' && admitted !== 'cooling')

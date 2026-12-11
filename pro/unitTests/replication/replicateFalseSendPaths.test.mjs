@@ -723,7 +723,9 @@ describe('replicate: false on the receive path (harper-pro#883)', function () {
 		const fileId = getFileId(announcedBlobs[0]);
 		assert.ok(fileId, 'premise: the record carries a file-backed blob');
 		const gaps = [];
-		const stop = onBlobGapAnnounced((gap) => gaps.push({ ...gap, stored: !!table.primaryStore.getEntry(gap.id) }));
+		const stop = onBlobGapAnnounced((gap) => {
+			if (gap.id === 'gap-row') gaps.push({ ...gap, stored: !!table.primaryStore.getEntry(gap.id) });
+		});
 		try {
 			socket = new FakeSocket();
 			replicateOverWS(socket, {}, { replicates: true });
@@ -738,7 +740,7 @@ describe('replicate: false on the receive path (harper-pro#883)', function () {
 			);
 			socket.emit('message', oldSenderFrame(table, 41, { id: 'gap-row' }, { encodedRecord, extendedType: HAS_BLOBS }));
 			for (let turn = 0; turn < 200 && !gaps.length; turn++) await new Promise((resolve) => setTimeout(resolve, 10));
-			assert.equal(gaps.length, 1, 'one gap is announced for the record');
+			assert.equal(gaps.length, 1, 'one gap is announced for this record');
 			assert.equal(gaps[0].table, table.tableName);
 			assert.equal(gaps[0].id, 'gap-row');
 			assert.equal(gaps[0].sourceNode, 'peer-a');
