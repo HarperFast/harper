@@ -3152,6 +3152,29 @@ export function isCopyResumeOrderCompatible(copyOrder: number | undefined, order
  * 0 when the log holds no committed entry at all. Undefined when it could not be read cleanly, which
  * leaves the caller on the wall-clock anchor.
  */
+/**
+ * The largest committed key in `logName`, or undefined when it cannot be bounded: `findLastCommittedLogKey` lands within
+ * about a millisecond of it, so the entries from there are read forward. Capped, since a key above the bound a copy
+ * tail sends would close the follower's tie window early.
+ */
+export function lastCommittedLogKeyExact(auditStore: any, logName: string, maxScan = 10_000): number | undefined {
+	const near = findLastCommittedLogKey(auditStore, logName);
+	if (!near) return undefined;
+	let max = near;
+	let scanned = 0;
+	try {
+		const range: any = auditStore.getRange({ log: logName, start: Math.max(1, near - 1), snapshot: false });
+		for (const entry of range) {
+			if (entry.txnLogKey > max) max = entry.txnLogKey;
+			if (++scanned >= maxScan) return undefined;
+		}
+		if (range.failedLogs?.size > 0 || range.corruptFrameStop?.breaks > 0) return undefined;
+	} catch {
+		return undefined;
+	}
+	return isValidFrameTxnLogKey(max) ? max : undefined;
+}
+
 export function findLastCommittedLogKey(auditStore: any, logName: string, now = Date.now()): number | undefined {
 	const firstKeyFrom = (start: number): number | undefined => {
 		const range: any = auditStore.getRange({ log: logName, start, snapshot: false });
@@ -6952,6 +6975,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	let copySourceOriginId: number | undefined;
 	// the source's last committed key when it sent COPY_COMPLETE; older senders send none
 	let copyTailSourceBound: number | undefined;
+	// the copy source's own frames, once it sent a bound: they close the window by that bound alone
+	let copyTailSourceOpen = false;
 	// Not yet readable when the tail's re-delivery of them can arrive.
 	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
 	function releaseQueuedCopyRows(queued: any[]) {
@@ -9220,6 +9245,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						inCopyMode = true;
 						copyTailTieBelowKey = Infinity;
 						copyTailSourceBound = undefined;
+						copyTailSourceOpen = true;
 						tiedLogBlobAliases.clear();
 						if (!copyWasAlreadyActive) subscriptionSetupWatchdog?.pause();
 						copiedTablesThisPass.clear(); // reset per-pass reload-marker tracking (harper-pro#495)
@@ -11680,7 +11706,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												// A tail re-delivery was committed before this, so it is keyed at or below this log's last
 												// committed key; the follower closes its tie window at the first own-log frame above it.
 												const copyTailBound = canResumePastAnchor
-													? findLastCommittedLogKey(auditStore, logName)
+													? lastCommittedLogKeyExact(auditStore, logName)
 													: undefined;
 												ws.send(encode(copyTailBound ? [COPY_COMPLETE, copyTailBound] : [COPY_COMPLETE]));
 												copying = false;
@@ -12217,7 +12243,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			const recordFrameOrigins = !messageIsCopyFrame && recordsOriginCursors();
 			if (copyTailTieBelowKey !== 0 && !messageIsCopyFrame && frameTxnLogKey >= copyTailTieBelowKey)
 				copyTailTieBelowKey = 0;
-			let inCopyTail = !messageIsCopyFrame && frameTxnLogKey < copyTailTieBelowKey;
+			const inClockTail = !messageIsCopyFrame && frameTxnLogKey < copyTailTieBelowKey;
 			// almost every frame holds one origin; a second one allocates
 			let frameOrigin: number | undefined;
 			let frameMoreOrigins: number[] | undefined;
@@ -12433,10 +12459,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				}
 
 				let incompleteCopyTie = false;
-				if (inCopyTail && localSourceNodeId === copySourceOriginId && frameTxnLogKey > copyTailSourceBound) {
-					copyTailTieBelowKey = 0;
-					inCopyTail = false;
-				}
+				const boundsBySource = copyTailSourceBound !== undefined && localSourceNodeId === copySourceOriginId;
+				if (boundsBySource && copyTailSourceOpen && !messageIsCopyFrame && frameTxnLogKey > copyTailSourceBound)
+					copyTailSourceOpen = false;
+				const inCopyTail = !messageIsCopyFrame && (boundsBySource ? copyTailSourceOpen : inClockTail);
 				const queuedCopyRow =
 					inCopyTail && auditRecord.extendedType & HAS_BLOBS
 						? queuedCopyRows.get(tableDecoder.name)?.get(writeKeyId(id))
@@ -13665,11 +13691,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
 	// Only the copy source's own log resumes at the route's cursor, and only an open connection can persist the hole.
-	// Where the next subscription request resumes this origin: its own cursor when origin cursors apply.
-	function originResumeStart(originId: number): number {
-		const name = getNodeNameForId(auditStore ?? getDatabaseStores().auditStore, originId, true);
-		const start = name ? currentOriginCursorVector()?.[name] : undefined;
-		return typeof start === 'number' ? start : lastDurableSequenceId;
+	// The key the next subscription request resumes the copy source's own log from, as that request decides it: below
+	// its floor, or else past the last applied entry in append order, which re-sends every entry appended after it
+	// whatever its key (undefined), or else from the route's cursor.
+	function ownLogResumeStart(originId: number): number | undefined {
+		const routeId = routeRowId();
+		const row = routeId !== undefined ? readDbisCursorSync(getDatabaseStores().dbisDB, 'seq', routeId) : undefined;
+		const state = row?.nodes?.find?.((node: any) => node?.id === originId);
+		if (isValidFloor(state?.closedFloor)) return resumeStartWithFloor(row?.seqId ?? 1, state.closedFloor);
+		if (!restrictedOrigins && ownLogResumeAnchor(state) !== undefined) return undefined;
+		return row?.seqId ?? lastDurableSequenceId;
 	}
 	async function reportUnreplayableBlobSave(
 		blobId,
@@ -13684,10 +13715,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			originId !== copySourceOriginId ||
 			inCopyMode ||
 			wsClosed ||
-			logKey === undefined ||
-			logKey > originResumeStart(originId)
+			logKey === undefined
 		)
 			return;
+		const resumeStart = ownLogResumeStart(originId);
+		if (resumeStart === undefined || logKey > resumeStart) return;
 		markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
 		if (
 			!(await recordReplicationHole(
@@ -13824,7 +13856,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// A copy-frame blob gates the copy cursor by walk position; a gapped settle clamps the
 			// watermark from this frame onward while earlier frames keep banking (#699).
 			copyWatermark.trackBlob(copyFrameIndex);
-			const savingFileId = copyTailTieBelowKey ? getFileId(localBlob) : undefined;
+			const savingFileId = copyTailTieBelowKey || copyTailSourceOpen ? getFileId(localBlob) : undefined;
 			if (savingFileId) blobSavesInFlight.set(savingFileId, (blobSavesInFlight.get(savingFileId) ?? 0) + 1);
 			let copyBlobGapped = false;
 			let saveFailed = false;
