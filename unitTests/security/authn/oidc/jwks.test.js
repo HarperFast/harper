@@ -19,6 +19,14 @@ describe('oidc jwks', () => {
 			assert.strictEqual(normalizeIssuer('https://gitlab.example.com/oidc/'), 'https://gitlab.example.com/oidc');
 		});
 
+		it('is idempotent, so a normalized issuer names one key set', () => {
+			for (const issuer of ['https://gitlab.example.com/oidc//', 'https://gitlab.example.com///']) {
+				const normalized = normalizeIssuer(issuer);
+				assert.strictEqual(normalizeIssuer(normalized), normalized);
+			}
+			assert.strictEqual(normalizeIssuer('https://gitlab.example.com/oidc//'), 'https://gitlab.example.com/oidc');
+		});
+
 		it('requires https', () => {
 			assert.throws(() => normalizeIssuer('http://token.actions.githubusercontent.com'), /https/);
 		});

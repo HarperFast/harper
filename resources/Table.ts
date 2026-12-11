@@ -2720,6 +2720,8 @@ export function makeTable(options): TableResourceClass {
 	// unset for self/forward refs at collection time); `.tableClass` is resolved lazily at detection.
 	let enumerableAttributeNames: string[] = [];
 	const enumerableRelationDefs = new Set<any>();
+	// per principal: the bound row scopes and their compiled predicates, rebuilt when the table's @rowAccess changes
+	const rowAccessCache = new WeakMap<object, { rowAccess: any; [kind: string]: any }>();
 	let enumerableRelationshipNames: string[] = [];
 	let readableInFullMark = 0;
 	let readableInFullProvenMark = 0;
@@ -3357,7 +3359,8 @@ export function makeTable(options): TableResourceClass {
 			try {
 				for (const name of enumerableRelationshipNames) {
 					const relatedTable = propertyResolvers[name]?.definition?.tableClass;
-					if (relatedTable && !relatedTable._readableInFull(user, target)) return proveReadableInFull(false);
+					if (relatedTable && (rowScoped(relatedTable, user) || !relatedTable._readableInFull(user, target)))
+						return proveReadableInFull(false);
 				}
 				if (outermost) {
 					for (let table = readableInFullProvisional; table; table = table._proveReadableInFull());
@@ -3514,22 +3517,26 @@ export function makeTable(options): TableResourceClass {
 		}
 		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
 		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
-			if (!this.rowAccess) return true;
-			return bindRowAccess(this.rowAccess, kind, context?.user);
+			const rowAccess = this.rowAccess;
+			const user = context?.user;
+			if (!rowAccess || !isRowScopedUser(user)) return true;
+			const cached = rowAccessCacheFor(user, rowAccess);
+			return (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
 		}
 		/** The row scope as a record predicate, values coerced as a query's are; undefined when unscoped. */
 		static _rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined {
 			const scope = this._rowScope(context, kind);
 			if (scope === true) return undefined;
-			if (scope === false) return () => false;
+			const cached = rowAccessCacheFor(context.user, this.rowAccess);
+			const key = kind + 'Predicate';
+			if (cached[key]) return cached[key];
+			if (scope === false) return (cached[key] = () => false);
+			// a rule names only the table's own scalar attributes, so the compiled filter depends on nothing else in context
 			const prepared = TableResource._prepareQueryConditions(cloneConditions([scope]), 'and', {}, context).conditions;
 			const filter = compileConditions(prepared, 'and', TableResource, context, undefined);
-			return (record) => record != null && Boolean(filter(record, { key: record[primaryKey], value: record }));
+			return (cached[key] = (record) =>
+				record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
 		}
-		/**
-		 * The `@rowAccess` write check for `context`'s principal, undefined when unscoped: the row a write replaces and
-		 * the row it leaves must both match the write rule. Run inside the commit, on the record the commit is based on.
-		 */
 		/**
 		 * Refuses a `select` that reaches, through a relationship at any depth, a table whose @rowAccess scopes
 		 * `context`'s principal: related records are read from the store directly, past that table's scope.
@@ -3543,6 +3550,10 @@ export function makeTable(options): TableResourceClass {
 				if (typeof attribute === 'object') relatedTable._refuseScopedRelationships(attribute.select, context);
 			}
 		}
+		/**
+		 * The `@rowAccess` write check for `context`'s principal, undefined when unscoped: the row a write replaces and
+		 * the row it leaves must both match the write rule. Run inside the commit, on the record the commit is based on.
+		 */
 		static _rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined {
 			const matches = this._rowPredicate(context, 'write');
 			if (!matches) return undefined;
@@ -9515,6 +9526,7 @@ export function makeTable(options): TableResourceClass {
 			// nested `and`/`or` groups) up front so all downstream mutation is on our own
 			// objects. Entries are small and shallow; the clone is cheap next to the query.
 			conditions = cloneConditions(conditions);
+			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
 			let orderAlignedCondition;
 			let syntheticOrderCondition;
 			const filtered = {};
@@ -9555,8 +9567,12 @@ export function makeTable(options): TableResourceClass {
 			const readScope = TableResource.rowAccess ? TableResource._rowScope(context, 'read') : true;
 			if (readScope !== true) {
 				if (operator === 'or' && conditions.length > 1) conditions = [{ operator: 'or', conditions }];
+				// a scope that binds to nothing plans as one primary-key lookup ('0' coerces to any key type), which the
+				// row filter then refuses, rather than a scan of every row for one that never matches
 				conditions.push(
-					readScope === false ? { attribute: primaryKey, comparator: 'in', value: [] } : cloneConditions([readScope])[0]
+					readScope === false
+						? { attribute: primaryKey, comparator: 'equals', value: '0' }
+						: cloneConditions([readScope])[0]
 				);
 				operator = 'and';
 				const inScope = TableResource._rowPredicate(context, 'read');
@@ -14875,6 +14891,39 @@ export function makeTable(options): TableResourceClass {
 		readableInFullProven = readable;
 		return readable;
 	}
+	function rowScoped(table: any, user: User): boolean {
+		return Boolean(table.rowAccess) && table._rowScope({ user }, 'read') !== true;
+	}
+	/** Refuses a condition or sort path that reaches, through a relationship, a table whose @rowAccess scopes the principal. */
+	function refuseScopedConditionPaths(conditions: any[], sort: any, context: any, prefix?: any[]): void {
+		for (const condition of conditions) {
+			if (condition?.conditions) {
+				const attribute = condition.attribute;
+				const path = attribute == null ? prefix : (prefix ?? []).concat(attribute);
+				if (path) refuseScopedPath(path, context);
+				refuseScopedConditionPaths(condition.conditions, undefined, context, path);
+				continue;
+			}
+			const attribute = condition?.[0] ?? condition?.attribute;
+			if (prefix) refuseScopedPath(attribute == null ? prefix : prefix.concat(attribute), context);
+			else if (attribute != null) refuseScopedPath([].concat(attribute), context);
+		}
+		for (let order = typeof sort === 'object' && sort; order; order = order.next)
+			if (order.attribute != null) refuseScopedPath([].concat(order.attribute), context);
+	}
+	function refuseScopedPath(path: any[], context: any): void {
+		let table: any = TableResource;
+		for (const name of path) {
+			table = table?.propertyResolvers?.[name]?.definition?.tableClass;
+			if (!table) return;
+			if (rowScoped(table, context.user)) throw new AccessViolation(context.user);
+		}
+	}
+	function rowAccessCacheFor(user: object, rowAccess: any) {
+		let cached = rowAccessCache.get(user);
+		if (cached?.rowAccess !== rowAccess) rowAccessCache.set(user, (cached = { rowAccess }));
+		return cached;
+	}
 	function listEnumerableRelationships(select: any[], user: User, checkPermission: any, context: Context): void {
 		let named: Set<string> | undefined;
 		for (const property of select) if (property !== '*') (named ??= new Set()).add(property?.name ?? property);
@@ -14885,7 +14934,8 @@ export function makeTable(options): TableResourceClass {
 			for (const name of enumerableRelationshipNames) {
 				if (named?.has(name)) continue;
 				const relatedTable = propertyResolvers[name]?.definition?.tableClass;
-				if (!relatedTable) continue;
+				// left out rather than refused: the principal did not ask for it, and its rows would be read past the scope
+				if (!relatedTable || rowScoped(relatedTable, user)) continue;
 				const property = implicitProjectionPath.has(relatedTable) ? { name, select: [relatedTable.primaryKey] } : name;
 				const entry = TableResource._authorizeRelatedSelection(property, user, checkPermission, context);
 				if (entry) select.push(entry);

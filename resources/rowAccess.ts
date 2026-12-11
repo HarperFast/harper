@@ -254,6 +254,13 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 	if (node.kind === 'user') {
 		const resolved = resolveRef(node.ref, user);
 		if (resolved === MISSING) return false;
+		// a value no comparison applies to (an object, or a list compared by other than membership) fails the term
+		// closed before any negation, which would otherwise turn the failed comparison into a match
+		const comparable = Array.isArray(resolved)
+			? resolved.every(isScalar) &&
+				(node.comparator === 'eq' || node.comparator === 'equals' || node.comparator === 'in')
+			: isScalar(resolved);
+		if (!comparable) return false;
 		const result = compareUserValue(resolved, node.comparator, node.value);
 		return node.negated ? !result : result;
 	}
@@ -277,7 +284,13 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 		}
 		if (comparator === 'in') {
 			if (!Array.isArray(value)) value = [value];
-			if ((value as unknown[]).length === 0) return node.negated;
+			const values = value as unknown[];
+			if (values.length === 0) return node.negated;
+			if (!node.negated) {
+				// equalities each use the attribute's index, where the planner reads every row for an `in`
+				const equalities = values.map((each) => ({ attribute: node.attribute, comparator: 'eq', value: each }));
+				return equalities.length === 1 ? equalities[0] : { operator: 'or', conditions: equalities };
+			}
 		}
 		const condition: Record<string, any> = { attribute: node.attribute, comparator, value };
 		if (node.negated) condition.negated = true;

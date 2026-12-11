@@ -1228,7 +1228,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									const deadline = Date.now() + takeoverTimeout;
 									if (previous) await beforeDeadline(previous, deadline, packet.protocolVersion);
 									// a client that left while it waited takes nothing over
-									if (disconnected || admission === REFUSED || draining) return;
+									if (disconnected || closing || admission === REFUSED || draining) return;
 									// a durable session has one owner: an older connection for this client on this thread gives
 									// way, to a clean start too, and its last save lands before this one reads or deletes
 									const older = clientSessionsOf(clientId);
@@ -1239,7 +1239,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 											deadline,
 											packet.protocolVersion
 										);
-										if (disconnected || admission === REFUSED || draining) return;
+										if (disconnected || closing || admission === REFUSED || draining) return;
 									}
 								}
 								return getSession({
@@ -1271,8 +1271,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							}
 							mqttSettings.sessions.add(session);
 							addClientSession(session);
-							if (disconnected || admission === REFUSED) {
-								// the client left or was refused while this CONNECT waited, and nothing else will end its
+							if (disconnected || closing || admission === REFUSED) {
+								// the client left, is being closed, or was refused while this CONNECT waited, and nothing else will end its
 								// session; packets waiting on it must see none
 								const ended = session;
 								session = undefined;

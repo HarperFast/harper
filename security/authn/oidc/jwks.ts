@@ -113,7 +113,7 @@ export function normalizeIssuer(issuer: unknown): string {
 	}
 	if (url.protocol !== 'https:') throw new ClientError('issuer must be an https URL');
 	if (url.search !== '' || url.hash !== '') throw new ClientError('issuer must not carry a query or fragment');
-	return url.origin + (url.pathname === '/' ? '' : url.pathname.replace(/\/$/, ''));
+	return url.origin + (url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, ''));
 }
 
 /**

@@ -114,9 +114,16 @@ describe('@rowAccess (#5166)', () => {
 		it('treats an array-valued claim as membership', () => {
 			const tenants = compileRowAccess({ read: 'tenantId==$user.claims.tenants' }, ATTRIBUTES);
 			assert.deepStrictEqual(bindRowAccess(tenants, 'read', principal('u1', { tenants: ['t1', 't2'] })), {
+				operator: 'or',
+				conditions: [
+					{ attribute: 'tenantId', comparator: 'eq', value: 't1' },
+					{ attribute: 'tenantId', comparator: 'eq', value: 't2' },
+				],
+			});
+			assert.deepStrictEqual(bindRowAccess(tenants, 'read', principal('u1', { tenants: ['t1'] })), {
 				attribute: 'tenantId',
-				comparator: 'in',
-				value: ['t1', 't2'],
+				comparator: 'eq',
+				value: 't1',
 			});
 			assert.strictEqual(bindRowAccess(tenants, 'read', principal('u1', { tenants: [] })), false);
 			assert.strictEqual(bindRowAccess(tenants, 'read', principal('u1', { tenants: [{ nested: 1 }] })), false);
@@ -125,6 +132,14 @@ describe('@rowAccess (#5166)', () => {
 		it('fails a negated term closed when its reference is missing', () => {
 			const notMine = compileRowAccess({ read: 'ownerId!=$user.claims.blocked' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(notMine, 'read', principal('u1')), false);
+		});
+
+		it('fails a negated comparison closed on a value it cannot compare', () => {
+			const notGuest = compileRowAccess({ read: '$user.claims.groups=not_starts_with=guest' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: ['guest-1'] })), false);
+			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: { name: 'guest-1' } })), false);
+			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: 'member' })), true);
+			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: 'guest-1' })), false);
 		});
 
 		it('matches a list claim only by equality or membership', () => {
@@ -151,7 +166,7 @@ describe('@rowAccess (#5166)', () => {
 	});
 
 	describe('on a table', function () {
-		let Notes, Owners, Sourced;
+		let Notes, Owners, Sourced, Shelves;
 		const alice = principal('alice', { tenant: 't1' });
 		const bob = principal('bob', { tenant: 't2' });
 		const admin = { username: 'admin', role: { permission: { super_user: true } } };
@@ -183,7 +198,15 @@ describe('@rowAccess (#5166)', () => {
 					name: String
 					notes: [RowAccessNote] @relationship(to: ownerId)
 				}
+				type RowAccessShelf @table(database: "row_access_test") {
+					id: ID @primaryKey
+					featuredId: ID
+					featured: RowAccessNote @relationship(from: featuredId) @enumerable
+					notes: [RowAccessNote] @relationship(to: ownerId) @enumerable
+				}
 			`);
+			Shelves = databases.row_access_test.RowAccessShelf;
+			await Shelves.put('alice', { featuredId: 'a1' });
 			Owners = databases.row_access_test.RowAccessOwner;
 			Sourced = databases.row_access_test.RowAccessSourced;
 			await Owners.put('bob', { name: 'Bob' });
@@ -221,6 +244,19 @@ describe('@rowAccess (#5166)', () => {
 			NoShared.setRowAccess({ read: 'ownerId==$user.id' });
 			try {
 				assert.deepStrictEqual(await collect(NoShared.search({ conditions: [] }, { user: nobody })), []);
+				assert.deepStrictEqual(
+					await collect(NoShared.search({ conditions: [{ attribute: 'shared', value: true }] }, { user: nobody })),
+					[]
+				);
+				const plan = await NoShared.search({ conditions: [], explain: true }, { user: nobody });
+				assert.deepStrictEqual(
+					plan.conditions.map(({ attribute, comparator }) => [attribute, comparator]),
+					[['id', 'equals']],
+					'a single key lookup, not a scan'
+				);
+				await NoShared.put('0', { ownerId: 'nobody', shared: true });
+				assert.deepStrictEqual(await collect(NoShared.search({ conditions: [] }, { user: nobody })), []);
+				await NoShared.delete('0');
 			} finally {
 				NoShared.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
 			}
@@ -296,6 +332,73 @@ describe('@rowAccess (#5166)', () => {
 			}
 			const owner = await Owners.get({ id: 'bob', select: ['id', 'notes'] }, { user: admin });
 			assert.strictEqual(owner.notes.length, 1);
+		});
+
+		it("compiles a principal's row predicate once per rule set", () => {
+			const predicate = Notes._rowPredicate({ user: bob }, 'read');
+			assert.strictEqual(Notes._rowPredicate({ user: bob }, 'read'), predicate);
+			assert.notStrictEqual(Notes._rowPredicate({ user: alice }, 'read'), predicate);
+			const rowAccess = Notes.rowAccess;
+			try {
+				Notes.setRowAccess({ read: 'shared==true' });
+				const narrowed = Notes._rowPredicate({ user: bob }, 'read');
+				assert.notStrictEqual(narrowed, predicate);
+				assert.strictEqual(narrowed({ id: 'b1', ownerId: 'bob', shared: false }), false);
+			} finally {
+				Notes.rowAccess = rowAccess;
+			}
+			assert.strictEqual(Notes._rowPredicate({ user: bob }, 'read')({ id: 'b1', ownerId: 'bob', shared: false }), true);
+		});
+
+		it('leaves an @enumerable relationship into a scoped table out of a default read', async () => {
+			const reader = {
+				...bob,
+				role: {
+					permission: {
+						row_access_test: {
+							tables: {
+								RowAccessShelf: { read: true, attribute_permissions: [] },
+								RowAccessNote: { read: true, attribute_permissions: [] },
+							},
+						},
+					},
+				},
+			};
+			const plain = (value) => JSON.parse(JSON.stringify(value));
+			const target = new RequestTarget('/alice');
+			target.id = 'alice';
+			target.checkPermission = true;
+			assert.deepStrictEqual(plain(await Shelves.get(target, { user: reader })), { id: 'alice', featuredId: 'a1' });
+			const listing = new RequestTarget('/');
+			listing.checkPermission = true;
+			assert.deepStrictEqual(plain(await collect(Shelves.search(listing, { user: reader }))), [
+				{ id: 'alice', featuredId: 'a1' },
+			]);
+			const shelf = plain(await Shelves.get('alice', { user: admin }));
+			assert.strictEqual(shelf.featured.id, 'a1', 'an unscoped principal still gets the relationship');
+			assert.strictEqual(shelf.notes.length, 2);
+		});
+
+		it('refuses a condition or sort through a relationship into a scoped table', async () => {
+			for (const query of [
+				{ conditions: [{ attribute: ['featured', 'notes'], value: 'alice private' }] },
+				{ conditions: [{ attribute: 'featured', conditions: [{ attribute: 'notes', value: 'alice private' }] }] },
+				{ conditions: [], sort: { attribute: ['featured', 'notes'] } },
+				{ conditions: [{ attribute: 'featured', conditions: [] }] },
+			]) {
+				await assert.rejects(
+					async () => collect(Shelves.search(query, { user: bob })),
+					(error) => error.statusCode === 403,
+					JSON.stringify(query)
+				);
+			}
+			const matched = await collect(
+				Shelves.search({ conditions: [{ attribute: ['featured', 'notes'], value: 'alice private' }] }, { user: admin })
+			);
+			assert.deepStrictEqual(
+				matched.map((shelf) => shelf.id),
+				['alice']
+			);
 		});
 
 		it('refuses an out-of-scope write before the source sees it', async () => {
