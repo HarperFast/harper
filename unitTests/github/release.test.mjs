@@ -1015,6 +1015,108 @@ done
 			}
 		});
 
+		describe('certify-openshift', function () {
+			const certify = jobs['certify-openshift'];
+			const step = (name) => certify.steps.find((candidate) => candidate.name === name);
+			const guard = step('Require the pull-only opt-in and Docker Hub credentials');
+			const submit = step('Submit the image to Red Hat Connect');
+			const pull = {
+				REDHAT_CERTIFY_ENABLED: 'pull-only',
+				DOCKERHUB_OPENSHIFT_PULL_USERNAME: 'harperfast',
+				DOCKERHUB_OPENSHIFT_PULL_TOKEN: 'pull-token',
+			};
+			const push = { DOCKERHUB_USERNAME: 'push-bot', DOCKERHUB_TOKEN: 'push-token' };
+
+			function runStep(target, env) {
+				return spawnSync('bash', ['-e', '-c', target.run], {
+					cwd: dir,
+					env: {
+						PATH: `${join(dir, 'bin')}${delimiter}${process.env.PATH}`,
+						GITHUB_STEP_SUMMARY: join(dir, 'summary'),
+						IMAGE: 'registry.example.invalid/image:1.0.0',
+						CERTIFICATION_COMPONENT_ID: 'component',
+						PYXIS_API_TOKEN: 'pyxis',
+						...env,
+					},
+					encoding: 'utf8',
+					timeout: 60_000,
+				});
+			}
+
+			it('holds only the pull-only Docker Hub credential, never the push token', () => {
+				const references = JSON.stringify(certify).match(/\b(?:secrets|vars)\.DOCKERHUB_\w+/g);
+				assert.deepStrictEqual(
+					[...new Set(references)].sort(),
+					['secrets.DOCKERHUB_OPENSHIFT_PULL_TOKEN', 'vars.DOCKERHUB_OPENSHIFT_PULL_USERNAME'].sort()
+				);
+				assert.strictEqual(guard.env.REDHAT_CERTIFY_ENABLED, '${{ vars.REDHAT_CERTIFY_ENABLED }}');
+				for (const target of [guard, submit]) {
+					assert.strictEqual(
+						target.env.DOCKERHUB_OPENSHIFT_PULL_USERNAME,
+						'${{ vars.DOCKERHUB_OPENSHIFT_PULL_USERNAME }}'
+					);
+					assert.strictEqual(
+						target.env.DOCKERHUB_OPENSHIFT_PULL_TOKEN,
+						'${{ secrets.DOCKERHUB_OPENSHIFT_PULL_TOKEN }}'
+					);
+				}
+			});
+
+			it('fails before downloading anything, naming each missing value, with no fallback to the push token', () => {
+				assert.match(
+					certify.if,
+					/vars\.REDHAT_CERTIFY_ENABLED == 'pull-only' \|\| vars\.REDHAT_CERTIFY_ENABLED == 'true'/
+				);
+				// A failing guard skips every later step only while none of them overrides the default success condition.
+				assert.strictEqual(certify.steps[0], guard);
+				assert.strictEqual(guard['continue-on-error'], undefined);
+				assert.strictEqual(guard.if, undefined);
+				assert.strictEqual(step('Install OpenShift preflight').if, undefined);
+				assert.strictEqual(submit.if, undefined);
+				assert.strictEqual(runStep(guard, { ...pull, ...push }).status, 0);
+				const cases = [
+					[{ REDHAT_CERTIFY_ENABLED: 'true' }, ['REDHAT_CERTIFY_ENABLED']],
+					[{ DOCKERHUB_OPENSHIFT_PULL_USERNAME: '' }, ['DOCKERHUB_OPENSHIFT_PULL_USERNAME']],
+					[{ DOCKERHUB_OPENSHIFT_PULL_TOKEN: '' }, ['DOCKERHUB_OPENSHIFT_PULL_TOKEN']],
+					[
+						{ DOCKERHUB_OPENSHIFT_PULL_USERNAME: '', DOCKERHUB_OPENSHIFT_PULL_TOKEN: '' },
+						['DOCKERHUB_OPENSHIFT_PULL_USERNAME', 'DOCKERHUB_OPENSHIFT_PULL_TOKEN'],
+					],
+				];
+				for (const [missing, names] of cases) {
+					const result = runStep(guard, { ...pull, ...push, ...missing });
+					assert.strictEqual(result.status, 1, JSON.stringify(missing));
+					const errors = result.stdout.split('\n').filter((line) => line.startsWith('::error::'));
+					assert.deepStrictEqual(
+						errors.map((line) => line.match(/^::error::(\w+)/)[1]),
+						names
+					);
+				}
+			});
+
+			it('builds the docker config Red Hat receives from the pull credential alone', () => {
+				stub('base64', `#!/bin/bash\nshift\n/usr/bin/base64 | tr -d '\\n'\n`);
+				stub('preflight', `#!/bin/sh\nprintf '%s\\n' "$@" > "${join(dir, 'preflight-args')}"\n`);
+				const result = runStep(submit, { ...pull, ...push });
+				assert.strictEqual(result.status, 0, result.stderr);
+				const auth = { auth: Buffer.from('harperfast:pull-token').toString('base64') };
+				assert.deepStrictEqual(JSON.parse(readFileSync(join(dir, 'docker-config.json'), 'utf8')), {
+					auths: { 'https://index.docker.io/v1/': auth, 'registry.hub.docker.com': auth },
+				});
+				assert.deepStrictEqual(readFileSync(join(dir, 'preflight-args'), 'utf8').split('\n').slice(0, 5), [
+					'check',
+					'container',
+					'registry.example.invalid/image:1.0.0',
+					'--pyxis-api-token=pyxis',
+					'--certification-component-id=component',
+				]);
+				assert.match(
+					readFileSync(join(dir, 'preflight-args'), 'utf8'),
+					/\n--docker-config\n\.\/docker-config\.json\n--submit\n/
+				);
+			});
+		});
+
 		it('keeps each image variant to its own digests', () => {
 			const artifact = (template, leg) =>
 				template
