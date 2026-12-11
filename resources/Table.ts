@@ -10620,6 +10620,8 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
+			// so the materializer serves what the sort's load answered instead of loading it again
+			let sortLoaded: WeakSet<Entry>;
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
@@ -10645,8 +10647,9 @@ export function makeTable(options): TableResourceClass {
 						return SKIP;
 					}
 					if (
-						(checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
-						(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))
+						((checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
+							(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))) &&
+						!sortLoaded?.has(entry)
 					) {
 						if (context.onlyIfCached) {
 							if (isHiddenExpiry(entry?.expiresAt)) return canSkip ? SKIP : undefined;
@@ -10660,10 +10663,21 @@ export function makeTable(options): TableResourceClass {
 							: staleResource(resourceClass, context, entry, record);
 						const loadingFromSource = ensureLoadedFromSource(source, entry.key ?? entry, entry, context, swrResource);
 						if (loadingFromSource?.then) {
-							return loadingFromSource.then(transform.bind(this));
+							return loadingFromSource.then((loaded: Entry) => sourceAnswered.call(this, loaded));
 						}
 					}
 				}
+				return finishRecord.call(this, record, entry);
+			};
+			// A source's answer is served as answered, as get() serves it: one still expired or invalidated would
+			// otherwise go back through the checks above and be loaded again without end.
+			const sourceAnswered = function (entry: Entry) {
+				if (selectionStopped) return SKIP;
+				if (context?.transaction?.stale) context.transaction.stale = false;
+				if (context?.replicateFrom === false && canSkip && entry?.metadataFlags & INVALIDATED) return SKIP;
+				return finishRecord.call(this, entry?.deref ? entry.deref() : entry?.value, entry);
+			};
+			const finishRecord = function (record, entry: Entry) {
 				if (record == null) return canSkip ? SKIP : record;
 				// Source revalidation (above) may have replaced the record the query filters saw. The view is frozen
 				// because that revalidation's deferred commit still writes and encodes this record.
@@ -10890,15 +10904,14 @@ export function makeTable(options): TableResourceClass {
 					const loading = ensureLoadedFromSource(source, id, entry, context);
 					if (!loading?.then) return entry;
 					// an absent row stays absent: returning the flagged stub would send the materializer to the source again
-					return loading.then((loaded: Entry) =>
-						selectionStopped
-							? SKIP
-							: loaded?.value != null
-								? loaded
-								: canSkip
-									? SKIP
-									: (loaded ?? { key: id, value: null })
-					);
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped) return SKIP;
+						if (loaded?.value != null) {
+							(sortLoaded ??= new WeakSet()).add(loaded);
+							return loaded;
+						}
+						return canSkip ? SKIP : (loaded ?? { key: id, value: null });
+					});
 				};
 			return transform;
 		}

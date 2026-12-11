@@ -1,0 +1,217 @@
+require('../testUtils');
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { table } = require('#src/resources/databases');
+const { transaction } = require('#src/resources/transaction');
+const { INVALIDATED } = require('#src/resources/Table');
+const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { waitFor } = require('../waitFor.js');
+
+// A query's select transform checks each entry against its source once and serves the answer as answered,
+// as get() does: an answer that is still expired or still invalidated is not sent back to the source.
+describe('a query loads each entry from its source at most once', function () {
+	this.timeout(20000);
+	// past this many loads of one record the source answers fresh, so an unbounded reload ends with a count
+	const RUNAWAY = 25;
+	const PAST = () => Date.now() - 60_000;
+	let tableSeq = 0;
+
+	before(function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+	});
+
+	function makeTable(name) {
+		return table({
+			table: `SelectSourceLoadOnce${name}${++tableSeq}`,
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'name', indexed: true },
+				{ name: 'rank', type: 'Int' },
+			],
+		});
+	}
+
+	async function collect(Table, query, context = {}) {
+		const records = [];
+		for await (const record of Table.search(query, context)) records.push(record);
+		return records;
+	}
+
+	const byId = (records) => [...records].sort((a, b) => (a.id < b.id ? -1 : 1));
+
+	describe('a source that answers with an expiration already in the past', () => {
+		let Table;
+		const loads = new Map();
+		let absent = new Set();
+		before(function () {
+			Table = makeTable('Expired');
+			Table.sourcedFrom({
+				get(id, context) {
+					const count = (loads.get(id) ?? 0) + 1;
+					loads.set(id, count);
+					if (count <= RUNAWAY) context.expiresAt = PAST();
+					if (absent.has(id)) return;
+					// each answer differs, and the first one ranks b before a
+					const odd = count % 2 === 1;
+					return { id, name: `source-${count}`, rank: id === 'a' ? (odd ? 2 : 1) : odd ? 1 : 2 };
+				},
+			});
+		});
+		after(() => Table?.closeMaintenance());
+
+		async function seed() {
+			for (const id of ['a', 'b']) await Table.put(id, { id, name: 'seed', rank: 1 }, { expiresAt: PAST() });
+			loads.clear();
+			absent = new Set();
+		}
+
+		for (const [shape, query] of [
+			['a scan', {}],
+			['a select', { select: ['id', 'name'] }],
+			['an index condition', { conditions: [{ attribute: 'name', value: 'seed' }] }],
+			['a sort', { conditions: [{ attribute: 'name', value: 'seed' }], sort: { attribute: 'rank' } }],
+		]) {
+			it(`${shape} serves the first answer after one load per record`, async function () {
+				await seed();
+				const records = byId(await collect(Table, query));
+				assert.deepStrictEqual(
+					records.map(({ id, name }) => ({ id, name })),
+					[
+						{ id: 'a', name: 'source-1' },
+						{ id: 'b', name: 'source-1' },
+					]
+				);
+				assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
+			});
+		}
+
+		it('a sort that reloads an invalidated row orders and serves its one answer', async function () {
+			await seed();
+			for (const id of ['a', 'b']) await Table.invalidate(id);
+			loads.clear();
+			const records = await collect(Table, {
+				conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: 'a' }],
+				sort: { attribute: 'rank' },
+			});
+			assert.deepStrictEqual(
+				records.map(({ id, name, rank }) => ({ id, name, rank })),
+				[
+					{ id: 'b', name: 'source-1', rank: 1 },
+					{ id: 'a', name: 'source-1', rank: 2 },
+				]
+			);
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
+		});
+
+		it('an answer with no record leaves the row out after one load', async function () {
+			await seed();
+			absent.add('a');
+			assert.deepStrictEqual(
+				(await collect(Table, {})).map(({ id }) => id),
+				['b']
+			);
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
+		});
+
+		it('the row filter judges the answered record', async function () {
+			await seed();
+			const records = await collect(Table, { rowFilter: (record) => record.name === 'seed' });
+			assert.deepStrictEqual(records, []);
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
+		});
+
+		it('the next query loads it again', async function () {
+			await seed();
+			await collect(Table, {});
+			// a query that starts while the first fill still holds its record lock shares that fill's answer
+			await waitFor(() => !Table.primaryStore.hasLock('a') && !Table.primaryStore.hasLock('b'));
+			const records = byId(await collect(Table, {}));
+			assert.deepStrictEqual(
+				records.map(({ name }) => name),
+				['source-2', 'source-2']
+			);
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 2, b: 2 });
+		});
+
+		it('get loads it once too', async function () {
+			await seed();
+			assert.strictEqual((await Table.get('a')).name, 'source-1');
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1 });
+		});
+	});
+
+	describe('a resident load that answers with a still-invalidated entry', () => {
+		let Table;
+		const loads = new Map();
+		before(function () {
+			Table = makeTable('Invalidated');
+			Table.dbisDB.putSync([Symbol.for('residency_by_id'), 123], ['resident-a']);
+			Table.sourcedFrom(
+				{
+					async load(entry) {
+						const count = (loads.get(entry.key) ?? 0) + 1;
+						loads.set(entry.key, count);
+						return {
+							key: entry.key,
+							value: { id: entry.key, name: 'stub', rank: entry.key === 'a' ? 2 : 1 },
+							version: entry.version,
+							metadataFlags: count <= RUNAWAY ? INVALIDATED : 0,
+							residencyId: 123,
+						};
+					},
+				},
+				{ intermediateSource: true }
+			);
+		});
+		after(() => Table?.closeMaintenance());
+
+		async function seed() {
+			for (const id of ['a', 'b']) {
+				const context = {};
+				await transaction(context, async () => {
+					const resource = await Table.getResource(id, context, { ensureLoaded: false });
+					resource._writeInvalidate(id, { name: 'stub', rank: 1 }, { residencyId: 123 });
+				});
+			}
+			loads.clear();
+		}
+
+		it('a scan completes after one load per record', async function () {
+			await seed();
+			assert.deepStrictEqual(
+				byId(await collect(Table, {})).map(({ id }) => id),
+				['a', 'b']
+			);
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
+		});
+
+		it('a sort orders by the answer and completes after one load per record', async function () {
+			await seed();
+			const records = await collect(Table, {
+				conditions: [{ attribute: 'name', value: 'stub' }],
+				sort: { attribute: 'rank' },
+			});
+			assert.deepStrictEqual(
+				records.map(({ id }) => id),
+				['b', 'a']
+			);
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
+		});
+
+		// rows found by index arrive as keys, and the local read loads a resident record before the transform
+		// checks it: two loads per record, the same two get() makes
+		it('an index condition completes after the two loads get makes', async function () {
+			await seed();
+			assert.deepStrictEqual(
+				byId(await collect(Table, { conditions: [{ attribute: 'name', value: 'stub' }] })).map(({ id }) => id),
+				['a', 'b']
+			);
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 2, b: 2 });
+			await seed();
+			assert.strictEqual((await Table.get('a')).id, 'a');
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 2 });
+		});
+	});
+});
