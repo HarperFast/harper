@@ -308,4 +308,70 @@ describe('a query loads each entry from its source at most once', function () {
 			assert.deepStrictEqual(Object.fromEntries(sourceGets), { a: 1 });
 		});
 	});
+
+	describe('a resident copy past its expiry on a source that allows stale-while-revalidate', () => {
+		let Table;
+		const residentLoads = new Map();
+		const sourceGets = new Map();
+		const count = (counts, id) => counts.set(id, (counts.get(id) ?? 0) + 1);
+		before(function () {
+			Table = makeTable('ResidentExpiredStale');
+			Table.dbisDB.putSync([Symbol.for('residency_by_id'), 123], ['resident-a']);
+			Table.sourcedFrom({
+				get(id) {
+					count(sourceGets, id);
+					return { id, name: 'origin', rank: id === 'a' ? 1 : 2 };
+				},
+				allowStaleWhileRevalidate() {
+					return true;
+				},
+			});
+			Table.sourcedFrom(
+				{
+					async load(entry) {
+						count(residentLoads, entry.key);
+						return {
+							key: entry.key,
+							value: { id: entry.key, name: 'resident', rank: entry.key === 'a' ? 2 : 1 },
+							version: entry.version,
+							expiresAt: PAST(),
+							metadataFlags: 0,
+							residencyId: 123,
+						};
+					},
+				},
+				{ intermediateSource: true }
+			);
+		});
+		after(() => Table?.closeMaintenance());
+
+		async function seed() {
+			for (const id of ['a', 'b']) {
+				const context = {};
+				await transaction(context, async () => {
+					const resource = await Table.getResource(id, context, { ensureLoaded: false });
+					resource._writeInvalidate(id, { name: 'stub', rank: 1 }, { residencyId: 123 });
+				});
+			}
+			residentLoads.clear();
+			sourceGets.clear();
+		}
+
+		for (const [shape, query, order] of [
+			['a scan', {}, ['a', 'b']],
+			['a sort', { conditions: [{ attribute: 'name', value: 'stub' }], sort: { attribute: 'rank' } }, ['b', 'a']],
+		]) {
+			it(`${shape} serves the resident copy and refreshes it in the background`, async function () {
+				await seed();
+				const records = await collect(Table, query);
+				assert.deepStrictEqual(
+					(shape === 'a scan' ? byId(records) : records).map(({ id, name }) => `${id}:${name}`),
+					order.map((id) => `${id}:resident`)
+				);
+				assert.deepStrictEqual(Object.fromEntries(residentLoads), { a: 1, b: 1 });
+				await waitFor(() => sourceGets.get('a') === 1 && sourceGets.get('b') === 1);
+				await waitFor(() => !Table.primaryStore.hasLock('a') && !Table.primaryStore.hasLock('b'));
+			});
+		}
+	});
 });
