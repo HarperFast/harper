@@ -777,12 +777,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # `preflight --submit` hands the registry credentials in docker-config.json to Red Hat Connect, so this job
-  # gets a pull-only Docker Hub token scoped to harperfast/harper-pro-openshift and never the push token the
-  # other jobs use. To enable certification, set the repository variables REDHAT_CERTIFY_ENABLED=true,
-  # REDHAT_CERTIFICATION_COMPONENT_ID and DOCKERHUB_OPENSHIFT_PULL_USERNAME (what the token authenticates
-  # as: an organization access token uses the organization name, not a user), and the secrets
-  # REDHAT_PYXIS_KEY and DOCKERHUB_OPENSHIFT_PULL_TOKEN. A missing one fails the job: nothing falls back.
+  # `preflight --submit` forwards docker-config.json, registry credentials included, to Red Hat Connect, so this job
+  # holds only a pull-only Docker Hub token (scoped to harperfast/harper-pro-openshift), never the push token the
+  # other jobs use. To enable certification, set the variables REDHAT_CERTIFY_ENABLED=true,
+  # REDHAT_CERTIFICATION_COMPONENT_ID and DOCKERHUB_OPENSHIFT_PULL_USERNAME (an organization access token
+  # authenticates as the organization, not a user) and the secrets REDHAT_PYXIS_KEY and
+  # DOCKERHUB_OPENSHIFT_PULL_TOKEN. The job fails without either DOCKERHUB_OPENSHIFT_PULL_* value; nothing falls back.
   certify-openshift:
     name: Certify harperfast/harper-pro-openshift
     needs: [plan, pro-image-tags]

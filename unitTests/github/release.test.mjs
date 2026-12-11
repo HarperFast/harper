@@ -1021,7 +1021,6 @@ done
 			const guard = step('Require the pull-only Docker Hub credentials');
 			const submit = step('Submit the image to Red Hat Connect');
 			const pull = { DOCKERHUB_OPENSHIFT_PULL_USERNAME: 'harperfast', DOCKERHUB_OPENSHIFT_PULL_TOKEN: 'pull-token' };
-			// What every other job pushes with. `preflight --submit` forwards docker-config.json to Red Hat Connect.
 			const push = { DOCKERHUB_USERNAME: 'push-bot', DOCKERHUB_TOKEN: 'push-token' };
 
 			function runStep(target, env) {
@@ -1089,11 +1088,12 @@ done
 				assert.deepStrictEqual(JSON.parse(readFileSync(join(dir, 'docker-config.json'), 'utf8')), {
 					auths: { 'https://index.docker.io/v1/': auth, 'registry.hub.docker.com': auth },
 				});
-				assert.deepStrictEqual(readFileSync(join(dir, 'preflight-args'), 'utf8').split('\n').slice(0, 4), [
+				assert.deepStrictEqual(readFileSync(join(dir, 'preflight-args'), 'utf8').split('\n').slice(0, 5), [
 					'check',
 					'container',
 					'registry.example.invalid/image:1.0.0',
 					'--pyxis-api-token=pyxis',
+					'--certification-component-id=component',
 				]);
 				assert.match(
 					readFileSync(join(dir, 'preflight-args'), 'utf8'),
