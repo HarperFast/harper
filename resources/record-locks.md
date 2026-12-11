@@ -691,7 +691,9 @@ A second key would then be acquired with writes already staged, and its ordering
 `withKeysLocked` instead takes each id's native key lock (`acquireRecordKey`) in the order of its lock key, so callers
 naming the same keys in any order cannot deadlock. The order and the self-wait checks follow the lock key, not the
 record key: for a non-string `x`, `x` and `[x]` are distinct records but one lock (`lockAttemptKey`), so each declared id
-is checked under both record keys, and `keyLockAliases` makes a `lock()` on the other one refuse rather than wait. It then opens a fresh transaction and runs the callback.
+is checked under both record keys, and `keyLockAliases` makes a `lock()` on the other one refuse rather than wait. The
+caller keeps running while the call waits, so the self-wait checks run again before each later key and once all are
+held (`refuseCallerOwned`). It then opens a fresh transaction and runs the callback.
 
 The transaction's version comes from the ordinary path: a fresh `DatabaseTransaction` has no timestamp, so its
 first write takes a native, origin-floor-admitted key from `reserveLocalKey`. That happens after the last lock is
@@ -703,8 +705,9 @@ the way `lock()` covers it (harper#2540): after the last lock is held, each key'
 included, is above every admitted version. A floor beyond `storage.maxLockClockSkew` refuses the call.
 
 The handles are enlisted (`enlistKeyLocks`) on the root, which `txnForContext` claims for the locked table's
-database. `admitRequestWrite` refuses a write the callback stages on any other link (400): another database's link
-commits separately and is not lease-fenced, so the locks could not cover it. They live in `keyLocks`, not `recordLocks`, and
+database. Until the transaction settles, `admitRequestWrite` refuses a write staged on any other link (400): another
+database's link commits separately and is not lease-fenced, so the locks could not cover it, and a source hook the
+commit runs gets the keyed context too. They live in `keyLocks`, not `recordLocks`, and
 `commit()` refuses any application commit while the callback runs (`keyLockCallbackOpen`), written or not: a written
 one makes part of the decision durable early, and an empty one still lands a later link's writes, ends the scope
 (`endsScopeUnwritten`, which `keyLocks` also blocks) or moves the read snapshot. `lock(..., { hold: true })` on a
@@ -713,8 +716,9 @@ declared key is refused with 409, since the scope's exit releases the handle a h
 commit while the callback runs, so that commit cannot be refused, and aborts an idle scope once a key's lease has
 lapsed. Every path that hands a context a fresh transaction starts from an empty or released slot, so the root stays
 in its context's slot until the transaction settles (`keyLockPinned`: `releaseContext` keeps it, `transaction()`
-refuses to replace it), and once it has ended, by that abort or the callback's own, `admitRequestWrite` refuses
-writes and the call rejects even if the callback returns.
+refuses to replace it; `unpinKeyLocks` then releases it), and once it has ended, by that abort or the callback's
+own, `admitRequestWrite` refuses writes and the call rejects even if the callback returns, with the scope's own
+reason (`keyLockScopeEndedError`).
 `recordLockFor` consults them, so a node-scoped `lock()` on a declared key re-enters instead of waiting on itself. A write on a
 declared key, including a static `put` with no handle of its own, takes the key's handle in `save()` and is
 lease-fenced and held for commit like a `lock()` write.

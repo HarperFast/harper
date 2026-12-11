@@ -5,7 +5,6 @@ import {
 	isJoinableScope,
 	isReleasedTransaction,
 	keyLockScopeEndedError,
-	transactionOpenTooLongError,
 	type Transaction,
 } from './DatabaseTransaction.ts';
 import { AsyncLocalStorage } from 'async_hooks';
@@ -56,11 +55,8 @@ export function transaction<T>(
 	if (isJoinableScope(context?.transaction) && typeof callback === 'function') {
 		return callback(context.transaction); // nothing to be done, already in open transaction
 	}
-	// An ended withKeysLocked scope must not be replaced by an unlocked one.
 	if ((context?.transaction as DatabaseTransaction | undefined)?.keyLockPinned)
-		throw (context.transaction as DatabaseTransaction).timedOut
-			? transactionOpenTooLongError()
-			: keyLockScopeEndedError();
+		throw keyLockScopeEndedError(context.transaction as DatabaseTransaction);
 
 	// scopeOwned: onComplete/onError below guarantee this instance a final commit or an abort, which is
 	// what lets a mid-scope commit rotate it instead of leaving later writes to commit themselves.

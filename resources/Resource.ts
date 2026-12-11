@@ -313,8 +313,8 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 	 * @param record
 	 * @param context
 	 */
-	static create(idPrefix: Id, record: any, context: Context): Promise<Id>;
-	static create(record: any, context: Context): Promise<Id>;
+	static create(idPrefix: Id, record: any, context?: Context): Promise<Id>;
+	static create(record: any, context?: Context): Promise<Id>;
 	static create(idPrefix: any, record: any, context?: Context): Promise<Id> {
 		let id: any;
 		if (this.loadAsInstance === false) {

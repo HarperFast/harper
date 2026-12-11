@@ -713,7 +713,9 @@ export function trackReadRange(transaction: ReadTransaction, createRange: () => 
 }
 
 /** A write or a new transaction on a `withKeysLocked` context whose scope has ended would run outside its locks. */
-export function keyLockScopeEndedError(): ClientError {
+export function keyLockScopeEndedError(scope: DatabaseTransaction): ClientError | ServerError {
+	if (scope.timedOut || scope.postSubmitPoisoned) return transactionOpenTooLongError();
+	if (scope.disconnected) return requestAbortedError();
 	return new ClientError('This withKeysLocked transaction has ended; nothing more can run in it', 409);
 }
 
@@ -1830,6 +1832,12 @@ export class DatabaseTransaction implements Transaction {
 		if (aliasKeyIds.length > 0) this.keyLockAliases = new Set(aliasKeyIds);
 		this.keyLockCallbackOpen = true;
 		this.keyLockPinned = true;
+	}
+
+	/** Once the keyed transaction has settled, its context is released as any other scope's is. */
+	unpinKeyLocks(): void {
+		this.keyLockPinned = false;
+		if (this.open !== TRANSACTION_STATE.OPEN) this.releaseContext(!this.timedOut && !this.disconnected);
 	}
 
 	registerRecordLock(handle: RecordLockHandle): void {
@@ -3471,9 +3479,9 @@ export class DatabaseTransaction implements Transaction {
 	admitRequestWrite(): void {
 		if (isReadOnlyMode()) throw readOnlyModeError();
 		const root = this.root ?? this;
-		if (root.keyLockCallbackOpen) {
-			if (root.open !== TRANSACTION_STATE.OPEN)
-				throw root.timedOut ? transactionOpenTooLongError() : keyLockScopeEndedError();
+		if (root.keyLockPinned) {
+			if (root.keyLockCallbackOpen && root.open !== TRANSACTION_STATE.OPEN) throw keyLockScopeEndedError(root);
+			// until it settles: a source hook run by its commit gets the keyed context too
 			if (this !== root)
 				throw new ClientError(
 					"A withKeysLocked callback can write only tables in the locked table's database, which commit with its locks",

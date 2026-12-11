@@ -97,7 +97,6 @@ import {
 	registerStoreTable,
 	requestAbortedError,
 	keyLockScopeEndedError,
-	transactionOpenTooLongError,
 } from './DatabaseTransaction.ts';
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
@@ -1966,8 +1965,8 @@ interface TableResourceClass {
 		(idOrQuery: string | Id | Query, dataOrContext?: any, context?: Context): any;
 		reliesOnPrototype: boolean;
 	};
-	create(idPrefix: Id, record: any, context: Context): Promise<Id>;
-	create(record: any, context: Context): Promise<Id>;
+	create(idPrefix: Id, record: any, context?: Context): Promise<Id>;
+	create(record: any, context?: Context): Promise<Id>;
 	invalidate: {
 		(idOrQuery: string | Id | Query, dataOrContext?: any, context?: Context): any;
 		reliesOnPrototype: boolean;
@@ -6497,6 +6496,7 @@ export function makeTable(options): TableResourceClass {
 		): Promise<T> {
 			if (!isRocksDB) throw new ClientError('Record locks are not supported on LMDB', 501);
 			if (!Array.isArray(ids)) throw new ClientError('withKeysLocked takes an array of ids', 400);
+			if (typeof callback !== 'function') throw new ClientError('withKeysLocked takes a callback function', 400);
 			if (isReadOnlyMode()) throw readOnlyModeError();
 			if (options != null && typeof options !== 'object')
 				throw new ClientError('withKeysLocked options must be an object', 400);
@@ -6541,8 +6541,8 @@ export function makeTable(options): TableResourceClass {
 					'The resource did not apply the write precondition: withKeysLocked does not carry it into its transaction',
 					501
 				);
-			const callerRoot = caller?.transaction?.root ?? caller?.transaction;
-			for (const { keyId, aliasKeyIds } of declared.values()) {
+			const refuseCallerOwned = ({ keyId, aliasKeyIds }) => {
+				const callerRoot = caller?.transaction?.root ?? caller?.transaction;
 				for (const ownedId of [keyId, ...aliasKeyIds]) {
 					for (let link = caller?.transaction; link; link = link.next) {
 						if (link.recordLockFor?.(primaryStore, ownedId) || link.pendingLockFor?.(primaryStore, ownedId))
@@ -6556,7 +6556,8 @@ export function makeTable(options): TableResourceClass {
 							throw new ClientError('withKeysLocked would wait on a lock its caller holds', 409);
 					}
 				}
-			}
+			};
+			for (const entry of declared.values()) refuseCallerOwned(entry);
 			const signal: AbortSignal | undefined = caller?.signal;
 			const deadline = performance.now() + timeout;
 			const handles: RecordLockHandle[] = [];
@@ -6565,7 +6566,10 @@ export function makeTable(options): TableResourceClass {
 			try {
 				for (const lockId of [...declared.keys()].sort()) {
 					if (signal?.aborted) throw requestAbortedError();
-					const { id, keyId, lockKey } = declared.get(lockId);
+					const entry = declared.get(lockId);
+					// the caller keeps running while this call waits, so what it took since is checked again
+					if (handles.length > 0) refuseCallerOwned(entry);
+					const { id, keyId, lockKey } = entry;
 					const handle = await acquireRecordKey(
 						NO_LOCK_LINK,
 						primaryStore,
@@ -6580,6 +6584,7 @@ export function makeTable(options): TableResourceClass {
 					idOf.set(handle, id);
 				}
 				if (signal?.aborted) throw requestAbortedError();
+				if (handles.length > 1) for (const entry of declared.values()) refuseCallerOwned(entry);
 				const lapsedWaiting = handles.find((handle) => handle.isExpired());
 				if (lapsedWaiting) throw lockNotHeldError(lapsedWaiting);
 				// Claimed before the transaction exists, so every local key it reserves, an unlocked write's
@@ -6611,13 +6616,12 @@ export function makeTable(options): TableResourceClass {
 					} finally {
 						scope.keyLockCallbackOpen = false;
 					}
-					// The callback caught the refusal of a write, or aborted: its caller must not see success.
-					if (scope.open !== TRANSACTION_STATE.OPEN)
-						throw scope.timedOut ? transactionOpenTooLongError() : keyLockScopeEndedError();
+					// the scope ended while the callback ran (an abort, the monitor or a cancellation)
+					if (scope.open !== TRANSACTION_STATE.OPEN) throw keyLockScopeEndedError(scope);
 					return result;
 				});
 			} finally {
-				if (scope) scope.keyLockPinned = false;
+				scope?.unpinKeyLocks();
 				for (const handle of handles) {
 					try {
 						handle.release();

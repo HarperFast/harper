@@ -588,11 +588,113 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			assert.strictEqual(await increment(key), 1);
 		});
 
-		it('refuses ids that are not an array', async () => {
+		it('reports a cancellation, not a generic refusal, for writes after the caller disconnects', async () => {
+			const key = id();
+			const late = id();
+			const controller = new AbortController();
+			await assert.rejects(
+				transaction({ signal: controller.signal }, () =>
+					Counters.withKeysLocked([key], async (context) => {
+						await Counters.put({ id: key, n: 1 }, context);
+						controller.abort();
+						await waitFor(() => context.transaction.disconnected, 2000);
+						await assert.rejects(async () => Orders.create({ id: late }), { statusCode: 499 });
+						return 'returned';
+					})
+				),
+				{ statusCode: 499 }
+			);
+			assert.strictEqual(await Counters.get(key), null);
+			assert.strictEqual(await Orders.get(late), null);
+		});
+
+		it('refuses a write to another database from a source hook its commit runs', async () => {
+			const Settings = table({
+				table: 'WithKeysLockedSettings',
+				database: 'other',
+				attributes: [{ name: 'id', isPrimaryKey: true }],
+			});
+			const Sourced = table({
+				table: 'WithKeysLockedSourced',
+				database: 'test',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }],
+			});
+			let late;
+			Sourced.sourcedFrom({
+				get() {},
+				async patch(key, record, context) {
+					late = (async () => Settings.put({ id: key, n: record.n }, context))().then(
+						() => 'landed',
+						(error) => error.statusCode
+					);
+					await late;
+				},
+			});
+			const key = id();
+			await Counters.withKeysLocked([key], async (context) => {
+				// an instance change is saved by the commit, which runs the source hook after the callback returned
+				const target = await Sourced.update(key, context);
+				target.n = 3;
+			});
+			assert.strictEqual(await late, 400);
+			assert.strictEqual(await Settings.get(key), null);
+		});
+
+		it("releases its context's transaction once it settles", async () => {
+			const { isReleasedTransaction } = require('#src/resources/DatabaseTransaction');
+			const key = id();
+			let committed;
+			await Counters.withKeysLocked([key], async (context) => {
+				committed = context;
+				await Counters.put({ id: key, n: 1 }, context);
+			});
+			assert.ok(isReleasedTransaction(committed.transaction));
+			let aborted;
+			await assert.rejects(
+				Counters.withKeysLocked([key], async (context) => {
+					aborted = context;
+					context.transaction.abort();
+				}),
+				{ statusCode: 409 }
+			);
+			assert.ok(isReleasedTransaction(aborted.transaction));
+		});
+
+		it('refuses a declared key its caller wrote while this call waited for another', async () => {
+			const a = id();
+			const b = `${a}-b`;
+			const holding = gate();
+			const entered = gate();
+			const held = Counters.withKeysLocked([b], () => {
+				entered.open();
+				return holding.opened;
+			});
+			await entered.opened;
+			const caller = {};
+			await assert.rejects(
+				transaction(caller, async () => {
+					let ran = false;
+					const waiting = Counters.withKeysLocked([a, b], () => (ran = true), { timeout: 5000 });
+					await Counters.put({ id: b, n: 5 }, caller);
+					holding.open();
+					try {
+						return await waiting;
+					} finally {
+						assert.strictEqual(ran, false);
+					}
+				}),
+				{ statusCode: 409 }
+			);
+			await held;
+			assert.strictEqual(await Counters.get(b), null);
+		});
+
+		it('refuses ids that are not an array, or a callback that is not a function', async () => {
 			await assert.rejects(
 				Counters.withKeysLocked('user:1', () => {}),
 				(error) => error.statusCode === 400
 			);
+			await assert.rejects(Counters.withKeysLocked([id()]), { statusCode: 400 });
 		});
 
 		it('runs independently of the enclosing transaction, with the caller identity', async () => {
