@@ -92,6 +92,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	// another table's first use of a new structure. In-memory only: a reset to 0 on restart at most re-flags
 	// the first entry per (log, table) — a redundant, idempotent structure resend, never an under-flag.
 	structureVersionByLogTable: WeakMap<TransactionLog, Map<number, number>> = new WeakMap();
+	private oldestEntryKeys?: WeakMap<TransactionLog, { key: number; removals: number }>;
 	constructor(rootDatabase: RocksDatabase) {
 		super();
 		this.log = rootDatabase.useLog('local');
@@ -227,6 +228,34 @@ export class RocksTransactionLogStore extends EventEmitter {
 	}
 	logById(nodeId: number) {
 		return nodeId > -1 ? (this.nodeLogs?.[nodeId] ?? this.loadLogs()[nodeId]) : undefined;
+	}
+	private logToRead(nodeId: number): TransactionLog | undefined {
+		return this.logById(nodeId) ?? (this.isLocalOrigin(nodeId) ? this.log : undefined);
+	}
+
+	/**
+	 * The key of the first entry `getRange({ start: 1, log: nodeId })` returns, or undefined when it returns none.
+	 * Remembered until a segment leaves a log; see resources/audit-retention.md.
+	 */
+	oldestEntryKey(nodeId: number): number | undefined {
+		const log = this.logToRead(nodeId);
+		if (!log) return;
+		// read on this log and before the probe, so a purge of it is wholly before or after the stamp
+		const removals = log._segmentRemovals();
+		const remembered = this.oldestEntryKeys?.get(log);
+		if (remembered?.removals === removals) return remembered.key;
+		for (const entry of this.getRange({ start: 1, log: nodeId })) {
+			const key = entry.txnLogKey;
+			// a closed log reads -1
+			if (removals >= 0) {
+				if (remembered) {
+					remembered.key = key;
+					remembered.removals = removals;
+				} else (this.oldestEntryKeys ??= new WeakMap()).set(log, { key, removals });
+			}
+			return key;
+		}
+		// an empty log is not remembered: its first append changes the answer with no segment removed
 	}
 
 	putSync(suggestedKey: any, value: any, options: any) {
@@ -453,7 +482,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 		};
 		let log: TransactionLog | undefined;
 		if (typeof options.log === 'number') {
-			log = this.logById(options.log) ?? (this.isLocalOrigin(options.log) ? this.log : undefined);
+			log = this.logToRead(options.log);
 		} else if (options.log !== undefined) {
 			log = this.logByName.get(options.log);
 			if (!log) {

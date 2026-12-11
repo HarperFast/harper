@@ -7755,10 +7755,13 @@ export function makeTable(options): TableResourceClass {
 									oldestRetainedAuditTimeResolved = true;
 									// Mirror replicationConnection's retention check and the cleanup key basis (`txnLogKey`).
 									// Fall back to the nominal time-based purge floor when the log is empty/unavailable.
-									for (const entry of auditStore.getRange({ start: 1, log: options?.nodeId })) {
-										oldestRetainedAuditTime = entry.txnLogKey;
-										break;
-									}
+									if (typeof options?.nodeId === 'number')
+										oldestRetainedAuditTime = auditStore.oldestEntryKey(options.nodeId);
+									else
+										for (const entry of auditStore.getRange({ start: 1, log: options?.nodeId })) {
+											oldestRetainedAuditTime = entry.txnLogKey;
+											break;
+										}
 									oldestRetainedAuditTime ??= Date.now() - auditRetention;
 								}
 								return version >= oldestRetainedAuditTime!;
