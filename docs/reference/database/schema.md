@@ -1014,7 +1014,7 @@ Every write to a `Bytes` attribute (`insert`, `update`, `upsert`, REST, `csv_dat
 
 A plain string written to a `Bytes` attribute is still stored as its UTF-8 bytes. It is not decoded as base64, even when it is valid base64.
 
-Only declared `Bytes` attributes decode the form on import (a `[Bytes]` attribute decodes each element). A binary value in an `Any` attribute is exported in the same form but loads back as the object. A binary value nested in an object property is exported in an older form, `{"type": "Buffer", "data": [...]}` for a `Buffer` and `{"0": 65, ...}` (`{}` when empty) for another `Uint8Array`, which a `Bytes` property of that object decodes.
+Only declared `Bytes` attributes decode the form on import (a `[Bytes]` attribute decodes each element). A binary value in an `Any` attribute is exported in the same form but loads back as the object. A binary value nested in an object property is exported in an older form, `{"type": "Buffer", "data": [...]}` for a `Buffer` and `{"0": 65, ...}` (`{}` when empty) for another `Uint8Array`. A `Bytes` property of that object decodes these forms when the table is defined in code and the object attribute lists its properties, for example `{ name: 'envelope', type: 'Object', properties: [{ name: 'payload', type: 'Bytes' }] }`. A nested type declared in a GraphQL schema (`type Envelope { payload: Bytes }` used as a field of a `@table` type) does not decode them yet: the nested attribute carries no properties at runtime ([harper#4155](https://github.com/HarperFast/harper/issues/4155)), so the write stores the object as given.
 
 A `Bytes` primary key is not decoded on import, because an object is never accepted as a record id.
 
