@@ -28,7 +28,9 @@ Full-text request work limits (`storage.fullText.maxRawHitsPerRequest`, `storage
 
 Additional properties correspond to configuration keys in underscore-separated format (e.g. `logging_level` for `logging.level`, `clustering_enabled` for `clustering.enabled`).
 
-A root component's `package` and `port` are set with `<component>_package` and `<component>_port`. The component name is kept whole, even when it contains `_`: `my_component_package` sets `my_component.package`. The one exception is a component's own nested port: when the part before `_<key>_port` names a component that already has a `package`, or whose `_package` or `_port` is in the same call, the port nests under it, so `my-app_network_port` sets `my-app.network.port`.
+A root component's `package` and `port` are set with `<component>_package` and `<component>_port`. The component name is kept whole, even when it contains `_`: `my_component_package` sets `my_component.package`. The one exception is a component's own nested port: when the part before `_<key>_port` names a component that already has a `package`, or whose `_package` or `_port` is in the same call, the port nests under it, so `my-app_network_port` sets `my-app.network.port`. A root entry named with the whole prefix always takes the port.
+
+<VersionBadge type="changed" version="v5.5.0" /> A component whose entry already holds `<key>` as a map also takes its nested port, so the port still nests after a payload deploy, which removes `package` from the entry. Without a `package`, a nested port whose map the entry does not hold yet is written as a root entry named `my-app_network`.
 
 For full-text settings, use individual parameter names such as `storage_fullText_maxRawHitsPerRequest`, `storage_fullText_query_maxQueryTerms`, `storage_fullText_query_maxQueryClauses`, `storage_fullText_query_maxFuzzyDistance`, or `storage_fullText_runtime_maxSearchThreads`. `set_configuration` does not accept a whole `storage_fullText` object; use `storage.fullText` as the section name only in the YAML configuration file.
 
