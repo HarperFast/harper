@@ -479,7 +479,7 @@ export function retireClosedSubscriptionsOnSchemaEvents(subscriptions: Map<strin
 	if (!sweepingOnSchemaEvents) {
 		sweepingOnSchemaEvents = true;
 		schemaHandler.addListener((message) => {
-			if (!message?.restorePhase) return;
+			if (message?.restorePhase !== 'close') return;
 			for (const reference of sweptSubscriptionMaps) {
 				const swept = reference.deref();
 				if (swept) retireClosedDatabaseSubscriptions(swept);

@@ -8668,6 +8668,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			pause: addPauseReason,
 			resume: removePauseReason,
 		});
+		// a session that closed while it waited leaves the shared placeholder to the sessions still waiting on it
+		if (wsClosed || connectionSuperseded()) return false;
 		if (!resolved?.send) {
 			// A timeout (`undefined`) leaves the placeholder pending: settle it, or the peer's retry stacks
 			// another waiter on the same promise (see expirePendingDatabaseSubscription).
