@@ -6611,24 +6611,27 @@ export function makeTable(options): TableResourceClass {
 					authorize: caller?.authorize,
 					signal: caller?.signal,
 				} as Context;
-				return await transaction(context, async () => {
-					scope = txnForContext(context);
-					scope.enlistKeyLocks(
-						handles,
-						[...declared.values()].flatMap(({ aliasKeyIds }) => aliasKeyIds)
-					);
-					let result: T;
-					try {
-						result = await callback(context);
-					} finally {
-						scope.keyLockCallbackOpen = false;
-					}
-					if (scope.open !== TRANSACTION_STATE.OPEN) throw keyLockScopeEndedError(scope);
-					// a callback that only read has no submission for the lease fence to refuse
-					const lapsedHolding = handles.find((handle) => handle.isExpired());
-					if (lapsedHolding) throw lockNotHeldError(lapsedHolding);
-					return result;
-				});
+				// ambient through the final commit too, where a source hook may write without passing it
+				return await contextStorage.run(context, () =>
+					transaction(context, async () => {
+						scope = txnForContext(context);
+						scope.enlistKeyLocks(
+							handles,
+							[...declared.values()].flatMap(({ aliasKeyIds }) => aliasKeyIds)
+						);
+						let result: T;
+						try {
+							result = await callback(context);
+						} finally {
+							scope.keyLockCallbackOpen = false;
+						}
+						if (scope.open !== TRANSACTION_STATE.OPEN) throw keyLockScopeEndedError(scope);
+						// a callback that only read has no submission for the lease fence to refuse
+						const lapsedHolding = handles.find((handle) => handle.isExpired());
+						if (lapsedHolding) throw lockNotHeldError(lapsedHolding);
+						return result;
+					})
+				);
 			} finally {
 				scope?.unpinKeyLocks();
 				for (const handle of handles) {

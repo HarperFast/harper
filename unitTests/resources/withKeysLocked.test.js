@@ -623,26 +623,40 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 				database: 'test',
 				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }],
 			});
-			let late;
+			const settle = (write) =>
+				Promise.resolve()
+					.then(write)
+					.then(
+						() => 'landed',
+						(error) => error.statusCode
+					);
+			const [key, ambientKey, siblingKey] = [id(), id(), id()];
+			let late, ambient, leftBehind, sibling;
 			Sourced.sourcedFrom({
 				get() {},
 				async patch(key, record, context) {
 					await Orders.put({ id: key }, context);
-					late = (async () => Settings.put({ id: key, n: record.n }, context))().then(
-						() => 'landed',
-						(error) => error.statusCode
-					);
-					await late;
+					late = settle(() => Settings.put({ id: key, n: record.n }, context));
+					ambient = settle(() => Settings.put({ id: ambientKey }));
+					await Promise.all([late, ambient]);
+					// work the hook leaves running resumes after the commit has been submitted
+					let after = Promise.resolve();
+					for (let i = 0; i < 10; i++) after = after.then();
+					leftBehind = after.then(() => settle(() => sibling.patch({ n: 2 })));
 				},
 			});
-			const key = id();
 			await Counters.withKeysLocked([key], async (context) => {
+				sibling = await Counters.update(siblingKey, context);
 				// an instance change is saved by the commit, which runs the source hook after the callback returned
 				const target = await Sourced.update(key, context);
 				target.n = 3;
 			});
 			assert.strictEqual(await late, 400);
+			assert.strictEqual(await ambient, 400);
+			assert.strictEqual(await leftBehind, 409);
 			assert.strictEqual(await Settings.get(key), null);
+			assert.strictEqual(await Settings.get(ambientKey), null);
+			assert.strictEqual(await Counters.get(siblingKey), null);
 			assert.ok(await Orders.get(key), "the hook's own write commits with the transaction");
 		});
 

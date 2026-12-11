@@ -712,7 +712,6 @@ export function trackReadRange(transaction: ReadTransaction, createRange: () => 
 	return range;
 }
 
-/** A write or a new transaction on a `withKeysLocked` context whose scope has ended would run outside its locks. */
 export function keyLockScopeEndedError(scope: DatabaseTransaction): ClientError | ServerError {
 	if (scope.timedOut || scope.postSubmitPoisoned) return transactionOpenTooLongError();
 	if (scope.disconnected) return requestAbortedError();
@@ -1067,6 +1066,12 @@ export function currentCommitHook(): CommitHookInvocation | undefined {
 	return commitHookScope.getStore();
 }
 
+/** Whether the caller runs inside a pre-commit hook of `root`'s commit that has not settled. */
+function runningHookOf(root: DatabaseTransaction): boolean {
+	for (let hook = currentCommitHook(); hook; hook = hook.parent) if (hook.active && hook.root === root) return true;
+	return false;
+}
+
 // Hooks whose synchronous part is running: their write is saved but has not applied yet.
 const syncCommitHooks: CommitHookInvocation[] = [];
 let activeCommitHooks = 0;
@@ -1352,10 +1357,7 @@ export class DatabaseTransaction implements Transaction {
 	declare keyLockAliases?: Set<unknown>;
 	/** Set while `withKeysLocked`'s callback runs: a commit then would make part of its decision durable. */
 	declare keyLockCallbackOpen?: boolean;
-	/**
-	 * Set until a `withKeysLocked` transaction settles: its context never takes a fresh, unlocked transaction,
-	 * and admitRequestWrite admits only writes its commit will cover.
-	 */
+	/** Set until a `withKeysLocked` transaction settles: a write or a fresh transaction then would escape its locks. */
 	declare keyLockPinned?: boolean;
 	// On the chain root, which outlives every link: in-flight acquireRecordKey calls, so concurrent lock()
 	// calls for one key coalesce rather than self-block, even after the first one's link left the chain.
@@ -3478,8 +3480,7 @@ export class DatabaseTransaction implements Transaction {
 		if (isReadOnlyMode()) throw readOnlyModeError();
 		const root = this.root ?? this;
 		if (root.keyLockPinned) {
-			// After the callback returns only a hook the final commit awaits still writes into it.
-			if (root.open !== TRANSACTION_STATE.OPEN && (root.keyLockCallbackOpen || !currentCommitHook()))
+			if (root.open !== TRANSACTION_STATE.OPEN && (root.keyLockCallbackOpen || !runningHookOf(root)))
 				throw keyLockScopeEndedError(root);
 			if (this !== root)
 				throw new ClientError(
