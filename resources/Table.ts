@@ -10620,6 +10620,38 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
+			let sortLoaded: WeakSet<Entry>;
+			let residentAnswers: WeakMap<Entry, Id>;
+			// loadResidentRecord flags the answers the local read loaded from a resident node
+			const noteResident = sourceLoad
+				? (entry: Entry, id: Id, resident?: boolean) => {
+						if (resident && entry) (residentAnswers ??= new WeakMap()).set(entry, id);
+						return entry;
+					}
+				: identityEntry;
+			const loadForSelect =
+				(hasSourceGet || sourceLoad) &&
+				((entry: Entry, staleHook?: any) => {
+					const resident = needsResidentLoad(entry, context);
+					// captured before yielding, as loadResidentRecord does
+					const checkActive = resident && hasSourceGet ? getReadTransactionGuard(readTxn) : undefined;
+					const loading = ensureLoadedFromSource(
+						source,
+						entry.key ?? entry,
+						entry,
+						context,
+						staleHook,
+						undefined,
+						resident
+					);
+					if (!resident || !hasSourceGet || !loading?.then) return loading;
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || !refreshesFromSource(loaded, includeExpired)) return loaded;
+						checkActive?.();
+						if (readTxn?.isDone) return undefined;
+						return refreshFromSource(resourceClass, context, loaded, loaded.key ?? entry.key);
+					});
+				});
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
@@ -10636,7 +10668,7 @@ export function makeTable(options): TableResourceClass {
 							context,
 							this?.isSync ? syncLoadOptions : asyncLoadOptions,
 							this?.isSync,
-							identityEntry
+							noteResident
 						);
 						if ((entry as any)?.then) return (entry as any).then(transform.bind(this));
 						record = entry?.value;
@@ -10645,8 +10677,9 @@ export function makeTable(options): TableResourceClass {
 						return SKIP;
 					}
 					if (
-						(checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
-						(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))
+						((checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
+							(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))) &&
+						!sortLoaded?.has(entry)
 					) {
 						if (context.onlyIfCached) {
 							if (isHiddenExpiry(entry?.expiresAt)) return canSkip ? SKIP : undefined;
@@ -10655,15 +10688,29 @@ export function makeTable(options): TableResourceClass {
 								message: 'This entry has expired',
 							};
 						}
-						const swrResource = staleKept?.has(entry)
-							? KEEP_STALE
-							: staleResource(resourceClass, context, entry, record);
-						const loadingFromSource = ensureLoadedFromSource(source, entry.key ?? entry, entry, context, swrResource);
+						const loadingFromSource = residentAnswers?.has(entry)
+							? refreshesFromSource(entry, includeExpired) &&
+								refreshFromSource(resourceClass, context, entry, entry.key ?? residentAnswers.get(entry))
+							: loadForSelect(
+									entry,
+									staleKept?.has(entry) ? KEEP_STALE : staleResource(resourceClass, context, entry, record)
+								);
 						if (loadingFromSource?.then) {
-							return loadingFromSource.then(transform.bind(this));
+							return loadingFromSource.then((loaded: Entry) => sourceAnswered.call(this, loaded));
 						}
 					}
 				}
+				return finishRecord.call(this, record, entry);
+			};
+			// Serves a source's answer as get() does: checking it again would reload without end when the source
+			// answers still expired or still invalidated.
+			const sourceAnswered = function (entry: Entry) {
+				if (selectionStopped) return SKIP;
+				if (context?.transaction?.stale) context.transaction.stale = false;
+				if (context?.replicateFrom === false && canSkip && entry?.metadataFlags & INVALIDATED) return SKIP;
+				return finishRecord.call(this, entry?.deref ? entry.deref() : entry?.value, entry);
+			};
+			const finishRecord = function (record, entry: Entry) {
 				if (record == null) return canSkip ? SKIP : record;
 				// Source revalidation (above) may have replaced the record the query filters saw. The view is frozen
 				// because that revalidation's deferred commit still writes and encodes this record.
@@ -10887,18 +10934,15 @@ export function makeTable(options): TableResourceClass {
 						}
 						if (selectionStopped) return SKIP;
 					}
-					const loading = ensureLoadedFromSource(source, id, entry, context);
+					const loading = loadForSelect(entry);
 					if (!loading?.then) return entry;
 					// an absent row stays absent: returning the flagged stub would send the materializer to the source again
-					return loading.then((loaded: Entry) =>
-						selectionStopped
-							? SKIP
-							: loaded?.value != null
-								? loaded
-								: canSkip
-									? SKIP
-									: (loaded ?? { key: id, value: null })
-					);
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || (canSkip && loaded?.value == null)) return SKIP;
+						if (!loaded) return { key: id, value: null };
+						(sortLoaded ??= new WeakSet()).add(loaded);
+						return loaded;
+					});
 				};
 			return transform;
 		}
@@ -14318,7 +14362,7 @@ export function makeTable(options): TableResourceClass {
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
 		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
-			return withEntry(options.transaction?.isDone ? null : loaded, id);
+			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
 	}
 	function withLocalEntry(entry, id, context, options, withEntry) {
@@ -14909,12 +14953,21 @@ export function makeTable(options): TableResourceClass {
 		};
 		return read;
 	}
-	function ensureLoadedFromSource(source: TableResourceClass, id, entry, context, resource?, target?) {
+	// residentRoute pins the loader a caller already chose, so a clock tick between its check and this one cannot switch it
+	function ensureLoadedFromSource(
+		source: TableResourceClass,
+		id,
+		entry,
+		context,
+		resource?,
+		target?,
+		residentRoute?: boolean
+	) {
 		if (context?.onlyIfCached) {
 			if (!entry?.value || isHiddenExpiry(entry?.expiresAt)) throw new ServerError('Entry is not cached', 504);
 			return;
 		}
-		if (needsResidentLoad(entry, context))
+		if (residentRoute ?? needsResidentLoad(entry, context))
 			return sourceLoad(entry).then((loaded) => {
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
 				return loaded;
@@ -17317,6 +17370,23 @@ export function makeTable(options): TableResourceClass {
 	}
 	function hasExpired(entry: Partial<Entry> | undefined): boolean {
 		return entry?.expiresAt != undefined && entry.expiresAt < Date.now();
+	}
+	// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so a query
+	// asks the source once more for it; every other answer a query gets is final.
+	function refreshesFromSource(answer: Entry | undefined, includeExpired: boolean): boolean {
+		return hasSourceGet && !includeExpired && hasExpired(answer);
+	}
+	function refreshFromSource(resourceClass, context: Context, answer: Entry, id: Id) {
+		const refreshing = ensureLoadedFromSource(
+			resourceClass.source,
+			id,
+			answer,
+			context,
+			staleResource(resourceClass, context, answer, answer.deref ? answer.deref() : answer.value),
+			undefined,
+			false
+		);
+		return refreshing?.then ? refreshing : answer;
 	}
 	function needsResidentLoad(entry: Partial<Entry> | undefined, context: Context | undefined): boolean {
 		return Boolean(
