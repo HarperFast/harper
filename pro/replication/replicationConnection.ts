@@ -7016,6 +7016,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const tiedLogBlobAliases = new Map<string, { blob: any; at: number }>();
 	// a committed row's file, which a later record's decode-failure cleanup must not unlink
 	const borrowedAliasBlobs = new WeakSet();
+	// a link that never borrowed one skips the probe
+	let aliasBorrowed = false;
 	// Blob-transfer ids whose record was skipped as an identity tie. The chunk handler drops their chunks on sight,
 	// so a blob whose bytes arrive after its record never opens a stream no consumer will ever drain.
 	// Retired by the blob's own final chunk, by a record that does apply the same transfer, or by
@@ -12687,7 +12689,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
 							// cleanup below unlink it.
-							if (!inPlaceRepairedBlobs.has(localBlob) && !borrowedAliasBlobs.has(localBlob))
+							if (!inPlaceRepairedBlobs.has(localBlob) && !(aliasBorrowed && borrowedAliasBlobs.has(localBlob)))
 								(receivedBlobs ??= []).push(localBlob);
 							if (messageIsCopyFrame) (recordLocalBlobs ??= []).push(localBlob);
 							return localBlob;
@@ -13800,6 +13802,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath))
 			) {
 				borrowedAliasBlobs.add(tiedAlias.blob);
+				aliasBorrowed = true;
 				discardIncomingBlobStream(remoteBlob);
 				return tiedAlias.blob;
 			}
@@ -13897,9 +13900,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// A copy-frame blob gates the copy cursor by walk position; a gapped settle clamps the
 			// watermark from this frame onward while earlier frames keep banking (#699).
 			copyWatermark.trackBlob(copyFrameIndex);
-			const savingFileId = copyTailWindowOpen(copyFrameIndex !== undefined, originId)
-				? getFileId(localBlob)
-				: undefined;
+			const savingFileId =
+				(copyTailTieBelowKey !== 0 || copyTailSourceOpen) && copyTailWindowOpen(copyFrameIndex !== undefined, originId)
+					? getFileId(localBlob)
+					: undefined;
 			if (savingFileId) blobSavesInFlight.set(savingFileId, (blobSavesInFlight.get(savingFileId) ?? 0) + 1);
 			let copyBlobGapped = false;
 			let saveFailed = false;
