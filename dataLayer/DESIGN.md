@@ -116,7 +116,9 @@ lock blocks a claim until it has.
   attempt, marked or only recorded, `immutable_source` too, carries that receipt's pins
   (`inheritedPins`) and retires them (`superseded_pin_ids`) only once its own source has proved: until
   then the earlier backup may be the blocked database's only recovery source, and a pin dropped from
-  the trail would re-arm the next time the target is blocked.
+  the trail would re-arm the next time the target is blocked. The exception is a claim that fails
+  before it marks the target: the database is intact, so it releases its own and the inherited pins
+  (`abandonOrRelease`).
 - **The restoring marker is an exclusion, not a check.** `withRestoreExclusion` holds the restore lock
   shared across the marker check and the open; `checkRestoreState` probes shared. On an unwritable root
   it degrades to the marker check and warns once.
@@ -276,7 +278,7 @@ database directory and next to each blob root), and installed by rename (harper#
 ## RocksDB managed backups: blob snapshots (`dataLayer/blobBackup.ts`)
 
 `immutable_source` takes no management lock and creates no pin in the repository
-(`withBackupRepositoryReadAccess`); its commit still tries to remove the pins it took over: the operator asserts nothing modifies it until the restore
+(`withBackupRepositoryReadAccess`); its commit, or a claim that fails before marking its target, still tries to remove the pins it took over: the operator asserts nothing modifies it until the restore
 finishes, and the marker's source line proves a rerun's ownership. rocksdb-js `backups.restore`
 tolerates its shared `.backup.lock` only on `EROFS`. Delete and purge reconcile Harper's files even
 after an engine failure.
