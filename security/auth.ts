@@ -5,7 +5,9 @@ import {
 	getUserImpl,
 	hasReadRecordChanged,
 	isCurrentUser,
+	isInactiveUserRejection,
 	isLocalPrincipal,
+	isMissingUserView,
 	localPrincipal,
 	trackUserRecords,
 	userRecordVersions,
@@ -23,6 +25,7 @@ import {
 } from './tokenAuthentication.ts';
 import { runBearerValidators, principalFromClaim } from './bearerValidators.ts';
 import { table, type Table } from '../resources/databases.ts';
+import { transaction } from '../resources/transaction.ts';
 import { v4 as uuid } from 'uuid';
 import * as env from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS, AUTH_AUDIT_STATUS, AUTH_AUDIT_TYPES } from '../utility/hdbTerms.ts';
@@ -81,6 +84,7 @@ const DEFAULT_COOKIE_EXPIRES = 'Tue, 01 Oct 8307 19:33:20 GMT';
 const MAX_WARNED_STALE_CREDENTIALS = 1024;
 let authorizationCache = new Map<string, User | null>();
 let failedCredentials = new Set<string>();
+let failedSessions = new Set<string>();
 let warnedStaleCredentials = new Set<string>();
 const validatorClaims = new WeakMap<object, BearerValidatorEntry>();
 let invalidationGeneration = 0;
@@ -110,11 +114,13 @@ onStartup(() => {
 		invalidationGeneration++;
 		authorizationCache = new Map();
 		failedCredentials = new Set();
+		failedSessions = new Set();
 		warnedStaleCredentials = new Set();
 	});
 	setInterval(() => {
 		authorizationCache = new Map();
 		failedCredentials = new Set();
+		failedSessions = new Set();
 		warnedStaleCredentials = new Set();
 	}, env.get(CONFIG_PARAMS.AUTHENTICATION_CACHETTL)).unref();
 });
@@ -189,6 +195,7 @@ export async function authentication(request, nextHandler) {
 			}
 		}
 		let sessionId;
+		let rejectedStoredSession = false;
 		let session;
 		if (ENABLE_SESSIONS) {
 			// we prefix the cookie name with the origin so that we can partition/separate session/authentications
@@ -251,14 +258,14 @@ export async function authentication(request, nextHandler) {
 					const getUser = server.getUser;
 					mtlsUser = certificatePrincipal(await server.getUser(username, null, request), getUser);
 				} catch (error) {
-					if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, username, AUTH_AUDIT_STATUS.FAILURE, 'mTLS');
+					if (LOG_AUTH_FAILED) authAuditLog(request, username, AUTH_AUDIT_STATUS.FAILURE, 'mTLS');
 					const failureResponse = settleAuthFailure(request, error, 'mTLS');
 					if (failureResponse) return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
 					mtlsCredentialDeferred = true;
 				}
 				if (!mtlsCredentialDeferred) {
 					request.user = mtlsUser;
-					authAuditLog(request, sessionId, username, AUTH_AUDIT_STATUS.SUCCESS, 'mTLS');
+					authAuditLog(request, username, AUTH_AUDIT_STATUS.SUCCESS, 'mTLS');
 				}
 			} else {
 				debug('HTTPS/WSS mTLS authorized connection (mTLS did not authorize a user)', 'from', request.ip);
@@ -419,7 +426,7 @@ export async function authentication(request, nextHandler) {
 					if (LOG_AUTH_FAILED) {
 						if (!failedCredentials.has(authorization)) {
 							failedCredentials.add(authorization);
-							authAuditLog(request, sessionId, username, AUTH_AUDIT_STATUS.FAILURE, strategy);
+							authAuditLog(request, username, AUTH_AUDIT_STATUS.FAILURE, strategy);
 						}
 					}
 
@@ -434,7 +441,7 @@ export async function authentication(request, nextHandler) {
 						if (validatorEntry) validatorClaims.set(newUser, validatorEntry);
 					}
 					if (LOG_AUTH_SUCCESSFUL && newUser != null)
-						authAuditLog(request, sessionId, newUser.username, AUTH_AUDIT_STATUS.SUCCESS, strategy);
+						authAuditLog(request, newUser.username, AUTH_AUDIT_STATUS.SUCCESS, strategy);
 					// Clone so verifyPerms's `role.permission = fullRolePerms` reassignment
 					// doesn't mutate the just-stored cache entry (defense-in-depth).
 					if (newUser?.role) newUser = cloneUserView(newUser);
@@ -443,13 +450,39 @@ export async function authentication(request, nextHandler) {
 
 			request.user = newUser;
 		} else if (session?.user) {
+			let failed = false;
+			let rejection;
 			try {
-				// or should this be cached in the session?
-				request.user = await server.getUser(session.user, null, request);
+				const user = await server.getUser(session.user, null, request);
+				if (isMissingUserView(user)) rejectedStoredSession = true;
+				else request.user = user;
 			} catch (error) {
-				if (LOG_AUTH_FAILED) authAuditLog(request, sessionId, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
-				const failureResponse = settleAuthFailure(request, error, 'Session');
-				if (failureResponse) return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
+				failed = true;
+				rejection = error;
+				rejectedStoredSession = isInactiveUserRejection(error);
+			}
+			if (rejectedStoredSession) request.session = {};
+			if (rejectedStoredSession || failed) {
+				if (LOG_AUTH_FAILED && !(rejectedStoredSession && failedSessions.has(sessionId))) {
+					if (rejectedStoredSession) failedSessions.add(sessionId);
+					authAuditLog(request, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
+				}
+				// sign-in must stay reachable on application HTTP (security/DESIGN.md)
+				if (!rejectedStoredSession || request.isOperationsServer || request.isWebSocket) {
+					if (!failed)
+						rejection = credentialRejectionError(
+							AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL,
+							HTTP_STATUS_CODES.UNAUTHORIZED
+						);
+					if (rejectedStoredSession && request.isOperationsServer && request._nodeRequest) {
+						// Fastify settles the rejection at authorize(), leaving public Studio assets reachable.
+						deferCredentialRejection(request, rejection, 'Session');
+					} else {
+						const failureResponse = settleAuthFailure(request, rejection, 'Session');
+						if (failureResponse)
+							return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
+					}
+				}
 			}
 		} else if (
 			(AUTHORIZE_LOCAL && authorizeAllAsLocal) || // explicit bypass (test mode)
@@ -461,7 +494,15 @@ export async function authentication(request, nextHandler) {
 			request.user = localPrincipal();
 		}
 		if (ENABLE_SESSIONS) {
-			sessionState = { request, headers, sessionId, origin, responseHeaders, response: undefined };
+			sessionState = {
+				request,
+				headers,
+				sessionId,
+				refusedSession: rejectedStoredSession ? { id: sessionId, user: session.user } : undefined,
+				origin,
+				responseHeaders,
+				response: undefined,
+			};
 			// bound rather than closures assigned to a property: security/DESIGN.md
 			request.session.update = updateSession.bind(sessionState);
 			request.login = loginWithSession.bind(sessionState);
@@ -548,7 +589,7 @@ function sessionCookiePrefix(origin: string | undefined): string {
 	return (origin ? origin.replace(/^https?:\/\//, '').replace(/\W/, '_') + '-' : '') + 'hdb-session=';
 }
 
-function authAuditLog(request, sessionId: string | undefined, username, status, strategy) {
+function authAuditLog(request, username, status, strategy) {
 	const headers = request.headers.asObject;
 	const log = new AuthAuditLog(
 		username,
@@ -559,7 +600,6 @@ function authAuditLog(request, sessionId: string | undefined, username, status, 
 		request.pathname
 	);
 	(log as any).auth_strategy = strategy;
-	if (sessionId) (log as any).session_id = sessionId;
 	if (headers['referer']) (log as any).referer = headers['referer'];
 	if (headers['origin']) (log as any).origin = headers['origin'];
 
@@ -571,22 +611,42 @@ interface SessionState {
 	request: any;
 	headers: any;
 	sessionId: string | undefined;
+	refusedSession: { id: string; user: string } | undefined;
 	origin: string | undefined;
 	// the authentication middleware's pending response headers until it has applied them
 	responseHeaders: any[] | null;
 	response: any;
 }
 
-function updateSession(this: SessionState, updatedSession) {
-	const { request, headers, origin, responseHeaders, response } = this;
+interface SessionChange {
+	record: any;
+	sessionId: string;
+	superseded: SessionState['refusedSession'];
+	cookie: string | undefined;
+	useSecure: boolean;
+	expires: any;
+}
+
+/**
+ * A session write prepared apart from its effects on the request, so a sign-in can publish the cookie and
+ * the new ID only once the row is stored, while `session.update` (which callers need not await) publishes first.
+ */
+function prepareSessionChange(state: SessionState, updatedSession, principal): SessionChange {
+	const { request, headers, origin } = state;
+	let sessionId = state.sessionId;
+	const refused = state.refusedSession;
+	// A write that sets no user leaves the refused row for a replica that still has its user.
+	if (refused && sessionId === refused.id && updatedSession.user !== null) sessionId = undefined;
+	const superseded = updatedSession.user != null ? refused : undefined;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
 	const useSecure =
 		request.protocol === 'https' ||
 		headers.host?.startsWith('localhost:') ||
 		headers.host?.startsWith('127.0.0.1:') ||
 		headers.host?.startsWith('::1');
-	if (!this.sessionId) {
-		this.sessionId = uuid();
+	let cookie: string | undefined;
+	if (!sessionId) {
+		sessionId = uuid();
 		const domains = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_DOMAINS);
 		const expiresString = expires ? new Date(Date.now() + convertToMS(expires)).toUTCString() : DEFAULT_COOKIE_EXPIRES;
 		const domain =
@@ -602,7 +662,7 @@ function updateSession(this: SessionState, updatedSession) {
 			});
 		// "Secure" can work with localhost/127.0.0.1 in certain browsers.
 		// https://github.com/httpwg/http-extensions/issues/2605
-		let cookie = `${sessionCookiePrefix(origin)}${this.sessionId}; Path=/; Expires=${expiresString}; HttpOnly`;
+		cookie = `${sessionCookiePrefix(origin)}${sessionId}; Path=/; Expires=${expiresString}; HttpOnly`;
 		if (domain) {
 			cookie += `; Domain=${domain}`;
 		}
@@ -610,6 +670,21 @@ function updateSession(this: SessionState, updatedSession) {
 		if (useSecure) {
 			cookie += `; SameSite=None; Secure`;
 		}
+	}
+	updatedSession.id = sessionId;
+	// trust in the transport must not become a cookie that works from anywhere else
+	if (
+		isLocalPrincipal(updatedSession.user) ||
+		(isLocalPrincipal(principal) && updatedSession.user === principal.username)
+	)
+		delete updatedSession.user;
+	return { record: updatedSession, sessionId, superseded, cookie, useSecure, expires };
+}
+
+function publishSessionChange(state: SessionState, { sessionId, cookie, useSecure }: SessionChange) {
+	state.sessionId = sessionId;
+	const { origin, responseHeaders, response } = state;
+	if (cookie) {
 		if (responseHeaders) {
 			responseHeaders.push('Set-Cookie', cookie);
 		} else if (response?.headers?.set) {
@@ -628,24 +703,40 @@ function updateSession(this: SessionState, updatedSession) {
 			response.headers.set('X-Hdb-Session', 'Secure');
 		}
 	}
-	updatedSession.id = this.sessionId;
-	// trust in the transport must not become a cookie that works from anywhere else
-	if (
-		isLocalPrincipal(updatedSession.user) ||
-		(isLocalPrincipal(request.user) && updatedSession.user === request.user.username)
-	)
-		delete updatedSession.user;
-	return getSessionTable().put(updatedSession, {
-		expiresAt: expires ? Date.now() + convertToMS(expires) : undefined,
+}
+
+function storeSessionChange(state: SessionState, { record, superseded, expires }: SessionChange) {
+	const context = { expiresAt: expires ? Date.now() + convertToMS(expires) : undefined };
+	if (!superseded) return getSessionTable().put(record, context);
+	return storeAndRetire(state, record, superseded, context);
+}
+
+async function storeAndRetire(state: SessionState, record, superseded: { id: string; user: string }, context) {
+	const stored = await transaction(context, async () => {
+		// another request may have rebound the row since this one was refused
+		if ((await getSessionTable().get(superseded.id, context))?.user === superseded.user)
+			await getSessionTable().delete(superseded.id, context);
+		return getSessionTable().put(record, context);
 	});
+	if (state.refusedSession === superseded) state.refusedSession = undefined;
+	return stored;
+}
+
+function updateSession(this: SessionState, updatedSession) {
+	const change = prepareSessionChange(this, updatedSession, this.request.user);
+	publishSessionChange(this, change);
+	return storeSessionChange(this, change);
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
 	const request = this.request;
-	const user: any = (request.user = token
+	const user: any = token
 		? await validateLoginToken(token)
-		: await server.authenticateUser(username, password, request));
-	request.session.update({ user: user && (user.getId?.() ?? user.username) });
+		: await server.authenticateUser(username, password, request);
+	const change = prepareSessionChange(this, { user: user && (user.getId?.() ?? user.username) }, user);
+	await storeSessionChange(this, change);
+	publishSessionChange(this, change);
+	request.user = user;
 }
 
 let started = false;

@@ -863,6 +863,10 @@ export class SignOut extends Resource {
 
 `context.login(username, password)` verifies credentials and establishes the session cookie on success. To end a session, clear its user with `context.session.update({ user: null })` — [`update`](../http/api.md#properties) is the session's only mutator. `context.session` is an empty object rather than `undefined` when sessions are enabled and the request carries no session cookie, so test `context?.session?.user` to detect an established session.
 
+Use `context.user` for access checks. `context.session.user` stores the username associated with the session cookie.
+
+A session whose user has been dropped or deactivated is treated as no session: `context.user` is unset and `context.session` is empty, so a sign-in Resource such as `SignIn` above still runs. A successful `context.login` then issues a new session ID and removes the old session. The `SignOut` guard above answers 401 for such a session and leaves it stored, so it identifies the user again if the user is restored. Protected Operations API routes and operations answer that cookie with 401, a WebSocket connection that presents it is closed after the handshake with close code 3000, and local trust (`authentication.authorizeLocal`) does not apply to the request. <VersionBadge type="changed" version="v5.5.0" />
+
 Cookie-based sessions are intended for browser clients. For non-browser clients (CLI tools, mobile apps, service-to-service), use JWT issuance — see [JWT Authentication](../security/jwt-authentication.md).
 
 ---
