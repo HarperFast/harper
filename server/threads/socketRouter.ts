@@ -233,8 +233,11 @@ type IsolatedSlot = {
 };
 const isolatedSlots = new Map<string, IsolatedSlot>();
 
-export function setIsolatedSlotForTests(application: string, slot?: IsolatedSlot): void {
-	if (slot) return void isolatedSlots.set(application, slot);
+export function setIsolatedSlotForTests(application: string, slot: IsolatedSlot): void {
+	isolatedSlots.set(application, slot);
+}
+
+export function resetIsolatedApplicationForTests(application: string): void {
 	isolatedSlots.delete(application);
 	refusedIsolated.delete(application);
 	dedicatedWorkerReports.delete(application);
@@ -343,7 +346,7 @@ async function reconcileIsolatedWorkersNow(only?: string, refused = false): Prom
 		if (wanted.has(application) || refusedIsolated.has(application)) continue;
 		if (only !== undefined && application !== only) continue;
 		if (dedicatedWorkerOwnsStatus(application)) componentLifecycle.cleared(application);
-		else componentLifecycle.completed(application); // not wanted here any more: its worker's failure no longer stands
+		else componentLifecycle.completed(application);
 		dedicatedWorkerReports.delete(application);
 	}
 	const stopping = [];

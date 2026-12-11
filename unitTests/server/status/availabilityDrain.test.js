@@ -103,17 +103,14 @@ describe('availability with drainOnLoadFailure', () => {
 
 		beforeEach(() => setThreadCount(2));
 		afterEach(() => {
-			for (const name of ['iso-start-fails', 'iso-refused', 'iso-replaced']) router().setIsolatedSlotForTests(name);
+			for (const name of ['iso-start-fails', 'iso-refused', 'iso-recovers', 'iso-replaced'])
+				router().resetIsolatedApplicationForTests(name);
 		});
 
 		it('drains when a dedicated worker fails to start', async () => {
 			const failing = slot(Promise.reject(new Error('worker exited before ready')));
 			router().setIsolatedSlotForTests('iso-start-fails', failing);
-			try {
-				assert.strictEqual(await router().watchDedicatedStart('iso-start-fails', failing), false);
-			} finally {
-				router().setIsolatedSlotForTests('iso-start-fails');
-			}
+			assert.strictEqual(await router().watchDedicatedStart('iso-start-fails', failing), false);
 			const result = await freshAvailability();
 			assert.strictEqual(result?.status, 'Unavailable');
 			assert.match(result.message, /iso-start-fails/);
@@ -126,21 +123,31 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.match(result.message, /iso-refused/);
 		});
 
+		it('a replacement that comes up while main still owns the status reports it running', async () => {
+			const failing = slot(Promise.reject(new Error('first worker exited')));
+			router().setIsolatedSlotForTests('iso-recovers', failing);
+			await router().watchDedicatedStart('iso-recovers', failing);
+			assert.strictEqual((await freshAvailability())?.status, 'Unavailable');
+
+			const ready = slot(Promise.resolve());
+			router().setIsolatedSlotForTests('iso-recovers', ready);
+			await router().watchDedicatedStart('iso-recovers', ready);
+			assert.strictEqual(componentStatusRegistry.getStatus('iso-recovers')?.status, 'healthy');
+			assert.match(componentStatusRegistry.getStatus('iso-recovers').message, /is running/);
+			assert.strictEqual((await freshAvailability())?.status, 'Available');
+		});
+
 		it('only the current slot coming up clears the failure', async () => {
 			lifecycle.workerFailed('iso-replaced', new Error('first worker failed'));
 			const current = slot(new Promise(() => {}));
 			router().setIsolatedSlotForTests('iso-replaced', current);
-			try {
-				await router().watchDedicatedStart('iso-replaced', slot(Promise.resolve()));
-				assert.strictEqual((await freshAvailability())?.status, 'Unavailable', 'a stale slot does not clear it');
+			await router().watchDedicatedStart('iso-replaced', slot(Promise.resolve()));
+			assert.strictEqual((await freshAvailability())?.status, 'Unavailable', 'a stale slot does not clear it');
 
-				const ready = slot(Promise.resolve());
-				router().setIsolatedSlotForTests('iso-replaced', ready);
-				await router().watchDedicatedStart('iso-replaced', ready);
-				assert.strictEqual((await freshAvailability())?.status, 'Available');
-			} finally {
-				router().setIsolatedSlotForTests('iso-replaced');
-			}
+			const ready = slot(Promise.resolve());
+			router().setIsolatedSlotForTests('iso-replaced', ready);
+			await router().watchDedicatedStart('iso-replaced', ready);
+			assert.strictEqual((await freshAvailability())?.status, 'Available');
 		});
 	});
 
