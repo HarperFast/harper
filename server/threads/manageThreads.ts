@@ -85,12 +85,6 @@ const MAX_UNEXPECTED_RESTARTS = 50;
 // worker may be disposing a native runtime (e.g. @harperfast/vite's rolldown dev server) and forcing it
 // down mid-disposal crashes the process, so give that teardown more room before the forced backstop.
 let threadTerminationTimeout = process.env.DEV_MODE === 'true' || process.env.DEV_MODE === '1' ? 30000 : 10000;
-// A replacement can start *before* the old worker releases its port only when the OS lets both listen on
-// the same port at once (SO_REUSEPORT). Without that — Windows (no SO_REUSEPORT), macOS (unreliable
-// SO_REUSEPORT, so workers bind exclusively), and Bun — the replacement can't bind a port the old worker
-// still holds: its EADDRINUSE would be swallowed and the port left unbound once the old worker exits (this
-// silently killed worker-owned listeners like MQTT on macOS after every component-reload restart).
-const platformCanPreStartReplacement = process.platform !== 'win32' && process.platform !== 'darwin' && !isBun;
 const RESTART_TYPE = 'restart';
 const RESTART_PROGRESS_HEARTBEAT_MS = 15000;
 const REQUEST_THREAD_INFO = 'request_thread_info';
@@ -226,7 +220,6 @@ export {
 	recycleWorker,
 	canRecycleWorker,
 	recycleRefusal,
-	recycledWorkersStillRunning,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
@@ -481,13 +474,6 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 	}));
 }
 
-/** Recycled workers that have not exited: a thread blocked in native code stays here for the process's life. */
-function recycledWorkersStillRunning(): number {
-	let count = 0;
-	for (const worker of workers) if (worker.recycled) count++;
-	return count;
-}
-
 /** Why recycleWorker would refuse `worker`, or undefined when it would act on it. */
 function recycleRefusal(worker: any): string | undefined {
 	if (processShuttingDown) return 'the process is shutting down';
@@ -535,40 +521,24 @@ function startReplacementWithRetry(worker: any, attempt = 0): void {
  */
 function recycleWorker(worker: any, reason: string): boolean {
 	if (!canRecycleWorker(worker)) return false;
-	// Its exit, whenever it comes, must not start a second replacement.
+	// Its exit must not take the crash-restart path; the replacement below takes its place.
 	worker.wasShutdown = true;
 	worker.recycled = true;
 	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
-	if (platformCanPreStartReplacement && !worker.application) {
-		try {
-			worker.startUnexpectedReplacement();
-		} catch (error) {
-			worker.wasShutdown = false;
-			worker.recycled = false;
-			harperLogger.error(`Could not start a replacement for worker thread ${worker.threadId}`, error);
-			return false;
-		}
-	} else {
-		let started = false;
-		const start = () => {
-			if (started) return;
-			started = true;
-			clearTimeout(fallback);
-			if (processShuttingDown || worker.wasPermanentlyStopped || worker.recycleCancelled) return;
-			try {
-				worker.startUnexpectedReplacement();
-			} catch (error) {
-				// Still running: its own exit then restarts it like a crash, and it can be recycled again.
-				if (workers.includes(worker)) {
-					harperLogger.error(`Could not start a replacement for recycled worker thread ${worker.threadId}`, error);
-					worker.wasShutdown = false;
-					worker.recycled = false;
-				} else startReplacementWithRetry(worker, 1);
-			}
-		};
-		const fallback = setTimeout(start, threadTerminationTimeout).unref();
-		worker.once('exit', start);
-	}
+	// Only once it has exited: a thread blocked in native code keeps its listener, its ports and any storage locks,
+	// which a replacement beside it would share or block on.
+	const notExited = setTimeout(() => {
+		harperLogger
+			.status({ problem: 'threads.recycle-stuck' })
+			.error(
+				`Recycled worker thread ${worker.threadId} has not exited after ${threadTerminationTimeout}ms, likely blocked ` +
+					`in native code; it is replaced only once it exits, and a process restart recovers it now`
+			);
+	}, threadTerminationTimeout).unref();
+	worker.once('exit', () => {
+		clearTimeout(notExited);
+		startReplacementWithRetry(worker);
+	});
 	try {
 		Promise.resolve(forceWorkerExit(worker)).catch((error) =>
 			harperLogger.warn(`Terminating recycled worker thread ${worker.threadId} failed`, error)
@@ -2035,11 +2005,17 @@ async function replaceWorkers(
 		let replacementsNotStarted = 0;
 		let heldReplacementsNotStarted = 0;
 		let replacementsFailedToStart = 0;
-		// See platformCanPreStartReplacement: without it the old worker is shut down first (server.close()
-		// releases its ports immediately), then the replacement started — an unavoidable brief gap, but only
-		// for worker-owned listeners, since the main thread keeps serving the HTTP ports throughout. This
-		// ordering is also what lets listenOnPorts() treat a dedicated listener's EADDRINUSE as an external
-		// conflict.
+		// We can only start the replacement *before* the old worker releases its port when the OS lets
+		// both listen on the same port at once (SO_REUSEPORT). Without that — Windows (no SO_REUSEPORT),
+		// macOS (unreliable SO_REUSEPORT, so workers bind exclusively), and Bun — the replacement can't
+		// bind a port the old worker still holds: its EADDRINUSE would be swallowed and the port left
+		// unbound once the old worker exits (this silently killed worker-owned listeners like MQTT on
+		// macOS after every component-reload restart). So there we keep the original ordering: shut the
+		// old worker down first (server.close() releases its ports immediately), then start the
+		// replacement — an unavoidable brief gap, but only for worker-owned listeners, since the main
+		// thread keeps serving the HTTP ports throughout. This ordering is also what lets
+		// listenOnPorts() treat a dedicated listener's EADDRINUSE as an external conflict.
+		const platformCanPreStartReplacement = process.platform !== 'win32' && process.platform !== 'darwin' && !isBun;
 		if (startReplacementThreads) await untilNoCertificationArmed();
 		const restarting = workers.slice(0);
 		// Worker 0 is replaced first, so its replacement is the canary, and what an application runs only in worker 0

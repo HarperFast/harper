@@ -57,18 +57,16 @@ describe('recycleWorker', () => {
 		assert.strictEqual(worker.replacements, 1);
 	});
 
-	it('starts the replacement even if the stalled worker never exits', async () => {
+	it('never starts a replacement beside a worker that does not exit', async () => {
 		const worker = track(stalledWorker());
-		const preStarts = process.platform !== 'darwin' && process.platform !== 'win32' && !globalThis.Bun;
 		const timeout = getTerminateTimeout();
 		setTerminateTimeout(50);
 		try {
 			recycleWorker(worker, 'test');
-			if (!preStarts) assert.strictEqual(worker.replacements, 0, 'waits for the exit to free its ports first');
 			await new Promise((resolve) => setTimeout(resolve, 200));
-			assert.strictEqual(worker.replacements, 1);
+			assert.strictEqual(worker.replacements, 0, 'it would share the stuck thread’s listener, ports and locks');
 			worker.emit('exit');
-			assert.strictEqual(worker.replacements, 1, 'a late exit does not start a second one');
+			assert.strictEqual(worker.replacements, 1, 'replaced once it does exit');
 		} finally {
 			setTerminateTimeout(timeout);
 		}
@@ -82,16 +80,11 @@ describe('recycleWorker', () => {
 				},
 			})
 		);
-		const started = recycleWorker(worker, 'test');
+		recycleWorker(worker, 'test');
 		assert.doesNotThrow(() => worker.emit('exit'));
-		// Where the replacement starts at once, its failure leaves the worker eligible for a later attempt.
-		if (!started) {
-			assert.strictEqual(worker.wasShutdown, false);
-			assert.strictEqual(worker.recycled, false, 'a failed recycle must not hold a slot of the never-exited cap');
-		}
 	});
 
-	describe('when the replacement waits for the exit (an isolated application worker, on every platform)', () => {
+	describe('once the recycled worker exits', () => {
 		let timeout;
 		beforeEach(() => {
 			timeout = getTerminateTimeout();
@@ -108,28 +101,6 @@ describe('recycleWorker', () => {
 			assert.strictEqual(worker.replacements, 1);
 			await delay(100);
 			assert.strictEqual(worker.replacements, 1, 'the fallback timer was cleared');
-		});
-
-		it('starts it after the termination timeout when no exit comes', async () => {
-			const worker = track(stalledWorker({ application: 'app' }));
-			recycleWorker(worker, 'test');
-			await delay(150);
-			assert.strictEqual(worker.replacements, 1);
-		});
-
-		it('leaves a still-running worker to restart on its own exit when the start throws', async () => {
-			const worker = track(
-				stalledWorker({
-					application: 'app',
-					startUnexpectedReplacement() {
-						throw new Error('no threads left');
-					},
-				})
-			);
-			recycleWorker(worker, 'test');
-			await delay(150);
-			assert.strictEqual(worker.wasShutdown, false);
-			assert.strictEqual(worker.recycled, false);
 		});
 
 		it('does not start one for a worker stopped for good while it waited', () => {
@@ -161,10 +132,8 @@ describe('recycleWorker', () => {
 		});
 
 		it('starts nothing for a pool stopped before the recycled worker exits', async () => {
-			const worker = track(stalledWorker({ application: undefined, name: 'replication-test-pool' }));
-			worker.application = 'app'; // takes the wait-for-exit path on every platform
+			const worker = track(stalledWorker({ name: 'replication-test-pool' }));
 			recycleWorker(worker, 'test');
-			worker.application = undefined; // a pool member again, so the stop below matches it
 			await restartWorkers('replication-test-pool', Infinity, false, null, undefined);
 			assert.strictEqual(worker.recycleCancelled, true, 'the stop cancels the pending replacement');
 			worker.emit('exit');

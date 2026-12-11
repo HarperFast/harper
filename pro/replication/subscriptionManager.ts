@@ -15,7 +15,6 @@ import {
 	recycleWorker,
 	canRecycleWorker,
 	recycleRefusal,
-	recycledWorkersStillRunning,
 } from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
 import { isWorkerSilent, replicationWorkers, WORKER_RECYCLE_SILENCE_MS } from './replicationWorkers.ts';
@@ -281,7 +280,6 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 // At most one recycle per this window: a replacement that wedges the same way again (a deterministic native
 // hang) must not churn threads, each of which may never exit.
 export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
-export const MAX_RECYCLED_STILL_RUNNING = 2;
 const refusedRecycleReported = new WeakSet<object>();
 let lastRecycleAt: number | undefined;
 
@@ -298,13 +296,9 @@ export function pickWorkerToRecycle(args: {
 	dedicatedPool: boolean;
 	silenceOf: (worker: any, now: number) => number | undefined;
 	canRecycle: (worker: any) => boolean;
-	recycledStillRunning: number;
 }): any {
-	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf, canRecycle, recycledStillRunning } =
-		args;
+	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf, canRecycle } = args;
 	if (!dedicatedPool) return undefined;
-	// Each never-exiting predecessor keeps its thread, heap and listener; a hang every replacement hits stops here.
-	if (recycledStillRunning >= MAX_RECYCLED_STILL_RUNNING) return undefined;
 	if (lastRecycleAt !== undefined && now - lastRecycleAt < WORKER_RECYCLE_COOLDOWN_MS) return undefined;
 	// A predecessor already recycled but never exited is still silent and in the pool; it must not shadow its
 	// replacement once that stalls too.
@@ -2105,18 +2099,14 @@ export async function startOnMainThread(options) {
 			/* a failing log sink is not worth the recovery path */
 		}
 	}
-	// The replacement joins the pool, so the next tick moves the silent worker's subscriptions onto it through the
-	// stale path, exactly as when a sibling is responsive; the old worker's exit, if it ever comes, needs nothing.
 	// Once per worker: a kept silent replication worker that will not be recycled needs a process restart.
 	function reportRefusedRecycles(replicationPool: any[], now: number) {
 		if (!isWorkerPoolActive(THREAD_TYPES.REPLICATION)) return;
-		const stillRunning = recycledWorkersStillRunning();
 		for (const worker of confirmedSilentWorkers) {
-			if (!replicationPool.includes(worker) || refusedRecycleReported.has(worker)) continue;
+			// A recycled worker that has not exited is reported by the recycle itself (threads.recycle-stuck).
+			if (worker.recycled || !replicationPool.includes(worker) || refusedRecycleReported.has(worker)) continue;
 			if ((sinceLastWorkerReport(worker, now) ?? 0) < WORKER_RECYCLE_SILENCE_MS) continue;
-			const reason =
-				recycleRefusal(worker) ??
-				(stillRunning >= MAX_RECYCLED_STILL_RUNNING ? `${stillRunning} recycled workers have not exited` : undefined);
+			const reason = recycleRefusal(worker);
 			if (!reason) continue;
 			refusedRecycleReported.add(worker);
 			logger
@@ -2137,7 +2127,6 @@ export async function startOnMainThread(options) {
 			dedicatedPool: isWorkerPoolActive(THREAD_TYPES.REPLICATION),
 			silenceOf: sinceLastWorkerReport,
 			canRecycle: canRecycleWorker,
-			recycledStillRunning: recycledWorkersStillRunning(),
 		});
 		if (!worker) {
 			reportRefusedRecycles(replicationPool, now);
@@ -2414,7 +2403,7 @@ export async function startOnMainThread(options) {
 						`Suppressed ${suppressedSilentNoTarget} wedge re-drive(s) for ${url} to a non-yielding owner with no ` +
 							`responsive worker to relocate to (sole replication worker, or every worker silent) — a dedicated ` +
 							`replication worker is recycled after ${WORKER_RECYCLE_SILENCE_MS / 1000}s of silence unless that is refused ` +
-							`(restart limit, uWebSockets.js, or ${MAX_RECYCLED_STILL_RUNNING} recycled workers that never exited); ` +
+							`(restart budget, uWebSockets.js or Bun), or it does not exit; ` +
 							`otherwise only a restart recovers it`
 					);
 			}
