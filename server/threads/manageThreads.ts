@@ -2828,6 +2828,11 @@ function recordResourceReport(worker?: any, message?: any) {
  * Milliseconds since `worker` last turned its event loop over, measured by its 1 s resource report: a
  * loop that has stopped yielding cannot post one. Before the first report, the time since the worker was
  * started; undefined only for a worker object this thread did not start.
+ *
+ * Wall-clock, and stamped when this thread receives the report: a forward clock step or a stall of this
+ * thread longer than the reader's threshold makes every worker read silent at once. A reader acting on
+ * silence must discard readings taken right after such a lag; harper-pro's replication reconcile does
+ * (trustWorkerSilence, replication/DESIGN.md item 10). A backward step only delays detection.
  */
 function sinceLastWorkerReport(worker?: any, now = Date.now()): number | undefined {
 	const since = worker?.resources?.updated ?? worker?.startedAt;
