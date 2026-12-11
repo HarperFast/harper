@@ -11,6 +11,11 @@ import { replicateOverWS } from '#src/pro/replication/replicationConnection';
 import '#src/server/serverHelpers/serverUtilities';
 import { server } from '#src/server/Server';
 import { ClientError, ServerError } from '#src/utility/errors/hdbError';
+import {
+	SHARDING_BOOTSTRAP_OPERATION,
+	SHARDING_CERTIFICATE_PRINCIPAL,
+	setShardingBootstrapHandler,
+} from '#src/pro/replication/shardingBootstrapRpc';
 
 const OPERATION_REQUEST = 136;
 const OPERATION_RESPONSE = 137;
@@ -132,6 +137,173 @@ describe('answering an OPERATION_REQUEST', function () {
 		});
 	});
 
+	describe('the requestId', () => {
+		let realOperation, received;
+
+		beforeEach(() => {
+			realOperation = server.operation;
+			received = [];
+			server.operation = (data) => {
+				received.push({ ...data });
+				return Promise.resolve({ message: 'ok' });
+			};
+		});
+
+		afterEach(() => {
+			server.operation = realOperation;
+			setShardingBootstrapHandler(undefined);
+		});
+
+		it('is not in the body the operation receives, and is in the answer', async () => {
+			socket.emit(
+				'message',
+				encode([OPERATION_REQUEST, { operation: 'set_configuration', logging_level: 'warn', requestId: 21 }])
+			);
+			await settled(socket);
+			expect(received).to.deep.equal([{ operation: 'set_configuration', logging_level: 'warn' }]);
+			expect(socket.sent).to.deep.equal([[OPERATION_RESPONSE, { message: 'ok', requestId: 21 }]]);
+		});
+
+		it('is in the error answer of an operation that refuses', async () => {
+			server.operation = (data) => {
+				received.push({ ...data });
+				return Promise.reject(new ClientError('HARPER_CONFIG defines logging', 409));
+			};
+			socket.emit('message', encode([OPERATION_REQUEST, { operation: 'set_configuration', requestId: 22 }]));
+			await settled(socket);
+			expect(received).to.deep.equal([{ operation: 'set_configuration' }]);
+			expect(socket.sent).to.deep.equal([
+				[OPERATION_RESPONSE, { requestId: 22, error: 'ClientError: HARPER_CONFIG defines logging', statusCode: 409 }],
+			]);
+		});
+
+		it('is in the error answer of an operation that throws before it returns a promise', async () => {
+			server.operation = () => {
+				throw new ClientError('not now', 409);
+			};
+			socket.emit('message', encode([OPERATION_REQUEST, { operation: 'set_configuration', requestId: 23 }]));
+			await settled(socket);
+			expect(socket.sent).to.deep.equal([
+				[OPERATION_RESPONSE, { requestId: 23, error: 'ClientError: not now', statusCode: 409 }],
+			]);
+		});
+
+		it('is not in the request the sharding bootstrap handler receives, and is in its answer', async () => {
+			const bootstrapSocket = new FakeSocket();
+			replicateOverWS(
+				bootstrapSocket,
+				{},
+				{ name: 'peer-a', replicates: true, [SHARDING_CERTIFICATE_PRINCIPAL]: 'peer-a' }
+			);
+			const requests = [];
+			setShardingBootstrapHandler(async (request) => {
+				requests.push({ ...request });
+				return { agreed: true };
+			});
+			bootstrapSocket.emit(
+				'message',
+				encode([OPERATION_REQUEST, { operation: SHARDING_BOOTSTRAP_OPERATION, from: 'peer-a', requestId: 24 }])
+			);
+			await settled(bootstrapSocket);
+			bootstrapSocket.close(1000);
+			expect(requests).to.deep.equal([{ operation: SHARDING_BOOTSTRAP_OPERATION, from: 'peer-a' }]);
+			expect(bootstrapSocket.sent).to.deep.equal([[OPERATION_RESPONSE, { agreed: true, requestId: 24 }]]);
+		});
+
+		it('is not left on a result the operation still holds', async () => {
+			const held = { message: 'ok' };
+			const heldWithOwn = { message: 'ok', requestId: 'its own' };
+			for (const [result, requestId] of [
+				[held, 25],
+				[heldWithOwn, 26],
+			]) {
+				server.operation = () => Promise.resolve(result);
+				const before = socket.sent.length;
+				socket.emit('message', encode([OPERATION_REQUEST, { operation: 'describe_all', requestId }]));
+				for (let turn = 0; turn < 50 && socket.sent.length === before; turn++)
+					await new Promise((resolve) => setImmediate(resolve));
+				expect(socket.sent[before]).to.deep.equal([OPERATION_RESPONSE, { message: 'ok', requestId }]);
+			}
+			expect(held).to.deep.equal({ message: 'ok' });
+			expect(heldWithOwn).to.deep.equal({ message: 'ok', requestId: 'its own' });
+		});
+
+		it('is not left on a result that could not be encoded or sent, which is answered once', async () => {
+			const unreadable = {
+				requestId: 'its own',
+				get message() {
+					throw new Error('unreadable result');
+				},
+			};
+			server.operation = () => Promise.resolve(unreadable);
+			socket.emit('message', encode([OPERATION_REQUEST, { operation: 'describe_all', requestId: 27 }]));
+			await settled(socket);
+			expect(socket.sent).to.have.length(1);
+			expect(socket.sent[0][1].requestId).to.equal(27);
+			expect(socket.sent[0][1].error).to.match(/unreadable result/);
+			expect(Object.getOwnPropertyDescriptor(unreadable, 'requestId').value).to.equal('its own');
+
+			const unsent = { message: 'ok' };
+			server.operation = () => Promise.resolve(unsent);
+			const send = socket.send;
+			const attempts = [];
+			socket.send = (data) => {
+				attempts.push(decode(data));
+				throw new Error('socket write failed');
+			};
+			socket.emit('message', encode([OPERATION_REQUEST, { operation: 'describe_all', requestId: 28 }]));
+			for (let turn = 0; turn < 50 && attempts.length < 2; turn++)
+				await new Promise((resolve) => setImmediate(resolve));
+			socket.send = send;
+			expect(attempts[0]).to.deep.equal([OPERATION_RESPONSE, { message: 'ok', requestId: 28 }]);
+			expect(attempts[1][1].requestId).to.equal(28);
+			expect(unsent).to.deep.equal({ message: 'ok' });
+			expect(socket.closes).to.deep.equal([]);
+		});
+
+		it('answers a result that its own encoding froze once, as the success it is', async () => {
+			let frozen = 0;
+			const freezes = Object.assign(Object.create(null), { message: 'ok' });
+			Object.defineProperty(freezes, 'toJSON', {
+				value() {
+					frozen++;
+					Object.freeze(this);
+					return { message: this.message, requestId: this.requestId };
+				},
+			});
+			server.operation = () => Promise.resolve(freezes);
+			socket.emit('message', encode([OPERATION_REQUEST, { operation: 'describe_all', requestId: 29 }]));
+			await settled(socket);
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(frozen).to.equal(1);
+			expect(socket.sent).to.deep.equal([[OPERATION_RESPONSE, { message: 'ok', requestId: 29 }]]);
+		});
+
+		it('still refuses a sharding bootstrap request that names another member, with the requestId', async () => {
+			const bootstrapSocket = new FakeSocket();
+			replicateOverWS(
+				bootstrapSocket,
+				{},
+				{ name: 'peer-a', replicates: true, [SHARDING_CERTIFICATE_PRINCIPAL]: 'peer-a' }
+			);
+			const requests = [];
+			setShardingBootstrapHandler(async (request) => {
+				requests.push(request);
+				return { agreed: true };
+			});
+			bootstrapSocket.emit(
+				'message',
+				encode([OPERATION_REQUEST, { operation: SHARDING_BOOTSTRAP_OPERATION, from: 'peer-b', requestId: 30 }])
+			);
+			await settled(bootstrapSocket);
+			bootstrapSocket.close(1000);
+			expect(requests).to.deep.equal([]);
+			expect(bootstrapSocket.sent).to.have.length(1);
+			expect(bootstrapSocket.sent[0][1].requestId).to.equal(30);
+			expect(bootstrapSocket.sent[0][1].error).to.match(/authenticated node certificate/);
+		});
+	});
+
 	describe('a result the operation still owns', () => {
 		let realOperation;
 
@@ -168,6 +340,7 @@ describe('answering an OPERATION_REQUEST', function () {
 			server.operation = () => Promise.resolve(shared);
 			expect(await answerTo(9)).to.deep.equal({ granted: false, reason: 'not-home', requestId: 9 });
 			expect(await answerTo(10)).to.deep.equal({ granted: false, reason: 'not-home', requestId: 10 });
+			expect(shared).to.deep.equal({ granted: false, reason: 'not-home', requestId: 'stale' });
 			server.operation = () => Promise.resolve(Object.freeze({ recalled: true, requestId: 'stale' }));
 			expect(await answerTo(15)).to.deep.equal({ recalled: true, requestId: 15 });
 		});
@@ -337,6 +510,45 @@ describe("an operation error's status across the connection", function () {
 			}
 		});
 
+		it('resolves with the result alone: the requestId that paired it is not a field of it', async () => {
+			const bodies = [];
+			server.operation = (data) => {
+				bodies.push({ ...data });
+				return Promise.resolve({ message: 'ok' });
+			};
+			const operation = { operation: 'set_configuration', logging_level: 'warn' };
+			const answer = await requester.sendOperation(operation, ANSWER_DEADLINE_MS);
+			expect(answer).to.deep.equal({ message: 'ok' });
+			expect(operation).to.deep.equal({ operation: 'set_configuration', logging_level: 'warn' });
+			expect(bodies).to.deep.equal([{ operation: 'set_configuration', logging_level: 'warn' }]);
+			expect(requesterSocket.sent.at(-1)[1].requestId).to.be.a('number');
+			expect(answererSocket.sent.at(-1)[1].requestId).to.equal(requesterSocket.sent.at(-1)[1].requestId);
+		});
+
+		it('pairs each of several operations in flight with its own answer, a refused one included', async () => {
+			const release = [];
+			server.operation = (data) =>
+				new Promise((resolve, reject) =>
+					release.push(() =>
+						data.refuse ? reject(new ClientError(`refused ${data.tag}`, 409)) : resolve({ tag: data.tag })
+					)
+				);
+			const answers = ['a', 'b', 'c'].map((tag) =>
+				requester.sendOperation({ operation: 'set_configuration', tag, refuse: tag === 'b' }, ANSWER_DEADLINE_MS).then(
+					(result) => result,
+					(error) => error
+				)
+			);
+			for (let turn = 0; turn < 50 && release.length < 3; turn++) await new Promise((resolve) => setImmediate(resolve));
+			expect(release).to.have.length(3);
+			for (const answer of release.reverse()) answer();
+			const [first, refused, third] = await Promise.all(answers);
+			expect(first).to.deep.equal({ tag: 'a' });
+			expect(refused.message).to.equal('ClientError: refused b');
+			expect(refused.statusCode).to.equal(409);
+			expect(third).to.deep.equal({ tag: 'c' });
+		});
+
 		it('contains an error answer that cannot be sent: the request ends at its own deadline', async () => {
 			server.operation = () => Promise.reject(new ClientError('the removal was finalized', 409));
 			answererSocket.send = () => {
@@ -422,6 +634,17 @@ describe("an operation error's status across the connection", function () {
 					'statusCode'
 				);
 			}
+		});
+
+		it('resolves an answer once, without its requestId, and ignores a repeat of it and an answer that is no object', async () => {
+			const answered = session.sendOperation({ operation: 'describe_all' }, ANSWER_DEADLINE_MS);
+			const { requestId } = socket.sent.at(-1)[1];
+			socket.emit('message', encode([OPERATION_RESPONSE, null]));
+			socket.emit('message', encode([OPERATION_RESPONSE, 'not an answer']));
+			socket.emit('message', encode([OPERATION_RESPONSE, { data: { dog: {} }, requestId }]));
+			socket.emit('message', encode([OPERATION_RESPONSE, { data: 'a repeat', requestId }]));
+			expect(await answered).to.deep.equal({ data: { dog: {} } });
+			expect(socket.closes).to.deep.equal([]);
 		});
 
 		it('rejects an error that is not text without reading a class from it, and keeps the connection', async () => {
