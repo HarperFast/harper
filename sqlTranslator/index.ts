@@ -193,6 +193,10 @@ export function processAST(jsonMessage: any, parsedSqlObject: any, callback: any
 				statement,
 				legacy: (legacyStatement, legacyCallback) => {
 					try {
+						if (sqlFunction === convertInsert) {
+							const unsupported = unsupportedInsertForm(parsedSqlObject.ast.statements[0]);
+							if (unsupported) throw new ClientError(unsupported);
+						}
 						assertLegacySqlText(parsedSqlObject.ast.statements[0]);
 					} catch (err) {
 						return legacyCallback(err);
@@ -216,6 +220,15 @@ export function processAST(jsonMessage: any, parsedSqlObject: any, callback: any
 function nullFunction(sql, callback) {
 	logger.info(sql);
 	callback('unknown sql statement');
+}
+
+function unsupportedInsertForm(statement): string | undefined {
+	if (statement.select) return 'INSERT … SELECT is not supported';
+	if (statement.setcolumns) return 'INSERT … SET is not supported';
+	if (statement.default) return 'INSERT … DEFAULT VALUES is not supported';
+	if (!Array.isArray(statement.columns)) return 'INSERT requires an explicit column list';
+	if (!Array.isArray(statement.values)) return 'INSERT requires a VALUES list';
+	if (!statement.values.every(Array.isArray)) return 'INSERT VALUES rows must be parenthesized lists';
 }
 
 function convertInsert({ statement, hdb_user }, callback) {

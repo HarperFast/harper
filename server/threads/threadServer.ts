@@ -16,7 +16,7 @@ export const whenComponentsLoaded: any = new Promise<any>((resolve) => {
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import * as terms from '../../utility/hdbTerms.ts';
-import { server } from '../Server.ts';
+import { server, STOP_ACCEPTING } from '../Server.ts';
 import { createServer as _createSecureSocketServer } from 'node:tls';
 let createSecureSocketServer = _createSecureSocketServer;
 import {
@@ -523,6 +523,8 @@ export function bindsDomainSocketHere(port: string, server: any): boolean {
 	if (server.isPerThreadSocket) httpComponent.markUdsBindFailed(port);
 	return false;
 }
+/** Listeners a shutdown drain stopped, which a bind that had not yet begun must not start. */
+const stoppedListeners = new WeakSet<object>();
 let listening;
 function listenOnPorts() {
 	if (isProcessShuttingDown()) return Promise.resolve([]);
@@ -531,6 +533,7 @@ function listenOnPorts() {
 	listening = [];
 	for (let port in SERVERS) {
 		const server = SERVERS[port];
+		if (stoppedListeners.has(server)) continue;
 
 		// If server is unix domain socket
 		// A worker dedicated to an isolated application binds only its own per-thread mirrors: not the shared
@@ -819,7 +822,7 @@ async function listenOnPortsBun() {
 	for (let port in SERVERS) {
 		const server = SERVERS[port];
 		// Skip Bun servers (they're already listening) and config objects
-		if (server?.stop || bunServeConfigs[port]) continue;
+		if (server?.stop || bunServeConfigs[port] || stoppedListeners.has(server)) continue;
 		if (server?.listen) {
 			if (port.includes?.('/')) {
 				if (bindsDomainSocketHere(port, server)) rawListeners.push(listenOnDomainSocket(port, server));
@@ -892,6 +895,7 @@ if (
  */
 function onSocket(listener?: any, options?: any) {
 	let socketServer: any;
+	const created: any[] = [];
 	const { threadType } = options;
 	for (const port of [options.securePort, options.port]) {
 		if (!port) continue;
@@ -935,6 +939,7 @@ function onSocket(listener?: any, options?: any) {
 			listener
 		);
 		socketServer = secureSocketServer;
+		created.push(secureSocketServer);
 		secureSocketServer.appliedCiphers = effectiveCiphers ?? null;
 		secureSocketServer.verifiesClientCerts = Boolean(options.mtls);
 		secureSocketServer.mtlsRequired = Boolean(options.mtls?.required);
@@ -975,6 +980,7 @@ function onSocket(listener?: any, options?: any) {
 
 			udsServer.isPerThreadSocket = true;
 			udsServer.rawSocketListener = true;
+			created.push(udsServer);
 			if (threadType) claimListener(udsPath, threadType);
 			SERVERS[udsPath] = udsServer;
 			httpComponent.registerUdsCleanupPaths(udsPath, yamlPath);
@@ -992,6 +998,18 @@ function onSocket(listener?: any, options?: any) {
 		socketServer.dedicatedListener = true;
 		socketServer.rawSocketListener = true;
 		SERVERS[options.port] = socketServer;
+		created.push(socketServer);
 	}
+	if (socketServer)
+		socketServer[STOP_ACCEPTING] = () => {
+			for (const server of created) {
+				stoppedListeners.add(server);
+				try {
+					server.close();
+				} catch (error) {
+					harperLogger.trace('Could not stop a socket listener accepting', error);
+				}
+			}
+		};
 	return socketServer;
 }

@@ -43,6 +43,7 @@ const fs = require('fs-extra');
 const { isMainThread } = require('worker_threads');
 const { materializePerPidRoot, removePerPidRoot, ENV_DIR_PATH, PID_DIR_PATH } = require('./perPidRoot.js');
 const { installPerFileDatabaseTeardown, assertNativeCoreTree } = require('./perFileDatabaseTeardown.js');
+const { releaseRestoreChildSlot } = require('./restoreChildGuard.js');
 
 /**
  * Fail a mocha run that dies mid-flight instead of letting it look like a pass.
@@ -64,6 +65,7 @@ const resultsPath = process.env.HARPER_UNIT_RESULTS;
 let pendingResults;
 let activeRuns = 0;
 let resultFiles;
+const leakedRestoreChildren = [];
 delete process.env.HARPER_UNIT_RESULTS;
 
 function registerRootRemoval() {
@@ -81,6 +83,15 @@ module.exports.mochaHooks = () => {
 			const root = this.test.parent;
 			observedTotal = root.total();
 			installPerFileDatabaseTeardown(root);
+		},
+		async afterEach() {
+			this.timeout(0);
+			const released = await releaseRestoreChildSlot();
+			if (!released) return;
+			const test = this.currentTest;
+			if (test?.err) test.err.message += ` (${released})`;
+			// a passing test cannot be failed from here without skipping the rest; the run fails instead
+			else leakedRestoreChildren.push(`${test?.fullTitle()}: ${released}`);
 		},
 	};
 };
@@ -109,6 +120,11 @@ module.exports.mochaGlobalTeardown = function () {
 					assertNativeCoreTree();
 				} catch (error) {
 					fs.writeSync(2, `${error.stack ?? error}\n`);
+					if (failures && typeof failures === 'object') failures.failureCount++;
+					else failures = (failures || 0) + 1;
+				}
+				for (const leak of leakedRestoreChildren.splice(0)) {
+					fs.writeSync(2, `A test passed but left a restore child running: ${leak}\n`);
 					if (failures && typeof failures === 'object') failures.failureCount++;
 					else failures = (failures || 0) + 1;
 				}

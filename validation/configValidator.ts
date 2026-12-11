@@ -20,6 +20,15 @@ import { parseMaxSize } from '../utility/logging/logRotation.ts';
 import * as validator from './validationWrapper.ts';
 import { MAX_RECORD_CACHE_SIZE, MIN_RECORD_CACHE_SIZE } from '../utility/rocksMemoryConfig.ts';
 
+/** A duration (`'30s'`, `'6h'`, or a number of seconds) within `bounds`, in ms. */
+function restorePullDuration(bounds: { min: number; max: number }) {
+	const check = (value: unknown, helpers: any) => {
+		const ms = hdbUtils.parseDurationMs(value);
+		return Number.isFinite(ms) && ms >= bounds.min && ms <= bounds.max ? value : helpers.error('any.invalid');
+	};
+	return Joi.alternatives([number.custom(check), string.custom(check)]).optional();
+}
+
 const DEFAULT_LOG_FOLDER = 'log';
 const DEFAULT_COMPONENTS_FOLDER = 'components';
 const INVALID_SIZE_UNIT_MSG = 'Invalid logging.rotation.maxSize unit. Available units are G, M or K';
@@ -414,6 +423,7 @@ export function configValidator(configJson, skipFsValidation = false) {
 		searchMaxResults: number.min(1).optional(),
 		generatedTools: boolean.optional().prefs({ convert: false }),
 		stateless: boolean.optional().prefs({ convert: false }),
+		urlElicitation: string.valid('auto', 'error', 'result').optional(),
 		instructions: string.max(MAX_INSTRUCTIONS_LENGTH).optional(),
 		serverCard: Joi.object()
 			.custom((value, helpers: any) => {
@@ -725,6 +735,13 @@ export function configValidator(configJson, skipFsValidation = false) {
 				),
 			]).optional(),
 			noReadAhead: boolean.optional(),
+			restorePull: Joi.object({
+				allowPrivateNetworks: boolean.strict().optional(),
+				timeout: restorePullDuration(hdbTerms.RESTORE_PULL_TIMEOUTS.timeout),
+				idleTimeout: restorePullDuration(hdbTerms.RESTORE_PULL_TIMEOUTS.idleTimeout),
+			})
+				.unknown(false)
+				.optional(),
 			path: storagePathConstraints,
 			prefetchWrites: boolean.optional(),
 			maxFreeSpaceToLoad: number.optional(),

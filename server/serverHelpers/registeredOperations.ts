@@ -30,7 +30,7 @@ import { Readable } from 'node:stream';
 import * as terms from '../../utility/hdbTerms.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
-import { ServerError } from '../../utility/errors/hdbError.ts';
+import { ClientError, ServerError } from '../../utility/errors/hdbError.ts';
 import PermissionResponseObject from '../../security/data_objects/PermissionResponseObject.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import {
@@ -222,6 +222,18 @@ export function getRemoteOperationFunction(
 	return (body: any) => executeMainThreadOperation(name, body, bypassAuth);
 }
 
+/**
+ * A forwarding operation function for an operation that, for this request, must run on the main thread
+ * though this thread has it too (a pull restore, whose job worker main spawns with its credentials).
+ */
+export function forwardToMainThread(name: string, bypassAuth = false): (body: any) => Promise<any> {
+	return (body: any) => {
+		if (!spawnedByMain)
+			throw new ServerError(`Operation '${name}' runs on the main thread, which this thread cannot reach`, 503);
+		return executeMainThreadOperation(name, body, bypassAuth);
+	};
+}
+
 function attachListeners() {
 	if (listenersAttached) return;
 	listenersAttached = true;
@@ -257,15 +269,20 @@ function attachListeners() {
 attachListeners();
 
 // `code` and `retryable` tell a caller whether resubmitting is safe (the agent's saved-but-not-run
-// prompt is not), so they survive the hop along with the status.
+// prompt is not), so they survive the hop along with the status. Errors render by class name, which is
+// public, so a client error is rebuilt as one, under the name it was thrown with.
 function toForwardedError(error: {
 	message: string;
 	statusCode?: number;
 	code?: string;
 	retryable?: boolean;
+	errorName?: string;
+	clientError?: boolean;
 	permissionReport?: PermissionResponseObject;
 }) {
-	const forwarded: any = new ServerError(error.message, error.statusCode || 500);
+	const forwarded: any = error.clientError
+		? new (forwardedErrorClass(error.errorName))(error.message, error.statusCode || 400)
+		: new ServerError(error.message, error.statusCode || 500);
 	if (error.code !== undefined) forwarded.code = error.code;
 	if (error.retryable !== undefined) forwarded.retryable = error.retryable;
 	// Structured clone left a plain object; a rebuilt instance is what the next hop's sender recognizes.
@@ -273,6 +290,18 @@ function toForwardedError(error: {
 		forwarded.http_resp_msg = Object.assign(new PermissionResponseObject(), error.permissionReport);
 	}
 	return forwarded;
+}
+
+const forwardedErrorClasses = new Map<string, typeof ClientError>();
+
+function forwardedErrorClass(name: string | undefined): typeof ClientError {
+	if (!name || name === 'ClientError' || !/^[A-Za-z_$][\w$]*$/.test(name)) return ClientError;
+	let errorClass = forwardedErrorClasses.get(name);
+	if (!errorClass) {
+		errorClass = { [name]: class extends ClientError {} }[name];
+		forwardedErrorClasses.set(name, errorClass);
+	}
+	return errorClass;
 }
 
 function withoutNonForwardableFields(body: any) {
@@ -523,6 +552,10 @@ export async function operationExecuteRequestHandler(event: {
 			code: typeof error?.code === 'string' ? error.code : undefined,
 			retryable: typeof error?.retryable === 'boolean' ? error.retryable : undefined,
 		};
+		if (error instanceof ClientError) {
+			wireError.clientError = true;
+			wireError.errorName = error.constructor.name;
+		}
 		// Only a permission report: serverErrorHandler appends `code`/`retryable` to a scalar body but
 		// sends an object body as is, so any other object body must keep forwarding as a scalar message.
 		if (responseMessage instanceof PermissionResponseObject) wireError.permissionReport = responseMessage;

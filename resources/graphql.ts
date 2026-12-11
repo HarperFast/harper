@@ -455,6 +455,9 @@ async function processGraphQLSchema(
 							property.assignUpdatedTime = true;
 						} else if (directiveName === 'expiresAt') {
 							property.expiresAt = true;
+							logger.warn?.(
+								`@expiresAt is deprecated, at ${describeLocation(directive.loc)} in ${filePath}: set a record's expiry with context.expiresAt or the write's expiresAt option, or give the table an expiration. Until then the field still sets the record's expiry; it is indexed only with @indexed.`
+							);
 						} else if (directiveName === 'enumerable') {
 							property.enumerable = true;
 						} else if (directiveName === 'hidden') {

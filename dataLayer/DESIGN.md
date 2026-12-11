@@ -2,7 +2,7 @@
 
 Backup and restore, version gating, system-table bootstrap, storage migration and the legacy SQL executor.
 
-**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
+**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -130,7 +130,10 @@ restored generation is usable.
   → prove, so a native abort on untrusted data costs only the child. It takes the instance slot and the
   target's `<key>.child.lock`, waits for `authorize`, and exits untouched if its receipt names another
   attempt. It sends `destroying` and waits for the marker before its purge, so the marker exists
-  exactly when destruction may have begun.
+  exactly when destruction may have begun. A child whose IPC channel is open never exits on its own,
+  and its exit can stall in native teardown (RocksDB retrying a close that failed), so the runner
+  kills one that has not exited `EXIT_AFTER_OUTCOME_MS` after it reported; the run still settles from
+  `exit`, so a retry never meets the child's locks.
 - **Receipts (`<key>.intent`).** Written under the lock before anything destructive; `committed`, with
   the evidence, before the marker clears; deleted last, only by its `operation_id`. Clearing the marker
   is the publication boundary: before it a failure leaves the target blocked and rerunnable; after it
@@ -267,6 +270,27 @@ database directory and next to each blob root), and installed by rename (harper#
   reclaim marker named for its owner. Whoever finds a lock abandoned removes all its parts or none, by
   whether a receipt names the engine area; the main thread does so when the holding thread exits.
 
+### Pulled archives: Harper writes a source's credentials to no durable record (`dataLayer/restorePull.ts`)
+
+A `restore_backup_archive` `source` (harper#2639) is fetched by the job, so the request that carries its
+credentials is queued; `system.hdb_job` persists a job's whole request and replicates it. What the
+archive itself carries (manifest, entry names) is recorded as an upload's is, unscrubbed: a store
+that echoes its bearer into the archive it serves gets it recorded (docs: backups/operations.md).
+
+- **The durable request is built, not filtered.** `restoreBackupFromSource` copies `DURABLE_FIELDS`
+  and the adapter's `persisted()` form (`archive_source`, descriptions only) into the job; a field
+  added to a source cannot reach the row by omission. Clients cannot send `archive_source`.
+- **The credential reaches one worker's spawn data, on main.** `executeJob` passes it to
+  `startJobWorker`, which registers a workerData provider for that one options object and marks the
+  worker `replaceable: false`; `startCopy` reuses options and gets none. So a pull asked of a worker
+  thread is forwarded to main (`chooseOperation`). Job workers run with `autoRestart: false`, so a job
+  that loses its worker is never re-run: `settleAbandonedJob` ends it as an `ERROR`. A copy that did run
+  would fail closed in `stagePulledArchive`, never restoring the latest managed backup or re-fetching.
+- **Every adapter fetches through `httpsGet`,** the S3 SDK included (a structural `requestHandler`), so
+  the address policy, deadline and `AcquisitionScope` teardown have one owner. A failure is rebuilt by
+  `sourceFailure` from the description and a status or fixed code: a store's or SDK's message can echo
+  a signed URL.
+
 ## RocksDB managed backups: blob snapshots (`dataLayer/blobBackup.ts`)
 
 `immutable_source` takes no management lock and writes nothing in the repository
@@ -295,7 +319,16 @@ engine's backup misses them; every backup operation handles them alongside (`exc
 snapshot is copied, so `<backupDir>/manifests/<backupId>.json`, recording the blob policy, is written
 atomically only after both phases are durable; a failed snapshot rolls the engine backup back. A
 backup with no manifest is incomplete: `list_backups` hides it and `verify_backup`/`restore_backup`
-reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. Engine/blob
+reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. An
+engine-only backup or archive still records the source's `blob_root_count`, since its records address
+those roots by index and nothing else in it says how many there were. The count is the layout the
+producer reads from configuration (`engineOnlyRootCount`), not the highest `storageIndex` in the data:
+a source whose `storage.blobPaths` was shortened can record a short count. A managed restore of it then
+fails its proof naming the index after replacing the database; an archive restore fails before its
+swap. An open handle's resolved roots would raise the count only for `get_backup`, whose archives
+already prove before swapping. Admission refuses a higher count
+than the target's before anything is replaced (`assertBlobSnapshotRestorable`, `admitManifest`, and
+`verifyStagedSwap` again at apply). A recorded 0 is read as unknown: backups made before this say it. Engine/blob
 point-in-time skew remains best-effort: blob writes are not frozen.
 
 **Archive manifest (`dataLayer/backupArchiveManifest.ts`).** `harper-backup.json` is every
@@ -317,12 +350,15 @@ a completion manifest's optional `producer` block.
 ## Legacy SQL pre-fetch narrows only by top-level AND conjuncts (`dataLayer/SQLSearch.ts`)
 
 The legacy executor loads each WHERE column into one row pool and lets its in-memory engine evaluate the
-WHERE over it. `_conditionsToFetchAttributeValues` may narrow a column's fetch only by a leaf of the top-level AND
+WHERE over it. `assertNoJavaScript` rejects any `sqlAst.JavaScript` node in the statement with a 400
+`ClientError` before `_conditionsToFetchAttributeValues` can cast `node.right.value` into a `LogicValue`
+or empty-table early returns skip compilation, and `isRefusal` preserves `ClientError` across every
+stage wrapper. `_conditionsToFetchAttributeValues` may narrow a column's fetch only by a leaf of the top-level AND
 chain, which every result row must satisfy; a predicate under `NOT` or inside another expression must
 see every row (`NOT (c = 'alpha')` returned nothing, #1397 §D). Any `OR` or self-join disables
 narrowing, since the maps are keyed by physical table. Under the default `auto` engine only queries
-`sqlEngine` v2 rejects fall back here. Enforced by `unitTests/dataLayer/SQLSearch.test.js` and
-`integrationTests/database/sql-not-predicate.test.ts`.
+`sqlEngine` v2 rejects fall back here. Enforced by `unitTests/dataLayer/SQLSearch.test.js`,
+`unitTests/sqlEngine/unsupportedConstructs.test.js` and `integrationTests/database/sql-not-predicate.test.ts`.
 
 ## SQL preserves sharding recovery refusals (`dataLayer/SQLSearch.ts`)
 

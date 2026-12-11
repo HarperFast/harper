@@ -6,7 +6,7 @@ sidebar_label: 'Tool Metadata'
 
 # MCP tool payload sourcing
 
-Harper's MCP server publishes tools via the Model Context Protocol (rev 2025-06-18, Streamable HTTP transport). This page is a reference for what fields appear on each generated tool descriptor and where the data comes from. For authoring guidance, see the [Writing quality MCP and OpenAPI descriptions](/learn/developers/mcp-and-openapi-metadata) how-to.
+Harper's MCP server publishes tools via the Model Context Protocol (rev 2025-11-25, Streamable HTTP transport). This page is a reference for what fields appear on each generated tool descriptor and where the data comes from. For authoring guidance, see the [Writing quality MCP and OpenAPI descriptions](/learn/developers/mcp-and-openapi-metadata) how-to.
 
 ## Tool descriptor fields
 
@@ -16,7 +16,7 @@ Per the MCP spec, every tool descriptor returned from `tools/list` carries:
 | -------------- | -------- | ------------------------------------------------------------------------------------------------ |
 | `name`         | yes      | Machine identifier used by `tools/call`                                                          |
 | `description`  | yes      | LLM-facing prose explaining what the tool does and when to pick it over siblings                 |
-| `inputSchema`  | yes      | JSON Schema for the arguments the tool accepts                                                   |
+| `inputSchema`  | yes      | JSON Schema for the arguments the tool accepts (2020-12 unless it declares `$schema`)            |
 | `outputSchema` | no       | JSON Schema for the data the tool returns (added in spec rev 2025-06-18)                         |
 | `annotations`  | no       | Hints for clients: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`, `title` |
 

@@ -726,6 +726,51 @@ describe('Test serverUtilities.js module ', () => {
 			});
 		});
 
+		it('rebuilds a client error under its class name and status, so a refusal is not a server fault', async function () {
+			const operationName = 'test_forwarded_client_error';
+			const { BackupInProgressError } = require('#src/dataLayer/rocksdbBackup');
+			const { ClientError } = require('#src/utility/errors/hdbError');
+			registeredOperations.setLocalOperationDispatch({
+				chooseOperation() {
+					return () => {};
+				},
+				async processLocalTransaction() {
+					throw new BackupInProgressError('Another restore is extracting an archive');
+				},
+			});
+			await registeredOperations.operationExecuteRequestHandler({
+				message: { requestId: 33, body: { operation: operationName }, originator: 1 },
+			});
+			const responseError = sentMessages[0].message.error;
+			registeredOperations.operationRegisteredHandler({ message: { name: operationName, originator: REMOTE_THREAD } });
+			const pending = registeredOperations.getRemoteOperationFunction(operationName)({ operation: operationName });
+			await manageThreads.broadcast(
+				{
+					type: ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE,
+					message: { requestId: sentMessages[1].message.requestId, originator: REMOTE_THREAD, error: responseError },
+				},
+				true
+			);
+			let first;
+			await assert.rejects(pending, (error) => {
+				assert.ok(error instanceof ClientError);
+				assert.strictEqual(error.constructor.name, 'BackupInProgressError');
+				assert.strictEqual(error.statusCode, 409);
+				assert.strictEqual(error.message, 'Another restore is extracting an archive');
+				first = error;
+				return true;
+			});
+			const again = registeredOperations.getRemoteOperationFunction(operationName)({ operation: operationName });
+			await manageThreads.broadcast(
+				{
+					type: ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE,
+					message: { requestId: sentMessages[2].message.requestId, originator: REMOTE_THREAD, error: responseError },
+				},
+				true
+			);
+			await assert.rejects(again, (error) => error.constructor === first.constructor);
+		});
+
 		let forwardedCount = 0;
 		async function forwardedError(body) {
 			sentMessages.length = 0;
@@ -914,6 +959,32 @@ describe('Test serverUtilities.js module ', () => {
 				test_sibling_announced_op: { forwards: false, grantable: false },
 				test_main_unknown_op: { forwards: false, grantable: false },
 			});
+		});
+
+		it('sends a pull restore to the main thread, and keeps an upload, or an upload with a source, where it arrived', async function () {
+			const worker = new Worker(join(__dirname, 'fixtures', 'pullRoutingWorker.cjs'), {
+				workerData: { mainThreadOperations: [] },
+			});
+			try {
+				const result = await new Promise((resolve, reject) => {
+					setTimeout(() => reject(new Error('the worker did not answer')), 30_000).unref();
+					worker.on('error', reject);
+					worker.on('message', resolve);
+				});
+				assert.strictEqual(result.sameFunction, false);
+				assert.strictEqual(result.sent.length, 1);
+				assert.strictEqual(result.sent[0].threadId, 0);
+				assert.strictEqual(result.sent[0].operation, 'restore_backup_archive');
+				assert.strictEqual(result.sent[0].source.type, 'url', 'the source crosses in the in-memory message');
+				assert.strictEqual(
+					result.both.statusCode,
+					400,
+					'a payload and a source together are refused where they arrive'
+				);
+				assert.match(result.both.message, /not both/);
+			} finally {
+				await worker.terminate();
+			}
 		});
 
 		it('ignores announcements in a worker the main thread did not spawn', async function () {

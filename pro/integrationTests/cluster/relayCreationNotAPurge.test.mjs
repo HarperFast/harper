@@ -37,6 +37,17 @@ const FORCED_COPY = 'forcing a bounded base-copy resync';
 const SEED_ROWS = Array.from({ length: 10 }, (_, i) => `a-${i}`);
 const RELAY_RESTARTS = 3;
 
+async function readResumeCursor(node, peer, signal) {
+	const query = new URLSearchParams({ table: TABLE, peer: peer.hostname });
+	const response = await fetch(`${node.httpURL}/ResumeCursor?${query}`, {
+		headers: {
+			Authorization: 'Basic ' + Buffer.from(`${node.admin.username}:${node.admin.password}`).toString('base64'),
+		},
+		signal,
+	});
+	return response.ok ? response.json() : { status: response.status, body: await response.text() };
+}
+
 function chain(ctx, auditRetention, env) {
 	const nodes = {};
 	let beforeSeed = 0;
@@ -45,8 +56,17 @@ function chain(ctx, auditRetention, env) {
 	const options = (node) => ({
 		config: {
 			analytics: { aggregatePeriod: -1 },
-			logging: { colors: false, stdStreams: false, console: true, level: 'debug', ...auditRetention },
+			// A suite's retention applies to the relay alone: an origin that purges its own log can force the
+			// relay into a copy, and the copy can append to the relay's own log
+			logging: {
+				colors: false,
+				stdStreams: false,
+				console: true,
+				level: 'debug',
+				...(auditRetention && (node.relay ? auditRetention : { auditRetention: '3d' })),
+			},
 			replication: { port: node.hostname + ':9933', securePort: null, databases: ['data'] },
+			resumeCursorFixture: { package: join(TEST_DIR, 'fixture-resume-cursor') },
 		},
 		env,
 	});
@@ -63,7 +83,7 @@ function chain(ctx, auditRetention, env) {
 	}
 
 	async function create(name) {
-		const node = await start({ hostname: await getNextAvailableLoopbackAddress() });
+		const node = await start({ hostname: await getNextAvailableLoopbackAddress(), relay: name === 'B' });
 		nodes[name] = node;
 		await sendOperation(node, { operation: 'create_table', database: 'data', table: TABLE, primary_key: 'id' });
 		return node;
@@ -131,8 +151,35 @@ function chain(ctx, auditRetention, env) {
 		return { cursorForA, startForB };
 	}
 
+	// A copy's rows are readable before the receiver stores the route's full coverage and clears its copy cursor.
+	// Stopping either end sooner leaves it unsettled, so a later connection can copy again and write the receiver's log
+	async function cursorStored(node, source, minSeqId, relayed) {
+		let last;
+		await waitForCondition(
+			async (signal) => {
+				last = await readResumeCursor(node, source, signal);
+				const own = last.nodes?.[source.hostname];
+				return (
+					last.seqId >= minSeqId &&
+					!last.copyCursor &&
+					(!relayed || last.nodes?.[relayed.hostname]?.originLogKey > 0) &&
+					own?.partialHistory !== true &&
+					own?.fullCoverage === true
+				);
+			},
+			{
+				timeoutMs: 120_000,
+				description: () =>
+					`${node.hostname} to store a resume cursor for ${source.hostname} at or past ${minSeqId}: ${JSON.stringify(last)}`,
+			}
+		);
+	}
+
+	const followerCursorStored = (minSeqId) => cursorStored(nodes.C, nodes.B, minSeqId, nodes.A);
+
 	async function restartFollower(id) {
 		const { B, C } = nodes;
+		await followerCursorStored(beforeRelay);
 		await stop(C);
 		await start(C);
 		await upsert(B, id);
@@ -151,6 +198,7 @@ function chain(ctx, auditRetention, env) {
 
 	async function restartRelay(id) {
 		const { B, C } = nodes;
+		await followerCursorStored(beforeRelay);
 		await stop(B);
 		await start(B);
 		await upsert(B, id);
@@ -170,6 +218,7 @@ function chain(ctx, auditRetention, env) {
 		const B = await create('B');
 		await addNode(B, A);
 		await arrive(B, ...SEED_ROWS);
+		await cursorStored(B, A, beforeSeed);
 		await stop(A);
 		const C = await create('C');
 		if (joinFollower) {
@@ -189,6 +238,7 @@ function chain(ctx, auditRetention, env) {
 		arrive,
 		forcedCopies,
 		lastDataSubscriptionCursors,
+		followerCursorStored,
 		restartFollower,
 		restartRelay,
 		build,
@@ -226,9 +276,13 @@ suite('a relayed log the relay purged after the follower held it', { timeout: 60
 
 suite('a relayed log the relay purged before the follower received all of it', { timeout: 600_000 }, (ctx) => {
 	const FLOOR_INTERVAL_MS = 2000;
-	const { nodes, start, stop, upsert, arrive, forcedCopies, build } = chain(ctx, RETENTION, {
-		HARPER_TEST_ORIGIN_FLOOR_INTERVAL_MS: String(FLOOR_INTERVAL_MS),
-	});
+	const { nodes, getBeforeRelay, start, stop, upsert, arrive, forcedCopies, followerCursorStored, build } = chain(
+		ctx,
+		RETENTION,
+		{
+			HARPER_TEST_ORIGIN_FLOOR_INTERVAL_MS: String(FLOOR_INTERVAL_MS),
+		}
+	);
 
 	before(build);
 	after(() => stopAndTeardownNodes(Object.values(nodes)));
@@ -238,6 +292,7 @@ suite('a relayed log the relay purged before the follower received all of it', {
 		// Wait for B to certify an origin floor so C's resume cursor for B advances past B's own last write;
 		// when C reconnects, only the purge of B's log for A can force the copy.
 		await delay(5 * FLOOR_INTERVAL_MS);
+		await followerCursorStored(getBeforeRelay());
 		await stop(C);
 		await start(A);
 		await upsert(A, 'missed');
@@ -273,6 +328,7 @@ suite(
 			arrive,
 			forcedCopies,
 			lastDataSubscriptionCursors,
+			followerCursorStored,
 			build,
 		} = chain(ctx, { auditRetention: 600_000 });
 
@@ -297,6 +353,7 @@ suite(
 			const trackedFrom = Date.parse(trackedMatch[1]);
 			ok(beforeRelay < trackedFrom, `beforeRelay ${beforeRelay} predates B's trackedFrom ${trackedFrom}`);
 
+			await followerCursorStored(trackedFrom);
 			await stop(C);
 			await start(C);
 			await upsert(B, 'after-pretracking-copy');

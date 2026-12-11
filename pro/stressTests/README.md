@@ -26,7 +26,7 @@ via `RATE_LEVELS`, `RATE_PLATEAU`, `DUR_P95`, `STRESS_SUB_THREADS`, and friends.
 ## Layout
 
 ```
-run-stress.mjs                # runner: globs components/*.stress.mjs, serial, --component=<name>
+run-stress.mjs                # runner: components/*.stress.mjs, serial, --component=<name>, any cwd
 components/*.stress.mjs       # one node:test suite per component
 k6/*.stress.js                # k6 scripts (v5 multi-RPS profile)
 jmeter/acl-connect.stress.jmx # v5-faithful publisher + subscriber plan, -J parameterized
@@ -55,7 +55,7 @@ acl-connect leg runs the v5-faithful JMeter plan (1 publisher + 20000 subscriber
 
 ## CI
 
-[`.github/workflows/component-stress-tests.yaml`](../.github/workflows/component-stress-tests.yaml)
+[`.github/workflows/pro-component-stress-tests.yaml`](../../.github/workflows/pro-component-stress-tests.yaml)
 runs **weekly on Sunday** at 08:00 UTC and on `workflow_dispatch`. Matrix per component, same
 App-token checkout as the smoke workflow. `timeout-minutes: 60`. The acl-connect leg dials the
 v5-default 20000 subscribers down to a runner-safe ceiling via env (see the workflow); local

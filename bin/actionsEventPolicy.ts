@@ -298,8 +298,7 @@ interface ActionsPolicySetup {
 	workflow: string;
 	/** What the checkout has at the workflow path, or the starter setup is about to write there. */
 	checkoutWorkflow?: string;
-	/** The starter setup writes for these arguments, the only workflow it creates a policy for. */
-	starterWorkflow: string;
+	starterWorkflows: string[];
 	/** The policy lowers GitHub's default protection for the file, so creating it takes a yes. */
 	consent?: boolean;
 	interactive: boolean;
@@ -327,7 +326,7 @@ function verifiedEvents(
 		};
 	}
 	if (checkoutWorkflow === undefined) return { reason: `Setup created none: it did not read ${workflow} here.` };
-	if (normalized(checkoutWorkflow) !== normalized(setup.starterWorkflow)) {
+	if (!setup.starterWorkflows.some((starter) => normalized(starter) === normalized(checkoutWorkflow))) {
 		return {
 			reason:
 				`Setup creates one only for the starter workflow it writes, since the policy lets every job in ${workflow} ` +
@@ -364,12 +363,12 @@ function verifiedEvents(
  */
 export async function prepareActionsPolicy(
 	setup: ActionsPolicySetup
-): Promise<{ planned?: PlannedPolicy; pending: boolean; afterCommit?: boolean }> {
+): Promise<{ planned?: PlannedPolicy; pending: boolean; afterCommit?: boolean; visibilityUnknown?: boolean }> {
 	const { repository, workflow } = setup;
 	if (repository.private === true) return { pending: false };
 	if (repository.private !== false) {
 		printFallback(repository, workflow, '');
-		return { pending: false };
+		return { pending: false, visibilityUnknown: true };
 	}
 	if (setup.consent === false) {
 		printFallback(repository, workflow, 'Setup did not create one (actions_policy=false).');

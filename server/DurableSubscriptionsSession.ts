@@ -16,6 +16,9 @@ import { RequestTarget } from '../resources/RequestTarget.ts';
 import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
+import { routeByIdPattern } from '../resources/transactionBroadcast.ts';
+import { isTableSubscribe } from '../resources/Table.ts';
+import { Resource, RESOLVED_SUBSCRIBER } from '../resources/Resource.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
 import { exportIdMapping, getNodeNameForId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
@@ -408,7 +411,9 @@ function topicLevelFilter(matchingPath: string[], mustMatchLength: boolean) {
 				return false;
 			}
 		}
-		if (mustMatchLength && updatePath.length !== matchingPath.length) return false;
+		// accepts exactly the ids IdPatternGroup.collect matches
+		if (mustMatchLength ? updatePath.length !== matchingPath.length : updatePath.length < matchingPath.length)
+			return false;
 		for (let i = 0; i < matchingPath.length; i++) {
 			if (matchingPath[i] !== '+' && matchingPath[i] !== updatePath[i]) return false;
 		}
@@ -599,6 +604,8 @@ class SubscriptionsSession {
 	releaseSends?: () => void;
 	/** While a send waits on the socket or on acknowledgements, the session's ready deliveries wait here. */
 	parked: Delivery[] | null = null;
+	/** Per topic, this connection's last publish that has not settled. */
+	publishing: Map<string, Promise<any>> | undefined;
 	constructor(sessionId, user) {
 		this.sessionId = sessionId;
 		this.user = user;
@@ -643,6 +650,7 @@ class SubscriptionsSession {
 		let url = entry.relativeURL;
 		let isCollection;
 		let onlyChildren;
+		let idPattern: string | undefined;
 		let hashIndex: number;
 		if (url.indexOf('+') > -1 || (hashIndex = url.indexOf('#')) > -1) {
 			const path = url.slice(1); // remove leading slash
@@ -674,7 +682,10 @@ class SubscriptionsSession {
 					matchingPath.length--;
 					mustMatchLength = false;
 				}
-				if (needsFilter) filter = topicLevelFilter(matchingPath, mustMatchLength);
+				if (needsFilter) {
+					idPattern = path;
+					filter = topicLevelFilter(matchingPath, mustMatchLength);
+				}
 				const firstWildcard = matchingPath.indexOf('+');
 				url = '/' + (firstWildcard > -1 ? matchingPath.slice(0, firstWildcard) : matchingPath).concat('').join('/');
 			}
@@ -701,8 +712,21 @@ class SubscriptionsSession {
 		context.topic = topic;
 		context.retainHandling = retainHandling;
 		context.isCollection = request.isCollection;
+		// the subscribe the default static subscribe runs for this request; only its first, as an override's own call to
+		// a table's static subscribe runs another
+		let subscribeMethod: unknown;
+		if (idPattern !== undefined)
+			context[RESOLVED_SUBSCRIBER] = (resolved: any, target: unknown, method: unknown) => {
+				// another dispatch on this context, such as one an allowRead makes, has another target or class
+				if (target !== request || resolved?.constructor !== ((request.isCollection && resource.Collection) || resource))
+					return;
+				context[RESOLVED_SUBSCRIBER] = undefined;
+				subscribeMethod = method;
+			};
 		const subscription = await transaction(context, async () => {
 			const subscription = await resource.subscribe(request, context);
+			// only where it was set: a new key on the context, which the subscription keeps, costs every subscription
+			if (idPattern !== undefined) context[RESOLVED_SUBSCRIBER] = undefined;
 			if (!subscription) {
 				return; // if no subscription, nothing to return
 			}
@@ -712,6 +736,14 @@ class SubscriptionsSession {
 				subscription.end?.();
 				return;
 			}
+			// an override can narrow, filter or rewrite what it hands on, which the pattern would bypass, so only a
+			// subscription the dispatch got from a table's own subscribe() moves
+			if (
+				subscribeMethod !== undefined &&
+				resource.subscribe === Resource.subscribe &&
+				isTableSubscribe(subscribeMethod)
+			)
+				routeByIdPattern(subscription, idPattern);
 			subscription.topic = topic;
 			subscription.qos = subscriptionRequest.qos;
 			// The session reads an event only in sendUpdate, and its one write there (topic, for the acknowledgement)
@@ -1052,9 +1084,24 @@ class SubscriptionsSession {
 			return true;
 		}
 	}
+	/** One connection's publishes to a topic commit, and so are delivered, in the order received [MQTT-4.6.0-5]. */
 	async publish(message, data) {
-		// each publish gets it own context so that each publish gets it own transaction
-		return publishMessage(message, data, this.createContext());
+		const topic = message.topic;
+		const context = this.createContext();
+		const previous = this.publishing?.get(topic);
+		const published = previous
+			? this.publishQueued(previous, message, data, context)
+			: publishMessage(message, data, context);
+		(this.publishing ??= new Map()).set(topic, published);
+		try {
+			return await published;
+		} finally {
+			if (this.publishing.get(topic) === published) this.publishing.delete(topic);
+		}
+	}
+	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
+		const publishNext = () => publishMessage(message, data, context);
+		return previous.then(publishNext, publishNext);
 	}
 	createContext(): any {
 		const context: any = {
@@ -1537,6 +1584,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	receiptsReclaimedAt?: number;
 	/** Set while the final save waits for inbound publishes; `sealed` follows once it is taken. */
 	sealing = false;
+	fencedTopics: Set<string> | undefined;
+	/** Packet ids of inbound QoS 2 publishes still waiting behind another publish to their topic. */
+	unstarted: Set<number> | undefined;
 	savesStarted = 0;
 	saveWaiters: { needed: number; resolve: () => void; reject: (error: Error) => void }[] = [];
 	constructor(sessionId, user, record?) {
@@ -1970,6 +2020,42 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (this.terminated) return Promise.reject(this.endedError());
 		return super.receiveExactlyOnce(messageId, publish);
 	}
+	/**
+	 * A QoS 2 publish still waiting its turn when the session ends is not started: another thread may already have
+	 * resumed the session, where the client's retransmission publishes it. The rest of its topic's queue is refused
+	 * with it, so nothing commits ahead of the retransmission.
+	 */
+	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
+		const exactlyOnce = message.qos === 2;
+		if (exactlyOnce) (this.unstarted ??= new Set()).add(message.messageId);
+		let readRecord = exactlyOnce;
+		const publishNext = () => {
+			// A session resumed on another thread while this socket stayed open is found only by reading its record.
+			// A save in flight does that, so only an idle session reads it here.
+			if (readRecord && !this.saving && !this.hasEnded()) {
+				readRecord = false;
+				return this.endIfClaimed().then(publishNext, publishNext);
+			}
+			if (exactlyOnce) this.unstarted.delete(message.messageId);
+			if (this.hasEnded()) {
+				if (exactlyOnce) (this.fencedTopics ??= new Set()).add(message.topic);
+				if (this.fencedTopics?.has(message.topic)) throw this.endedError();
+			}
+			return publishMessage(message, data, context);
+		};
+		return previous.then(publishNext, publishNext);
+	}
+	async endIfClaimed() {
+		let stored;
+		try {
+			stored = await getDurableSession().get(this.sessionId);
+		} catch (error) {
+			// the publish goes ahead unverified, as it would with a save in flight
+			warn(`Could not read MQTT session ${this.sessionId} before a queued publish`, error);
+			return;
+		}
+		if (stored ? stored.incarnation !== this.incarnation : !this.mayCreate) this.supersede();
+	}
 	/** Settles once a save that read the session after this call has landed: later saves are not waited for. */
 	saveExchanges(): Promise<void> {
 		// an ended session's last save has been taken, so nothing it would acknowledge can be kept
@@ -1984,9 +2070,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	seal(save: boolean) {
 		if (this.sealing || this.sealed) return;
 		const publishing = [];
-		for (const exchange of this.awaitingRelease?.values() ?? []) {
+		for (const [messageId, exchange] of this.awaitingRelease ?? []) {
 			// bounded within the takeover deadline: one that misses it is saved as not published, so a retransmission publishes
-			if (!exchange.published && !exchange.release)
+			if (!exchange.published && !exchange.release && !this.unstarted?.has(messageId))
 				publishing.push(Promise.race([exchange.reply.catch(() => {}), sealWait()]));
 		}
 		if (publishing.length === 0) {
@@ -2495,7 +2581,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	}
 }
 
-class SessionEndedError extends ClientError {
+export class SessionEndedError extends ClientError {
 	constructor(sessionId: string) {
 		super(`MQTT session ${sessionId} has ended`, 409);
 		this.name = 'SessionEndedError';

@@ -19,9 +19,10 @@ export interface AuditEntry {
 	tool: string;
 	user: string;
 	args: object;
-	status: 'ok' | 'isError' | 'rate_limited' | 'quota_exceeded' | 'protocol_error';
+	status: 'ok' | 'isError' | 'rate_limited' | 'quota_exceeded' | 'protocol_error' | 'url_elicitation_required';
 	durationMs: number;
 	errorMessage?: string;
+	elicitations?: Array<{ elicitationId: string; url: string }>;
 }
 
 // Both secret tools carry all three fields, not just the ones each declares: MCP forwards arguments
@@ -36,6 +37,9 @@ const REDACTION_FIELDS_BY_TOOL = new Map<string, ReadonlySet<string>>([
 	['update_ssh_key', new Set(['key'])],
 	// a condition's value can be personal data, as the operations log also assumes
 	['invalidate', new Set(['conditions'])],
+	// a pull source carries a signed URL or SAS in fields the credential pattern does not match
+	['restore_backup_archive', new Set(['source'])],
+	['restore_backup', new Set(['source'])],
 ]);
 const REDACTION_PLACEHOLDER = '[redacted]';
 const MAX_REDACTION_DEPTH = 10;

@@ -129,6 +129,93 @@ describe('sqlEngine router', () => {
 			}
 		);
 	});
+
+	describe('auto fallback that throws (#1965)', () => {
+		let unhandled;
+		const onUnhandled = (reason) => unhandled.push(reason);
+		beforeEach(() => {
+			process.env.HARPER_SQL_ENGINE = 'auto';
+			unhandled = [];
+			process.on('unhandledRejection', onUnhandled);
+		});
+		afterEach(() => {
+			process.off('unhandledRejection', onUnhandled);
+		});
+
+		function routeWith(legacy) {
+			const calls = [];
+			let timer;
+			const answered = Promise.race([
+				new Promise((resolve) => {
+					router.route(
+						{ variant: 'select', jsonMessage: { hdb_user: {} }, statement: { fake: 'ast' }, legacy },
+						(err, data) => {
+							calls.push({ err, data });
+							resolve();
+						}
+					);
+				}),
+				new Promise((_, reject) => {
+					timer = setTimeout(() => reject(new Error('route() never answered')), 5_000);
+				}),
+			]).finally(() => clearTimeout(timer));
+			return { calls, answered };
+		}
+
+		async function settle() {
+			await new Promise((resolve) => setImmediate(resolve));
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+
+		it('answers with the error the fallback threw before calling back', async () => {
+			const thrown = new TypeError('translator bug');
+			const { calls, answered } = routeWith(() => {
+				throw thrown;
+			});
+			await answered;
+			await settle();
+			assert.strictEqual(calls.length, 1);
+			assert.strictEqual(calls[0].err, thrown);
+			assert.strictEqual(unhandled.length, 0);
+		});
+
+		for (const thrown of [undefined, null, '', 0, false]) {
+			it(`answers with an error when the fallback throws ${JSON.stringify(thrown)}`, async () => {
+				const { calls, answered } = routeWith(() => {
+					throw thrown;
+				});
+				await answered;
+				await settle();
+				assert.strictEqual(calls.length, 1);
+				assert.ok(calls[0].err instanceof Error);
+			});
+		}
+
+		it('answers once when the fallback queues its callback and then throws', async () => {
+			const thrown = new Error('thrown after queueing');
+			const { calls, answered } = routeWith((statement, callback) => {
+				setImmediate(() => callback(null, 'late'));
+				throw thrown;
+			});
+			await answered;
+			await settle();
+			assert.strictEqual(calls.length, 1);
+			assert.strictEqual(calls[0].err, thrown);
+		});
+
+		it('keeps the first answer when the fallback throws after calling back', async () => {
+			const { calls, answered } = routeWith((statement, callback) => {
+				callback(null, 'first');
+				throw new Error('after answering');
+			});
+			await answered;
+			await settle();
+			assert.strictEqual(calls.length, 1);
+			assert.strictEqual(calls[0].err, null);
+			assert.strictEqual(calls[0].data, 'first');
+			assert.strictEqual(unhandled.length, 0);
+		});
+	});
 });
 
 describe('sqlEngine config: harper config integration', () => {

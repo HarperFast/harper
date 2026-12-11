@@ -74,6 +74,16 @@ describe('mcp/audit', () => {
 			assert.deepStrictEqual(redactArgsForTool(input, 'search_by_conditions'), input);
 		});
 
+		it('redacts the whole pull source for the restore tools', () => {
+			const input = {
+				database: 'data',
+				source: { type: 'azure', url: 'https://acct.blob.core.windows.net/c/a.tar?sig=SECRET', sas: 'sv=x&sig=SECRET' },
+			};
+			for (const tool of ['restore_backup_archive', 'restore_backup']) {
+				assert.deepStrictEqual(redactArgsForTool(input, tool), { database: 'data', source: '[redacted]' });
+			}
+		});
+
 		it('handles tool names that collide with object prototype properties', () => {
 			const input = { key: 'auditable-identifier' };
 			assert.deepStrictEqual(redactArgsForTool(input, 'valueOf'), input);

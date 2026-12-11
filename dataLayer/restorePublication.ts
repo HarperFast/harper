@@ -322,7 +322,7 @@ async function resolveRestoreSource(
 	} catch (error) {
 		throw restoreSourceHint(error, request.sourceDatabase, request.requestedBackupId);
 	}
-	await assertBlobSnapshotRestorable(request.backupDir, selected.backupId, request.blobRoots);
+	await assertBlobSnapshotRestorable(request.backupDir, selected.backupId, request.blobRoots, selected.manifest);
 	return selected;
 }
 
