@@ -531,6 +531,8 @@ function startReplacementWithRetry(worker: any, onExhausted: (error: unknown) =>
  * Terminate a worker whose event loop has stopped turning over; its exit takes the crash restart. See
  * server/threads/DESIGN.md. Returns whether the recycle started.
  */
+// Recycled workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
+const stuckRecycledWorkers = new Set<any>();
 function recycleWorker(worker: any, reason: string): boolean {
 	if (!canRecycleWorker(worker)) return false;
 	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
@@ -538,6 +540,7 @@ function recycleWorker(worker: any, reason: string): boolean {
 	// Replaced by the crash restart once it exits, never beside it: a thread blocked in native code keeps its
 	// listener, its ports and any storage locks.
 	const notExited = setTimeout(() => {
+		stuckRecycledWorkers.add(worker);
 		harperLogger
 			.status({ problem: 'threads.recycle-stuck' })
 			.error(
@@ -547,7 +550,8 @@ function recycleWorker(worker: any, reason: string): boolean {
 	}, threadTerminationTimeout).unref();
 	worker.once('exit', () => {
 		clearTimeout(notExited);
-		harperLogger.status({ resolves: 'threads.recycle-stuck' });
+		if (stuckRecycledWorkers.delete(worker) && stuckRecycledWorkers.size === 0)
+			harperLogger.status({ resolves: 'threads.recycle-stuck' });
 	});
 	worker.recycled = true;
 	try {
@@ -1738,8 +1742,12 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		const deferred = () => {
 			try {
 				restart();
-			} catch {
-				startReplacementWithRetry(worker, worker.replacementExhausted ?? (() => {}), 1);
+			} catch (error) {
+				harperLogger.error(`Could not start a held replacement for worker thread ${worker.exitedThreadId}`, error);
+				setTimeout(
+					() => startReplacementWithRetry(worker, worker.replacementExhausted ?? (() => {}), 1),
+					threadTerminationTimeout
+				).unref();
 			}
 		};
 		if (!deferStartBehindCertification(options, deferred)) restart();
