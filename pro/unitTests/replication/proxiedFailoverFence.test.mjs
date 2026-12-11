@@ -266,7 +266,7 @@ describe('handing relayed proxies on', () => {
 		const subscription = relayedVia(owner, 'a');
 		const entry = relayEntry();
 		const order = [];
-		const placed = passRelayedOnward([subscription], {
+		const { placed } = passRelayedOnward([subscription], {
 			relayFor: () => entry,
 			place: (node, db, relayNode) => order.push(['place', node.name, relayNode.name, proxiedSubscriptions.size]),
 			retireWithoutRelay: true,
@@ -283,6 +283,39 @@ describe('handing relayed proxies on', () => {
 			entry.nodes.map((node) => node.name),
 			['next', 'a']
 		);
+	});
+	it('leaves the new relay’s list unchanged when placing throws, so a later hand-off does not skip the origin', () => {
+		const owner = recordingWorker();
+		const subscription = relayedVia(owner, 'a');
+		const shared = relayEntry();
+		const { placed, kept } = passRelayedOnward([subscription], {
+			relayFor: () => shared,
+			place: () => {
+				throw new Error('dispatch failed');
+			},
+			retireWithoutRelay: true,
+			liveWorkers: [owner],
+		});
+		assert.strictEqual(placed, 0);
+		assert.deepStrictEqual(kept, [subscription], 'returned for a retry');
+		assert.deepStrictEqual(
+			shared.nodes.map((node) => node.name),
+			['next']
+		);
+		// The disconnect path's skip (already on the relay) must not now treat it as moved and retire it.
+		const skipAsDisconnectDoes = ({ node }) => shared.nodes.some((existing) => existing.name === node.name);
+		assert.strictEqual(skipAsDisconnectDoes(subscription), false);
+		assert.strictEqual(proxiedSubscriptions.size, 1);
+	});
+	it('returns a record with no relay for a retry when its relay may come back', () => {
+		const subscription = relayedVia(undefined, 'a');
+		const { kept } = passRelayedOnward([subscription], {
+			relayFor: () => undefined,
+			place: () => {},
+			retireWithoutRelay: false,
+			liveWorkers: [],
+		});
+		assert.deepStrictEqual(kept, [subscription]);
 	});
 	it('keeps the old record when placing throws', () => {
 		const owner = recordingWorker();
