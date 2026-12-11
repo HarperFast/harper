@@ -275,13 +275,16 @@ async function readFailedClosedApplications(): Promise<Map<string, Error> | unde
 	}
 }
 
+// Logged once, but marked again whenever the mark is gone: main's own record of the same refusal on a root reload
+// replaces it.
 export function reportIsolatedRefusal(name: string, refusal: string) {
-	if (refusedIsolated.has(name)) return;
+	const logged = refusedIsolated.has(name);
+	if (logged && statusForComponent(name).get()?.loadFailedOnWorker) return;
 	refusedIsolated.add(name);
 	const error = new Error(
 		`Application '${name}' is isolated but gets no dedicated worker: ${refusal}; it is not loaded anywhere`
 	);
-	harperLogger.error(error.message);
+	if (!logged) harperLogger.error(error.message);
 	reportDedicatedWorker(name, () => componentLifecycle.workerFailed(name, error, `Component '${name}' failed to load`));
 }
 

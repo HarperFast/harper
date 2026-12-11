@@ -157,8 +157,9 @@ function recordLoadFailure(
 	failures.set(componentStatusName, statusForComponent(componentStatusName).get()!.lastChecked);
 }
 
-// A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so an
-// application's load clears a failure only when no other application's load recorded it.
+// A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so this
+// clears a failure only when no other application's load recorded it. The colliding application's own end-of-load
+// status write still clears it, until the loader writes only the statuses it owns (#5388).
 function markApplicationLoaded(application: string | undefined, statusName: string): void {
 	for (const [owner, failures] of loaderFailures) if (owner !== application && failures.has(statusName)) return;
 	componentLifecycle.completed(statusName);

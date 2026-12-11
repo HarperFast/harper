@@ -104,7 +104,14 @@ describe('availability with drainOnLoadFailure', () => {
 
 		beforeEach(() => setThreadCount(2));
 		afterEach(() => {
-			for (const name of ['iso-start-fails', 'iso-refused', 'iso-recovers', 'iso-refused-live', 'iso-replaced'])
+			for (const name of [
+				'iso-start-fails',
+				'iso-refused',
+				'iso-recovers',
+				'iso-refused-live',
+				'iso-refused-twice',
+				'iso-replaced',
+			])
 				router().resetIsolatedApplicationForTests(name);
 		});
 
@@ -153,6 +160,14 @@ describe('availability with drainOnLoadFailure', () => {
 			const result = await freshAvailability();
 			assert.strictEqual(result?.status, 'Unavailable');
 			assert.match(result.message, /iso-refused-live/);
+		});
+
+		it('marks a refusal again after main records the same refusal as its own failure', async () => {
+			router().reportIsolatedRefusal('iso-refused-twice', 'its live release is refused');
+			lifecycle.failed('iso-refused-twice', new Error('root reload refused the release'));
+			assert.strictEqual((await freshAvailability())?.status, 'Available', 'fixture guard: main-only failure');
+			router().reportIsolatedRefusal('iso-refused-twice', 'its live release is refused');
+			assert.strictEqual((await freshAvailability())?.status, 'Unavailable');
 		});
 
 		it("main's own later failure on the key does not keep the worker mark", async () => {
@@ -378,7 +393,11 @@ describe('availability with drainOnLoadFailure', () => {
 			await waitFor(() => collections > 0, { timeout: 5000, message: 'the refresh must start collecting' });
 			heldCollection = undefined;
 			status.resetLoadFailuresCache();
-			assert.strictEqual((await availability())?.status, 'Available');
+			const fresh = await Promise.race([
+				availability(),
+				delay(2000).then(() => assert.fail('a read after the reset joined the held collection')),
+			]);
+			assert.strictEqual(fresh?.status, 'Available');
 
 			held.resolve({
 				statuses: new Map([['app.jsResource@worker-1', entry('error', { loadFailed: true })]]),
