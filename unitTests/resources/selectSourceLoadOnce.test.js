@@ -224,16 +224,16 @@ describe('a query loads each entry from its source at most once', function () {
 			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
 		});
 
-		// rows found by index arrive as keys, and the local read loads a resident record before the transform
-		// checks it: two loads per record, serving the second answer, as get() does
-		it('an index condition completes after the two loads get makes', async function () {
+		// rows found by index arrive as keys, so the local read loads them from the resident node before the
+		// transform checks them; get() checks that answer again
+		it('an index condition loads once, where get loads twice', async function () {
 			await seed();
 			const byIndex = { conditions: [{ attribute: 'name', value: 'stub' }] };
 			assert.deepStrictEqual(
 				byId(await collect(Table, byIndex)).map(({ id, name }) => `${id}:${name}`),
-				['a:load-2', 'b:load-2']
+				['a:load-1', 'b:load-1']
 			);
-			assert.deepStrictEqual(Object.fromEntries(loads), { a: 2, b: 2 });
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
 			await seed();
 			assert.strictEqual((await Table.get('a')).name, 'load-2');
 			assert.deepStrictEqual(Object.fromEntries(loads), { a: 2 });
