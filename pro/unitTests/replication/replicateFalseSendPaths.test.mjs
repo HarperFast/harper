@@ -751,6 +751,45 @@ describe('replicate: false on the receive path (harper-pro#883)', function () {
 		}
 	});
 
+	it('announces no gap for a record the receiver never stores, even when its blob is gone at the source (harper#2134)', async () => {
+		const local = tables.ReplicateFalseLocal;
+		await local.put({ id: 'skipped-donor', payload: BLOB_PAYLOAD });
+		const donorRow = local.primaryStore.getEntry('skipped-donor');
+		const announcedBlobs = [];
+		const encodedRecord = Buffer.from(
+			encodeCopyRecordValue(local.primaryStore, donorRow.value, (blob) => announcedBlobs.push(blob))
+		);
+		const fileId = getFileId(announcedBlobs[0]);
+		assert.ok(fileId, 'premise: the record carries a file-backed blob');
+		const gaps = [];
+		const stop = onBlobGapAnnounced((gap) => {
+			if (gap.id === 'skipped-row') gaps.push(gap);
+		});
+		try {
+			socket = new FakeSocket();
+			replicateOverWS(socket, {}, { replicates: true });
+			socket.emit('message', encode([NODE_NAME, 'peer-a', 'data', [], buildLocalCapabilities(90_000, false, true)]));
+			await settle(socket, 1);
+			socket.emit('message', encode([NODE_NAME_TO_ID_MAP, { 'peer-a': 0 }, ['peer-a']]));
+			socket.emit('message', structureFrame(local, 42));
+			socket.emit(
+				'message',
+				encode([BLOB_CHUNK, { fileId, finished: true, error: 'gone at source', errorCode: 'ENOENT' }, Buffer.alloc(0)])
+			);
+			// replicate: false here, so the record is dropped before it is applied
+			socket.emit(
+				'message',
+				oldSenderFrame(local, 42, { id: 'skipped-row' }, { encodedRecord, extendedType: HAS_BLOBS })
+			);
+			for (let turn = 0; turn < 60; turn++) await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.ok(!(await local.get('skipped-row')), 'premise: the record is not stored');
+			assert.deepEqual(gaps, [], 'no gap is announced for a record that was never stored');
+			assert.deepEqual(socket.closes, []);
+		} finally {
+			stop();
+		}
+	});
+
 	it("drops a pre-fix sender's row for a table this node declares replicate: false, and applies the replicated one", async () => {
 		const local = tables.ReplicateFalseLocal;
 		const shared = tables.ReplicateFalseShared;
