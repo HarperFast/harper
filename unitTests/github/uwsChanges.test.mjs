@@ -40,9 +40,9 @@ describe('uws-changes.sh', function () {
 		git('commit', '-qm', 'change');
 	}
 	// `published` at a commit: npm prints the version and that gitHead; `platform-only`: the same, but the
-	// facade lacks the version; `unpublished`: the package lacks the version; `absent`: E404, no such
-	// package; `broken`: another registry error.
-	function registry(state, gitHead = '') {
+	// facade lacks the version; `mixed`: published, but the facade names `facadeGitHead`; `unpublished`: the
+	// package lacks the version; `absent`: E404, no such package; `broken`: another registry error.
+	function registry(state, gitHead = '', facadeGitHead = gitHead) {
 		const bin = join(dir, 'bin');
 		mkdirSync(bin, { recursive: true });
 		const npm = join(bin, 'npm');
@@ -52,6 +52,9 @@ describe('uws-changes.sh', function () {
 case "${state} $*" in
 	platform-only*@harperfast/uws@*) ;;
 	platform-only*gitHead) echo '${gitHead}' ;;
+	mixed*@harperfast/uws@*gitHead) echo '${facadeGitHead}' ;;
+	mixed*gitHead) echo '${gitHead}' ;;
+	mixed*) echo '"0.1.0"' ;;
 	platform-only*) echo '"0.1.0"' ;;
 	published*gitHead) echo '${gitHead}' ;;
 	published*) echo '"0.1.0"' ;;
@@ -63,8 +66,8 @@ esac
 		);
 		chmodSync(npm, 0o755);
 	}
-	function run(event, state = 'published', gitHead = git('rev-parse', 'HEAD^1').trim()) {
-		registry(state, gitHead);
+	function run(event, state = 'published', gitHead = git('rev-parse', 'HEAD^1').trim(), facadeGitHead = gitHead) {
+		registry(state, gitHead, facadeGitHead);
 		const output = join(dir, 'output');
 		writeFileSync(output, '');
 		const result = spawnSync('bash', [SCRIPT, event], {
@@ -165,6 +168,15 @@ esac
 		const result = run('pull_request', 'published', git('rev-parse', 'HEAD').trim());
 		assert.strictEqual(result.status, 0, result.stderr);
 		assert.strictEqual(result.build, 'true');
+	});
+
+	it('refuses a version whose packages name different commits, even with the same files', () => {
+		pullRequest({ 'native/uws/src/index.ts': 'changed\n' });
+		const head = git('rev-parse', 'HEAD').trim();
+		const twin = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'twin').trim();
+		const result = run('pull_request', 'mixed', twin, head);
+		assert.strictEqual(result.status, 1, result.stdout + result.stderr);
+		assert.match(result.stdout + result.stderr, /built from .* and from /);
 	});
 
 	it('refuses a published version that names no commit', () => {
