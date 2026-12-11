@@ -130,7 +130,7 @@ export async function acquireExtractionLock(stagingId: string, areas: string[]):
 function refusal(error: any): Error {
 	if (error?.code !== 'EEXIST') return error;
 	return new ClientError(
-		'Another archive is being uploaded for a restore on this instance; retry once its upload finishes',
+		'Another archive is being extracted for a restore on this instance; retry once it is extracted',
 		409
 	);
 }

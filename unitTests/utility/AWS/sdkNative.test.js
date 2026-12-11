@@ -45,6 +45,22 @@ describe('native optional S3 SDK loading', () => {
 		`);
 	});
 
+	it('admits an s3 source without loading the SDK, which only the job uses', () => {
+		const s3Url = pathToFileURL(require.resolve('#src/dataLayer/archiveSources/s3')).href;
+		runProbe(`
+			const { s3Source } = await import(${JSON.stringify(s3Url)});
+			s3Source.parse({
+				type: 's3',
+				bucket: 'backups',
+				key: 'data.tar.gz',
+				region: 'us-east-1',
+				credentials: { access_key_id: 'k', secret_access_key: 's' },
+			});
+			const loaded = Object.keys(require.cache).filter((path) => path.includes('client-s3'));
+			assert.deepStrictEqual(loaded, []);
+		`);
+	});
+
 	it('constructs an S3 client with the requested credentials and region', () => {
 		const connectorUrl = pathToFileURL(require.resolve('#src/utility/AWS/AWSConnector')).href;
 		runProbe(`

@@ -20,21 +20,48 @@ const DEFERRED_PACKAGES = [
 	'harper:dataLayer/archiveExtractionLock',
 	'harper:dataLayer/archiveStaging',
 	'harper:dataLayer/restoreArchive',
+	// and a pull's, loaded by the request that carries a source
+	'harper:dataLayer/restorePull',
+	'harper:dataLayer/archiveSources/index',
+	'harper:dataLayer/archiveSources/url',
+	'harper:dataLayer/archiveSources/s3',
+	'harper:dataLayer/archiveSources/azure',
+	'harper:dataLayer/archiveSources/feed',
+	'harper:dataLayer/archiveSources/scope',
+	'harper:utility/httpsGet',
+	'@aws-sdk/client-s3',
 ];
+
+function loadedAtStartup(...extra) {
+	const result = spawnSync(process.execPath, [path.join(__dirname, 'startupDependencies-fixture.cjs'), ...extra], {
+		encoding: 'utf8',
+		timeout: 110000,
+	});
+	assert.strictEqual(result.status, 0, result.stderr);
+	return JSON.parse(result.stdout.slice(result.stdout.lastIndexOf('[')));
+}
 
 describe('startup dependencies', function () {
 	this.timeout(120000);
 
 	it('do not include packages that are loaded on first use', function () {
-		const result = spawnSync(process.execPath, [path.join(__dirname, 'startupDependencies-fixture.cjs')], {
-			encoding: 'utf8',
-			timeout: 110000,
-		});
-		assert.strictEqual(result.status, 0, result.stderr);
-		const loaded = JSON.parse(result.stdout.slice(result.stdout.lastIndexOf('[')));
+		const loaded = loadedAtStartup();
 		assert.deepStrictEqual(
 			DEFERRED_PACKAGES.filter((name) => loaded.includes(name)),
 			[]
 		);
+	});
+
+	it('would report a pull module loaded eagerly', function () {
+		// .ts sources load as ES modules, which require.cache does not list: the detection is compiled-only
+		if (require.resolve('#src/dataLayer/restorePull').endsWith('.ts')) this.skip();
+		const loaded = loadedAtStartup('#src/dataLayer/restorePull');
+		for (const name of [
+			'harper:dataLayer/restorePull',
+			'harper:dataLayer/archiveSources/index',
+			'harper:dataLayer/archiveSources/feed',
+			'harper:utility/httpsGet',
+		])
+			assert.ok(loaded.includes(name), `${name} is not detected`);
 	});
 });
