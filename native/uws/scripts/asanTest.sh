@@ -28,4 +28,4 @@ for test in test/*.test.mts; do
 	[ "$test" = test/memory.test.mts ] || tests+=("$test")
 done
 LD_PRELOAD=$(gcc -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0 \
-	node --conditions=uws-checkout --test --test-concurrency=1 "${tests[@]}"
+	node --conditions=uws-checkout --test --test-concurrency=1 --test-timeout=120000 "${tests[@]}"

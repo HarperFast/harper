@@ -308,7 +308,11 @@ describe('closing a connection inside its own callback', () => {
 			if (send) {
 				ws.onopen = () => ws.send('x');
 			}
-			await new Promise((resolve) => (ws.onclose = resolve));
+			// Node 22's client reports a close during the handshake as an error alone, with no close event.
+			await new Promise((resolve) => {
+				ws.onclose = resolve;
+				ws.onerror = resolve;
+			});
 			await waitFor(() => closed[pattern] === 1);
 			assert.strictEqual(opened[pattern], 1, pattern);
 		}
