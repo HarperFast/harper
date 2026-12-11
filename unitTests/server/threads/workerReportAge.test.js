@@ -8,7 +8,8 @@ const { waitFor } = require('../../waitFor.js');
 const NOW = 1_700_000_000_000;
 const FIXTURE = path.join(__dirname, 'stuckWorker-fixture.cjs');
 
-function startFixtureWorker(mode) {
+// Registered with `started` as soon as it exists, so a fixture that hangs before it is ready is still torn down.
+function startFixtureWorker(mode, started) {
 	return new Promise((resolve, reject) => {
 		startWorker(FIXTURE, {
 			name: 'http',
@@ -17,6 +18,7 @@ function startFixtureWorker(mode) {
 			autoRestart: false,
 			argv: [`--${mode}`],
 			onStarted(worker) {
+				started.push(worker);
 				worker.on('message', (message) => {
 					if (message.type === 'fixture-ready') resolve(worker);
 				});
@@ -25,6 +27,19 @@ function startFixtureWorker(mode) {
 			},
 		});
 	});
+}
+
+async function distinctReports(worker, count) {
+	const stamps = [];
+	await waitFor(
+		() => {
+			const stamp = worker.resources?.updated;
+			if (stamp > 0 && stamp !== stamps.at(-1)) stamps.push(stamp);
+			return stamps.length >= count;
+		},
+		{ timeout: 5_000 }
+	);
+	return stamps;
 }
 
 describe('sinceLastWorkerReport', () => {
@@ -57,19 +72,30 @@ describe('sinceLastWorkerReport', () => {
 		});
 
 		it('stays within a report interval for a worker whose loop turns over, and grows for one that blocked', async () => {
-			const healthy = await startFixtureWorker('acknowledge');
-			started.push(healthy);
-			const blocked = await startFixtureWorker('block');
-			started.push(blocked);
+			const healthy = await startFixtureWorker('acknowledge', started);
+			const blocked = await startFixtureWorker('block', started);
 			assert.ok(blocked.startedAt > 0, 'a started worker carries its start time');
-			await waitFor(() => healthy.resources?.updated > 0, { timeout: 5_000 });
+			const stamps = await distinctReports(healthy, 3);
+			assert.ok(stamps[1] > stamps[0] && stamps[2] > stamps[1], `report stamps did not advance: ${stamps}`);
 			// Two report intervals: the blocked worker never posts, so its silence is its age.
 			await waitFor(() => sinceLastWorkerReport(blocked) >= 2_000, { timeout: 5_000 });
 			assert.ok(
 				sinceLastWorkerReport(healthy) < 2_000,
 				`healthy worker silent for ${sinceLastWorkerReport(healthy)}ms`
 			);
-			assert.ok(sinceLastWorkerReport(blocked) >= 2_000);
+			assert.strictEqual(blocked.resources?.updated, undefined, 'a worker blocked from the start never reported');
+		});
+
+		it('counts from the last report of a worker that reported and then blocked', async () => {
+			const worker = await startFixtureWorker('acknowledge', started);
+			await distinctReports(worker, 2);
+			worker.postMessage({ type: 'fixture-block' });
+			await waitFor(() => sinceLastWorkerReport(worker) >= 2_000, { timeout: 5_000 });
+			const lastReport = worker.resources.updated;
+			assert.ok(lastReport > worker.startedAt, 'silence is measured from its last report, not its start');
+			await new Promise((resolve) => setTimeout(resolve, 1_500));
+			assert.strictEqual(worker.resources.updated, lastReport, 'a blocked worker posts no further report');
+			await waitFor(() => sinceLastWorkerReport(worker) >= 3_500, { timeout: 2_000 });
 		});
 	});
 });
