@@ -1067,11 +1067,14 @@ done
 					certify.if,
 					/vars\.REDHAT_CERTIFY_ENABLED == 'pull-only' \|\| vars\.REDHAT_CERTIFY_ENABLED == 'true'/
 				);
+				// A failing guard skips every later step only while none of them overrides the default success condition.
 				assert.strictEqual(certify.steps[0], guard);
+				assert.strictEqual(guard['continue-on-error'], undefined);
+				assert.strictEqual(guard.if, undefined);
+				assert.strictEqual(step('Install OpenShift preflight').if, undefined);
+				assert.strictEqual(submit.if, undefined);
 				assert.strictEqual(runStep(guard, { ...pull, ...push }).status, 0);
 				const cases = [
-					// Older refs and re-runs still check 'true' and would send the push token, so this job fails on it
-					// rather than skip: the variable has to be switched.
 					[{ REDHAT_CERTIFY_ENABLED: 'true' }, ['REDHAT_CERTIFY_ENABLED']],
 					[{ DOCKERHUB_OPENSHIFT_PULL_USERNAME: '' }, ['DOCKERHUB_OPENSHIFT_PULL_USERNAME']],
 					[{ DOCKERHUB_OPENSHIFT_PULL_TOKEN: '' }, ['DOCKERHUB_OPENSHIFT_PULL_TOKEN']],
