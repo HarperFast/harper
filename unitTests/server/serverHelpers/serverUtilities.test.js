@@ -1706,6 +1706,26 @@ describe('redactForOperationLog', () => {
 		assert.deepStrictEqual(redactForOperationLog(body), body);
 	});
 
+	it('strips source and archive_source for both restore operations, case-insensitively', () => {
+		const signedUrl = { type: 'url', url: 'https://store.example.com/x.tar.gz?X-Amz-Signature=SECRET' };
+		const azureSas = { type: 'azure', account: 'acct', container: 'c', blob: 'b', sas: 'sv=x&sig=SECRET' };
+		for (const operation of ['restore_backup_archive', 'restore_backup']) {
+			const body = {
+				operation,
+				database: 'data',
+				source: signedUrl,
+				archive_source: signedUrl,
+				ARCHIVE_SOURCE: azureSas,
+			};
+			const clean = redactForOperationLog(body);
+			assert.deepStrictEqual(clean, { operation, database: 'data' });
+			assert.ok(!JSON.stringify(clean).includes('SECRET'));
+			assert.strictEqual(body.archive_source, signedUrl, 'redaction must not mutate the request body');
+		}
+		const unrelated = { operation: 'describe_table', database: 'data', archive_source: 'keep' };
+		assert.deepStrictEqual(redactForOperationLog(unrelated), unrelated);
+	});
+
 	it('preserves everything else', () => {
 		const clean = redactForOperationLog({ operation: 'create_schema', schema: 'test', database: 'data' });
 		assert.deepStrictEqual(clean, { operation: 'create_schema', schema: 'test', database: 'data' });
@@ -1802,6 +1822,56 @@ describe('processLocalTransaction call-site redaction (real log file)', function
 			!written.includes('CALL-SITE-REDACTION-PASSWORD'),
 			'a global secret field must not reach the operation log'
 		);
+	});
+
+	it('redacts archive_source in hdb.log even when restore handlers refuse the request with 400', async function () {
+		const urlSecret = 'ARCHIVE-SOURCE-URL-SECRET-OPLOG';
+		const sasSecret = 'ARCHIVE-SOURCE-SAS-SECRET-OPLOG';
+		const s3Secret = 'ARCHIVE-SOURCE-S3-SECRET-OPLOG';
+		const cases = [
+			{
+				operation: 'restore_backup_archive',
+				database: 'archive-source-oplog-marker-1',
+				archive_source: {
+					type: 'url',
+					url: `https://store.example.com/x.tar.gz?X-Amz-Signature=${urlSecret}`,
+					sas: `sv=x&sig=${sasSecret}`,
+				},
+			},
+			{
+				operation: 'restore_backup',
+				database: 'archive-source-oplog-marker-2',
+				archive_source: {
+					type: 's3',
+					bucket: 'backups',
+					key: 'x.tar.gz',
+					credentials: { access_key_id: 'AKID', secret_access_key: s3Secret },
+				},
+			},
+		];
+		const offset = existsSync(logPath) ? readFileSync(logPath, 'utf8').length : 0;
+
+		for (const body of cases) {
+			const handler = freshServerUtilities.getOperationFunction({ operation: body.operation }).operation_function;
+			await assert.rejects(
+				freshServerUtilities.processLocalTransaction({ body }, handler),
+				(error) => error.statusCode === 400 && /'archive_source' is set by the server/.test(error.message)
+			);
+		}
+
+		const written = await waitFor(
+			() => {
+				if (!existsSync(logPath)) return undefined;
+				const tail = readFileSync(logPath, 'utf8').slice(offset);
+				return cases.every((c) => tail.includes(c.database)) ? tail : undefined;
+			},
+			{ message: 'operation log entries for refused archive_source requests were never written' }
+		);
+
+		for (const secret of [urlSecret, sasSecret, s3Secret, 'store.example.com']) {
+			assert.ok(!written.includes(secret), `refused archive_source secret ${secret} must not reach hdb.log`);
+		}
+		assert.ok(!written.includes('archive_source:'), 'archive_source field must be stripped before logging');
 	});
 });
 

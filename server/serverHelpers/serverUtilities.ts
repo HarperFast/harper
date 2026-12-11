@@ -130,9 +130,10 @@ const UNLOGGABLE_FIELDS_BY_OPERATION = new Map<string, ReadonlySet<string>>([
 	['update_ssh_key', new Set(['key'])],
 	// fields mode: the visible operation text, whose sealed leaves would print as ciphertext
 	[terms.OPERATIONS_ENUM.ENCRYPTED_OPERATION, new Set(['op'])],
-	// a pull source: a signed URL, a SAS or keys; restore_backup refuses one, but logs before it does
-	[terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE, new Set(['source'])],
-	[terms.OPERATIONS_ENUM.RESTORE_BACKUP, new Set(['source'])],
+	// a pull source: a signed URL, a SAS or keys; restore_backup refuses source and both refuse
+	// client-supplied archive_source, but logging runs before the handler does
+	[terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE, terms.RESTORE_SOURCE_FIELDS],
+	[terms.OPERATIONS_ENUM.RESTORE_BACKUP, terms.RESTORE_SOURCE_FIELDS],
 ]);
 
 /** Callers gate this on log level: it allocates, and the operations log is often off. */

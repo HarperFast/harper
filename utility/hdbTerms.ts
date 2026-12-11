@@ -1197,6 +1197,9 @@ export const AUTH_AUDIT_STATUS = {
 	FAILURE: 'failure',
 } as const;
 
+/** Restore request fields that may carry pull-source credentials (signed URL, SAS, or store keys) and must be redacted before logging. */
+export const RESTORE_SOURCE_FIELDS: ReadonlySet<string> = new Set(['source', 'archive_source']);
+
 /** Authentication audit types */
 export const AUTH_AUDIT_TYPES = {
 	AUTHENTICATION: 'authentication',
