@@ -39,12 +39,12 @@ function optionsFor(hostname, peerHostname, replicates) {
 	};
 }
 
-async function waitForLog(node, expected) {
-	const deadline = Date.now() + LOG_TIMEOUT_MS;
+async function waitForLog(node, expected, timeoutMs = LOG_TIMEOUT_MS) {
+	const deadline = Date.now() + timeoutMs;
 	let log = '';
 	while (Date.now() < deadline) {
 		log = await readLog(node);
-		if (log.includes(expected)) return log;
+		if (typeof expected === 'string' ? log.includes(expected) : expected.test(log)) return log;
 		await delay(250);
 	}
 	throw new Error(`Timed out waiting for ${JSON.stringify(expected)} in ${node.hostname}'s log:\n${log}`);
@@ -113,6 +113,34 @@ suite('subscription authorization close logging', { timeout: 120_000 }, (ctx) =>
 		await waitForLog(
 			ctx.source,
 			`Config route does not authorize sending ${JSON.stringify(DATABASE)} to declared peer ${JSON.stringify(ctx.subscriberHostname)} (authenticated as ${JSON.stringify(ctx.subscriberHostname)}); closing the subscription`
+		);
+	});
+
+	test('the rejected subscriber reports the rejection as status and names the reason in cluster_status', async () => {
+		const subscriberLog = await waitForLog(
+			ctx.subscriber,
+			new RegExp(
+				`Replication to ${ctx.sourceHostname.replaceAll('.', '\\.')} \\(ws://.*, db: "${DATABASE}"\\) rejected \\d+ times? since .*: code 1008 "${CLOSE_REASON}"; next attempt in 30s`
+			),
+			90_000
+		);
+		assert.ok(subscriberLog.length > 0);
+
+		const status = await sendOperation(ctx.subscriber, { operation: 'get_status' });
+		const key = `replication.connection.${ctx.sourceHostname}/${DATABASE}`;
+		const entry = status.componentStatus.find((component) => component.name === key);
+		assert.ok(entry, `${key} missing from componentStatus: ${JSON.stringify(status.componentStatus)}`);
+		assert.equal(entry.status, 'error');
+
+		const cluster = await sendOperation(ctx.subscriber, { operation: 'cluster_status' });
+		const socket = cluster.connections
+			.find((connection) => connection.name === ctx.sourceHostname)
+			?.database_sockets.find((candidate) => candidate.database === DATABASE);
+		assert.ok(socket, `no socket for ${DATABASE} to ${ctx.sourceHostname}: ${JSON.stringify(cluster.connections)}`);
+		assert.equal(socket.connected, false);
+		assert.deepEqual(
+			{ code: socket.lastConnectionError?.code, reason: socket.lastConnectionError?.reason },
+			{ code: 1008, reason: CLOSE_REASON }
 		);
 	});
 

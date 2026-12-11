@@ -238,6 +238,12 @@ Returns an array of status objects from the cluster, including active WebSocket 
 
 While a database is taking its initial full copy, these timing fields hold the literal string `"Copying"` rather than a timestamp. Anything that parses them as dates needs to handle that value, since a node taking a full copy is exactly the node you are most likely to be watching.
 
+A socket that has failed at least once also carries `lastConnectionError`: the `code` of its last close (a WebSocket close code, or `100001` when the worker thread that owned the link exited), its `time`, and from v5.5.0 the `reason` the peer sent with that close, when it sent one. A later successful connection leaves it in place as the record of the last failure.
+
+#### Rejected connections
+
+A peer can refuse a connection as a matter of policy rather than because of a fault: it has no `hdb_nodes` entry for this node, it does not trust this node's certificate, the name it announces is not the one this node has for it, or one of its routes denies the subscription. A rejection (a close with code 1008 and one of those reasons, or a certificate this node itself refuses) is retried on the usual 500 ms to 30 s schedule for its first 30 seconds, since a peer that has not registered this node yet rejects it the same way while the registration lands. From v5.5.0 a rejection that persists past that is retried on its own schedule, 30 seconds doubling to 10 minutes, and each of those attempts logs the peer's refusal and sets a [`get_status`](../operations-api/operations.md#set_status--get_status--clear_status) entry `replication.connection.<peer>/<database>` at level `error`, with the number of rejected attempts, the peer's reason and the next retry. The entry resolves once the peer serves the subscription again (data arrives, or a session stays open for 60 seconds) or this node is told to stop subscribing, and expires on its own if this node stops retrying. After an operator fixes the cause, the link recovers on its next attempt, so up to 10 minutes later. `lastConnectionError.reason` shows the same reason per socket, and a peer that rejects a certificate now says so (`certificate not accepted (…)`) instead of answering `Unauthorized`.
+
 ### Stuck Copies
 
 <VersionBadge version="v5.3.6" />

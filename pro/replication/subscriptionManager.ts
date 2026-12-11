@@ -65,6 +65,7 @@ import {
 	formatFireClassification,
 	type ConnectionTruth,
 	type FireMechanism,
+	AUTH_RETRY_MAX_MS,
 } from './replicationConnection.ts';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { createBackoff, type Backoff } from './backoff.ts';
@@ -99,6 +100,7 @@ type ConnectedWorkerStatus = {
 	// Timestamp (ms) of the most recent transition to connected:false, used by the reconcile to
 	// distinguish a connection that is briefly retrying from one that is wedged. Cleared on connect.
 	disconnectedAt?: number;
+	lastClose?: { code: number; reason?: string; at: number; rejected?: boolean };
 	// Timestamp (ms) the entry was created. A never-connected entry (connected still undefined) never
 	// receives a disconnectedAt — disconnectedFromNode only stamps that on a connected->false transition
 	// — so the wedge reconcile uses disconnectedAt ?? createdAt as its "down since" clock. This lets a
@@ -681,6 +683,15 @@ export function findStaleNodeUrls(
 // (shouldReplicateFromNode), so a connection intentionally unsubscribed because this node should NOT
 // subscribe (replication off, or a sendsTo/subscription targeting another database) is not flagged
 // and re-driven forever. See harper-pro#233 / #289.
+// Its retry is armed on the rejection schedule, so a re-drive would only warn; the bound still catches a lost retry.
+export function inRejectionWait(
+	entry: { lastClose?: { at: number; rejected?: boolean } },
+	now: number,
+	thresholdMs: number
+): boolean {
+	const close = entry.lastClose;
+	return close !== undefined && close.rejected === true && now - close.at < AUTH_RETRY_MAX_MS + thresholdMs;
+}
 export function findWedgedNodeUrls(
 	connectionMap: Map<string, DBReplicationStatusMap>,
 	replicationPool: any[],
@@ -704,6 +715,7 @@ export function findWedgedNodeUrls(
 				replicationPool.includes(entry.worker) &&
 				downSince != null &&
 				now - downSince >= thresholdMs &&
+				!inRejectionWait(entry, now, thresholdMs) &&
 				isDesired(entry.nodes?.[0], database)
 			) {
 				wedgedNodeUrls.add(url);
@@ -1594,6 +1606,8 @@ export async function startOnMainThread(options) {
 					existingEntry.unsubscribed = false;
 					existingEntry.disconnectedAt = undefined;
 					existingEntry.createdAt = Date.now();
+					if (existingEntry.lastClose?.rejected)
+						existingEntry.lastClose = { ...existingEntry.lastClose, rejected: false };
 				}
 			} else if (shouldSubscribe) {
 				worker = placeSubscription(databaseName, replicationPool);
@@ -1710,6 +1724,13 @@ export async function startOnMainThread(options) {
 			// from one that is briefly mid-retry; don't reset it on repeated disconnect notifications.
 			if (existingWorkerEntry.connected !== false) existingWorkerEntry.disconnectedAt = Date.now();
 			existingWorkerEntry.connected = false;
+			if (typeof connection.closeCode === 'number')
+				existingWorkerEntry.lastClose = {
+					code: connection.closeCode,
+					reason: connection.closeReason,
+					at: Date.now(),
+					rejected: connection.rejected === true,
+				};
 			if (connection.finished) {
 				return;
 			} // intentionally closed connection
@@ -1791,6 +1812,8 @@ export async function startOnMainThread(options) {
 			return;
 		}
 		mainWorkerEntry.connected = true;
+		if (mainWorkerEntry.lastClose?.rejected)
+			mainWorkerEntry.lastClose = { ...mainWorkerEntry.lastClose, rejected: false };
 		if (connectReportAdvancesGeneration(mainWorkerEntry, connection))
 			advanceConnectGeneration(mainWorkerEntry, Date.now(), RECEIVE_STALL_THRESHOLD_MS);
 		subscribeSetupScheduler.noteConnected(connection.url, connection.database);
@@ -2119,6 +2142,7 @@ export async function startOnMainThread(options) {
 					if (entry.connected === true) continue;
 					const downSince = entry.disconnectedAt ?? entry.createdAt;
 					if (downSince == null || reconcileNow - downSince < WEDGE_RECONCILE_THRESHOLD_MS) continue;
+					if (inRejectionWait(entry, reconcileNow, WEDGE_RECONCILE_THRESHOLD_MS)) continue;
 					if (!shouldReplicateFromNode(entry.nodes?.[0] as any, databaseName)) continue;
 					// Restart the disconnect clock so this entry is not re-driven on every reconcile
 					// tick until it either connects or exceeds the threshold again. Stamping disconnectedAt
@@ -2258,7 +2282,7 @@ export async function requestClusterStatus(message?, port?) {
 			if (dbReplicationMap) {
 				for (const [
 					database,
-					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames },
+					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames, lastClose },
 				] of dbReplicationMap) {
 					databases.push({
 						database,
@@ -2272,6 +2296,7 @@ export async function requestClusterStatus(message?, port?) {
 						peerCapabilities,
 						// Omitted on a healthy link (harper-pro#440), matching blobReplicationFailures.
 						unknownCommandFrames: unknownCommandFrames || undefined,
+						lastClose,
 						nodes: nodes.filter((node) => !(node.endTime < Date.now())).map((node) => node.name),
 					});
 				}
