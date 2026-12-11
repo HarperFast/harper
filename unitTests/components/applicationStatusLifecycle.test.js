@@ -295,6 +295,238 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-shop.eu.statusThrowsProbe'), STATUS.ERROR, 'retiring status-shop leaves it');
 	});
 
+	it('leaves a still-declared component its newer report through a retry', async () => {
+		const dir = await application('status-kept-report', 'statusLoadsProbe: {}\nstatusThrowsProbe: {}\n');
+		await scan();
+		statusForComponent('status-kept-report.statusLoadsProbe').error('reported at runtime');
+
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusLoadsProbe: {}\n');
+		await scan();
+
+		const kept = registry.getStatus('status-kept-report.statusLoadsProbe');
+		assert.equal(kept?.status, STATUS.ERROR);
+		assert.equal(kept.message, 'reported at runtime');
+	});
+
+	it('retires what a retried application loaded before but no longer declares', async () => {
+		plugin('statusAlsoLoadsProbe', {});
+		const dir = await application('status-dropped-probe', 'statusLoadsProbe: {}\nstatusThrowsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-dropped-probe.statusLoadsProbe'), STATUS.HEALTHY, 'precondition');
+
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusAlsoLoadsProbe: {}\n');
+		await scan();
+
+		assert.equal(registry.getStatus('status-dropped-probe.statusLoadsProbe'), undefined);
+		assert.equal(statusOf('status-dropped-probe.statusAlsoLoadsProbe'), STATUS.HEALTHY);
+	});
+
+	it("keeps an application's failure that another application's skipped nested package shares a key with", async () => {
+		const devMode = process.env.DEV_MODE;
+		delete process.env.DEV_MODE;
+		try {
+			await application('status-dot.eu', 'branchedDatabases: [data]\n');
+			await scan();
+			assert.equal(statusOf('status-dot.eu'), STATUS.ERROR, 'precondition');
+
+			await application('status-dot', 'eu:\n  package: eu\n  loadComponent: dev-only\n');
+			await scan();
+
+			assert.equal(statusOf('status-dot.eu'), STATUS.ERROR);
+		} finally {
+			if (devMode !== undefined) process.env.DEV_MODE = devMode;
+		}
+	});
+
+	it("keeps the status of an application that a removed one's nested package shared a key with", async () => {
+		const shop = await application('status-dotted', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		await application('status-dotted.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+
+		await fs.rm(shop, { recursive: true, force: true });
+		await scan();
+
+		assert.equal(statusOf('status-dotted.eu'), STATUS.HEALTHY);
+		assert.equal(statusOf('status-dotted.eu.statusLoadsProbe'), STATUS.HEALTHY);
+	});
+
+	it("restores an application's own status once a removed application's nested failure over it is cleared", async () => {
+		const shop = await application('status-over', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-over.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-over.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		await fs.rm(shop, { recursive: true, force: true });
+		await scan();
+
+		assert.equal(statusOf('status-over.eu'), STATUS.HEALTHY);
+	});
+
+	it("restores an application's own status once a retried application no longer writes its nested failure over it", async () => {
+		const shop = await application('status-under', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-under.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-under.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n');
+		// list the application whose status was written over first, so its own load comes before the retry that frees it
+		const fsSync = require('node:fs');
+		const { syncBuiltinESMExports } = require('node:module');
+		const readdirSync = fsSync.readdirSync;
+		let reordered = false;
+		fsSync.readdirSync = (dir, options) => {
+			const entries = readdirSync(dir, options);
+			if (dir !== componentsRoot) return entries;
+			reordered = true;
+			const coveredFirst = (entry) => ((entry.name ?? entry) === 'status-under.eu' ? 0 : 1);
+			return entries.slice().sort((a, b) => coveredFirst(a) - coveredFirst(b));
+		};
+		syncBuiltinESMExports();
+		try {
+			await scan();
+		} finally {
+			fsSync.readdirSync = readdirSync;
+			syncBuiltinESMExports();
+		}
+		assert.ok(reordered, 'the scan read the reordered listing');
+
+		assert.equal(statusOf('status-under.eu'), STATUS.HEALTHY);
+		assert.equal(statusOf('status-under'), STATUS.HEALTHY);
+	});
+
+	it('does not reload an application on every scan while another keeps failing over it', async () => {
+		const shop = await application('status-loop', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-loop.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		const loaded = registry.getStatus('status-loop.eu.statusLoadsProbe').lastChecked;
+
+		await scan();
+		await scan();
+
+		assert.equal(registry.getStatus('status-loop.eu.statusLoadsProbe').lastChecked, loaded, 'not loaded again');
+		assert.equal(statusOf('status-loop.eu'), STATUS.ERROR, "the failing parent's failure still shows");
+	});
+
+	it('leaves an application whose load is still in flight for that load to finish before retrying it', async () => {
+		let release;
+		const gate = new Promise((resolve) => (release = resolve));
+		plugin('statusSlowProbe', { startOnMainThread: () => gate });
+		await application('status-inflight', 'statusThrowsProbe: {}\nstatusSlowProbe: {}\n');
+		const first = scan();
+		await waitFor(() => statusOf('status-inflight.statusThrowsProbe') === STATUS.ERROR, 5000);
+
+		const second = scan();
+		await new Promise((resolve) => setTimeout(resolve, 1000));
+
+		assert.equal(statusOf('status-inflight.statusThrowsProbe'), STATUS.ERROR, 'not cleared under the running load');
+		release();
+		await first;
+		await second;
+	});
+
+	it('does not load a refused application that a retried one stops covering', async () => {
+		plugin('statusMaybeThrows', {
+			startOnMainThread(options) {
+				if (options.fail) throw new Error('threw at load');
+			},
+		});
+		await application('status-gate.eu', 'statusMaybeThrows: {}\n');
+		await scan();
+		const shop = await application('status-gate', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'statusMaybeThrows:\n  fail: true\n');
+		await scan();
+		assert.equal(statusOf('status-gate.eu.statusMaybeThrows'), STATUS.ERROR, 'precondition');
+
+		await fs.writeFile(path.join(shop, 'config.yaml'), '# nothing to load\n');
+		const refusal = new Error('release of status-gate.eu was rejected');
+		await componentLoader.loadComponentDirectories(
+			new Map(),
+			{ isWorker: false, set() {} },
+			new WeakMap(),
+			undefined,
+			new Map([['status-gate.eu', refusal]])
+		);
+
+		assert.equal(registry.getStatus('status-gate.eu')?.message, refusal.message);
+	});
+
+	it("releases a retried application's parked keys when another load rejects the scan", async () => {
+		const shop = await application('status-reject', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-reject.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-reject.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		const runHdbApp = process.env.RUN_HDB_APP;
+		process.env.RUN_HDB_APP = path.join(os.tmpdir(), 'harper-status-missing-app');
+		try {
+			await assert.rejects(
+				componentLoader.loadComponentDirectories(
+					new Map(),
+					{ isWorker: false, set() {} },
+					new WeakMap(),
+					undefined,
+					new Map([['status-reject', new Error('release of status-reject was rejected')]])
+				)
+			);
+		} finally {
+			if (runHdbApp === undefined) delete process.env.RUN_HDB_APP;
+			else process.env.RUN_HDB_APP = runHdbApp;
+		}
+
+		assert.notEqual(statusOf('status-reject.eu'), STATUS.ERROR, "the refused application's failure is released");
+	});
+
+	it('does not load a released application whose directory went away during the scan', async () => {
+		const shop = await application('status-gone', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		const shopEu = await application('status-gone.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-gone.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		plugin('statusRemovesProbe', {
+			startOnMainThread() {
+				require('node:fs').rmSync(shopEu, { recursive: true, force: true });
+			},
+		});
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusRemovesProbe: {}\n');
+		await scan();
+
+		assert.equal(registry.getStatus('status-gone.eu'), undefined);
+	});
+
+	it('loads a returning application once, though it was released while gone', async () => {
+		const shop = await application('status-again', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		const shopEu = await application('status-again.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		plugin('statusRemovesAgainProbe', {
+			startOnMainThread() {
+				require('node:fs').rmSync(shopEu, { recursive: true, force: true });
+			},
+		});
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusRemovesAgainProbe: {}\n');
+		await scan();
+		await scan();
+
+		let loads = 0;
+		plugin('statusCountsThrowsProbe', {
+			startOnMainThread() {
+				loads++;
+				throw new Error('threw at load');
+			},
+		});
+		await application('status-again.eu', 'statusCountsThrowsProbe: {}\n');
+		await scan();
+
+		assert.equal(loads, 1);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
@@ -347,5 +579,100 @@ describe('ComponentStatusRegistry retire and remove', () => {
 
 		assert.equal(registry.getStatus('app'), undefined);
 		assert.equal(registry.getStatus('app.rest').status, STATUS.HEALTHY);
+	});
+});
+
+describe('application status on a thread that has run plugins', function () {
+	this.timeout(20000);
+	const registry = statusInternal.componentStatusRegistry;
+	let componentLoader;
+	let sharedLoader;
+	let dir;
+
+	before(() => {
+		sharedLoader = require.cache[LOADER];
+		delete require.cache[LOADER];
+		componentLoader = require('#src/components/componentLoader');
+	});
+
+	after(async () => {
+		if (dir) await fs.rm(dir, { recursive: true, force: true });
+		if (sharedLoader) require.cache[LOADER] = sharedLoader;
+		else delete require.cache[LOADER];
+		registry.reset();
+	});
+
+	it("leaves an application's status that it cannot reload here when a removed application had written it", async () => {
+		const root = configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT);
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedLoadsProbe = {};
+		const shop = path.join(root, 'status-served-shop');
+		const shopEu = path.join(root, 'status-served-shop.eu');
+		await fs.mkdir(path.join(shop, 'node_modules', 'eu'), { recursive: true });
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'eu:\n  package: eu\n');
+		await fs.writeFile(path.join(shop, 'node_modules', 'eu', 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+		try {
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			// added after `status-served-shop`'s nested `eu` already reported under its name
+			await fs.mkdir(shopEu, { recursive: true });
+			await fs.writeFile(path.join(shopEu, 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			assert.equal(registry.getStatus('status-served-shop.eu')?.status, STATUS.HEALTHY, 'precondition');
+
+			await fs.rm(shop, { recursive: true, force: true });
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+
+			assert.equal(registry.getStatus('status-served-shop.eu')?.status, STATUS.HEALTHY);
+		} finally {
+			await fs.rm(shop, { recursive: true, force: true });
+			await fs.rm(shopEu, { recursive: true, force: true });
+		}
+	});
+
+	it("clears a removed application's failure over one it cannot reload here, and the keys only it declared", async () => {
+		const root = configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT);
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedLoadsProbe = {};
+		const shop = path.join(root, 'status-pinned');
+		const shopEu = path.join(root, 'status-pinned.eu');
+		await fs.mkdir(path.join(shop, 'node_modules', 'eu'), { recursive: true });
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'eu:\n  package: eu\n');
+		await fs.writeFile(path.join(shop, 'node_modules', 'eu', 'config.yaml'), 'onlyInShop:\n  package: missing\n');
+		try {
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			await fs.mkdir(shopEu, { recursive: true });
+			await fs.writeFile(path.join(shopEu, 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			assert.equal(registry.getStatus('status-pinned.eu.onlyInShop')?.status, STATUS.ERROR, 'precondition');
+
+			await fs.rm(shop, { recursive: true, force: true });
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+
+			assert.notEqual(registry.getStatus('status-pinned.eu')?.status, STATUS.ERROR);
+			assert.equal(registry.getStatus('status-pinned.eu.onlyInShop'), undefined);
+		} finally {
+			await fs.rm(shop, { recursive: true, force: true });
+			await fs.rm(shopEu, { recursive: true, force: true });
+		}
+	});
+
+	it('does not load a failed application again when a later cycle passes non-worker resources', async () => {
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedThrowsProbe = {
+			startOnMainThread() {
+				throw new Error('threw at load');
+			},
+		};
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedLoadsProbe = {};
+		dir = path.join(configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT), 'status-served-probe');
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusServedThrowsProbe: {}\n');
+		// a node with no worker threads: its main thread runs the plugins it serves
+		await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+		assert.equal(registry.getStatus('status-served-probe.statusServedThrowsProbe')?.status, STATUS.ERROR);
+
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+		// an HTTP restart on that node reloads root components with non-worker resources
+		await componentLoader.loadComponentDirectories(new Map(), { isWorker: false, set() {} });
+
+		assert.equal(registry.getStatus('status-served-probe.statusServedLoadsProbe'), undefined, 'not loaded again');
+		assert.equal(registry.getStatus('status-served-probe.statusServedThrowsProbe')?.status, STATUS.ERROR);
 	});
 });
