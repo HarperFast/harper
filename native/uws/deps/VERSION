@@ -14,3 +14,4 @@ patch 0011-refuse-a-unix-socket-path-that-does-not-fit.patch
 patch 0012-keep-a-paused-socket-paused-through-a-short-write.patch
 patch 0013-read-no-more-once-a-data-handler-pauses.patch
 patch 0014-leave-another-sockets-parse-alone-on-upgrade.patch
+patch 0015-end-a-chunked-body-after-its-trailer-section.patch

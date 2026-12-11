@@ -1,0 +1,43 @@
+The empty chunk that ends a chunked body reached the application, as the body's last call, before the
+trailer section after it was parsed, so a malformed trailer was refused only after the handler had seen
+a complete body and could have answered it. The body now ends when the trailer section's final CRLF
+arrives, and a malformed trailer is refused before the handler hears the end.
+
+--- a/src/ChunkedEncoding.h
++++ b/src/ChunkedEncoding.h
+@@ -188,6 +188,8 @@
+     }
+ 
+     static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state, bool trailer = false) {
++        /* The body ended on the previous call: what follows is the next request */
++        if (state == 0) return std::nullopt;
+         while (data.length()) {
+             
+             // Standard-compliant Trailer parsing state machine
+@@ -202,10 +204,10 @@
+                         else if (c == '\n') { state = STATE_IS_ERROR; return std::nullopt; }
+                         else state = (state & ~STATE_SIZE_MASK) | 2;
+                     } else if (chunkSize(state) == 1) {
+-                        // Expecting \n of final empty line
++                        // Expecting \n of final empty line: only now is the body complete
+                         if (c == '\n') {
+                             state = 0; 
+-                            return std::nullopt;
++                            return std::string_view(nullptr, 0);
+                         }
+                         state = STATE_IS_ERROR;
+                         return std::nullopt;
+@@ -243,10 +245,11 @@
+                 }
+                 if (hasChunkSize(state) && chunkSize(state) == 2) {
+                     if (trailer) {
++                        /* The empty chunk that ends the body waits for the trailer section to parse */
+                         state = STATE_TRAILER_MODE | 0; 
+-                    } else {
+-                        state = 2 | STATE_HAS_SIZE;
++                        continue;
+                     }
++                    state = 2 | STATE_HAS_SIZE;
+                     return std::string_view(nullptr, 0);
+                 }
+                 continue;
