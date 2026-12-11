@@ -9795,31 +9795,29 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											// For now, this should give us plenty of time and provide adequate cleanup measures.
 											// A concurrent fetch of the same record shares these files, so only the ones the
 											// row does not reference by then go. A sweep's delay starts once its saves settle.
-											const cleanup = () =>
-												scheduleNotKeptCleanup(async () => {
-													let retained: Set<string> | undefined;
+											const removeUnkept = async () => {
+												let retained: Set<string> | undefined;
+												try {
+													retained = collectRetainedFileIds((await requestedTable?.primaryStore.getEntry(key))?.value);
+												} catch {
+													// the table is gone: no row of it can hold these files
+												}
+												for (const blob of blobsToDelete) {
 													try {
-														retained = collectRetainedFileIds(
-															(await requestedTable?.primaryStore.getEntry(key))?.value
-														);
-													} catch {
-														// the table is gone: no row of it can hold these files
+														if (
+															!retained?.has(getFileId(blob)) &&
+															!inPlaceRepairedBlobs.has(blob) &&
+															(!repair || sweepMintedBlobs?.has(blob))
+														)
+															deleteBlob(blob);
+													} catch (error) {
+														logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
 													}
-													for (const blob of blobsToDelete) {
-														try {
-															if (
-																!retained?.has(getFileId(blob)) &&
-																!inPlaceRepairedBlobs.has(blob) &&
-																(!repair || sweepMintedBlobs?.has(blob))
-															)
-																deleteBlob(blob);
-														} catch (error) {
-															logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
-														}
-													}
-												});
-											if (repair) void Promise.allSettled(sweepSettles ?? []).then(cleanup);
-											else cleanup();
+												}
+											};
+											if (repair)
+												void Promise.allSettled(sweepSettles ?? []).then(() => scheduleNotKeptCleanup(removeUnkept));
+											else scheduleNotKeptCleanup(removeUnkept);
 										}
 									});
 								},
