@@ -11,6 +11,7 @@
  * function via a future component-author hook (v1.1).
  */
 import harperLogger, { CREDENTIAL_KEY_PATTERN } from '../../utility/logging/harper_logger.ts';
+import { RESTORE_SOURCE_FIELDS } from '../../utility/hdbTerms.ts';
 
 export interface AuditEntry {
 	timestamp: string;
@@ -29,7 +30,6 @@ export interface AuditEntry {
 // as-is and audits them after the handler, so a field the tool rejects is still logged. Mirrors what
 // the REST operations log strips unconditionally (UNLOGGABLE_OPERATION_FIELDS).
 const SECRET_VALUE_FIELDS: ReadonlySet<string> = new Set(['value', 'values', 'envelope']);
-const RESTORE_SOURCE_FIELDS: ReadonlySet<string> = new Set(['source', 'archive_source']);
 // Per tool, not global: `value`/`values` are ordinary params on many other operations.
 const REDACTION_FIELDS_BY_TOOL = new Map<string, ReadonlySet<string>>([
 	['set_secret', SECRET_VALUE_FIELDS],

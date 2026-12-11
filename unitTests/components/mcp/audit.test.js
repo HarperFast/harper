@@ -209,7 +209,11 @@ describe('mcp/audit', () => {
 			const offset = existsSync(logPath) ? readFileSync(logPath, 'utf8').length : 0;
 			const urlSecret = 'MCP-AUDIT-ARCHIVE-SOURCE-URL-SECRET';
 			const sasSecret = 'MCP-AUDIT-ARCHIVE-SOURCE-SAS-SECRET';
-			for (const tool of ['restore_backup_archive', 'restore_backup']) {
+			const cases = [
+				['restore_backup_archive', 'mcp-audit-archive-source-archive'],
+				['restore_backup', 'mcp-audit-archive-source-managed'],
+			];
+			for (const [tool, marker] of cases) {
 				emitAuditEntry({
 					timestamp: new Date().toISOString(),
 					profile: 'operations',
@@ -217,7 +221,7 @@ describe('mcp/audit', () => {
 					tool,
 					user: 'admin',
 					args: {
-						database: `mcp-audit-archive-source-${tool}`,
+						database: marker,
 						archive_source: {
 							type: 'url',
 							url: `https://store.example.com/x.tar.gz?X-Amz-Signature=${urlSecret}`,
@@ -232,10 +236,7 @@ describe('mcp/audit', () => {
 			const written = await waitFor(() => {
 				if (!existsSync(logPath)) return undefined;
 				const tail = readFileSync(logPath, 'utf8').slice(offset);
-				return tail.includes('mcp-audit-archive-source-restore_backup_archive') &&
-					tail.includes('mcp-audit-archive-source-restore_backup')
-					? tail
-					: undefined;
+				return cases.every(([, marker]) => tail.includes(marker)) ? tail : undefined;
 			});
 			assert.ok(!written.includes(urlSecret), 'URL secret in archive_source must not reach the MCP audit log');
 			assert.ok(!written.includes(sasSecret), 'SAS secret in archive_source must not reach the MCP audit log');
