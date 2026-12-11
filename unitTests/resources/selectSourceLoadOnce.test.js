@@ -238,4 +238,74 @@ describe('a query loads each entry from its source at most once', function () {
 			assert.deepStrictEqual(Object.fromEntries(loads), { a: 2 });
 		});
 	});
+
+	// a sharded caching table: the resident node's copy has expired, so the origin is asked once, as get() does
+	describe('a resident copy that is already past its expiry', () => {
+		let Table;
+		const residentLoads = new Map();
+		const sourceGets = new Map();
+		const count = (counts, id) => counts.set(id, (counts.get(id) ?? 0) + 1);
+		before(function () {
+			Table = makeTable('ResidentExpired');
+			Table.dbisDB.putSync([Symbol.for('residency_by_id'), 123], ['resident-a']);
+			Table.sourcedFrom({
+				get(id) {
+					count(sourceGets, id);
+					return { id, name: 'origin', rank: id === 'a' ? 1 : 2 };
+				},
+			});
+			Table.sourcedFrom(
+				{
+					async load(entry) {
+						count(residentLoads, entry.key);
+						return {
+							key: entry.key,
+							value: { id: entry.key, name: 'resident', rank: entry.key === 'a' ? 2 : 1 },
+							version: entry.version,
+							expiresAt: PAST(),
+							metadataFlags: 0,
+							residencyId: 123,
+						};
+					},
+				},
+				{ intermediateSource: true }
+			);
+		});
+		after(() => Table?.closeMaintenance());
+
+		async function seed() {
+			for (const id of ['a', 'b']) {
+				const context = {};
+				await transaction(context, async () => {
+					const resource = await Table.getResource(id, context, { ensureLoaded: false });
+					resource._writeInvalidate(id, { name: 'stub', rank: 1 }, { residencyId: 123 });
+				});
+			}
+			residentLoads.clear();
+			sourceGets.clear();
+		}
+
+		for (const [shape, query] of [
+			['a scan', {}],
+			['an index condition', { conditions: [{ attribute: 'name', value: 'stub' }] }],
+			['a sort', { conditions: [{ attribute: 'name', value: 'stub' }], sort: { attribute: 'rank' } }],
+		]) {
+			it(`${shape} serves the origin's answer after one load from each`, async function () {
+				await seed();
+				assert.deepStrictEqual(
+					(await collect(Table, query)).map(({ id, name }) => `${id}:${name}`),
+					['a:origin', 'b:origin']
+				);
+				assert.deepStrictEqual(Object.fromEntries(residentLoads), { a: 1, b: 1 });
+				assert.deepStrictEqual(Object.fromEntries(sourceGets), { a: 1, b: 1 });
+			});
+		}
+
+		it('get does the same', async function () {
+			await seed();
+			assert.strictEqual((await Table.get('a')).name, 'origin');
+			assert.deepStrictEqual(Object.fromEntries(residentLoads), { a: 1 });
+			assert.deepStrictEqual(Object.fromEntries(sourceGets), { a: 1 });
+		});
+	});
 });
