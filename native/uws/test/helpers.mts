@@ -3,6 +3,21 @@ import { connect } from 'node:net';
 
 export { uws };
 
+/**
+ * Sends `body` with tryEnd a piece at a time and stops at the first send that backs up. Winsock takes
+ * a whole non-blocking send while little is queued, however large, so one tryEnd of the body can
+ * finish the response there.
+ */
+export function tryEndBackedUp(res: uws.HttpResponse, body: Buffer, pieces = 4): [boolean, boolean] {
+	const size = Math.ceil(body.length / pieces);
+	let result: [boolean, boolean];
+	do {
+		const offset = res.getWriteOffset();
+		result = res.tryEnd(body.subarray(offset, offset + size), body.length);
+	} while (result[0] && !result[1]);
+	return result;
+}
+
 /** Starts listening on an ephemeral loopback port. */
 export function listen(app: uws.TemplatedApp): Promise<{ port: number; socket: uws.ListenSocket }> {
 	return new Promise((resolve, reject) => {
