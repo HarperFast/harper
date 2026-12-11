@@ -59,6 +59,7 @@ suite('sourcedFrom collection query over records the origin expires at once', (c
 			signal: AbortSignal.timeout(30_000),
 		});
 		const body = await response.text();
+		if (response.status === 504 && extraHeaders['Cache-Control'] === 'only-if-cached') return undefined;
 		if (response.status !== 200) throw new Error(`${path} answered ${response.status} ${body}`);
 		return JSON.parse(body);
 	}
@@ -67,7 +68,7 @@ suite('sourcedFrom collection query over records the origin expires at once', (c
 	async function untilStored(fetch: number) {
 		const deadline = Date.now() + 10_000;
 		for (const id of ['a', 'b']) {
-			while ((await getJSON(`ExpiringCache/${id}`, { 'Cache-Control': 'only-if-cached' })).fetch !== fetch) {
+			while ((await getJSON(`ExpiringCache/${id}`, { 'Cache-Control': 'only-if-cached' }))?.fetch !== fetch) {
 				if (Date.now() > deadline) throw new Error(`fetch ${fetch} of ${id} was never stored`);
 				await delay(10);
 			}
