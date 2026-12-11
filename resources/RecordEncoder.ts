@@ -1177,7 +1177,13 @@ export function recordUpdater(
 				metadataInNextEncoding |= HAS_RESIDENCY_ID;
 			} else residencyIdAtNextEncoding = 0;
 			if (residencyId) extendedType |= HAS_CURRENT_RESIDENCY_ID;
-			const recordNodeId = options?.recordNodeId ?? options?.nodeId ?? (audit ? getThisNodeId(auditStore) : undefined);
+			// An absent row id reads as 0, which is another node's id unless this database's own id is 0.
+			let recordNodeId = options?.recordNodeId ?? options?.nodeId;
+			let thisNodeId: number | undefined;
+			if (recordNodeId == null) {
+				thisNodeId = options?.thisNodeId ?? getThisNodeId(auditStore);
+				if (audit || thisNodeId) recordNodeId = thisNodeId;
+			}
 			if (recordNodeId >= 0) {
 				nodeIdAtNextEncoding = recordNodeId;
 				metadataInNextEncoding |= HAS_NODE_ID;
@@ -1280,7 +1286,7 @@ export function recordUpdater(
 					store.encoder.structureUpdate = null;
 				}
 				const structureVersion = store.encoder.structures.length + (store.encoder.typedStructs?.length ?? 0);
-				const nodeId = options?.nodeId ?? getThisNodeId(auditStore) ?? 0;
+				const nodeId = options?.nodeId ?? thisNodeId ?? getThisNodeId(auditStore) ?? 0;
 				const viaNodeId = options?.viaNodeId ?? nodeId;
 				if (resolveRecord && existingEntry?.localTime) {
 					let replacingId = existingEntry.localTime;
