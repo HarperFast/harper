@@ -178,7 +178,7 @@ describe('a query loads each entry from its source at most once', function () {
 						loads.set(entry.key, count);
 						return {
 							key: entry.key,
-							value: { id: entry.key, name: 'stub', rank: entry.key === 'a' ? 2 : 1 },
+							value: { id: entry.key, name: `load-${count}`, rank: entry.key === 'a' ? 2 : 1 },
 							version: entry.version,
 							metadataFlags: count <= RUNAWAY ? INVALIDATED : 0,
 							residencyId: 123,
@@ -204,8 +204,8 @@ describe('a query loads each entry from its source at most once', function () {
 		it('a scan completes after one load per record', async function () {
 			await seed();
 			assert.deepStrictEqual(
-				byId(await collect(Table, {})).map(({ id }) => id),
-				['a', 'b']
+				byId(await collect(Table, {})).map(({ id, name }) => `${id}:${name}`),
+				['a:load-1', 'b:load-1']
 			);
 			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
 		});
@@ -217,23 +217,24 @@ describe('a query loads each entry from its source at most once', function () {
 				sort: { attribute: 'rank' },
 			});
 			assert.deepStrictEqual(
-				records.map(({ id }) => id),
-				['b', 'a']
+				records.map(({ id, name }) => `${id}:${name}`),
+				['b:load-1', 'a:load-1']
 			);
 			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
 		});
 
 		// rows found by index arrive as keys, and the local read loads a resident record before the transform
-		// checks it: two loads per record, the same two get() makes
+		// checks it: two loads per record, serving the second answer, as get() does
 		it('an index condition completes after the two loads get makes', async function () {
 			await seed();
+			const byIndex = { conditions: [{ attribute: 'name', value: 'stub' }] };
 			assert.deepStrictEqual(
-				byId(await collect(Table, { conditions: [{ attribute: 'name', value: 'stub' }] })).map(({ id }) => id),
-				['a', 'b']
+				byId(await collect(Table, byIndex)).map(({ id, name }) => `${id}:${name}`),
+				['a:load-2', 'b:load-2']
 			);
 			assert.deepStrictEqual(Object.fromEntries(loads), { a: 2, b: 2 });
 			await seed();
-			assert.strictEqual((await Table.get('a')).id, 'a');
+			assert.strictEqual((await Table.get('a')).name, 'load-2');
 			assert.deepStrictEqual(Object.fromEntries(loads), { a: 2 });
 		});
 	});
