@@ -251,12 +251,13 @@ describe('portable production dependency bundle', function () {
 		assert.throws(() => checkBundle(stage, join(source, 'package-lock.json')), /development host override/);
 	});
 
-	it('keeps uWebSockets.js as a dev dependency and optional peer in the real manifest', () => {
+	it('pins @harperfast/uws as an exact optional dependency in the real manifest', () => {
 		const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url)));
-		assert.ok(manifest.devDependencies['uWebSockets.js']);
-		assert.ok(manifest.peerDependencies['uWebSockets.js']);
-		assert.strictEqual(manifest.peerDependenciesMeta['uWebSockets.js'].optional, true);
-		assert.ok(!manifest.dependencies['uWebSockets.js'] && !manifest.optionalDependencies['uWebSockets.js']);
+		const realLock = JSON.parse(readFileSync(new URL('../../package-lock.json', import.meta.url)));
+		const version = manifest.optionalDependencies['@harperfast/uws'];
+		assert.strictEqual(realLock.packages['node_modules/@harperfast/uws'].version, version);
+		assert.ok(!manifest.dependencies['@harperfast/uws'] && !manifest.devDependencies['@harperfast/uws']);
+		assert.ok(!bundlePlan(realLock).packages.has('node_modules/@harperfast/uws'));
 	});
 
 	function installedEngineFixture(engine, names) {

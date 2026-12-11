@@ -134,7 +134,7 @@ process.on('unhandledRejection', (reason: any) => {
 	harperLogger.error('unhandledRejection', reason);
 });
 export { globals };
-export { listenOnDomainSocket };
+export { listenOnDomainSocket, listenOnUwsServer };
 export { listenOnPorts };
 export { startServers };
 export { closeServers };
@@ -467,13 +467,7 @@ function startServers() {
 function listenOnDomainSocket(port?: any, server?: any) {
 	const bindPath = server.isPerThreadSocket && !isWindows ? mirrorBindPath(port) : port;
 	const overlong = [port, bindPath].find((path) => isDomainSocketPathTooLong(path));
-	if (overlong) {
-		httpComponent.markUdsBindFailed(port);
-		harperLogger.error(
-			`Not binding domain socket listener${server.name ? ` for '${server.name}'` : ''} at ${port}: the ${Buffer.byteLength(overlong)}-byte path ${overlong} exceeds the platform limit of ${getDomainSocketPathMaxBytes()} bytes. Continuing without this domain socket.`
-		);
-		return Promise.resolve({ port, failed: true });
-	}
+	if (overlong) return skipOverlongDomainSocket(port, overlong, server.name);
 	if (bindPath === port && existsSync(port)) unlinkSync(port);
 	return new Promise<any>((resolve, reject) => {
 		function onError(error?: any) {
@@ -505,6 +499,14 @@ function listenOnDomainSocket(port?: any, server?: any) {
 			reject(error);
 		}
 	});
+}
+
+function skipOverlongDomainSocket(port: string, path: string, name?: string) {
+	httpComponent.markUdsBindFailed(port);
+	harperLogger.error(
+		`Not binding domain socket listener${name ? ` for '${name}'` : ''} at ${port}: the ${Buffer.byteLength(path)}-byte path ${path} exceeds the platform limit of ${getDomainSocketPathMaxBytes()} bytes. Continuing without this domain socket.`
+	);
+	return Promise.resolve({ port, failed: true });
 }
 
 let mirrorBindSequence = 0;
@@ -632,42 +634,46 @@ function listenOnPorts() {
 			})
 		);
 	}
-	// uWS spike (#914): start any uWebSockets.js UDS servers registered by http.ts (HARPER_UWS_UDS).
-	// These replace the Node http UDS mirror; createUwsServer binds the unix socket and bridges each
-	// request through httpChain[port] via UwsRequest.
+	// uWS (#914): start the servers http.ts registered for HARPER_UWS_UDS mirrors and HARPER_UWS_HTTP ports.
 	const uwsServeConfigs = httpComponent.uwsServeConfigs;
 	if (uwsServeConfigs) {
 		for (const key in uwsServeConfigs) {
-			const cfg = uwsServeConfigs[key];
-			if (!shouldStartUwsListenerHere(cfg)) continue; // dedicated worker: its own mirrors only
-			if (!shouldBindListenerHere(key)) {
-				httpComponent.markUdsBindFailed(key);
-				continue;
-			}
-			if (cfg.socketPath && existsSync(cfg.socketPath)) unlinkSync(cfg.socketPath);
-			const { createUwsServer } = uwsServerRuntimeModule;
-			listening.push(
-				createUwsServer(cfg).then(({ close }) => {
-					// Register a minimal server-like entry so closeServers() can tear it down. uWS's
-					// close() is synchronous and takes no callback, so wrap it to invoke the callback
-					// closeServers() passes; omit closeIdleConnections so the Node keep-alive drain loop
-					// (which would spin and then force-exit noisily against this shim) is skipped.
-					SERVERS[key] = {
-						close(callback) {
-							close();
-							callback?.();
-						},
-					};
-					// createUwsServer() only resolves once uWS's own listen_unix() confirms the bind, so
-					// ownership is confirmed now (see http.ts's ownership-aware cleanupUdsFiles()).
-					if (cfg.socketPath) httpComponent.recordUdsBindSuccess(cfg.socketPath);
-					harperLogger.info('uWS listening on ' + (cfg.socketPath ?? cfg.port));
-					return { port: key };
-				})
-			);
+			const started = listenOnUwsServer(key, uwsServeConfigs[key]);
+			if (started) listening.push(started);
 		}
 	}
 	return Promise.all(listening);
+}
+
+/** Binds one uWS server, which bridges each request through httpChain[port] via UwsRequest; undefined when this thread does not bind it. */
+function listenOnUwsServer(key: string, cfg: any) {
+	if (!shouldStartUwsListenerHere(cfg)) return; // dedicated worker: its own mirrors only
+	if (!shouldBindListenerHere(key)) {
+		httpComponent.markUdsBindFailed(key);
+		return;
+	}
+	if (cfg.socketPath) {
+		if (isDomainSocketPathTooLong(cfg.socketPath)) return skipOverlongDomainSocket(key, cfg.socketPath);
+		if (existsSync(cfg.socketPath)) unlinkSync(cfg.socketPath);
+	}
+	const { createUwsServer } = uwsServerRuntimeModule;
+	return createUwsServer(cfg).then(({ close }) => {
+		// Register a minimal server-like entry so closeServers() can tear it down. uWS's
+		// close() is synchronous and takes no callback, so wrap it to invoke the callback
+		// closeServers() passes; omit closeIdleConnections so the Node keep-alive drain loop
+		// (which would spin and then force-exit noisily against this shim) is skipped.
+		SERVERS[key] = {
+			close(callback) {
+				close();
+				callback?.();
+			},
+		};
+		// createUwsServer() only resolves once uWS's own listen_unix() confirms the bind, so
+		// ownership is confirmed now (see http.ts's ownership-aware cleanupUdsFiles()).
+		if (cfg.socketPath) httpComponent.recordUdsBindSuccess(cfg.socketPath);
+		harperLogger.info('uWS listening on ' + (cfg.socketPath ?? cfg.port));
+		return { port: key };
+	});
 }
 
 /**

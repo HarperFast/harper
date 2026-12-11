@@ -279,7 +279,7 @@ suite(
 				THREADS
 			);
 
-			// uWebSockets.js stamps its own `uWebSockets` response header; Node's http server never does
+			// uWS stamps its own `uWebSockets` response header; Node's http server never does
 			const probe = await httpWhoAmI(port, SOURCES[1], false);
 			const uwsHeader = probe.headers?.['uwebsockets'];
 			if (ARM === 'uws')

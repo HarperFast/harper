@@ -392,7 +392,7 @@ export class BunRequest {
 }
 
 /**
- * uWebSockets.js Request adapter. Wraps the data extracted from a uWS HttpRequest/HttpResponse
+ * uWS Request adapter. Wraps the data extracted from a uWS HttpRequest/HttpResponse
  * (which is only valid synchronously inside the route handler) into Harper's request interface,
  * matching BunRequest. Intended for the plaintext-UDS-behind-symphony path: TLS/mTLS are
  * terminated upstream, so peerCertificate/authorized are not available here and the real client

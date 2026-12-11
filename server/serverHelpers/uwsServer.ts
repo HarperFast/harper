@@ -1,6 +1,5 @@
-import { PACKAGE_ROOT } from '../../utility/packageUtils.js';
 /**
- * uWebSockets.js HTTP server adapter (#914, github.com/HarperFast/harper, default-off backend).
+ * uWebSockets HTTP server adapter (#914, github.com/HarperFast/harper, default-off backend).
  *
  * Creates a non-SSL uWS App — on a Unix domain socket (`socketPath`) or a TCP port (`port`) —
  * and bridges each request through Harper's existing pipeline: it builds a {@link UwsRequest}
@@ -14,27 +13,18 @@ import { PACKAGE_ROOT } from '../../utility/packageUtils.js';
  *    symphony upstream, real client IP via X-Forwarded-For, so this server never touches certs.
  *  - HARPER_UWS_HTTP: a direct plaintext TCP HTTP port (real peer IP from the socket).
  *
- * `uWebSockets.js` is an optional peer (ABI/platform-specific, installed for CI as a devDependency).
+ * `@harperfast/uws` is an optional dependency: npm installs it only where its platform has a prebuilt binding.
  */
 import { STATUS_CODES } from 'node:http';
 import { EventEmitter } from 'node:events';
-import { createRequire } from 'node:module';
-import { statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
 import { UwsRequest, UwsRequestBody } from './Request.ts';
 import { Headers } from './Headers.ts';
 import { formatPeerAddress } from './peerAddress.ts';
 import { when } from '../../utility/when.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
-import {
-	checkNativeAddon,
-	IncompatibleNativeAddonError,
-	isPointerCompressionRuntime,
-} from '../../utility/nativeAddonAbi.ts';
 import { errorToString, errorForLog, warn } from '../../utility/logging/harper_logger.ts';
 
-// uWS has no npm package; it's installed from a GitHub tag and is platform/ABI-specific.
-// Imported lazily so harper builds/loads on platforms without a uWS binary.
+// Imported lazily so harper loads where no binding is installed.
 type UwsApp = any;
 type UwsResponse = any;
 type UwsRequestRaw = any;
@@ -135,50 +125,14 @@ function headerName(name: string): string {
 	return name;
 }
 
-// uWS.js keeps its sockets as libuv handles that Node never closes: a thread whose JavaScript stops with one open
-// aborts the whole process at teardown.
-const openApps = new Set<UwsApp>();
-let exitListenerInstalled = false;
-function trackOpenApp(app: UwsApp): void {
-	openApps.add(app);
-	if (exitListenerInstalled) return;
-	process.on('exit', () => {
-		for (const openApp of [...openApps]) {
-			try {
-				closeApp(openApp);
-			} catch {}
-		}
-	});
-	exitListenerInstalled = true;
-}
-function closeApp(app: UwsApp): void {
-	if (!openApps.delete(app)) return;
+export async function createUwsServer(options: UwsServerOptions): Promise<{ app: UwsApp; close: () => void }> {
+	let uWS: typeof import('@harperfast/uws');
 	try {
-		app.close();
+		({ default: uWS } = await import('@harperfast/uws'));
 	} catch (error) {
-		openApps.add(app);
+		(error as Error).message += ' To serve HTTP without uWS, unset HARPER_UWS_HTTP and HARPER_UWS_UDS.';
 		throw error;
 	}
-}
-
-export async function createUwsServer(options: UwsServerOptions): Promise<{ app: UwsApp; close: () => void }> {
-	// The process.dlopen guard refuses a standard-ABI uWS binary too, but uws.js rethrows any load
-	// error as a misleading "supports only Node.js versions …" Error; checking here keeps the real one.
-	// uWS always links V8's C++ API, so a binary the scanner cannot read (Mach-O, PE) needs evidence too.
-	if (isPointerCompressionRuntime()) {
-		const uwsBinary = join(
-			dirname(createRequire(join(PACKAGE_ROOT, 'package.json')).resolve('uWebSockets.js')),
-			`uws_${process.platform}_${process.arch}_${process.versions.modules}.node`
-		);
-		// a missing binary is an unsupported Node.js version, which uws.js itself reports accurately
-		const verdict = statSync(uwsBinary, { throwIfNoEntry: false })?.isFile() ? checkNativeAddon(uwsBinary) : undefined;
-		if (verdict && (!verdict.loadable || verdict.reason === 'not-elf64')) {
-			const error = new IncompatibleNativeAddonError(uwsBinary, verdict);
-			error.message += ' To serve HTTP without uWebSockets.js, unset HARPER_UWS_HTTP and HARPER_UWS_UDS.';
-			throw error;
-		}
-	}
-	const { default: uWS } = await import('uWebSockets.js' as any);
 	const {
 		socketPath,
 		port,
@@ -190,7 +144,6 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		maxBodyBytes = 100 * 1024 * 1024,
 	} = options;
 	const app: UwsApp = uWS.App();
-	trackOpenApp(app);
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
 	// HTTP routes so uWS routes upgrade requests here; normal requests still fall through to app.get/any.
@@ -282,10 +235,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					request._abort();
 					return;
 				}
-				// uWS neuters/reuses the ArrayBuffer once this callback returns, and the body is read
-				// asynchronously by the consumer — so copy the bytes out now. `Buffer.from(arrayBuffer)`
-				// would alias uWS's memory; wrapping in a Uint8Array first forces an owned copy.
-				body.push(Buffer.from(new Uint8Array(chunk)));
+				// each chunk is an ArrayBuffer of its own that stays intact, so the Buffer can share it
+				body.push(Buffer.from(chunk));
 				if (isLast) {
 					ended = true;
 					body.push(null);
@@ -356,13 +307,13 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			app.listen_unix(onListen, socketPath!);
 		}
 	}).catch((error) => {
-		closeApp(app);
+		app.close();
 		throw error;
 	});
 
 	return {
 		app,
-		close: () => closeApp(app),
+		close: () => app.close(),
 	};
 }
 
@@ -514,11 +465,7 @@ const lastPeer = new Uint8Array(16);
 let lastPeerLength = -1;
 let lastPeerText = '';
 
-/**
- * The peer's address as Node's `socket.remoteAddress` would give it (see {@link formatPeerAddress}).
- * `res` must still be live, and the bytes it returns can be uWS's memory, so they are compared and
- * copied here and never kept.
- */
+/** The peer's address as Node's `socket.remoteAddress` would give it (see {@link formatPeerAddress}); `res` must still be live. */
 function readPeerAddress(res: UwsResponse): string {
 	const bytes = new Uint8Array(res.getRemoteAddress());
 	if (!isLastPeer(bytes)) {
@@ -671,8 +618,7 @@ export class UwsWebSocket extends EventEmitter {
 	}
 	// uWS behavior hooks:
 	_message(message: ArrayBuffer, isBinary: boolean): void {
-		// Copy out of uWS's buffer — it's neutered once this callback returns and consumers read async.
-		this.emit('message', Buffer.from(new Uint8Array(message)), isBinary);
+		this.emit('message', Buffer.from(message), isBinary);
 	}
 	_drain(): void {
 		if (this.#drainPending) return;
@@ -683,6 +629,6 @@ export class UwsWebSocket extends EventEmitter {
 		this.#open = false;
 		if (this.#closeEmitted) return;
 		this.#closeEmitted = true;
-		this.emit('close', code, message ? Buffer.from(new Uint8Array(message)) : Buffer.alloc(0));
+		this.emit('close', code, message ? Buffer.from(message) : Buffer.alloc(0));
 	}
 }

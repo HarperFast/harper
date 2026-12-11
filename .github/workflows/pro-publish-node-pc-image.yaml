@@ -3,12 +3,12 @@ name: Pro Publish Node Pointer-Compression Base Image
 run-name: Publish node-pointer-compression:${{ inputs.node-version }}
 
 # Builds Node.js from source with V8 pointer compression enabled (plus a
-# uWebSockets.js addon rebuilt against that ABI) and publishes it as
+# @datadog/pprof addon rebuilt against that ABI) and publishes it as
 # harperfast/node-pointer-compression:<major> (plus the exact version tag).
 # release.yaml's pc image layers Harper Pro on top of it via the RUN_IMAGE
 # build arg. Compiling Node takes 1-2+ hours per arch on hosted
-# runners, so this is dispatch-only — re-run it when the Node version, the
-# uWebSockets.js pin, or the @datadog/pprof version bumps; regular releases just
+# runners, so this is dispatch-only — re-run it when the Node version or the
+# @datadog/pprof version bumps; regular releases just
 # pull the published base. pro-check-node-pc-image-drift.yaml dispatches
 # this automatically (daily) when any of those inputs drift from the repo pins
 # or a new patch of the pinned Node major is released.
@@ -20,10 +20,6 @@ on:
         description: 'Node major version (tag of docker.io/node to mirror)'
         required: true
         default: '26'
-      uws-source-commit:
-        description: 'uWebSockets.js source commit (the source_commit file inside the binaries tarball pinned in package.json)'
-        required: true
-        default: 'fbdac03ee398031f304ddeb6764358d2eaa6fe29'
       pprof-version:
         description: '@datadog/pprof version (keep in sync with package-lock.json)'
         required: true
@@ -35,7 +31,6 @@ concurrency:
 
 env:
   NODE_MAJOR: ${{ inputs.node-version }}
-  UWS_SOURCE_COMMIT: ${{ inputs.uws-source-commit }}
   PPROF_VERSION: ${{ inputs.pprof-version }}
 
 jobs:
@@ -56,7 +51,6 @@ jobs:
         # They become image tags, build arguments and shell words below.
         run: |
           [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || { echo "::error::node-version must be a Node major"; exit 1; }
-          [[ "$UWS_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::uws-source-commit must be a commit SHA"; exit 1; }
           [[ "$PPROF_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::pprof-version must be a version"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Login to Docker Hub
@@ -75,14 +69,12 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             NODE_VERSION=${{ inputs.node-version }}
-            UWS_SOURCE_COMMIT=${{ inputs.uws-source-commit }}
             PPROF_VERSION=${{ inputs.pprof-version }}
           # Record the build inputs so a human (or the drift check) can see what a
           # published image was built from. The exact Node version is also carried
           # by the :<exact> tag created in the merge job.
           labels: |
             org.harperfast.pc.node-version=${{ inputs.node-version }}
-            org.harperfast.pc.uws-source-commit=${{ inputs.uws-source-commit }}
             org.harperfast.pc.pprof-version=${{ inputs.pprof-version }}
           outputs: type=image,name=harperfast/node-pointer-compression,push-by-digest=true,name-canonical=true,push=true
       - name: Export digest
@@ -107,7 +99,6 @@ jobs:
         # They become image tags, build arguments and shell words below.
         run: |
           [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || { echo "::error::node-version must be a Node major"; exit 1; }
-          [[ "$UWS_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::uws-source-commit must be a commit SHA"; exit 1; }
           [[ "$PPROF_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::pprof-version must be a version"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,9 +126,9 @@ jobs:
         run: |
           docker pull "harperfast/node-pointer-compression:$NODE_MAJOR"
           exact=$(docker run --rm "harperfast/node-pointer-compression:$NODE_MAJOR" -p 'process.version.slice(1)')
-          # sig-<hash> records the full build-input set (exact Node + uWS + pprof) as
+          # sig-<hash> records the full build-input set (exact Node + pprof) as
           # a tag the daily drift check probes for; missing tag => an input changed.
-          sig=$(pro/build-tools/pc-image-signature.sh "$exact" "$UWS_SOURCE_COMMIT" "$PPROF_VERSION")
+          sig=$(pro/build-tools/pc-image-signature.sh "$exact" "$PPROF_VERSION")
           docker buildx imagetools create \
             -t "harperfast/node-pointer-compression:$exact" \
             -t "harperfast/node-pointer-compression:sig-$sig" \

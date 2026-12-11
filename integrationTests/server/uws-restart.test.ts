@@ -1,6 +1,6 @@
 /**
- * The `restart` operation stops every worker from outside. A worker serving through uWebSockets.js
- * (HARPER_UWS_HTTP) holds sockets Node cannot close for it, and stopping it with them open aborted the whole
+ * The `restart` operation stops every worker from outside. A worker serving through uWS (HARPER_UWS_HTTP)
+ * holds sockets Node cannot close for it; with uWebSockets.js, stopping it with them open aborted the whole
  * process (SIGABRT) instead of exiting or relaunching (harper-pro#1347).
  *
  * Reproduction:
@@ -9,35 +9,28 @@
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import type { ChildProcess } from 'node:child_process';
 
 import { startHarper, teardownHarper, sendOperation, type ContextWithHarper } from '@harperfast/integration-testing';
 import { waitFor } from '../../unitTests/waitFor.js';
-import { checkNativeAddon, isPointerCompressionRuntime } from '../../utility/nativeAddonAbi.ts';
 
 function uwsInstalled() {
 	try {
-		const binary = join(
-			dirname(createRequire(import.meta.url).resolve('uWebSockets.js')),
-			`uws_${process.platform}_${process.arch}_${process.versions.modules}.node`
-		);
-		if (!existsSync(binary)) return false;
-		const verdict = isPointerCompressionRuntime() ? checkNativeAddon(binary) : undefined;
-		return !verdict || (verdict.loadable && verdict.reason !== 'not-elf64');
+		createRequire(import.meta.url)('@harperfast/uws');
+		return true;
 	} catch {
 		return false;
 	}
 }
 const skipSuite =
 	process.env.HARPER_RUNTIME === 'bun'
-		? 'uWebSockets.js serves only on Node'
+		? 'uWS serves only on Node'
 		: uwsInstalled()
 			? false
-			: 'uWebSockets.js is not installed for this platform';
+			: '@harperfast/uws is not installed for this platform';
 
 async function exitOf(proc: ChildProcess, limitMs = 60_000) {
 	if (proc.exitCode !== null || proc.signalCode !== null) return { code: proc.exitCode, signal: proc.signalCode };
@@ -94,7 +87,7 @@ suite('restart with HARPER_EXIT_ON_RESTART and the uWS backend', { skip: skipSui
 	});
 
 	test('exits the process cleanly while requests are arriving', async () => {
-		ok(await servedByUws(ctx), 'the HTTP port is served by uWebSockets.js');
+		ok(await servedByUws(ctx), 'the HTTP port is served by uWS');
 		const stopTraffic = startTraffic(ctx);
 		try {
 			await sendOperation(ctx.harper, { operation: 'restart' });
@@ -176,7 +169,7 @@ suite('in-process restart with the uWS backend', { skip: skipSuite }, (ctx: Cont
 		ok(await servedByUws(ctx));
 	});
 
-	test('relaunches a process that serves through uWebSockets.js', async () => {
+	test('relaunches a process that serves through uWS', async () => {
 		const pid = await readPid(ctx);
 		ok(pid, 'the node recorded its pid');
 		const stopTraffic = startTraffic(ctx);
