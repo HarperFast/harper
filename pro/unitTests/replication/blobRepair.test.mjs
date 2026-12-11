@@ -193,12 +193,17 @@ describe('repairOnWorker (harper-pro#684)', () => {
 	});
 
 	it('keeps waiting on a worker that keeps reporting it is alive', async () => {
-		let requestId;
-		const worker = fakeWorker((message) => (requestId = message.requestId));
+		const posted = [];
+		const worker = fakeWorker((message) => posted.push(message));
 		const pass = repairOnWorker(worker, 'data', 60);
-		const alive = setInterval(() => noteRepairAlive({ requestId }), 10);
+		const alive = setInterval(() => noteRepairAlive({ requestId: posted[0].requestId }), 10);
 		await new Promise((resolve) => setTimeout(resolve, 250));
 		clearInterval(alive);
+		assert.deepEqual(
+			posted.map((message) => message.type),
+			['repair-blob-data'],
+			'a worker that kept reporting it was alive was told to stop'
+		);
 		worker.emit('exit', 0);
 		await assert.rejects(pass, /exited during blob repair of data/);
 	});

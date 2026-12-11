@@ -2481,7 +2481,7 @@ export function liveRepairBlockedBySweep(
  * Whether the stored row is still the version a sweep fetched for and still references every repair target,
  * read when the answer arrives: a row written since must not get its old file back.
  */
-export async function storedRowStillMatches(
+async function storedRowStillMatches(
 	table: any,
 	key: unknown,
 	repair: { repairTargets?: any[]; repairVersion?: number }
