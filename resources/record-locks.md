@@ -716,9 +716,11 @@ declared key is refused with 409, since the scope's exit releases the handle a h
 commit while the callback runs, so that commit cannot be refused, and aborts an idle scope once a key's lease has
 lapsed. Every path that hands a context a fresh transaction starts from an empty or released slot, so the root stays
 in its context's slot until the transaction settles (`keyLockPinned`: `releaseContext` keeps it, `transaction()`
-refuses to replace it; `unpinKeyLocks` then releases it), and once it has ended, by that abort or the callback's
-own, `admitRequestWrite` refuses writes and the call rejects even if the callback returns, with the scope's own
-reason (`keyLockScopeEndedError`).
+refuses to replace it; `unpinKeyLocks` then releases it). `admitRequestWrite` refuses a write once the root is no
+longer open, with the scope's own reason (`keyLockScopeEndedError`), except from a hook the final commit awaits
+(`currentCommitHook`), and the call rejects even if the callback returns. A callback that only read has no
+submission to fence, so the call also checks each lease when the callback returns. A nested call is refused: its
+transaction would commit before the outer decision, and its keys would be taken out of canonical order.
 `recordLockFor` consults them, so a node-scoped `lock()` on a declared key re-enters instead of waiting on itself. A write on a
 declared key, including a static `put` with no handle of its own, takes the key's handle in `save()` and is
 lease-fenced and held for commit like a `lock()` write.

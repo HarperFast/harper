@@ -1350,13 +1350,12 @@ export class DatabaseTransaction implements Transaction {
 	declare keyLockStore?: any;
 	/** Record keys other than a declared id's own that share its native lock (`x` and `[x]`, for a non-string `x`). */
 	declare keyLockAliases?: Set<unknown>;
-	/**
-	 * Set while `withKeysLocked`'s callback runs: a commit then would make part of its decision durable, a
-	 * write to another database would not be fenced by the locks, and once the scope has ended any write
-	 * would land outside them (admitRequestWrite).
-	 */
+	/** Set while `withKeysLocked`'s callback runs: a commit then would make part of its decision durable. */
 	declare keyLockCallbackOpen?: boolean;
-	/** Set until a `withKeysLocked` transaction settles, so its context never takes a fresh, unlocked one. */
+	/**
+	 * Set until a `withKeysLocked` transaction settles: its context never takes a fresh, unlocked transaction,
+	 * and admitRequestWrite admits only writes its commit will cover.
+	 */
 	declare keyLockPinned?: boolean;
 	// On the chain root, which outlives every link: in-flight acquireRecordKey calls, so concurrent lock()
 	// calls for one key coalesce rather than self-block, even after the first one's link left the chain.
@@ -1834,7 +1833,6 @@ export class DatabaseTransaction implements Transaction {
 		this.keyLockPinned = true;
 	}
 
-	/** Once the keyed transaction has settled, its context is released as any other scope's is. */
 	unpinKeyLocks(): void {
 		this.keyLockPinned = false;
 		if (this.open !== TRANSACTION_STATE.OPEN) this.releaseContext(!this.timedOut && !this.disconnected);
@@ -3480,8 +3478,9 @@ export class DatabaseTransaction implements Transaction {
 		if (isReadOnlyMode()) throw readOnlyModeError();
 		const root = this.root ?? this;
 		if (root.keyLockPinned) {
-			if (root.keyLockCallbackOpen && root.open !== TRANSACTION_STATE.OPEN) throw keyLockScopeEndedError(root);
-			// until it settles: a source hook run by its commit gets the keyed context too
+			// After the callback returns only a hook the final commit awaits still writes into it.
+			if (root.open !== TRANSACTION_STATE.OPEN && (root.keyLockCallbackOpen || !currentCommitHook()))
+				throw keyLockScopeEndedError(root);
 			if (this !== root)
 				throw new ClientError(
 					"A withKeysLocked callback can write only tables in the locked table's database, which commit with its locks",

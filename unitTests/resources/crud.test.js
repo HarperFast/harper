@@ -327,6 +327,9 @@ describe('CRUD operations with the Resource API', () => {
 				/declined/
 			);
 			assert.equal(await CRUDTable.get('create-rolled-back'), null);
+			const context = {};
+			await transaction(context, () => CRUDTable.create({ id: 'create-no-response', relatedId: 1, name }));
+			if (CRUDTable.loadAsInstance !== false) assert.equal(context.createdResource, undefined);
 		});
 		it('create with known id argument', async function () {
 			let created;

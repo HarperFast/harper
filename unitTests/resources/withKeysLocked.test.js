@@ -262,15 +262,19 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			assert.strictEqual(await Orders.get(order), null);
 		});
 
-		it('refuses an overlapping nested call, or a caller with a pending write to a declared key, with 409', async () => {
+		it('refuses a nested call, and a caller with a pending write to a declared key', async () => {
 			const [key, other] = [id(), id()];
 			const started = performance.now();
-			await Counters.withKeysLocked([key], () =>
-				assert.rejects(
+			await Counters.withKeysLocked([key], async () => {
+				await assert.rejects(
 					Counters.withKeysLocked([other, key], () => {}, { timeout: 2000 }),
-					(error) => error.statusCode === 409
-				)
-			);
+					{ statusCode: 400 }
+				);
+				await assert.rejects(
+					Counters.withKeysLocked([other], () => {}),
+					{ statusCode: 400 }
+				);
+			});
 			assert.ok(performance.now() - started < 1000, 'refused rather than left to time out');
 			await transaction(async () => {
 				await Counters.put({ id: key, n: 5 });
@@ -623,6 +627,7 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			Sourced.sourcedFrom({
 				get() {},
 				async patch(key, record, context) {
+					await Orders.put({ id: key }, context);
 					late = (async () => Settings.put({ id: key, n: record.n }, context))().then(
 						() => 'landed',
 						(error) => error.statusCode
@@ -638,6 +643,34 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			});
 			assert.strictEqual(await late, 400);
 			assert.strictEqual(await Settings.get(key), null);
+			assert.ok(await Orders.get(key), "the hook's own write commits with the transaction");
+		});
+
+		it('refuses a write that arrives once its commit has been submitted', async () => {
+			const key = id();
+			const strayKey = id();
+			let stray = Promise.resolve();
+			let strayInstance = Promise.resolve();
+			await Counters.withKeysLocked([key], async (context) => {
+				await Counters.put({ id: key, n: 1 }, context);
+				const target = await Counters.update(strayKey, context);
+				// microtasks drain before the native commit can settle, so these run between submission and settling
+				for (let i = 0; i < 10; i++) stray = stray.then();
+				const settle = (write) =>
+					write.then(
+						() => 'landed',
+						(error) => error.statusCode
+					);
+				stray = stray.then(() => {
+					assert.notStrictEqual(context.transaction.open, 1, 'submitted');
+					strayInstance = settle(Promise.resolve().then(() => target.patch({ n: 2 })));
+					return settle(Promise.resolve().then(() => Orders.put({ id: strayKey }, context)));
+				});
+			});
+			assert.strictEqual(await stray, 409);
+			assert.strictEqual(await strayInstance, 409);
+			assert.strictEqual(await Orders.get(strayKey), null);
+			assert.strictEqual(await Counters.get(strayKey), null);
 		});
 
 		it("releases its context's transaction once it settles", async () => {
@@ -658,6 +691,46 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 				{ statusCode: 409 }
 			);
 			assert.ok(isReleasedTransaction(aborted.transaction));
+		});
+
+		it('refuses a callback that returns after a lease lapsed, though it only read', async () => {
+			const key = id();
+			await assert.rejects(
+				Counters.withKeysLocked(
+					[key],
+					async (context) => {
+						await Counters.get(key, context);
+						await delay(150); // the lease running out
+						return 'stale';
+					},
+					{ lease: 100 }
+				),
+				{ statusCode: 409 }
+			);
+			assert.strictEqual(await increment(key), 1);
+		});
+
+		it('refuses a declared key its caller wrote while this call waited for it', async () => {
+			const key = id();
+			const holding = gate();
+			const entered = gate();
+			const held = Counters.withKeysLocked([key], () => {
+				entered.open();
+				return holding.opened;
+			});
+			await entered.opened;
+			const caller = {};
+			await assert.rejects(
+				transaction(caller, async () => {
+					const waiting = Counters.withKeysLocked([key], () => 'ran', { timeout: 5000 });
+					await Counters.put({ id: key, n: 5 }, caller);
+					holding.open();
+					return await waiting;
+				}),
+				{ statusCode: 409 }
+			);
+			await held;
+			assert.strictEqual(await Counters.get(key), null);
 		});
 
 		it('refuses a declared key its caller wrote while this call waited for another', async () => {
@@ -689,10 +762,14 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			assert.strictEqual(await Counters.get(b), null);
 		});
 
-		it('refuses ids that are not an array, or a callback that is not a function', async () => {
+		it('refuses ids that are not a non-empty array, or a callback that is not a function', async () => {
 			await assert.rejects(
 				Counters.withKeysLocked('user:1', () => {}),
 				(error) => error.statusCode === 400
+			);
+			await assert.rejects(
+				Counters.withKeysLocked([], () => 'ran'),
+				{ statusCode: 400 }
 			);
 			await assert.rejects(Counters.withKeysLocked([id()]), { statusCode: 400 });
 		});
@@ -713,7 +790,6 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			);
 			assert.strictEqual(seen, user);
 			assert.strictEqual((await Counters.get(key)).n, 1, 'committed before the enclosing transaction aborted');
-			assert.strictEqual(await Counters.withKeysLocked([], () => 'empty'), 'empty');
 		});
 
 		describe('stamping above the admitted state (harper#2540)', () => {

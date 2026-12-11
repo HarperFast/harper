@@ -1742,8 +1742,9 @@ interface TableResourceClass {
 	 * `lock()`, a commit that stalls past the commit-conflict budget no longer holds the locks. A
 	 * caller already holding one of the ids, or with a pending write to one, gets 409 rather than
 	 * waiting on itself. A callback left idle past `storage.maxTransactionOpenTime` is aborted with
-	 * 422 once a lease has lapsed, or at once if it has uncommitted writes. An empty `ids` runs the
-	 * callback as an ordinary transaction, with no locks and no commit refusal.
+	 * 422 once a lease has lapsed, or at once if it has uncommitted writes; a callback that returns
+	 * after a lease lapsed gets 409. `ids` must not be empty (400), and the call can not be nested
+	 * inside another `withKeysLocked` callback (400).
 	 */
 	withKeysLocked<T>(
 		ids: Id[],
@@ -6495,7 +6496,8 @@ export function makeTable(options): TableResourceClass {
 			options?: Pick<RecordLockOptions, 'timeout' | 'lease' | 'scope'>
 		): Promise<T> {
 			if (!isRocksDB) throw new ClientError('Record locks are not supported on LMDB', 501);
-			if (!Array.isArray(ids)) throw new ClientError('withKeysLocked takes an array of ids', 400);
+			if (!Array.isArray(ids) || ids.length === 0)
+				throw new ClientError('withKeysLocked takes a non-empty array of ids; use transaction() for none', 400);
 			if (typeof callback !== 'function') throw new ClientError('withKeysLocked takes a callback function', 400);
 			if (isReadOnlyMode()) throw readOnlyModeError();
 			if (options != null && typeof options !== 'object')
@@ -6529,6 +6531,12 @@ export function makeTable(options): TableResourceClass {
 				declared.set(lockId, { id: ownId, keyId, aliasKeyIds, lockKey: lockAttemptKey(tableId, ownId) });
 			}
 			const caller: any = contextStorage.getStore();
+			// its transaction would commit on its own, before the outer decision, and its keys out of canonical order
+			if ((caller?.transaction?.root ?? caller?.transaction)?.keyLockPinned)
+				throw new ClientError(
+					'withKeysLocked can not be called inside another withKeysLocked callback; declare every key in one call',
+					400
+				);
 			const condition = caller?.[WRITE_CONDITION];
 			// REST binds an own verb's optional condition by `recordId`; a table's prepare sets `id`. One naming a
 			// record would apply to a write to it, and the callback's context does not carry it.
@@ -6584,7 +6592,7 @@ export function makeTable(options): TableResourceClass {
 					idOf.set(handle, id);
 				}
 				if (signal?.aborted) throw requestAbortedError();
-				if (handles.length > 1) for (const entry of declared.values()) refuseCallerOwned(entry);
+				for (const entry of declared.values()) refuseCallerOwned(entry);
 				const lapsedWaiting = handles.find((handle) => handle.isExpired());
 				if (lapsedWaiting) throw lockNotHeldError(lapsedWaiting);
 				// Claimed before the transaction exists, so every local key it reserves, an unlocked write's
@@ -6604,7 +6612,6 @@ export function makeTable(options): TableResourceClass {
 					signal: caller?.signal,
 				} as Context;
 				return await transaction(context, async () => {
-					if (handles.length === 0) return callback(context);
 					scope = txnForContext(context);
 					scope.enlistKeyLocks(
 						handles,
@@ -6616,8 +6623,10 @@ export function makeTable(options): TableResourceClass {
 					} finally {
 						scope.keyLockCallbackOpen = false;
 					}
-					// the scope ended while the callback ran (an abort, the monitor or a cancellation)
 					if (scope.open !== TRANSACTION_STATE.OPEN) throw keyLockScopeEndedError(scope);
+					// a callback that only read has no submission for the lease fence to refuse
+					const lapsedHolding = handles.find((handle) => handle.isExpired());
+					if (lapsedHolding) throw lockNotHeldError(lapsedHolding);
 					return result;
 				});
 			} finally {

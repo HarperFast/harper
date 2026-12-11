@@ -317,6 +317,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 	static create(record: any, context?: Context): Promise<Id>;
 	static create(idPrefix: any, record: any, context?: Context): Promise<Id> {
 		let id: any;
+		let setsResponse = true;
 		if (this.loadAsInstance === false) {
 			if (typeof idPrefix === 'object' && idPrefix && !context) {
 				// two argument form (record, context), shift the arguments
@@ -334,6 +335,8 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 			else {
 				// two argument form, shift the arguments
 				id = idPrefix?.[primaryKey] ?? this.getNewId();
+				// given no context, this form used to run on its own, so it does not set a request's response
+				setsResponse = record != null;
 				context = record;
 				record = idPrefix;
 			}
@@ -352,8 +355,10 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 			};
 			const resource = new (this as any)(id, context);
 			const results = resource.create ? await resource.create(id, record) : missingMethod(resource, 'create');
-			(context as any).newLocation = id ?? results?.[(this as any).primaryKey];
-			(context as any).createdResource = true;
+			if (setsResponse) {
+				(context as any).newLocation = id ?? results?.[(this as any).primaryKey];
+				(context as any).createdResource = true;
+			}
 			return this.loadAsInstance === false ? results : resource;
 		});
 	}
