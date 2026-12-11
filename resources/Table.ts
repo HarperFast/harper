@@ -10620,7 +10620,6 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
-			// so the materializer serves what the sort's load answered instead of loading it again
 			let sortLoaded: WeakSet<Entry>;
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
