@@ -1,0 +1,168 @@
+'use strict';
+
+const testUtils = require('../testUtils.js');
+testUtils.preTestPrep();
+
+const assert = require('node:assert');
+const { EventEmitter } = require('node:events');
+const WebSocket = require('ws');
+
+const { server } = require('#src/server/Server');
+require('#src/server/threads/threadServer');
+const { uwsServeConfigs } = require('#src/server/http');
+const { SERVERS, portServer } = require('#src/server/serverRegistry');
+const { handleApplication: handleMqtt } = require('#src/server/mqtt');
+
+// server/http.ts keeps the server it made for each port for the life of the process, so these ports must not be ones
+// another unit test file registers (serverGlobalCallerImpact.test.js starts at 19670, mqttDrainStopsAccepting at 19870).
+let nextPort = 19770;
+
+const listening = [];
+function listenOnLoopback(httpServer) {
+	return new Promise((resolve, reject) => {
+		httpServer.once('error', reject);
+		httpServer.listen(0, '127.0.0.1', () => {
+			httpServer.off('error', reject);
+			listening.push(httpServer);
+			resolve(httpServer.address().port);
+		});
+	});
+}
+
+function withDeadline(promise, what, ms = 5000) {
+	let timer;
+	return Promise.race([
+		promise,
+		new Promise((resolve, reject) => {
+			timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms);
+		}),
+	]).finally(() => clearTimeout(timer));
+}
+
+describe('WebSocket subprotocol selection on a Node-served port', () => {
+	let savedServers, savedUwsConfigs, savedPortServer;
+	const clients = [];
+	before(() => {
+		savedServers = { ...SERVERS };
+		savedUwsConfigs = { ...uwsServeConfigs };
+		savedPortServer = new Map(portServer);
+	});
+	afterEach(() => {
+		for (const client of clients) client.terminate();
+		clients.length = 0;
+	});
+	after(() => {
+		for (const httpServer of listening) httpServer.close();
+		for (const key of Object.keys(SERVERS)) delete SERVERS[key];
+		Object.assign(SERVERS, savedServers);
+		for (const key of Object.keys(uwsServeConfigs)) delete uwsServeConfigs[key];
+		Object.assign(uwsServeConfigs, savedUwsConfigs);
+		portServer.clear();
+		for (const [key, value] of savedPortServer) portServer.set(key, value);
+	});
+
+	/** Registers listeners on a fresh port and connects one client offering `offer`; the first listener handles it. */
+	async function connect(registrations, offer) {
+		const port = nextPort++;
+		const seen = [];
+		for (const subProtocol of registrations) {
+			server.ws((ws, request) => seen.push(request.webSocketProtocol), { port, subProtocol });
+		}
+		const listenPort = await listenOnLoopback(SERVERS[port]);
+		const client = new WebSocket(`ws://127.0.0.1:${listenPort}/subprotocol`, offer);
+		clients.push(client);
+		await withDeadline(
+			new Promise((resolve, reject) => {
+				client.once('open', resolve);
+				client.once('error', reject);
+			}),
+			'the handshake'
+		);
+		await withDeadline(
+			(async () => {
+				while (seen.length === 0) await new Promise((resolve) => setImmediate(resolve));
+			})(),
+			'the server.ws listeners'
+		);
+		return { client, seen };
+	}
+
+	it('selects the first offered token that a listener on the port registered', async () => {
+		const { client, seen } = await connect(['harper-v2'], ['legacy', 'harper-v2']);
+
+		assert.strictEqual(client.protocol, 'harper-v2');
+		assert.deepStrictEqual(seen, ['harper-v2']);
+	});
+
+	it('takes registrations from every listener on the port, in the offer order', async () => {
+		const { client, seen } = await connect([['a', 'b'], 'c'], ['x', 'c', 'a']);
+
+		assert.strictEqual(client.protocol, 'c');
+		assert.deepStrictEqual(seen, ['c']);
+	});
+
+	it('keeps answering with the first offered token when no offered token is registered', async () => {
+		const { client, seen } = await connect(['harper-v2'], ['other', 'another']);
+
+		assert.strictEqual(client.protocol, 'other');
+		assert.deepStrictEqual(seen, [undefined]);
+	});
+
+	it('hands MQTT a connection that offers mqtt after another token, and the rest to the next listener', async () => {
+		const port = nextPort++;
+		const events = new EventEmitter();
+		events.on('error', () => {});
+		const taken = [];
+		events.on('connection', () => taken.push('mqtt'));
+		handleMqtt({
+			options: { getAll: () => ({ webSocket: { port } }) },
+			server: {
+				ws: (listener, options) => server.ws(listener, options),
+				socket: () => ({}),
+				mqtt: { sessions: new Set(), events },
+			},
+		});
+		server.ws(() => taken.push('next'), { port });
+		const listenPort = await listenOnLoopback(SERVERS[port]);
+		const open = async (offer) => {
+			const client = new WebSocket(`ws://127.0.0.1:${listenPort}/`, offer);
+			clients.push(client);
+			await withDeadline(
+				new Promise((resolve, reject) => {
+					client.once('open', resolve);
+					client.once('error', reject);
+				}),
+				'the handshake'
+			);
+			return client;
+		};
+
+		assert.strictEqual((await open(['other', 'mqtt'])).protocol, 'mqtt');
+		await withDeadline(
+			(async () => {
+				while (taken.length < 1) await new Promise((resolve) => setImmediate(resolve));
+			})(),
+			'the MQTT listener'
+		);
+		assert.strictEqual((await open(['other'])).protocol, 'other');
+		await withDeadline(
+			(async () => {
+				while (taken.length < 2) await new Promise((resolve) => setImmediate(resolve));
+			})(),
+			'the next listener'
+		);
+		assert.deepStrictEqual(taken, ['mqtt', 'next']);
+	});
+
+	it('refuses a registration that is not a valid protocol token', () => {
+		assert.throws(() => server.ws(() => {}, { port: nextPort++, subProtocol: 'two words' }), TypeError);
+		assert.throws(() => server.ws(() => {}, { port: nextPort++, subProtocol: ['ok', ''] }), TypeError);
+	});
+
+	it('keeps answering with the first offered token on a port with no registrations', async () => {
+		const { client, seen } = await connect([undefined], ['first', 'second']);
+
+		assert.strictEqual(client.protocol, 'first');
+		assert.deepStrictEqual(seen, [undefined]);
+	});
+});

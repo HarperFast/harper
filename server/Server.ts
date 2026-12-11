@@ -158,7 +158,11 @@ export interface ServerOptions {
 	host?: string;
 }
 interface WebSocketOptions extends ServerOptions {
-	subProtocol: string;
+	/**
+	 * Subprotocols this handler speaks. A handshake on the port answers the first offered token any handler there
+	 * registered, exposed to handlers as `request.webSocketProtocol`; with none registered it answers the first offered token.
+	 */
+	subProtocol?: string | string[];
 }
 export interface UpgradeOptions extends ServerOptions {}
 

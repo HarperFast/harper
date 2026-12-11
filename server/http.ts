@@ -65,6 +65,7 @@ import { WebSocketServer } from 'ws';
 import { loadNativePackage } from '../utility/packageUtils.js';
 import { uwsUsable } from './serverHelpers/uwsServer.ts';
 import { injectWithBaseRequest } from './serverHelpers/fastifyInjectContext.ts';
+import { registeredProtocolTokens, selectProtocol } from './serverHelpers/webSocketProtocol.ts';
 
 const { errorToString, errorForLog } = harperLogger;
 const websocketServers = {};
@@ -2202,6 +2203,7 @@ type OnWebSocketOptions = {
 	after?: string;
 	urlPath?: string;
 	host?: string;
+	subProtocol?: string | readonly string[];
 };
 const websocketListeners = [],
 	websocketChains = {};
@@ -2215,6 +2217,13 @@ export function whenUwsWebSocketsClosed(cfg: object): Promise<void> {
 	if (!listener?.open.size) return Promise.resolve();
 	listener.closed ??= Promise.withResolvers<void>();
 	return listener.closed.promise;
+}
+// one set per port, shared by the Node server and the uWS serve configs of the port and its UDS mirror
+const webSocketProtocolsByPort = new Map<number, Set<string>>();
+function webSocketProtocols(port: number): Set<string> {
+	let protocols = webSocketProtocolsByPort.get(port);
+	if (!protocols) webSocketProtocolsByPort.set(port, (protocols = new Set()));
+	return protocols;
 }
 export function hasOpenWebSockets(): boolean {
 	if (uwsWebSockets.size > 0) return true;
@@ -2245,6 +2254,7 @@ export function closeWebSockets() {
  */
 function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOptions) {
 	const servers = [];
+	const subProtocols = registeredProtocolTokens(options?.subProtocol);
 
 	for (const { port, secure } of getPorts(options)) {
 		setPortServerMap(port, {
@@ -2253,9 +2263,12 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 		});
 
 		const server = getHTTPServer(port, secure, options);
+		const protocols = webSocketProtocols(port);
+		for (const token of subProtocols) protocols.add(token);
 
 		const installUwsWsHandler = (cfg: any) => {
 			if (!cfg || cfg.wsHandler) return;
+			cfg.wsProtocols = protocols;
 			// middleware registered before this HARPER_UWS_HTTP port existed is equally unreachable (a mirror
 			// of a port with middleware is served by Node instead)
 			if (!cfg.fallbackServer) {
@@ -2301,6 +2314,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 						mtlsConfig: cfg.mtlsConfig,
 					});
 					request.isWebSocket = true;
+					request.webSocketProtocol = upgrade.protocol;
 					if (isolatedApplicationUnavailable(request, options.usageType === 'operations-api')) {
 						return ws.close(1013, 'Try again later');
 					}
@@ -2330,12 +2344,15 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 				noServer: true,
 				// TODO: this should be a global config and not per ws listener
 				maxPayload: options.maxPayload ?? 100 * 1024 * 1024, // The ws library has a default of 100MB
+				// called only for an offer; without it ws answers the first offered token
+				handleProtocols: (offered: Set<string>) => selectProtocol(offered, protocols) ?? false,
 			});
 
 			websocketServers[port].on('connection', (ws, incomingMessage) => {
 				try {
 					const request = new Request(incomingMessage);
 					request.isWebSocket = true;
+					if (protocols.has(ws.protocol)) request.webSocketProtocol = ws.protocol;
 					if (isolatedApplicationUnavailable(request, options.usageType === 'operations-api')) {
 						return ws.close(1013, 'Try again later');
 					}

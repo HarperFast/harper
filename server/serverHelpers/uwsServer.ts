@@ -23,6 +23,7 @@ import { UwsRequest, UwsRequestBody } from './Request.ts';
 import { Headers } from './Headers.ts';
 import { formatPeerAddress } from './peerAddress.ts';
 import { connectionFromProxyHeader, type ProxiedConnection } from './proxyProtocol.ts';
+import { offeredProtocols, selectProtocol } from './webSocketProtocol.ts';
 import { when } from '../../utility/when.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { errorToString, errorForLog, trace, warn, error as logError } from '../../utility/logging/harper_logger.ts';
@@ -76,6 +77,8 @@ export interface UwsServerOptions {
 	 * Harper's existing websocket chain (auth + listeners) runs unchanged.
 	 */
 	wsHandler?: (ws: UwsWebSocket, upgrade: UwsUpgrade) => void;
+	/** The subprotocols handlers on this port registered; read at each handshake, so later registrations apply. */
+	wsProtocols?: ReadonlySet<string>;
 }
 
 export interface UwsUpgrade {
@@ -85,6 +88,9 @@ export interface UwsUpgrade {
 	ip: string | undefined;
 	/** The client a PROXY header declared, with `proxyProtocol` */
 	socket?: ProxiedConnection;
+	/** The answered subprotocol, when a handler on the port registered it. */
+	protocol?: string;
+	answeredProtocol: string;
 	adapter?: UwsWebSocket;
 }
 
@@ -290,6 +296,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		handler,
 		wsHandler,
 		wsMaxPayload,
+		wsProtocols = new Set<string>(),
 		maxBodyBytes = 100 * 1024 * 1024,
 		proxyProtocol = false,
 		mtlsConfig,
@@ -329,7 +336,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
 	// HTTP route so uWS routes upgrade requests here; other requests reach the route below.
-	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes, isDraining, proxyProtocol);
+	if (wsHandler)
+		registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes, isDraining, proxyProtocol, wsProtocols);
 
 	// Unlike uWS's HttpRequest, the route's arguments stay valid after this call returns.
 	const onRequest = (
@@ -1061,7 +1069,8 @@ function registerWsBehavior(
 	wsHandler: (ws: UwsWebSocket, upgrade: UwsUpgrade) => void,
 	maxPayload: number,
 	isDraining: () => boolean,
-	proxyProtocol: boolean
+	proxyProtocol: boolean,
+	protocols: ReadonlySet<string>
 ): void {
 	app.ws('/*', {
 		// uWS's option key — a plain `maxPayload` is silently ignored (default 16 KiB cap)
@@ -1083,11 +1092,20 @@ function registerWsBehavior(
 			const headers: Record<string, string | string[]> = {};
 			req.forEach((name: string, value: string) => addHeader(headers, headerName(name), value));
 			const ip = socket ? socket.remoteAddress : peerAddressText(res.getRemoteAddress());
-			const upgradeData: UwsUpgrade = { url, headers, ip, socket };
+			// uWS echoes whatever it is given, and a client fails a handshake that answers its whole offer
+			const answeredProtocol = selectProtocol(offeredProtocols(headers['sec-websocket-protocol']), protocols) ?? '';
+			const upgradeData: UwsUpgrade = {
+				url,
+				headers,
+				ip,
+				socket,
+				answeredProtocol,
+				protocol: protocols.has(answeredProtocol) ? answeredProtocol : undefined,
+			};
 			res.upgrade(
 				upgradeData,
 				req.getHeader('sec-websocket-key'),
-				req.getHeader('sec-websocket-protocol'),
+				answeredProtocol,
 				req.getHeader('sec-websocket-extensions'),
 				context
 			);
@@ -1096,6 +1114,7 @@ function registerWsBehavior(
 			const data = ws.getUserData() as UwsUpgrade;
 			const adapter = new UwsWebSocket(ws);
 			adapter._socket.remoteAddress = data.ip;
+			adapter.protocol = data.answeredProtocol;
 			data.adapter = adapter;
 			wsHandler(adapter, data);
 		},
@@ -1147,6 +1166,7 @@ export class UwsWebSocket extends EventEmitter {
 	};
 	public _socket: UwsSocketShim;
 	public binaryType = 'nodebuffer';
+	public protocol = '';
 
 	constructor(raw: any) {
 		super();
