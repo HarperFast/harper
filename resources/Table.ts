@@ -2420,14 +2420,26 @@ function fenceReload(state: SubscriberState, markerKey: number) {
 	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
 }
 
+/** A replay listener's failure, told apart from a failure to read the log. */
+class ListenerFailure extends Error {
+	constructor(cause: unknown) {
+		super('subscription listener failed', { cause });
+	}
+}
+
 /** A record a whole transaction carries must decode: one that cannot otherwise reads as null, as if deleted. */
-function wholeTransactionEvent<T>(build: () => T): T {
+function wholeTransactionEvent<T extends { type?: string; value?: unknown } | undefined>(build: () => T): T {
+	let event: T;
 	try {
-		return decodeStrictly(build);
+		event = decodeStrictly(build);
 	} catch (error) {
 		harperLogger.error?.('A subscription could not decode a transaction log entry:', error);
 		throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 	}
+	// an entry that advertises a record but has none reads as undefined
+	if (event?.value === undefined && (event?.type === 'put' || event?.type === 'patch'))
+		throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+	return event;
 }
 
 /** EventEmitter drops a listener's returned promise, so a rejection would leave the subscription open. */
@@ -2435,7 +2447,10 @@ function rejectionFailsDelivery(subscription: any, listener: (event: any) => unk
 	return (event: any) => {
 		const result: any = listener(event);
 		if (typeof result?.then === 'function')
-			result.then(undefined, (error: unknown) => failWholeTransactions(subscription, deliveryFailure(error)));
+			result.then(undefined, (error: unknown) => {
+				harperLogger.error?.('Error in real-time subscription listener:', error);
+				if (!subscription.closed) failWholeTransactions(subscription, deliveryFailure());
+			});
 	};
 }
 
@@ -11327,7 +11342,11 @@ export function makeTable(options): TableResourceClass {
 									unreachedSince = undefined;
 								} catch (error) {
 									// a log the broadcast has read past cannot be read up to it yet: ending here would hand off past it
-									if (!(error instanceof TransactionLogUntilUnreachedError)) throw error;
+									if (!(error instanceof TransactionLogUntilUnreachedError)) {
+										if (!wholeTransactions) throw error;
+										logger.error?.(`Subscription replay on ${tableName} could not read the transaction log`, error);
+										return void checkResume!(new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL));
+									}
 									if (unreachedSince === undefined) {
 										unreachedSince = performance.now();
 										logger.warn?.(`Subscription replay on ${tableName} is waiting for a transaction log`, error);
@@ -11411,7 +11430,15 @@ export function makeTable(options): TableResourceClass {
 									}
 									if (event) {
 										if (state.reportingProgress) event[ORIGIN_ID] = auditRecord.nodeId ?? 0;
-										if (!send(event)) return;
+										if (wholeTransactions) {
+											try {
+												if (!send(event)) return;
+											} catch (error) {
+												throw new ListenerFailure(error);
+											}
+											// a listener can end it inside send: nothing more is read for it
+											if (!isActive()) return;
+										} else if (!send(event)) return;
 										if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
 											// a prune while the consumer drains may reach what was read before the wait
 											if (checkResume) {
@@ -11419,6 +11446,7 @@ export function makeTable(options): TableResourceClass {
 												resumeCheckedThrough = auditRecord.txnLogKey;
 											}
 											if ((await subscription.waitForDrain()) === false) return;
+											if (wholeTransactions && !isActive()) return;
 										}
 									}
 								}
@@ -11428,15 +11456,13 @@ export function makeTable(options): TableResourceClass {
 								// the fence, in the turn the read reported done: the handoff is complete before any listener runs
 								if (handledTxnLogKey !== undefined) recordCursor(handledTxnLogKey);
 								if (!checkResume!(unreadableLogRefusal(replayRange))) return;
-								// a split transaction's end completes everything the replay read, so the cursor is no longer clamped below it
-								const sendReplayed = (completedKey?: number) =>
-									void send({
-										type: 'replayed',
-										through:
-											completedKey === undefined
-												? (subscription.replayedThrough ?? request.startTime)
-												: Math.max(handledTxnLogKey ?? completedKey, completedKey),
-									});
+								// below a split transaction even once it ends: a later entry of its log may still be unread
+								const through = subscription.replayedThrough ?? request.startTime;
+								const settle = settleResume;
+								const sendReplayed = () => {
+									settle?.(isActive());
+									send({ type: 'replayed', through });
+								};
 								let owed: boolean;
 								try {
 									owed = fenceWholeTransactions(subscription, replayRange.openTransactions(), sendReplayed);
@@ -11444,9 +11470,20 @@ export function makeTable(options): TableResourceClass {
 									return void refuseReplay(subscription, tableName, refusal);
 								}
 								state.dropDuringReplay = false;
-								settleResume?.(isActive());
+								if (owed) {
+									// verified when the owed replayed is sent, not if it ends first
+									settleResume = undefined;
+									subscription.on('close', () => settle?.(false));
+									return;
+								}
 								// last, so a listener that subscribes again from it gets later events after it
-								if (!owed) sendReplayed();
+								try {
+									sendReplayed();
+								} catch (error) {
+									// at once: the gate is open, so a registration it started could drain into it
+									logger.error?.(error);
+									failWholeTransactions(subscription, deliveryFailure());
+								}
 								return;
 							}
 							// the finished cursor reads no more commits, so live ones wait behind the scan
@@ -11869,9 +11906,17 @@ export function makeTable(options): TableResourceClass {
 			});
 			result.catch((error) => {
 				if (!wholeTransactions) return failSubscription(subscription, error);
+				if (subscription.closed) return;
 				// the peer gets a generic error, so the original is logged
 				harperLogger.error?.('Error in real-time subscription:', error);
-				failWholeTransactions(subscription, deliveryFailure(error));
+				failWholeTransactions(
+					subscription,
+					error instanceof ListenerFailure
+						? deliveryFailure()
+						: error?.statusCode
+							? error
+							: new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL)
+				);
 			});
 			if (settleResume) {
 				const settleUnverified = () => settleResume?.(false);
@@ -13708,7 +13753,7 @@ export function makeTable(options): TableResourceClass {
 			logger.error?.(error);
 			// a certificate cannot pass an event it failed to deliver, nor a transaction be delivered without it
 			if (state.wholeTransactions)
-				failWholeTransactions(this, error instanceof ResumeHistoryUnavailableError ? error : deliveryFailure(error));
+				failWholeTransactions(this, error instanceof ResumeHistoryUnavailableError ? error : deliveryFailure());
 			else if (state.reportingProgress) this.close(error);
 		}
 	}

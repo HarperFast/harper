@@ -6,7 +6,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
-const { raiseAuditFloor } = require('#src/resources/auditStore');
+const { raiseAuditFloor, getDatabaseGeneration } = require('#src/resources/auditStore');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { fenceWholeTransactions } = require('#src/resources/transactionBroadcast');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
@@ -217,8 +217,15 @@ describe('wholeTransactions subscriptions', () => {
 				await writeTransaction(T, [0, 1, 2, 3, 4, 5, 6, 7]);
 				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
 				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
-				const { subscription, events } = await subscribe(T, { startTime });
+				const { subscription, events } = await subscribe(T, {
+					startTime,
+					databaseGeneration: getDatabaseGeneration(T.auditStore).id,
+				});
+				let verified;
+				subscription.resumeVerified.then((value) => (verified = value));
 				assert.deepEqual(shape(events), [0, 1, 2, 3], 'replayed came before the split transaction completed');
+				await new Promise(setImmediate);
+				assert.equal(verified, undefined, 'resumeVerified settled before the split transaction completed');
 				assert.ok(subscription.replayedThrough < events[0].localTime);
 				registry.passYielded = registry.notifyScheduled = false;
 				await T.put('later', { name: 'later' });
@@ -226,9 +233,10 @@ describe('wholeTransactions subscriptions', () => {
 				await waitFor(() => events.at(-1).type === 'end_txn');
 				assert.deepEqual(shape(events), [0, 1, 2, 3, 4, 5, 6, 7, 'end_txn', 'replayed', 'later', 'end_txn']);
 				for (const event of events.slice(4, 8)) assert.ok(!event.beginTxn, 'the suffix carried beginTxn');
-				// once the split transaction ends, resuming from through does not replay it again
-				assert.ok(events[9].through >= events[0].localTime, 'through stayed below the completed transaction');
-				assert.ok(events[9].through < events[10].localTime);
+				// below the split transaction: a later entry of its log could still be unread when it ends
+				assert.equal(events[9].through, subscription.replayedThrough);
+				assert.ok(events[9].through < events[0].localTime);
+				assert.equal(await subscription.resumeVerified, true);
 				assert.equal(events[10].beginTxn, true);
 			} finally {
 				registry.passYielded = registry.notifyScheduled = false;
@@ -425,7 +433,7 @@ describe('wholeTransactions subscriptions', () => {
 				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
 			});
 
-			it('ends at the next transaction once a log fails, while an opted-out subscriber still delivers', async () => {
+			it('ends at the first entry read once a log fails, while an opted-out subscriber still delivers', async () => {
 				const T = freshTable();
 				const { optedOut, whole, registry } = await liveSubscribers(T);
 				const range = T.auditStore.subscriptionLogRange;
@@ -444,7 +452,8 @@ describe('wholeTransactions subscriptions', () => {
 					range.failedLogs.delete('unreadable');
 					registry.notifyScheduled = false;
 				}
-				assert.deepEqual(shape(whole.events), ['replayed', 'a1', 'a2', 'error:410']);
+				// another log can still return entries after one fails, so none is routed to it once the failure is seen
+				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
 				assert.deepEqual(shape(optedOut), ['a1', 'a2', 'b1', 'c1', 'end_txn']);
 			});
 
@@ -506,8 +515,7 @@ describe('wholeTransactions subscriptions', () => {
 				assert.deepEqual(shape(events), ['replayed', 'boom', 'error:500']);
 				const failure = events.at(-1);
 				assert.ok(!failure.message.includes('internal detail'));
-				assert.equal(failure.cause.message, 'an internal detail');
-				assert.ok(!Object.keys(failure).includes('cause'));
+				assert.equal(failure.cause, undefined, 'the original would reach a peer that encodes cause');
 			});
 
 			it('ends on a live reload marker', async () => {
@@ -591,6 +599,65 @@ describe('wholeTransactions subscriptions', () => {
 				assert.ok(!events.at(-1).message.includes('internal detail'));
 			});
 
+			it('ends on a put that advertises a record but has none, rather than delivering it bodyless', async () => {
+				const T = freshTable();
+				const { optedOut, whole } = await liveSubscribers(T);
+				const key = Date.now() + 60_000;
+				const restore = injectEntry(T.auditStore.subscriptionLogRange, {
+					type: 'put',
+					tableId: T.tableId,
+					recordId: 'bodyless',
+					version: key,
+					txnLogKey: key,
+					endTxn: true,
+					getValue: () => undefined,
+				});
+				try {
+					await T.put('after', { name: 'after' });
+					await waitFor(() => whole.subscription.closed && optedOut.some((event) => event.id === 'after'));
+				} finally {
+					restore();
+				}
+				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
+			});
+
+			it('ends with 410 when the replay cannot read the log, rather than as a listener failure', async () => {
+				const T = freshTable();
+				const startTime = Date.now() - 1;
+				await T.put('before', { name: 'before' });
+				const auditStore = T.auditStore;
+				const getRange = auditStore.getRange;
+				auditStore.getRange = function (options) {
+					const range = getRange.call(this, options);
+					if (options?.includeLogName)
+						range[Symbol.iterator] = () => ({
+							next() {
+								throw new Error('injected read failure');
+							},
+						});
+					return range;
+				};
+				try {
+					const { subscription, events } = await subscribe(T, { startTime });
+					await waitFor(() => subscription.closed);
+					assert.deepEqual(shape(events), ['error:410']);
+				} finally {
+					delete auditStore.getRange;
+				}
+			});
+
+			it('ends at once when its listener throws on replayed', async () => {
+				const T = freshTable();
+				const { subscription, events } = await subscribe(T, {
+					startTime: Date.now(),
+					listener: (event) => {
+						if (event.type === 'replayed') throw new Error('an internal detail');
+					},
+				});
+				assert.ok(subscription.closed);
+				assert.deepEqual(shape(events), ['replayed', 'error:500']);
+			});
+
 			it('ends with a generic error when its async listener rejects', async () => {
 				const T = freshTable();
 				const { subscription, events } = await subscribe(T, {
@@ -605,6 +672,42 @@ describe('wholeTransactions subscriptions', () => {
 				assert.equal(shape(events).at(-1), 'error:500');
 				assert.ok(!events.some((event) => event.id === 'after'));
 				assert.ok(!events.at(-1).message.includes('internal detail'));
+			});
+
+			it('ends once when its listener returns a thenable that rejects synchronously, also on the error', async () => {
+				const T = freshTable();
+				const rejecting = { then: (_resolve, reject) => reject(new Error('an internal detail')) };
+				const { subscription, events } = await subscribe(T, {
+					startTime: Date.now(),
+					listener: (event) => (event.id === 'boom' || event instanceof Error ? rejecting : undefined),
+				});
+				await T.put('boom', { name: 'boom' });
+				await waitFor(() => subscription.closed);
+				await T.put('after', { name: 'after' });
+				await new Promise(setImmediate);
+				assert.deepEqual(shape(events), ['replayed', 'boom', 'error:500']);
+			});
+
+			it('refuses a new one with 503 when the registration drain meets a read failure and ends quietly', async () => {
+				const T = freshTable();
+				const { whole, registry } = await liveSubscribers(T);
+				const range = T.auditStore.subscriptionLogRange;
+				try {
+					registry.notifyScheduled = true;
+					await T.put('unread', { name: 'unread' });
+					range[Symbol.iterator] = () => ({
+						next() {
+							throw new Error('injected iterator failure');
+						},
+					});
+					await assert.rejects(T.subscribe({ isCollection: true, startTime: Date.now(), wholeTransactions: true }), {
+						statusCode: 503,
+					});
+				} finally {
+					delete range[Symbol.iterator];
+					registry.notifyScheduled = false;
+				}
+				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
 			});
 
 			it('refuses a new one with 503 when the registration drain finds the broadcast unreadable', async () => {
@@ -646,6 +749,29 @@ describe('wholeTransactions subscriptions', () => {
 				events.filter((event) => event.beginTxn && event.id != null).map((event) => event.id),
 				['a1', 'b1', 'c1']
 			);
+		});
+
+		it('takes a subscription opened from a listener during a progress-tracking pass whole', async () => {
+			const T = freshTable();
+			const progress = await T.subscribe({ isCollection: true, omitCurrent: true, reportProgress: true });
+			opened.push(progress);
+			let opening;
+			const out = await T.subscribe({
+				isCollection: true,
+				omitCurrent: true,
+				listener: (event) => {
+					if (event.id === 'trigger') opening ??= subscribe(T, { startTime: Date.now() - 1 });
+				},
+			});
+			opened.push(out);
+			await writeTransaction(T, ['trigger', 'second']);
+			await waitFor(() => opening);
+			const { subscription, events } = await opening;
+			await T.put('after', { name: 'after' });
+			await waitFor(() => events.some((event) => event.id === 'after') && events.at(-1).type === 'end_txn');
+			assert.ok(!subscription.closed);
+			assert.ok(!events.some((event) => event instanceof Error), String(events.find((e) => e instanceof Error)));
+			assert.equal(events.filter((event) => event.type === 'replayed').length, 1);
 		});
 
 		it('takes only true as the opt-in', async () => {

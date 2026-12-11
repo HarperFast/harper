@@ -10,6 +10,9 @@
  * The same file runs against a build without the option: `wholeTransactions` is then an ignored option, so a mixed
  * round measures N + M opted-out subscribers.
  *
+ * `BENCH_VIA=table` subscribes the opted-out subscribers through `Table.subscribe` instead, so the measurement
+ * includes the table's event building and listener dispatch; that mode runs the opted-out round only.
+ *
  * Run via: `npx mocha unitTests/resources/transactionBroadcastWholeTransactions.bench.js`; for one-record
  * transactions, `BENCH_TRANSACTIONS=5000 BENCH_RECORDS_PER_TRANSACTION=1`.
  */
@@ -26,6 +29,7 @@ const PROGRESS = Number(process.env.BENCH_PROGRESS) || 2;
 const TRANSACTIONS = Number(process.env.BENCH_TRANSACTIONS) || 500;
 const RECORDS_PER_TRANSACTION = Number(process.env.BENCH_RECORDS_PER_TRANSACTION) || 50;
 const ROUNDS = Number(process.env.BENCH_ROUNDS) || 15;
+const VIA_TABLE = process.env.BENCH_VIA === 'table';
 
 const turn = () => new Promise(setImmediate);
 
@@ -71,14 +75,35 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		return subscriptions;
 	}
 
+	async function subscribeViaTable(count, counter) {
+		const subscriptions = [];
+		for (let i = 0; i < count; i++) {
+			subscriptions.push(
+				await T.subscribe({
+					isCollection: true,
+					omitCurrent: true,
+					listener(event) {
+						if (event.type === 'put') counter.delivered++;
+					},
+				})
+			);
+		}
+		return subscriptions;
+	}
+
 	async function round(optedIn, progress = 0) {
 		const counter = { delivered: 0 };
-		const subscriptions = [
-			...subscribe(OPTED_OUT, undefined, counter),
-			...subscribe(optedIn, { wholeTransactions: true }, counter),
-			...subscribe(progress, { reportProgress: true }, counter),
-		];
-		const registry = subscriptions[0].subscriptions.tables.envs;
+		const subscriptions = VIA_TABLE
+			? await subscribeViaTable(OPTED_OUT, counter)
+			: [
+					...subscribe(OPTED_OUT, undefined, counter),
+					...subscribe(optedIn, { wholeTransactions: true }, counter),
+					...subscribe(progress, { reportProgress: true }, counter),
+				];
+		// the table's subscribers keep the registry, so a probe reads it and leaves
+		const probe = VIA_TABLE ? addSubscription(T, null, () => {}, 0) : subscriptions[0];
+		const registry = probe.subscriptions.tables.envs;
+		if (VIA_TABLE) probe.end();
 		try {
 			await turn();
 			registry.passYielded = registry.notifyScheduled = true;
@@ -113,6 +138,16 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 	}
 
 	it(`delivers ${TRANSACTIONS}x${RECORDS_PER_TRANSACTION} records to ${OPTED_OUT} opted-out subscribers, alone, with ${OPTED_IN} opted-in and with ${PROGRESS} progress consumers`, async function () {
+		if (VIA_TABLE) {
+			await round(0);
+			const results = [];
+			for (let i = 0; i < ROUNDS; i++) results.push(await round(0));
+			const perRecord = results.map((r) => (r.cpuMs * 1e6) / r.records);
+			console.log(
+				`${OPTED_OUT} opted-out via Table.subscribe: median cpu per record ${median(perRecord).toFixed(0)} ns (${results.length} rounds)`
+			);
+			return;
+		}
 		// warm-up
 		await round(0);
 		await round(OPTED_IN);
