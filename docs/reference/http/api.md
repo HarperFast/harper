@@ -101,7 +101,7 @@ A `Request` object is passed to HTTP middleware handlers and direct static REST 
 
 When authentication does not decide a request itself, it leaves a read-only record on the request for the middleware or route that owns it:
 
-- `request.deferredCredentialRejection` - `{ status, message, strategy, validatorResourceMetadata? }`, set when the request presented a credential Harper rejected (an unknown user, a bad password, an invalid token) and the decision was left to the route owner. `request.user` is unset and the `Authorization` header is untouched. A route that requires authentication should answer with `status` and `message`. `validatorResourceMetadata` is present when a [bearer validator](#serverregisterbearervalidatorvalidator-options) rejected the token: the protected-resource metadata URL it declared, or `null` if it declared none.
+- `request.deferredCredentialRejection` - `{ status, message, strategy, validatorResourceMetadata? }`, set when the request presented a credential Harper rejected (an unknown user, a bad password, an invalid token) and the decision was left to the route owner. `request.user` is unset and the `Authorization` header is untouched. A route that requires authentication should answer with `status` and `message`, and with a `WWW-Authenticate` challenge for `strategy`: `Bearer realm="Harper", error="invalid_token"` for `Bearer`, otherwise `Basic realm="Harper"`. `validatorResourceMetadata` is present when a [bearer validator](#serverregisterbearervalidatorvalidator-options) rejected the token: the protected-resource metadata URL it declared, or `null` if it declared none.
 - `request.authenticationRejectedInPlace` - `{ status, message }`, set when authentication answered `401` itself. A WebSocket or other upgrade only awaits the HTTP chain, so it reads this to close the connection with that message.
 
 Both are non-enumerable, so they are left out of request copies and serialization. A tagged error from [`server.registerBearerValidator`](#serverregisterbearervalidatorvalidator-options) or a `server.getUser` override (`credentialRejectionError` or `markCredentialRejection`) carries `error.credentialRejection === true`.
@@ -315,7 +315,7 @@ Call it only for a certificate TLS already accepted, once `socket.authorized` is
 
 - `valid: false` means refuse the connection.
 - `status: 'disabled'` means no revocation method is configured, or the `certificateVerification` settings failed validation (logged at error). It does not mean the client was verified; to refuse a client whose revocation status was not checked, also refuse `status: 'disabled'`. Harper's own listeners admit it.
-- The promise can reject on a fault in the check. Catch it and close the socket, so an undecided connection never serves commands. A certificate with no data, one whose extensions do not parse, or one whose issuer Harper cannot find resolves to the verdict `failureMode` sets.
+- The promise can reject on a fault in the check. Catch it and close the socket, so an undecided connection never serves commands. Missing certificate data, or revocation extensions or an issuer Harper cannot read or find, can leave revocation unchecked; the promise then resolves to the verdict `failureMode` sets.
 - The socket can close while the check runs. Check `socket.destroyed` before starting the protocol, and again after any later `await` before registering per-connection state, or that state misses its cleanup.
 
 Attach the socket's `error` listener before awaiting, because a slow CRL or OCSP fetch leaves time for the client to reset the connection.
@@ -327,11 +327,13 @@ const mtls = { required: true, certificateVerification: true };
 server.socket(
 	(socket) => {
 		socket.on('error', () => socket.destroy());
-		if (!socket.authorized) return socket.destroy();
+		if (!('getPeerCertificate' in socket) || !socket.authorized) return socket.destroy();
 		const certificate = socket.getPeerCertificate(true);
 		if (!certificate?.subject) return socket.destroy();
 		verifyCertificate(certificate, mtls)
-			.then(({ valid }) => (valid && !socket.destroyed ? startProtocol(socket) : socket.destroy()))
+			.then(({ valid, status }) =>
+				valid && status !== 'disabled' && !socket.destroyed ? startProtocol(socket) : socket.destroy()
+			)
 			.catch(() => socket.destroy());
 	},
 	{ securePort: 6380, mtls }

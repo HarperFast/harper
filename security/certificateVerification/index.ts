@@ -49,8 +49,9 @@ const MAX_WARNED_LEAVES = 10_000;
  * connection. Attach the socket's `error` listener before awaiting, since a slow CRL or OCSP fetch leaves
  * time for a reset. The promise can reject on a fault in the check, and nothing catches that for a socket
  * listener: catch it, close the socket and attach no protocol handlers, so an undecided connection never
- * serves commands. Missing or unparseable certificate data resolves to the `failureMode` verdict. A socket the client reset while the check
- * ran is already destroyed; check `socket.destroyed` before starting the protocol.
+ * serves commands. Missing certificate data, or revocation extensions or an issuer that cannot be read or found, can leave
+ * revocation unchecked; it then resolves to the `failureMode` verdict. A socket the client reset while the
+ * check ran is already destroyed; check `socket.destroyed` before starting the protocol.
  *
  * @param peerCertificate - `socket.getPeerCertificate(true)` from the TLS connection
  * @param mtlsConfig - the listener's `mtls` option (`true`, or the object carrying

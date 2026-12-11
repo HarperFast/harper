@@ -20,15 +20,14 @@ export type AuthenticationRejectedInPlace = {
 const CREDENTIAL_REJECTION_STATUS = 401;
 
 /**
- * Records, as `request.deferredCredentialRejection`, that this request presented a credential Harper
- * rejected, without deciding the request. The caller leaves `request.user` unset and the inbound
+ * Records that this request presented a credential Harper rejected, without deciding the request. The caller leaves `request.user` unset and the inbound
  * `Authorization` header untouched.
  *
  * The immutable, non-enumerable descriptor prevents downstream middleware from clearing it and
  * keeps it out of request copies and serialization.
  */
 export function deferCredentialRejection(request: any, error: { message?: string }, strategy: string): void {
-	if (isRecorded(request, 'deferredCredentialRejection')) return;
+	if (harperRecord(request, 'deferredCredentialRejection')) return;
 	const validatorResourceMetadata = rejectingValidatorMetadata(request, error);
 	const deferred: DeferredCredentialRejection = Object.freeze({
 		status: CREDENTIAL_REJECTION_STATUS,
@@ -39,17 +38,15 @@ export function deferCredentialRejection(request: any, error: { message?: string
 	record(request, 'deferredCredentialRejection', deferred);
 }
 
-// Only a record this module wrote counts: a value set on the request by anything else is replaced, or,
-// if it was locked in place, makes the write throw so authentication fails closed.
+// A decision on this request is a record this module created, held in a locked own data slot. Read through
+// the descriptor, so an accessor never runs, and a record inherited or assigned from another request is
+// not this request's: it is replaced, or, if its slot was locked, the write throws and authentication
+// fails closed.
 type RecordKey = 'deferredCredentialRejection' | 'authenticationRejectedInPlace';
 const harperRecords: Record<RecordKey, WeakSet<object>> = {
 	deferredCredentialRejection: new WeakSet(),
 	authenticationRejectedInPlace: new WeakSet(),
 };
-
-function isRecorded(request: any, key: RecordKey): boolean {
-	return harperRecords[key].has(request[key]);
-}
 
 function record(request: any, key: RecordKey, value: object): void {
 	Object.defineProperty(request, key, { value, enumerable: false, configurable: false, writable: false });
@@ -57,8 +54,15 @@ function record(request: any, key: RecordKey, value: object): void {
 }
 
 function harperRecord<T extends object>(request: any, key: RecordKey): T | undefined {
-	const value = request?.[key];
-	return value !== undefined && harperRecords[key].has(value) ? value : undefined;
+	if (request === null || (typeof request !== 'object' && typeof request !== 'function')) return undefined;
+	let descriptor: PropertyDescriptor | undefined;
+	try {
+		descriptor = Object.getOwnPropertyDescriptor(request, key);
+	} catch {
+		return undefined;
+	}
+	if (!descriptor || descriptor.configurable || !harperRecords[key].has(descriptor.value)) return undefined;
+	return descriptor.value;
 }
 
 export function getDeferredCredentialRejection(request: any): DeferredCredentialRejection | undefined {
@@ -159,13 +163,12 @@ export function authenticationChallengeForError(error: any, presentedScheme?: st
 }
 
 /**
- * Records, as `request.authenticationRejectedInPlace`, an authentication decision the middleware
- * answered in place, with the client-safe message the HTTP response carries. A WebSocket or MQTT upgrade only awaits the chain and never reads its
- * resolved value, so a returned 401 is invisible to it; without this record such an upgrade would
+ * Records an authentication decision the middleware answered in place, with the client-safe message the
+ * HTTP response carries. A WebSocket or MQTT upgrade only awaits the chain and never reads its resolved value, so a returned 401 is invisible to it; without this record such an upgrade would
  * continue with no principal on a fault that failed the equivalent HTTP request closed.
  */
 export function markAuthenticationRejectedInPlace(request: any, status: number, message: string): void {
-	if (isRecorded(request, 'authenticationRejectedInPlace')) return;
+	if (harperRecord(request, 'authenticationRejectedInPlace')) return;
 	record(request, 'authenticationRejectedInPlace', Object.freeze({ status, message }));
 }
 

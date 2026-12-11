@@ -1,7 +1,4 @@
-/**
- * Asserts the SHIPPED declarations (imported from the build output, so this strict tsconfig checks the
- * declaration surface rather than the repo graph). Run after `npm run build`: npm run test:types
- */
+// Imports the build output, so the strict tsconfig checks the shipped declarations.
 
 /* eslint-disable @typescript-eslint/no-unused-vars */
 

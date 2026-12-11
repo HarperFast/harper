@@ -30,7 +30,6 @@ export function isCredentialRejection(error: unknown): boolean {
 	try {
 		return Object.getOwnPropertyDescriptor(error, 'credentialRejection')?.value === true;
 	} catch {
-		// a Proxy trap that throws is a fault, not a rejection
 		return false;
 	}
 }
