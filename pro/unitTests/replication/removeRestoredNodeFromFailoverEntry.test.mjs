@@ -122,4 +122,28 @@ describe('removeRestoredNodeFromFailoverEntry', () => {
 
 		expect(entry.nodes).to.deep.equal([own]);
 	});
+
+	it('keeps the restored node listed when its teardown throws, so a later restore retries it', () => {
+		const restoredNode = { name: 'restored-node', url: RESTORED_URL };
+		let failing = true;
+		const flaky = {
+			messages: [],
+			postMessage(message) {
+				if (failing) throw new Error('port closed');
+				this.messages.push(message);
+			},
+		};
+		const failedOver = makeNode('restored-node', flaky, RESTORED_URL);
+		const own = makeNode('failover-node', makeWorker(), ENTRY_URL);
+		const entry = { url: ENTRY_URL, nodes: [own, failedOver] };
+
+		removeRestoredNodeFromFailoverEntry(entry, restoredNode, 'data');
+		expect(entry.nodes).to.deep.equal([own, failedOver]);
+
+		failing = false;
+		removeRestoredNodeFromFailoverEntry(entry, restoredNode, 'data');
+		expect(entry.nodes).to.deep.equal([own]);
+		expect(flaky.messages).to.have.length(1);
+		expect(flaky.messages[0].type).to.equal('unsubscribe-from-node');
+	});
 });
