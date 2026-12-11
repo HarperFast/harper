@@ -337,7 +337,9 @@ suite(
 				description: () => `every record to serve its payload on B (missing: ${missing})`,
 			});
 			const response = await fetch(`${B.httpURL}/RouteHoles?peer=${encodeURIComponent(A.hostname)}`);
-			const holed = response.ok ? await response.json() : [];
+			ok(response.ok, `RouteHoles on B failed: HTTP ${response.status} ${await response.clone().text()}`);
+			const holed = await response.json();
+			ok(Array.isArray(holed), `RouteHoles on B returned no list: ${JSON.stringify(holed)}`);
 			ok(!holed.includes(A.hostname), `B recorded a hole for A although the reconnect re-sends the write: [${holed}]`);
 			ok(
 				!/failed below the resume cursor/.test(await readLog(B)),
