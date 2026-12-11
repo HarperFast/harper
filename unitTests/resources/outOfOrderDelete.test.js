@@ -11,6 +11,7 @@ const { getFileId, getFilePathForBlob, isSaving, setDeletionDelay } = require('#
 const { HAS_BLOBS, LOCAL_ONLY } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { server } = require('#src/server/Server');
+const { logger } = require('#src/utility/logging/logger');
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const onRocksDB = isLMDB ? it.skip : it;
 
@@ -244,7 +245,15 @@ for (const loadAsInstance of [true, false]) {
 			nextTimestamp += 2000;
 			await T.put(id, { label: 'orig' }, { timestamp });
 			for (let i = 1; i <= 1010; i++) await T.patch(id, { seq: i }, { timestamp: timestamp + 10 + i });
-			await T.delete(id, { timestamp: timestamp + 5 });
+			const originalWarn = logger.warn;
+			const warnings = [];
+			logger.warn = (message) => warnings.push(message);
+			try {
+				await T.delete(id, { timestamp: timestamp + 5 });
+			} finally {
+				logger.warn = originalWarn;
+			}
+			assert(warnings.some((message) => /exceeded depth cap; skipping the late delete/.test(message)));
 			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, label: 'orig', seq: 1010 });
 			assert.strictEqual(auditEntries(T, id).filter((entry) => entry.type === 'delete').length, 0);
 		});
