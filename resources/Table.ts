@@ -2015,6 +2015,9 @@ function withIdCondition(conditions: any[], id: any): any[] {
 		: conditions;
 }
 
+/** The built-in Set size, which a subclass's own size getter cannot change. */
+const setSize = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+
 function searchConditions(target: any): any[] {
 	const conditions = target.conditions;
 	if (!conditions) return Array.isArray(target) ? target : target[Symbol.iterator] ? Array.from(target) : [];
@@ -8929,6 +8932,35 @@ export function makeTable(options): TableResourceClass {
 					);
 					(scanTarget as any).checkPermission = false;
 				}
+				let conditions = (target as any).conditions;
+				let iterated = false;
+				if (conditions) iterated = conditions.length === undefined && typeof conditions[Symbol.iterator] === 'function';
+				// a RequestTarget's entries are query-string pairs, not condition objects
+				else if (!(target instanceof URLSearchParams) && typeof (target as any)[Symbol.iterator] === 'function') {
+					conditions = target;
+					iterated = !Array.isArray(target);
+				}
+				if (iterated) {
+					// the built-in Set iterator reads afresh each time, so such a Set stays for a reused query to change;
+					// reading may spend any other source, so the scan gets the list read
+					const reread = utilTypes.isSet(conditions) && conditions[Symbol.iterator] === Set.prototype[Symbol.iterator];
+					if (!reread) conditions = Array.from(conditions);
+					if ((reread ? setSize.call(conditions) : conditions.length) === 0)
+						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
+					if (!reread && scanTarget === target) {
+						// the scan reads the property again, so it must hold exactly the list read
+						const read = conditions.slice();
+						if (
+							!Reflect.set(target, 'conditions', conditions) ||
+							(target as any).conditions !== conditions ||
+							conditions.length !== read.length ||
+							!read.every((condition, index) => condition === conditions[index])
+						)
+							throw new ClientError('A delete by an iterator of conditions needs a writable conditions property');
+					}
+				}
+				// the false-mode copy has neither the target's entries nor inherited conditions
+				if (scanTarget !== target && conditions) (scanTarget as any).conditions = conditions;
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;
