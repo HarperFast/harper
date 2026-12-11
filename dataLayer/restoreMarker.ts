@@ -11,6 +11,7 @@ import {
 	receiptBlocksDiscovery,
 } from './restoreReceipt.ts';
 import { fsyncDirectory, pathPresent, writeFileDurably } from '../utility/durableFile.ts';
+import { ClientError } from '../utility/errors/hdbError.ts';
 import logger from '../utility/logging/harper_logger.ts';
 
 /**
@@ -369,6 +370,11 @@ export function readRestoringMarkerSource(dbPath: string): string | undefined {
 	return lines[2].startsWith(MARKER_SOURCE_PREFIX) ? lines[2].slice(MARKER_SOURCE_PREFIX.length) : lines[2];
 }
 
+/** A drop that has begun owns the directory until it finishes. */
+export function incompleteDropRefusal(databaseName: string): ClientError {
+	return new ClientError(`Database '${databaseName}' has an incomplete drop; retry drop_database first`, 409);
+}
+
 /**
  * Acquire the per-database restore lock without publishing a marker for a fresh claim; publish it
  * with `markRestoreDestructive` immediately before the first destructive step. Returns the lock
@@ -388,7 +394,8 @@ export function readRestoringMarkerSource(dbPath: string): string | undefined {
 export function claimRestore(
 	dbPath: string,
 	beforePublishMarker?: (preexisting: boolean, lock: RestoreLock) => void,
-	sourceDir?: string
+	sourceDir?: string,
+	databaseName: string = dbPath
 ): RestoreLock {
 	const markerPath = restoringMarkerPath(dbPath);
 	const lock = acquireRestoreLock(dbPath);
@@ -398,11 +405,7 @@ export function claimRestore(
 	// clear the marker protecting a directory that run had already half-purged.
 	try {
 		lock.preexisting = pathPresent(markerPath);
-		if (databaseDropMarkerPresent(dbPath)) {
-			const error: any = new Error(`Database at ${dbPath} has an incomplete drop; retry drop_database first`);
-			error.statusCode = 409;
-			throw error;
-		}
+		if (databaseDropMarkerPresent(dbPath)) throw incompleteDropRefusal(databaseName);
 		beforePublishMarker?.(lock.preexisting, lock);
 		if (lock.preexisting) {
 			// A claim the callback admitted owns the target from here on, so a marker naming another

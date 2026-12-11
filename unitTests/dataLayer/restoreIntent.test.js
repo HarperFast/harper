@@ -1483,6 +1483,8 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			const receipt = receiptOf(fixture.dir);
 			assert.strictEqual(receipt.retain_previous, false);
 			assert.strictEqual(receipt.pre_restore_backup_id, copy);
+			assert.ok(receipt.pre_restore_pin_id, 'precondition: the rollback copy is inherited');
+			assert.ok(!(receipt.superseded_pin_ids ?? []).includes(receipt.pre_restore_pin_id), 'kept once, as its own');
 			await boot(fixture.name);
 			assert.strictEqual((await job(replacement.jobId)).status, JOB_STATUS_ENUM.COMPLETE);
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp[1]);

@@ -1,7 +1,7 @@
 'use strict';
 
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, readdirSync } from 'node:fs';
+import { createReadStream, existsSync, opendirSync, type Dir } from 'node:fs';
 import { open, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, relative, resolve, sep } from 'node:path';
@@ -1059,7 +1059,7 @@ export function beginRestoreForDatabase(
 	beforePublishMarker: (preexisting: boolean, lock: RestoreLock) => void
 ): RestoreLock {
 	try {
-		return claimRestore(databaseDir, beforePublishMarker, backupDir);
+		return claimRestore(databaseDir, beforePublishMarker, backupDir, databaseName);
 	} catch (error) {
 		// the admission callback's refusals are already client-facing
 		if (error.statusCode === 409 && !(error instanceof ClientError)) throw restoreClaimConflict(databaseName, error);
@@ -1621,10 +1621,11 @@ export async function verifyBackupFiles(
  * proves ownership only by matching this repository; one written before sources were recorded falls
  * back to this repository's pin on the target. A restore record naming this repository proves it too:
  * only an admitted claim writes one. Restoring a database in place is not a claim on someone else's
- * directory.
+ * directory. The target is empty only if everything the restore would replace is: its directory, and
+ * `blobRoots` when the backup restores blobs.
  */
 export function assertTargetClaimable(
-	target: { databaseDir: string; databaseName: string; inPlace: boolean },
+	target: { databaseDir: string; databaseName: string; inPlace: boolean; blobRoots: string[] },
 	backupDir: string,
 	preexisting: boolean
 ): void {
@@ -1641,18 +1642,26 @@ export function assertTargetClaimable(
 					(recorded.kind === 'valid' && resolve(recorded.receipt.backup_dir) === resolve(backupDir));
 		if (ours) return;
 	}
-	if (isMissingOrEmptyDir(target.databaseDir)) return;
+	const occupied = [target.databaseDir, ...target.blobRoots].find((path) => !isMissingOrEmptyDir(path));
+	if (occupied === undefined) return;
 	throw new ClientError(
-		`target_database '${target.databaseName}' already exists at ${target.databaseDir}; restoring into it would destroy it — choose a new name, or restore in place by omitting target_database`
+		`target_database '${target.databaseName}' already exists at ${occupied}; restoring into it would destroy it — choose a new name, or restore in place by omitting target_database`
 	);
 }
 
 function isMissingOrEmptyDir(path: string): boolean {
+	let dir: Dir;
 	try {
-		return readdirSync(path).length === 0;
+		dir = opendirSync(path);
 	} catch (error) {
 		if (error.code === 'ENOENT') return true;
+		if (error.code === 'ENOTDIR') return false;
 		throw error;
+	}
+	try {
+		return dir.readSync() === null;
+	} finally {
+		dir.closeSync();
 	}
 }
 
