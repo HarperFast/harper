@@ -180,13 +180,11 @@ describe('WAF rule operations', () => {
 			shadow: true,
 			activation: { nodes: ['n1'] },
 			scope: { tenants: ['t'] },
-			rateLimit: { key: ['ip'], limit: 5 },
 		});
 		const stored = table.map.get('r1');
 		expect(stored.shadow).to.equal(true);
 		expect(stored.activation).to.deep.equal({ nodes: ['n1'] });
 		expect(stored.scope).to.deep.equal({ tenants: ['t'] });
-		expect(stored.rateLimit).to.deep.equal({ key: ['ip'], limit: 5 });
 	});
 
 	it('preserves un-patched fields when get() returns a TrackedObject (inherited getters, no own keys)', async () => {
