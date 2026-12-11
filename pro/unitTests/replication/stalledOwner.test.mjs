@@ -384,18 +384,26 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		assertFenced(reports[0]);
 	});
 
-	// The close reports asynchronously, so let it land while the handlers are still captured. Bounded, and
-	// skipped for a socket that has already closed, so a failed case cannot hang here.
+	// The close reports asynchronously, so let it land while the handlers are still captured: skipped for a
+	// socket that has already closed, and a socket still open after 2s is terminated, so this cannot hang.
 	async function unsubscribeAndSettle(connection, request) {
 		const socket = connection.socket;
-		const closed =
-			socket && socket.readyState !== socket.CLOSED
-				? Promise.race([once(socket, 'close'), new Promise((resolve) => setTimeout(resolve, 2_000))]).catch(() => {})
-				: undefined;
+		const closed = socket && socket.readyState !== socket.CLOSED ? once(socket, 'close').catch(() => {}) : undefined;
 		try {
 			await unsubscribeFromNode(request);
 		} finally {
-			await closed;
+			if (closed) {
+				let timer;
+				const timedOut = await Promise.race([
+					closed.then(() => false),
+					new Promise((resolve) => (timer = setTimeout(resolve, 2_000, true))),
+				]);
+				clearTimeout(timer);
+				if (timedOut) {
+					socket.terminate();
+					await closed;
+				}
+			}
 		}
 	}
 
