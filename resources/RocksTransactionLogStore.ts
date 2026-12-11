@@ -32,8 +32,12 @@ type TransactionLogIterator = Iterator<TransactionEntry | number> & {
 	removeLog(logName: string);
 	sourceOf(log: TransactionLog): IterableIterator<TransactionEntry> | undefined;
 	openTransactionFloor(): number | undefined;
+	openTransactions(): OpenTransaction[];
 	hasUnreturnedEntry(): boolean;
+	nextKeyOf(logName: string): number | undefined;
 };
+/** A transaction whose entries an `until` range returned only in part: its log and its key. */
+export type OpenTransaction = { logName: string; key: number };
 /** A log that stopped short of the range it reads `until`: not done, and not failed. */
 type LogResult = IteratorResult<TransactionEntry> & { unreached?: TransactionLogUntilUnreachedError };
 
@@ -65,8 +69,12 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	 * its log stopped at the bound inside it.
 	 */
 	openTransactionFloor?(): number | undefined;
+	/** On an `until` range: each transaction whose entries it returned only in part, by log. */
+	openTransactions?(): OpenTransaction[];
 	/** On a `peekAhead` range: whether any log has an entry this range has not returned yet, as of now. */
 	hasUnreturnedEntry?(): boolean;
+	/** On a `peekAhead` range: the key of the first entry of the named log this range has not returned, as of now. */
+	nextKeyOf?(logName: string): number | undefined;
 };
 
 const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
@@ -692,10 +700,24 @@ export class RocksTransactionLogStore extends EventEmitter {
 					}
 					return floor;
 				},
+				openTransactions() {
+					const open: OpenTransaction[] = [];
+					for (let i = 0; i < iterators.length; i++) {
+						if (iterators[i].lastEndTxn === false) open.push({ logName: logs[i].name, key: iterators[i].lastVersion });
+					}
+					return open;
+				},
 				// a peeked entry stays unread, so this leaves every log's position, and any range read `until` it, in place
 				hasUnreturnedEntry: () => {
 					syncLogs();
 					return iterators.some((iterator, i) => !safePeek(iterator, logs[i]).done);
+				},
+				nextKeyOf: (logName: string) => {
+					syncLogs();
+					const i = logs.findIndex((log) => log.name === logName);
+					if (i < 0) return;
+					const result = safePeek(iterators[i], logs[i]);
+					return result.done ? undefined : result.value.timestamp;
 				},
 			};
 			if (closeSources) aggregateIterator.return = closeSources;
@@ -767,7 +789,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 			mappedAggregateIterable.removeLog = aggregateIterator.removeLog;
 			mappedAggregateIterable.sourceOf = aggregateIterator.sourceOf;
 			mappedAggregateIterable.openTransactionFloor = aggregateIterator.openTransactionFloor;
+			mappedAggregateIterable.openTransactions = aggregateIterator.openTransactions;
 			mappedAggregateIterable.hasUnreturnedEntry = aggregateIterator.hasUnreturnedEntry;
+			mappedAggregateIterable.nextKeyOf = aggregateIterator.nextKeyOf;
 		}
 		mappedAggregateIterable.corruptFrameStop = corruptFrameStop;
 		mappedAggregateIterable.failedLogs = failedLogs;

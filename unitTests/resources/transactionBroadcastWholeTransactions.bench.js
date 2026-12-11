@@ -1,0 +1,135 @@
+/**
+ * Benchmark: the commit broadcast's per-record delivery cost (notifyFromTransactionData), with collection subscribers
+ * that take transactions, as opted-out subscribers alone and sharing each pass with `wholeTransactions` subscribers.
+ *
+ * Subscribers are registered with addSubscription and a counting listener, so the measurement is the broadcaster's
+ * own work (log read, routing, transaction tracking), not the table's event building. Passes are held while a round's
+ * transactions commit, then one write releases a single draining pass (yielding every 256 records, as in production).
+ *
+ * The same file runs against a build without the option: `wholeTransactions` is then an ignored option, so a mixed
+ * round measures N + M opted-out subscribers.
+ *
+ * Run via: `npx mocha unitTests/resources/transactionBroadcastWholeTransactions.bench.js`
+ */
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { table } = require('#src/resources/databases');
+const { transaction } = require('#src/resources/transaction');
+const { addSubscription } = require('#src/resources/transactionBroadcast');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+
+const OPTED_OUT = Number(process.env.BENCH_OPTED_OUT) || 20;
+const OPTED_IN = Number(process.env.BENCH_OPTED_IN) || 4;
+const TRANSACTIONS = Number(process.env.BENCH_TRANSACTIONS) || 500;
+const RECORDS_PER_TRANSACTION = Number(process.env.BENCH_RECORDS_PER_TRANSACTION) || 50;
+const ROUNDS = Number(process.env.BENCH_ROUNDS) || 15;
+
+const turn = () => new Promise(setImmediate);
+
+function median(values) {
+	const sorted = [...values].sort((a, b) => a - b);
+	return sorted[Math.floor(sorted.length / 2)];
+}
+
+describe('commit broadcast delivery to transactional collection subscribers', function () {
+	this.timeout(600_000);
+	let T;
+	let sequence = 0;
+
+	before(async function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		T = table({
+			table: 'WholeTransactionsBench',
+			database: 'whole_transactions_bench',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+		});
+		await T.put('seed', { value: 0 });
+		if (!T.auditStore.reusableIterable) this.skip();
+	});
+
+	function subscribe(count, options, counter) {
+		const subscriptions = [];
+		for (let i = 0; i < count; i++) {
+			const subscription = addSubscription(
+				T,
+				null,
+				function (id, auditRecord) {
+					if (auditRecord.type !== 'end_txn') counter.delivered++;
+				},
+				0,
+				options
+			);
+			subscription.includeDescendants = true;
+			subscription.supportsTransactions = true;
+			subscriptions.push(subscription);
+		}
+		return subscriptions;
+	}
+
+	async function round(optedIn) {
+		const counter = { delivered: 0 };
+		const subscriptions = [
+			...subscribe(OPTED_OUT, undefined, counter),
+			...subscribe(optedIn, { wholeTransactions: true }, counter),
+		];
+		const registry = subscriptions[0].subscriptions.tables.envs;
+		try {
+			await turn();
+			registry.passYielded = registry.notifyScheduled = true;
+			for (let t = 0; t < TRANSACTIONS; t++) {
+				await transaction({}, async (context) => {
+					for (let r = 0; r < RECORDS_PER_TRANSACTION; r++) {
+						await T.put(`r${sequence++}`, { value: r }, context);
+					}
+				});
+			}
+			const subscribers = OPTED_OUT + optedIn;
+			// every record, plus the release write, to every subscriber
+			const expected = (TRANSACTIONS * RECORDS_PER_TRANSACTION + 1) * subscribers;
+			registry.passYielded = registry.notifyScheduled = false;
+			const cpuStart = process.cpuUsage();
+			const start = process.hrtime.bigint();
+			await T.put(`r${sequence++}`, { value: -1 });
+			while (counter.delivered < expected) await turn();
+			const wallMs = Number(process.hrtime.bigint() - start) / 1e6;
+			const cpu = process.cpuUsage(cpuStart);
+			assert.ok(counter.delivered >= expected);
+			return {
+				wallMs,
+				cpuMs: (cpu.user + cpu.system) / 1000,
+				deliveries: expected,
+				records: TRANSACTIONS * RECORDS_PER_TRANSACTION + 1,
+			};
+		} finally {
+			registry.passYielded = registry.notifyScheduled = false;
+			for (const subscription of subscriptions) subscription.end();
+		}
+	}
+
+	it(`delivers ${TRANSACTIONS}x${RECORDS_PER_TRANSACTION} records to ${OPTED_OUT} opted-out subscribers, alone and with ${OPTED_IN} opted-in`, async function () {
+		// warm-up
+		await round(0);
+		await round(OPTED_IN);
+		const alone = [];
+		const mixed = [];
+		for (let i = 0; i < ROUNDS; i++) {
+			alone.push(await round(0));
+			mixed.push(await round(OPTED_IN));
+		}
+		const report = (name, results) => {
+			const perDelivery = results.map((r) => (r.cpuMs * 1e6) / r.deliveries);
+			const perRecord = results.map((r) => (r.cpuMs * 1e6) / r.records);
+			console.log(
+				`${name}: median wall ${median(results.map((r) => r.wallMs)).toFixed(1)} ms, median cpu ${median(
+					results.map((r) => r.cpuMs)
+				).toFixed(
+					1
+				)} ms, median cpu per record ${median(perRecord).toFixed(0)} ns, per delivery ${median(perDelivery).toFixed(1)} ns (${results[0].deliveries} deliveries/round, ${results.length} rounds)`
+			);
+		};
+		report(`${OPTED_OUT} opted-out alone`, alone);
+		report(`${OPTED_OUT} opted-out + ${OPTED_IN} wholeTransactions`, mixed);
+	});
+});

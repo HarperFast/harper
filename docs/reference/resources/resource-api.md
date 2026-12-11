@@ -259,17 +259,18 @@ Called for MQTT subscribe commands. Returns a `Subscription` — an `AsyncIterab
 
 All properties are optional:
 
-| Property             | Description                                                                                                                                                                                     |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `includeDescendants` | Include all updates with an id prefixed by the subscribed id (e.g. `sub/*`)                                                                                                                     |
-| `startTime`          | Resume after a local audit-log cursor; all events at that cursor are excluded. Cannot be used with `previousCount`.                                                                             |
-| `databaseGeneration` | Resume from `startTime` as a checked position. See [Resuming from a position](#resuming-from-a-position).                                                                                       |
-| `previousCount`      | Return up to the last N accepted updates/messages, capped at 1,000. Cannot be used with `startTime`.                                                                                            |
-| `includeSuperseded`  | Include record mutations superseded by a later version. Defaults to `false`, or `true` when `rawEvents` is enabled. An explicit value overrides that default. <VersionBadge version="v5.3.0" /> |
-| `rawEvents`          | Return raw audit events rather than reconstructing full records. Defaults to `false`.                                                                                                           |
-| `omitCurrent`        | Do not send the current/retained record as the first update.                                                                                                                                    |
-| `rowFilter`          | Synchronous JavaScript predicate applied to row payloads; sharded non-owner invalidations contain only indexed projections.                                                                     |
-| `eventFilter`        | Synchronous JavaScript predicate for events that may not carry an authoritative row.                                                                                                            |
+| Property             | Description                                                                                                                                                                                                                  |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `includeDescendants` | Include all updates with an id prefixed by the subscribed id (e.g. `sub/*`)                                                                                                                                                  |
+| `startTime`          | Resume after a local audit-log cursor; all events at that cursor are excluded. Cannot be used with `previousCount`.                                                                                                          |
+| `databaseGeneration` | Resume from `startTime` as a checked position. See [Resuming from a position](#resuming-from-a-position).                                                                                                                    |
+| `previousCount`      | Return up to the last N accepted updates/messages, capped at 1,000. Cannot be used with `startTime`.                                                                                                                         |
+| `includeSuperseded`  | Include record mutations superseded by a later version. Defaults to `false`, or `true` when `rawEvents` is enabled. An explicit value overrides that default. <VersionBadge version="v5.3.0" />                              |
+| `rawEvents`          | Return raw audit events rather than reconstructing full records. Defaults to `false`.                                                                                                                                        |
+| `omitCurrent`        | Do not send the current/retained record as the first update.                                                                                                                                                                 |
+| `rowFilter`          | Synchronous JavaScript predicate applied to row payloads; sharded non-owner invalidations contain only indexed projections.                                                                                                  |
+| `eventFilter`        | Synchronous JavaScript predicate for events that may not carry an authoritative row.                                                                                                                                         |
+| `wholeTransactions`  | Deliver a `startTime` replay and the live updates after it as whole transactions, and end the replay with a `replayed` event. RocksDB only. See [Whole transactions](#whole-transactions). <VersionBadge version="v5.5.0" /> |
 
 On a sharded non-owner, `rowFilter` sees indexed fields from the invalidation payload even when a full replica is cached locally. Use indexed fields in these predicates: missing unindexed fields can suppress matching updates or satisfy a negated predicate. Do not use such a predicate to decide whether a subscriber may learn a record's id or indexed fields. See [subscription filters](../replication/residency.md#subscription-filters).
 
@@ -328,6 +329,40 @@ A refusal found before the replay starts rejects `subscribe()`. A prune that lan
 The returned subscription's `resumeVerified` promise resolves `true` once the replay after the position is complete and checked, and `false` if it was refused or ended first. It never rejects. Do not record a new position from replayed events until it resolves `true`.
 
 The check covers retention and database replacement, not ordering. A transaction's `localTime` is assigned when the transaction starts, so a transaction that commits after you recorded a position can carry a `localTime` below it, and a resume from that position does not replay it.
+
+#### Whole transactions
+
+<VersionBadge version="v5.5.0" />
+
+A consumer that applies each source transaction atomically, such as an MQTT durable session, an event stream or an origin that forwards changes, needs to know where each transaction ends and when a replay has caught up. On a RocksDB database, a collection subscription with a `startTime` can ask for both with `wholeTransactions: true`:
+
+```javascript
+const subscription = await Product.subscribe({ startTime: lastPosition, wholeTransactions: true });
+for await (const event of subscription) {
+	if (event instanceof Error) throw event; // the subscription ended; subscribe again from the saved position
+	if (event.type === 'replayed') {
+		await applyPending();
+		await savePosition(event.through);
+	} else if (event.type === 'end_txn') await applyPending();
+	else pending.push(event);
+}
+```
+
+- The replay ends with `{ type: 'replayed', through }`. Live transactions follow it, each ended by `{ type: 'end_txn' }`.
+- `replayed` and `end_txn` each mean that every event before it belongs to a complete transaction, so apply the events before each one as a unit. Either can arrive with no event before it.
+- When the replay catches up inside a transaction that is still being delivered live, the rest of that transaction follows the replayed events, then `end_txn`, then `replayed`.
+- Records that a later write replaced are delivered too (`includeSuperseded` is implied), so a transaction is never missing a record.
+- `through` is a position to resume from: a later subscription with `startTime: through` replays every retained transaction after it. Save it only together with everything delivered before `replayed`. It does not order transactions across origins: a transaction from another node that commits later with a lower `localTime` is not replayed from it.
+
+`wholeTransactions` requires a collection subscription and a finite `startTime` (`0` included, as the start of the log). It can be combined with `databaseGeneration`, but not with `previousCount`, `reportProgress`, `resume` or `crossThreads: false`, and it is refused (409) on LMDB and when [`storage.rocks.transactionLogAbortMarkers`](../database/storage-tuning.md#storagerockstransactionlogabortmarkers) is off.
+
+When Harper cannot deliver a transaction whole, the subscription ends with the error as its last event, and no `end_txn`, `replayed` or record follows it. A refusal found before the replay starts rejects `subscribe()` instead. Subscribe again from the last position you saved.
+
+| Error                           | Status | When                                                                                                                                                                                                                          |
+| ------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ResumeHistoryUnavailableError` | 410    | Retention pruned history after `startTime`; a transaction is incomplete in the log; an entry, a record id or a transaction log could not be read; or a bulk reload left rows with no history.                                 |
+| `ServerError`                   | 503    | A transaction log of the database failed while it had subscriptions, so new ones are refused until every subscription to the database ends or Harper restarts; or the replay ended inside two transactions with the same key. |
+| `ServerError`                   | 500    | The subscription's listener failed to take an event. The message is generic; Harper logs the original error.                                                                                                                  |
 
 ---
 

@@ -1,6 +1,11 @@
 import { basename } from 'node:path';
 import { warn } from '../utility/logging/harper_logger.ts';
-import { DatabaseClosingError, DatabaseGenerationChangedError } from '../utility/errors/hdbError.ts';
+import {
+	DatabaseClosingError,
+	DatabaseGenerationChangedError,
+	ResumeHistoryUnavailableError,
+	ServerError,
+} from '../utility/errors/hdbError.ts';
 import { IterableEventQueue, CLOSES_WHEN_ENDED } from './IterableEventQueue.ts';
 import { ORIGIN_FLOOR_TICK_MS, localStartBound, threadStartBound } from './originClosedFloor.ts';
 import {
@@ -12,6 +17,7 @@ import {
 } from './subscriptionCheckpoint.ts';
 import { keyArrayToString } from './Resources.ts';
 import type { Id } from './ResourceInterface.ts';
+import type { OpenTransaction } from './RocksTransactionLogStore.ts';
 
 const allSubscriptions = Object.create(null); // using it as a map that doesn't change much
 const allSameThreadSubscriptions = Object.create(null); // using it as a map that doesn't change much
@@ -88,7 +94,10 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			// with rocksdb-js iterator we can and should not specify a start time so we just start at the end of the txn log
 			// and still match older version numbers that may commit in the future. But we have to start
 			// immediately so we are at the right position.
-			if (auditStore.reusableIterable) auditStore.subscriptionLogRange = auditStore.getRange({ peekAhead: true });
+			if (auditStore.reusableIterable) {
+				auditStore.subscriptionLogRange = auditStore.getRange({ peekAhead: true });
+				databaseSubscriptions.wholeTransactionsFailed = false;
+			}
 			// LMDB passes read from lastTxnTime, which no pass advanced while nothing was subscribed
 			else if (committedThrough !== undefined) databaseSubscriptions.lastTxnTime = committedThrough;
 			else if (!storeClosing(auditStore)) databaseSubscriptions.lastTxnTime = newestCommittedKey(auditStore);
@@ -141,12 +150,26 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		tableSubscriptions.idPatterns = undefined;
 	}
 
+	// the range is replaced only when the registry goes idle, so a refusal that says to resubscribe would loop
+	if (
+		options?.wholeTransactions &&
+		(databaseSubscriptions.wholeTransactionsFailed || rangeFailures(table.auditStore?.subscriptionLogRange) > 0)
+	) {
+		throw new ServerError(
+			'The transaction log could not be read in full, so whole-transaction delivery is unavailable until every subscription to this database ends or Harper restarts',
+			503
+		);
+	}
 	key = keyArrayToString(key);
 	const subscription = new Subscription(listener);
 	subscription.startTime = startTime;
 	subscription.databaseGeneration = table.auditStore?.databaseGeneration?.id;
 	joinKeySubscriptions(tableSubscriptions, key, subscription);
 	databaseSubscriptions.activeCount = (databaseSubscriptions.activeCount || 0) + 1;
+	if (options?.wholeTransactions) {
+		subscription.wholeTransactions = true;
+		(databaseSubscriptions.wholeTransactionSubscriptions ??= new Set()).add(subscription);
+	}
 	if (options?.reportProgress && table.auditStore?.reusableIterable) {
 		if (!databaseSubscriptions.progressConsumers) startProgressTracking(databaseSubscriptions, table.auditStore);
 		databaseSubscriptions.progressConsumers = (databaseSubscriptions.progressConsumers || 0) + 1;
@@ -415,6 +438,108 @@ export function isDispatching(subscription: any): boolean {
 	return subscription.subscriptions?.tables?.envs?.dispatching === true;
 }
 
+const UNREADABLE_LOG = 'Part of the transaction log could not be read; resubscribe to resynchronize';
+const INCOMPLETE_TRANSACTION = 'A transaction in the transaction log is incomplete; resubscribe to resynchronize';
+
+/**
+ * Hands a `wholeTransactions` replay off to live delivery, in the turn its read reported done. `open` is what the
+ * replay returned in part: the transaction the bound split, whose rest the broadcast reads next in that log. With
+ * none, the caller sends `replayed` itself and this returns false. With one, the broadcast owes `replayed`: it
+ * calls `deliverReplayed` after the split transaction's `end_txn`, when it leaves the key, and this returns true.
+ * Throws the refusal for a transaction the bound did not split but tore, or one it cannot tell from another log's.
+ */
+export function fenceWholeTransactions(
+	subscription: any,
+	open: OpenTransaction[],
+	deliverReplayed: () => void
+): boolean {
+	const subscriptions = subscription.subscriptions?.tables?.envs;
+	const range = subscriptions?.auditStore?.subscriptionLogRange;
+	if (!range || subscriptions.wholeTransactionsFailed || rangeFailures(range) > 0)
+		throw new ResumeHistoryUnavailableError(UNREADABLE_LOG);
+	// a live delivery the replay dropped may have enrolled it for an end_txn that would follow replayed
+	subscription.txnInProgress = null;
+	const pending = subscriptions.pendingTxnSubscribers;
+	const enrolled = pending ? pending.indexOf(subscription) : -1;
+	if (enrolled > -1) pending.splice(enrolled, 1);
+	if (open.length === 0) return false;
+	const split = open[0];
+	if (open.length > 1) {
+		// the broadcast returns one log's transaction contiguously, so the lower of two open keys was left torn
+		if (open.some(({ key }) => key !== split.key)) throw new ResumeHistoryUnavailableError(INCOMPLETE_TRANSACTION);
+		throw new ServerError('Two transaction logs hold a transaction at the same position; resubscribe to retry', 503);
+	}
+	if (range.nextKeyOf(split.logName) !== split.key) throw new ResumeHistoryUnavailableError(INCOMPLETE_TRANSACTION);
+	// the rest of the transaction then arrives without beginTxn and is not enrolled for the drain's end_txn
+	subscription.txnInProgress = split.key;
+	(subscriptions.owedReplays ??= new Map()).set(subscription, { key: split.key, deliverReplayed });
+	if (!subscriptions.notifyScheduled && !subscriptions.passYielded && !subscriptions.dispatching) {
+		subscriptions.notifyScheduled = true;
+		setImmediate(() => notifyFromTransactionData(subscriptions, range, true));
+	}
+	return true;
+}
+
+/** A listener failure as a `wholeTransactions` subscription is ended with: its message is not sent to a peer. */
+export function deliveryFailure(error: unknown): ServerError {
+	const failure = new ServerError('The subscription could not deliver an event; resubscribe to resynchronize');
+	Object.defineProperty(failure, 'cause', { value: error, configurable: true, writable: true });
+	return failure;
+}
+
+/**
+ * Ends a `wholeTransactions` subscription with `error`, detached first, so the broadcast hands it nothing more,
+ * not even the end_txn or replayed it owes, and nothing a listener does on the error can reach it.
+ */
+export function failWholeTransactions(subscription: any, error: Error): void {
+	subscription.detach();
+	try {
+		subscription.close(error);
+	} catch (listenerError) {
+		warn('A subscription listener failed on the error that ended it', listenerError);
+	} finally {
+		if (!subscription.closed) subscription.close();
+	}
+}
+
+/** Ends every `wholeTransactions` subscription on the registry, or those of one table, each with its own error. */
+function failAllWholeTransactions(subscriptions: any, refusal: () => Error, tableSubscriptions?: any): void {
+	const opted: Set<Subscription> | undefined = subscriptions.wholeTransactionSubscriptions;
+	if (opted === undefined) return;
+	for (const subscription of [...opted]) {
+		if (tableSubscriptions === undefined || subscription.subscriptions?.tables === tableSubscriptions)
+			failWholeTransactions(subscription, refusal());
+	}
+}
+
+const unreadableLog = () => new ResumeHistoryUnavailableError(UNREADABLE_LOG);
+const incompleteTransaction = () => new ResumeHistoryUnavailableError(INCOMPLETE_TRANSACTION);
+
+/**
+ * The broadcast has read the last entry of the transaction at `key` (a later key followed it, or the log drained):
+ * every `wholeTransactions` subscription ends if a log failed or the transaction ended without `endTxn`, and one
+ * that is owed `replayed` past this key is sent the transaction's end_txn and then `replayed`.
+ */
+function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, range: any): void {
+	if (rangeFailures(range) > 0) return failAllWholeTransactions(subscriptions, unreadableLog);
+	if (!endTxn) return failAllWholeTransactions(subscriptions, incompleteTransaction);
+	const owed: Map<Subscription, { key: number; deliverReplayed: () => void }> | undefined = subscriptions.owedReplays;
+	if (owed === undefined) return;
+	for (const [subscription, entry] of owed) {
+		if (entry.key !== key) continue;
+		owed.delete(subscription);
+		subscription.txnInProgress = null;
+		try {
+			subscription.listener(null, { type: 'end_txn' }, key, true);
+			if (subscription.subscriptions) entry.deliverReplayed();
+		} catch (error) {
+			warn(error);
+			failWholeTransactions(subscription, deliveryFailure(error));
+		}
+	}
+	if (owed.size === 0 && subscriptions.owedReplays === owed) subscriptions.owedReplays = undefined;
+}
+
 /**
  * This is the class that is returned from subscribe calls and provide the interface to set a callback, end the
  * subscription and get the initial state.
@@ -453,17 +578,31 @@ class Subscription extends IterableEventQueue {
 	 * event object it built for the record's other such subscriptions, rather than building one of its own.
 	 */
 	declare sharesLiveEvents?: boolean;
+	/** Ended, never left open, by a record it could not be handed whole: see `failWholeTransactions`. */
+	declare wholeTransactions?: boolean;
+	declare txnInProgress?: number | null;
 	constructor(listener) {
 		super();
 		this.listener = listener;
 		this.on('close', endSubscription);
 	}
 	end() {
+		this.detach();
+		this.close();
+	}
+	/** Takes it off the registry, so no pass hands it anything more, and leaves its queue open. */
+	detach() {
 		const subscriptions = this.subscriptions;
 		if (subscriptions) {
 			this.subscriptions = null;
 			const envSubscriptions = subscriptions.tables?.envs;
 			if (envSubscriptions?.activeCount > 0) envSubscriptions.activeCount--;
+			if (this.wholeTransactions && envSubscriptions) {
+				const opted = envSubscriptions.wholeTransactionSubscriptions;
+				if (opted?.delete(this) && opted.size === 0) envSubscriptions.wholeTransactionSubscriptions = undefined;
+				const owed = envSubscriptions.owedReplays;
+				if (owed?.delete(this) && owed.size === 0) envSubscriptions.owedReplays = undefined;
+			}
 			if (this.reportsProgress) {
 				this.reportsProgress = false;
 				if (envSubscriptions?.progressConsumers > 0) envSubscriptions.progressConsumers--;
@@ -477,7 +616,6 @@ class Subscription extends IterableEventQueue {
 				if (subscriptions.length === 0) detachKeySubscriptions(subscriptions);
 			}
 		}
-		this.close();
 	}
 	toJSON() {
 		return { name: 'subscription' };
@@ -546,6 +684,7 @@ function deliverToSubscriptions(
 				subscription.listener(recordId, auditRecord, timestamp, beginTxn);
 			} catch (error) {
 				warn(error);
+				if (subscription.wholeTransactions) failWholeTransactions(subscription, deliveryFailure(error));
 			}
 		}
 	} finally {
@@ -778,7 +917,10 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	let yielded = false;
 	let iteratorFailed = false;
 	let trackProgress = subscriptions.progressConsumers > 0 && !subscriptions.progressStopped;
-	let progressKey = trackProgress ? subscriptions.pendingProgressKey : undefined;
+	// what reads each record's key: progress tracking, and the transaction checks wholeTransactions subscriptions need
+	let watching = trackProgress || subscriptions.wholeTransactionSubscriptions !== undefined;
+	let progressKey = watching ? subscriptions.pendingProgressKey : undefined;
+	let progressEndTxn: boolean = subscriptions.pendingProgressEndTxn;
 	// the floors a fresh pass starts with are certified once it drains; a continuation keeps its pass's capture
 	const freshPass = !subscriptions.passYielded;
 	if (freshPass) subscriptions.passCapture = subscriptions.capturedFloors;
@@ -793,6 +935,9 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				});
 			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
 		} catch (error) {
+			// whatever the pass skips is unknown, so no wholeTransactions subscription is taken until the range is replaced
+			subscriptions.wholeTransactionsFailed = true;
+			failAllWholeTransactions(subscriptions, unreadableLog);
 			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
 			if (trackProgress) stopProgress(subscriptions);
@@ -816,21 +961,34 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				warn('Audit log iterator failed during broadcast; stopping this pass', error);
 				iteratorFailed = true;
 				if (trackProgress) stopProgress(subscriptions);
+				subscriptions.wholeTransactionsFailed = true;
+				failAllWholeTransactions(subscriptions, unreadableLog);
 				break;
 			}
 			if (result.done) break;
 			const auditRecord = result.value;
 			const timestamp: number = auditRecord.txnLogKey;
 			subscriptions.lastTxnTime = timestamp;
-			if (trackProgress && timestamp !== progressKey) {
-				// a transaction's records share its key and are appended together, so a new key completes the last one
-				if (progressKey !== undefined) trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
-				progressKey = timestamp;
-			}
-			if (trackProgress && auditRecord.type === undefined) {
-				// the decoder's sentinel for an entry it could not read names no table to rule out
-				stopProgress(subscriptions);
-				trackProgress = false;
+			if (watching) {
+				if (timestamp !== progressKey) {
+					// a transaction's records share its key and are appended together, so a new key completes the last one
+					if (progressKey !== undefined) {
+						if (trackProgress) trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
+						if (subscriptions.wholeTransactionSubscriptions !== undefined)
+							leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable);
+					}
+					progressKey = timestamp;
+				}
+				progressEndTxn = auditRecord.endTxn;
+				if (auditRecord.type === undefined) {
+					// the decoder's sentinel for an entry it could not read names no table to rule out
+					if (trackProgress) {
+						stopProgress(subscriptions);
+						trackProgress = false;
+					}
+					if (auditRecord.tableId === undefined) failAllWholeTransactions(subscriptions, unreadableLog);
+				}
+				watching = trackProgress || subscriptions.wholeTransactionSubscriptions !== undefined;
 			}
 			// the transaction extent: RocksDB entries committed together share the log key (record
 			// versions may differ); LMDB's transaction-log key is per-entry, so version delimits there
@@ -839,10 +997,14 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				const tableSubscriptions = subscriptions[auditRecord.tableId];
 				if (tableSubscriptions) {
 					const recordId = auditRecord.recordId;
-					if (recordId === undefined && trackProgress) {
+					if (recordId === undefined && watching) {
 						// a record id that failed to decode cannot be routed, so its subscribers miss it
-						stopProgress(subscriptions);
-						trackProgress = false;
+						if (trackProgress) {
+							stopProgress(subscriptions);
+							trackProgress = false;
+						}
+						failAllWholeTransactions(subscriptions, unreadableLog, tableSubscriptions);
+						watching = trackProgress || subscriptions.wholeTransactionSubscriptions !== undefined;
 					}
 					// TODO: How to handle invalidation
 					let matchingKey = keyArrayToString(recordId);
@@ -916,6 +1078,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 									subscription.listener(null, auditRecord, timestamp, false);
 								} catch (error) {
 									warn(error);
+									if (subscription.wholeTransactions) failWholeTransactions(subscription, deliveryFailure(error));
 								}
 							}
 						} finally {
@@ -930,7 +1093,9 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				// are recreated from the advanced lastTxnTime. The same-thread aftercommit path does not
 				// set allowYield because it holds an inter-thread lock that must not span event-loop turns.
 				subscriptions.pendingTxnSubscribers = subscribersWithTxns;
-				subscriptions.pendingProgressKey = progressKey;
+				// a key frozen while nothing watched would be judged by a stale endTxn
+				subscriptions.pendingProgressKey = watching ? progressKey : undefined;
+				subscriptions.pendingProgressEndTxn = progressEndTxn;
 				yielded = true;
 				subscriptions.passYielded = true;
 				if (registrationDrain) {
@@ -955,6 +1120,12 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			certifyProgress(subscriptions, progressKey !== undefined);
 		subscriptions.passCeiling = undefined;
 		subscriptions.pendingProgressKey = undefined;
+		subscriptions.pendingProgressEndTxn = undefined;
+		// a log fails at the refill after its last returned entry, so a drain can end on one
+		if (watching && !iteratorFailed && subscriptions.wholeTransactionSubscriptions !== undefined) {
+			if (progressKey !== undefined) leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable);
+			else if (rangeFailures(auditLogIterable) > 0) failAllWholeTransactions(subscriptions, unreadableLog);
+		}
 		if (subscriptions.passCapture !== undefined) {
 			// a pass that read every entry appended before its capture certifies the capture's floors
 			subscriptions.certifiedFloors =
@@ -972,6 +1143,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					subscription.listener(null, { type: 'end_txn' }, subscriptions.lastTxnTime, true);
 				} catch (error) {
 					warn(error);
+					if (subscription.wholeTransactions) failWholeTransactions(subscription, deliveryFailure(error));
 				}
 			}
 		}
