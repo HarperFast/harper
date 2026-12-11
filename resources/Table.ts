@@ -8248,7 +8248,9 @@ export function makeTable(options): TableResourceClass {
 								// A subsequent full copy restores history beyond these reconciliation limits.
 								logger.warn?.(
 									auditWalkCapped
-										? 'Out-of-order audit reconciliation exceeded depth cap; reconciling against collected updates only'
+										? asDelete
+											? 'Out-of-order audit reconciliation exceeded depth cap; skipping the late delete'
+											: 'Out-of-order audit reconciliation exceeded depth cap; reconciling against collected updates only'
 										: 'Out-of-order audit identity probe reached its limit; reconciling available history only',
 									{
 										table: tableName,
@@ -8997,7 +8999,7 @@ export function makeTable(options): TableResourceClass {
 							context.lastModified = existingEntry.version;
 						TableResource._updateResource(this, existingEntry);
 					}
-					// a strictly newer record exists locally, so this delete loses. An earlier write in this
+					// a strictly newer record exists locally, so this delete loses unless it is resequenced below. An earlier write in this
 					// transaction can never trip this guard — it shares this transaction's timestamp and
 					// compares as a tie (0), not < 0 — so a negative result always means a genuinely newer
 					// write (a concurrent transaction observed on a retry round, or an out-of-order delivery)
@@ -9099,7 +9101,7 @@ export function makeTable(options): TableResourceClass {
 						const slot = residencySlot ?? calculateResidencySlot(id);
 						captureResidencyOwners(write, slot, options?.isReplay, localShardingWrite, transaction);
 					}
-					// only messages are newer than a resequenced removal, and a message keeps the flag of the row beneath it
+					// a newer message keeps the flag of the row beneath it, so in order the tombstone ends with the delete's
 					const rowLocalOnly = options?.localOnly ? LOCAL_ONLY : 0;
 					const stagedRemoval = {
 						value: undefined,
