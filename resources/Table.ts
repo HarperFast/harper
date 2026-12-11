@@ -458,11 +458,10 @@ const MAX_CONCURRENT_HISTORY_REMOVALS = 10;
 const MAX_CONCURRENT_LMDB_HISTORY_REMOVALS = 1000;
 // Every self-committing commit scans its link's in-flight writes, so unbounded overlap is quadratic in rows.
 const MAX_CONCURRENT_QUERY_DELETES = 16;
-// principals whose bound @rowAccess rules each table keeps; the oldest goes first
+// principals whose bound @rowAccess rules each table keeps; the least recently used goes first
 const ROW_ACCESS_CACHE_SIZE = 1000;
 // moves whenever a table's @rowAccess rules change, so what was derived from them is recomputed
 let rowAccessGeneration = 0;
-type ScopedRelationships = { omitted: Set<string>; from?: string[]; names?: string[] };
 // RocksDB-only: number of eviction/tombstone removals coalesced into a single transaction commit.
 // Each evict otherwise pays a full transaction commit, so batching amortizes that cost. LMDB already
 // coalesces async writes per event turn (eventTurnBatching), so it keeps the per-record path.
@@ -674,6 +673,11 @@ function checkBeforeSource<Result>(
 	context: any
 ): (() => Result | Promise<Result>) | undefined {
 	if (!hook || !rowWriteCheck) return hook;
+	// the commit refuses a request cancelled during the read, so the source must not take its write either
+	const afterRead = () => {
+		context?.signal?.throwIfAborted?.();
+		return hook();
+	};
 	return () => {
 		const existing = cached();
 		if (existing != null) {
@@ -688,15 +692,21 @@ function checkBeforeSource<Result>(
 		).then(
 			(upstream) => {
 				rowWriteCheck(...images(upstream != null && typeof upstream === 'object' ? upstream : null));
-				return hook();
+				return afterRead();
 			},
 			(error) => {
 				if (error?.statusCode !== 404 && error?.statusCode !== 410) throw error;
 				rowWriteCheck(...images(null));
-				return hook();
+				return afterRead();
 			}
 		);
 	};
+}
+
+/** An out-of-scope read, reported as a missing row: with no version, which would date a row that exists. */
+function refusedRead(context: any): undefined {
+	if (context) context.lastModified = undefined;
+	return undefined;
 }
 
 function isRecordOf(id: Id | undefined, target): boolean {
@@ -2750,10 +2760,8 @@ export function makeTable(options): TableResourceClass {
 	const enumerableRelationDefs = new Set<any>();
 	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
 	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
-	const scopedRelationshipCache = new WeakMap<
-		object,
-		{ generation: number; relationships: string[]; omitted?: Set<string>; from?: string[]; names?: string[] }
-	>();
+	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
+	let serializedNamesFor: { guarded: Set<string>; from: string[]; names: string[] } | undefined;
 	let enumerableRelationshipNames: string[] = [];
 	let readableInFullMark = 0;
 	let readableInFullProvenMark = 0;
@@ -2827,16 +2835,7 @@ export function makeTable(options): TableResourceClass {
 		Object.defineProperty(structPrototype, 'toJSON', {
 			configurable: true,
 			value() {
-				const scoped =
-					enumerableRelationshipNames.length > 0 ? scopedRelationshipsFor(contextStorage.getStore()?.user) : undefined;
-				let names = enumNames;
-				if (scoped) {
-					if (scoped.from !== enumNames) {
-						scoped.from = enumNames;
-						scoped.names = enumNames.filter((name) => !scoped.omitted.has(name));
-					}
-					names = scoped.names;
-				}
+				const names = enumerableRelationshipNames.length > 0 ? serializedNames(enumNames) : enumNames;
 				if (isCyclic === undefined) {
 					isCyclic = detectCyclicEnumerable(tableClass);
 					if (isCyclic && getWorkerIndex() === 0)
@@ -3378,6 +3377,8 @@ export function makeTable(options): TableResourceClass {
 			return hasRelationships;
 		}
 		static _readableInFull(user: User, target?: RequestTarget): boolean {
+			// a record's own serialization leaves a relationship into a table with @rowAccess out, so a read lists it
+			if (guardedRelationships()) return false;
 			const principal = typeof target?.checkPermission === 'object' ? target.checkPermission : user;
 			if (readAdmissionDepth === 0 || principal !== readAdmissionPrincipal) {
 				readableInFullAdmission++;
@@ -5588,7 +5589,7 @@ export function makeTable(options): TableResourceClass {
 								record != null &&
 								TableResource._rowPredicate(context, 'read')?.(record) === false
 							)
-								return undefined;
+								return refusedRead(context);
 							const select = target?.select;
 							if (select && record != null) {
 								TableResource._refuseScopedRelationships(select, context);
@@ -5608,7 +5609,7 @@ export function makeTable(options): TableResourceClass {
 			if (TableResource.rowAccess) {
 				const context = this.getContext();
 				if (this.#record != null && TableResource._rowPredicate(context, 'read')?.(this.#record) === false)
-					return promiseNormalize(undefined, target);
+					return promiseNormalize(refusedRead(context), target);
 			}
 			if (target?.property) {
 				TableResource._refuseScopedRelationships(target.property, this.getContext());
@@ -5642,7 +5643,8 @@ export function makeTable(options): TableResourceClass {
 			if (TableResource.fullTextIndexes.length > 0 && target?.checkPermission && tablePermission)
 				(target as any)[FULL_TEXT_READ_PERMISSION] = tablePermission;
 			if (tablePermission?.read) {
-				if (tablePermission.isSuperUser) return true;
+				// a super user's read lists a relationship a record's own serialization leaves out
+				if (tablePermission.isSuperUser && !guardedRelationships()) return true;
 				if (!hasRelationships) return authorizeRead(tablePermission, user, target, context);
 				if (readAdmissionDepth++ === 0) readableInFullAdmission++;
 				try {
@@ -10853,9 +10855,7 @@ export function makeTable(options): TableResourceClass {
 			TableResource._refuseScopedRelationships(select, context);
 			// a wildcard copy walks the relationship getters as well, so it leaves out what toJSON would
 			const omittedRelationships =
-				Array.isArray(select) && !select[RELATIONSHIPS_LISTED]
-					? scopedRelationshipsFor(context?.user)?.omitted
-					: undefined;
+				Array.isArray(select) && !select[RELATIONSHIPS_LISTED] ? scopedRelationshipsFor(context?.user) : undefined;
 			for (const attribute of Array.isArray(select) ? select : select?.name !== undefined ? [select] : []) {
 				if (propertyResolvers?.[attribute.name]?.definition?.tableClass && hasNestedQueryOptions(attribute)) {
 					(relationshipSelections ||= Object.create(null))[attribute.name] = this._prepareRelationshipSelection(
@@ -14963,21 +14963,51 @@ export function makeTable(options): TableResourceClass {
 	function rowScoped(table: any, user: User): boolean {
 		return Boolean(table.rowAccess) && table._rowScope({ user }, 'read') !== true;
 	}
-	/** The @enumerable relationships a record serialized for `user` leaves out, as a REST default read does. */
-	function scopedRelationshipsFor(user: any): ScopedRelationships | undefined {
+	/** The @enumerable relationships a select for `user` leaves out, as a REST default read does. */
+	function scopedRelationshipsFor(user: any): Set<string> | undefined {
 		if (enumerableRelationshipNames.length === 0 || !isRowScopedUser(user)) return undefined;
-		let scoped = scopedRelationshipCache.get(user);
-		if (scoped?.generation !== rowAccessGeneration || scoped.relationships !== enumerableRelationshipNames) {
-			let omitted: Set<string> | undefined;
-			for (const name of enumerableRelationshipNames) {
-				const relatedTable = propertyResolvers?.[name]?.definition?.tableClass;
-				if (relatedTable && rowScoped(relatedTable, user)) (omitted ??= new Set()).add(name);
-			}
-			scoped = { generation: rowAccessGeneration, relationships: enumerableRelationshipNames, omitted };
-			scopedRelationshipCache.set(user, scoped);
+		let omitted: Set<string> | undefined;
+		for (const name of enumerableRelationshipNames) {
+			const relatedTable = propertyResolvers?.[name]?.definition?.tableClass;
+			if (relatedTable && rowScoped(relatedTable, user)) (omitted ??= new Set()).add(name);
 		}
-		return scoped.omitted ? (scoped as ScopedRelationships) : undefined;
+		return omitted;
 	}
+	/** The @enumerable relationships into a table with @rowAccess; a record's own serialization leaves them out. */
+	function guardedRelationships(): Set<string> | undefined {
+		if (enumerableRelationshipNames.length === 0) return undefined;
+		const cached = guardedRelationshipsFor;
+		if (cached?.generation === rowAccessGeneration && cached.relationships === enumerableRelationshipNames)
+			return cached.guarded;
+		let guarded: Set<string> | undefined;
+		let resolved = true;
+		for (const name of enumerableRelationshipNames) {
+			const relatedTable = propertyResolvers?.[name]?.definition?.tableClass;
+			if (!relatedTable) resolved = false;
+			else if (relatedTable.rowAccess) (guarded ??= new Set()).add(name);
+		}
+		if (resolved)
+			guardedRelationshipsFor = {
+				generation: rowAccessGeneration,
+				relationships: enumerableRelationshipNames,
+				guarded,
+			};
+		return guarded;
+	}
+	/**
+	 * The enumerable names a record's own serialization writes. Who it is serialized for (a response written after the
+	 * request's context, a message subscribers share) is not known there, so a REST read lists the others explicitly.
+	 */
+	function serializedNames(enumNames: string[]): string[] {
+		const guarded = guardedRelationships();
+		if (!guarded) return enumNames;
+		const cached = serializedNamesFor;
+		if (cached?.guarded === guarded && cached.from === enumNames) return cached.names;
+		const names = enumNames.filter((name) => !guarded.has(name));
+		serializedNamesFor = { guarded, from: enumNames, names };
+		return names;
+	}
+
 	/** Refuses a condition or sort path that reaches, through a relationship, a table whose @rowAccess scopes the principal. */
 	function refuseScopedConditionPaths(conditions: any[], sort: any, context: any, prefix?: any[]): void {
 		for (const condition of conditions) {

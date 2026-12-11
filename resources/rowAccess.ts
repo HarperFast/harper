@@ -223,6 +223,27 @@ function refersToList(value: RuleValue, user: any): boolean {
 	return 'list' in value && value.list.some((each) => refersToList(each, user));
 }
 
+/** Whether `comparator` can compare a scalar `userValue` at all: a range needs numbers, a prefix a string. */
+function appliesTo(userValue: unknown, comparator: string, literal: unknown): boolean {
+	switch (comparator) {
+		case 'lt':
+		case 'le':
+		case 'gt':
+		case 'ge':
+			return Number.isFinite(Number(userValue)) && Number.isFinite(Number(literal));
+		case 'between':
+			return (
+				Array.isArray(literal) &&
+				literal.length === 2 &&
+				[userValue, ...literal].every((each) => Number.isFinite(Number(each)))
+			);
+		case 'starts_with':
+			return typeof userValue === 'string';
+		default:
+			return true;
+	}
+}
+
 function compareUserValue(userValue: unknown, comparator: string, literal: unknown): boolean {
 	const matches = (one: unknown): boolean => {
 		switch (comparator) {
@@ -267,7 +288,7 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 				resolved.every(isScalar) &&
 				(node.comparator === 'eq' || node.comparator === 'equals' || node.comparator === 'in')
 			: isScalar(resolved);
-		if (!comparable) return false;
+		if (!comparable || !appliesTo(resolved, node.comparator, node.value)) return false;
 		const result = compareUserValue(resolved, node.comparator, node.value);
 		return node.negated ? !result : result;
 	}

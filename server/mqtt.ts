@@ -77,6 +77,8 @@ import {
 
 /** RFC 6455 private-use close code Harper already maps HTTP 401 to (see server/REST.ts). */
 const WEBSOCKET_UNAUTHORIZED_CLOSE_CODE = 3000;
+// how stale a provider principal's role may get on an open MQTT connection with no change notification
+const ROLE_RECHECK_MS = 30_000;
 const authEventLog = loggerWithTag('auth-event');
 const mqttLog = loggerForComponent('mqtt');
 
@@ -938,15 +940,27 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		lastReadStraddled = midPacket;
 	}
 	let seenUserChanges: number | undefined;
+	let nextRoleCheck = 0;
 	// closed at its next packet or delivery once its provider or role changes: the client reconnects with its token,
-	// verified under the provider and role as they are now
+	// verified under the provider and role as they are now. A role is reread after a change notification, and at
+	// most ROLE_RECHECK_MS apart regardless, since an hdb_role that keeps no audit log sends none.
 	function providerChanged(): boolean {
 		if (!isProviderPrincipal(user)) return false;
 		if (isCurrentProviderPrincipal(user)) {
 			const userChanges = userChangeCount();
-			if (userChanges === seenUserChanges) return false;
-			seenUserChanges = userChanges;
-			if (isCurrentUser(user)) return false;
+			const now = Date.now();
+			if (userChanges === seenUserChanges && now < nextRoleCheck) return false;
+			let current: boolean;
+			try {
+				current = isCurrentUser(user);
+			} catch {
+				current = false;
+			}
+			if (current) {
+				seenUserChanges = userChanges;
+				nextRoleCheck = now + ROLE_RECHECK_MS;
+				return false;
+			}
 		}
 		if (!closing) closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
 		return true;

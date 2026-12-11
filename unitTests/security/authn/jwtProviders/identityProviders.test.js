@@ -873,6 +873,30 @@ describe('identity providers (#5166)', function () {
 				);
 			});
 
+			it('sends nothing whose payload finished encoding after its provider changed', async () => {
+				const { asyncSerialization } = require('#src/server/serverHelpers/contentTypes');
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const subscriber = await connect({ username: 'acme', password: sign() });
+				let release;
+				const pending = new Promise((resolve) => (release = resolve));
+				let waited = false;
+				const value = {
+					toJSON() {
+						if (!waited) {
+							waited = true;
+							asyncSerialization(pending);
+						}
+						return 'encoded later';
+					},
+				};
+				const delivering = subscriber.session.listener('idp-async', { value }, 1, {});
+				assert.strictEqual(typeof delivering?.then, 'function', 'the payload encodes asynchronously');
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 9 }) }], { prefetch: false });
+				release();
+				assert.strictEqual(await delivering, false);
+				assert.ok(!subscriber.parse().some((packet) => packet.cmd === 'publish'));
+			});
+
 			it('closes a connection at its next packet once its role changes', async () => {
 				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
 				const client = await connect({ username: 'acme', password: sign() });

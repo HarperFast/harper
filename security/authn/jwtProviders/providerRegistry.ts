@@ -208,7 +208,8 @@ function reconcile(): void {
 				else {
 					tableProviders = parseRows(rows);
 					rebuild();
-					markLoaded();
+					// a missing table is one the system database has not loaded yet; its creation reconciles again
+					if (table) markLoaded();
 				}
 				if (current.dirty) reconcile();
 			},

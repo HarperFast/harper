@@ -209,8 +209,8 @@ export async function recoverOrphanedWills(
 ): Promise<boolean> {
 	if (stopping()) return false;
 	if (await replayOrphanedWills(stopping, providerWaitMs)) return true;
-	// a will kept because this thread had not read the providers is replayed once it has
-	if (stopping() || (await whenProvidersLoaded(0)) || !(await whenProvidersLoaded(retryWaitMs))) return false;
+	// a will kept because this thread had not read the providers is replayed once it has, if not before this line
+	if (stopping() || !(await whenProvidersLoaded(retryWaitMs))) return false;
 	return !stopping() && replayOrphanedWills(stopping, providerWaitMs);
 }
 

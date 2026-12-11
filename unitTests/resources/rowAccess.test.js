@@ -142,6 +142,12 @@ describe('@rowAccess (#5166)', () => {
 			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: { name: 'guest-1' } })), false);
 			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: 'member' })), true);
 			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: 'guest-1' })), false);
+			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: 7 })), false);
+			// a range needs a number on both sides
+			const notJunior = compileRowAccess({ read: '$user.claims.level=not_between=(1,5)' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(notJunior, 'read', principal('u1', { level: 'senior' })), false);
+			assert.strictEqual(bindRowAccess(notJunior, 'read', principal('u1', { level: 7 })), true);
+			assert.strictEqual(bindRowAccess(notJunior, 'read', principal('u1', { level: 3 })), false);
 		});
 
 		it('matches a list claim only by equality or membership', () => {
@@ -323,6 +329,21 @@ describe('@rowAccess (#5166)', () => {
 			assert.equal(await Notes.get('a1', { user: bob }), undefined);
 			assert.strictEqual((await Notes.get('a1', { user: alice }))?.notes, 'alice private');
 			assert.equal(await Notes.get('b1', { user: alice }), undefined);
+			// with no version either, which would date a row that exists
+			const loadAsInstance = Notes.loadAsInstance;
+			try {
+				for (const mode of [true, false]) {
+					Notes.loadAsInstance = mode;
+					const readable = { user: bob };
+					await Notes.get('b1', readable);
+					assert.ok(readable.lastModified > 0, `a readable row is dated (loadAsInstance ${mode})`);
+					const refused = { user: bob };
+					assert.equal(await Notes.get('a1', refused), undefined);
+					assert.strictEqual(refused.lastModified, undefined, `loadAsInstance ${mode}`);
+				}
+			} finally {
+				Notes.loadAsInstance = loadAsInstance;
+			}
 		});
 
 		it('leaves other principals to the role alone', async () => {
@@ -459,16 +480,26 @@ describe('@rowAccess (#5166)', () => {
 			assert.deepStrictEqual(plain(await collect(Shelves.search(listing, { user: reader }))), [
 				{ id: 'alice', featuredId: 'a1' },
 			]);
-			const record = await Shelves.get('alice', { user: admin });
-			const shelf = plain(record);
+			const adminTarget = new RequestTarget('/alice');
+			adminTarget.id = 'alice';
+			adminTarget.checkPermission = true;
+			const shelf = plain(await Shelves.get(adminTarget, { user: admin }));
 			assert.strictEqual(shelf.featured.id, 'a1', 'an unscoped principal still gets the relationship');
 			assert.strictEqual(shelf.notes.length, 2);
-			// a resource serializing a record while it serves the principal, whoever read it
-			assert.deepStrictEqual(
-				contextStorage.run({ user: reader }, () => plain(record)),
-				{ id: 'alice', featuredId: 'a1' }
+			// as does a stored user whose role reads both tables
+			const staff = { username: 'staff', role: reader.role };
+			assert.strictEqual(plain(await Shelves.get(adminTarget, { user: staff })).featured.id, 'a1');
+			assert.strictEqual(
+				plain(await Shelves.get({ id: 'alice', select: ['id', 'featured'] }, { user: admin })).featured.id,
+				'a1'
 			);
-			assert.strictEqual(contextStorage.run({ user: admin }, () => plain(record)).notes.length, 2);
+			// a record's own serialization does not know who it is for (a response written after the request's
+			// context ended, a message shared by subscribers), so it leaves the relationship out for everyone
+			const record = await Shelves.get('alice', { user: admin });
+			for (const user of [undefined, reader, admin]) {
+				const serialized = user ? contextStorage.run({ user }, () => plain(record)) : plain(record);
+				assert.deepStrictEqual(serialized, { id: 'alice', featuredId: 'a1' }, String(user?.username));
+			}
 			// a wildcard select copies the record's properties, its relationship getters included
 			const [copied] = await collect(Shelves.search({ select: ['*', 'id'] }, { user: reader }));
 			assert.ok(!('featured' in copied) && !('notes' in copied), Object.keys(copied).join());
@@ -579,8 +610,10 @@ describe('@rowAccess (#5166)', () => {
 
 		it('takes a source that reports a missing row as not found as having none', async () => {
 			const calls = [];
+			let releaseRead;
 			Missing.sourcedFrom({
-				get: () => {
+				get: (id) => {
+					if (id === 'm3') return new Promise((resolve) => (releaseRead = resolve));
 					throw Object.assign(new Error('not found'), { statusCode: 404 });
 				},
 				put: (id) => calls.push(id),
@@ -590,6 +623,14 @@ describe('@rowAccess (#5166)', () => {
 				async () => Missing.put('m2', { ownerId: 'alice' }, { user: bob }),
 				(error) => error.statusCode === 403
 			);
+			assert.deepStrictEqual(calls, ['m1']);
+			// a request cancelled while the source read its row writes nothing upstream, as it writes nothing here
+			const controller = new AbortController();
+			const writing = Missing.put('m3', { ownerId: 'bob' }, { user: bob, signal: controller.signal });
+			await waitFor(() => releaseRead, { message: 'the source read never started' });
+			controller.abort();
+			releaseRead(undefined);
+			await assert.rejects(writing);
 			assert.deepStrictEqual(calls, ['m1']);
 		});
 
