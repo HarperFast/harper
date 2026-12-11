@@ -1,0 +1,9 @@
+type OriginCache @table @export {
+	id: ID @primaryKey
+	name: String
+}
+
+type HangingOriginCache @table @export {
+	id: ID @primaryKey
+	name: String
+}
