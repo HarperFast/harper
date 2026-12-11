@@ -2,6 +2,7 @@
 
 const assert = require('node:assert');
 const { setTimeout: delay } = require('node:timers/promises');
+const { waitFor } = require('../../waitFor.js');
 const testUtils = require('../../testUtils.js');
 testUtils.preTestPrep();
 
@@ -103,7 +104,7 @@ describe('availability with drainOnLoadFailure', () => {
 
 		beforeEach(() => setThreadCount(2));
 		afterEach(() => {
-			for (const name of ['iso-start-fails', 'iso-refused', 'iso-recovers', 'iso-replaced'])
+			for (const name of ['iso-start-fails', 'iso-refused', 'iso-recovers', 'iso-refused-live', 'iso-replaced'])
 				router().resetIsolatedApplicationForTests(name);
 		});
 
@@ -135,6 +136,30 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual(componentStatusRegistry.getStatus('iso-recovers')?.status, 'healthy');
 			assert.match(componentStatusRegistry.getStatus('iso-recovers').message, /is running/);
 			assert.strictEqual((await freshAvailability())?.status, 'Available');
+		});
+
+		it('records a refused live release even before the records show the refusal', async () => {
+			const running = slot(Promise.resolve());
+			router().setIsolatedSlotForTests('iso-refused-live', running);
+			await router().watchDedicatedStart('iso-refused-live', running);
+			assert.strictEqual((await freshAvailability())?.status, 'Available', 'fixture guard: the worker is running');
+
+			router().setPoolSizeForTests(1);
+			try {
+				await router().reconcileIsolatedWorkers('iso-refused-live', true);
+			} finally {
+				router().setPoolSizeForTests(0);
+			}
+			const result = await freshAvailability();
+			assert.strictEqual(result?.status, 'Unavailable');
+			assert.match(result.message, /iso-refused-live/);
+		});
+
+		it("main's own later failure on the key does not keep the worker mark", async () => {
+			lifecycle.workerFailed('iso-then-main', new Error('dedicated worker did not start'));
+			lifecycle.failed('iso-then-main', new Error('main load failed'));
+			assert.strictEqual(componentStatusRegistry.getStatus('iso-then-main')?.loadFailedOnWorker, false);
+			assert.strictEqual((await freshAvailability())?.status, 'Available', 'only main recorded it');
 		});
 
 		it('only the current slot coming up clears the failure', async () => {
@@ -308,6 +333,14 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual(collections, 2);
 		});
 
+		it('does not wait again after an incomplete first collection that already found a failure', async () => {
+			complete = false;
+			threadStatuses = [['app.jsResource@worker-1', entry('error', { loadFailed: true })]];
+			assert.strictEqual((await freshAvailability())?.status, 'Unavailable');
+			assert.strictEqual((await availability())?.status, 'Unavailable');
+			assert.strictEqual(collections, 1, 'served from the cache');
+		});
+
 		it('keeps waiting while no collection has been complete, then serves the cached result', async () => {
 			complete = false;
 			await freshAvailability();
@@ -323,7 +356,7 @@ describe('availability with drainOnLoadFailure', () => {
 		it('a summary during a refresh joins it rather than collecting again', async () => {
 			const held = (heldCollection = Promise.withResolvers());
 			const probe = freshAvailability();
-			while (collections === 0) await delay(0);
+			await waitFor(() => collections > 0, { timeout: 5000, message: 'the refresh must start collecting' });
 			heldCollection = undefined;
 			const summary = status.get({});
 			await delay(0);
@@ -342,7 +375,7 @@ describe('availability with drainOnLoadFailure', () => {
 		it('drops a collection still running when the cache was reset', async () => {
 			const held = (heldCollection = Promise.withResolvers());
 			const stale = freshAvailability();
-			while (collections === 0) await delay(0);
+			await waitFor(() => collections > 0, { timeout: 5000, message: 'the refresh must start collecting' });
 			heldCollection = undefined;
 			status.resetLoadFailuresCache();
 			assert.strictEqual((await availability())?.status, 'Available');

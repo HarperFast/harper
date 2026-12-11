@@ -255,11 +255,11 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 			const failed = complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
 			const message = loadFailureMessage(failed);
 			// Until one collection has had an answer from every thread, nothing is known of the threads that
-			// did not answer, so the result is not trusted for the TTL.
+			// did not answer, so a result that found no failure is not trusted for the TTL.
 			loadFailures = {
 				failed,
 				message,
-				at: complete || Number.isFinite(loadFailures?.at) ? performance.now() : -Infinity,
+				at: complete || failed.length > 0 || Number.isFinite(loadFailures?.at) ? performance.now() : -Infinity,
 			};
 			return { statuses, message };
 		})

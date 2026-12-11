@@ -237,6 +237,10 @@ export function setIsolatedSlotForTests(application: string, slot: IsolatedSlot)
 	isolatedSlots.set(application, slot);
 }
 
+export function setPoolSizeForTests(size: number): void {
+	poolSize = size;
+}
+
 export function resetIsolatedApplicationForTests(application: string): void {
 	isolatedSlots.delete(application);
 	refusedIsolated.delete(application);
@@ -340,8 +344,12 @@ export function reconcileIsolatedWorkers(only?: string, refused = false): Promis
 async function reconcileIsolatedWorkersNow(only?: string, refused = false): Promise<string[]> {
 	if (!isMainThread || poolSize === 0) return [];
 	const wanted = new Set(admitIsolatedWorkers([...isolatedSlots.keys()], await readFailedClosedApplications(), only));
-	// main already knows its release is refused, whatever this reading of the records says
-	if (refused && only !== undefined) wanted.delete(only);
+	// main already knows its release is refused, whatever this reading of the records says, so it records the refusal
+	// itself rather than clearing the application's status below
+	if (refused && only !== undefined) {
+		wanted.delete(only);
+		reportIsolatedRefusal(only, 'its live release is refused');
+	}
 	for (const application of dedicatedWorkerReports.keys()) {
 		if (wanted.has(application) || refusedIsolated.has(application)) continue;
 		if (only !== undefined && application !== only) continue;

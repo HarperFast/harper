@@ -158,7 +158,7 @@ export class ComponentStatusRegistry {
 		this.setStatus(componentName, COMPONENT_STATUS_LEVELS.ERROR, message, error);
 		const entry = this.statusMap.get(componentName)!;
 		entry.loadFailed = true;
-		if (onWorker) entry.loadFailedOnWorker = true;
+		entry.loadFailedOnWorker = onWorker;
 		this.markLoadEnded(componentName);
 	}
 

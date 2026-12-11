@@ -157,6 +157,13 @@ function recordLoadFailure(
 	failures.set(componentStatusName, statusForComponent(componentStatusName).get()!.lastChecked);
 }
 
+// A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so an
+// application's load clears a failure only when no other application's load recorded it.
+function markApplicationLoaded(application: string | undefined, statusName: string): void {
+	for (const [owner, failures] of loaderFailures) if (owner !== application && failures.has(statusName)) return;
+	componentLifecycle.completed(statusName);
+}
+
 function clearLoaderFailures(appName: string): boolean {
 	const failures = loaderFailures.get(appName);
 	if (!failures) return false;
@@ -1058,7 +1065,7 @@ export async function loadComponent(
 
 		// Empty non-root configurations declare no plugins to load.
 		if (!config) {
-			if (ownsApplicationStatus) componentLifecycle.completed(statusName);
+			if (ownsApplicationStatus) markApplicationLoaded(loadingApplication, statusName);
 			return undefined;
 		}
 
@@ -1520,7 +1527,7 @@ export async function loadComponent(
 				applicationScope
 			);
 			loadedPaths.set(resolvedFolder, extensionModule);
-			if (ownsApplicationStatus) componentLifecycle.completed(statusName);
+			if (ownsApplicationStatus) markApplicationLoaded(loadingApplication, statusName);
 			return extensionModule;
 		}
 		const componentFunctionalityValues = Object.values(componentFunctionality);
@@ -1534,7 +1541,7 @@ export async function loadComponent(
 			recordLoadFailure(loadingApplication, statusName, errorMessage);
 			noteBootFailure(loadingApplication, statusName, errorMessage);
 		} else if (ownsApplicationStatus) {
-			componentLifecycle.completed(statusName);
+			markApplicationLoaded(loadingApplication, statusName);
 		}
 
 		for (const [componentName, functionality] of Object.entries(componentFunctionality)) {
