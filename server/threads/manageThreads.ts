@@ -222,9 +222,15 @@ export {
 	shutdownWorkersNow,
 	forceWorkerExit,
 	forceUwsWorkersToExit,
+	recycleWorker,
+	canRecycleWorker,
+	recycleRefusal,
+	lastingRecycleRefusal,
+	startReplacementWithRetry,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
+	sinceLastWorkerReport,
 	onMessageFromWorkers,
 	setIsolatedWorkerReconciler,
 	setRunningIsolatedApplicationsGetter,
@@ -468,6 +474,98 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 			terminate();
 		}
 	}));
+}
+
+/** Why recycleWorker would refuse `worker`, or undefined when it would act on it. */
+function recycleRefusal(worker: any): string | undefined {
+	if (processShuttingDown) return 'the process is shutting down';
+	if (!workers.includes(worker)) return 'it is not a worker this thread manages';
+	if (worker.wasShutdown || worker.recycled) return 'it is already stopping';
+	// Terminating a uWebSockets.js worker from outside aborts the process (forceWorkerExit).
+	if (worker.usesUwsBackend) return 'it serves uWebSockets.js sockets';
+	// Bun can only ask a worker to exit, which one that stopped yielding never reads.
+	if (isBun) return 'Bun cannot stop a worker that is not yielding';
+	if (worker.unexpectedRestarts >= MAX_UNEXPECTED_RESTARTS) return 'it has used up its restart budget';
+	if (worker.autoRestartRefused?.()) return 'its pool does not restart workers';
+}
+
+/** A refusal that lasts, so a process restart is the only recovery: not a stop or shutdown already under way. */
+function lastingRecycleRefusal(worker: any): string | undefined {
+	if (processShuttingDown || !workers.includes(worker) || worker.wasShutdown || worker.recycled) return undefined;
+	return recycleRefusal(worker);
+}
+
+function canRecycleWorker(worker: any): boolean {
+	return recycleRefusal(worker) === undefined;
+}
+
+/** A deferred replacement runs long after it was decided: the slot may have been stopped or its pool may no longer restart. */
+function replacementStillWanted(worker: any): boolean {
+	return !(processShuttingDown || worker.wasPermanentlyStopped || worker.autoRestartRefused?.());
+}
+
+// A replacement start that throws is retried with backoff for as long as the slot is still wanted, within the
+// worker's restart budget, so a transient failure cannot leave the slot empty for the life of the process.
+const MAX_REPLACEMENT_RETRY_MS = 5 * 60_000;
+function startReplacementWithRetry(
+	worker: any,
+	onExhausted: (error: unknown, failedStarts: number) => void,
+	attempt = 0
+): void {
+	if (!replacementStillWanted(worker)) return;
+	// A start held behind a release retries through here too, with the caller's exhaustion handling.
+	worker.replacementExhausted = onExhausted;
+	// threadId reads -1 once the worker has exited.
+	const threadId = worker.exitedThreadId ?? worker.threadId;
+	try {
+		worker.startUnexpectedReplacement();
+	} catch (error) {
+		if (worker.unexpectedRestarts + attempt + 1 >= MAX_UNEXPECTED_RESTARTS) {
+			harperLogger.error(`Could not start a replacement for worker thread ${threadId}`, error);
+			onExhausted(error, attempt + 1);
+			return;
+		}
+		const delay = Math.min(threadTerminationTimeout * 2 ** attempt, MAX_REPLACEMENT_RETRY_MS);
+		harperLogger.error(`Could not start a replacement for worker thread ${threadId}; retrying in ${delay}ms`, error);
+		setTimeout(() => startReplacementWithRetry(worker, onExhausted, attempt + 1), delay).unref();
+	}
+}
+
+/**
+ * Terminate a worker whose event loop has stopped turning over; its exit takes the crash restart. See
+ * server/threads/DESIGN.md. Returns whether the recycle started.
+ */
+// Recycled workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
+const stuckRecycledWorkers = new Set<any>();
+function recycleWorker(worker: any, reason: string): boolean {
+	if (!canRecycleWorker(worker)) return false;
+	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
+	const threadId = worker.threadId;
+	// Replaced by the crash restart once it exits, never beside it: a thread blocked in native code keeps its
+	// listener, its ports and any storage locks.
+	const notExited = setTimeout(() => {
+		stuckRecycledWorkers.add(worker);
+		harperLogger
+			.status({ problem: 'threads.recycle-stuck' })
+			.error(
+				`Recycled worker thread ${threadId} has not exited after ${threadTerminationTimeout}ms, likely blocked ` +
+					`in native code; it is replaced only once it exits, and a process restart recovers it now`
+			);
+	}, threadTerminationTimeout).unref();
+	worker.once('exit', () => {
+		clearTimeout(notExited);
+		if (stuckRecycledWorkers.delete(worker) && stuckRecycledWorkers.size === 0)
+			harperLogger.status({ resolves: 'threads.recycle-stuck' });
+	});
+	worker.recycled = true;
+	try {
+		Promise.resolve(forceWorkerExit(worker)).catch((error) =>
+			harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error)
+		);
+	} catch (error) {
+		harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error);
+	}
+	return true;
 }
 
 /** Main exits on a signal without waiting for workers, and Node's exit tears them down as terminate() does. */
@@ -1613,6 +1711,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		...options,
 		env: compileCacheWorkerEnv(options.env),
 	});
+	worker.startedAt = Date.now();
 	// now that we have the new thread ids, we can finishing connecting the channel and notify the existing
 	// worker of the new port with thread id.
 	const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
@@ -1637,6 +1736,28 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		// to die, to ensure there is no loss of service and maximum availability.
 		return startWorker(path, options, copyOptions);
 	};
+	// A crash restart and a recycle (recycleWorker) both count against the unexpected-restart limit and wait
+	// behind an armed release.
+	worker.startUnexpectedReplacement = () => {
+		options.unexpectedRestarts = worker.unexpectedRestarts + 1;
+		// A start held behind a release can run long after a stop retired this slot.
+		const restart = () => {
+			if (replacementStillWanted(worker)) startWorker(path, options);
+		};
+		const deferred = () => {
+			try {
+				restart();
+			} catch (error) {
+				harperLogger.error(`Could not start a held replacement for worker thread ${worker.exitedThreadId}`, error);
+				setTimeout(
+					() => startReplacementWithRetry(worker, worker.replacementExhausted ?? (() => {}), 1),
+					threadTerminationTimeout
+				).unref();
+			}
+		};
+		if (!deferStartBehindCertification(options, deferred)) restart();
+	};
+	worker.autoRestartRefused = () => options.autoRestart === false || options.shouldAutoRestart?.(worker) === false;
 	worker.on('error', (error) => {
 		// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
 		// way)
@@ -1660,16 +1781,16 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		// Re-read: the handler may have begun process shutdown.
 		if (exitedUnexpectedly(worker) && options.autoRestart !== false && options.shouldAutoRestart?.(worker) !== false) {
 			// if this wasn't an intentional shutdown, restart now (unless we have tried too many times)
-			if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) {
-				options.unexpectedRestarts = worker.unexpectedRestarts + 1;
-				const restart = () => startWorker(path, options);
-				if (!deferStartBehindCertification(options, restart)) restart();
-			} else {
+			worker.exitedThreadId = exitedThreadId;
+			const exhausted = (_error?: unknown, failedStarts = 0) => {
+				const restarts = worker.unexpectedRestarts + failedStarts;
 				harperLogger
 					.status({ problem: 'threads.restart-limit' })
-					.error(`Thread has been restarted ${worker.unexpectedRestarts} times and will not be restarted`);
+					.error(`Thread has been restarted or failed to restart ${restarts} times and will not be restarted`);
 				options.onRestartExhausted?.(worker);
-			}
+			};
+			if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) startReplacementWithRetry(worker, exhausted);
+			else exhausted();
 		}
 		notifyWorkerRelease();
 	});
@@ -2842,6 +2963,16 @@ function recordResourceReport(worker?: any, message?: any) {
 	worker.resources = message;
 	// we want to record when this happens so we know if it has reported recently
 	worker.resources.updated = Date.now();
+}
+
+/**
+ * Milliseconds since `worker` last turned its event loop over, measured by its 1 s resource report: a
+ * loop that has stopped yielding cannot post one. Before the first report, the time since the worker was
+ * started; undefined only for a worker object this thread did not start.
+ */
+function sinceLastWorkerReport(worker?: any, now = Date.now()): number | undefined {
+	const since = worker?.resources?.updated ?? worker?.startedAt;
+	return since > 0 ? now - since : undefined;
 }
 
 function setMonitorListener(listener?: any) {
