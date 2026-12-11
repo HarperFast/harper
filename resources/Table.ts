@@ -10509,8 +10509,8 @@ export function makeTable(options): TableResourceClass {
 				}
 				return finishRecord.call(this, record, entry);
 			};
-			// A source's answer is served as answered, as get() serves it: one still expired or invalidated would
-			// otherwise go back through the checks above and be loaded again without end.
+			// Serves a source's answer as get() does: checking it again would reload without end when the source
+			// answers still expired or still invalidated.
 			const sourceAnswered = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
 				if (context?.transaction?.stale) context.transaction.stale = false;
@@ -10745,12 +10745,10 @@ export function makeTable(options): TableResourceClass {
 					if (!loading?.then) return entry;
 					// an absent row stays absent: returning the flagged stub would send the materializer to the source again
 					return loading.then((loaded: Entry) => {
-						if (selectionStopped) return SKIP;
-						if (loaded?.value != null) {
-							(sortLoaded ??= new WeakSet()).add(loaded);
-							return loaded;
-						}
-						return canSkip ? SKIP : (loaded ?? { key: id, value: null });
+						if (selectionStopped || (canSkip && loaded?.value == null)) return SKIP;
+						if (!loaded) return { key: id, value: null };
+						(sortLoaded ??= new WeakSet()).add(loaded);
+						return loaded;
 					});
 				};
 			return transform;
