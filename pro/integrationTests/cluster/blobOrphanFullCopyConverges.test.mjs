@@ -136,7 +136,7 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 		);
 		const systemBlobs = walkBlobFiles(ctx.nodeA.dataRootDir, 'system');
 		equal(systemBlobs.length, 1, `Expected only the deployment payload blob under system, found ${systemBlobs.length}`);
-		// One orphan keeps its header but loses half its body: the truncated source blob the issue also names.
+		// A kept header with half the body makes the sender's read fail with a 500, which is unrecoverable like a 404.
 		const [truncated, ...deleted] = dataBlobs.slice(0, ORPHAN_COUNT);
 		truncateSync(truncated, Math.floor(statSync(truncated).size / 2));
 		for (const p of [...deleted, ...systemBlobs]) rmSync(p, { force: true });
@@ -194,8 +194,8 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 		};
 		await waitForCondition(
 			async () => {
-				const { finalized } = await copyLog();
-				return finalized.system >= 1 && finalized.data >= 1;
+				const { completes, finalized } = await copyLog();
+				return [completes, finalized].every(({ system, data }) => system >= 1 && data >= 1);
 			},
 			{ timeoutMs: 60_000, description: 'B to leave copy mode for the system and data databases' }
 		);
