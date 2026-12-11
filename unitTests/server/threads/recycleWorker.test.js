@@ -131,6 +131,24 @@ describe('recycleWorker', () => {
 			assert.strictEqual(started, 1);
 		});
 
+		it('starts nothing once its pool stops restarting workers while it waited', () => {
+			let refused = false;
+			const worker = track(stalledWorker({ autoRestartRefused: () => refused }));
+			recycleWorker(worker, 'test');
+			refused = true;
+			worker.emit('exit');
+			assert.strictEqual(worker.replacements, 0);
+		});
+
+		it('is not cancelled by a stop scoped to another application', async () => {
+			const worker = track(stalledWorker({ name: 'replication-test-pool' }));
+			recycleWorker(worker, 'test');
+			await restartWorkers('replication-test-pool', Infinity, false, null, 'some-other-app');
+			assert.notStrictEqual(worker.recycleCancelled, true);
+			worker.emit('exit');
+			assert.strictEqual(worker.replacements, 1);
+		});
+
 		it('starts nothing for a pool stopped before the recycled worker exits', async () => {
 			const worker = track(stalledWorker({ name: 'replication-test-pool' }));
 			recycleWorker(worker, 'test');

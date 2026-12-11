@@ -14,7 +14,7 @@ import {
 	sinceLastWorkerReport,
 	recycleWorker,
 	canRecycleWorker,
-	recycleRefusal,
+	lastingRecycleRefusal,
 } from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
 import { isWorkerSilent, replicationWorkers, WORKER_RECYCLE_SILENCE_MS } from './replicationWorkers.ts';
@@ -300,8 +300,7 @@ export function pickWorkerToRecycle(args: {
 	const { confirmedSilent, pool, now, lastRecycleAt, dedicatedPool, silenceOf, canRecycle } = args;
 	if (!dedicatedPool) return undefined;
 	if (lastRecycleAt !== undefined && now - lastRecycleAt < WORKER_RECYCLE_COOLDOWN_MS) return undefined;
-	// A predecessor already recycled but never exited is still silent and in the pool; it must not shadow its
-	// replacement once that stalls too.
+	// A recycled worker that has not exited stays silent in the pool; canRecycle passes over it.
 	return confirmedSilent.find(
 		(worker) =>
 			pool.includes(worker) && canRecycle(worker) && (silenceOf(worker, now) ?? 0) >= WORKER_RECYCLE_SILENCE_MS
@@ -2106,7 +2105,7 @@ export async function startOnMainThread(options) {
 			// A recycled worker that has not exited is reported by the recycle itself (threads.recycle-stuck).
 			if (worker.recycled || !replicationPool.includes(worker) || refusedRecycleReported.has(worker)) continue;
 			if ((sinceLastWorkerReport(worker, now) ?? 0) < WORKER_RECYCLE_SILENCE_MS) continue;
-			const reason = recycleRefusal(worker);
+			const reason = lastingRecycleRefusal(worker);
 			if (!reason) continue;
 			refusedRecycleReported.add(worker);
 			logger
@@ -2133,7 +2132,6 @@ export async function startOnMainThread(options) {
 			return;
 		}
 		const silence = Math.round((sinceLastWorkerReport(worker, now) ?? 0) / 1000);
-		// A failed start counts too, so a persistent failure is retried once per cooldown, not every tick.
 		lastRecycleAt = now;
 		recycleWorker(
 			worker,
