@@ -1,7 +1,8 @@
 /**
  * A node whose only replication worker stops yielding has no sibling to move its subscriptions to
  * (harper#5189). The subscriber runs one dedicated replication worker and a stall far longer than the recycle
- * threshold; its HTTP workers and main thread stay responsive, so cluster_status answers and the reconcile runs.
+ * threshold. This proves the recycle and replication afterwards; the stall is an Atomics.wait, which terminate()
+ * interrupts, so it does not cover a predecessor blocked in native code that never exits.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';

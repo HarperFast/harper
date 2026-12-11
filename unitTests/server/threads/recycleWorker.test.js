@@ -5,6 +5,8 @@ const { EventEmitter } = require('node:events');
 const {
 	recycleWorker,
 	canRecycleWorker,
+	recycleRefusal,
+	restartWorkers,
 	workers,
 	setTerminateTimeout,
 	getTerminateTimeout,
@@ -138,23 +140,44 @@ describe('recycleWorker', () => {
 			assert.strictEqual(worker.replacements, 0);
 		});
 
-		it('retries a bounded number of times when the worker has already exited', async () => {
+		it('keeps retrying with backoff once the worker has exited, until a start succeeds', async () => {
 			let attempts = 0;
+			let started = 0;
 			const worker = track(
 				stalledWorker({
 					application: 'app',
 					startUnexpectedReplacement() {
-						attempts++;
-						throw new Error('no threads left');
+						if (++attempts < 3) throw new Error('no threads left');
+						started++;
 					},
 				})
 			);
 			recycleWorker(worker, 'test');
 			workers.splice(workers.indexOf(worker), 1);
 			worker.emit('exit');
-			await delay(400);
+			await delay(500);
 			assert.strictEqual(attempts, 3);
+			assert.strictEqual(started, 1);
 		});
+
+		it('starts nothing for a pool stopped before the recycled worker exits', async () => {
+			const worker = track(stalledWorker({ application: undefined, name: 'replication-test-pool' }));
+			worker.application = 'app'; // takes the wait-for-exit path on every platform
+			recycleWorker(worker, 'test');
+			worker.application = undefined; // a pool member again, so the stop below matches it
+			await restartWorkers('replication-test-pool', Infinity, false, null, undefined);
+			assert.strictEqual(worker.recycleCancelled, true, 'the stop cancels the pending replacement');
+			worker.emit('exit');
+			await delay(150);
+			assert.strictEqual(worker.replacements, 0);
+		});
+	});
+
+	it('names why it refuses', () => {
+		assert.strictEqual(recycleRefusal(track(stalledWorker())), undefined);
+		assert.match(recycleRefusal(track(stalledWorker({ usesUwsBackend: true }))), /uWebSockets/);
+		assert.match(recycleRefusal(track(stalledWorker({ unexpectedRestarts: 50 }))), /restart budget/);
+		assert.match(recycleRefusal(track(stalledWorker({ autoRestartRefused: () => true }))), /does not restart workers/);
 	});
 
 	it('reports what it would refuse', () => {

@@ -14,6 +14,7 @@ import {
 	sinceLastWorkerReport,
 	recycleWorker,
 	canRecycleWorker,
+	recycleRefusal,
 	recycledWorkersStillRunning,
 } from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
@@ -281,6 +282,7 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 // hang) must not churn threads, each of which may never exit.
 export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
 export const MAX_RECYCLED_STILL_RUNNING = 2;
+const refusedRecycleReported = new WeakSet<object>();
 let lastRecycleAt: number | undefined;
 
 /**
@@ -2105,6 +2107,26 @@ export async function startOnMainThread(options) {
 	}
 	// The replacement joins the pool, so the next tick moves the silent worker's subscriptions onto it through the
 	// stale path, exactly as when a sibling is responsive; the old worker's exit, if it ever comes, needs nothing.
+	// Once per worker: a kept silent replication worker that will not be recycled needs a process restart.
+	function reportRefusedRecycles(replicationPool: any[], now: number) {
+		if (!isWorkerPoolActive(THREAD_TYPES.REPLICATION)) return;
+		const stillRunning = recycledWorkersStillRunning();
+		for (const worker of confirmedSilentWorkers) {
+			if (!replicationPool.includes(worker) || refusedRecycleReported.has(worker)) continue;
+			if ((sinceLastWorkerReport(worker, now) ?? 0) < WORKER_RECYCLE_SILENCE_MS) continue;
+			const reason =
+				recycleRefusal(worker) ??
+				(stillRunning >= MAX_RECYCLED_STILL_RUNNING ? `${stillRunning} recycled workers have not exited` : undefined);
+			if (!reason) continue;
+			refusedRecycleReported.add(worker);
+			logger
+				.status({ problem: 'replication.recycle-refused' })
+				.error(
+					`Replication worker thread ${worker.threadId} stopped yielding and will not be recycled (${reason}); ` +
+						`only a process restart recovers its subscriptions`
+				);
+		}
+	}
 	function recycleKeptSilentWorker(replicationPool: any[], now: number) {
 		if (confirmedSilentWorkers.length === 0) return;
 		const worker = pickWorkerToRecycle({
@@ -2117,7 +2139,10 @@ export async function startOnMainThread(options) {
 			canRecycle: canRecycleWorker,
 			recycledStillRunning: recycledWorkersStillRunning(),
 		});
-		if (!worker) return;
+		if (!worker) {
+			reportRefusedRecycles(replicationPool, now);
+			return;
+		}
 		const silence = Math.round((sinceLastWorkerReport(worker, now) ?? 0) / 1000);
 		// A failed start counts too, so a persistent failure is retried once per cooldown, not every tick.
 		lastRecycleAt = now;
