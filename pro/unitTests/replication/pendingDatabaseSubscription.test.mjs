@@ -177,17 +177,31 @@ describe('a subscription whose stores closed', () => {
 	it('is retired once: marked and unregistered before its queue closes', () => {
 		const subscription = registered('closed');
 		const subscriptions = new Map([['db1', subscription]]);
+		const seenAtClose = [];
 		subscription.close = () => {
 			subscription.closes++;
-			assert.strictEqual(subscription.retired, true);
-			assert.strictEqual(subscriptions.has('db1'), false);
+			seenAtClose.push(subscription.retired, subscriptions.has('db1'));
 		};
 
 		retireDatabaseSubscription('db1', subscription, subscriptions);
 		retireDatabaseSubscription('db1', subscription, subscriptions);
 
 		assert.strictEqual(subscription.closes, 1);
+		assert.deepStrictEqual(seenAtClose, [true, false]);
 		assert.strictEqual(activeDatabaseSubscription(subscription), undefined);
+	});
+
+	it('does not throw, and stays retired, when its queue close throws', () => {
+		const subscription = registered('closed');
+		const subscriptions = new Map([['db1', subscription]]);
+		subscription.close = () => {
+			throw new Error('close listener failed');
+		};
+
+		retireDatabaseSubscription('db1', subscription, subscriptions);
+
+		assert.strictEqual(subscription.retired, true);
+		assert.strictEqual(subscriptions.has('db1'), false);
 	});
 
 	it('leaves a replacement registered under its name alone', () => {
