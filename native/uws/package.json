@@ -1,6 +1,6 @@
 {
 	"name": "@harperfast/uws",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Node-API binding for the uWebSockets HTTP and WebSocket server",
 	"homepage": "https://github.com/HarperFast/harper/tree/main/native/uws",
 	"bugs": {

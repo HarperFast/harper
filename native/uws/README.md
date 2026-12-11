@@ -130,8 +130,9 @@ The workflow authenticates with npm trusted publishing, which npm adds only to a
 exists. Before the first release that ships a new package name (a new target, say), publish a
 placeholder under that name by hand: a `package.json` holding only the name and version `0.0.0`,
 with `npm publish --access public`. Then, within two days of the release, trust
-`uws-publish.yml` in the `uws-npm` environment for it on npmjs.com, with **Allow npm dist-tag** set:
-a trusted publisher that has not published within two days expires.
+`uws-publish.yml` in the `uws-npm` environment for it on npmjs.com, with both **Allow npm publish**
+and **Allow npm dist-tag** set (without the first, npm allows only staged publishes, and the workflow
+publishes directly): a trusted publisher that has not published within two days expires.
 
 ## License
 

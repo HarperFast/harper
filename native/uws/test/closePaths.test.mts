@@ -39,6 +39,7 @@ describe('closing a connection inside its own callback', () => {
 	const seen: Record<string, unknown> = {};
 	let routed = 0;
 	let framed = 0;
+	let trailerBodies = 0;
 	let parked: uws.HttpResponse | undefined;
 	let pausedUpload: uws.HttpResponse | undefined;
 	let pausedOnData: uws.HttpResponse | undefined;
@@ -67,6 +68,15 @@ describe('closing a connection inside its own callback', () => {
 	app.post('/framing', (res) => {
 		framed++;
 		res.end('framed');
+	});
+	app.post('/trailer', (res) => {
+		res.onAborted(() => {});
+		res.onData((_chunk, last) => {
+			if (last) {
+				trailerBodies++;
+				res.end('done');
+			}
+		});
 	});
 	app.post('/echo', (res) => {
 		let body = '';
@@ -244,6 +254,30 @@ describe('closing a connection inside its own callback', () => {
 		assert.match(await exchange(port, [request('ffffffffffffff\r\nab') + routedRequest]), /^HTTP\/1.1 400 /);
 		assert.strictEqual(routed, 0);
 		await stillServes();
+	});
+
+	it('ends a chunked body only after its trailer section, and refuses a malformed trailer before then', async () => {
+		const head = 'POST /trailer HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n';
+		for (const parts of [[head + 'X-Bad\n\r\n'], [head, 'X-Bad\n\r\n'], [head + 'X-Ok: 1\r\nbad\r\n\n']]) {
+			assert.match(await exchange(port, [...parts.slice(0, -1), parts.at(-1) + routedRequest]), /^HTTP\/1.1 400 /);
+		}
+		assert.strictEqual(trailerBodies, 0);
+		assert.strictEqual(routed, 0);
+		// A well-formed trailer, whole or split across reads, ends the body; the next request is parsed after it.
+		const close = 'GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n';
+		for (const parts of [
+			[head + 'X-Ok: 1\r\n\r\n' + close],
+			[head, 'X-Ok: 1\r\n', '\r\n' + close],
+			[head + '\r\n' + close],
+		]) {
+			assert.deepStrictEqual((await exchange(port, parts)).match(/HTTP\/1.1 \d+|done|ok$/g), [
+				'HTTP/1.1 200',
+				'done',
+				'HTTP/1.1 200',
+				'ok',
+			]);
+		}
+		assert.strictEqual(trailerBodies, 3);
 	});
 
 	it('refuses a request whose body framing is invalid before routing it', async () => {
