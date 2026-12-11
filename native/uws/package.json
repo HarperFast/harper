@@ -41,7 +41,7 @@
 		"build": "npm run build:binding && npm run build:js",
 		"build:binding": "node-gyp rebuild",
 		"build:js": "node scripts/cleanDist.mts && tsc -p tsconfig.build.json",
-		"test": "node --conditions=uws-checkout --test --test-concurrency=1 \"test/**/*.test.mts\"",
+		"test": "node --conditions=uws-checkout --test --test-concurrency=1 --test-timeout=60000 \"test/**/*.test.mts\"",
 		"typecheck": "tsc -p tsconfig.json"
 	},
 	"engines": {
