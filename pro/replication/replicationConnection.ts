@@ -11851,7 +11851,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											}
 											if (closed || wsClosed) return;
 											if (currentTransaction.txnLogKey) dropTransactionCutByCorruptFrame(recoveryRange);
-											// recovery keys are the receiver's own clock, never the live cursor
 											if (frame.position - frame.encodingStart > 8)
 												sendAuditRecord(
 													{ type: 'end_txn' },
