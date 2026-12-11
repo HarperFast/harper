@@ -3,10 +3,11 @@
  * results, quirks included, because legacy SQL users depend on them: `UPPER(NULL)` is `'NULL'`, `LEN(5)` is
  * undefined, `NULLIF` compares with `==`, a call to an unknown function fails only when a row reaches it, and so on.
  *
- * Nothing here evaluates text as JavaScript, so `__ala__` and `OBJECT_ID` are not provided: a call to either fails like
- * a call to any unknown function.
+ * Nothing here evaluates text as JavaScript, so `__ala__` and `OBJECT_ID` are not provided: a call to either fails
+ * where a call to an unknown function would, but with a 400 that names it.
  */
 import { randomUUID } from 'node:crypto';
+import { ClientError } from '../../utility/errors/hdbError.ts';
 import * as alasqlExtension from '../../utility/functions/sql/alaSQLExtension.ts';
 import dateFunctions from '../../utility/functions/date/dateFunctions.js';
 import * as geo from '../../utility/functions/geo.ts';
@@ -797,6 +798,12 @@ export function compileFunctionCall(funcid: string, args: Evaluator[], newid?: b
 		if (inline) return inline(args);
 		const called = CALLED[name];
 		if (called) return compileCall(called, CALLED, args, !!newid);
+		if (funcid === '__ala__' || name === 'OBJECT_ID') {
+			return (ctx) => {
+				evaluateAll(args, ctx);
+				throw new ClientError(`The SQL function ${funcid}() is no longer supported`);
+			};
+		}
 		return (ctx) => {
 			evaluateAll(args, ctx);
 			throw new TypeError(`${funcid} is not a ${newid ? 'constructor' : 'function'}`);

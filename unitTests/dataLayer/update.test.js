@@ -204,7 +204,7 @@ describe('Test update module', () => {
 			];
 			p_search_stub.resolves(records_fake);
 
-			const expected_select_string = "SELECT id FROM `dev`.`dog`  WHERE `id` = 1 AND `dog_name` = 'Bob'";
+			const expected_select_string = 'SELECT id FROM `dev`.`dog`  WHERE `id` = 1 AND `dog_name` = "Bob"';
 			const expected_search_statement = parseSql(expected_select_string).statements[0];
 			const expected_new_records = [
 				{
