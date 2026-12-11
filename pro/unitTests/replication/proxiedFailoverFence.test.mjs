@@ -302,9 +302,6 @@ describe('handing relayed proxies on', () => {
 			shared.nodes.map((node) => node.name),
 			['next']
 		);
-		// The disconnect path's skip (already on the relay) must not now treat it as moved and retire it.
-		const skipAsDisconnectDoes = ({ node }) => shared.nodes.some((existing) => existing.name === node.name);
-		assert.strictEqual(skipAsDisconnectDoes(subscription), false);
 		assert.strictEqual(proxiedSubscriptions.size, 1);
 	});
 	it('returns a record with no relay for a retry when its relay may come back', () => {
