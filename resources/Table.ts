@@ -10461,6 +10461,24 @@ export function makeTable(options): TableResourceClass {
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
 			let sortLoaded: WeakSet<Entry>;
+			// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so the
+			// source is asked once more for it; every other answer is final.
+			const loadForSelect = (entry: Entry, staleHook?: any) => {
+				const resident = hasSourceGet && needsResidentLoad(entry, context);
+				const loading = ensureLoadedFromSource(source, entry.key ?? entry, entry, context, staleHook);
+				if (!resident || !loading?.then) return loading;
+				return loading.then((loaded: Entry) => {
+					if (selectionStopped || includeExpired || !hasExpired(loaded)) return loaded;
+					const refreshing = ensureLoadedFromSource(
+						source,
+						loaded.key ?? entry.key,
+						loaded,
+						context,
+						staleHook && staleResource(resourceClass, context, loaded, loaded.value)
+					);
+					return refreshing?.then ? refreshing : loaded;
+				});
+			};
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
@@ -10500,7 +10518,7 @@ export function makeTable(options): TableResourceClass {
 						const swrResource = staleKept?.has(entry)
 							? KEEP_STALE
 							: staleResource(resourceClass, context, entry, record);
-						const loadingFromSource = ensureLoadedFromSource(source, entry.key ?? entry, entry, context, swrResource);
+						const loadingFromSource = loadForSelect(entry, swrResource);
 						if (loadingFromSource?.then) {
 							return loadingFromSource.then((loaded: Entry) => sourceAnswered.call(this, loaded));
 						}
@@ -10740,7 +10758,7 @@ export function makeTable(options): TableResourceClass {
 						}
 						if (selectionStopped) return SKIP;
 					}
-					const loading = ensureLoadedFromSource(source, id, entry, context);
+					const loading = loadForSelect(entry);
 					if (!loading?.then) return entry;
 					// an absent row stays absent: returning the flagged stub would send the materializer to the source again
 					return loading.then((loaded: Entry) => {
