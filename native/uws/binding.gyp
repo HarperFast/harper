@@ -46,6 +46,7 @@
 			'defines': [
 				'LIBUS_USE_LIBUV',
 				'LIBUS_NO_SSL',
+				'UWS_NO_ZLIB',
 				'UWS_REMOTE_ADDRESS_USERSPACE',
 			],
 			'cflags_cc!': ['-fno-exceptions', '-fno-rtti', '-std=gnu++17', '-std=gnu++20'],
