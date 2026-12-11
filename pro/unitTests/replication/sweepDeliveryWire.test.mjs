@@ -507,8 +507,9 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 			tableId: Images.tableId,
 			tableName: Images.tableName,
 			primaryStore: {
+				// past the five deadlines an answer already received may still be waited on
 				getEntry: async (key) => {
-					await new Promise((resolve) => setTimeout(resolve, 100));
+					await new Promise((resolve) => setTimeout(resolve, 400));
 					return Images.primaryStore.getEntry(key);
 				},
 			},
@@ -516,7 +517,7 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		const pending = session.getRecord({ ...repairOf(target, answer), table: slowRowRead, timeoutMs: 30 });
 		reply(answer, chunks);
 		await assert.rejects(pending, /did not answer/);
-		await new Promise((resolve) => setTimeout(resolve, 300));
+		await new Promise((resolve) => setTimeout(resolve, 600));
 		assert.equal(await isBlobComplete(target), false, 'an answer to a timed-out request still wrote the stored file');
 	});
 
@@ -548,6 +549,33 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		}
 		assert.equal(locked, false, 'an answer on a closed link took the stored file lock');
 		assert.equal(await isBlobComplete(target), false);
+	});
+
+	it("does not time out a request whose answer is queued behind this node's own backlog", async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		let rowRead;
+		const heldRowRead = {
+			tableId: Images.tableId,
+			tableName: Images.tableName,
+			primaryStore: {
+				getEntry: (key) => new Promise((resolve) => (rowRead = () => resolve(Images.primaryStore.getEntry(key)))),
+			},
+		};
+		const first = session.getRecord({ ...repairOf(target, answer), table: heldRowRead });
+		const firstId = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1)[1];
+		const second = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true, timeoutMs: 50 });
+		const secondId = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1)[1];
+		socket.emit('message', encode([GET_RECORD_RESPONSE, firstId, answer]));
+		await until(() => rowRead, 'the first answer to hold the receive queue');
+		socket.emit('message', encode([GET_RECORD_RESPONSE, secondId, answer])); // answered on time, queued here
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		rowRead();
+		for (const chunk of chunks) socket.emit('message', encode(chunk));
+		assert.ok((await second)?.value, "a peer that answered on time was timed out by this node's backlog");
+		await (
+			await first
+		).blobsSettled;
 	});
 
 	it('still fails every waiting request when the link closes with a timed-out one in the map', async () => {

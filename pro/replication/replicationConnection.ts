@@ -890,6 +890,8 @@ function forceRetentionCopyForTest(databaseName: string): boolean {
 const MAX_MINTED_ORIGINS_PER_CONNECTION = 64;
 // A peer that misses one repair fetch is skipped for the rest of the pass, so this bounds only a pathological backlog.
 const MAX_DRAIN_ONLY_REQUESTS = 1024;
+// How many deadlines a record request may wait in total while this node's own receive queue holds frames.
+const REPAIR_FETCH_BACKLOG_GRACE = 5;
 // Integration tests stand in for a build without orphan-origin naming on either side (harper-pro#1235).
 const SKIP_ORIGIN_NAMING_FOR_TEST = process.env.HARPER_TEST_SKIP_ORPHAN_ORIGIN_NAMING === '1';
 // Integration tests make one copy row fail on every attempt, to exercise the same-position bound.
@@ -14971,23 +14973,31 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				lastMessageTime = performance.now();
 				// The caller stops waiting, and the entry turns drain-only: a late answer drops its blob chunks rather
 				// than write anything (an in-place write would hold the file's lock against the next donor).
-				const timer = request.timeoutMs
-					? setTimeout(() => {
-							if (awaitingResponse.has(requestId)) {
-								// Only what the drain needs, not the request and its repair targets.
-								awaitingResponse.set(requestId, { drainOnly: true, tableId, key: request.id, table: request.table });
-								drainOnlyRequests.push(requestId);
-								if (drainOnlyRequests.length > MAX_DRAIN_ONLY_REQUESTS)
-									awaitingResponse.delete(drainOnlyRequests.shift());
-							}
-							reject(
-								Object.assign(
-									new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`),
-									{ timedOut: true }
-								)
-							);
-						}, request.timeoutMs).unref()
-					: undefined;
+				const sentAt = performance.now();
+				const expire = () => {
+					// Frames this node has received but not yet processed may hold the answer: the deadline is
+					// the peer's, not this node's backlog. Bounded, so a busy link cannot hold a silent peer forever.
+					if (
+						receiveQueue.queuedFrames > 0 &&
+						performance.now() - sentAt < request.timeoutMs * REPAIR_FETCH_BACKLOG_GRACE
+					) {
+						timer = setTimeout(expire, request.timeoutMs).unref();
+						return;
+					}
+					if (awaitingResponse.has(requestId)) {
+						// Only what the drain needs, not the request and its repair targets.
+						awaitingResponse.set(requestId, { drainOnly: true, tableId, key: request.id, table: request.table });
+						drainOnlyRequests.push(requestId);
+						if (drainOnlyRequests.length > MAX_DRAIN_ONLY_REQUESTS) awaitingResponse.delete(drainOnlyRequests.shift());
+					}
+					reject(
+						Object.assign(
+							new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`),
+							{ timedOut: true }
+						)
+					);
+				};
+				let timer = request.timeoutMs ? setTimeout(expire, request.timeoutMs).unref() : undefined;
 				awaitingResponse.set(requestId, {
 					tableId,
 					key: request.id,
