@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 const { execFile } = require('node:child_process');
-const { startWorker, forceWorkerExit, setTerminateTimeout, workers } = require('#src/server/threads/manageThreads');
+const { startWorker, forceWorkerExit, workers } = require('#src/server/threads/manageThreads');
 
 const FIXTURE = path.join(__dirname, 'forceWorkerExit-fixture.cjs');
 const NO_UWS = { HARPER_UWS_UDS: '', HARPER_UWS_HTTP: '' };
@@ -41,33 +41,15 @@ describe('forceWorkerExit', function () {
 	});
 
 	afterEach(async function () {
-		setTerminateTimeout(10000);
 		for (const worker of [...workers]) {
-			if (worker.name !== 'force-worker-exit-fixture' && worker.name !== 'job') continue;
+			if (worker.name !== 'force-worker-exit-fixture') continue;
 			worker.wasShutdown = true;
 			await worker.terminate();
 		}
 	});
 
-	it('asks a worker started with the uWS backend to exit itself', async function () {
+	it('terminates a worker at once, even with the uWS backend in its env', async function () {
 		const worker = await startFixture({ HARPER_UWS_UDS: '1', FORCE_EXIT_FIXTURE_HONORS: '1' });
-		const exited = once(worker, 'exit');
-		await forceWorkerExit(worker);
-		assert.deepStrictEqual(await exited, [7]);
-	});
-
-	it('terminates a uWS-backend worker that does not exit within the termination timeout', async function () {
-		setTerminateTimeout(2000);
-		const worker = await startFixture({ HARPER_UWS_HTTP: '1' });
-		const exited = once(worker, 'exit');
-		const started = Date.now();
-		await forceWorkerExit(worker);
-		assert.ok(Date.now() - started >= 1900, `terminated after ${Date.now() - started} ms`);
-		assert.deepStrictEqual(await exited, [1]);
-	});
-
-	it('terminates a worker without the uWS backend at once', async function () {
-		const worker = await startFixture({ FORCE_EXIT_FIXTURE_HONORS: '1' });
 		const exited = once(worker, 'exit');
 		const started = Date.now();
 		await forceWorkerExit(worker);
@@ -75,21 +57,7 @@ describe('forceWorkerExit', function () {
 		assert.ok(Date.now() - started < 1000, `terminated after ${Date.now() - started} ms`);
 	});
 
-	it('terminates a job worker at once, even with the uWS backend in its env', async function () {
-		const worker = await startFixture({ HARPER_UWS_UDS: '1', FORCE_EXIT_FIXTURE_HONORS: '1' }, 'job');
-		const exited = once(worker, 'exit');
-		await forceWorkerExit(worker);
-		assert.deepStrictEqual(await exited, [1]);
-	});
-
-	it('shares one stop between repeated requests', async function () {
-		const worker = await startFixture({ HARPER_UWS_UDS: '1', FORCE_EXIT_FIXTURE_HONORS: '1' });
-		const first = forceWorkerExit(worker);
-		assert.strictEqual(forceWorkerExit(worker), first);
-		await first;
-	});
-
-	it('settles at once for a uWS-backend worker that has already exited', async function () {
+	it('settles at once for a worker that has already exited', async function () {
 		const worker = await startFixture({ HARPER_UWS_UDS: '1' });
 		worker.wasShutdown = true;
 		await worker.terminate();
@@ -99,7 +67,7 @@ describe('forceWorkerExit', function () {
 	});
 });
 
-describe('a worker holding uWebSockets.js sockets', function () {
+describe('a worker holding uWS sockets', function () {
 	this.timeout(60000);
 	before(function () {
 		// Node's http client reaches a socketPath through a named pipe on Windows, never uWS's AF_UNIX socket
