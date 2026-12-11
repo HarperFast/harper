@@ -118,13 +118,17 @@ function initializeInspector() {
 if (debugThreads !== undefined && !isMainThread) initializeInspector();
 onStartup(initializeInspector);
 
-// Any value can be thrown, null included; a throw from this listener would end the thread.
+// Any value can be thrown, null or one whose getters throw; a throw from this listener would end the thread.
 export function reportUncaughtException(error: any) {
-	if (error?.isHandled) return;
-	if (error?.code === 'ECONNRESET' || error?.code === 'ECONNREFUSED') return; // that's what network connections do
-	if (error?.message === 'write EIO') return; // that means the terminal is closed
-	harperLogger.status({ problem: 'threads.uncaught-exception', expires: 120 });
-	harperLogger.error('uncaughtException', error);
+	try {
+		if (error?.isHandled) return;
+		if (error?.code === 'ECONNRESET' || error?.code === 'ECONNREFUSED') return; // that's what network connections do
+		if (error?.message === 'write EIO') return; // that means the terminal is closed
+		harperLogger.status({ problem: 'threads.uncaught-exception', expires: 120 });
+		harperLogger.error('uncaughtException', error);
+	} catch {
+		harperLogger.error('uncaughtException: a value whose properties could not be read');
+	}
 }
 process.on('uncaughtException', reportUncaughtException);
 // In both Node.js 15+ and Bun, an unhandled promise rejection exits the worker unless a
