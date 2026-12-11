@@ -4,12 +4,13 @@ import {
 	DatabaseTransaction,
 	isJoinableScope,
 	isReleasedTransaction,
+	keyLockScopeEndedError,
 	transactionOpenTooLongError,
 	type Transaction,
 } from './DatabaseTransaction.ts';
 import { AsyncLocalStorage } from 'async_hooks';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
-import { ClientError, withoutReplicationUnconfirmed } from '../utility/errors/hdbError.ts';
+import { withoutReplicationUnconfirmed } from '../utility/errors/hdbError.ts';
 
 class ContextStorage extends AsyncLocalStorage<Context> {
 	// The async_hooks storage (Node 22's default) implements exit() by disabling itself, so a run() nested inside
@@ -55,11 +56,11 @@ export function transaction<T>(
 	if (isJoinableScope(context?.transaction) && typeof callback === 'function') {
 		return callback(context.transaction); // nothing to be done, already in open transaction
 	}
-	// A withKeysLocked scope that closed early (the monitor poisoned it) must not be replaced by an unlocked one.
-	if ((context?.transaction as DatabaseTransaction | undefined)?.keyLockCallbackOpen)
+	// An ended withKeysLocked scope must not be replaced by an unlocked one.
+	if ((context?.transaction as DatabaseTransaction | undefined)?.keyLockPinned)
 		throw (context.transaction as DatabaseTransaction).timedOut
 			? transactionOpenTooLongError()
-			: new ClientError('A withKeysLocked transaction can not be replaced while its callback runs', 409);
+			: keyLockScopeEndedError();
 
 	// scopeOwned: onComplete/onError below guarantee this instance a final commit or an abort, which is
 	// what lets a mid-scope commit rotate it instead of leaving later writes to commit themselves.

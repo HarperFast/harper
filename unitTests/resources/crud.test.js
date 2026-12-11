@@ -317,6 +317,17 @@ describe('CRUD operations with the Resource API', () => {
 			let retrieved = await CRUDTable.get(created.id);
 			assert.equal(retrieved.name, 'constructed with auto-id');
 		});
+		it('create without a context joins the enclosing transaction, and rolls back with it', async function () {
+			const name = 'rolled back with its transaction';
+			await assert.rejects(
+				transaction({}, async () => {
+					await CRUDTable.create({ id: 'create-rolled-back', relatedId: 1, name });
+					throw new Error('declined');
+				}),
+				/declined/
+			);
+			assert.equal(await CRUDTable.get('create-rolled-back'), null);
+		});
 		it('create with known id argument', async function () {
 			let created;
 			await CRUDTable.delete('three');

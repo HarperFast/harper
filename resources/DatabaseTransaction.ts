@@ -712,6 +712,11 @@ export function trackReadRange(transaction: ReadTransaction, createRange: () => 
 	return range;
 }
 
+/** A write or a new transaction on a `withKeysLocked` context whose scope has ended would run outside its locks. */
+export function keyLockScopeEndedError(): ClientError {
+	return new ClientError('This withKeysLocked transaction has ended; nothing more can run in it', 409);
+}
+
 export function requestAbortedError(): ServerError {
 	// 499 (client closed request) rather than a retryable 503/408: no client is left to retry.
 	return new ServerError('Transaction was aborted because the client disconnected', 499);
@@ -1343,8 +1348,14 @@ export class DatabaseTransaction implements Transaction {
 	declare keyLockStore?: any;
 	/** Record keys other than a declared id's own that share its native lock (`x` and `[x]`, for a non-string `x`). */
 	declare keyLockAliases?: Set<unknown>;
-	/** Set while `withKeysLocked`'s callback runs: a commit then would make part of its decision durable. */
+	/**
+	 * Set while `withKeysLocked`'s callback runs: a commit then would make part of its decision durable, a
+	 * write to another database would not be fenced by the locks, and once the scope has ended any write
+	 * would land outside them (admitRequestWrite).
+	 */
 	declare keyLockCallbackOpen?: boolean;
+	/** Set until a `withKeysLocked` transaction settles, so its context never takes a fresh, unlocked one. */
+	declare keyLockPinned?: boolean;
 	// On the chain root, which outlives every link: in-flight acquireRecordKey calls, so concurrent lock()
 	// calls for one key coalesce rather than self-block, even after the first one's link left the chain.
 	declare pendingLocks?: Map<any, Map<unknown, Promise<RecordLockHandle>>>;
@@ -1818,6 +1829,7 @@ export class DatabaseTransaction implements Transaction {
 		this.keyLockStore = handles[0].store;
 		if (aliasKeyIds.length > 0) this.keyLockAliases = new Set(aliasKeyIds);
 		this.keyLockCallbackOpen = true;
+		this.keyLockPinned = true;
 	}
 
 	registerRecordLock(handle: RecordLockHandle): void {
@@ -2338,11 +2350,9 @@ export class DatabaseTransaction implements Transaction {
 			this.writes[0]?.store ?? this.db,
 			this.startedFrom
 		);
-		// as restageOnto does: the replay handle is also tracked as the active commit handle
+		// abort() keeps the writes an active commit handle owns, so the replay handle is released first.
 		if (isReplay) this.releaseActiveCommitHandle(transaction);
-		// Every other terminal exit from commit() runs the logical cleanup too. Throwing straight out
-		// would strand the OTHER locks this transaction holds, its staged blobs, and the context's
-		// back-reference to a CLOSED transaction.
+		// Throwing straight out would strand this transaction's other locks, its staged blobs and its context slot.
 		try {
 			this.abort(false, true, transaction);
 		} catch (error) {
@@ -2511,7 +2521,7 @@ export class DatabaseTransaction implements Transaction {
 	 * dictionary-mode property storage.
 	 */
 	protected releaseContext(final: boolean): void {
-		if (!final) return;
+		if (!final || this.keyLockPinned) return;
 		if (this.readTxnsUsed > 0) {
 			this.pendingContextRelease = true;
 			return;
@@ -3461,6 +3471,15 @@ export class DatabaseTransaction implements Transaction {
 	admitRequestWrite(): void {
 		if (isReadOnlyMode()) throw readOnlyModeError();
 		const root = this.root ?? this;
+		if (root.keyLockCallbackOpen) {
+			if (root.open !== TRANSACTION_STATE.OPEN)
+				throw root.timedOut ? transactionOpenTooLongError() : keyLockScopeEndedError();
+			if (this !== root)
+				throw new ClientError(
+					"A withKeysLocked callback can write only tables in the locked table's database, which commit with its locks",
+					400
+				);
+		}
 		const signal = (root.requestSignal ??= root.requestSignalSource?.signal);
 		if (!signal) return;
 		if (signal.aborted) {
@@ -5463,8 +5482,8 @@ function startMonitoringTxns() {
 						harperLogger.debug?.(`Error aborting timed out transaction: ${error.message}`);
 					}
 				} else if ((txn.root ?? txn).keyLockCallbackOpen) {
-					// withKeysLocked refuses a commit until its callback returns. Once a key's lease has lapsed that
-					// commit is refused anyway, so an idle callback's snapshot is freed then rather than held until it returns.
+					// withKeysLocked refuses a commit until its callback returns. Once a key's lease has lapsed, a write
+					// submission is refused anyway, so an idle callback's snapshot is freed then rather than held until it returns.
 					const keyScope = txn.root ?? txn;
 					if (keyScope.lapsedKeyLock()) {
 						try {

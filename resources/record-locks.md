@@ -702,17 +702,20 @@ the way `lock()` covers it (harper#2540): after the last lock is held, each key'
 `admissionStamp` before the transaction exists, so every local key the transaction reserves, an unlocked write's
 included, is above every admitted version. A floor beyond `storage.maxLockClockSkew` refuses the call.
 
-The handles are enlisted (`enlistKeyLocks`) on the link `txnForContext` claims for the locked table's database, so
-that database commits first, before any chained one is submitted. They live in `keyLocks`, not `recordLocks`, and
+The handles are enlisted (`enlistKeyLocks`) on the root, which `txnForContext` claims for the locked table's
+database. `admitRequestWrite` refuses a write the callback stages on any other link (400): another database's link
+commits separately and is not lease-fenced, so the locks could not cover it. They live in `keyLocks`, not `recordLocks`, and
 `commit()` refuses any application commit while the callback runs (`keyLockCallbackOpen`), written or not: a written
 one makes part of the decision durable early, and an empty one still lands a later link's writes, ends the scope
-(`endsScopeUnwritten`, which `keyLocks` also blocks) or moves the read snapshot. The `next` links holding another
-database's writes are not lease-fenced, so such a write is not covered by the locks. `lock(..., { hold: true })` on a
+(`endsScopeUnwritten`, which `keyLocks` also blocks) or moves the read snapshot. `lock(..., { hold: true })` on a
 declared key is refused with 409, since the scope's exit releases the handle a hold would outlive it with, and a joined
 `unlock()` detaches its instance without releasing the key. The open-transaction monitor skips its read-only close-out
 commit while the callback runs, so that commit cannot be refused, and aborts an idle scope once a key's lease has
-lapsed; `transaction()` then refuses to give the callback's context a fresh, unlocked transaction.
-`recordLockFor` consults them, so `lock()` on a declared key re-enters instead of waiting on itself. A write on a
+lapsed. Every path that hands a context a fresh transaction starts from an empty or released slot, so the root stays
+in its context's slot until the transaction settles (`keyLockPinned`: `releaseContext` keeps it, `transaction()`
+refuses to replace it), and once it has ended, by that abort or the callback's own, `admitRequestWrite` refuses
+writes and the call rejects even if the callback returns.
+`recordLockFor` consults them, so a node-scoped `lock()` on a declared key re-enters instead of waiting on itself. A write on a
 declared key, including a static `put` with no handle of its own, takes the key's handle in `save()` and is
 lease-fenced and held for commit like a `lock()` write.
 Keys that were only read are checked before both submission paths (`lapsedLock`, and the iterator-replay re-save)

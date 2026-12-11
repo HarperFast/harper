@@ -228,24 +228,24 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			assert.strictEqual(await Orders.get(order), null);
 		});
 
-		it('holds the locks for writes in its own database when the callback writes another first', async () => {
+		it('refuses a write to another database, which its locks would not fence', async () => {
 			const Settings = table({
 				table: 'WithKeysLockedSettings',
 				database: 'other',
 				attributes: [{ name: 'id', isPrimaryKey: true }],
 			});
 			const key = id();
-			await Promise.all(
-				Array.from({ length: 20 }, () =>
-					Counters.withKeysLocked([key], async (context) => {
-						await Settings.put({ id: key }, context);
-						const n = (await Counters.get(key, context))?.n ?? 0;
-						await delay(1);
-						await Counters.put({ id: key, n: n + 1 }, context);
-					})
-				)
+			await Settings.put({ id: key, n: 1 });
+			await assert.rejects(
+				Counters.withKeysLocked([key], async (context) => {
+					assert.strictEqual((await Settings.get(key, context)).n, 1);
+					await Counters.put({ id: key, n: 1 }, context);
+					await Settings.put({ id: key, n: 2 }, context);
+				}),
+				{ statusCode: 400 }
 			);
-			assert.strictEqual((await Counters.get(key)).n, 20);
+			assert.strictEqual(await Counters.get(key), null);
+			assert.strictEqual((await Settings.get(key)).n, 1);
 		});
 
 		it('refuses a commit from inside the callback, so none of the callback commits', async () => {
@@ -330,22 +330,8 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			assert.ok(performance.now() - started < 1000, 'refused rather than left to time out');
 		});
 
-		it('refuses a commit from inside the callback that would land only another database, or one marked done', async () => {
-			const Remote = table({
-				table: 'WithKeysLockedRemote',
-				database: 'other',
-				attributes: [{ name: 'id', isPrimaryKey: true }],
-			});
-			const [key, entry] = [id(), id()];
-			await assert.rejects(
-				Counters.withKeysLocked([key], async (context) => {
-					await Counters.get(key, context);
-					await Remote.put({ id: entry }, context);
-					await context.transaction.commit();
-				}),
-				(error) => error.statusCode === 400
-			);
-			assert.strictEqual(await Remote.get(entry), null);
+		it('refuses a commit from inside the callback marked done', async () => {
+			const key = id();
 			await assert.rejects(
 				Counters.withKeysLocked([key], async (context) => {
 					await Counters.put({ id: key, n: 1 }, context);
@@ -452,10 +438,14 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 				),
 				(error) => error.statusCode === 501
 			);
-			assert.strictEqual(
-				await transaction({ [WRITE_CONDITION]: { id: key, optional: true } }, () =>
+			await assert.rejects(
+				transaction({ [WRITE_CONDITION]: { recordId: id(), optional: true, Resource: Orders } }, () =>
 					Counters.withKeysLocked([key], () => 'ran')
 				),
+				{ statusCode: 501 }
+			);
+			assert.strictEqual(
+				await transaction({ [WRITE_CONDITION]: { optional: true } }, () => Counters.withKeysLocked([key], () => 'ran')),
 				'ran'
 			);
 		});
@@ -539,17 +529,63 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 							await Counters.get(key, context);
 							context.transaction.timeout = 0;
 							await waitFor(() => context.transaction?.timedOut, 2000);
-							await assert.rejects(Counters.create({ id: late, n: 1 }, context));
+							await assert.rejects(async () => Counters.create({ id: late, n: 1 }, context), { statusCode: 422 });
+							await assert.rejects(async () => Orders.create({ id: late }), { statusCode: 422 });
 							await Counters.put({ id: late, n: 2 }, context);
 						},
 						{ lease: 100 }
 					),
-					(error) => error.statusCode >= 400
+					{ statusCode: 422 }
 				);
+				assert.strictEqual(await Orders.get(late), null);
 				assert.strictEqual(await Counters.get(late), null, 'nothing written after the poison commits');
 			} finally {
 				setTxnExpiration(previous);
 			}
+		});
+
+		it('keeps a write without an explicit context in the locked transaction', async () => {
+			const key = id();
+			const order = id();
+			await assert.rejects(
+				Counters.withKeysLocked([key], async () => {
+					await Orders.create({ id: order });
+					throw new Error('declined');
+				}),
+				/declined/
+			);
+			assert.strictEqual(await Orders.get(order), null);
+		});
+
+		it('refuses every write after the callback aborts its transaction, and does not report success', async () => {
+			const key = id();
+			const [late, stray] = [id(), id()];
+			let strayResult;
+			await assert.rejects(
+				Counters.withKeysLocked([key], async (context) => {
+					await Counters.put({ id: key, n: 1 }, context);
+					const target = await Counters.update(key, context);
+					context.transaction.abort();
+					target.n = 2;
+					await assert.rejects(async () => target.save(), { statusCode: 409 });
+					await assert.rejects(async () => Counters.put({ id: key, n: 2 }, context), { statusCode: 409 });
+					await assert.rejects(async () => Orders.create({ id: late }), { statusCode: 409 });
+					await assert.rejects(async () => Orders.put({ id: late }, context), { statusCode: 409 });
+					strayResult = Promise.resolve()
+						.then(() => Orders.create({ id: stray }))
+						.then(
+							() => 'landed',
+							(error) => error.statusCode
+						);
+					return 'returned';
+				}),
+				{ statusCode: 409 }
+			);
+			assert.strictEqual(await strayResult, 409);
+			assert.strictEqual(await Counters.get(key), null);
+			assert.strictEqual(await Orders.get(late), null);
+			assert.strictEqual(await Orders.get(stray), null);
+			assert.strictEqual(await increment(key), 1);
 		});
 
 		it('refuses ids that are not an array', async () => {

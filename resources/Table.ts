@@ -96,6 +96,8 @@ import {
 	commitHooksRunning,
 	registerStoreTable,
 	requestAbortedError,
+	keyLockScopeEndedError,
+	transactionOpenTooLongError,
 } from './DatabaseTransaction.ts';
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
@@ -1727,11 +1729,13 @@ interface TableResourceClass {
 	 * releases them when that transaction settles. Ids are locked in one canonical order, so callers
 	 * declaring the same keys in any order cannot deadlock, and every read in the callback sees what
 	 * the previous holder committed. Table writes made in the callback, through `context` or the
-	 * ambient context, commit with it atomically when their table is in this table's database; a
-	 * write to another database commits separately, after it, and is not covered by the locks.
+	 * ambient context, commit with it atomically; they must be to tables in this table's database (a
+	 * write to another is refused with 400). Once the transaction has ended, by an abort, every
+	 * further write in the callback is refused with 409, and so is the call.
 	 *
 	 * The transaction is independent of any enclosing one, whose own writes are not part of it. It
-	 * carries the caller's user, session, `authorize` and cancellation `signal`, and commits once, when
+	 * carries the caller's user, session, `authorize` and cancellation `signal` (not an unapplied write
+	 * precondition naming a record: that call is refused with 501), and commits once, when
 	 * the callback returns: a commit from inside the callback is refused with 400. Node scope only
 	 * (any other `scope` is refused with 400); excludes `lock()` on the same keys. `timeout` bounds the
 	 * wait for all the ids together and `lease` how long each lock outlives a holder that dies; a
@@ -6526,13 +6530,13 @@ export function makeTable(options): TableResourceClass {
 			}
 			const caller: any = contextStorage.getStore();
 			const condition = caller?.[WRITE_CONDITION];
-			// REST binds an own verb's optional condition by `recordId`; a table's prepare sets `id`.
-			const conditionId = condition?.id ?? condition?.recordId;
-			const conditionTargetsDeclaredId =
-				conditionId !== undefined &&
-				condition.Resource?.primaryStore === primaryStore &&
-				ids.some((id) => writeKeyId(id) === writeKeyId(conditionId));
-			if (condition && !condition.consumed && (!condition.optional || conditionTargetsDeclaredId))
+			// REST binds an own verb's optional condition by `recordId`; a table's prepare sets `id`. One naming a
+			// record would apply to a write to it, and the callback's context does not carry it.
+			if (
+				condition &&
+				!condition.consumed &&
+				(!condition.optional || (condition.id ?? condition.recordId) !== undefined)
+			)
 				throw new ClientError(
 					'The resource did not apply the write precondition: withKeysLocked does not carry it into its transaction',
 					501
@@ -6556,6 +6560,7 @@ export function makeTable(options): TableResourceClass {
 			const signal: AbortSignal | undefined = caller?.signal;
 			const deadline = performance.now() + timeout;
 			const handles: RecordLockHandle[] = [];
+			let scope: DatabaseTransaction | undefined;
 			const idOf = new Map<RecordLockHandle, Id>();
 			try {
 				for (const lockId of [...declared.keys()].sort()) {
@@ -6595,18 +6600,24 @@ export function makeTable(options): TableResourceClass {
 				} as Context;
 				return await transaction(context, async () => {
 					if (handles.length === 0) return callback(context);
-					const scope = txnForContext(context);
+					scope = txnForContext(context);
 					scope.enlistKeyLocks(
 						handles,
 						[...declared.values()].flatMap(({ aliasKeyIds }) => aliasKeyIds)
 					);
+					let result: T;
 					try {
-						return await callback(context);
+						result = await callback(context);
 					} finally {
 						scope.keyLockCallbackOpen = false;
 					}
+					// The callback caught the refusal of a write, or aborted: its caller must not see success.
+					if (scope.open !== TRANSACTION_STATE.OPEN)
+						throw scope.timedOut ? transactionOpenTooLongError() : keyLockScopeEndedError();
+					return result;
 				});
 			} finally {
+				if (scope) scope.keyLockPinned = false;
 				for (const handle of handles) {
 					try {
 						handle.release();

@@ -155,7 +155,6 @@ export class ConditionalShortCircuit extends tables.Counter {
 	}
 }
 
-// POST /KeysLockedTransfer/ { from, to, reversed? } — `reversed` declares the keys in the opposite order.
 export class KeysLockedTransfer extends Resource {
 	static loadAsInstance = false;
 
