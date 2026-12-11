@@ -92,9 +92,20 @@ describe('closing a connection inside its own callback', () => {
 		);
 	});
 	app.get('/parked', (res) => {
-		res.onAborted(() => (parked = undefined));
-		seen.parkedFirst = res.tryEnd(big, big.length);
-		res.onWritable((offset) => res.tryEnd(big.subarray(offset), big.length)[0]);
+		res.onAborted(() => {
+			parked = undefined;
+			seen.parkedAborted = true;
+		});
+		const first = res.tryEnd(big, big.length);
+		seen.parkedFirst = first;
+		if (first[1]) {
+			return;
+		}
+		seen.parkedWritable = 0;
+		res.onWritable((offset) => {
+			seen.parkedWritable = (seen.parkedWritable as number) + 1;
+			return res.tryEnd(big.subarray(offset), big.length)[0];
+		});
 		res.pause();
 		parked = res;
 	});
@@ -421,14 +432,19 @@ describe('closing a connection inside its own callback', () => {
 		const client = connect(port, '127.0.0.1');
 		client.pause();
 		client.write('GET /parked HTTP/1.1\r\nHost: x\r\n\r\n');
-		await waitFor(() => parked !== undefined);
+		await waitFor(() => seen.parkedFirst !== undefined);
 		assert.deepStrictEqual(seen.parkedFirst, [false, false], 'expected backpressure');
+		assert(parked, 'the parked response was aborted');
 		assert.strictEqual(await (await fetch(`http://127.0.0.1:${port}/pause-resume`)).text(), 'ok');
 		parked!.resume();
 		let received = 0;
 		client.on('data', (chunk) => (received += chunk.length));
 		client.resume();
-		await waitFor(() => received >= big.length);
+		await waitFor(
+			() => received >= big.length,
+			5000,
+			() => `received ${received} bytes; onWritable ran ${seen.parkedWritable} times`
+		);
 		client.destroy();
 	});
 });

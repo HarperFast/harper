@@ -55,7 +55,9 @@ const app = uws
 		throw new Error('ended');
 	})
 	.get('/writable-throw', (res) => {
-		res.tryEnd(big, big.length);
+		if (res.tryEnd(big, big.length)[1]) {
+			throw new Error('tryEnd sent the whole body at once');
+		}
 		res.onWritable(() => {
 			throw new Error('writable');
 		});
