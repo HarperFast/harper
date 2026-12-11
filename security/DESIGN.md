@@ -62,7 +62,7 @@ Older-file guard blocks disk from overwriting newer replicated certs and freezes
 
 ## A component-facing export needs BOTH `index.ts` and `getHarperExports` (`security/jsLoader.ts`, `index.ts`)
 
-`index.ts` publishes package exports; VM compartments resolve `'harper'` from the hand-maintained `getHarperExports()` literal. Missing either breaks `import { x } from 'harper'` at component load, which `#src/...` unit tests miss; verify with a `'harper'`-importing fixture (`integrationTests/security/fixtures/deferred-credential-rejection/resources.js`, harper#2703). Import from the defining module, not re-exports, to preserve module-private `Symbol` identity (`markCredentialRejection` / `isCredentialRejection`).
+`index.ts` publishes package exports; VM compartments resolve `'harper'` from the hand-maintained `getHarperExports()` literal. Missing either breaks `import { x } from 'harper'` at component load, which `#src/...` unit tests miss; `unitTests/security/harperModuleExports.test.js` enforces that every package value export reaches a compartment unless listed as package-only. Import from the defining module when the value closes over module state (`verifyCertificate` shares core's revocation caches); state a plugin only reads is a plain property (`error.credentialRejection`, `request.deferredCredentialRejection`), so it survives a second copy of the module.
 
 ## Both application loaders resolve through one `resolveModule` (`security/jsLoader.ts`)
 

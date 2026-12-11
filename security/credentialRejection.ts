@@ -1,24 +1,32 @@
 import { ClientError } from '../utility/errors/hdbError.ts';
 
-// Explicit provenance prevents internal faults with a 4xx status from being deferred as rejected credentials.
-const CREDENTIAL_REJECTION = Symbol('harper.credentialRejection');
-
-export function markCredentialRejection<E extends object>(error: E): E {
-	Object.defineProperty(error, CREDENTIAL_REJECTION, {
-		value: true,
-		enumerable: false,
-		configurable: true,
-		writable: false,
-	});
-	return error;
+/**
+ * An error carrying `credentialRejection: true` is a credential Harper, or a `server.getUser` override,
+ * rejected, as opposed to an internal fault. Authentication defers a rejection to the route owner and
+ * fails an internal fault closed; a 4xx status alone never means rejection. It is a plain property rather
+ * than a module-private symbol so every copy of this module, and every component compartment, reads the
+ * same tag.
+ */
+export interface CredentialRejection {
+	readonly credentialRejection: true;
 }
 
-export function credentialRejectionError(message: string, statusCode: number): ClientError {
+export function markCredentialRejection<E extends object>(error: E): E & CredentialRejection {
+	Object.defineProperty(error, 'credentialRejection', {
+		value: true,
+		enumerable: false,
+		configurable: false,
+		writable: false,
+	});
+	return error as E & CredentialRejection;
+}
+
+export function credentialRejectionError(message: string, statusCode: number): ClientError & CredentialRejection {
 	return markCredentialRejection(new ClientError(message, statusCode));
 }
 
 export function isCredentialRejection(error: unknown): boolean {
-	return (error as Record<symbol, unknown> | null | undefined)?.[CREDENTIAL_REJECTION] === true;
+	return (error as Partial<CredentialRejection> | null | undefined)?.credentialRejection === true;
 }
 
 // Keyed by the request, paired with the error: a rejection object can be shared (frozen, module-level) across

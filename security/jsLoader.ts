@@ -29,6 +29,7 @@ import { CONFIG_PARAMS, DEFAULT_DATABASE_NAME } from '../utility/hdbTerms.ts';
 
 import { contentTypes } from '../server/serverHelpers/contentTypes.ts';
 import { markCredentialRejection, credentialRejectionError } from './credentialRejection.ts';
+import { verifyCertificate } from './certificateVerification/index.ts';
 import { UrlElicitationRequiredError } from '../components/mcp/elicitation.ts';
 import type {} from 'ses';
 import { mkdirSync, readFileSync, unlinkSync, realpathSync, statSync } from 'node:fs';
@@ -1119,6 +1120,7 @@ function getHarperExports(scope: ApplicationScope) {
 		contentTypes,
 		markCredentialRejection,
 		credentialRejectionError,
+		verifyCertificate,
 		UrlElicitationRequiredError,
 		Attribute: undefined,
 		Config: undefined,

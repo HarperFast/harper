@@ -5,8 +5,6 @@ import { Headers } from '../server/serverHelpers/Headers.ts';
 
 export { isCredentialRejection, markCredentialRejection, credentialRejectionError } from './credentialRejection.ts';
 
-const DEFERRED_CREDENTIAL_REJECTION = Symbol('harper.deferredCredentialRejection');
-
 export type DeferredCredentialRejection = {
 	readonly status: number;
 	readonly message: string;
@@ -14,11 +12,17 @@ export type DeferredCredentialRejection = {
 	readonly validatorResourceMetadata?: string | null;
 };
 
+export type AuthenticationRejectedInPlace = {
+	readonly status: number;
+	readonly message: string;
+};
+
 const CREDENTIAL_REJECTION_STATUS = 401;
 
 /**
- * Records that this request presented a credential Harper rejected, without deciding the request.
- * The caller leaves `request.user` unset and the inbound `Authorization` header untouched.
+ * Records, as `request.deferredCredentialRejection`, that this request presented a credential Harper
+ * rejected, without deciding the request. The caller leaves `request.user` unset and the inbound
+ * `Authorization` header untouched. A plugin reads the property; Harper's own route owners settle it.
  *
  * The immutable, non-enumerable descriptor prevents downstream middleware from clearing it and
  * keeps it out of request copies and serialization.
@@ -32,7 +36,7 @@ export function deferCredentialRejection(request: any, error: { message?: string
 		strategy,
 		...(validatorResourceMetadata === undefined ? {} : { validatorResourceMetadata }),
 	});
-	Object.defineProperty(request, DEFERRED_CREDENTIAL_REJECTION, {
+	Object.defineProperty(request, 'deferredCredentialRejection', {
 		value: deferred,
 		enumerable: false,
 		configurable: false,
@@ -41,7 +45,7 @@ export function deferCredentialRejection(request: any, error: { message?: string
 }
 
 export function getDeferredCredentialRejection(request: any): DeferredCredentialRejection | undefined {
-	return request?.[DEFERRED_CREDENTIAL_REJECTION];
+	return request?.deferredCredentialRejection;
 }
 
 /**
@@ -137,17 +141,15 @@ export function authenticationChallengeForError(error: any, presentedScheme?: st
 	return error?.[CHALLENGE] ?? authenticationChallenge(presentedScheme);
 }
 
-const REJECTED_IN_PLACE = Symbol('harper.authenticationRejectedInPlace');
-
 /**
- * Records an authentication decision the middleware answered in place, with the client-safe message
+ * Records, as `request.authenticationRejectedInPlace`, an authentication decision the middleware answered in place, with the client-safe message
  * the HTTP response carries. A WebSocket or MQTT upgrade only awaits the chain and never reads its
  * resolved value, so a returned 401 is invisible to it; without this record such an upgrade would
  * continue with no principal on a fault that failed the equivalent HTTP request closed.
  */
 export function markAuthenticationRejectedInPlace(request: any, status: number, message: string): void {
-	if (request?.[REJECTED_IN_PLACE]) return;
-	Object.defineProperty(request, REJECTED_IN_PLACE, {
+	if (request?.authenticationRejectedInPlace) return;
+	Object.defineProperty(request, 'authenticationRejectedInPlace', {
 		value: Object.freeze({ status, message }),
 		enumerable: false,
 		configurable: false,
@@ -155,8 +157,8 @@ export function markAuthenticationRejectedInPlace(request: any, status: number, 
 	});
 }
 
-export function getAuthenticationRejectedInPlace(request: any): { status: number; message: string } | undefined {
-	return request?.[REJECTED_IN_PLACE];
+export function getAuthenticationRejectedInPlace(request: any): AuthenticationRejectedInPlace | undefined {
+	return request?.authenticationRejectedInPlace;
 }
 
 export function assertNoDeferredCredentialRejection(request: any): void {

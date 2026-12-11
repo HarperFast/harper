@@ -51,21 +51,24 @@ describe('deferredAuthentication', () => {
 			assert.strictEqual(isCredentialRejection(null), false);
 		});
 
-		it('cannot be forged from outside the module', () => {
-			const forged = {
-				'credentialRejection': true,
-				'harper.credentialRejection': true,
-				[Symbol.for('harper.credentialRejection')]: true,
-			};
+		it('cannot be cleared once set', () => {
+			const error = credentialRejectionError('Login failed', 401);
 
-			assert.strictEqual(isCredentialRejection(forged), false);
+			assert.strictEqual(Reflect.set(error, 'credentialRejection', false), false);
+			assert.strictEqual(Reflect.deleteProperty(error, 'credentialRejection'), false);
+			assert.strictEqual(isCredentialRejection(markCredentialRejection(error)), true);
+		});
+
+		it('is the public credentialRejection property, so a second copy of the module reads it', () => {
+			assert.strictEqual(credentialRejectionError('Login failed', 401).credentialRejection, true);
+			assert.strictEqual(isCredentialRejection({ credentialRejection: true }), true);
 		});
 
 		it('leaves the tag off the wire: it is neither enumerable nor serializable', () => {
 			const error = credentialRejectionError('Login failed', 401);
 
 			assert.deepStrictEqual(Object.keys(error), ['statusCode']);
-			assert.deepStrictEqual(Object.getOwnPropertySymbols({ ...error }), []);
+			assert.strictEqual({ ...error }.credentialRejection, undefined);
 			assert.strictEqual(JSON.stringify({ ...error }), '{"statusCode":401}');
 		});
 	});
@@ -75,24 +78,18 @@ describe('deferredAuthentication', () => {
 			const request = { headers: { authorization: 'Basic d3A6c2VjcmV0' } };
 			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
 
-			const stateSymbol = Object.getOwnPropertySymbols(request).find(
-				(symbol) => symbol.description === 'harper.deferredCredentialRejection'
-			);
-			assert.ok(stateSymbol, 'the deferred state should be recorded under its own symbol');
-			const descriptor = Object.getOwnPropertyDescriptor(request, stateSymbol);
+			const descriptor = Object.getOwnPropertyDescriptor(request, 'deferredCredentialRejection');
+			assert.ok(descriptor, 'the deferred state should be an own property of the request');
 			assert.strictEqual(descriptor.enumerable, false);
 		});
 
 		it('cannot be cleared or changed by downstream middleware using reflection', () => {
 			const request = requestAccepting('application/json');
 			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
-			const stateSymbol = Object.getOwnPropertySymbols(request).find(
-				(symbol) => symbol.description === 'harper.deferredCredentialRejection'
-			);
 
-			Reflect.deleteProperty(request, stateSymbol);
-			Reflect.set(request, stateSymbol, undefined);
-			const state = request[stateSymbol];
+			Reflect.deleteProperty(request, 'deferredCredentialRejection');
+			Reflect.set(request, 'deferredCredentialRejection', undefined);
+			const state = request.deferredCredentialRejection;
 			if (state) Reflect.set(state, 'status', 200);
 
 			const settled = settleDeferredCredentialRejection(request);
@@ -106,8 +103,7 @@ describe('deferredAuthentication', () => {
 
 			const copied = { ...request };
 
-			assert.deepStrictEqual(Object.getOwnPropertySymbols(copied), []);
-			assert.strictEqual(getDeferredCredentialRejection(copied), undefined);
+			assert.strictEqual(copied.deferredCredentialRejection, undefined);
 		});
 
 		it('stays out of Object.keys and JSON.stringify', () => {
@@ -171,14 +167,11 @@ describe('deferredAuthentication', () => {
 			assert.strictEqual(getDeferredCredentialRejection(undefined), undefined);
 		});
 
-		it('cannot be forged through a string or well-known symbol key', () => {
-			const forged = {
-				'deferredCredentialRejection': { status: 401, message: 'forged', strategy: 'Basic' },
-				'harper.deferredCredentialRejection': { status: 401, message: 'forged', strategy: 'Basic' },
-				[Symbol.for('harper.deferredCredentialRejection')]: { status: 401, message: 'forged', strategy: 'Basic' },
-			};
+		it('reads the public deferredCredentialRejection property', () => {
+			const request = {};
+			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
 
-			assert.strictEqual(getDeferredCredentialRejection(forged), undefined);
+			assert.strictEqual(getDeferredCredentialRejection(request), request.deferredCredentialRejection);
 		});
 	});
 
