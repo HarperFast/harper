@@ -13,7 +13,7 @@
  *    symphony upstream, real client IP via X-Forwarded-For, so this server never touches certs.
  *  - HARPER_UWS_HTTP: a direct plaintext TCP HTTP port (real peer IP from the socket).
  *
- * `@harperfast/uws` is an optional dependency: npm installs it only where its platform has a prebuilt binding.
+ * `@harperfast/uws` is an optional dependency whose binding package npm installs only on supported platforms.
  */
 import { STATUS_CODES } from 'node:http';
 import { EventEmitter } from 'node:events';

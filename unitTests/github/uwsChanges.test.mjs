@@ -12,7 +12,7 @@ describe('uws-changes.sh', function () {
 		dir = mkdtempSync(join(tmpdir(), 'uws-changes-'));
 	});
 	afterEach(() => {
-		rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+		if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 	});
 
 	const repo = () => join(dir, 'repo');
