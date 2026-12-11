@@ -439,6 +439,8 @@ interface MqttConnection {
 	/** Set once the CONNECT is accepted; a connection with one ends with exactly one `mqtt-disconnect`. */
 	session: DurableSubscriptionsSession | undefined;
 	disconnectRecorded: boolean;
+	/** Stops further deliveries once the server has sent DISCONNECT, before the socket's close arrives. */
+	markClosing: () => void;
 	publishing?: number;
 	publishesFinished?: () => void;
 	drainingWill?: boolean;
@@ -618,6 +620,7 @@ async function prepareShutdownWills(
 			protocolVersion: 5,
 		});
 		for (const connection of liveConnections) {
+			connection.markClosing();
 			try {
 				// recorded now: the close events can arrive after the exit flush has sent its last report
 				markClose(connection.socket, MQTT_REASON.SHUTDOWN);
@@ -822,6 +825,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		session: undefined,
 		disconnectRecorded: false,
 		refused: false,
+		markClosing() {
+			closing = true;
+		},
 	};
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
@@ -1085,11 +1091,11 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 	const listener = (topic, message, messageId, subscription, version, dup, latencySample) => {
 		try {
-			if (disconnected || aborted) {
-				// a delivery already past the subscription when the client left or a failed delivery aborted
-				// the connection; onClose ends the session
+			if (disconnected || aborted || closing) {
+				// a delivery already past the subscription when the client left, a failed delivery aborted the
+				// connection, or the server sent DISCONNECT; onClose ends the session
 				mqttLog.debug?.(
-					`Session ${session?.sessionId} ${aborted ? 'aborted' : 'disconnected'} while trying to send message to ${topic}`
+					`Session ${session?.sessionId} ${disconnected ? 'disconnected' : aborted ? 'aborted' : 'closing'} while trying to send message to ${topic}`
 				);
 				return false;
 			}
@@ -1140,7 +1146,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			// no CONNECT yet, or one that was refused or is still checking its credentials
 			return refuse('Received packet before connection was established', reading);
 		}
-		if (command !== 'connect' && command !== 'disconnect' && providerChanged()) return;
+		// nothing a client sends after the server's DISCONNECT is acted on
+		if (command !== 'connect' && command !== 'disconnect' && (closing || providerChanged())) return;
 		if (draining) {
 			if (command === 'connect') return refuseDrainingConnect(connection, packet.protocolVersion, disconnected);
 			if (connection.drainingWill && command === 'publish') return;

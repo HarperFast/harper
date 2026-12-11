@@ -96,6 +96,7 @@ import {
 	commitHooksRunning,
 	registerStoreTable,
 	requestAbortedError,
+	transactionOpenTooLongError,
 } from './DatabaseTransaction.ts';
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
@@ -367,10 +368,12 @@ import {
 	type JsonSchemaFragment,
 	projectAttributesToProperties,
 } from './jsonSchemaTypes.ts';
+import { recheckLiveSubscriptions } from '../server/liveSubscriptionAuth.ts';
 import {
 	bindRowAccess,
 	compileRowAccess,
 	isRowScopedUser,
+	noteRowAccessRulesChanged,
 	rowAccessPrincipalKey,
 	type BoundRowAccess,
 	type CompiledRowAccess,
@@ -460,8 +463,12 @@ const MAX_CONCURRENT_LMDB_HISTORY_REMOVALS = 1000;
 const MAX_CONCURRENT_QUERY_DELETES = 16;
 // principals whose bound @rowAccess rules each table keeps; the least recently used goes first
 const ROW_ACCESS_CACHE_SIZE = 1000;
-// moves whenever a table's @rowAccess rules change, so what was derived from them is recomputed
+// moves whenever a table's @rowAccess rules or relationships change, so what was derived from them is recomputed
 let rowAccessGeneration = 0;
+// tables with @rowAccess rules; while there are none, a record's serialization skips the relationship guard
+let rowAccessTableCount = 0;
+// how deep _reachesGuardedRelationship is walking the relationship graph
+let guardReachDepth = 0;
 // RocksDB-only: number of eviction/tombstone removals coalesced into a single transaction commit.
 // Each evict otherwise pays a full transaction commit, so batching amortizes that cost. LMDB already
 // coalesces async writes per event turn (eventTurnBatching), so it keeps the per-record path.
@@ -673,9 +680,12 @@ function checkBeforeSource<Result>(
 	context: any
 ): (() => Result | Promise<Result>) | undefined {
 	if (!hook || !rowWriteCheck) return hook;
-	// the commit refuses a request cancelled during the read, so the source must not take its write either
-	const afterRead = () => {
+	// the commit refuses a request cancelled, or a transaction timed out, during the read, so the source must not
+	// take its write either
+	const afterRead = (transaction: any) => {
 		context?.signal?.throwIfAborted?.();
+		if (transaction?.timedOut || transaction?.postSubmitPoisoned) throw transactionOpenTooLongError();
+		if (transaction?.disconnected) throw requestAbortedError();
 		return hook();
 	};
 	return () => {
@@ -687,25 +697,35 @@ function checkBeforeSource<Result>(
 		// the cache need not hold the row the source has, and a write must not reach a row it could not read
 		if (!source?.get || (source.get.reliesOnPrototype && !source.prototype?.get))
 			throw new AccessViolation(context?.user);
+		const transaction = currentCommitHook()?.root;
 		return new Promise((resolve) =>
 			resolve(source.get(id, { requestContext: context, source, noCacheStore: true }))
 		).then(
 			(upstream) => {
 				rowWriteCheck(...images(upstream != null && typeof upstream === 'object' ? upstream : null));
-				return afterRead();
+				return afterRead(transaction);
 			},
 			(error) => {
 				if (error?.statusCode !== 404 && error?.statusCode !== 410) throw error;
 				rowWriteCheck(...images(null));
-				return afterRead();
+				return afterRead(transaction);
 			}
 		);
 	};
 }
 
-/** An out-of-scope read, reported as a missing row: with no version, which would date a row that exists. */
+/** A cached row's value; undefined for an expired row, or a stub an invalidation or eviction left. */
+function currentRow(entry: any): any {
+	if (!entry || entry.metadataFlags & (INVALIDATED | EVICTED)) return undefined;
+	return entry.expiresAt != null && entry.expiresAt < Date.now() ? undefined : entry.value;
+}
+
+/** An out-of-scope read, reported as a missing row: with no version or refresh time, which would date a row that exists. */
 function refusedRead(context: any): undefined {
-	if (context) context.lastModified = undefined;
+	if (context) {
+		context.lastModified = undefined;
+		context.lastRefreshed = undefined;
+	}
 	return undefined;
 }
 
@@ -1641,6 +1661,8 @@ interface TableResourceClass {
 	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
 	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
 	_refuseScopedRelationships(select: any, context: any): void;
+	_wildcardOmissions(context: any): Set<string> | undefined;
+	_reachesGuardedRelationship(): boolean;
 	outputSchemas:
 		| {
 				[verb: string]: JsonSchemaFragment;
@@ -2761,6 +2783,8 @@ export function makeTable(options): TableResourceClass {
 	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
 	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
 	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
+	let guardReachFor: { generation: number; relationships: string[]; reaches: boolean } | undefined;
+	let guardReachVisiting = false;
 	let serializedNamesFor: { guarded: Set<string>; from: string[]; names: string[] } | undefined;
 	let enumerableRelationshipNames: string[] = [];
 	let readableInFullMark = 0;
@@ -2835,7 +2859,8 @@ export function makeTable(options): TableResourceClass {
 		Object.defineProperty(structPrototype, 'toJSON', {
 			configurable: true,
 			value() {
-				const names = enumerableRelationshipNames.length > 0 ? serializedNames(enumNames) : enumNames;
+				const names =
+					rowAccessTableCount > 0 && enumerableRelationshipNames.length > 0 ? serializedNames(enumNames) : enumNames;
 				if (isCyclic === undefined) {
 					isCyclic = detectCyclicEnumerable(tableClass);
 					if (isCyclic && getWorkerIndex() === 0)
@@ -3378,7 +3403,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		static _readableInFull(user: User, target?: RequestTarget): boolean {
 			// a record's own serialization leaves a relationship into a table with @rowAccess out, so a read lists it
-			if (guardedRelationships()) return false;
+			if (TableResource._reachesGuardedRelationship()) return false;
 			const principal = typeof target?.checkPermission === 'object' ? target.checkPermission : user;
 			if (readAdmissionDepth === 0 || principal !== readAdmissionPrincipal) {
 				readableInFullAdmission++;
@@ -3556,8 +3581,15 @@ export function makeTable(options): TableResourceClass {
 		static rowAccess: CompiledRowAccess | undefined;
 		static setRowAccess(definition: RowAccessDefinition | null | undefined) {
 			// validated against this declaration's attributes; a bad rule throws and leaves the previous rules in place
+			const previous = this.rowAccess;
 			this.rowAccess = compileRowAccess(definition, this.attributes);
+			if (Boolean(previous) !== Boolean(this.rowAccess)) rowAccessTableCount += this.rowAccess ? 1 : -1;
 			rowAccessGeneration++;
+			// a reload that declares the same rules leaves open subscriptions alone; changed rules end those they scope
+			if (JSON.stringify(previous?.definition) !== JSON.stringify(this.rowAccess?.definition)) {
+				noteRowAccessRulesChanged();
+				recheckLiveSubscriptions();
+			}
 		}
 		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
 		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
@@ -3569,17 +3601,61 @@ export function makeTable(options): TableResourceClass {
 		}
 		/** The row scope as a record predicate, values coerced as a query's are; undefined when unscoped. */
 		static _rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined {
-			const scope = this._rowScope(context, kind);
+			const rowAccess = this.rowAccess;
+			const user = context?.user;
+			if (!rowAccess || !isRowScopedUser(user)) return undefined;
+			const cached = rowAccessCacheFor(user, rowAccess);
+			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
 			if (scope === true) return undefined;
-			const cached = rowAccessCacheFor(context.user, this.rowAccess);
 			const key = kind + 'Predicate';
 			if (cached[key]) return cached[key];
 			if (scope === false) return (cached[key] = () => false);
-			// a rule names only the table's own scalar attributes, so the compiled filter depends on nothing else in context
-			const prepared = TableResource._prepareQueryConditions(cloneConditions([scope]), 'and', {}, context).conditions;
-			const filter = compileConditions(prepared, 'and', TableResource, context, undefined);
+			// a rule names only the table's own scalar attributes, so the compiled filter depends on nothing else in context;
+			// the cache outlives the request, so it must not hold the request's context
+			const bindingContext = { user };
+			const prepared = TableResource._prepareQueryConditions(
+				cloneConditions([scope]),
+				'and',
+				{},
+				bindingContext
+			).conditions;
+			const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
 			return (cached[key] = (record) =>
 				record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
+		}
+		/**
+		 * Whether a default serialization of this table's records leaves a relationship out anywhere below it, through
+		 * `@enumerable` relationships: a read that should include it has to list it.
+		 */
+		static _reachesGuardedRelationship(): boolean {
+			if (enumerableRelationshipNames.length === 0 || rowAccessTableCount === 0 || guardReachVisiting) return false;
+			const cached = guardReachFor;
+			if (cached?.generation === rowAccessGeneration && cached.relationships === enumerableRelationshipNames)
+				return cached.reaches;
+			const outermost = guardReachDepth === 0;
+			let reaches = guardedRelationships() !== undefined;
+			let resolved = true;
+			guardReachVisiting = true;
+			guardReachDepth++;
+			try {
+				for (const name of enumerableRelationshipNames) {
+					if (reaches) break;
+					const relatedTable = propertyResolvers?.[name]?.definition?.tableClass;
+					if (!relatedTable) resolved = false;
+					else if (relatedTable._reachesGuardedRelationship?.()) reaches = true;
+				}
+			} finally {
+				guardReachVisiting = false;
+				guardReachDepth--;
+			}
+			// a result found while a table further up is still being walked may have missed a path through it
+			if (resolved && (outermost || reaches))
+				guardReachFor = { generation: rowAccessGeneration, relationships: enumerableRelationshipNames, reaches };
+			return reaches;
+		}
+		/** The relationships a wildcard copy of a record leaves out for `context`'s principal. */
+		static _wildcardOmissions(context: any): Set<string> | undefined {
+			return scopedRelationshipsFor(context?.user);
 		}
 		/**
 		 * Refuses a `select` that reaches, through a relationship at any depth, a table whose @rowAccess scopes
@@ -5563,7 +5639,7 @@ export function makeTable(options): TableResourceClass {
 									// don't go into the loading from source condition, but HTTP spec says to
 									// return 504 (rather than 404) if there is no content and the cache-control header
 									// dictates not to go to source
-									if (!entry?.value || isHiddenExpiry(entry?.expiresAt))
+									if (!entry?.value || isHiddenExpiry(entry?.expiresAt) || outOfReadScope(context, entry.value))
 										throw new ServerError('Entry is not cached', 504);
 									if (hasSourceGet) setLoadedFromSource(target, false); // mark it as cached
 								} else if (ensureLoaded) {
@@ -5644,7 +5720,7 @@ export function makeTable(options): TableResourceClass {
 				(target as any)[FULL_TEXT_READ_PERMISSION] = tablePermission;
 			if (tablePermission?.read) {
 				// a super user's read lists a relationship a record's own serialization leaves out
-				if (tablePermission.isSuperUser && !guardedRelationships()) return true;
+				if (tablePermission.isSuperUser && !TableResource._reachesGuardedRelationship()) return true;
 				if (!hasRelationships) return authorizeRead(tablePermission, user, target, context);
 				if (readAdmissionDepth++ === 0) readableInFullAdmission++;
 				try {
@@ -7471,6 +7547,8 @@ export function makeTable(options): TableResourceClass {
 			const loadedEntry = this.#entry;
 			const entry = entryBeforeWrite(this.#entry, id, transaction, reloadsCommitBase);
 			const baseReadTxn = this.#commitBaseTxn(id);
+			// the image a scoped principal's write check approved, which a put-only source then takes in place of a patch
+			let approvedImage: any;
 			const writeToSource = () => {
 				if (!(this.constructor as any).source || (context as any)?.source) return;
 				if (fullUpdate) {
@@ -7489,7 +7567,11 @@ export function makeTable(options): TableResourceClass {
 					} else if ((this.constructor as any).source.put) {
 						// if this is incremental, but only have put, we can use that by generating the full record (at least the expected one)
 						return () =>
-							(this.constructor as any).source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
+							(this.constructor as any).source.put(
+								id,
+								approvedImage ?? updateAndFreeze(this, recordUpdate, !tracksInstance),
+								context
+							);
 					}
 				}
 			};
@@ -7604,7 +7686,7 @@ export function makeTable(options): TableResourceClass {
 				before: checkBeforeSource(
 					writeToSource(),
 					rowWriteCheck,
-					() => write.entry?.value,
+					() => currentRow(write.entry),
 					(existing) => {
 						// merged onto the base the commit uses: in false mode the stored row, not this instance
 						const next = fullUpdate
@@ -7613,7 +7695,8 @@ export function makeTable(options): TableResourceClass {
 								? updateAndFreeze(existing, recordUpdate)
 								: updateAndFreeze(this, recordUpdate, !tracksInstance);
 						// a patch that creates the row has no key until the commit fills it in
-						return [existing, next && primaryKey && next[primaryKey] == null ? { ...next, [primaryKey]: id } : next];
+						approvedImage = next && primaryKey && next[primaryKey] == null ? { ...next, [primaryKey]: id } : next;
+						return [existing, approvedImage];
 					},
 					(this.constructor as any).source,
 					id,
@@ -9236,7 +9319,7 @@ export function makeTable(options): TableResourceClass {
 						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
 						: undefined,
 					rowWriteCheck,
-					() => write.entry?.value,
+					() => currentRow(write.entry),
 					(existing) => [existing, null],
 					(this.constructor as any).source,
 					id,
@@ -12195,7 +12278,7 @@ export function makeTable(options): TableResourceClass {
 						? (this.constructor as any).source.publish.bind((this.constructor as any).source, id, message, context)
 						: undefined,
 					rowWriteCheck,
-					() => write.entry?.value,
+					() => currentRow(write.entry),
 					(existing) => [existing, existing == null ? publishedRow(message, id) : null],
 					(this.constructor as any).source,
 					id,
@@ -13314,6 +13397,7 @@ export function makeTable(options): TableResourceClass {
 			enumerableAttributeNames = [];
 			enumerableRelationDefs.clear();
 			enumerableRelationshipNames = [];
+			rowAccessGeneration++;
 			hasSurfacedComputed = false;
 			const resolvedAttributeNames: string[] = [];
 			for (const attribute of attributes) {
@@ -14550,7 +14634,11 @@ export function makeTable(options): TableResourceClass {
 					// return 504 (rather than 404) if there is no content and the cache-control header
 					// dictates not to go to source
 					// a primitive-id get that went async has no instance (onlyIfCached can be set while it reads), so check the entry
-					if (!(resource ? resource.doesExist() : entry?.value) || isHiddenExpiry(entry?.expiresAt))
+					if (
+						!(resource ? resource.doesExist() : entry?.value) ||
+						isHiddenExpiry(entry?.expiresAt) ||
+						outOfReadScope(request, entry?.value)
+					)
 						throw new ServerError('Entry is not cached', 504);
 					if (hasSourceGet) setLoadedFromSource(target, false); // mark it as cached
 				} else if (resourceOptions?.ensureLoaded) {
@@ -15241,6 +15329,14 @@ export function makeTable(options): TableResourceClass {
 		throw new ClientError('Full-text comparator requires a declared @fullText index', 400);
 	}
 
+	/** Whether `context`'s principal may not read `record`, which a cache-only read then reports as not cached. */
+	function outOfReadScope(context: any, record: any): boolean {
+		return (
+			Boolean(TableResource.rowAccess) &&
+			record != null &&
+			TableResource._rowPredicate(context, 'read')?.(record) === false
+		);
+	}
 	function setLoadedFromSource(target: RequestTarget | undefined, loadedFromSource: boolean) {
 		// cache disposition is a per-get result, recorded on the RequestTarget of the get (#1576)
 		// target may be a primitive id on instance-API calls, which can't hold the flag

@@ -26,6 +26,7 @@ import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
+import { rowAccessRulesVersion } from './rowAccess.ts';
 import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
 import { markStaticResourceInstance } from './staticResourceDispatch.ts';
@@ -1070,6 +1071,8 @@ function transactional(
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
 				const admittedTarget = isSubscribeAction ? cloneRequestTarget(query) : undefined;
+				// before the subscription binds its row scope, so a rule change while it opens still ends it
+				const rulesAtAdmission = isSubscribeAction ? rowAccessRulesVersion() : undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
@@ -1077,7 +1080,14 @@ function transactional(
 				const result = action(resource, query, context, data);
 				if (!isSubscribeAction) return result;
 				return when(result, (subscription: any) =>
-					registerLiveSubscriptionForContext(subscription, resource, admittedTarget, selectedByCaller, context)
+					registerLiveSubscriptionForContext(
+						subscription,
+						resource,
+						admittedTarget,
+						selectedByCaller,
+						context,
+						rulesAtAdmission
+					)
 				);
 			};
 			let checkPermission = false;
@@ -1242,7 +1252,8 @@ function registerLiveSubscriptionForContext(
 	resource: any,
 	admittedTarget: any,
 	selectedByCaller: boolean,
-	context: Context
+	context: Context,
+	rulesAtAdmission = rowAccessRulesVersion()
 ) {
 	const user: any = context?.user;
 	const username = user?.username;
@@ -1285,7 +1296,6 @@ function registerLiveSubscriptionForContext(
 	const evaluate = sharedDecision
 		? readEvaluator(resource.allowRead, undefined, admittedTarget, context)
 		: readEvaluator(resource.allowRead, resource, admittedTarget, context);
-	// an identity provider's principal as its provider and role define it now
 	let providerPrincipal = user;
 	const handle = registerLiveSubscription({
 		subscription,
@@ -1306,6 +1316,8 @@ function registerLiveSubscriptionForContext(
 				// (authExpiresAt above) and closing are their only revocation besides allowRead. An identity
 				// provider's change ends its principal's subscriptions as it does its requests, and its role is read again.
 				if (user._identityProvider === true) {
+					// the scope its subscription delivers under was bound from the rules it was admitted with
+					if (rowAccessRulesVersion() !== rulesAtAdmission) return false;
 					providerTokens ??= await import('../security/authn/jwtProviders/providerTokens.ts');
 					const current = providerTokens.currentProviderPrincipal(providerPrincipal);
 					if (!current) return false;
@@ -1540,13 +1552,17 @@ export function transformForSelect(select, resource) {
 				if (property === '*') {
 					if (select[RELATIONSHIPS_LISTED] && resource?._copyUnlistedAttributes)
 						resource._copyUnlistedAttributes(wildcardSource || object, selectedData);
-					else if (wildcardSource)
+					else if (wildcardSource) {
+						// the copy walks a record's relationship getters, which read past a related table's row scope
+						const omitted = resource?._wildcardOmissions?.(context ?? contextStorage.getStore());
 						for (const key in wildcardSource) {
+							if (omitted?.has(key)) continue;
 							const value = wildcardSource[key];
 							if (typeof value === 'function') continue;
 							if (key === '__proto__') Object.defineProperty(selectedData, key, { ...ownDataProperty, value });
 							else selectedData[key] = value;
 						}
+					}
 					continue;
 				}
 				let value = getProperty(property);

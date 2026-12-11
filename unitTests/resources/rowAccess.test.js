@@ -6,10 +6,11 @@ const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { compileRowAccess, bindRowAccess } = require('#src/resources/rowAccess');
+const { compileRowAccess, bindRowAccess, rowAccessPrincipalKey } = require('#src/resources/rowAccess');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { contextStorage } = require('#src/resources/transaction');
 const { Resource } = require('#src/resources/Resource');
+const { currentCommitHook } = require('#src/resources/DatabaseTransaction');
 
 const ATTRIBUTES = [
 	{ name: 'id', isPrimaryKey: true },
@@ -35,9 +36,11 @@ describe('@rowAccess (#5166)', () => {
 		for (const [label, definition, pattern] of [
 			['a non-indexed attribute', { read: 'notes==x' }, /must be @indexed/],
 			['an unknown attribute', { read: 'nope==x' }, /not an attribute/],
+			['a chained range', { read: 'level=gt=1&=lt=5' }, /chained range/],
+			['a chained $user range', { read: '$user.claims.level=gt=1&=lt=5' }, /chained range/],
 			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
 			['select()', { read: 'select(id)&ownerId==$user.id' }, /select\(\) is not a condition/],
-			['an unknown $user reference', { read: 'ownerId==$user.email' }, /\$user.id or \$user.claims/],
+			['an unknown $user reference', { read: 'ownerId==$user.email' }, /\$user.id, \$user.provider or \$user.claims/],
 			['a full-text comparator', { read: 'ownerId=contains=x' }, /not supported/],
 			['a mixed &| without parentheses', { read: 'ownerId==a&tenantId==b|shared==true' }, /mix operators/],
 			['no rules', {}, /read or a write rule/],
@@ -108,6 +111,27 @@ describe('@rowAccess (#5166)', () => {
 			assert.strictEqual(bindRowAccess(compiled, 'write', noId), false);
 		});
 
+		it('qualifies an id by the provider that issued it', () => {
+			// two issuers can both issue subject 42
+			const qualified = compileRowAccess({ read: 'ownerId==$user.id&tenantId==$user.provider' }, ATTRIBUTES);
+			const other = { ...principal('42'), provider: 'other', username: 'other:42' };
+			assert.deepStrictEqual(bindRowAccess(qualified, 'read', principal('42')), {
+				operator: 'and',
+				conditions: [
+					{ attribute: 'ownerId', comparator: 'eq', value: '42' },
+					{ attribute: 'tenantId', comparator: 'eq', value: 'acme' },
+				],
+			});
+			assert.strictEqual(bindRowAccess(qualified, 'read', other).conditions[1].value, 'other');
+			// so the bound rules cached for one are not the other's
+			assert.notStrictEqual(rowAccessPrincipalKey(principal('42')), rowAccessPrincipalKey(other));
+			const claims = Object.freeze({});
+			assert.notStrictEqual(
+				rowAccessPrincipalKey({ ...principal('42'), claims }),
+				rowAccessPrincipalKey({ ...other, claims })
+			);
+		});
+
 		it('resolves a $user comparison when bound', () => {
 			assert.strictEqual(bindRowAccess(compiled, 'read', principal('u1', { role: 'support' })), true);
 			assert.strictEqual(bindRowAccess(compiled, 'read', principal('u1', { role: ['viewer', 'support'] })), true);
@@ -143,11 +167,20 @@ describe('@rowAccess (#5166)', () => {
 			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: 'member' })), true);
 			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: 'guest-1' })), false);
 			assert.strictEqual(bindRowAccess(notGuest, 'read', principal('u1', { groups: 7 })), false);
-			// a range needs a number on both sides
 			const notJunior = compileRowAccess({ read: '$user.claims.level=not_between=(1,5)' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(notJunior, 'read', principal('u1', { level: 'senior' })), false);
 			assert.strictEqual(bindRowAccess(notJunior, 'read', principal('u1', { level: 7 })), true);
 			assert.strictEqual(bindRowAccess(notJunior, 'read', principal('u1', { level: 3 })), false);
+			for (const level of [true, false, '', ' ']) {
+				assert.strictEqual(bindRowAccess(notJunior, 'read', principal('u1', { level })), false, JSON.stringify(level));
+				const senior = compileRowAccess({ read: '$user.claims.level=gt=0' }, ATTRIBUTES);
+				assert.strictEqual(bindRowAccess(senior, 'read', principal('u1', { level })), false, JSON.stringify(level));
+			}
+			assert.strictEqual(bindRowAccess(notJunior, 'read', principal('u1', { level: '7' })), true);
+			// an unparenthesized list is a list of one
+			const notAdmin = compileRowAccess({ read: '$user.claims.role=not_in=admin' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(notAdmin, 'read', principal('u1', { role: 'admin' })), false);
+			assert.strictEqual(bindRowAccess(notAdmin, 'read', principal('u1', { role: 'member' })), true);
 		});
 
 		it('matches a list claim only by equality or membership', () => {
@@ -251,6 +284,15 @@ describe('@rowAccess (#5166)', () => {
 					featuredId: ID
 					featured: RowAccessNote @relationship(from: featuredId) @enumerable
 					notes: [RowAccessNote] @relationship(to: ownerId) @enumerable
+				}
+				type RowAccessCached @table(database: "row_access_test") @rowAccess(read: "ownerId==$user.id") {
+					id: ID @primaryKey
+					ownerId: String @indexed
+				}
+				type RowAccessLibrary @table(database: "row_access_test") {
+					id: ID @primaryKey
+					shelfId: ID
+					shelf: RowAccessShelf @relationship(from: shelfId) @enumerable
 				}
 			`);
 			Shelves = databases.row_access_test.RowAccessShelf;
@@ -489,6 +531,13 @@ describe('@rowAccess (#5166)', () => {
 			// as does a stored user whose role reads both tables
 			const staff = { username: 'staff', role: reader.role };
 			assert.strictEqual(plain(await Shelves.get(adminTarget, { user: staff })).featured.id, 'a1');
+			// and a super user reading one a relationship further away
+			const Libraries = databases.row_access_test.RowAccessLibrary;
+			await Libraries.put('main', { shelfId: 'alice' });
+			const libraryTarget = new RequestTarget('/main');
+			libraryTarget.id = 'main';
+			libraryTarget.checkPermission = true;
+			assert.strictEqual(plain(await Libraries.get(libraryTarget, { user: admin })).shelf.featured.id, 'a1');
 			assert.strictEqual(
 				plain(await Shelves.get({ id: 'alice', select: ['id', 'featured'] }, { user: admin })).featured.id,
 				'a1'
@@ -505,6 +554,21 @@ describe('@rowAccess (#5166)', () => {
 			assert.ok(!('featured' in copied) && !('notes' in copied), Object.keys(copied).join());
 			const [adminCopy] = await collect(Shelves.search({ select: ['*', 'id'] }, { user: admin }));
 			assert.ok('featured' in adminCopy);
+			const loadAsInstance = Shelves.loadAsInstance;
+			try {
+				for (const mode of [false, true]) {
+					Shelves.loadAsInstance = mode;
+					const got = await Shelves.get({ id: 'alice', select: ['*', 'id'] }, { user: reader });
+					assert.ok(!('featured' in got) && !('notes' in got), `${mode}: ${Object.keys(got).join()}`);
+					// the request's own principal decides, not one an enclosing context carries
+					const nested = await contextStorage.run({ user: admin }, () =>
+						Shelves.get({ id: 'alice', select: ['*', 'id'] }, { user: reader })
+					);
+					assert.ok(!('featured' in nested), `${mode} nested: ${Object.keys(nested).join()}`);
+				}
+			} finally {
+				Shelves.loadAsInstance = loadAsInstance;
+			}
 		});
 
 		it('refuses a condition or sort through a relationship into a scoped table', async () => {
@@ -559,10 +623,17 @@ describe('@rowAccess (#5166)', () => {
 
 		it('checks a source write against the row the source holds when the cache does not', async () => {
 			const calls = [];
+			const sent = {};
 			const upstream = { s9: { id: 's9', ownerId: 'alice', notes: 'alice upstream' } };
 			Upstream.sourcedFrom({
-				get: (id) => upstream[id],
-				put: (id) => calls.push(['put', id]),
+				get: (id, context) => {
+					if (id === 's13' && context) context.expiresAt = Date.now() + 20;
+					return upstream[id];
+				},
+				put: (id, record) => {
+					calls.push(['put', id]);
+					sent[id] = record;
+				},
 				delete: (id) => calls.push(['delete', id]),
 				publish: (id) => calls.push(['publish', id]),
 			});
@@ -590,7 +661,60 @@ describe('@rowAccess (#5166)', () => {
 				Upstream.loadAsInstance = loadAsInstance;
 			}
 			assert.deepStrictEqual(calls.at(-1), ['put', 's11']);
+			// a source with no patch of its own takes the image the check approved
+			assert.deepStrictEqual({ ...sent.s11 }, { id: 's11', ownerId: 'bob', notes: 'edited' });
 			assert.strictEqual((await Upstream.get('s11'))?.notes, 'edited');
+			// an invalidated stub keeps the indexed owner it had, which the source may have changed since
+			upstream.s12 = { id: 's12', ownerId: 'bob', notes: 'bob' };
+			await Upstream.get('s12');
+			upstream.s12 = { id: 's12', ownerId: 'alice', notes: 'now alice' };
+			await Upstream.invalidate('s12');
+			calls.length = 0;
+			await assert.rejects(
+				async () => Upstream.delete('s12', { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			assert.deepStrictEqual(calls, []);
+			// so does an expired row
+			upstream.s13 = { id: 's13', ownerId: 'bob', notes: 'bob' };
+			await Upstream.get('s13');
+			await waitFor(() => Upstream.primaryStore.getEntry('s13')?.expiresAt < Date.now(), {
+				message: 'the cached row never expired',
+			});
+			upstream.s13 = { id: 's13', ownerId: 'alice', notes: 'now alice' };
+			await assert.rejects(
+				async () => Upstream.delete('s13', { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			assert.deepStrictEqual(calls, []);
+		});
+
+		it('reports a cached row outside the scope as not cached to a cache-only read', async () => {
+			const Cached = databases.row_access_test.RowAccessCached;
+			Cached.sourcedFrom({
+				get: (id) => ({ c1: { id: 'c1', ownerId: 'alice' }, c2: { id: 'c2', ownerId: 'bob' } })[id],
+			});
+			await Cached.get('c1');
+			await Cached.get('c2');
+			// LMDB shows a write the source load cached only once its commit lands
+			await waitFor(() => Cached.primaryStore.getEntry('c1')?.value && Cached.primaryStore.getEntry('c2')?.value, {
+				message: 'the source rows were never cached',
+			});
+			const loadAsInstance = Cached.loadAsInstance;
+			try {
+				for (const mode of [true, false]) {
+					Cached.loadAsInstance = mode;
+					for (const id of ['c1', 'c3'])
+						await assert.rejects(
+							async () => Cached.get(id, { user: bob, onlyIfCached: true }),
+							(error) => error.statusCode === 504,
+							`${id} (loadAsInstance ${mode})`
+						);
+					assert.strictEqual((await Cached.get('c2', { user: bob, onlyIfCached: true }))?.ownerId, 'bob');
+				}
+			} finally {
+				Cached.loadAsInstance = loadAsInstance;
+			}
 		});
 
 		it('refuses a source write when neither the cache nor the source can supply the row', async () => {
@@ -614,6 +738,8 @@ describe('@rowAccess (#5166)', () => {
 			Missing.sourcedFrom({
 				get: (id) => {
 					if (id === 'm3') return new Promise((resolve) => (releaseRead = resolve));
+					// the open-transaction monitor gives up on the transaction while the source reads
+					if (id === 'm4') currentCommitHook().root.abortDueToTimeout();
 					throw Object.assign(new Error('not found'), { statusCode: 404 });
 				},
 				put: (id) => calls.push(id),
@@ -632,6 +758,14 @@ describe('@rowAccess (#5166)', () => {
 			releaseRead(undefined);
 			await assert.rejects(writing);
 			assert.deepStrictEqual(calls, ['m1']);
+			// LMDB runs source hooks outside the commit-hook scope this case reaches the transaction through
+			if (process.env.HARPER_STORAGE_ENGINE !== 'lmdb') {
+				await assert.rejects(
+					async () => Missing.put('m4', { ownerId: 'bob' }, { user: bob }),
+					(error) => error.statusCode !== 404
+				);
+				assert.deepStrictEqual(calls, ['m1']);
+			}
 		});
 
 		it('checks a patch that creates a row by the key it will have', async () => {

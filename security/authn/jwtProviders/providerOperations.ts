@@ -1,4 +1,3 @@
-// Operations against system.hdb_identity_provider — the identity providers whose tokens authenticate end users.
 // A provider decides which tokens become principals and which role they get, so these are super_user only,
 // enforced in-handler as well as through requiredPermissions (a role's `operations` allowlist could otherwise
 // delegate an SU-only operation; see utility/operation_authorization.ts).

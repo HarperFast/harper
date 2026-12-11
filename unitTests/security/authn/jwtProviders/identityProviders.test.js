@@ -32,6 +32,7 @@ const {
 const { isRecordlessPrincipal } = require('#src/security/user');
 const { isCredentialRejection } = require('#src/security/credentialRejection');
 const { getDeferredCredentialRejection } = require('#src/security/deferredAuthentication');
+const { _sweepNow } = require('#src/server/liveSubscriptionAuth');
 
 const ISSUER = 'https://auth.example.com';
 const JWKS_URI = 'https://auth.example.com/.well-known/jwks.json';
@@ -758,6 +759,50 @@ describe('identity providers (#5166)', function () {
 					await databases.system.hdb_role.put({ ...granted });
 				}
 			});
+
+			it('ends it once the table it reads changes its @rowAccess rules', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const user = await verify(sign());
+				const subscription = await Notes.subscribe({ omitCurrent: true }, undefined, { user, authorize: true });
+				try {
+					// the same rules declared again leave it open
+					Notes.setRowAccess(undefined);
+					await _sweepNow();
+					assert.ok(!subscription.closed);
+					Notes.setRowAccess({ read: 'id==$user.id' });
+					await waitFor(() => subscription.closed, { message: 'the subscription kept its old row scope' });
+				} finally {
+					Notes.setRowAccess(undefined);
+				}
+			});
+
+			it('ends one whose table changed its @rowAccess rules while it was opening', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const user = await verify(sign());
+				let bound = false;
+				let release;
+				const gate = new Promise((resolve) => (release = resolve));
+				// a resource whose subscribe awaits its own setup after the table bound the scope
+				const subscribe = Notes.prototype.subscribe;
+				Notes.prototype.subscribe = async function (query) {
+					const subscription = await subscribe.call(this, query);
+					bound = true;
+					await gate;
+					return subscription;
+				};
+				try {
+					const opening = Notes.subscribe({ omitCurrent: true }, undefined, { user, authorize: true });
+					await waitFor(() => bound, { message: 'the subscription never bound its scope' });
+					Notes.setRowAccess({ read: 'id==$user.id' });
+					release();
+					// refused as it registers, since the scope it bound is the old one
+					await assert.rejects(opening, (error) => error.statusCode === 403);
+				} finally {
+					Notes.prototype.subscribe = subscribe;
+					release();
+					Notes.setRowAccess(undefined);
+				}
+			});
 		});
 
 		describe('over MQTT', () => {
@@ -845,6 +890,20 @@ describe('identity providers (#5166)', function () {
 					message: 'no DISCONNECT at expiry',
 				});
 				assert.strictEqual(client.parse().find((packet) => packet.cmd === 'disconnect').reasonCode, 0xa0);
+				// nothing follows the DISCONNECT, though the socket has not reported its close yet
+				assert.strictEqual(client.socket.handlers.close !== undefined, true);
+				assert.strictEqual(client.session.listener('idp-late', { value: 1 }, 1, {}), false);
+				assert.ok(!client.parse().some((packet) => packet.cmd === 'publish'));
+				// nor does it answer a packet the client sent after it
+				client.socket.handlers.message(
+					mqttPacket.generate(
+						{ cmd: 'subscribe', messageId: 7, subscriptions: [{ topic: 'idp-late', qos: 0 }] },
+						{ protocolVersion: 5 }
+					)
+				);
+				client.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.ok(!client.parse().some((packet) => packet.cmd === 'suback' || packet.cmd === 'pingresp'));
 			});
 
 			it('closes a connection at its next packet or delivery once its provider changes', async () => {

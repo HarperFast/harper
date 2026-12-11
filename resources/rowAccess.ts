@@ -24,7 +24,7 @@ type RuleNode =
 	| { kind: 'attribute'; attribute: string; comparator: string; negated: boolean; value: RuleValue }
 	| { kind: 'user'; ref: UserRef; comparator: string; negated: boolean; value: unknown };
 
-type UserRef = { field: 'id' } | { field: 'claims'; name: string };
+type UserRef = { field: 'id' } | { field: 'provider' } | { field: 'claims'; name: string };
 type RuleValue = { ref: UserRef } | { literal: unknown } | { list: RuleValue[] };
 
 export interface CompiledRowAccess {
@@ -56,11 +56,12 @@ function canonicalComparator(raw: string | undefined): { comparator: string; neg
 function parseUserRef(text: string, rule: string): UserRef {
 	const path = text.slice(USER_PREFIX.length);
 	if (path === 'id') return { field: 'id' };
+	if (path === 'provider') return { field: 'provider' };
 	if (path.startsWith('claims.')) {
 		const name = path.slice('claims.'.length);
 		if (CLAIM_NAME.test(name)) return { field: 'claims', name };
 	}
-	throw new ClientError(`@rowAccess rule '${rule}': '${text}' is not $user.id or $user.claims.<name>`);
+	throw new ClientError(`@rowAccess rule '${rule}': '${text}' is not $user.id, $user.provider or $user.claims.<name>`);
 }
 
 function ruleValue(value: unknown, rule: string): RuleValue {
@@ -90,6 +91,10 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 		}
 		return { kind: 'group', operator, nodes: condition.conditions.map((c: any) => compileNode(c, rule, attributes)) };
 	}
+	// `level=gt=1&=lt=5` chains its second bound onto the first condition, which a rule would drop
+	if (condition.chainedConditions?.length) {
+		throw new ClientError(`@rowAccess rule '${rule}': a chained range is not supported; use =between=`);
+	}
 	const { comparator, negated } = canonicalComparator(condition.comparator);
 	if (!ALLOWED_COMPARATORS.has(comparator)) {
 		throw new ClientError(
@@ -104,7 +109,9 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 			const ref = parseUserRef(attribute.join('.'), rule);
 			const value = ruleValue(condition.value, rule);
 			if (hasRef(value)) throw new ClientError(`@rowAccess rule '${rule}': compare a $user value to a literal`);
-			return { kind: 'user', ref, comparator, negated: isNegated, value: condition.value };
+			// `=in=admin` is a list of one, so its negation excludes `admin` rather than matching it
+			const literal = comparator === 'in' && !Array.isArray(condition.value) ? [condition.value] : condition.value;
+			return { kind: 'user', ref, comparator, negated: isNegated, value: literal };
 		}
 		throw new ClientError(
 			`@rowAccess rule '${rule}': '${attribute.join('.')}' is a nested path or relationship, which a rule cannot use`
@@ -150,6 +157,17 @@ function compileRule(rule: unknown, attributes: Map<string, AttributeInfo>): Rul
 	return compileNode({ operator: parsed.operator, conditions }, rule, attributes);
 }
 
+let rulesVersion = 0;
+
+/** Moves whenever a table's `@rowAccess` rules change; a live subscription admitted under other rules ends. */
+export function rowAccessRulesVersion(): number {
+	return rulesVersion;
+}
+
+export function noteRowAccessRulesChanged(): void {
+	rulesVersion++;
+}
+
 /**
  * Validates and parses a table's `@rowAccess` definition. Throws `ClientError` naming the rule at fault, so a schema
  * with a bad rule fails to load rather than leaving the table unscoped.
@@ -189,7 +207,13 @@ const MISSING = Symbol('missing');
 function resolveRef(ref: UserRef, user: any): unknown {
 	const claims = user?.claims;
 	const value =
-		ref.field === 'id' ? user?.id : claims != null && Object.hasOwn(claims, ref.name) ? claims[ref.name] : undefined;
+		ref.field === 'id'
+			? user?.id
+			: ref.field === 'provider'
+				? user?.provider
+				: claims != null && Object.hasOwn(claims, ref.name)
+					? claims[ref.name]
+					: undefined;
 	return value == null ? MISSING : value;
 }
 
@@ -212,8 +236,7 @@ function bindValue(value: RuleValue, user: any): unknown {
 	for (const each of value.list) {
 		const bound = bindValue(each, user);
 		if (bound === MISSING) continue; // a missing member of a list matches nothing, so it drops out
-		if (Array.isArray(bound) && 'ref' in each) list.push(...bound);
-		else list.push(bound);
+		list.push(bound);
 	}
 	return list;
 }
@@ -223,25 +246,28 @@ function refersToList(value: RuleValue, user: any): boolean {
 	return 'list' in value && value.list.some((each) => refersToList(each, user));
 }
 
-/** Whether `comparator` can compare a scalar `userValue` at all: a range needs numbers, a prefix a string. */
 function appliesTo(userValue: unknown, comparator: string, literal: unknown): boolean {
 	switch (comparator) {
 		case 'lt':
 		case 'le':
 		case 'gt':
 		case 'ge':
-			return Number.isFinite(Number(userValue)) && Number.isFinite(Number(literal));
+			return isNumeric(userValue) && isNumeric(literal);
 		case 'between':
-			return (
-				Array.isArray(literal) &&
-				literal.length === 2 &&
-				[userValue, ...literal].every((each) => Number.isFinite(Number(each)))
-			);
+			return Array.isArray(literal) && literal.length === 2 && [userValue, ...literal].every(isNumeric);
 		case 'starts_with':
 			return typeof userValue === 'string';
+		case 'in':
+			return Array.isArray(literal);
 		default:
 			return true;
 	}
+}
+
+/** A finite number, or a string spelling one: `Number` would also take a boolean or a blank string as 0 or 1. */
+function isNumeric(value: unknown): boolean {
+	if (typeof value === 'number') return Number.isFinite(value);
+	return typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
 }
 
 function compareUserValue(userValue: unknown, comparator: string, literal: unknown): boolean {
@@ -347,7 +373,7 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 	return { operator: node.operator, conditions };
 }
 
-const principalKeys = new WeakMap<object, { id: unknown; key: string }>();
+const principalKeys = new WeakMap<object, { id: unknown; provider: unknown; key: string }>();
 
 /**
  * What binding reads from `user`, as a string: equal for every copy of one principal, since a request gets its own
@@ -355,10 +381,14 @@ const principalKeys = new WeakMap<object, { id: unknown; key: string }>();
  */
 export function rowAccessPrincipalKey(user: any): string {
 	const claims = user.claims;
-	if (claims == null || typeof claims !== 'object') return JSON.stringify([user.id, claims ?? null]);
+	if (claims == null || typeof claims !== 'object')
+		return JSON.stringify([user.provider ?? null, user.id, claims ?? null]);
 	let entry = principalKeys.get(claims);
-	if (entry === undefined || entry.id !== user.id)
-		principalKeys.set(claims, (entry = { id: user.id, key: JSON.stringify([user.id, claims]) }));
+	if (entry === undefined || entry.id !== user.id || entry.provider !== user.provider)
+		principalKeys.set(
+			claims,
+			(entry = { id: user.id, provider: user.provider, key: JSON.stringify([user.provider ?? null, user.id, claims]) })
+		);
 	return entry.key;
 }
 

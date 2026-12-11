@@ -204,12 +204,18 @@ function reconcile(): void {
 			(rows: any[]) => {
 				current.reading = false;
 				if (watch !== current) return;
-				if (getDatabases().system?.[PROVIDER_TABLE] !== table) current.dirty = true;
-				else {
-					tableProviders = parseRows(rows);
-					rebuild();
-					// a missing table is one the system database has not loaded yet; its creation reconciles again
-					if (table) markLoaded();
+				try {
+					if (getDatabases().system?.[PROVIDER_TABLE] !== table) current.dirty = true;
+					else {
+						tableProviders = parseRows(rows);
+						rebuild();
+						// a missing table is one the system database has not loaded yet, and a change during the scan
+						// may be missing from it; either reconciles again
+						if (table && !current.dirty) markLoaded();
+					}
+				} catch (error) {
+					// the interval reconciles again
+					logger.warn?.(`Could not apply system.${PROVIDER_TABLE}; keeping the last providers`, error);
 				}
 				if (current.dirty) reconcile();
 			},

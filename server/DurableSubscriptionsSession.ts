@@ -208,13 +208,28 @@ export async function recoverOrphanedWills(
 	retryWaitMs = PROVIDER_RETRY_WAIT_MS
 ): Promise<boolean> {
 	if (stopping()) return false;
-	if (await replayOrphanedWills(stopping, providerWaitMs)) return true;
-	// a will kept because this thread had not read the providers is replayed once it has, if not before this line
-	if (stopping() || !(await whenProvidersLoaded(retryWaitMs))) return false;
-	return !stopping() && replayOrphanedWills(stopping, providerWaitMs);
+	const report: OrphanReplay = { kept: new Set(), failed: false };
+	if (await replayOrphanedWills(stopping, providerWaitMs, report)) return true;
+	// only a will kept because this thread had not read the providers is replayed again, once it has: another one
+	// may have been published already, with its row left behind by a failed delete
+	if (report.kept.size === 0 || stopping() || !(await whenProvidersLoaded(retryWaitMs))) return false;
+	const retried = !stopping() && (await replayOrphanedWills(stopping, providerWaitMs, { only: report.kept }));
+	return retried && !report.failed;
 }
 
-export async function replayOrphanedWills(stopping = () => false, providerWaitMs = PROVIDER_LOAD_WAIT_MS) {
+interface OrphanReplay {
+	/** Filled with the ids (JSON) of the wills kept for a later recovery. */
+	kept?: Set<string>;
+	failed?: boolean;
+	/** Settles only the wills with these ids (JSON). */
+	only?: ReadonlySet<string>;
+}
+
+export async function replayOrphanedWills(
+	stopping = () => false,
+	providerWaitMs = PROVIDER_LOAD_WAIT_MS,
+	report: OrphanReplay = {}
+) {
 	if (!processIncarnation) return false;
 	const clustered = listReplicationPeers().length > 0;
 	let dropped = 0;
@@ -222,12 +237,17 @@ export async function replayOrphanedWills(stopping = () => false, providerWaitMs
 	for await (const row of getLastWill().search({})) {
 		if (stopping()) return false;
 		if (row.processIncarnation === processIncarnation) continue;
+		const key = report.kept || report.only ? JSON.stringify(row.id) : undefined;
+		if (report.only && !report.only.has(key)) continue;
 		try {
 			const settled = await settleOrphan(row.id, !clustered, stopping, providerWaitMs);
-			if (settled === 'kept') complete = false;
-			else if (settled && clustered) dropped++;
+			if (settled === 'kept') {
+				complete = false;
+				report.kept?.add(key);
+			} else if (settled && clustered) dropped++;
 		} catch (error) {
 			complete = false;
+			report.failed = true;
 			warn('Failed to recover an MQTT will', error);
 		}
 	}
