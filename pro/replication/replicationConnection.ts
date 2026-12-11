@@ -14679,8 +14679,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		tableName: string,
 		logKey: number
 	) {
+		// the log store itself, not the STORAGE_IS_ROCKSDB snapshot, which can misreport the engine in a worker
 		if (
-			!STORAGE_IS_ROCKSDB ||
+			(auditStore ?? getDatabaseStores().auditStore)?.reusableIterable !== true ||
 			copySourceOriginId === undefined ||
 			originId !== copySourceOriginId ||
 			inCopyMode ||
