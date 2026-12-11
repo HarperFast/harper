@@ -280,7 +280,7 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 // At most one recycle per this window: a replacement that wedges the same way again (a deterministic native
 // hang) must not churn threads, each of which may never exit.
 export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
-const refusedRecycleReported = new WeakSet<object>();
+const refusedRecycleReported = new Set<object>();
 let lastRecycleAt: number | undefined;
 
 /**
@@ -2100,6 +2100,12 @@ export async function startOnMainThread(options) {
 	}
 	// Once per worker: a kept silent replication worker that will not be recycled needs a process restart.
 	function reportRefusedRecycles(replicationPool: any[], now: number) {
+		// A refused worker that recovered or left clears the status it raised.
+		for (const worker of refusedRecycleReported) {
+			if (confirmedSilentWorkers.includes(worker) && replicationPool.includes(worker)) continue;
+			refusedRecycleReported.delete(worker);
+			if (refusedRecycleReported.size === 0) logger.status({ resolves: 'replication.recycle-refused' });
+		}
 		if (!isWorkerPoolActive(THREAD_TYPES.REPLICATION)) return;
 		for (const worker of confirmedSilentWorkers) {
 			// A recycled worker that has not exited is reported by the recycle itself (threads.recycle-stuck).
@@ -2117,7 +2123,10 @@ export async function startOnMainThread(options) {
 		}
 	}
 	function recycleKeptSilentWorker(replicationPool: any[], now: number) {
-		if (confirmedSilentWorkers.length === 0) return;
+		if (confirmedSilentWorkers.length === 0) {
+			if (refusedRecycleReported.size > 0) reportRefusedRecycles(replicationPool, now);
+			return;
+		}
 		const worker = pickWorkerToRecycle({
 			confirmedSilent: confirmedSilentWorkers,
 			pool: replicationPool,

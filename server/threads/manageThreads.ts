@@ -509,18 +509,20 @@ function replacementStillWanted(worker: any): boolean {
 const MAX_REPLACEMENT_RETRY_MS = 5 * 60_000;
 function startReplacementWithRetry(worker: any, onExhausted: (error: unknown) => void, attempt = 0): void {
 	if (!replacementStillWanted(worker)) return;
+	// A start held behind a release retries through here too, with the caller's exhaustion handling.
+	worker.replacementExhausted = onExhausted;
+	// threadId reads -1 once the worker has exited.
+	const threadId = worker.exitedThreadId ?? worker.threadId;
 	try {
 		worker.startUnexpectedReplacement();
 	} catch (error) {
 		if (worker.unexpectedRestarts + attempt + 1 >= MAX_UNEXPECTED_RESTARTS) {
+			harperLogger.error(`Could not start a replacement for worker thread ${threadId}`, error);
 			onExhausted(error);
 			return;
 		}
 		const delay = Math.min(threadTerminationTimeout * 2 ** attempt, MAX_REPLACEMENT_RETRY_MS);
-		harperLogger.error(
-			`Could not start a replacement for worker thread ${worker.threadId}; retrying in ${delay}ms`,
-			error
-		);
+		harperLogger.error(`Could not start a replacement for worker thread ${threadId}; retrying in ${delay}ms`, error);
 		setTimeout(() => startReplacementWithRetry(worker, onExhausted, attempt + 1), delay).unref();
 	}
 }
@@ -531,25 +533,29 @@ function startReplacementWithRetry(worker: any, onExhausted: (error: unknown) =>
  */
 function recycleWorker(worker: any, reason: string): boolean {
 	if (!canRecycleWorker(worker)) return false;
-	worker.recycled = true;
 	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
+	const threadId = worker.threadId;
 	// Replaced by the crash restart once it exits, never beside it: a thread blocked in native code keeps its
 	// listener, its ports and any storage locks.
 	const notExited = setTimeout(() => {
 		harperLogger
 			.status({ problem: 'threads.recycle-stuck' })
 			.error(
-				`Recycled worker thread ${worker.threadId} has not exited after ${threadTerminationTimeout}ms, likely blocked ` +
+				`Recycled worker thread ${threadId} has not exited after ${threadTerminationTimeout}ms, likely blocked ` +
 					`in native code; it is replaced only once it exits, and a process restart recovers it now`
 			);
 	}, threadTerminationTimeout).unref();
-	worker.once('exit', () => clearTimeout(notExited));
+	worker.once('exit', () => {
+		clearTimeout(notExited);
+		harperLogger.status({ resolves: 'threads.recycle-stuck' });
+	});
+	worker.recycled = true;
 	try {
 		Promise.resolve(forceWorkerExit(worker)).catch((error) =>
-			harperLogger.warn(`Terminating recycled worker thread ${worker.threadId} failed`, error)
+			harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error)
 		);
 	} catch (error) {
-		harperLogger.warn(`Terminating recycled worker thread ${worker.threadId} failed`, error);
+		harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error);
 	}
 	return true;
 }
@@ -1729,7 +1735,14 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		const restart = () => {
 			if (replacementStillWanted(worker)) startWorker(path, options);
 		};
-		if (!deferStartBehindCertification(options, restart)) restart();
+		const deferred = () => {
+			try {
+				restart();
+			} catch {
+				startReplacementWithRetry(worker, worker.replacementExhausted ?? (() => {}), 1);
+			}
+		};
+		if (!deferStartBehindCertification(options, deferred)) restart();
 	};
 	worker.autoRestartRefused = () => options.autoRestart === false || options.shouldAutoRestart?.(worker) === false;
 	worker.on('error', (error) => {
@@ -1755,6 +1768,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		// Re-read: the handler may have begun process shutdown.
 		if (exitedUnexpectedly(worker) && options.autoRestart !== false && options.shouldAutoRestart?.(worker) !== false) {
 			// if this wasn't an intentional shutdown, restart now (unless we have tried too many times)
+			worker.exitedThreadId = exitedThreadId;
 			const exhausted = () => {
 				harperLogger
 					.status({ problem: 'threads.restart-limit' })
