@@ -247,12 +247,38 @@ describe('HTTP', () => {
 		res.cork(() => res.end('async'));
 	});
 
+	const verbs = ['get', 'post', 'options', 'del', 'patch', 'put', 'head', 'connect', 'trace'] as const;
+	for (const verb of verbs) {
+		app[verb]('/verb', (res) => res.cork(() => res.writeHeader('X-Verb', verb).end()));
+	}
+	app.any('/verb', (res) => res.cork(() => res.writeHeader('X-Verb', 'any').end()));
+
 	before(async () => {
 		({ port, socket: listenSocket } = await listen(app));
 	});
 	after(() => {
 		uws.us_listen_socket_close(listenSocket);
 		app.close();
+	});
+
+	it('dispatches each method to the handler registered for it, and others to any', async () => {
+		for (const [method, verb] of [
+			['GET', 'get'],
+			['POST', 'post'],
+			['OPTIONS', 'options'],
+			['DELETE', 'del'],
+			['PATCH', 'patch'],
+			['PUT', 'put'],
+			['HEAD', 'head'],
+			['CONNECT', 'connect'],
+			['TRACE', 'trace'],
+			['PROPFIND', 'any'],
+		]) {
+			const reply = await rawRequest(port, `${method} /verb HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n`, {
+				until: /\r\n\r\n/,
+			});
+			assert.match(reply, new RegExp(`\\r\\nX-Verb: ${verb}\\r\\n`, 'i'), method);
+		}
 	});
 
 	it('exposes request accessors and keeps repeated headers', async () => {

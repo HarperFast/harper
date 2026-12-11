@@ -2,8 +2,8 @@
 
 A Node-API binding for the [uWebSockets](https://github.com/uNetworking/uWebSockets) C++ HTTP and
 WebSocket server. It implements the part of the [uWebSockets.js](https://github.com/uNetworking/uWebSockets.js)
-API that [Harper](https://github.com/HarperFast/harper) uses, so code written for uWebSockets.js
-runs on it unchanged, and adds a batched route mode.
+API that [Harper](https://github.com/HarperFast/harper) uses, so uWebSockets.js code that keeps to
+that part runs on it unchanged, and adds a batched route mode.
 
 Because it is built on Node-API, one binary per platform loads on every supported Node.js major,
 including pointer-compression builds, and it installs from npm like any other package.

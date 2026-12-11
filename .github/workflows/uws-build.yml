@@ -80,7 +80,7 @@ jobs:
       - name: Check that deps reproduces from its recorded commit and patches
         if: ${{ env.BUILD == 'true' && matrix.check-deps }}
         run: |
-          sh native/uws/scripts/updateUWebSockets.sh "$(awk '$1 == "uWebSockets" { print $2 }' native/uws/deps/VERSION)"
+          sh native/uws/scripts/updateUWebSockets.sh $(awk '$1 == "uWebSockets" { print $2, $3 }' native/uws/deps/VERSION)
           if [ -n "$(git status --porcelain -- native/uws/deps)" ]; then
             git status --short -- native/uws/deps
             echo "::error::native/uws/deps differs from what scripts/updateUWebSockets.sh produces; put the change in deps/patches"
