@@ -97,6 +97,9 @@ RUN --mount=type=bind,from=build,source=/usr/src/harper-pro,target=/tmp/harper-p
   node /tmp/harper-pro-source/build-tools/bundleDependencies.ts installed \
     "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" /tmp/harper-pro-source/node_modules/.cache/harper-pro-package-lock.json
 
+# npm skips an optional dependency it cannot install, so check that the uWS binding loads.
+RUN (cd "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" && node -e "require('@harperfast/uws').App().close()")
+
 # Placement and check: see Dockerfile and build-tools/DESIGN.md.
 ENV LD_PRELOAD=libjemalloc.so.2
 RUN <<-EOF
