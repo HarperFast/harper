@@ -139,8 +139,7 @@ export async function repairRecordBlobs(
 	let entry = deps.readEntry(table, recordId);
 	if (entry && typeof entry.then === 'function') entry = await entry;
 	if (!entry) return 'no-entry';
-	// a newer row is repaired as it stands: it may still reference the damaged file, and if it does not,
-	// collectTargets finds nothing to repair
+	// a newer row is repaired as it stands: collectTargets picks whatever damaged blob it references now
 	if (options.version !== undefined && typeof entry.version === 'number' && entry.version < options.version)
 		return 'stale';
 	const declines: Record<string, number> = {};

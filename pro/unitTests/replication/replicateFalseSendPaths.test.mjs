@@ -456,6 +456,27 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		assert.equal(await pending, 'behind');
 	});
 
+	it('resolves a tied repair answer that carries no row to false without disturbing the socket (harper#2134)', async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(table, 28));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: stored.value.payload,
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { version: stored.version, originNode: getThisNodeName() }])
+		);
+		assert.equal(await pending, false);
+		assert.equal(socket.closes.length, 0);
+	});
+
 	it("resolves 'superseded' when the stored row no longer references the target, whatever version the donor holds (harper#2134)", async () => {
 		const table = tables.ReplicateFalseBlobs;
 		socket.emit('message', structureFrame(table, 26));

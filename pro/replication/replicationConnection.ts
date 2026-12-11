@@ -2516,7 +2516,7 @@ export async function collectBlobRepairTargets(
 
 interface RepairFetch {
 	settled: Promise<void>[];
-	streams: Array<{ destroy(error?: Error): void; lastChunk?: number }>;
+	streams: Array<{ destroy(error?: Error): void; lastChunk?: number; joinedByDelivery?: boolean }>;
 	// streams another writer owns: read for progress, never aborted by this fetch
 	observed: Array<{ lastChunk?: number }>;
 	// whether the stored row still references the target, checked again at publish
@@ -2536,6 +2536,17 @@ export function repairExpectation(
 	for (const [name, id] of Object.entries(nameToId ?? {}))
 		if (id === entry.nodeId) return { version: entry.version, originNode: name };
 	return { version: entry.version };
+}
+
+/**
+ * Whether a repair may publish into its target. A delivery that joined the transfer committed a record that
+ * references the target, so the file is needed whatever happened to the record the repair was asked for.
+ */
+export function repairPublishAllowed(
+	streams: Array<{ joinedByDelivery?: boolean }>,
+	rowStillReferences: () => boolean
+): boolean {
+	return streams.some((stream) => stream.joinedByDelivery) || rowStillReferences();
 }
 
 /** A donor serves a repair request's bytes only for the copy it named; any other copy is answered by name alone. */
@@ -9779,15 +9790,20 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									typeof repair.entry?.version === 'number' &&
 									entry.version < repair.entry.version;
 								resolve(behind ? 'behind' : false);
+							} else if (!entry.value) {
+								// a tied answer must carry the row; one that does not has no bytes to repair from
+								resolve(false);
 							} else {
 								const repairFetch: RepairFetch = {
 									settled: [],
 									streams: [],
 									observed: [],
 									stillReferenced: () =>
-										storedRowReferencesBlobFile(
-											() => requestedTable?.primaryStore?.getEntry(key),
-											getFileId(repair.target)
+										repairPublishAllowed(repairFetch.streams, () =>
+											storedRowReferencesBlobFile(
+												() => requestedTable?.primaryStore?.getEntry(key),
+												getFileId(repair.target)
+											)
 										),
 								};
 								let targetConsumed = false;

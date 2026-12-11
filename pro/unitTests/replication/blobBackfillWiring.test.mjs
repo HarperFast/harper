@@ -1,7 +1,11 @@
 import assert from 'node:assert';
 import { createFrameGapGate, runExclusiveBackfill } from '#src/pro/replication/blobBackfill';
 import { relayBlobBackfill } from '#src/pro/replication/subscriptionManager';
-import { repairExpectation, repairExpectationMet } from '#src/pro/replication/replicationConnection';
+import {
+	repairExpectation,
+	repairExpectationMet,
+	repairPublishAllowed,
+} from '#src/pro/replication/replicationConnection';
 
 const gap = (id) => ({ database: 'data', table: 'Thing', id, version: 5, sourceNode: 'A' });
 
@@ -194,5 +198,35 @@ describe('runExclusiveBackfill: one fetch in flight per gap across worker thread
 			})
 		);
 		assert.strictEqual(store.held.size, 0);
+	});
+});
+
+describe('repairPublishAllowed: a repair publishes for any record that needs its target (harper#2134)', () => {
+	it('publishes while the repaired row still references the target', () => {
+		assert.strictEqual(
+			repairPublishAllowed([{}], () => true),
+			true
+		);
+	});
+
+	it('refuses once the repaired row moved off the target and nothing else joined the transfer', () => {
+		assert.strictEqual(
+			repairPublishAllowed([{}], () => false),
+			false
+		);
+	});
+
+	it('publishes when another delivery joined the transfer, even after the repaired row moved off the target', () => {
+		let asked = false;
+		const allowed = repairPublishAllowed([{}, { joinedByDelivery: true }], () => {
+			asked = true;
+			return false;
+		});
+		assert.strictEqual(
+			allowed,
+			true,
+			'the joining record references the target and must not be left on an unpublished file'
+		);
+		assert.strictEqual(asked, false);
 	});
 });
