@@ -2,6 +2,12 @@
 	# Mirrors uWebSockets.js's build.c for the plain-HTTP build, without the PROXY protocol: uSockets over
 	# Node's own libuv loop, userspace remote address. No TLS, QUIC or compression libraries are linked.
 	'target_defaults': {
+		# Node's Windows release builds use PGO, and common.gypi would point every addon at their
+		# profile; it applies that inside target_defaults, so a target's own variables come too late.
+		'variables': {
+			'enable_pgo_generate': 'false',
+			'enable_pgo_use': 'false',
+		},
 		'default_configuration': 'Release',
 		'configurations': {
 			'Release': {
