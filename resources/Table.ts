@@ -2986,7 +2986,7 @@ export function makeTable(options): TableResourceClass {
 		const reason = derivedIndexWriteRejection(auditStore, tableId);
 		if (reason) throw new DerivedIndexLagError(reason);
 	}
-	function stageDerivedIndexEviction(transaction: RocksTransaction, id: Id, version: number) {
+	function stageDerivedIndexRevisit(transaction: RocksTransaction, id: Id, version: number) {
 		if (!hasDerivedIndexRegistration(auditStore, tableId)) return;
 		const nodeId = getThisNodeId(auditStore) ?? 0;
 		auditStore.put(
@@ -3001,6 +3001,17 @@ export function makeTable(options): TableResourceClass {
 			},
 			{ transaction, nodeId }
 		);
+	}
+	// A reused record is a shallow copy of the frozen `existing`, so a field nothing replaced is the same value.
+	function holdsSameValues(record: any, existing: any): boolean {
+		for (const key of Object.keys(record)) {
+			const value = record[key];
+			const held = existing[key];
+			// a timestamp stamped again at an unchanged version is a new Date for the same time
+			if (!Object.is(value, held) && !(value instanceof Date && held instanceof Date && +value === +held)) return false;
+		}
+		for (const key of Object.keys(existing)) if (!Object.hasOwn(record, key)) return false;
+		return true;
 	}
 	function unavailableResource(): never {
 		const error: any = new Error(`Table ${databaseName}.${tableName} has been dropped or unloaded on this thread`);
@@ -6360,7 +6371,7 @@ export function makeTable(options): TableResourceClass {
 						reserveLocalKey(primaryStore.rootStore, transaction as RocksTransaction);
 					// the entry read in this transaction, not the caller's copy: a resequenced write can reuse its version
 					updateIndices(id, entry.value, null, options, false, Boolean(entry.metadataFlags & INVALIDATED));
-					stageDerivedIndexEviction(transaction as RocksTransaction, id, existingVersion);
+					stageDerivedIndexRevisit(transaction as RocksTransaction, id, existingVersion);
 					// not removeEntry: it queues blob reclamation at staging, and this commit can still conflict
 					primaryStore.removeSync(id, options);
 					if (entry.value && entry.metadataFlags & HAS_BLOBS) removedRecordWithBlobs = entry.value;
@@ -16407,6 +16418,24 @@ export function makeTable(options): TableResourceClass {
 					sourceContext.transaction.abort();
 					return;
 				}
+				// The fill is shared by every reader, so it takes no request signal; a hook failure aborts
+				// only the cache write.
+				const modelHooksBefore = combineWriteHooks(
+					buildEmbedBefore(
+						updatedRecord,
+						sourceContext,
+						undefined,
+						TableResource.embedAttributes,
+						TableResource.userEmbedders
+					),
+					buildDecideBefore(
+						updatedRecord,
+						sourceContext,
+						undefined,
+						TableResource.decideAttributes,
+						TableResource.userDeciders
+					)
+				);
 				const dbTxn = txnForContext(sourceContext);
 				// no validate hook: the source is the record's source of truth, so a schema it disagrees with is what is wrong
 				const sourceWrite: any = {
@@ -16520,6 +16549,15 @@ export function makeTable(options): TableResourceClass {
 								Boolean(invalidated),
 								auditRecord
 							);
+							// An unversioned source moves the row's version, which full-text hits are matched on, even for an
+							// equal value; a 304 keeps the version.
+							if (
+								isRocksDB &&
+								!writeAudit &&
+								hasDerivedIndexRegistration(auditStore, tableId) &&
+								!(reusedCachedRecord && !modelHooksBefore && holdsSameValues(recordToStore, existingRecord))
+							)
+								stageDerivedIndexRevisit(transaction, id, recordVersion);
 							// arm the eviction scanner, mirroring the .put() path
 							if (sourceContext.expiresAt) scheduleCleanup();
 						} else if (existingEntry) {
@@ -16548,7 +16586,9 @@ export function makeTable(options): TableResourceClass {
 									'delete',
 									Boolean(invalidated)
 								);
+								if (isRocksDB && !(audit && hasChanges)) stageDerivedIndexRevisit(transaction, id, recordVersion);
 							} else if (isRocksDB) {
+								// no revisit: a derived index is registered only on an audited table
 								// not removeEntry, which would queue the blob files for deletion before this commit lands
 								primaryStore.remove(id, { transaction });
 								if (existingEntry.value && existingEntry.metadataFlags & HAS_BLOBS)
@@ -16560,24 +16600,6 @@ export function makeTable(options): TableResourceClass {
 						}
 					},
 				};
-				// The fill is shared by every reader, so it takes no request signal; a hook failure aborts
-				// only the cache write.
-				const modelHooksBefore = combineWriteHooks(
-					buildEmbedBefore(
-						updatedRecord,
-						sourceContext,
-						undefined,
-						TableResource.embedAttributes,
-						TableResource.userEmbedders
-					),
-					buildDecideBefore(
-						updatedRecord,
-						sourceContext,
-						undefined,
-						TableResource.decideAttributes,
-						TableResource.userDeciders
-					)
-				);
 				if (modelHooksBefore) await modelHooksBefore();
 				if (droppingTable) {
 					// Re-check right before staging the write: dropTable() may have started
@@ -16697,7 +16719,7 @@ export function makeTable(options): TableResourceClass {
 					if (entry.metadataFlags & (HAS_BLOBS | REPLICA)) continue;
 					if (hasSourceGet && primaryStore.hasLock(item.key, entry.version)) continue; // resolution in progress
 					updateIndices(item.key, entry.value, null, options, false, Boolean(entry.metadataFlags & INVALIDATED));
-					stageDerivedIndexEviction(transaction, item.key, entry.version);
+					stageDerivedIndexRevisit(transaction, item.key, entry.version);
 				}
 				removeEntry(primaryStore, entry, options);
 				staged++;
