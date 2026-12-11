@@ -10634,7 +10634,7 @@ export function makeTable(options): TableResourceClass {
 						loaded.key ?? entry.key,
 						loaded,
 						context,
-						staleHook && staleResource(resourceClass, context, loaded, loaded.value)
+						staleResource(resourceClass, context, loaded, loaded.deref ? loaded.deref() : loaded.value)
 					);
 					return refreshing?.then ? refreshing : loaded;
 				});
