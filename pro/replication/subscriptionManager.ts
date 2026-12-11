@@ -341,7 +341,7 @@ export interface ProxiedSubscription {
 // down, by proxiedSubscriptionKey. The source of truth for which proxied reports are live and which proxied
 // subscriptions sit on a worker that is gone or stopped yielding (harper#5189).
 export const proxiedSubscriptions = new Map<string, ProxiedSubscription>();
-// Records a hand-off kept because placing threw, by whether a retry that finds no relay retires them (their relay
+// Records a hand-off kept (placing threw, or no relay could take them), by whether a retry that finds no relay retires them (their relay
 // is gone) or keeps them (it may come back).
 const pendingHandOnward = new Map<ProxiedSubscription, boolean>();
 
@@ -1225,6 +1225,7 @@ export function removeRestoredNodeFromFailoverEntry(
 			else unsubscribe(request);
 		} catch (error) {
 			logger.warn('Error tearing down a restored node’s failover subscription', database, node.name, error);
+			return true; // still listed, so the next restore tries again
 		}
 		return false;
 	});
@@ -2264,7 +2265,7 @@ export async function startOnMainThread(options) {
 		const node = nodeMap.get(name);
 		return node ? connectionReplicationMap.get(getNodeURL(node))?.get(database) : undefined;
 	}
-	// Origins whose hand-off threw stay registered here and are handed on again on each reconcile.
+	// Kept origins stay registered and are handed on again on each reconcile.
 	function handOnward(subscriptions: readonly ProxiedSubscription[], retireWithoutRelay = true): ProxiedSubscription[] {
 		for (const subscription of subscriptions) pendingHandOnward.delete(subscription);
 		if (subscriptions.length === 0) return [];
