@@ -10624,17 +10624,31 @@ export function makeTable(options): TableResourceClass {
 			// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so the
 			// source is asked once more for it; every other answer is final.
 			const loadForSelect = (entry: Entry, staleHook?: any) => {
-				const resident = hasSourceGet && needsResidentLoad(entry, context);
-				const loading = ensureLoadedFromSource(source, entry.key ?? entry, entry, context, staleHook);
-				if (!resident || !loading?.then) return loading;
+				const resident = needsResidentLoad(entry, context);
+				// captured before yielding, as loadResidentRecord does
+				const checkActive = resident && hasSourceGet ? getReadTransactionGuard(readTxn) : undefined;
+				const loading = ensureLoadedFromSource(
+					source,
+					entry.key ?? entry,
+					entry,
+					context,
+					staleHook,
+					undefined,
+					resident
+				);
+				if (!resident || !hasSourceGet || !loading?.then) return loading;
 				return loading.then((loaded: Entry) => {
 					if (selectionStopped || includeExpired || !hasExpired(loaded)) return loaded;
+					checkActive?.();
+					if (readTxn?.isDone) return undefined;
 					const refreshing = ensureLoadedFromSource(
 						source,
 						loaded.key ?? entry.key,
 						loaded,
 						context,
-						staleResource(resourceClass, context, loaded, loaded.deref ? loaded.deref() : loaded.value)
+						staleResource(resourceClass, context, loaded, loaded.deref ? loaded.deref() : loaded.value),
+						undefined,
+						false
 					);
 					return refreshing?.then ? refreshing : loaded;
 				});
@@ -14937,12 +14951,21 @@ export function makeTable(options): TableResourceClass {
 		};
 		return read;
 	}
-	function ensureLoadedFromSource(source: TableResourceClass, id, entry, context, resource?, target?) {
+	// residentRoute pins the loader a caller already chose, so a clock tick between its check and this one cannot switch it
+	function ensureLoadedFromSource(
+		source: TableResourceClass,
+		id,
+		entry,
+		context,
+		resource?,
+		target?,
+		residentRoute?: boolean
+	) {
 		if (context?.onlyIfCached) {
 			if (!entry?.value || isHiddenExpiry(entry?.expiresAt)) throw new ServerError('Entry is not cached', 504);
 			return;
 		}
-		if (needsResidentLoad(entry, context))
+		if (residentRoute ?? needsResidentLoad(entry, context))
 			return sourceLoad(entry).then((loaded) => {
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
 				return loaded;

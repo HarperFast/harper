@@ -6,6 +6,7 @@ const { transaction } = require('#src/resources/transaction');
 const { INVALIDATED } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor.js');
+const { setTimeout: delay } = require('node:timers/promises');
 
 describe('a query loads each entry from its source at most once', function () {
 	this.timeout(20000);
@@ -245,6 +246,7 @@ describe('a query loads each entry from its source at most once', function () {
 		const residentLoads = new Map();
 		const sourceGets = new Map();
 		const count = (counts, id) => counts.set(id, (counts.get(id) ?? 0) + 1);
+		let answering;
 		before(function () {
 			Table = makeTable('ResidentExpired');
 			Table.dbisDB.putSync([Symbol.for('residency_by_id'), 123], ['resident-a']);
@@ -258,6 +260,7 @@ describe('a query loads each entry from its source at most once', function () {
 				{
 					async load(entry) {
 						count(residentLoads, entry.key);
+						await answering;
 						return {
 							key: entry.key,
 							value: { id: entry.key, name: 'resident', rank: entry.key === 'a' ? 2 : 1 },
@@ -300,6 +303,25 @@ describe('a query loads each entry from its source at most once', function () {
 				assert.deepStrictEqual(Object.fromEntries(sourceGets), { a: 1, b: 1 });
 			});
 		}
+
+		it('a query stopped while the resident node answers asks the origin nothing', async function () {
+			await seed();
+			let answer;
+			answering = new Promise((resolve) => (answer = resolve));
+			try {
+				const iterator = Table.search({})[Symbol.asyncIterator]();
+				const first = iterator.next();
+				await waitFor(() => residentLoads.size > 0);
+				await iterator.return();
+				answer();
+				await first.catch(() => {});
+				// asserting a non-event: give a follow-up fetch the time it would need to start
+				await delay(50);
+				assert.deepStrictEqual(Object.fromEntries(sourceGets), {});
+			} finally {
+				answering = undefined;
+			}
+		});
 
 		it('get does the same', async function () {
 			await seed();
