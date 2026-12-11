@@ -110,6 +110,7 @@ describe('availability with drainOnLoadFailure', () => {
 				'iso-recovers',
 				'iso-refused-live',
 				'iso-refused-twice',
+				'iso-refused-a',
 				'iso-replaced',
 			])
 				router().resetIsolatedApplicationForTests(name);
