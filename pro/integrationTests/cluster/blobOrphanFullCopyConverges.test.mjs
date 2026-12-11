@@ -7,9 +7,8 @@
 
 import { suite, test, before, after } from 'node:test';
 import { ok, equal, deepEqual } from 'node:assert/strict';
-import { existsSync, readdirSync, rmSync, mkdtempSync, writeFileSync, cpSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, mkdtempSync, writeFileSync, cpSync, statSync, truncateSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
@@ -40,12 +39,6 @@ const FIXTURE_PATH = join(
 
 const RECORD_COUNT = 20;
 const ORPHAN_COUNT = 3;
-// Also bounds B's copy-durability flush, so it matches copyFinalizeWedgeRecovery rather than racing a slow runner.
-const COPY_FINALIZE_TIMEOUT_MS = 5000;
-// A stalled finalization fires within the 4x progress ceiling plus one escalated (2x) threshold detected at
-// up to 2x — 8x in all — after COPY_COMPLETE (COPY_FINALIZE_DEADLINE_MULTIPLE, createCopyFinalizeWatchdog).
-// Escalating further takes a flush timeout, which re-runs the copy and fails the per-database count instead.
-const COPY_FINALIZE_FIRE_BOUND_MS = 8 * COPY_FINALIZE_TIMEOUT_MS;
 
 /** Walk the blob store under {dataRootDir}/blobs/{db}/. */
 function walkBlobFiles(dataRootDir, db) {
@@ -97,7 +90,7 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 			}),
 			startHarper(nodeB, {
 				config: sharedConfig(hostnameB),
-				env: { HARPER_NO_FLUSH_ON_EXIT: true, HARPER_TEST_COPY_FINALIZE_TIMEOUT_MS: String(COPY_FINALIZE_TIMEOUT_MS) },
+				env: { HARPER_NO_FLUSH_ON_EXIT: true },
 			}),
 		]);
 		ctx.nodeA = nodeA.harper;
@@ -143,9 +136,10 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 		);
 		const systemBlobs = walkBlobFiles(ctx.nodeA.dataRootDir, 'system');
 		equal(systemBlobs.length, 1, `Expected only the deployment payload blob under system, found ${systemBlobs.length}`);
-		for (const p of [...dataBlobs.slice(0, ORPHAN_COUNT), ...systemBlobs]) {
-			rmSync(p, { force: true });
-		}
+		// One orphan keeps its header but loses half its body: the truncated source blob the issue also names.
+		const [truncated, ...deleted] = dataBlobs.slice(0, ORPHAN_COUNT);
+		truncateSync(truncated, Math.floor(statSync(truncated).size / 2));
+		for (const p of [...deleted, ...systemBlobs]) rmSync(p, { force: true });
 	});
 
 	after(async () => {
@@ -185,32 +179,31 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 			}
 		);
 
-		// Wait out the watchdog on an idle link: a live write's commit can push a stalled finalization through,
-		// and the restarting deploy below would clear one.
+		// Finalization must happen on an idle link: a live write's commit can push a stalled one through, and the
+		// restarting deploy below would clear it.
 		const copyLog = async () => {
 			const lines = (await readLog(nodeB)).split('\n');
-			const completes = (database) =>
-				lines.filter((line) => line.includes(`bulk copy complete from ${nodeA.hostname} (db: "${database}")`)).length;
+			const count = (event, database) =>
+				lines.filter((line) => line.includes(`bulk copy ${event} from ${nodeA.hostname} (db: "${database}")`)).length;
 			return {
-				system: completes('system'),
-				data: completes('data'),
+				completes: { system: count('complete', 'system'), data: count('complete', 'data') },
+				finalized: { system: count('finalized', 'system'), data: count('finalized', 'data') },
 				watchdogFires: lines.filter((line) => line.includes('Copy-finalization watchdog')),
 				lines,
 			};
 		};
 		await waitForCondition(
 			async () => {
-				const { system, data } = await copyLog();
-				return system >= 1 && data >= 1;
+				const { finalized } = await copyLog();
+				return finalized.system >= 1 && finalized.data >= 1;
 			},
-			{ timeoutMs: 30_000, description: 'B to receive COPY_COMPLETE for the system and data databases' }
+			{ timeoutMs: 60_000, description: 'B to leave copy mode for the system and data databases' }
 		);
-		await delay(COPY_FINALIZE_FIRE_BOUND_MS + 2000);
-		const { system, data, watchdogFires, lines } = await copyLog();
-		equal(watchdogFires.length, 0, `B's copy did not finalize:\n${watchdogFires.join('\n')}`);
-		deepEqual({ system, data }, { system: 1, data: 1 }, 'B re-ran a copy after COPY_COMPLETE');
+		const { completes, finalized, watchdogFires, lines } = await copyLog();
+		equal(watchdogFires.length, 0, `B's copy did not finalize cleanly:\n${watchdogFires.join('\n')}`);
+		deepEqual(completes, { system: 1, data: 1 }, 'B re-ran a copy after COPY_COMPLETE');
+		deepEqual(finalized, { system: 1, data: 1 }, 'B finalized a copy more than once');
 
-		// A reconnect can log the same skip twice, so count distinct records.
 		const skippedRecords = new Set();
 		for (const line of lines) {
 			const match = / for record (\S+) is unrecoverable at source /.exec(line);
@@ -220,8 +213,9 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 			skippedRecords.has(ctx.aDeploymentId),
 			`B never skipped A's orphaned deployment payload (${ctx.aDeploymentId}); skipped: ${[...skippedRecords]}`
 		);
-		ok(
-			skippedRecords.size >= ORPHAN_COUNT + 1,
+		equal(
+			skippedRecords.size,
+			ORPHAN_COUNT + 1,
 			`expected B to skip ${ORPHAN_COUNT} orphaned data records plus the payload, skipped: ${[...skippedRecords]}`
 		);
 
