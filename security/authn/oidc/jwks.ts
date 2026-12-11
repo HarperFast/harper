@@ -64,10 +64,31 @@ const FAILED_REFRESH_BACKOFF_MS = 30_000;
 let cacheGeneration = 0;
 
 /**
- * Key-set URLs configured explicitly for an issuer (an `authentication.providers` entry's `jwksUri`), used instead
- * of discovery. Not cleared by `clearJwksCache`: they are configuration, not cached state.
+ * Where an issuer's keys come from: discovery from the issuer, or an identity provider's own `jwksUri`. An
+ * explicit URL is its own cache entry, so one provider's `jwksUri` never changes the keys another verifier of the
+ * same issuer (trusted publishing, or another provider) is served.
  */
-const explicitJwksUris = new Map<string, string>();
+export interface KeySource {
+	issuer: string;
+	jwksUri?: string;
+}
+
+const EXPLICIT_SOURCE_PREFIX = 'jwks:';
+
+/** The cache key for a key source: the normalized issuer for discovery, otherwise the explicit URL. */
+function sourceKey(source: string | KeySource): string {
+	if (typeof source === 'string' || source.jwksUri == null) {
+		return normalizeIssuer(typeof source === 'string' ? source : source.issuer);
+	}
+	let url: URL;
+	try {
+		url = new URL(source.jwksUri);
+	} catch {
+		throw new ClientError(`jwksUri is not a valid URL: ${source.jwksUri}`);
+	}
+	if (url.protocol !== 'https:') throw new ClientError('jwksUri must be an https URL');
+	return EXPLICIT_SOURCE_PREFIX + url.href;
+}
 
 /** Drops all cached key sets. Exported for tests and for an operator forcing a re-read. */
 export function clearJwksCache(): void {
@@ -76,30 +97,6 @@ export function clearJwksCache(): void {
 	inFlightLoads.clear();
 	unknownKidRefetchAt.clear();
 	failedRefreshAt.clear();
-}
-
-/**
- * Fetches an issuer's keys from `jwksUri` instead of discovering it; `undefined` restores discovery. A changed URL
- * drops the issuer's cached keys, so keys fetched from the old one are not served under the new configuration.
- */
-export function setJwksUri(issuer: string, jwksUri: string | undefined): void {
-	const normalizedIssuer = normalizeIssuer(issuer);
-	if (jwksUri !== undefined) {
-		let url: URL;
-		try {
-			url = new URL(jwksUri);
-		} catch {
-			throw new ClientError(`jwksUri is not a valid URL: ${jwksUri}`);
-		}
-		if (url.protocol !== 'https:') throw new ClientError('jwksUri must be an https URL');
-	}
-	if (explicitJwksUris.get(normalizedIssuer) === jwksUri) return;
-	if (jwksUri === undefined) explicitJwksUris.delete(normalizedIssuer);
-	else explicitJwksUris.set(normalizedIssuer, jwksUri);
-	cacheGeneration++;
-	issuerKeyCache.delete(normalizedIssuer);
-	inFlightLoads.delete(normalizedIssuer);
-	failedRefreshAt.delete(normalizedIssuer);
 }
 
 /**
@@ -205,7 +202,9 @@ function toSigningKey(jwk: any): KeyObject | undefined {
 async function fetchIssuerKeys(issuer: string): Promise<IssuerKeys> {
 	// Sampled before the first await, so any clear during the fetch is detectable at the end.
 	const generation = cacheGeneration;
-	const jwksUri = explicitJwksUris.get(issuer) ?? (await discoverJwksUri(issuer));
+	const jwksUri = issuer.startsWith(EXPLICIT_SOURCE_PREFIX)
+		? issuer.slice(EXPLICIT_SOURCE_PREFIX.length)
+		: await discoverJwksUri(issuer);
 	const jwks = await fetchJson(jwksUri);
 	if (!Array.isArray(jwks?.keys)) throw new ServerError(`JWKS at ${jwksUri} has no keys array`);
 
@@ -229,7 +228,10 @@ function loadIssuerKeys(issuer: string): Promise<IssuerKeys> {
 	const existing = inFlightLoads.get(issuer);
 	if (existing) return existing;
 
-	const load = fetchIssuerKeys(issuer).finally(() => inFlightLoads.delete(issuer));
+	const load = fetchIssuerKeys(issuer).finally(() => {
+		// a clear can have replaced this load with another, which is not this one's to drop
+		if (inFlightLoads.get(issuer) === load) inFlightLoads.delete(issuer);
+	});
 	inFlightLoads.set(issuer, load);
 	return load;
 }
@@ -240,9 +242,13 @@ function loadIssuerKeys(issuer: string): Promise<IssuerKeys> {
  * refetch is rate limited. A set past its TTL but inside the stale grace is still served, and a background
  * refresh starts unless one is in flight or a recent one failed, so a request never waits on a routine refresh.
  */
-export function peekSigningKey(issuer: string, kid: unknown, now: number = Date.now()): KeyObject | undefined {
+export function peekSigningKey(
+	source: string | KeySource,
+	kid: unknown,
+	now: number = Date.now()
+): KeyObject | undefined {
 	if (typeof kid !== 'string' || kid === '') return undefined;
-	const normalizedIssuer = normalizeIssuer(issuer);
+	const normalizedIssuer = sourceKey(source);
 	const cached = issuerKeyCache.get(normalizedIssuer);
 	if (!cached) return undefined;
 	const age = now - cached.fetchedAt;
@@ -253,11 +259,14 @@ export function peekSigningKey(issuer: string, kid: unknown, now: number = Date.
 }
 
 /**
- * Loads an issuer's keys ahead of the first token (at startup, or when a provider is configured), so that token
- * is verified from the cache. A failure is logged and recorded like a failed refresh; it never throws.
+ * Loads a source's keys ahead of the first token, so that token is verified from the cache; nothing while the cached
+ * set is fresh. A failure is logged and recorded like a failed refresh; it never throws.
  */
-export function prefetchSigningKeys(issuer: string): Promise<void> {
-	return refreshInBackground(normalizeIssuer(issuer), Date.now());
+export function prefetchSigningKeys(source: string | KeySource, now: number = Date.now()): Promise<void> {
+	const key = sourceKey(source);
+	const cached = issuerKeyCache.get(key);
+	if (cached && now - cached.fetchedAt < JWKS_CACHE_TTL_MS) return Promise.resolve();
+	return refreshInBackground(key, now);
 }
 
 function refreshInBackground(normalizedIssuer: string, now: number): Promise<void> {
@@ -284,9 +293,13 @@ function noop() {}
  * new fake timers. Mirrors the `clockTimestamp` seam verifyIdentityToken already takes, rather than
  * inventing a second convention. Callers in production pass nothing.
  */
-export async function getSigningKey(issuer: string, kid: unknown, now: number = Date.now()): Promise<KeyObject> {
+export async function getSigningKey(
+	issuer: string | KeySource,
+	kid: unknown,
+	now: number = Date.now()
+): Promise<KeyObject> {
 	if (typeof kid !== 'string' || kid === '') throw new ClientError('Token has no key id', 401);
-	const normalizedIssuer = normalizeIssuer(issuer);
+	const normalizedIssuer = sourceKey(issuer);
 	const cached = issuerKeyCache.get(normalizedIssuer);
 
 	if (cached && now - cached.fetchedAt < JWKS_CACHE_TTL_MS) {

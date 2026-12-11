@@ -1,5 +1,5 @@
 /**
- * `@rowAccess` (#5166): per-row read and write rules for identity-provider principals, written as conditions in the
+ * `@rowAccess`: per-row read and write rules for identity-provider principals, written as conditions in the
  * REST query grammar with `$user.id` and `$user.claims.<name>` standing for the principal's values.
  *
  * A table's rules are parsed and validated once, when the table is declared (`compileRowAccess`), into templates.
@@ -179,7 +179,7 @@ export function compileRowAccess(
 	return compiled;
 }
 
-/** Whether `user` is bound by row rules: identity-provider principals only (#5166). */
+/** Whether `user` is bound by row rules: identity-provider principals only. */
 export function isRowScopedUser(user: any): boolean {
 	return user?._identityProvider === true;
 }
@@ -187,7 +187,9 @@ export function isRowScopedUser(user: any): boolean {
 const MISSING = Symbol('missing');
 
 function resolveRef(ref: UserRef, user: any): unknown {
-	const value = ref.field === 'id' ? user?.id : user?.claims?.[ref.name];
+	const claims = user?.claims;
+	const value =
+		ref.field === 'id' ? user?.id : claims != null && Object.hasOwn(claims, ref.name) ? claims[ref.name] : undefined;
 	return value == null ? MISSING : value;
 }
 
@@ -242,8 +244,10 @@ function compareUserValue(userValue: unknown, comparator: string, literal: unkno
 				return false;
 		}
 	};
-	// an array-valued claim matches when any element does, as an array-valued attribute does in a query
-	return Array.isArray(userValue) ? userValue.some(matches) : matches(userValue);
+	if (!Array.isArray(userValue)) return matches(userValue);
+	// an array-valued claim matches when any element does, as an array-valued attribute does in a query; any other
+	// comparison against a list fails closed, since `some` would let `!=` match a list that holds the value
+	return (comparator === 'eq' || comparator === 'equals' || comparator === 'in') && userValue.some(matches);
 }
 
 function bindNode(node: RuleNode, user: any): BoundRowAccess {
@@ -254,6 +258,14 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 		return node.negated ? !result : result;
 	}
 	if (node.kind === 'attribute') {
+		// a missing member may drop out of a plain `in` list; anywhere else (a negated list, a range bound) it would
+		// widen or break the term, so the term fails closed
+		if (
+			'list' in node.value &&
+			(node.negated || node.comparator !== 'in') &&
+			node.value.list.some((each) => bindValue(each, user) === MISSING)
+		)
+			return false;
 		const bound = bindValue(node.value, user);
 		if (bound === MISSING) return false;
 		let comparator = node.comparator;

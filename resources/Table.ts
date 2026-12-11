@@ -654,6 +654,23 @@ export function ignoreAlreadyDropped(error: any): void {
 	throw error;
 }
 
+/**
+ * A source write hook that first runs a @rowAccess-scoped principal's write check on the record it is about to change.
+ * Source hooks run before the commit, so the commit-time check alone would refuse a write the source already took.
+ */
+function checkBeforeSource<Result>(
+	hook: (() => Result) | undefined,
+	rowWriteCheck: ((existing: any, next: any) => void) | undefined,
+	images: () => [existing: any, next: any]
+): (() => Result) | undefined {
+	if (!hook || !rowWriteCheck) return hook;
+	return () => {
+		const [existing, next] = images();
+		rowWriteCheck(existing, next);
+		return hook();
+	};
+}
+
 function isRecordOf(id: Id | undefined, target): boolean {
 	return (
 		id !== undefined &&
@@ -1585,6 +1602,7 @@ interface TableResourceClass {
 	_rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess;
 	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
 	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
+	_refuseScopedRelationships(select: any, context: any): void;
 	outputSchemas:
 		| {
 				[verb: string]: JsonSchemaFragment;
@@ -2465,7 +2483,8 @@ function subscriptionEventFilter(
 	state: SubscriberState,
 	rowFilter: Function | undefined,
 	eventFilter: Function | undefined,
-	subContext: any
+	subContext: any,
+	rowScoped = false
 ): (event: any) => boolean {
 	const evaluateFilter = (filter: Function, value: any, name: string): boolean => {
 		try {
@@ -2487,7 +2506,8 @@ function subscriptionEventFilter(
 		const hasAuthoritativeRow =
 			!state.rawEvents && (event.type === 'put' || event.type === 'invalidate') && event.value != null;
 		if (!rowFilter) return true;
-		if (!hasAuthoritativeRow) return Boolean(eventFilter);
+		// a @rowAccess scope admits only an event with a row to check, whatever an application filter accepts
+		if (!hasAuthoritativeRow) return !rowScoped && Boolean(eventFilter);
 		return evaluateFilter(rowFilter, event.value, 'rowFilter');
 	};
 }
@@ -3290,8 +3310,8 @@ export function makeTable(options): TableResourceClass {
 			const permission = getTablePermissions(user, target);
 			if (permission?.isSuperUser) return;
 			if (!permission?.read) return { database: databaseName, table: tableName };
-			// reached through a relationship: a related table's @rowAccess scope is not applied to the traversal (#5166)
-			if (index > 0 && TableResource._rowScope({ user }, 'read') !== true)
+			// reached through a relationship: a related table's @rowAccess scope is not applied to the traversal
+			if (index > 0 && TableResource.rowAccess && TableResource._rowScope({ user }, 'read') !== true)
 				return { database: databaseName, table: tableName };
 			if (index >= path.length) return;
 			const name = path[index];
@@ -3392,6 +3412,7 @@ export function makeTable(options): TableResourceClass {
 		static _authorizeRelatedSelection(property: any, user: User, checkPermission: any, context: Context): any {
 			const relatedTable = propertyResolvers[property?.name || property]?.definition?.tableClass;
 			if (!relatedTable) return property;
+			if (relatedTable.rowAccess && relatedTable._rowScope({ user }, 'read') !== true) throw new AccessViolation(user);
 			if (!property.name) property = { name: property };
 			// a REST property set (`related{a,b}`) is an Array whose entries are the sub-selection
 			if (Array.isArray(property) && (property as any).select == null) (property as any).select = [...property];
@@ -3485,7 +3506,7 @@ export function makeTable(options): TableResourceClass {
 		static hidden = hidden;
 		// default `Cache-Control` for anonymous REST reads (from `@table(cacheControl: "...")`), see REST.ts
 		static cacheControl = cacheControl;
-		/** `@rowAccess` rules (#5166), compiled; see resources/rowAccess.ts. Set by `setRowAccess` on every declaration. */
+		/** `@rowAccess` rules, compiled; see resources/rowAccess.ts. Set by `setRowAccess` on every declaration. */
 		static rowAccess: CompiledRowAccess | undefined;
 		static setRowAccess(definition: RowAccessDefinition | null | undefined) {
 			// validated against this declaration's attributes; a bad rule throws and leaves the previous rules in place
@@ -3493,6 +3514,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
 		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
+			if (!this.rowAccess) return true;
 			return bindRowAccess(this.rowAccess, kind, context?.user);
 		}
 		/** The row scope as a record predicate, values coerced as a query's are; undefined when unscoped. */
@@ -3508,6 +3530,19 @@ export function makeTable(options): TableResourceClass {
 		 * The `@rowAccess` write check for `context`'s principal, undefined when unscoped: the row a write replaces and
 		 * the row it leaves must both match the write rule. Run inside the commit, on the record the commit is based on.
 		 */
+		/**
+		 * Refuses a `select` that reaches, through a relationship at any depth, a table whose @rowAccess scopes
+		 * `context`'s principal: related records are read from the store directly, past that table's scope.
+		 */
+		static _refuseScopedRelationships(select: any, context: any): void {
+			if (!hasRelationships || !isRowScopedUser(context?.user) || select == null) return;
+			for (const attribute of Array.isArray(select) ? select : [select]) {
+				const relatedTable = propertyResolvers?.[attribute?.name ?? attribute]?.definition?.tableClass;
+				if (!relatedTable) continue;
+				if (relatedTable._rowScope(context, 'read') !== true) throw new AccessViolation(context.user);
+				if (typeof attribute === 'object') relatedTable._refuseScopedRelationships(attribute.select, context);
+			}
+		}
 		static _rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined {
 			const matches = this._rowPredicate(context, 'write');
 			if (!matches) return undefined;
@@ -5426,8 +5461,8 @@ export function makeTable(options): TableResourceClass {
 					recordCount: undefined,
 					estimatedRecordRange: undefined,
 				};
-				// the table's size is not the principal's to see when it reads only some rows (#5166)
-				if (TableResource._rowScope(this.getContext(), 'read') !== true) {
+				// the table's size is not the principal's to see when it reads only some rows
+				if (TableResource.rowAccess && TableResource._rowScope(this.getContext(), 'read') !== true) {
 					description.auditSize = undefined;
 					return description;
 				}
@@ -5492,13 +5527,20 @@ export function makeTable(options): TableResourceClass {
 							});
 						}),
 						(record) => {
-							if (record != null && TableResource._rowPredicate(context, 'read')?.(record) === false) return undefined;
+							if (
+								TableResource.rowAccess &&
+								record != null &&
+								TableResource._rowPredicate(context, 'read')?.(record) === false
+							)
+								return undefined;
 							const select = target?.select;
 							if (select && record != null) {
+								TableResource._refuseScopedRelationships(select, context);
 								const transform = transformForSelect(select, this.constructor);
 								return recordAppliedSelect(this.getContext(), select, false, transform(record));
 							}
 							if (target?.property) {
+								TableResource._refuseScopedRelationships(target.property, context);
 								return record?.[target.property];
 							}
 							return record;
@@ -5507,15 +5549,22 @@ export function makeTable(options): TableResourceClass {
 					target
 				);
 			}
-			// a row outside the principal's @rowAccess read scope reads as missing (#5166)
-			if (this.#record != null && TableResource._rowPredicate(this.getContext(), 'read')?.(this.#record) === false)
-				return promiseNormalize(undefined, target);
-			if (target?.property) return this.getProperty(target.property);
+			if (TableResource.rowAccess) {
+				const context = this.getContext();
+				// a row outside the principal's read scope reads as missing
+				if (this.#record != null && TableResource._rowPredicate(context, 'read')?.(this.#record) === false)
+					return promiseNormalize(undefined, target);
+			}
+			if (target?.property) {
+				TableResource._refuseScopedRelationships(target.property, this.getContext());
+				return this.getProperty(target.property);
+			}
 			if (!constructor.getReturnMutable) {
 				// if we are not explicitly using getReturnMutable, return the frozen record
 				const record = this.#record;
 				const select = target?.select;
 				if (select && record != null && constructor.loadAsInstance !== true) {
+					TableResource._refuseScopedRelationships(select, this.getContext());
 					const transform = transformForSelect(select, this.constructor);
 					return promiseNormalize(recordAppliedSelect(this.getContext(), select, false, transform(record)), target);
 				}
@@ -7289,7 +7338,7 @@ export function makeTable(options): TableResourceClass {
 			const replaying = transaction.isReplay === true;
 			assertDerivedIndexAdmission(options, transaction);
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
-			const rowWriteCheck = writtenHere ? TableResource._rowWriteCheck(context) : undefined;
+			const rowWriteCheck = writtenHere && TableResource.rowAccess ? TableResource._rowWriteCheck(context) : undefined;
 			const localShardingWrite = residencyPolicy && !replaying && !isReplicationApply(transaction);
 			const writerReplicaEligible = Boolean(
 				residencyPolicy && writtenHere && replicaExpirationMs && hasSecondaryIndices()
@@ -7495,7 +7544,10 @@ export function makeTable(options): TableResourceClass {
 						return false;
 					}
 				},
-				before: writeToSource(),
+				before: checkBeforeSource(writeToSource(), rowWriteCheck, () => [
+					write.entry?.value,
+					fullUpdate ? recordUpdate : updateAndFreeze(this, recordUpdate, !tracksInstance),
+				]),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -8560,9 +8612,9 @@ export function makeTable(options): TableResourceClass {
 					// A patch that merges onto no record may lack both fields (a retry is not re-logged); fill them identically on every node
 					if (!fullUpdate && existingRecord == null && recordToStore)
 						recordToStore = completeCreatedRecord(recordToStore, id, options?.version ?? txnTime);
-					this.#record = recordToStore;
 					// on the record this commit is based on, so a concurrent write cannot move a row past the rule
 					rowWriteCheck?.(existingRecord, recordToStore);
+					this.#record = recordToStore;
 					if (recordToStore && recordToStore.getRecord)
 						throw new Error('Can not assign a record to a record, check for circular references');
 					// A patch onto an incomplete base must stay invalidated; any residency list still names
@@ -9091,7 +9143,7 @@ export function makeTable(options): TableResourceClass {
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const isCopyApply = isRocksDB && options?.isCopyApply === true;
 			const rowWriteCheck =
-				!options?.isNotification && !transaction.sourceApply && !transaction.isReplay
+				TableResource.rowAccess && !options?.isNotification && !transaction.sourceApply && !transaction.isReplay
 					? TableResource._rowWriteCheck(context)
 					: undefined;
 
@@ -9108,10 +9160,13 @@ export function makeTable(options): TableResourceClass {
 				nodeName: (context as any)?.nodeName,
 				recordVersion: options?.version,
 				lockHandle: undefined,
-				before:
+				before: checkBeforeSource(
 					(this.constructor as any).source?.delete && !(context as any)?.source
 						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
 						: undefined,
+					rowWriteCheck,
+					() => [write.entry?.value, null]
+				),
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
 					write.superseded = false; // reset per round, as in the update path
@@ -9495,9 +9550,9 @@ export function makeTable(options): TableResourceClass {
 				} else return conditions;
 			}
 			let operator: any = target.operator;
-			// @rowAccess (#5166): the principal's read scope is ANDed into the query, so the scan itself is scoped, and
+			// @rowAccess: the principal's read scope is ANDed into the query, so the scan itself is scoped, and
 			// checked again as a row filter, as an application rowFilter is, after cache or source materialization
-			const readScope = TableResource._rowScope(context, 'read');
+			const readScope = TableResource.rowAccess ? TableResource._rowScope(context, 'read') : true;
 			if (readScope !== true) {
 				if (operator === 'or' && conditions.length > 1) conditions = [{ operator: 'or', conditions }];
 				conditions.push(
@@ -9863,8 +9918,9 @@ export function makeTable(options): TableResourceClass {
 				throw new ClientError('Nested conditions must be an array');
 			const resolver = propertyResolvers[attribute.name];
 			const targetTable = resolver.definition.tableClass;
-			// the related records are read from the store directly, past the related table's @rowAccess scope (#5166)
-			if (targetTable._rowScope(context, 'read') !== true) throw new AccessViolation(context?.user);
+			// the related records are read from the store directly, past the related table's @rowAccess scope
+			if (targetTable.rowAccess && targetTable._rowScope(context, 'read') !== true)
+				throw new AccessViolation(context?.user);
 			const offset = attribute.offset ?? 0;
 			const limit = attribute.limit ?? Infinity;
 			if (
@@ -10719,10 +10775,8 @@ export function makeTable(options): TableResourceClass {
 			const scalarSelect = isScalarSelect(select);
 			const tupleSelect = isTupleSelect(select);
 			let relationshipSelections;
+			TableResource._refuseScopedRelationships(select, context);
 			for (const attribute of Array.isArray(select) ? select : select?.name !== undefined ? [select] : []) {
-				// related records are read from the store directly, past a related table's @rowAccess scope (#5166)
-				const relatedTable = propertyResolvers?.[attribute?.name ?? attribute]?.definition?.tableClass;
-				if (relatedTable && relatedTable._rowScope(context, 'read') !== true) throw new AccessViolation(context?.user);
 				if (propertyResolvers?.[attribute.name]?.definition?.tableClass && hasNestedQueryOptions(attribute)) {
 					(relationshipSelections ||= Object.create(null))[attribute.name] = this._prepareRelationshipSelection(
 						attribute,
@@ -11047,11 +11101,14 @@ export function makeTable(options): TableResourceClass {
 					? selectedNames(request.select)
 					: permissionSelect && permittedScalarAttributes(permissionSelect);
 			const thisId = requestTargetToId(request) ?? null; // treat undefined and null as the root
-			// @rowAccess (#5166): the principal's read scope filters every delivery, and keys the checkpoint scope so a
-			// position is only resumed under the same bound rules
-			const readScope = TableResource._rowScope(this.getContext(), 'read');
+			// the principal's @rowAccess read scope filters every delivery, and keys the checkpoint so a position is only
+			// resumed under the same bound rules; hashed, since a bound claim can be longer than a checkpoint may carry
+			const readScope = TableResource.rowAccess ? TableResource._rowScope(this.getContext(), 'read') : true;
 			const inReadScope = readScope === true ? undefined : TableResource._rowPredicate(this.getContext(), 'read');
-			const rowScopeKey = readScope === true ? undefined : `rowAccess:${JSON.stringify(readScope)}`;
+			const rowScopeKey =
+				readScope === true
+					? undefined
+					: `rowAccess:${createHash('sha256').update(JSON.stringify(readScope)).digest('base64url')}`;
 			const scope = () =>
 				checkpointScope({
 					database: databaseName,
@@ -11221,7 +11278,9 @@ export function makeTable(options): TableResourceClass {
 				throw new ClientError('eventFilter must be synchronous');
 			}
 			const allowsEvent = (state.allowsEvent =
-				rowFilter || eventFilter ? subscriptionEventFilter(state, rowFilter, eventFilter, subContext) : null);
+				rowFilter || eventFilter
+					? subscriptionEventFilter(state, rowFilter, eventFilter, subContext, Boolean(inReadScope))
+					: null);
 			const subscription = (state.subscription = addSubscription(
 				TableResource,
 				thisId,
@@ -11640,7 +11699,7 @@ export function makeTable(options): TableResourceClass {
 							);
 						}
 					} else if (!request.omitCurrent && !inReadScope) {
-						// Not for a @rowAccess-scoped principal (#5166), which reads the current rows with a scoped query and
+						// Not for a @rowAccess-scoped principal, which reads the current rows with a scoped query and
 						// subscribes from that point, or asks for history by startTime or previousCount.
 						// The latest record-time the cursor saw, tombstones included; only includeSuperseded
 						// subscribers without progress reporting gate on it (audit-log time domain).
@@ -12020,13 +12079,16 @@ export function makeTable(options): TableResourceClass {
 			const context = this.getContext();
 			const keyed = id !== null;
 			if (keyed) this.#assertLiveHandle(id, true);
-			// @rowAccess (#5166): a scoped principal publishes only to a record the write rule admits, or, when there is
+			// @rowAccess: a scoped principal publishes only to a record the write rule admits, or, when there is
 			// no record, a message the rule admits; never to the table's root topic
 			const rowWriteCheck =
-				!options?.isNotification && !transaction.sourceApply && !transaction.isReplay
+				TableResource.rowAccess && !options?.isNotification && !transaction.sourceApply && !transaction.isReplay
 					? TableResource._rowWriteCheck(context)
 					: undefined;
 			if (rowWriteCheck && !keyed) throw new AccessViolation((context as any)?.user);
+			// a message to a key with no record is checked as that key's row: its own primary key is the topic's
+			const publishedRow = (message: any, id: Id) =>
+				message != null && typeof message === 'object' ? { ...message, [primaryKey]: id } : { [primaryKey]: id };
 			const write: any = {
 				key: id,
 				store: primaryStore,
@@ -12047,10 +12109,13 @@ export function makeTable(options): TableResourceClass {
 						if (!transaction.isReplay) this.validate(message);
 					}
 				},
-				before:
+				before: checkBeforeSource(
 					(this.constructor as any).source?.publish && !(context as any)?.source
 						? (this.constructor as any).source.publish.bind((this.constructor as any).source, id, message, context)
 						: undefined,
+					rowWriteCheck,
+					() => [write.entry?.value, write.entry?.value == null ? publishedRow(message, id) : null]
+				),
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.skipped = false;
 					write.stagedEntry = undefined;
@@ -12077,7 +12142,7 @@ export function makeTable(options): TableResourceClass {
 					}
 					if (rowWriteCheck) {
 						const existing = existingEntry?.value;
-						rowWriteCheck(existing, existing == null ? message : null);
+						rowWriteCheck(existing, existing == null ? publishedRow(message, id) : null);
 					}
 					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
 					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;

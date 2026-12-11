@@ -676,7 +676,7 @@ function deepFreeze<T>(value: T): T {
 export type ProviderPrincipalFailure = 'missing-role' | 'privileged-role';
 
 /**
- * A principal for an identity-provider token (#5166): no hdb_user record behind it, and the stored role `roleId`.
+ * A principal for an identity-provider token: no hdb_user record behind it, and the stored role `roleId`.
  * Its provenance records no user record (so it is recordless, and a record created later under its name is another
  * principal's) and the role's version, so a change to the role re-resolves a cached principal. A provider can never
  * grant `super_user` or `cluster_user`: those roles are refused rather than mapped.

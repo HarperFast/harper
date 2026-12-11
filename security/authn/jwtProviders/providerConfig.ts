@@ -1,15 +1,16 @@
 /**
- * Shape and validation of a trusted JWT identity provider (#5166): an issuer whose signed tokens authenticate end
+ * Shape and validation of a trusted JWT identity provider: an issuer whose signed tokens authenticate end
  * users as recordless principals. Providers live only in the replicated system.hdb_identity_provider table, as OIDC
  * trust policies do; `add_identity_provider` and every read of a row go through `normalizeProvider`.
  */
 
+import { createHash } from 'node:crypto';
 import type { Algorithm } from 'jsonwebtoken';
 import { ClientError } from '../../../utility/errors/hdbError.ts';
 import { normalizeIssuer } from '../oidc/jwks.ts';
 
 /** Asymmetric only: `none` and HS* are never accepted, so a public key can never serve as an HMAC secret. */
-export const SUPPORTED_ALGORITHMS: readonly Algorithm[] = Object.freeze([
+const SUPPORTED_ALGORITHMS: readonly Algorithm[] = Object.freeze([
 	'RS256',
 	'RS384',
 	'RS512',
@@ -22,7 +23,7 @@ export const SUPPORTED_ALGORITHMS: readonly Algorithm[] = Object.freeze([
 ]);
 
 /** The name prefixes each principal's username, so it is restricted to characters that cannot forge the separator. */
-export const PROVIDER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const PROVIDER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 /** The local name a claim is copied to on `context.user.claims`, and how a `$user.claims.<name>` reference names it. */
 const CLAIM_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const DEFAULT_CLOCK_TOLERANCE_SECONDS = 60;
@@ -49,6 +50,8 @@ export interface IdentityProvider {
 	defaultRole?: string;
 	clockTolerance: number;
 	enabled: boolean;
+	/** Identifies this definition; a principal verified under another revision of it is no longer honored. */
+	revision: string;
 }
 
 function fail(name: string, message: string): never {
@@ -159,7 +162,7 @@ export function normalizeProvider(name: unknown, definition: unknown): IdentityP
 		fail(name, "'enabled' must be a boolean");
 	}
 
-	return {
+	const provider = {
 		name,
 		issuer,
 		audience,
@@ -173,6 +176,7 @@ export function normalizeProvider(name: unknown, definition: unknown): IdentityP
 		clockTolerance,
 		enabled: definition.enabled !== false,
 	};
+	return { ...provider, revision: createHash('sha256').update(JSON.stringify(provider)).digest('base64url') };
 }
 
 /** The Harper role ids a provider can assign, for checking that each exists. */

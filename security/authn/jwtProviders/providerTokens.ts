@@ -1,5 +1,5 @@
 /**
- * Verifies a token from a trusted identity provider (#5166) and builds its recordless principal.
+ * Verifies a token from a trusted identity provider and builds its recordless principal.
  *
  * The provider is picked by the token's unverified `iss` and `aud`, then `jwt.verify` checks both again against the
  * provider's own values. Keys come from the cache without waiting (`peekSigningKey`); only a key the cache lacks
@@ -23,13 +23,14 @@ const MAX_ID_LENGTH = 256;
 const MAX_CLAIM_JSON_LENGTH = 8192;
 
 /** Marks a principal built from a provider token, for the paths that must refuse or persist it differently. */
-export const PROVIDER_PRINCIPAL_FLAG = '_identityProvider';
+const PROVIDER_PRINCIPAL_FLAG = '_identityProvider';
 
 export interface ProviderPrincipal extends User {
 	id: string;
 	provider: string;
 	claims: Readonly<Record<string, unknown>>;
 	authExpiresAt: number;
+	providerRevision: string;
 	_identityProvider: true;
 }
 
@@ -54,7 +55,7 @@ function audiences(payload: any): string[] {
 }
 
 /** A provider-issued principal's username: namespaced so it can never be mistaken for an hdb_user's. */
-export function providerUsername(provider: string, id: string): string {
+function providerUsername(provider: string, id: string): string {
 	return `${provider}:${id}`;
 }
 
@@ -91,10 +92,10 @@ export function mappedRole(provider: IdentityProvider, payload: Record<string, u
 }
 
 /**
- * Builds the principal for a verified payload. Exported so an MQTT will can rebuild the same principal from the
+ * Builds the principal for a verified payload, or rebuilds a stored one (a session or MQTT will) from the
  * fields it persisted, with the role re-read.
  */
-export function buildProviderPrincipal(
+function buildProviderPrincipal(
 	provider: IdentityProvider,
 	id: string,
 	roleId: string,
@@ -106,6 +107,7 @@ export function buildProviderPrincipal(
 		provider: provider.name,
 		claims: deepFreeze(claims),
 		authExpiresAt,
+		providerRevision: provider.revision,
 		[PROVIDER_PRINCIPAL_FLAG]: true,
 	});
 	if (typeof user === 'string') {
@@ -144,7 +146,14 @@ export function storedProviderPrincipal(user: ProviderPrincipal) {
 		roleId: user.role?.id,
 		claims: { ...user.claims },
 		authExpiresAt: user.authExpiresAt,
+		providerRevision: user.providerRevision,
 	};
+}
+
+/** Whether `user`'s provider is still enabled with the definition `user` was verified under. */
+export function isCurrentProviderPrincipal(user: ProviderPrincipal): boolean {
+	const provider = getIdentityProvider(user.provider);
+	return provider?.enabled === true && provider.revision === user.providerRevision;
 }
 
 /**
@@ -154,7 +163,7 @@ export function storedProviderPrincipal(user: ProviderPrincipal) {
 export function principalFromStored(stored: any): ProviderPrincipal | undefined {
 	if (stored?._identityProvider !== true || typeof stored.roleId !== 'string' || typeof stored.id !== 'string') return;
 	const provider = getIdentityProvider(stored.provider);
-	if (!provider?.enabled) return undefined;
+	if (!provider?.enabled || provider.revision !== stored.providerRevision) return undefined;
 	return buildProviderPrincipal(provider, stored.id, stored.roleId, { ...stored.claims }, stored.authExpiresAt);
 }
 
@@ -166,7 +175,7 @@ export function principalFromStored(stored: any): ProviderPrincipal | undefined 
 export async function authenticateProviderToken(
 	token: string,
 	decodedPayload: any,
-	now: number = Date.now()
+	now?: number
 ): Promise<ProviderPrincipal | undefined> {
 	const rawIssuer = decodedPayload?.iss;
 	if (typeof rawIssuer !== 'string') return undefined;
@@ -180,8 +189,13 @@ export async function authenticateProviderToken(
 	if (!candidates) return undefined;
 
 	const tokenAudiences = audiences(decodedPayload);
-	const provider = candidates.find((candidate) => candidate.audience.some((value) => tokenAudiences.includes(value)));
-	if (!provider) reject(undefined, `no provider for ${issuer} accepts audience ${JSON.stringify(decodedPayload?.aud)}`);
+	const matching = candidates.filter((candidate) => candidate.audience.some((value) => tokenAudiences.includes(value)));
+	if (matching.length === 0) {
+		reject(undefined, `no provider for ${issuer} accepts audience ${JSON.stringify(decodedPayload?.aud)}`);
+	}
+	// fails closed, as disagreeing trust policies do: no provider's role mapping is picked by name order
+	if (matching.length > 1) reject(undefined, `providers ${matching.map(({ name }) => name).join(', ')} all accept it`);
+	const provider = matching[0];
 
 	const decoded = jwt.decode(token, { complete: true });
 	if (!decoded || typeof decoded.payload !== 'object') reject(provider.name, 'token is not a well-formed JWT');
@@ -189,10 +203,11 @@ export async function authenticateProviderToken(
 	// before any key lookup, so a forged header costs no outbound request
 	if (!provider.algorithms.includes(alg as any)) reject(provider.name, `algorithm ${alg} is not accepted`);
 
-	let key = peekSigningKey(issuer, kid, now);
+	const keySource = { issuer, jwksUri: provider.jwksUri };
+	let key = peekSigningKey(keySource, kid, now ?? Date.now());
 	if (!key) {
 		try {
-			key = await getSigningKey(issuer, kid, now);
+			key = await getSigningKey(keySource, kid, now ?? Date.now());
 		} catch (error) {
 			// an unknown or missing kid is the token's fault; an unreachable key set is ours, and stays a fault
 			if ((error as any)?.statusCode === HTTP_STATUS_CODES.UNAUTHORIZED)
@@ -208,7 +223,8 @@ export async function authenticateProviderToken(
 			issuer: [issuer, `${issuer}/`],
 			audience: provider.audience as [string, ...string[]],
 			clockTolerance: provider.clockTolerance,
-			clockTimestamp: Math.floor(now / 1000),
+			// read after any key wait: a token that expired during it is refused
+			clockTimestamp: Math.floor((now ?? Date.now()) / 1000),
 		}) as JwtPayload;
 	} catch (error) {
 		if ((error as Error).name === 'TokenExpiredError') {
@@ -235,7 +251,11 @@ export async function authenticateProviderToken(
 		if (value !== undefined) claims[localName] = value;
 	}
 
-	const user = buildProviderPrincipal(provider, id, roleId, claims, payload.exp);
+	// the provider can have been replaced while the key was fetched
+	const current = getIdentityProvider(provider.name);
+	if (!current?.enabled || current.revision !== provider.revision) reject(provider.name, 'provider changed');
+	// one expiry on every transport and in every cache: `exp` with the tolerance verification allowed it
+	const user = buildProviderPrincipal(provider, id, roleId, claims, payload.exp + provider.clockTolerance);
 	if (!user) reject(provider.name, `role '${roleId}' cannot be assigned`);
 	return user;
 }

@@ -934,6 +934,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		// setTimeout holds at most 2^31-1 ms; a later expiry re-arms when that fires
 		const remaining = Math.min(Math.max(expiresAt * 1000 - Date.now(), 0), 0x7fffffff);
 		authExpiryTimer = setTimeout(() => {
+			if (disconnected || closing || aborted) return;
 			if (expiresAt * 1000 > Date.now()) return armAuthExpiry(expiresAt);
 			// 0xA0, Maximum connect time: the client reconnects with a fresh token
 			closeConnection(Object.assign(new Error('Authentication expired'), { mqttReasonCode: 0xa0 }));
@@ -1120,16 +1121,22 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					const requestProblemInformation = packet.properties?.requestProblemInformation;
 					sendProblemInformation = requestProblemInformation !== false && requestProblemInformation !== 0;
 					maximumPacketSize = packet.properties?.maximumPacketSize;
-					// an identity provider's JWT is accepted as the password; the username is not read (#5166)
-					const providerPayload = packet.password ? decodeProviderToken(packet.password.toString()) : undefined;
+					// an identity provider's JWT is accepted as the password; the username is not read
+					const password = packet.password ? packet.password.toString() : undefined;
+					const providerPayload = password !== undefined ? decodeProviderToken(password) : undefined;
 					if (packet.username || providerPayload) {
 						try {
 							if (providerPayload) {
-								user = await authenticateProviderToken(packet.password.toString(), providerPayload);
+								user = await authenticateProviderToken(password, providerPayload);
 								userProvenance = undefined;
 							} else {
 								const admission: { provenance?: UserProvenance } = {};
-								user = await getTrackedUser(packet.username, packet.password.toString(), request, admission);
+								user = await getTrackedUser(
+									packet.username,
+									password ?? packet.password.toString(),
+									request,
+									admission
+								);
 								userProvenance = admission.provenance;
 							}
 							if (get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGSUCCESSFUL)) {
@@ -1167,7 +1174,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						recordActionBinary(false, 'connection', 'mqtt', 'connect');
 						return refuseWithConnack(CONNACK_REFUSALS.badCredentials, MQTT_REASON.AUTHENTICATION_REQUIRED);
 					}
-					if (isProviderPrincipal(user)) armAuthExpiry(user.authExpiresAt);
 					const refuseConnect = (error, fallback?) => {
 						mqttLog.error?.(error);
 						emitMqttEvent(mqttSettings, 'auth-failed', packet, socket, error);
@@ -1181,6 +1187,11 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					};
 					// refused while its credentials were being checked
 					if (admission === REFUSED) return;
+					if (isProviderPrincipal(user)) {
+						// closed while its token was verified: no timer that onClose would never clear
+						if (disconnected || closing || aborted) return;
+						armAuthExpiry(user.authExpiresAt);
+					}
 					try {
 						// TODO: Do we want to prefix the user name to the client id (to prevent collisions when poor ids are used) or is this sufficient?
 						try {

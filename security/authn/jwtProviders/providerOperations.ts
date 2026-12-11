@@ -1,5 +1,5 @@
-// Operations against system.hdb_identity_provider — the identity providers whose tokens authenticate end users
-// (#5166). A provider decides which tokens become principals and which role they get, so these are super_user only,
+// Operations against system.hdb_identity_provider — the identity providers whose tokens authenticate end users.
+// A provider decides which tokens become principals and which role they get, so these are super_user only,
 // enforced in-handler as well as through requiredPermissions (a role's `operations` allowlist could otherwise
 // delegate an SU-only operation; see utility/operation_authorization.ts).
 //
@@ -83,6 +83,24 @@ export async function addIdentityProvider(req: any) {
 	if (req.description != null && (typeof req.description !== 'string' || req.description.length > 1024)) {
 		throw new ClientError("'description' must be a string of at most 1024 characters");
 	}
+	if (provider.enabled) {
+		// a token both providers accept would get whichever role mapping happened to be picked
+		const table = providerTable();
+		for await (const row of table.search([])) {
+			if (row.id === name || row.enabled === false) continue;
+			let other: IdentityProvider;
+			try {
+				other = normalizeProvider(row.id, rowDefinition(row));
+			} catch {
+				continue;
+			}
+			if (other.issuer === provider.issuer && other.audience.some((value) => provider.audience.includes(value))) {
+				throw new ClientError(
+					`Identity provider '${row.id}' already accepts tokens from ${provider.issuer} for an audience '${name}' names`
+				);
+			}
+		}
+	}
 	await providerTable().put({
 		id: name,
 		issuer: provider.issuer,
@@ -110,11 +128,9 @@ export async function addIdentityProvider(req: any) {
 export async function listIdentityProviders(req: any) {
 	requireSuperUser(req);
 	const providers: any[] = [];
-	const seen = new Set<string>();
 	const table = (databases as any).system?.[PROVIDER_TABLE];
 	if (table) {
 		for await (const row of table.search([])) {
-			seen.add(row.id);
 			let provider: IdentityProvider | undefined;
 			let problem: string | undefined;
 			try {

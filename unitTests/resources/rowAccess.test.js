@@ -5,7 +5,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor');
 const { databases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
-const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { compileRowAccess, bindRowAccess } = require('#src/resources/rowAccess');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 
@@ -126,10 +126,32 @@ describe('@rowAccess (#5166)', () => {
 			const notMine = compileRowAccess({ read: 'ownerId!=$user.claims.blocked' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(notMine, 'read', principal('u1')), false);
 		});
+
+		it('matches a list claim only by equality or membership', () => {
+			const notBanned = compileRowAccess({ read: '$user.claims.roles!=banned' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: ['member', 'banned'] })), false);
+			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: ['member'] })), false);
+			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: 'member' })), true);
+		});
+
+		it('fails a range closed when a bound is missing', () => {
+			const upTo = compileRowAccess({ read: 'level=between=(1,$user.claims.max)' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(upTo, 'read', principal('u1')), false);
+			assert.deepStrictEqual(bindRowAccess(upTo, 'read', principal('u1', { max: 5 })), {
+				attribute: 'level',
+				comparator: 'between',
+				value: ['1', 5],
+			});
+		});
+
+		it('reads only claims the token itself carries', () => {
+			const tenant = compileRowAccess({ read: 'tenantId==$user.claims.tenant' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(tenant, 'read', principal('u1', Object.create({ tenant: 't1' }))), false);
+		});
 	});
 
 	describe('on a table', function () {
-		let Notes, Owners;
+		let Notes, Owners, Sourced;
 		const alice = principal('alice', { tenant: 't1' });
 		const bob = principal('bob', { tenant: 't2' });
 		const admin = { username: 'admin', role: { permission: { super_user: true } } };
@@ -148,6 +170,14 @@ describe('@rowAccess (#5166)', () => {
 					shared: Boolean @indexed
 					notes: String
 				}
+				type RowAccessSourced @table(database: "row_access_test") @rowAccess(
+					read: "ownerId==$user.id",
+					write: "ownerId==$user.id"
+				) {
+					id: ID @primaryKey
+					ownerId: String @indexed
+					notes: String
+				}
 				type RowAccessOwner @table(database: "row_access_test") {
 					id: ID @primaryKey
 					name: String
@@ -155,6 +185,7 @@ describe('@rowAccess (#5166)', () => {
 				}
 			`);
 			Owners = databases.row_access_test.RowAccessOwner;
+			Sourced = databases.row_access_test.RowAccessSourced;
 			await Owners.put('bob', { name: 'Bob' });
 			Notes = databases.row_access_test.RowAccessNote;
 			assert.ok(Notes.rowAccess, 'the directive reaches the table class');
@@ -253,6 +284,48 @@ describe('@rowAccess (#5166)', () => {
 			assert.strictEqual(rows[0].notes.length, 1);
 		});
 
+		it('refuses a point read through a relationship into a scoped table', async () => {
+			for (const target of [
+				{ id: 'bob', select: ['id', { name: 'notes', select: ['id'] }] },
+				{ id: 'bob', select: ['id', 'notes'] },
+			]) {
+				await assert.rejects(
+					async () => Owners.get(target, { user: bob }),
+					(error) => error.statusCode === 403
+				);
+			}
+			const owner = await Owners.get({ id: 'bob', select: ['id', 'notes'] }, { user: admin });
+			assert.strictEqual(owner.notes.length, 1);
+		});
+
+		it('refuses an out-of-scope write before the source sees it', async () => {
+			const calls = [];
+			Sourced.sourcedFrom({
+				get: () => undefined,
+				put: (id) => calls.push(['put', id]),
+				patch: (id) => calls.push(['patch', id]),
+				delete: (id) => calls.push(['delete', id]),
+				publish: (id) => calls.push(['publish', id]),
+			});
+			await Sourced.put('s1', { ownerId: 'alice', notes: 'alice' });
+			calls.length = 0;
+			for (const write of [
+				() => Sourced.put('s2', { ownerId: 'alice' }, { user: bob }),
+				() => Sourced.put('s1', { ownerId: 'bob' }, { user: bob }),
+				() => Sourced.patch('s1', { notes: 'bob was here' }, { user: bob }),
+				() => Sourced.delete('s1', { user: bob }),
+				() => Sourced.publish('s1', { hello: 'alice' }, { user: bob }),
+			]) {
+				await assert.rejects(
+					async () => write(),
+					(error) => error.statusCode === 403
+				);
+			}
+			assert.deepStrictEqual(calls, []);
+			await Sourced.put('s3', { ownerId: 'bob' }, { user: bob });
+			assert.deepStrictEqual(calls, [['put', 's3']]);
+		});
+
 		it('hides the table size from a scoped principal', async () => {
 			const description = await Notes.get(new RequestTarget(), { user: bob });
 			assert.strictEqual(description.name, 'RowAccessNote');
@@ -270,6 +343,19 @@ describe('@rowAccess (#5166)', () => {
 				(error) => error.statusCode === 403
 			);
 			await Notes.publish('b1', { hello: 'world' }, { user: bob });
+		});
+
+		it("checks a publish to a key with no record as that key's row", async () => {
+			Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'id==$user.id' });
+			try {
+				await assert.rejects(
+					async () => Notes.publish('alice', { id: 'bob' }, { user: bob }),
+					(error) => error.statusCode === 403
+				);
+				await Notes.publish('bob', { hello: 'world' }, { user: bob });
+			} finally {
+				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+			}
 		});
 
 		it('replays only the versions of a record in scope', async () => {
@@ -361,6 +447,28 @@ describe('@rowAccess (#5166)', () => {
 				await waitFor(() => events.some((event) => event.id === 'a4'), { message: 'no event for a4' });
 				const ids = events.filter((event) => event.type === 'put').map((event) => event.id);
 				assert.deepStrictEqual(ids, ['b3', 'a4']);
+			} finally {
+				subscription.end?.();
+			}
+		});
+
+		it('sends a scoped subscriber no event without a row, whatever its eventFilter admits', async () => {
+			const events = [];
+			const subscription = await Notes.subscribe(
+				{ isCollection: true, omitCurrent: true, eventFilter: () => true, listener: (event) => events.push(event) },
+				undefined,
+				{ user: bob }
+			);
+			try {
+				await Notes.put('a5', { ownerId: 'alice', shared: false, notes: 'gone soon' });
+				await Notes.delete('a5');
+				await Notes.publish('a1', { hello: 'alice' });
+				await Notes.put('b5', { ownerId: 'bob', shared: false, notes: 'last' });
+				await waitFor(() => events.some((event) => event.id === 'b5'), { message: 'no event for b5' });
+				assert.deepStrictEqual(
+					events.map((event) => [event.type, event.id]),
+					[['put', 'b5']]
+				);
 			} finally {
 				subscription.end?.();
 			}

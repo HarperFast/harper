@@ -1,5 +1,5 @@
 /**
- * The identity providers this thread trusts (#5166): the rows of the replicated system.hdb_identity_provider table,
+ * The identity providers this thread trusts: the rows of the replicated system.hdb_identity_provider table,
  * the single source of truth, as hdb_oidc_trust is for OIDC trust policies. Each thread keeps its own copy and its
  * own signing-key cache, and re-reads the table whenever a row changes, so a provider added from Studio or Fabric
  * applies on every node without a restart.
@@ -10,7 +10,7 @@ import { contextStorage } from '../../../resources/transaction.ts';
 import * as terms from '../../../utility/hdbTerms.ts';
 import { loggerWithTag } from '../../../utility/logging/logger.ts';
 import { normalizeProvider, type IdentityProvider } from './providerConfig.ts';
-import { prefetchSigningKeys, setJwksUri } from '../oidc/jwks.ts';
+import { prefetchSigningKeys } from '../oidc/jwks.ts';
 
 const logger = loggerWithTag('identity-provider');
 export const PROVIDER_TABLE = terms.SYSTEM_TABLE_NAMES.IDENTITY_PROVIDER_TABLE_NAME;
@@ -65,31 +65,24 @@ function parseRows(rows: Iterable<any>): Map<string, IdentityProvider> {
 	return providers;
 }
 
-/** Replaces the active set, and points each issuer's key cache at its provider's `jwksUri`. */
+/** Replaces the active set, and loads each enabled provider's keys that are not cached yet. */
 function rebuild(): void {
 	const merged = tableProviders;
 	const byIssuer = new Map<string, IdentityProvider[]>();
-	const jwksUris = new Map<string, string | undefined>();
 	for (const provider of [...merged.values()].sort((a, b) => a.name.localeCompare(b.name))) {
 		if (!provider.enabled) continue;
 		const list = byIssuer.get(provider.issuer);
 		if (list) list.push(provider);
 		else byIssuer.set(provider.issuer, [provider]);
-		if (!jwksUris.has(provider.issuer)) jwksUris.set(provider.issuer, provider.jwksUri);
-		else if (jwksUris.get(provider.issuer) !== provider.jwksUri) {
-			logger.warn?.(
-				`Identity provider '${provider.name}' names a different jwksUri for ${provider.issuer} than another provider of that issuer; using the first`
-			);
-		}
 	}
-	const previousIssuers = new Set(providersByIssuer.keys());
 	activeProviders = merged;
 	providersByIssuer = byIssuer;
-	for (const [issuer, jwksUri] of jwksUris) {
-		setJwksUri(issuer, jwksUri);
-		if (prefetchKeys) void prefetchSigningKeys(issuer);
+	if (prefetchKeys) {
+		for (const providers of byIssuer.values()) {
+			for (const provider of providers)
+				void prefetchSigningKeys({ issuer: provider.issuer, jwksUri: provider.jwksUri });
+		}
 	}
-	for (const issuer of previousIssuers) if (!byIssuer.has(issuer)) setJwksUri(issuer, undefined);
 }
 
 /**
@@ -156,7 +149,10 @@ function reconcile(): void {
 			if (!table) return [];
 			subscribe(current, table);
 			const rows: any[] = [];
-			for await (const row of table.search([])) rows.push(row);
+			for await (const row of table.search([])) {
+				if (watch !== current) break;
+				rows.push(row);
+			}
 			return rows;
 		})
 		.then(
@@ -184,12 +180,16 @@ function subscribe(current: TableWatch, table: any): void {
 	current.subscribedTable = table;
 	const subscription = (async () => table.subscribe({ omitCurrent: true, listener: () => reconcile() }))();
 	current.subscription = subscription;
+	// a retired watch or a replaced subscription is no longer this one's to retry
+	const isCurrent = () => watch === current && current.subscription === subscription;
 	const lost = () => {
 		if (current.subscription === subscription) current.subscribedTable = undefined;
 	};
 	subscription.then(
 		(opened: any) => {
+			if (!isCurrent()) return;
 			const closed = () => {
+				if (!isCurrent()) return;
 				lost();
 				setTimeout(reconcile, SUBSCRIPTION_RETRY_MS).unref();
 			};

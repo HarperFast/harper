@@ -8,8 +8,8 @@ const { waitFor } = require('../../../waitFor');
 const { databases } = require('#src/resources/databases');
 const { Headers } = require('#src/server/serverHelpers/Headers');
 const { runStartup } = require('#src/utility/lifecycle');
-const { setMainIsWorker } = require('#js/server/threads/manageThreads');
-const { clearJwksCache } = require('#src/security/authn/oidc/jwks');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { clearJwksCache, getSigningKey, prefetchSigningKeys } = require('#src/security/authn/oidc/jwks');
 const { normalizeProvider } = require('#src/security/authn/jwtProviders/providerConfig');
 const {
 	applyProviderRows,
@@ -22,6 +22,7 @@ const {
 	authenticateProviderToken,
 	isProviderPrincipal,
 	mappedRole,
+	storedProviderPrincipal,
 } = require('#src/security/authn/jwtProviders/providerTokens');
 const {
 	addIdentityProvider,
@@ -211,7 +212,7 @@ describe('identity providers (#5166)', function () {
 			assert.ok(Object.isFrozen(user.claims));
 			assert.strictEqual(user.role.id ?? user.role.role, APP_ROLE);
 			assert.strictEqual(user.role.permission.super_user, false);
-			assert.strictEqual(user.authExpiresAt, jwt.decode(token).exp);
+			assert.strictEqual(user.authExpiresAt, jwt.decode(token).exp + 60, 'usable until the clock tolerance passes');
 			assert.doesNotThrow(() => structuredClone(user), 'a principal must survive operation forwarding');
 		});
 
@@ -290,6 +291,98 @@ describe('identity providers (#5166)', function () {
 			assert.strictEqual(user.username, 'acme_admin:user-1');
 		});
 
+		it('refuses a token that two enabled providers both accept', async () => {
+			applyProviderRows(
+				[
+					{ id: 'acme', ...providerDefinition() },
+					{ id: 'acme_too', ...providerDefinition({ roles: { default: SUPPORT_ROLE } }) },
+				],
+				{ prefetch: false }
+			);
+			await rejection(sign());
+		});
+
+		it('keeps a token admitted inside the clock tolerance usable to the end of that tolerance', async () => {
+			const exp = Math.floor(Date.now() / 1000) - 10;
+			const user = await verify(sign({ exp }, { noExpiry: true }));
+			assert.strictEqual(user.authExpiresAt, exp + 60);
+		});
+
+		it("keeps an issuer's discovered keys apart from a provider's explicit key set", async () => {
+			const discovered = rsaKey('key-discovered');
+			const discoveredJwks = `${ISSUER}/discovered/jwks.json`;
+			globalThis.fetch = async (url) => {
+				fetched.push(String(url));
+				const body = String(url).endsWith('/.well-known/openid-configuration')
+					? { issuer: ISSUER, jwks_uri: discoveredJwks }
+					: { keys: [String(url) === discoveredJwks ? discovered.jwk : signing.jwk] };
+				return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+			};
+			assert.ok(await verify(sign()));
+			assert.ok(await getSigningKey(ISSUER, 'key-discovered'), 'discovery is not redirected by the provider');
+			await assert.rejects(getSigningKey(ISSUER, 'key-1'), (error) => error.statusCode === 401);
+			fetched.length = 0;
+			await prefetchSigningKeys({ issuer: ISSUER, jwksUri: JWKS_URI });
+			assert.deepStrictEqual(fetched, [], 'a fresh key set is not prefetched again');
+		});
+
+		it('replays an orphaned will as the provider principal, never by name, and drops it once the provider changes', async () => {
+			const { replayLastWill, getSession } = require('#src/server/DurableSubscriptionsSession');
+			const { server } = require('#src/server/Server');
+			const Resources = require('#src/resources/Resources');
+			const { table } = require('#src/resources/databases');
+			if (!Resources.resources) Resources.resetResources();
+			const Topic = table({
+				table: 'IdpWillTopic',
+				database: 'idp_will_test',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			Resources.resources.set('IdpWillTopic', Topic, { mqtt: true });
+			const publisherRole = 'idp_will_publisher';
+			await databases.system.hdb_role.put({
+				id: publisherRole,
+				role: publisherRole,
+				permission: {
+					super_user: false,
+					idp_will_test: {
+						tables: {
+							IdpWillTopic: { read: true, insert: true, update: true, delete: false, attribute_permissions: [] },
+						},
+					},
+				},
+			});
+			applyProviderRows([{ id: 'acme', ...providerDefinition({ roles: { default: publisherRole } }) }], {
+				prefetch: false,
+			});
+			const getUser = server.getUser;
+			server.getUser = () => {
+				throw new Error('a provider principal must not be resolved by name');
+			};
+			try {
+				const willRow = async (clientId, value) => {
+					const user = await verify(sign());
+					const will = { topic: `IdpWillTopic/${clientId}`, data: { value }, qos: 0, retain: true };
+					await getSession({ clientId, user, clean: true, will });
+					for await (const row of databases.system.hdb_session_will.search({})) if (row.id[0] === clientId) return row;
+				};
+				const live = await willRow('idp-will-live', 3);
+				assert.deepStrictEqual(live.user, storedProviderPrincipal(await verify(sign())));
+				await replayLastWill(live);
+				assert.strictEqual((await Topic.get('idp-will-live'))?.value, 3);
+
+				const stale = await willRow('idp-will-stale', 4);
+				applyProviderRows(
+					[{ id: 'acme', ...providerDefinition({ roles: { default: publisherRole }, clockTolerance: 30 }) }],
+					{ prefetch: false }
+				);
+				await replayLastWill(stale);
+				assert.strictEqual((await Topic.get('idp-will-stale'))?.value, undefined);
+			} finally {
+				server.getUser = getUser;
+				await databases.system.hdb_role.delete(publisherRole);
+			}
+		});
+
 		it('verifies from the cached key set without another fetch', async () => {
 			await verify(sign());
 			await verify(sign({ sub: 'user-2' }));
@@ -356,20 +449,22 @@ describe('identity providers (#5166)', function () {
 
 			it('treats a session past its token expiry as anonymous', async () => {
 				const sessionId = 'idp-expired-session';
-				await databases.system.hdb_session.put({
-					id: sessionId,
-					identityPrincipal: {
-						_identityProvider: true,
-						username: 'acme:user-1',
-						provider: 'acme',
-						id: 'user-1',
-						roleId: APP_ROLE,
-						claims: {},
-						authExpiresAt: Math.floor(Date.now() / 1000) - 1,
-					},
+				const stored = (authExpiresAt) => ({
+					_identityProvider: true,
+					username: 'acme:user-1',
+					provider: 'acme',
+					id: 'user-1',
+					roleId: APP_ROLE,
+					claims: {},
+					authExpiresAt,
+					providerRevision: getIdentityProvider('acme').revision,
 				});
-				const { user } = await authenticate(request({ cookie: `example.com-hdb-session=${sessionId}` }));
-				assert.strictEqual(user, undefined);
+				const cookie = `example_com-hdb-session=${sessionId}`;
+				const now = Math.floor(Date.now() / 1000);
+				await databases.system.hdb_session.put({ id: sessionId, identityPrincipal: stored(now + 600) });
+				assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user), 'the session is read');
+				await databases.system.hdb_session.put({ id: sessionId, identityPrincipal: stored(now - 1) });
+				assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
 				await databases.system.hdb_session.delete(sessionId);
 			});
 
@@ -394,6 +489,66 @@ describe('identity providers (#5166)', function () {
 				const { user } = await authenticate(request({ cookie }));
 				assert.strictEqual(user, undefined);
 				await databases.system.hdb_session.delete(sessionId);
+			});
+
+			it('stops reusing a cached principal once its provider changes or is disabled', async () => {
+				const authorization = `Bearer ${sign()}`;
+				const first = (await authenticate(request({ authorization }))).user;
+				assert.strictEqual(first.role.role, APP_ROLE);
+				applyProviderRows(
+					[{ id: 'acme', ...providerDefinition({ roles: { claim: 'groups', map: { member: SUPPORT_ROLE } } }) }],
+					{ prefetch: false }
+				);
+				assert.strictEqual((await authenticate(request({ authorization }))).user.role.role, SUPPORT_ROLE);
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ enabled: false }) }], { prefetch: false });
+				assert.strictEqual((await authenticate(request({ authorization }))).user, undefined);
+			});
+
+			it('ends a provider session once the provider changes', async () => {
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+				);
+				const cookie = sessionCookie(response);
+				assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user));
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 30 }) }], { prefetch: false });
+				assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
+				await databases.system.hdb_session.delete(cookie.slice(cookie.indexOf('=') + 1));
+			});
+
+			it('exchanges into a fresh session id, never the one the request arrived with', async () => {
+				const planted = 'idp-planted-session';
+				await databases.system.hdb_session.put({ id: planted });
+				const { response } = await authenticate(
+					request({
+						'authorization': `Bearer ${sign()}`,
+						'x-hdb-session': 'create',
+						'cookie': `example_com-hdb-session=${planted}`,
+					})
+				);
+				const cookie = sessionCookie(response);
+				assert.ok(cookie, 'the exchange sets a new session cookie');
+				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+				assert.notStrictEqual(sessionId, planted);
+				assert.strictEqual((await databases.system.hdb_session.get(planted))?.identityPrincipal, undefined);
+				assert.strictEqual((await databases.system.hdb_session.get(sessionId)).identityPrincipal.provider, 'acme');
+				await databases.system.hdb_session.delete(planted);
+				await databases.system.hdb_session.delete(sessionId);
+			});
+
+			it('refuses a provider token login on the operations server', async () => {
+				const req = request({});
+				req.isOperationsServer = true;
+				let refusal;
+				const response = await authentication(req, async (authenticated) => {
+					refusal = await authenticated.login(undefined, '', sign()).then(
+						() => undefined,
+						(error) => error
+					);
+					return { status: 200, headers: new Headers() };
+				});
+				assert.strictEqual(refusal?.statusCode, 401);
+				assert.strictEqual(req.user, undefined);
+				assert.strictEqual(sessionCookie(response), undefined);
 			});
 
 			it('never admits a provider token on the operations server', async () => {
@@ -423,7 +578,7 @@ describe('identity providers (#5166)', function () {
 				listener.mqtt = mqtt;
 			});
 
-			async function connect({ username, password }) {
+			async function connect({ username, password, awaitConnack = true }) {
 				const socket = { sends: [], handlers: {}, closes: 0, _socket: { remoteAddress: '127.0.0.1' } };
 				socket.close = () => socket.closes++;
 				socket.terminate = () => setImmediate(() => socket.handlers.close?.());
@@ -461,6 +616,7 @@ describe('identity providers (#5166)', function () {
 						{ protocolVersion: 5 }
 					)
 				);
+				if (!awaitConnack) return { socket, parse };
 				await waitFor(() => parse().find((packet) => packet.cmd === 'connack'), { message: 'no CONNACK' });
 				const session = [...listener.mqtt.sessions].find((registered) => !before.has(registered));
 				return { socket, parse, session, connack: parse().find((packet) => packet.cmd === 'connack') };
@@ -480,6 +636,7 @@ describe('identity providers (#5166)', function () {
 			});
 
 			it('ends the connection when the token expires', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 0 }) }], { prefetch: false });
 				// exp lands on a whole second, so the connection lives at most two
 				const client = await connect({ username: 'acme', password: sign({}, { expiresIn: 1 }) });
 				assert.strictEqual(client.connack.reasonCode, 0);
@@ -488,6 +645,31 @@ describe('identity providers (#5166)', function () {
 					message: 'no DISCONNECT at expiry',
 				});
 				assert.strictEqual(client.parse().find((packet) => packet.cmd === 'disconnect').reasonCode, 0xa0);
+			});
+
+			it('sends nothing to a connection that closed while its token was verified', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 0 }) }], { prefetch: false });
+				let releaseKeys;
+				let fetchStarted = false;
+				const keysReleased = new Promise((resolve) => (releaseKeys = resolve));
+				const answer = globalThis.fetch;
+				globalThis.fetch = async (url) => {
+					fetchStarted = true;
+					await keysReleased;
+					return answer(url);
+				};
+				const sessionsBefore = listener.mqtt.sessions.size;
+				const client = await connect({ username: 'acme', password: sign({}, { expiresIn: 1 }), awaitConnack: false });
+				await waitFor(() => fetchStarted, { message: 'the key fetch never started' });
+				client.socket.handlers.close();
+				releaseKeys();
+				// a non-event: past the token's exp, an expiry armed on the closed connection would have sent DISCONNECT
+				await new Promise((resolve) => setTimeout(resolve, 2500));
+				assert.deepStrictEqual(
+					client.parse().map((packet) => packet.cmd),
+					[]
+				);
+				assert.strictEqual(listener.mqtt.sessions.size, sessionsBefore);
 			});
 		});
 
@@ -538,6 +720,24 @@ describe('identity providers (#5166)', function () {
 				/not supported/
 			);
 			assert.ok(!(await databases.system.hdb_identity_provider.get('acme')));
+		});
+
+		it('refuses a provider that would accept the tokens another one already does', async () => {
+			await addIdentityProvider({ name: 'acme', hdb_user: superUser, ...providerDefinition() });
+			try {
+				await assert.rejects(
+					addIdentityProvider({ name: 'acme_too', hdb_user: superUser, ...providerDefinition() }),
+					/already accepts tokens/
+				);
+				await addIdentityProvider({
+					name: 'acme_too',
+					hdb_user: superUser,
+					...providerDefinition({ audience: 'another-app' }),
+				});
+				await addIdentityProvider({ name: 'acme_off', hdb_user: superUser, ...providerDefinition({ enabled: false }) });
+			} finally {
+				for (const name of ['acme', 'acme_too', 'acme_off']) await databases.system.hdb_identity_provider.delete(name);
+			}
 		});
 
 		it('adds, lists and drops a provider, which every thread follows from the table', async () => {

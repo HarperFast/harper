@@ -439,7 +439,7 @@ requiredPermissions.set(
 	trustPolicyOperations.dropOidcTrust.name,
 	new permission(true, [], terms.OPERATIONS_ENUM.DROP_OIDC_TRUST)
 );
-// Identity providers (#5166) decide which external tokens become principals and with which role, so they are SU-only
+// Identity providers decide which external tokens become principals and with which role, so they are SU-only
 // for the same reason, and their handlers also enforce super_user.
 requiredPermissions.set(
 	identityProviderOperations.addIdentityProvider.name,

@@ -38,7 +38,7 @@ Providers are rows in the `system.hdb_identity_provider` table, managed with thr
 | ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`             | yes      | 1-64 letters, numbers, `_` or `-`. Principals are named `<name>:<id>`. Adding a provider with an existing name replaces it.                                               |
 | `issuer`           | yes      | The token's `iss`. A trailing slash is ignored, so `https://acme.us.auth0.com` and `https://acme.us.auth0.com/` both match.                                               |
-| `audience`         | yes      | A string or a list of up to 16. The token's `aud` must contain one of them.                                                                                               |
+| `audience`         | yes      | A string or a list of up to 16. The token's `aud` must contain one of them. Two enabled providers for one issuer may not share an audience.                               |
 | `algorithms`       | yes      | The signing algorithms to accept: any of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`. Symmetric (`HS*`) and `none` are not supported. |
 | `jwksUri`          | no       | The provider's JSON Web Key Set URL (`https` only). Without it, Harper reads `jwks_uri` from `<issuer>/.well-known/openid-configuration`.                                 |
 | `principal.id`     | no       | The claim that becomes the principal's id (`context.user.id`). Default `sub`. A token without it is refused.                                                              |
@@ -46,7 +46,7 @@ Providers are rows in the `system.hdb_identity_provider` table, managed with thr
 | `roles.claim`      | no       | The claim that holds the provider's roles or groups (a string or a list).                                                                                                 |
 | `roles.map`        | no       | Provider values mapped to Harper role names. The first entry, in the order listed, whose value the token carries decides the role.                                        |
 | `roles.default`    | no       | The Harper role for a token that matches no `roles.map` entry. Without it, such a token is refused. A provider needs `roles.default` or `roles.map`.                      |
-| `clockTolerance`   | no       | Seconds of clock skew to allow on `exp` and `nbf`. Default 60, at most 300.                                                                                               |
+| `clockTolerance`   | no       | Seconds of clock skew to allow on `exp` and `nbf`, so a principal stays authenticated until `exp` plus this. Default 60, at most 300.                                     |
 | `enabled`          | no       | `false` keeps the row but stops accepting its tokens. Default `true`.                                                                                                     |
 | `description`      | no       | Free text, returned by `list_identity_providers`.                                                                                                                         |
 
@@ -84,7 +84,8 @@ A token that fails any check is treated as a failed login. On application endpoi
 There is no `hdb_user` record behind it, and none is created. The role decides what it may do, as for any user, with these limits:
 
 - It cannot use the operations API. The operations API does not accept provider tokens (`401`), and an operation reached any other way is refused with `403`, so a provider principal cannot create tokens, users or roles, or run SQL.
-- It stops being authenticated when the token expires. A session or MQTT connection opened with the token ends then too.
+- It stops being authenticated when the token expires, after the provider's `clockTolerance`. A session or MQTT connection opened with the token ends then too.
+- Changing, disabling or dropping its provider ends it: requests with the token are verified again under the new definition, and sessions and MQTT wills started under the old one are no longer honored.
 
 ## Browsers and sessions
 
@@ -96,7 +97,7 @@ Authorization: Bearer eyJhbGciOiJSUzI1NiIs...
 X-Hdb-Session: create
 ```
 
-The response sets the session cookie, and later requests with the cookie are authenticated as the same principal until the token's `exp`. Code running in Harper can do the same with `request.login(undefined, undefined, token)`. Sessions must be enabled ([`authentication.enableSessions`](./configuration.md#enablesessions), on by default).
+The response sets a new session cookie, and later requests with the cookie are authenticated as the same principal until the token expires. A cross-origin page needs `X-Hdb-Session` among the allowed CORS headers; it is in the default [`http.corsAccessControlAllowHeaders`](../http/configuration.md#httpcorsaccesscontrolallowheaders). Code running in Harper can do the same with `request.login(undefined, undefined, token)`. Sessions must be enabled ([`authentication.enableSessions`](./configuration.md#enablesessions), on by default).
 
 ## MQTT
 

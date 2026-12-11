@@ -288,7 +288,7 @@ export interface DefineTableOptions {
 	splitSegments?: boolean;
 	trackDeletes?: boolean;
 	randomAccessFields?: boolean;
-	/** `@rowAccess` parity (#5166): per-row rules for identity-provider principals, in the REST query grammar. */
+	/** `@rowAccess` parity: per-row rules for identity-provider principals, in the REST query grammar. */
 	rowAccess?: { read?: string | string[]; write?: string };
 }
 

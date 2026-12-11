@@ -276,7 +276,7 @@ export function isJobOperation(operation: string): boolean {
 }
 
 export function chooseOperation(json: OperationRequestBody, bypassAuth = false, forwarded = false) {
-	// An identity-provider principal (#5166) is an application end user: it reaches data through the Resource API,
+	// An identity-provider principal is an application end user: it reaches data through the Resource API,
 	// where @rowAccess binds it, and never through operations, whose search, SQL and admin paths do not.
 	if (!bypassAuth && isProviderPrincipal(json.hdb_user)) {
 		throw new ClientError(

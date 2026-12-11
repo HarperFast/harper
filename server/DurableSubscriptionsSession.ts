@@ -221,6 +221,13 @@ export async function replayLastWill(will: any, stopping?: () => boolean): Promi
 		if (!isWillFromExpiredScopedToken(message)) {
 			await publishStoredWill(message, data, message);
 		} else warn('Dropping will from an expired scoped token');
+	} else if (message.user?._identityProvider) {
+		// an identity-provider principal has no record to look up by name: rebuild it, or drop the will
+		const principal = isPastBearerExpiry(message.user) ? undefined : principalFromStored(message.user);
+		if (principal) {
+			message.user = principal;
+			await publishStoredWill(message, data, message);
+		} else warn('Dropping will from an expired or no longer trusted identity-provider principal');
 	} else if (isPastBearerExpiry(message.user)) {
 		warn('Dropping will from an expired bearer token');
 	} else if (isLocalPrincipal(message.user)) {
