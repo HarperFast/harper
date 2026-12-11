@@ -1219,9 +1219,13 @@ export function removeRestoredNodeFromFailoverEntry(
 			return false;
 		}
 		const request = { type: 'unsubscribe-from-node', database, url: failOverConnections.url, nodes: [node] };
-		// single-threaded instances have no worker assigned; unsubscribe directly on this thread
-		if (node.worker) node.worker.postMessage(request);
-		else unsubscribe(request);
+		try {
+			// single-threaded instances have no worker assigned; unsubscribe directly on this thread
+			if (node.worker) node.worker.postMessage(request);
+			else unsubscribe(request);
+		} catch (error) {
+			logger.warn('Error tearing down a restored node’s failover subscription', database, node.name, error);
+		}
 		return false;
 	});
 	if (filtered.length < failOverNodes.length) {
@@ -2107,10 +2111,14 @@ export async function startOnMainThread(options) {
 				}
 				if (!isProxiedReport(connection)) {
 					const { placed, kept } = passRelayedOnward(relayedProxiedSubscriptions(connection.database, connection.url), {
-						relayFor: () => failoverWorkerEntry,
+						// Never the origin's own entry: a proxy through itself is no relay, and keeping it lets the retry place it.
+						relayFor: ({ node }) =>
+							failoverWorkerEntry.nodes[0]?.name === node.name ? undefined : failoverWorkerEntry,
 						place: connectToNextWorker,
 						skip: (subscription) =>
-							nodes.some((n) => n.name === subscription.node.name) || relayedOriginExpired(subscription),
+							(failoverWorkerEntry.nodes[0]?.name !== subscription.node.name &&
+								nodes.some((n) => n.name === subscription.node.name)) ||
+							relayedOriginExpired(subscription),
 						retireWithoutRelay: false,
 						liveWorkers: replicationWorkers(),
 					});
@@ -2304,8 +2312,9 @@ export async function startOnMainThread(options) {
 		handOnward(relayGone, true);
 		handOnward(relayMayReturn, false);
 	}
-	function liveProxiedFor(report: { database?: string; url?: string; subscriptionUrl?: string }) {
-		if (!isProxiedReport(report)) return undefined;
+	function liveProxiedFor(report: { database?: string; url?: string; subscriptionUrl?: string; assignment?: number }) {
+		// A proxied report without an assignment passes the fence whatever the registry holds.
+		if (report.assignment === undefined || !isProxiedReport(report)) return undefined;
 		return proxiedSubscriptions.get(proxiedSubscriptionKey(report.database, report.url, report.subscriptionUrl));
 	}
 	// Proxied failover subscriptions are not entries, so the stale path never sees one stuck on a worker that
