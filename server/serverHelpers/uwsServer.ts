@@ -24,6 +24,7 @@ import { dirname, join } from 'node:path';
 import { UwsRequest, UwsRequestBody } from './Request.ts';
 import { Headers } from './Headers.ts';
 import { formatPeerAddress } from './peerAddress.ts';
+import { offeredProtocols, selectProtocol } from './webSocketProtocol.ts';
 import { when } from '../../utility/when.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import {
@@ -63,12 +64,17 @@ export interface UwsServerOptions {
 	 * Harper's existing websocket chain (auth + listeners) runs unchanged.
 	 */
 	wsHandler?: (ws: UwsWebSocket, upgrade: UwsUpgrade) => void;
+	/** The subprotocols handlers on this port registered; read at each handshake, so later registrations apply. */
+	wsProtocols?: ReadonlySet<string>;
 }
 
 export interface UwsUpgrade {
 	url: string;
 	headers: Record<string, string | string[]>;
 	ip: string;
+	/** The answered subprotocol, when a handler on the port registered it. */
+	protocol?: string;
+	answeredProtocol: string;
 	adapter?: UwsWebSocket;
 }
 
@@ -187,6 +193,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		handler,
 		wsHandler,
 		wsMaxPayload,
+		wsProtocols = new Set<string>(),
 		maxBodyBytes = 100 * 1024 * 1024,
 	} = options;
 	const app: UwsApp = uWS.App();
@@ -194,7 +201,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
 	// HTTP routes so uWS routes upgrade requests here; normal requests still fall through to app.get/any.
-	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes);
+	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes, wsProtocols);
 
 	const onRequest = (res: UwsResponse, req: UwsRequestRaw, hasBody: boolean, method: string) => {
 		// uWS HttpRequest is only valid synchronously inside this callback — copy everything now.
@@ -538,7 +545,8 @@ function isLastPeer(bytes: Uint8Array): boolean {
 function registerWsBehavior(
 	app: UwsApp,
 	wsHandler: (ws: UwsWebSocket, upgrade: UwsUpgrade) => void,
-	maxPayload: number
+	maxPayload: number,
+	protocols: ReadonlySet<string>
 ): void {
 	app.ws('/*', {
 		// uWS's option key — a plain `maxPayload` is silently ignored (default 16 KiB cap)
@@ -556,11 +564,19 @@ function registerWsBehavior(
 				else headers[k] = [existing, v];
 			});
 			const ip = readPeerAddress(res);
-			const upgradeData: UwsUpgrade = { url, headers, ip };
+			// uWS echoes whatever it is given, and a client fails a handshake that answers its whole offer
+			const answeredProtocol = selectProtocol(offeredProtocols(headers['sec-websocket-protocol']), protocols) ?? '';
+			const upgradeData: UwsUpgrade = {
+				url,
+				headers,
+				ip,
+				answeredProtocol,
+				protocol: protocols.has(answeredProtocol) ? answeredProtocol : undefined,
+			};
 			res.upgrade(
 				upgradeData,
 				req.getHeader('sec-websocket-key'),
-				req.getHeader('sec-websocket-protocol'),
+				answeredProtocol,
 				req.getHeader('sec-websocket-extensions'),
 				context
 			);
@@ -569,6 +585,7 @@ function registerWsBehavior(
 			const data = ws.getUserData() as UwsUpgrade;
 			const adapter = new UwsWebSocket(ws);
 			adapter._socket.remoteAddress = data.ip;
+			adapter.protocol = data.answeredProtocol;
 			data.adapter = adapter;
 			wsHandler(adapter, data);
 		},
@@ -578,6 +595,9 @@ function registerWsBehavior(
 		close: (ws: any, code: number, message: ArrayBuffer) => ws.getUserData().adapter?._closed(code, message),
 	});
 }
+
+// uWS WebSocket.send's result for a message it discarded (1 is sent, 0 is buffered)
+const UWS_SEND_DROPPED = 2;
 
 /**
  * A backpressure-aware stand-in for the `ws` library's underlying socket. Harper's WS consumers read
@@ -617,6 +637,7 @@ export class UwsWebSocket extends EventEmitter {
 	};
 	public _socket: UwsSocketShim;
 	public binaryType = 'nodebuffer';
+	public protocol = '';
 
 	constructor(raw: any) {
 		super();
@@ -634,14 +655,19 @@ export class UwsWebSocket extends EventEmitter {
 			cb?.(new Error('WebSocket is not open'));
 			return;
 		}
+		let failure: Error | undefined;
 		try {
 			const isBinary = typeof data !== 'string';
 			const payload = isBinary && !Buffer.isBuffer(data) && !(data instanceof Uint8Array) ? Buffer.from(data) : data;
-			this.#raw.send(payload, isBinary);
-			cb?.();
+			if (this.#raw.send(payload, isBinary) === UWS_SEND_DROPPED) {
+				// uWS drops a message once the peer's buffer is over maxBackpressure; carrying on would leave a gap in the stream
+				failure = new Error('WebSocket send buffer is full; the connection is closed');
+				this.close(1011, 'Send buffer full');
+			}
 		} catch (error) {
-			cb?.(error as Error);
+			failure = error as Error;
 		}
+		cb?.(failure);
 	}
 	close(code?: number, reason?: string): void {
 		if (!this.#open) return;

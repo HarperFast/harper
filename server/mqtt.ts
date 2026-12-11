@@ -144,7 +144,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 	if (webSocket)
 		(server as any).ws(
 			(ws, request, chainCompletion, next: any) => {
-				if (request.headers.get('sec-websocket-protocol') !== 'mqtt') {
+				// a host that calls the chain without a handshake sets no negotiated token
+				if ((request.webSocketProtocol ?? request.headers.get('sec-websocket-protocol')) !== 'mqtt') {
 					return next(ws, request, chainCompletion);
 				}
 				// the HTTP listener stays open through every shutdown drain, so a draining worker still receives these
@@ -218,7 +219,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					}
 				);
 			},
-			{ ...webSocket, after: 'authentication' }
+			{ ...webSocket, after: 'authentication', subProtocol: 'mqtt' }
 		); // if there is no port, we are piggy-backing off of default app http server
 	// standard TCP socket
 	if (port || securePort) {

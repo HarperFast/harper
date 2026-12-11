@@ -1,0 +1,116 @@
+/**
+ * WebSocket subprotocol selection and the unread-message limit, over a real Harper.
+ *
+ * The fixture lists `harper-test` under `rest.subProtocol`; MQTT registers `mqtt` on the same port. A handshake answers the
+ * first offered token registered there, and a REST resource reads it from its context. An accepted connection whose
+ * resource leaves more than 1,024 messages unread (a table's default connect reads none) is closed with 1009.
+ */
+import { suite, test, before, after } from 'node:test';
+import { deepStrictEqual, strictEqual } from 'node:assert';
+import { resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+import WebSocket from 'ws';
+import mqttPacket from 'mqtt-packet';
+
+import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
+// @ts-expect-error utils/client.mjs has no type declarations; runtime resolves fine
+import { createApiClient } from '../apiTests/utils/client.mjs';
+
+const FIXTURE_PATH = resolve(import.meta.dirname, 'websocket-subprotocol');
+const MESSAGE_TOO_BIG = 1009;
+
+suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => {
+	let wsBase = '';
+	let auth = '';
+	const sockets: WebSocket[] = [];
+
+	function open(path: string, offer: string[]): Promise<WebSocket & { received: Buffer[]; closed: Promise<number> }> {
+		const ws = new WebSocket(`${wsBase}${path}`, offer, {
+			headers: { 'Authorization': auth, 'Content-Type': 'application/json' },
+			rejectUnauthorized: false,
+		}) as WebSocket & { received: Buffer[]; closed: Promise<number> };
+		sockets.push(ws);
+		ws.received = [];
+		ws.on('message', (data: Buffer) => ws.received.push(data));
+		ws.closed = new Promise((resolveClosed) => ws.on('close', (code) => resolveClosed(code)));
+		return new Promise((resolveOpen, reject) => {
+			ws.once('open', () => resolveOpen(ws));
+			ws.once('error', reject);
+		});
+	}
+
+	async function until(condition: () => boolean, what: string, timeoutMs = 10_000) {
+		const deadline = Date.now() + timeoutMs;
+		while (!condition()) {
+			if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+			await sleep(20);
+		}
+	}
+
+	before(async () => {
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, { config: {}, env: {} });
+		const client = createApiClient(ctx.harper);
+		wsBase = client.restURL.replace(/^http/, 'ws');
+		auth = client.headers.Authorization as string;
+		const deadline = Date.now() + 30_000;
+		while (Date.now() < deadline) {
+			try {
+				if ((await client.reqRest('/Quiet/').timeout(3000)).status !== 404) break;
+			} catch {
+				/* not ready */
+			}
+			await sleep(250);
+		}
+	});
+
+	after(async () => {
+		for (const ws of sockets) ws.terminate();
+		await teardownHarper(ctx);
+	});
+
+	test('answers the registered token from a multi-token offer, and the resource reads it', async () => {
+		const ws = await open('/Protocol/', ['legacy', 'harper-test']);
+		strictEqual(ws.protocol, 'harper-test');
+		await until(() => ws.received.length > 0, 'the resource to report its protocol');
+		deepStrictEqual(JSON.parse(ws.received[0].toString()), { protocol: 'harper-test' });
+	});
+
+	test('answers the first offered token when none is registered', async () => {
+		const ws = await open('/Protocol/', ['other', 'another']);
+		strictEqual(ws.protocol, 'other');
+		await until(() => ws.received.length > 0, 'the resource to report its protocol');
+		deepStrictEqual(JSON.parse(ws.received[0].toString()), { protocol: null });
+	});
+
+	test('connects a client that offers mqtt after another token to MQTT', async () => {
+		const ws = await open('/mqtt', ['other', 'mqtt']);
+		strictEqual(ws.protocol, 'mqtt');
+		const { username, password } = ctx.harper.admin;
+		ws.send(
+			mqttPacket.generate({
+				cmd: 'connect',
+				protocolId: 'MQTT',
+				protocolVersion: 4,
+				clean: true,
+				clientId: `subprotocol-${process.pid}`,
+				keepalive: 30,
+				username,
+				password: Buffer.from(password),
+			})
+		);
+		await until(() => ws.received.length > 0, 'the CONNACK');
+		const parser = mqttPacket.parser({ protocolVersion: 4 });
+		const packets: any[] = [];
+		parser.on('packet', (packet) => packets.push(packet));
+		parser.parse(ws.received[0]);
+		strictEqual(packets[0]?.cmd, 'connack');
+		strictEqual(packets[0]?.returnCode, 0);
+	});
+
+	test('closes a connection whose resource leaves more than the limit unread', async () => {
+		const ws = await open('/Quiet/', []);
+		for (let i = 0; i <= 1100; i++) ws.send(JSON.stringify({ sequence: i }));
+		strictEqual(await ws.closed, MESSAGE_TOO_BIG);
+	});
+});

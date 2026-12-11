@@ -1033,5 +1033,90 @@ try {
 				pressureServer.close();
 			}
 		});
+
+		it('answers a multi-token offer with exactly one registered protocol, and exposes it', async function () {
+			const selected = [];
+			const protocolPort = await getFreeTcpPort();
+			const protocolServer = await createUwsServer({
+				host: '127.0.0.1',
+				port: protocolPort,
+				handler: () => ({ status: 200, body: 'http' }),
+				wsProtocols: new Set(['harper-v2']),
+				wsHandler: (ws, upgrade) => selected.push({ adapter: ws.protocol, upgrade: upgrade.protocol }),
+			});
+			const clients = [];
+			const connect = async (offer) => {
+				const client = new WebSocket(`ws://127.0.0.1:${protocolPort}/`, offer);
+				clients.push(client);
+				await once(client, 'open', { signal: AbortSignal.timeout(5000) });
+				return client;
+			};
+			try {
+				const matching = await connect(['legacy', 'harper-v2']);
+				assert.strictEqual(matching.protocol, 'harper-v2');
+				await waitFor(() => selected.length === 1);
+				assert.deepStrictEqual(selected[0], { adapter: 'harper-v2', upgrade: 'harper-v2' });
+
+				// no registered token offered: a single token is answered as before, and a list by its first token
+				const unmatched = await connect(['other']);
+				assert.strictEqual(unmatched.protocol, 'other');
+				await waitFor(() => selected.length === 2);
+				assert.deepStrictEqual(selected[1], { adapter: 'other', upgrade: undefined });
+				const unmatchedList = await connect(['x', 'y']);
+				assert.strictEqual(unmatchedList.protocol, 'x');
+				await waitFor(() => selected.length === 3);
+				assert.deepStrictEqual(selected[2], { adapter: 'x', upgrade: undefined });
+			} finally {
+				for (const client of clients) client.terminate();
+				protocolServer.close();
+			}
+		});
+
+		it('closes the connection rather than silently drop a send over the backpressure limit', async function () {
+			this.timeout(20000);
+			const connections = [];
+			const droppingPort = await getFreeTcpPort();
+			const droppingServer = await createUwsServer({
+				host: '127.0.0.1',
+				port: droppingPort,
+				handler: () => ({ status: 200, body: 'http' }),
+				wsHandler: (ws) => {
+					const state = { ws, failures: [], closed: false, sentAfterClose: 0 };
+					connections.push(state);
+					ws.once('close', () => (state.closed = true));
+					// a sender that ignores drain, as MQTT's does
+					ws.once('message', () => {
+						for (let id = 0; id < 16; id++) {
+							const message = Buffer.alloc(256 * 1024);
+							message.writeUInt32BE(id);
+							if (state.closed) state.sentAfterClose++;
+							ws.send(message, (error) => error && state.failures.push(error));
+						}
+					});
+				},
+			});
+			const client = new WebSocket(`ws://127.0.0.1:${droppingPort}/`);
+			try {
+				const received = [];
+				client.on('message', (message) => received.push(message.readUInt32BE()));
+				const closed = new Promise((resolve) => client.once('close', resolve));
+				await once(client, 'open', { signal: AbortSignal.timeout(5000) });
+				client.pause();
+				client.send('go');
+				await waitFor(() => connections[0]?.failures.length > 0, 5000);
+				assert.ok(connections[0].closed, 'the adapter reports the connection closed');
+				client.resume();
+				await closed;
+				assert.deepStrictEqual(
+					received,
+					Array.from({ length: received.length }, (_, id) => id),
+					'what arrived is an unbroken prefix of what was sent'
+				);
+				assert.ok(received.length < 16);
+			} finally {
+				client.terminate();
+				droppingServer.close();
+			}
+		});
 	}
 );
