@@ -60,7 +60,22 @@ jobs:
         with:
           persist-credentials: false
 
-      # node-gyp 13.1.0 needs Node ^22.22.2, ^24.15.0 or >=26; check-latest takes the newest 24.x.
+      # Docker Hub's token service sometimes times out; pull with retries so that does not fail a build.
+      - name: Pull the images
+        if: ${{ matrix.image }}
+        env:
+          IMAGES: >-
+            ${{ matrix.image }} ${{ env.BUILD == 'true' && matrix.other-nodes || '' }}
+            ${{ env.BUILD == 'true' && matrix.asan && 'node:24-bookworm' || '' }}
+        run: |
+          for image in $IMAGES; do
+            for attempt in 1 2 3 4 5; do
+              if docker pull --quiet "$image"; then break; fi
+              if [ "$attempt" = 5 ]; then exit 1; fi
+              sleep $((attempt * 20))
+            done
+          done
+
       # deps/ must be upstream plus deps/patches, so a fix edited only into deps/ fails here.
       - name: Check that deps reproduces from its recorded commit and patches
         if: ${{ env.BUILD == 'true' && matrix.check-deps }}
@@ -72,6 +87,7 @@ jobs:
             exit 1
           fi
 
+      # node-gyp 13.1.0 needs Node ^22.22.2, ^24.15.0 or >=26; check-latest takes the newest 24.x.
       - name: Setup Node.js 24
         if: ${{ !matrix.image }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

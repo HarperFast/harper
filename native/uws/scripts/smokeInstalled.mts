@@ -47,7 +47,8 @@ try {
 	if (mode === '--tarballs') {
 		for (const archive of readdirSync(source).filter((file) => file.endsWith('.tgz'))) {
 			const unpacked = mkdtempSync(join(app, 'unpack-'));
-			const tar = run('tar', ['-xzf', resolve(source, archive), '-C', unpacked, '--strip-components=1'], app);
+			// From the archive's own directory: GNU tar reads a drive letter in an archive path as a remote host.
+			const tar = run('tar', ['-xzf', archive, '-C', unpacked, '--strip-components=1'], resolve(source));
 			check(tar.status === 0, `tar -xzf ${archive} failed: ${tar.stderr}`);
 			const { name } = JSON.parse(readFileSync(join(unpacked, 'package.json'), 'utf8'));
 			mkdirSync(dirname(join(app, 'node_modules', name)), { recursive: true });
