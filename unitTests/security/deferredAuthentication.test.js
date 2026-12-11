@@ -218,7 +218,13 @@ describe('deferredAuthentication', () => {
 			deferCredentialRejection(first, credentialRejectionError('Login failed', 401), 'Basic');
 			const copied = { deferredCredentialRejection: first.deferredCredentialRejection };
 			const inherited = Object.create(first);
+			const lockedButWritable = Object.defineProperty({}, 'deferredCredentialRejection', {
+				value: first.deferredCredentialRejection,
+				configurable: false,
+				writable: true,
+			});
 
+			assert.strictEqual(getDeferredCredentialRejection(lockedButWritable), undefined);
 			for (const request of [copied, inherited]) {
 				assert.strictEqual(getDeferredCredentialRejection(request), undefined);
 				deferCredentialRejection(request, credentialRejectionError('invalid token', 401), 'Bearer');
@@ -240,6 +246,19 @@ describe('deferredAuthentication', () => {
 			assert.strictEqual(getDeferredCredentialRejection(request), undefined);
 			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
 			assert.strictEqual(getDeferredCredentialRejection(request).status, 401);
+		});
+
+		it('fails closed when the request cannot report its own slot', () => {
+			const request = new Proxy(
+				{},
+				{
+					getOwnPropertyDescriptor() {
+						throw new Error('descriptor trap');
+					},
+				}
+			);
+
+			assert.throws(() => getDeferredCredentialRejection(request), /descriptor trap/);
 		});
 
 		it('fails closed when the slot was locked before authentication', () => {
@@ -412,6 +431,20 @@ describe('deferredAuthentication', () => {
 
 			assert.strictEqual(getAuthenticationRejectedInPlace(copied), undefined);
 			assert.strictEqual(getAuthenticationRejectedInPlace(Object.create(first)), undefined);
+		});
+
+		it('never runs an accessor in the slot, and replaces it', () => {
+			const request = {};
+			Object.defineProperty(request, 'authenticationRejectedInPlace', {
+				get() {
+					throw new Error('accessor ran');
+				},
+				configurable: true,
+			});
+
+			assert.strictEqual(getAuthenticationRejectedInPlace(request), undefined);
+			markAuthenticationRejectedInPlace(request, 401, 'Login failed');
+			assert.deepStrictEqual(getAuthenticationRejectedInPlace(request), { status: 401, message: 'Login failed' });
 		});
 	});
 });

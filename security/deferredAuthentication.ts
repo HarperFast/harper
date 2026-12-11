@@ -38,10 +38,9 @@ export function deferCredentialRejection(request: any, error: { message?: string
 	record(request, 'deferredCredentialRejection', deferred);
 }
 
-// A decision on this request is a record this module created, held in a locked own data slot. Read through
-// the descriptor, so an accessor never runs, and a record inherited or assigned from another request is
-// not this request's: it is replaced, or, if its slot was locked, the write throws and authentication
-// fails closed.
+// A decision on this request is a record this module created, held in a locked own data slot, read through
+// the descriptor so an accessor never runs. An inherited or assigned record is replaced; a locked slot makes
+// the write throw, failing closed. A whole descriptor copied from another request is not detected.
 type RecordKey = 'deferredCredentialRejection' | 'authenticationRejectedInPlace';
 const harperRecords: Record<RecordKey, WeakSet<object>> = {
 	deferredCredentialRejection: new WeakSet(),
@@ -55,13 +54,9 @@ function record(request: any, key: RecordKey, value: object): void {
 
 function harperRecord<T extends object>(request: any, key: RecordKey): T | undefined {
 	if (request === null || (typeof request !== 'object' && typeof request !== 'function')) return undefined;
-	let descriptor: PropertyDescriptor | undefined;
-	try {
-		descriptor = Object.getOwnPropertyDescriptor(request, key);
-	} catch {
+	const descriptor = Object.getOwnPropertyDescriptor(request, key);
+	if (!descriptor || descriptor.configurable || descriptor.writable || !harperRecords[key].has(descriptor.value))
 		return undefined;
-	}
-	if (!descriptor || descriptor.configurable || !harperRecords[key].has(descriptor.value)) return undefined;
 	return descriptor.value;
 }
 
