@@ -718,6 +718,31 @@ describe('bucketResults', () => {
 		assert.deepEqual(folded, [{ id: [HOUR, 1], metric: 'm', count: 3, bucketRows: 1 }]);
 	});
 
+	it('weighs a raw row from a pre-bucket_ms peer as one row even when it carries bucketRows', async () => {
+		const rows = [
+			{ id: HOUR + 1000, metric: 'm', node: 'legacy', count: 1, total: 1, bucketRows: 100 },
+			{ id: HOUR + 1001, metric: 'm', node: 'legacy', count: 3, total: 0, bucketRows: 1 },
+		];
+
+		const [folded] = await collect(bucketResults(rows, HOUR, false));
+
+		assert.equal(folded.count, 2);
+		assert.equal(folded.ratio, 1 / 4);
+		assert.equal(folded.bucketRows, 2);
+	});
+
+	it('keeps a cumulative regime boundary when rows arrive newest first', async () => {
+		const rows = [
+			{ id: [HOUR + 2, 1], metric: 'm', value: 3 },
+			{ id: [HOUR + 1, 1], metric: 'm', cumulative: true, value: '2' },
+			{ id: [HOUR, 1], metric: 'm', value: 1 },
+		];
+
+		const folded = await collect(bucketResults(rows, HOUR, false));
+
+		assert.deepEqual(folded, [{ id: [HOUR, 1], metric: 'm', value: 3, bucketRows: 1 }]);
+	});
+
 	it('skips a malformed element instead of failing the stream', async () => {
 		const rows = [null, 'x', { id: HOUR, metric: 'm', node: 'peer', value: 1, bucketRows: Infinity }];
 
@@ -763,6 +788,14 @@ describe('getOp (bucket_ms, replicated)', () => {
 	afterEach(() => {
 		global.databases = originalDatabases;
 		global.server = originalServer;
+	});
+
+	it('forwards get_attributes ["*"] to peers unchanged', async () => {
+		await collect(
+			await getOp({ metric: 'm', bucket_ms: HOUR, replicated: true, get_attributes: ['*'], start_time: 1, end_time: 2 })
+		);
+
+		assert.deepEqual(forwarded[0].get_attributes, ['*']);
 	});
 
 	it('folds every peer response on the coordinator, whether or not the peer bucketed it', async () => {

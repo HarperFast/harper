@@ -91,7 +91,7 @@ export async function getOp(req: GetAnalyticsRequest): Promise<GetAnalyticsRespo
 	// attribute so callers can tell the nodes apart. An empty/absent `get_attributes`
 	// already selects everything (including `node`), so only an explicit list needs it.
 	let getAttributes = req.get_attributes;
-	if (peers && getAttributes?.length && !getAttributes.includes('node')) {
+	if (peers && getAttributes?.length && !isSelected(getAttributes, 'node')) {
 		getAttributes = [...getAttributes, 'node'];
 	}
 
@@ -203,6 +203,8 @@ function projectBucketedRow(row: Metric, getAttributes: string[] | undefined): M
 interface BucketAccumulator {
 	row: Metric;
 	latest: number;
+	// rows at or before this time belong to a cumulative regime the bucket has already left
+	boundary: number;
 	rows: number;
 	sums: Record<string, number>;
 	weights: Record<string, number>;
@@ -244,6 +246,7 @@ export async function* bucketResults(
 			accumulator = {
 				row: { id: stored ? [bucket, nodeKey] : bucket },
 				latest: -Infinity,
+				boundary: -Infinity,
 				rows: 0,
 				sums: Object.create(null),
 				weights: Object.create(null),
@@ -252,7 +255,8 @@ export async function* bucketResults(
 			};
 			open.set(key, accumulator);
 		}
-		foldIntoBucket(accumulator, input, time, stored);
+		// a peer row that sits on a bucket edge is a folded one; a pre-bucket_ms peer's raw rows are not
+		foldIntoBucket(accumulator, input, time, !stored && time === bucket);
 	}
 	for (const accumulator of open.values()) yield finishBucket(accumulator);
 }
@@ -262,14 +266,17 @@ function keyPart(value: unknown) {
 	return typeof value === 'bigint' ? { bigint: String(value) } : (value ?? null);
 }
 
-function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: number, stored: boolean) {
-	// only a peer's response can be a folded row; a stored row's `bucketRows` is a caller's measure
-	const weight = !stored && Number.isFinite(input.bucketRows) && input.bucketRows > 0 ? input.bucketRows : 1;
+function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: number, folded: boolean) {
+	if (time <= accumulator.boundary) return;
+	const weight = folded && Number.isFinite(input.bucketRows) && input.bucketRows > 0 ? input.bucketRows : 1;
 	const isLatest = time >= accumulator.latest;
 	if (isLatest) accumulator.latest = time;
 	const cumulative = input.cumulative === true;
 	const switched = cumulative !== (accumulator.row.cumulative === true);
-	if (switched && !isLatest && accumulator.rows > 0) return;
+	if (switched && !isLatest && accumulator.rows > 0) {
+		accumulator.boundary = Math.max(accumulator.boundary, time);
+		return;
+	}
 	if (switched && isLatest) {
 		accumulator.row = { id: accumulator.row.id };
 		accumulator.sums = Object.create(null);
@@ -291,7 +298,7 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 	if (observations > 0 && weight > 1 && Number.isFinite(input.ratio)) {
 		accumulator.total += input.ratio * observations;
 		accumulator.count += observations;
-	} else if (observations > 0 && weight === 1 && Number.isFinite(input.total)) {
+	} else if (observations > 0 && Number.isFinite(input.total)) {
 		accumulator.total += input.total * weight;
 		accumulator.count += observations;
 	}
