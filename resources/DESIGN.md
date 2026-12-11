@@ -290,7 +290,7 @@ Branched applications declare via `scopedTableFactory`; branch classes keep the 
 
 ## Ordering an in-memory result set reads each record at most twice
 
-`transformToOrderedSelect` resolves sort keys once per row; the comparator never reads the store (#2675). A content sort reloads a stub (`prepareForSort`), so sorted and unsorted reads match.
+`transformToOrderedSelect` resolves sort keys once per row; the comparator never reads the store (#2675). A content sort reloads a stub once (`prepareForSort`, `sortLoaded`), like an unsorted read.
 
 ## A related-table read uses the related table's own database link
 

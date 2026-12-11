@@ -4,11 +4,9 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
 const { INVALIDATED } = require('#src/resources/Table');
-const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor.js');
 
-// A query's select transform checks each entry against its source once and serves the answer as answered,
-// as get() does: an answer that is still expired or still invalidated is not sent back to the source.
 describe('a query loads each entry from its source at most once', function () {
 	this.timeout(20000);
 	// past this many loads of one record the source answers fresh, so an unbounded reload ends with a count
@@ -102,6 +100,31 @@ describe('a query loads each entry from its source at most once', function () {
 					{ id: 'a', name: 'source-1', rank: 2 },
 				]
 			);
+			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
+		});
+
+		it('a sorted relationship loads each related record once, an absent one too', async function () {
+			const Parent = table({
+				table: `SelectSourceLoadOnceParent${tableSeq}`,
+				database: 'test',
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'childIds' },
+					{
+						name: 'children',
+						elements: { type: 'Child', definition: { tableClass: Table } },
+						relationship: { from: 'childIds' },
+					},
+				],
+			});
+			await Parent.put({ id: 'parent', childIds: ['a', 'b'] });
+			await seed();
+			for (const id of ['a', 'b']) await Table.invalidate(id);
+			absent.add('a');
+			loads.clear();
+			const select = ['id', { name: 'children', select: ['id', 'name', 'rank'], sort: { attribute: 'rank' } }];
+			const [parent] = await collect(Parent, { select });
+			assert.deepStrictEqual(parent.children, [undefined, { id: 'b', name: 'source-1', rank: 1 }]);
 			assert.deepStrictEqual(Object.fromEntries(loads), { a: 1, b: 1 });
 		});
 

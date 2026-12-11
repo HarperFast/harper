@@ -1,6 +1,6 @@
 const { ExpiringCache } = tables;
 
-// the per-record TTL pattern docs/reference/resources/resource-api.md documents for a source get
+// the per-record TTL pattern docs/reference/resources/resource-api.md gives for a source get
 ExpiringCache.sourcedFrom({
 	async get(id, context) {
 		const response = await fetch(`http://127.0.0.1:${process.env.EXPIRING_ORIGIN_PORT}/item/${encodeURIComponent(id)}`);
