@@ -223,6 +223,7 @@ import {
 	recordOwnBaseline,
 	releaseOwnBaseline,
 	updateAndFreeze,
+	NO_RECORD,
 	hasChanges,
 	GenericTrackedObject,
 	ASSERT_TRACKED_WRITABLE,
@@ -1273,6 +1274,13 @@ function withEmbeddedTargets(sort: any, vectors: Map<any, number[]>): any {
 }
 type UpdatePermission = boolean | { [attribute: string]: boolean };
 const RESTRICTED_REPLACEMENT = Object.freeze({});
+type AuditRef = { version: number; nodeId: number };
+function patchBodyOf(entry: any, store: any): any {
+	const body = entry.getValue(store);
+	if (body === null || typeof body !== 'object') return;
+	const prototype = Object.getPrototypeOf(body);
+	if (prototype === Object.prototype || prototype === null || body instanceof RecordObject) return body;
+}
 // a tracked payload keeps its values behind getRecord()
 function materialized(record: any) {
 	return typeof record?.getRecord === 'function' ? updateAndFreeze(record) : record;
@@ -7161,9 +7169,7 @@ export function makeTable(options): TableResourceClass {
 		// local copy
 		_writeUpdate(id: Id, recordUpdate: any, fullUpdate: boolean, options?: any) {
 			this.#assertLiveHandle(id);
-			let previous = this.#savingOperation ? this.#mergeableWrite(id, options) : undefined;
-			let previousChanges = previous?.pendingChanges;
-			let previousRecord = previous?.rollbackRecord;
+			const previous = this.#savingOperation ? this.#mergeableWrite(id, options) : undefined;
 			if (previous?.updateOptions === RESTRICTED_REPLACEMENT && options === undefined && !fullUpdate)
 				options = RESTRICTED_REPLACEMENT;
 			const context = this.getContext();
@@ -7193,8 +7199,25 @@ export function makeTable(options): TableResourceClass {
 			}
 			const transaction = txnForContext(context);
 			this.#evaluateWriteCondition(id, condition, transaction);
-			const replaying = transaction.isReplay === true;
 			assertDerivedIndexAdmission(options, transaction);
+			return this.#stageUpdate(id, recordUpdate, fullUpdate, options, context, transaction, condition, previous);
+		}
+		/** With `deleteWrite`, stages nothing: returns the commit that resequences that delete as an empty PUT. */
+		#stageUpdate(
+			id: Id,
+			recordUpdate: any,
+			fullUpdate: boolean,
+			options: any,
+			context: any,
+			transaction: any,
+			condition?: any,
+			previous?: any,
+			deleteWrite?: any
+		): any {
+			const asDelete = deleteWrite !== undefined;
+			let previousChanges = previous?.pendingChanges;
+			let previousRecord = previous?.rollbackRecord;
+			const replaying = transaction.isReplay === true;
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
 			const localShardingWrite = residencyPolicy && !replaying && !isReplicationApply(transaction);
 			const writerReplicaEligible = Boolean(
@@ -7269,7 +7292,7 @@ export function makeTable(options): TableResourceClass {
 			}
 			const reloadsCommitBase = options?.isCopyApply !== true;
 			const loadedEntry = this.#entry;
-			const entry = entryBeforeWrite(this.#entry, id, transaction, reloadsCommitBase);
+			const entry = asDelete ? deleteWrite.entry : entryBeforeWrite(this.#entry, id, transaction, reloadsCommitBase);
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const writeToSource = () => {
 				if (!(this.constructor as any).source || (context as any)?.source) return;
@@ -7318,7 +7341,8 @@ export function makeTable(options): TableResourceClass {
 				// the origin's record version on an applied write; absent for a locally-originated one
 				recordVersion: options?.version,
 				lockHandle: undefined,
-				writeGeneration: !this.#lockWritable && closesReceiver ? this[GET_TRACKED_WRITE_GENERATION]() : undefined,
+				writeGeneration:
+					!asDelete && !this.#lockWritable && closesReceiver ? this[GET_TRACKED_WRITE_GENERATION]() : undefined,
 				stagedBy: this,
 				trackedInstance: tracksInstance ? this : undefined,
 				trackedChanges: instanceChanges,
@@ -7449,6 +7473,7 @@ export function makeTable(options): TableResourceClass {
 						retry &&
 						transaction?.relogOnRetry === true &&
 						recordUpdate &&
+						!asDelete &&
 						!(context as any)?.source &&
 						(updatedTimeProperty || createdTimeProperty)
 					) {
@@ -7508,13 +7533,16 @@ export function makeTable(options): TableResourceClass {
 							throw new Error('Can not assign a record to a record, check for circular references');
 						if (!fullUpdate) this.#record = existingRecord ?? null;
 					}
-					this.#changes = undefined; // once we are committing to write this update, we no longer should track the changes, and want to avoid double application (of any CRDTs)
-					this.#version = txnTime;
 					let incrementalUpdateToApply: any;
 					let applyAsReplacement = fullUpdate;
-
-					this.#savingOperation = null;
-					write.stagedIn = undefined; // nothing may pin this write's transaction past its commit
+					// a reconciled delete folds onto no record, so its first surviving patch is what created the result
+					let recreatedVersion: number | undefined;
+					if (!asDelete) {
+						this.#changes = undefined; // once we are committing to write this update, we no longer should track the changes, and want to avoid double application (of any CRDTs)
+						this.#version = txnTime;
+						this.#savingOperation = null;
+						write.stagedIn = undefined; // nothing may pin this write's transaction past its commit
+					}
 					let omitLocalRecord = false;
 					let keepWriterReplica = false;
 					const appendedLogKey = isRocksDB
@@ -7543,7 +7571,7 @@ export function makeTable(options): TableResourceClass {
 					let precedesExisting = precedesExistingVersion(txnTime, existingEntry, options?.nodeId);
 					if (priorChange && precedesExisting >= 0) precedesExisting = 1;
 					let auditRecordToStore: any; // what to store in the audit record. For a full update, this can be left undefined in which case it is the same as full record update and optimized to use a binary copy
-					let type = fullUpdate ? 'put' : 'patch';
+					let type = asDelete ? 'delete' : fullUpdate ? 'put' : 'patch';
 					let residencyId: number | undefined;
 					let residencySlot: number | undefined;
 					if (options?.residencyId != undefined) residencyId = options.residencyId;
@@ -7552,8 +7580,8 @@ export function makeTable(options): TableResourceClass {
 					// event) across the whole source transaction. A record @expiresAt field (resolved below, once
 					// recordToStore is merged) overrides the table default in both directions; the table default is
 					// the final fallback. -1 means no expiration.
-					let expiresAt: number | undefined = options?.expiresAt ?? undefined;
-					if (expiresAt === undefined) {
+					let expiresAt: number | undefined = asDelete ? undefined : (options?.expiresAt ?? undefined);
+					if (expiresAt === undefined && !asDelete) {
 						const contextExpiresAt = context?.expiresAt;
 						if (contextExpiresAt != undefined && !options?.isNotification) expiresAt = contextExpiresAt;
 					}
@@ -8123,7 +8151,7 @@ export function makeTable(options): TableResourceClass {
 												logger.debug?.('out of order patch will be applied', id, auditRecord);
 												// Retaining audit records pins log buffers and decoders on deep chains (#1114).
 												// Keep only ordering metadata and the materialized patch value.
-												const newerPatch = auditRecord.getValue(primaryStore);
+												const newerPatch = patchBodyOf(auditRecord, primaryStore);
 												if (newerPatch == null) auditHistoryMissing = true;
 												succeedingUpdates.push({
 													version: auditedVersion,
@@ -8189,7 +8217,7 @@ export function makeTable(options): TableResourceClass {
 													return;
 												}
 												if (entry.type === 'patch') {
-													const newerPatch = entry.getValue(primaryStore);
+													const newerPatch = patchBodyOf(entry, primaryStore);
 													if (newerPatch == null) auditHistoryMissing = true;
 													succeedingUpdates.push({
 														version: entry.version,
@@ -8304,7 +8332,7 @@ export function makeTable(options): TableResourceClass {
 													return;
 												}
 												if (entry.type === 'patch') {
-													const value = entry.getValue(primaryStore);
+													const value = patchBodyOf(entry, primaryStore);
 													if (value == null) auditHistoryMissing = true;
 													auditRecordToStore = recordUpdate;
 													frameUpdates.push({
@@ -8327,8 +8355,12 @@ export function makeTable(options): TableResourceClass {
 								// A subsequent full copy restores history beyond these reconciliation limits.
 								logger.warn?.(
 									auditWalkCapped
-										? 'Out-of-order audit reconciliation exceeded depth cap; reconciling against collected updates only'
-										: 'Out-of-order audit identity probe reached its limit; reconciling available history only',
+										? asDelete
+											? 'Out-of-order audit reconciliation exceeded depth cap; skipping the late delete'
+											: 'Out-of-order audit reconciliation exceeded depth cap; reconciling against collected updates only'
+										: asDelete
+											? 'Out-of-order audit identity probe reached its limit; skipping the late delete'
+											: 'Out-of-order audit identity probe reached its limit; reconciling available history only',
 									{
 										table: tableName,
 										id,
@@ -8346,13 +8378,20 @@ export function makeTable(options): TableResourceClass {
 							// window) onto this older write so newer fields win; for a capped walk this layers in only
 							// what we collected before the cap.
 							// Replacing with incomplete history would erase newer writes we could not collect.
-							if (auditWalkCapped || auditHistoryMissing) applyAsReplacement = false;
+							if (auditWalkCapped || auditHistoryMissing) {
+								if (asDelete) {
+									write.skipped = true;
+									return;
+								}
+								applyAsReplacement = false;
+							}
 							succeedingUpdates.sort((a, b) => {
 								const versionOrder = a.version - b.version;
 								if (versionOrder || !applyAsReplacement) return versionOrder;
 								if (a.nodeId === b.nodeId) return a.logKey - b.logKey;
 								return precedesExistingVersion(a.version, b, a.nodeId);
 							});
+							recreatedVersion = succeedingUpdates[0]?.version;
 							for (const { version: patchVersion, value: newerUpdate } of succeedingUpdates) {
 								logger.debug?.('Rebuilding update with future patch:', new Date(patchVersion), newerUpdate);
 								incrementalUpdateToApply = applyAsReplacement
@@ -8451,6 +8490,31 @@ export function makeTable(options): TableResourceClass {
 								{ version: receivedLogKey, nodeId: options?.nodeId },
 							];
 					}
+					// Preserve an addressable audit head when the record and log clocks diverge, and always for a write
+					// whose identity is not its key, so a retry finds its own minted key here (`readsOwnStaging`). A
+					// write that leaves the record at the existing head's version and node is not its head: its key
+					// stays a branch.
+					if (isRocksDB && audit && !isCopyApply && (appendedLogKey !== txnTime || identityIsNotKey)) {
+						const headIndex = auditRefIndex(additionalAuditRefs, appendedLogKey, options?.nodeId);
+						if (existingEntry?.version > txnTime || precedesExisting < 0) {
+							if (headIndex < 0) additionalAuditRefs.push({ version: appendedLogKey, nodeId: options?.nodeId });
+						} else if (headIndex > 0) additionalAuditRefs.unshift(additionalAuditRefs.splice(headIndex, 1)[0]);
+						else if (headIndex < 0) additionalAuditRefs.unshift({ version: appendedLogKey, nodeId: options?.nodeId });
+					}
+					// A write whose received identity is not its key keeps that identity on the record too, so a
+					// re-delivery matches it without a walk that may stop short.
+					if (
+						isRocksDB &&
+						audit &&
+						!isCopyApply &&
+						identityIsNotKey &&
+						!(receivedIdentityRefs && auditRefIndex(receivedIdentityRefs, receivedLogKey, options?.nodeId) >= 0)
+					)
+						(receivedIdentityRefs ??= []).push({ version: receivedLogKey, nodeId: options?.nodeId });
+					// No newer patch rebuilds the record: `_writeDelete` removes it, under the refs that keep the delete
+					// findable behind the head it leaves in place.
+					if (asDelete && !incrementalUpdateToApply)
+						return { removesRecord: true, additionalAuditRefs, receivedIdentityRefs };
 					let recordToStore: any;
 					if (applyAsReplacement) recordToStore = incrementalUpdateToApply ?? recordUpdate;
 					else {
@@ -8466,7 +8530,13 @@ export function makeTable(options): TableResourceClass {
 					// A patch that merges onto no record may lack both fields (a retry is not re-logged); fill them identically on every node
 					if (!fullUpdate && existingRecord == null && recordToStore)
 						recordToStore = completeCreatedRecord(recordToStore, id, options?.version ?? txnTime);
-					this.#record = recordToStore;
+					else if (asDelete)
+						recordToStore = completeCreatedRecord(
+							recordToStore === NO_RECORD ? {} : recordToStore,
+							id,
+							recreatedVersion
+						);
+					if (!asDelete) this.#record = recordToStore;
 					if (recordToStore && recordToStore.getRecord)
 						throw new Error('Can not assign a record to a record, check for circular references');
 					// A patch onto an incomplete base must stay invalidated; any residency list still names
@@ -8561,6 +8631,11 @@ export function makeTable(options): TableResourceClass {
 						}
 						residencyId = getResidencyId(residency);
 					}
+					// The rebuilt record would be placed by its residency while the delete it answers names none.
+					if (asDelete && (residencyId || omitLocalRecord)) {
+						write.skipped = true;
+						return;
+					}
 					// a caller that catches the refusal must not be able to commit it, even on a retry
 					if (
 						(residencyId || write.residencyOwners) &&
@@ -8602,10 +8677,18 @@ export function makeTable(options): TableResourceClass {
 					}
 					// The head is what the write merged onto; not existingEntry once the transaction wrote the key, since
 					// RocksDB reloads that through the transaction and LMDB does not.
-					if (precedesExisting < 0 && Object.is(fieldExpiresAtMs(recordToStore), fieldExpiresAtMs(existingRecord))) {
-						auditExpiresAt = expiresAt;
-						expiresAt = (priorStaged ?? existingEntry).expiresAt ?? -1;
+					if (precedesExisting < 0) {
+						const headExpiresAt = (priorStaged ?? existingEntry).expiresAt ?? -1;
+						const headFieldExpiresAt = fieldExpiresAtMs(existingRecord);
+						if (
+							Object.is(fieldExpiresAtMs(recordToStore), headFieldExpiresAt) ||
+							(asDelete && headExpiresAt !== headFieldExpiresAt)
+						) {
+							auditExpiresAt = expiresAt;
+							expiresAt = headExpiresAt;
+						}
 					}
+					if (asDelete) auditExpiresAt = -1;
 					if (!fullUpdate && type !== 'put') {
 						// we use our own data as the basis for the audit record, which will include information about the incremental updates, even if it was overwritten by CRDT resolution
 						auditRecordToStore = recordUpdate;
@@ -8637,17 +8720,6 @@ export function makeTable(options): TableResourceClass {
 							Boolean(baseEntry?.metadataFlags & INVALIDATED)
 						);
 
-					// Preserve an addressable audit head when the record and log clocks diverge, and always for a write
-					// whose identity is not its key, so a retry finds its own minted key here (`readsOwnStaging`). A
-					// write that leaves the record at the existing head's version and node is not its head: its key
-					// stays a branch.
-					if (isRocksDB && audit && !isCopyApply && (appendedLogKey !== txnTime || identityIsNotKey)) {
-						const headIndex = auditRefIndex(additionalAuditRefs, appendedLogKey, options?.nodeId);
-						if (existingEntry?.version > txnTime || precedesExisting < 0) {
-							if (headIndex < 0) additionalAuditRefs.push({ version: appendedLogKey, nodeId: options?.nodeId });
-						} else if (headIndex > 0) additionalAuditRefs.unshift(additionalAuditRefs.splice(headIndex, 1)[0]);
-						else if (headIndex < 0) additionalAuditRefs.unshift({ version: appendedLogKey, nodeId: options?.nodeId });
-					}
 					if (
 						isRocksDB &&
 						audit &&
@@ -8666,16 +8738,6 @@ export function makeTable(options): TableResourceClass {
 								transaction,
 								options
 							) ?? additionalAuditRefs;
-					// A write whose received identity is not its key keeps that identity on the record too, so a
-					// re-delivery matches it without a walk that may stop short.
-					if (
-						isRocksDB &&
-						audit &&
-						!isCopyApply &&
-						identityIsNotKey &&
-						!(receivedIdentityRefs && auditRefIndex(receivedIdentityRefs, receivedLogKey, options?.nodeId) >= 0)
-					)
-						(receivedIdentityRefs ??= []).push({ version: receivedLogKey, nodeId: options?.nodeId });
 					writeCommit(true);
 					// not before: a throw while staging (residency, indexes) leaves a retry comparing against the baselines
 					if (ownKeys?.length > 0) releaseOwnBaseline(this, recordUpdate, ownKeys);
@@ -8698,6 +8760,13 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 					function writeCommit(storeRecord: boolean) {
+						// A record rebuilt from newer patches is as local as the head that holds them; only the logged
+						// delete is as local as the delete. A removal with no such patch is `_writeDelete`'s.
+						const rowLocalOnly = asDelete
+							? (priorStaged ?? existingEntry).metadataFlags & LOCAL_ONLY
+							: options?.localOnly
+								? LOCAL_ONLY
+								: 0;
 						const replicaDeadline = storeRecord && keepWriterReplica ? replicaDeadlineFor(expiresAt) : undefined;
 						// we need to write the commit. if storeRecord then we need to store the record, otherwise we just need to store the audit record
 						updateRecord(
@@ -8709,6 +8778,7 @@ export function makeTable(options): TableResourceClass {
 								? Math.max(txnTime, existingEntry?.version ?? 0) // RocksDB uses a singular version/local time, so it must be most recent
 								: txnTime,
 							(keepWriterReplica ? REPLICA : omitLocalRecord ? INVALIDATED : 0) |
+								(asDelete ? rowLocalOnly : 0) |
 								(isRocksDB &&
 								audit &&
 								// a full update that merged (unverifiable history) did not replace the body
@@ -8744,13 +8814,14 @@ export function makeTable(options): TableResourceClass {
 								additionalAuditRefs: additionalAuditRefs.length > 0 ? additionalAuditRefs : undefined,
 								receivedIdentityRefs,
 								// local-only marks the record so the replication send path skips it (see LOCAL_ONLY)
-								localOnly: options?.localOnly,
+								localOnly: asDelete ? undefined : options?.localOnly,
+								auditLocalOnly: asDelete ? options?.localOnly : undefined,
 								copyFrame: options?.copyFrame,
 								copyApply: isCopyApply,
 							},
 							type,
 							false,
-							storeRecord ? auditRecordToStore : (auditRecordToStore ?? recordUpdate)
+							asDelete ? null : storeRecord ? auditRecordToStore : (auditRecordToStore ?? recordUpdate)
 						);
 						if (storeRecord && keepWriterReplica) {
 							(transaction.replicaCommitNotifications ??= new Set()).add(noteReplicaStored);
@@ -8767,9 +8838,7 @@ export function makeTable(options): TableResourceClass {
 							// an id-based omission stores no row, so the stored or earlier staged one stays the basis
 							if (recordToStore !== undefined) {
 								const staged: Partial<Entry> = { value: recordToStore };
-								const stagedFlags =
-									(keepWriterReplica ? REPLICA : omitLocalRecord ? INVALIDATED : 0) |
-									(options?.localOnly ? LOCAL_ONLY : 0);
+								const stagedFlags = (keepWriterReplica ? REPLICA : omitLocalRecord ? INVALIDATED : 0) | rowLocalOnly;
 								if (replicaDeadline !== undefined) staged.replicaDeadline = replicaDeadline;
 								if (stagedFlags) staged.metadataFlags = stagedFlags;
 								if (residencyId !== undefined && !keepWriterReplica) staged.residencyId = residencyId;
@@ -8786,6 +8855,11 @@ export function makeTable(options): TableResourceClass {
 					}
 				},
 			};
+			if (asDelete) {
+				const resequence = write.commit;
+				write = deleteWrite;
+				return resequence;
+			}
 			if (previous) {
 				write.lockHandle = previous.lockHandle;
 				write.lockJoined = previous.lockJoined;
@@ -8994,6 +9068,7 @@ export function makeTable(options): TableResourceClass {
 			const entry = entryBeforeWrite(this.#entry, id, transaction, true);
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const isCopyApply = isRocksDB && options?.isCopyApply === true;
+			const stagingTransaction = transaction;
 
 			const write: any = {
 				key: id,
@@ -9029,13 +9104,42 @@ export function makeTable(options): TableResourceClass {
 							context.lastModified = existingEntry.version;
 						TableResource._updateResource(this, existingEntry);
 					}
-					// a strictly newer record exists locally, so this delete loses. An earlier write in this
+					// a strictly newer record exists locally, so this delete loses unless it is resequenced below. An earlier write in this
 					// transaction can never trip this guard — it shares this transaction's timestamp and
 					// compares as a tie (0), not < 0 — so a negative result always means a genuinely newer
 					// write (a concurrent transaction observed on a retry round, or an out-of-order delivery)
 					// that a chained delete must not destroy.
 					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, options?.nodeId);
+					let resequenced:
+						{ removesRecord: true; additionalAuditRefs: AuditRef[]; receivedIdentityRefs?: AuditRef[] } | undefined;
+					// Only a whole record held here, in a store that keeps a merged row at its head's version: LMDB
+					// stores the merged write's own, and prunes the row with that write's audit entry.
 					if (
+						precedesExisting < 0 &&
+						isRocksDB &&
+						audit &&
+						!residencyPolicy &&
+						!options?.isCopyApply &&
+						!options?.copyFrame &&
+						!options?.residencyId &&
+						!existingEntry.residencyId &&
+						!(existingEntry.metadataFlags & (INVALIDATED | REPLICA | FULL_WRITE_HEAD)) &&
+						!precedesDeleteBoundary(txnTime, existingEntry, options?.nodeId)
+					) {
+						write.resequence ??= this.#stageUpdate(
+							id,
+							NO_RECORD,
+							true,
+							options,
+							context,
+							stagingTransaction,
+							undefined,
+							undefined,
+							write
+						);
+						resequenced = write.resequence(txnTime, existingEntry, retry, transaction, committedBy);
+						if (resequenced?.removesRecord !== true) return;
+					} else if (
 						precedesExisting < 0 ||
 						(isCopyApply && precedesExisting === 0) ||
 						precedesDeleteBoundary(txnTime, existingEntry, options?.nodeId)
@@ -9108,22 +9212,25 @@ export function makeTable(options): TableResourceClass {
 							id,
 							null,
 							existingEntry,
-							txnTime,
-							isRocksDB && audit ? FULL_WRITE_HEAD : 0,
+							resequenced ? existingEntry.version : txnTime,
+							!resequenced && isRocksDB && audit ? FULL_WRITE_HEAD : 0,
 							isCopyApply ? false : audit,
 							{
 								user: (context as any)?.user,
 								residencySlot,
+								recordNodeId: resequenced ? existingEntry.nodeId : undefined,
 								nodeId: options?.nodeId,
 								viaNodeId: options?.viaNodeId,
 								transaction,
 								write,
 								tableToTrack: isCopyApply ? null : tableName,
 								recordVersion: txnTime,
-								additionalAuditRefs:
-									isRocksDB && audit && !isCopyApply && txnLogKey !== txnTime
+								additionalAuditRefs: resequenced
+									? resequenced.additionalAuditRefs
+									: isRocksDB && audit && !isCopyApply && txnLogKey !== txnTime
 										? [{ version: txnLogKey, nodeId: options?.nodeId }]
 										: undefined,
+								receivedIdentityRefs: resequenced?.receivedIdentityRefs,
 								localOnly: options?.localOnly,
 								copiedDeleteBoundary:
 									isCopyApply && audit
