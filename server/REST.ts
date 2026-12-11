@@ -13,7 +13,8 @@ import {
 } from '../server/serverHelpers/contentTypes.ts';
 import { addAnalyticsListener, recordAction, recordActionBinary } from '../resources/analytics/write.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
-import { ServerError, ClientError } from '../utility/errors/hdbError.ts';
+import { ServerError, ClientError, SubscriptionOverflowError } from '../utility/errors/hdbError.ts';
+import { METRIC } from '../resources/analytics/metadata.ts';
 import { Resources } from '../resources/Resources.ts';
 import {
 	Resource,
@@ -1040,6 +1041,29 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				iterator?.return?.();
 				request._abort?.();
 			});
+			// runs from the subscription's 'close', which must reach its other listeners
+			const closeForOverflow = (error: SubscriptionOverflowError) => {
+				if (refused || closed) return;
+				// not refuse(): its drop after two seconds would end a slow reader before it reads the close
+				refused = true;
+				onDrain();
+				(ws as any).removeListener('message', messageListener);
+				try {
+					recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+				try {
+					ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+				try {
+					Promise.resolve(iterator?.return?.()).catch(logIteratorReturnFailure);
+				} catch (error) {
+					logIteratorReturnFailure(error);
+				}
+			};
 			try {
 				await chainCompletion;
 				// a shutdown can start the close before the verdict
@@ -1085,10 +1109,24 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						await iterator.return?.();
 						return;
 					}
+					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
+					if (responseStream instanceof IterableEventQueue) {
+						const onSourceClose = () => {
+							if (responseStream.closedWith instanceof SubscriptionOverflowError)
+								closeForOverflow(responseStream.closedWith);
+						};
+						if (responseStream.closed) onSourceClose();
+						// ahead of the resource's own listeners, so one that throws cannot skip it
+						else responseStream.prependOnceListener('close', onSourceClose);
+					}
 
 					while (!closed && !refused) {
 						const result = await iterator.next();
 						if (result.done || closed || refused) break;
+						if (result.value instanceof SubscriptionOverflowError) {
+							closeForOverflow(result.value);
+							break;
+						}
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
@@ -1102,7 +1140,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					}
 				}
 			} catch (error) {
-				if (error.statusCode) {
+				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
+				else if (error.statusCode) {
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
@@ -1118,6 +1157,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
 }
+const WS_TRY_AGAIN_LATER = 1013;
 const HTTP_TO_WEBSOCKET_CLOSE_CODES = {
 	401: 3000,
 	403: 3003,

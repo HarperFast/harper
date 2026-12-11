@@ -233,6 +233,17 @@ export class ResumeHistoryUnavailableError extends ClientError {
 	}
 }
 
+export class SubscriptionOverflowError extends ServerError {
+	code = 'SUBSCRIPTION_OVERFLOW';
+	retryable = true;
+	/** MQTT 5 reason code 0x97, Quota exceeded */
+	mqttReasonCode = 0x97;
+	constructor() {
+		super('Subscriber fell more than subscriptions.maxQueuedEvents events behind; reconnect to resume', 503);
+		this.name = 'SubscriptionOverflowError';
+	}
+}
+
 export class DatabaseDrainTimeoutError extends DatabaseClosingError {
 	constructor(databaseName: string, timeoutMilliseconds: number) {
 		super(databaseName);
