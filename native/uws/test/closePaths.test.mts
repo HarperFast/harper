@@ -258,7 +258,17 @@ describe('closing a connection inside its own callback', () => {
 
 	it('ends a chunked body only after its trailer section, and refuses a malformed trailer before then', async () => {
 		const head = 'POST /trailer HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n';
-		for (const parts of [[head + 'X-Bad\n\r\n'], [head, 'X-Bad\n\r\n'], [head + 'X-Ok: 1\r\nbad\r\n\n']]) {
+		for (const parts of [
+			[head + 'X-Bad\n\r\n'],
+			[head, 'X-Bad\n\r\n'],
+			[head + 'X-Ok: 1\r\nbad\r\n\n'],
+			// A field line is a token, a colon and a value without control characters, ended by CRLF.
+			[head + 'no-colon\r\n\r\n'],
+			[head + 'X Bad: 1\r\n\r\n'],
+			[head + ': 1\r\n\r\n'],
+			[head + 'X-Bad: a\x01b\r\n\r\n'],
+			[head + 'X-Bad: a\rb\r\n\r\n'],
+		]) {
 			assert.match(await exchange(port, [...parts.slice(0, -1), parts.at(-1) + routedRequest]), /^HTTP\/1.1 400 /);
 		}
 		assert.strictEqual(trailerBodies, 0);
@@ -269,6 +279,7 @@ describe('closing a connection inside its own callback', () => {
 			[head + 'X-Ok: 1\r\n\r\n' + close],
 			[head, 'X-Ok: 1\r\n', '\r\n' + close],
 			[head + '\r\n' + close],
+			[head + 'X-Ok:\t1 2\r\nX-Empty:\r\n\r\n' + close],
 		]) {
 			assert.deepStrictEqual((await exchange(port, parts)).match(/HTTP\/1.1 \d+|done|ok$/g), [
 				'HTTP/1.1 200',
@@ -277,7 +288,7 @@ describe('closing a connection inside its own callback', () => {
 				'ok',
 			]);
 		}
-		assert.strictEqual(trailerBodies, 3);
+		assert.strictEqual(trailerBodies, 4);
 	});
 
 	it('refuses a request whose body framing is invalid before routing it', async () => {

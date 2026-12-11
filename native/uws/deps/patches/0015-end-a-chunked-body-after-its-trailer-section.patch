@@ -1,11 +1,12 @@
 The empty chunk that ends a chunked body reached the application, as the body's last call, before the
 trailer section after it was parsed, so a malformed trailer was refused only after the handler had seen
 a complete body and could have answered it. The body now ends when the trailer section's final CRLF
-arrives, and a malformed trailer is refused before the handler hears the end.
+arrives, and a malformed trailer is refused before the handler hears the end. A trailer field line must
+now also be a token, a colon and a value free of control characters, ended by CRLF, as a header is.
 
 --- a/src/ChunkedEncoding.h
 +++ b/src/ChunkedEncoding.h
-@@ -188,6 +188,8 @@
+@@ -188,35 +188,41 @@
      }
  
      static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state, bool trailer = false) {
@@ -14,9 +15,20 @@ arrives, and a malformed trailer is refused before the handler hears the end.
          while (data.length()) {
              
              // Standard-compliant Trailer parsing state machine
-@@ -202,10 +204,10 @@
-                         else if (c == '\n') { state = STATE_IS_ERROR; return std::nullopt; }
-                         else state = (state & ~STATE_SIZE_MASK) | 2;
+             if (state & STATE_TRAILER_MODE) {
+                 while (data.length()) {
+-                    char c = data.data()[0];
++                    unsigned char c = (unsigned char) data.data()[0];
+                     data.remove_prefix(1);
+ 
+                     if (chunkSize(state) == 0) {
+-                        // Start of line: \r means final empty line, else it's a trailer header
++                        // Start of line: \r means final empty line, else a field name begins
+                         if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 1;
+-                        else if (c == '\n') { state = STATE_IS_ERROR; return std::nullopt; }
+-                        else state = (state & ~STATE_SIZE_MASK) | 2;
++                        else if (isValidTokenChar(c)) state = (state & ~STATE_SIZE_MASK) | 4;
++                        else { state = STATE_IS_ERROR; return std::nullopt; }
                      } else if (chunkSize(state) == 1) {
 -                        // Expecting \n of final empty line
 +                        // Expecting \n of final empty line: only now is the body complete
@@ -27,7 +39,26 @@ arrives, and a malformed trailer is refused before the handler hears the end.
                          }
                          state = STATE_IS_ERROR;
                          return std::nullopt;
-@@ -243,10 +245,11 @@
++                    } else if (chunkSize(state) == 4) {
++                        // Inside a field name, which a colon ends (RFC 9112 Section 5)
++                        if (c == ':') state = (state & ~STATE_SIZE_MASK) | 2;
++                        else if (!isValidTokenChar(c)) { state = STATE_IS_ERROR; return std::nullopt; }
+                     } else if (chunkSize(state) == 2) {
+-                        // Inside trailer header, wait for \r
++                        // Inside a field value, wait for \r; no other control character belongs there
+                         if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 3;
+-                        else if (c == '\n') { state = STATE_IS_ERROR; return std::nullopt; }
++                        else if ((c < 0x20 && c != '\t') || c == 0x7F) { state = STATE_IS_ERROR; return std::nullopt; }
+                     } else if (chunkSize(state) == 3) {
+-                        // Expecting \n to terminate the header line
++                        // Expecting \n to terminate the field line
+                         if (c == '\n') state = (state & ~STATE_SIZE_MASK) | 0;
+-                        else if (c != '\r') state = (state & ~STATE_SIZE_MASK) | 2;
++                        else { state = STATE_IS_ERROR; return std::nullopt; }
+                     }
+                 }
+                 return std::nullopt;
+@@ -243,10 +249,11 @@
                  }
                  if (hasChunkSize(state) && chunkSize(state) == 2) {
                      if (trailer) {
