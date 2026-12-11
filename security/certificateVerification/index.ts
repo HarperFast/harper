@@ -47,9 +47,9 @@ const MAX_WARNED_LEAVES = 10_000;
  * `status: 'disabled'` means no revocation method is configured, or that `certificateVerification` failed
  * validation (logged at error), not that the client was verified; `valid: false` means refuse the
  * connection. Attach the socket's `error` listener before awaiting, since a slow CRL or OCSP fetch leaves
- * time for a reset. The promise can reject on a certificate that does not parse or a fault in the check,
- * and nothing catches that for a socket listener: catch it, close the socket and attach no protocol
- * handlers, so an undecided connection never serves commands. A socket the client reset while the check
+ * time for a reset. The promise can reject on a fault in the check, and nothing catches that for a socket
+ * listener: catch it, close the socket and attach no protocol handlers, so an undecided connection never
+ * serves commands. Missing or unparseable certificate data resolves to the `failureMode` verdict. A socket the client reset while the check
  * ran is already destroyed; check `socket.destroyed` before starting the protocol.
  *
  * @param peerCertificate - `socket.getPeerCertificate(true)` from the TLS connection
