@@ -25,6 +25,7 @@ const SUPPORTED_ALGORITHMS: readonly Algorithm[] = Object.freeze([
 /** The name prefixes each principal's username, so it is restricted to characters that cannot forge the separator. */
 const PROVIDER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 /** The local name a claim is copied to on `context.user.claims`, and how a `$user.claims.<name>` reference names it. */
+const INTEGER_KEY = /^(0|[1-9][0-9]*)$/;
 const CLAIM_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const DEFAULT_CLOCK_TOLERANCE_SECONDS = 60;
 const MAX_CLOCK_TOLERANCE_SECONDS = 300;
@@ -136,8 +137,22 @@ export function normalizeProvider(name: unknown, definition: unknown): IdentityP
 	const roleClaim = roles.claim == null ? undefined : boundedString(name, 'roles.claim', roles.claim);
 	const roleMap: [string, string][] = [];
 	if (roles.map != null) {
-		if (!plainObject(roles.map)) fail(name, "'roles.map' must map provider values to Harper role names");
-		const entries = Object.entries(roles.map);
+		let entries: [string, unknown][];
+		if (Array.isArray(roles.map)) {
+			entries = roles.map.map((pair) => {
+				if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') {
+					fail(name, "each 'roles.map' entry in a list must be a [provider value, role name] pair");
+				}
+				return pair as [string, unknown];
+			});
+		} else if (plainObject(roles.map)) {
+			entries = Object.entries(roles.map);
+			// an object lists integer-like keys first whatever order they were written in, and the order picks the role
+			const integerKey = entries.find(([providerValue]) => INTEGER_KEY.test(providerValue));
+			if (integerKey) {
+				fail(name, `'roles.map' key '${integerKey[0]}' would lose its place; list the mappings as [value, role] pairs`);
+			}
+		} else fail(name, "'roles.map' must map provider values to Harper role names");
 		if (entries.length > MAX_ROLE_MAPPINGS) fail(name, `'roles.map' may list at most ${MAX_ROLE_MAPPINGS} entries`);
 		if (entries.length > 0 && !roleClaim) fail(name, "'roles.map' needs 'roles.claim' to name the claim it reads");
 		for (const [providerValue, role] of entries) {
@@ -180,6 +195,13 @@ export function normalizeProvider(name: unknown, definition: unknown): IdentityP
 }
 
 /** The Harper role ids a provider can assign, for checking that each exists. */
+/** `roles.map` as stored and listed: an object unless a key is integer-like, which only the pair list keeps in place. */
+export function roleMapRecord(roleMap: readonly [string, string][]): Record<string, string> | [string, string][] {
+	return roleMap.some(([providerValue]) => INTEGER_KEY.test(providerValue))
+		? roleMap.map(([providerValue, role]): [string, string] => [providerValue, role])
+		: Object.fromEntries(roleMap);
+}
+
 export function providerRoles(provider: IdentityProvider): string[] {
 	const roles = new Set(provider.roleMap.map(([, role]) => role));
 	if (provider.defaultRole) roles.add(provider.defaultRole);

@@ -34,21 +34,21 @@ Providers are rows in the `system.hdb_identity_provider` table, managed with thr
 }
 ```
 
-| Field              | Required | Description                                                                                                                                                               |
-| ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`             | yes      | 1-64 letters, numbers, `_` or `-`. Principals are named `<name>:<id>`. Adding a provider with an existing name replaces it.                                               |
-| `issuer`           | yes      | The token's `iss`. A trailing slash is ignored, so `https://acme.us.auth0.com` and `https://acme.us.auth0.com/` both match.                                               |
-| `audience`         | yes      | A string or a list of up to 16. The token's `aud` must contain one of them. Two enabled providers for one issuer may not share an audience.                               |
-| `algorithms`       | yes      | The signing algorithms to accept: any of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`. Symmetric (`HS*`) and `none` are not supported. |
-| `jwksUri`          | no       | The provider's JSON Web Key Set URL (`https` only). Without it, Harper reads `jwks_uri` from `<issuer>/.well-known/openid-configuration`.                                 |
-| `principal.id`     | no       | The claim that becomes the principal's id (`context.user.id`). Default `sub`. A token without it is refused.                                                              |
-| `principal.claims` | no       | Local names mapped to token claims, copied to `context.user.claims`. Only listed claims are kept. Local names are letters, digits and `_`.                                |
-| `roles.claim`      | no       | The claim that holds the provider's roles or groups (a string or a list).                                                                                                 |
-| `roles.map`        | no       | Provider values mapped to Harper role names. The first entry, in the order listed, whose value the token carries decides the role.                                        |
-| `roles.default`    | no       | The Harper role for a token that matches no `roles.map` entry. Without it, such a token is refused. A provider needs `roles.default` or `roles.map`.                      |
-| `clockTolerance`   | no       | Seconds of clock skew to allow on `exp` and `nbf`, so a principal stays authenticated until `exp` plus this. Default 60, at most 300.                                     |
-| `enabled`          | no       | `false` keeps the row but stops accepting its tokens. Default `true`.                                                                                                     |
-| `description`      | no       | Free text, returned by `list_identity_providers`.                                                                                                                         |
+| Field              | Required | Description                                                                                                                                                                                                           |
+| ------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`             | yes      | 1-64 letters, numbers, `_` or `-`. Principals are named `<name>:<id>`. Adding a provider with an existing name replaces it.                                                                                           |
+| `issuer`           | yes      | The token's `iss`. A trailing slash is ignored, so `https://acme.us.auth0.com` and `https://acme.us.auth0.com/` both match.                                                                                           |
+| `audience`         | yes      | A string or a list of up to 16. The token's `aud` must contain one of them. Two enabled providers for one issuer may not share an audience.                                                                           |
+| `algorithms`       | yes      | The signing algorithms to accept: any of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`. Symmetric (`HS*`) and `none` are not supported.                                             |
+| `jwksUri`          | no       | The provider's JSON Web Key Set URL (`https` only). Without it, Harper reads `jwks_uri` from `<issuer>/.well-known/openid-configuration`.                                                                             |
+| `principal.id`     | no       | The claim that becomes the principal's id (`context.user.id`). Default `sub`. A token without it is refused.                                                                                                          |
+| `principal.claims` | no       | Local names mapped to token claims, copied to `context.user.claims`. Only listed claims are kept. Local names are letters, digits and `_`.                                                                            |
+| `roles.claim`      | no       | The claim that holds the provider's roles or groups (a string or a list).                                                                                                                                             |
+| `roles.map`        | no       | Provider values mapped to Harper role names. The first entry, in the order listed, whose value the token carries decides the role. For numeric values, list `[value, role]` pairs: an object cannot keep their order. |
+| `roles.default`    | no       | The Harper role for a token that matches no `roles.map` entry. Without it, such a token is refused. A provider needs `roles.default` or `roles.map`.                                                                  |
+| `clockTolerance`   | no       | Seconds of clock skew to allow on `exp` and `nbf`, so a principal stays authenticated until `exp` plus this. Default 60, at most 300.                                                                                 |
+| `enabled`          | no       | `false` keeps the row but stops accepting its tokens. Default `true`.                                                                                                                                                 |
+| `description`      | no       | Free text, returned by `list_identity_providers`.                                                                                                                                                                     |
 
 The roles a provider maps to are ordinary Harper roles. A role that grants `super_user` or `cluster_user` is refused: a token whose mapping lands on one is rejected. `add_identity_provider` returns a `warning` when a role it names does not exist yet or grants either permission.
 

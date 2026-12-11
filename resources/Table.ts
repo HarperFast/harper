@@ -5562,7 +5562,6 @@ export function makeTable(options): TableResourceClass {
 			}
 			if (TableResource.rowAccess) {
 				const context = this.getContext();
-				// a row outside the principal's read scope reads as missing
 				if (this.#record != null && TableResource._rowPredicate(context, 'read')?.(this.#record) === false)
 					return promiseNormalize(undefined, target);
 			}
@@ -7555,10 +7554,14 @@ export function makeTable(options): TableResourceClass {
 						return false;
 					}
 				},
-				before: checkBeforeSource(writeToSource(), rowWriteCheck, () => [
-					write.entry?.value,
-					fullUpdate ? recordUpdate : updateAndFreeze(this, recordUpdate, !tracksInstance),
-				]),
+				before: checkBeforeSource(writeToSource(), rowWriteCheck, () => {
+					const next = fullUpdate ? recordUpdate : updateAndFreeze(this, recordUpdate, !tracksInstance);
+					// a patch that creates the row has no key until the commit fills it in
+					return [
+						write.entry?.value,
+						next && primaryKey && next[primaryKey] == null ? { ...next, [primaryKey]: id } : next,
+					];
+				}),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,

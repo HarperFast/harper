@@ -673,7 +673,7 @@ function deepFreeze<T>(value: T): T {
 }
 
 /** Why `providerPrincipal` could not build a principal, for the caller's log; never shown to the client. */
-export type ProviderPrincipalFailure = 'missing-role' | 'privileged-role';
+type ProviderPrincipalFailure = 'missing-role' | 'privileged-role';
 
 /**
  * A principal for an identity-provider token: no hdb_user record behind it, and the stored role `roleId`.

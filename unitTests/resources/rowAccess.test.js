@@ -166,7 +166,7 @@ describe('@rowAccess (#5166)', () => {
 	});
 
 	describe('on a table', function () {
-		let Notes, Owners, Sourced, Shelves;
+		let Notes, Owners, Sourced, Shelves, Profiles;
 		const alice = principal('alice', { tenant: 't1' });
 		const bob = principal('bob', { tenant: 't2' });
 		const admin = { username: 'admin', role: { permission: { super_user: true } } };
@@ -198,6 +198,10 @@ describe('@rowAccess (#5166)', () => {
 					name: String
 					notes: [RowAccessNote] @relationship(to: ownerId)
 				}
+				type RowAccessProfile @table(database: "row_access_test") @rowAccess(read: "id==$user.id", write: "id==$user.id") {
+					id: ID @primaryKey
+					notes: String
+				}
 				type RowAccessShelf @table(database: "row_access_test") {
 					id: ID @primaryKey
 					featuredId: ID
@@ -206,6 +210,7 @@ describe('@rowAccess (#5166)', () => {
 				}
 			`);
 			Shelves = databases.row_access_test.RowAccessShelf;
+			Profiles = databases.row_access_test.RowAccessProfile;
 			await Shelves.put('alice', { featuredId: 'a1' });
 			Owners = databases.row_access_test.RowAccessOwner;
 			Sourced = databases.row_access_test.RowAccessSourced;
@@ -427,6 +432,17 @@ describe('@rowAccess (#5166)', () => {
 			assert.deepStrictEqual(calls, []);
 			await Sourced.put('s3', { ownerId: 'bob' }, { user: bob });
 			assert.deepStrictEqual(calls, [['put', 's3']]);
+		});
+
+		it('checks a patch that creates a row by the key it will have', async () => {
+			const calls = [];
+			Profiles.sourcedFrom({ get: () => undefined, patch: (id) => calls.push(id) });
+			await Profiles.patch('bob', { notes: 'mine' }, { user: bob });
+			await assert.rejects(
+				async () => Profiles.patch('alice', { notes: 'not mine' }, { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			assert.deepStrictEqual(calls, ['bob']);
 		});
 
 		it('hides the table size from a scoped principal', async () => {

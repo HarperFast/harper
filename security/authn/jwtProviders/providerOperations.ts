@@ -9,7 +9,7 @@
 import { databases } from '../../../resources/databases.ts';
 import { ClientError, hdbErrors } from '../../../utility/errors/hdbError.ts';
 import * as terms from '../../../utility/hdbTerms.ts';
-import { normalizeProvider, providerRoles, type IdentityProvider } from './providerConfig.ts';
+import { normalizeProvider, providerRoles, roleMapRecord, type IdentityProvider } from './providerConfig.ts';
 import { PROVIDER_TABLE, rowDefinition } from './providerRegistry.ts';
 
 const { HTTP_STATUS_CODES } = hdbErrors;
@@ -60,7 +60,7 @@ function toRecord(name: string, provider: IdentityProvider | undefined, row: any
 		roles: provider
 			? {
 					claim: provider.roleClaim ?? null,
-					map: Object.fromEntries(provider.roleMap),
+					map: roleMapRecord(provider.roleMap),
 					default: provider.defaultRole ?? null,
 				}
 			: (row?.roles ?? null),
@@ -110,7 +110,7 @@ export async function addIdentityProvider(req: any) {
 		principal: { id: provider.idClaim, claims: provider.claims },
 		roles: {
 			claim: provider.roleClaim ?? null,
-			map: Object.fromEntries(provider.roleMap),
+			map: roleMapRecord(provider.roleMap),
 			default: provider.defaultRole ?? null,
 		},
 		clockTolerance: provider.clockTolerance,

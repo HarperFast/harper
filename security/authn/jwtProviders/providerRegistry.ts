@@ -22,6 +22,25 @@ let activeProviders = new Map<string, IdentityProvider>();
 /** Enabled providers by normalized issuer, in name order so a lookup is deterministic. */
 let providersByIssuer = new Map<string, IdentityProvider[]>();
 let prefetchKeys = true;
+let loaded = false;
+let loadWaiters: (() => void)[] = [];
+
+function markLoaded(): void {
+	loaded = true;
+	for (const wake of loadWaiters.splice(0)) wake();
+}
+
+/** Whether this thread has read the provider table, within `timeoutMs`; until then no provider is known here. */
+export function whenProvidersLoaded(timeoutMs: number): Promise<boolean> {
+	if (loaded) return Promise.resolve(true);
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve(false), timeoutMs);
+		loadWaiters.push(() => {
+			clearTimeout(timer);
+			resolve(true);
+		});
+	});
+}
 
 /** The enabled providers for a token's (normalized) issuer, or undefined when none is configured for it. */
 export function providersForIssuer(issuer: string): readonly IdentityProvider[] | undefined {
@@ -93,6 +112,7 @@ export function applyProviderRows(rows: Iterable<any>, options: { prefetch?: boo
 	if (options.prefetch !== undefined) prefetchKeys = options.prefetch;
 	tableProviders = parseRows(rows);
 	rebuild();
+	markLoaded();
 }
 
 interface TableWatch {
@@ -129,6 +149,7 @@ export function resetProviderRegistry(): void {
 	watch = undefined;
 	tableProviders = new Map();
 	prefetchKeys = true;
+	loaded = false;
 	rebuild();
 }
 
@@ -163,6 +184,7 @@ function reconcile(): void {
 				else {
 					tableProviders = parseRows(rows);
 					rebuild();
+					markLoaded();
 				}
 				if (current.dirty) reconcile();
 			},

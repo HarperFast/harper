@@ -10,7 +10,7 @@ const { Headers } = require('#src/server/serverHelpers/Headers');
 const { runStartup } = require('#src/utility/lifecycle');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { clearJwksCache, getSigningKey, prefetchSigningKeys } = require('#src/security/authn/oidc/jwks');
-const { normalizeProvider } = require('#src/security/authn/jwtProviders/providerConfig');
+const { normalizeProvider, roleMapRecord } = require('#src/security/authn/jwtProviders/providerConfig');
 const {
 	applyProviderRows,
 	getIdentityProvider,
@@ -87,6 +87,13 @@ describe('identity providers (#5166)', function () {
 			['a claim name that is not an identifier', 'acme', { principal: { claims: { 'a.b': 'x' } } }, /identifier/],
 			['a name with a colon', 'acme:evil', {}, /must be 1-64 letters/],
 			['a fractional clock tolerance', 'acme', { clockTolerance: 1.5 }, /clockTolerance/],
+			[
+				'an integer-like role map key, whose place an object loses',
+				'acme',
+				{ roles: { claim: 'groups', map: { support: SUPPORT_ROLE, 42: APP_ROLE } } },
+				/key '42' would lose its place/,
+			],
+			['a role map pair that is not a pair', 'acme', { roles: { claim: 'groups', map: [['42']] } }, /pair/],
 		]) {
 			it(`refuses ${label}`, () => {
 				assert.throws(
@@ -107,6 +114,28 @@ describe('identity providers (#5166)', function () {
 		it('takes the first map entry, in definition order, whose value the token carries', () => {
 			assert.strictEqual(mappedRole(provider, { groups: ['member', 'support'] }), SUPPORT_ROLE);
 			assert.strictEqual(mappedRole(provider, { groups: 'member' }), APP_ROLE);
+		});
+
+		it('keeps the listed order of a role map given as pairs', () => {
+			const numeric = normalizeProvider(
+				'acme',
+				providerDefinition({
+					roles: {
+						claim: 'groups',
+						map: [
+							['support', SUPPORT_ROLE],
+							['42', APP_ROLE],
+						],
+					},
+				})
+			);
+			assert.strictEqual(mappedRole(numeric, { groups: ['42', 'support'] }), SUPPORT_ROLE);
+			assert.strictEqual(mappedRole(numeric, { groups: ['42'] }), APP_ROLE);
+			// stored as pairs, so the row reloads with the same order
+			const stored = roleMapRecord(numeric.roleMap);
+			const reloaded = normalizeProvider('acme', providerDefinition({ roles: { claim: 'groups', map: stored } }));
+			assert.deepStrictEqual(reloaded.roleMap, numeric.roleMap);
+			assert.deepStrictEqual(roleMapRecord(provider.roleMap), { support: SUPPORT_ROLE, member: APP_ROLE });
 		});
 
 		it('falls back to the default, and ignores values that are not strings', () => {
@@ -370,6 +399,18 @@ describe('identity providers (#5166)', function () {
 				await replayLastWill(live);
 				assert.strictEqual((await Topic.get('idp-will-live'))?.value, 3);
 
+				// a thread that has not read the providers yet waits for them rather than dropping the will
+				const pending = await willRow('idp-will-pending', 5);
+				resetProviderRegistry();
+				const replaying = replayLastWill(pending);
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				assert.strictEqual((await Topic.get('idp-will-pending'))?.value, undefined);
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ roles: { default: publisherRole } }) }], {
+					prefetch: false,
+				});
+				await replaying;
+				assert.strictEqual((await Topic.get('idp-will-pending'))?.value, 5);
+
 				const stale = await willRow('idp-will-stale', 4);
 				applyProviderRows(
 					[{ id: 'acme', ...providerDefinition({ roles: { default: publisherRole }, clockTolerance: 30 }) }],
@@ -533,6 +574,41 @@ describe('identity providers (#5166)', function () {
 				assert.strictEqual((await databases.system.hdb_session.get(sessionId)).identityPrincipal.provider, 'acme');
 				await databases.system.hdb_session.delete(planted);
 				await databases.system.hdb_session.delete(sessionId);
+			});
+
+			it('keeps the principal through a later session update in the same request', async () => {
+				let sessionId;
+				await authentication(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' }),
+					async (authenticated) => {
+						await authenticated.session.update({ ...authenticated.session, theme: 'dark' });
+						sessionId = authenticated.session.id;
+						return { status: 200, headers: new Headers() };
+					}
+				);
+				const stored = await databases.system.hdb_session.get(sessionId);
+				assert.strictEqual(stored.theme, 'dark');
+				assert.strictEqual(stored.identityPrincipal.provider, 'acme');
+				await databases.system.hdb_session.delete(sessionId);
+			});
+
+			it('sends no session cookie when the session cannot be stored', async () => {
+				const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
+				let failure;
+				const response = await authentication(request({}), async (authenticated) => {
+					__setReadOnlyModeForTest(true);
+					try {
+						await authenticated.login(undefined, '', sign());
+					} catch (error) {
+						failure = error;
+					} finally {
+						__setReadOnlyModeForTest(undefined);
+					}
+					return { status: 200, headers: new Headers() };
+				});
+				assert.ok(failure, 'the session write fails');
+				assert.equal(response.headers.get('Set-Cookie'), undefined);
+				assert.equal(response.headers.get('X-Hdb-Session'), undefined);
 			});
 
 			it('refuses a provider token login on the operations server', async () => {

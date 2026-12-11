@@ -1,5 +1,6 @@
 import { getDatabases, table } from '../resources/databases.ts';
 import { setTimeout as delay } from 'node:timers/promises';
+import { whenProvidersLoaded } from '../security/authn/jwtProviders/providerRegistry.ts';
 import { MAXIMUM_KEY } from 'ordered-binary';
 import { processIncarnation } from './threads/processIncarnation.ts';
 import { listReplicationPeers } from './replicationMembership.ts';
@@ -40,6 +41,7 @@ import { LATENCY_SAMPLE_STRIDE, MQTT_REASON, markClose, type BacklogTotals } fro
 
 const SETTLED: Promise<void> = Promise.resolve();
 const AWAITING_ACKS_HIGH_WATER_MARK = 100;
+const PROVIDER_LOAD_WAIT_MS = 30_000;
 /** Inbound QoS 2 exchanges a client may hold open, advertised in the v5 CONNACK. */
 export const RECEIVE_MAXIMUM = 1000;
 /**
@@ -222,7 +224,12 @@ export async function replayLastWill(will: any, stopping?: () => boolean): Promi
 			await publishStoredWill(message, data, message);
 		} else warn('Dropping will from an expired scoped token');
 	} else if (message.user?._identityProvider) {
-		// an identity-provider principal has no record to look up by name: rebuild it, or drop the will
+		// an identity-provider principal has no record to look up by name: rebuild it, or drop the will; until this
+		// thread has read the providers, every one looks dropped, so the will is kept for a later recovery
+		if (!(await whenProvidersLoaded(PROVIDER_LOAD_WAIT_MS)) || stopping?.()) {
+			if (!stopping?.()) warn('Keeping an identity-provider will: the providers have not loaded');
+			return;
+		}
 		const principal = isPastBearerExpiry(message.user) ? undefined : principalFromStored(message.user);
 		if (principal) {
 			message.user = principal;

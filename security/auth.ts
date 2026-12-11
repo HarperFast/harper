@@ -712,22 +712,26 @@ function updateSession(this: SessionState, updatedSession) {
 /** Starts (or replaces) this request's session as one holding an identity-provider principal. */
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
 	const previous = { principal: this.storedIdentityPrincipal, sessionId: this.sessionId };
+	const queuedHeaders = this.responseHeaders?.length;
 	// updateSession writes only the principal this state holds
 	this.storedIdentityPrincipal = storedProviderPrincipal(user);
 	// a fresh id, so a session id planted before authentication never becomes an authenticated one
 	this.sessionId = undefined;
 	try {
-		return await updateSession.call(this, { identityPrincipal: this.storedIdentityPrincipal });
+		await updateSession.call(this, { identityPrincipal: this.storedIdentityPrincipal });
 	} catch (error) {
 		this.storedIdentityPrincipal = previous.principal;
 		this.sessionId = previous.sessionId;
+		// no cookie for a session that was never stored
+		if (queuedHeaders !== undefined) this.responseHeaders.length = queuedHeaders;
 		throw error;
 	}
+	// a later update in this request spreads request.session, so it must hold what was stored
+	Object.assign(this.request.session, { id: this.sessionId, identityPrincipal: this.storedIdentityPrincipal });
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
 	const request = this.request;
-	// an identity provider's token logs in as its recordless principal
 	const providerPayload = token ? decodeProviderToken(token) : undefined;
 	if (providerPayload) {
 		// as for its Bearer use, the operations port admits no identity-provider principal
