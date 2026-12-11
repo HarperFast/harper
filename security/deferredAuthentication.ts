@@ -39,22 +39,26 @@ export function deferCredentialRejection(request: any, error: { message?: string
 	record(request, 'deferredCredentialRejection', deferred);
 }
 
-// Only a record this module wrote is final (non-configurable): a value set earlier, own or inherited,
-// is replaced rather than taken as the request's first rejection.
+// Only a record this module wrote counts: a value set on the request by anything else is replaced, or,
+// if it was locked in place, makes the write throw so authentication fails closed.
+const harperRecords = new WeakSet<object>();
+
 function isRecorded(request: any, key: string): boolean {
-	return Object.getOwnPropertyDescriptor(request, key)?.configurable === false;
+	return harperRecords.has(request[key]);
 }
 
 function record(request: any, key: string, value: object): void {
+	harperRecords.add(value);
 	Object.defineProperty(request, key, { value, enumerable: false, configurable: false, writable: false });
 }
 
-function ownRecord<T>(request: any, key: string): T | undefined {
-	return request != null && Object.hasOwn(request, key) ? request[key] : undefined;
+function harperRecord<T extends object>(request: any, key: string): T | undefined {
+	const value = request?.[key];
+	return value !== undefined && harperRecords.has(value) ? value : undefined;
 }
 
 export function getDeferredCredentialRejection(request: any): DeferredCredentialRejection | undefined {
-	return ownRecord(request, 'deferredCredentialRejection');
+	return harperRecord(request, 'deferredCredentialRejection');
 }
 
 /**
@@ -162,7 +166,7 @@ export function markAuthenticationRejectedInPlace(request: any, status: number, 
 }
 
 export function getAuthenticationRejectedInPlace(request: any): AuthenticationRejectedInPlace | undefined {
-	return ownRecord(request, 'authenticationRejectedInPlace');
+	return harperRecord(request, 'authenticationRejectedInPlace');
 }
 
 export function assertNoDeferredCredentialRejection(request: any): void {

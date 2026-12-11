@@ -141,7 +141,6 @@ interface Node {
 export interface ServerOptions {
 	port?: number;
 	securePort?: number;
-	/** `true`, or an object with `required` and the `certificateVerification` that `verifyCertificate` reads */
 	mtls?: boolean | { required?: boolean; certificateVerification?: boolean | Record<string, any> };
 	usageType?: string;
 	/** Worker type that exclusively binds these ports when its dedicated pool runs (e.g. 'replication') */

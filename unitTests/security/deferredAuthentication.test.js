@@ -203,13 +203,22 @@ describe('deferredAuthentication', () => {
 			assert.strictEqual(getDeferredCredentialRejection(request).status, 401);
 		});
 
-		it('reads only an own record', () => {
-			const inherited = Object.create({
-				deferredCredentialRejection: { status: 401, message: 'x', strategy: 'Basic' },
-			});
+		it('reads only a record Harper wrote', () => {
+			const forged = { deferredCredentialRejection: { status: 401, message: 'x', strategy: 'Basic' } };
+			const recorded = {};
+			deferCredentialRejection(recorded, credentialRejectionError('Login failed', 401), 'Basic');
 
-			assert.strictEqual(getDeferredCredentialRejection(inherited), undefined);
+			assert.strictEqual(getDeferredCredentialRejection(forged), undefined);
+			assert.strictEqual(getDeferredCredentialRejection(Object.create(forged)), undefined);
+			assert.strictEqual(getDeferredCredentialRejection(Object.create(recorded)).status, 401);
 			assert.strictEqual(getDeferredCredentialRejection(undefined), undefined);
+		});
+
+		it('fails closed when the slot was locked before authentication', () => {
+			const request = {};
+			Object.defineProperty(request, 'deferredCredentialRejection', { value: undefined, configurable: false });
+
+			assert.throws(() => deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic'));
 		});
 
 		it('reads the public deferredCredentialRejection property', () => {

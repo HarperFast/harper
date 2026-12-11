@@ -61,7 +61,6 @@ describe("the 'harper' module a plugin imports (#2715)", () => {
 		for (const name of Object.keys(harper)) {
 			if (name.startsWith('_') || PACKAGE_ONLY.has(name)) continue;
 			assert.ok(name in compartment, `'harper' in a compartment lacks '${name}': add it to getHarperExports`);
-			// a getHarperExports placeholder key holds undefined, which `in` alone would accept
 			if (harper[name] !== undefined)
 				assert.notStrictEqual(compartment[name], undefined, `'harper' in a compartment has '${name}' as undefined`);
 		}

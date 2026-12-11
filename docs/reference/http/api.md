@@ -315,7 +315,8 @@ Call it only for a certificate TLS already accepted, once `socket.authorized` is
 
 - `valid: false` means refuse the connection.
 - `status: 'disabled'` means no revocation method is configured, or the `certificateVerification` settings failed validation (logged at error). It does not mean the client was verified; to refuse a client whose revocation status was not checked, also refuse `status: 'disabled'`. Harper's own listeners admit it.
-- The promise rejects on a certificate that does not parse or on a fault in the check. Catch it and close the socket, so an undecided connection never serves commands.
+- The promise rejects on a certificate that does not parse or on a fault in the check. Catch it and close the socket, so an undecided connection never serves commands. A certificate with no data, or whose issuer Harper cannot find, still resolves, to the verdict `failureMode` sets.
+- The socket can close while the check runs. Check `socket.destroyed` before starting the protocol, and again after any later `await` before registering per-connection state, or that state misses its cleanup.
 
 Attach the socket's `error` listener before awaiting, because a slow CRL or OCSP fetch leaves time for the client to reset the connection.
 
@@ -326,8 +327,9 @@ const mtls = { required: true, certificateVerification: true };
 server.socket(
 	(socket) => {
 		socket.on('error', () => socket.destroy());
-		if (!socket.authorized) return socket.destroy();
-		verifyCertificate(socket.getPeerCertificate(true), mtls)
+		const certificate = socket.getPeerCertificate(true);
+		if (!socket.authorized || !certificate?.subject) return socket.destroy();
+		verifyCertificate(certificate, mtls)
 			.then(({ valid }) => (valid && !socket.destroyed ? startProtocol(socket) : socket.destroy()))
 			.catch(() => socket.destroy());
 	},
