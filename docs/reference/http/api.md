@@ -101,7 +101,7 @@ A `Request` object is passed to HTTP middleware handlers and direct static REST 
 
 When authentication does not decide a request itself, it leaves a read-only record on the request for the middleware or route that owns it:
 
-- `request.deferredCredentialRejection` - `{ status, message, strategy }`, set when the request presented a credential Harper rejected (an unknown user, a bad password, an invalid token) and the decision was left to the route owner. `request.user` is unset and the `Authorization` header is untouched. A route that requires authentication should answer with `status` and `message`.
+- `request.deferredCredentialRejection` - `{ status, message, strategy, validatorResourceMetadata? }`, set when the request presented a credential Harper rejected (an unknown user, a bad password, an invalid token) and the decision was left to the route owner. `request.user` is unset and the `Authorization` header is untouched. A route that requires authentication should answer with `status` and `message`. `validatorResourceMetadata` is present when a [bearer validator](#serverregisterbearervalidatorvalidator-options) rejected the token: the protected-resource metadata URL it declared, or `null` if it declared none.
 - `request.authenticationRejectedInPlace` - `{ status, message }`, set when authentication answered `401` itself. A WebSocket or other upgrade only awaits the HTTP chain, so it reads this to close the connection with that message.
 
 Both are non-enumerable, so they are left out of request copies and serialization. A tagged error from [`server.registerBearerValidator`](#serverregisterbearervalidatorvalidator-options) or a `server.getUser` override (`credentialRejectionError` or `markCredentialRejection`) carries `error.credentialRejection === true`.
@@ -311,10 +311,10 @@ A Node.js [`net.Server`](https://nodejs.org/api/net.html#class-netserver) or [`t
 
 `verifyCertificate(peerCertificate, mtls)`, exported from `harper`, checks a client certificate's revocation status the way Harper's own HTTP and MQTT listeners do: CRL first, then OCSP, under the `certificateVerification` settings of the `mtls` option (see [Certificate Verification](../security/certificate-verification.md)). It resolves to `{ valid, status, method }`.
 
-Call it only for a certificate TLS already accepted, once `socket.authorized` is `true`. Reject a missing or unauthorized certificate on an mTLS-required listener yourself, before this.
+Call it only for a certificate TLS already accepted, once `socket.authorized` is `true` and `socket.getPeerCertificate(true)` returned a subject. Reject a missing or unauthorized certificate on an mTLS-required listener yourself, before this.
 
 - `valid: false` means refuse the connection.
-- `status: 'disabled'` means no revocation method is configured, or the `certificateVerification` settings failed validation (logged at error). It does not mean the client was verified.
+- `status: 'disabled'` means no revocation method is configured, or the `certificateVerification` settings failed validation (logged at error). It does not mean the client was verified; to refuse a client whose revocation status was not checked, also refuse `status: 'disabled'`. Harper's own listeners admit it.
 - The promise rejects on a certificate that does not parse or on a fault in the check. Catch it and close the socket, so an undecided connection never serves commands.
 
 Attach the socket's `error` listener before awaiting, because a slow CRL or OCSP fetch leaves time for the client to reset the connection.
@@ -327,10 +327,9 @@ server.socket(
 	(socket) => {
 		socket.on('error', () => socket.destroy());
 		if (!socket.authorized) return socket.destroy();
-		verifyCertificate(socket.getPeerCertificate(true), mtls).then(
-			({ valid }) => (valid ? startProtocol(socket) : socket.destroy()),
-			() => socket.destroy()
-		);
+		verifyCertificate(socket.getPeerCertificate(true), mtls)
+			.then(({ valid }) => (valid && !socket.destroyed ? startProtocol(socket) : socket.destroy()))
+			.catch(() => socket.destroy());
 	},
 	{ securePort: 6380, mtls }
 );

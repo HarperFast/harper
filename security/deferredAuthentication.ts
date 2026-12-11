@@ -28,7 +28,7 @@ const CREDENTIAL_REJECTION_STATUS = 401;
  * keeps it out of request copies and serialization.
  */
 export function deferCredentialRejection(request: any, error: { message?: string }, strategy: string): void {
-	if (Object.hasOwn(request, 'deferredCredentialRejection')) return;
+	if (isRecorded(request, 'deferredCredentialRejection')) return;
 	const validatorResourceMetadata = rejectingValidatorMetadata(request, error);
 	const deferred: DeferredCredentialRejection = Object.freeze({
 		status: CREDENTIAL_REJECTION_STATUS,
@@ -36,16 +36,25 @@ export function deferCredentialRejection(request: any, error: { message?: string
 		strategy,
 		...(validatorResourceMetadata === undefined ? {} : { validatorResourceMetadata }),
 	});
-	Object.defineProperty(request, 'deferredCredentialRejection', {
-		value: deferred,
-		enumerable: false,
-		configurable: false,
-		writable: false,
-	});
+	record(request, 'deferredCredentialRejection', deferred);
+}
+
+// Only a record this module wrote is final (non-configurable): a value set earlier, own or inherited,
+// is replaced rather than taken as the request's first rejection.
+function isRecorded(request: any, key: string): boolean {
+	return Object.getOwnPropertyDescriptor(request, key)?.configurable === false;
+}
+
+function record(request: any, key: string, value: object): void {
+	Object.defineProperty(request, key, { value, enumerable: false, configurable: false, writable: false });
+}
+
+function ownRecord<T>(request: any, key: string): T | undefined {
+	return request != null && Object.hasOwn(request, key) ? request[key] : undefined;
 }
 
 export function getDeferredCredentialRejection(request: any): DeferredCredentialRejection | undefined {
-	return request?.deferredCredentialRejection;
+	return ownRecord(request, 'deferredCredentialRejection');
 }
 
 /**
@@ -142,23 +151,18 @@ export function authenticationChallengeForError(error: any, presentedScheme?: st
 }
 
 /**
- * Records, as `request.authenticationRejectedInPlace`, an authentication decision the middleware answered in place, with the client-safe message
- * the HTTP response carries. A WebSocket or MQTT upgrade only awaits the chain and never reads its
+ * Records, as `request.authenticationRejectedInPlace`, an authentication decision the middleware
+ * answered in place, with the client-safe message the HTTP response carries. A WebSocket or MQTT upgrade only awaits the chain and never reads its
  * resolved value, so a returned 401 is invisible to it; without this record such an upgrade would
  * continue with no principal on a fault that failed the equivalent HTTP request closed.
  */
 export function markAuthenticationRejectedInPlace(request: any, status: number, message: string): void {
-	if (Object.hasOwn(request, 'authenticationRejectedInPlace')) return;
-	Object.defineProperty(request, 'authenticationRejectedInPlace', {
-		value: Object.freeze({ status, message }),
-		enumerable: false,
-		configurable: false,
-		writable: false,
-	});
+	if (isRecorded(request, 'authenticationRejectedInPlace')) return;
+	record(request, 'authenticationRejectedInPlace', Object.freeze({ status, message }));
 }
 
 export function getAuthenticationRejectedInPlace(request: any): AuthenticationRejectedInPlace | undefined {
-	return request?.authenticationRejectedInPlace;
+	return ownRecord(request, 'authenticationRejectedInPlace');
 }
 
 export function assertNoDeferredCredentialRejection(request: any): void {

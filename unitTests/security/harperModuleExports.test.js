@@ -7,7 +7,7 @@ const { markCredentialRejection, credentialRejectionError } = require('#src/secu
 
 const PLUGIN_PARITY_EXPORTS = { verifyCertificate, markCredentialRejection, credentialRejectionError };
 // The drain registry stays internal until plugins get a scope-owned API (#3317); a plugin reads the
-// rejection records directly rather than through the settle/assert wrappers (harper#2906 review).
+// rejection records directly.
 const INTERNAL_ONLY = [
 	'deferCredentialRejection',
 	'markAuthenticationRejectedInPlace',

@@ -27,7 +27,12 @@ export function credentialRejectionError(message: string, statusCode: number): C
 // fault into a deferred rejection that carries its raw message.
 export function isCredentialRejection(error: unknown): boolean {
 	if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return false;
-	return Object.getOwnPropertyDescriptor(error, 'credentialRejection')?.value === true;
+	try {
+		return Object.getOwnPropertyDescriptor(error, 'credentialRejection')?.value === true;
+	} catch {
+		// a Proxy trap that throws is a fault, not a rejection
+		return false;
+	}
 }
 
 // Keyed by the request, paired with the error: a rejection object can be shared (frozen, module-level) across

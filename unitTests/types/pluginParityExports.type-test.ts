@@ -30,7 +30,6 @@ const rejected: true = tagged.credentialRejection;
 // @ts-expect-error the rejection tag is read-only
 tagged.credentialRejection = true;
 
-// the shipped Request declaration, as an http listener receives it
 server.http?.((request, next) => {
 	const deferred: DeferredCredentialRejection | undefined = request.deferredCredentialRejection;
 	const inPlace: AuthenticationRejectedInPlace | undefined = request.authenticationRejectedInPlace;
@@ -44,7 +43,6 @@ server.http?.((request, next) => {
 	return next(request);
 });
 
-// the server.socket admission the verifyCertificate JSDoc describes
 const mtls = { required: true, certificateVerification: { crl: { enabled: true } } };
 server.socket?.(
 	(socket) => {

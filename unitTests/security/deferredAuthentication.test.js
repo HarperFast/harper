@@ -74,6 +74,16 @@ describe('deferredAuthentication', () => {
 			assert.strictEqual(isCredentialRejection(accessor), false);
 		});
 
+		it('treats an error whose descriptor trap throws as a fault', () => {
+			const trapped = new Proxy(new Error('fault'), {
+				getOwnPropertyDescriptor() {
+					throw new Error('trap');
+				},
+			});
+
+			assert.strictEqual(isCredentialRejection(trapped), false);
+		});
+
 		it('leaves the tag off the wire: it is neither enumerable nor serializable', () => {
 			const error = credentialRejectionError('Login failed', 401);
 
@@ -184,6 +194,22 @@ describe('deferredAuthentication', () => {
 
 			assert.strictEqual(getDeferredCredentialRejection(request).status, 401);
 			assert.strictEqual(getDeferredCredentialRejection(request).message, 'Login failed');
+		});
+
+		it('replaces a value set on the request before authentication', () => {
+			const request = { deferredCredentialRejection: undefined };
+			deferCredentialRejection(request, credentialRejectionError('Login failed', 401), 'Basic');
+
+			assert.strictEqual(getDeferredCredentialRejection(request).status, 401);
+		});
+
+		it('reads only an own record', () => {
+			const inherited = Object.create({
+				deferredCredentialRejection: { status: 401, message: 'x', strategy: 'Basic' },
+			});
+
+			assert.strictEqual(getDeferredCredentialRejection(inherited), undefined);
+			assert.strictEqual(getDeferredCredentialRejection(undefined), undefined);
 		});
 
 		it('reads the public deferredCredentialRejection property', () => {
@@ -333,8 +359,9 @@ describe('deferredAuthentication', () => {
 	});
 
 	describe('markAuthenticationRejectedInPlace', () => {
-		it('records the public authenticationRejectedInPlace property, not pre-empted by an inherited one', () => {
+		it('records the public authenticationRejectedInPlace property, not pre-empted by an earlier value', () => {
 			const request = Object.create({ authenticationRejectedInPlace: { status: 200, message: 'forged' } });
+			request.authenticationRejectedInPlace = { status: 200, message: 'set before authentication' };
 			markAuthenticationRejectedInPlace(request, 401, 'Login failed');
 
 			assert.deepStrictEqual(getAuthenticationRejectedInPlace(request), { status: 401, message: 'Login failed' });

@@ -28,8 +28,6 @@ export {
 } from './security/credentialRejection.ts';
 export { verifyCertificate } from './security/certificateVerification/index.ts';
 export type { PeerCertificate, CertificateVerificationResult } from './security/certificateVerification/types.ts';
-// The records authentication leaves on `request.deferredCredentialRejection` and
-// `request.authenticationRejectedInPlace`.
 export type { AuthenticationRejectedInPlace, DeferredCredentialRejection } from './security/deferredAuthentication.ts';
 // Code-first schema authoring: declare a table as a TypeScript value; the returned
 // handle is the live, registered table class with per-verb shapes inferred from the definition.
