@@ -1,0 +1,342 @@
+'use strict';
+
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor');
+const { databases } = require('#src/resources/databases');
+const { loadGQLSchema } = require('#src/resources/graphql');
+const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { compileRowAccess, bindRowAccess } = require('#src/resources/rowAccess');
+const { RequestTarget } = require('#src/resources/RequestTarget');
+
+const ATTRIBUTES = [
+	{ name: 'id', isPrimaryKey: true },
+	{ name: 'ownerId', indexed: true },
+	{ name: 'tenantId', indexed: true },
+	{ name: 'shared', indexed: true },
+	{ name: 'level', indexed: true },
+	{ name: 'notes' },
+];
+
+function principal(id, claims = {}) {
+	return { username: `acme:${id}`, id, provider: 'acme', claims, _identityProvider: true, role: {} };
+}
+
+async function collect(iterable) {
+	const rows = [];
+	for await (const row of iterable) rows.push(row);
+	return rows;
+}
+
+describe('@rowAccess (#5166)', () => {
+	describe('compileRowAccess', () => {
+		for (const [label, definition, pattern] of [
+			['a non-indexed attribute', { read: 'notes==x' }, /must be @indexed/],
+			['an unknown attribute', { read: 'nope==x' }, /not an attribute/],
+			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
+			['select()', { read: 'select(id)&ownerId==$user.id' }, /select\(\) is not a condition/],
+			['an unknown $user reference', { read: 'ownerId==$user.email' }, /\$user.id or \$user.claims/],
+			['a full-text comparator', { read: 'ownerId=contains=x' }, /not supported/],
+			['a mixed &| without parentheses', { read: 'ownerId==a&tenantId==b|shared==true' }, /mix operators/],
+			['no rules', {}, /read or a write rule/],
+		]) {
+			it(`refuses ${label}`, () => {
+				assert.throws(() => compileRowAccess(definition, ATTRIBUTES), pattern);
+			});
+		}
+
+		it('accepts plain key=value pairs', () => {
+			const compiled = compileRowAccess({ read: 'shared=true' }, ATTRIBUTES);
+			assert.deepStrictEqual(bindRowAccess(compiled, 'read', principal('u1')), {
+				attribute: 'shared',
+				comparator: 'equals',
+				value: 'true',
+			});
+		});
+	});
+
+	describe('bindRowAccess', () => {
+		const compiled = compileRowAccess(
+			{
+				read: [
+					'ownerId==$user.id',
+					'tenantId==$user.claims.tenant&(shared==true|level=gt=3)',
+					'$user.claims.role==support',
+				],
+				write: 'ownerId==$user.id',
+			},
+			ATTRIBUTES
+		);
+
+		it('leaves a principal that is not an identity-provider principal unscoped', () => {
+			assert.strictEqual(bindRowAccess(compiled, 'read', { username: 'admin', role: {} }), true);
+			assert.strictEqual(bindRowAccess(compiled, 'read', undefined), true);
+		});
+
+		it('substitutes $user values and ORs the read rules', () => {
+			assert.deepStrictEqual(bindRowAccess(compiled, 'read', principal('u1', { tenant: 't1' })), {
+				operator: 'or',
+				conditions: [
+					{ attribute: 'ownerId', comparator: 'eq', value: 'u1' },
+					{
+						operator: 'and',
+						conditions: [
+							{ attribute: 'tenantId', comparator: 'eq', value: 't1' },
+							{
+								operator: 'or',
+								conditions: [
+									{ attribute: 'shared', comparator: 'eq', value: 'true' },
+									{ attribute: 'level', comparator: 'gt', value: '3' },
+								],
+							},
+						],
+					},
+				],
+			});
+		});
+
+		it('drops a term whose reference is missing, and fails closed when nothing is left', () => {
+			assert.deepStrictEqual(bindRowAccess(compiled, 'read', principal('u1')), {
+				attribute: 'ownerId',
+				comparator: 'eq',
+				value: 'u1',
+			});
+			const noId = { ...principal(undefined), id: undefined };
+			assert.strictEqual(bindRowAccess(compiled, 'read', noId), false);
+			assert.strictEqual(bindRowAccess(compiled, 'write', noId), false);
+		});
+
+		it('resolves a $user comparison when bound', () => {
+			assert.strictEqual(bindRowAccess(compiled, 'read', principal('u1', { role: 'support' })), true);
+			assert.strictEqual(bindRowAccess(compiled, 'read', principal('u1', { role: ['viewer', 'support'] })), true);
+		});
+
+		it('treats an array-valued claim as membership', () => {
+			const tenants = compileRowAccess({ read: 'tenantId==$user.claims.tenants' }, ATTRIBUTES);
+			assert.deepStrictEqual(bindRowAccess(tenants, 'read', principal('u1', { tenants: ['t1', 't2'] })), {
+				attribute: 'tenantId',
+				comparator: 'in',
+				value: ['t1', 't2'],
+			});
+			assert.strictEqual(bindRowAccess(tenants, 'read', principal('u1', { tenants: [] })), false);
+			assert.strictEqual(bindRowAccess(tenants, 'read', principal('u1', { tenants: [{ nested: 1 }] })), false);
+		});
+
+		it('fails a negated term closed when its reference is missing', () => {
+			const notMine = compileRowAccess({ read: 'ownerId!=$user.claims.blocked' }, ATTRIBUTES);
+			assert.strictEqual(bindRowAccess(notMine, 'read', principal('u1')), false);
+		});
+	});
+
+	describe('on a table', function () {
+		let Notes, Owners;
+		const alice = principal('alice', { tenant: 't1' });
+		const bob = principal('bob', { tenant: 't2' });
+		const admin = { username: 'admin', role: { permission: { super_user: true } } };
+
+		before(async () => {
+			setupTestDBPath();
+			setMainIsWorker(true);
+			await loadGQLSchema(`
+				type RowAccessNote @table(database: "row_access_test", audit: true) @rowAccess(
+					read: ["ownerId==$user.id", "shared==true"],
+					write: "ownerId==$user.id"
+				) {
+					id: ID @primaryKey
+					ownerId: String @indexed
+					tenantId: String @indexed
+					shared: Boolean @indexed
+					notes: String
+				}
+				type RowAccessOwner @table(database: "row_access_test") {
+					id: ID @primaryKey
+					name: String
+					notes: [RowAccessNote] @relationship(to: ownerId)
+				}
+			`);
+			Owners = databases.row_access_test.RowAccessOwner;
+			await Owners.put('bob', { name: 'Bob' });
+			Notes = databases.row_access_test.RowAccessNote;
+			assert.ok(Notes.rowAccess, 'the directive reaches the table class');
+			await Notes.put('a1', { ownerId: 'alice', shared: false, notes: 'alice private' });
+			await Notes.put('a2', { ownerId: 'alice', shared: true, notes: 'alice shared' });
+			await Notes.put('b1', { ownerId: 'bob', shared: false, notes: 'bob private' });
+		});
+
+		it('scopes a search to the rows the principal can read', async () => {
+			const ids = (await collect(Notes.search({ conditions: [] }, { user: bob }))).map((row) => row.id).sort();
+			assert.deepStrictEqual(ids, ['a2', 'b1']);
+		});
+
+		it('ANDs the scope with an OR query rather than widening it', async () => {
+			const rows = await collect(
+				Notes.search(
+					{
+						operator: 'or',
+						conditions: [
+							{ attribute: 'ownerId', value: 'alice' },
+							{ attribute: 'shared', value: false },
+						],
+					},
+					{ user: bob }
+				)
+			);
+			assert.deepStrictEqual(rows.map((row) => row.id).sort(), ['a2', 'b1']);
+		});
+
+		it('returns no rows when the scope binds to nothing', async () => {
+			const nobody = { ...principal(undefined), id: undefined };
+			const NoShared = Notes;
+			NoShared.setRowAccess({ read: 'ownerId==$user.id' });
+			try {
+				assert.deepStrictEqual(await collect(NoShared.search({ conditions: [] }, { user: nobody })), []);
+			} finally {
+				NoShared.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+			}
+		});
+
+		it('reads a row outside the scope as missing', async () => {
+			assert.strictEqual((await Notes.get('b1', { user: bob }))?.notes, 'bob private');
+			assert.strictEqual((await Notes.get('a2', { user: bob }))?.notes, 'alice shared');
+			assert.equal(await Notes.get('a1', { user: bob }), undefined);
+			assert.strictEqual((await Notes.get('a1', { user: alice }))?.notes, 'alice private');
+			assert.equal(await Notes.get('b1', { user: alice }), undefined);
+		});
+
+		it('leaves other principals to the role alone', async () => {
+			const ids = (await collect(Notes.search({ conditions: [] }, { user: admin }))).map((row) => row.id).sort();
+			assert.deepStrictEqual(ids, ['a1', 'a2', 'b1']);
+			assert.strictEqual((await Notes.get('a1', { user: admin }))?.notes, 'alice private');
+		});
+
+		it('refuses a write that leaves or replaces a row outside the write rule', async () => {
+			await assert.rejects(
+				async () => Notes.put('b2', { ownerId: 'alice', shared: false }, { user: bob }),
+				(error) => {
+					assert.strictEqual(error.statusCode, 403);
+					return true;
+				}
+			);
+			await assert.rejects(
+				async () => Notes.patch('a2', { notes: 'bob was here' }, { user: bob }),
+				(error) => {
+					assert.strictEqual(error.statusCode, 403);
+					return true;
+				}
+			);
+			await assert.rejects(
+				async () => Notes.delete('a1', { user: bob }),
+				(error) => {
+					assert.strictEqual(error.statusCode, 403);
+					return true;
+				}
+			);
+			assert.strictEqual((await Notes.get('a2'))?.notes, 'alice shared');
+			assert.ok(await Notes.get('a1'));
+			assert.equal(await Notes.get('b2'), undefined);
+		});
+
+		it('allows a write within the rule', async () => {
+			await Notes.put('b2', { ownerId: 'bob', shared: false, notes: 'new' }, { user: bob });
+			await Notes.patch('b2', { notes: 'edited' }, { user: bob });
+			assert.strictEqual((await Notes.get('b2'))?.notes, 'edited');
+			await Notes.delete('b2', { user: bob });
+			assert.equal(await Notes.get('b2'), undefined);
+		});
+
+		it('refuses a selection through a relationship into a scoped table', async () => {
+			await assert.rejects(
+				async () => collect(Owners.search({ select: ['id', { name: 'notes', select: ['id'] }] }, { user: bob })),
+				(error) => error.statusCode === 403
+			);
+			const rows = await collect(Owners.search({ select: ['id', { name: 'notes', select: ['id'] }] }, { user: admin }));
+			assert.strictEqual(rows[0].notes.length, 1);
+		});
+
+		it('hides the table size from a scoped principal', async () => {
+			const description = await Notes.get(new RequestTarget(), { user: bob });
+			assert.strictEqual(description.name, 'RowAccessNote');
+			assert.strictEqual(description.auditSize, undefined);
+			assert.strictEqual(description.recordCount, undefined);
+		});
+
+		it('checks a publish against the write rule', async () => {
+			await assert.rejects(
+				async () => Notes.publish('a1', { ownerId: 'bob' }, { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			await assert.rejects(
+				async () => Notes.publish(null, { ownerId: 'bob' }, { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			await Notes.publish('b1', { hello: 'world' }, { user: bob });
+		});
+
+		it('replays only the versions of a record in scope', async () => {
+			const startTime = Date.now() - 1;
+			await Notes.put('h1', { ownerId: 'bob', shared: false, notes: 'v1' });
+			await Notes.put('h1', { ownerId: 'alice', shared: false, notes: 'v2' });
+			await Notes.put('h1', { ownerId: 'bob', shared: false, notes: 'v3' });
+			const events = [];
+			const subscription = await Notes.subscribe(
+				{ id: 'h1', startTime, includeSuperseded: true, listener: (event) => events.push(event) },
+				undefined,
+				{ user: bob }
+			);
+			try {
+				await waitFor(() => events.some((event) => event.value?.notes === 'v3'), { message: 'no v3 event' });
+				assert.deepStrictEqual(
+					events.filter((event) => event.type === 'put').map((event) => event.value.notes),
+					['v1', 'v3']
+				);
+			} finally {
+				subscription.end?.();
+			}
+		});
+
+		it('takes the rules from a code-first table definition', async () => {
+			const { defineTable, types } = require('#src/resources/defineTable');
+			const Defined = defineTable(
+				'RowAccessDefined',
+				{ id: types.id.primaryKey, ownerId: types.string.indexed },
+				{ database: 'row_access_test', rowAccess: { read: 'ownerId==$user.id' } }
+			);
+			await Defined.put({ id: 'd1', ownerId: 'bob' });
+			await Defined.put({ id: 'd2', ownerId: 'alice' });
+			const ids = (await collect(Defined.search({ conditions: [] }, { user: bob }))).map((row) => row.id);
+			assert.deepStrictEqual(ids, ['d1']);
+			assert.throws(
+				() =>
+					defineTable(
+						'RowAccessDefined',
+						{ id: types.id.primaryKey, ownerId: types.string },
+						{ database: 'row_access_test', rowAccess: { read: 'ownerId==$user.id' } }
+					),
+				/must be @indexed/
+			);
+			assert.ok(
+				Defined.attributes.find((attribute) => attribute.name === 'ownerId').indexed,
+				'a refused definition leaves the table as it was'
+			);
+		});
+
+		it('delivers only rows in scope to a subscription', async () => {
+			const events = [];
+			const subscription = await Notes.subscribe(
+				{ isCollection: true, omitCurrent: true, listener: (event) => events.push(event) },
+				undefined,
+				{ user: bob }
+			);
+			try {
+				await Notes.put('a3', { ownerId: 'alice', shared: false, notes: 'hidden' });
+				await Notes.put('b3', { ownerId: 'bob', shared: false, notes: 'mine' });
+				await Notes.put('a4', { ownerId: 'alice', shared: true, notes: 'visible' });
+				await waitFor(() => events.some((event) => event.id === 'a4'), { message: 'no event for a4' });
+				const ids = events.filter((event) => event.type === 'put').map((event) => event.id);
+				assert.deepStrictEqual(ids, ['b3', 'a4']);
+			} finally {
+				subscription.end?.();
+			}
+		});
+	});
+});

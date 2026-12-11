@@ -162,7 +162,6 @@ export const DEFAULT_EXCLUDED: ReadonlySet<string> = new Set([
 	'add_identity_provider',
 	'list_identity_providers',
 	'drop_identity_provider',
-	'exchange_identity_token',
 	'exchange_oidc_token',
 	'enable_previews',
 	'disable_previews',

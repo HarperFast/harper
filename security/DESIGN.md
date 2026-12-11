@@ -2,7 +2,7 @@
 
 Authentication, principals, OIDC, TLS, module loading, and permissions.
 
-**Read this when:** touching `auth.ts`, `user.ts`, `tokenAuthentication.ts`, `impersonation.ts`, `authn/oidc/`, `keys.ts`, `certificateVerification/`, `jsLoader.ts`, `spawnPidFile.ts`, `intrinsicsLockdown.ts`, `networkAccess.ts`, `componentGrant.ts`, or role permissions.
+**Read this when:** touching `auth.ts`, `user.ts`, `tokenAuthentication.ts`, `impersonation.ts`, `authn/oidc/`, `authn/jwtProviders/`, `resources/rowAccess.ts`, `keys.ts`, `certificateVerification/`, `jsLoader.ts`, `spawnPidFile.ts`, `intrinsicsLockdown.ts`, `networkAccess.ts`, `componentGrant.ts`, or role permissions.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -25,6 +25,16 @@ Issuer-agnostic core; issuer rules live in `providers/` (new issuer = profile, n
 Beside `workload_identity`, exchange signs `deploy_source` (`{ via: 'oidc', policy, ... }` via `attestedSource`, `components/deploymentSource.ts`); `validateToken` sets `deploySource`, impersonation preserves it, and `deploy_component` records it as attested over request fields (#3061; no credential stored).
 
 `harper deploy setup=true provider=github-actions` (`bin/deploySetupGithubActions.ts`) is create-only, matching Studio's `<component>-ci-deploy` user/role and `github-actions-<component>` policy: keeps matches, aborts on drift/deactivation (never repurposing roles or undoing revocations), re-lists pre-write (`add_oidc_trust` replaces; cross-node `hdb_oidc_trust` races stay unexcluded), and verifies saved claims against opaque 401s.
+
+### External identity providers and `@rowAccess` (`security/authn/jwtProviders/`, `resources/rowAccess.ts`)
+
+External JWT providers (#5166) are rows in `system.hdb_identity_provider` only, one source of truth as for `hdb_oidc_trust`. Each thread's `providerRegistry.ts` follows the table (subscription, `onUpdatedTable`, 60 s reconcile), maps normalized issuer to providers, and pins `jwksUri` through `oidc/jwks.ts` `setJwksUri`; `peekSigningKey` keeps a cached key synchronous.
+
+1. `auth.ts` sends a Bearer token whose unverified `iss` names a provider to `authenticateProviderToken` before `validateOperationToken` (Harper's tokens carry no `iss`), never on the operations server, and `chooseOperation` refuses the principal (403): SQL and every admin path are authorized only by the operations gate.
+2. The principal is recordless (`_identityProvider`, PROVENANCE `recordless`), structured-cloneable, with claims copied by allowlist and frozen; a `super_user` or `cluster_user` role is refused when built. A site that persists a principal (MQTT wills, sessions) stores `storedProviderPrincipal` and rebuilds with `principalFromStored` against the current provider and role; never look up `hdb_user` by its `provider:id` username.
+3. `updateSession` writes `identityPrincipal` only from `startProviderSession`, never from update data, so a session update cannot forge one; the row expires by the token's `exp`, and MQTT `armAuthExpiry` disconnects then.
+
+`allow*` hooks may only widen access and are not called per row, so row scope lives in the table. `bindRowAccess` binds a table's compiled rules per request, for provider principals only, to `true`, `false` or a condition. Search ANDs the condition into the planned query and also sets it as the row filter (so `total` is null, as for any row filter); get reads an out-of-scope row as missing and the primitive-id fast path stands aside; `_writeUpdate`, `_writeDelete` and `_writePublish` check inside `commit`, on the record the commit is based on; subscriptions AND it into `rowFilter`, which drops deletes and messages (no row to check), and add the bound scope to the checkpoint `filterKey`. Relationship resolvers read `primaryStore` directly, so traversal into a scoped table is refused (`_readDenial` past the root, select preparation). Rules compile before a declaration changes the table.
 
 ## Scoped tokens and synthetic-role identity (`security/tokenAuthentication.ts`, `security/impersonation.ts`)
 

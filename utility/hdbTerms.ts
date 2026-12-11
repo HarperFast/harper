@@ -394,7 +394,6 @@ export const OPERATIONS_ENUM = {
 	ADD_IDENTITY_PROVIDER: 'add_identity_provider',
 	LIST_IDENTITY_PROVIDERS: 'list_identity_providers',
 	DROP_IDENTITY_PROVIDER: 'drop_identity_provider',
-	EXCHANGE_IDENTITY_TOKEN: 'exchange_identity_token',
 	EXCHANGE_OIDC_TOKEN: 'exchange_oidc_token',
 	ENABLE_PREVIEWS: 'enable_previews',
 	DISABLE_PREVIEWS: 'disable_previews',

@@ -643,6 +643,9 @@ Detailed documentation: [JWT Authentication](../security/jwt-authentication.md)
 | `add_oidc_trust`               | Creates or replaces an OIDC trust policy                   | super_user             |
 | `list_oidc_trust`              | Lists all OIDC trust policies, including disabled ones     | super_user             |
 | `drop_oidc_trust`              | Deletes an OIDC trust policy                               | super_user             |
+| `add_identity_provider`        | Creates or replaces a trusted external identity provider   | super_user             |
+| `list_identity_providers`      | Lists identity providers, including disabled ones          | super_user             |
+| `drop_identity_provider`       | Deletes an identity provider                               | super_user             |
 
 ### `create_authentication_tokens`
 
@@ -682,6 +685,39 @@ Creates a new operation token from an existing refresh token.
 	"operation": "refresh_operation_token",
 	"refresh_token": "EXISTING_REFRESH_TOKEN"
 }
+```
+
+### Identity Providers
+
+<VersionBadge version="v5.5.0" />
+
+Trust JSON Web Tokens from an external identity provider, so a request carrying one is authenticated as a user built from the token, with no Harper user record. Providers live in the replicated `system.hdb_identity_provider` table. See [External Identity Providers](../security/identity-providers.md) for every field and how tokens are checked.
+
+#### `add_identity_provider`
+
+```json
+{
+	"operation": "add_identity_provider",
+	"name": "acme",
+	"issuer": "https://acme.us.auth0.com/",
+	"audience": "https://api.acme.example",
+	"algorithms": ["RS256"],
+	"roles": { "claim": "https://acme.example/roles", "map": { "admin": "acme_admin" }, "default": "acme_member" }
+}
+```
+
+Returns a `warning` when a mapped role does not exist or grants `super_user` or `cluster_user`; tokens mapped to such a role are refused.
+
+#### `list_identity_providers`
+
+```json
+{ "operation": "list_identity_providers" }
+```
+
+#### `drop_identity_provider`
+
+```json
+{ "operation": "drop_identity_provider", "name": "acme" }
 ```
 
 ### OIDC Trusted Publishing

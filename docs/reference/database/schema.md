@@ -302,6 +302,54 @@ type InternalConfig @table @hidden {
 
 `@hidden` is also available as a [field directive](#hidden-field-directive) to suppress individual attributes.
 
+### `@rowAccess`
+
+<VersionBadge version="v5.5.0" />
+
+Limits which rows a principal from an [external identity provider](../security/identity-providers.md) can read and write, by comparing each row with values from that principal's token. Rules are conditions in the [REST query grammar](../rest/querying.md), with `$user.id` and `$user.claims.<name>` standing for the principal's id and its mapped claims.
+
+```graphql
+type Note
+	@table
+	@export
+	@rowAccess(read: ["ownerId==$user.id", "tenantId==$user.claims.tenant&shared==true"], write: "ownerId==$user.id") {
+	id: ID @primaryKey
+	ownerId: String @indexed
+	tenantId: String @indexed
+	shared: Boolean @indexed
+	body: String
+}
+```
+
+A principal can read a row that matches any `read` rule, and write a row that matches the `write` rule. Within a rule, `&` is and, `|` is or, and parentheses group, as in a query string. A rule may also compare the principal alone, such as `$user.claims.role==support`, which admits every row for a principal whose `role` claim is `support`.
+
+`@rowAccess` only applies to identity-provider principals. Users stored in Harper, including `super_user`, keep the access their role gives them. For a provider principal, it narrows the role rather than replacing it: the role still needs table `read` (and `insert`, `update` or `delete`) permission, and a row outside the rules stays out of reach whatever the role allows.
+
+How each kind of access is scoped:
+
+- **Search and queries** - the read rules are added to the query, so the index scan itself is limited. A query with `|` cannot widen it. A scoped search reports no total count, and `GET /Note/` (the table description) omits the table's size.
+- **Get by id** - a row outside the read rules is reported as not found.
+- **Put, patch and delete** - the row as it was and the row as it would be both have to match the `write` rule, or the write is refused with `403`. So a principal cannot change `ownerId` to give a row away, or create a row owned by someone else. Without a `write` rule, writes are limited only by the role.
+- **Publish** - a message to a row the `write` rule rejects is refused, and so is a message to the table's root topic.
+- **Subscriptions** (MQTT, WebSockets, Server-Sent Events) - a change is delivered only when the row as changed matches the read rules. Deletes and messages are not delivered to a scoped subscriber, because there is no row left to check. Subscribing sends no snapshot of the table: read the current rows with a scoped query, then subscribe from that point.
+- **Relationships** - a scoped principal cannot select, filter or sort through a [relationship](#relationships) into another table that has `@rowAccess`, since related rows are read past that table's rules. Relationships into tables without `@rowAccess` are unaffected.
+
+When a rule refers to a claim the token does not carry, the comparison that uses it is false, so a missing claim never matches a row (`!=` included). A claim that holds a list matches with `==` when the row's value is any member of the list, so `tenantId==$user.claims.tenants` works for a principal in several tenants. Other comparisons against a list never match.
+
+Rules are checked when the schema loads, and an invalid one fails the load. The attributes they compare must be `@indexed` or the primary key, and cannot be nested paths, relationships or computed attributes. The comparators allowed are `==`, `!=`, `=lt=`, `=le=`, `=gt=`, `=ge=`, `=in=`, `=sw=` and `=between=`. `read` takes a string or a list of up to 32 rules, and each rule is at most 4096 characters.
+
+A table defined in code takes the same rules as an option:
+
+```javascript
+import { defineTable, types } from 'harper';
+
+export const Note = defineTable(
+	'Note',
+	{ id: types.id.primaryKey, ownerId: types.string.indexed, body: types.string.nullable },
+	{ rowAccess: { read: ['ownerId==$user.id'], write: 'ownerId==$user.id' } }
+);
+```
+
 ## Documenting Types and Fields
 
 Harper picks up GraphQL's standard triple-quoted docstrings on type and field definitions. Docstrings flow through to:
