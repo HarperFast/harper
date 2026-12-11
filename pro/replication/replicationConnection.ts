@@ -9445,6 +9445,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (copyTailTieBelowKey) {
 							copyTailTieBelowKey = Date.now() + COPY_TAIL_CLOCK_SKEW_MS;
 							copyTailSourceBound = STORAGE_IS_ROCKSDB && isValidFrameTxnLogKey(data) ? data : undefined;
+							// with no bound the source's frames fall back to the clock rule
+							copyTailSourceOpen = copyTailSourceBound !== undefined;
 						}
 						if (currentCopyPass && currentCopyPass.passId === copyWatermark.currentPass)
 							currentCopyPass.completeReceived = true;
@@ -12241,9 +12243,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// the audited/resequencing path — reintroducing the O(n) copy-time work this avoids. (harper-pro#480)
 			// a copy frame's key is a walk position, not a log key
 			const recordFrameOrigins = !messageIsCopyFrame && recordsOriginCursors();
-			if (copyTailTieBelowKey !== 0 && !messageIsCopyFrame && frameTxnLogKey >= copyTailTieBelowKey)
-				copyTailTieBelowKey = 0;
-			const inClockTail = !messageIsCopyFrame && frameTxnLogKey < copyTailTieBelowKey;
 			// almost every frame holds one origin; a second one allocates
 			let frameOrigin: number | undefined;
 			let frameMoreOrigins: number[] | undefined;
@@ -12460,9 +12459,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 
 				let incompleteCopyTie = false;
 				const boundsBySource = copyTailSourceBound !== undefined && localSourceNodeId === copySourceOriginId;
-				if (boundsBySource && copyTailSourceOpen && !messageIsCopyFrame && frameTxnLogKey > copyTailSourceBound)
-					copyTailSourceOpen = false;
-				const inCopyTail = !messageIsCopyFrame && (boundsBySource ? copyTailSourceOpen : inClockTail);
+				// each rule closes only on frames it bounds, so a source frame past the clock leaves relayed origins open
+				if (!messageIsCopyFrame) {
+					if (boundsBySource) {
+						if (copyTailSourceOpen && frameTxnLogKey > copyTailSourceBound) copyTailSourceOpen = false;
+					} else if (copyTailTieBelowKey !== 0 && frameTxnLogKey >= copyTailTieBelowKey) copyTailTieBelowKey = 0;
+				}
+				const inCopyTail =
+					!messageIsCopyFrame && (boundsBySource ? copyTailSourceOpen : frameTxnLogKey < copyTailTieBelowKey);
 				const queuedCopyRow =
 					inCopyTail && auditRecord.extendedType & HAS_BLOBS
 						? queuedCopyRows.get(tableDecoder.name)?.get(writeKeyId(id))
@@ -13691,16 +13695,26 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
 	// Only the copy source's own log resumes at the route's cursor, and only an open connection can persist the hole.
-	// The key the next subscription request resumes the copy source's own log from, as that request decides it: below
-	// its floor, or else past the last applied entry in append order, which re-sends every entry appended after it
-	// whatever its key (undefined), or else from the route's cursor.
+	// The key the next subscription request resumes the copy source's own log from, with that request's gates: a floor
+	// counts only while the peer certifies floors and no revocation is pending; append order past the last applied
+	// entry (undefined: every entry appended after it is re-sent whatever its key) needs, besides those, a sender that
+	// honours it, which only a source that sent a COPY_COMPLETE bound has shown. Any other case is the key start,
+	// which is never above what the request uses, so a doubt records a hole rather than skipping one.
 	function ownLogResumeStart(originId: number): number | undefined {
 		const routeId = routeRowId();
 		const row = routeId !== undefined ? readDbisCursorSync(getDatabaseStores().dbisDB, 'seq', routeId) : undefined;
+		const keyStart = row?.seqId ?? lastDurableSequenceId;
+		if (!(keyStart > 1) || !certifiesOriginFloors()) return keyStart;
 		const state = row?.nodes?.find?.((node: any) => node?.id === originId);
-		if (isValidFloor(state?.closedFloor)) return resumeStartWithFloor(row?.seqId ?? 1, state.closedFloor);
-		if (!restrictedOrigins && ownLogResumeAnchor(state) !== undefined) return undefined;
-		return row?.seqId ?? lastDurableSequenceId;
+		const revoking = pendingRouteState.hasPendingRevocation(originId);
+		if (!revoking && isValidFloor(state?.closedFloor)) return cursorBelowFloor(state.closedFloor);
+		if (
+			!restrictedOrigins &&
+			copyTailSourceBound !== undefined &&
+			ownLogResumeAnchor(revoking ? { ...state, closedFloor: undefined } : state) !== undefined
+		)
+			return undefined;
+		return keyStart;
 	}
 	async function reportUnreplayableBlobSave(
 		blobId,
