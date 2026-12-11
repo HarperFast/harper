@@ -43,19 +43,26 @@ const HTTP_WORKER_STARTUP_DIAGNOSTIC_MS = 60000;
 let sweptSocketsDirectory = false;
 
 if (isMainThread) {
-	process.on('uncaughtException', (error) => {
+	process.on('uncaughtException', reportMainThreadUncaughtException);
+}
+
+// Any value can be thrown, null or one whose getters throw; a throw from this listener would end the process.
+export function reportMainThreadUncaughtException(error: any) {
+	try {
 		// TODO: Maybe we should try to log the first of each type of error
 		// Same `isHandled` contract as threadServer.js: an error another handler has already
 		// classified (a lost native file watch, for instance) must not be logged again here.
-		if ((error as any).isHandled) return;
-		if ((error as any).code === 'ECONNRESET') return; // that's what network connections do
-		if ((error as any).code === 'EIO') {
+		if (error?.isHandled) return;
+		if (error?.code === 'ECONNRESET') return; // that's what network connections do
+		if (error?.code === 'EIO') {
 			// that means the terminal is closed
 			harperLogger.disableStdio();
 			return;
 		}
 		console.error('uncaughtException', harperLogger.errorForLog(error));
-	});
+	} catch {
+		console.error('uncaughtException: a value whose properties could not be read');
+	}
 }
 
 export async function startHTTPThreads(threadCount = 2, dynamicThreads?: boolean) {

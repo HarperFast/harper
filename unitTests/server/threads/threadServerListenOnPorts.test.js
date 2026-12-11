@@ -215,12 +215,29 @@ describe('threadServer bindsDomainSocketHere — a mirror its pool owns', () => 
 	});
 });
 
-describe('reportUncaughtException', () => {
+describe('uncaught exception reporters', () => {
 	const { reportUncaughtException } = require('#src/server/threads/threadServer');
+	const { reportMainThreadUncaughtException } = require('#src/server/threads/socketRouter');
+	const hostile = new Proxy(
+		{},
+		{
+			get() {
+				throw new Error('getter');
+			},
+		}
+	);
 
-	it('reports any thrown value, null and undefined included, without throwing itself', () => {
-		for (const value of [null, undefined, 0, 'text', Symbol('thrown'), new Error('boom')]) {
-			assert.doesNotThrow(() => reportUncaughtException(value));
+	it('report any thrown value without throwing themselves: null, primitives, and getters that throw', () => {
+		const consoleError = console.error;
+		console.error = () => {};
+		try {
+			for (const report of [reportUncaughtException, reportMainThreadUncaughtException]) {
+				for (const value of [null, undefined, 0, 'text', Symbol('thrown'), new Error('boom'), hostile]) {
+					assert.doesNotThrow(() => report(value));
+				}
+			}
+		} finally {
+			console.error = consoleError;
 		}
 	});
 });
