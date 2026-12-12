@@ -660,6 +660,53 @@ describe('Table.withKeysLocked (harper#2707)', () => {
 			assert.ok(await Orders.get(key), "the hook's own write commits with the transaction");
 		});
 
+		it('refuses the commit when a key lapses during a source hook, after a prompt callback', async () => {
+			const Sourced = table({
+				table: 'WithKeysLockedSourcedLapse',
+				database: 'test',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }],
+			});
+			Sourced.sourcedFrom({
+				get() {},
+				async patch() {
+					await delay(150);
+				},
+			});
+			const [written, read, target] = [id(), id(), id()];
+			await assert.rejects(
+				Counters.withKeysLocked(
+					[written],
+					async (context) => {
+						await Counters.put({ id: written, n: 1 }, context);
+						(await Sourced.update(target, context)).n = 1;
+					},
+					{ lease: 100 }
+				),
+				{ statusCode: 409 }
+			);
+			assert.strictEqual(await Counters.get(written), null);
+			assert.strictEqual(await Sourced.get(target), null);
+
+			await Orders.put({ id: id() });
+			await Orders.put({ id: id() });
+			const order = id();
+			await assert.rejects(
+				Counters.withKeysLocked(
+					[read],
+					async (context) => {
+						await Counters.get(read, context);
+						await Orders.search({ conditions: [] }, context)[Symbol.asyncIterator]().next();
+						await Orders.put({ id: order }, context);
+						(await Sourced.update(target, context)).n = 2;
+					},
+					{ lease: 100 }
+				),
+				{ statusCode: 409 }
+			);
+			assert.strictEqual(await Orders.get(order), null);
+			assert.strictEqual(await Sourced.get(target), null);
+		});
+
 		it('refuses a write from a source hook after the hook aborted the transaction', async () => {
 			const Sourced = table({
 				table: 'WithKeysLockedSourcedAbort',
