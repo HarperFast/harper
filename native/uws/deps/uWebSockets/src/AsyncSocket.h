@@ -89,7 +89,6 @@ protected:
         return (unsigned char) ((now + DEADLINE_TICKS) % 240);
     }
 
-    /* Point the socket timer at the nearer armed deadline */
     void syncDeadlines() {
         AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
         unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
@@ -112,7 +111,6 @@ protected:
         us_socket_timeout(SSL, (us_socket_t *) this, nearest * 4);
     }
 
-    /* Arm the receive deadline if it is not running, keeping one that is, or stop it */
     void setReceiveDeadline(bool armed) {
         AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
         if (armed == (asyncSocketData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE)) {
@@ -156,8 +154,11 @@ protected:
                 asyncSocketData->sendFailed = true;
             }
             if (written) {
-                asyncSocketData->sendDeadline = deadlineFromNow();
-                syncDeadlines();
+                unsigned char due = deadlineFromNow();
+                if (due != asyncSocketData->sendDeadline) {
+                    asyncSocketData->sendDeadline = due;
+                    syncDeadlines();
+                }
             } else if (asyncSocketData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
                 loopData = getLoopData();
                 bool retried = loopData->writableSocket == this && loopData->writableSendDeadline != AsyncSocketData<SSL>::NO_DEADLINE;

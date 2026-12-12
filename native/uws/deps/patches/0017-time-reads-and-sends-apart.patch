@@ -4,23 +4,23 @@ never closed, bytes queued behind an onWritable callback that wrote nothing were
 arriving on a paused upload re-armed the timer the pause had stopped. The timer now follows two
 deadlines. The receive deadline runs while the peer owes request bytes we are reading, and between
 requests on a keep-alive connection. The send deadline runs while the kernel refuses queued output: a
-full send clears it, a short send that moves bytes refreshes it, and a send that moves nothing arms it
-if unarmed. HTTP sends use the timed variant of write and uncork; WebSocket sends compile to the code
-they had. A send that fails for good, told apart from would-block with bsd_send_failed_for_good, closes
-the socket at its next writable event. The writable handler drains the socket's own queue before it
-calls onWritable, stops polling for writable once nothing of its own is left, and returns the WebSocket
-an onWritable callback upgraded the socket to. A short us_socket_write2, as a WebSocket send makes,
-flags the loop as us_socket_write does, so that a writable dispatch that adopted the socket does not
-drop the interest the send asked for. Only a short write of the socket whose writable event is being
-dispatched, or of the WebSocket it became, sets that flag, so a write to another socket leaves an
-emptied one to stop polling. A finished exchange whose read a resume could not restart keeps the receive
-deadline, which closes it. A deadline already due when the timer is re-armed, as a write from another
-socket's timeout callback in the same sweep re-arms it, fires in the sweep in progress rather than a
-tick later, with the new us_socket_timeout_due.
+full send clears it, a short send that moves bytes moves it to a later tick, and a send that moves
+nothing arms it if unarmed. HTTP sends use the timed variant of write and uncork; WebSocket sends
+compile to the code they had. A send that fails for good, told apart from would-block with
+bsd_send_failed_for_good, closes the socket at its next writable event. The writable handler drains the
+socket's own queue before it calls onWritable and returns the WebSocket an onWritable callback upgraded
+the socket to. A short us_socket_write2, as a WebSocket send makes, flags the loop as us_socket_write
+does, so that a writable dispatch that adopted the socket does not drop the interest the send asked for.
+Only a short write of the socket whose writable event is being dispatched, or of the WebSocket it
+became, sets that flag, so a write to another socket no longer keeps an emptied one polling for
+writable. A finished exchange whose read a resume could not restart keeps the receive deadline, which
+closes it. A deadline already due when the timer is re-armed, as a write from another socket's timeout
+callback in the same sweep re-arms it, fires in the sweep in progress rather than a tick later, with the
+new us_socket_timeout_due.
 
 --- a/src/AsyncSocket.h
 +++ b/src/AsyncSocket.h
-@@ -81,6 +81,93 @@ protected:
+@@ -81,6 +81,94 @@ protected:
          us_socket_timeout(SSL, (us_socket_t *) this, seconds);
      }
  
@@ -32,7 +32,6 @@ tick later, with the new us_socket_timeout_due.
 +        return (unsigned char) ((now + DEADLINE_TICKS) % 240);
 +    }
 +
-+    /* Point the socket timer at the nearer armed deadline */
 +    void syncDeadlines() {
 +        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
 +        unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
@@ -55,7 +54,6 @@ tick later, with the new us_socket_timeout_due.
 +        us_socket_timeout(SSL, (us_socket_t *) this, nearest * 4);
 +    }
 +
-+    /* Arm the receive deadline if it is not running, keeping one that is, or stop it */
 +    void setReceiveDeadline(bool armed) {
 +        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
 +        if (armed == (asyncSocketData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE)) {
@@ -99,8 +97,11 @@ tick later, with the new us_socket_timeout_due.
 +                asyncSocketData->sendFailed = true;
 +            }
 +            if (written) {
-+                asyncSocketData->sendDeadline = deadlineFromNow();
-+                syncDeadlines();
++                unsigned char due = deadlineFromNow();
++                if (due != asyncSocketData->sendDeadline) {
++                    asyncSocketData->sendDeadline = due;
++                    syncDeadlines();
++                }
 +            } else if (asyncSocketData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
 +                loopData = getLoopData();
 +                bool retried = loopData->writableSocket == this && loopData->writableSendDeadline != AsyncSocketData<SSL>::NO_DEADLINE;
@@ -114,7 +115,7 @@ tick later, with the new us_socket_timeout_due.
      /* Shutdown socket without any automatic drainage */
      void shutdown() {
          us_socket_shutdown(SSL, (us_socket_t *) this);
-@@ -234,6 +321,7 @@ protected:
+@@ -234,6 +322,7 @@ protected:
      /* Write in three levels of prioritization: cork-buffer, syscall, socket-buffer. Always drain if possible.
       * Returns pair of bytes written (anywhere) and whether or not this call resulted in the polling for
       * writable (or we are in a state that implies polling for writable). */
@@ -122,7 +123,7 @@ tick later, with the new us_socket_timeout_due.
      std::pair<int, bool> write(const char *src, int length, bool optionally = false, int nextLength = 0) {
          /* Fake success if closed, simple fix to allow uncork of closed socket to succeed */
          if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
-@@ -246,7 +334,7 @@ protected:
+@@ -246,7 +335,7 @@ protected:
          /* We are limited if we have a per-socket buffer */
          if (asyncSocketData->buffer.length()) {
              /* Write off as much as we can */
@@ -131,7 +132,7 @@ tick later, with the new us_socket_timeout_due.
  
              /* On failure return, otherwise continue down the function */
              if ((unsigned int) written < asyncSocketData->buffer.length()) {
-@@ -285,16 +373,16 @@ protected:
+@@ -285,16 +374,16 @@ protected:
                          memcpy(loopData->corkBuffer + loopData->corkOffset, src, stripped);
                          loopData->corkOffset = LoopData::CORK_BUFFER_SIZE;
  
@@ -151,7 +152,7 @@ tick later, with the new us_socket_timeout_due.
  
                  /* Did we fail? */
                  if (written < length) {
-@@ -325,6 +413,7 @@ protected:
+@@ -325,6 +414,7 @@ protected:
  
      /* Uncork this socket and flush or buffer any corked and/or passed data. It is essential to remember doing this. */
      /* It does NOT count bytes written from cork buffer (they are already accounted for in the write call responsible for its corking)! */
@@ -159,7 +160,7 @@ tick later, with the new us_socket_timeout_due.
      std::pair<int, bool> uncork(const char *src = nullptr, int length = 0, bool optionally = false) {
          LoopData *loopData = getLoopData();
  
-@@ -339,7 +428,7 @@ protected:
+@@ -339,7 +429,7 @@ protected:
  
              if (loopData->corkOffset) {
                  /* Corked data is already accounted for via its write call */
@@ -168,7 +169,7 @@ tick later, with the new us_socket_timeout_due.
                  loopData->corkOffset = 0;
  
                  if (failed) {
-@@ -359,7 +448,7 @@ protected:
+@@ -359,7 +449,7 @@ protected:
              }
  
              /* We should only return with new writes, not things written to cork already */
@@ -308,7 +309,7 @@ tick later, with the new us_socket_timeout_due.
  
                  /* We need to check if we should close this socket here now */
                  if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
-@@ -352,43 +352,80 @@ private:
+@@ -352,43 +352,74 @@ private:
              AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
              HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) asyncSocket->getAsyncSocketData();
  
@@ -371,16 +372,11 @@ tick later, with the new us_socket_timeout_due.
 +                if (us_socket_is_closed(SSL, s)) {
                      return s;
                  }
-+                if (httpResponseData->sendFailed) {
-+                    return asyncSocket->close();
-+                }
- 
+-
 -                /* We don't want to fall through since we don't want to mess with timeout.
 -                 * It makes little sense to drain any backpressure when the user has registered onWritable. */
-+                /* Only this socket's own blocked output keeps it polling for writable: a short write the
-+                 * callback made to another socket flags the loop as well */
-+                if (!httpResponseData->buffer.length() && httpResponseData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
-+                    us_socket_stop_polling_writable(SSL, s);
++                if (httpResponseData->sendFailed) {
++                    return asyncSocket->close();
 +                }
                  return s;
              }
@@ -437,7 +433,14 @@ tick later, with the new us_socket_timeout_due.
          /* This resets BloomFilter by construction, but later we also reset it again.
 --- a/src/HttpResponse.h
 +++ b/src/HttpResponse.h
-@@ -47,12 +47,40 @@ template <bool SSL>
+@@ -40,19 +40,44 @@ namespace uWS {
+ /* Some pre-defined status constants to use with writeStatus */
+ static const char *HTTP_200_OK = "200 OK";
+ 
+-/* The general timeout for HTTP sockets */
+-static const int HTTP_TIMEOUT_S = 10;
+-
+ template <bool SSL>
  struct HttpResponse : public AsyncSocket<SSL> {
      /* Solely used for getHttpResponseData() */
      template <bool> friend struct TemplatedApp;
@@ -478,7 +481,7 @@ tick later, with the new us_socket_timeout_due.
      /* Write an unsigned 32-bit integer in hex */
      void writeUnsignedHex(unsigned int value) {
          /* Buf really only needs to be 8 long but building with
-@@ -61,7 +89,7 @@ private:
+@@ -61,7 +86,7 @@ private:
          int length = utils::u32toaHex(value, buf);
  
          /* For now we do this copy */
@@ -487,7 +490,7 @@ tick later, with the new us_socket_timeout_due.
      }
  
      /* Write an unsigned 64-bit integer */
-@@ -70,7 +98,7 @@ private:
+@@ -70,7 +95,7 @@ private:
          int length = utils::u64toa(value, buf);
  
          /* For now we do this copy */
@@ -496,7 +499,7 @@ tick later, with the new us_socket_timeout_due.
      }
  
      /* Switch to chunked encoding and terminate headers if we have not already.
-@@ -85,7 +113,7 @@ private:
+@@ -85,7 +110,7 @@ private:
              httpResponseData->state |= HttpResponseData<SSL>::HTTP_WRITE_CALLED;
  
              /* Start of the body */
@@ -505,7 +508,7 @@ tick later, with the new us_socket_timeout_due.
          }
      }
  
-@@ -94,9 +122,9 @@ private:
+@@ -94,9 +119,9 @@ private:
       * were queued, so the trailer must still be written. */
      bool writeChunk(std::string_view data) {
          writeUnsignedHex((unsigned int) data.length());
@@ -518,7 +521,7 @@ tick later, with the new us_socket_timeout_due.
      }
  
      /* Called only once per request */
-@@ -113,8 +141,7 @@ private:
+@@ -113,8 +138,7 @@ private:
  #endif
      }
  
@@ -528,7 +531,7 @@ tick later, with the new us_socket_timeout_due.
      bool internalEnd(std::string_view data, uintmax_t totalSize, bool optional, bool allowContentLength = true, bool closeConnection = false) {
          /* Write status if not already done */
          writeStatus(HTTP_200_OK);
-@@ -152,9 +179,10 @@ private:
+@@ -152,9 +176,10 @@ private:
              }
  
              /* Terminating 0 chunk */
@@ -540,7 +543,7 @@ tick later, with the new us_socket_timeout_due.
  
              /* We need to check if we should close this socket here now */
              if (!Super::isCorked()) {
-@@ -172,7 +200,6 @@ private:
+@@ -172,7 +197,6 @@ private:
              }
  
              /* tryEnd can never fail when in chunked mode, since we do not have tryWrite (yet), only write */
@@ -548,7 +551,7 @@ tick later, with the new us_socket_timeout_due.
              return true;
          } else {
              /* Write content-length on first call */
-@@ -183,11 +210,11 @@ private:
+@@ -183,11 +207,11 @@ private:
                  /* WebSocket upgrades does not allow content-length */
                  if (allowContentLength) {
                      /* Even zero is a valid content-length */
@@ -563,7 +566,7 @@ tick later, with the new us_socket_timeout_due.
                  }
  
                  /* Mark end called */
-@@ -202,7 +229,7 @@ private:
+@@ -202,7 +226,7 @@ private:
              bool failed = false;
              while (written < data.length() && !failed) {
                  /* uSockets only deals with int sizes, so pass chunks of max signed int size */
@@ -572,7 +575,7 @@ tick later, with the new us_socket_timeout_due.
  
                  written += (size_t) writtenFailed.first;
                  failed = writtenFailed.second;
-@@ -213,17 +240,13 @@ private:
+@@ -213,17 +237,13 @@ private:
              /* Success is when we wrote the entire thing without any failures */
              bool success = written == data.length() && !failed;
  
@@ -591,7 +594,7 @@ tick later, with the new us_socket_timeout_due.
  
                  /* We need to check if we should close this socket here now */
                  if (!Super::isCorked()) {
-@@ -355,6 +378,8 @@ public:
+@@ -355,6 +375,8 @@ public:
          bool wasCorked = Super::isCorked();
          HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
          bool wasParsing = httpContextData->parsingSocket == this;
@@ -600,7 +603,7 @@ tick later, with the new us_socket_timeout_due.
  
          /* Adopting a socket invalidates it, do not rely on it directly to carry any data */
          WebSocket<SSL, true, UserData> *webSocket = (WebSocket<SSL, true, UserData> *) us_socket_context_adopt_socket(SSL,
-@@ -374,6 +399,11 @@ public:
+@@ -374,6 +396,11 @@ public:
              httpContextData->upgradedWebSocket = webSocket;
          }
  
@@ -612,7 +615,7 @@ tick later, with the new us_socket_timeout_due.
          /* Arm maxLifetime timeout */
          us_socket_long_timeout(SSL, (us_socket_t *) webSocket, webSocketContextData->maxLifetime);
  
-@@ -404,7 +434,8 @@ public:
+@@ -404,7 +431,8 @@ public:
              return this;
          }
          Super::pause();
@@ -622,7 +625,7 @@ tick later, with the new us_socket_timeout_due.
          return this;
      }
  
-@@ -413,7 +444,8 @@ public:
+@@ -413,16 +441,15 @@ public:
              return this;
          }
          Super::resume();
@@ -632,7 +635,8 @@ tick later, with the new us_socket_timeout_due.
          return this;
      }
  
-@@ -422,7 +454,7 @@ public:
+-    /* Note: Headers are not checked in regards to timeout.
+-     * We only check when you actively push data or end the request */
  
      /* Write 100 Continue, can be done any amount of times */
      HttpResponse *writeContinue() {
@@ -641,7 +645,7 @@ tick later, with the new us_socket_timeout_due.
          return this;
      }
  
-@@ -438,9 +470,9 @@ public:
+@@ -438,9 +465,9 @@ public:
          /* Update status */
          httpResponseData->state |= HttpResponseData<SSL>::HTTP_STATUS_CALLED;
  
@@ -654,7 +658,7 @@ tick later, with the new us_socket_timeout_due.
          return this;
      }
  
-@@ -448,10 +480,10 @@ public:
+@@ -448,10 +475,10 @@ public:
      HttpResponse *writeHeader(std::string_view key, std::string_view value) {
          writeStatus(HTTP_200_OK);
  
@@ -669,7 +673,7 @@ tick later, with the new us_socket_timeout_due.
          return this;
      }
  
-@@ -459,10 +491,10 @@ public:
+@@ -459,10 +486,10 @@ public:
      HttpResponse *writeHeader(std::string_view key, uint64_t value) {
          writeStatus(HTTP_200_OK);
  
@@ -683,7 +687,7 @@ tick later, with the new us_socket_timeout_due.
          return this;
      }
  
-@@ -484,13 +516,13 @@ public:
+@@ -484,13 +511,13 @@ public:
          }
      }
  
@@ -699,7 +703,7 @@ tick later, with the new us_socket_timeout_due.
      std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
          bool ok = internalEnd(data, totalSize, true, true, closeConnection);
          /* Ending a Connection: close response can close the socket, which destroys its extension */
-@@ -500,7 +532,7 @@ public:
+@@ -500,7 +527,7 @@ public:
          return {ok, hasResponded()};
      }
  
@@ -708,7 +712,7 @@ tick later, with the new us_socket_timeout_due.
      bool write(std::string_view data) {
          writeStatus(HTTP_200_OK);
  
-@@ -512,13 +544,8 @@ public:
+@@ -512,13 +539,8 @@ public:
  
          ensureChunkedBodyStarted();
  
@@ -723,7 +727,7 @@ tick later, with the new us_socket_timeout_due.
      }
  
      /* Get the current byte write offset for this Http response */
-@@ -571,29 +598,26 @@ public:
+@@ -571,29 +593,26 @@ public:
                  return this;
              }
  
@@ -844,13 +848,10 @@ tick later, with the new us_socket_timeout_due.
  // listen both on ipv6 and ipv4
 --- a/uSockets/src/libusockets.h
 +++ b/uSockets/src/libusockets.h
-@@ -297,6 +297,17 @@ int us_socket_is_reading(int ssl, struct us_socket_t *s);
+@@ -297,6 +297,14 @@ int us_socket_is_reading(int ssl, struct us_socket_t *s);
  /* Start or stop polling for input, leaving any polling for writable as it is */
  void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading);
  
-+/* Stop polling for writable, which a short write started */
-+void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s);
-+
 +/* Fire the socket's timer at the earliest sweep that can still visit it: the one in progress if it is
 + * sweeping the socket's context, else the next */
 +void us_socket_timeout_due(int ssl, struct us_socket_t *s);
@@ -908,7 +909,7 @@ tick later, with the new us_socket_timeout_due.
          us_poll_change(&s->p, s->context->loop, us_poll_events(&s->p) | LIBUS_SOCKET_WRITABLE);
      }
  
-@@ -182,7 +186,27 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
+@@ -182,7 +186,20 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
      }
  }
  
@@ -921,13 +922,6 @@ tick later, with the new us_socket_timeout_due.
 +    }
 +}
 +
-+void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s) {
-+    int events = us_poll_events(&s->p);
-+    if (events & LIBUS_SOCKET_WRITABLE) {
-+        us_poll_change(&s->p, s->context->loop, events & LIBUS_SOCKET_READABLE);
-+    }
-+}
-+
  int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more) {
 +    return us_socket_write_checked(ssl, s, data, length, msg_more, 0);
 +}
@@ -936,7 +930,7 @@ tick later, with the new us_socket_timeout_due.
  #ifndef LIBUS_NO_SSL
      if (ssl) {
          return us_internal_ssl_socket_write((struct us_internal_ssl_socket_t *) s, data, length, msg_more);
-@@ -195,7 +219,14 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
+@@ -195,7 +212,14 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
  
      int written = bsd_send(us_poll_fd(&s->p), data, length, msg_more);
      if (written != length) {

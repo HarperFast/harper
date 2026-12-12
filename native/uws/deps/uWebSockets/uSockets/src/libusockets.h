@@ -297,9 +297,6 @@ int us_socket_is_reading(int ssl, struct us_socket_t *s);
 /* Start or stop polling for input, leaving any polling for writable as it is */
 void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading);
 
-/* Stop polling for writable, which a short write started */
-void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s);
-
 /* Fire the socket's timer at the earliest sweep that can still visit it: the one in progress if it is
  * sweeping the socket's context, else the next */
 void us_socket_timeout_due(int ssl, struct us_socket_t *s);

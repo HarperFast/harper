@@ -40,9 +40,6 @@ namespace uWS {
 /* Some pre-defined status constants to use with writeStatus */
 static const char *HTTP_200_OK = "200 OK";
 
-/* The general timeout for HTTP sockets */
-static const int HTTP_TIMEOUT_S = 10;
-
 template <bool SSL>
 struct HttpResponse : public AsyncSocket<SSL> {
     /* Solely used for getHttpResponseData() */
@@ -502,8 +499,6 @@ public:
         return this;
     }
 
-    /* Note: Headers are not checked in regards to timeout.
-     * We only check when you actively push data or end the request */
 
     /* Write 100 Continue, can be done any amount of times */
     HttpResponse *writeContinue() {
@@ -583,7 +578,6 @@ public:
      * Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
         bool ok = internalEnd(data, totalSize, true, true, closeConnection);
-        /* Ending a Connection: close response can close the socket, which destroys its extension */
         if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
             return {ok, true};
         }

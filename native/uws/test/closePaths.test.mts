@@ -20,10 +20,11 @@ function exchange(port: number, parts: string[], gapMs = 50): Promise<string> {
 			}
 		});
 		let data = '';
+		// Shorter than the receive deadline, so a server that closes only when that deadline passes fails.
 		const timer = setTimeout(() => {
 			socket.destroy();
-			reject(new Error('the server did not close the connection within 10 seconds'));
-		}, 10_000);
+			reject(new Error('the server did not close the connection within 5 seconds'));
+		}, 5_000);
 		socket.on('data', (chunk) => (data += chunk));
 		// Closing with unread input can reset the connection.
 		socket.on('error', () => {});

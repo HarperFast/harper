@@ -116,8 +116,9 @@ public:
             (us_socket_context_t *) us_socket_context(SSL, (us_socket_t *) this)
         );
 
-        /* Skip sending and report success if we are over the limit of maxBackpressure */
-        if (webSocketContextData->maxBackpressure && webSocketContextData->maxBackpressure < getBufferedAmount()) {
+        /* Skip sending and report success if we are over the limit of maxBackpressure. A close frame is
+         * owed whatever is queued, and is small */
+        if (opCode != OpCode::CLOSE && webSocketContextData->maxBackpressure && webSocketContextData->maxBackpressure < getBufferedAmount()) {
             /* Also defer a close if we should */
             if (webSocketContextData->closeOnBackpressureLimit) {
                 us_socket_shutdown_read(SSL, (us_socket_t *) this);
@@ -233,7 +234,7 @@ public:
         size_t length = std::min<size_t>(MAX_CLOSE_PAYLOAD, message.length());
         char closePayload[MAX_CLOSE_PAYLOAD + 2];
         size_t closePayloadLength = protocol::formatClosePayload(closePayload, (uint16_t) code, message.data(), length);
-        bool ok = send(std::string_view(closePayload, closePayloadLength), OpCode::CLOSE);
+        bool ok = send(std::string_view(closePayload, closePayloadLength), OpCode::CLOSE) == SUCCESS;
 
         /* FIN if we are ok and not corked */
         if (!this->isCorked()) {
