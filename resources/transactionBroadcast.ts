@@ -106,11 +106,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 				databaseSubscriptions.progressStartsAfter = undefined;
 				databaseSubscriptions.pendingProgressEndTxn = undefined;
 				databaseSubscriptions.pendingProgressLogName = undefined;
-				const touched = databaseSubscriptions.touchedTables;
-				if (touched !== undefined) {
-					for (let i = 0; i < touched.length; i++) touched[i].touchedBy = undefined;
-					touched.length = 0;
-				}
+				clearTouchedTables(databaseSubscriptions);
 			}
 			// LMDB passes read from lastTxnTime, which no pass advanced while nothing was subscribed
 			else if (committedThrough !== undefined) databaseSubscriptions.lastTxnTime = committedThrough;
@@ -280,10 +276,9 @@ function rangeFailures(range: any): number {
 }
 
 function startProgressTracking(databaseSubscriptions: any, auditStore: any) {
-	// framing still needs the key a paused pass is inside; progress, starting now, did not see all of it
-	if (databaseSubscriptions.wholeTransactionSubscriptions === undefined)
-		databaseSubscriptions.pendingProgressKey = undefined;
-	else databaseSubscriptions.progressStartsAfter = databaseSubscriptions.pendingProgressKey;
+	// framing, also for one that opts in later in the yield, needs the key a paused pass is inside; progress, starting
+	// now, did not see all of it
+	databaseSubscriptions.progressStartsAfter = databaseSubscriptions.pendingProgressKey;
 	// a key left by an earlier stretch of tracking does not cover what was dispatched untracked since
 	databaseSubscriptions.dispatchedThrough = undefined;
 	databaseSubscriptions.certifiedThrough = undefined;
@@ -652,11 +647,15 @@ function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, rang
 			}
 		}
 	} finally {
-		if (touched !== undefined) {
-			for (let i = 0; i < touched.length; i++) touched[i].touchedBy = undefined;
-			touched.length = 0;
-		}
+		clearTouchedTables(subscriptions);
 	}
+}
+
+function clearTouchedTables(subscriptions: any): void {
+	const touched: any[] | undefined = subscriptions.touchedTables;
+	if (touched === undefined) return;
+	for (let i = 0; i < touched.length; i++) touched[i].touchedBy = undefined;
+	touched.length = 0;
 }
 
 /**
@@ -727,6 +726,8 @@ class Subscription extends IterableEventQueue {
 					byTable.delete(tableId);
 					if (byTable.size === 0) {
 						envSubscriptions.wholeTransactionSubscriptions = undefined;
+						// a pass that stops tracking now leaves no transaction to clear them
+						clearTouchedTables(envSubscriptions);
 						const rangeOptions = envSubscriptions.auditStore?.subscriptionLogRangeOptions;
 						if (rangeOptions !== undefined) {
 							rangeOptions.includeLogName = false;
@@ -1120,6 +1121,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					) {
 						failAllWholeTransactions(subscriptions, unreadableLog);
 						optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
+						watching = trackProgress || optedIn;
 					}
 				}
 				if (timestamp !== progressKey) {
@@ -1143,6 +1145,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					if (progressLogName !== undefined && (logName === progressLogName ? progressEndTxn : logName !== undefined)) {
 						leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
 						optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
+						watching = trackProgress || optedIn;
 					}
 					progressLogName = logName;
 					const owed = subscriptions.owedReplays;
@@ -1153,6 +1156,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					) {
 						failInterruptedHandoffs(subscriptions, owed, timestamp, logName, auditRecord.tableId);
 						optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
+						watching = trackProgress || optedIn;
 					}
 				}
 				if (optedIn) {

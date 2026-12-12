@@ -11491,6 +11491,7 @@ export function makeTable(options): TableResourceClass {
 								if (!checkResume!(unreadableLogRefusal(replayRange))) return;
 								// below a split transaction even once it ends: a later entry of its log may still be unread
 								let through = subscription.replayedThrough ?? startTime;
+								if (through < startTime) subscription.replayedThrough = through = startTime;
 								// and below what the replay left to live delivery: a log it read only to the broadcast's
 								// position can hold a lower key than another log it read further
 								let leftToLive: number | undefined;
