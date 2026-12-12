@@ -15,7 +15,7 @@
  *
  * `@harperfast/uws` is an optional dependency whose binding package npm installs only on supported platforms.
  */
-import { STATUS_CODES } from 'node:http';
+import { STATUS_CODES, validateHeaderName, validateHeaderValue } from 'node:http';
 import { EventEmitter } from 'node:events';
 import { UwsRequest, UwsRequestBody } from './Request.ts';
 import { Headers } from './Headers.ts';
@@ -70,10 +70,6 @@ export interface HarperResponse {
 	wasCacheMiss?: boolean;
 }
 
-// uWS writeStatus() needs a full "<code> <reason>" line; an empty reason phrase is rejected by
-// some reverse-proxy parsers, so fall back to "Unknown" for codes Node doesn't know.
-const statusText = (s: number) => `${s} ${STATUS_CODES[s] ?? 'Unknown'}`;
-
 const METHOD_NAMES = new Map(
 	['get', 'head', 'post', 'put', 'patch', 'delete', 'options', 'connect', 'trace', 'query'].map((method) => [
 		method,
@@ -125,6 +121,66 @@ function headerName(name: string): string {
 	return name;
 }
 
+/** Adds a request header as Node's IncomingMessage does: a repeat makes an array, and an inherited name such as `constructor` is not a repeat. */
+function addHeader(headers: Record<string, string | string[]>, name: string, value: string): void {
+	const existing = headers[name];
+	if (typeof existing === 'string') headers[name] = [existing, value];
+	else if (Array.isArray(existing)) existing.push(value);
+	else if (name !== '__proto__') headers[name] = value;
+}
+
+/**
+ * The headers of a route's `"name\0value\0name\0value"` block. uWS answers 400 to a field value holding a
+ * byte below 0x20 other than tab, and field names are tokens, so a NUL only ever separates fields.
+ */
+function parseHeaderBlock(block: string): Record<string, string | string[]> {
+	const headers: Record<string, string | string[]> = {};
+	let start = 0;
+	while (start < block.length) {
+		const nameEnd = block.indexOf('\0', start);
+		if (nameEnd === -1) break;
+		let valueEnd = block.indexOf('\0', nameEnd + 1);
+		if (valueEnd === -1) valueEnd = block.length;
+		addHeader(headers, headerName(block.slice(start, nameEnd)), block.slice(nameEnd + 1, valueEnd));
+		start = valueEnd + 1;
+	}
+	return headers;
+}
+
+/** The method as Harper names it, upper case; uWS hands over the client's spelling. */
+function methodName(method: string): string {
+	switch (method) {
+		case 'GET':
+			return 'GET';
+		case 'POST':
+			return 'POST';
+		case 'PUT':
+			return 'PUT';
+		case 'DELETE':
+			return 'DELETE';
+		case 'PATCH':
+			return 'PATCH';
+		case 'HEAD':
+			return 'HEAD';
+		case 'OPTIONS':
+			return 'OPTIONS';
+	}
+	return METHOD_NAMES.get(method.toLowerCase()) ?? method.toUpperCase();
+}
+
+/** Methods that carry no body, by the exact spelling uWS's per-method routes matched; any other method gets a body stream. */
+function isBodyless(method: string): boolean {
+	switch (method) {
+		case 'GET':
+		case 'HEAD':
+		case 'OPTIONS':
+		case 'CONNECT':
+		case 'TRACE':
+			return true;
+	}
+	return false;
+}
+
 export async function createUwsServer(options: UwsServerOptions): Promise<{ app: UwsApp; close: () => void }> {
 	// Not a literal: TypeScript would resolve the optional package, and a checkout without it could not build.
 	const moduleName = '@harperfast/uws';
@@ -151,27 +207,24 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 	// HTTP routes so uWS routes upgrade requests here; normal requests still fall through to app.get/any.
 	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes);
 
-	const onRequest = (res: UwsResponse, req: UwsRequestRaw, hasBody: boolean, method: string) => {
-		// uWS HttpRequest is only valid synchronously inside this callback — copy everything now.
-		const query = req.getQuery();
-		const url = req.getUrl() + (query ? '?' + query : '');
-		const headers: Record<string, string | string[]> = {};
-		req.forEach((name: string, v: string) => {
-			const k = headerName(name);
-			// uWS calls this once per header line, so preserve repeats (e.g. multiple Cookie/Forwarded).
-			const existing = headers[k];
-			if (existing === undefined) headers[k] = v;
-			else if (Array.isArray(existing)) existing.push(v);
-			else headers[k] = [existing, v];
-		});
-
-		// Capture the peer address synchronously (res is only valid in this callback). Only populated for
-		// the direct-TCP path, where it's authoritative; behind symphony on a UDS it's left unset so the
-		// real client IP comes from X-Forwarded-For (UwsRequest.ip falls back to XFF only when no socket
-		// address is set). request.ip feeds local-auth (security/auth.ts AUTHORIZE_LOCAL), rate limiting,
-		// and logging.
-		const ip = port != null ? readPeerAddress(res) : undefined;
-		const body = hasBody ? new UwsRequestBody() : undefined;
+	// The route hands over the whole request in one call, as plain values that outlive it.
+	const onRequest = (
+		res: UwsResponse,
+		rawMethod: string,
+		path: string,
+		query: string | undefined,
+		headerBlock: string,
+		remoteAddress: ArrayBuffer | undefined
+	) => {
+		const url = query ? path + '?' + query : path;
+		const headers = parseHeaderBlock(headerBlock);
+		const method = methodName(rawMethod);
+		// The route asks for the peer address only on the direct-TCP path, where it is authoritative;
+		// behind symphony on a UDS it is left unset so the real client IP comes from X-Forwarded-For
+		// (UwsRequest.ip falls back to XFF only when no socket address is set). request.ip feeds
+		// local-auth (security/auth.ts AUTHORIZE_LOCAL), rate limiting, and logging.
+		const ip = remoteAddress === undefined ? undefined : peerAddressText(remoteAddress);
+		const body = isBodyless(rawMethod) ? undefined : new UwsRequestBody();
 		const request = new UwsRequest({ method, url, headers, secure, body, ip });
 
 		let bodyDrainTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -246,42 +299,37 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			});
 		}
 
+		const respondWithError = (error: any) => {
+			let head: string;
+			try {
+				head = statusLine((error && error.statusCode) || 500);
+			} catch {
+				head = statusLine(500);
+			}
+			// the same renderer as the Node and Bun terminal handlers: the class name is the
+			// error code a client branches on, and it must not depend on the runtime
+			res.respond(head + '\r\ncontent-type: text/plain', errorToString(error));
+		};
 		// when() keeps a synchronously-returning handler synchronous (no extra microtask/promise).
 		when(
 			handler(request),
 			(response) => {
 				if (request.isAborted || responseCompleted) return;
 				responseCompleted = true;
-				writeResponse(res, response, request, method);
+				writeResponse(res, response, request, method, respondWithError);
 			},
 			(error) => {
 				if (request.isAborted || responseCompleted) return;
 				responseCompleted = true;
-				const status = (error && error.statusCode) || 500;
-				res.cork(() => {
-					res.writeStatus(statusText(status));
-					res.writeHeader('content-type', 'text/plain');
-					// the same renderer as the Node and Bun terminal handlers: the class name is the
-					// error code a client branches on, and it must not depend on the runtime
-					res.end(errorToString(error));
-				});
+				respondWithError(error);
 			}
 		);
 	};
 
-	// Route the known-bodyless methods so they dispatch immediately, and treat everything else —
-	// including non-standard body-bearing methods like QUERY (REST vector search) — as having a
-	// body. uWS still fires onData(len=0, isLast=true) for a bodyless request that lands on the
-	// any() fallback, so this can't stall the connection.
-	app.get('/*', (res: UwsResponse, req: UwsRequestRaw) => onRequest(res, req, false, 'GET'));
-	app.head('/*', (res: UwsResponse, req: UwsRequestRaw) => onRequest(res, req, false, 'HEAD'));
-	app.options('/*', (res: UwsResponse, req: UwsRequestRaw) => onRequest(res, req, false, 'OPTIONS'));
-	app.connect('/*', (res: UwsResponse, req: UwsRequestRaw) => onRequest(res, req, false, 'CONNECT'));
-	app.trace('/*', (res: UwsResponse, req: UwsRequestRaw) => onRequest(res, req, false, 'TRACE'));
-	app.any('/*', (res: UwsResponse, req: UwsRequestRaw) => {
-		const method = req.getMethod();
-		onRequest(res, req, true, METHOD_NAMES.get(method) ?? method.toUpperCase());
-	});
+	// Known-bodyless methods dispatch at once, and everything else — including non-standard
+	// body-bearing methods like QUERY (REST vector search) — gets a body stream. uWS still fires
+	// onData(len=0, isLast=true) for a bodyless request, so this can't stall the connection.
+	app.route('any', '/*', onRequest, { headerBlock: true, remoteAddress: port != null });
 
 	await new Promise<void>((resolve, reject) => {
 		let settled = false;
@@ -319,9 +367,34 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 	};
 }
 
-// Write every response header except Content-Length (uWS derives that from end(body); for streaming
-// there is no fixed length and it must be omitted so uWS uses chunked transfer encoding).
-function writeHeaders(res: UwsResponse, headers: Headers): void {
+const statusLines: string[] = [];
+const NON_ASCII = /[\x80-\xff]/;
+
+/**
+ * The status as uWS's writeStatus takes it, coerced and range-checked as Node's writeHead does. Some
+ * reverse-proxy parsers reject an empty reason phrase, so a code Node doesn't know gets "Unknown".
+ */
+function statusLine(status: unknown): string {
+	const code = (status as number) | 0;
+	if (code < 100 || code > 999) {
+		throw Object.assign(new RangeError(`Invalid status code: ${status}`), { code: 'ERR_HTTP_INVALID_STATUS_CODE' });
+	}
+	return (statusLines[code] ??= `${code} ${STATUS_CODES[code] ?? 'Unknown'}`);
+}
+
+function headerLine(head: string, name: string, value: unknown): string {
+	validateHeaderValue(name, value as string);
+	return head + '\r\n' + name + ': ' + value;
+}
+
+/**
+ * The status line and header lines for uWS's writeStatus, checked as Node's writeHead checks them, so a
+ * header Node would reject throws before anything is written. uWS frames the body itself, so
+ * Content-Length and Transfer-Encoding are left out, and characters 0x80–0xff go out as the single
+ * bytes Node writes rather than as UTF-8.
+ */
+function renderHead(status: unknown, headers: Headers): string | Buffer {
+	let head = statusLine(status);
 	// WHATWG Headers comma-join Set-Cookie on iteration, which merges multiple cookies into one and
 	// corrupts values containing commas (e.g. `expires=` dates). Emit them individually via
 	// getSetCookie() and skip the joined entry from the main loop. A Harper Headers has no
@@ -329,54 +402,57 @@ function writeHeaders(res: UwsResponse, headers: Headers): void {
 	const setCookies =
 		typeof (headers as any).getSetCookie === 'function' ? ((headers as any).getSetCookie() as string[]) : null;
 	for (const [name, value] of headers) {
+		if (value == null) continue;
 		// toLowerCase() never shortens a string and only lengthens one with non-ASCII, so other lengths cannot match
 		const length = (name as string).length;
 		if (length === 14 && (name as string).toLowerCase() === 'content-length') continue;
+		if (length === 17 && (name as string).toLowerCase() === 'transfer-encoding') continue;
 		if (setCookies && length === 10 && (name as string).toLowerCase() === 'set-cookie') continue;
-		if (Array.isArray(value)) for (const v of value) res.writeHeader(name, String(v));
-		else if (value != null) res.writeHeader(name, String(value));
+		validateHeaderName(name);
+		if (Array.isArray(value)) for (const element of value) head = headerLine(head, name, element);
+		else head = headerLine(head, name, value);
 	}
-	if (setCookies) for (const cookie of setCookies) res.writeHeader('set-cookie', cookie);
+	if (setCookies) for (const cookie of setCookies) head = headerLine(head, 'set-cookie', cookie);
+	return NON_ASCII.test(head) ? Buffer.from(head, 'latin1') : head;
 }
 
+/** Writes the handler's response, or answers through `fail` when it holds a status or header Node would reject. */
 function writeResponse(
 	res: UwsResponse,
 	response: HarperResponse | undefined,
 	request: UwsRequest,
-	method?: string
+	method: string,
+	fail: (error: unknown) => void
 ): void {
 	if (!response) {
-		res.cork(() => res.writeStatus('404 Not Found').end('Not found\n'));
+		res.respond('404 Not Found', 'Not found\n');
 		return;
 	}
-	const status = response.status || 200;
 	// A HEAD response must carry no body. The REST layer already nulls it, but uWS (unlike Node's
 	// ServerResponse) has no HEAD guard, so enforce it here for any handler that returns one.
-	const isHead = method === 'HEAD';
-	const body = isHead ? null : response.body;
+	const body = method === 'HEAD' ? null : response.body;
 
 	// Normalize headers to something iterable with .get. Keep an existing Headers-like object
 	// (Harper or WHATWG) as-is — converting a WHATWG Headers via `new Headers()` would comma-join
-	// Set-Cookie on iteration before writeHeaders can split it back out via getSetCookie(). Only
+	// Set-Cookie on iteration before renderHead can split it back out via getSetCookie(). Only
 	// plain objects get wrapped.
 	const rawHeaders = response.headers as any;
 	const headers =
 		rawHeaders && typeof rawHeaders.get === 'function' && rawHeaders[Symbol.iterator]
 			? (rawHeaders as Headers)
 			: new Headers(rawHeaders);
-
-	// Streaming body (Node stream / normalized async-iterable): write incrementally with backpressure.
-	if (body != null && typeof (body as any).pipe === 'function') {
-		streamResponse(res, status, headers, body as any, request.signal);
-		return;
+	const streaming = body != null && typeof (body as any).pipe === 'function';
+	let head: string | Buffer;
+	try {
+		head = renderHead(response.status || 200, headers);
+		// a body uWS cannot send is refused here, before anything is written
+		if (!streaming) return res.respond(head, (body ?? undefined) as any);
+	} catch (error) {
+		return fail(error);
 	}
-
-	res.cork(() => {
-		res.writeStatus(statusText(status));
-		writeHeaders(res, headers);
-		if (body == null) res.end();
-		else res.end(body as any); // string | Buffer | Uint8Array
-	});
+	// Streaming body (Node stream / normalized async-iterable): write incrementally with backpressure.
+	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
+	streamResponse(res, head, isSse, body as any, request.signal);
 }
 
 /**
@@ -392,8 +468,8 @@ function writeResponse(
  */
 function streamResponse(
 	res: UwsResponse,
-	status: number,
-	headers: Headers,
+	head: string | Buffer,
+	isSse: boolean,
 	source: {
 		on: Function;
 		once: Function;
@@ -436,10 +512,8 @@ function streamResponse(
 	if (source.destroyed) return fail(source.errored);
 	signal?.addEventListener('abort', onAbort, { once: true });
 
-	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
 	res.cork(() => {
-		res.writeStatus(statusText(status));
-		writeHeaders(res, headers);
+		res.writeStatus(head);
 		if (isSse) res.write(':\n\n'); // SSE comment: flushes headers immediately, ignored by clients
 	});
 
@@ -467,9 +541,9 @@ const lastPeer = new Uint8Array(16);
 let lastPeerLength = -1;
 let lastPeerText = '';
 
-/** The peer's address as Node's `socket.remoteAddress` would give it (see {@link formatPeerAddress}); `res` must still be live. */
-function readPeerAddress(res: UwsResponse): string {
-	const bytes = new Uint8Array(res.getRemoteAddress());
+/** The peer's address bytes as Node's `socket.remoteAddress` would give them (see {@link formatPeerAddress}). */
+function peerAddressText(address: ArrayBuffer): string {
+	const bytes = new Uint8Array(address);
 	if (!isLastPeer(bytes)) {
 		lastPeerText = formatPeerAddress(bytes);
 		lastPeer.set(bytes);
@@ -498,13 +572,8 @@ function registerWsBehavior(
 			const query = req.getQuery();
 			const url = req.getUrl() + (query ? '?' + query : '');
 			const headers: Record<string, string | string[]> = {};
-			req.forEach((k: string, v: string) => {
-				const existing = headers[k];
-				if (existing === undefined) headers[k] = v;
-				else if (Array.isArray(existing)) existing.push(v);
-				else headers[k] = [existing, v];
-			});
-			const ip = readPeerAddress(res);
+			req.forEach((name: string, value: string) => addHeader(headers, headerName(name), value));
+			const ip = peerAddressText(res.getRemoteAddress());
 			const upgradeData: UwsUpgrade = { url, headers, ip };
 			res.upgrade(
 				upgradeData,
