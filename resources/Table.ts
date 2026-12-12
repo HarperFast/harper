@@ -2428,10 +2428,14 @@ class ListenerFailure extends Error {
 }
 
 /** A record a whole transaction carries must decode: one that cannot otherwise reads as null, as if deleted. */
-function wholeTransactionEvent<T extends { type?: string; value?: unknown } | undefined>(build: () => T): T {
+// the builder and its arguments, not a closure: a closure in a hot caller context-allocates what it captures on every call
+function wholeTransactionEvent<Args extends any[], T extends { type?: string; value?: unknown } | undefined>(
+	build: (...args: Args) => T,
+	...args: Args
+): T {
 	let event: T;
 	try {
-		event = decodeStrictly(build);
+		event = decodeStrictly(() => build(...args));
 	} catch (error) {
 		harperLogger.error?.('A subscription could not decode a transaction log entry:', error);
 		throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
@@ -11419,11 +11423,20 @@ export function makeTable(options): TableResourceClass {
 									if (!isActive()) return;
 								} else if (thisId == null || isReload || isDescendantId(thisId, id)) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
-									const toEvent = () =>
-										eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true, replayReader);
 									let event;
 									try {
-										event = wholeTransactions ? wholeTransactionEvent(toEvent) : toEvent();
+										event = wholeTransactions
+											? wholeTransactionEvent(
+													eventFromAudit,
+													state,
+													id,
+													auditRecord,
+													auditRecord.txnLogKey,
+													undefined,
+													true,
+													replayReader
+												)
+											: eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true, replayReader);
 									} catch (refusal) {
 										if (!(refusal instanceof ResumeHistoryUnavailableError)) throw refusal;
 										return void checkResume!(refusal);
@@ -13732,7 +13745,7 @@ export function makeTable(options): TableResourceClass {
 				}
 			}
 			const event = state.wholeTransactions
-				? wholeTransactionEvent(() => liveEventFor(state, id, auditRecord, txnLogKey, beginTxn))
+				? wholeTransactionEvent(liveEventFor, state, id, auditRecord, txnLogKey, beginTxn)
 				: this.sharesLiveEvents
 					? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 					: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);

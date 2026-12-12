@@ -172,6 +172,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 	databaseSubscriptions.activeCount = (databaseSubscriptions.activeCount || 0) + 1;
 	if (options?.wholeTransactions === true) {
 		subscription.wholeTransactions = true;
+		subscription.enteredTransaction = databaseSubscriptions.enteredTransaction ??= [];
 		(databaseSubscriptions.wholeTransactionSubscriptions ??= new Set()).add(subscription);
 	}
 	if (options?.reportProgress && table.auditStore?.reusableIterable) {
@@ -540,9 +541,10 @@ function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, rang
 	if (!endTxn) return failAllWholeTransactions(subscriptions, incompleteTransaction);
 	// only those the transaction reached, so an opted-in subscriber on an idle table costs other commits nothing
 	const entered: Subscription[] | undefined = subscriptions.enteredTransaction;
-	subscriptions.enteredTransaction = undefined;
-	if (entered !== undefined) {
-		for (const subscription of entered) {
+	if (entered !== undefined && entered.length > 0) {
+		// reused across transactions: only the routing loop adds to it, and it cannot run during this pass's listeners
+		for (let i = 0; i < entered.length; i++) {
+			const subscription = entered[i];
 			if (subscription.txnInProgress !== key || !subscription.subscriptions) continue;
 			try {
 				subscription.listener(null, { type: 'end_txn' }, key, true);
@@ -551,6 +553,7 @@ function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, rang
 				failWholeTransactions(subscription, deliveryFailure());
 			}
 		}
+		entered.length = 0;
 	}
 	const owed: Map<Subscription, { key: number; deliverReplayed: () => void }> | undefined = subscriptions.owedReplays;
 	if (owed === undefined) return;
@@ -613,6 +616,8 @@ class Subscription extends IterableEventQueue {
 	 * subscription: set on only some, it gives the delivery loop's property reads two shapes, a measured ~40% per record.
 	 */
 	wholeTransactions = false;
+	/** The registry's list of the opted-in subscriptions the transaction being read reached; null unless opted in. */
+	enteredTransaction: Subscription[] | null = null;
 	declare txnInProgress?: number | null;
 	constructor(listener) {
 		super();
@@ -713,8 +718,7 @@ function deliverToSubscriptions(
 						else subscribersWithTxns.push(subscription);
 					}
 					subscription.txnInProgress = txnKey;
-					if (subscription.wholeTransactions)
-						(subscription.subscriptions.tables.envs.enteredTransaction ??= []).push(subscription);
+					if (subscription.wholeTransactions) subscription.enteredTransaction.push(subscription);
 				}
 				subscription.listener(recordId, auditRecord, timestamp, beginTxn);
 			} catch (error) {
