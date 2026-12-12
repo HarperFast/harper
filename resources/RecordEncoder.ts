@@ -245,6 +245,24 @@ export function decodeStrictly<T>(read: () => T): T {
 		strictDecodeDepth--;
 	}
 }
+/** `decodeStrictly` for a reader that takes its arguments, so a hot caller needs no closure to pass them. */
+export function decodeStrictlyCalling<T>(
+	read: (...args: any[]) => T,
+	a?: any,
+	b?: any,
+	c?: any,
+	d?: any,
+	e?: any,
+	f?: any,
+	g?: any
+): T {
+	strictDecodeDepth++;
+	try {
+		return read(a, b, c, d, e, f, g);
+	} finally {
+		strictDecodeDepth--;
+	}
+}
 /**
  * A resolver owns its attribute's name, so no durable form of a record may carry a value under it.
  * A value gets there either through the response `toJSON` the table installs on the record prototype

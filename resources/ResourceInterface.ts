@@ -324,6 +324,15 @@ export interface SubscriptionRequest extends RequestTarget {
 	 */
 	checkRetention?: boolean;
 	/**
+	 * Deliver only whole transactions (RocksDB, a collection with a finite `startTime`): the replay ends with a
+	 * `{ type: 'replayed', through }` event once every transaction it began has completed, a transaction the
+	 * replay's bound split completes on its live suffix first, and every `replayed` or `end_txn` means each event
+	 * before it belongs to a complete transaction. A record that cannot be read or routed, a failed log, or a
+	 * failed listener ends the subscription with an error, and nothing follows. Implies `supportsTransactions`
+	 * and `includeSuperseded`; refused with `previousCount`, `reportProgress`, `resume` or `crossThreads: false`.
+	 */
+	wholeTransactions?: boolean;
+	/**
 	 * Certify delivery progress (RocksDB): the subscription carries `progress()` and `sentCount`, a reload
 	 * marker or a failure to build a live event ends it, and its snapshot keeps every event buffered during the scan.
 	 */
@@ -446,4 +455,6 @@ export interface ListenerPayload<Payload extends object = any> {
 	version: number;
 	type: string;
 	beginTxn: boolean;
+	/** With `wholeTransactions`, on the `replayed` event: the position a later subscription can replay from. */
+	through?: number;
 }
