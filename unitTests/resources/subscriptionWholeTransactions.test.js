@@ -392,6 +392,39 @@ describe('wholeTransactions subscriptions', () => {
 			assert.deepEqual(shape(events), ['replayed', 'after', 'end_txn']);
 		});
 
+		it('ends a transaction a pass yielded at the end of, when the first progress subscriber registers in the yield', async () => {
+			const T = freshTable();
+			// the pass yields after 256 entries: these are all of them, so it yields at this transaction's end
+			const ids = Array.from({ length: 256 }, (_, i) => `row${i}`);
+			let progress;
+			const { subscription, events } = await subscribe(T, {
+				startTime: Date.now(),
+				listener: (event) => {
+					// ahead of the pass's continuation, which the yield schedules after this
+					if (event.id === 'row255')
+						setImmediate(() => (progress = T.subscribe({ isCollection: true, reportProgress: true })));
+				},
+			});
+			const registry = subscription.subscriptions.tables.envs;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await writeTransaction(T, ids);
+				await writeTransaction(T, ['after']);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+			await T.put('later', { name: 'later' });
+			await waitFor(() => subscription.closed || events.some((event) => event.id === 'later'));
+			opened.push(await progress);
+			const shaped = shape(events);
+			assert.deepEqual(shaped.slice(shaped.indexOf('row255'), shaped.indexOf('after') + 2), [
+				'row255',
+				'end_txn',
+				'after',
+				'end_txn',
+			]);
+		});
+
 		it('delimits complete commits that two logs made at one key, in one pass', async () => {
 			const T = freshTable();
 			const firstPeer = getIdOfRemoteNode('whole-transactions-one-key-a', T.auditStore);
