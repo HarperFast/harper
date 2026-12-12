@@ -72,13 +72,20 @@ const app = uws
 app.listen('127.0.0.1', 0, async (socket) => {
 	const port = uws.us_socket_local_port(socket as uws.ListenSocket);
 	const outcome = (path: string, headers = '', method = 'GET') =>
-		new Promise<string>((resolve) => {
+		new Promise<string>((resolve, reject) => {
 			const client = connect(port, '127.0.0.1', () =>
 				client.write(`${method} ${path} HTTP/1.1\r\nHost: x\r\n${headers}\r\n`)
 			);
+			const timer = setTimeout(() => {
+				client.destroy();
+				reject(new Error(`${path} was neither answered nor closed`));
+			}, 10_000);
 			let data = '';
 			client.on('data', (chunk) => (data += chunk));
-			client.on('close', () => resolve(data === '' ? 'closed' : 'answered'));
+			client.on('close', () => {
+				clearTimeout(timer);
+				resolve(data === '' ? 'closed' : 'answered');
+			});
 		});
 	const upgrade =
 		'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n';
@@ -99,7 +106,9 @@ app.listen('127.0.0.1', 0, async (socket) => {
 	]) {
 		outcomes.push(await outcome(path!, headers, method));
 	}
+	const until = Date.now() + 10_000;
 	while (reported.length < 12) {
+		if (Date.now() > until) throw new Error(`${reported.length} of 12 errors reported: ${reported}`);
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 	const body = await (await fetch(`http://127.0.0.1:${port}/ok`)).text();

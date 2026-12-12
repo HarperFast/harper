@@ -12,11 +12,13 @@ calls onWritable, stops polling for writable once nothing of its own is left, an
 an onWritable callback upgraded the socket to. A short us_socket_write2, as a WebSocket send makes,
 flags the loop as us_socket_write does, so that a writable dispatch that adopted the socket does not
 drop the interest the send asked for. A finished exchange whose read a resume could not restart keeps
-the receive deadline, which closes it.
+the receive deadline, which closes it. A deadline already due when the timer is re-armed, as a write
+from another socket's timeout callback in the same sweep re-arms it, fires in the sweep in progress
+rather than a tick later, with the new us_socket_timeout_due.
 
 --- a/src/AsyncSocket.h
 +++ b/src/AsyncSocket.h
-@@ -81,6 +81,92 @@ protected:
+@@ -81,6 +81,93 @@ protected:
          us_socket_timeout(SSL, (us_socket_t *) this, seconds);
      }
  
@@ -38,10 +40,11 @@ the receive deadline, which closes it.
 +                continue;
 +            }
 +            unsigned int ticks = (due + 240 - now) % 240;
-+            /* The timer closes the socket at its deadline, so one already due was not the nearer: it
-+             * fires at the next tick */
++            /* A deadline is never armed for the current tick, so one due now or past is one whose sweep
++             * has not reached this socket yet: moving it a tick on could defer it again and again */
 +            if (!ticks || ticks > DEADLINE_TICKS) {
-+                ticks = 1;
++                us_socket_timeout_due(SSL, (us_socket_t *) this);
++                return;
 +            }
 +            if (!nearest || ticks < nearest) {
 +                nearest = ticks;
@@ -109,7 +112,7 @@ the receive deadline, which closes it.
      /* Shutdown socket without any automatic drainage */
      void shutdown() {
          us_socket_shutdown(SSL, (us_socket_t *) this);
-@@ -234,6 +320,7 @@ protected:
+@@ -234,6 +321,7 @@ protected:
      /* Write in three levels of prioritization: cork-buffer, syscall, socket-buffer. Always drain if possible.
       * Returns pair of bytes written (anywhere) and whether or not this call resulted in the polling for
       * writable (or we are in a state that implies polling for writable). */
@@ -117,7 +120,7 @@ the receive deadline, which closes it.
      std::pair<int, bool> write(const char *src, int length, bool optionally = false, int nextLength = 0) {
          /* Fake success if closed, simple fix to allow uncork of closed socket to succeed */
          if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
-@@ -246,7 +333,7 @@ protected:
+@@ -246,7 +334,7 @@ protected:
          /* We are limited if we have a per-socket buffer */
          if (asyncSocketData->buffer.length()) {
              /* Write off as much as we can */
@@ -126,7 +129,7 @@ the receive deadline, which closes it.
  
              /* On failure return, otherwise continue down the function */
              if ((unsigned int) written < asyncSocketData->buffer.length()) {
-@@ -285,16 +372,16 @@ protected:
+@@ -285,16 +373,16 @@ protected:
                          memcpy(loopData->corkBuffer + loopData->corkOffset, src, stripped);
                          loopData->corkOffset = LoopData::CORK_BUFFER_SIZE;
  
@@ -146,7 +149,7 @@ the receive deadline, which closes it.
  
                  /* Did we fail? */
                  if (written < length) {
-@@ -325,6 +412,7 @@ protected:
+@@ -325,6 +413,7 @@ protected:
  
      /* Uncork this socket and flush or buffer any corked and/or passed data. It is essential to remember doing this. */
      /* It does NOT count bytes written from cork buffer (they are already accounted for in the write call responsible for its corking)! */
@@ -154,7 +157,7 @@ the receive deadline, which closes it.
      std::pair<int, bool> uncork(const char *src = nullptr, int length = 0, bool optionally = false) {
          LoopData *loopData = getLoopData();
  
-@@ -339,7 +427,7 @@ protected:
+@@ -339,7 +428,7 @@ protected:
  
              if (loopData->corkOffset) {
                  /* Corked data is already accounted for via its write call */
@@ -163,7 +166,7 @@ the receive deadline, which closes it.
                  loopData->corkOffset = 0;
  
                  if (failed) {
-@@ -359,7 +447,7 @@ protected:
+@@ -359,7 +448,7 @@ protected:
              }
  
              /* We should only return with new writes, not things written to cork already */
@@ -813,12 +816,16 @@ the receive deadline, which closes it.
  // listen both on ipv6 and ipv4
 --- a/uSockets/src/libusockets.h
 +++ b/uSockets/src/libusockets.h
-@@ -297,6 +297,13 @@ int us_socket_is_reading(int ssl, struct us_socket_t *s);
+@@ -297,6 +297,17 @@ int us_socket_is_reading(int ssl, struct us_socket_t *s);
  /* Start or stop polling for input, leaving any polling for writable as it is */
  void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading);
  
 +/* Stop polling for writable, which a short write started */
 +void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s);
++
++/* Fire the socket's timer at the earliest sweep that can still visit it: the one in progress if it is
++ * sweeping the socket's context, else the next */
++void us_socket_timeout_due(int ssl, struct us_socket_t *s);
 +
 +/* As us_socket_write, also setting *failed_for_good when the send failed in a way that a later send
 + * would too (the peer reset the connection, say), rather than only for lack of room */
@@ -838,10 +845,19 @@ the receive deadline, which closes it.
          us_poll_change(&s->p, s->context->loop, us_poll_events(&s->p) | LIBUS_SOCKET_WRITABLE);
      }
  
-@@ -182,7 +184,18 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
+@@ -182,7 +184,27 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
      }
  }
  
++void us_socket_timeout_due(int ssl, struct us_socket_t *s) {
++    struct us_socket_context_t *context = s->context;
++    if (context->loop->data.iterator == context) {
++        s->timeout = context->timestamp;
++    } else {
++        s->timeout = (context->timestamp + 1) % 240;
++    }
++}
++
 +void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s) {
 +    int events = us_poll_events(&s->p);
 +    if (events & LIBUS_SOCKET_WRITABLE) {
@@ -857,7 +873,7 @@ the receive deadline, which closes it.
  #ifndef LIBUS_NO_SSL
      if (ssl) {
          return us_internal_ssl_socket_write((struct us_internal_ssl_socket_t *) s, data, length, msg_more);
-@@ -195,6 +208,10 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
+@@ -195,6 +217,10 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
  
      int written = bsd_send(us_poll_fd(&s->p), data, length, msg_more);
      if (written != length) {

@@ -99,10 +99,11 @@ protected:
                 continue;
             }
             unsigned int ticks = (due + 240 - now) % 240;
-            /* The timer closes the socket at its deadline, so one already due was not the nearer: it
-             * fires at the next tick */
+            /* A deadline is never armed for the current tick, so one due now or past is one whose sweep
+             * has not reached this socket yet: moving it a tick on could defer it again and again */
             if (!ticks || ticks > DEADLINE_TICKS) {
-                ticks = 1;
+                us_socket_timeout_due(SSL, (us_socket_t *) this);
+                return;
             }
             if (!nearest || ticks < nearest) {
                 nearest = ticks;

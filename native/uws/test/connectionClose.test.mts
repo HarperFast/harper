@@ -161,6 +161,35 @@ describe('a connection committed to close', () => {
 		assert.strictEqual(bytes - headLength, large.length);
 	});
 
+	it('sends the rest of a reply to a client that half-closed after its request', async () => {
+		const socket = connect(port, '127.0.0.1', () => {
+			socket.write('GET /large HTTP/1.1\r\nHost: x\r\n\r\n');
+			socket.end();
+		});
+		// Not reading at first, so the reply is still queued in the server when the client's FIN arrives.
+		socket.pause();
+		setTimeout(() => socket.resume(), 500);
+		let bytes = 0;
+		let head = '';
+		let headLength = 0;
+		socket.on('data', (chunk: Buffer) => {
+			if (!headLength) {
+				head += chunk.toString('latin1');
+				const end = head.indexOf('\r\n\r\n');
+				if (end !== -1) headLength = end + 4;
+			}
+			bytes += chunk.length;
+		});
+		const ended = await new Promise<boolean>((resolve) => {
+			socket.on('end', () => resolve(true));
+			socket.on('error', () => resolve(false));
+			setTimeout(() => resolve(false), 15_000);
+		});
+		socket.destroy();
+		assert.ok(ended, 'the server ended the connection rather than resetting it');
+		assert.strictEqual(bytes - headLength, large.length);
+	});
+
 	it('tells onData when the connection closes before the body ends, after an early response', async () => {
 		bodyEnds.length = 0;
 		const socket = connect(port, '127.0.0.1', () =>

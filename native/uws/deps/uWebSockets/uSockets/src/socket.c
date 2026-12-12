@@ -184,6 +184,15 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
     }
 }
 
+void us_socket_timeout_due(int ssl, struct us_socket_t *s) {
+    struct us_socket_context_t *context = s->context;
+    if (context->loop->data.iterator == context) {
+        s->timeout = context->timestamp;
+    } else {
+        s->timeout = (context->timestamp + 1) % 240;
+    }
+}
+
 void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s) {
     int events = us_poll_events(&s->p);
     if (events & LIBUS_SOCKET_WRITABLE) {
