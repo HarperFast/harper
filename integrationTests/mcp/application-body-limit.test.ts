@@ -6,7 +6,7 @@
  * readers of the same instance, and GET/DELETE carrying an oversize body.
  *
  * The REST, operations-port and anonymous-session arms are parity and liveness controls, not regression anchors.
- * Runs on the Node http server, or on uWebSockets.js when the environment sets `HARPER_UWS_HTTP=1` as the CI uWS
+ * Runs on the Node http server, or on uWS when the environment sets `HARPER_UWS_HTTP=1` as the CI uWS
  * shard does; the test names carry the server that ran.
  */
 import { suite, test, before, after } from 'node:test';

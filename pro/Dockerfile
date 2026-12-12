@@ -1,15 +1,11 @@
-# Debian trixie (glibc 2.41) is required at runtime: uWebSockets.js v20.68.0's
-# prebuilt Linux binaries link against GLIBC_2.38, which bookworm (glibc 2.36)
-# does not provide — the addon fails to load on bookworm even though it ships in
-# the image. glibc is forward-compatible, so every other native dep (built
-# against <=2.36) keeps loading on trixie. Build and run stages are kept in lock-
-# step so from-source addons compiled in the build stage match the run glibc.
+# Build and run stages are kept in lockstep so from-source addons compiled in
+# the build stage match the run glibc.
 ARG NODE_BUILD_VERSION=26-trixie
 ARG NODE_VERSION=26-trixie
 # Runtime base image. Override with harperfast/node-pointer-compression:<ver>
 # to produce the pointer-compression image variant (harper#919): the standard
 # node image with the node binary rebuilt with V8 pointer compression (plus a
-# matching uWebSockets.js addon, swapped in below).
+# matching @datadog/pprof addon, swapped in below).
 ARG RUN_IMAGE=docker.io/node:${NODE_VERSION}
 
 FROM docker.io/node:${NODE_BUILD_VERSION} AS build
@@ -71,14 +67,11 @@ RUN --mount=type=bind,from=build,source=/usr/src/harper-pro,target=/tmp/harper-p
   node /tmp/harper-pro-source/build-tools/bundleDependencies.ts installed \
     "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" /tmp/harper-pro-source/node_modules/.cache/harper-pro-package-lock.json
 
-# uWS is opt-in for npm consumers but remains bundled in official images.
-COPY --from=build --chown=harperdb:harperdb /usr/src/harper-pro/node_modules/uWebSockets.js /home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/uWebSockets.js/
-
 # On a pointer-compression base (RUN_IMAGE=harperfast/node-pointer-compression),
 # make the native-module tree safe for the pointer-compression V8 ABI — raw-V8-ABI
-# prebuilds (uWS, @datadog/pprof) load cleanly but segfault on first use there:
-#  - swap in the uWS and pprof binaries rebuilt for that ABI (carried by the
-#    base image); the marker files tell the runtime guards they are safe to load
+# prebuilds (@datadog/pprof) load cleanly but segfault on first use there:
+#  - swap in the pprof binary rebuilt for that ABI (carried by the base image);
+#    the marker file tells the runtime guard it is safe to load
 #  - drop version-specific direct-V8 addon variants (node.abi*.node) so their
 #    Node-API builds load instead
 #  - fail the build if any raw-V8-ABI binary that could load here remains
@@ -86,18 +79,14 @@ COPY --from=build --chown=harperdb:harperdb /usr/src/harper-pro/node_modules/uWe
 COPY --from=build /usr/src/harper-pro/pro/build-tools/check-native-abi-pointer-compression.js /usr/local/share/
 RUN <<-EOF
   set -e
-  uws_pc=/usr/local/share/uws-pointer-compression
-  if [ -d "$uws_pc" ]; then
+  pprof_pc=/usr/local/share/pprof-pointer-compression
+  if [ -d "$pprof_pc" ]; then
     modules=$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro/node_modules
-    test -d "$modules/uWebSockets.js"
-    cp "$uws_pc"/*.node "$modules/uWebSockets.js/"
-    touch "$modules/uWebSockets.js/.pointer-compression-build"
-
     pprof_dir="$modules/@datadog/pprof"
     test -d "$pprof_dir"
     rm -rf "$pprof_dir/prebuilds"
     mkdir -p "$pprof_dir/prebuilds/linux-$(node -p 'process.arch')"
-    cp /usr/local/share/pprof-pointer-compression/dd_pprof.node \
+    cp "$pprof_pc/dd_pprof.node" \
       "$pprof_dir/prebuilds/linux-$(node -p 'process.arch')/dd_pprof.node.abi$(node -p 'process.versions.modules').node"
     touch "$pprof_dir/.pointer-compression-build"
 
@@ -106,6 +95,9 @@ RUN <<-EOF
     node /usr/local/share/check-native-abi-pointer-compression.js "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro"
   fi
 EOF
+
+# npm skips an optional dependency it cannot install, so check that the uWS binding loads.
+RUN (cd "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" && node -e "require('@harperfast/uws').App().close()")
 
 # Set after the install steps so the build runs on glibc; see build-tools/DESIGN.md.
 # A preload the loader cannot resolve only warns and falls back to glibc, so check

@@ -6,7 +6,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { SERVERS } = require('#src/server/serverRegistry');
-const { listenOnDomainSocket, listenOnPorts } = require('#src/server/threads/threadServer');
+const { listenOnDomainSocket, listenOnPorts, listenOnUwsServer } = require('#src/server/threads/threadServer');
 const { registerUdsCleanupPaths, cleanupUdsFiles } = require('#src/server/http');
 const { getDomainSocketPathMaxBytes } = require('#src/utility/domainSocket');
 
@@ -39,6 +39,13 @@ describe('threadServer listenOnPorts — domain socket fail-soft', () => {
 		const result = await listenOnDomainSocket(overlongPath, overlongServer);
 		assert.strictEqual(result.failed, true);
 		assert.strictEqual(overlongServer.listening, false);
+	});
+
+	it('skips a uWS mirror whose domain socket path is overlong', async () => {
+		const overlongPath = '/' + 'a'.repeat(getDomainSocketPathMaxBytes());
+		const result = await listenOnUwsServer(overlongPath, { socketPath: overlongPath, secure: true, handler() {} });
+		assert.deepStrictEqual(result, { port: overlongPath, failed: true });
+		assert.strictEqual(SERVERS[overlongPath], undefined);
 	});
 
 	it('removes its bind-error listener after a successful listen', async () => {
@@ -137,7 +144,7 @@ describe('threadServer listenOnDomainSocket — per-thread mirrors survive the p
 	it('the uWS mirror keeps its direct bind because uWS close() never unlinks a listen_unix path', async function () {
 		let uWS;
 		try {
-			uWS = require('uWebSockets.js');
+			uWS = require('@harperfast/uws');
 		} catch {
 			this.skip(); // optional, platform-specific dependency
 		}
@@ -205,5 +212,32 @@ describe('threadServer bindsDomainSocketHere — a mirror its pool owns', () => 
 		claimListener(socketPath, 'replication');
 		setActiveWorkerPools([]);
 		assert.strictEqual(bindsDomainSocketHere(socketPath, { isPerThreadSocket: true }), true);
+	});
+});
+
+describe('uncaught exception reporters', () => {
+	const { reportUncaughtException } = require('#src/server/threads/threadServer');
+	const { reportMainThreadUncaughtException } = require('#src/server/threads/socketRouter');
+	const hostile = new Proxy(
+		{},
+		{
+			get() {
+				throw new Error('getter');
+			},
+		}
+	);
+
+	it('report any thrown value without throwing themselves: null, primitives, and getters that throw', () => {
+		const consoleError = console.error;
+		console.error = () => {};
+		try {
+			for (const report of [reportUncaughtException, reportMainThreadUncaughtException]) {
+				for (const value of [null, undefined, 0, 'text', Symbol('thrown'), new Error('boom'), hostile]) {
+					assert.doesNotThrow(() => report(value));
+				}
+			}
+		} finally {
+			console.error = consoleError;
+		}
 	});
 });

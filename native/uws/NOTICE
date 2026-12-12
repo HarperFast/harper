@@ -1,0 +1,7 @@
+@harperfast/uws
+Copyright HarperDB, Inc.
+
+This product includes uWebSockets (https://github.com/uNetworking/uWebSockets) and uSockets
+(https://github.com/uNetworking/uSockets), Copyright Alex Hultman and contributors, licensed under
+the Apache License, Version 2.0. Both are modified here by the patches in deps/patches of the
+source repository (https://github.com/HarperFast/harper/tree/main/native/uws/deps/patches).

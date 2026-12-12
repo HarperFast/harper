@@ -1,0 +1,15 @@
+A request with Content-Length: 0 whose headers arrived in more than one read never had its empty body
+finished, so onData never saw its last chunk and the request waited for the idle timeout.
+
+--- a/src/HttpParser.h
++++ b/src/HttpParser.h
+@@ -660,7 +660,8 @@ private:
+             } else if (contentLengthString.data() != nullptr) {
+                 remainingStreamingBytes = contentLength;
+ 
+-                if (!CONSUME_MINIMALLY) {
++                /* Nothing after a minimal consume finishes an empty body, so finish it here */
++                if (!CONSUME_MINIMALLY || !remainingStreamingBytes) {
+                     unsigned int emittable = (unsigned int) std::min<uint64_t>(remainingStreamingBytes, length);
+                     void *returnedUser = dataHandler(user, std::string_view(data, emittable), remainingStreamingBytes - emittable);
+                     if (returnedUser != user) {

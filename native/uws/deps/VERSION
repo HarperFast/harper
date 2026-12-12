@@ -1,0 +1,23 @@
+uWebSockets 05e6c8b55b4d28293cf23570f0f61318f8600560 05e6c8b55b4d28293cf23570f0f61318f8600560
+uSockets 86097c490263ab662d62e8e7b541390bdec7d149
+patch 0001-stop-parsing-once-a-data-handler-closes-the-socket.patch
+patch 0002-leave-a-closed-sockets-extension-alone.patch
+patch 0003-remember-each-sockets-own-paused-events.patch
+patch 0004-close-every-socket-of-a-closing-context.patch
+patch 0005-report-poll-registration-failures.patch
+patch 0006-stop-parsing-once-a-data-handler-upgrades-the-socket.patch
+patch 0007-refuse-malformed-chunk-size-lines.patch
+patch 0008-validate-body-framing-before-dispatch.patch
+patch 0009-finish-an-empty-body-whose-headers-were-split.patch
+patch 0010-ignore-empty-lines-before-a-request-line.patch
+patch 0011-refuse-a-unix-socket-path-that-does-not-fit.patch
+patch 0012-keep-a-paused-socket-paused-through-a-short-write.patch
+patch 0013-read-no-more-once-a-data-handler-pauses.patch
+patch 0014-leave-another-sockets-parse-alone-on-upgrade.patch
+patch 0015-end-a-chunked-body-after-its-trailer-section.patch
+patch 0016-pause-reading-not-writing.patch
+patch 0017-time-reads-and-sends-apart.patch
+patch 0018-close-the-connection-after-a-closing-response.patch
+patch 0019-tell-a-data-handler-its-body-was-cut-off.patch
+patch 0020-send-a-websockets-close-frame-after-its-queued-output.patch
+patch 0021-keep-a-websocket-idle-timeout-of-zero-off.patch

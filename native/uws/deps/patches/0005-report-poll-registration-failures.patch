@@ -1,0 +1,197 @@
+us_poll_start returns nonzero when the event library refuses a descriptor, and listen, connect and
+accept then release it instead of returning a socket that never receives events. With libuv, a
+failed change no longer records the new events, so a retry is not skipped.
+
+--- a/uSockets/src/context.c
++++ b/uSockets/src/context.c
+@@ -259,7 +259,11 @@ struct us_listen_socket_t *us_socket_context_listen(int ssl, struct us_socket_co
+ 
+     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_listen_socket_t) - sizeof(struct us_poll_t));
+     us_poll_init(p, listen_socket_fd, POLL_TYPE_SEMI_SOCKET);
+-    us_poll_start(p, context->loop, LIBUS_SOCKET_READABLE);
++    if (us_poll_start(p, context->loop, LIBUS_SOCKET_READABLE)) {
++        us_poll_free(p, context->loop);
++        bsd_close_socket(listen_socket_fd);
++        return 0;
++    }
+ 
+     struct us_listen_socket_t *ls = (struct us_listen_socket_t *) p;
+ 
+@@ -290,7 +294,11 @@ struct us_listen_socket_t *us_socket_context_listen_unix(int ssl, struct us_sock
+ 
+     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_listen_socket_t) - sizeof(struct us_poll_t));
+     us_poll_init(p, listen_socket_fd, POLL_TYPE_SEMI_SOCKET);
+-    us_poll_start(p, context->loop, LIBUS_SOCKET_READABLE);
++    if (us_poll_start(p, context->loop, LIBUS_SOCKET_READABLE)) {
++        us_poll_free(p, context->loop);
++        bsd_close_socket(listen_socket_fd);
++        return 0;
++    }
+ 
+     struct us_listen_socket_t *ls = (struct us_listen_socket_t *) p;
+ 
+@@ -321,7 +329,11 @@ struct us_socket_t *us_socket_context_connect(int ssl, struct us_socket_context_
+     /* Connect sockets are semi-sockets just like listen sockets */
+     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + socket_ext_size);
+     us_poll_init(p, connect_socket_fd, POLL_TYPE_SEMI_SOCKET);
+-    us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE);
++    if (us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE)) {
++        us_poll_free(p, context->loop);
++        bsd_close_socket(connect_socket_fd);
++        return 0;
++    }
+ 
+     struct us_socket_t *connect_socket = (struct us_socket_t *) p;
+ 
+@@ -350,7 +362,11 @@ struct us_socket_t *us_socket_context_connect_unix(int ssl, struct us_socket_con
+     /* Connect sockets are semi-sockets just like listen sockets */
+     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + socket_ext_size);
+     us_poll_init(p, connect_socket_fd, POLL_TYPE_SEMI_SOCKET);
+-    us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE);
++    if (us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE)) {
++        us_poll_free(p, context->loop);
++        bsd_close_socket(connect_socket_fd);
++        return 0;
++    }
+ 
+     struct us_socket_t *connect_socket = (struct us_socket_t *) p;
+ 
+--- a/uSockets/src/eventing/asio.cpp
++++ b/uSockets/src/eventing/asio.cpp
+@@ -190,7 +190,7 @@ void poll_for_write(struct boost_block_poll_t *boost_block) {
+ #endif
+ }
+ 
+-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
++int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+     struct boost_block_poll_t *boost_block = (struct boost_block_poll_t *) p->boost_block;
+ 
+     p->events = events;
+@@ -203,6 +203,7 @@ void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+     if (events & LIBUS_SOCKET_WRITABLE) {
+         poll_for_write(boost_block);
+     }
++    return 0;
+ }
+ 
+ void us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+--- a/uSockets/src/eventing/epoll_kqueue.c
++++ b/uSockets/src/eventing/epoll_kqueue.c
+@@ -223,16 +223,16 @@ struct us_poll_t *us_poll_resize(struct us_poll_t *p, struct us_loop_t *loop, un
+     return new_p;
+ }
+ 
+-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
++int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+     p->state.poll_type = us_internal_poll_type(p) | ((events & LIBUS_SOCKET_READABLE) ? POLL_TYPE_POLLING_IN : 0) | ((events & LIBUS_SOCKET_WRITABLE) ? POLL_TYPE_POLLING_OUT : 0);
+ 
+ #ifdef LIBUS_USE_EPOLL
+     struct epoll_event event;
+     event.events = events;
+     event.data.ptr = p;
+-    epoll_ctl(loop->fd, EPOLL_CTL_ADD, p->state.fd, &event);
++    return epoll_ctl(loop->fd, EPOLL_CTL_ADD, p->state.fd, &event);
+ #else
+-    kqueue_change(loop->fd, p->state.fd, 0, events, p);
++    return kqueue_change(loop->fd, p->state.fd, 0, events, p);
+ #endif
+ }
+ 
+--- a/uSockets/src/eventing/gcd.c
++++ b/uSockets/src/eventing/gcd.c
+@@ -90,7 +90,7 @@ void us_poll_free(struct us_poll_t *p, struct us_loop_t *loop) {
+     free(p);
+ }
+ 
+-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
++int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+     p->events = events;
+ 
+     if (events & LIBUS_SOCKET_READABLE) {
+@@ -100,6 +100,7 @@ void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+     if (events & LIBUS_SOCKET_WRITABLE) {
+         dispatch_resume(p->gcd_write);
+     }
++    return 0;
+ }
+ 
+ void us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+--- a/uSockets/src/eventing/libuv.c
++++ b/uSockets/src/eventing/libuv.c
+@@ -18,6 +18,7 @@
+ #include "libusockets.h"
+ #include "internal/internal.h"
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #ifdef LIBUS_USE_LIBUV
+ 
+@@ -82,18 +83,32 @@ void us_poll_free(struct us_poll_t *p, struct us_loop_t *loop) {
+     }
+ }
+ 
+-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+-    p->poll_type = us_internal_poll_type(p) | ((events & LIBUS_SOCKET_READABLE) ? POLL_TYPE_POLLING_IN : 0) | ((events & LIBUS_SOCKET_WRITABLE) ? POLL_TYPE_POLLING_OUT : 0);
++int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
++    /* Zeroed, the handle shows after a failure whether libuv had taken it in */
++    memset(p->uv_p, 0, sizeof(uv_poll_t));
++    p->uv_p->data = p;
++
++    int error = uv_poll_init_socket(loop->uv_loop, p->uv_p, p->fd);
++    if (!error) {
++        error = uv_poll_start(p->uv_p, events, poll_cb);
++    }
++    if (error) {
++        /* A handle libuv took in must be closed, and us_poll_free then frees it in close_cb_free_poll */
++        if (uv_handle_get_type((uv_handle_t *) p->uv_p) == UV_POLL) {
++            p->uv_p->data = 0;
++            uv_close((uv_handle_t *) p->uv_p, close_cb_free_poll);
++        }
++        return error;
++    }
+ 
+-    uv_poll_init_socket(loop->uv_loop, p->uv_p, p->fd);
+-    uv_poll_start(p->uv_p, events, poll_cb);
++    p->poll_type = us_internal_poll_type(p) | ((events & LIBUS_SOCKET_READABLE) ? POLL_TYPE_POLLING_IN : 0) | ((events & LIBUS_SOCKET_WRITABLE) ? POLL_TYPE_POLLING_OUT : 0);
++    return 0;
+ }
+ 
+ void us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+-    if (us_poll_events(p) != events) {
++    /* Record the new events only once libuv takes them, so that a retry is not skipped */
++    if (us_poll_events(p) != events && !uv_poll_start(p->uv_p, events, poll_cb)) {
+         p->poll_type = us_internal_poll_type(p) | ((events & LIBUS_SOCKET_READABLE) ? POLL_TYPE_POLLING_IN : 0) | ((events & LIBUS_SOCKET_WRITABLE) ? POLL_TYPE_POLLING_OUT : 0);
+-
+-        uv_poll_start(p->uv_p, events, poll_cb);
+     }
+ }
+ 
+--- a/uSockets/src/libusockets.h
++++ b/uSockets/src/libusockets.h
+@@ -262,8 +262,9 @@ void us_poll_free(struct us_poll_t *p, struct us_loop_t *loop);
+ /* Associate this poll with a socket descriptor and poll type */
+ void us_poll_init(struct us_poll_t *p, LIBUS_SOCKET_DESCRIPTOR fd, int poll_type);
+ 
+-/* Start, change and stop polling for events */
+-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events);
++/* Start, change and stop polling for events. Starting returns nonzero if the event library refused
++ * the descriptor; the poll is then only to be freed, not stopped */
++int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events);
+ void us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events);
+ void us_poll_stop(struct us_poll_t *p, struct us_loop_t *loop);
+ 
+--- a/uSockets/src/loop.c
++++ b/uSockets/src/loop.c
+@@ -204,7 +204,11 @@ struct us_socket_t *us_adopt_accepted_socket(int ssl, struct us_socket_context_t
+ #endif
+     struct us_poll_t *accepted_p = us_create_poll(context->loop, 0, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + socket_ext_size);
+     us_poll_init(accepted_p, accepted_fd, POLL_TYPE_SOCKET);
+-    us_poll_start(accepted_p, context->loop, LIBUS_SOCKET_READABLE);
++    if (us_poll_start(accepted_p, context->loop, LIBUS_SOCKET_READABLE)) {
++        us_poll_free(accepted_p, context->loop);
++        bsd_close_socket(accepted_fd);
++        return 0;
++    }
+ 
+     struct us_socket_t *s = (struct us_socket_t *) accepted_p;
+ 

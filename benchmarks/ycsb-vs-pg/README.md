@@ -6,7 +6,7 @@ A rough head-to-head: the same YCSB-style REST workload driven against
 | --------------------------- | ----------------------------------------------------------------------------------------------------- |
 | `harper`                    | Harper core (this checkout's `dist/`), `usertable` over REST — database, cache and app in one process |
 | `harper-sized`              | Same, with `storage.recordCacheSize` raised to the next power of two ≥ the record count               |
-| `harper-uws`                | `harper` with its plaintext HTTP port on uWebSockets.js (`HARPER_UWS_HTTP=1`) instead of Node's HTTP  |
+| `harper-uws`                | `harper` with its plaintext HTTP port on uWS (`HARPER_UWS_HTTP=1`) instead of Node's HTTP             |
 | `harper-uws-sized`          | `harper-uws` with the sized record cache                                                              |
 | `harper-base`               | Another Harper build (`--base-harper=<dist/bin/harper.js>`), driven by this harness                   |
 | `harper-uws-rc3g-4t`        | `harper-uws` with a 768 MiB record cache on each of 4 threads (3 GiB in all), see below               |

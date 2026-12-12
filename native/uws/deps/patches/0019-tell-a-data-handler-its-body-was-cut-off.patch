@@ -1,0 +1,31 @@
+A data handler whose response had already completed never heard that its body would not finish when
+the connection closed, because onAborted is not called after a response ends. The connection's close now
+calls such a handler once more with no data and BODY_ABORTED as its remaining length. A pending response
+hears of the close through onAborted alone, as before.
+
+--- a/src/HttpContext.h
++++ b/src/HttpContext.h
+@@ -113,6 +113,11 @@ private:
+             /* Signal broken HTTP request only if we have a pending request */
+             if (httpResponseData->onAborted) {
+                 httpResponseData->onAborted();
++            } else if (httpResponseData->inStream && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
++                /* A body still arriving after its response completed ends with the connection: its data
++                 * handler hears so once, as onAborted tells a pending response */
++                MoveOnlyFunction<void(std::string_view, uint64_t)> inStream = std::move(httpResponseData->inStream);
++                inStream({}, HttpResponseData<SSL>::BODY_ABORTED);
+             }
+ 
+             /* Destruct socket ext */
+--- a/src/HttpResponseData.h
++++ b/src/HttpResponseData.h
+@@ -90,6 +90,9 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
+     
+         return ret;
+     }
++    /* The remaining length a data handler gets once more when the connection closes before the last
++     * chunk of the body */
++    static const uint64_t BODY_ABORTED = UINT64_MAX - 1;
+ private:
+     /* Bits of status */
+     enum {

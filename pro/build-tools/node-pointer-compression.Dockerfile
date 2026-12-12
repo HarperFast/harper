@@ -4,12 +4,13 @@
 #    4 GB heap cap per isolate (per worker thread — Node uses per-isolate cages)
 #  - /usr/local/share/uws-pointer-compression/ carries a uWebSockets.js addon
 #    rebuilt against the pointer-compression V8 ABI (the upstream prebuilds
-#    link the raw V8 ABI and segfault on a pointer-compression node); the main
-#    Dockerfile swaps it into the installed package when present
+#    link the raw V8 ABI and segfault on a pointer-compression node); harper-pro
+#    v5.4's Dockerfile swaps it in, while later versions serve uWS through the
+#    Node-API @harperfast/uws and ignore it
 #
 # Node-API addons (rocksdb-js, lmdb, msgpackr/cbor-extract, argon2, ...) are
 # unaffected — Node-API is ABI-stable across this flag. Only raw-V8-ABI addons
-# (uWS) need the rebuild.
+# (uWebSockets.js, @datadog/pprof) need the rebuild.
 #
 # Published as harperfast/node-pointer-compression:<major> by the
 # pro-publish-node-pc-image.yaml workflow (dispatch-only; re-run when NODE_VERSION
@@ -47,8 +48,8 @@ RUN out/Release/node -e 'if (process.config.variables.v8_enable_pointer_compress
 # pointers, per-isolate cages, 31-bit smis, external code space).
 FROM docker.io/node:${NODE_VERSION} AS uws
 
-# Keep in sync with the uWebSockets.js pin in package.json devDependencies:
-# UWS_SOURCE_COMMIT is the `source_commit` file inside the pinned binaries tarball.
+# harper-pro v5.4 copies this build out of the base image. UWS_SOURCE_COMMIT is the
+# `source_commit` file inside the archive pro-check-node-pc-image-drift.yaml pins.
 ARG UWS_SOURCE_COMMIT=fbdac03ee398031f304ddeb6764358d2eaa6fe29
 
 RUN apt-get update && apt-get install -y --no-install-recommends cmake golang-go && rm -rf /var/lib/apt/lists/*

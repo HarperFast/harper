@@ -21,7 +21,7 @@ on:
         required: true
         default: '26'
       uws-source-commit:
-        description: 'uWebSockets.js source commit (the source_commit file inside the binaries tarball pinned in package.json)'
+        description: 'uWebSockets.js source commit (the source_commit file inside the archive pro-check-node-pc-image-drift.yaml pins)'
         required: true
         default: 'fbdac03ee398031f304ddeb6764358d2eaa6fe29'
       pprof-version:
