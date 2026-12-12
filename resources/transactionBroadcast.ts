@@ -470,6 +470,8 @@ export function routesTo(subscription: any, recordId: Id): boolean {
 	const keySubscriptions = subscription.subscriptions;
 	if (!keySubscriptions) return false;
 	const subscriptionKey = keySubscriptions.key;
+	// an id that failed to decode is refused on its own path
+	if (recordId === undefined) return false;
 	// the walk from any record ends at the root
 	if (subscriptionKey === null && subscription.includeDescendants && !subscription.onlyChildren) return true;
 	let matchingKey = keyArrayToString(recordId);
