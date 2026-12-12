@@ -22,7 +22,7 @@ import { Headers } from './Headers.ts';
 import { formatPeerAddress } from './peerAddress.ts';
 import { when } from '../../utility/when.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
-import { errorToString, errorForLog, warn } from '../../utility/logging/harper_logger.ts';
+import { errorToString, errorForLog, warn, error as logError } from '../../utility/logging/harper_logger.ts';
 
 // Imported lazily so harper loads where no binding is installed.
 type UwsApp = any;
@@ -302,7 +302,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			release = () => {
 				stopKeepAlive();
 				resumeUpload();
-				if (body.readableFlowing === null && !body.readableDidRead) tearDownBody!();
+				// even a body that has all arrived, which a teardown leaves to the reader it may have
+				if (body.readableFlowing === null && !body.readableDidRead) discardBody();
 				responseLive = false;
 			};
 			// uWS's pause holds writes as well as reads, and drops the writable interest of a short write
@@ -315,14 +316,17 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
-			tearDownBody = (error?: Error) => {
-				clearTimeout(stallTimer);
-				stopKeepAlive();
-				if (ended || body.destroyed) return;
+			const discardBody = (error?: Error) => {
+				if (body.destroyed) return;
 				ended = true;
 				body.destroy(error && body.listenerCount('error') > 0 ? error : undefined);
 				body.removeAllListeners('data');
 				while (body.readableLength) body.read(Math.min(body.readableLength, body.readableHighWaterMark));
+			};
+			tearDownBody = (error?: Error) => {
+				clearTimeout(stallTimer);
+				stopKeepAlive();
+				if (!ended) discardBody(error);
 			};
 			res.onData((chunk: ArrayBuffer, isLast: boolean) => {
 				if (ended || body.destroyed) {
@@ -414,9 +418,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		);
 	};
 
-	// Known-bodyless methods dispatch at once, and everything else — including non-standard
-	// body-bearing methods like QUERY (REST vector search) — gets a body stream. uWS still fires
-	// onData(len=0, isLast=true) for a bodyless request, so this can't stall the connection.
+	// uWS fires onData(len=0, isLast=true) for a bodyless request, so a method given a body stream
+	// (any but the known-bodyless ones, QUERY included) can't stall the connection.
 	app.route('any', '/*', onRequest, { headerBlock: true, remoteAddress: port != null });
 
 	await new Promise<void>((resolve, reject) => {
@@ -515,8 +518,8 @@ function renderHead(status: unknown, headers: Headers): string | Buffer {
 			(length === 17 && (name as string).toLowerCase() === 'transfer-encoding')
 		) {
 			// uWS writes the framing itself, but a value Node would refuse is still refused
-			if (Array.isArray(value)) for (const element of value) validateHeaderValue(name, String(element));
-			else validateHeaderValue(name, String(value));
+			if (Array.isArray(value)) for (const element of value) validateHeaderValue(name, element);
+			else validateHeaderValue(name, value);
 			continue;
 		}
 		if (setCookies && length === 10 && (name as string).toLowerCase() === 'set-cookie') continue;
@@ -565,6 +568,8 @@ function writeResponse(
 		head = renderHead(response.status || 200, headers);
 	} catch (error) {
 		discardSource(body);
+		// the request was already recorded with the handler's status, so this is where the 500 shows
+		logError(errorForLog(error));
 		return respondWithError(res, method, release, error);
 	}
 	if (!streaming) {
@@ -583,7 +588,7 @@ function writeResponse(
 }
 
 function discardSource(body: unknown): void {
-	if (body == null || typeof (body as any).pipe !== 'function') return;
+	if (body == null || typeof (body as any).pipe !== 'function' || typeof (body as any).on !== 'function') return;
 	// nothing reads this source, so a later failure would otherwise throw
 	(body as any).on('error', ignoreError);
 	(body as any).destroy?.();
