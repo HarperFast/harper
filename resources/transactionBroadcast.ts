@@ -99,6 +99,15 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 				auditStore.subscriptionLogRangeOptions = { peekAhead: true, includeLogName: false };
 				auditStore.subscriptionLogRange = auditStore.getRange(auditStore.subscriptionLogRangeOptions);
 				databaseSubscriptions.wholeTransactionsFailed = false;
+				// a pass paused inside a transaction of the old range continues on this one, which does not read the rest of it
+				databaseSubscriptions.pendingProgressKey = undefined;
+				databaseSubscriptions.pendingProgressEndTxn = undefined;
+				databaseSubscriptions.pendingProgressLogName = undefined;
+				const touched = databaseSubscriptions.touchedTables;
+				if (touched !== undefined) {
+					for (let i = 0; i < touched.length; i++) touched[i].touchedBy = undefined;
+					touched.length = 0;
+				}
 			}
 			// LMDB passes read from lastTxnTime, which no pass advanced while nothing was subscribed
 			else if (committedThrough !== undefined) databaseSubscriptions.lastTxnTime = committedThrough;

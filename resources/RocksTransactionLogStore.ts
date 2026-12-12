@@ -35,6 +35,7 @@ type TransactionLogIterator = Iterator<TransactionEntry | number> & {
 	openTransactions(): OpenTransaction[];
 	hasUnreturnedEntry(): boolean;
 	nextKeyOf(logName: string): number | undefined;
+	lowestUnreturnedKey(): number | undefined;
 };
 /** A transaction whose entries an `until` range returned only in part: its log and its key. */
 export type OpenTransaction = { logName: string; key: number };
@@ -75,6 +76,8 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	hasUnreturnedEntry?(): boolean;
 	/** On a `peekAhead` range: the key of the first entry of the named log this range has not returned, as of now. */
 	nextKeyOf?(logName: string): number | undefined;
+	/** On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, as of now. */
+	lowestUnreturnedKey?(): number | undefined;
 };
 
 const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
@@ -719,6 +722,15 @@ export class RocksTransactionLogStore extends EventEmitter {
 					const result = safePeek(iterators[i], logs[i]);
 					return result.done ? undefined : result.value.timestamp;
 				},
+				lowestUnreturnedKey: () => {
+					syncLogs();
+					let lowest: number | undefined;
+					for (let i = 0; i < iterators.length; i++) {
+						const result = safePeek(iterators[i], logs[i]);
+						if (!result.done && !(lowest <= result.value.timestamp)) lowest = result.value.timestamp;
+					}
+					return lowest;
+				},
 			};
 			if (closeSources) aggregateIterator.return = closeSources;
 			iterable.iterate = () => aggregateIterator;
@@ -792,6 +804,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 			mappedAggregateIterable.openTransactions = aggregateIterator.openTransactions;
 			mappedAggregateIterable.hasUnreturnedEntry = aggregateIterator.hasUnreturnedEntry;
 			mappedAggregateIterable.nextKeyOf = aggregateIterator.nextKeyOf;
+			mappedAggregateIterable.lowestUnreturnedKey = aggregateIterator.lowestUnreturnedKey;
 		}
 		mappedAggregateIterable.corruptFrameStop = corruptFrameStop;
 		mappedAggregateIterable.failedLogs = failedLogs;
