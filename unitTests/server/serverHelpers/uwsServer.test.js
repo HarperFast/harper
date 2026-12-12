@@ -1241,6 +1241,69 @@ try {
 			});
 		});
 
+		for (const [name, count, expectRefusal] of [
+			['delivers a backlog far past uWS’s 64 KiB default to a reader that resumes', 32, false],
+			['refuses a send past the backlog ceiling, reports it and closes the connection', 64, true],
+		]) {
+			it(name, async function () {
+				this.timeout(20000);
+				const outcomes = [];
+				let serverClosed;
+				const closed = new Promise((resolve) => (serverClosed = resolve));
+				const backlogPort = await getFreeTcpPort();
+				let sendAll;
+				const backlogServer = await createUwsServer({
+					host: '127.0.0.1',
+					port: backlogPort,
+					handler: () => ({ status: 200, body: 'http' }),
+					wsHandler: (ws) => {
+						ws.once('close', serverClosed);
+						sendAll = () => {
+							for (let id = 0; id < count; id++) {
+								const message = Buffer.alloc(512 * 1024);
+								message.writeUInt32BE(id);
+								ws.send(message, (error) => outcomes.push(error ? 'refused' : 'sent'));
+							}
+						};
+					},
+				});
+				const client = new WebSocket(`ws://127.0.0.1:${backlogPort}/`);
+				try {
+					const received = [];
+					client.on('message', (message) => received.push(message.readUInt32BE()));
+					await once(client, 'open', { signal: AbortSignal.timeout(5000) });
+					client.pause();
+					await waitFor(() => sendAll, 5000);
+					sendAll();
+					assert.strictEqual(outcomes.length, count);
+					const sent = outcomes.indexOf('refused') === -1 ? count : outcomes.indexOf('refused');
+					assert.ok(
+						outcomes.slice(sent).every((outcome) => outcome === 'refused'),
+						'nothing is sent after a refusal'
+					);
+					client.resume();
+					if (expectRefusal) {
+						assert.ok(sent < count, 'the backlog ceiling refused a send');
+						// the close discards what is still queued, so the reader gets a prefix and then the close
+						await once(client, 'close', { signal: AbortSignal.timeout(10000) });
+						await closed;
+						assert.ok(received.length <= sent);
+					} else {
+						assert.strictEqual(sent, count);
+						await waitFor(() => received.length === count, 10000);
+					}
+					assert.deepStrictEqual(
+						received,
+						Array.from({ length: received.length }, (_, id) => id),
+						'messages arrive in order with none missing between them'
+					);
+				} finally {
+					client.terminate();
+					backlogServer.close();
+				}
+			});
+		}
+
 		it('resumes a backpressured producer and releases it when the reader disconnects', async function () {
 			this.timeout(20000);
 			const connections = [];
