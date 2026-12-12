@@ -576,7 +576,6 @@ function writeResponse(
 		}
 		return;
 	}
-	// Streaming body (Node stream / normalized async-iterable): write incrementally with backpressure.
 	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
 	stopPausing();
 	streamResponse(res, head, isSse, body as any, request.signal, release);
