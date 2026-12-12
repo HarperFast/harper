@@ -1146,6 +1146,47 @@ function readBody(request) {
 		assert.strictEqual(held.body.readableLength, 0);
 	});
 
+	it('ends the connection after a response that sets Connection: close, writing that field once', async function () {
+		server = await createUwsServer({
+			socketPath,
+			handler: (request) => ({
+				status: 200,
+				headers: { Connection: 'close' },
+				body: request.pathname === '/stream' ? Readable.from(['a', 'b']) : 'whole',
+			}),
+		});
+		for (const pathName of ['/whole', '/stream']) {
+			// the request keeps the connection alive, so only the response's own field can close it
+			const { raw } = await rawExchange(socketPath, pathName, {
+				request: `GET ${pathName} HTTP/1.1\r\nHost: h\r\n\r\nGET /after HTTP/1.1\r\nHost: h\r\n\r\n`,
+			});
+			assert.strictEqual(raw.match(/^connection:/gim)?.length, 1, raw);
+			assert.strictEqual(raw.match(/^HTTP\/1\.1 /gm).length, 1, 'the request after it is not answered');
+		}
+	});
+
+	it('errors a body still being read when its client leaves after the response', async function () {
+		let bodyError;
+		server = await createUwsServer({
+			socketPath,
+			handler: (request) => {
+				request.body.on('data', () => {});
+				request.body.on('error', (error) => (bodyError = error));
+				return { status: 202, body: 'accepted' };
+			},
+		});
+		const socket = net.connect(socketPath, () =>
+			socket.write('PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\nabc')
+		);
+		socket.on('error', () => {});
+		let raw = '';
+		socket.on('data', (data) => (raw += data));
+		await waitFor(() => raw.endsWith('accepted'));
+		socket.destroy();
+		await waitFor(() => bodyError !== undefined);
+		assert.match(bodyError.message, /aborted/);
+	});
+
 	it('resumes when the last chunk arrives while the upload is paused', async function () {
 		// Over loopback TCP the one write below usually reaches the server as one read, so the chunk that
 		// pauses the upload and the terminator that ends it arrive together. The handler outlasts the
@@ -1191,10 +1232,11 @@ function readBody(request) {
 		if (!arrivedTogether) this.skip();
 	});
 
-	describe("a paused upload and uWS's fixed 10 s socket timeout", function () {
-		// uWS arms a 10 s timeout on resume(), and as data arrives in a read that a pause did not stop;
-		// either would close a connection whose handler is still working. An upload that ends in the
-		// read that pauses it is the case only when the terminator shares that read, so it is recorded.
+	describe("a paused upload and uWS's socket deadlines", function () {
+		// uWS closes a connection 8 to 12 s after its client stops sending what the server reads or stops
+		// taking what it sends, and neither may close one whose handler is still working. An upload that
+		// ends in the read that pauses it is the case only when the terminator shares that read, so it is
+		// recorded.
 		const ended = `${(96 * 1024).toString(16)}\r\n${'a'.repeat(96 * 1024)}\r\n0\r\n\r\n`;
 		const endedTogether = {};
 		let port;
