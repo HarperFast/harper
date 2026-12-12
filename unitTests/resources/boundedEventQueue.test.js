@@ -413,4 +413,26 @@ describe('BoundedEventQueue', () => {
 		assert.strictEqual(queue.deliver({ n: 2 }, 1), false);
 		assert.strictEqual(queue.queuedBytes, 0);
 	});
+
+	it('counts no bytes for a message sent without them while a delivery is under way', () => {
+		const queue = new BoundedEventQueue(10, 10);
+		queue.once('data', () => queue.push({ n: 'unsized' }));
+		queue.deliver({ n: 'sized' }, 8);
+		assert.strictEqual(queue.queue.length, 1);
+		assert.strictEqual(queue.queuedBytes, 0);
+		assert.ok(queue.canAccept(5));
+	});
+
+	it('hands a data listener closing the queue as it takes the backlog its final message before close', () => {
+		const queue = new BoundedEventQueue(10, 100);
+		queue.deliver({ n: 1 }, 1);
+		queue.deliver({ n: 2 }, 1);
+		const seen = [];
+		queue.on('close', () => seen.push('close'));
+		queue.on('data', (message) => {
+			seen.push(message.n);
+			if (message.n === 1) queue.close({ n: 'final' });
+		});
+		assert.deepStrictEqual(seen, [1, 'final', 'close']);
+	});
 });
