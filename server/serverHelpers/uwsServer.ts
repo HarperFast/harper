@@ -188,8 +188,12 @@ function isBodyless(method: string): boolean {
 }
 
 const MAX_TIMER_DELAY = 2 ** 31 - 1;
-// uWS checks socket timeouts every 4 s, so a 10 s timeout fires 8 to 12 s after it is armed
-const KEEP_ALIVE_INTERVAL = 4000;
+
+/** Whether a Connection field's value lists the `close` option, as uWS reads a request's. */
+function listsClose(value: unknown): boolean {
+	if (Array.isArray(value)) return value.some(listsClose);
+	return typeof value === 'string' && /(?:^|,)[ \t]*close[ \t]*(?:,|$)/i.test(value);
+}
 
 export async function createUwsServer(options: UwsServerOptions): Promise<{ app: UwsApp; close: () => void }> {
 	// Not a literal: TypeScript would resolve the optional package, and a checkout without it could not build.
@@ -247,8 +251,6 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		// throw on a retired handle, so the upload is released while it is still live.
 		let responseLive = true;
 		let release = doNothing;
-		let stopPausing = doNothing;
-		let setWriteBlocked: (blocked: boolean) => void = doNothing;
 		res.onAborted(() => {
 			responseLive = false;
 			clearTimeout(bodyDrainTimeout);
@@ -269,17 +271,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			let total = 0;
 			let ended = false;
 			let paused = false;
+			// pause() stops only reading, and uWS times nothing while the app holds the read, so a consumer
+			// that stops reading is bounded here
 			let stallTimer: ReturnType<typeof setTimeout> | undefined;
-			// uWS's resume() arms a fixed 10 s socket timeout that only more of the upload clears. An upload
-			// that ends while paused is resumed, so the client leaving is still seen, and resume() is repeated
-			// until the response ends, or a handler or stream longer than 10 s would lose its connection; but
-			// not while a write is blocked, so a client that stops reading still times out.
-			let keepAlive: ReturnType<typeof setInterval> | undefined;
-			let writeBlocked = false;
-			const stopKeepAlive = () => {
-				clearInterval(keepAlive);
-				keepAlive = undefined;
-			};
 			const resumeUpload = () => {
 				if (!paused) return;
 				paused = false;
@@ -289,30 +283,14 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			const closeStalledUpload = () => {
 				if (paused && responseLive) res.close();
 			};
-			const keepConnection = () => {
-				if (!responseLive) stopKeepAlive();
-				else if (!writeBlocked) res.resume();
-			};
-			setWriteBlocked = (blocked) => {
-				writeBlocked = blocked;
-			};
 			body.onRead = resumeUpload;
 			// After the response, nothing can pause the socket, so a body no one has started reading is
 			// dropped, as Node dumps one; a consumer already reading keeps receiving it.
 			release = () => {
-				stopKeepAlive();
 				resumeUpload();
 				// even a body that has all arrived, which a teardown leaves to the reader it may have
 				if (body.readableFlowing === null && !body.readableDidRead) discardBody();
 				responseLive = false;
-			};
-			// uWS's pause holds writes as well as reads, and drops the writable interest of a short write
-			// already waiting, which the binding cannot report; so once a response streams, the upload is
-			// not paused again and only maxBodyBytes bounds it.
-			let pausable = true;
-			stopPausing = () => {
-				pausable = false;
-				resumeUpload();
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
@@ -325,10 +303,14 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			};
 			tearDownBody = (error?: Error) => {
 				clearTimeout(stallTimer);
-				stopKeepAlive();
 				if (!ended) discardBody(error);
 			};
-			res.onData((chunk: ArrayBuffer, isLast: boolean) => {
+			res.onData((chunk: ArrayBuffer, isLast: boolean, aborted?: boolean) => {
+				// the connection closed before the body ended, after the response (onAborted reports it before)
+				if (aborted) {
+					tearDownBody?.(new Error('request aborted'));
+					return;
+				}
 				if (ended || body.destroyed) {
 					if (isLast) finishRejectedResponse?.();
 					return;
@@ -342,10 +324,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					resumeUpload();
 					if (!request.isAborted && !responseCompleted) {
 						responseCompleted = true;
-						const connection = Array.isArray(headers.connection) ? headers.connection[0] : headers.connection;
 						res.cork(() => {
 							res.writeStatus('413 Payload Too Large');
-							if (!isLast && typeof connection === 'string' && connection.toLowerCase() === 'close') {
+							if (!isLast && listsClose(headers.connection)) {
 								res.writeHeader('Connection', 'close');
 								res.writeHeader('content-type', 'text/plain');
 								res.write(errorToString(error));
@@ -378,16 +359,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 				if (isLast) {
 					ended = true;
 					body.push(null);
-					if (paused) {
-						resumeUpload();
-						keepAlive = setInterval(keepConnection, KEEP_ALIVE_INTERVAL);
-						keepAlive.unref();
-					}
-				} else if (paused) {
-					// the rest of a paused read still arrives (several chunks of a chunked body), and uWS
-					// re-arms its timeout as it does
-					res.pause();
-				} else if (!wantsMore && responseLive && pausable) {
+					// reading again, so the client leaving is seen; uWS times no read once the body has ended
+					resumeUpload();
+				} else if (!wantsMore && !paused && responseLive) {
 					paused = true;
 					res.pause();
 					if (uploadStallTimeout > 0) {
@@ -408,7 +382,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					return;
 				}
 				responseCompleted = true;
-				writeResponse(res, response, request, method, release, stopPausing, setWriteBlocked);
+				writeResponse(res, response, request, method, release);
 			},
 			(error) => {
 				if (request.isAborted || responseCompleted) return;
@@ -495,14 +469,20 @@ function headerLine(head: string, name: string, value: unknown): string {
 	return head + '\r\n' + name + ': ' + text;
 }
 
+// Set by renderHead: whether the head it rendered asks to close the connection.
+let headClosesConnection = false;
+
 /**
  * The status line and header lines for uWS's writeStatus, checked as Node's writeHead checks them, so a
  * header Node would reject throws before anything is written. uWS frames the body itself, so
  * Content-Length and Transfer-Encoding are left out, and characters 0x80–0xff go out as the single
- * bytes Node writes rather than as UTF-8.
+ * bytes Node writes rather than as UTF-8. uWS does not read the head it is given, so a Connection field
+ * that lists close is left out too and reported in {@link headClosesConnection}, for uWS to write and
+ * act on.
  */
 function renderHead(status: unknown, headers: Headers): string | Buffer {
 	let head = statusLine(status);
+	headClosesConnection = false;
 	// WHATWG Headers comma-join Set-Cookie on iteration, which merges multiple cookies into one and
 	// corrupts values containing commas (e.g. `expires=` dates). Emit them individually via
 	// getSetCookie() and skip the joined entry from the main loop. A Harper Headers has no
@@ -522,7 +502,16 @@ function renderHead(status: unknown, headers: Headers): string | Buffer {
 			else validateHeaderValue(name, value);
 			continue;
 		}
-		if (setCookies && length === 10 && (name as string).toLowerCase() === 'set-cookie') continue;
+		if (length === 10) {
+			const lowerName = (name as string).toLowerCase();
+			if (setCookies && lowerName === 'set-cookie') continue;
+			if (lowerName === 'connection' && listsClose(value)) {
+				if (Array.isArray(value)) for (const element of value) validateHeaderValue(name, element);
+				else validateHeaderValue(name, value);
+				headClosesConnection = true;
+				continue;
+			}
+		}
 		validateHeaderName(name);
 		if (Array.isArray(value)) for (const element of value) head = headerLine(head, name, element);
 		else head = headerLine(head, name, value);
@@ -536,9 +525,7 @@ function writeResponse(
 	response: HarperResponse | undefined,
 	request: UwsRequest,
 	method: string,
-	release: () => void,
-	stopPausing: () => void,
-	setWriteBlocked: (blocked: boolean) => void
+	release: () => void
 ): void {
 	if (!response) {
 		release();
@@ -575,7 +562,7 @@ function writeResponse(
 	if (!streaming) {
 		release();
 		try {
-			res.respond(head, (body ?? undefined) as any);
+			res.respond(head, (body ?? undefined) as any, headClosesConnection);
 		} catch (error) {
 			// thrown before anything was written: a body type uWS cannot send
 			respondWithError(res, method, release, error);
@@ -583,8 +570,7 @@ function writeResponse(
 		return;
 	}
 	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
-	stopPausing();
-	streamResponse(res, head, isSse, body as any, request.signal, release, setWriteBlocked);
+	streamResponse(res, head, headClosesConnection, isSse, body as any, request.signal, release);
 }
 
 function discardSource(body: unknown): void {
@@ -610,6 +596,7 @@ function ignoreError(): void {}
 function streamResponse(
 	res: UwsResponse,
 	head: string | Buffer,
+	closeConnection: boolean,
 	isSse: boolean,
 	source: {
 		on: Function;
@@ -621,8 +608,7 @@ function streamResponse(
 		errored?: Error | null;
 	},
 	signal: AbortSignal | undefined,
-	release: () => void,
-	setWriteBlocked: (blocked: boolean) => void
+	release: () => void
 ): void {
 	let finished = false;
 	const finish = (sourceEnded: boolean) => {
@@ -658,7 +644,13 @@ function streamResponse(
 
 	res.cork(() => {
 		res.writeStatus(head);
+		if (closeConnection) res.writeHeader('Connection', 'close');
 		if (isSse) res.write(':\n\n'); // SSE comment: flushes headers immediately, ignored by clients
+	});
+	// uWS calls this once the socket takes queued output again; the source pauses below until it does
+	res.onWritable(() => {
+		if (!finished) source.resume();
+		return true;
 	});
 
 	source.on('data', (chunk: Buffer) => {
@@ -667,17 +659,7 @@ function streamResponse(
 		res.cork(() => {
 			ok = res.write(chunk);
 		});
-		if (!ok) {
-			// Backpressure: pause the source until uWS drains, then resume.
-			source.pause();
-			setWriteBlocked(true);
-			// uWS clears its timeout before calling this
-			res.onWritable(() => {
-				setWriteBlocked(false);
-				if (!finished) source.resume();
-				return true;
-			});
-		}
+		if (!ok) source.pause();
 	});
 	source.once('end', () => finish(true));
 	source.once('close', () => fail());
