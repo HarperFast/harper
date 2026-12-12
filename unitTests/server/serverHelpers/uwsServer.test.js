@@ -338,7 +338,13 @@ function readBody(request) {
 			// falls through: the stream is returned after the client has gone
 			case '/bad-header-failing-source':
 			case '/failing-source': {
-				const source = new Readable({ read() {} });
+				const source = new Readable({
+					read() {},
+					// closing fails too, so a source destroyed without an 'error' listener fails the run
+					destroy(error, callback) {
+						setImmediate(() => callback(error ?? new Error('the source failed while closing')));
+					},
+				});
 				setTimeout(() => source.destroy(new Error('the source failed after the response')), 20);
 				failingSources.push(source);
 				const headers = request.pathname === '/failing-source' ? {} : { 'x-a': 'a\nb' };
@@ -1007,10 +1013,14 @@ function readBody(request) {
 	});
 
 	it('closes a streamed response whose upload passes the body ceiling', async function () {
+		let request;
 		server = await createUwsServer({
 			socketPath,
 			maxBodyBytes: 1024 * 1024,
-			handler: (request) => ({ status: 200, body: request.body.pipe(new PassThrough()) }),
+			handler: (incoming) => {
+				request = incoming;
+				return { status: 200, body: incoming.body.pipe(new PassThrough()) };
+			},
 		});
 		const size = 8 * 1024 * 1024;
 		const started = performance.now();
@@ -1018,6 +1028,8 @@ function readBody(request) {
 		assert.match(raw, /^HTTP\/1\.1 200 OK\r\n/);
 		assert.ok(!raw.endsWith('\r\n0\r\n\r\n'), 'the cut-off echo is not presented as complete');
 		assert.ok(performance.now() - started < 3000, 'the connection closes at once, not at the idle timeout');
+		assert.ok(request.body.destroyed, 'the rejected body is destroyed');
+		assert.strictEqual(request.body.readableLength, 0, 'its buffers are released');
 	});
 
 	it('holds a slowly read upload to the stream buffer and one socket read', async function () {
@@ -1115,6 +1127,79 @@ function readBody(request) {
 		assert.match(raw, /\r\n\r\n98304HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\nsecond$/);
 		// a read split before the terminator resumed the upload without reaching the case under test
 		if (!arrivedTogether) this.skip();
+	});
+
+	it("keeps a paused upload's connection past uWS's 10 s socket timeout", async function () {
+		// uWS arms a fixed 10 s timeout on resume(), and as data arrives in a read that a pause did not
+		// stop; either would close a connection whose handler is still working. Two chunked uploads run
+		// at once: one ends in the read that pauses it; the other is paused with megabytes still to come,
+		// and a read carries several of its chunks, so more arrives after the pause.
+		const port = await getFreeTcpPort();
+		let endedWhilePaused;
+		server = await createUwsServer({
+			host: '127.0.0.1',
+			port,
+			uploadStallTimeout: 60_000,
+			handler: async (request) => {
+				await waitFor(() => request.body.readableLength >= request.body.readableHighWaterMark);
+				if (request.pathname === '/ended') endedWhilePaused = request.body._readableState.ended;
+				if (request.pathname === '/stream') {
+					// 4 MiB over 13 s, so the late-reading client makes some writes short
+					let sent = 0;
+					const source = new Readable({ read() {} });
+					const timer = setInterval(() => {
+						source.push(Buffer.alloc(64 * 1024, 0x62));
+						if (++sent === 64) {
+							clearInterval(timer);
+							source.push(null);
+						}
+					}, 200);
+					return { status: 200, body: source };
+				}
+				await new Promise((resolve) => setTimeout(resolve, 13_000));
+				return { status: 200, body: String((await readBody(request)).length) };
+			},
+		});
+		const exchange = (request, readLate) =>
+			new Promise((resolve, reject) => {
+				const chunks = [];
+				const socket = net.connect({ host: '127.0.0.1', port }, () => {
+					socket.write(request);
+					if (readLate) {
+						socket.pause();
+						setTimeout(() => socket.resume(), 2000);
+					}
+				});
+				const timer = setTimeout(() => socket.destroy(new Error('no response within 30 s')), 30_000);
+				socket.on('data', (data) => chunks.push(data));
+				socket.on('error', reject);
+				socket.on('close', () => {
+					clearTimeout(timer);
+					resolve(Buffer.concat(chunks).toString('latin1'));
+				});
+			});
+		const segment = `${(64 * 1024).toString(16)}\r\n${'a'.repeat(64 * 1024)}\r\n`;
+		const large = 64 * 64 * 1024;
+		const endedUpload = `${(96 * 1024).toString(16)}\r\n${'a'.repeat(96 * 1024)}\r\n0\r\n\r\n`;
+		const [ended, reader, streamed] = await Promise.all([
+			exchange(
+				`PUT /ended HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n${endedUpload}`
+			),
+			exchange(
+				`PUT /reader HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n` +
+					segment.repeat(64) +
+					'0\r\n\r\n'
+			),
+			exchange(
+				`PUT /stream HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n${endedUpload}`,
+				true
+			),
+		]);
+		assert.match(ended, /^HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\n98304$/);
+		assert.match(reader, new RegExp(`^HTTP/1\\.1 200 OK\\r\\n[\\s\\S]*\\r\\n\\r\\n${large}$`));
+		assert.ok(endedWhilePaused !== undefined, 'the handler saw the ended upload');
+		assert.match(streamed, /^HTTP\/1\.1 200 OK\r\n/);
+		assert.strictEqual(chunkedBodyLength(streamed), 64 * 64 * 1024, 'the whole stream arrived');
 	});
 
 	it('streams a response from the upload while the client reads it late', async function () {
