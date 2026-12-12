@@ -95,7 +95,9 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			// and still match older version numbers that may commit in the future. But we have to start
 			// immediately so we are at the right position.
 			if (auditStore.reusableIterable) {
-				auditStore.subscriptionLogRange = auditStore.getRange({ peekAhead: true });
+				// read on each entry: log names are set only while a wholeTransactions subscription needs them
+				auditStore.subscriptionLogRangeOptions = { peekAhead: true, includeLogName: false };
+				auditStore.subscriptionLogRange = auditStore.getRange(auditStore.subscriptionLogRangeOptions);
 				databaseSubscriptions.wholeTransactionsFailed = false;
 			}
 			// LMDB passes read from lastTxnTime, which no pass advanced while nothing was subscribed
@@ -178,6 +180,8 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		let opted = byTable.get(tableId);
 		if (opted === undefined) byTable.set(tableId, (opted = new Set()));
 		opted.add(subscription);
+		const rangeOptions = table.auditStore?.subscriptionLogRangeOptions;
+		if (rangeOptions !== undefined) rangeOptions.includeLogName = true;
 	}
 	if (options?.reportProgress && table.auditStore?.reusableIterable) {
 		if (!databaseSubscriptions.progressConsumers) startProgressTracking(databaseSubscriptions, table.auditStore);
@@ -656,7 +660,11 @@ class Subscription extends IterableEventQueue {
 				const opted = byTable?.get(tableId);
 				if (opted?.delete(this) && opted.size === 0) {
 					byTable.delete(tableId);
-					if (byTable.size === 0) envSubscriptions.wholeTransactionSubscriptions = undefined;
+					if (byTable.size === 0) {
+						envSubscriptions.wholeTransactionSubscriptions = undefined;
+						const rangeOptions = envSubscriptions.auditStore?.subscriptionLogRangeOptions;
+						if (rangeOptions !== undefined) rangeOptions.includeLogName = false;
+					}
 				}
 				const owed = envSubscriptions.owedReplays;
 				if (owed?.delete(this) && owed.size === 0) envSubscriptions.owedReplays = undefined;
@@ -979,6 +987,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	let watching = trackProgress || optedIn;
 	let progressKey = watching ? subscriptions.pendingProgressKey : undefined;
 	let progressEndTxn: boolean = subscriptions.pendingProgressEndTxn;
+	let progressLogName: string | undefined = subscriptions.pendingProgressLogName;
 	// the floors a fresh pass starts with are certified once it drains; a continuation keeps its pass's capture
 	const freshPass = !subscriptions.passYielded;
 	if (freshPass) subscriptions.passCapture = subscriptions.capturedFloors;
@@ -1047,6 +1056,18 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 						watching = trackProgress || optedIn;
 					}
 					progressKey = timestamp;
+					progressLogName = undefined;
+				}
+				if (optedIn) {
+					const logName: string | undefined = auditRecord.logName;
+					if (logName !== progressLogName) {
+						// a key two logs' commits share is one transaction to the delivery, so each one's last entry must end it
+						if (progressLogName !== undefined && logName !== undefined && !progressEndTxn) {
+							failAllWholeTransactions(subscriptions, incompleteTransaction);
+							optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
+						}
+						progressLogName = logName;
+					}
 				}
 				if (optedIn) {
 					progressEndTxn = auditRecord.endTxn;
@@ -1178,6 +1199,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				subscriptions.pendingProgressKey = watching ? progressKey : undefined;
 				// read only while one is opted in: one that opts in during the yield received none of this key
 				subscriptions.pendingProgressEndTxn = optedIn ? progressEndTxn : true;
+				subscriptions.pendingProgressLogName = optedIn ? progressLogName : undefined;
 				yielded = true;
 				subscriptions.passYielded = true;
 				if (registrationDrain) {
@@ -1203,6 +1225,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		subscriptions.passCeiling = undefined;
 		subscriptions.pendingProgressKey = undefined;
 		subscriptions.pendingProgressEndTxn = undefined;
+		subscriptions.pendingProgressLogName = undefined;
 		// a log fails at the refill after its last returned entry, so a drain can end on one
 		// what this pass tracked: one that opted in during it has no transaction it read
 		if (optedIn && !iteratorFailed) {

@@ -52,17 +52,15 @@ function shape(events) {
 	);
 }
 
-// Yields `entry` before the range's own entries on the next pass, as a decode failure or a lost id would.
-function injectEntry(range, entry) {
+// Yields `entries` before the range's own entries on the next pass, as a decode failure or a lost id would.
+function injectEntry(range, ...entries) {
 	const original = range[Symbol.iterator];
-	let pending = true;
 	range[Symbol.iterator] = function () {
 		const iterator = original.call(range);
 		return {
 			next() {
-				if (!pending) return iterator.next();
-				pending = false;
-				return { done: false, value: entry };
+				if (entries.length === 0) return iterator.next();
+				return { done: false, value: entries.shift() };
 			},
 		};
 	};
@@ -482,6 +480,50 @@ describe('wholeTransactions subscriptions', () => {
 					}
 					assert.deepEqual(shape(whole.events), ['replayed', 'error:410'], JSON.stringify(unreadable));
 				}
+			});
+
+			it("ends when a commit that did not end is followed by another log's commit at the same key", async () => {
+				for (const firstEnds of [false, true]) {
+					const database = ownDatabase();
+					const T = freshTable(database);
+					const other = freshTable(database);
+					const { optedOut, whole } = await liveSubscribers(T);
+					const key = Date.now() - 1000;
+					const commit = (logName, endTxn) => ({
+						tableId: other.tableId,
+						type: 'put',
+						recordId: `from-${logName}`,
+						version: key,
+						txnLogKey: key,
+						endTxn,
+						logName,
+					});
+					const restore = injectEntry(T.auditStore.subscriptionLogRange, commit('a', firstEnds), commit('b', true));
+					try {
+						await T.put('after', { name: 'after' });
+						await waitFor(() => optedOut.some((event) => event.id === 'after'));
+						if (!firstEnds) await waitFor(() => whole.subscription.closed);
+					} finally {
+						restore();
+					}
+					assert.deepEqual(
+						shape(whole.events),
+						firstEnds ? ['replayed', 'after', 'end_txn'] : ['replayed', 'error:410'],
+						`first commit ${firstEnds ? 'ended' : 'did not end'}`
+					);
+				}
+			});
+
+			it("names each entry's log on the shared range only while a wholeTransactions subscription is open", async () => {
+				const T = freshTable();
+				const options = () => T.auditStore.subscriptionLogRangeOptions;
+				const out = await T.subscribe({ isCollection: true, omitCurrent: true, listener() {} });
+				opened.push(out);
+				assert.strictEqual(options().includeLogName, false);
+				const whole = await subscribe(T, { startTime: Date.now() });
+				assert.strictEqual(options().includeLogName, true);
+				whole.subscription.end();
+				assert.strictEqual(options().includeLogName, false);
 			});
 
 			it('ends every subscription on a shared failure, also when one of them throws on the error', async () => {
