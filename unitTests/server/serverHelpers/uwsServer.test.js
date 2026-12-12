@@ -83,6 +83,7 @@ try {
 // helper's docblock. Asserted empty in this file's `after`, so a genuinely broken transport still
 // fails the run instead of scrolling past as a log line nobody reads.
 const udsRequestWarnings = [];
+const failingSources = [];
 
 function udsRequest(socketPath, { method = 'GET', pathName = '/', headers = {}, body } = {}) {
 	return new Promise((resolve, reject) => {
@@ -330,6 +331,12 @@ function readBody(request) {
 				return { status: 200, headers: { 'x a': 'b' }, body: 'x' };
 			case '/bad-stream-header':
 				return { status: 200, headers: { 'x-a': 'a\nb' }, body: chunkStream(['x']) };
+			case '/bad-header-failing-source': {
+				const source = new Readable({ read() {} });
+				setTimeout(() => source.destroy(new Error('the source failed after the response')), 20);
+				failingSources.push(source);
+				return { status: 200, headers: { 'x-a': 'a\nb' }, body: source };
+			}
 			case '/status':
 				return { status: JSON.parse(request.headers.get('x-status')), body: 'x' };
 			case '/bad-body':
@@ -526,6 +533,23 @@ function readBody(request) {
 			assert.match(res.body, /TypeError/);
 		});
 	}
+
+	it('ends a streaming body whose head is refused, so its later error has a listener', async function () {
+		const res = await rawExchange(socketPath, '/bad-header-failing-source');
+		assert.match(res.raw, /^HTTP\/1\.1 500 Internal Server Error\r\n/);
+		const source = failingSources.at(-1);
+		assert.ok(source.destroyed, 'the source is destroyed with the refused response');
+		// the source's own timer fires here; an 'error' with no listener would fail the run
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	});
+
+	it('sends no body with an error answering HEAD', async function () {
+		const res = await rawExchange(socketPath, null, {
+			request: 'HEAD /bad-header-value HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n',
+		});
+		assert.match(res.raw, /^HTTP\/1\.1 500 Internal Server Error\r\n/);
+		assert.strictEqual(res.body, '');
+	});
 
 	for (const [status, expected] of [
 		[200.7, '200 OK'],
@@ -881,10 +905,11 @@ function readBody(request) {
 
 	// Writes a request head and a body of `size` zero bytes as fast as the socket drains, then any
 	// pipelined bytes, and collects every byte until the server closes the connection.
-	function upload(head, size, { pipelined = '', onSocket } = {}) {
+	function upload(head, size, { pipelined = '', onSocket, port } = {}) {
 		return new Promise((resolve, reject) => {
 			const chunks = [];
-			const socket = net.connect(socketPath, () => {
+			const timer = setTimeout(() => socket.destroy(new Error('the server left the connection open for 20 s')), 20_000);
+			const socket = net.connect(port ? { host: '127.0.0.1', port } : socketPath, () => {
 				socket.write(head);
 				let sent = 0;
 				const piece = Buffer.alloc(64 * 1024);
@@ -903,9 +928,66 @@ function readBody(request) {
 			socket.on('error', (error) => {
 				if (error.code !== 'ECONNRESET' && error.code !== 'EPIPE') reject(error);
 			});
-			socket.on('close', () => resolve(Buffer.concat(chunks).toString('latin1')));
+			socket.on('close', () => {
+				clearTimeout(timer);
+				resolve(Buffer.concat(chunks).toString('latin1'));
+			});
 		});
 	}
+
+	function chunkedBodyLength(raw) {
+		let offset = raw.indexOf('\r\n\r\n') + 4;
+		let body = 0;
+		for (;;) {
+			const lineEnd = raw.indexOf('\r\n', offset);
+			const size = parseInt(raw.slice(offset, lineEnd), 16);
+			if (!(size > 0)) return body;
+			body += size;
+			offset = lineEnd + 2 + size + 2;
+		}
+	}
+
+	it('echoes an upload to a client that reads the response late', async function () {
+		// The response's writes back up into the upload. uWS's pause would also hold the response's
+		// pending write, so the upload is not held while the response waits to be written. Over TCP
+		// the response's first short write comes before the upload pauses.
+		const port = await getFreeTcpPort();
+		server = await createUwsServer({
+			host: '127.0.0.1',
+			port,
+			uploadStallTimeout: 2000,
+			handler: (request) => ({ status: 200, body: request.body.pipe(new PassThrough()) }),
+		});
+		const size = 64 * 1024 * 1024;
+		const raw = await upload(
+			`PUT / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: ${size}\r\n\r\n`,
+			size,
+			{
+				port,
+				onSocket: (socket) => {
+					socket.pause();
+					setTimeout(() => socket.resume(), 1000);
+				},
+			}
+		);
+		assert.match(raw, /^HTTP\/1\.1 200 OK\r\n/);
+		assert.ok(raw.endsWith('\r\n0\r\n\r\n'), 'the echo completes');
+		assert.strictEqual(chunkedBodyLength(raw), size);
+	});
+
+	it('closes a streamed response whose upload passes the body ceiling', async function () {
+		server = await createUwsServer({
+			socketPath,
+			maxBodyBytes: 1024 * 1024,
+			handler: (request) => ({ status: 200, body: request.body.pipe(new PassThrough()) }),
+		});
+		const size = 8 * 1024 * 1024;
+		const started = performance.now();
+		const raw = await upload(`PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: ${size}\r\n\r\n`, size);
+		assert.match(raw, /^HTTP\/1\.1 200 OK\r\n/);
+		assert.ok(!raw.endsWith('\r\n0\r\n\r\n'), 'the cut-off echo is not presented as complete');
+		assert.ok(performance.now() - started < 3000, 'the connection closes at once, not at the idle timeout');
+	});
 
 	it('holds a slowly read upload to the stream buffer and one socket read', async function () {
 		let maxBuffered = 0;
@@ -960,7 +1042,7 @@ function readBody(request) {
 	});
 
 	it('resumes when the last chunk arrives while the upload is paused', async function () {
-		// Over loopback TCP the one write below reaches the server as one read, so the chunk that
+		// Over loopback TCP the one write below usually reaches the server as one read, so the chunk that
 		// pauses the upload and the terminator that ends it arrive together. The handler outlasts the
 		// stall deadline, which must not close an upload that has finished arriving. uWS closes a
 		// connection that pipelines behind a pending response, so the next request waits for the first.
@@ -971,7 +1053,7 @@ function readBody(request) {
 			uploadStallTimeout: 100,
 			handler: async (request) => {
 				if (request.method === 'GET') return { status: 200, body: 'second' };
-				await waitFor(() => request.body.readableLength >= 96 * 1024);
+				await waitFor(() => request.body.readableLength >= request.body.readableHighWaterMark);
 				const length = (await readBody(request)).length;
 				await new Promise((resolve) => setTimeout(resolve, 300));
 				return { status: 200, body: String(length) };
@@ -1252,11 +1334,13 @@ try {
 				const closed = new Promise((resolve) => (serverClosed = resolve));
 				const backlogPort = await getFreeTcpPort();
 				let sendAll;
+				let serverSocket;
 				const backlogServer = await createUwsServer({
 					host: '127.0.0.1',
 					port: backlogPort,
 					handler: () => ({ status: 200, body: 'http' }),
 					wsHandler: (ws) => {
+						serverSocket = ws._socket;
 						ws.once('close', serverClosed);
 						sendAll = () => {
 							for (let id = 0; id < count; id++) {
@@ -1281,12 +1365,15 @@ try {
 						outcomes.slice(sent).every((outcome) => outcome === 'refused'),
 						'nothing is sent after a refusal'
 					);
+					// a sender that waits for 'drain' (MQTT's delivery) must be released by the close
+					const drained = expectRefusal && once(serverSocket, 'drain', { signal: AbortSignal.timeout(10000) });
 					client.resume();
 					if (expectRefusal) {
 						assert.ok(sent < count, 'the backlog ceiling refused a send');
 						// the close discards what is still queued, so the reader gets a prefix and then the close
 						await once(client, 'close', { signal: AbortSignal.timeout(10000) });
 						await closed;
+						await drained;
 						assert.ok(received.length <= sent);
 					} else {
 						assert.strictEqual(sent, count);
@@ -1303,6 +1390,37 @@ try {
 				}
 			});
 		}
+
+		it('runs a send callback once when the callback throws', async function () {
+			const callbackPort = await getFreeTcpPort();
+			let calls = 0;
+			let thrown;
+			const callbackServer = await createUwsServer({
+				host: '127.0.0.1',
+				port: callbackPort,
+				handler: () => ({ status: 200, body: 'http' }),
+				wsHandler: (ws) => {
+					try {
+						ws.send('hi', () => {
+							calls++;
+							throw new Error('the callback failed');
+						});
+					} catch (error) {
+						thrown = error;
+					}
+				},
+			});
+			const client = new WebSocket(`ws://127.0.0.1:${callbackPort}/`);
+			try {
+				const [message] = await once(client, 'message', { signal: AbortSignal.timeout(5000) });
+				assert.strictEqual(message.toString(), 'hi');
+				assert.strictEqual(calls, 1);
+				assert.strictEqual(thrown?.message, 'the callback failed');
+			} finally {
+				client.terminate();
+				callbackServer.close();
+			}
+		});
 
 		it('resumes a backpressured producer and releases it when the reader disconnects', async function () {
 			this.timeout(20000);
