@@ -187,6 +187,8 @@ function isBodyless(method: string): boolean {
 	return false;
 }
 
+const MAX_TIMER_DELAY = 2 ** 31 - 1;
+
 export async function createUwsServer(options: UwsServerOptions): Promise<{ app: UwsApp; close: () => void }> {
 	// Not a literal: TypeScript would resolve the optional package, and a checkout without it could not build.
 	const moduleName = '@harperfast/uws';
@@ -207,8 +209,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		wsMaxPayload,
 		maxBodyBytes = 100 * 1024 * 1024,
 	} = options;
-	// `??`, not a destructuring default: a YAML key with no value arrives as null
-	const uploadStallTimeout = options.uploadStallTimeout ?? 120_000;
+	// `??`, not a destructuring default: a YAML key with no value arrives as null; a delay past the
+	// timer ceiling would fire after 1 ms
+	const uploadStallTimeout = Math.min(options.uploadStallTimeout ?? 120_000, MAX_TIMER_DELAY);
 	const app: UwsApp = uWS.App();
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
@@ -263,6 +266,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			let total = 0;
 			let ended = false;
 			let paused = false;
+			// uWS's resume() arms its fixed 10 s socket timeout, and only more of the upload clears it; so an
+			// upload that ended while paused stays paused until the response, or a slow handler would lose
+			// its connection
 			let stallTimer: ReturnType<typeof setTimeout> | undefined;
 			const resumeUpload = () => {
 				if (!paused) return;
@@ -273,7 +279,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			const closeStalledUpload = () => {
 				if (paused && responseLive) res.close();
 			};
-			body.onRead = resumeUpload;
+			body.onRead = () => {
+				if (!ended) resumeUpload();
+			};
 			// After the response, nothing can pause the socket, so a body no one has started reading is
 			// dropped, as Node dumps one; a consumer already reading keeps receiving it.
 			release = () => {
@@ -287,7 +295,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			let pausable = true;
 			stopPausing = () => {
 				pausable = false;
-				resumeUpload();
+				// an ended upload stays paused: a short write made while paused still drains, and
+				// resuming would start uWS's 10 s timeout under the stream
+				if (!ended) resumeUpload();
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
@@ -349,9 +359,13 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 				if (isLast) {
 					ended = true;
 					body.push(null);
-					// an ended stream never calls _read() again, and the connection reads the next request
-					resumeUpload();
-				} else if (!wantsMore && !paused && responseLive && pausable) {
+					// the client has sent everything, so the upload can no longer stall
+					clearTimeout(stallTimer);
+				} else if (paused) {
+					// the rest of a paused read still arrives (several chunks of a chunked body), and uWS
+					// re-arms its timeout as it does
+					res.pause();
+				} else if (!wantsMore && responseLive && pausable) {
 					paused = true;
 					res.pause();
 					if (uploadStallTimeout > 0) {
@@ -478,8 +492,15 @@ function renderHead(status: unknown, headers: Headers): string | Buffer {
 		if (value == null) continue;
 		// toLowerCase() never shortens a string and only lengthens one with non-ASCII, so other lengths cannot match
 		const length = (name as string).length;
-		if (length === 14 && (name as string).toLowerCase() === 'content-length') continue;
-		if (length === 17 && (name as string).toLowerCase() === 'transfer-encoding') continue;
+		if (
+			(length === 14 && (name as string).toLowerCase() === 'content-length') ||
+			(length === 17 && (name as string).toLowerCase() === 'transfer-encoding')
+		) {
+			// uWS writes the framing itself, but a value Node would refuse is still refused
+			if (Array.isArray(value)) for (const element of value) validateHeaderValue(name, String(element));
+			else validateHeaderValue(name, String(value));
+			continue;
+		}
 		if (setCookies && length === 10 && (name as string).toLowerCase() === 'set-cookie') continue;
 		validateHeaderName(name);
 		if (Array.isArray(value)) for (const element of value) head = headerLine(head, name, element);
@@ -817,7 +838,6 @@ export class UwsWebSocket extends EventEmitter {
 	}
 	// uWS behavior hooks:
 	_message(message: ArrayBuffer, isBinary: boolean): void {
-		// the connection is closing for a refused send, so the application has stopped serving it
 		if (this.#refused) return;
 		this.emit('message', Buffer.from(message), isBinary);
 	}
