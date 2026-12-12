@@ -602,8 +602,14 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 		const loadsAsInstance = (this.constructor as any).loadAsInstance !== false;
 		const query = loadsAsInstance ? incomingMessages : target;
 		const input = loadsAsInstance ? target : incomingMessages;
-		// this subscription never reads what the client sends: drop it as it arrives, rather than leave it unread
-		if (this.connect === Resource.prototype.connect && input instanceof IterableEventQueue) input.on('data', ignore);
+		// with neither connect() overridden, nothing reads what the client sends: drop it as it arrives, rather than
+		// leave it unread
+		if (
+			this.connect === Resource.prototype.connect &&
+			(this.constructor as typeof Resource).connect === Resource.connect &&
+			input instanceof IterableEventQueue
+		)
+			input.on('data', ignore);
 		if ((query as any)?.subscribe !== false) {
 			// subscribing is the default action, but can be turned off
 			(this.getContext() as any)?.[PREPARE_DEFAULT_SUBSCRIPTION]?.(this, query);
