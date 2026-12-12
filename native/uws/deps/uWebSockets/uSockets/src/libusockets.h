@@ -291,6 +291,19 @@ void *us_socket_get_native_handle(int ssl, struct us_socket_t *s);
  * Set hint msg_more if you have more immediate data to write. */
 int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more);
 
+/* Whether the socket polls for input */
+int us_socket_is_reading(int ssl, struct us_socket_t *s);
+
+/* Start or stop polling for input, leaving any polling for writable as it is */
+void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading);
+
+/* Stop polling for writable, which a short write started */
+void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s);
+
+/* As us_socket_write, also setting *failed_for_good when the send failed in a way that a later send
+ * would too (the peer reset the connection, say), rather than only for lack of room */
+int us_socket_write_checked(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more, int *failed_for_good);
+
 /* Special path for non-SSL sockets. Used to send header and payload in one go. Works like us_socket_write. */
 int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int header_length, const char *payload, int payload_length);
 

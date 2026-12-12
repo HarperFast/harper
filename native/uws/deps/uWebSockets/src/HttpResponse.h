@@ -47,10 +47,80 @@ template <bool SSL>
 struct HttpResponse : public AsyncSocket<SSL> {
     /* Solely used for getHttpResponseData() */
     template <bool> friend struct TemplatedApp;
+    template <bool> friend struct HttpContext;
     typedef AsyncSocket<SSL> Super;
 private:
     HttpResponseData<SSL> *getHttpResponseData() {
         return (HttpResponseData<SSL> *) Super::getAsyncSocketData();
+    }
+
+    /* The receive deadline runs while the peer owes bytes we read: the rest of the body, or the next
+     * request once this exchange can be reused and its response has left. One already running is kept,
+     * so that only received bytes move it */
+    void settleReceiveDeadline(bool reading) {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        bool owed;
+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
+            owed = false;
+        } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+            owed = reading;
+        } else {
+            owed = !(httpResponseData->state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE))
+                && !httpResponseData->buffer.length();
+        }
+        if (owed && httpResponseData->receiveDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
+            httpResponseData->received_bytes_per_timeout = 0;
+        }
+        Super::setReceiveDeadline(owed);
+    }
+
+    /* Once the response is complete, read on, for the rest of the body or the next request. A
+     * connection committed to close dispatches nothing more: what still arrives is read and dropped, so
+     * that unread input does not turn the close into a reset */
+    void responseCompleted() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+            httpResponseData->state |= HttpResponseData<SSL>::HTTP_DISCARDING;
+        }
+        Super::resume();
+        settleReceiveDeadline(true);
+    }
+
+    /* Whether a Connection field value lists the close option (RFC 9112 9.6) */
+    static bool listsClose(std::string_view value) {
+        while (value.length()) {
+            size_t comma = value.find(',');
+            std::string_view option = value.substr(0, comma);
+            value = comma == std::string_view::npos ? std::string_view() : value.substr(comma + 1);
+            while (option.length() && (option.front() == ' ' || option.front() == '\t')) {
+                option.remove_prefix(1);
+            }
+            while (option.length() && (option.back() == ' ' || option.back() == '\t')) {
+                option.remove_suffix(1);
+            }
+            if (option.length() == 5) {
+                bool close = true;
+                for (unsigned int i = 0; close && i < 5; i++) {
+                    close = (option[i] | 32) == "close"[i];
+                }
+                if (close) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool isConnectionField(std::string_view key) {
+        if (key.length() != 10) {
+            return false;
+        }
+        for (unsigned int i = 0; i < 10; i++) {
+            if ((key[i] | 32) != "connection"[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /* Write an unsigned 32-bit integer in hex */
@@ -61,7 +131,7 @@ private:
         int length = utils::u32toaHex(value, buf);
 
         /* For now we do this copy */
-        Super::write(buf, length);
+        Super::template write<true>(buf, length);
     }
 
     /* Write an unsigned 64-bit integer */
@@ -70,7 +140,7 @@ private:
         int length = utils::u64toa(value, buf);
 
         /* For now we do this copy */
-        Super::write(buf, length);
+        Super::template write<true>(buf, length);
     }
 
     /* Switch to chunked encoding and terminate headers if we have not already.
@@ -85,7 +155,7 @@ private:
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_WRITE_CALLED;
 
             /* Start of the body */
-            Super::write("\r\n", 2);
+            Super::template write<true>("\r\n", 2);
         }
     }
 
@@ -94,9 +164,9 @@ private:
      * were queued, so the trailer must still be written. */
     bool writeChunk(std::string_view data) {
         writeUnsignedHex((unsigned int) data.length());
-        Super::write("\r\n", 2);
-        Super::write(data.data(), (int) data.length());
-        return !Super::write("\r\n", 2).second;
+        Super::template write<true>("\r\n", 2);
+        Super::template write<true>(data.data(), (int) data.length());
+        return !Super::template write<true>("\r\n", 2).second;
     }
 
     /* Called only once per request */
@@ -152,9 +222,10 @@ private:
             }
 
             /* Terminating 0 chunk */
-            Super::write("0\r\n\r\n", 5);
+            Super::template write<true>("0\r\n\r\n", 5);
 
             httpResponseData->markDone();
+            responseCompleted();
 
             /* We need to check if we should close this socket here now */
             if (!Super::isCorked()) {
@@ -172,7 +243,6 @@ private:
             }
 
             /* tryEnd can never fail when in chunked mode, since we do not have tryWrite (yet), only write */
-            Super::timeout(HTTP_TIMEOUT_S);
             return true;
         } else {
             /* Write content-length on first call */
@@ -183,11 +253,11 @@ private:
                 /* WebSocket upgrades does not allow content-length */
                 if (allowContentLength) {
                     /* Even zero is a valid content-length */
-                    Super::write("Content-Length: ", 16);
+                    Super::template write<true>("Content-Length: ", 16);
                     writeUnsigned64(totalSize);
-                    Super::write("\r\n\r\n", 4);
+                    Super::template write<true>("\r\n\r\n", 4);
                 } else {
-                    Super::write("\r\n", 2);
+                    Super::template write<true>("\r\n", 2);
                 }
 
                 /* Mark end called */
@@ -202,7 +272,7 @@ private:
             bool failed = false;
             while (written < data.length() && !failed) {
                 /* uSockets only deals with int sizes, so pass chunks of max signed int size */
-                auto writtenFailed = Super::write(data.data() + written, (int) std::min<size_t>(data.length() - written, INT_MAX), optional);
+                auto writtenFailed = Super::template write<true>(data.data() + written, (int) std::min<size_t>(data.length() - written, INT_MAX), optional);
 
                 written += (size_t) writtenFailed.first;
                 failed = writtenFailed.second;
@@ -213,17 +283,13 @@ private:
             /* Success is when we wrote the entire thing without any failures */
             bool success = written == data.length() && !failed;
 
-            /* If we are now at the end, start a timeout. Also start a timeout if we failed. */
-            if (!success || httpResponseData->offset == totalSize) {
-                Super::timeout(HTTP_TIMEOUT_S);
-            }
-
             /* Remove onAborted, onWritable function and mark done if we reach the end, or if we were given no data (faked size like in HEAD response) */
             /* I need to figure out if this line should rather be simply httpResponseData->offset == data.length() */
             /* No that can't be right, tryEnd with fake length should not complete the response even if the smaller chunk wrote in one go */
             /* Possibly need  to separate endWithoutBody and tryEnd with fake length into two separate calls with a boolean that explicitly marks isHeadOnly */
             if (httpResponseData->offset == totalSize || !data.length()) {
                 httpResponseData->markDone();
+                responseCompleted();
 
                 /* We need to check if we should close this socket here now */
                 if (!Super::isCorked()) {
@@ -266,6 +332,14 @@ public:
     void upgrade(UserData &&userData, std::string_view secWebSocketKey, std::string_view secWebSocketProtocol,
             std::string_view secWebSocketExtensions,
             struct us_socket_context_t *webSocketContext) {
+
+        /* A WebSocket reads from the start, so resume a request read the application paused; one that
+         * still cannot read is closed rather than left a WebSocket that never reads */
+        Super::resume();
+        if (Super::isPaused()) {
+            Super::close();
+            return;
+        }
 
         /* Extract needed parameters from WebSocketContextData */
         WebSocketContextData<SSL, UserData> *webSocketContextData = (WebSocketContextData<SSL, UserData> *) us_socket_context_ext(SSL, webSocketContext);
@@ -347,6 +421,8 @@ public:
         bool wasCorked = Super::isCorked();
         HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
         bool wasParsing = httpContextData->parsingSocket == this;
+        LoopData *loopData = Super::getLoopData();
+        bool wasWritable = loopData->writableSocket == this;
 
         /* Adopting a socket invalidates it, do not rely on it directly to carry any data */
         WebSocket<SSL, true, UserData> *webSocket = (WebSocket<SSL, true, UserData> *) us_socket_context_adopt_socket(SSL,
@@ -364,6 +440,11 @@ public:
         if (wasParsing) {
             /* We need to tell the Http parser that we changed socket */
             httpContextData->upgradedWebSocket = webSocket;
+        }
+
+        /* A writable handler that upgraded its socket returns the WebSocket to the loop */
+        if (wasWritable) {
+            loopData->writableReplacement = webSocket;
         }
 
         /* Arm maxLifetime timeout */
@@ -390,16 +471,24 @@ public:
     using Super::getRemotePort;
     using Super::getNativeHandle;
 
-    /* Throttle reads and writes */
+    /* Throttle reads; queued output keeps draining */
     HttpResponse *pause() {
+        if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
+            return this;
+        }
         Super::pause();
-        Super::timeout(0);
+        /* Nothing is owed while we do not read; a send deadline keeps running */
+        settleReceiveDeadline(!Super::isPaused());
         return this;
     }
 
     HttpResponse *resume() {
+        if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
+            return this;
+        }
         Super::resume();
-        Super::timeout(HTTP_TIMEOUT_S);
+        /* The rest of the body is owed now, even if the poll refused to resume */
+        settleReceiveDeadline(true);
         return this;
     }
 
@@ -408,7 +497,7 @@ public:
 
     /* Write 100 Continue, can be done any amount of times */
     HttpResponse *writeContinue() {
-        Super::write("HTTP/1.1 100 Continue\r\n\r\n", 25);
+        Super::template write<true>("HTTP/1.1 100 Continue\r\n\r\n", 25);
         return this;
     }
 
@@ -424,9 +513,9 @@ public:
         /* Update status */
         httpResponseData->state |= HttpResponseData<SSL>::HTTP_STATUS_CALLED;
 
-        Super::write("HTTP/1.1 ", 9);
-        Super::write(status.data(), (int) status.length());
-        Super::write("\r\n", 2);
+        Super::template write<true>("HTTP/1.1 ", 9);
+        Super::template write<true>(status.data(), (int) status.length());
+        Super::template write<true>("\r\n", 2);
         return this;
     }
 
@@ -434,10 +523,15 @@ public:
     HttpResponse *writeHeader(std::string_view key, std::string_view value) {
         writeStatus(HTTP_200_OK);
 
-        Super::write(key.data(), (int) key.length());
-        Super::write(": ", 2);
-        Super::write(value.data(), (int) value.length());
-        Super::write("\r\n", 2);
+        /* A response that says it closes the connection does, and uWS writes no second such field */
+        if (isConnectionField(key) && listsClose(value)) {
+            getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+        }
+
+        Super::template write<true>(key.data(), (int) key.length());
+        Super::template write<true>(": ", 2);
+        Super::template write<true>(value.data(), (int) value.length());
+        Super::template write<true>("\r\n", 2);
         return this;
     }
 
@@ -445,10 +539,10 @@ public:
     HttpResponse *writeHeader(std::string_view key, uint64_t value) {
         writeStatus(HTTP_200_OK);
 
-        Super::write(key.data(), (int) key.length());
-        Super::write(": ", 2);
+        Super::template write<true>(key.data(), (int) key.length());
+        Super::template write<true>(": ", 2);
         writeUnsigned64(value);
-        Super::write("\r\n", 2);
+        Super::template write<true>("\r\n", 2);
         return this;
     }
 
@@ -498,13 +592,8 @@ public:
 
         ensureChunkedBodyStarted();
 
-        bool ok = writeChunk(data);
-        if (!ok) {
-            Super::timeout(HTTP_TIMEOUT_S);
-        }
-
         /* If we did not fail the write, accept more */
-        return ok;
+        return writeChunk(data);
     }
 
     /* Get the current byte write offset for this Http response */
@@ -557,29 +646,26 @@ public:
                 return this;
             }
 
-            /* Timeout on uncork failure, since most writes will succeed while corked */
-            auto [written, failed] = static_cast<Super *>(newCorkedSocket)->uncork();
-
-            /* If we are no longer an HTTP socket then early return the new "this".
-             * We don't want to even overwrite timeout as it is set in upgrade already. */
+            /* If we are no longer an HTTP socket then uncork and early return the new "this", whose
+             * timeout upgrade set. */
             /* The pointer check alone is not enough: us_socket_context_adopt_socket() can
              * realloc the poll in place, leaving the upgraded WebSocket at our old address
              * (this == newCorkedSocket). The socket context always changes on upgrade. */
             if (this != newCorkedSocket ||
                 us_socket_context(SSL, (struct us_socket_t *) newCorkedSocket) != preCorkContext) {
+                static_cast<Super *>(newCorkedSocket)->uncork();
                 return static_cast<HttpResponse *>(newCorkedSocket);
             }
+
+            Super::template uncork<true>();
 
             /* The handler may have closed the socket, which destroys its extension */
             if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
                 return this;
             }
 
-            if (failed) {
-                /* For now we only have one single timeout so let's use it */
-                /* This behavior should equal the behavior in HttpContext when uncorking fails */
-                Super::timeout(HTTP_TIMEOUT_S);
-            }
+            /* Output still queued holds back the deadline for the next request */
+            settleReceiveDeadline(!Super::isPaused());
 
             /* If we have no backbuffer and we are connection close and we responded fully then close */
             HttpResponseData<SSL> *httpResponseData = getHttpResponseData();

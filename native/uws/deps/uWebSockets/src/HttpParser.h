@@ -41,6 +41,8 @@ namespace uWS {
 /* We require at least this much post padding */
 static const unsigned int MINIMUM_HTTP_POST_PADDING = 32;
 static void *FULLPTR = (void *)~(uintptr_t)0;
+/* Returned by a handler to stop parsing what remains of the read, without an error */
+static void *STOPPTR = (void *)(~(uintptr_t)0 - 1);
 
 /* STL needs one of these */
 template <typename T>
@@ -623,6 +625,9 @@ private:
             const char *querySeparatorPtr = (const char *) memchr(req->headers->value.data(), '?', req->headers->value.length());
             req->querySeparator = (unsigned int) ((querySeparatorPtr ? querySeparatorPtr : req->headers->value.data() + req->headers->value.length()) - req->headers->value.data());
 
+            /* Publish the body's framing first, so that the request handler knows whether one follows */
+            remainingStreamingBytes = transferEncodingString.data() != nullptr ? STATE_IS_CHUNKED : contentLength;
+
             /* If returned socket is not what we put in we need
              * to break here as we either have upgraded to
              * WebSockets or otherwise closed the socket. */
@@ -699,6 +704,11 @@ private:
     }
 
 public:
+    /* Whether body bytes of the current request are still to arrive */
+    bool hasBodyToReceive() {
+        return remainingStreamingBytes != 0;
+    }
+
     std::pair<unsigned int, void *> consumePostPadded(char *data, unsigned int length, void *user, void *reserved, MoveOnlyFunction<void *(void *, HttpRequest *)> &&requestHandler, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &&dataHandler) {
 
         /* This resets BloomFilter by construction, but later we also reset it again.

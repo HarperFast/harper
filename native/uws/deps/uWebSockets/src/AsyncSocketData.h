@@ -74,7 +74,14 @@ struct AsyncSocketData {
     /* This will do for now */
     BackPressure buffer;
 
-    int pausedEvents = 0;
+    /* HTTP keeps two deadlines in the one socket timer, as ticks of its context's timestamp: one runs
+     * while the peer owes request bytes we read, the other while output the kernel refuses waits */
+    static const unsigned char NO_DEADLINE = 255;
+    unsigned char receiveDeadline = NO_DEADLINE;
+    unsigned char sendDeadline = NO_DEADLINE;
+
+    /* A send failed in a way every later one would */
+    bool sendFailed = false;
 
 #ifdef UWS_REMOTE_ADDRESS_USERSPACE
     /* Cache for remote address, populated on socket open */

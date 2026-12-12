@@ -455,6 +455,16 @@ int bsd_send(LIBUS_SOCKET_DESCRIPTOR fd, const char *buf, int length, int msg_mo
 #endif
 }
 
+/* Whether the send that just failed would fail again, rather than wait for room or a retry */
+int bsd_send_failed_for_good() {
+#ifdef _WIN32
+    int error = WSAGetLastError();
+    return error != WSAEWOULDBLOCK && error != WSAEINTR;
+#else
+    return errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR;
+#endif
+}
+
 int bsd_would_block() {
 #ifdef _WIN32
     return WSAGetLastError() == WSAEWOULDBLOCK;

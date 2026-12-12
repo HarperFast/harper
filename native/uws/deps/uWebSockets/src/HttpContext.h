@@ -70,11 +70,11 @@ private:
     HttpContext<SSL> *init() {
         /* Handle socket connections */
         us_socket_context_on_open(SSL, getSocketContext(), [](us_socket_t *s, int /*is_client*/, char *ip, int ip_length) {
-            /* Any connected socket should timeout until it has a request */
-            us_socket_timeout(SSL, s, HTTP_IDLE_TIMEOUT_S);
-
             /* Init socket ext */
             new (us_socket_ext(SSL, s)) HttpResponseData<SSL>;
+
+            /* Any connected socket should timeout until it has a request */
+            ((AsyncSocket<SSL> *) s)->setReceiveDeadline(true);
 
 #ifdef UWS_REMOTE_ADDRESS_USERSPACE
             /* Copy remote address into per-socket cache for later retrieval */
@@ -113,6 +113,11 @@ private:
             /* Signal broken HTTP request only if we have a pending request */
             if (httpResponseData->onAborted) {
                 httpResponseData->onAborted();
+            } else if (httpResponseData->inStream && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+                /* A body still arriving after its response completed ends with the connection: its data
+                 * handler hears so once, as onAborted tells a pending response */
+                MoveOnlyFunction<void(std::string_view, uint64_t)> inStream = std::move(httpResponseData->inStream);
+                inStream({}, HttpResponseData<SSL>::BODY_ABORTED);
             }
 
             /* Destruct socket ext */
@@ -139,6 +144,11 @@ private:
 
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
 
+            /* A connection committed to close reads on only to drop what arrives */
+            if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
+                return s;
+            }
+
             /* Cork this socket */
             ((AsyncSocket<SSL> *) s)->cork();
 
@@ -155,12 +165,14 @@ private:
 
             /* The return value is entirely up to us to interpret. The HttpParser only care for whether the returned value is DIFFERENT or not from passed user */
             auto [err, returnedSocket] = httpResponseData->consumePostPadded(data, (unsigned int) length, s, proxyParser, [httpContextData](void *s, HttpRequest *httpRequest) -> void * {
-                /* For every request we reset the timeout and hang until user makes action */
-                /* Warning: if we are in shutdown state, resetting the timer is a security issue! */
-                us_socket_timeout(SSL, (us_socket_t *) s, 0);
-
                 /* Reset httpResponse */
                 HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, (us_socket_t *) s);
+
+                /* A connection committed to close dispatches no further request */
+                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
+                    return STOPPTR;
+                }
+
                 httpResponseData->offset = 0;
 
                 /* Are we not ready for another request yet? Terminate the connection.
@@ -174,10 +186,26 @@ private:
                 /* Mark pending request and emit it */
                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
 
-                /* Mark this response as connectionClose if ancient or connection: close */
-                if (httpRequest->isAncient() || httpRequest->getHeader("connection").length() == 5) {
+                /* Mark this response as connectionClose if ancient or if a Connection field lists close */
+                bool asksToClose = httpRequest->isAncient();
+                if (!asksToClose && httpRequest->getHeader("connection").data()) {
+                    for (auto [key, value] : *httpRequest) {
+                        if (key == "connection" && HttpResponse<SSL>::listsClose(value)) {
+                            asksToClose = true;
+                            break;
+                        }
+                    }
+                }
+                if (asksToClose) {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
                 }
+
+                /* The headers have arrived, so the peer owes the body next, if there is one */
+                if (!httpResponseData->hasBodyToReceive()) {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_BODY_RECEIVED;
+                }
+                ((HttpResponse<SSL> *) s)->setReceiveDeadline(false);
+                ((HttpResponse<SSL> *) s)->settleReceiveDeadline(true);
 
                 /* Select the router based on SNI (only possible for SSL) */
                 auto *selectedRouter = &httpContextData->router;
@@ -222,31 +250,37 @@ private:
                     std::terminate();
                 }
 
-                /* If we have not responded and we have a data handler, we need to timeout to enfore client sending the data */
-                if (!((HttpResponse<SSL> *) s)->hasResponded() && httpResponseData->inStream) {
-                    us_socket_timeout(SSL, (us_socket_t *) s, HTTP_IDLE_TIMEOUT_S);
-                }
-
                 /* Continue parsing */
                 return s;
 
             }, [httpContextData, httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
+                HttpResponse<SSL> *httpResponse = (HttpResponse<SSL> *) user;
+
+                /* A response that completed committed to close drops the rest of the body unread */
+                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
+                    return STOPPTR;
+                }
+
+                if (maxRemainingBodyLength == 0) {
+                    /* The body is complete: the deadline that ran for it starts again for the next
+                     * request once the response has left */
+                    if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+                        httpResponseData->state |= HttpResponseData<SSL>::HTTP_BODY_RECEIVED;
+                        httpResponse->setReceiveDeadline(false);
+                        httpResponse->settleReceiveDeadline(true);
+                    }
+                } else if (httpResponseData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE) {
+                    /* Bytes read while the deadline runs move it once enough (16kb/sec) have arrived;
+                     * bytes a paused read still delivers do not count */
+                    httpResponseData->received_bytes_per_timeout += (unsigned int) data.length();
+                    if (httpResponseData->received_bytes_per_timeout >= HTTP_RECEIVE_THROUGHPUT_BYTES * HTTP_IDLE_TIMEOUT_S) {
+                        httpResponse->refreshReceiveDeadline();
+                        httpResponseData->received_bytes_per_timeout = 0;
+                    }
+                }
+
                 /* We always get an empty chunk even if there is no data */
                 if (httpResponseData->inStream) {
-
-                    /* Todo: can this handle timeout for non-post as well? */
-                    if (maxRemainingBodyLength == 0) {
-                        /* If we just got the last chunk (or empty chunk), disable timeout */
-                        us_socket_timeout(SSL, (struct us_socket_t *) user, 0);
-                    } else {
-                        /* We still have some more data coming in later, so reset timeout */
-                        /* Only reset timeout if we got enough bytes (16kb/sec) since last time we reset here */
-                        httpResponseData->received_bytes_per_timeout += (unsigned int) data.length();
-                        if (httpResponseData->received_bytes_per_timeout >= HTTP_RECEIVE_THROUGHPUT_BYTES * HTTP_IDLE_TIMEOUT_S) {
-                            us_socket_timeout(SSL, (struct us_socket_t *) user, HTTP_IDLE_TIMEOUT_S);
-                            httpResponseData->received_bytes_per_timeout = 0;
-                        }
-                    }
 
                     /* We might respond in the handler, so do not change timeout after this */
                     httpResponseData->inStream(data, maxRemainingBodyLength);
@@ -272,11 +306,24 @@ private:
                         httpResponseData->inStream = nullptr;
                     }
                 }
+
+                /* A request committed to close is the connection's last: what follows is dropped unread,
+                 * also while its response is still to come */
+                if (maxRemainingBodyLength == 0 && (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_DISCARDING;
+                    httpResponse->resume();
+                    return STOPPTR;
+                }
                 return user;
             });
 
             /* Mark that we are no longer parsing Http */
             httpContextData->parsingSocket = nullptr;
+
+            /* A handler stopped parsing the rest of the read */
+            if (returnedSocket == STOPPTR) {
+                returnedSocket = s;
+            }
 
             /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
             if (returnedSocket == FULLPTR) {
@@ -291,13 +338,10 @@ private:
 
             /* We need to uncork in all cases, except for nullptr (closed socket, or upgraded socket) */
             if (returnedSocket != nullptr) {
-                /* Timeout on uncork failure */
-                auto [written, failed] = ((AsyncSocket<SSL> *) returnedSocket)->uncork();
-                if (failed) {
-                    /* All Http sockets timeout by this, and this behavior match the one in HttpResponse::cork */
-                    /* Warning: both HTTP_IDLE_TIMEOUT_S and HTTP_TIMEOUT_S are 10 seconds and both are used the same */
-                    ((AsyncSocket<SSL> *) s)->timeout(HTTP_IDLE_TIMEOUT_S);
-                }
+                ((AsyncSocket<SSL> *) returnedSocket)->template uncork<true>();
+
+                /* Output still queued holds back the deadline for the next request */
+                ((HttpResponse<SSL> *) s)->settleReceiveDeadline(!((AsyncSocket<SSL> *) s)->isPaused());
 
                 /* We need to check if we should close this socket here now */
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
@@ -352,43 +396,80 @@ private:
             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) asyncSocket->getAsyncSocketData();
 
-            /* Ask the developer to write data and return success (true) or failure (false), OR skip sending anything and return success (true). */
-            if (httpResponseData->onWritable) {
-                /* We are now writable, so hang timeout again, the user does not have to do anything so we should hang until end or tryEnd rearms timeout */
-                us_socket_timeout(SSL, s, 0);
+            /* Queued output leaves first, so that what the response writes next follows it */
+            if (httpResponseData->buffer.length() && !httpResponseData->sendFailed) {
+                asyncSocket->template write<true>(nullptr, 0, true, 0);
+            }
 
-                /* We expect the developer to return whether or not write was successful (true).
-                 * If write was never called, the developer should still return true so that we may drain. */
-                bool success = httpResponseData->callOnWritable(httpResponseData->offset);
+            /* Nothing more can leave, and the poll may go on reporting writable */
+            if (httpResponseData->sendFailed) {
+                return asyncSocket->close();
+            }
 
-                /* The developer indicated that their onWritable failed. */
-                if (!success) {
-                    /* Skip testing if we can drain anything since that might perform an extra syscall */
-                    return s;
-                }
-
-                /* We don't want to fall through since we don't want to mess with timeout.
-                 * It makes little sense to drain any backpressure when the user has registered onWritable. */
+            /* Still blocked: the short send kept polling for writable and moved the deadline only if it
+             * sent something */
+            if (httpResponseData->buffer.length()) {
                 return s;
             }
 
-            /* Drain any socket buffer, this might empty our backpressure and thus finish the request */
-            /*auto [written, failed] = */asyncSocket->write(nullptr, 0, true, 0);
+            /* Nothing is queued, so nothing holds the response back */
+            unsigned char sendDeadline = httpResponseData->sendDeadline;
+            if (sendDeadline != AsyncSocketData<SSL>::NO_DEADLINE) {
+                httpResponseData->sendDeadline = AsyncSocketData<SSL>::NO_DEADLINE;
+                asyncSocket->syncDeadlines();
+            }
+
+            if (httpResponseData->onWritable) {
+                /* The callback may retry a tryEnd the kernel took only part of. A retry that sends
+                 * nothing keeps the deadline this one had, and an upgrade hands over the WebSocket */
+                LoopData *loopData = asyncSocket->getLoopData();
+                struct Dispatch {
+                    LoopData *loopData;
+                    void *socket, *replacement;
+                    unsigned char sendDeadline;
+                    ~Dispatch() {
+                        loopData->writableSocket = socket;
+                        loopData->writableReplacement = replacement;
+                        loopData->writableSendDeadline = sendDeadline;
+                    }
+                } dispatch = {loopData, loopData->writableSocket, loopData->writableReplacement, loopData->writableSendDeadline};
+                loopData->writableSocket = s;
+                loopData->writableReplacement = nullptr;
+                loopData->writableSendDeadline = sendDeadline;
+
+                /* The callback's result says nothing the socket's own state does not */
+                httpResponseData->callOnWritable(httpResponseData->offset);
+
+                if (loopData->writableReplacement) {
+                    return (us_socket_t *) loopData->writableReplacement;
+                }
+                if (us_socket_is_closed(SSL, s)) {
+                    return s;
+                }
+                if (httpResponseData->sendFailed) {
+                    return asyncSocket->close();
+                }
+
+                /* Only this socket's own blocked output keeps it polling for writable: a short write the
+                 * callback made to another socket flags the loop as well */
+                if (!httpResponseData->buffer.length() && httpResponseData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
+                    us_socket_stop_polling_writable(SSL, s);
+                }
+                return s;
+            }
 
             /* Should we close this connection after a response - and is this response really done? */
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
-                    if (asyncSocket->getBufferedAmount() == 0) {
-                        asyncSocket->shutdown();
-                        /* We need to force close after sending FIN since we want to hinder
-                         * clients from keeping to send their huge data */
-                        asyncSocket->close();
-                    }
+                    asyncSocket->shutdown();
+                    /* We need to force close after sending FIN since we want to hinder
+                     * clients from keeping to send their huge data */
+                    return asyncSocket->close();
                 }
             }
 
-            /* Expect another writable event, or another request within the timeout */
-            asyncSocket->timeout(HTTP_IDLE_TIMEOUT_S);
+            /* With the response gone, a reusable connection waits for the next request */
+            ((HttpResponse<SSL> *) s)->settleReceiveDeadline(!asyncSocket->isPaused());
 
             return s;
         });

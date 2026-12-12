@@ -1354,8 +1354,10 @@ napi_value ResOnData(napi_env env, napi_callback_info info) {
 			return;
 		}
 		napi_get_global(env, &global);
-		napi_value argv[2] = {chunk, boolean(env, remaining == 0)};
-		napi_status st = napi_make_callback(env, nullptr, global, fn, 2, argv, &result);
+		// A connection that closes before the body's last chunk calls fn once more, with aborted true.
+		bool aborted = remaining == uWS::HttpResponseData<false>::BODY_ABORTED;
+		napi_value argv[3] = {chunk, boolean(env, remaining == 0), aborted ? boolean(env, true) : nullptr};
+		napi_status st = napi_make_callback(env, nullptr, global, fn, aborted ? 3 : 2, argv, &result);
 		if (st == napi_pending_exception) {
 			napi_value err;
 			napi_get_and_clear_last_exception(env, &err);

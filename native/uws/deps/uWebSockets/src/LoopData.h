@@ -100,6 +100,12 @@ public:
     unsigned int corkOffset = 0;
     void *corkedSocket = nullptr;
 
+    /* The HTTP socket whose writable handler is running, the send deadline it had before, which only
+     * a retry that sends something replaces, and the WebSocket it became if upgraded meanwhile */
+    void *writableSocket = nullptr;
+    void *writableReplacement = nullptr;
+    unsigned char writableSendDeadline = 255;
+
     /* Per message deflate data */
     ZlibContext *zlibContext = nullptr;
     InflationStream *inflationStream = nullptr;

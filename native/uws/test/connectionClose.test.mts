@@ -1,0 +1,142 @@
+import { listen, uws, waitFor } from './helpers.mts';
+import assert from 'node:assert';
+import { connect } from 'node:net';
+import { after, before, describe, it } from 'node:test';
+
+/** Sends `text` and resolves with what arrived, and whether the server closed within `holdMs`. */
+function talk(port: number, text: string, holdMs = 2000): Promise<{ data: string; closedByServer: boolean }> {
+	return new Promise((resolve) => {
+		const socket = connect(port, '127.0.0.1', () => socket.write(text));
+		let data = '';
+		let closedByServer = false;
+		const timer = setTimeout(() => socket.destroy(), holdMs);
+		socket.on('data', (chunk) => (data += chunk));
+		socket.on('end', () => (closedByServer = true));
+		socket.on('error', () => {});
+		socket.on('close', () => {
+			clearTimeout(timer);
+			resolve({ data, closedByServer });
+		});
+	});
+}
+
+const responses = (data: string) => data.match(/HTTP\/1\.1 \d{3} /g)?.length ?? 0;
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('a connection committed to close', () => {
+	const app = uws.App();
+	let port: number;
+	let listenSocket: uws.ListenSocket;
+	let counted = 0;
+	const bodyEnds: string[] = [];
+
+	app.get('/count', (res) => {
+		counted++;
+		res.end('counted');
+	});
+	app.get('/late', (res) => {
+		let gone = false;
+		res.onAborted(() => (gone = true));
+		setTimeout(() => gone || res.end('late'), 50);
+	});
+	app.get('/says-close', (res) => {
+		res.writeStatus('200 OK').writeHeader('Connection', 'close').end('bye');
+	});
+	app.get('/says-close-twice', (res) => {
+		res.writeStatus('200 OK').writeHeader('connection', 'keep-alive, Close').end('bye', true);
+	});
+	app.post('/answer-early', (res) => {
+		res.onData((_chunk, last, aborted) => {
+			if (aborted) {
+				bodyEnds.push('aborted');
+			} else if (last) {
+				bodyEnds.push('last');
+			}
+		});
+		res.end('early');
+	});
+	app.post('/still-pending', (res) => {
+		res.onAborted(() => bodyEnds.push('onAborted'));
+		res.onData((_chunk, _last, aborted) => aborted && bodyEnds.push('aborted'));
+	});
+
+	before(async () => {
+		({ port, socket: listenSocket } = await listen(app));
+	});
+	after(() => uws.us_listen_socket_close(listenSocket));
+
+	it('answers no request pipelined after one that asked to close', async () => {
+		counted = 0;
+		const { data, closedByServer } = await talk(
+			port,
+			'GET /count HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET /count HTTP/1.1\r\nHost: x\r\n\r\n'
+		);
+		assert.strictEqual(counted, 1);
+		assert.strictEqual(responses(data), 1);
+		assert.ok(closedByServer);
+	});
+
+	for (const [where, fields] of [
+		['a list', 'Connection: keep-alive, Close\r\n'],
+		['a second field', 'Connection: keep-alive\r\nConnection: close\r\n'],
+	]) {
+		it(`closes after answering a request whose Connection header lists close in ${where}`, async () => {
+			const { data, closedByServer } = await talk(port, `GET /count HTTP/1.1\r\nHost: x\r\n${fields}\r\n`);
+			assert.strictEqual(responses(data), 1);
+			assert.ok(closedByServer);
+		});
+	}
+
+	it('keeps open a connection whose Connection option only has five letters', async () => {
+		const { data, closedByServer } = await talk(
+			port,
+			'GET /count HTTP/1.1\r\nHost: x\r\nConnection: other\r\n\r\n',
+			500
+		);
+		assert.strictEqual(responses(data), 1);
+		assert.ok(!closedByServer);
+	});
+
+	it('answers a request that asked to close although bytes that are no request follow it', async () => {
+		const { data, closedByServer } = await talk(
+			port,
+			'GET /late HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nnot a request\r\n\r\n'
+		);
+		assert.match(data, /^HTTP\/1\.1 200 [^]*late$/);
+		assert.ok(closedByServer);
+	});
+
+	it('closes after a response that says it closes the connection, writing that field once', async () => {
+		for (const path of ['/says-close', '/says-close-twice']) {
+			const { data, closedByServer } = await talk(port, `GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`);
+			assert.strictEqual(data.match(/^connection:/gim)?.length, 1, data);
+			assert.ok(closedByServer, path);
+		}
+	});
+
+	it('tells onData when the connection closes before the body ends, after an early response', async () => {
+		bodyEnds.length = 0;
+		const socket = connect(port, '127.0.0.1', () =>
+			socket.write('POST /answer-early HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc')
+		);
+		let data = '';
+		socket.on('data', (chunk) => (data += chunk));
+		await waitFor(() => data.endsWith('early'));
+		socket.destroy();
+		await waitFor(() => bodyEnds.length > 0);
+		assert.deepStrictEqual(bodyEnds, ['aborted']);
+	});
+
+	it('leaves the abort of a pending response to onAborted', async () => {
+		bodyEnds.length = 0;
+		const socket = connect(port, '127.0.0.1', () =>
+			socket.write('POST /still-pending HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc')
+		);
+		socket.on('error', () => {});
+		await delay(50);
+		socket.destroy();
+		await waitFor(() => bodyEnds.length > 0);
+		await delay(50);
+		assert.deepStrictEqual(bodyEnds, ['onAborted']);
+	});
+});

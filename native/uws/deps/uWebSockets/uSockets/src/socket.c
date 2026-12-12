@@ -170,7 +170,30 @@ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int hea
     return written < 0 ? 0 : written;
 }
 
+int us_socket_is_reading(int ssl, struct us_socket_t *s) {
+    return (us_poll_events(&s->p) & LIBUS_SOCKET_READABLE) != 0;
+}
+
+void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
+    int events = us_poll_events(&s->p);
+    int wanted = reading ? (events | LIBUS_SOCKET_READABLE) : (events & ~LIBUS_SOCKET_READABLE);
+    if (wanted != events) {
+        us_poll_change(&s->p, s->context->loop, wanted);
+    }
+}
+
+void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s) {
+    int events = us_poll_events(&s->p);
+    if (events & LIBUS_SOCKET_WRITABLE) {
+        us_poll_change(&s->p, s->context->loop, events & LIBUS_SOCKET_READABLE);
+    }
+}
+
 int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more) {
+    return us_socket_write_checked(ssl, s, data, length, msg_more, 0);
+}
+
+int us_socket_write_checked(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more, int *failed_for_good) {
 #ifndef LIBUS_NO_SSL
     if (ssl) {
         return us_internal_ssl_socket_write((struct us_internal_ssl_socket_t *) s, data, length, msg_more);
@@ -183,6 +206,10 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
 
     int written = bsd_send(us_poll_fd(&s->p), data, length, msg_more);
     if (written != length) {
+        /* Read the error before the poll change below can overwrite it */
+        if (failed_for_good && written < 0 && bsd_send_failed_for_good()) {
+            *failed_for_good = 1;
+        }
         s->context->loop->data.last_write_failed = 1;
         us_poll_change(&s->p, s->context->loop, us_poll_events(&s->p) | LIBUS_SOCKET_WRITABLE);
     }
