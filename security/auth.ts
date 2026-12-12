@@ -752,6 +752,9 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	const user: any = (request.user = token
 		? await validateLoginToken(token)
 		: await server.authenticateUser(username, password, request));
+	// a login of another kind ends the provider session this request held, here and in a later update's spread
+	this.storedIdentityPrincipal = undefined;
+	delete request.session.identityPrincipal;
 	request.session.update({ user: user && (user.getId?.() ?? user.username) });
 }
 

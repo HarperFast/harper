@@ -1280,6 +1280,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									if (previous) await beforeDeadline(previous, deadline, packet.protocolVersion);
 									// a client that left while it waited takes nothing over
 									if (disconnected || closing || admission === REFUSED || draining) return;
+									// nor does one whose provider or role changed meanwhile
+									if (principalStale()) return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized);
 									// a durable session has one owner: an older connection for this client on this thread gives
 									// way, to a clean start too, and its last save lands before this one reads or deletes
 									const older = clientSessionsOf(clientId);
@@ -1332,7 +1334,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								const ended = session;
 								session = undefined;
 								connection.session = undefined;
-								ended.disconnect(false);
+								// a session refused at admission was never the client's, so it sends no will
+								ended.disconnect(stale);
 								mqttSettings.sessions.delete(ended);
 								releaseClientSession(ended);
 								if (stale) refuseWithConnack(CONNACK_REFUSALS.notAuthorized);

@@ -431,7 +431,7 @@ export function defineTableUsing<S extends Shape>(
 ): TableHandle<S> {
 	const typeDef = compileTypeDef(name, shape, options);
 	// a bad rule fails before the declaration changes the table
-	if (options.rowAccess) compileRowAccess(options.rowAccess, typeDef.attributes);
+	if (options.rowAccess != null) compileRowAccess(options.rowAccess, typeDef.attributes);
 	const tableClass = tableFactory(typeDef);
 	typeDef.tableClass = tableClass;
 	(tableClass as any).setRowAccess?.(options.rowAccess ?? null);

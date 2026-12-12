@@ -655,6 +655,22 @@ describe('identity providers (#5166)', function () {
 				await databases.system.hdb_session.delete(sessionId);
 			});
 
+			it('ends the provider session a password login replaces', async () => {
+				let sessionId;
+				await authentication(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' }),
+					async (authenticated) => {
+						await authenticated.login('admin', 'password');
+						await authenticated.session.update({ ...authenticated.session });
+						sessionId = authenticated.session.id;
+						return { status: 200, headers: new Headers() };
+					}
+				);
+				const stored = await databases.system.hdb_session.get(sessionId);
+				assert.strictEqual(stored.identityPrincipal, undefined);
+				await databases.system.hdb_session.delete(sessionId);
+			});
+
 			it('sends no session cookie when the session cannot be stored', async () => {
 				const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 				let failure;

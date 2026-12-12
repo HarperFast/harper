@@ -655,7 +655,7 @@ describe('@rowAccess (#5166)', () => {
 			const upstream = { s9: { id: 's9', ownerId: 'alice', notes: 'alice upstream' } };
 			Upstream.sourcedFrom({
 				get: (id, context) => {
-					if (id === 's13' && context) context.expiresAt = Date.now() + 20;
+					if ((id === 's13' || id === 's20') && context) context.expiresAt = Date.now() + 20;
 					return upstream[id];
 				},
 				put: (id, record) => {
@@ -741,6 +741,21 @@ describe('@rowAccess (#5166)', () => {
 			]);
 			assert.deepStrictEqual({ ...sent.s18 }, { id: 's18', ownerId: 'bob', notes: 'patched' });
 			assert.strictEqual((await Upstream.get('s14'))?.notes, 'bob edit');
+			// a patch onto an expired row merges onto the row the source holds, never the expired one
+			upstream.s20 = { id: 's20', ownerId: 'alice', notes: 'alice' };
+			await Upstream.get('s20');
+			await waitFor(() => Upstream.primaryStore.getEntry('s20')?.expiresAt < Date.now(), {
+				message: 's20 never expired',
+			});
+			upstream.s20 = { id: 's20', ownerId: 'bob', notes: 'now bob' };
+			Upstream.loadAsInstance = false;
+			try {
+				await Upstream.patch('s20', { notes: 'patched' }, { user: bob });
+			} finally {
+				Upstream.loadAsInstance = loadAsInstance;
+			}
+			assert.deepStrictEqual({ ...sent.s20 }, { id: 's20', ownerId: 'bob', notes: 'patched' });
+			assert.strictEqual((await Upstream.get('s20'))?.ownerId, 'bob');
 		});
 
 		it('reports a cached row outside the scope as not cached to a cache-only read', async () => {
