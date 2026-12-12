@@ -77,7 +77,10 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	hasUnreturnedEntry?(): boolean;
 	/** On a `peekAhead` range: the key of the first entry of the named log this range has not returned, as of now. */
 	nextKeyOf?(logName: string): number | undefined;
-	/** On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, as of now. */
+	/**
+	 * On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, as of now,
+	 * or `-Infinity` when a log's unread entries cannot be read.
+	 */
 	lowestUnreturnedKey?(): number | undefined;
 	/** On a range over every log with `includeLogName: 'range'`: the log of the entry it returned last. */
 	lastReturned?: { logName: string | undefined };
@@ -661,11 +664,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 							}
 						}
 						if (earliestIndex >= 0) {
-							const includeLogName = options.includeLogName;
-							if (includeLogName) {
-								if (includeLogName === 'range') lastReturned.logName = logNames[earliestIndex];
-								else (earliest as NamedTransactionEntry).logName = logNames[earliestIndex];
-							}
 							if (trackLastEntry) {
 								// before the refill, which is where a break surfaces and needs this entry's version
 								iterators[earliestIndex].lastVersion = earliest.timestamp;
@@ -677,6 +675,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 							}
 							nextEntries[earliestIndex] = read(iterators[earliestIndex], logs[earliestIndex]);
 							midTransaction = !earliest.endTxn;
+							// once nothing before the return can throw
+							const includeLogName = options.includeLogName;
+							if (includeLogName) {
+								if (includeLogName === 'range') lastReturned.logName = logNames[earliestIndex];
+								else (earliest as NamedTransactionEntry).logName = logNames[earliestIndex];
+							}
 							return {
 								value: onlyKeys ? earliest.timestamp : earliest,
 								done: false,
@@ -744,8 +748,17 @@ export class RocksTransactionLogStore extends EventEmitter {
 					syncLogs();
 					let lowest: number | undefined;
 					for (let i = 0; i < iterators.length; i++) {
-						const result = safePeek(iterators[i], logs[i]);
-						if (!result.done && !(lowest <= result.value.timestamp)) lowest = result.value.timestamp;
+						if (failedIterators.has(iterators[i])) continue;
+						// every unread entry, not the first: a log is in append order, so a lower key can follow it
+						const unread = logs[i].query({ startPosition: (iterators[i].source as any).position } as any);
+						try {
+							for (const entry of unread) if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
+						} catch (error) {
+							harperLogger.warn('Could not read the unread entries of a transaction log', error, { log: logNames[i] });
+							return -Infinity;
+						} finally {
+							(unread as any).close?.();
+						}
 					}
 					return lowest;
 				},
