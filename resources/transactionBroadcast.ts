@@ -593,7 +593,8 @@ function failInterruptedHandoffs(
 	owed: Map<Subscription, { key: number; logName: string }>,
 	key: number,
 	logName: string | undefined,
-	tableId: number | undefined
+	tableId: number | undefined,
+	recordId: Id
 ): void {
 	// the debts left, summarized again: one transaction for all of them restores the check by key and log
 	let owedKey: number | undefined;
@@ -602,7 +603,8 @@ function failInterruptedHandoffs(
 		if (
 			!(owing.key === key && (logName === undefined || owing.logName === logName)) &&
 			subscription.subscriptions?.tables?.tableId === tableId &&
-			(subscription.ungated || subscription.startTime < key)
+			(subscription.ungated || subscription.startTime < key) &&
+			routesTo(subscription, recordId)
 		) {
 			owed.delete(subscription);
 			failWholeTransactions(subscription, interruptedHandoff());
@@ -1180,7 +1182,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 						owed !== undefined &&
 						(timestamp !== subscriptions.owedKey || (logName !== undefined && logName !== subscriptions.owedLogName))
 					) {
-						failInterruptedHandoffs(subscriptions, owed, timestamp, logName, auditRecord.tableId);
+						failInterruptedHandoffs(subscriptions, owed, timestamp, logName, auditRecord.tableId, auditRecord.recordId);
 						optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
 						watching = trackProgress || optedIn;
 					}

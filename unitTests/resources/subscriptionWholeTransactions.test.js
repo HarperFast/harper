@@ -713,6 +713,56 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it('keeps a split handoff when a transaction it would not be sent arrives before the rest', async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-unrouted-peer', T.auditStore);
+			const startTime = Date.now() - 1;
+			const late = stageHeldTransaction(async (context) => {
+				for (let i = 0; i < 8; i++) await T.put(`p/${i}`, { name: 'late' }, context);
+			});
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			let restore;
+			try {
+				await late.isStaged;
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				late.release();
+				await late.committed;
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const { events } = await subscribe(T, { id: 'p/', startTime });
+				assert.deepEqual(shape(events), ['p/0', 'p/1', 'p/2', 'p/3']);
+				const between = startTime + 0.5;
+				restore = injectEntry(registry.auditStore.subscriptionLogRange, {
+					tableId: T.tableId,
+					type: 'put',
+					recordId: 'q/between',
+					version: between,
+					txnLogKey: between,
+					endTxn: true,
+					logName: 'another',
+				});
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('p/later', { name: 'later' });
+				await waitFor(() => events.some((event) => event.id === 'p/later') && events.at(-1).type === 'end_txn');
+				assert.deepEqual(shape(events), [
+					...['p/0', 'p/1', 'p/2', 'p/3', 'p/4', 'p/5', 'p/6', 'p/7'],
+					'end_txn',
+					'replayed',
+					'p/later',
+					'end_txn',
+				]);
+			} finally {
+				restore?.();
+				registry.passYielded = registry.notifyScheduled = false;
+				late.release();
+				await late.committed.catch(() => {});
+			}
+		});
+
 		it('refuses a transaction a log removed while the replay was inside it', async () => {
 			const T = freshTable();
 			const startTime = Date.now() - 1;
