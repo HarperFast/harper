@@ -52,13 +52,18 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		if (this.resolveNext) {
 			this.resolveNext({ value: message, done: false });
 			this.resolveNext = null;
-		} else if (this.hasDataListeners) {
-			this.emit('data', message);
-		} else {
-			if (!this.queue) this.queue = [];
-			if (this.queue.push(message) === 1) this.consumer?.wake();
+		} else if (!this.hasDataListeners) {
+			this.enqueue(message);
+		} else if (!this.emit('data', message)) {
+			// no listener took it: the last one went, as from a removal hook, before the flag could follow
+			this.hasDataListeners = false;
+			this.enqueue(message);
 		}
 		return true;
+	}
+	protected enqueue(message: Event) {
+		if (!this.queue) this.queue = [];
+		if (this.queue.push(message) === 1) this.consumer?.wake();
 	}
 	/**
 	 * Permanently close the queue. A final message is delivered before iteration ends when supplied. The queue
@@ -137,7 +142,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		});
 	}
 	on(eventName: string | symbol, listener: ((data: Event) => void) | any) {
-		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog) return super.on(eventName, listener);
+		if (eventName !== 'data' || this.drainingBacklog) return super.on(eventName, listener);
 		return this.registerTakingBacklog(() => super.on(eventName, listener));
 	}
 	// the base `addListener` is the base `on`, and the base `prependListener` takes no backlog
@@ -145,28 +150,26 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		return this.on(eventName, listener);
 	}
 	prependListener(eventName: string | symbol, listener: ((data: Event) => void) | any) {
-		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog)
-			return super.prependListener(eventName, listener);
+		if (eventName !== 'data' || this.drainingBacklog) return super.prependListener(eventName, listener);
 		return this.registerTakingBacklog(() => super.prependListener(eventName, listener));
 	}
-	// flagged as draining while the base runs its newListener hooks, so a data listener one adds joins this drain
+	// Flagged as draining while the base runs its newListener hooks, so a data listener a hook adds joins this
+	// drain, and one a hook removes cannot leave the flag behind the listeners there are.
 	private registerTakingBacklog(register: () => void) {
 		this.drainingBacklog = true;
 		try {
 			register();
 		} catch (error) {
 			this.drainingBacklog = false;
-			this.refreshDataListeners();
+			try {
+				this.takeBacklog();
+			} catch {
+				// the hook's failure is the one the caller gets
+			}
 			throw error;
 		}
 		this.drainingBacklog = false;
 		return this.takeBacklog();
-	}
-	/** Whether `send()` emits or queues, from the listeners there are now; a listener left takes what was queued. */
-	private refreshDataListeners() {
-		if (this.listenerCount('data') === 0) this.hasDataListeners = false;
-		else if (this.queue?.length > 0) this.takeBacklog();
-		else this.hasDataListeners = true;
 	}
 	/**
 	 * Delivers the backlog to the `data` listener just installed. Flagged after it, so a message sent meanwhile
@@ -201,19 +204,12 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	// torn down on disconnect). Without this it stayed stuck on `true` for the life
 	// of the queue once any 'data' listener had ever attached.
 	removeListener(eventName: string | symbol, listener: (...args: any[]) => void) {
-		// a backlog drain publishes it when it finishes, so nothing sent meanwhile overtakes the backlog
-		if (eventName !== 'data' || this.drainingBacklog) return super.removeListener(eventName, listener);
-		return this.removeQueueing(() => super.removeListener(eventName, listener));
-	}
-	// queued while the base runs its removeListener hooks, which can send before the flag could follow, or throw
-	private removeQueueing(remove: () => void) {
-		this.hasDataListeners = false;
 		try {
-			remove();
+			return super.removeListener(eventName, listener);
 		} finally {
-			this.refreshDataListeners();
+			// a backlog drain publishes it when it finishes, so nothing sent meanwhile overtakes the backlog
+			if (eventName === 'data' && !this.drainingBacklog) this.hasDataListeners = this.listenerCount('data') > 0;
 		}
-		return this;
 	}
 	// `EventEmitter.off` is a direct alias of the *base* `removeListener`, so it
 	// would bypass the override above (and SSE teardown unsubscribes via `off`).
@@ -223,8 +219,12 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	}
 	// passed on as given: the base removes every event's listeners only when called with no argument
 	removeAllListeners(...args: [eventName?: string | symbol]) {
-		if ((args.length > 0 && args[0] !== 'data') || this.drainingBacklog) return super.removeAllListeners(...args);
-		return this.removeQueueing(() => super.removeAllListeners(...args));
+		try {
+			return super.removeAllListeners(...args);
+		} finally {
+			if ((args.length === 0 || args[0] === 'data') && !this.drainingBacklog)
+				this.hasDataListeners = this.listenerCount('data') > 0;
+		}
 	}
 }
 
@@ -294,17 +294,18 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	}
 	deliver(message: Event, byteLength: number) {
 		this.#pendingSize = byteLength;
-		return this.send(message);
-	}
-	send(message: Event) {
-		const size = this.#pendingSize;
-		this.#pendingSize = 0;
-		if (!this.closed && !this.resolveNext && !this.hasDataListeners) {
-			// recorded before the push, which can wake a consumer that reads it at once
-			(this.#sizes ??= []).push(size);
-			this.queuedBytes += size;
+		try {
+			return this.send(message);
+		} finally {
+			this.#pendingSize = 0;
 		}
-		return super.send(message);
+	}
+	protected enqueue(message: Event) {
+		const size = this.#pendingSize;
+		// recorded before the push, which can wake a consumer that reads it at once
+		(this.#sizes ??= []).push(size);
+		this.queuedBytes += size;
+		super.enqueue(message);
 	}
 	getNextMessage() {
 		const sizes = this.#sizes;
