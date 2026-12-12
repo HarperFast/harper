@@ -75,11 +75,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		if (this.queue) this.queue.length = 0;
 		this.closedWith = finalMessage;
 		try {
-			if (finalMessage !== undefined) {
-				// a listener closing during a backlog drain: the backlog it would queue behind is gone, and 'close' follows it
-				if (this.drainingBacklog && this.listenerCount('data') > 0) this.emit('data', finalMessage);
-				else this.send(finalMessage);
-			}
+			if (finalMessage !== undefined) this.send(finalMessage);
 		} finally {
 			// a listener handling the final message may already have closed the queue
 			if (!this.closed) this.endIteration(true);

@@ -423,7 +423,7 @@ describe('BoundedEventQueue', () => {
 		assert.ok(queue.canAccept(5));
 	});
 
-	it('hands a data listener closing the queue as it takes the backlog its final message before close', () => {
+	it('hands a data listener closing the queue as it takes the backlog its final message', () => {
 		const queue = new BoundedEventQueue(10, 100);
 		queue.deliver({ n: 1 }, 1);
 		queue.deliver({ n: 2 }, 1);
@@ -433,6 +433,7 @@ describe('BoundedEventQueue', () => {
 			seen.push(message.n);
 			if (message.n === 1) queue.close({ n: 'final' });
 		});
-		assert.deepStrictEqual(seen, [1, 'final', 'close']);
+		// after close: the drain that delivers it is the one the listener closed from
+		assert.deepStrictEqual(seen, [1, 'close', 'final']);
 	});
 });
