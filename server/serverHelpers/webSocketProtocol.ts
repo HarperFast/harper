@@ -44,7 +44,7 @@ function isOptionalWhitespace(code: number): boolean {
 	return code === 32 || code === 9;
 }
 
-/** A token any handler on the port registered wins, else the first offered one, so the answer is always one token. */
+/** The first offered token any handler on the port registered, else the first offered token. */
 export function selectProtocol(offered: Iterable<string>, registered: ReadonlySet<string>): string | undefined {
 	let first: string | undefined;
 	for (const token of offered) {

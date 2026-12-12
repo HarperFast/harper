@@ -440,7 +440,7 @@ describe('BoundedEventQueue', () => {
 });
 
 describe('The default Resource connect()', () => {
-	// with `subscribe: false`, connect() returns without subscribing
+	// so connect() needs nothing to subscribe to
 	const target = { subscribe: false };
 
 	it('drops what the client sends, which it never reads, for either argument order', () => {

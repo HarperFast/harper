@@ -189,7 +189,7 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 	it('refuses a registration that is not a valid protocol token', () => {
 		assert.throws(() => server.ws(() => {}, { port: nextPort++, subProtocol: 'two words' }), TypeError);
 		assert.throws(() => server.ws(() => {}, { port: nextPort++, subProtocol: ['ok', ''] }), TypeError);
-		// as YAML gives them: a number names no token, and an empty value names none
+		// values YAML can give
 		assert.throws(() => server.ws(() => {}, { port: nextPort++, subProtocol: 2 }), /2 is not a valid protocol token/);
 		assert.doesNotThrow(() => server.ws(() => {}, { port: nextPort++, subProtocol: null }));
 	});
