@@ -8,7 +8,7 @@ const { table } = require('#src/resources/databases');
 const { transaction, contextStorage } = require('#src/resources/transaction');
 const { raiseAuditFloor, getDatabaseGeneration } = require('#src/resources/auditStore');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
-const { addSubscription, fenceWholeTransactions } = require('#src/resources/transactionBroadcast');
+const { addSubscription, fenceWholeTransactions, routeByIdPattern } = require('#src/resources/transactionBroadcast');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { ClientError, ResumeHistoryUnavailableError } = require('#src/utility/errors/hdbError');
@@ -223,11 +223,11 @@ describe('wholeTransactions subscriptions', () => {
 			assert.ok(!shape(events).includes('replayed'));
 		});
 
-		for (const [scope, request] of [
-			['a prefix, children only', { id: 'p/', onlyChildren: true }],
-			['a prefix', { id: 'p/' }],
-			['an exact key, children only', { id: 'p/a', onlyChildren: true }],
-			['a composite key, children only', { id: ['p', 'a'], onlyChildren: true }],
+		for (const [scope, request, expected] of [
+			['a prefix, children only', { id: 'p/', onlyChildren: true }, ['p/a', 'p/z', ['p', 'a']]],
+			['a prefix', { id: 'p/' }, ['p/a', 'p/a/b', 'p/a/b/c', 'p/z', ['p', 'a'], ['p', 'a', 'b']]],
+			['an exact key, children only', { id: 'p/a', onlyChildren: true }, ['p/a', ['p', 'a']]],
+			['a composite key, children only', { id: ['p', 'a'], onlyChildren: true }, ['p/a', ['p', 'a']]],
 		])
 			it(`replays to ${scope} what live delivery sends it`, async () => {
 				const T = freshTable();
@@ -240,8 +240,15 @@ describe('wholeTransactions subscriptions', () => {
 				const fence = events.findIndex((event) => event.type === 'replayed');
 				const delivered = (part) =>
 					part.filter((event) => event.type === 'put').map((event) => JSON.stringify(event.id));
-				assert.ok(delivered(events.slice(fence + 1)).length > 0);
-				assert.deepEqual(delivered(events.slice(0, fence)), delivered(events.slice(fence + 1)));
+				assert.ok(fence > 0, 'no replayed');
+				assert.deepEqual(
+					delivered(events.slice(0, fence)),
+					expected.map((id) => JSON.stringify(id))
+				);
+				assert.deepEqual(
+					delivered(events.slice(fence + 1)),
+					expected.map((id) => JSON.stringify(id))
+				);
 			});
 
 		it('completes a transaction the replay bound split before replayed: prefix, suffix, end_txn, replayed', async () => {
@@ -545,6 +552,15 @@ describe('wholeTransactions subscriptions', () => {
 				}
 			});
 
+		it('stays on the key walk its replay scopes by, rather than move to a pattern bucket', () => {
+			const T = freshTable();
+			const subscription = addSubscription(T, 'site/', () => {}, 0, { wholeTransactions: true });
+			opened.push(subscription);
+			subscription.includeDescendants = true;
+			assert.equal(routeByIdPattern(subscription, 'site/+/temp'), false);
+			assert.equal(subscription.subscriptions.key, 'site/');
+		});
+
 		it('holds no subscription once a pass that tracked no transaction drains, after a listener opts the first one in', async () => {
 			const T = freshTable();
 			let optedIn;
@@ -713,55 +729,58 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
-		it('keeps a split handoff when a transaction it would not be sent arrives before the rest', async () => {
-			const T = freshTable();
-			const peerId = getIdOfRemoteNode('whole-transactions-unrouted-peer', T.auditStore);
-			const startTime = Date.now() - 1;
-			const late = stageHeldTransaction(async (context) => {
-				for (let i = 0; i < 8; i++) await T.put(`p/${i}`, { name: 'late' }, context);
-			});
-			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
-			opened.push(opening);
-			const registry = opening.subscriptions.tables.envs;
-			let restore;
-			try {
-				await late.isStaged;
-				registry.passYielded = registry.notifyScheduled = true;
-				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
-				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
-				while (!broadcast.next().done);
-				late.release();
-				await late.committed;
-				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
-				const { events } = await subscribe(T, { id: 'p/', startTime });
-				assert.deepEqual(shape(events), ['p/0', 'p/1', 'p/2', 'p/3']);
-				const between = startTime + 0.5;
-				restore = injectEntry(registry.auditStore.subscriptionLogRange, {
-					tableId: T.tableId,
-					type: 'put',
-					recordId: 'q/between',
-					version: between,
-					txnLogKey: between,
-					endTxn: true,
-					logName: 'another',
+		for (const [what, between] of [
+			['a transaction it would not be sent', { type: 'put', recordId: 'q/between' }],
+			['an eviction, which live delivery skips,', { type: 'evict', recordId: 'p/between' }],
+		])
+			it(`keeps a split handoff when ${what} arrives before the rest`, async () => {
+				const T = freshTable();
+				const peerId = getIdOfRemoteNode('whole-transactions-unrouted-peer', T.auditStore);
+				const startTime = Date.now() - 1;
+				const late = stageHeldTransaction(async (context) => {
+					for (let i = 0; i < 8; i++) await T.put(`p/${i}`, { name: 'late' }, context);
 				});
-				registry.passYielded = registry.notifyScheduled = false;
-				await T.put('p/later', { name: 'later' });
-				await waitFor(() => events.some((event) => event.id === 'p/later') && events.at(-1).type === 'end_txn');
-				assert.deepEqual(shape(events), [
-					...['p/0', 'p/1', 'p/2', 'p/3', 'p/4', 'p/5', 'p/6', 'p/7'],
-					'end_txn',
-					'replayed',
-					'p/later',
-					'end_txn',
-				]);
-			} finally {
-				restore?.();
-				registry.passYielded = registry.notifyScheduled = false;
-				late.release();
-				await late.committed.catch(() => {});
-			}
-		});
+				const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+				opened.push(opening);
+				const registry = opening.subscriptions.tables.envs;
+				let restore;
+				try {
+					await late.isStaged;
+					registry.passYielded = registry.notifyScheduled = true;
+					await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+					const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+					while (!broadcast.next().done);
+					late.release();
+					await late.committed;
+					for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+					const { events } = await subscribe(T, { id: 'p/', startTime });
+					assert.deepEqual(shape(events), ['p/0', 'p/1', 'p/2', 'p/3']);
+					const key = startTime + 0.5;
+					restore = injectEntry(registry.auditStore.subscriptionLogRange, {
+						tableId: T.tableId,
+						...between,
+						version: key,
+						txnLogKey: key,
+						endTxn: true,
+						logName: 'another',
+					});
+					registry.passYielded = registry.notifyScheduled = false;
+					await T.put('p/later', { name: 'later' });
+					await waitFor(() => events.some((event) => event.id === 'p/later') && events.at(-1).type === 'end_txn');
+					assert.deepEqual(shape(events), [
+						...['p/0', 'p/1', 'p/2', 'p/3', 'p/4', 'p/5', 'p/6', 'p/7'],
+						'end_txn',
+						'replayed',
+						'p/later',
+						'end_txn',
+					]);
+				} finally {
+					restore?.();
+					registry.passYielded = registry.notifyScheduled = false;
+					late.release();
+					await late.committed.catch(() => {});
+				}
+			});
 
 		it('refuses a transaction a log removed while the replay was inside it', async () => {
 			const T = freshTable();
