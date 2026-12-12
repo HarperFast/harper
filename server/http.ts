@@ -2012,11 +2012,12 @@ type OnWebSocketOptions = {
 };
 const websocketListeners = [],
 	websocketChains = {};
-// one set per port, shared by the Node server and the uWS serve configs of the port and its UDS mirror
-const webSocketProtocolsByPort = new Map<number, Set<string>>();
-function webSocketProtocols(port: number): Set<string> {
-	let protocols = webSocketProtocolsByPort.get(port);
-	if (!protocols) webSocketProtocolsByPort.set(port, (protocols = new Set()));
+// one set per port, shared by the Node server and the uWS serve configs of the port and its UDS mirror; keyed
+// as the servers are, so 9926 and '9926' are one port
+const webSocketProtocolsByPort = new Map<string, Set<string>>();
+function webSocketProtocols(port: number | string): Set<string> {
+	let protocols = webSocketProtocolsByPort.get(String(port));
+	if (!protocols) webSocketProtocolsByPort.set(String(port), (protocols = new Set()));
 	return protocols;
 }
 export function hasOpenWebSockets(): boolean {

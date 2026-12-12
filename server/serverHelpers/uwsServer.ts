@@ -563,9 +563,15 @@ function registerWsBehavior(
 				else if (Array.isArray(existing)) existing.push(v);
 				else headers[k] = [existing, v];
 			});
+			const offered = offeredProtocols(headers['sec-websocket-protocol']);
+			if (offered === undefined) {
+				// as the Node transport refuses it
+				res.writeStatus('400 Bad Request').end('Invalid Sec-WebSocket-Protocol header');
+				return;
+			}
 			const ip = readPeerAddress(res);
-			// uWS echoes whatever it is given, and a client fails a handshake that answers its whole offer
-			const answeredProtocol = selectProtocol(offeredProtocols(headers['sec-websocket-protocol']), protocols) ?? '';
+			// uWS answers what it is given up to its first comma, so the selection is made here
+			const answeredProtocol = selectProtocol(offered, protocols) ?? '';
 			const upgradeData: UwsUpgrade = {
 				url,
 				headers,
@@ -606,12 +612,15 @@ const UWS_SEND_DROPPED = 2;
  */
 class UwsSocketShim extends EventEmitter {
 	remoteAddress = '';
+	/** As a `net.Socket`'s: a sender checks it, and a closed socket never drains. */
+	closed = false;
 	#raw: any;
 	constructor(raw: any) {
 		super();
 		this.#raw = raw;
 	}
 	get writableNeedDrain(): boolean {
+		if (this.closed) return false;
 		try {
 			return this.#raw.getBufferedAmount() > 0;
 		} catch {
@@ -672,6 +681,7 @@ export class UwsWebSocket extends EventEmitter {
 	close(code?: number, reason?: string): void {
 		if (!this.#open) return;
 		this.#open = false;
+		this._socket.closed = true;
 		try {
 			if (code != null) this.#raw.end(code, reason);
 			else this.#raw.end();
@@ -682,6 +692,7 @@ export class UwsWebSocket extends EventEmitter {
 	terminate(): void {
 		if (!this.#open) return;
 		this.#open = false;
+		this._socket.closed = true;
 		try {
 			this.#raw.close();
 		} catch {
@@ -707,6 +718,7 @@ export class UwsWebSocket extends EventEmitter {
 	}
 	_closed(code: number, message: ArrayBuffer): void {
 		this.#open = false;
+		this._socket.closed = true;
 		if (this.#closeEmitted) return;
 		this.#closeEmitted = true;
 		this.emit('close', code, message ? Buffer.from(new Uint8Array(message)) : Buffer.alloc(0));

@@ -151,6 +151,11 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   Closes an MQTT session makes (`closeSocket`: a refused CONNECT, a takeover, a DISCONNECT) and the
   shutdown close in `server/http.ts` stay bare, so a peer that ignores those is read until `ws`'s
   own close timeout.
+- After admission REST's `BoundedEventQueue` bounds what the resource leaves unread and closes with
+  1009 past it. A message handed to a waiting reader or `data` listener is never counted, and a lone
+  message is held whatever its size (the transport's `maxPayload` bounds it), so a busy resource
+  still gets a large one. The queue closes before `refuse()`, whose uWS close runs the socket's close
+  listeners synchronously, and a throw from a resource's close listener is caught so the refusal runs.
 - A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
   a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
   (`parseFailed`).

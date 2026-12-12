@@ -12,6 +12,7 @@ require('#src/server/threads/threadServer');
 const { uwsServeConfigs } = require('#src/server/http');
 const { SERVERS, portServer } = require('#src/server/serverRegistry');
 const { handleApplication: handleMqtt } = require('#src/server/mqtt');
+const { waitFor } = require('../waitFor.js');
 
 // server/http.ts keeps the server it made for each port for the life of the process, so these ports must not be ones
 // another unit test file registers (serverGlobalCallerImpact.test.js starts at 19670, mqttDrainStopsAccepting at 19870).
@@ -53,12 +54,19 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 	});
 	after(() => {
 		for (const httpServer of listening) httpServer.close();
-		for (const key of Object.keys(SERVERS)) delete SERVERS[key];
-		Object.assign(SERVERS, savedServers);
-		for (const key of Object.keys(uwsServeConfigs)) delete uwsServeConfigs[key];
-		Object.assign(uwsServeConfigs, savedUwsConfigs);
-		portServer.clear();
-		for (const [key, value] of savedPortServer) portServer.set(key, value);
+		// before() may not have run
+		if (savedServers) {
+			for (const key of Object.keys(SERVERS)) delete SERVERS[key];
+			Object.assign(SERVERS, savedServers);
+		}
+		if (savedUwsConfigs) {
+			for (const key of Object.keys(uwsServeConfigs)) delete uwsServeConfigs[key];
+			Object.assign(uwsServeConfigs, savedUwsConfigs);
+		}
+		if (savedPortServer) {
+			portServer.clear();
+			for (const [key, value] of savedPortServer) portServer.set(key, value);
+		}
 	});
 
 	/** Registers listeners on a fresh port and connects one client offering `offer`; the first listener handles it. */
@@ -78,12 +86,7 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 			}),
 			'the handshake'
 		);
-		await withDeadline(
-			(async () => {
-				while (seen.length === 0) await new Promise((resolve) => setImmediate(resolve));
-			})(),
-			'the server.ws listeners'
-		);
+		await waitFor(() => seen.length > 0, 5000);
 		return { client, seen };
 	}
 
@@ -138,20 +141,31 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 		};
 
 		assert.strictEqual((await open(['other', 'mqtt'])).protocol, 'mqtt');
-		await withDeadline(
-			(async () => {
-				while (taken.length < 1) await new Promise((resolve) => setImmediate(resolve));
-			})(),
-			'the MQTT listener'
-		);
+		await waitFor(() => taken.length >= 1, 5000);
 		assert.strictEqual((await open(['other'])).protocol, 'other');
-		await withDeadline(
-			(async () => {
-				while (taken.length < 2) await new Promise((resolve) => setImmediate(resolve));
-			})(),
-			'the next listener'
-		);
+		await waitFor(() => taken.length >= 2, 5000);
 		assert.deepStrictEqual(taken, ['mqtt', 'next']);
+	});
+
+	it('keeps one registry for a port given as a number and as a string', async () => {
+		const port = nextPort++;
+		const seen = [];
+		// either handler may be the one the chain runs; both record what the resource is told
+		server.ws((ws, request) => seen.push(request.webSocketProtocol), { port, subProtocol: 'legacy' });
+		server.ws((ws, request) => seen.push(request.webSocketProtocol), { port: String(port), subProtocol: 'two' });
+		const listenPort = await listenOnLoopback(SERVERS[port]);
+		const client = new WebSocket(`ws://127.0.0.1:${listenPort}/`, ['other', 'two', 'legacy']);
+		clients.push(client);
+		await withDeadline(
+			new Promise((resolve, reject) => {
+				client.once('open', resolve);
+				client.once('error', reject);
+			}),
+			'the handshake'
+		);
+		await waitFor(() => seen.length > 0, 5000);
+		assert.strictEqual(client.protocol, 'two');
+		assert.deepStrictEqual(new Set(seen), new Set(['two']));
 	});
 
 	it('refuses a registration that is not a valid protocol token', () => {

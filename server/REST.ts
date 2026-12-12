@@ -993,8 +993,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			};
 			const deliver = (body) => {
 				if (!incomingMessages.canAccept(body.length)) {
-					// first: uWS runs the socket's close listeners inside the close that refuse() sends
-					incomingMessages.close();
+					try {
+						// first: uWS runs the socket's close listeners inside the close that refuse() sends
+						incomingMessages.close();
+					} catch (error) {
+						harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
+					}
 					refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
 					return false;
 				}
@@ -1053,8 +1057,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				connectionCount--;
 				recordActionBinary(!hasError, 'connection', 'ws', 'disconnect');
 				try {
-					// a queue refused for its unread backlog already closed, and told its listeners
-					if (!incomingMessages.closed) incomingMessages.emit('close');
+					// a queue refused for its unread backlog already closed, and told its listeners; an empty one
+					// closes, which ends a resource waiting for the next message, and one with a backlog stays readable
+					if (!incomingMessages.closed) {
+						if (incomingMessages.queue?.length > 0) incomingMessages.emit('close');
+						else incomingMessages.close();
+					}
 				} catch (error) {
 					harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
 				} finally {
@@ -1118,6 +1126,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
+						// a send the transport dropped closed the connection
+						if (closed) break;
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
 						if (socket?.writableNeedDrain && !closed && !refused) {
 							await new Promise<void>((resolve) => {

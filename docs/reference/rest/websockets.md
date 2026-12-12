@@ -110,7 +110,7 @@ A connection's content type comes from the path extension (`.json`, `.cbor`, `.m
 
 A client may send messages as soon as the connection opens, before Harper has authenticated it. Harper holds those messages and delivers them in order once the connection is accepted. <VersionBadge type="changed" version="v5.5.0" /> It holds at most 4 MiB or 1,024 messages for a connection that is not yet accepted, and closes one that sends more with code `1009`. A client that sends large messages on open should wait for the first message from the server, or keep the first messages small.
 
-<VersionBadge type="changed" version="v5.5.0" /> Once a connection is accepted, the messages its resource has not yet read are limited the same way, to 4 MiB or 1,024 messages; a connection that sends more is closed with code `1009`, and the unread messages are discarded. A resource that reads every message (through `for await` or a `data` listener) is not affected, nor is a client that waits for replies before sending more. Before 5.5 those messages accumulated without limit, including on a resource that never reads them, such as a table's default `connect()`.
+<VersionBadge type="changed" version="v5.5.0" /> Once a connection is accepted, the messages its resource has not yet read are limited the same way, to 4 MiB or 1,024 messages; a connection that sends more is closed with code `1009`, and the unread messages are discarded. A single unread message may be larger than 4 MiB, up to the server's maximum message size, so a resource that is busy when a large message arrives still receives it. A resource that reads every message (through `for await` or a `data` listener) is not affected, nor is a client that waits for replies before sending more. Before 5.5 those messages accumulated without limit, including on a resource that never reads them, such as a table's default `connect()`.
 
 After Harper refuses a connection with one of these codes, or a resource's response ends, it reads no more messages from that connection. A client that does not answer the close frame, or keeps sending, is disconnected: within two seconds on the default HTTP server.
 
@@ -124,7 +124,7 @@ Harper also supports MQTT over WebSockets. The sub-protocol must be set to `mqtt
 Sec-WebSocket-Protocol: mqtt
 ```
 
-<VersionBadge type="changed" version="v5.5.0" /> A client that offers `mqtt` among other subprotocols is answered with `mqtt` and connected to MQTT.
+<VersionBadge type="changed" version="v5.5.0" /> A client that offers `mqtt` among other subprotocols is answered with `mqtt` and connected to MQTT, unless it offers a token another handler on the port registered ahead of `mqtt`.
 
 See [MQTT Overview](../mqtt/overview.md) for full MQTT documentation.
 

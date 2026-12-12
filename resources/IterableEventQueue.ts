@@ -134,11 +134,17 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		});
 	}
 	on(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
-		if (eventName === 'data' && !this.hasDataListeners) {
-			this.hasDataListeners = true;
-			while (this.queue?.length > 0) listener(this.queue.shift());
+		if (eventName !== 'data' || this.hasDataListeners) return super.on(eventName, listener);
+		// installed before the backlog and flagged after it: a listener that throws stays installed, and a message
+		// sent from the listener queues behind the backlog rather than overtaking it
+		super.on(eventName, listener);
+		try {
+			let message: Event | undefined;
+			while ((message = this.getNextMessage()) !== undefined) listener(message);
+		} finally {
+			this.hasDataListeners = this.listenerCount('data') > 0;
 		}
-		return super.on(eventName, listener);
+		return this;
 	}
 	// `hasDataListeners` gates whether `send()` emits 'data' or buffers; keep it in
 	// step with reality when a 'data' listener is removed (e.g. an MCP SSE stream
@@ -204,7 +210,7 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	readonly maxBytes: number;
 	queuedBytes = 0;
 	// parallel to `queue`: one entry for each queued message
-	#sizes: number[] = [];
+	#sizes: number[] | undefined;
 	#pendingSize = 0;
 	constructor(maxMessages: number, maxBytes: number) {
 		super();
@@ -225,30 +231,21 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		this.#pendingSize = 0;
 		if (!this.closed && !this.resolveNext && !this.hasDataListeners) {
 			// recorded before the push, which can wake a consumer that reads it at once
-			this.#sizes.push(size);
+			(this.#sizes ??= []).push(size);
 			this.queuedBytes += size;
 		}
 		return super.send(message);
 	}
 	getNextMessage() {
-		if (this.queue?.length > 0) this.queuedBytes -= this.#sizes.shift();
+		const sizes = this.#sizes;
+		if (sizes?.length > 0) this.queuedBytes -= sizes.length === 1 ? sizes.pop() : sizes.shift();
 		return super.getNextMessage();
 	}
 	close(finalMessage?: Event) {
 		if (!this.closed) {
-			this.#sizes.length = 0;
+			if (this.#sizes) this.#sizes.length = 0;
 			this.queuedBytes = 0;
 		}
 		return super.close(finalMessage);
-	}
-	on(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
-		if (eventName === 'data' && !this.hasDataListeners) {
-			this.hasDataListeners = true;
-			while (this.queue?.length > 0) {
-				this.queuedBytes -= this.#sizes.shift();
-				listener(this.queue.shift());
-			}
-		}
-		return super.on(eventName, listener);
 	}
 }
