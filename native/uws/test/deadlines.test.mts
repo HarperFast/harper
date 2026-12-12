@@ -344,12 +344,18 @@ describe('slow clients', { concurrency: true }, () => {
 			});
 			const path = await listenUnix(unixApp, 'early');
 			let bytes = 0;
+			let head = '';
 			let ended = false;
 			const reader = connect(path, () =>
 				reader.write('POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabcdefghij')
 			);
 			reader.pause();
-			reader.on('data', (chunk) => (bytes += chunk.length));
+			reader.on('data', (chunk: Buffer) => {
+				bytes += chunk.length;
+				if (head.length < 512) {
+					head += chunk.toString('latin1', 0, 512);
+				}
+			});
 			reader.on('end', () => (ended = true));
 			reader.on('error', () => {});
 			const trickle = setInterval(() => {
@@ -368,7 +374,9 @@ describe('slow clients', { concurrency: true }, () => {
 					10000,
 					() => `${bytes} bytes`
 				);
-				assert.ok(bytes > big.length, `${bytes} bytes`);
+				const headLength = head.indexOf('\r\n\r\n') + 4;
+				assert.ok(headLength > 4, head);
+				assert.strictEqual(bytes - headLength, big.length);
 			} finally {
 				clearInterval(trickle);
 				reader.destroy();
