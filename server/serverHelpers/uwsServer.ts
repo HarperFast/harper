@@ -214,7 +214,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 	const app: UwsApp = uWS.App();
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
-	// HTTP routes so uWS routes upgrade requests here; normal requests still fall through to app.get/any.
+	// HTTP route so uWS routes upgrade requests here; other requests reach the route below.
 	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes);
 
 	// Unlike uWS's HttpRequest, the route's arguments stay valid after this call returns.
@@ -243,8 +243,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		// uWS retires the response handle once the response completes or aborts, and pause/resume
 		// throw on a retired handle, so the upload is released while it is still live.
 		let responseLive = true;
-		let release = releaseNothing;
-		let holdUpload: ((waiting: boolean) => void) | undefined;
+		let release = doNothing;
+		let stopPausing = doNothing;
 		res.onAborted(() => {
 			responseLive = false;
 			clearTimeout(bodyDrainTimeout);
@@ -283,12 +283,13 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 				if (body.readableFlowing === null && !body.readableDidRead) tearDownBody!();
 				responseLive = false;
 			};
-			// uWS's pause holds writes as well as reads, and clears the writable interest of a short write
-			// already waiting, so the upload is not held while a streamed response waits for onWritable.
-			let responseWaiting = false;
-			holdUpload = (waiting: boolean) => {
-				responseWaiting = waiting;
-				if (waiting) resumeUpload();
+			// uWS's pause holds writes as well as reads, and drops the writable interest of a short write
+			// already waiting, which the binding cannot report; so once a response streams, the upload is
+			// not paused again and only maxBodyBytes bounds it.
+			let pausable = true;
+			stopPausing = () => {
+				pausable = false;
+				resumeUpload();
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
@@ -352,7 +353,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					body.push(null);
 					// an ended stream never calls _read() again, and the connection reads the next request
 					resumeUpload();
-				} else if (!wantsMore && !paused && responseLive && !responseWaiting) {
+				} else if (!wantsMore && !paused && responseLive && pausable) {
 					paused = true;
 					res.pause();
 					if (uploadStallTimeout > 0) {
@@ -369,7 +370,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			(response) => {
 				if (request.isAborted || responseCompleted) return;
 				responseCompleted = true;
-				writeResponse(res, response, request, method, release, holdUpload);
+				writeResponse(res, response, request, method, release, stopPausing);
 			},
 			(error) => {
 				if (request.isAborted || responseCompleted) return;
@@ -420,7 +421,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 	};
 }
 
-function releaseNothing(): void {}
+function doNothing(): void {}
 
 function respondWithError(res: UwsResponse, method: string, release: () => void, error: any): void {
 	release();
@@ -437,7 +438,6 @@ function respondWithError(res: UwsResponse, method: string, release: () => void,
 
 const statusLines: string[] = [];
 const NON_ASCII = /[\x80-\xff]/;
-let headIsLatin1 = false;
 
 /**
  * The status as uWS's writeStatus takes it, coerced and range-checked as Node's writeHead does. Some
@@ -455,7 +455,6 @@ function headerLine(head: string, name: string, value: unknown): string {
 	// converted once, so the string that is checked is the string that is written
 	const text = value === undefined ? value : String(value);
 	validateHeaderValue(name, text as string);
-	if (!headIsLatin1 && NON_ASCII.test(text as string)) headIsLatin1 = true;
 	return head + '\r\n' + name + ': ' + text;
 }
 
@@ -467,7 +466,6 @@ function headerLine(head: string, name: string, value: unknown): string {
  */
 function renderHead(status: unknown, headers: Headers): string | Buffer {
 	let head = statusLine(status);
-	headIsLatin1 = false;
 	// WHATWG Headers comma-join Set-Cookie on iteration, which merges multiple cookies into one and
 	// corrupts values containing commas (e.g. `expires=` dates). Emit them individually via
 	// getSetCookie() and skip the joined entry from the main loop. A Harper Headers has no
@@ -486,7 +484,7 @@ function renderHead(status: unknown, headers: Headers): string | Buffer {
 		else head = headerLine(head, name, value);
 	}
 	if (setCookies) for (const cookie of setCookies) head = headerLine(head, 'set-cookie', cookie);
-	return headIsLatin1 ? Buffer.from(head, 'latin1') : head;
+	return NON_ASCII.test(head) ? Buffer.from(head, 'latin1') : head;
 }
 
 /** Writes the handler's response, or a 500 when it holds a status or header Node would reject. */
@@ -496,16 +494,20 @@ function writeResponse(
 	request: UwsRequest,
 	method: string,
 	release: () => void,
-	holdUpload: ((waiting: boolean) => void) | undefined
+	stopPausing: () => void
 ): void {
 	if (!response) {
 		release();
-		res.respond('404 Not Found', 'Not found\n');
+		res.respond('404 Not Found', method === 'HEAD' ? undefined : 'Not found\n');
 		return;
 	}
 	// A HEAD response must carry no body. The REST layer already nulls it, but uWS (unlike Node's
 	// ServerResponse) has no HEAD guard, so enforce it here for any handler that returns one.
-	const body = method === 'HEAD' ? null : response.body;
+	let body = response.body;
+	if (method === 'HEAD' && body != null) {
+		discardSource(body);
+		body = null;
+	}
 
 	// Normalize headers to something iterable with .get. Keep an existing Headers-like object
 	// (Harper or WHATWG) as-is — converting a WHATWG Headers via `new Headers()` would comma-join
@@ -521,11 +523,7 @@ function writeResponse(
 	try {
 		head = renderHead(response.status || 200, headers);
 	} catch (error) {
-		// streamResponse never gets this source, so nothing else would end it or listen for its errors
-		if (streaming) {
-			(body as any).on('error', ignoreError);
-			(body as any).destroy?.();
-		}
+		discardSource(body);
 		return respondWithError(res, method, release, error);
 	}
 	if (!streaming) {
@@ -540,7 +538,15 @@ function writeResponse(
 	}
 	// Streaming body (Node stream / normalized async-iterable): write incrementally with backpressure.
 	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
-	streamResponse(res, head, isSse, body as any, request.signal, release, holdUpload);
+	stopPausing();
+	streamResponse(res, head, isSse, body as any, request.signal, release);
+}
+
+/** Ends a response source nothing will read, with a listener for the error a later failure would throw. */
+function discardSource(body: unknown): void {
+	if (body == null || typeof (body as any).pipe !== 'function') return;
+	(body as any).on('error', ignoreError);
+	(body as any).destroy?.();
 }
 
 function ignoreError(): void {}
@@ -570,11 +576,9 @@ function streamResponse(
 		errored?: Error | null;
 	},
 	signal: AbortSignal | undefined,
-	release: () => void,
-	holdUpload: ((waiting: boolean) => void) | undefined
+	release: () => void
 ): void {
 	let finished = false;
-	let waiting = false;
 	const finish = (sourceEnded: boolean) => {
 		if (finished) return;
 		finished = true;
@@ -617,19 +621,9 @@ function streamResponse(
 		res.cork(() => {
 			ok = res.write(chunk);
 		});
-		if (ok) {
-			// a write that went through means uWS flushed whatever was waiting before it
-			if (waiting) {
-				waiting = false;
-				holdUpload?.(false);
-			}
-		} else {
+		if (!ok) {
 			// Backpressure: pause the source until uWS drains, then resume.
 			source.pause();
-			if (!waiting) {
-				waiting = true;
-				holdUpload?.(true);
-			}
 			res.onWritable(() => {
 				if (!finished) source.resume();
 				return true;
@@ -714,6 +708,8 @@ function registerWsBehavior(
  */
 class UwsSocketShim extends EventEmitter {
 	remoteAddress = '';
+	// set once no more can be sent, as `net.Socket#closed` is; MQTT reads it to tell delivery from loss
+	closed = false;
 	#raw: any;
 	constructor(raw: any) {
 		super();
@@ -737,6 +733,7 @@ class UwsSocketShim extends EventEmitter {
 export class UwsWebSocket extends EventEmitter {
 	#raw: any;
 	#open = true;
+	#refused = false;
 	#closeEmitted = false;
 	#drainPending = false;
 	#flushDrain = () => {
@@ -775,6 +772,8 @@ export class UwsWebSocket extends EventEmitter {
 			// Nothing sent after a refused message may reach the peer ahead of it, so the connection
 			// closes, on a later turn as `ws` closes after a failed write.
 			this.#open = false;
+			this.#refused = true;
+			this._socket.closed = true;
 			setImmediate(this.#closeRaw);
 			cb?.(new Error('WebSocket send refused: the peer is not reading'));
 			return;
@@ -817,6 +816,8 @@ export class UwsWebSocket extends EventEmitter {
 	}
 	// uWS behavior hooks:
 	_message(message: ArrayBuffer, isBinary: boolean): void {
+		// the connection is closing for a refused send, so the application has stopped serving it
+		if (this.#refused) return;
 		this.emit('message', Buffer.from(message), isBinary);
 	}
 	_drain(): void {
@@ -826,10 +827,11 @@ export class UwsWebSocket extends EventEmitter {
 	}
 	_closed(code: number, message: ArrayBuffer): void {
 		this.#open = false;
+		this._socket.closed = true;
 		if (this.#closeEmitted) return;
 		this.#closeEmitted = true;
 		this.emit('close', code, message ? Buffer.from(message) : Buffer.alloc(0));
-		// a sender waiting for 'drain' (MQTT's delivery) would otherwise wait forever
+		// a sender waiting for 'drain' (MQTT's delivery) would otherwise wait forever; `closed` tells it nothing drained
 		if (this._socket.listenerCount('drain') > 0) this._socket.emit('drain');
 	}
 }

@@ -1020,7 +1020,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			const rawSocket = socket._socket ?? socket;
 			if (rawSocket.writableNeedDrain) {
 				recordBackpressure(true);
-				return new Promise((resolve) => rawSocket.once('drain', resolve));
+				// a connection that closed while this waited releases it with 'drain' too
+				return new Promise((resolve) => rawSocket.once('drain', () => resolve(!rawSocket.closed)));
 			}
 			return !rawSocket.closed;
 		} catch (error) {
