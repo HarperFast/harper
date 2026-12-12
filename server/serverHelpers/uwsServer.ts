@@ -218,8 +218,10 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 	// `??`, not a destructuring default: a YAML key with no value arrives as null; a delay past the
 	// timer ceiling would fire after 1 ms
 	const stallOption = options.uploadStallTimeout ?? 120_000;
-	if (typeof stallOption !== 'number' || !(stallOption >= 0)) {
-		throw new TypeError(`The server timeout must be a non-negative number of milliseconds, not ${String(stallOption)}`);
+	if (!Number.isSafeInteger(stallOption) || stallOption < 0) {
+		throw new TypeError(
+			`The server timeout must be a non-negative integer of milliseconds, not ${String(stallOption)}`
+		);
 	}
 	const uploadStallTimeout = Math.min(stallOption, MAX_TIMER_DELAY);
 	const app: UwsApp = uWS.App();

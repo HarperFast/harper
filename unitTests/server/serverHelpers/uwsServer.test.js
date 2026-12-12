@@ -196,27 +196,26 @@ function readBody(request) {
 	});
 }
 
-function assertCompleteBody(raw) {
+function afterCompleteResponse(raw) {
 	const headEnd = raw.indexOf('\r\n\r\n');
 	assert.ok(headEnd > 0, 'the response has a complete head');
 	const head = raw.slice(0, headEnd);
 	let body = raw.slice(headEnd + 4);
 	const declared = /\r\ncontent-length: (\d+)(?:\r\n|$)/i.exec(head);
 	if (declared) {
-		assert.strictEqual(body.length, Number(declared[1]), 'the body matches its Content-Length');
-		return;
+		const length = Number(declared[1]);
+		assert.ok(body.length >= length, 'the body is as long as its Content-Length');
+		return body.slice(length);
 	}
 	assert.match(head, /\r\ntransfer-encoding: chunked/i);
 	for (;;) {
 		const sizeEnd = body.indexOf('\r\n');
 		assert.match(body.slice(0, Math.max(sizeEnd, 0)), /^[0-9a-f]+$/i, 'each chunk starts with a hexadecimal size line');
 		const size = parseInt(body.slice(0, sizeEnd), 16);
-		if (size === 0) {
-			assert.strictEqual(body.slice(sizeEnd), '\r\n\r\n', 'the last chunk ends the body');
-			return;
-		}
-		assert.strictEqual(body.slice(sizeEnd + 2 + size, sizeEnd + 4 + size), '\r\n', 'each chunk is complete');
-		body = body.slice(sizeEnd + 4 + size);
+		const chunkEnd = sizeEnd + 2 + size;
+		assert.strictEqual(body.slice(chunkEnd, chunkEnd + 2), '\r\n', 'each chunk is as long as its size line');
+		if (size === 0) return body.slice(chunkEnd + 2);
+		body = body.slice(chunkEnd + 2);
 	}
 }
 
@@ -919,10 +918,9 @@ function assertCompleteBody(raw) {
 				assert.match(response.raw, /^HTTP\/1\.1 413 Payload Too Large\r\n/);
 				assert.match(response.raw, /\r\n\r\n/);
 				if (!disconnect && !continueUpload) {
-					assert.ok(
-						/\r\ncontent-length: 0\r\n/i.test(response.raw) || response.raw.endsWith('\r\n0\r\n\r\n'),
-						'the 413 response body must be complete'
-					);
+					const rest = afterCompleteResponse(response.raw);
+					if (connection === 'keep-alive') assert.match(rest, /^HTTP\/1\.1 200 OK\r\n/);
+					else assert.strictEqual(rest, '', 'the 413 response body must be complete');
 				}
 				if (continueUpload) assert.match(response.raw, /ClientError: Request body exceeds 1024 bytes/);
 				if (connection === 'keep-alive') {
@@ -1013,8 +1011,8 @@ function assertCompleteBody(raw) {
 		}
 	}
 
-	it('refuses an upload stall timeout that is not a non-negative number, as Node refuses requestTimeout', async function () {
-		for (const uploadStallTimeout of ['120000', NaN, -1]) {
+	it('refuses an upload stall timeout that is not a non-negative integer, as Node refuses requestTimeout', async function () {
+		for (const uploadStallTimeout of ['120000', NaN, -1, 1.5, 2 ** 53]) {
 			await assert.rejects(
 				createUwsServer({ socketPath, uploadStallTimeout, handler: () => ({ status: 200 }) }),
 				TypeError
@@ -1023,9 +1021,8 @@ function assertCompleteBody(raw) {
 	});
 
 	it('echoes an upload to a client that reads the response late', async function () {
-		// The response's writes back up into the upload. uWS's pause would also hold the response's
-		// pending write, so the upload is not held while the response waits to be written. Over TCP
-		// the response's first short write comes before the upload pauses.
+		// The echo backs up into the upload, which pauses; uWS's pause stops only reading, so the
+		// response goes on sending to the late reader.
 		const port = await getFreeTcpPort();
 		server = await createUwsServer({
 			host: '127.0.0.1',
@@ -1087,13 +1084,17 @@ function assertCompleteBody(raw) {
 			let response = '';
 			let tailWritten = false;
 			const socket = net.connect(socketPath, async () => {
-				socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: ${64 * 1024}\r\n\r\n`);
-				socket.write(Buffer.alloc(8 * 1024));
-				await waitFor(() => request?.body.readableLength > 0, 5000).catch(reject);
-				socket.write(Buffer.alloc(8 * 1024));
-				// the 413 must not wait for the rest of the upload
-				await waitFor(() => response.includes('\r\n\r\n'), 5000).catch(reject);
-				socket.write(Buffer.alloc(48 * 1024), (error) => (tailWritten = !error));
+				try {
+					socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: ${64 * 1024}\r\n\r\n`);
+					socket.write(Buffer.alloc(8 * 1024));
+					await waitFor(() => request?.body.readableLength > 0, 5000);
+					socket.write(Buffer.alloc(8 * 1024));
+					// the 413 must not wait for the rest of the upload
+					await waitFor(() => response.includes('\r\n\r\n'), 5000);
+					socket.write(Buffer.alloc(48 * 1024), (error) => (tailWritten = !error));
+				} catch (error) {
+					socket.destroy(error);
+				}
 			});
 			const timer = setTimeout(() => socket.destroy(new Error('no 413 within 5 s')), 5000);
 			socket.on('data', (data) => (response += data.toString('latin1')));
@@ -1105,7 +1106,7 @@ function assertCompleteBody(raw) {
 			});
 		});
 		assert.match(raw, /^HTTP\/1\.1 413 /);
-		assertCompleteBody(raw);
+		assert.strictEqual(afterCompleteResponse(raw), '', 'the 413 is complete and alone');
 		assert.ok(request.signal.aborted, 'the rejected handler is cancelled');
 		assert.ok(request.body.destroyed, 'the rejected body is destroyed');
 		assert.strictEqual(request.body.readableLength, 0, 'its buffered bytes are released');
