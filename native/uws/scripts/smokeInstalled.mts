@@ -28,7 +28,12 @@ if (!['--tarballs', '--registry'].includes(mode) || !source) {
 }
 
 function run(command: string, args: string[], cwd: string) {
-	return spawnSync(command, args, { cwd, encoding: 'utf8', shell: process.platform === 'win32' && command === 'npm' });
+	return spawnSync(command, args, {
+		cwd,
+		encoding: 'utf8',
+		shell: process.platform === 'win32' && command === 'npm',
+		timeout: 600_000,
+	});
 }
 
 function check(condition: unknown, message: string): asserts condition {

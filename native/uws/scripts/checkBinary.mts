@@ -19,7 +19,7 @@ if (!TARGETS.includes(target) || !binary) {
 }
 
 function run(command: string, args: string[]): string {
-	const child = spawnSync(command, [...args, binary], { encoding: 'utf8', maxBuffer: 1 << 26 });
+	const child = spawnSync(command, [...args, binary], { encoding: 'utf8', maxBuffer: 1 << 26, timeout: 120_000 });
 	if (child.error || child.status !== 0) {
 		throw new Error(`${command} ${args.join(' ')} failed: ${child.error?.message ?? child.stderr}`);
 	}

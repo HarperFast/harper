@@ -17,5 +17,5 @@ patch 0014-leave-another-sockets-parse-alone-on-upgrade.patch
 patch 0015-end-a-chunked-body-after-its-trailer-section.patch
 patch 0016-pause-reading-not-writing.patch
 patch 0017-time-reads-and-sends-apart.patch
-patch 0018-stop-reading-once-a-closing-response-ends.patch
+patch 0018-close-the-connection-after-a-closing-response.patch
 patch 0019-tell-a-data-handler-its-body-was-cut-off.patch

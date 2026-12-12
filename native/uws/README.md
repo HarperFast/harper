@@ -99,7 +99,11 @@ example with `buffer.slice(0)`.
 - **`Connection: close`.** A request that lists `close` in any `Connection` field, in any case, or a
   response that writes `Connection: close` as a header, ends the connection after that response:
   whatever the client sent after the request is neither handled nor answered. Text given to
-  `writeStatus` is not scanned for it, so pass `closeConnection` to `end` instead.
+  `writeStatus` is not scanned for it, so pass `closeConnection` to `end` instead. Once the response
+  has been sent, the server half-closes the connection and reads and drops what the client still
+  sends until the client closes or 8 to 12 seconds pass, so the client can read the whole response.
+- **`onWritable`.** The callback runs once the output the connection already had queued has been
+  sent, and its return value is ignored.
 - **A cut-off body after its response.** When the connection closes before a body ends whose response
   has already ended, its `onData` callback is called once more with an empty buffer, `isLast` false and
   a third argument, `aborted`, true. While the response is pending, `onAborted` reports the close

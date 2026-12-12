@@ -2,9 +2,12 @@ A request whose Connection header listed close, in any field and in any case, wa
 value was exactly "close", and the parser went on with what followed it in the same read: a pipelined
 request after it was answered, and bytes that were no request drew a 400 instead of the reply the client
 waited for. A response header of Connection: close also left the connection open and was followed by a
-second Connection field. Once a response ends on a connection that closes, the socket now stops
-reading and parsing, sends what it queued, and closes. A Connection: close written as a response header
-marks the connection, so end() writes no second field. A status line given to the binding's raw
+second Connection field. Once a response ends on a connection that closes, the socket now stops parsing,
+sends what it queued, and then half-closes: it reads on and drops what arrives until the peer closes or
+the receive deadline passes, since closing with input unread would reset the connection and could cost
+the peer the end of the reply. A Connection: close written as a response header marks the connection, so
+end() writes no second field, and end() or tryEnd() asked to close the connection after the body has
+started no longer writes a Connection field into the body. A status line given to the binding's raw
 writeStatus is not scanned; the caller passes closeConnection instead.
 
 --- a/src/HttpContext.h
@@ -67,7 +70,7 @@ writeStatus is not scanned; the caller passes closeConnection instead.
                  if (maxRemainingBodyLength == 0) {
                      /* The body is complete: the deadline that ran for it starts again for the next
                       * request once the response has left */
-@@ -275,12 +301,25 @@ private:
+@@ -275,12 +301,24 @@ private:
                          httpResponseData->inStream = nullptr;
                      }
                  }
@@ -85,7 +88,6 @@ writeStatus is not scanned; the caller passes closeConnection instead.
              /* Mark that we are no longer parsing Http */
              httpContextData->parsingSocket = nullptr;
  
-+            /* A handler stopped parsing the rest of the read */
 +            if (returnedSocket == STOPPTR) {
 +                returnedSocket = s;
 +            }
@@ -93,6 +95,31 @@ writeStatus is not scanned; the caller passes closeConnection instead.
              /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
              if (returnedSocket == FULLPTR) {
                  /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not. */
+@@ -303,10 +341,7 @@ private:
+                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
+                         if (((AsyncSocket<SSL> *) s)->getBufferedAmount() == 0) {
+-                            ((AsyncSocket<SSL> *) s)->shutdown();
+-                            /* We need to force close after sending FIN since we want to hinder
+-                             * clients from keeping to send their huge data */
+-                            ((AsyncSocket<SSL> *) s)->close();
++                            ((HttpResponse<SSL> *) s)->lingerClose();
+                         }
+                     }
+                 }
+@@ -417,10 +452,8 @@ private:
+             /* Should we close this connection after a response - and is this response really done? */
+             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
+-                    asyncSocket->shutdown();
+-                    /* We need to force close after sending FIN since we want to hinder
+-                     * clients from keeping to send their huge data */
+-                    return asyncSocket->close();
++                    ((HttpResponse<SSL> *) s)->lingerClose();
++                    return s;
+                 }
+             }
+ 
 --- a/src/HttpParser.h
 +++ b/src/HttpParser.h
 @@ -41,6 +41,8 @@ namespace uWS {
@@ -106,18 +133,25 @@ writeStatus is not scanned; the caller passes closeConnection instead.
  template <typename T>
 --- a/src/HttpResponse.h
 +++ b/src/HttpResponse.h
-@@ -60,7 +60,9 @@ private:
+@@ -58,11 +58,17 @@ private:
+      * request once this exchange can be reused and its response has left. One already running is kept,
+      * so that only received bytes move it */
      void settleReceiveDeadline(bool reading) {
++        /* A closing connection keeps the deadline lingerClose armed */
++        if (us_socket_is_shut_down(SSL, (us_socket_t *) this)) {
++            return;
++        }
          HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
          bool owed;
--        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
-+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
+         if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
+             /* Only a resume the poll refused leaves a finished exchange unread: the deadline closes it */
+             owed = true;
++        } else if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
 +            owed = false;
-+        } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+         } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
              owed = reading;
          } else {
-             owed = !(httpResponseData->state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE))
-@@ -72,12 +74,55 @@ private:
+@@ -75,12 +81,64 @@ private:
          Super::setReceiveDeadline(owed);
      }
  
@@ -134,6 +168,15 @@ writeStatus is not scanned; the caller passes closeConnection instead.
          settleReceiveDeadline(true);
      }
  
++    /* Closing at once with input unread would reset the connection and could cost the peer the end of
++     * the reply it is still reading (RFC 9112 Section 9.6): send FIN and read on, dropping what arrives,
++     * until the peer closes or the receive deadline passes */
++    void lingerClose() {
++        Super::shutdown();
++        Super::resume();
++        Super::refreshReceiveDeadline();
++    }
++
 +    /* Whether a Connection field value lists the close option (RFC 9112 9.6) */
 +    static bool listsClose(std::string_view value) {
 +        while (value.length()) {
@@ -174,7 +217,43 @@ writeStatus is not scanned; the caller passes closeConnection instead.
      /* Write an unsigned 32-bit integer in hex */
      void writeUnsignedHex(unsigned int value) {
          /* Buf really only needs to be 8 long but building with
-@@ -478,6 +523,11 @@ public:
+@@ -160,8 +218,9 @@ private:
+              * It is a connection close when either of the two parties say so but the
+              * one party must tell the other one so.
+              *
+-             * This check also serves to limit writing the header only once. */
+-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) == 0) {
++             * This check also serves to limit writing the header only once. Once the body has started,
++             * the head is sent and the connection closes after the response unannounced. */
++            if ((httpResponseData->state & (HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_WRITE_CALLED)) == 0) {
+                 writeHeader("Connection", "close");
+             }
+ 
+@@ -189,10 +248,7 @@ private:
+                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
+                         if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
+-                            ((AsyncSocket<SSL> *) this)->shutdown();
+-                            /* We need to force close after sending FIN since we want to hinder
+-                                * clients from keeping to send their huge data */
+-                            ((AsyncSocket<SSL> *) this)->close();
++                            lingerClose();
+                             return true;
+                         }
+                     }
+@@ -253,10 +309,7 @@ private:
+                     if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+                         if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
+                             if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
+-                                ((AsyncSocket<SSL> *) this)->shutdown();
+-                                /* We need to force close after sending FIN since we want to hinder
+-                                * clients from keeping to send their huge data */
+-                                ((AsyncSocket<SSL> *) this)->close();
++                                lingerClose();
+                             }
+                         }
+                     }
+@@ -480,6 +533,11 @@ public:
      HttpResponse *writeHeader(std::string_view key, std::string_view value) {
          writeStatus(HTTP_200_OK);
  
@@ -186,6 +265,18 @@ writeStatus is not scanned; the caller passes closeConnection instead.
          Super::template write<true>(key.data(), (int) key.length());
          Super::template write<true>(": ", 2);
          Super::template write<true>(value.data(), (int) value.length());
+@@ -624,10 +682,7 @@ public:
+             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
+                     if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
+-                        ((AsyncSocket<SSL> *) this)->shutdown();
+-                        /* We need to force close after sending FIN since we want to hinder
+-                        * clients from keeping to send their huge data */
+-                        ((AsyncSocket<SSL> *) this)->close();
++                        lingerClose();
+                     }
+                 }
+             }
 --- a/src/HttpResponseData.h
 +++ b/src/HttpResponseData.h
 @@ -98,7 +98,8 @@ private:

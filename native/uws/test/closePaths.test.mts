@@ -1,6 +1,6 @@
 import { listen, tryEndBackedUp, uws, waitFor } from './helpers.mts';
 import assert from 'node:assert';
-import { connect } from 'node:net';
+import { connect, type Socket } from 'node:net';
 import { after, before, describe, it } from 'node:test';
 
 const routedRequest = 'GET /routed HTTP/1.1\r\nHost: x\r\n\r\n';
@@ -19,10 +19,14 @@ function exchange(port: number, parts: string[], gapMs = 50): Promise<string> {
 			}
 		});
 		let data = '';
+		const timer = setTimeout(() => socket.destroy(), 10_000);
 		socket.on('data', (chunk) => (data += chunk));
 		// Closing with unread input can reset the connection.
 		socket.on('error', () => {});
-		socket.on('close', () => resolve(data));
+		socket.on('close', () => {
+			clearTimeout(timer);
+			resolve(data);
+		});
 	});
 }
 
@@ -506,16 +510,22 @@ describe('App.close', () => {
 		});
 		const { port } = await listen(app);
 		const closings: Promise<unknown>[] = [];
+		const sockets: Socket[] = [];
 		for (let index = 0; index < 3; index++) {
 			const socket = connect(port, '127.0.0.1', () => socket.write('GET /hold HTTP/1.1\r\nHost: x\r\n\r\n'));
+			sockets.push(socket);
 			socket.on('error', () => {});
 			closings.push(new Promise((resolve) => socket.on('close', resolve)));
 			await waitFor(() => responses.length === index + 1);
 		}
 		app.close();
-		await Promise.race([
-			Promise.all(closings),
-			new Promise((_, reject) => setTimeout(() => reject(new Error('a connection outlived App.close')), 2000)),
-		]);
+		try {
+			await Promise.race([
+				Promise.all(closings),
+				new Promise((_, reject) => setTimeout(() => reject(new Error('a connection outlived App.close')), 2000)),
+			]);
+		} finally {
+			for (const socket of sockets) socket.destroy();
+		}
 	});
 });

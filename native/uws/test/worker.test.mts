@@ -23,6 +23,7 @@ describe('worker teardown', () => {
 		['exit', 'exits itself with a request in flight and a WebSocket open'],
 		['exit-in-message', 'exits in a message callback with a second message queued in the same write'],
 		['exit-in-body', 'exits in an onData callback with a second chunk queued in the same write'],
+		['terminate-after-early-response', 'is terminated after answering a request whose body is still arriving'],
 	]) {
 		it(`survives a worker that ${how}`, async () => {
 			const { status, stdout, stderr } = await run(mode);
