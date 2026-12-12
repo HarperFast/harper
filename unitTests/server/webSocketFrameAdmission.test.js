@@ -18,6 +18,7 @@ const {
 	MAX_PACKETS_BEFORE_SESSION,
 } = require('#src/server/mqtt');
 const { Resource } = require('#src/resources/Resource');
+const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
 const {
 	PRE_VERDICT_MAX_BYTES,
 	PRE_VERDICT_MAX_FRAMES,
@@ -216,6 +217,29 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			} else await new Promise((resolve) => setImmediate(resolve));
 		}
 		return { sent, elapsed: Date.now() - started };
+	}
+
+	function countingResponse() {
+		const response = {
+			returns: 0,
+			next: () => new Promise(() => {}),
+			return() {
+				response.returns++;
+				return Promise.resolve({ done: true, value: undefined });
+			},
+			[Symbol.asyncIterator]() {
+				return response;
+			},
+		};
+		return response;
+	}
+
+	async function admittedClient(respond) {
+		const { listener, connects } = restListener({ respond });
+		accept = (ws, request) => listener(ws, request, Promise.resolve());
+		const client = await connectClient();
+		await waitFor(() => connects.length === 1);
+		return { client, connects };
 	}
 
 	describe('REST', () => {
@@ -488,6 +512,223 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			await new Promise((resolve) => setImmediate(resolve));
 
 			assert.strictEqual(connects.length, 0);
+		});
+	});
+
+	describe('REST, the messages an admitted connection leaves unread', () => {
+		const neverResponds = () => new IterableEventQueue();
+
+		it('closes a connection whose resource leaves more messages unread than the limit', async () => {
+			const { client } = await admittedClient(neverResponds);
+			for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
+
+			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
+		});
+
+		it('closes a connection whose resource leaves more bytes unread than the limit', async () => {
+			const { client } = await admittedClient(neverResponds);
+			const padding = 'x'.repeat(MEBIBYTE);
+			for (let i = 0; i * MEBIBYTE <= PRE_VERDICT_MAX_BYTES; i++) client.send(JSON.stringify({ sequence: i, padding }));
+
+			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
+		});
+
+		it('admits one message larger than the unread limit into an empty queue, and nothing behind it', async () => {
+			const { client } = await admittedClient(neverResponds);
+			client.send(JSON.stringify({ padding: 'x'.repeat(PRE_VERDICT_MAX_BYTES + 1) }));
+			await waitFor(() => serverSockets[0].frames === 1);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.strictEqual(serverSockets[0].ws.readyState, WebSocket.OPEN);
+
+			client.send(JSON.stringify({ sequence: 1 }));
+
+			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
+		});
+
+		it('keeps open a connection whose resource reads every message through a data listener', async () => {
+			const { client, connects } = await admittedClient((connection, incomingMessages) => {
+				incomingMessages.on('data', (message) => connection.received.push(message));
+				return new IterableEventQueue();
+			});
+			const total = PRE_VERDICT_MAX_FRAMES * 2;
+			for (let i = 0; i < total; i++) client.send(JSON.stringify({ sequence: i }));
+
+			await waitFor(() => connects[0].received.length === total);
+			assert.strictEqual(client.readyState, WebSocket.OPEN);
+		});
+
+		it('keeps open a connection whose resource iterates every message, past the limit in total', async () => {
+			const { client } = await admittedClient();
+			const window = PRE_VERDICT_MAX_FRAMES / 4;
+			const total = PRE_VERDICT_MAX_FRAMES * 2;
+			// the limit is on what is left unread, so a sender that waits for its replies is never refused
+			for (let sent = 0; sent < total;) {
+				for (const end = sent + window; sent < end; sent++) client.send(JSON.stringify({ sequence: sent }));
+				await waitFor(() => client.messages.length === sent);
+			}
+			assert.strictEqual(client.readyState, WebSocket.OPEN);
+		});
+
+		it('closes a connection whose resource iterates more slowly than its peer sends', async () => {
+			const { client } = await admittedClient((connection, incomingMessages) =>
+				(async function* () {
+					for await (const message of incomingMessages) {
+						await new Promise((resolve) => setTimeout(resolve, 10));
+						connection.received.push(message);
+						yield { echo: message };
+					}
+				})()
+			);
+			for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES * 4; i++) client.send(JSON.stringify({ sequence: i }));
+
+			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
+		});
+
+		it('still refuses, returns the response and aborts when a close listener throws on the overflow', async () => {
+			const response = countingResponse();
+			const { listener } = restListener({
+				respond: (connection, incomingMessages) => {
+					incomingMessages.on('close', () => {
+						throw new Error('close listener failed');
+					});
+					return response;
+				},
+			});
+			let aborts = 0;
+			accept = (ws, request) => {
+				request._abort = () => aborts++;
+				return listener(ws, request, Promise.resolve());
+			};
+			const escaped = [];
+			const onUncaught = (error) => escaped.push(error);
+			const mochaListeners = process.listeners('uncaughtException');
+			process.removeAllListeners('uncaughtException');
+			process.on('uncaughtException', onUncaught);
+			let code;
+			try {
+				const client = await connectClient();
+				await waitFor(() => serverSockets[0]);
+				for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
+				code = (await client.closed).code;
+				await waitFor(() => aborts === 1 && response.returns === 1);
+			} finally {
+				process.off('uncaughtException', onUncaught);
+				for (const mochaListener of mochaListeners) process.on('uncaughtException', mochaListener);
+			}
+			assert.strictEqual(code, MESSAGE_TOO_BIG);
+			assert.deepStrictEqual(escaped, []);
+		});
+	});
+
+	describe('REST, when an admitted connection closes', () => {
+		it('aborts the request and returns the response when a close listener throws', async () => {
+			const response = countingResponse();
+			const listenerFailure = new Error('close listener failed');
+			const { listener } = restListener({
+				respond: (connection, incomingMessages) => {
+					incomingMessages.on('close', () => {
+						throw listenerFailure;
+					});
+					return response;
+				},
+			});
+			let aborts = 0;
+			accept = (ws, request) => {
+				request._abort = () => aborts++;
+				return listener(ws, request, Promise.resolve());
+			};
+			const escaped = [];
+			const onUncaught = (error) => escaped.push(error);
+			const mochaListeners = process.listeners('uncaughtException');
+			process.removeAllListeners('uncaughtException');
+			process.on('uncaughtException', onUncaught);
+			try {
+				const client = await connectClient();
+				await waitFor(() => serverSockets[0]);
+				client.close();
+				await waitFor(() => aborts === 1 && response.returns === 1);
+				await new Promise((resolve) => setImmediate(resolve));
+			} finally {
+				process.off('uncaughtException', onUncaught);
+				for (const mochaListener of mochaListeners) process.on('uncaughtException', mochaListener);
+			}
+			assert.deepStrictEqual(escaped, []);
+		});
+
+		it('returns the response once when the server refuses a connection that then closes', async () => {
+			const response = countingResponse();
+			const { client } = await admittedClient(() => response);
+			for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
+			await client.closed;
+			await waitFor(() => serverSockets[0].closed);
+
+			assert.strictEqual(response.returns, 1);
+		});
+
+		it('ends a resource waiting for the next message when the peer disconnects', async () => {
+			let ended = false;
+			const { client } = await admittedClient((connection, incomingMessages) =>
+				(async function* () {
+					for await (const message of incomingMessages) yield { echo: message };
+					ended = true;
+				})()
+			);
+			client.send(JSON.stringify({ sequence: 0 }));
+			await waitFor(() => client.messages.length === 1);
+			client.close();
+			await waitFor(() => ended);
+		});
+
+		it('ends a resource reading a backlog once it has read it, after the peer disconnects', async () => {
+			let release;
+			const gate = new Promise((resolve) => (release = resolve));
+			const read = [];
+			let ended = false;
+			let closes = 0;
+			let input;
+			const { client } = await admittedClient((connection, incomingMessages) => {
+				input = incomingMessages;
+				incomingMessages.on('close', () => closes++);
+				return (async function* () {
+					try {
+						for await (const message of incomingMessages) {
+							read.push(message.sequence);
+							if (message.sequence === 0) await gate;
+						}
+						yield { read: read.length };
+					} finally {
+						ended = true;
+					}
+				})();
+			});
+			client.send(JSON.stringify({ sequence: 0 }));
+			await waitFor(() => read.length === 1);
+			client.send(JSON.stringify({ sequence: 1 }));
+			await waitFor(() => input.queue?.length === 1);
+			client.close();
+			await waitFor(() => closes === 1);
+			release();
+			await waitFor(() => ended);
+			assert.deepStrictEqual(read, [0, 1]);
+			assert.strictEqual(closes, 1);
+		});
+
+		it('catches a response whose return() rejects', async () => {
+			const cleanupFailure = new Error('cleanup failed');
+			const response = countingResponse();
+			response.return = () => Promise.reject(cleanupFailure);
+			const unhandled = [];
+			const onUnhandled = (reason) => reason === cleanupFailure && unhandled.push(reason);
+			process.on('unhandledRejection', onUnhandled);
+			try {
+				const { client } = await admittedClient(() => response);
+				client.close();
+				await waitFor(() => serverSockets[0].closed);
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			} finally {
+				process.off('unhandledRejection', onUnhandled);
+			}
+			assert.deepStrictEqual(unhandled, []);
 		});
 	});
 

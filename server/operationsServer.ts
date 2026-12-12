@@ -92,10 +92,7 @@ async function operationsServer(options: ServerOptions & { resources?: Resources
 			// Studio uses to bootstrap a new instance fails with "No session for login".
 			// Node only: on Bun the ops API is served by delegating to Fastify via inject(), and
 			// auth is applied through fastifyAuth's Bun shim (there is no `_nodeRequest` for the
-			// auth middleware to attach the resolved user to). Register per port because `http()`
-			// tags each responder entry with `options.port || port`, so passing both ports in one
-			// call would mis-tag the secure entry with the plain port and leave the secure
-			// listener's chain without authentication.
+			// auth middleware to attach the resolved user to).
 			// The MCP Origin guard goes first: this middleware answers a refused credential with 401 before Fastify runs.
 			if (typeof globalThis.Bun === 'undefined') {
 				const mcpOriginGuard = operationsOriginGuardMiddleware(getConfigObj() ?? {});

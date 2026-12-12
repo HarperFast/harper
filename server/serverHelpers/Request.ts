@@ -47,6 +47,8 @@ export class Request<Body = any> {
 	public createdResource?: boolean;
 	public newLocation?: string;
 	public isWebSocket?: boolean;
+	/** The WebSocket subprotocol the handshake answered, when a `server.ws()` handler on the port registered it. */
+	declare webSocketProtocol?: string;
 	public user?: any; // User object can be attached during authentication
 	public response: {
 		status?: number;
@@ -411,6 +413,8 @@ export class UwsRequest {
 	public url: string;
 	public headers: RequestHeaders;
 	public isWebSocket?: boolean;
+	/** The WebSocket subprotocol the handshake answered, when a `server.ws()` handler on the port registered it. */
+	declare webSocketProtocol?: string;
 	public user?: any;
 	public response: {
 		status?: number;

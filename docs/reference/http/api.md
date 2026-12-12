@@ -224,9 +224,28 @@ type WsListener = (ws: WebSocket, request: Request, chainCompletion: Promise<voi
 
 WsOptions supports the same options as [HttpOptions](#httpoptions), plus:
 
-| Property     | Type   | Default | Description                                     |
-| ------------ | ------ | ------- | ----------------------------------------------- |
-| `maxPayload` | number | 100 MB  | Maximum WebSocket message size accepted by `ws` |
+| Property      | Type               | Default | Description                                                                   |
+| ------------- | ------------------ | ------- | ----------------------------------------------------------------------------- |
+| `maxPayload`  | number             | 100 MB  | Maximum WebSocket message size accepted by `ws`                               |
+| `subProtocol` | string \| string[] | -       | WebSocket subprotocols this handler speaks; see [Subprotocols](#subprotocols) |
+
+### Subprotocols
+
+<VersionBadge version="v5.5.0" />
+
+The `subProtocol` tokens of every `server.ws()` registration on a port form one list for that port. When a client offers several subprotocols (`Sec-WebSocket-Protocol: legacy, harper-v2`), the handshake answers the first offered token that any handler on the port registered, whatever the path, and sets it as `request.webSocketProtocol`. When no offered token is registered, the handshake answers the first offered token and `request.webSocketProtocol` is `undefined`. A handler checks `request.webSocketProtocol` and calls `next` for connections that are not its own:
+
+```js
+server.ws(
+	(ws, request, chainCompletion, next) => {
+		if (request.webSocketProtocol !== 'harper-v2') return next(ws, request, chainCompletion);
+		// handle the harper-v2 protocol
+	},
+	{ subProtocol: 'harper-v2' }
+);
+```
+
+A token must be a valid protocol token (letters, digits and ``!#$%&'*+-.^_`|~``); `server.ws()` throws a `TypeError` otherwise.
 
 ---
 

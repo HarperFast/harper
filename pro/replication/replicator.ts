@@ -192,8 +192,8 @@ export async function start(options) {
 				: undefined,
 	};
 	// noinspection JSVoidFunctionReturnValueUsed
-	// @ts-expect-error
-	const wsServers = server.ws(async (ws, request, chainCompletion, next) => {
+	// replication uses socket members the Server.ws() callback type does not declare
+	const wsServers = server.ws(async (ws: any, request, chainCompletion, next) => {
 		logger.debug('Incoming WS connection received ' + request.url);
 		if (request.headers.get('sec-websocket-protocol') !== 'harperdb-replication-v1') {
 			return next(ws, request, chainCompletion);

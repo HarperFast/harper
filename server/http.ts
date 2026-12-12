@@ -56,6 +56,7 @@ import { isolatedApplicationUnavailable } from './isolatedHostGuard.ts';
 import { corsAccessListAllows } from '../utility/corsAccessList.ts';
 import { WebSocketServer } from 'ws';
 import { loadNativePackage } from '../utility/packageUtils.js';
+import { registeredProtocolTokens, selectProtocol } from './serverHelpers/webSocketProtocol.ts';
 
 const { errorToString, errorForLog } = harperLogger;
 const websocketServers = {};
@@ -589,7 +590,7 @@ export function httpServer(listener, options) {
 		if (typeof listener === 'function') {
 			const entry = {
 				listener,
-				port: options?.port || port,
+				port,
 				name: options?.name ?? getComponentName(),
 				before: options?.before,
 				after: options?.after,
@@ -1840,7 +1841,6 @@ const resolvedChainDescriptions: Record<string, Record<string, SerializedRoute[]
 	websocket: {},
 };
 
-// Preserve the original port type because route selection uses strict equality.
 const builtChainPorts: Record<string, Map<string, number | string>> = {
 	http: new Map(),
 	upgrade: new Map(),
@@ -1982,7 +1982,7 @@ function onUpgrade(listener: UpgradeListener, options: UpgradeOptions) {
 		warnIfUpgradeMiddlewareUnreachable(listener, port);
 		const entry = {
 			listener,
-			port: options?.port || port,
+			port,
 			name: options?.name ?? getComponentName(),
 			before: options?.before,
 			after: options?.after,
@@ -2007,9 +2007,29 @@ type OnWebSocketOptions = {
 	after?: string;
 	urlPath?: string;
 	host?: string;
+	subProtocol?: string | readonly string[];
 };
 const websocketListeners = [],
 	websocketChains = {};
+// one set per port, shared by the Node server and the uWS serve configs of the port and its UDS mirror; keyed
+// as the servers and chains are, so 9926 and '9926' are one port. A chain also runs the handlers registered on
+// 'all', so every port's set holds their tokens too
+const webSocketProtocolsByPort = new Map<string, Set<string>>();
+function webSocketProtocols(port: number | string): Set<string> {
+	const key = String(port);
+	let protocols = webSocketProtocolsByPort.get(key);
+	if (!protocols) {
+		protocols = new Set(key === 'all' ? undefined : webSocketProtocolsByPort.get('all'));
+		webSocketProtocolsByPort.set(key, protocols);
+	}
+	return protocols;
+}
+/** Under the port the handler's chain entry has, so a handshake answers only what that port's chain runs. */
+function registerWebSocketProtocols(port: number | string, tokens: readonly string[]) {
+	for (const token of tokens) webSocketProtocols(port).add(token);
+	if (String(port) !== 'all') return;
+	for (const protocols of webSocketProtocolsByPort.values()) for (const token of tokens) protocols.add(token);
+}
 export function hasOpenWebSockets(): boolean {
 	for (const port in websocketServers) {
 		if (websocketServers[port].clients.size > 0) return true;
@@ -2033,6 +2053,7 @@ export function closeWebSockets() {
  */
 function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOptions) {
 	const servers = [];
+	const subProtocols = registeredProtocolTokens(options?.subProtocol);
 
 	for (const { port, secure } of getPorts(options)) {
 		setPortServerMap(port, {
@@ -2041,9 +2062,12 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 		});
 
 		const server = getHTTPServer(port, secure, options);
+		const protocols = webSocketProtocols(port);
+		registerWebSocketProtocols(port, subProtocols);
 
 		const installUwsWsHandler = (cfg: any) => {
 			if (!cfg || cfg.wsHandler) return;
+			cfg.wsProtocols = protocols;
 			// Registration-order complement to warnIfUpgradeMiddlewareUnreachable(): middleware
 			// registered before this uWS transport existed is equally unreachable.
 			for (const entry of upgradeListeners) {
@@ -2074,6 +2098,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 						signal: ac.signal,
 					});
 					request.isWebSocket = true;
+					request.webSocketProtocol = upgrade.protocol;
 					if (isolatedApplicationUnavailable(request, options.usageType === 'operations-api')) {
 						return ws.close(1013, 'Try again later');
 					}
@@ -2095,7 +2120,9 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 			// native app.ws() rather than the Node ws.WebSocketServer + server 'upgrade' event. We wire a
 			// wsHandler into the shared uwsServeConfig; createUwsServer registers app.ws() when it listens.
 			installUwsWsHandler(uwsServeConfigs[port]);
-		} else if (!websocketServers[port]) {
+		} else if (String(port) !== 'all' && !websocketServers[port]) {
+			// not for 'all', which never binds: its default upgrade would take over the handshakes of the ports
+			// registered after it, and each port's own server already runs the 'all' handlers in its chain
 			const WebSocketServerForPort = isBun
 				? (bunWebSocketServer ??= loadNativePackage('ws', 'index.js').WebSocketServer)
 				: WebSocketServer;
@@ -2103,12 +2130,15 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 				noServer: true,
 				// TODO: this should be a global config and not per ws listener
 				maxPayload: options.maxPayload ?? 100 * 1024 * 1024, // The ws library has a default of 100MB
+				// called only for an offer; without it ws answers the first offered token
+				handleProtocols: (offered: Set<string>) => selectProtocol(offered, protocols) ?? false,
 			});
 
 			websocketServers[port].on('connection', (ws, incomingMessage) => {
 				try {
 					const request = new Request(incomingMessage);
 					request.isWebSocket = true;
+					if (protocols.has(ws.protocol)) request.webSocketProtocol = ws.protocol;
 					if (isolatedApplicationUnavailable(request, options.usageType === 'operations-api')) {
 						return ws.close(1013, 'Try again later');
 					}
@@ -2155,7 +2185,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 
 		const wsEntry = {
 			listener,
-			port: options?.port || port,
+			port,
 			name: options?.name ?? getComponentName(),
 			before: options?.before,
 			after: options?.after,

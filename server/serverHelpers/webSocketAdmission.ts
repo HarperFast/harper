@@ -1,5 +1,5 @@
 // Both pairs count complete messages: the transport assembles a fragmented one first, bounded by its
-// own maxPayload (server/http.ts).
+// own maxPayload (server/http.ts). The pre-verdict pair also bounds what an admitted connection leaves unread.
 export const PRE_VERDICT_MAX_BYTES = 4 * 1024 * 1024;
 export const PRE_VERDICT_MAX_FRAMES = 1024;
 export const REFUSED_CLOSE_GRACE_MS = 2000;
@@ -9,6 +9,7 @@ export const WEBSOCKET_INVALID_PAYLOAD = 1007;
 export const WEBSOCKET_MESSAGE_TOO_BIG = 1009;
 export const PRE_VERDICT_LIMIT_REASON = 'Too much data was sent before the connection was accepted';
 export const UNDECODABLE_MESSAGE_REASON = 'A message could not be decoded';
+export const UNREAD_LIMIT_REASON = 'Too much data was sent that the server has not read';
 
 export const WEBSOCKET_OPEN = 1;
 const WEBSOCKET_CLOSED = 3;
