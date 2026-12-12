@@ -332,59 +332,63 @@ describe('slow clients', { concurrency: true }, () => {
 		}
 	});
 
-	it(
-		'sends all of an early reply to a client that half-closes mid-upload and reads slowly',
-		{
-			skip: process.platform === 'win32',
-		},
-		async () => {
-			const unixApp = uws.App().post('/early', (res) => {
-				res.onData(() => {});
-				res.end(big);
-			});
-			const path = await listenUnix(unixApp, 'early');
-			let bytes = 0;
-			let head = '';
-			let ended = false;
-			const reader = connect(path, () =>
-				reader.write('POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabcdefghij')
-			);
-			reader.pause();
-			reader.on('data', (chunk: Buffer) => {
-				bytes += chunk.length;
-				if (head.length < 512) {
-					head += chunk.toString('latin1', 0, 512);
-				}
-			});
-			reader.on('end', () => (ended = true));
-			reader.on('error', () => {});
-			const trickle = setInterval(() => {
-				reader.once('data', () => reader.pause());
-				reader.resume();
-			}, 250);
-			try {
-				await delay(200);
-				// The upload stops for good, so nothing but the reply's own progress may bound the wait.
-				reader.end();
-				await delay(14000);
-				clearInterval(trickle);
-				reader.resume();
-				await waitFor(
-					() => ended,
-					10000,
-					() => `${bytes} bytes`
+	for (const halfClose of [true, false]) {
+		it(
+			halfClose
+				? 'sends all of an early reply to a client that half-closes mid-upload and reads slowly'
+				: 'sends all of an early reply to a client whose upload stalls while it reads slowly',
+			{ skip: process.platform === 'win32' },
+			async () => {
+				const unixApp = uws.App().post('/early', (res) => {
+					res.onData(() => {});
+					res.end(big);
+				});
+				const path = await listenUnix(unixApp, halfClose ? 'early-fin' : 'early-stall');
+				let bytes = 0;
+				let head = '';
+				let ended = false;
+				const reader = connect(path, () =>
+					reader.write('POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabcdefghij')
 				);
-				const headLength = head.indexOf('\r\n\r\n') + 4;
-				assert.ok(headLength > 4, head);
-				assert.strictEqual(bytes - headLength, big.length);
-			} finally {
-				clearInterval(trickle);
-				reader.destroy();
-				unixApp.close();
-				rmSync(path, { force: true });
+				reader.pause();
+				reader.on('data', (chunk: Buffer) => {
+					bytes += chunk.length;
+					if (head.length < 512) {
+						head += chunk.toString('latin1', 0, 512);
+					}
+				});
+				reader.on('end', () => (ended = true));
+				reader.on('error', () => {});
+				const trickle = setInterval(() => {
+					reader.once('data', () => reader.pause());
+					reader.resume();
+				}, 250);
+				try {
+					await delay(200);
+					// The upload stops for good, so nothing but the reply's own progress may bound the wait.
+					if (halfClose) {
+						reader.end();
+					}
+					await delay(14000);
+					clearInterval(trickle);
+					reader.resume();
+					await waitFor(
+						() => ended,
+						10000,
+						() => `${bytes} bytes`
+					);
+					const headLength = head.indexOf('\r\n\r\n') + 4;
+					assert.ok(headLength > 4, head);
+					assert.strictEqual(bytes - headLength, big.length);
+				} finally {
+					clearInterval(trickle);
+					reader.destroy();
+					unixApp.close();
+					rmSync(path, { force: true });
+				}
 			}
-		}
-	);
+		);
+	}
 });
 
 describe('the timer sweep', () => {

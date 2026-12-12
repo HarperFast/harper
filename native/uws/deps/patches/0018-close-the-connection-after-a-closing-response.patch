@@ -7,11 +7,32 @@ sends what it queued, and then half-closes: it reads on and drops what arrives u
 the receive deadline passes, since closing with input unread would reset the connection and could cost
 the peer the end of the reply. A client that half-closes after its request still gets the rest of a
 finished response that is still queued, bounded by the send deadline alone: the connection then closes
-once it has left, as after Connection: close. A Connection: close written as a response header marks the
-connection, so end() writes no second field, and end() or tryEnd() asked to close the connection after
-the body has started no longer writes a Connection field into the body. A status line given to the
-binding's raw writeStatus is not scanned; the caller passes closeConnection instead.
+once it has left, as after Connection: close. The same holds when the receive deadline passes on an
+upload that stopped while a finished reply is still leaving and its send deadline is still ahead. A
+Connection: close written as a response header marks the connection, so end() writes no second field,
+and end() or tryEnd() asked to close the connection after the body has started no longer writes a
+Connection field into the body. A status line given to the binding's raw writeStatus is not scanned; the
+caller passes closeConnection instead.
 
+--- a/src/AsyncSocket.h
++++ b/src/AsyncSocket.h
+@@ -120,6 +120,16 @@ protected:
+         syncDeadlines();
+     }
+ 
++    bool sendDeadlineAhead() {
++        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
++        if (asyncSocketData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
++            return false;
++        }
++        unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
++        unsigned int ticks = (asyncSocketData->sendDeadline + 240 - now) % 240;
++        return ticks && ticks <= DEADLINE_TICKS;
++    }
++
+     void refreshReceiveDeadline() {
+         getAsyncSocketData()->receiveDeadline = deadlineFromNow();
+         syncDeadlines();
 --- a/src/HttpContext.h
 +++ b/src/HttpContext.h
 @@ -139,6 +139,11 @@ private:
@@ -121,7 +142,7 @@ binding's raw writeStatus is not scanned; the caller passes closeConnection inst
                  }
              }
  
-@@ -430,10 +462,18 @@ private:
+@@ -430,19 +462,36 @@ private:
              return s;
          });
  
@@ -134,6 +155,26 @@ binding's raw writeStatus is not scanned; the caller passes closeConnection inst
 +             * more can arrive, so only the send deadline bounds the wait */
 +            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
 +            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length()) {
++                httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;
++                ((HttpResponse<SSL> *) s)->setReceiveDeadline(false);
++                return s;
++            }
++
+             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
+             return asyncSocket->close();
+ 
+         });
+ 
+-        /* Handle socket timeouts, simply close them so to not confuse client with FIN */
+         us_socket_context_on_timeout(SSL, getSocketContext(), [](us_socket_t *s) {
+ 
+-            /* Force close rather than gracefully shutdown and risk confusing the client with a complete download */
++            /* An upload that stopped does not cut off a finished reply still leaving and making progress:
++             * the reply leaves, bounded by the send deadline, and the connection then closes as after
++             * Connection: close */
++            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
++            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length() &&
++                ((HttpResponse<SSL> *) s)->sendDeadlineAhead()) {
 +                httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;
 +                ((HttpResponse<SSL> *) s)->setReceiveDeadline(false);
 +                return s;

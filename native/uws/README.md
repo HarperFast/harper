@@ -95,7 +95,8 @@ example with `buffer.slice(0)`.
   upload is paused. A connection closes 8 to 12 seconds after its client stops sending request bytes
   the server is reading, stops taking queued output, or leaves the connection idle between requests.
   A pending response whose output has all been sent stays open however long it waits, and so does an
-  upload the app paused.
+  upload the app paused. A finished response still being sent outlives an upload that stopped, or a
+  client that half-closed: the client gets all of it, and the connection then closes.
 - **`Connection: close`.** A request that lists `close` in any `Connection` field, in any case, or a
   response that writes `Connection: close` as a header, ends the connection after that response:
   whatever the client sent after the request is neither handled nor answered. Text given to
@@ -107,6 +108,7 @@ example with `buffer.slice(0)`.
   `tryEnd` has accepted, including any still queued, not the bytes the client has received: retry a
   `tryEnd` from that offset. `write()` does not advance it, so a chunked producer tracks its own
   progress.
+- **`ping()`** throws a `RangeError` for a message over 125 bytes, which the client would refuse.
 - **A cut-off body after its response.** When the connection closes before a body ends whose response
   has already ended, its `onData` callback is called once more with an empty buffer, `isLast` false and
   a third argument, `aborted`, true. While the response is pending, `onAborted` reports the close

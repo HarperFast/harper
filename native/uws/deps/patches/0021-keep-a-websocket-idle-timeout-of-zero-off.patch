@@ -1,0 +1,15 @@
+A WebSocket idleTimeout of 0 turns the idle timer off again when automatic pings are on. Subtracting the
+ping margin from 0 wrapped to 65532 seconds, so an idle connection got a ping about four minutes later
+and was closed if it did not answer.
+
+--- a/src/WebSocketContextData.h
++++ b/src/WebSocketContextData.h
+@@ -90,7 +90,7 @@ public:
+             margin = (unsigned short) (margin << 1);
+         }
+         idleTimeoutComponents = {
+-            idleTimeout - (sendPingsAutomatically ? margin : 0), /* reduce normal idleTimeout if it is extended by ping-timeout */
++            idleTimeout - (sendPingsAutomatically && idleTimeout ? margin : 0), /* reduce normal idleTimeout if it is extended by ping-timeout */
+             margin /* ping-timeout - also used for end() timeout */
+         };
+     }

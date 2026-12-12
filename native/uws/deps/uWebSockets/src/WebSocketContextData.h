@@ -90,7 +90,7 @@ public:
             margin = (unsigned short) (margin << 1);
         }
         idleTimeoutComponents = {
-            idleTimeout - (sendPingsAutomatically ? margin : 0), /* reduce normal idleTimeout if it is extended by ping-timeout */
+            idleTimeout - (sendPingsAutomatically && idleTimeout ? margin : 0), /* reduce normal idleTimeout if it is extended by ping-timeout */
             margin /* ping-timeout - also used for end() timeout */
         };
     }
