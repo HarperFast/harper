@@ -458,15 +458,23 @@ describe('The default Resource connect()', () => {
 		}
 	});
 
-	it('leaves what the client sends to a connect() that overrides it', () => {
+	it('leaves what the client sends to a connect() that overrides it, static or not', () => {
 		class Reading extends Resource {
 			connect(input, query) {
 				return super.connect(input, query);
 			}
 		}
-		const input = new BoundedEventQueue(10, 100);
-		new Reading(null, {}).connect(input, target);
-		input.deliver({ i: 1 }, 10);
-		assert.strictEqual(input.queue.length, 1);
+		// a static override that calls the base dispatcher reaches the default instance method
+		class StaticReading extends Resource {
+			static connect(...args) {
+				return super.connect(...args);
+			}
+		}
+		for (const Overriding of [Reading, StaticReading]) {
+			const input = new BoundedEventQueue(10, 100);
+			new Overriding(null, {}).connect(input, target);
+			input.deliver({ i: 1 }, 10);
+			assert.strictEqual(input.queue.length, 1, Overriding.name);
+		}
 	});
 });
