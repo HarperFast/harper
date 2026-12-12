@@ -56,6 +56,7 @@ const GROUPS = [
 	'unitTests/utility/**/*test.*js',
 	'unitTests/validation/**/*test.*js',
 	// Individually verified files from directories not yet covered wholesale.
+	'unitTests/dataLayer/archiveSources/**/*test.*js',
 	'unitTests/dataLayer/restoreChild.test.js',
 	'unitTests/dataLayer/restoreIntent.test.js',
 	'unitTests/dataLayer/restorePublication.test.js',

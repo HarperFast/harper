@@ -2,7 +2,7 @@
 
 Backup and restore, version gating, system-table bootstrap, storage migration and the legacy SQL executor.
 
-**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
+**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -271,6 +271,27 @@ database directory and next to each blob root), and installed by rename (harper#
   taken over only under a
   reclaim marker named for its owner. Whoever finds a lock abandoned removes all its parts or none, by
   whether a receipt names the engine area; the main thread does so when the holding thread exits.
+
+### Pulled archives: Harper writes a source's credentials to no durable record (`dataLayer/restorePull.ts`)
+
+A `restore_backup_archive` `source` (harper#2639) is fetched by the job, so the request that carries its
+credentials is queued; `system.hdb_job` persists a job's whole request and replicates it. What the
+archive itself carries (manifest, entry names) is recorded as an upload's is, unscrubbed: a store
+that echoes its bearer into the archive it serves gets it recorded (docs: backups/operations.md).
+
+- **The durable request is built, not filtered.** `restoreBackupFromSource` copies `DURABLE_FIELDS`
+  and the adapter's `persisted()` form (`archive_source`, descriptions only) into the job; a field
+  added to a source cannot reach the row by omission. Clients cannot send `archive_source`.
+- **The credential reaches one worker's spawn data, on main.** `executeJob` passes it to
+  `startJobWorker`, which registers a workerData provider for that one options object and marks the
+  worker `replaceable: false`; `startCopy` reuses options and gets none. So a pull asked of a worker
+  thread is forwarded to main (`chooseOperation`). Job workers run with `autoRestart: false`, so a job
+  that loses its worker is never re-run: `settleAbandonedJob` ends it as an `ERROR`. A copy that did run
+  would fail closed in `stagePulledArchive`, never restoring the latest managed backup or re-fetching.
+- **Every adapter fetches through `httpsGet`,** the S3 SDK included (a structural `requestHandler`), so
+  the address policy, deadline and `AcquisitionScope` teardown have one owner. A failure is rebuilt by
+  `sourceFailure` from the description and a status or fixed code: a store's or SDK's message can echo
+  a signed URL.
 
 ## RocksDB managed backups: blob snapshots (`dataLayer/blobBackup.ts`)
 
