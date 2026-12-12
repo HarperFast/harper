@@ -1067,7 +1067,8 @@ function readBody(request) {
 			handler: async (request) => {
 				if (request.method === 'GET') return { status: 200, body: 'second' };
 				await waitFor(() => request.body.readableLength >= request.body.readableHighWaterMark);
-				arrivedTogether = request.body.readableEnded || request.body.readableLength === 96 * 1024;
+				// the terminator was pushed with the payload, before the handler read anything
+				arrivedTogether = request.body._readableState.ended;
 				const length = (await readBody(request)).length;
 				await new Promise((resolve) => setTimeout(resolve, 300));
 				return { status: 200, body: String(length) };
@@ -1117,6 +1118,8 @@ function readBody(request) {
 				setTimeout(() => res.resume(), 300);
 				res.on('data', (chunk) => (length += chunk.length));
 				res.on('end', () => resolve(length));
+				res.on('error', reject);
+				res.on('close', () => reject(new Error(`the response closed after ${length} bytes`)));
 			});
 			req.on('error', reject);
 			req.end(Buffer.alloc(size));
@@ -1163,6 +1166,7 @@ try {
 		let server;
 		let port;
 		const opened = [];
+		const closedOnClose = [];
 
 		before(async function () {
 			port = await getFreeTcpPort();
@@ -1174,6 +1178,12 @@ try {
 					body: req.pathname === '/ip' ? String(req.ip) : req.pathname === '/head' ? 'should-be-suppressed' : 'http',
 				}),
 				wsHandler: (ws, upgrade) => {
+					if (upgrade.url === '/close' || upgrade.url === '/terminate') {
+						if (upgrade.url === '/close') ws.close(1000, 'done');
+						else ws.terminate();
+						closedOnClose.push(ws._socket.closed);
+						return;
+					}
 					opened.push({ url: upgrade.url, auth: upgrade.headers.authorization, ip: upgrade.ip });
 					ws.on('message', (data) => ws.send(Buffer.concat([Buffer.from('echo:'), data])));
 					ws.send('welcome'); // text frame
@@ -1320,6 +1330,17 @@ try {
 				refusingServer.close();
 			}
 		});
+
+		for (const route of ['/close', '/terminate']) {
+			it(`reports the socket closed as soon as the server calls ${route.slice(1)}`, async function () {
+				const client = new WebSocket(`ws://127.0.0.1:${port}${route}`);
+				// terminating in the open handler can cut the handshake, which the client reports as an error
+				client.on('error', () => {});
+				await new Promise((resolve) => client.once('close', resolve));
+				// uWS runs the close handler inside close() and terminate(), so a sender sees loss at once
+				assert.strictEqual(closedOnClose.at(-1), true);
+			});
+		}
 
 		it('accepts an upgrade, exposes url/headers/ip, and round-trips text and binary frames', function (done) {
 			const client = new WebSocket(`ws://127.0.0.1:${port}/sub?x=1`, { headers: { authorization: 'Bearer t' } });
