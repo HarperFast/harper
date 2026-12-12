@@ -151,8 +151,13 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 	it('keeps one registry for a port given as a number and as a string', async () => {
 		const port = nextPort++;
 		const seen = [];
-		// either handler may be the one the chain runs; both record what the resource is told
-		server.ws((ws, request) => seen.push(request.webSocketProtocol), { port, subProtocol: 'legacy' });
+		server.ws(
+			(ws, request, completion, next) => {
+				seen.push(request.webSocketProtocol);
+				return next(ws, request, completion);
+			},
+			{ port, subProtocol: 'legacy' }
+		);
 		server.ws((ws, request) => seen.push(request.webSocketProtocol), { port: String(port), subProtocol: 'two' });
 		const listenPort = await listenOnLoopback(SERVERS[port]);
 		const client = new WebSocket(`ws://127.0.0.1:${listenPort}/`, ['other', 'two', 'legacy']);
@@ -164,9 +169,10 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 			}),
 			'the handshake'
 		);
-		await waitFor(() => seen.length > 0, 5000);
+		// one chain runs both handlers, and the answer is one both registered on the port
+		await waitFor(() => seen.length === 2, 5000);
 		assert.strictEqual(client.protocol, 'two');
-		assert.deepStrictEqual(new Set(seen), new Set(['two']));
+		assert.deepStrictEqual(seen, ['two', 'two']);
 	});
 
 	it('reads an offer as ws does: space and tab around each token, and nothing else', () => {

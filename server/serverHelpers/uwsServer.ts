@@ -1093,7 +1093,6 @@ function registerWsBehavior(
 			req.forEach((name: string, value: string) => addHeader(headers, headerName(name), value));
 			const offered = offeredProtocols(headers['sec-websocket-protocol']);
 			if (offered === undefined) {
-				// as the Node transport refuses it
 				res.writeStatus('400 Bad Request').end('Invalid Sec-WebSocket-Protocol header');
 				return;
 			}

@@ -1,7 +1,6 @@
 /**
  * WebSocket subprotocol selection and the unread-message limit, over a real Harper. The fixture registers
- * `harper-test` under `rest.subProtocol`, and MQTT registers `mqtt` on the same port; a table's default connect
- * reads none of its messages.
+ * `harper-test` under `rest.subProtocol`, and MQTT registers `mqtt` on the same port.
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
@@ -111,12 +110,13 @@ suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => 
 		strictEqual(packets[0]?.returnCode, 0);
 	});
 
-	test('closes a connection whose resource leaves more than the limit unread', async () => {
-		const ws = await open('/Quiet/', []);
+	test('closes a connection whose resource leaves more than the limit unread', { timeout: 30_000 }, async () => {
+		const ws = await open('/Unread/', []);
+		// accepted: the resource has started, so the burst meets the unread limit, not the one before acceptance
+		await until(() => ws.received.length > 0, 'the resource to start');
 		for (let i = 0; i <= 1100; i++) ws.send(JSON.stringify({ sequence: i }));
 		const { code, reason } = await ws.closed;
 		strictEqual(code, MESSAGE_TOO_BIG);
-		// the bound on what an accepted connection leaves unread, not the one before it is accepted
 		strictEqual(reason, 'Too much data was sent that the server has not read');
 	});
 });
