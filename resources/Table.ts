@@ -673,7 +673,7 @@ export function ignoreAlreadyDropped(error: any): void {
 function checkBeforeSource<Result>(
 	hook: (() => Result) | undefined,
 	rowWriteCheck: (existing: any, next: any) => void,
-	cached: () => any,
+	pendingWrite: () => any,
 	images: (existing: any) => [existing: any, next: any],
 	source: any,
 	id: Id,
@@ -692,8 +692,8 @@ function checkBeforeSource<Result>(
 		if (transaction?.disconnected) throw requestAbortedError();
 		return hook();
 	};
-	return () => {
-		const existing = cached();
+	const check = () => {
+		const existing = currentRow(pendingWrite().entry);
 		if (existing != null) {
 			rowWriteCheck(...images(existing));
 			return hook();
@@ -716,6 +716,16 @@ function checkBeforeSource<Result>(
 			}
 		);
 	};
+	check.readsSourceRow = true;
+	return check;
+}
+
+/**
+ * The row the commit checks a scoped write against. A stub or expired row's owner may be one the source no longer
+ * has, so when the write's before hook checks the source's row instead, the commit checks only the row it leaves.
+ */
+function committedBase(write: any, entry: any, value: any): any {
+	return write.before?.readsSourceRow && currentRow(entry) === undefined ? undefined : value;
 }
 
 function noSourceWrite(): undefined {
@@ -2454,6 +2464,8 @@ type SubscriberState = {
 	getFullRecord: boolean;
 	includeSuperseded: boolean;
 	allowsEvent: ((event: any) => boolean) | null;
+	/** The rules version a provider principal subscribed under: a rule change ends it, and until then it gets no rows */
+	rulesAtBind?: number;
 	/**
 	 * While the count, !omitCurrent, and non-collection branches replay older messages, real-time
 	 * messages from the listener accumulate here and are drained at the end of the replay so they
@@ -2550,6 +2562,16 @@ function wasMergedInto(entry: any, txnLogKey: number, nodeId: number | undefined
 		entry.additionalAuditRefs?.some(
 			(ref: { version: number; nodeId?: number }) => ref.version === txnLogKey && (ref.nodeId ?? 0) === (nodeId ?? 0)
 		)
+	);
+}
+
+// a rule change ends a provider principal's subscription (recheckLiveSubscriptions); until then it delivers no rows
+function rulesMoved(state: SubscriberState, event: any): boolean {
+	return (
+		state.rulesAtBind !== undefined &&
+		event.type !== 'end_txn' &&
+		event.type !== 'reload' &&
+		rowAccessRulesVersion() !== state.rulesAtBind
 	);
 }
 
@@ -3671,7 +3693,6 @@ export function makeTable(options): TableResourceClass {
 		static _refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void {
 			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
 		}
-		/** The relationships a wildcard copy of a record leaves out for `context`'s principal. */
 		static _wildcardOmissions(context: any): Set<string> | undefined {
 			return scopedRelationshipsFor(context?.user);
 		}
@@ -7706,7 +7727,7 @@ export function makeTable(options): TableResourceClass {
 					: checkBeforeSource(
 							writeToSource(),
 							rowWriteCheck,
-							() => currentRow(write.entry),
+							() => write,
 							(existing) => {
 								// merged onto the base the commit uses: in false mode the stored row, not this instance
 								const next = fullUpdate
@@ -8787,7 +8808,10 @@ export function makeTable(options): TableResourceClass {
 					if (!fullUpdate && existingRecord == null && recordToStore)
 						recordToStore = completeCreatedRecord(recordToStore, id, options?.version ?? txnTime);
 					// on the record this commit is based on, so a concurrent write cannot move a row past the rule
-					rowWriteCheck?.(existingRecord, recordToStore);
+					rowWriteCheck?.(
+						priorStagedOp ? existingRecord : committedBase(write, existingEntry, existingRecord),
+						recordToStore
+					);
 					this.#record = recordToStore;
 					if (recordToStore && recordToStore.getRecord)
 						throw new Error('Can not assign a record to a record, check for circular references');
@@ -9343,7 +9367,7 @@ export function makeTable(options): TableResourceClass {
 					: checkBeforeSource(
 							sourceDelete,
 							rowWriteCheck,
-							() => currentRow(write.entry),
+							() => write,
 							(existing) => [existing, null],
 							(this.constructor as any).source,
 							id,
@@ -9398,7 +9422,7 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
-					rowWriteCheck?.(existingRecord, null);
+					rowWriteCheck?.(priorStaged ? existingRecord : committedBase(write, existingEntry, existingRecord), null);
 					let residencySlot: number | undefined;
 					if (residencyPolicy) {
 						residencySlot = residencyPolicy.byAttribute
@@ -11454,14 +11478,11 @@ export function makeTable(options): TableResourceClass {
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
 			const subContext = this.getContext() as any;
 			const applicationRowFilter = typeof request.rowFilter === 'function' ? request.rowFilter : undefined;
-			// a rule change ends the subscription (recheckLiveSubscriptions); until then it delivers nothing
-			const rulesAtBind = inReadScope ? rowAccessRulesVersion() : undefined;
-			const scopeFilter =
-				inReadScope && ((record: any) => rowAccessRulesVersion() === rulesAtBind && inReadScope(record));
-			const rowFilter = scopeFilter
+			if (isRowScopedUser(subContext?.user)) state.rulesAtBind = rowAccessRulesVersion();
+			const rowFilter = inReadScope
 				? applicationRowFilter
-					? (record: any, context: any) => scopeFilter(record) && applicationRowFilter(record, context)
-					: scopeFilter
+					? (record: any, context: any) => inReadScope(record) && applicationRowFilter(record, context)
+					: inReadScope
 				: applicationRowFilter;
 			const eventFilter = typeof request.eventFilter === 'function' ? request.eventFilter : undefined;
 			if (applicationRowFilter?.constructor?.name === 'AsyncFunction') {
@@ -12308,7 +12329,7 @@ export function makeTable(options): TableResourceClass {
 					: checkBeforeSource(
 							sourcePublish,
 							rowWriteCheck,
-							() => currentRow(write.entry),
+							() => write,
 							(existing) => [existing, existing == null ? publishedRow(message, id, primaryKey) : null],
 							(this.constructor as any).source,
 							id,
@@ -12339,7 +12360,7 @@ export function makeTable(options): TableResourceClass {
 						return;
 					}
 					if (rowWriteCheck) {
-						const existing = existingEntry?.value;
+						const existing = committedBase(write, existingEntry, existingEntry?.value);
 						rowWriteCheck(existing, existing == null ? publishedRow(message, id, primaryKey) : null);
 					}
 					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
@@ -14060,6 +14081,7 @@ export function makeTable(options): TableResourceClass {
 				state.pendingRealTimeQueue.push(event);
 			} else {
 				if (state.allowsEvent && !state.allowsEvent(event)) return;
+				if (rulesMoved(state, event)) return;
 				if (databaseName !== 'system') {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
@@ -14382,6 +14404,7 @@ export function makeTable(options): TableResourceClass {
 		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.
 		if (!alreadyFiltered && allowsEvent && !allowsEvent(event)) return isSubscriptionActive(subscription);
 		if (!isSubscriptionActive(subscription)) return false;
+		if (rulesMoved(state, event)) return true;
 		if (databaseName !== 'system') {
 			recordAction(event.size ?? 1, 'db-message', tableName, null);
 		}

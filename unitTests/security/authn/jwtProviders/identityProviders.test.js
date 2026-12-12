@@ -1099,8 +1099,15 @@ describe('identity providers (#5166)', function () {
 					...providerDefinition({ audience: 'another-app' }),
 				});
 				await addIdentityProvider({ name: 'acme_off', hdb_user: superUser, ...providerDefinition({ enabled: false }) });
+				// another issuer may use the same audience
+				await addIdentityProvider({
+					name: 'other_issuer',
+					hdb_user: superUser,
+					...providerDefinition({ issuer: 'https://other-issuer.example.com' }),
+				});
 			} finally {
-				for (const name of ['acme', 'acme_too', 'acme_off']) await databases.system.hdb_identity_provider.delete(name);
+				for (const name of ['acme', 'acme_too', 'acme_off', 'other_issuer'])
+					await databases.system.hdb_identity_provider.delete(name);
 			}
 		});
 

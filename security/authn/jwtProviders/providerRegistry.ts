@@ -52,7 +52,6 @@ export function whenProvidersLoaded(timeoutMs: number): Promise<boolean> {
 	});
 }
 
-/** The enabled providers for a token's (normalized) issuer, or undefined when none is configured for it. */
 export function providersForIssuer(issuer: string): readonly IdentityProvider[] | undefined {
 	return providersByIssuer.get(issuer);
 }

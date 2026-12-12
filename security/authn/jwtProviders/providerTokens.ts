@@ -149,7 +149,6 @@ export function storedProviderPrincipal(user: ProviderPrincipal) {
 	};
 }
 
-/** Whether `user`'s provider is still enabled with the definition `user` was verified under. */
 export function isCurrentProviderPrincipal(user: ProviderPrincipal): boolean {
 	const provider = getIdentityProvider(user.provider);
 	return provider?.enabled === true && provider.revision === user.providerRevision;

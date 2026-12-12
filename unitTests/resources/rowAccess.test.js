@@ -715,6 +715,23 @@ describe('@rowAccess (#5166)', () => {
 				(error) => error.statusCode === 403
 			);
 			assert.deepStrictEqual(calls, []);
+			// and a stub whose source row is now the principal's takes the write the source took
+			for (const id of ['s14', 's15', 's16']) {
+				upstream[id] = { id, ownerId: 'alice', notes: 'alice' };
+				await Upstream.get(id);
+				await waitFor(() => Upstream.primaryStore.getEntry(id)?.value, { message: `${id} was never cached` });
+				upstream[id] = { id, ownerId: 'bob', notes: 'now bob' };
+				await Upstream.invalidate(id);
+			}
+			await Upstream.put('s14', { ownerId: 'bob', notes: 'bob edit' }, { user: bob });
+			await Upstream.delete('s15', { user: bob });
+			await Upstream.publish('s16', { ownerId: 'bob' }, { user: bob });
+			assert.deepStrictEqual(calls, [
+				['put', 's14'],
+				['delete', 's15'],
+				['publish', 's16'],
+			]);
+			assert.strictEqual((await Upstream.get('s14'))?.notes, 'bob edit');
 		});
 
 		it('reports a cached row outside the scope as not cached to a cache-only read', async () => {
@@ -765,6 +782,14 @@ describe('@rowAccess (#5166)', () => {
 			);
 			await Local.put('l3', { ownerId: 'bob' }, { user: bob });
 			assert.strictEqual((await Local.get('l3'))?.ownerId, 'bob');
+			// a stub whose source row is now the principal's is the principal's to replace
+			upstream.l4 = { id: 'l4', ownerId: 'alice' };
+			await Local.get('l4');
+			await waitFor(() => Local.primaryStore.getEntry('l4')?.value, { message: 'l4 was never cached' });
+			upstream.l4 = { id: 'l4', ownerId: 'bob' };
+			await Local.invalidate('l4');
+			await Local.put('l4', { ownerId: 'bob', notes: 'bob' }, { user: bob });
+			assert.strictEqual((await Local.get('l4'))?.notes, 'bob');
 		});
 
 		it('refuses a source write when neither the cache nor the source can supply the row', async () => {

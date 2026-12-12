@@ -952,6 +952,11 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	// verified under the provider and role as they are now. A role is reread after a change notification, and at
 	// most ROLE_RECHECK_MS apart regardless, since an hdb_role that keeps no audit log sends none.
 	function providerChanged(): boolean {
+		if (!principalStale()) return false;
+		if (!closing) closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
+		return true;
+	}
+	function principalStale(): boolean {
 		if (!isProviderPrincipal(user)) return false;
 		if (isCurrentProviderPrincipal(user)) {
 			const userChanges = userChangeCount();
@@ -970,7 +975,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				return false;
 			}
 		}
-		if (!closing) closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
 		return true;
 	}
 	function armAuthExpiry(expiresAt: number) {
@@ -1289,6 +1293,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 										if (disconnected || closing || admission === REFUSED || draining) return;
 									}
 								}
+								// [MQTT-3.2.0-1] a CONNACK answers a provider or role change made while this CONNECT waited,
+								// before the session is read
+								if (principalStale()) return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized);
 								return getSession({
 									user,
 									...packet,

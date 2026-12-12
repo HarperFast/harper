@@ -94,7 +94,9 @@ export async function addIdentityProvider(req: any) {
 				continue;
 			}
 			const shared =
-				other.issuer === provider.issuer && other.audience.find((value) => provider.audience.includes(value));
+				other.issuer === provider.issuer
+					? other.audience.find((value) => provider.audience.includes(value))
+					: undefined;
 			if (shared !== undefined) {
 				throw new ClientError(
 					`Identity provider '${row.id}' already accepts tokens from ${provider.issuer} for audience '${shared}'`

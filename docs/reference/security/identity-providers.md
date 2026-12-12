@@ -67,6 +67,8 @@ Harper caches each provider's keys and refreshes them in the background, so a re
 
 A token that fails any check is treated as a failed login. On application endpoints (REST, WebSockets, your own resources) the request continues as anonymous, as it does for any rejected credential, and is refused by whatever requires a user.
 
+Do not also accept a provider's issuer in your own Bearer validator. A token no enabled provider claims goes to the validators, so while a thread starts and has not yet read its providers, or after a provider is disabled, a validator that accepts the token admits a user that `@rowAccess` does not scope.
+
 ## The provider principal
 
 `context.user` (and `getUser()`) for such a request is:
