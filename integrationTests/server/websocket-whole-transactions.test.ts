@@ -87,7 +87,7 @@ suite('wholeTransactions over a REST WebSocket', (ctx: ContextWithHarper) => {
 		deepStrictEqual(shape(messages), ['a', 'b', 'c', 'replayed', 'd', 'e', 'end_txn']);
 	});
 
-	test('refuses a position below the retained history at connection', async () => {
+	test('refuses a position below the retained history at connection', { timeout: 10_000 }, async () => {
 		const { closed } = open('/Changes/?since=0');
 		const { reason } = await closed;
 		ok(reason.includes('ResumeHistoryUnavailableError'), reason);

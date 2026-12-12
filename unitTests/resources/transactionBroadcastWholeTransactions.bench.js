@@ -15,7 +15,8 @@
  *
  * `BENCH_TABLES=N` writes each transaction's records round-robin across N tables of one database, each with a
  * subscriber, so a transaction touches every table (the opted-in tracking's widest case). `BENCH_IDLE_OPTED_IN=M`
- * adds a round with M opted-in subscribers on a table nothing writes to.
+ * adds a round with M opted-in subscribers on a table nothing writes to, and `BENCH_UNREACHED_OPTED_IN=M` one with M
+ * opted-in subscribers on the written table, each to an id prefix no write reaches.
  *
  * Run via: `npx mocha unitTests/resources/transactionBroadcastWholeTransactions.bench.js`; for one-record
  * transactions, `BENCH_TRANSACTIONS=5000 BENCH_RECORDS_PER_TRANSACTION=1`; `BENCH_OPTED_IN=0 BENCH_PROGRESS=0` keeps
@@ -37,6 +38,7 @@ const ROUNDS = Number(process.env.BENCH_ROUNDS) || 15;
 const VIA_TABLE = process.env.BENCH_VIA === 'table';
 const TABLES = Number(process.env.BENCH_TABLES) || 1;
 const IDLE_OPTED_IN = Number(process.env.BENCH_IDLE_OPTED_IN ?? 0);
+const UNREACHED_OPTED_IN = Number(process.env.BENCH_UNREACHED_OPTED_IN ?? 0);
 // a build without the option sends no replayed, so its opted-in round is not waited on
 const SENDS_REPLAYED = typeof require('#src/resources/transactionBroadcast').fenceWholeTransactions === 'function';
 
@@ -72,12 +74,12 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		if (!T.auditStore.reusableIterable) this.skip();
 	});
 
-	function subscribe(count, options, counter, target = T) {
+	function subscribe(count, options, counter, target = T, keyOf = () => null) {
 		const subscriptions = [];
 		for (let i = 0; i < count; i++) {
 			const subscription = addSubscription(
 				target,
-				null,
+				keyOf(i),
 				function (id, auditRecord) {
 					if (auditRecord.type !== 'end_txn') counter.delivered++;
 				},
@@ -112,7 +114,7 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		return subscriptions;
 	}
 
-	async function round(optedIn, progress = 0, idleOptedIn = 0) {
+	async function round(optedIn, progress = 0, idleOptedIn = 0, unreachedOptedIn = 0) {
 		const counter = { delivered: 0 };
 		const subscriptions = VIA_TABLE
 			? [...(await subscribeViaTable(OPTED_OUT, counter)), ...(await subscribeViaTable(optedIn, counter, true))]
@@ -122,6 +124,7 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 					...subscribe(progress, { reportProgress: true }, counter),
 					...tables.slice(1).flatMap((other) => subscribe(1, undefined, counter, other)),
 					...subscribe(idleOptedIn, { wholeTransactions: true }, counter, idle),
+					...subscribe(unreachedOptedIn, { wholeTransactions: true }, counter, T, (i) => `unreached${i}/`),
 				];
 		// the table's subscribers keep the registry, so a probe reads it and leaves
 		const probe = VIA_TABLE ? addSubscription(T, null, () => {}, 0) : subscriptions[0];
@@ -187,15 +190,18 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		await round(OPTED_IN);
 		await round(0, PROGRESS);
 		if (IDLE_OPTED_IN) await round(0, 0, IDLE_OPTED_IN);
+		if (UNREACHED_OPTED_IN) await round(0, 0, 0, UNREACHED_OPTED_IN);
 		const alone = [];
 		const mixed = [];
 		const progress = [];
 		const idleRounds = [];
+		const unreachedRounds = [];
 		for (let i = 0; i < ROUNDS; i++) {
 			alone.push(await round(0));
 			mixed.push(await round(OPTED_IN));
 			progress.push(await round(0, PROGRESS));
 			if (IDLE_OPTED_IN) idleRounds.push(await round(0, 0, IDLE_OPTED_IN));
+			if (UNREACHED_OPTED_IN) unreachedRounds.push(await round(0, 0, 0, UNREACHED_OPTED_IN));
 		}
 		const report = (name, results) => {
 			const perDelivery = results.map((r) => (r.cpuMs * 1e6) / r.deliveries);
@@ -213,5 +219,7 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		report(`${OPTED_OUT} opted-out + ${PROGRESS} reportProgress`, progress);
 		if (IDLE_OPTED_IN)
 			report(`${OPTED_OUT} opted-out + ${IDLE_OPTED_IN} wholeTransactions on an idle table`, idleRounds);
+		if (UNREACHED_OPTED_IN)
+			report(`${OPTED_OUT} opted-out + ${UNREACHED_OPTED_IN} wholeTransactions no write reaches`, unreachedRounds);
 	});
 });

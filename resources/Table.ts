@@ -2430,6 +2430,14 @@ class ListenerFailure extends Error {
 	}
 }
 
+// the 410 a live delivery passes on as is; a listener's own error, whatever its class, ends it with the generic one
+const decodeRefusals = new WeakSet<object>();
+function decodeRefusal(): ResumeHistoryUnavailableError {
+	const refusal = new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+	decodeRefusals.add(refusal);
+	return refusal;
+}
+
 /** A record a whole transaction carries must decode: one that cannot otherwise reads as null, as if deleted. */
 // the builder and its arguments, not a closure, and as many as the builders take, so a call allocates neither
 function wholeTransactionEvent<T extends { type?: string; value?: unknown } | undefined>(
@@ -2447,11 +2455,17 @@ function wholeTransactionEvent<T extends { type?: string; value?: unknown } | un
 		event = decodeStrictlyCalling(build, state, id, auditRecord, txnLogKey, beginTxn, live, reader);
 	} catch (error) {
 		harperLogger.error?.('A subscription could not decode a transaction log entry:', error);
-		throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+		throw decodeRefusal();
 	}
-	// an entry that advertises a record but has none reads as undefined
-	if (event?.value === undefined && (event?.type === 'put' || event?.type === 'patch'))
-		throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+	// an entry that advertises a record but has none reads as undefined; a message is judged by its bytes, which
+	// can decode to undefined
+	if (
+		event?.value === undefined &&
+		(event?.type === 'put' ||
+			event?.type === 'patch' ||
+			(event?.type === 'message' && !(auditRecord.getBinaryValue?.()?.length > 0)))
+	)
+		throw decodeRefusal();
 	return event;
 }
 
@@ -11216,20 +11230,20 @@ export function makeTable(options): TableResourceClass {
 				let startTime = request.startTime;
 				let recordsSinceYield = 0;
 
+				const targetKey = isCollection ? undefined : keyArrayToString(thisId);
+				const prefix = thisId == null ? '' : String(keyArrayToString(thisId)).replace(/\/$/, '') + '/';
+				const inScope = (id: Id): boolean => {
+					if (!isCollection) return keyArrayToString(id) === targetKey;
+					if (thisId != null && !isDescendantId(thisId, id)) return false;
+					if (!request.onlyChildren) return true;
+					// a direct child, as live routing's ancestor depth decides it
+					const path = String(keyArrayToString(id));
+					const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
+					return !rest.includes('/');
+				};
 				if (plan) {
 					state.pendingRealTimeQueue = null;
 					state.dropDuringReplay = true;
-					const targetKey = isCollection ? undefined : keyArrayToString(thisId);
-					const prefix = thisId == null ? '' : String(keyArrayToString(thisId)).replace(/\/$/, '') + '/';
-					const inScope = (id: Id): boolean => {
-						if (!isCollection) return keyArrayToString(id) === targetKey;
-						if (thisId != null && !isDescendantId(thisId, id)) return false;
-						if (!request.onlyChildren) return true;
-						// a direct child, as live routing's ancestor depth decides it
-						const path = String(keyArrayToString(id));
-						const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
-						return !rest.includes('/');
-					};
 					const refuse = (refusal: Error): false => {
 						logger.debug?.(`Refused resuming a subscription to ${tableName} from a checkpoint: ${refusal.message}`);
 						try {
@@ -11403,8 +11417,9 @@ export function makeTable(options): TableResourceClass {
 									if (!isActive()) return;
 									if (checkResume) {
 										if (!checkResume(unreadableLogRefusal(replayRange))) return;
-										// every key below the record in hand has been read
-										resumeCheckedThrough = auditRecord.txnLogKey;
+										// every key below the record in hand has been read; a whole-transaction replay keeps its start,
+										// since a lower key can still follow in a log's append order
+										if (!wholeTransactions) resumeCheckedThrough = auditRecord.txnLogKey;
 									}
 								}
 								// an entry that failed to decode names no table, so a checked replay cannot rule it out
@@ -11441,7 +11456,10 @@ export function makeTable(options): TableResourceClass {
 									state.reloadPending = true;
 									fenceReload(state, auditRecord.txnLogKey);
 									if (!isActive()) return;
-								} else if (thisId == null || isReload || isDescendantId(thisId, id)) {
+								} else if (
+									isReload ||
+									(wholeTransactions ? inScope(id) : thisId == null || isDescendantId(thisId, id))
+								) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									let event;
 									try {
@@ -11476,7 +11494,7 @@ export function makeTable(options): TableResourceClass {
 											// a prune while the consumer drains may reach what was read before the wait
 											if (checkResume) {
 												if (!checkResume(unreadableLogRefusal(replayRange))) return;
-												resumeCheckedThrough = auditRecord.txnLogKey;
+												if (!wholeTransactions) resumeCheckedThrough = auditRecord.txnLogKey;
 											}
 											if ((await subscription.waitForDrain()) === false) return;
 											if (wholeTransactions && !isActive()) return;
@@ -11506,7 +11524,6 @@ export function makeTable(options): TableResourceClass {
 									);
 								}
 								if (leftToLive !== undefined && leftToLive <= through) {
-									// not below the start: this stream holds nothing before it
 									subscription.replayedThrough = through =
 										leftToLive > startTime ? positionBefore(leftToLive) : startTime;
 								}
@@ -11525,7 +11542,8 @@ export function makeTable(options): TableResourceClass {
 								if (owed) {
 									// verified when the owed replayed is sent, not if it ends first
 									settleResume = undefined;
-									subscription.on('close', () => settle?.(false));
+									// ahead of the caller's: a close listener that throws stops the ones after it
+									subscription.prependListener('close', () => settle?.(false));
 									return;
 								}
 								// last, so a listener that subscribes again from it gets later events after it
@@ -13805,8 +13823,7 @@ export function makeTable(options): TableResourceClass {
 		} catch (error) {
 			logger.error?.(error);
 			// a certificate cannot pass an event it failed to deliver, nor a transaction be delivered without it
-			if (state.wholeTransactions)
-				failWholeTransactions(this, error instanceof ResumeHistoryUnavailableError ? error : deliveryFailure());
+			if (state.wholeTransactions) failWholeTransactions(this, decodeRefusals.has(error) ? error : deliveryFailure());
 			else if (state.reportingProgress) this.close(error);
 		}
 	}

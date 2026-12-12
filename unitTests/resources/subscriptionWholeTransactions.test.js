@@ -11,7 +11,7 @@ const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { fenceWholeTransactions } = require('#src/resources/transactionBroadcast');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { ClientError } = require('#src/utility/errors/hdbError');
+const { ClientError, ResumeHistoryUnavailableError } = require('#src/utility/errors/hdbError');
 
 const AUDIT_FLOOR_KEY = Symbol.for('audit-floor');
 const floorBytes = (value) => new Uint8Array(new Float64Array([value]).buffer);
@@ -207,6 +207,32 @@ describe('wholeTransactions subscriptions', () => {
 			);
 		});
 
+		it('ends with 410 when retention prunes history after its start during the replay, also history it has read', async () => {
+			const T = freshTable();
+			const startTime = Date.now() - 1;
+			for (let i = 0; i < 150; i++) await T.put(`row${i}`, { name: 'row' });
+			const floor = T.primaryStore.getEntry('row50').localTime;
+			const { subscription, events } = await subscribe(T, {
+				startTime,
+				listener: (event) => {
+					if (event.id === 'row120') raiseAuditFloor(T.auditStore, floor);
+				},
+			});
+			await waitFor(() => subscription.closed, 3000);
+			assert.equal(shape(events).at(-1), 'error:410');
+			assert.ok(!shape(events).includes('replayed'));
+		});
+
+		it('replays only the direct children of an onlyChildren subscription, as live delivery sends them', async () => {
+			const T = freshTable();
+			const startTime = Date.now() - 1;
+			await writeTransaction(T, ['p/a', 'p/a/b']);
+			const { events } = await subscribe(T, { id: 'p/', onlyChildren: true, startTime });
+			await writeTransaction(T, ['p/c', 'p/c/d']);
+			await waitFor(() => events.at(-1).type === 'end_txn');
+			assert.deepEqual(shape(events), ['p/a', 'replayed', 'p/c', 'end_txn']);
+		});
+
 		it('completes a transaction the replay bound split before replayed: prefix, suffix, end_txn, replayed', async () => {
 			const T = freshTable();
 			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
@@ -240,6 +266,40 @@ describe('wholeTransactions subscriptions', () => {
 				assert.ok(events[9].through < events[0].localTime);
 				assert.equal(await subscription.resumeVerified, true);
 				assert.equal(events[10].beginTxn, true);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('leaves the resume unverified when it ends owed replayed, also when a close listener before its own throws', async () => {
+			const T = freshTable();
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			try {
+				const startTime = Date.now() - 1;
+				// no pass runs while these are set, so the broadcast stands inside the eight-row transaction
+				registry.passYielded = registry.notifyScheduled = true;
+				for (let i = 0; i < 150; i++) await T.put(`pre${i}`, { name: 'pre' });
+				await writeTransaction(T, [0, 1, 2, 3, 4, 5, 6, 7]);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				for (let read = 0; read < 154;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const { subscription, events } = await subscribe(T, {
+					startTime,
+					databaseGeneration: getDatabaseGeneration(T.auditStore).id,
+				});
+				// before the replay reaches the split transaction, past its yield
+				assert.ok(events.length < 150);
+				subscription.on('close', () => {
+					throw new Error('a close listener failed');
+				});
+				await waitFor(() => events.length === 154);
+				assert.throws(() => subscription.end(), /a close listener failed/);
+				const verified = await Promise.race([
+					subscription.resumeVerified,
+					new Promise((resolve) => setTimeout(resolve, 500, 'pending')),
+				]);
+				assert.strictEqual(verified, false);
 			} finally {
 				registry.passYielded = registry.notifyScheduled = false;
 			}
@@ -469,7 +529,7 @@ describe('wholeTransactions subscriptions', () => {
 				}
 			});
 
-		it('leaves no table marked as touched once a listener ends the last opt-in inside a transaction', async () => {
+		it('holds no ended subscription once a listener ends the last opt-in inside a transaction', async () => {
 			const T = freshTable();
 			const ids = Array.from({ length: 300 }, (_, i) => `row${i}`);
 			const { subscription } = await subscribe(T, {
@@ -484,8 +544,7 @@ describe('wholeTransactions subscriptions', () => {
 			const registry = plain.subscriptions.tables.envs;
 			await writeTransaction(T, ids);
 			await waitFor(() => seen >= ids.length);
-			assert.equal(registry.touchedTables.length, 0);
-			assert.equal(plain.subscriptions.tables.touchedBy, undefined);
+			assert.equal(registry.txnRecipients.length, 0);
 		});
 
 		it('delimits complete commits that two logs made at one key, in one pass', async () => {
@@ -529,9 +588,11 @@ describe('wholeTransactions subscriptions', () => {
 					value(options) {
 						if (options?.startPosition === undefined) return query.call(this, options);
 						return {
-							*[Symbol.iterator]() {
-								throw new Error('injected read failure');
-							},
+							[Symbol.iterator]: () => ({
+								next() {
+									throw new Error('injected read failure');
+								},
+							}),
 						};
 					},
 				});
@@ -989,22 +1050,23 @@ describe('wholeTransactions subscriptions', () => {
 				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
 			});
 
-			it('ends with a generic error when its listener throws, sending nothing more', async () => {
-				const T = freshTable();
-				const { subscription, events } = await subscribe(T, {
-					startTime: Date.now(),
-					listener: (event) => {
-						if (event.id === 'boom') throw new Error('an internal detail');
-					},
+			for (const Thrown of [Error, ResumeHistoryUnavailableError])
+				it(`ends with a generic error when its listener throws ${Thrown.name}, sending nothing more`, async () => {
+					const T = freshTable();
+					const { subscription, events } = await subscribe(T, {
+						startTime: Date.now(),
+						listener: (event) => {
+							if (event.id === 'boom') throw new Thrown('an internal detail');
+						},
+					});
+					await writeTransaction(T, ['boom', 'next']);
+					await waitFor(() => subscription.closed);
+					await T.put('after', { name: 'after' });
+					assert.deepEqual(shape(events), ['replayed', 'boom', 'error:500']);
+					const failure = events.at(-1);
+					assert.ok(!failure.message.includes('internal detail'));
+					assert.equal(failure.cause, undefined, 'the original would reach a peer that encodes cause');
 				});
-				await writeTransaction(T, ['boom', 'next']);
-				await waitFor(() => subscription.closed);
-				await T.put('after', { name: 'after' });
-				assert.deepEqual(shape(events), ['replayed', 'boom', 'error:500']);
-				const failure = events.at(-1);
-				assert.ok(!failure.message.includes('internal detail'));
-				assert.equal(failure.cause, undefined, 'the original would reach a peer that encodes cause');
-			});
 
 			it('ends on a live reload marker', async () => {
 				const T = freshTable();
@@ -1107,6 +1169,33 @@ describe('wholeTransactions subscriptions', () => {
 					restore();
 				}
 				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
+			});
+
+			it('ends on a message that advertises a body but has none, after delivering one that has', async () => {
+				const T = freshTable();
+				const { optedOut, whole } = await liveSubscribers(T);
+				await T.publish('note', { name: 'note' });
+				await waitFor(
+					() => whole.events.some((event) => event.id === 'note') && whole.events.at(-1).type === 'end_txn'
+				);
+				const key = Date.now() + 60_000;
+				const restore = injectEntry(T.auditStore.subscriptionLogRange, {
+					type: 'message',
+					tableId: T.tableId,
+					recordId: 'bodyless',
+					version: key,
+					txnLogKey: key,
+					endTxn: true,
+					getValue: () => undefined,
+					getBinaryValue: () => Buffer.alloc(0),
+				});
+				try {
+					await T.put('after', { name: 'after' });
+					await waitFor(() => whole.subscription.closed && optedOut.some((event) => event.id === 'after'));
+				} finally {
+					restore();
+				}
+				assert.deepEqual(shape(whole.events), ['replayed', 'note', 'end_txn', 'error:410']);
 			});
 
 			it('ends with one 410 when the replay cannot read the log, also when its listener rejects synchronously on it', async () => {

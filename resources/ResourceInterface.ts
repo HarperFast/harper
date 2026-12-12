@@ -455,4 +455,6 @@ export interface ListenerPayload<Payload extends object = any> {
 	version: number;
 	type: string;
 	beginTxn: boolean;
+	/** With `wholeTransactions`, on the `replayed` event: the position a later subscription can replay from. */
+	through?: number;
 }

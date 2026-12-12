@@ -106,7 +106,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 				databaseSubscriptions.progressStartsAfter = undefined;
 				databaseSubscriptions.pendingProgressEndTxn = undefined;
 				databaseSubscriptions.pendingProgressLogName = undefined;
-				clearTouchedTables(databaseSubscriptions);
+				clearTransactionRecipients(databaseSubscriptions);
 			}
 			// LMDB passes read from lastTxnTime, which no pass advanced while nothing was subscribed
 			else if (committedThrough !== undefined) databaseSubscriptions.lastTxnTime = committedThrough;
@@ -172,7 +172,6 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		tableSubscriptions.tableId = tableId;
 		tableSubscriptions.store = table.primaryStore;
 		tableSubscriptions.idPatterns = undefined;
-		tableSubscriptions.touchedBy = undefined;
 	}
 
 	key = keyArrayToString(key);
@@ -183,7 +182,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 	databaseSubscriptions.activeCount = (databaseSubscriptions.activeCount || 0) + 1;
 	if (options?.wholeTransactions === true) {
 		subscription.wholeTransactions = true;
-		databaseSubscriptions.touchedTables ??= [];
+		databaseSubscriptions.txnRecipients ??= [];
 		const byTable: Map<number, Set<Subscription>> = (databaseSubscriptions.wholeTransactionSubscriptions ??= new Map());
 		let opted = byTable.get(tableId);
 		if (opted === undefined) byTable.set(tableId, (opted = new Set()));
@@ -603,7 +602,6 @@ const incompleteTransaction = () => new ResumeHistoryUnavailableError(INCOMPLETE
  * each one the transaction reached is sent its end_txn, and one owed `replayed` past this key is sent that next.
  */
 function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, range: any, logName?: string): void {
-	const touched: any[] | undefined = subscriptions.touchedTables;
 	try {
 		if (rangeFailures(range) > 0) return failAllWholeTransactions(subscriptions, unreadableLog);
 		if (!endTxn) return failAllWholeTransactions(subscriptions, incompleteTransaction);
@@ -626,36 +624,29 @@ function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, rang
 			}
 			if (owed.size === 0 && subscriptions.owedReplays === owed) subscriptions.owedReplays = undefined;
 		}
-		// only the tables the transaction touched, so an opted-in subscriber on an idle table costs other commits nothing
-		const byTable: Map<number, Set<Subscription>> | undefined = subscriptions.wholeTransactionSubscriptions;
-		if (byTable === undefined || touched === undefined) return;
-		for (let i = 0; i < touched.length; i++) {
-			const opted = byTable.get(touched[i].tableId);
-			if (opted === undefined) continue;
-			for (const subscription of opted) {
-				if (subscription.txnInProgress !== key || !subscription.subscriptions) continue;
-				// still owed the rest of another log's transaction at this key
-				if (owed !== undefined && owed.has(subscription)) continue;
-				// a later commit at this key, from another log, begins a transaction of its own
-				subscription.txnInProgress = ENDED_TRANSACTION;
-				try {
-					subscription.listener(null, { type: 'end_txn' }, key, true);
-				} catch (error) {
-					warn(error);
-					failWholeTransactions(subscription, deliveryFailure());
-				}
+		const recipients: Subscription[] | undefined = subscriptions.txnRecipients;
+		if (recipients === undefined) return;
+		for (let i = 0; i < recipients.length; i++) {
+			const subscription = recipients[i];
+			if (subscription.txnInProgress !== key || !subscription.subscriptions) continue;
+			if (owed !== undefined && owed.has(subscription)) continue;
+			// a later commit at this key, from another log, begins a transaction of its own
+			subscription.txnInProgress = ENDED_TRANSACTION;
+			try {
+				subscription.listener(null, { type: 'end_txn' }, key, true);
+			} catch (error) {
+				warn(error);
+				failWholeTransactions(subscription, deliveryFailure());
 			}
 		}
 	} finally {
-		clearTouchedTables(subscriptions);
+		clearTransactionRecipients(subscriptions);
 	}
 }
 
-function clearTouchedTables(subscriptions: any): void {
-	const touched: any[] | undefined = subscriptions.touchedTables;
-	if (touched === undefined) return;
-	for (let i = 0; i < touched.length; i++) touched[i].touchedBy = undefined;
-	touched.length = 0;
+function clearTransactionRecipients(subscriptions: any): void {
+	const recipients: Subscription[] | undefined = subscriptions.txnRecipients;
+	if (recipients !== undefined) recipients.length = 0;
 }
 
 /**
@@ -727,7 +718,7 @@ class Subscription extends IterableEventQueue {
 					if (byTable.size === 0) {
 						envSubscriptions.wholeTransactionSubscriptions = undefined;
 						// a pass that stops tracking now leaves no transaction to clear them
-						clearTouchedTables(envSubscriptions);
+						clearTransactionRecipients(envSubscriptions);
 						const rangeOptions = envSubscriptions.auditStore?.subscriptionLogRangeOptions;
 						if (rangeOptions !== undefined) {
 							rangeOptions.includeLogName = false;
@@ -817,6 +808,8 @@ function deliverToSubscriptions(
 						else subscribersWithTxns.push(subscription);
 					}
 					subscription.txnInProgress = txnKey;
+					// so the transaction's end visits only the subscriptions it reached
+					if (subscription.wholeTransactions) subscription.subscriptions.tables.envs.txnRecipients.push(subscription);
 				}
 				subscription.listener(recordId, auditRecord, timestamp, beginTxn);
 			} catch (error) {
@@ -1159,14 +1152,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 						watching = trackProgress || optedIn;
 					}
 				}
-				if (optedIn) {
-					progressEndTxn = auditRecord.endTxn;
-					const touchedTable = subscriptions[auditRecord.tableId];
-					if (touchedTable !== undefined && touchedTable.touchedBy !== timestamp) {
-						touchedTable.touchedBy = timestamp;
-						subscriptions.touchedTables.push(touchedTable);
-					}
-				}
+				if (optedIn) progressEndTxn = auditRecord.endTxn;
 				if (auditRecord.type === undefined) {
 					// the decoder's sentinel for an entry it could not read names no table to rule out
 					if (trackProgress) {
