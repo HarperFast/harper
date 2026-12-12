@@ -127,11 +127,11 @@ function headerName(name: string): string {
 	return name;
 }
 
-/** Keeps every repeat of a header, as an array; an inherited name such as `constructor` is an ordinary header. */
 function addHeader(headers: Record<string, string | string[]>, name: string, value: string): void {
 	const existing = headers[name];
 	if (typeof existing === 'string') headers[name] = [existing, value];
 	else if (Array.isArray(existing)) existing.push(value);
+	// assigning `__proto__` would replace the object's prototype
 	else if (name !== '__proto__') headers[name] = value;
 }
 
@@ -153,7 +153,6 @@ function parseHeaderBlock(block: string): Record<string, string | string[]> {
 	return headers;
 }
 
-/** uWS hands over the method as the client spelled it; Harper's handlers expect the upper-case name. */
 function methodName(method: string): string {
 	switch (method) {
 		case 'GET':
@@ -487,7 +486,6 @@ function renderHead(status: unknown, headers: Headers): string | Buffer {
 	return NON_ASCII.test(head) ? Buffer.from(head, 'latin1') : head;
 }
 
-/** Writes the handler's response, or a 500 when it holds a status or header Node would reject. */
 function writeResponse(
 	res: UwsResponse,
 	response: HarperResponse | undefined,
@@ -542,9 +540,9 @@ function writeResponse(
 	streamResponse(res, head, isSse, body as any, request.signal, release);
 }
 
-/** Ends a response source nothing will read, with a listener for the error a later failure would throw. */
 function discardSource(body: unknown): void {
 	if (body == null || typeof (body as any).pipe !== 'function') return;
+	// nothing reads this source, so a later failure would otherwise throw
 	(body as any).on('error', ignoreError);
 	(body as any).destroy?.();
 }
