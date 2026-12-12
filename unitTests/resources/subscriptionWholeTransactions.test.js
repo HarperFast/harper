@@ -241,6 +241,37 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it("reports through below a commit the replay left to live delivery under another log's higher key", async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-left-to-live', T.auditStore);
+			const startTime = Date.now() - 1;
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				// below the peer's key, after the broadcast passed the local log's end
+				await T.put('local', { name: 'local' });
+				const localKey = T.primaryStore.getEntry('local').localTime;
+				const { events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), ['peer', 'replayed']);
+				const { through } = events.at(-1);
+				assert.ok(
+					through < localKey,
+					`through ${through} is not below the commit left to live delivery at ${localKey}`
+				);
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('later', { name: 'later' });
+				await waitFor(() => events.some((event) => event.id === 'later') && events.at(-1).type === 'end_txn');
+				assert.deepEqual(shape(events), ['peer', 'replayed', 'local', 'end_txn', 'later', 'end_txn']);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
 		it('completes a split transaction whose rest is on another table, with no event of its own', async () => {
 			const database = ownDatabase();
 			const T = freshTable(database);
@@ -524,6 +555,21 @@ describe('wholeTransactions subscriptions', () => {
 				assert.strictEqual(options().includeLogName, true);
 				whole.subscription.end();
 				assert.strictEqual(options().includeLogName, false);
+			});
+
+			it('does not judge a new range by a transaction a paused pass left open in the range it replaced', async () => {
+				const T = freshTable();
+				const first = await subscribe(T, { startTime: Date.now() });
+				const registry = first.subscription.subscriptions.tables.envs;
+				// what a pass that yielded inside a transaction leaves for its continuation
+				registry.pendingProgressKey = Date.now() - 1000;
+				registry.pendingProgressEndTxn = false;
+				first.subscription.end();
+				assert.equal(registry.activeCount, 0);
+				const second = await subscribe(T, { startTime: Date.now() });
+				await T.put('after', { name: 'after' });
+				await waitFor(() => second.subscription.closed || second.events.at(-1)?.type === 'end_txn');
+				assert.deepEqual(shape(second.events), ['replayed', 'after', 'end_txn']);
 			});
 
 			it('ends every subscription on a shared failure, also when one of them throws on the error', async () => {
