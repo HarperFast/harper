@@ -11,6 +11,7 @@ const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { fenceWholeTransactions } = require('#src/resources/transactionBroadcast');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { ClientError } = require('#src/utility/errors/hdbError');
 
 const AUDIT_FLOOR_KEY = Symbol.for('audit-floor');
 const floorBytes = (value) => new Uint8Array(new Float64Array([value]).buffer);
@@ -272,6 +273,100 @@ describe('wholeTransactions subscriptions', () => {
 				assert.deepEqual(shape(events), ['peer', 'replayed', 'local', 'end_txn', 'later', 'end_txn']);
 			} finally {
 				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('reports through below a commit the replay left to live delivery behind a higher key in its log', async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-tail-replayed', T.auditStore);
+			const tailId = getIdOfRemoteNode('whole-transactions-tail-unread', T.auditStore);
+			const startTime = Date.now() - 1;
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				// one log, in append order: a key above the peer's, then one below it
+				await applyFromOrigin(T, 'high', { name: 'high' }, tailId, Date.now() + 120_000);
+				const lowKey = Date.now();
+				await applyFromOrigin(T, 'low', { name: 'low' }, tailId, lowKey);
+				const { events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), ['peer', 'replayed']);
+				const { through } = events.at(-1);
+				assert.ok(through < lowKey, `through ${through} is not below the commit left to live delivery at ${lowKey}`);
+				assert.ok(through >= startTime);
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('later', { name: 'later' });
+				await waitFor(() => events.some((event) => event.id === 'later') && events.at(-1).type === 'end_txn');
+				assert.deepEqual(shape(events).slice(2).sort(), ['end_txn', 'end_txn', 'end_txn', 'high', 'later', 'low']);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('reports through no lower than its start, below a commit it was never to receive', async () => {
+			const T = freshTable();
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await T.put('earlier', { name: 'earlier' });
+				const earlierKey = T.primaryStore.getEntry('earlier').localTime;
+				const startTime = earlierKey + 1;
+				const { events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), ['replayed']);
+				assert.strictEqual(events[0].through, startTime);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('keeps the range a pass reads when its last listener ends and opens another inside a transaction', async () => {
+			const T = freshTable();
+			const ids = Array.from({ length: 300 }, (_, i) => `row${i}`);
+			let replacement;
+			const first = await subscribe(T, {
+				startTime: Date.now(),
+				listener: (event) => {
+					if (event.id !== 'row100' || replacement) return;
+					first.subscription.end();
+					replacement = subscribe(T, { startTime: Date.now() });
+				},
+			});
+			await writeTransaction(T, ids);
+			await waitFor(() => replacement);
+			const { subscription, events } = await replacement;
+			await T.put('after', { name: 'after' });
+			await waitFor(() => subscription.closed || events.at(-1)?.type === 'end_txn');
+			assert.deepEqual(shape(events), ['replayed', 'after', 'end_txn']);
+		});
+
+		it('delimits complete commits that two logs made at one key, in one pass', async () => {
+			const T = freshTable();
+			const firstPeer = getIdOfRemoteNode('whole-transactions-one-key-a', T.auditStore);
+			const secondPeer = getIdOfRemoteNode('whole-transactions-one-key-b', T.auditStore);
+			const { subscription, events } = await subscribe(T, { startTime: Date.now() });
+			const registry = subscription.subscriptions.tables.envs;
+			const key = Date.now() + 60_000;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'first', { name: 'first' }, firstPeer, key);
+				await applyFromOrigin(T, 'second', { name: 'second' }, secondPeer, key);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+			await T.put('after', { name: 'after' });
+			await waitFor(() => subscription.closed || events.filter((event) => event.type === 'end_txn').length === 3);
+			const shaped = shape(events);
+			assert.deepEqual(shaped.slice(shaped.indexOf('after'), shaped.indexOf('after') + 2), ['after', 'end_txn']);
+			for (const id of ['first', 'second']) {
+				const at = shaped.indexOf(id);
+				assert.strictEqual(events[at].beginTxn, true, `${id} does not begin a transaction: ${shaped}`);
+				assert.strictEqual(shaped[at + 1], 'end_txn', `${id} is not a transaction of its own: ${shaped}`);
 			}
 		});
 
@@ -721,7 +816,13 @@ describe('wholeTransactions subscriptions', () => {
 
 			it('ends with one 410 when the replay cannot read the log, also when its listener rejects synchronously on it', async () => {
 				const rejecting = { then: (_resolve, reject) => reject(new Error('an internal detail')) };
-				for (const listener of [undefined, (event) => (event instanceof Error ? rejecting : undefined)]) {
+				const cases = [
+					[undefined, new Error('injected read failure'), false],
+					[(event) => (event instanceof Error ? rejecting : undefined), new Error('injected read failure'), false],
+					// thrown opening the read rather than by a pull
+					[undefined, new ClientError('an internal detail', 418), true],
+				];
+				for (const [listener, thrown, opening] of cases) {
 					const T = freshTable();
 					const startTime = Date.now() - 1;
 					await T.put('before', { name: 'before' });
@@ -730,11 +831,14 @@ describe('wholeTransactions subscriptions', () => {
 					auditStore.getRange = function (options) {
 						const range = getRange.call(this, options);
 						if (options?.includeLogName)
-							range[Symbol.iterator] = () => ({
-								next() {
-									throw new Error('injected read failure');
-								},
-							});
+							range[Symbol.iterator] = () => {
+								if (opening) throw thrown;
+								return {
+									next() {
+										throw thrown;
+									},
+								};
+							};
 						return range;
 					};
 					try {
@@ -742,6 +846,7 @@ describe('wholeTransactions subscriptions', () => {
 						await waitFor(() => subscription.closed);
 						await new Promise(setImmediate);
 						assert.deepEqual(shape(events), ['error:410']);
+						assert.ok(!events[0].message.includes('internal detail'));
 					} finally {
 						delete auditStore.getRange;
 					}
@@ -762,21 +867,23 @@ describe('wholeTransactions subscriptions', () => {
 				assert.strictEqual(await subscription.resumeVerified, false);
 			});
 
-			it('ends with a generic error when its event filter throws', async () => {
-				const T = freshTable();
-				const { subscription, events } = await subscribe(T, {
-					startTime: Date.now(),
-					eventFilter: (event) => {
-						if (event.id === 'boom') throw new Error('an internal detail');
-						return true;
-					},
-				});
-				await T.put('boom', { name: 'boom' });
-				await waitFor(() => subscription.closed);
-				await T.put('after', { name: 'after' });
-				await new Promise(setImmediate);
-				assert.deepEqual(shape(events), ['replayed', 'error:500']);
-				assert.ok(!events.at(-1).message.includes('internal detail'));
+			it('ends with a generic error when its event filter throws, whatever it throws', async () => {
+				for (const thrown of [new Error('an internal detail'), new ClientError('an internal detail', 418)]) {
+					const T = freshTable();
+					const { subscription, events } = await subscribe(T, {
+						startTime: Date.now(),
+						eventFilter: (event) => {
+							if (event.id === 'boom') throw thrown;
+							return true;
+						},
+					});
+					await T.put('boom', { name: 'boom' });
+					await waitFor(() => subscription.closed);
+					await T.put('after', { name: 'after' });
+					await new Promise(setImmediate);
+					assert.deepEqual(shape(events), ['replayed', 'error:500']);
+					assert.ok(!events.at(-1).message.includes('internal detail'));
+				}
 			});
 
 			it('ends with a generic error when its async listener rejects', async () => {

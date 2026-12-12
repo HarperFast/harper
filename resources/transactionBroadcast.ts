@@ -90,7 +90,9 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		databaseSubscriptions = allSubscriptions[path] || (allSubscriptions[path] = []);
 		const auditStore = table.auditStore;
 		// A new subscriber receives only what commits after it registers (resources/DESIGN.md).
-		if (!databaseSubscriptions.activeCount) {
+		// A pass still running keeps its range: the position and open transaction it carries are that range's.
+		const passRunning = databaseSubscriptions.passYielded || databaseSubscriptions.dispatching;
+		if (!databaseSubscriptions.activeCount && !(passRunning && auditStore.reusableIterable)) {
 			// with rocksdb-js iterator we can and should not specify a start time so we just start at the end of the txn log
 			// and still match older version numbers that may commit in the future. But we have to start
 			// immediately so we are at the right position.
@@ -429,7 +431,9 @@ export function endSubscriptionsFromEarlierHandles(auditStore: any, tracksGenera
 			for (const keySubscriptions of tableSubscriptions.values()) {
 				for (const subscription of [...keySubscriptions]) {
 					try {
-						subscription.close(changed ? new DatabaseGenerationChangedError() : closingError(auditStore, path));
+						const error = changed ? new DatabaseGenerationChangedError() : closingError(auditStore, path);
+						if (subscription.wholeTransactions) failWholeTransactions(subscription, error);
+						else subscription.close(error);
 					} catch (error) {
 						try {
 							warn(error);
@@ -501,7 +505,11 @@ export function fenceWholeTransactions(
 	if (range.nextKeyOf(split.logName) !== split.key) throw new ResumeHistoryUnavailableError(INCOMPLETE_TRANSACTION);
 	// the rest of the transaction then arrives without beginTxn and is not enrolled for the drain's end_txn
 	subscription.txnInProgress = split.key;
-	(subscriptions.owedReplays ??= new Map()).set(subscription, { key: split.key, deliverReplayed });
+	(subscriptions.owedReplays ??= new Map()).set(subscription, {
+		key: split.key,
+		logName: split.logName,
+		deliverReplayed,
+	});
 	if (!subscriptions.notifyScheduled && !subscriptions.passYielded && !subscriptions.dispatching) {
 		subscriptions.notifyScheduled = true;
 		// the range in place when it runs: an idle registry replaces it
@@ -554,16 +562,17 @@ const incompleteTransaction = () => new ResumeHistoryUnavailableError(INCOMPLETE
  * every `wholeTransactions` subscription ends if a log failed or the transaction ended without `endTxn`; otherwise
  * each one the transaction reached is sent its end_txn, and one owed `replayed` past this key is sent that next.
  */
-function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, range: any): void {
+function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, range: any, logName?: string): void {
 	const touched: any[] | undefined = subscriptions.touchedTables;
 	try {
 		if (rangeFailures(range) > 0) return failAllWholeTransactions(subscriptions, unreadableLog);
 		if (!endTxn) return failAllWholeTransactions(subscriptions, incompleteTransaction);
 		// first: each ends its split transaction here, and its cleared txnInProgress keeps the loop below from ending it again
-		const owed: Map<Subscription, { key: number; deliverReplayed: () => void }> | undefined = subscriptions.owedReplays;
+		const owed: Map<Subscription, { key: number; logName: string; deliverReplayed: () => void }> | undefined =
+			subscriptions.owedReplays;
 		if (owed !== undefined) {
-			for (const [subscription, { key: owedKey, deliverReplayed }] of owed) {
-				if (owedKey !== key) continue;
+			for (const [subscription, { key: owedKey, logName: owedLog, deliverReplayed }] of owed) {
+				if (owedKey !== key || (logName !== undefined && owedLog !== logName)) continue;
 				owed.delete(subscription);
 				subscription.txnInProgress = null;
 				if (!subscription.subscriptions) continue;
@@ -1059,7 +1068,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					if (progressKey !== undefined) {
 						if (trackProgress) trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
 						if (optedIn) {
-							leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable);
+							leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
 							optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
 						}
 						watching = trackProgress || optedIn;
@@ -1070,9 +1079,9 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				if (optedIn) {
 					const logName: string | undefined = auditLogIterable.lastReturned?.logName;
 					if (logName !== progressLogName) {
-						// a key two logs' commits share is one transaction to the delivery, so each one's last entry must end it
-						if (progressLogName !== undefined && logName !== undefined && !progressEndTxn) {
-							failAllWholeTransactions(subscriptions, incompleteTransaction);
+						// another log's commit at this key: the one before it ends here, or ends every subscription
+						if (progressLogName !== undefined && logName !== undefined) {
+							leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
 							optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
 						}
 						progressLogName = logName;
@@ -1238,7 +1247,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		// a log fails at the refill after its last returned entry, so a drain can end on one
 		// what this pass tracked: one that opted in during it has no transaction it read
 		if (optedIn && !iteratorFailed) {
-			if (progressKey !== undefined) leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable);
+			if (progressKey !== undefined)
+				leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
 			else if (rangeFailures(auditLogIterable) > 0) failAllWholeTransactions(subscriptions, unreadableLog);
 		}
 		if (subscriptions.passCapture !== undefined) {

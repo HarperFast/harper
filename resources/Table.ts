@@ -2486,18 +2486,20 @@ function subscriptionEventFilter(
 	subContext: any
 ): (event: any) => boolean {
 	const evaluateFilter = (filter: Function, value: any, name: string): boolean => {
+		let asynchronous: ClientError | undefined;
 		try {
 			const decision = filter(value, subContext);
 			if (decision != null && typeof decision.then === 'function') {
 				decision.then(undefined, () => {});
-				throw new ClientError(`${name} must be synchronous`);
+				throw (asynchronous = new ClientError(`${name} must be synchronous`));
 			}
 			return Boolean(decision);
 		} catch (error) {
 			const subscription = state.subscription;
 			if (subscription.wholeTransactions) {
 				harperLogger.error?.('Error in real-time subscription filter:', error);
-				failWholeTransactions(subscription, error instanceof ClientError ? error : deliveryFailure());
+				// what a filter throws, whatever its class, stays in the log
+				failWholeTransactions(subscription, error === asynchronous ? error : deliveryFailure());
 			} else failSubscription(subscription, error);
 			return false;
 		}
@@ -11480,8 +11482,11 @@ export function makeTable(options): TableResourceClass {
 								// and below what the replay left to live delivery: a log it read only to the broadcast's
 								// position can hold a lower key than another log it read further
 								const leftToLive = liveRange?.lowestUnreturnedKey?.();
-								if (leftToLive !== undefined && leftToLive <= through)
-									subscription.replayedThrough = through = positionBefore(leftToLive);
+								if (leftToLive !== undefined && leftToLive <= through) {
+									// not below the start: this stream holds nothing before it
+									subscription.replayedThrough = through =
+										leftToLive > request.startTime ? positionBefore(leftToLive) : request.startTime;
+								}
 								const settle = settleResume;
 								const sendReplayed = () => {
 									send({ type: 'replayed', through });
@@ -11938,7 +11943,7 @@ export function makeTable(options): TableResourceClass {
 					subscription,
 					error instanceof ListenerFailure
 						? deliveryFailure()
-						: error instanceof ClientError
+						: error instanceof ResumeHistoryUnavailableError
 							? error
 							: new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL)
 				);

@@ -342,7 +342,7 @@ for await (const event of subscription) {
 	if (event instanceof Error) throw event; // the subscription ended; subscribe again from the saved position
 	if (event.type === 'replayed') {
 		await applyPending();
-		await savePosition(event.through); // the replay's position, not the last localTime delivered
+		await savePosition(event.through); // the replay's position; see `through` below for how to resume from it
 	} else if (event.type === 'end_txn') await applyPending();
 	else pending.push(event);
 }
