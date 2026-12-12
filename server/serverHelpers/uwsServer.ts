@@ -621,6 +621,11 @@ function isLastPeer(bytes: Uint8Array): boolean {
 	return true;
 }
 
+// uWS drops a send once a connection has this much queued, where its default is 64 KiB. Harper's
+// senders wait for 'drain' after each message, so a backlog this deep means a reader that has stopped.
+const WS_MAX_BACKPRESSURE = 16 * 1024 * 1024;
+const WS_SEND_DROPPED = 2;
+
 function registerWsBehavior(
 	app: UwsApp,
 	wsHandler: (ws: UwsWebSocket, upgrade: UwsUpgrade) => void,
@@ -629,6 +634,7 @@ function registerWsBehavior(
 	app.ws('/*', {
 		// uWS's option key — a plain `maxPayload` is silently ignored (default 16 KiB cap)
 		maxPayloadLength: maxPayload,
+		maxBackpressure: WS_MAX_BACKPRESSURE,
 		// Capture the upgrade request synchronously (uWS's HttpRequest is only valid here) and upgrade.
 		// Auth runs after open() in the ws chain, matching the Node path (which upgrades then authorizes).
 		upgrade: (res: UwsResponse, req: UwsRequestRaw, context: unknown) => {
@@ -718,12 +724,26 @@ export class UwsWebSocket extends EventEmitter {
 		try {
 			const isBinary = typeof data !== 'string';
 			const payload = isBinary && !Buffer.isBuffer(data) && !(data instanceof Uint8Array) ? Buffer.from(data) : data;
-			this.#raw.send(payload, isBinary);
+			if (this.#raw.send(payload, isBinary) === WS_SEND_DROPPED) {
+				// Nothing sent after a refused message may reach the peer ahead of it, so the connection
+				// closes, on a later turn as `ws` closes after a failed write.
+				this.#open = false;
+				setImmediate(this.#closeRaw);
+				cb?.(new Error('WebSocket send refused: the peer is not reading'));
+				return;
+			}
 			cb?.();
 		} catch (error) {
 			cb?.(error as Error);
 		}
 	}
+	#closeRaw = () => {
+		try {
+			this.#raw.close();
+		} catch {
+			/* already closed by the peer */
+		}
+	};
 	close(code?: number, reason?: string): void {
 		if (!this.#open) return;
 		this.#open = false;
