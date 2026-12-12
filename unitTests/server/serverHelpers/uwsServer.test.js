@@ -196,6 +196,32 @@ function readBody(request) {
 	});
 }
 
+/** Asserts that a raw HTTP/1.1 response's body is exactly as long as its framing declares. */
+function assertCompleteBody(raw) {
+	const headEnd = raw.indexOf('\r\n\r\n');
+	assert.ok(headEnd > 0, 'the response has a complete head');
+	const head = raw.slice(0, headEnd);
+	let body = raw.slice(headEnd + 4);
+	const declared = /\r\ncontent-length: (\d+)/i.exec(head);
+	if (declared) {
+		assert.strictEqual(body.length, Number(declared[1]), 'the body matches its Content-Length');
+		return;
+	}
+	assert.match(head, /\r\ntransfer-encoding: chunked/i);
+	for (;;) {
+		const sizeEnd = body.indexOf('\r\n');
+		assert.ok(sizeEnd > 0, 'each chunk has a size line');
+		const size = parseInt(body.slice(0, sizeEnd), 16);
+		assert.ok(Number.isInteger(size), 'the chunk size is hexadecimal');
+		if (size === 0) {
+			assert.strictEqual(body.slice(sizeEnd), '\r\n\r\n', 'the last chunk ends the body');
+			return;
+		}
+		assert.strictEqual(body.slice(sizeEnd + 2 + size, sizeEnd + 4 + size), '\r\n', 'each chunk is complete');
+		body = body.slice(sizeEnd + 4 + size);
+	}
+}
+
 (uwsAvailable ? describe : describe.skip)('uWS UDS adapter (createUwsServer)', function () {
 	let server;
 	let socketPath;
@@ -1055,9 +1081,11 @@ function readBody(request) {
 			const socket = net.connect(socketPath, async () => {
 				socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: ${64 * 1024}\r\n\r\n`);
 				socket.write(Buffer.alloc(8 * 1024));
-				// the over-limit write follows bytes the paused body already holds
 				await waitFor(() => request?.body.readableLength > 0, 5000).catch(reject);
-				socket.write(Buffer.alloc(56 * 1024));
+				socket.write(Buffer.alloc(8 * 1024));
+				// the 413 must not wait for the rest of the upload
+				await waitFor(() => response.includes('\r\n\r\n'), 5000).catch(reject);
+				socket.write(Buffer.alloc(48 * 1024));
 			});
 			const timer = setTimeout(() => socket.destroy(new Error('no 413 within 5 s')), 5000);
 			socket.on('data', (data) => (response += data.toString('latin1')));
@@ -1068,10 +1096,7 @@ function readBody(request) {
 			});
 		});
 		assert.match(raw, /^HTTP\/1\.1 413 /);
-		assert.ok(
-			/\r\ncontent-length: \d+\r\n/i.test(raw) || raw.endsWith('\r\n0\r\n\r\n'),
-			'the 413 response is complete'
-		);
+		assertCompleteBody(raw);
 		assert.ok(request.signal.aborted, 'the rejected handler is cancelled');
 		assert.ok(request.body.destroyed, 'the rejected body is destroyed');
 		assert.strictEqual(request.body.readableLength, 0, 'its buffered bytes are released');
@@ -1272,8 +1297,6 @@ function readBody(request) {
 						return { status: 200 };
 					}
 					if (request.pathname === '/stuck' || request.pathname === '/stream-leave') {
-						// an event stream: /stuck sends 64 KiB every 20 ms to a client that never reads,
-						// /stream-leave sends nothing after it opens
 						const source = new Readable({ read() {} });
 						sources.push(source);
 						const producer =
@@ -1299,7 +1322,6 @@ function readBody(request) {
 						}, 200);
 						return { status: 200, body: source };
 					}
-					// /ended reads before it waits; /reader waits with megabytes still to come
 					const length = request.pathname === '/ended' ? (await readBody(request)).length : undefined;
 					await new Promise((resolve) => setTimeout(resolve, 13_000));
 					return { status: 200, body: String(length ?? (await readBody(request)).length) };
@@ -1370,20 +1392,21 @@ function readBody(request) {
 			const socket = net.connect({ host: '127.0.0.1', port }, () => socket.write(put('/stream-leave') + ended));
 			socket.on('error', () => {});
 			let wasClosed;
+			let openTimer;
 			try {
 				await new Promise((resolve, reject) => {
 					let received = '';
 					socket.on('data', (data) => {
 						received += data.toString('latin1');
-						// the SSE comment that opens the stream
 						if (received.includes(':\n\n')) resolve();
 					});
 					socket.on('close', () => reject(new Error('the stream closed before it opened')));
-					setTimeout(() => reject(new Error('the stream did not open within 5 s')), 5000).unref();
+					openTimer = setTimeout(() => reject(new Error('the stream did not open within 5 s')), 5000);
 				});
 				socket.end();
 				wasClosed = await closed;
 			} finally {
+				clearTimeout(openTimer);
 				socket.destroy();
 			}
 			if (!endedTogether['/stream-leave']) this.skip();
@@ -1629,10 +1652,11 @@ try {
 				const client = new WebSocket(`ws://127.0.0.1:${port}${route}`);
 				// terminating in the open handler can cut the handshake, which the client reports as an error
 				client.on('error', () => {});
+				let timer;
 				await new Promise((resolve, reject) => {
 					client.once('close', resolve);
-					setTimeout(() => reject(new Error('the client never saw the close')), 10000).unref();
-				});
+					timer = setTimeout(() => reject(new Error('the client never saw the close')), 10000);
+				}).finally(() => clearTimeout(timer));
 				// uWS runs the close handler inside close() and terminate(), so a sender sees loss at once
 				assert.strictEqual(closedOnClose[route], true);
 			});

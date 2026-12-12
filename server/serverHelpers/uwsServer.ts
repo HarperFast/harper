@@ -469,7 +469,6 @@ function headerLine(head: string, name: string, value: unknown): string {
 	return head + '\r\n' + name + ': ' + text;
 }
 
-// Set by renderHead: whether the head it rendered asks to close the connection.
 let headClosesConnection = false;
 
 /**
@@ -565,6 +564,7 @@ function writeResponse(
 			res.respond(head, (body ?? undefined) as any, headClosesConnection);
 		} catch (error) {
 			// thrown before anything was written: a body type uWS cannot send
+			logError(errorForLog(error));
 			respondWithError(res, method, release, error);
 		}
 		return;
