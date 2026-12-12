@@ -565,7 +565,6 @@ function registerWsBehavior(
 			});
 			const offered = offeredProtocols(headers['sec-websocket-protocol']);
 			if (offered === undefined) {
-				// as the Node transport refuses it
 				res.writeStatus('400 Bad Request').end('Invalid Sec-WebSocket-Protocol header');
 				return;
 			}

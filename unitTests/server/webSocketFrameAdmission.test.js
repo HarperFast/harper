@@ -219,7 +219,6 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		return { sent, elapsed: Date.now() - started };
 	}
 
-	/** A response that never yields and counts its return() calls. */
 	function countingResponse() {
 		const response = {
 			returns: 0,
@@ -571,7 +570,6 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		});
 
 		it('closes a connection whose resource iterates more slowly than its peer sends', async () => {
-			// one message per 10 ms, against a peer that sends them all at once
 			const { client } = await admittedClient((connection, incomingMessages) =>
 				(async function* () {
 					for await (const message of incomingMessages) {

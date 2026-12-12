@@ -1121,8 +1121,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
-						// a send the transport dropped closed the connection
-						if (closed) break;
+						// a send the transport dropped closed the connection, whenever its 'close' is emitted
+						if (closed || socket?.closed) break;
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
 						if (socket?.writableNeedDrain && !closed && !refused) {
 							await new Promise<void>((resolve) => {

@@ -126,6 +126,73 @@ describe('BoundedEventQueue', () => {
 		assert.deepEqual(second, [2, 3, 4]);
 	});
 
+	it('delivers a queued undefined and what follows it, to a data listener and to iteration', async () => {
+		const listened = new BoundedEventQueue(4, 100);
+		listened.deliver(undefined, 1);
+		listened.deliver({ n: 2 }, 5);
+		const received = [];
+		listened.on('data', (message) => received.push(message?.n ?? 'undefined'));
+		assert.deepEqual(received, ['undefined', 2]);
+		assert.strictEqual(listened.queuedBytes, 0);
+
+		const iterated = new BoundedEventQueue(4, 100);
+		iterated.deliver(undefined, 1);
+		iterated.deliver({ n: 2 }, 5);
+		iterated.endWhenRead();
+		const read = [];
+		for await (const message of iterated) read.push(message?.n ?? 'undefined');
+		assert.deepEqual(read, ['undefined', 2]);
+	});
+
+	it('leaves the rest of the backlog queued when the last data listener removes itself', () => {
+		const queue = new BoundedEventQueue(4, 100);
+		for (let n = 1; n <= 3; n++) queue.deliver({ n }, 5);
+		const received = [];
+		queue.once('data', (message) => received.push(message.n));
+		assert.deepEqual(received, [1]);
+		assert.strictEqual(queue.queue.length, 2);
+		assert.strictEqual(queue.queuedBytes, 10);
+		queue.deliver({ n: 4 }, 5);
+		assert.strictEqual(queue.queue.length, 3, 'buffered, not emitted to no one');
+	});
+
+	it('finishes delivering a backlog message before the next, when a listener adds another as it handles one', () => {
+		const queue = new BoundedEventQueue(4, 100);
+		for (let n = 1; n <= 3; n++) queue.deliver({ n }, 5);
+		const trace = [];
+		queue.on('data', (message) => {
+			trace.push(`start ${message.n}`);
+			if (message.n === 1) queue.on('data', (later) => trace.push(`second ${later.n}`));
+			trace.push(`end ${message.n}`);
+		});
+		assert.deepEqual(trace, ['start 1', 'end 1', 'start 2', 'end 2', 'second 2', 'start 3', 'end 3', 'second 3']);
+	});
+
+	it('emits close once and tells its consumer when a queue whose sender went away is closed unread', () => {
+		const queue = new BoundedEventQueue(4, 100);
+		let closes = 0;
+		let consumerClosed = 0;
+		queue.on('close', () => closes++);
+		queue.consumer = { wake() {}, closed: () => consumerClosed++ };
+		queue.deliver({ n: 1 }, 5);
+		queue.deliver({ n: 2 }, 5);
+		queue.endWhenRead();
+		queue.close();
+		assert.ok(queue.closed);
+		assert.strictEqual(closes, 1);
+		assert.strictEqual(consumerClosed, 1);
+		assert.strictEqual(queue.getNextMessage(), undefined);
+
+		const read = new BoundedEventQueue(4, 100);
+		let readConsumerClosed = 0;
+		read.consumer = { wake() {}, closed: () => readConsumerClosed++ };
+		read.deliver({ n: 1 }, 5);
+		read.endWhenRead();
+		assert.strictEqual(read.getNextMessage().n, 1);
+		assert.ok(read.closed);
+		assert.strictEqual(readConsumerClosed, 1);
+	});
+
 	it('ends iteration once its unread messages are read after the sender goes away, emitting close once', async () => {
 		const queue = new BoundedEventQueue(4, 100);
 		let closes = 0;

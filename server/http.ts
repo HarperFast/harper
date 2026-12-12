@@ -2013,7 +2013,7 @@ type OnWebSocketOptions = {
 const websocketListeners = [],
 	websocketChains = {};
 // one set per port, shared by the Node server and the uWS serve configs of the port and its UDS mirror; keyed
-// as the servers are, so 9926 and '9926' are one port
+// as the servers and chains are, so 9926 and '9926' are one port
 const webSocketProtocolsByPort = new Map<string, Set<string>>();
 function webSocketProtocols(port: number | string): Set<string> {
 	let protocols = webSocketProtocolsByPort.get(String(port));
@@ -2053,7 +2053,8 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 
 		const server = getHTTPServer(port, secure, options);
 		const protocols = webSocketProtocols(port);
-		for (const token of subProtocols) protocols.add(token);
+		// under the port the handler's chain entry has, so a handshake answers only what its chain runs
+		for (const token of subProtocols) webSocketProtocols(options?.port || port).add(token);
 
 		const installUwsWsHandler = (cfg: any) => {
 			if (!cfg || cfg.wsHandler) return;

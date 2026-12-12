@@ -21,6 +21,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	// declared, not defined, so a queue that never takes the paths that set them (a live subscription's
 	// queue never does) has no slot for them
 	declare hasDataListeners: boolean;
+	declare drainingBacklog: boolean;
 	closed = false;
 	declare closedWith: Event | undefined;
 	declare drainCloseListener: boolean;
@@ -72,18 +73,20 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 			if (finalMessage !== undefined) this.send(finalMessage);
 		} finally {
 			// a listener handling the final message may already have closed the queue
-			if (!this.closed) {
-				this.closed = true;
-				if (this.resolveNext) {
-					this.resolveNext({ value: undefined, done: true });
-					this.resolveNext = null;
-				}
-				try {
-					this.emit('close');
-				} finally {
-					this.consumer?.closed();
-				}
-			}
+			if (!this.closed) this.endIteration(true);
+		}
+	}
+	/** Ends a waiting read, tells the 'close' listeners when `notify`, then the pulling consumer. */
+	protected endIteration(notify: boolean) {
+		this.closed = true;
+		if (this.resolveNext) {
+			this.resolveNext({ value: undefined, done: true });
+			this.resolveNext = null;
+		}
+		try {
+			if (notify) this.emit('close');
+		} finally {
+			this.consumer?.closed();
 		}
 	}
 	getNextMessage() {
@@ -134,17 +137,19 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		});
 	}
 	on(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
-		if (eventName !== 'data' || this.hasDataListeners) return super.on(eventName, listener);
+		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog) return super.on(eventName, listener);
 		// installed before the backlog and flagged after it, so a message sent meanwhile queues behind the backlog;
-		// emitted, so a listener added meanwhile gets the rest; all of it delivered before the first throw is rethrown
+		// emitted, so a listener added meanwhile gets the rest; all of it delivered before the first throw is rethrown,
+		// and what is left when the last listener goes stays queued
 		super.on(eventName, listener);
+		this.drainingBacklog = true;
 		let failed = false;
 		let failure: unknown;
 		try {
-			let message: Event | undefined;
-			while ((message = this.getNextMessage()) !== undefined) {
+			// by length: a message can be undefined
+			while (this.queue?.length > 0 && this.listenerCount('data') > 0) {
 				try {
-					this.emit('data', message);
+					this.emit('data', this.getNextMessage());
 				} catch (error) {
 					if (!failed) {
 						failed = true;
@@ -153,6 +158,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 				}
 			}
 		} finally {
+			this.drainingBacklog = false;
 			this.hasDataListeners = this.listenerCount('data') > 0;
 		}
 		if (failed) throw failure;
@@ -182,8 +188,10 @@ class EventQueueIterator<Event extends object = any> implements AsyncIterator<Ev
 	}
 	// @ts-expect-error TypeScript is wrong, the JS engine accepts MaybePromise<...>
 	next(): IteratorResult<Event> | Promise<IteratorResult<Event>> {
+		// by length: a message can be undefined
+		const queued = this.queue.queue?.length > 0;
 		const message = this.queue.getNextMessage();
-		if (message !== undefined) {
+		if (queued) {
 			return {
 				value: message,
 				done: false,
@@ -259,7 +267,6 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 				sizes.length = 0;
 				this.#sizeHead = 0;
 			} else if (this.#sizeHead >= this.maxMessages) {
-				// a queue that never empties: the read entries are dropped once for every maxMessages read
 				sizes.splice(0, this.#sizeHead);
 				this.#sizeHead = 0;
 			}
@@ -268,7 +275,7 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		if (this.#endsWhenRead && !(this.queue?.length > 0)) {
 			this.#endsWhenRead = false;
 			// without a second 'close': its listeners were told when the sender went away
-			this.closed = true;
+			this.endIteration(false);
 		}
 		return message;
 	}
@@ -287,6 +294,12 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 			if (this.#sizes) this.#sizes.length = 0;
 			this.#sizeHead = 0;
 			this.queuedBytes = 0;
+			if (this.#endsWhenRead) {
+				// 'close' was emitted when the sender went away, and a sender that is gone sends no final message
+				this.#endsWhenRead = false;
+				if (this.queue) this.queue.length = 0;
+				return this.endIteration(false);
+			}
 		}
 		return super.close(finalMessage);
 	}
