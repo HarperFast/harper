@@ -192,7 +192,7 @@ export async function start(options) {
 				: undefined,
 	};
 	// noinspection JSVoidFunctionReturnValueUsed
-	// the server hands a ws WebSocket, which Server.ws() types as the DOM one
+	// replication uses socket members the Server.ws() callback type does not declare
 	const wsServers = server.ws(async (ws: any, request, chainCompletion, next) => {
 		logger.debug('Incoming WS connection received ' + request.url);
 		if (request.headers.get('sec-websocket-protocol') !== 'harperdb-replication-v1') {
