@@ -3,14 +3,16 @@ const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /** The subprotocols a `server.ws()` registration names, checked so a handshake can only ever answer a valid token. */
 export function registeredProtocolTokens(subProtocol: string | readonly string[] | undefined): string[] {
-	if (subProtocol === undefined) return [];
-	const tokens = typeof subProtocol === 'string' ? [subProtocol] : subProtocol;
+	// as YAML gives an empty value
+	if (subProtocol == null) return [];
+	const tokens: readonly unknown[] =
+		typeof subProtocol === 'string' || !Array.isArray(subProtocol) ? [subProtocol] : subProtocol;
 	for (const token of tokens) {
 		if (typeof token !== 'string' || !TOKEN.test(token)) {
 			throw new TypeError(`WebSocket subProtocol ${JSON.stringify(token)} is not a valid protocol token`);
 		}
 	}
-	return [...tokens];
+	return [...(tokens as string[])];
 }
 
 /**

@@ -1,5 +1,6 @@
 const assert = require('assert');
 const { BoundedEventQueue } = require('#src/resources/IterableEventQueue');
+const { Resource } = require('#src/resources/Resource');
 
 describe('BoundedEventQueue', () => {
 	it('counts only what it holds unread, by message and by byte', () => {
@@ -435,5 +436,37 @@ describe('BoundedEventQueue', () => {
 		});
 		// after close: the drain that delivers it is the one the listener closed from
 		assert.deepStrictEqual(seen, [1, 'close', 'final']);
+	});
+});
+
+describe('The default Resource connect()', () => {
+	// with `subscribe: false`, connect() returns without subscribing
+	const target = { subscribe: false };
+
+	it('drops what the client sends, which it never reads, for either argument order', () => {
+		for (const loadAsInstance of [undefined, false]) {
+			class Plain extends Resource {
+				static loadAsInstance = loadAsInstance;
+			}
+			const input = new BoundedEventQueue(2, 100);
+			const resource = new Plain(null, {});
+			if (loadAsInstance === false) resource.connect(target, input);
+			else resource.connect(input, target);
+			for (let i = 0; i < 5; i++) input.deliver({ i }, 10);
+			assert.strictEqual(input.queue?.length ?? 0, 0, String(loadAsInstance));
+			assert.ok(input.canAccept(10));
+		}
+	});
+
+	it('leaves what the client sends to a connect() that overrides it', () => {
+		class Reading extends Resource {
+			connect(input, query) {
+				return super.connect(input, query);
+			}
+		}
+		const input = new BoundedEventQueue(10, 100);
+		new Reading(null, {}).connect(input, target);
+		input.deliver({ i: 1 }, 10);
+		assert.strictEqual(input.queue.length, 1);
 	});
 });
