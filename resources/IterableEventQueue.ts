@@ -135,15 +135,27 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	}
 	on(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
 		if (eventName !== 'data' || this.hasDataListeners) return super.on(eventName, listener);
-		// installed before the backlog and flagged after it: a listener that throws stays installed, and a message
-		// sent from the listener queues behind the backlog rather than overtaking it
+		// installed before the backlog and flagged after it, so a message sent meanwhile queues behind the backlog;
+		// emitted, so a listener added meanwhile gets the rest; all of it delivered before the first throw is rethrown
 		super.on(eventName, listener);
+		let failed = false;
+		let failure: unknown;
 		try {
 			let message: Event | undefined;
-			while ((message = this.getNextMessage()) !== undefined) listener(message);
+			while ((message = this.getNextMessage()) !== undefined) {
+				try {
+					this.emit('data', message);
+				} catch (error) {
+					if (!failed) {
+						failed = true;
+						failure = error;
+					}
+				}
+			}
 		} finally {
 			this.hasDataListeners = this.listenerCount('data') > 0;
 		}
+		if (failed) throw failure;
 		return this;
 	}
 	// `hasDataListeners` gates whether `send()` emits 'data' or buffers; keep it in
@@ -212,6 +224,7 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	// parallel to `queue`: one entry for each queued message
 	#sizes: number[] | undefined;
 	#pendingSize = 0;
+	#endsWhenRead = false;
 	constructor(maxMessages: number, maxBytes: number) {
 		super();
 		this.maxMessages = maxMessages;
@@ -239,7 +252,23 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	getNextMessage() {
 		const sizes = this.#sizes;
 		if (sizes?.length > 0) this.queuedBytes -= sizes.length === 1 ? sizes.pop() : sizes.shift();
-		return super.getNextMessage();
+		const message = super.getNextMessage();
+		if (this.#endsWhenRead && !(this.queue?.length > 0)) {
+			this.#endsWhenRead = false;
+			// without a second 'close': its listeners were told when the sender went away
+			this.closed = true;
+		}
+		return message;
+	}
+	/**
+	 * The sender is gone: emits 'close' now, and ends iteration once the unread messages are taken, so a reader
+	 * gets what was sent and then finishes rather than waiting for a message that cannot come.
+	 */
+	endWhenRead() {
+		if (this.closed || this.#endsWhenRead) return;
+		if (!(this.queue?.length > 0)) return this.close();
+		this.#endsWhenRead = true;
+		this.emit('close');
 	}
 	close(finalMessage?: Event) {
 		if (!this.closed) {

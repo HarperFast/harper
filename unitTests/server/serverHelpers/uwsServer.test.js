@@ -1057,7 +1057,6 @@ try {
 				await waitFor(() => selected.length === 1);
 				assert.deepStrictEqual(selected[0], { adapter: 'harper-v2', upgrade: 'harper-v2' });
 
-				// no registered token offered: the first offered token is answered
 				const unmatched = await connect(['other']);
 				assert.strictEqual(unmatched.protocol, 'other');
 				await waitFor(() => selected.length === 2);
@@ -1067,7 +1066,6 @@ try {
 				await waitFor(() => selected.length === 3);
 				assert.deepStrictEqual(selected[2], { adapter: 'x', upgrade: undefined });
 
-				// an offer the Node transport refuses is refused here too, not answered from its valid part
 				for (const offer of ['harper-v2, ,x', 'harper-v2, harper-v2', 'bad token']) {
 					const request = http.get({
 						host: '127.0.0.1',
@@ -1135,7 +1133,6 @@ try {
 				client.send('go');
 				await waitFor(() => connections[0]?.failures.length > 0, 5000);
 				assert.ok(connections[0].closed, 'the adapter reports the connection closed');
-				// a sender that checks for backpressure is told the socket closed, not to wait for a drain
 				assert.strictEqual(connections[0].ws._socket.closed, true);
 				assert.strictEqual(connections[0].ws._socket.writableNeedDrain, false);
 				client.resume();
