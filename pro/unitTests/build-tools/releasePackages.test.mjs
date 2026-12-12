@@ -108,12 +108,12 @@ describe('release-packages.sh', function () {
 		});
 	});
 
-	it('refuses Pro files in the harper archive', () => {
-		for (const leaked of ['pro/replication/replicator.js', 'dist/pro/bin/harper.js']) {
+	it('refuses Pro and native files in the harper archive', () => {
+		for (const leaked of ['pro/replication/replicator.js', 'dist/pro/bin/harper.js', 'native/uws/src/index.ts']) {
 			rmSync(join(dir, 'release-packages'), { recursive: true, force: true });
 			const result = run(['verify', packages({ harperFiles: { [leaked]: '' } }), version, 'true']);
 			assert.strictEqual(result.status, 1, `${leaked} was accepted`);
-			assert.match(result.stderr, new RegExp(`must not contain pro files[\\s\\S]*${leaked}`));
+			assert.match(result.stderr, new RegExp(`must not contain pro/ or native/ files[\\s\\S]*${leaked}`));
 		}
 	});
 
