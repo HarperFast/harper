@@ -484,10 +484,19 @@ private:
 
         });
 
-        /* Handle socket timeouts, simply close them so to not confuse client with FIN */
         us_socket_context_on_timeout(SSL, getSocketContext(), [](us_socket_t *s) {
 
-            /* Force close rather than gracefully shutdown and risk confusing the client with a complete download */
+            /* An upload that stopped does not cut off a finished reply still leaving and making progress:
+             * the reply leaves, bounded by the send deadline, and the connection then closes as after
+             * Connection: close */
+            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length() &&
+                ((HttpResponse<SSL> *) s)->sendDeadlineAhead()) {
+                httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;
+                ((HttpResponse<SSL> *) s)->setReceiveDeadline(false);
+                return s;
+            }
+
             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
             return asyncSocket->close();
 

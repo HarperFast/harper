@@ -126,9 +126,11 @@ function headerName(name: string): string {
 }
 
 export async function createUwsServer(options: UwsServerOptions): Promise<{ app: UwsApp; close: () => void }> {
-	let uWS: typeof import('@harperfast/uws');
+	// Not a literal: TypeScript would resolve the optional package, and a checkout without it could not build.
+	const moduleName = '@harperfast/uws';
+	let uWS: { App(): UwsApp };
 	try {
-		({ default: uWS } = await import('@harperfast/uws'));
+		({ default: uWS } = await import(moduleName));
 	} catch (error) {
 		(error as Error).message += ' To serve HTTP without uWS, unset HARPER_UWS_HTTP and HARPER_UWS_UDS.';
 		throw error;

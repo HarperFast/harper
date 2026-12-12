@@ -20,3 +20,4 @@ patch 0017-time-reads-and-sends-apart.patch
 patch 0018-close-the-connection-after-a-closing-response.patch
 patch 0019-tell-a-data-handler-its-body-was-cut-off.patch
 patch 0020-send-a-websockets-close-frame-after-its-queued-output.patch
+patch 0021-keep-a-websocket-idle-timeout-of-zero-off.patch

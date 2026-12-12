@@ -120,6 +120,16 @@ protected:
         syncDeadlines();
     }
 
+    bool sendDeadlineAhead() {
+        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+        if (asyncSocketData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
+            return false;
+        }
+        unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
+        unsigned int ticks = (asyncSocketData->sendDeadline + 240 - now) % 240;
+        return ticks && ticks <= DEADLINE_TICKS;
+    }
+
     void refreshReceiveDeadline() {
         getAsyncSocketData()->receiveDeadline = deadlineFromNow();
         syncDeadlines();

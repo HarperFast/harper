@@ -581,7 +581,7 @@ void refuse(Res *res) {
 }
 
 // A handler or callback that threw, or a handler never called, leaves nothing to finish its response,
-// and uWebSockets turns the socket's timeout off while a response is pending: close it, which runs its
+// and a pending response with nothing left to send or receive has no deadline: close it, which runs its
 // abort handler.
 void closeUnfinished(Res *res, uint32_t slot, uint32_t gen) {
 	// A slot retired at the last generation keeps that generation with no response.
@@ -1483,6 +1483,11 @@ napi_value WsPing(napi_env env, napi_callback_info info) {
 	if (a.argc >= 2) {
 		msg = readBytes(env, a[1]);
 		if (!msg.ok) return nullptr;
+	}
+	// RFC 6455 Section 5.5: the peer fails the connection on a longer control frame.
+	if (msg.view.size() > 125) {
+		napi_throw_range_error(env, nullptr, "A ping carries at most 125 bytes");
+		return nullptr;
 	}
 	return num(env, ws->send(msg.view, uWS::OpCode::PING));
 }

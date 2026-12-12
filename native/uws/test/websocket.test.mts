@@ -31,6 +31,7 @@ describe('WebSocket', () => {
 		options?: unknown[];
 		upgrades: number;
 		reopened?: boolean;
+		pings?: string[];
 	} = { badContextErrors: [], getterReads: {}, upgrades: 0 };
 
 	app.ws<SocketData>('/ws', {
@@ -66,6 +67,18 @@ describe('WebSocket', () => {
 						seen.forged = [...(seen.forged ?? []), (error as Error).message];
 					}
 				}
+			} else if (text === 'pings') {
+				seen.pings = [];
+				// 125 bytes, 126 bytes, and 63 characters that are 126 bytes in UTF-8
+				for (const payload of [Buffer.alloc(125), Buffer.alloc(126), 'é'.repeat(63)]) {
+					try {
+						ws.ping(payload);
+						seen.pings.push('sent');
+					} catch (error) {
+						seen.pings.push((error as Error).name);
+					}
+				}
+				ws.send('pinged');
 			} else if (text === 'falsy') {
 				ws.send('falsy', 0 as unknown as boolean);
 			} else if (text === 'bye') {
@@ -226,6 +239,22 @@ describe('WebSocket', () => {
 		assert.strictEqual(seen.sendAfterClose, 'threw');
 		assert.deepStrictEqual(seen.badCodes, ['RangeError', 'RangeError', 'RangeError', 'RangeError']);
 		assert.deepStrictEqual(seen.forged, Array(2).fill('Invalid access of closed uWS.WebSocket/SSLWebSocket.'));
+	});
+
+	it('refuses a ping over 125 bytes and keeps the connection usable', async () => {
+		const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+		const received: string[] = [];
+		await new Promise((resolve, reject) => {
+			ws.onopen = resolve;
+			ws.onerror = reject;
+		});
+		ws.onmessage = (event) => received.push(event.data);
+		ws.send('pings');
+		ws.send('after');
+		await waitFor(() => received.length === 2);
+		assert.deepStrictEqual(received, ['pinged', 'echo:after']);
+		assert.deepStrictEqual(seen.pings, ['sent', 'RangeError', 'RangeError']);
+		ws.close();
 	});
 
 	it('echoes binary messages as binary', async () => {
