@@ -1068,6 +1068,11 @@ function readBody(request) {
 			});
 		});
 		assert.match(raw, /^HTTP\/1\.1 413 /);
+		assert.ok(
+			/\r\ncontent-length: \d+\r\n/i.test(raw) || raw.endsWith('\r\n0\r\n\r\n'),
+			'the 413 response is complete'
+		);
+		assert.ok(request.signal.aborted, 'the rejected handler is cancelled');
 		assert.ok(request.body.destroyed, 'the rejected body is destroyed');
 		assert.strictEqual(request.body.readableLength, 0, 'its buffered bytes are released');
 		assert.strictEqual(delivered, 0, 'without reaching the paused consumer');
@@ -1121,6 +1126,22 @@ function readBody(request) {
 			raw,
 			/^HTTP\/1\.1 401 Unauthorized\r\n[\s\S]*\r\n\r\ndeniedHTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\nsecond$/
 		);
+		assert.ok(held.body.destroyed, 'the unread body is dropped once the response is sent');
+		assert.strictEqual(held.body.readableLength, 0);
+	});
+
+	it('drops an unread body that arrived in full before the response', async function () {
+		let held;
+		server = await createUwsServer({
+			socketPath,
+			handler: async (request) => {
+				held = request;
+				await waitFor(() => request.body._readableState.ended);
+				return { status: 204 };
+			},
+		});
+		const raw = await upload(`PUT / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: 1024\r\n\r\n`, 1024);
+		assert.match(raw, /^HTTP\/1\.1 204 /);
 		assert.ok(held.body.destroyed, 'the unread body is dropped once the response is sent');
 		assert.strictEqual(held.body.readableLength, 0);
 	});
@@ -1306,19 +1327,23 @@ function readBody(request) {
 			const closed = whenSourceCloses('/stream-leave', 5000);
 			const socket = net.connect({ host: '127.0.0.1', port }, () => socket.write(put('/stream-leave') + ended));
 			socket.on('error', () => {});
-			await new Promise((resolve, reject) => {
-				let received = '';
-				socket.on('data', (data) => {
-					received += data.toString('latin1');
-					// the SSE comment that opens the stream
-					if (received.includes(':\n\n')) resolve();
+			let wasClosed;
+			try {
+				await new Promise((resolve, reject) => {
+					let received = '';
+					socket.on('data', (data) => {
+						received += data.toString('latin1');
+						// the SSE comment that opens the stream
+						if (received.includes(':\n\n')) resolve();
+					});
+					socket.on('close', () => reject(new Error('the stream closed before it opened')));
+					setTimeout(() => reject(new Error('the stream did not open within 5 s')), 5000).unref();
 				});
-				socket.on('close', () => reject(new Error('the stream closed before it opened')));
-				setTimeout(() => reject(new Error('the stream did not open within 5 s')), 5000).unref();
-			});
-			socket.end();
-			const wasClosed = await closed;
-			socket.destroy();
+				socket.end();
+				wasClosed = await closed;
+			} finally {
+				socket.destroy();
+			}
 			if (!endedTogether['/stream-leave']) this.skip();
 			assert.strictEqual(wasClosed, true, 'the stream is closed when its client leaves');
 		});
