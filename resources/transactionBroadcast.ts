@@ -505,11 +505,16 @@ export function fenceWholeTransactions(
 	if (range.nextKeyOf(split.logName) !== split.key) throw new ResumeHistoryUnavailableError(INCOMPLETE_TRANSACTION);
 	// the rest of the transaction then arrives without beginTxn and is not enrolled for the drain's end_txn
 	subscription.txnInProgress = split.key;
-	(subscriptions.owedReplays ??= new Map()).set(subscription, {
-		key: split.key,
-		logName: split.logName,
-		deliverReplayed,
-	});
+	let owed = subscriptions.owedReplays;
+	if (owed === undefined) {
+		owed = subscriptions.owedReplays = new Map();
+		subscriptions.owedKey = split.key;
+		subscriptions.owedLogName = split.logName;
+	} else if (subscriptions.owedKey !== split.key || subscriptions.owedLogName !== split.logName) {
+		// owed the rest of two transactions: each entry is checked against each debt
+		subscriptions.owedKey = NaN;
+	}
+	owed.set(subscription, { key: split.key, logName: split.logName, deliverReplayed });
 	if (!subscriptions.notifyScheduled && !subscriptions.passYielded && !subscriptions.dispatching) {
 		subscriptions.notifyScheduled = true;
 		// the range in place when it runs: an idle registry replaces it
@@ -1119,7 +1124,14 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					}
 					progressLogName = logName;
 					const owed = subscriptions.owedReplays;
-					if (owed !== undefined) failInterruptedHandoffs(subscriptions, owed, timestamp, logName, auditRecord.tableId);
+					// the owed rest itself, the usual entry while one is owed, is told apart without visiting each debt
+					if (
+						owed !== undefined &&
+						(timestamp !== subscriptions.owedKey || (logName !== undefined && logName !== subscriptions.owedLogName))
+					) {
+						failInterruptedHandoffs(subscriptions, owed, timestamp, logName, auditRecord.tableId);
+						optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
+					}
 				}
 				if (optedIn) {
 					progressEndTxn = auditRecord.endTxn;
@@ -1249,8 +1261,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				subscriptions.pendingTxnSubscribers = subscribersWithTxns;
 				// a key frozen while nothing watched would be judged by a stale endTxn
 				subscriptions.pendingProgressKey = watching ? progressKey : undefined;
-				// read only while one is opted in: one that opts in during the yield received none of this key
-				subscriptions.pendingProgressEndTxn = optedIn ? progressEndTxn : true;
+				// with nothing opted in, the last entry's: one that opts in during the yield may owe the rest of this key
+				subscriptions.pendingProgressEndTxn = optedIn ? progressEndTxn : auditRecord.endTxn !== false;
 				subscriptions.pendingProgressLogName = optedIn ? progressLogName : undefined;
 				yielded = true;
 				subscriptions.passYielded = true;

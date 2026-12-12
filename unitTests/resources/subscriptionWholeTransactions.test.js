@@ -5,7 +5,7 @@ const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
-const { transaction } = require('#src/resources/transaction');
+const { transaction, contextStorage } = require('#src/resources/transaction');
 const { raiseAuditFloor, getDatabaseGeneration } = require('#src/resources/auditStore');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { fenceWholeTransactions } = require('#src/resources/transactionBroadcast');
@@ -296,7 +296,18 @@ describe('wholeTransactions subscriptions', () => {
 				const range = registry.auditStore.subscriptionLogRange;
 				assert.strictEqual(range.lowestUnreturnedKey(1), -Infinity, 'a read past its limit bounds nothing');
 				assert.strictEqual(range.lowestUnreturnedKey(), lowKey);
-				const { events } = await subscribe(T, { startTime });
+				const events = [];
+				const request = {
+					isCollection: true,
+					wholeTransactions: true,
+					startTime,
+					listener(event) {
+						events.push(event);
+						// the caller's own object, changed while the replay runs: the start it was given still holds
+						if (event.id === 'peer') request.startTime = lowKey + 60_000;
+					},
+				};
+				opened.push(await T.subscribe(request));
 				assert.deepEqual(shape(events), ['peer', 'replayed']);
 				const { through } = events.at(-1);
 				assert.ok(through < lowKey, `through ${through} is not below the commit left to live delivery at ${lowKey}`);
@@ -308,6 +319,39 @@ describe('wholeTransactions subscriptions', () => {
 			} finally {
 				registry.passYielded = registry.notifyScheduled = false;
 			}
+		});
+
+		it('keeps through below a commit that waits behind one still in flight in its log', async () => {
+			const T = freshTable();
+			const RETRY_NOW = require('../rocksdbBindings.mts').rocksdbBindings().constants.RETRY_NOW_VALUE;
+			const peerId = getIdOfRemoteNode('whole-transactions-watermark-peer', T.auditStore);
+			const opening = await subscribe(T, { startTime: Date.now() });
+			await T.put('blocker', { name: 'seed' });
+			await waitFor(() => opening.events.some((event) => event.id === 'blocker'));
+			const startTime = Date.now();
+			let through;
+			// outside the parked transaction's context, which these would otherwise join
+			const outside = (callback) => contextStorage.exit(callback);
+			await transaction({}, async (parked) => {
+				await T.patch('blocker', { name: 'parked' });
+				await parked.save(parked.writes.find((write) => write.key === 'blocker'));
+				await transaction({}, () => T.patch('blocker', { name: 'competitor' }));
+				// written to the log and not yet committed, so the committed-read watermark stops at it
+				assert.strictEqual(await parked.transaction.commit(), RETRY_NOW);
+				assert.strictEqual(parked.transaction.logWritten(), true);
+				await transaction({}, () => T.put('behind', { name: 'behind' }));
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const { events } = await outside(() => subscribe(T, { startTime }));
+				await waitFor(() => events.some((event) => event.type === 'replayed'));
+				through = events.find((event) => event.type === 'replayed').through;
+			});
+			// the parked transaction committed on its retry, so what waited behind it can be read
+			const resumed = await subscribe(T, { startTime: through });
+			await waitFor(() => resumed.events.some((event) => event.type === 'replayed'));
+			assert.ok(
+				shape(resumed.events).includes('behind'),
+				`a resume from ${through} misses it: ${shape(resumed.events)}`
+			);
 		});
 
 		it('reports through no lower than its start, below a commit it was never to receive', async () => {

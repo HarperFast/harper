@@ -11490,7 +11490,7 @@ export function makeTable(options): TableResourceClass {
 								if (handledTxnLogKey !== undefined) recordCursor(handledTxnLogKey);
 								if (!checkResume!(unreadableLogRefusal(replayRange))) return;
 								// below a split transaction even once it ends: a later entry of its log may still be unread
-								let through = subscription.replayedThrough ?? request.startTime;
+								let through = subscription.replayedThrough ?? startTime;
 								// and below what the replay left to live delivery: a log it read only to the broadcast's
 								// position can hold a lower key than another log it read further
 								let leftToLive: number | undefined;
@@ -11507,7 +11507,7 @@ export function makeTable(options): TableResourceClass {
 								if (leftToLive !== undefined && leftToLive <= through) {
 									// not below the start: this stream holds nothing before it
 									subscription.replayedThrough = through =
-										leftToLive > request.startTime ? positionBefore(leftToLive) : request.startTime;
+										leftToLive > startTime ? positionBefore(leftToLive) : startTime;
 								}
 								const settle = settleResume;
 								const sendReplayed = () => {
