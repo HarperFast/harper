@@ -11,10 +11,12 @@ the socket at its next writable event. The writable handler drains the socket's 
 calls onWritable, stops polling for writable once nothing of its own is left, and returns the WebSocket
 an onWritable callback upgraded the socket to. A short us_socket_write2, as a WebSocket send makes,
 flags the loop as us_socket_write does, so that a writable dispatch that adopted the socket does not
-drop the interest the send asked for. A finished exchange whose read a resume could not restart keeps
-the receive deadline, which closes it. A deadline already due when the timer is re-armed, as a write
-from another socket's timeout callback in the same sweep re-arms it, fires in the sweep in progress
-rather than a tick later, with the new us_socket_timeout_due.
+drop the interest the send asked for. Only a short write of the socket whose writable event is being
+dispatched, or of the WebSocket it became, sets that flag, so a write to another socket leaves an
+emptied one to stop polling. A finished exchange whose read a resume could not restart keeps the receive
+deadline, which closes it. A deadline already due when the timer is re-armed, as a write from another
+socket's timeout callback in the same sweep re-arms it, fires in the sweep in progress rather than a
+tick later, with the new us_socket_timeout_due.
 
 --- a/src/AsyncSocket.h
 +++ b/src/AsyncSocket.h
@@ -804,6 +806,32 @@ rather than a tick later, with the new us_socket_timeout_due.
  int bsd_would_block() {
  #ifdef _WIN32
      return WSAGetLastError() == WSAEWOULDBLOCK;
+--- a/uSockets/src/context.c
++++ b/uSockets/src/context.c
+@@ -410,7 +410,12 @@ struct us_socket_t *us_socket_context_adopt_socket(int ssl, struct us_socket_con
+         us_internal_socket_context_unlink_socket(s->context, s);
+     }
+ 
++    /* A socket adopted in its own writable dispatch stays the dispatched socket */
++    int dispatched = s == s->context->loop->data.writable_socket;
+     struct us_socket_t *new_s = (struct us_socket_t *) us_poll_resize(&s->p, s->context->loop, sizeof(struct us_socket_t) + ext_size);
++    if (dispatched) {
++        context->loop->data.writable_socket = new_s;
++    }
+     new_s->timeout = 255;
+     new_s->long_timeout = 255;
+ 
+--- a/uSockets/src/internal/loop_data.h
++++ b/uSockets/src/internal/loop_data.h
+@@ -22,6 +22,8 @@ struct us_internal_loop_data_t {
+     struct us_timer_t *sweep_timer;
+     struct us_internal_async *wakeup_async;
+     int last_write_failed;
++    /* The socket whose writable event is being dispatched: only its own short write sets last_write_failed */
++    struct us_socket_t *writable_socket;
+     struct us_socket_context_t *head;
+     struct us_socket_context_t *iterator;
+     char *recv_buf;
 --- a/uSockets/src/internal/networking/bsd.h
 +++ b/uSockets/src/internal/networking/bsd.h
 @@ -92,6 +92,7 @@ int bsd_recv(LIBUS_SOCKET_DESCRIPTOR fd, void *buf, int length, int flags);
@@ -834,18 +862,53 @@ rather than a tick later, with the new us_socket_timeout_due.
  /* Special path for non-SSL sockets. Used to send header and payload in one go. Works like us_socket_write. */
  int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int header_length, const char *payload, int payload_length);
  
+--- a/uSockets/src/loop.c
++++ b/uSockets/src/loop.c
+@@ -29,6 +29,7 @@ void us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct
+     loop->data.ssl_data = 0;
+     loop->data.head = 0;
+     loop->data.iterator = 0;
++    loop->data.writable_socket = 0;
+     loop->data.closed_head = 0;
+     loop->data.low_prio_head = 0;
+     loop->data.low_prio_budget = 0;
+@@ -314,16 +315,20 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
+             if (events & LIBUS_SOCKET_WRITABLE) {
+                 /* Note: if we failed a write as a socket of one loop then adopted
+                  * to another loop, this will be wrong. Absurd case though */
+-                s->context->loop->data.last_write_failed = 0;
++                struct us_internal_loop_data_t *loop_data = &s->context->loop->data;
++                loop_data->last_write_failed = 0;
++                loop_data->writable_socket = s;
+ 
+                 s = s->context->on_writable(s);
+ 
++                loop_data->writable_socket = 0;
++
+                 if (us_socket_is_closed(0, s)) {
+                     return;
+                 }
+ 
+                 /* If we have no failed write or if we shut down, then stop polling for more writable */
+-                if (!s->context->loop->data.last_write_failed || us_socket_is_shut_down(0, s)) {
++                if (!loop_data->last_write_failed || us_socket_is_shut_down(0, s)) {
+                     us_poll_change(&s->p, us_socket_context(0, s)->loop, us_poll_events(&s->p) & LIBUS_SOCKET_READABLE);
+                 }
+             }
 --- a/uSockets/src/socket.c
 +++ b/uSockets/src/socket.c
-@@ -164,6 +164,8 @@ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int hea
+@@ -164,6 +164,10 @@ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int hea
  
      int written = bsd_write2(us_poll_fd(&s->p), header, header_length, payload, payload_length);
      if (written != header_length + payload_length) {
 +        /* As us_socket_write does, so that a writable dispatch leaves the interest this asks for */
-+        s->context->loop->data.last_write_failed = 1;
++        if (s == s->context->loop->data.writable_socket) {
++            s->context->loop->data.last_write_failed = 1;
++        }
          us_poll_change(&s->p, s->context->loop, us_poll_events(&s->p) | LIBUS_SOCKET_WRITABLE);
      }
  
-@@ -182,7 +184,27 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
+@@ -182,7 +186,27 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
      }
  }
  
@@ -873,14 +936,19 @@ rather than a tick later, with the new us_socket_timeout_due.
  #ifndef LIBUS_NO_SSL
      if (ssl) {
          return us_internal_ssl_socket_write((struct us_internal_ssl_socket_t *) s, data, length, msg_more);
-@@ -195,6 +217,10 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
+@@ -195,7 +219,14 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
  
      int written = bsd_send(us_poll_fd(&s->p), data, length, msg_more);
      if (written != length) {
+-        s->context->loop->data.last_write_failed = 1;
 +        /* Read the error before the poll change below can overwrite it */
 +        if (failed_for_good && written < 0 && bsd_send_failed_for_good()) {
 +            *failed_for_good = 1;
 +        }
-         s->context->loop->data.last_write_failed = 1;
++        /* A short write to another socket leaves the dispatched one's interest to its own writes */
++        if (s == s->context->loop->data.writable_socket) {
++            s->context->loop->data.last_write_failed = 1;
++        }
          us_poll_change(&s->p, s->context->loop, us_poll_events(&s->p) | LIBUS_SOCKET_WRITABLE);
      }
+ 

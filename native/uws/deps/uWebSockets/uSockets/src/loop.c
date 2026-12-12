@@ -29,6 +29,7 @@ void us_internal_loop_data_init(struct us_loop_t *loop, void (*wakeup_cb)(struct
     loop->data.ssl_data = 0;
     loop->data.head = 0;
     loop->data.iterator = 0;
+    loop->data.writable_socket = 0;
     loop->data.closed_head = 0;
     loop->data.low_prio_head = 0;
     loop->data.low_prio_budget = 0;
@@ -314,16 +315,20 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
             if (events & LIBUS_SOCKET_WRITABLE) {
                 /* Note: if we failed a write as a socket of one loop then adopted
                  * to another loop, this will be wrong. Absurd case though */
-                s->context->loop->data.last_write_failed = 0;
+                struct us_internal_loop_data_t *loop_data = &s->context->loop->data;
+                loop_data->last_write_failed = 0;
+                loop_data->writable_socket = s;
 
                 s = s->context->on_writable(s);
+
+                loop_data->writable_socket = 0;
 
                 if (us_socket_is_closed(0, s)) {
                     return;
                 }
 
                 /* If we have no failed write or if we shut down, then stop polling for more writable */
-                if (!s->context->loop->data.last_write_failed || us_socket_is_shut_down(0, s)) {
+                if (!loop_data->last_write_failed || us_socket_is_shut_down(0, s)) {
                     us_poll_change(&s->p, us_socket_context(0, s)->loop, us_poll_events(&s->p) & LIBUS_SOCKET_READABLE);
                 }
             }
