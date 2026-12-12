@@ -164,6 +164,15 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		if (failed) throw failure;
 		return this;
 	}
+	// the base `addListener` and `prependListener` would add a 'data' listener without taking the backlog
+	addListener(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
+		return this.on(eventName, listener);
+	}
+	prependListener(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
+		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog)
+			return super.prependListener(eventName, listener);
+		return this.on(eventName, listener);
+	}
 	// `hasDataListeners` gates whether `send()` emits 'data' or buffers; keep it in
 	// step with reality when a 'data' listener is removed (e.g. an MCP SSE stream
 	// torn down on disconnect). Without this it stayed stuck on `true` for the life

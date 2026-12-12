@@ -173,6 +173,17 @@ describe('BoundedEventQueue', () => {
 		assert.deepEqual(received, [1, 2, 3, 4, 5], 'delivered directly once the drain is done');
 	});
 
+	it('gives the backlog to a listener added with addListener or prependListener before anything sent later', () => {
+		for (const add of ['addListener', 'prependListener', 'prependOnceListener']) {
+			const queue = new BoundedEventQueue(8, 100);
+			for (let n = 1; n <= 3; n++) queue.deliver({ n }, 5);
+			const received = [];
+			queue[add]('data', (message) => received.push(message.n));
+			queue.deliver({ n: 4 }, 5);
+			assert.deepEqual(received, add === 'prependOnceListener' ? [1] : [1, 2, 3, 4], add);
+		}
+	});
+
 	it('tells a drain waiter only once a queued undefined leaves the queue empty', () => {
 		const queue = new BoundedEventQueue(4, 100);
 		queue.deliver(undefined, 1);
