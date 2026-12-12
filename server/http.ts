@@ -891,6 +891,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 					env.get(serverPrefix + '_requestQueueLimit'),
 					env.get(terms.CONFIG_PARAMS.HTTP_READREQUESTQUEUELIMIT)
 				),
+				uploadStallTimeout: env.get(serverPrefix + '_timeout'),
 			};
 			// Marker so the httpServers guard is satisfied and the caller has a truthy handle; the
 			// actual listen happens in threadServer.js from uwsServeConfigs. onWebSocket() detects
@@ -1179,6 +1180,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 						env.get(serverPrefix + '_requestQueueLimit'),
 						env.get(terms.CONFIG_PARAMS.HTTP_READREQUESTQUEUELIMIT)
 					),
+					uploadStallTimeout: requestTimeout,
 				};
 				// Let onWebSocket() install its wsHandler on this mirror too
 				server.udsMirrorUwsConfig = uwsServeConfigs[udsPath];

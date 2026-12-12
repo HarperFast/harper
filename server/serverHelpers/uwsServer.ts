@@ -42,9 +42,15 @@ export interface UwsServerOptions {
 	/**
 	 * Coarse socket-level ceiling on request-body bytes (default 100 MiB, matching ws maxPayload). The
 	 * real per-request limit is enforced downstream by streamToBuffer (HTTP_MAXREQUESTBODYSIZE); this
-	 * only guards against an unconsumed body growing unbounded, since uWS gives no inbound backpressure.
+	 * is only a coarse ceiling.
 	 */
 	maxBodyBytes?: number;
+	/**
+	 * How long, in ms, an upload may stay paused for a consumer that has stopped reading before the
+	 * connection closes; 0 waits indefinitely, as Node's requestTimeout of 0 does. uWS's idle timeout
+	 * is off while a socket is paused.
+	 */
+	uploadStallTimeout?: number;
 	/** Max WebSocket frame payload; falls back to maxBodyBytes when unset. */
 	wsMaxPayload?: number;
 	/**
@@ -200,6 +206,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		wsHandler,
 		wsMaxPayload,
 		maxBodyBytes = 100 * 1024 * 1024,
+		uploadStallTimeout = 120_000,
 	} = options;
 	const app: UwsApp = uWS.App();
 
@@ -230,7 +237,16 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		let bodyDrainTimeout: ReturnType<typeof setTimeout> | undefined;
 		let finishRejectedResponse: (() => void) | undefined;
 		let tearDownBody: ((error?: Error) => void) | undefined;
+		// uWS retires the response handle once the response completes or aborts, and pause/resume
+		// throw on a retired handle, so the upload is released while it is still live.
+		let responseLive = true;
+		let releaseUpload: (() => void) | undefined;
+		const release = () => {
+			releaseUpload?.();
+			responseLive = false;
+		};
 		res.onAborted(() => {
+			responseLive = false;
 			clearTimeout(bodyDrainTimeout);
 			finishRejectedResponse = undefined;
 			tearDownBody?.(new Error('request aborted'));
@@ -244,12 +260,32 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			// Stream the body: dispatch immediately with a push-based Readable and feed each chunk in as it
 			// arrives, so consumers (streamToBuffer, streaming deserializers) don't wait on — or hold — the
 			// whole body. streamToBuffer owns concatenation and the configurable per-request size limit;
-			// maxBodyBytes is only the coarse ceiling below, since this adapter reads a body without pausing it.
+			// maxBodyBytes is only the coarse ceiling below. While the consumer is behind, the socket
+			// stops reading, so an upload holds the stream's buffer and one socket read, not the body.
 			let total = 0;
 			let ended = false;
+			let paused = false;
+			let stallTimer: ReturnType<typeof setTimeout> | undefined;
+			const resumeUpload = () => {
+				if (!paused) return;
+				paused = false;
+				clearTimeout(stallTimer);
+				if (responseLive) res.resume();
+			};
+			const closeStalledUpload = () => {
+				if (paused && responseLive) res.close();
+			};
+			body.onRead = resumeUpload;
+			// After the response, nothing can pause the socket, so a body no one has started reading is
+			// dropped, as Node dumps one; a consumer already reading keeps receiving it.
+			releaseUpload = () => {
+				resumeUpload();
+				if (body.readableFlowing === null && !body.readableDidRead) tearDownBody!();
+			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
 			tearDownBody = (error?: Error) => {
+				clearTimeout(stallTimer);
 				if (ended || body.destroyed) return;
 				ended = true;
 				body.destroy(error && body.listenerCount('error') > 0 ? error : undefined);
@@ -266,6 +302,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					const error = new ClientError(`Request body exceeds ${maxBodyBytes} bytes`, 413);
 					// Only send 413 if nothing has been written yet: the handler may have already responded
 					// (or streamed) without consuming the body, and writing to that completed response aborts.
+					resumeUpload();
 					if (!request.isAborted && !responseCompleted) {
 						responseCompleted = true;
 						const connection = Array.isArray(headers.connection) ? headers.connection[0] : headers.connection;
@@ -279,11 +316,15 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 									if (!finishRejectedResponse) return;
 									finishRejectedResponse = undefined;
 									clearTimeout(bodyDrainTimeout);
+									responseLive = false;
 									res.cork(() => res.end());
 								};
 								bodyDrainTimeout = setTimeout(finishRejectedResponse, 1_000);
 								bodyDrainTimeout.unref();
-							} else res.end();
+							} else {
+								responseLive = false;
+								res.end();
+							}
 						});
 					}
 					tearDownBody(error);
@@ -291,15 +332,25 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					return;
 				}
 				// each chunk is an ArrayBuffer of its own that stays intact, so the Buffer can share it
-				body.push(Buffer.from(chunk));
+				const wantsMore = body.push(Buffer.from(chunk));
 				if (isLast) {
 					ended = true;
 					body.push(null);
+					// an ended stream never calls _read() again, and the connection reads the next request
+					resumeUpload();
+				} else if (!wantsMore && !paused && responseLive) {
+					paused = true;
+					res.pause();
+					if (uploadStallTimeout > 0) {
+						stallTimer = setTimeout(closeStalledUpload, uploadStallTimeout);
+						stallTimer.unref();
+					}
 				}
 			});
 		}
 
 		const respondWithError = (error: any) => {
+			release();
 			let head: string;
 			try {
 				head = statusLine((error && error.statusCode) || 500);
@@ -316,7 +367,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			(response) => {
 				if (request.isAborted || responseCompleted) return;
 				responseCompleted = true;
-				writeResponse(res, response, request, method, respondWithError);
+				writeResponse(res, response, request, method, respondWithError, release);
 			},
 			(error) => {
 				if (request.isAborted || responseCompleted) return;
@@ -422,9 +473,11 @@ function writeResponse(
 	response: HarperResponse | undefined,
 	request: UwsRequest,
 	method: string,
-	fail: (error: unknown) => void
+	fail: (error: unknown) => void,
+	release: () => void
 ): void {
 	if (!response) {
+		release();
 		res.respond('404 Not Found', 'Not found\n');
 		return;
 	}
@@ -445,14 +498,22 @@ function writeResponse(
 	let head: string | Buffer;
 	try {
 		head = renderHead(response.status || 200, headers);
-		// a body uWS cannot send is refused here, before anything is written
-		if (!streaming) return res.respond(head, (body ?? undefined) as any);
 	} catch (error) {
 		return fail(error);
 	}
+	if (!streaming) {
+		release();
+		try {
+			res.respond(head, (body ?? undefined) as any);
+		} catch (error) {
+			// refused before anything was written: a body uWS cannot send
+			fail(error);
+		}
+		return;
+	}
 	// Streaming body (Node stream / normalized async-iterable): write incrementally with backpressure.
 	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
-	streamResponse(res, head, isSse, body as any, request.signal);
+	streamResponse(res, head, isSse, body as any, request.signal, release);
 }
 
 /**
@@ -479,13 +540,15 @@ function streamResponse(
 		destroyed?: boolean;
 		errored?: Error | null;
 	},
-	signal?: AbortSignal
+	signal: AbortSignal | undefined,
+	release: () => void
 ): void {
 	let finished = false;
 	const finish = (sourceEnded: boolean) => {
 		if (finished) return;
 		finished = true;
 		signal?.removeEventListener('abort', onAbort);
+		release();
 		if (sourceEnded) res.cork(() => res.end());
 		else {
 			source.destroy?.();
