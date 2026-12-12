@@ -136,12 +136,27 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 			}
 		});
 	}
-	on(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
+	on(eventName: string | symbol, listener: ((data: Event) => void) | any) {
 		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog) return super.on(eventName, listener);
-		// installed before the backlog and flagged after it, so a message sent meanwhile queues behind the backlog;
-		// emitted, so a listener added meanwhile gets the rest; all of it delivered before the first throw is rethrown,
-		// and what is left when the last listener goes stays queued
 		super.on(eventName, listener);
+		return this.takeBacklog();
+	}
+	// the base `addListener` is the base `on`, and the base `prependListener` takes no backlog
+	addListener(eventName: string | symbol, listener: ((data: Event) => void) | any) {
+		return this.on(eventName, listener);
+	}
+	prependListener(eventName: string | symbol, listener: ((data: Event) => void) | any) {
+		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog)
+			return super.prependListener(eventName, listener);
+		super.prependListener(eventName, listener);
+		return this.takeBacklog();
+	}
+	/**
+	 * Delivers the backlog to the `data` listener just installed. Flagged after it, so a message sent meanwhile
+	 * queues behind the backlog; emitted, so a listener added meanwhile gets the rest; all of it delivered before
+	 * the first throw is rethrown, and what is left when the last listener goes stays queued.
+	 */
+	private takeBacklog() {
 		this.drainingBacklog = true;
 		let failed = false;
 		let failure: unknown;
@@ -164,20 +179,11 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		if (failed) throw failure;
 		return this;
 	}
-	// the base `addListener` and `prependListener` would add a 'data' listener without taking the backlog
-	addListener(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
-		return this.on(eventName, listener);
-	}
-	prependListener(eventName: 'data' | string, listener: ((data: Event) => void) | any) {
-		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog)
-			return super.prependListener(eventName, listener);
-		return this.on(eventName, listener);
-	}
 	// `hasDataListeners` gates whether `send()` emits 'data' or buffers; keep it in
 	// step with reality when a 'data' listener is removed (e.g. an MCP SSE stream
 	// torn down on disconnect). Without this it stayed stuck on `true` for the life
 	// of the queue once any 'data' listener had ever attached.
-	removeListener(eventName: 'data' | string, listener: (...args: any[]) => void) {
+	removeListener(eventName: string | symbol, listener: (...args: any[]) => void) {
 		const result = super.removeListener(eventName, listener);
 		// a backlog drain publishes it when it finishes, so nothing sent meanwhile overtakes the backlog
 		if (eventName === 'data' && !this.drainingBacklog) this.hasDataListeners = this.listenerCount('data') > 0;
@@ -186,8 +192,16 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	// `EventEmitter.off` is a direct alias of the *base* `removeListener`, so it
 	// would bypass the override above (and SSE teardown unsubscribes via `off`).
 	// Route it through our `removeListener` so the flag is recomputed either way.
-	off(eventName: 'data' | string, listener: (...args: any[]) => void) {
+	off(eventName: string | symbol, listener: (...args: any[]) => void) {
 		return this.removeListener(eventName, listener);
+	}
+	removeAllListeners(eventName?: string | symbol) {
+		// by argument count: the base removes every event's listeners only when called with none
+		if (eventName === undefined) super.removeAllListeners();
+		else super.removeAllListeners(eventName);
+		if ((eventName === undefined || eventName === 'data') && !this.drainingBacklog)
+			this.hasDataListeners = this.listenerCount('data') > 0;
+		return this;
 	}
 }
 

@@ -1109,7 +1109,7 @@ try {
 				port: droppingPort,
 				handler: () => ({ status: 200, body: 'http' }),
 				wsHandler: (ws) => {
-					const state = { ws, failures: [], closed: false, sentAfterClose: 0 };
+					const state = { ws, failures: [], closed: false };
 					connections.push(state);
 					ws.once('close', () => (state.closed = true));
 					// a sender that ignores drain, as MQTT's does
@@ -1117,7 +1117,6 @@ try {
 						for (let id = 0; id < 16; id++) {
 							const message = Buffer.alloc(256 * 1024);
 							message.writeUInt32BE(id);
-							if (state.closed) state.sentAfterClose++;
 							ws.send(message, (error) => error && state.failures.push(error));
 						}
 					});
