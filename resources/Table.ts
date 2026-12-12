@@ -131,6 +131,7 @@ import {
 	failWholeTransactions,
 	fenceWholeTransactions,
 	isDispatching,
+	routesTo,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
 import {
@@ -11230,20 +11231,20 @@ export function makeTable(options): TableResourceClass {
 				let startTime = request.startTime;
 				let recordsSinceYield = 0;
 
-				const targetKey = isCollection ? undefined : keyArrayToString(thisId);
-				const prefix = thisId == null ? '' : String(keyArrayToString(thisId)).replace(/\/$/, '') + '/';
-				const inScope = (id: Id): boolean => {
-					if (!isCollection) return keyArrayToString(id) === targetKey;
-					if (thisId != null && !isDescendantId(thisId, id)) return false;
-					if (!request.onlyChildren) return true;
-					// a direct child, as live routing's ancestor depth decides it
-					const path = String(keyArrayToString(id));
-					const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
-					return !rest.includes('/');
-				};
 				if (plan) {
 					state.pendingRealTimeQueue = null;
 					state.dropDuringReplay = true;
+					const targetKey = isCollection ? undefined : keyArrayToString(thisId);
+					const prefix = thisId == null ? '' : String(keyArrayToString(thisId)).replace(/\/$/, '') + '/';
+					const inScope = (id: Id): boolean => {
+						if (!isCollection) return keyArrayToString(id) === targetKey;
+						if (thisId != null && !isDescendantId(thisId, id)) return false;
+						if (!request.onlyChildren) return true;
+						// a direct child, as live routing's ancestor depth decides it
+						const path = String(keyArrayToString(id));
+						const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
+						return !rest.includes('/');
+					};
 					const refuse = (refusal: Error): false => {
 						logger.debug?.(`Refused resuming a subscription to ${tableName} from a checkpoint: ${refusal.message}`);
 						try {
@@ -11458,7 +11459,7 @@ export function makeTable(options): TableResourceClass {
 									if (!isActive()) return;
 								} else if (
 									isReload ||
-									(wholeTransactions ? inScope(id) : thisId == null || isDescendantId(thisId, id))
+									(wholeTransactions ? routesTo(subscription, id) : thisId == null || isDescendantId(thisId, id))
 								) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									let event;
@@ -11542,8 +11543,7 @@ export function makeTable(options): TableResourceClass {
 								if (owed) {
 									// verified when the owed replayed is sent, not if it ends first
 									settleResume = undefined;
-									// ahead of the caller's: a close listener that throws stops the ones after it
-									subscription.prependListener('close', () => settle?.(false));
+									subscription.settleUnverified = () => settle?.(false);
 									return;
 								}
 								// last, so a listener that subscribes again from it gets later events after it

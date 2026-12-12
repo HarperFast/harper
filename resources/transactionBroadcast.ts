@@ -462,6 +462,29 @@ export function isDispatching(subscription: any): boolean {
 	return subscription.subscriptions?.tables?.envs?.dispatching === true;
 }
 
+/**
+ * Whether the live broadcast routes a record of `recordId` to `subscription`: the key walk `notifyFromTransactionData`
+ * takes from the record up its ancestors, and the depth rule `deliverToSubscriptions` applies at the subscription's key.
+ */
+export function routesTo(subscription: any, recordId: Id): boolean {
+	const keySubscriptions = subscription.subscriptions;
+	if (!keySubscriptions) return false;
+	const subscriptionKey = keySubscriptions.key;
+	let matchingKey = keyArrayToString(recordId);
+	let ancestorLevel = 0;
+	while (true) {
+		if (matchingKey === subscriptionKey)
+			return (
+				ancestorLevel === 0 || (subscription.includeDescendants && !(subscription.onlyChildren && ancestorLevel > 1))
+			);
+		if (matchingKey == null) return false;
+		const lastSlash = matchingKey.lastIndexOf?.('/', matchingKey.length - 2);
+		if (lastSlash !== matchingKey.length - 1) ancestorLevel++;
+		const parentKey = lastSlash > -1 ? matchingKey.slice(0, lastSlash + 1) : null;
+		matchingKey = parentKey === matchingKey ? null : parentKey;
+	}
+}
+
 const UNREADABLE_LOG = 'Part of the transaction log could not be read; resubscribe to resynchronize';
 
 function wholeTransactionsUnavailable(): ServerError {
@@ -692,11 +715,21 @@ class Subscription extends IterableEventQueue {
 	 * subscription: set on only some, it gives the delivery loop's property reads two shapes, a measured ~40% per record.
 	 */
 	wholeTransactions = false;
+	/** Leaves a resume owed its `replayed` unverified, as the queue closes and before any close listener runs. */
+	settleUnverified: (() => void) | undefined = undefined;
 	declare txnInProgress?: number | null;
 	constructor(listener) {
 		super();
 		this.listener = listener;
 		this.on('close', endSubscription);
+	}
+	close(finalMessage?: any) {
+		const settleUnverified = this.settleUnverified;
+		if (settleUnverified !== undefined) {
+			this.settleUnverified = undefined;
+			settleUnverified();
+		}
+		super.close(finalMessage);
 	}
 	end() {
 		this.detach();
@@ -1314,6 +1347,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
 			else if (rangeFailures(auditLogIterable) > 0) failAllWholeTransactions(subscriptions, unreadableLog);
 		}
+		// the first opt-ins, registered during a pass that tracked no transaction, were enrolled for none
+		else if (!optedIn) clearTransactionRecipients(subscriptions);
 		if (subscriptions.passCapture !== undefined) {
 			// a pass that read every entry appended before its capture certifies the capture's floors
 			subscriptions.certifiedFloors =
