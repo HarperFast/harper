@@ -1,6 +1,5 @@
 // RFC 7230 token characters, the grammar of a Sec-WebSocket-Protocol value (RFC 6455 section 4.1)
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const OPTIONAL_WHITESPACE = /^[ \t]+|[ \t]+$/g;
 
 /** The subprotocols a `server.ws()` registration names, checked so a handshake can only ever answer a valid token. */
 export function registeredProtocolTokens(subProtocol: string | readonly string[] | undefined): string[] {
@@ -23,13 +22,25 @@ export function offeredProtocols(header: string | readonly string[] | undefined)
 	const offered = new Set<string>();
 	for (const line of typeof header === 'string' ? [header] : header) {
 		for (const token of line.split(',')) {
-			// optional whitespace is space and tab only, as ws reads it: trim() would also strip what ws refuses
-			const trimmed = token.replace(OPTIONAL_WHITESPACE, '');
+			const trimmed = trimOptionalWhitespace(token);
 			if (!TOKEN.test(trimmed) || offered.has(trimmed)) return undefined;
 			offered.add(trimmed);
 		}
 	}
 	return [...offered];
+}
+
+// space and tab only, as ws reads it: trim() would also strip what ws refuses. A loop, as a regex anchored at the
+// end backtracks quadratically over a long run of whitespace in a header a client controls
+function trimOptionalWhitespace(token: string): string {
+	let start = 0;
+	let end = token.length;
+	while (start < end && isOptionalWhitespace(token.charCodeAt(start))) start++;
+	while (end > start && isOptionalWhitespace(token.charCodeAt(end - 1))) end--;
+	return token.slice(start, end);
+}
+function isOptionalWhitespace(code: number): boolean {
+	return code === 32 || code === 9;
 }
 
 /**

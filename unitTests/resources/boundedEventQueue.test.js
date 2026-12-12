@@ -156,6 +156,37 @@ describe('BoundedEventQueue', () => {
 		assert.strictEqual(queue.queue.length, 3, 'buffered, not emitted to no one');
 	});
 
+	it('keeps a message sent during a backlog drain behind the backlog, when a listener replaces itself', () => {
+		const queue = new BoundedEventQueue(8, 100);
+		for (let n = 1; n <= 3; n++) queue.deliver({ n }, 5);
+		const received = [];
+		const replacement = (message) => received.push(message.n);
+		const first = (message) => {
+			received.push(message.n);
+			queue.on('data', replacement);
+			queue.removeListener('data', first);
+			queue.deliver({ n: 4 }, 5);
+		};
+		queue.on('data', first);
+		assert.deepEqual(received, [1, 2, 3, 4]);
+		queue.deliver({ n: 5 }, 5);
+		assert.deepEqual(received, [1, 2, 3, 4, 5], 'delivered directly once the drain is done');
+	});
+
+	it('tells a drain waiter only once a queued undefined leaves the queue empty', () => {
+		const queue = new BoundedEventQueue(4, 100);
+		queue.deliver(undefined, 1);
+		queue.deliver({ n: 2 }, 5);
+		let drained = 0;
+		queue.on('drained', () => drained++);
+		queue.drainWaiters = 1;
+		assert.strictEqual(queue.getNextMessage(), undefined);
+		assert.strictEqual(drained, 0);
+		assert.strictEqual(queue.getNextMessage().n, 2);
+		queue.getNextMessage();
+		assert.strictEqual(drained, 1);
+	});
+
 	it('finishes delivering a backlog message before the next, when a listener adds another as it handles one', () => {
 		const queue = new BoundedEventQueue(4, 100);
 		for (let n = 1; n <= 3; n++) queue.deliver({ n }, 5);

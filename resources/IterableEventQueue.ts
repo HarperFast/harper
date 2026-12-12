@@ -94,7 +94,8 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		// a queue fed at a steady rate holds one message at a time, and V8 shifts a one-element array several
 		// times slower than it pops one
 		const message = queue?.length === 1 ? queue.pop() : queue?.shift();
-		if (!message && this.drainWaiters > 0) this.emit('drained');
+		// by length: a message can be undefined
+		if (!message && !(queue?.length > 0) && this.drainWaiters > 0) this.emit('drained');
 		return message;
 	}
 
@@ -170,7 +171,8 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	// of the queue once any 'data' listener had ever attached.
 	removeListener(eventName: 'data' | string, listener: (...args: any[]) => void) {
 		const result = super.removeListener(eventName, listener);
-		if (eventName === 'data') this.hasDataListeners = this.listenerCount('data') > 0;
+		// a backlog drain publishes it when it finishes, so nothing sent meanwhile overtakes the backlog
+		if (eventName === 'data' && !this.drainingBacklog) this.hasDataListeners = this.listenerCount('data') > 0;
 		return result;
 	}
 	// `EventEmitter.off` is a direct alias of the *base* `removeListener`, so it

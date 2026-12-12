@@ -1,7 +1,3 @@
-/**
- * WebSocket subprotocol selection and the unread-message limit, over a real Harper. The fixture registers
- * `harper-test` under `rest.subProtocol`, and MQTT registers `mqtt` on the same port.
- */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
 import { resolve } from 'node:path';

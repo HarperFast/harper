@@ -1841,7 +1841,7 @@ const resolvedChainDescriptions: Record<string, Record<string, SerializedRoute[]
 	websocket: {},
 };
 
-// Preserve the original port type because route selection uses strict equality.
+// Keyed by string form, as chains are; each value is the port as first registered.
 const builtChainPorts: Record<string, Map<string, number | string>> = {
 	http: new Map(),
 	upgrade: new Map(),
@@ -2013,13 +2013,29 @@ type OnWebSocketOptions = {
 const websocketListeners = [],
 	websocketChains = {};
 // one set per port, shared by the Node server and the uWS serve configs of the port and its UDS mirror; keyed
-// as the servers and chains are, so 9926 and '9926' are one port
+// as the servers and chains are, so 9926 and '9926' are one port. A chain also runs the handlers registered on
+// 'all', so every port's set holds their tokens too
 const webSocketProtocolsByPort = new Map<string, Set<string>>();
 function webSocketProtocols(port: number | string): Set<string> {
-	let protocols = webSocketProtocolsByPort.get(String(port));
-	if (!protocols) webSocketProtocolsByPort.set(String(port), (protocols = new Set()));
+	const key = String(port);
+	let protocols = webSocketProtocolsByPort.get(key);
+	if (!protocols) {
+		protocols = new Set(key === 'all' ? undefined : webSocketProtocolsByPort.get('all'));
+		webSocketProtocolsByPort.set(key, protocols);
+	}
 	return protocols;
 }
+/** Under the port the handler's chain entry has, so a handshake answers only what that port's chain runs. */
+function registerWebSocketProtocols(port: number | string, tokens: readonly string[]) {
+	for (const token of tokens) webSocketProtocols(port).add(token);
+	if (String(port) !== 'all') return;
+	for (const protocols of webSocketProtocolsByPort.values()) for (const token of tokens) protocols.add(token);
+}
+// a ws() registration on 'all' cannot be undone, and it serves every port a later registration opens
+export {
+	registerWebSocketProtocols as _registerWebSocketProtocolsForTest,
+	webSocketProtocols as _webSocketProtocolsForTest,
+};
 export function hasOpenWebSockets(): boolean {
 	for (const port in websocketServers) {
 		if (websocketServers[port].clients.size > 0) return true;
@@ -2053,8 +2069,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 
 		const server = getHTTPServer(port, secure, options);
 		const protocols = webSocketProtocols(port);
-		// under the port the handler's chain entry has, so a handshake answers only what its chain runs
-		for (const token of subProtocols) webSocketProtocols(options?.port || port).add(token);
+		registerWebSocketProtocols(options?.port || port, subProtocols);
 
 		const installUwsWsHandler = (cfg: any) => {
 			if (!cfg || cfg.wsHandler) return;
