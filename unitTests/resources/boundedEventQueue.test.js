@@ -184,6 +184,32 @@ describe('BoundedEventQueue', () => {
 		}
 	});
 
+	it('keeps a prepended data listener first, also when a newListener hook adds another', () => {
+		const queue = new BoundedEventQueue(8, 100);
+		const order = [];
+		let hooked = false;
+		queue.on('newListener', (name) => {
+			if (name !== 'data' || hooked) return;
+			hooked = true;
+			queue.on('data', () => order.push('added'));
+		});
+		queue.prependListener('data', () => order.push('prepended'));
+		queue.deliver({ n: 1 }, 5);
+		assert.deepEqual(order, ['prepended', 'added']);
+	});
+
+	it('buffers what is sent once removeAllListeners takes the last data listener', () => {
+		for (const removeAll of [(queue) => queue.removeAllListeners('data'), (queue) => queue.removeAllListeners()]) {
+			const queue = new BoundedEventQueue(8, 100);
+			queue.addListener('data', () => {});
+			removeAll(queue);
+			queue.deliver({ n: 1 }, 5);
+			const received = [];
+			queue.on('data', (message) => received.push(message.n));
+			assert.deepEqual(received, [1]);
+		}
+	});
+
 	it('tells a drain waiter only once a queued undefined leaves the queue empty', () => {
 		const queue = new BoundedEventQueue(4, 100);
 		queue.deliver(undefined, 1);

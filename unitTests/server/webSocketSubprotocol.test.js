@@ -9,7 +9,7 @@ const WebSocket = require('ws');
 
 const { server } = require('#src/server/Server');
 require('#src/server/threads/threadServer');
-const { uwsServeConfigs, _registerWebSocketProtocolsForTest, _webSocketProtocolsForTest } = require('#src/server/http');
+const { uwsServeConfigs } = require('#src/server/http');
 const { SERVERS, portServer } = require('#src/server/serverRegistry');
 const { handleApplication: handleMqtt } = require('#src/server/mqtt');
 const { waitFor } = require('../waitFor.js');
