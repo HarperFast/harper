@@ -481,6 +481,31 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			}
 			assert.strictEqual(double.state.requests.length, 0);
 		});
+
+		it("leaves a sibling LMDB file that appeared since the request to the pull's own refusal", async function () {
+			const name = `restore_pull_sibling_${process.pid}`;
+			databases.push(name);
+			let queued;
+			let transient;
+			await restoreBackupFromSource({ ...SU, database: name, source: sources.url() }, async (json, credential) => {
+				queued = json;
+				transient = credential;
+				return { job_id: 'x', message: '' };
+			});
+			const sibling = `${resolveDatabasePath(name)}.mdb`;
+			writeFileSync(sibling, 'lmdb');
+			try {
+				// the job's entry reaches the pull, whose credential check comes first, not the managed-backup 409
+				await assert.rejects(restoreBackup({ ...queued }), /holds no credentials/);
+				await assert.rejects(
+					stagePulledArchive(queued, transient),
+					(error) => error.statusCode === 400 && /uses the LMDB storage engine/.test(error.message)
+				);
+			} finally {
+				rmSync(sibling, { force: true });
+			}
+			assert.strictEqual(double.state.requests.length, 0);
+		});
 	});
 
 	describe('the feed', function () {
