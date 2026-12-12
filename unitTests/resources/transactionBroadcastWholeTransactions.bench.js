@@ -14,7 +14,8 @@
  * includes the table's event building and listener dispatch; that mode runs the opted-out round only.
  *
  * Run via: `npx mocha unitTests/resources/transactionBroadcastWholeTransactions.bench.js`; for one-record
- * transactions, `BENCH_TRANSACTIONS=5000 BENCH_RECORDS_PER_TRANSACTION=1`.
+ * transactions, `BENCH_TRANSACTIONS=5000 BENCH_RECORDS_PER_TRANSACTION=1`; `BENCH_OPTED_IN=0 BENCH_PROGRESS=0` keeps
+ * every round opted out, so nothing in the process ever opts in.
  */
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
@@ -24,8 +25,8 @@ const { addSubscription } = require('#src/resources/transactionBroadcast');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 
 const OPTED_OUT = Number(process.env.BENCH_OPTED_OUT) || 20;
-const OPTED_IN = Number(process.env.BENCH_OPTED_IN) || 4;
-const PROGRESS = Number(process.env.BENCH_PROGRESS) || 2;
+const OPTED_IN = Number(process.env.BENCH_OPTED_IN ?? 4);
+const PROGRESS = Number(process.env.BENCH_PROGRESS ?? 2);
 const TRANSACTIONS = Number(process.env.BENCH_TRANSACTIONS) || 500;
 const RECORDS_PER_TRANSACTION = Number(process.env.BENCH_RECORDS_PER_TRANSACTION) || 50;
 const ROUNDS = Number(process.env.BENCH_ROUNDS) || 15;

@@ -172,8 +172,11 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 	databaseSubscriptions.activeCount = (databaseSubscriptions.activeCount || 0) + 1;
 	if (options?.wholeTransactions === true) {
 		subscription.wholeTransactions = true;
-		subscription.enteredTransaction = databaseSubscriptions.enteredTransaction ??= [];
-		(databaseSubscriptions.wholeTransactionSubscriptions ??= new Set()).add(subscription);
+		databaseSubscriptions.touchedTables ??= [];
+		const byTable: Map<number, Set<Subscription>> = (databaseSubscriptions.wholeTransactionSubscriptions ??= new Map());
+		let opted = byTable.get(tableId);
+		if (opted === undefined) byTable.set(tableId, (opted = new Set()));
+		opted.add(subscription);
 	}
 	if (options?.reportProgress && table.auditStore?.reusableIterable) {
 		if (!databaseSubscriptions.progressConsumers) startProgressTracking(databaseSubscriptions, table.auditStore);
@@ -471,10 +474,9 @@ export function fenceWholeTransactions(
 		throw new ResumeHistoryUnavailableError(UNREADABLE_LOG);
 	// a live delivery the replay dropped may have enrolled it for an end_txn that would follow replayed
 	subscription.txnInProgress = null;
-	for (const list of [subscriptions.pendingTxnSubscribers, subscriptions.enteredTransaction]) {
-		const enrolled = list ? list.indexOf(subscription) : -1;
-		if (enrolled > -1) list.splice(enrolled, 1);
-	}
+	const pending = subscriptions.pendingTxnSubscribers;
+	const enrolled = pending ? pending.indexOf(subscription) : -1;
+	if (enrolled > -1) pending.splice(enrolled, 1);
 	if (open.length === 0) return false;
 	const split = open[0];
 	if (open.length > 1) {
@@ -520,11 +522,11 @@ export function failWholeTransactions(subscription: any, error: Error): void {
 }
 
 function failAllWholeTransactions(subscriptions: any, refusal: () => Error, tableSubscriptions?: any): void {
-	const opted: Set<Subscription> | undefined = subscriptions.wholeTransactionSubscriptions;
-	if (opted === undefined) return;
-	for (const subscription of [...opted]) {
-		if (tableSubscriptions === undefined || subscription.subscriptions?.tables === tableSubscriptions)
-			failWholeTransactions(subscription, refusal());
+	const byTable: Map<number, Set<Subscription>> | undefined = subscriptions.wholeTransactionSubscriptions;
+	if (byTable === undefined) return;
+	for (const [tableId, opted] of [...byTable]) {
+		if (tableSubscriptions !== undefined && tableSubscriptions.tableId !== tableId) continue;
+		for (const subscription of [...opted]) failWholeTransactions(subscription, refusal());
 	}
 }
 
@@ -539,38 +541,43 @@ const incompleteTransaction = () => new ResumeHistoryUnavailableError(INCOMPLETE
 function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, range: any): void {
 	if (rangeFailures(range) > 0) return failAllWholeTransactions(subscriptions, unreadableLog);
 	if (!endTxn) return failAllWholeTransactions(subscriptions, incompleteTransaction);
-	// only those the transaction reached, so an opted-in subscriber on an idle table costs other commits nothing
-	const entered: Subscription[] | undefined = subscriptions.enteredTransaction;
-	if (entered !== undefined && entered.length > 0) {
-		// reused across transactions: only the routing loop adds to it, and it cannot run during this pass's listeners
-		for (let i = 0; i < entered.length; i++) {
-			const subscription = entered[i];
-			if (subscription.txnInProgress !== key || !subscription.subscriptions) continue;
+	// first: each ends its split transaction here, and its cleared txnInProgress keeps the loop below from ending it again
+	const owed: Map<Subscription, { key: number; deliverReplayed: () => void }> | undefined = subscriptions.owedReplays;
+	if (owed !== undefined) {
+		for (const [subscription, { key: owedKey, deliverReplayed }] of owed) {
+			if (owedKey !== key) continue;
+			owed.delete(subscription);
+			subscription.txnInProgress = null;
+			if (!subscription.subscriptions) continue;
 			try {
 				subscription.listener(null, { type: 'end_txn' }, key, true);
+				if (subscription.subscriptions) deliverReplayed();
 			} catch (error) {
 				warn(error);
 				failWholeTransactions(subscription, deliveryFailure());
 			}
 		}
-		entered.length = 0;
+		if (owed.size === 0 && subscriptions.owedReplays === owed) subscriptions.owedReplays = undefined;
 	}
-	const owed: Map<Subscription, { key: number; deliverReplayed: () => void }> | undefined = subscriptions.owedReplays;
-	if (owed === undefined) return;
-	for (const [subscription, { key: owedKey, deliverReplayed }] of owed) {
-		if (owedKey !== key) continue;
-		owed.delete(subscription);
-		subscription.txnInProgress = null;
-		if (!subscription.subscriptions) continue;
-		try {
-			subscription.listener(null, { type: 'end_txn' }, key, true);
-			if (subscription.subscriptions) deliverReplayed();
-		} catch (error) {
-			warn(error);
-			failWholeTransactions(subscription, deliveryFailure());
+	// only the tables the transaction touched, so an opted-in subscriber on an idle table costs other commits nothing
+	const byTable: Map<number, Set<Subscription>> | undefined = subscriptions.wholeTransactionSubscriptions;
+	const touched: number[] | undefined = subscriptions.touchedTables;
+	if (byTable !== undefined && touched !== undefined) {
+		for (let i = 0; i < touched.length; i++) {
+			const opted = byTable.get(touched[i]);
+			if (opted === undefined) continue;
+			for (const subscription of opted) {
+				if (subscription.txnInProgress !== key || !subscription.subscriptions) continue;
+				try {
+					subscription.listener(null, { type: 'end_txn' }, key, true);
+				} catch (error) {
+					warn(error);
+					failWholeTransactions(subscription, deliveryFailure());
+				}
+			}
 		}
 	}
-	if (owed.size === 0 && subscriptions.owedReplays === owed) subscriptions.owedReplays = undefined;
+	if (touched !== undefined) touched.length = 0;
 }
 
 /**
@@ -616,8 +623,6 @@ class Subscription extends IterableEventQueue {
 	 * subscription: set on only some, it gives the delivery loop's property reads two shapes, a measured ~40% per record.
 	 */
 	wholeTransactions = false;
-	/** The registry's list of the opted-in subscriptions the transaction being read reached; null unless opted in. */
-	enteredTransaction: Subscription[] | null = null;
 	declare txnInProgress?: number | null;
 	constructor(listener) {
 		super();
@@ -636,8 +641,13 @@ class Subscription extends IterableEventQueue {
 			const envSubscriptions = subscriptions.tables?.envs;
 			if (envSubscriptions?.activeCount > 0) envSubscriptions.activeCount--;
 			if (this.wholeTransactions && envSubscriptions) {
-				const opted = envSubscriptions.wholeTransactionSubscriptions;
-				if (opted?.delete(this) && opted.size === 0) envSubscriptions.wholeTransactionSubscriptions = undefined;
+				const byTable = envSubscriptions.wholeTransactionSubscriptions;
+				const tableId = subscriptions.tables?.tableId;
+				const opted = byTable?.get(tableId);
+				if (opted?.delete(this) && opted.size === 0) {
+					byTable.delete(tableId);
+					if (byTable.size === 0) envSubscriptions.wholeTransactionSubscriptions = undefined;
+				}
 				const owed = envSubscriptions.owedReplays;
 				if (owed?.delete(this) && owed.size === 0) envSubscriptions.owedReplays = undefined;
 			}
@@ -718,7 +728,6 @@ function deliverToSubscriptions(
 						else subscribersWithTxns.push(subscription);
 					}
 					subscription.txnInProgress = txnKey;
-					if (subscription.wholeTransactions) subscription.enteredTransaction.push(subscription);
 				}
 				subscription.listener(recordId, auditRecord, timestamp, beginTxn);
 			} catch (error) {
@@ -1029,7 +1038,12 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					}
 					progressKey = timestamp;
 				}
-				if (optedIn) progressEndTxn = auditRecord.endTxn;
+				if (optedIn) {
+					progressEndTxn = auditRecord.endTxn;
+					const touched = subscriptions.touchedTables;
+					const tableId = auditRecord.tableId;
+					if (touched[touched.length - 1] !== tableId && !touched.includes(tableId)) touched.push(tableId);
+				}
 				if (auditRecord.type === undefined) {
 					// the decoder's sentinel for an entry it could not read names no table to rule out
 					if (trackProgress) {
