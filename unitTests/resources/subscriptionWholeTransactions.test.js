@@ -729,6 +729,50 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it('ends with 410, not 503, when an entry whose id cannot be read arrives before the rest of a split one', async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-unreadable-peer', T.auditStore);
+			const startTime = Date.now() - 1;
+			const late = stageHeldTransaction(async (context) => {
+				for (let i = 0; i < 8; i++) await T.put(i, { name: 'late' }, context);
+			});
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			let restore;
+			try {
+				await late.isStaged;
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				late.release();
+				await late.committed;
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const { subscription, events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), [0, 1, 2, 3, 'peer']);
+				const between = startTime + 0.5;
+				restore = injectEntry(registry.auditStore.subscriptionLogRange, {
+					tableId: T.tableId,
+					type: 'put',
+					recordId: undefined,
+					version: between,
+					txnLogKey: between,
+					endTxn: true,
+					logName: 'another',
+				});
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('later', { name: 'later' });
+				await waitFor(() => subscription.closed);
+				assert.deepEqual(shape(events), [0, 1, 2, 3, 'peer', 'error:410']);
+			} finally {
+				restore?.();
+				registry.passYielded = registry.notifyScheduled = false;
+				late.release();
+				await late.committed.catch(() => {});
+			}
+		});
+
 		for (const [what, between] of [
 			['a transaction it would not be sent', { type: 'put', recordId: 'q/between' }],
 			['an eviction, which live delivery skips,', { type: 'evict', recordId: 'p/between' }],
