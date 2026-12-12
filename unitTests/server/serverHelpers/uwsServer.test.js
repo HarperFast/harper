@@ -149,12 +149,12 @@ function udsRequest(socketPath, { method = 'GET', pathName = '/', headers = {}, 
 // test can tell an aborted response from a completed one (Node's http client hides the framing).
 // `pauseUntil` holds the client's reads back until it resolves, which is what builds backpressure
 // on the server. Rejects if the server has not closed the connection in time: the response these
-// tests guard against is one that never finishes.
-function rawExchange(socketPath, pathName, { pauseUntil, timeout = 5000 } = {}) {
+// tests guard against is one that never finishes. `request` replaces the GET with exact request bytes.
+function rawExchange(socketPath, pathName, { pauseUntil, timeout = 5000, request } = {}) {
 	return new Promise((resolve, reject) => {
 		const chunks = [];
 		const socket = net.connect(socketPath, () =>
-			socket.write(`GET ${pathName} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`)
+			socket.write(request ?? `GET ${pathName} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`)
 		);
 		if (pauseUntil) {
 			socket.pause();
@@ -203,6 +203,8 @@ function readBody(request) {
 	// Not async: the sink then receives the source in the tick that destroyed it, while the 'error'
 	// that destroy() queued has not been emitted yet.
 	const handler = (request) => {
+		if (request.pathname === '/sync-bad-header')
+			return { status: 200, headers: { 'x-a': 'a\r\nx-injected: 1' }, body: 'x' };
 		if (request.pathname !== '/failing-at-handoff') return respond(request);
 		const source = new Readable({ read() {} });
 		source.destroy(new Error('source failure'));
@@ -308,6 +310,40 @@ function readBody(request) {
 				source.once('close', () => clearInterval(poll));
 				return { status: 200, body: source };
 			}
+			case '/request-shape': {
+				const headers = request.headers.asObject;
+				return {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({
+						method: request.method,
+						url: request.url,
+						headers,
+						prototypeIntact: Object.getPrototypeOf(headers) === Object.prototype,
+						body: (await readBody(request)).toString(),
+					}),
+				};
+			}
+			case '/bad-header-value':
+				return { status: 200, headers: { 'x-a': 'a\r\nx-injected: 1' }, body: 'x' };
+			case '/bad-header-name':
+				return { status: 200, headers: { 'x a': 'b' }, body: 'x' };
+			case '/bad-stream-header':
+				return { status: 200, headers: { 'x-a': 'a\nb' }, body: chunkStream(['x']) };
+			case '/status':
+				return { status: JSON.parse(request.headers.get('x-status')), body: 'x' };
+			case '/bad-body':
+				return { status: 200, body: 42 };
+			case '/latin1':
+				return { status: 200, headers: { 'x-name': 'caf\u00e9' }, body: 'x' };
+			case '/wide-char':
+				return { status: 200, headers: { 'x-name': '\u2603' }, body: 'x' };
+			case '/framing-headers':
+				return {
+					status: 200,
+					headers: { 'Transfer-Encoding': 'chunked', 'Content-Length': '99', 'X-Kept': 'yes' },
+					body: 'hello',
+				};
 			case '/ip':
 				return { status: 200, body: String(request.ip) };
 			case '/method':
@@ -444,6 +480,95 @@ function readBody(request) {
 				/* best effort */
 			}
 		}
+	});
+
+	it('hands the handler the method, url and headers as Node would', async function () {
+		const res = await rawExchange(socketPath, null, {
+			request:
+				'PATCH /request-shape?x=1&y=2 HTTP/1.1\r\nHost: h\r\nConstructor: c\r\n__proto__: p\r\nX-Empty:\r\n' +
+				'X-Dup: a\r\nX-Dup: b\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello',
+		});
+		const shape = JSON.parse(res.body);
+		assert.strictEqual(shape.method, 'PATCH');
+		assert.strictEqual(shape.url, '/request-shape?x=1&y=2');
+		assert.strictEqual(shape.body, 'hello');
+		assert.strictEqual(shape.headers.constructor, 'c');
+		assert.ok(!Object.hasOwn(shape.headers, '__proto__'), 'a __proto__ header is ignored, as Node ignores it');
+		assert.ok(shape.prototypeIntact);
+		assert.strictEqual(shape.headers['x-empty'], '');
+		assert.deepStrictEqual(shape.headers['x-dup'], ['a', 'b']);
+		assert.strictEqual(shape.headers.host, 'h');
+	});
+
+	it('drops an empty query string from the url', async function () {
+		const res = await rawExchange(socketPath, null, {
+			request: 'GET /request-shape? HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n',
+		});
+		assert.strictEqual(JSON.parse(res.body).url, '/request-shape');
+	});
+
+	it('gives a method spelled in lower case a body, as uWS routed it to the body path', async function () {
+		const res = await rawExchange(socketPath, null, {
+			request: 'get /request-shape HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello',
+		});
+		const shape = JSON.parse(res.body);
+		assert.strictEqual(shape.method, 'GET');
+		assert.strictEqual(shape.body, 'hello');
+	});
+
+	for (const route of ['/bad-header-value', '/sync-bad-header', '/bad-header-name', '/bad-stream-header']) {
+		it(`answers 500 instead of writing a header Node would refuse (${route})`, async function () {
+			const res = await rawExchange(socketPath, null, {
+				request: `GET ${route} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n`,
+			});
+			assert.match(res.raw, /^HTTP\/1\.1 500 Internal Server Error\r\n/);
+			assert.doesNotMatch(res.raw, /x-injected|\r\nx-a:|\r\nb\r\n/i);
+			assert.match(res.body, /TypeError/);
+		});
+	}
+
+	for (const [status, expected] of [
+		[200.7, '200 OK'],
+		['201', '201 Created'],
+		[599, '599 Unknown'],
+		[99, '500 Internal Server Error'],
+		[1000, '500 Internal Server Error'],
+		['abc', '500 Internal Server Error'],
+	]) {
+		it(`coerces status ${JSON.stringify(status)} as Node's writeHead does`, async function () {
+			const res = await rawExchange(socketPath, null, {
+				request: `GET /status HTTP/1.1\r\nHost: h\r\nX-Status: ${JSON.stringify(status)}\r\nConnection: close\r\n\r\n`,
+			});
+			assert.ok(res.raw.startsWith(`HTTP/1.1 ${expected}\r\n`), res.raw.split('\r\n')[0]);
+		});
+	}
+
+	it('answers 500 for a body uWS cannot send', async function () {
+		const res = await udsRequest(socketPath, { pathName: '/bad-body' });
+		assert.strictEqual(res.status, 500);
+	});
+
+	it('writes header characters 0x80-0xff as single bytes, as Node does', async function () {
+		const res = await rawExchange(socketPath, null, {
+			request: 'GET /latin1 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n',
+		});
+		assert.ok(res.raw.includes('\r\nx-name: caf\u00e9\r\n'), 'one byte 0xe9, read back as latin1');
+	});
+
+	it('answers 500 for a header character above 0xff, which Node refuses', async function () {
+		const res = await udsRequest(socketPath, { pathName: '/wide-char' });
+		assert.strictEqual(res.status, 500);
+	});
+
+	it('leaves body framing to uWS, dropping Transfer-Encoding and Content-Length', async function () {
+		const res = await rawExchange(socketPath, null, {
+			request: 'GET /framing-headers HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n',
+		});
+		const head = res.raw.slice(0, res.raw.indexOf('\r\n\r\n'));
+		assert.doesNotMatch(head, /transfer-encoding/i);
+		assert.deepStrictEqual(head.match(/content-length: \d+/gi), ['Content-Length: 5']);
+		assert.match(head, /\r\nX-Kept: yes/i);
+		assert.strictEqual(res.body, 'hello');
 	});
 
 	it('preserves duplicate request headers as an array', async function () {
