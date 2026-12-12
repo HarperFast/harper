@@ -95,7 +95,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			// and still match older version numbers that may commit in the future. But we have to start
 			// immediately so we are at the right position.
 			if (auditStore.reusableIterable) {
-				// read on each entry: log names are set only while a wholeTransactions subscription needs them
+				// read on each entry: the range tracks each entry's log only while a wholeTransactions subscription needs it
 				auditStore.subscriptionLogRangeOptions = { peekAhead: true, includeLogName: false };
 				auditStore.subscriptionLogRange = auditStore.getRange(auditStore.subscriptionLogRangeOptions);
 				databaseSubscriptions.wholeTransactionsFailed = false;
@@ -190,7 +190,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		if (opted === undefined) byTable.set(tableId, (opted = new Set()));
 		opted.add(subscription);
 		const rangeOptions = table.auditStore?.subscriptionLogRangeOptions;
-		if (rangeOptions !== undefined) rangeOptions.includeLogName = true;
+		if (rangeOptions !== undefined) rangeOptions.includeLogName = 'range';
 	}
 	if (options?.reportProgress && table.auditStore?.reusableIterable) {
 		if (!databaseSubscriptions.progressConsumers) startProgressTracking(databaseSubscriptions, table.auditStore);
@@ -1068,7 +1068,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					progressLogName = undefined;
 				}
 				if (optedIn) {
-					const logName: string | undefined = auditRecord.logName;
+					const logName: string | undefined = auditLogIterable.lastReturned?.logName;
 					if (logName !== progressLogName) {
 						// a key two logs' commits share is one transaction to the delivery, so each one's last entry must end it
 						if (progressLogName !== undefined && logName !== undefined && !progressEndTxn) {
