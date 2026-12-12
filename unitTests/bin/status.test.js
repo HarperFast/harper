@@ -36,8 +36,16 @@ describe('Test status module', () => {
 		core: [{ pid: 62076 }, { pid: 55297 }],
 	};
 
+	let restoreRoot;
+
 	before(() => {
 		console_log_stub = sandbox.stub(console, 'log');
+		const originalRoot = env_mgr.get(hdb_terms.CONFIG_PARAMS.ROOTPATH);
+		const originalBasePath = env_mgr.getHdbBasePath();
+		restoreRoot = () => {
+			env_mgr.setProperty(hdb_terms.CONFIG_PARAMS.ROOTPATH, originalRoot);
+			env_mgr.setHdbBasePath(originalBasePath);
+		};
 		env_mgr.setProperty(hdb_terms.CONFIG_PARAMS.ROOTPATH, 'unit-test');
 		sandbox.stub(fs, 'readFile').resolves('62076');
 		fs_stat_stub = sandbox.stub(fs, 'stat').resolves({ mtimeMs: STARTED_MS });
@@ -47,6 +55,7 @@ describe('Test status module', () => {
 
 	after(() => {
 		sandbox.restore();
+		restoreRoot?.();
 	});
 
 	afterEach(() => {

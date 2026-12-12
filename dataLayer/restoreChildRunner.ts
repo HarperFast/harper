@@ -88,25 +88,47 @@ export function restoreChildSlotLockPath(): string {
 	return join(getHdbBasePath(), RESTORE_CHILD_SLOT_FILE);
 }
 
-// flags that would run their own code in place of the child's script
-const SCRIPT_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+// What the child must not inherit: code to run in place of its script, a heap percentage (which would
+// override the child's own heap size), and its debugger, each with its value. Node takes a value from the
+// next argument only when it does not start with `-` (so `--print --eval <script>` is two flags), and
+// another `--inspect` flag's only after `=`.
+const DROPPED_FLAGS = new Set([
+	'-e',
+	'--eval',
+	'-p',
+	'--print',
+	'-pe',
+	'--max-old-space-size-percentage',
+	'--inspect-port',
+	'--debug-port',
+	'--inspect-publish-uid',
+]);
+// The parent's `--max-old-space-size` is kept, as its operand need not follow it (`--max_old_space_size
+// --conditions=x -0`), and V8 takes the child's own, which comes last. V8 refuses that second one only under
+// these, so the child does not inherit them.
+const CONTRADICTION_CHECK_FLAGS = new Set([
+	'--abort-on-contradictory-flags',
+	'--exit-on-contradictory-flags',
+	'--allow-overwriting-for-next-flag',
+]);
 
-/** The parent's runtime flags, minus its heap size, debugger, and any code it was told to evaluate. */
-export function childExecArgv(parentExecArgv: string[]): string[] {
+/** The parent's runtime flags, minus its heap percentage, debugger, contradiction checks, and any code it was told to evaluate, then the child's heap size when given. */
+export function childExecArgv(parentExecArgv: string[], heapMb?: number): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < parentExecArgv.length; i++) {
 		const arg = parentExecArgv[i];
-		if (SCRIPT_FLAGS.has(arg)) {
-			i++;
+		const equals = arg.indexOf('=');
+		let name = equals === -1 ? arg : arg.slice(0, equals);
+		if (name.startsWith('--')) name = '--' + name.slice(2).replaceAll('_', '-');
+		if (CONTRADICTION_CHECK_FLAGS.has(name)) continue;
+		const dropped = DROPPED_FLAGS.has(name);
+		if (!dropped && !name.startsWith('--inspect')) {
+			kept.push(arg);
 			continue;
 		}
-		if (/^(--eval|--print)=/.test(arg) || arg.startsWith('--max-old-space-size') || arg.startsWith('--inspect')) {
-			// the space-separated form carries its value as the next argument, which must go too
-			if ((arg === '--max-old-space-size' || arg === '--inspect-port') && i + 1 < parentExecArgv.length) i++;
-			continue;
-		}
-		kept.push(arg);
+		if (dropped && equals === -1 && !parentExecArgv[i + 1]?.startsWith('-')) i++;
 	}
+	if (heapMb !== undefined) kept.push(`--max-old-space-size=${heapMb}`);
 	return kept;
 }
 
@@ -174,7 +196,7 @@ export function runRestoreChild<T = any>(
 		blockCacheSize: CHILD_BLOCK_CACHE_BYTES,
 		writeBufferManagerSize: CHILD_WRITE_BUFFER_BYTES,
 	};
-	const execArgv = [...childExecArgv(process.execArgv), `--max-old-space-size=${options.heapMb ?? DEFAULT_HEAP_MB}`];
+	const execArgv = childExecArgv(process.execArgv, options.heapMb ?? DEFAULT_HEAP_MB);
 	const rootPath = getEnvCliRootPath();
 	let forked: ChildProcess | undefined;
 	const run = new Promise<T>((resolve, reject) => {
