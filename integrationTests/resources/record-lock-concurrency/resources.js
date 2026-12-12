@@ -154,3 +154,17 @@ export class ConditionalShortCircuit extends tables.Counter {
 		throw new Response('ok', { status: 200 });
 	}
 }
+
+export class KeysLockedTransfer extends Resource {
+	static loadAsInstance = false;
+
+	async post(query, { from, to, reversed }) {
+		return tables.Counter.withKeysLocked(reversed ? [to, from] : [from, to], async (context) => {
+			const source = (await tables.Counter.get(from, context))?.n ?? 0;
+			const target = (await tables.Counter.get(to, context))?.n ?? 0;
+			await tables.Counter.put({ id: from, n: source - 1 }, context);
+			await tables.Counter.put({ id: to, n: target + 1 }, context);
+			return { source, worker: threadId };
+		});
+	}
+}

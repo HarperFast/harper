@@ -712,6 +712,12 @@ export function trackReadRange(transaction: ReadTransaction, createRange: () => 
 	return range;
 }
 
+export function keyLockScopeEndedError(scope: DatabaseTransaction): ClientError | ServerError {
+	if (scope.timedOut || scope.postSubmitPoisoned) return transactionOpenTooLongError();
+	if (scope.disconnected) return requestAbortedError();
+	return new ClientError('This withKeysLocked transaction has ended; nothing more can run in it', 409);
+}
+
 export function requestAbortedError(): ServerError {
 	// 499 (client closed request) rather than a retryable 503/408: no client is left to retry.
 	return new ServerError('Transaction was aborted because the client disconnected', 499);
@@ -1339,6 +1345,14 @@ export class DatabaseTransaction implements Transaction {
 	 */
 	declare hasLeaseProtectedWrite?: boolean;
 	declare unlockedWriteScan?: { writes: TransactionWrite[]; index: number; found: boolean };
+	declare keyLocks?: Map<unknown, RecordLockHandle>;
+	declare keyLockStore?: any;
+	/** Record keys other than a declared id's own that share its native lock (`x` and `[x]`, for a non-string `x`). */
+	declare keyLockAliases?: Set<unknown>;
+	/** Set while `withKeysLocked`'s callback runs: a commit then would make part of its decision durable. */
+	declare keyLockCallbackOpen?: boolean;
+	/** Set until a `withKeysLocked` transaction settles (admitRequestWrite, transaction(), releaseContext). */
+	declare keyLockPinned?: boolean;
 	// On the chain root, which outlives every link: in-flight acquireRecordKey calls, so concurrent lock()
 	// calls for one key coalesce rather than self-block, even after the first one's link left the chain.
 	declare pendingLocks?: Map<any, Map<unknown, Promise<RecordLockHandle>>>;
@@ -1807,6 +1821,19 @@ export class DatabaseTransaction implements Transaction {
 		);
 	}
 
+	enlistKeyLocks(handles: RecordLockHandle[], aliasKeyIds: unknown[] = []): void {
+		this.keyLocks = new Map(handles.map((handle) => [handle.keyId, handle]));
+		this.keyLockStore = handles[0].store;
+		if (aliasKeyIds.length > 0) this.keyLockAliases = new Set(aliasKeyIds);
+		this.keyLockCallbackOpen = true;
+		this.keyLockPinned = true;
+	}
+
+	unpinKeyLocks(): void {
+		this.keyLockPinned = false;
+		if (this.open !== TRANSACTION_STATE.OPEN) this.releaseContext(!this.timedOut && !this.disconnected);
+	}
+
 	registerRecordLock(handle: RecordLockHandle): void {
 		if (!this.recordLocks) this.recordLocks = new Map();
 		let storeMap = this.recordLocks.get(handle.store);
@@ -1826,6 +1853,8 @@ export class DatabaseTransaction implements Transaction {
 	}
 
 	recordLockFor(store: any, keyId: unknown): RecordLockHandle | undefined {
+		const keyLock = this.keyLocks?.get(keyId);
+		if (keyLock?.store === store && !keyLock.isExpired()) return keyLock;
 		const storeMap = this.recordLocks?.get(store);
 		if (!storeMap) return undefined;
 		const h = storeMap.get(keyId);
@@ -2316,8 +2345,47 @@ export class DatabaseTransaction implements Transaction {
 		return false;
 	}
 
+	private abortLapsedSubmission(transaction: RocksTransaction, lapsed: RecordLockHandle, isReplay = false): never {
+		abortNativeTransaction(
+			transaction,
+			'aborting a transaction whose record lock lapsed before submission',
+			this.writes[0]?.store ?? this.db,
+			this.startedFrom
+		);
+		// abort() keeps the writes an active commit handle owns, so the replay handle is released first.
+		if (isReplay) this.releaseActiveCommitHandle(transaction);
+		// Throwing straight out would strand this transaction's other locks, its staged blobs and its context slot.
+		try {
+			this.abort(false, true, transaction);
+		} catch (error) {
+			harperLogger.debug?.('cleaning up a transaction whose record lock lapsed', error);
+		}
+		throw lockNotHeldError(lapsed);
+	}
+
+	private lapsedLock(transaction: RocksTransaction, isImmediateCommit: boolean): RecordLockHandle | undefined {
+		if (this.hasLeaseProtectedWrite)
+			for (const write of this.writes) {
+				if (
+					!write?.saved ||
+					(isImmediateCommit
+						? write.stagedOn !== transaction
+						: Boolean(write.stagedOn) && write.stagedOn !== transaction)
+				)
+					continue;
+				if (write.lockHandle?.isLeaseExpired()) return write.lockHandle;
+			}
+		return this.lapsedKeyLock();
+	}
+
+	/** A key lock is never released before its scope's last submission, so a released one has lapsed too. */
+	lapsedKeyLock(): RecordLockHandle | undefined {
+		if (!this.keyLocks) return;
+		for (const handle of this.keyLocks.values()) if (handle.isExpired()) return handle;
+	}
+
 	private retainTransactionLockHolds(transaction: RocksTransaction | null | undefined): void {
-		if (!transaction || !this.hasLeaseProtectedWrite) return;
+		if (!transaction || !(this.hasLeaseProtectedWrite || this.keyLocks)) return;
 		const txn = transaction as RocksTransactionWithRetry;
 		if (txn.lockHolds || txn.holdBudgetSpent) return;
 		const carrier = this.budgetCarrier(transaction);
@@ -2332,6 +2400,13 @@ export class DatabaseTransaction implements Transaction {
 			if (!handle?.retainForCommit || (holds && holds.has(handle))) continue;
 			handle.retainForCommit(holdDeadlineMono);
 			(holds ??= new Set()).add(handle);
+		}
+		if (this.keyLocks) {
+			for (const handle of this.keyLocks.values()) {
+				if (!handle.retainForCommit || (holds && holds.has(handle))) continue;
+				handle.retainForCommit(holdDeadlineMono);
+				(holds ??= new Set()).add(handle);
+			}
 		}
 		if (holds) txn.lockHolds = holds;
 	}
@@ -2448,7 +2523,7 @@ export class DatabaseTransaction implements Transaction {
 	 * dictionary-mode property storage.
 	 */
 	protected releaseContext(final: boolean): void {
-		if (!final) return;
+		if (!final || this.keyLockPinned) return;
 		if (this.readTxnsUsed > 0) {
 			this.pendingContextRelease = true;
 			return;
@@ -2821,7 +2896,11 @@ export class DatabaseTransaction implements Transaction {
 			if (this.timedOut || this.postSubmitPoisoned) throw transactionOpenTooLongError();
 			if (this.disconnected) throw requestAbortedError();
 		}
-		const lockHandle = operation.lockHandle;
+		let lockHandle = operation.lockHandle;
+		if (!lockHandle && this.keyLocks && operation.store === this.keyLockStore) {
+			const keyLock = this.keyLocks.get(operation.keyId ?? writeKeyId(operation.key));
+			if (keyLock?.store === operation.store) lockHandle = operation.lockHandle = keyLock;
+		}
 		if (operation.lockWriteRefused || (!operation.saved && lockHandle?.writeRefused)) {
 			if (lockHandle) this.refuseLockWrites(lockHandle, operation);
 			else if (!operation.saved) {
@@ -2895,7 +2974,8 @@ export class DatabaseTransaction implements Transaction {
 		// Lock-write timestamp rules.
 		if (lockHandle) {
 			this.hasLeaseProtectedWrite = true;
-			if (concurrentClosedWrite || this.saveCommits) {
+			// a key lock's writes take the ordinary floor-admitted key instead (resources/record-locks.md)
+			if ((concurrentClosedWrite || this.saveCommits) && this.keyLocks?.get(lockHandle.keyId) !== lockHandle) {
 				// A save that commits on its own handle — any ImmediateTransaction save, or a write reaching
 				// an explicit transaction after it closed — takes a holder version, so sequential saves get
 				// distinct, increasing stamps. A conflict-retry or open-iterator re-save also runs after
@@ -3241,6 +3321,12 @@ export class DatabaseTransaction implements Transaction {
 	 * Resolves with information on the timestamp and success of the commit.
 	 */
 	commit(options: CommitOptions = {}): MaybePromise<CommitResolution> {
+		// Written or not: an empty commit still lands later links' writes, ends the scope or moves the snapshot.
+		if ((this.root ?? this).keyLockCallbackOpen && !options.transaction)
+			throw new ClientError(
+				'A transaction holding withKeysLocked locks commits once, when its callback returns; it can not be committed from inside the callback',
+				400
+			);
 		if (options.doneWriting && !options.continuation) this.scopeEnding = true;
 		if (this.monitorCommit && !options.transaction) {
 			return this.monitorCommit.then(
@@ -3309,6 +3395,7 @@ export class DatabaseTransaction implements Transaction {
 			this.validated === 0 &&
 			!this.writesByKey &&
 			!this.recordLocks &&
+			!this.keyLocks &&
 			!this.hasExclusiveWrites &&
 			!this.requiresOwnerConfirmation &&
 			!this.hasLeaseProtectedWrite &&
@@ -3386,6 +3473,15 @@ export class DatabaseTransaction implements Transaction {
 	admitRequestWrite(): void {
 		if (isReadOnlyMode()) throw readOnlyModeError();
 		const root = this.root ?? this;
+		if (root.keyLockPinned) {
+			// the commit runs its pre-commit hooks while the root is still open; after that, no write is part of it
+			if (root.open !== TRANSACTION_STATE.OPEN) throw keyLockScopeEndedError(root);
+			if (this !== root)
+				throw new ClientError(
+					"A withKeysLocked callback can write only tables in the locked table's database, which commit with its locks",
+					400
+				);
+		}
 		const signal = (root.requestSignal ??= root.requestSignalSource?.signal);
 		if (!signal) return;
 		if (signal.aborted) {
@@ -3793,12 +3889,17 @@ export class DatabaseTransaction implements Transaction {
 						}
 						// with options.transaction set this is a retry round — the save loop above already
 						// re-staged the writes into it
+						const lapsedKey =
+							(this.hasLeaseProtectedWrite || this.keyLocks) && !hasDurableLog(transaction)
+								? this.lapsedLock(transaction, false)
+								: undefined;
+						if (lapsedKey) this.abortLapsedSubmission(transaction, lapsedKey, true);
 						this.refuseUnconfirmable(transaction);
 						this.assertDatabaseCommitAllowed(transaction);
 						this.markNativeCommitSubmitted();
 						commitResolution = transaction.commit() as Promise<void>;
 						this.setHandleCommitInFlight(transaction, true);
-						if (this.hasLeaseProtectedWrite) {
+						if (this.hasLeaseProtectedWrite || this.keyLocks) {
 							hadLeaseProtectedWrite = true;
 							this.retainTransactionLockHolds(transaction);
 						}
@@ -3837,36 +3938,11 @@ export class DatabaseTransaction implements Transaction {
 							// retry/replay path re-saves every operation and is fenced there instead. Lease expiry
 							// only: an unlock() inside the lease leaves the staged write valid, an elapsed lease
 							// does not, whether or not the caller also unlocked.
-							if (this.hasLeaseProtectedWrite && !hasDurableLog(transaction)) {
-								for (let i = 0; i < this.writes.length; i++) {
-									const write = this.writes[i];
-									if (
-										!write?.saved ||
-										(isImmediateCommit
-											? write.stagedOn !== transaction
-											: Boolean(write.stagedOn) && write.stagedOn !== transaction)
-									)
-										continue;
-									const lapsed = write.lockHandle;
-									if (!lapsed?.isLeaseExpired()) continue;
-									abortNativeTransaction(
-										transaction,
-										'aborting a transaction whose record lock lapsed before submission',
-										this.writes[0]?.store ?? this.db,
-										this.startedFrom
-									);
-									// Every other terminal exit from commit() runs the logical cleanup too. Throwing
-									// straight out would strand the OTHER locks this transaction holds, its staged
-									// blobs, and the context's back-reference to a CLOSED transaction — and
-									// transaction()'s onComplete has no rejection path to run it later.
-									try {
-										this.abort(false, true, transaction);
-									} catch (error) {
-										harperLogger.debug?.('cleaning up a transaction whose record lock lapsed', error);
-									}
-									throw lockNotHeldError(lapsed);
-								}
-							}
+							const lapsed =
+								(this.hasLeaseProtectedWrite || this.keyLocks) && !hasDurableLog(transaction)
+									? this.lapsedLock(transaction, isImmediateCommit)
+									: undefined;
+							if (lapsed) this.abortLapsedSubmission(transaction, lapsed);
 							this.refuseUnconfirmable(transaction);
 							// The transaction was created with coordinatedRetry:true (see
 							// getReadTxn), so commit() can resolve to RETRY_NOW_VALUE. That
@@ -3876,7 +3952,7 @@ export class DatabaseTransaction implements Transaction {
 							this.markNativeCommitSubmitted();
 							commitResolution = transaction.commit();
 							this.setHandleCommitInFlight(transaction, true);
-							if (this.hasLeaseProtectedWrite) {
+							if (this.hasLeaseProtectedWrite || this.keyLocks) {
 								hadLeaseProtectedWrite = true;
 								this.retainTransactionLockHolds(transaction);
 							}
@@ -5407,6 +5483,17 @@ function startMonitoringTxns() {
 					} catch (error) {
 						harperLogger.debug?.(`Error aborting timed out transaction: ${error.message}`);
 					}
+				} else if ((txn.root ?? txn).keyLockCallbackOpen) {
+					// withKeysLocked refuses a commit until its callback returns. Once a key's lease has lapsed, a write
+					// submission is refused anyway, so an idle callback's snapshot is freed then rather than held until it returns.
+					const keyScope = txn.root ?? txn;
+					if (keyScope.lapsedKeyLock()) {
+						try {
+							keyScope.abortDueToTimeout();
+						} catch (error) {
+							harperLogger.debug?.(`Error aborting a lapsed withKeysLocked transaction: ${error.message}`);
+						}
+					} else txn.timeout = Math.max(txnExpiration, txn.timeoutBudget ?? 0);
 				} else {
 					// Read-only long transaction (no atomicity/index risk — e.g. a large scan or export), or a
 					// canonical-source apply/replay that must never drop a write: preserve the prior behavior of

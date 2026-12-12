@@ -1023,7 +1023,30 @@ A few limitations to design around:
 - `subtractFrom` has no floor; concurrent decrements can drive a value negative.
 - Assigning a property and calling `addTo` on it in the same transaction makes the write an assignment, which does not merge with concurrent writers. See [`addTo`](#addtoproperty-string-value-number).
 
-For non-commutative operations — claim-once, hard caps, inventory floors, state-machine transitions — serialize the operation through a single owning process, or use an external lock or coordinator. This matters more in a cluster: a counter replicates and converges eventually, but a decision made on one node's not-yet-converged view can be wrong during the replication window. A rate limiter built this way, for example, can transiently over-admit when requests are spread across nodes.
+For non-commutative operations — claim-once, hard caps, inventory floors, state-machine transitions — serialize the operation through a single owning process, through `withKeysLocked` on one node (below), or use an external lock or coordinator. This matters more in a cluster: a counter replicates and converges eventually, but a decision made on one node's not-yet-converged view can be wrong during the replication window. A rate limiter built this way, for example, can transiently over-admit when requests are spread across nodes.
+
+### `static withKeysLocked(ids: Id[], callback: (context) => T, options?): Promise<T>`
+
+<VersionBadge version="v5.5.0" />
+
+RocksDB only. Runs `callback` in a new transaction once this node holds the exclusive lock of every id in `ids`, and releases the locks when that transaction commits or aborts. Use it to read several records, decide, and write the result without another holder interleaving:
+
+```javascript
+const remaining = await tables.Stock.withKeysLocked([sku], async (context) => {
+	const stock = (await tables.Stock.get(sku, context))?.count ?? 0;
+	if (stock < 1) throw new ClientError('Sold out', 409);
+	await tables.Stock.put({ id: sku, count: stock - 1 }, context);
+	await tables.Order.put(order, context);
+	return stock - 1;
+});
+```
+
+- The ids are locked in one canonical order, so callers naming the same ids in any order cannot deadlock. Each read in the callback sees what the previous holder committed, and each write outranks it.
+- Writes made in the callback, through `context` or the ambient context, commit together with the locked table's writes. They must be to tables in the locked table's database: a write to another database is refused with `400`, because the locks could not cover its separate commit. Reads of other databases are allowed.
+- The transaction is independent of any enclosing one: an enclosing transaction's writes are not part of it, and its commit does not wait for the enclosing one. It carries the caller's user, session, `authorize` and cancellation `signal`, but not a request's conditional-write precondition (`If-Match`, `If-Unmodified-Since`): a call made while one is still unapplied is refused with `501` when it is required or names a record.
+- The locks are node-scoped: they exclude other `withKeysLocked` and `lock()` calls on the same ids across every worker thread of this node, not other nodes, and not plain writes that take no lock. Any other `options.scope` is refused with `400`. `ids` must not be empty (`400`; use `transaction()` for work with no keys), and the call can not be nested inside another `withKeysLocked` callback (`400`): declare every key in one call.
+- `options.timeout` bounds the wait for all of the ids together (`423` when it runs out) and `options.lease` how long a lock outlives a holder that stops responding, counted from when that id was acquired. A transaction submitted after a lease ran out is aborted with `409`, and so is a call whose callback returns after one ran out, even if it only read; a callback left idle past `storage.maxTransactionOpenTime` is aborted with `422` once a lease has lapsed, or at once if it has uncommitted writes. A caller that already holds one of the ids, or has an uncommitted write to one, gets `409` rather than waiting on itself.
+- The transaction commits once, when the callback returns. Calling `context.transaction.commit()` inside the callback is refused with `400`, and nothing the callback wrote is committed. To abandon the work, throw. After `context.transaction.abort()`, every further write in the callback is refused with `409`, and so is the call, even if the callback returns normally. `lock(id, { scope: 'node' })` on a declared id inside the callback joins the held lock (on a replicated table `lock()` defaults to cluster scope, which is refused), and its `unlock()` leaves the id locked; asking it for `hold: true` is refused with `409`, because the lock is released when the callback returns.
 
 ## Returning Errors and Status Codes
 
