@@ -73,6 +73,35 @@ describe('BoundedEventQueue', () => {
 		assert.ok(queue.canAccept(10));
 	});
 
+	it('keeps a data listener that throws on the backlog installed, so a later message reaches it', () => {
+		const queue = new BoundedEventQueue(4, 100);
+		queue.deliver({ n: 1 }, 5);
+		queue.deliver({ n: 2 }, 5);
+		const received = [];
+		const listener = (message) => {
+			received.push(message.n);
+			if (message.n === 1) throw new Error('listener failed');
+		};
+		assert.throws(() => queue.on('data', listener), /listener failed/);
+		assert.strictEqual(queue.listenerCount('data'), 1);
+		queue.deliver({ n: 3 }, 5);
+		assert.deepEqual(received, [1, 3]);
+		assert.strictEqual(queue.queuedBytes, 5, 'what the listener never took is still counted');
+	});
+
+	it('delivers a message the data listener sends while it takes the backlog after that backlog, in order', () => {
+		const queue = new BoundedEventQueue(4, 100);
+		queue.deliver({ n: 1 }, 5);
+		queue.deliver({ n: 2 }, 5);
+		const received = [];
+		queue.on('data', (message) => {
+			received.push(message.n);
+			if (message.n === 1) queue.deliver({ n: 3 }, 5);
+		});
+		assert.deepEqual(received, [1, 2, 3]);
+		assert.strictEqual(queue.queuedBytes, 0);
+	});
+
 	it('discards its unread messages and their bytes when it closes', () => {
 		const queue = new BoundedEventQueue(2, 10);
 		queue.deliver({ n: 1 }, 9);

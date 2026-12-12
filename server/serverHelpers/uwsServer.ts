@@ -1091,9 +1091,15 @@ function registerWsBehavior(
 			const url = req.getUrl() + (query ? '?' + query : '');
 			const headers: Record<string, string | string[]> = {};
 			req.forEach((name: string, value: string) => addHeader(headers, headerName(name), value));
+			const offered = offeredProtocols(headers['sec-websocket-protocol']);
+			if (offered === undefined) {
+				// as the Node transport refuses it
+				res.writeStatus('400 Bad Request').end('Invalid Sec-WebSocket-Protocol header');
+				return;
+			}
 			const ip = socket ? socket.remoteAddress : peerAddressText(res.getRemoteAddress());
-			// uWS echoes whatever it is given, and a client fails a handshake that answers its whole offer
-			const answeredProtocol = selectProtocol(offeredProtocols(headers['sec-websocket-protocol']), protocols) ?? '';
+			// uWS answers what it is given up to its first comma, so the selection is made here
+			const answeredProtocol = selectProtocol(offered, protocols) ?? '';
 			const upgradeData: UwsUpgrade = {
 				url,
 				headers,
@@ -1140,6 +1146,7 @@ class UwsSocketShim extends EventEmitter {
 		this.#raw = raw;
 	}
 	get writableNeedDrain(): boolean {
+		if (this.closed) return false;
 		try {
 			return this.#raw.getBufferedAmount() > 0;
 		} catch {
@@ -1228,6 +1235,7 @@ export class UwsWebSocket extends EventEmitter {
 	terminate(): void {
 		if (!this.#open) return;
 		this.#open = false;
+		this._socket.closed = true;
 		try {
 			this.#raw.close();
 		} catch {

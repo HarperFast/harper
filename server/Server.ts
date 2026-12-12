@@ -71,7 +71,12 @@ export interface Server {
 	http?(listener: HttpListener, options?: HttpOptions): void;
 	request?(listener: HttpListener, options?: HttpOptions): void;
 	ws?(
-		listener: (ws: WebSocket, request: Request, requestCompletion: Promise<any>) => any,
+		listener: (
+			ws: WebSocket,
+			request: Request,
+			requestCompletion: Promise<any>,
+			next: (ws: WebSocket, request: Request, requestCompletion: Promise<any>) => any
+		) => any,
 		options?: WebSocketOptions
 	): void;
 	upgrade?(listener: UpgradeListener, options?: UpgradeOptions): void;

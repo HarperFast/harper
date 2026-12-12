@@ -219,6 +219,22 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		return { sent, elapsed: Date.now() - started };
 	}
 
+	/** A response that never yields and counts its return() calls. */
+	function countingResponse() {
+		const response = {
+			returns: 0,
+			next: () => new Promise(() => {}),
+			return() {
+				response.returns++;
+				return Promise.resolve({ done: true, value: undefined });
+			},
+			[Symbol.asyncIterator]() {
+				return response;
+			},
+		};
+		return response;
+	}
+
 	async function admittedClient(respond) {
 		const { listener, connects } = restListener({ respond });
 		accept = (ws, request) => listener(ws, request, Promise.resolve());
@@ -555,29 +571,58 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		});
 
 		it('closes a connection whose resource iterates more slowly than its peer sends', async () => {
-			const { client } = await admittedClient();
+			// one message per 10 ms, against a peer that sends them all at once
+			const { client } = await admittedClient((connection, incomingMessages) =>
+				(async function* () {
+					for await (const message of incomingMessages) {
+						await new Promise((resolve) => setTimeout(resolve, 10));
+						connection.received.push(message);
+						yield { echo: message };
+					}
+				})()
+			);
 			for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES * 4; i++) client.send(JSON.stringify({ sequence: i }));
 
 			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});
+
+		it('still refuses, returns the response and aborts when a close listener throws on the overflow', async () => {
+			const response = countingResponse();
+			const { listener } = restListener({
+				respond: (connection, incomingMessages) => {
+					incomingMessages.on('close', () => {
+						throw new Error('close listener failed');
+					});
+					return response;
+				},
+			});
+			let aborts = 0;
+			accept = (ws, request) => {
+				request._abort = () => aborts++;
+				return listener(ws, request, Promise.resolve());
+			};
+			const escaped = [];
+			const onUncaught = (error) => escaped.push(error);
+			const mochaListeners = process.listeners('uncaughtException');
+			process.removeAllListeners('uncaughtException');
+			process.on('uncaughtException', onUncaught);
+			let code;
+			try {
+				const client = await connectClient();
+				await waitFor(() => serverSockets[0]);
+				for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
+				code = (await client.closed).code;
+				await waitFor(() => aborts === 1 && response.returns === 1);
+			} finally {
+				process.off('uncaughtException', onUncaught);
+				for (const mochaListener of mochaListeners) process.on('uncaughtException', mochaListener);
+			}
+			assert.strictEqual(code, MESSAGE_TOO_BIG);
+			assert.deepStrictEqual(escaped, []);
+		});
 	});
 
 	describe('REST, when an admitted connection closes', () => {
-		function countingResponse() {
-			const response = {
-				returns: 0,
-				next: () => new Promise(() => {}),
-				return() {
-					response.returns++;
-					return Promise.resolve({ done: true, value: undefined });
-				},
-				[Symbol.asyncIterator]() {
-					return response;
-				},
-			};
-			return response;
-		}
-
 		it('aborts the request and returns the response when a close listener throws', async () => {
 			const response = countingResponse();
 			const listenerFailure = new Error('close listener failed');
@@ -620,6 +665,20 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			await waitFor(() => serverSockets[0].closed);
 
 			assert.strictEqual(response.returns, 1);
+		});
+
+		it('ends a resource waiting for the next message when the peer disconnects', async () => {
+			let ended = false;
+			const { client } = await admittedClient((connection, incomingMessages) =>
+				(async function* () {
+					for await (const message of incomingMessages) yield { echo: message };
+					ended = true;
+				})()
+			);
+			client.send(JSON.stringify({ sequence: 0 }));
+			await waitFor(() => client.messages.length === 1);
+			client.close();
+			await waitFor(() => ended);
 		});
 
 		it('catches a response whose return() rejects', async () => {

@@ -13,14 +13,18 @@ export function registeredProtocolTokens(subProtocol: string | readonly string[]
 	return [...tokens];
 }
 
-/** The tokens a client offered, in its order of preference; repeated header lines are read as one list. */
-export function offeredProtocols(header: string | readonly string[] | undefined): string[] {
+/**
+ * The tokens a client offered, in its order of preference, read from all its header lines; `undefined` for an
+ * offer the `ws` library refuses (an empty, invalid or repeated token), so both transports refuse it.
+ */
+export function offeredProtocols(header: string | readonly string[] | undefined): string[] | undefined {
 	if (header === undefined) return [];
 	const offered: string[] = [];
 	for (const line of typeof header === 'string' ? [header] : header) {
 		for (const token of line.split(',')) {
 			const trimmed = token.trim();
-			if (trimmed) offered.push(trimmed);
+			if (!TOKEN.test(trimmed) || offered.includes(trimmed)) return undefined;
+			offered.push(trimmed);
 		}
 	}
 	return offered;
@@ -28,8 +32,7 @@ export function offeredProtocols(header: string | readonly string[] | undefined)
 
 /**
  * The subprotocol a handshake answers: the first offered token a handler on the port registered, else the
- * first offered token, so a port without registrations answers a single-token offer as before and the answer
- * is always one token.
+ * first offered token, so the answer is always one token.
  */
 export function selectProtocol(offered: Iterable<string>, registered: ReadonlySet<string>): string | undefined {
 	let first: string | undefined;
