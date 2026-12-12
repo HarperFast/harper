@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797066678430,
+  "lastUpdate": 1797066683113,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -41753,6 +41753,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw read p99",
             "value": 594.9,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "91ed02cb5ed71e107858b0eab1745d10e5128252",
+          "message": "chore(deps): bump structon to 1.1.3 (#5422)\n\nFixes the first decode failing when shared structures load in the\nmiddle of a record (HarperFast/structon#13).\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-11T16:21:47Z",
+          "url": "https://github.com/HarperFast/harper/commit/91ed02cb5ed71e107858b0eab1745d10e5128252"
+        },
+        "date": 1797066681902,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ttl-churn peak size",
+            "value": 26384.7,
+            "unit": "MB"
+          },
+          {
+            "name": "ttl-churn final size",
+            "value": 26384.7,
+            "unit": "MB"
+          },
+          {
+            "name": "concurrent-rw read p50",
+            "value": 167.3,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p95",
+            "value": 544.5,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p99",
+            "value": 672.4,
             "unit": "ms"
           }
         ]
