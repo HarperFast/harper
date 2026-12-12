@@ -79,7 +79,8 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	nextKeyOf?(logName: string): number | undefined;
 	/**
 	 * On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, as of now,
-	 * or `-Infinity` once it has read `limit` of them. Throws when a log's unread entries cannot be read.
+	 * committed or still in flight, or `-Infinity` once it has read `limit` of them. Throws when a log's unread
+	 * entries cannot be read.
 	 */
 	lowestUnreturnedKey?(limit?: number): number | undefined;
 	/** On a range over every log with `includeLogName: 'range'`: the log of the entry it returned last. */
@@ -755,8 +756,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 					let read = 0;
 					for (let i = 0; i < iterators.length; i++) {
 						if (failedIterators.has(iterators[i])) continue;
-						// every unread entry, not the first: a log is in append order, so a lower key can follow it
-						const unread = logs[i].query({ startPosition: (iterators[i].source as any).position } as any);
+						// every unread entry, not the first: a log is in append order, so a lower key can follow it; and past
+						// the committed-read watermark, where a commit behind one still in flight waits unseen
+						const unread = logs[i].query({
+							startPosition: (iterators[i].source as any).position,
+							readUncommitted: true,
+						} as any);
 						try {
 							for (const entry of unread) {
 								if (++read > limit) return -Infinity;
