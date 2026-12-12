@@ -681,6 +681,40 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			await waitFor(() => ended);
 		});
 
+		it('ends a resource reading a backlog once it has read it, after the peer disconnects', async () => {
+			let release;
+			const gate = new Promise((resolve) => (release = resolve));
+			const read = [];
+			let ended = false;
+			let closes = 0;
+			let input;
+			const { client } = await admittedClient((connection, incomingMessages) => {
+				input = incomingMessages;
+				incomingMessages.on('close', () => closes++);
+				return (async function* () {
+					try {
+						for await (const message of incomingMessages) {
+							read.push(message.sequence);
+							if (message.sequence === 0) await gate;
+						}
+						yield { read: read.length };
+					} finally {
+						ended = true;
+					}
+				})();
+			});
+			client.send(JSON.stringify({ sequence: 0 }));
+			await waitFor(() => read.length === 1);
+			client.send(JSON.stringify({ sequence: 1 }));
+			await waitFor(() => input.queue?.length === 1);
+			client.close();
+			await waitFor(() => closes === 1);
+			release();
+			await waitFor(() => ended);
+			assert.deepStrictEqual(read, [0, 1]);
+			assert.strictEqual(closes, 1);
+		});
+
 		it('catches a response whose return() rejects', async () => {
 			const cleanupFailure = new Error('cleanup failed');
 			const response = countingResponse();

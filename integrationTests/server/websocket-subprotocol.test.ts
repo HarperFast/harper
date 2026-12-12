@@ -1,9 +1,7 @@
 /**
- * WebSocket subprotocol selection and the unread-message limit, over a real Harper.
- *
- * The fixture lists `harper-test` under `rest.subProtocol`; MQTT registers `mqtt` on the same port. A handshake answers the
- * first offered token registered there, and a REST resource reads it from its context. An accepted connection whose
- * resource leaves more than 1,024 messages unread (a table's default connect reads none) is closed with 1009.
+ * WebSocket subprotocol selection and the unread-message limit, over a real Harper. The fixture registers
+ * `harper-test` under `rest.subProtocol`, and MQTT registers `mqtt` on the same port; a table's default connect
+ * reads none of its messages.
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, strictEqual } from 'node:assert';
@@ -25,15 +23,20 @@ suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => 
 	let auth = '';
 	const sockets: WebSocket[] = [];
 
-	function open(path: string, offer: string[]): Promise<WebSocket & { received: Buffer[]; closed: Promise<number> }> {
+	function open(
+		path: string,
+		offer: string[]
+	): Promise<WebSocket & { received: Buffer[]; closed: Promise<{ code: number; reason: string }> }> {
 		const ws = new WebSocket(`${wsBase}${path}`, offer, {
 			headers: { 'Authorization': auth, 'Content-Type': 'application/json' },
 			rejectUnauthorized: false,
-		}) as WebSocket & { received: Buffer[]; closed: Promise<number> };
+		}) as WebSocket & { received: Buffer[]; closed: Promise<{ code: number; reason: string }> };
 		sockets.push(ws);
 		ws.received = [];
 		ws.on('message', (data: Buffer) => ws.received.push(data));
-		ws.closed = new Promise((resolveClosed) => ws.on('close', (code) => resolveClosed(code)));
+		ws.closed = new Promise((resolveClosed) =>
+			ws.on('close', (code, reason) => resolveClosed({ code, reason: reason.toString() }))
+		);
 		return new Promise((resolveOpen, reject) => {
 			ws.once('open', () => resolveOpen(ws));
 			ws.once('error', reject);
@@ -111,6 +114,9 @@ suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => 
 	test('closes a connection whose resource leaves more than the limit unread', async () => {
 		const ws = await open('/Quiet/', []);
 		for (let i = 0; i <= 1100; i++) ws.send(JSON.stringify({ sequence: i }));
-		strictEqual(await ws.closed, MESSAGE_TOO_BIG);
+		const { code, reason } = await ws.closed;
+		strictEqual(code, MESSAGE_TOO_BIG);
+		// the bound on what an accepted connection leaves unread, not the one before it is accepted
+		strictEqual(reason, 'Too much data was sent that the server has not read');
 	});
 });

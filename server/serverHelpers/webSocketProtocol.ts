@@ -1,5 +1,6 @@
 // RFC 7230 token characters, the grammar of a Sec-WebSocket-Protocol value (RFC 6455 section 4.1)
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const OPTIONAL_WHITESPACE = /^[ \t]+|[ \t]+$/g;
 
 /** The subprotocols a `server.ws()` registration names, checked so a handshake can only ever answer a valid token. */
 export function registeredProtocolTokens(subProtocol: string | readonly string[] | undefined): string[] {
@@ -19,15 +20,16 @@ export function registeredProtocolTokens(subProtocol: string | readonly string[]
  */
 export function offeredProtocols(header: string | readonly string[] | undefined): string[] | undefined {
 	if (header === undefined) return [];
-	const offered: string[] = [];
+	const offered = new Set<string>();
 	for (const line of typeof header === 'string' ? [header] : header) {
 		for (const token of line.split(',')) {
-			const trimmed = token.trim();
-			if (!TOKEN.test(trimmed) || offered.includes(trimmed)) return undefined;
-			offered.push(trimmed);
+			// optional whitespace is space and tab only, as ws reads it: trim() would also strip what ws refuses
+			const trimmed = token.replace(OPTIONAL_WHITESPACE, '');
+			if (!TOKEN.test(trimmed) || offered.has(trimmed)) return undefined;
+			offered.add(trimmed);
 		}
 	}
-	return offered;
+	return [...offered];
 }
 
 /**

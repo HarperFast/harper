@@ -13,6 +13,7 @@ const { uwsServeConfigs } = require('#src/server/http');
 const { SERVERS, portServer } = require('#src/server/serverRegistry');
 const { handleApplication: handleMqtt } = require('#src/server/mqtt');
 const { waitFor } = require('../waitFor.js');
+const { offeredProtocols } = require('#src/server/serverHelpers/webSocketProtocol');
 
 // server/http.ts keeps the server it made for each port for the life of the process, so these ports must not be ones
 // another unit test file registers (serverGlobalCallerImpact.test.js starts at 19670, mqttDrainStopsAccepting at 19870).
@@ -166,6 +167,13 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 		await waitFor(() => seen.length > 0, 5000);
 		assert.strictEqual(client.protocol, 'two');
 		assert.deepStrictEqual(new Set(seen), new Set(['two']));
+	});
+
+	it('reads an offer as ws does: space and tab around each token, and nothing else', () => {
+		assert.deepStrictEqual(offeredProtocols(' a\t,\tb '), ['a', 'b']);
+		assert.deepStrictEqual(offeredProtocols(['a', 'b, c']), ['a', 'b', 'c']);
+		for (const refused of ['a,\u00A0b', 'a,\u2028b', 'a, ,b', 'a, a', 'a b'])
+			assert.strictEqual(offeredProtocols(refused), undefined, JSON.stringify(refused));
 	});
 
 	it('refuses a registration that is not a valid protocol token', () => {
