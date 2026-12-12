@@ -470,6 +470,8 @@ export function routesTo(subscription: any, recordId: Id): boolean {
 	const keySubscriptions = subscription.subscriptions;
 	if (!keySubscriptions) return false;
 	const subscriptionKey = keySubscriptions.key;
+	// the walk from any record ends at the root
+	if (subscriptionKey === null && subscription.includeDescendants && !subscription.onlyChildren) return true;
 	let matchingKey = keyArrayToString(recordId);
 	let ancestorLevel = 0;
 	while (true) {
@@ -633,7 +635,13 @@ function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, rang
 		// first: each ends its split transaction here, and its cleared txnInProgress keeps the loop below from ending it again
 		const owed: Map<Subscription, { key: number; logName: string; deliverReplayed: () => void }> | undefined =
 			subscriptions.owedReplays;
-		if (owed !== undefined) {
+		const owedKey: number | undefined = subscriptions.owedKey;
+		// while every debt is for one transaction, the end of another visits none of them
+		const owedHere =
+			typeof owedKey !== 'number' ||
+			Number.isNaN(owedKey) ||
+			(owedKey === key && (logName === undefined || subscriptions.owedLogName === logName));
+		if (owed !== undefined && owedHere) {
 			for (const [subscription, { key: owedKey, logName: owedLog, deliverReplayed }] of owed) {
 				if (owedKey !== key || (logName !== undefined && owedLog !== logName)) continue;
 				owed.delete(subscription);
@@ -885,7 +893,9 @@ export function routeByIdPattern(subscription: unknown, pattern: string): boolea
 		!(subscription instanceof Subscription) ||
 		!subscription.includeDescendants ||
 		subscription.onlyChildren ||
-		subscription.state?.allowsEvent
+		subscription.state?.allowsEvent ||
+		// its replay scopes records by the key walk, which a pattern bucket leaves
+		subscription.wholeTransactions
 	)
 		return false;
 	const from = subscription.subscriptions;
@@ -1180,7 +1190,9 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					// the owed rest itself, the usual entry while one is owed, is told apart without visiting each debt
 					if (
 						owed !== undefined &&
-						(timestamp !== subscriptions.owedKey || (logName !== undefined && logName !== subscriptions.owedLogName))
+						(timestamp !== subscriptions.owedKey || (logName !== undefined && logName !== subscriptions.owedLogName)) &&
+						// only an entry live delivery would send it: a reload or a decode failure ends it on its own path
+						ACTIONS_OF_INTEREST.includes(auditRecord.type)
 					) {
 						failInterruptedHandoffs(subscriptions, owed, timestamp, logName, auditRecord.tableId, auditRecord.recordId);
 						optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
