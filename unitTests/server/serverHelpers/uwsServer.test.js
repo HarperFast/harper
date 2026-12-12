@@ -84,6 +84,7 @@ try {
 // fails the run instead of scrolling past as a log line nobody reads.
 const udsRequestWarnings = [];
 const failingSources = [];
+const lateRequests = [];
 
 function udsRequest(socketPath, { method = 'GET', pathName = '/', headers = {}, body } = {}) {
 	return new Promise((resolve, reject) => {
@@ -331,6 +332,10 @@ function readBody(request) {
 				return { status: 200, headers: { 'x a': 'b' }, body: 'x' };
 			case '/bad-stream-header':
 				return { status: 200, headers: { 'x-a': 'a\nb' }, body: chunkStream(['x']) };
+			case '/late-source':
+				lateRequests.push(request);
+				await new Promise((resolve) => request.signal.addEventListener('abort', resolve, { once: true }));
+			// falls through: the stream is returned after the client has gone
 			case '/bad-header-failing-source':
 			case '/failing-source': {
 				const source = new Readable({ read() {} });
@@ -552,6 +557,20 @@ function readBody(request) {
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		});
 	}
+
+	it('ends a source returned after the client has gone, so its later error has a listener', async function () {
+		const before = failingSources.length;
+		const started = lateRequests.length;
+		const client = net.connect(socketPath);
+		client.on('error', () => {});
+		client.write('GET /late-source HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => lateRequests.length > started, 5000);
+		client.destroy();
+		await waitFor(() => failingSources.length > before, 5000);
+		await waitFor(() => failingSources.at(-1).destroyed, 5000);
+		// the source's own timer fires here; an 'error' with no listener would fail the run
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	});
 
 	for (const route of ['/bad-header-value', '/miss']) {
 		it(`sends no body answering HEAD with ${route}`, async function () {
@@ -1166,7 +1185,7 @@ try {
 		let server;
 		let port;
 		const opened = [];
-		const closedOnClose = [];
+		const closedOnClose = {};
 
 		before(async function () {
 			port = await getFreeTcpPort();
@@ -1181,7 +1200,7 @@ try {
 					if (upgrade.url === '/close' || upgrade.url === '/terminate') {
 						if (upgrade.url === '/close') ws.close(1000, 'done');
 						else ws.terminate();
-						closedOnClose.push(ws._socket.closed);
+						closedOnClose[upgrade.url] = ws._socket.closed;
 						return;
 					}
 					opened.push({ url: upgrade.url, auth: upgrade.headers.authorization, ip: upgrade.ip });
@@ -1336,9 +1355,12 @@ try {
 				const client = new WebSocket(`ws://127.0.0.1:${port}${route}`);
 				// terminating in the open handler can cut the handshake, which the client reports as an error
 				client.on('error', () => {});
-				await new Promise((resolve) => client.once('close', resolve));
+				await new Promise((resolve, reject) => {
+					client.once('close', resolve);
+					setTimeout(() => reject(new Error('the client never saw the close')), 10000).unref();
+				});
 				// uWS runs the close handler inside close() and terminate(), so a sender sees loss at once
-				assert.strictEqual(closedOnClose.at(-1), true);
+				assert.strictEqual(closedOnClose[route], true);
 			});
 		}
 

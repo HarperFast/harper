@@ -131,8 +131,7 @@ function addHeader(headers: Record<string, string | string[]>, name: string, val
 	const existing = headers[name];
 	if (typeof existing === 'string') headers[name] = [existing, value];
 	else if (Array.isArray(existing)) existing.push(value);
-	// assigning `__proto__` would replace the object's prototype
-	else if (name !== '__proto__') headers[name] = value;
+	else headers[name] = value;
 }
 
 /**
@@ -367,7 +366,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		when(
 			handler(request),
 			(response) => {
-				if (request.isAborted || responseCompleted) return;
+				if (request.isAborted || responseCompleted) {
+					// the stream may hold a subscription or file open, and nothing else will read or end it
+					discardSource(response?.body);
+					return;
+				}
 				responseCompleted = true;
 				writeResponse(res, response, request, method, release, stopPausing);
 			},
