@@ -271,7 +271,6 @@ describe('closing a connection inside its own callback', () => {
 			[head + 'X-Bad\n\r\n'],
 			[head, 'X-Bad\n\r\n'],
 			[head + 'X-Ok: 1\r\nbad\r\n\n'],
-			// A field line is a token, a colon and a value without control characters, ended by CRLF.
 			[head + 'no-colon\r\n\r\n'],
 			[head + 'X Bad: 1\r\n\r\n'],
 			[head + ': 1\r\n\r\n'],
