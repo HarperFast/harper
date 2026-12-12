@@ -25,6 +25,118 @@ export interface SubscriptionCheckpoint {
 
 /** The event-origin tag a progress-reporting subscription carries on each event: the origin's local node id. */
 export const ORIGIN_ID = Symbol.for('subscription-origin');
+/**
+ * A place in one transaction log: just after the transaction that starts at `sequence` (the log file) and `offset`
+ * (the byte in it) and has `timestamp`. Entries are appended in the order their commits reach the log, so positions
+ * are a total order over one log's transactions whatever their keys.
+ *
+ * The transaction is named because an offset alone cannot be trusted later: rocksdb-js reads from one without
+ * checking it, and a log's appends are not synced at commit, so after a crash of the machine the bytes it names can
+ * be lost and written over. A read resumes after the transaction only when the log still holds one with this
+ * timestamp at this offset (`RocksTransactionLogStore.positionAfter`). Two transactions of one log share a timestamp
+ * only when one is a re-delivery of the other.
+ */
+export interface LogPosition {
+	sequence: number;
+	offset: number;
+	timestamp: number;
+}
+/** Before every entry a log holds: a read from it starts at the log's first retained entry. */
+export const LOG_START: LogPosition = Object.freeze({ sequence: 0, offset: 0, timestamp: 0 });
+/**
+ * The order of two transactions of one log is the order of their positions. One transaction can be named from more
+ * than one place (the end of the file before it, or behind the entries of an aborted transaction), so positions that
+ * compare equal are the same one, and two that do not can still follow the same transaction.
+ */
+export function comparePositions(a: LogPosition, b: LogPosition): number {
+	return a.sequence - b.sequence || a.offset - b.offset;
+}
+/** The form a position is stored in. */
+export type SavedPosition = [sequence: number, offset: number, timestamp: number];
+export function savePosition(position: LogPosition): SavedPosition {
+	return [position.sequence, position.offset, position.timestamp];
+}
+/** The position a stored value names, or undefined when it is not one `savePosition` wrote. */
+export function loadPosition(saved: unknown): LogPosition | undefined {
+	if (!Array.isArray(saved) || saved.length !== 3) return;
+	const [sequence, offset, timestamp] = saved;
+	if (
+		Number.isSafeInteger(sequence) &&
+		Number.isSafeInteger(offset) &&
+		sequence >= 0 &&
+		offset >= 0 &&
+		// only the start of a log names no transaction
+		(sequence > 0 ? Number.isFinite(timestamp) && timestamp > 0 : offset === 0 && timestamp === 0)
+	)
+		return { sequence, offset, timestamp };
+}
+/** What saved positions were saved under: the node whose logs they are places in, and its database generation. */
+export interface PositionSource {
+	node: string;
+	generation: string;
+}
+/**
+ * Whether positions saved under `savedBy` are places in this node's logs: another node's, or another database
+ * generation's, name nothing here, wherever they point.
+ */
+export function positionUsable(savedBy: PositionSource | undefined, here: PositionSource): boolean {
+	return savedBy?.node === here.node && savedBy.generation === here.generation;
+}
+/**
+ * A saved cursor as a resume here may use it, or undefined when its log must be read without it. `holds` says
+ * whether the log still holds the transaction a position names; the read that starts at the cursor checks the cursor
+ * itself.
+ */
+export function usableCursor(
+	saved: LogCursor,
+	savedBy: PositionSource | undefined,
+	here: PositionSource,
+	holds: (position: LogPosition) => boolean
+): LogCursor | undefined {
+	if (!saved.cursor || !positionUsable(savedBy, here)) return;
+	const { cursor, readThrough } = saved;
+	if (readThrough && (comparePositions(readThrough, cursor) === 0 || holds(readThrough))) return saved;
+	// what the log holds after the cursor is not known to be what was sent, so all of it counts as never sent
+	return { cursor, readThrough: cursor };
+}
+/**
+ * On a subscribe request: the subscription keeps a position per transaction log (`subscription.logCursors()`), and
+ * each of its events carries its log's name (`LOG_NAME`) and that log's position just before the event's
+ * transaction (`LOG_BEFORE`). A `ResumeCursors` value resumes from saved positions. RocksDB collections only.
+ */
+export const LOG_CURSORS = Symbol('log-cursors');
+export const LOG_NAME = Symbol('log-name');
+export const LOG_BEFORE = Symbol('log-before');
+/**
+ * On an event replayed from a saved position in its log: true when its entry is after the log's saved
+ * `readThrough`, so it was never sent; false when it had been sent before the save.
+ */
+export const ARRIVED_AFTER_SAVE = Symbol('arrived-after-save');
+
+/** One log's saved position: where its replay starts, and what the subscription had read when it was saved. */
+export interface LogCursor {
+	/**
+	 * Just before the transaction of the earliest delivery not yet taken. Undefined when the transaction before that
+	 * one is not known (the delivery came from a log read by key): the log is read by key again.
+	 */
+	cursor: LogPosition | undefined;
+	/**
+	 * Just after the last transaction whose deliveries had all been sent to the consumer: at most what the
+	 * subscription had read. What the log holds after it was never sent.
+	 */
+	readThrough: LogPosition | undefined;
+}
+
+export interface ResumeCursors {
+	/**
+	 * Every delivery sent before the save with a key at or below this was taken: just below the lowest key among
+	 * the deliveries held at the save, or the subscription's position when none was.
+	 */
+	takenThrough: number;
+	/** By transaction-log name on this node. */
+	logs: Map<string, LogCursor>;
+	savedBy: PositionSource;
+}
 const SEQ_KEY = Symbol.for('seq');
 export const COPY_BOUND_KEY = Symbol.for('copyBound');
 const EPOCH_BUFFER = 'origin-state-epoch';
