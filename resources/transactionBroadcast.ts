@@ -1107,13 +1107,20 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			const timestamp: number = auditRecord.txnLogKey;
 			subscriptions.lastTxnTime = timestamp;
 			if (watching) {
-				// before this entry is routed or the key it follows is left: a log can fail while another still returns entries
-				if (
-					optedIn &&
-					((auditRecord.type === undefined && auditRecord.tableId === undefined) || rangeFailures(auditLogIterable) > 0)
-				) {
-					failAllWholeTransactions(subscriptions, unreadableLog);
-					optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
+				if (optedIn) {
+					// a listener may have ended the last one on the entry before
+					if (subscriptions.wholeTransactionSubscriptions === undefined) {
+						optedIn = false;
+						watching = trackProgress;
+					}
+					// before this entry is routed or the key it follows is left: a log can fail while another still returns entries
+					else if (
+						(auditRecord.type === undefined && auditRecord.tableId === undefined) ||
+						rangeFailures(auditLogIterable) > 0
+					) {
+						failAllWholeTransactions(subscriptions, unreadableLog);
+						optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
+					}
 				}
 				if (timestamp !== progressKey) {
 					// a transaction's records share its key and are appended together, so a new key completes the last one
@@ -1274,9 +1281,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				// are recreated from the advanced lastTxnTime. The same-thread aftercommit path does not
 				// set allowYield because it holds an inter-thread lock that must not span event-loop turns.
 				subscriptions.pendingTxnSubscribers = subscribersWithTxns;
-				// a key frozen while nothing watched would be judged by a stale endTxn
-				subscriptions.pendingProgressKey = watching ? progressKey : undefined;
-				// with nothing opted in, the last entry's: one that opts in during the yield may owe the rest of this key
+				// this entry's, also when nothing watched: one that opts in during the yield may be owed the rest of its key
+				subscriptions.pendingProgressKey = timestamp;
 				subscriptions.pendingProgressEndTxn = optedIn ? progressEndTxn : auditRecord.endTxn !== false;
 				subscriptions.pendingProgressLogName = optedIn ? progressLogName : undefined;
 				yielded = true;
