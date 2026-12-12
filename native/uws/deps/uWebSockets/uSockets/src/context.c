@@ -410,7 +410,12 @@ struct us_socket_t *us_socket_context_adopt_socket(int ssl, struct us_socket_con
         us_internal_socket_context_unlink_socket(s->context, s);
     }
 
+    /* A socket adopted in its own writable dispatch stays the dispatched socket */
+    int dispatched = s == s->context->loop->data.writable_socket;
     struct us_socket_t *new_s = (struct us_socket_t *) us_poll_resize(&s->p, s->context->loop, sizeof(struct us_socket_t) + ext_size);
+    if (dispatched) {
+        context->loop->data.writable_socket = new_s;
+    }
     new_s->timeout = 255;
     new_s->long_timeout = 255;
 

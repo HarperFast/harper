@@ -22,6 +22,8 @@ struct us_internal_loop_data_t {
     struct us_timer_t *sweep_timer;
     struct us_internal_async *wakeup_async;
     int last_write_failed;
+    /* The socket whose writable event is being dispatched: only its own short write sets last_write_failed */
+    struct us_socket_t *writable_socket;
     struct us_socket_context_t *head;
     struct us_socket_context_t *iterator;
     char *recv_buf;

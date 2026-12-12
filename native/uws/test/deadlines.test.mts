@@ -338,3 +338,52 @@ describe('the timer sweep', () => {
 		}
 	});
 });
+
+describe('a writable dispatch', () => {
+	it('stops polling an emptied WebSocket whose drain handler writes to another', async () => {
+		const app = uws.App();
+		const sockets: Record<string, uws.WebSocket<{ name: string }>> = {};
+		let emptyDrains = 0;
+		app.ws<{ name: string }>('/ws/:name', {
+			maxBackpressure: 64 * MiB,
+			upgrade(res, req, context) {
+				res.upgrade({ name: req.getParameter(0)! }, req.getHeader('sec-websocket-key'), '', '', context);
+			},
+			open(ws) {
+				sockets[ws.getUserData().name] = ws;
+			},
+			drain(ws) {
+				if (ws.getUserData().name !== 'a' || ws.getBufferedAmount() !== 0) {
+					return;
+				}
+				// A's own output is gone. A large frame to B, whose client does not read, falls short, which
+				// must not keep A polling for writable and calling this again.
+				if (++emptyDrains === 1) {
+					sockets.b!.send(big, true);
+				}
+			},
+		});
+		const { port, socket: listening } = await listen(app);
+		const upgrade = (name: string) =>
+			`GET /ws/${name} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+			'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n';
+		const a = client(port, upgrade('a'), { reading: false });
+		const b = client(port, upgrade('b'), { reading: false });
+		try {
+			await waitFor(() => sockets.a !== undefined && sockets.b !== undefined);
+			sockets.a!.send(big, true);
+			a.socket.resume();
+			await waitFor(
+				() => a.bytes > big.length,
+				10000,
+				() => `${a.bytes} bytes`
+			);
+			await delay(300);
+			assert.strictEqual(emptyDrains, 1);
+		} finally {
+			a.socket.destroy();
+			b.socket.destroy();
+			uws.us_listen_socket_close(listening);
+		}
+	});
+});
