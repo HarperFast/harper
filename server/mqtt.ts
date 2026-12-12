@@ -1020,7 +1020,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			const rawSocket = socket._socket ?? socket;
 			if (rawSocket.writableNeedDrain) {
 				recordBackpressure(true);
-				// a connection that closed while this waited releases it with 'drain' too
+				// the uWS shim also emits 'drain' when its connection closes, so the wait reports the loss
 				return new Promise((resolve) => rawSocket.once('drain', () => resolve(!rawSocket.closed)));
 			}
 			return !rawSocket.closed;
