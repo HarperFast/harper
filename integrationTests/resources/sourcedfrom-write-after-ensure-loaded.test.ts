@@ -1,7 +1,3 @@
-/**
- * End-to-end tests for RocksDB and LMDB `getFromSource` fill capping and cross-database
- * transaction timestamp isolation.
- */
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual } from 'node:assert';
 import { resolve } from 'node:path';
@@ -9,7 +5,7 @@ import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
-// @ts-expect-error utils/client.mjs has no type declarations; runtime resolves fine
+// @ts-expect-error utils/client.mjs has no type declarations
 import { createApiClient } from '../apiTests/utils/client.mjs';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'sourcedfrom-write-after-ensure-loaded');
@@ -127,6 +123,7 @@ for (const engine of ENGINES) {
 							itemGates.delete(id);
 							gate.markArrived();
 							await gate.releasePromise;
+							if (res.destroyed) return;
 						}
 						const record = originRecords.get(id);
 						if (!record) {
@@ -144,6 +141,7 @@ for (const engine of ENGINES) {
 							checkpoints.delete(name);
 							gate.markArrived();
 							await gate.releasePromise;
+							if (res.destroyed) return;
 						}
 						res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
 						return;
