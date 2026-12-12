@@ -978,9 +978,9 @@ function readBody(request) {
 		let body = 0;
 		for (;;) {
 			const lineEnd = raw.indexOf('\r\n', offset);
-			if (lineEnd < 0) return -1;
-			const size = Number.parseInt(raw.slice(offset, lineEnd), 16);
-			if (Number.isNaN(size)) return -1;
+			const sizeLine = raw.slice(offset, lineEnd);
+			if (lineEnd < 0 || !/^[0-9a-f]+$/i.test(sizeLine)) return -1;
+			const size = Number.parseInt(sizeLine, 16);
 			if (size === 0) return raw.slice(lineEnd) === '\r\n\r\n' ? body : -1;
 			const end = lineEnd + 2 + size;
 			if (raw.slice(end, end + 2) !== '\r\n') return -1;
@@ -1304,17 +1304,18 @@ function readBody(request) {
 
 		it('sees the client leave an idle stream that answered an upload that ended while paused', async function () {
 			const closed = whenSourceCloses('/stream-leave', 5000);
-			let opened;
-			const streamOpened = new Promise((resolve) => (opened = resolve));
 			const socket = net.connect({ host: '127.0.0.1', port }, () => socket.write(put('/stream-leave') + ended));
-			let received = '';
-			socket.on('data', (data) => {
-				received += data.toString('latin1');
-				// the SSE comment that opens the stream
-				if (received.includes(':\n\n')) opened();
-			});
 			socket.on('error', () => {});
-			await streamOpened;
+			await new Promise((resolve, reject) => {
+				let received = '';
+				socket.on('data', (data) => {
+					received += data.toString('latin1');
+					// the SSE comment that opens the stream
+					if (received.includes(':\n\n')) resolve();
+				});
+				socket.on('close', () => reject(new Error('the stream closed before it opened')));
+				setTimeout(() => reject(new Error('the stream did not open within 5 s')), 5000).unref();
+			});
 			socket.end();
 			const wasClosed = await closed;
 			socket.destroy();
