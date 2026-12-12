@@ -1556,8 +1556,7 @@ export function transformForSelect(select, resource) {
 						resource._copyUnlistedAttributes(wildcardSource || object, selectedData);
 					else if (wildcardSource) {
 						// the copy walks a record's relationship getters, which read past a related table's row scope
-						if (wildcardOmissions === null)
-							wildcardOmissions = resource?._wildcardOmissions?.(context ?? contextStorage.getStore());
+						if (wildcardOmissions === null) wildcardOmissions = resource?._wildcardOmissions?.(context);
 						for (const key in wildcardSource) {
 							if (wildcardOmissions?.has(key)) continue;
 							const value = wildcardSource[key];

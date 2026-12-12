@@ -340,8 +340,7 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 			else if (comparator !== 'in') return false;
 		}
 		if (comparator === 'in') {
-			if (!Array.isArray(value)) value = [value];
-			const values = value as unknown[];
+			const values = Array.isArray(value) ? [...new Set(value)] : [value];
 			if (values.length === 0) return node.negated;
 			if (!node.negated) {
 				// equalities each use the attribute's index, where the planner reads every row for an `in`

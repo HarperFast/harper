@@ -715,7 +715,6 @@ function updateSession(this: SessionState, updatedSession) {
 	return getSessionTable().put(updatedSession, { expiresAt });
 }
 
-/** Starts (or replaces) this request's session as one holding an identity-provider principal. */
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
 	const previous = { principal: this.storedIdentityPrincipal, sessionId: this.sessionId };
 	const queuedHeaders = this.responseHeaders?.length;
@@ -731,10 +730,11 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 		if (queuedHeaders !== undefined) this.responseHeaders.length = queuedHeaders;
 		throw error;
 	}
-	// a later update in this request spreads request.session, so it must hold what was stored, and no user the
-	// session it replaced was logged in as
-	Object.assign(this.request.session, { id: this.sessionId, identityPrincipal: this.storedIdentityPrincipal });
-	delete this.request.session.user;
+	// a later update in this request spreads request.session, so it must hold what was stored, and nothing from the
+	// session it replaced: neither the user it was logged in as nor a value set before authentication
+	const session = this.request.session;
+	for (const key of Object.keys(session)) if (typeof session[key] !== 'function') delete session[key];
+	Object.assign(session, { id: this.sessionId, identityPrincipal: this.storedIdentityPrincipal });
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {

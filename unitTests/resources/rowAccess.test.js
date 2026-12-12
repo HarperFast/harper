@@ -716,7 +716,7 @@ describe('@rowAccess (#5166)', () => {
 			);
 			assert.deepStrictEqual(calls, []);
 			// and a stub whose source row is now the principal's takes the write the source took
-			for (const id of ['s14', 's15', 's16']) {
+			for (const id of ['s14', 's15', 's16', 's17', 's18']) {
 				upstream[id] = { id, ownerId: 'alice', notes: 'alice' };
 				await Upstream.get(id);
 				await waitFor(() => Upstream.primaryStore.getEntry(id)?.value, { message: `${id} was never cached` });
@@ -726,11 +726,20 @@ describe('@rowAccess (#5166)', () => {
 			await Upstream.put('s14', { ownerId: 'bob', notes: 'bob edit' }, { user: bob });
 			await Upstream.delete('s15', { user: bob });
 			await Upstream.publish('s16', { ownerId: 'bob' }, { user: bob });
+			// a message or patch without the owner is checked as the source's row takes it
+			await Upstream.publish('s17', { notes: 'to bob' }, { user: bob });
+			await Upstream.patch('s18', { notes: 'patched' }, { user: bob });
+			upstream.s19 = { id: 's19', ownerId: 'bob', notes: 'never cached' };
+			await Upstream.publish('s19', { notes: 'to bob' }, { user: bob });
 			assert.deepStrictEqual(calls, [
 				['put', 's14'],
 				['delete', 's15'],
 				['publish', 's16'],
+				['publish', 's17'],
+				['put', 's18'],
+				['publish', 's19'],
 			]);
+			assert.deepStrictEqual({ ...sent.s18 }, { id: 's18', ownerId: 'bob', notes: 'patched' });
 			assert.strictEqual((await Upstream.get('s14'))?.notes, 'bob edit');
 		});
 

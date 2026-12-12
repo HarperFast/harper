@@ -642,6 +642,7 @@ describe('identity providers (#5166)', function () {
 				let sessionId;
 				await authentication(request({}), async (authenticated) => {
 					authenticated.session.user = 'admin';
+					authenticated.session.csrfToken = 'set before authentication';
 					await authenticated.login(undefined, '', sign());
 					await authenticated.session.update({ ...authenticated.session });
 					sessionId = authenticated.session.id;
@@ -650,6 +651,7 @@ describe('identity providers (#5166)', function () {
 				const stored = await databases.system.hdb_session.get(sessionId);
 				assert.strictEqual(stored.identityPrincipal.provider, 'acme');
 				assert.strictEqual(stored.user, undefined);
+				assert.strictEqual(stored.csrfToken, undefined);
 				await databases.system.hdb_session.delete(sessionId);
 			});
 

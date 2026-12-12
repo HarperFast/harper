@@ -1325,7 +1325,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							}
 							mqttSettings.sessions.add(session);
 							addClientSession(session);
-							if (disconnected || closing || admission === REFUSED || providerChanged()) {
+							const stale = principalStale();
+							if (disconnected || closing || admission === REFUSED || stale) {
 								// the client left, is being closed, or was refused while this CONNECT waited, and nothing else will end its
 								// session; packets waiting on it must see none
 								const ended = session;
@@ -1334,6 +1335,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								ended.disconnect(false);
 								mqttSettings.sessions.delete(ended);
 								releaseClientSession(ended);
+								if (stale) refuseWithConnack(CONNACK_REFUSALS.notAuthorized);
 								return;
 							}
 							admission = SESSION_READY;
