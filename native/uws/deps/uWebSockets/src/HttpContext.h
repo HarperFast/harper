@@ -186,7 +186,6 @@ private:
                 /* Mark pending request and emit it */
                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
 
-                /* Mark this response as connectionClose if ancient or if a Connection field lists close */
                 bool asksToClose = httpRequest->isAncient();
                 if (!asksToClose && httpRequest->getHeader("connection").data()) {
                     for (auto [key, value] : *httpRequest) {
@@ -470,6 +469,14 @@ private:
 
         /* Handle FIN, HTTP does not support half-closed sockets, so simply close */
         us_socket_context_on_end(SSL, getSocketContext(), [](us_socket_t *s) {
+
+            /* A finished response still leaving goes out first: closing now would drop what the peer is
+             * still reading. Once it has left, the connection closes as after Connection: close */
+            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length()) {
+                httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;
+                return s;
+            }
 
             /* We do not care for half closed sockets */
             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;

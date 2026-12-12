@@ -5,10 +5,12 @@ waited for. A response header of Connection: close also left the connection open
 second Connection field. Once a response ends on a connection that closes, the socket now stops parsing,
 sends what it queued, and then half-closes: it reads on and drops what arrives until the peer closes or
 the receive deadline passes, since closing with input unread would reset the connection and could cost
-the peer the end of the reply. A Connection: close written as a response header marks the connection, so
-end() writes no second field, and end() or tryEnd() asked to close the connection after the body has
-started no longer writes a Connection field into the body. A status line given to the binding's raw
-writeStatus is not scanned; the caller passes closeConnection instead.
+the peer the end of the reply. A client that half-closes after its request still gets the rest of a
+finished response that is still queued: the connection then closes once it has left, as after
+Connection: close. A Connection: close written as a response header marks the connection, so end()
+writes no second field, and end() or tryEnd() asked to close the connection after the body has started
+no longer writes a Connection field into the body. A status line given to the binding's raw writeStatus
+is not scanned; the caller passes closeConnection instead.
 
 --- a/src/HttpContext.h
 +++ b/src/HttpContext.h
@@ -37,13 +39,12 @@ writeStatus is not scanned; the caller passes closeConnection instead.
                  httpResponseData->offset = 0;
  
                  /* Are we not ready for another request yet? Terminate the connection.
-@@ -170,8 +181,17 @@ private:
+@@ -170,8 +181,16 @@ private:
                  /* Mark pending request and emit it */
                  httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
  
 -                /* Mark this response as connectionClose if ancient or connection: close */
 -                if (httpRequest->isAncient() || httpRequest->getHeader("connection").length() == 5) {
-+                /* Mark this response as connectionClose if ancient or if a Connection field lists close */
 +                bool asksToClose = httpRequest->isAncient();
 +                if (!asksToClose && httpRequest->getHeader("connection").data()) {
 +                    for (auto [key, value] : *httpRequest) {
@@ -57,7 +58,7 @@ writeStatus is not scanned; the caller passes closeConnection instead.
                      httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
                  }
  
-@@ -230,6 +250,12 @@ private:
+@@ -230,6 +249,12 @@ private:
  
              }, [httpContextData, httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
                  HttpResponse<SSL> *httpResponse = (HttpResponse<SSL> *) user;
@@ -70,7 +71,7 @@ writeStatus is not scanned; the caller passes closeConnection instead.
                  if (maxRemainingBodyLength == 0) {
                      /* The body is complete: the deadline that ran for it starts again for the next
                       * request once the response has left */
-@@ -275,12 +301,24 @@ private:
+@@ -275,12 +300,24 @@ private:
                          httpResponseData->inStream = nullptr;
                      }
                  }
@@ -95,7 +96,7 @@ writeStatus is not scanned; the caller passes closeConnection instead.
              /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
              if (returnedSocket == FULLPTR) {
                  /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not. */
-@@ -303,10 +341,7 @@ private:
+@@ -303,10 +340,7 @@ private:
                  if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                      if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                          if (((AsyncSocket<SSL> *) s)->getBufferedAmount() == 0) {
@@ -107,7 +108,7 @@ writeStatus is not scanned; the caller passes closeConnection instead.
                          }
                      }
                  }
-@@ -417,10 +452,8 @@ private:
+@@ -417,10 +451,8 @@ private:
              /* Should we close this connection after a response - and is this response really done? */
              if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                  if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
@@ -120,6 +121,21 @@ writeStatus is not scanned; the caller passes closeConnection instead.
                  }
              }
  
+@@ -433,6 +465,14 @@ private:
+         /* Handle FIN, HTTP does not support half-closed sockets, so simply close */
+         us_socket_context_on_end(SSL, getSocketContext(), [](us_socket_t *s) {
+ 
++            /* A finished response still leaving goes out first: closing now would drop what the peer is
++             * still reading. Once it has left, the connection closes as after Connection: close */
++            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
++            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length()) {
++                httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;
++                return s;
++            }
++
+             /* We do not care for half closed sockets */
+             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
+             return asyncSocket->close();
 --- a/src/HttpParser.h
 +++ b/src/HttpParser.h
 @@ -41,6 +41,8 @@ namespace uWS {

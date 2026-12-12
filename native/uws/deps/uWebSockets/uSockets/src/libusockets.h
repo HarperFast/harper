@@ -300,6 +300,10 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading);
 /* Stop polling for writable, which a short write started */
 void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s);
 
+/* Fire the socket's timer at the earliest sweep that can still visit it: the one in progress if it is
+ * sweeping the socket's context, else the next */
+void us_socket_timeout_due(int ssl, struct us_socket_t *s);
+
 /* As us_socket_write, also setting *failed_for_good when the send failed in a way that a later send
  * would too (the peer reset the connection, say), rather than only for lack of room */
 int us_socket_write_checked(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more, int *failed_for_good);

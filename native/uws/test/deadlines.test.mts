@@ -1,6 +1,9 @@
 import { listen, tryEndBackedUp, uws, waitFor } from './helpers.mts';
 import assert from 'node:assert';
+import { rmSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
 const MiB = 1024 * 1024;
@@ -191,11 +194,6 @@ describe('deadlines', () => {
 		res.onAborted(() => aborted.add('idle'));
 		res.write(Buffer.alloc(4 * MiB, 'a'));
 	});
-	app.get('/unread-stream', (res) => {
-		res.onAborted(() => aborted.add('unread'));
-		res.onWritable(() => true);
-		res.write(big);
-	});
 	app.post('/stalled-body', (res) => {
 		res.onAborted(() => aborted.add('stalled'));
 	});
@@ -222,7 +220,6 @@ describe('deadlines', () => {
 		({ port, socket: listenSocket } = await listen(app));
 		const body = (path: string) => `POST ${path} HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabcdefghij`;
 		clients.idle = client(port, get('/idle-stream'));
-		clients.unread = client(port, get('/unread-stream'), { reading: false });
 		clients.stalled = client(port, body('/stalled-body'));
 		clients.paused = client(port, body('/paused-body'));
 		clients.resumed = client(port, body('/resumed-body'));
@@ -251,11 +248,6 @@ describe('deadlines', () => {
 		assert.ok(!aborted.has('idle') && !clients.idle.closed);
 	});
 
-	it('closes a connection whose client stopped reading queued output', async () => {
-		// a client's kernel can still take a little of what is queued seconds later, which moves the deadline
-		await waitFor(() => aborted.has('unread'), 16000);
-	});
-
 	it('closes a connection whose client stalls mid-body, though nothing reads the body', () => {
 		assert.ok(aborted.has('stalled'));
 	});
@@ -274,5 +266,75 @@ describe('deadlines', () => {
 
 	it('keeps open a complete response a slow client is still reading', () => {
 		assert.ok(clients.slow.bytes > large.length, `${clients.slow.bytes} bytes`);
+	});
+});
+
+// Node's client connects to a named pipe on Windows, while uSockets listens on AF_UNIX.
+describe('a client that stops reading', { skip: process.platform === 'win32' }, () => {
+	it('is closed 8 to 12 seconds after its kernel stopped taking the reply', async () => {
+		// A Unix socket's buffers do not grow as TCP's do, so the kernel stops taking the reply at once and
+		// for good.
+		const path = join(tmpdir(), `uws-unread-${process.pid}.sock`);
+		rmSync(path, { force: true });
+		let startedAt = 0;
+		let abortedAt = 0;
+		const unixApp = uws.App().get('/unread', (res) => {
+			res.onAborted(() => (abortedAt = Date.now()));
+			res.onWritable(() => true);
+			startedAt = Date.now();
+			res.write(big);
+		});
+		const listening = await new Promise<uws.ListenSocket | false>((resolve) => unixApp.listen_unix(resolve, path));
+		assert(listening);
+		const reader = connect(path, () => reader.write(get('/unread')));
+		reader.pause();
+		reader.on('error', () => {});
+		try {
+			await waitFor(() => abortedAt !== 0, 16000);
+			const elapsed = abortedAt - startedAt;
+			assert.ok(elapsed >= 7500 && elapsed <= 13000, `closed ${elapsed} ms after the reply stopped leaving`);
+		} finally {
+			reader.destroy();
+			unixApp.close();
+			rmSync(path, { force: true });
+		}
+	});
+});
+
+describe('the timer sweep', () => {
+	it('fires a deadline due now when an earlier timeout in the same sweep writes to its socket', async () => {
+		const app = uws.App();
+		const responses: Record<string, uws.HttpResponse> = {};
+		const abortedAt: Record<string, number> = {};
+		app.post('/stall/:name', (res, req) => {
+			const name = req.getParameter(0)!;
+			responses[name] = res;
+			res.onAborted(() => {
+				abortedAt[name] = Date.now();
+				// The sweep visits the newer connection first. Its timeout writes more to the older one than
+				// that client takes, which re-arms the timer of a connection whose receive deadline falls due
+				// in the same tick: that deadline must not move on.
+				if (name === 'newer' && !abortedAt.older) {
+					responses.older!.write(big);
+				}
+			});
+		});
+		const { port, socket: listening } = await listen(app);
+		const body = (name: string) => `POST /stall/${name} HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabcdefghij`;
+		const older = client(port, body('older'), { reading: false });
+		await waitFor(() => responses.older !== undefined);
+		const newer = client(port, body('newer'));
+		await waitFor(() => responses.newer !== undefined);
+		try {
+			await waitFor(() => abortedAt.older !== undefined && abortedAt.newer !== undefined, 16000);
+			assert.ok(
+				abortedAt.older! - abortedAt.newer! < 1500,
+				`the older connection closed ${abortedAt.older! - abortedAt.newer!} ms after the newer`
+			);
+		} finally {
+			older.socket.destroy();
+			newer.socket.destroy();
+			uws.us_listen_socket_close(listening);
+		}
 	});
 });

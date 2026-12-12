@@ -10,7 +10,9 @@ if (isMainThread) {
 	const messages: unknown[] = [];
 	worker.on('message', (message) => messages.push(message));
 	const next = async (count: number) => {
+		const until = Date.now() + 10_000;
 		while (messages.length < count) {
+			if (Date.now() > until) throw new Error(`the worker sent ${messages.length} of ${count} messages`);
 			await new Promise((resolve) => setTimeout(resolve, 5));
 		}
 		return messages[count - 1];
@@ -18,7 +20,7 @@ if (isMainThread) {
 	const port = (await next(1)) as number;
 	if (mode === 'exit-in-message' || mode === 'exit-in-body') {
 		// One write, so the second payload usually shares the read the worker exits in.
-		const exited = new Promise((resolve) => worker.once('exit', resolve));
+		const exited = once(worker, 'exit', { signal: AbortSignal.timeout(10_000) });
 		const socket = connect(port, '127.0.0.1');
 		socket.on('error', () => {});
 		if (mode === 'exit-in-body') {
@@ -54,10 +56,11 @@ if (isMainThread) {
 		await new Promise((resolve, reject) => {
 			ws.onopen = resolve;
 			ws.onerror = reject;
+			setTimeout(() => reject(new Error('the WebSocket did not open')), 10_000).unref();
 		});
 		await next(2);
 	}
-	const exited = new Promise((resolve) => worker.once('exit', resolve));
+	const exited = once(worker, 'exit', { signal: AbortSignal.timeout(10_000) });
 	if (mode === 'exit') {
 		worker.postMessage('exit');
 	} else {

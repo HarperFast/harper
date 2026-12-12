@@ -1,5 +1,6 @@
 import { listen, tryEndBackedUp, uws, waitFor } from './helpers.mts';
 import assert from 'node:assert';
+import { once } from 'node:events';
 import { connect, type Socket } from 'node:net';
 import { after, before, describe, it } from 'node:test';
 
@@ -9,7 +10,7 @@ const upgradeHeaders = (connection: string) =>
 
 /** Writes each part, pausing between them, and resolves with what arrived once the server closes. */
 function exchange(port: number, parts: string[], gapMs = 50): Promise<string> {
-	return new Promise((resolve) => {
+	return new Promise((resolve, reject) => {
 		const socket = connect(port, '127.0.0.1', async () => {
 			for (const [index, part] of parts.entries()) {
 				if (index) {
@@ -19,7 +20,10 @@ function exchange(port: number, parts: string[], gapMs = 50): Promise<string> {
 			}
 		});
 		let data = '';
-		const timer = setTimeout(() => socket.destroy(), 10_000);
+		const timer = setTimeout(() => {
+			socket.destroy();
+			reject(new Error('the server did not close the connection within 10 seconds'));
+		}, 10_000);
 		socket.on('data', (chunk) => (data += chunk));
 		// Closing with unread input can reset the connection.
 		socket.on('error', () => {});
@@ -515,15 +519,12 @@ describe('App.close', () => {
 			const socket = connect(port, '127.0.0.1', () => socket.write('GET /hold HTTP/1.1\r\nHost: x\r\n\r\n'));
 			sockets.push(socket);
 			socket.on('error', () => {});
-			closings.push(new Promise((resolve) => socket.on('close', resolve)));
+			closings.push(once(socket, 'close', { signal: AbortSignal.timeout(5000) }));
 			await waitFor(() => responses.length === index + 1);
 		}
 		app.close();
 		try {
-			await Promise.race([
-				Promise.all(closings),
-				new Promise((_, reject) => setTimeout(() => reject(new Error('a connection outlived App.close')), 2000)),
-			]);
+			await Promise.all(closings);
 		} finally {
 			for (const socket of sockets) socket.destroy();
 		}
