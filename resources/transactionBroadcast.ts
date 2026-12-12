@@ -555,6 +555,32 @@ function failAllWholeTransactions(subscriptions: any, refusal: () => Error, tabl
 }
 
 const unreadableLog = () => new ResumeHistoryUnavailableError(UNREADABLE_LOG);
+const interruptedHandoff = () =>
+	new ServerError('Another transaction arrived inside the one the replay ended in; resubscribe to retry', 503);
+
+/**
+ * An owed `replayed` follows the rest of the split transaction, which the range returns next: an entry of
+ * another transaction it would be sent before that rest would come between the two parts, so it ends.
+ */
+function failInterruptedHandoffs(
+	subscriptions: any,
+	owed: Map<Subscription, { key: number; logName: string }>,
+	key: number,
+	logName: string | undefined,
+	tableId: number | undefined
+): void {
+	for (const [subscription, owing] of owed) {
+		if (owing.key === key && (logName === undefined || owing.logName === logName)) continue;
+		if (
+			subscription.subscriptions?.tables?.tableId !== tableId ||
+			(!subscription.ungated && subscription.startTime >= key)
+		)
+			continue;
+		owed.delete(subscription);
+		failWholeTransactions(subscription, interruptedHandoff());
+	}
+	if (owed.size === 0 && subscriptions.owedReplays === owed) subscriptions.owedReplays = undefined;
+}
 const incompleteTransaction = () => new ResumeHistoryUnavailableError(INCOMPLETE_TRANSACTION);
 
 /**
@@ -594,6 +620,8 @@ function leaveTransaction(subscriptions: any, key: number, endTxn: boolean, rang
 			if (opted === undefined) continue;
 			for (const subscription of opted) {
 				if (subscription.txnInProgress !== key || !subscription.subscriptions) continue;
+				// still owed the rest of another log's transaction at this key
+				if (owed !== undefined && owed.has(subscription)) continue;
 				// a later commit at this key, from another log, begins a transaction of its own
 				subscription.txnInProgress = ENDED_TRANSACTION;
 				try {
@@ -681,7 +709,12 @@ class Subscription extends IterableEventQueue {
 					if (byTable.size === 0) {
 						envSubscriptions.wholeTransactionSubscriptions = undefined;
 						const rangeOptions = envSubscriptions.auditStore?.subscriptionLogRangeOptions;
-						if (rangeOptions !== undefined) rangeOptions.includeLogName = false;
+						if (rangeOptions !== undefined) {
+							rangeOptions.includeLogName = false;
+							// no longer set, so a later opt-in in this pass does not read an old log
+							const lastReturned = envSubscriptions.auditStore.subscriptionLogRange?.lastReturned;
+							if (lastReturned !== undefined) lastReturned.logName = undefined;
+						}
 					}
 				}
 				const owed = envSubscriptions.owedReplays;
@@ -1078,14 +1111,15 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				}
 				if (optedIn) {
 					const logName: string | undefined = auditLogIterable.lastReturned?.logName;
-					if (logName !== progressLogName) {
-						// another log's commit at this key: the one before it ends here, or ends every subscription
-						if (progressLogName !== undefined && logName !== undefined) {
-							leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
-							optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
-						}
-						progressLogName = logName;
+					// another commit at this key, after one that ended or from another log: the one before it ends here,
+					// or ends every subscription if it did not
+					if (progressLogName !== undefined && (logName === progressLogName ? progressEndTxn : logName !== undefined)) {
+						leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
+						optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
 					}
+					progressLogName = logName;
+					const owed = subscriptions.owedReplays;
+					if (owed !== undefined) failInterruptedHandoffs(subscriptions, owed, timestamp, logName, auditRecord.tableId);
 				}
 				if (optedIn) {
 					progressEndTxn = auditRecord.endTxn;

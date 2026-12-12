@@ -308,6 +308,7 @@ import {
 	entryMap,
 	storedFieldsOnly,
 	decodeStrictly,
+	decodeStrictlyCalling,
 	setNextEncoding,
 	clearNextEncoding,
 	METADATA,
@@ -929,6 +930,8 @@ const EVENT_HIGH_WATER_MARK = 100;
 const REPLAY_YIELD_INTERVAL = 100; // yield to the event loop every N records during subscription replay
 const UNREACHED_LOG_POLL_MS = 100;
 const UNREACHED_LOG_LIMIT_MS = 5000;
+// the most entries the fence reads that the broadcast has not: past it, through stays at the start
+const UNREAD_TAIL_LIMIT = 10_000;
 // Cap for the out-of-order write reconciliation audit-chain walk in commit(). A pathologically deep
 // audit history (e.g. a replication full-copy of a large-history database) would otherwise walk and
 // buffer the entire backward chain per record, synchronously, on every worker — pinning the JS heap
@@ -2428,14 +2431,20 @@ class ListenerFailure extends Error {
 }
 
 /** A record a whole transaction carries must decode: one that cannot otherwise reads as null, as if deleted. */
-// the builder and its arguments, not a closure: a closure in a hot caller context-allocates what it captures on every call
-function wholeTransactionEvent<Args extends any[], T extends { type?: string; value?: unknown } | undefined>(
-	build: (...args: Args) => T,
-	...args: Args
+// the builder and its arguments, not a closure, and as many as the builders take, so a call allocates neither
+function wholeTransactionEvent<T extends { type?: string; value?: unknown } | undefined>(
+	build: (...args: any[]) => T,
+	state: SubscriberState,
+	id: Id,
+	auditRecord: any,
+	txnLogKey: number,
+	beginTxn: boolean | undefined,
+	live?: boolean,
+	reader?: any
 ): T {
 	let event: T;
 	try {
-		event = decodeStrictly(() => build(...args));
+		event = decodeStrictlyCalling(build, state, id, auditRecord, txnLogKey, beginTxn, live, reader);
 	} catch (error) {
 		harperLogger.error?.('A subscription could not decode a transaction log entry:', error);
 		throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
@@ -2499,7 +2508,10 @@ function subscriptionEventFilter(
 			if (subscription.wholeTransactions) {
 				harperLogger.error?.('Error in real-time subscription filter:', error);
 				// what a filter throws, whatever its class, stays in the log
-				failWholeTransactions(subscription, error === asynchronous ? error : deliveryFailure());
+				failWholeTransactions(
+					subscription,
+					asynchronous !== undefined && error === asynchronous ? error : deliveryFailure()
+				);
 			} else failSubscription(subscription, error);
 			return false;
 		}
@@ -11481,7 +11493,17 @@ export function makeTable(options): TableResourceClass {
 								let through = subscription.replayedThrough ?? request.startTime;
 								// and below what the replay left to live delivery: a log it read only to the broadcast's
 								// position can hold a lower key than another log it read further
-								const leftToLive = liveRange?.lowestUnreturnedKey?.();
+								let leftToLive: number | undefined;
+								try {
+									leftToLive = liveRange?.lowestUnreturnedKey?.(UNREAD_TAIL_LIMIT);
+								} catch (error) {
+									logger.error?.(`Subscription replay on ${tableName} could not read the transaction log`, error);
+									return void refuseReplay(
+										subscription,
+										tableName,
+										new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL)
+									);
+								}
 								if (leftToLive !== undefined && leftToLive <= through) {
 									// not below the start: this stream holds nothing before it
 									subscription.replayedThrough = through =

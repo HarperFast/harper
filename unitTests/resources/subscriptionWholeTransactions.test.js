@@ -293,6 +293,9 @@ describe('wholeTransactions subscriptions', () => {
 				await applyFromOrigin(T, 'high', { name: 'high' }, tailId, Date.now() + 120_000);
 				const lowKey = Date.now();
 				await applyFromOrigin(T, 'low', { name: 'low' }, tailId, lowKey);
+				const range = registry.auditStore.subscriptionLogRange;
+				assert.strictEqual(range.lowestUnreturnedKey(1), -Infinity, 'a read past its limit bounds nothing');
+				assert.strictEqual(range.lowestUnreturnedKey(), lowKey);
 				const { events } = await subscribe(T, { startTime });
 				assert.deepEqual(shape(events), ['peer', 'replayed']);
 				const { through } = events.at(-1);
@@ -367,6 +370,156 @@ describe('wholeTransactions subscriptions', () => {
 				const at = shaped.indexOf(id);
 				assert.strictEqual(events[at].beginTxn, true, `${id} does not begin a transaction: ${shaped}`);
 				assert.strictEqual(shaped[at + 1], 'end_txn', `${id} is not a transaction of its own: ${shaped}`);
+			}
+		});
+
+		it('refuses with 410 rather than send replayed when it cannot read what the broadcast has not', async () => {
+			const T = freshTable();
+			// a pass that has read, so the range has a position in each log to read from
+			const first = await subscribe(T, { startTime: Date.now() });
+			await T.put('read', { name: 'read' });
+			await waitFor(() => first.events.some((event) => event.id === 'read'));
+			const restores = [];
+			for (const log of T.auditStore.logByName.values()) {
+				const query = log.query;
+				// only the read from a position, which is the read of what the broadcast has not returned
+				Object.defineProperty(log, 'query', {
+					configurable: true,
+					writable: true,
+					value(options) {
+						if (options?.startPosition === undefined) return query.call(this, options);
+						return {
+							*[Symbol.iterator]() {
+								throw new Error('injected read failure');
+							},
+						};
+					},
+				});
+				restores.push(() => delete log.query);
+			}
+			try {
+				const { subscription, events } = await subscribe(T, { startTime: Date.now() - 1 });
+				await waitFor(() => subscription.closed);
+				assert.deepEqual(shape(events), ['error:410']);
+			} finally {
+				for (const restore of restores) restore();
+			}
+		});
+
+		it('delimits complete commits that one log made at one key, in one pass', async () => {
+			const T = freshTable();
+			const peer = getIdOfRemoteNode('whole-transactions-one-log-one-key', T.auditStore);
+			const { subscription, events } = await subscribe(T, { startTime: Date.now() });
+			const registry = subscription.subscriptions.tables.envs;
+			const key = Date.now() + 60_000;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'first', { name: 'first' }, peer, key);
+				await applyFromOrigin(T, 'second', { name: 'second' }, peer, key);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+			await T.put('after', { name: 'after' });
+			await waitFor(() => subscription.closed || events.filter((event) => event.type === 'end_txn').length === 3);
+			const shaped = shape(events);
+			for (const id of ['first', 'second']) {
+				const at = shaped.indexOf(id);
+				assert.strictEqual(events[at].beginTxn, true, `${id} does not begin a transaction: ${shaped}`);
+				assert.strictEqual(shaped[at + 1], 'end_txn', `${id} is not a transaction of its own: ${shaped}`);
+			}
+		});
+
+		it('ends with 503 when another transaction it would be sent arrives before the rest of a split one', async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-interrupt-peer', T.auditStore);
+			const startTime = Date.now() - 1;
+			const late = stageHeldTransaction(async (context) => {
+				for (let i = 0; i < 8; i++) await T.put(i, { name: 'late' }, context);
+			});
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			let restore;
+			try {
+				await late.isStaged;
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				late.release();
+				await late.committed;
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const { subscription, events } = await subscribe(T, { startTime });
+				assert.deepEqual(shape(events), [0, 1, 2, 3, 'peer']);
+				// the range merges by key and refreshes a log's next entry only once it returns it, so no write can sort
+				// another transaction between the two parts: one is injected
+				const between = startTime + 0.5;
+				restore = injectEntry(registry.auditStore.subscriptionLogRange, {
+					tableId: T.tableId,
+					type: 'put',
+					recordId: 'between',
+					version: between,
+					txnLogKey: between,
+					endTxn: true,
+					logName: 'another',
+				});
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('later', { name: 'later' });
+				await waitFor(() => subscription.closed);
+				assert.deepEqual(shape(events), [0, 1, 2, 3, 'peer', 'error:503']);
+			} finally {
+				restore?.();
+				registry.passYielded = registry.notifyScheduled = false;
+				late.release();
+				await late.committed.catch(() => {});
+			}
+		});
+
+		it('refuses a transaction a log removed while the replay was inside it', async () => {
+			const T = freshTable();
+			const startTime = Date.now() - 1;
+			const late = stageHeldTransaction(async (context) => {
+				for (let i = 0; i < 8; i++) await T.put(i, { name: 'late' }, context);
+			});
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const live = registry.auditStore.subscriptionLogRange;
+			try {
+				await late.isStaged;
+				registry.passYielded = registry.notifyScheduled = true;
+				const broadcast = live[Symbol.iterator]();
+				while (!broadcast.next().done);
+				late.release();
+				await late.committed;
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const replay = T.auditStore.getRange({
+					start: startTime,
+					exclusiveStart: true,
+					until: live,
+					includeLogName: true,
+					excludeLogs: [],
+				});
+				const reading = replay[Symbol.iterator]();
+				let entry;
+				do entry = reading.next();
+				while (!entry.done && entry.value.logName === undefined);
+				const logName = entry.value.logName;
+				for (let read = 1; read < 4; read++) reading.next();
+				assert.deepEqual(
+					replay.openTransactions().map((open) => open.logName),
+					[logName]
+				);
+				replay.removeLog(logName);
+				assert.deepEqual(
+					replay.openTransactions().map((open) => open.logName),
+					[logName],
+					'the removed log transaction is still open'
+				);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+				late.release();
+				await late.committed.catch(() => {});
 			}
 		});
 
@@ -656,6 +809,8 @@ describe('wholeTransactions subscriptions', () => {
 				assert.strictEqual(T.auditStore.subscriptionLogRange.lastReturned.logName, 'local');
 				whole.subscription.end();
 				assert.strictEqual(options().includeLogName, false);
+				// so one that opts in later in the same pass reads no log from before
+				assert.strictEqual(T.auditStore.subscriptionLogRange.lastReturned.logName, undefined);
 			});
 
 			it('does not judge a new range by a transaction a paused pass left open in the range it replaced', async () => {
@@ -868,7 +1023,7 @@ describe('wholeTransactions subscriptions', () => {
 			});
 
 			it('ends with a generic error when its event filter throws, whatever it throws', async () => {
-				for (const thrown of [new Error('an internal detail'), new ClientError('an internal detail', 418)]) {
+				for (const thrown of [new Error('an internal detail'), new ClientError('an internal detail', 418), undefined]) {
 					const T = freshTable();
 					const { subscription, events } = await subscribe(T, {
 						startTime: Date.now(),

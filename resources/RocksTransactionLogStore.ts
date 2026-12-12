@@ -79,9 +79,9 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	nextKeyOf?(logName: string): number | undefined;
 	/**
 	 * On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, as of now,
-	 * or `-Infinity` when a log's unread entries cannot be read.
+	 * or `-Infinity` once it has read `limit` of them. Throws when a log's unread entries cannot be read.
 	 */
-	lowestUnreturnedKey?(): number | undefined;
+	lowestUnreturnedKey?(limit?: number): number | undefined;
 	/** On a range over every log with `includeLogName: 'range'`: the log of the entry it returned last. */
 	lastReturned?: { logName: string | undefined };
 };
@@ -520,6 +520,15 @@ export class RocksTransactionLogStore extends EventEmitter {
 			let logs: TransactionLog[] = [];
 			// parallel to logs: a log's name is a native accessor, too slow to read for every entry
 			const logNames: string[] = [];
+			// what a log removed inside a transaction left open: its rest is no longer read
+			const removedOpen: OpenTransaction[] = [];
+			const removeAt = (i: number) => {
+				if (iterators[i].lastEndTxn === false)
+					removedOpen.push({ logName: logNames[i], key: iterators[i].lastVersion });
+				logs.splice(i, 1);
+				logNames.splice(i, 1);
+				iterators.splice(i, 1);
+			};
 			// holds the queue of next entries from each iterator
 			let nextEntries: any[];
 			let latestUpdates: number;
@@ -570,9 +579,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 						for (let i = 0; i < logs.length; i++) {
 							let log = logs[i];
 							if (!latestLogs.includes(log)) {
-								logs.splice(i, 1);
-								logNames.splice(i, 1);
-								iterators.splice(i, 1);
+								removeAt(i);
 								nextEntries?.splice(i, 1);
 								observedExactStarts.delete(log.name);
 								expectedExactStarts.splice(i--, 1);
@@ -704,9 +711,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 
 					const index = logs.findIndex((l) => l === log);
 					if (index >= 0) {
-						logs.splice(index, 1);
-						logNames.splice(index, 1);
-						iterators.splice(index, 1);
+						removeAt(index);
 						expectedExactStarts.splice(index, 1);
 						nextEntries.splice(index, 1);
 						observedExactStarts.delete(logName);
@@ -726,7 +731,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					return floor;
 				},
 				openTransactions() {
-					const open: OpenTransaction[] = [];
+					const open: OpenTransaction[] = [...removedOpen];
 					for (let i = 0; i < iterators.length; i++) {
 						if (iterators[i].lastEndTxn === false) open.push({ logName: logNames[i], key: iterators[i].lastVersion });
 					}
@@ -744,18 +749,19 @@ export class RocksTransactionLogStore extends EventEmitter {
 					const result = safePeek(iterators[i], logs[i]);
 					return result.done ? undefined : result.value.timestamp;
 				},
-				lowestUnreturnedKey: () => {
+				lowestUnreturnedKey: (limit = Infinity) => {
 					syncLogs();
 					let lowest: number | undefined;
+					let read = 0;
 					for (let i = 0; i < iterators.length; i++) {
 						if (failedIterators.has(iterators[i])) continue;
 						// every unread entry, not the first: a log is in append order, so a lower key can follow it
 						const unread = logs[i].query({ startPosition: (iterators[i].source as any).position } as any);
 						try {
-							for (const entry of unread) if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
-						} catch (error) {
-							harperLogger.warn('Could not read the unread entries of a transaction log', error, { log: logNames[i] });
-							return -Infinity;
+							for (const entry of unread) {
+								if (++read > limit) return -Infinity;
+								if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
+							}
 						} finally {
 							(unread as any).close?.();
 						}
