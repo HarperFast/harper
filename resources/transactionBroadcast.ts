@@ -103,6 +103,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 				databaseSubscriptions.wholeTransactionsFailed = false;
 				// a pass paused inside a transaction of the old range continues on this one, which does not read the rest of it
 				databaseSubscriptions.pendingProgressKey = undefined;
+				databaseSubscriptions.progressStartsAfter = undefined;
 				databaseSubscriptions.pendingProgressEndTxn = undefined;
 				databaseSubscriptions.pendingProgressLogName = undefined;
 				const touched = databaseSubscriptions.touchedTables;
@@ -279,7 +280,10 @@ function rangeFailures(range: any): number {
 }
 
 function startProgressTracking(databaseSubscriptions: any, auditStore: any) {
-	databaseSubscriptions.pendingProgressKey = undefined;
+	// framing still needs the key a paused pass is inside; progress, starting now, did not see all of it
+	if (databaseSubscriptions.wholeTransactionSubscriptions === undefined)
+		databaseSubscriptions.pendingProgressKey = undefined;
+	else databaseSubscriptions.progressStartsAfter = databaseSubscriptions.pendingProgressKey;
 	// a key left by an earlier stretch of tracking does not cover what was dispatched untracked since
 	databaseSubscriptions.dispatchedThrough = undefined;
 	databaseSubscriptions.certifiedThrough = undefined;
@@ -1104,7 +1108,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				if (timestamp !== progressKey) {
 					// a transaction's records share its key and are appended together, so a new key completes the last one
 					if (progressKey !== undefined) {
-						if (trackProgress) trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
+						if (trackProgress && progressKey !== subscriptions.progressStartsAfter)
+							trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
 						if (optedIn) {
 							leaveTransaction(subscriptions, progressKey, progressEndTxn, auditLogIterable, progressLogName);
 							optedIn = subscriptions.wholeTransactionSubscriptions !== undefined;
@@ -1281,12 +1286,18 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			}
 		}
 		subscriptions.pendingTxnSubscribers = null;
-		if (trackProgress && progressKey !== undefined && !iteratorFailed) {
+		if (
+			trackProgress &&
+			progressKey !== undefined &&
+			progressKey !== subscriptions.progressStartsAfter &&
+			!iteratorFailed
+		) {
 			trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
 		}
 		if (trackProgress && !iteratorFailed && rangeFailures(auditLogIterable) === 0)
 			certifyProgress(subscriptions, progressKey !== undefined);
 		subscriptions.passCeiling = undefined;
+		subscriptions.progressStartsAfter = undefined;
 		subscriptions.pendingProgressKey = undefined;
 		subscriptions.pendingProgressEndTxn = undefined;
 		subscriptions.pendingProgressLogName = undefined;
