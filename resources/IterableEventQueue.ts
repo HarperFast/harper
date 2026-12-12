@@ -76,7 +76,6 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 			if (!this.closed) this.endIteration(true);
 		}
 	}
-	/** Ends a waiting read, tells the 'close' listeners when `notify`, then the pulling consumer. */
 	protected endIteration(notify: boolean) {
 		this.closed = true;
 		if (this.resolveNext) {

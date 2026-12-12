@@ -1841,7 +1841,7 @@ const resolvedChainDescriptions: Record<string, Record<string, SerializedRoute[]
 	websocket: {},
 };
 
-// Keyed by string form, as chains are; each value is the port as first registered.
+// Keyed by string form, as chains are.
 const builtChainPorts: Record<string, Map<string, number | string>> = {
 	http: new Map(),
 	upgrade: new Map(),
@@ -2031,11 +2031,6 @@ function registerWebSocketProtocols(port: number | string, tokens: readonly stri
 	if (String(port) !== 'all') return;
 	for (const protocols of webSocketProtocolsByPort.values()) for (const token of tokens) protocols.add(token);
 }
-// a ws() registration on 'all' cannot be undone, and it serves every port a later registration opens
-export {
-	registerWebSocketProtocols as _registerWebSocketProtocolsForTest,
-	webSocketProtocols as _webSocketProtocolsForTest,
-};
 export function hasOpenWebSockets(): boolean {
 	for (const port in websocketServers) {
 		if (websocketServers[port].clients.size > 0) return true;
@@ -2126,7 +2121,9 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 			// native app.ws() rather than the Node ws.WebSocketServer + server 'upgrade' event. We wire a
 			// wsHandler into the shared uwsServeConfig; createUwsServer registers app.ws() when it listens.
 			installUwsWsHandler(uwsServeConfigs[port]);
-		} else if (!websocketServers[port]) {
+		} else if (String(port) !== 'all' && !websocketServers[port]) {
+			// not for 'all', which never binds: its default upgrade would take over the handshakes of the ports
+			// registered after it, and each port's own server already runs the 'all' handlers in its chain
 			const WebSocketServerForPort = isBun
 				? (bunWebSocketServer ??= loadNativePackage('ws', 'index.js').WebSocketServer)
 				: WebSocketServer;

@@ -70,7 +70,6 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 		}
 	});
 
-	/** Registers listeners on a fresh port and connects one client offering `offer`; the first listener handles it. */
 	async function connect(registrations, offer) {
 		const port = nextPort++;
 		const seen = [];
@@ -174,16 +173,6 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 		assert.deepStrictEqual(seen, ['two', 'two']);
 	});
 
-	it('holds the tokens registered on all in every port set, whichever was registered first', () => {
-		const earlier = nextPort++;
-		const later = nextPort++;
-		_registerWebSocketProtocolsForTest(earlier, ['earlier-only']);
-		_registerWebSocketProtocolsForTest('all', ['every-port']);
-		assert.deepStrictEqual([..._webSocketProtocolsForTest(earlier)], ['earlier-only', 'every-port']);
-		assert.deepStrictEqual([..._webSocketProtocolsForTest(String(later))], ['every-port']);
-		assert.ok(!_webSocketProtocolsForTest('all').has('earlier-only'));
-	});
-
 	it('reads an offer in linear time, however much whitespace it holds', () => {
 		const started = performance.now();
 		assert.strictEqual(offeredProtocols(`a${' '.repeat(40_000)}b`), undefined);
@@ -207,5 +196,44 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 
 		assert.strictEqual(client.protocol, 'first');
 		assert.deepStrictEqual(seen, [undefined]);
+	});
+
+	// last: a registration on all cannot be undone, so its handler and token stay in every later chain and set
+	it('answers and dispatches on its own port registered before or after a handler on all', async () => {
+		const earlier = nextPort++;
+		const later = nextPort++;
+		const seen = [];
+		server.ws((ws, request) => seen.push(`earlier ${request.webSocketProtocol}`), {
+			port: earlier,
+			subProtocol: 'earlier-only',
+		});
+		server.ws(
+			(ws, request, completion, next) => {
+				seen.push(`all ${request.webSocketProtocol}`);
+				return next(ws, request, completion);
+			},
+			{ port: 'all', subProtocol: 'every-port-test' }
+		);
+		server.ws((ws, request) => seen.push(`later ${request.webSocketProtocol}`), {
+			port: later,
+			subProtocol: 'later-only',
+		});
+		const handshake = async (port, offer) => {
+			const listenPort = await listenOnLoopback(SERVERS[port]);
+			const client = new WebSocket(`ws://127.0.0.1:${listenPort}/`, offer);
+			clients.push(client);
+			await withDeadline(
+				new Promise((resolve, reject) => {
+					client.once('open', resolve);
+					client.once('error', reject);
+				}),
+				'the handshake'
+			);
+			return client.protocol;
+		};
+		assert.strictEqual(await handshake(earlier, ['other', 'every-port-test', 'earlier-only']), 'every-port-test');
+		assert.strictEqual(await handshake(later, ['later-only', 'every-port-test']), 'later-only');
+		await waitFor(() => seen.length === 3, 5000);
+		assert.deepStrictEqual(seen, ['earlier every-port-test', 'all later-only', 'later later-only']);
 	});
 });
