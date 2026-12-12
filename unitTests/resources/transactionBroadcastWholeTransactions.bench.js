@@ -10,8 +10,12 @@
  * The same file runs against a build without the option: `wholeTransactions` is then an ignored option, so a mixed
  * round measures N + M opted-out subscribers.
  *
- * `BENCH_VIA=table` subscribes the opted-out subscribers through `Table.subscribe` instead, so the measurement
- * includes the table's event building and listener dispatch; that mode runs the opted-out round only.
+ * `BENCH_VIA=table` subscribes through `Table.subscribe` instead, so the measurement includes the table's event
+ * building and listener dispatch; that mode runs the opted-out round and the round with opted-in subscribers.
+ *
+ * `BENCH_TABLES=N` writes each transaction's records round-robin across N tables of one database, each with a
+ * subscriber, so a transaction touches every table (the opted-in tracking's widest case). `BENCH_IDLE_OPTED_IN=M`
+ * adds a round with M opted-in subscribers on a table nothing writes to.
  *
  * Run via: `npx mocha unitTests/resources/transactionBroadcastWholeTransactions.bench.js`; for one-record
  * transactions, `BENCH_TRANSACTIONS=5000 BENCH_RECORDS_PER_TRANSACTION=1`; `BENCH_OPTED_IN=0 BENCH_PROGRESS=0` keeps
@@ -31,6 +35,10 @@ const TRANSACTIONS = Number(process.env.BENCH_TRANSACTIONS) || 500;
 const RECORDS_PER_TRANSACTION = Number(process.env.BENCH_RECORDS_PER_TRANSACTION) || 50;
 const ROUNDS = Number(process.env.BENCH_ROUNDS) || 15;
 const VIA_TABLE = process.env.BENCH_VIA === 'table';
+const TABLES = Number(process.env.BENCH_TABLES) || 1;
+const IDLE_OPTED_IN = Number(process.env.BENCH_IDLE_OPTED_IN ?? 0);
+// a build without the option sends no replayed, so its opted-in round is not waited on
+const SENDS_REPLAYED = typeof require('#src/resources/transactionBroadcast').fenceWholeTransactions === 'function';
 
 const turn = () => new Promise(setImmediate);
 
@@ -42,26 +50,33 @@ function median(values) {
 describe('commit broadcast delivery to transactional collection subscribers', function () {
 	this.timeout(600_000);
 	let T;
+	let tables;
+	let idle;
 	let sequence = 0;
-
-	before(async function () {
-		setupTestDBPath();
-		setMainIsWorker(true);
-		T = table({
-			table: 'WholeTransactionsBench',
+	const benchTable = (name) =>
+		table({
+			table: name,
 			database: 'whole_transactions_bench',
 			audit: true,
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
 		});
+
+	before(async function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		T = benchTable('WholeTransactionsBench');
+		tables = [T];
+		for (let i = 1; i < TABLES; i++) tables.push(benchTable(`WholeTransactionsBench${i}`));
+		if (IDLE_OPTED_IN) idle = benchTable('WholeTransactionsBenchIdle');
 		await T.put('seed', { value: 0 });
 		if (!T.auditStore.reusableIterable) this.skip();
 	});
 
-	function subscribe(count, options, counter) {
+	function subscribe(count, options, counter, target = T) {
 		const subscriptions = [];
 		for (let i = 0; i < count; i++) {
 			const subscription = addSubscription(
-				T,
+				target,
 				null,
 				function (id, auditRecord) {
 					if (auditRecord.type !== 'end_txn') counter.delivered++;
@@ -76,30 +91,37 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		return subscriptions;
 	}
 
-	async function subscribeViaTable(count, counter) {
+	async function subscribeViaTable(count, counter, wholeTransactions = false) {
 		const subscriptions = [];
 		for (let i = 0; i < count; i++) {
+			let replayed;
+			const isReplayed = new Promise((resolve) => (replayed = resolve));
 			subscriptions.push(
 				await T.subscribe({
 					isCollection: true,
 					omitCurrent: true,
+					...(wholeTransactions && { wholeTransactions, startTime: Date.now() }),
 					listener(event) {
 						if (event.type === 'put') counter.delivered++;
+						else if (event.type === 'replayed') replayed();
 					},
 				})
 			);
+			if (wholeTransactions && SENDS_REPLAYED) await isReplayed;
 		}
 		return subscriptions;
 	}
 
-	async function round(optedIn, progress = 0) {
+	async function round(optedIn, progress = 0, idleOptedIn = 0) {
 		const counter = { delivered: 0 };
 		const subscriptions = VIA_TABLE
-			? await subscribeViaTable(OPTED_OUT, counter)
+			? [...(await subscribeViaTable(OPTED_OUT, counter)), ...(await subscribeViaTable(optedIn, counter, true))]
 			: [
 					...subscribe(OPTED_OUT, undefined, counter),
 					...subscribe(optedIn, { wholeTransactions: true }, counter),
 					...subscribe(progress, { reportProgress: true }, counter),
+					...tables.slice(1).flatMap((other) => subscribe(1, undefined, counter, other)),
+					...subscribe(idleOptedIn, { wholeTransactions: true }, counter, idle),
 				];
 		// the table's subscribers keep the registry, so a probe reads it and leaves
 		const probe = VIA_TABLE ? addSubscription(T, null, () => {}, 0) : subscriptions[0];
@@ -108,16 +130,19 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		try {
 			await turn();
 			registry.passYielded = registry.notifyScheduled = true;
+			let rowsOnT = 0;
 			for (let t = 0; t < TRANSACTIONS; t++) {
 				await transaction({}, async (context) => {
 					for (let r = 0; r < RECORDS_PER_TRANSACTION; r++) {
-						await T.put(`r${sequence++}`, { value: r }, context);
+						if (r % TABLES === 0) rowsOnT++;
+						await tables[r % TABLES].put(`r${sequence++}`, { value: r }, context);
 					}
 				});
 			}
 			const subscribers = OPTED_OUT + optedIn + progress;
-			// every record, plus the release write, to every subscriber
-			const expected = (TRANSACTIONS * RECORDS_PER_TRANSACTION + 1) * subscribers;
+			const rowsElsewhere = TRANSACTIONS * RECORDS_PER_TRANSACTION - rowsOnT;
+			// every record on T, plus the release write, to each of its subscribers, and each other row to its table's one
+			const expected = (rowsOnT + 1) * subscribers + (VIA_TABLE ? 0 : rowsElsewhere);
 			registry.passYielded = registry.notifyScheduled = false;
 			const cpuStart = process.cpuUsage();
 			const start = process.hrtime.bigint();
@@ -141,11 +166,19 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 	it(`delivers ${TRANSACTIONS}x${RECORDS_PER_TRANSACTION} records to ${OPTED_OUT} opted-out subscribers, alone, with ${OPTED_IN} opted-in and with ${PROGRESS} progress consumers`, async function () {
 		if (VIA_TABLE) {
 			await round(0);
-			const results = [];
-			for (let i = 0; i < ROUNDS; i++) results.push(await round(0));
-			const perRecord = results.map((r) => (r.cpuMs * 1e6) / r.records);
+			await round(OPTED_IN);
+			const alone = [];
+			const mixed = [];
+			for (let i = 0; i < ROUNDS; i++) {
+				alone.push(await round(0));
+				mixed.push(await round(OPTED_IN));
+			}
+			const perRecord = (results) => median(results.map((r) => (r.cpuMs * 1e6) / r.records)).toFixed(0);
 			console.log(
-				`${OPTED_OUT} opted-out via Table.subscribe: median cpu per record ${median(perRecord).toFixed(0)} ns (${results.length} rounds)`
+				`${OPTED_OUT} opted-out via Table.subscribe: median cpu per record ${perRecord(alone)} ns (${alone.length} rounds)`
+			);
+			console.log(
+				`${OPTED_OUT} opted-out + ${OPTED_IN} wholeTransactions via Table.subscribe: median cpu per record ${perRecord(mixed)} ns (${mixed.length} rounds)`
 			);
 			return;
 		}
@@ -153,13 +186,16 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		await round(0);
 		await round(OPTED_IN);
 		await round(0, PROGRESS);
+		if (IDLE_OPTED_IN) await round(0, 0, IDLE_OPTED_IN);
 		const alone = [];
 		const mixed = [];
 		const progress = [];
+		const idleRounds = [];
 		for (let i = 0; i < ROUNDS; i++) {
 			alone.push(await round(0));
 			mixed.push(await round(OPTED_IN));
 			progress.push(await round(0, PROGRESS));
+			if (IDLE_OPTED_IN) idleRounds.push(await round(0, 0, IDLE_OPTED_IN));
 		}
 		const report = (name, results) => {
 			const perDelivery = results.map((r) => (r.cpuMs * 1e6) / r.deliveries);
@@ -175,5 +211,7 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 		report(`${OPTED_OUT} opted-out alone`, alone);
 		report(`${OPTED_OUT} opted-out + ${OPTED_IN} wholeTransactions`, mixed);
 		report(`${OPTED_OUT} opted-out + ${PROGRESS} reportProgress`, progress);
+		if (IDLE_OPTED_IN)
+			report(`${OPTED_OUT} opted-out + ${IDLE_OPTED_IN} wholeTransactions on an idle table`, idleRounds);
 	});
 });

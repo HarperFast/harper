@@ -2494,7 +2494,11 @@ function subscriptionEventFilter(
 			}
 			return Boolean(decision);
 		} catch (error) {
-			failSubscription(state.subscription, error);
+			const subscription = state.subscription;
+			if (subscription.wholeTransactions) {
+				harperLogger.error?.('Error in real-time subscription filter:', error);
+				failWholeTransactions(subscription, error instanceof ClientError ? error : deliveryFailure());
+			} else failSubscription(subscription, error);
 			return false;
 		}
 	};
@@ -11355,10 +11359,12 @@ export function makeTable(options): TableResourceClass {
 										unreachedSince = performance.now();
 										logger.warn?.(`Subscription replay on ${tableName} is waiting for a transaction log`, error);
 									} else if (performance.now() - unreachedSince > UNREACHED_LOG_LIMIT_MS) {
-										throw new ServerError(
+										const unreached = new ServerError(
 											'The transaction log could not be read up to live delivery; resubscribe to retry',
 											503
 										);
+										if (!wholeTransactions) throw unreached;
+										return void checkResume!(unreached);
 									}
 									await sleep(UNREACHED_LOG_POLL_MS);
 									if (!isActive()) return;
@@ -11473,8 +11479,8 @@ export function makeTable(options): TableResourceClass {
 								const through = subscription.replayedThrough ?? request.startTime;
 								const settle = settleResume;
 								const sendReplayed = () => {
-									settle?.(isActive());
 									send({ type: 'replayed', through });
+									settle?.(isActive());
 								};
 								let owed: boolean;
 								try {
@@ -11495,6 +11501,7 @@ export function makeTable(options): TableResourceClass {
 								} catch (error) {
 									// at once: the gate is open, so a registration it started could drain into it
 									logger.error?.(error);
+									settle?.(false);
 									failWholeTransactions(subscription, deliveryFailure());
 								}
 								return;
@@ -11926,7 +11933,7 @@ export function makeTable(options): TableResourceClass {
 					subscription,
 					error instanceof ListenerFailure
 						? deliveryFailure()
-						: error?.statusCode
+						: error instanceof ClientError
 							? error
 							: new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL)
 				);
@@ -18250,6 +18257,10 @@ function nodeStateIn(nodeStates: any[], nodeId: number): any {
 
 function refuseReplay(subscription: any, tableName: string, refusal: Error): false {
 	logger.debug?.(`Refused resuming a subscription to ${tableName}: ${refusal.message}`);
+	if (subscription.wholeTransactions) {
+		failWholeTransactions(subscription, refusal);
+		return false;
+	}
 	try {
 		subscription.close(refusal);
 	} finally {
