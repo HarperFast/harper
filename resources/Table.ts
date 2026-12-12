@@ -374,6 +374,7 @@ import {
 	compileRowAccess,
 	isRowScopedUser,
 	noteRowAccessRulesChanged,
+	rowAccessRulesVersion,
 	rowAccessPrincipalKey,
 	type BoundRowAccess,
 	type CompiledRowAccess,
@@ -467,7 +468,6 @@ const ROW_ACCESS_CACHE_SIZE = 1000;
 let rowAccessGeneration = 0;
 // tables with @rowAccess rules; while there are none, a record's serialization skips the relationship guard
 let rowAccessTableCount = 0;
-// how deep _reachesGuardedRelationship is walking the relationship graph
 let guardReachDepth = 0;
 // RocksDB-only: number of eviction/tombstone removals coalesced into a single transaction commit.
 // Each evict otherwise pays a full transaction commit, so batching amortizes that cost. LMDB already
@@ -672,14 +672,18 @@ export function ignoreAlreadyDropped(error: any): void {
  */
 function checkBeforeSource<Result>(
 	hook: (() => Result) | undefined,
-	rowWriteCheck: ((existing: any, next: any) => void) | undefined,
+	rowWriteCheck: (existing: any, next: any) => void,
 	cached: () => any,
 	images: (existing: any) => [existing: any, next: any],
 	source: any,
 	id: Id,
 	context: any
 ): (() => Result | Promise<Result>) | undefined {
-	if (!hook || !rowWriteCheck) return hook;
+	if (!hook) {
+		// with no source write the commit checks the row, but a stub's or an uncached row's owner is the source's
+		if (context?.source || !source?.get || (source.get.reliesOnPrototype && !source.prototype?.get)) return undefined;
+		hook = noSourceWrite as () => Result;
+	}
 	// the commit refuses a request cancelled, or a transaction timed out, during the read, so the source must not
 	// take its write either
 	const afterRead = (transaction: any) => {
@@ -712,6 +716,15 @@ function checkBeforeSource<Result>(
 			}
 		);
 	};
+}
+
+function noSourceWrite(): undefined {
+	return undefined;
+}
+
+/** A message to a key with no record is checked as that key's row: its own primary key is the topic's. */
+function publishedRow(message: any, id: Id, primaryKey: string): any {
+	return message != null && typeof message === 'object' ? { ...message, [primaryKey]: id } : { [primaryKey]: id };
 }
 
 /** A cached row's value; undefined for an expired row, or a stub an invalidation or eviction left. */
@@ -1661,6 +1674,7 @@ interface TableResourceClass {
 	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
 	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
 	_refuseScopedRelationships(select: any, context: any): void;
+	_refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void;
 	_wildcardOmissions(context: any): Set<string> | undefined;
 	_reachesGuardedRelationship(): boolean;
 	outputSchemas:
@@ -3652,6 +3666,10 @@ export function makeTable(options): TableResourceClass {
 			if (resolved && (outermost || reaches))
 				guardReachFor = { generation: rowAccessGeneration, relationships: enumerableRelationshipNames, reaches };
 			return reaches;
+		}
+		/** Refuses a condition or sort whose path crosses a table whose @rowAccess scopes `context`'s principal. */
+		static _refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void {
+			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
 		}
 		/** The relationships a wildcard copy of a record leaves out for `context`'s principal. */
 		static _wildcardOmissions(context: any): Set<string> | undefined {
@@ -7683,25 +7701,27 @@ export function makeTable(options): TableResourceClass {
 						return false;
 					}
 				},
-				before: checkBeforeSource(
-					writeToSource(),
-					rowWriteCheck,
-					() => currentRow(write.entry),
-					(existing) => {
-						// merged onto the base the commit uses: in false mode the stored row, not this instance
-						const next = fullUpdate
-							? recordUpdate
-							: (this.constructor as any).loadAsInstance === false
-								? updateAndFreeze(existing, recordUpdate)
-								: updateAndFreeze(this, recordUpdate, !tracksInstance);
-						// a patch that creates the row has no key until the commit fills it in
-						approvedImage = next && primaryKey && next[primaryKey] == null ? { ...next, [primaryKey]: id } : next;
-						return [existing, approvedImage];
-					},
-					(this.constructor as any).source,
-					id,
-					context
-				),
+				before: !rowWriteCheck
+					? writeToSource()
+					: checkBeforeSource(
+							writeToSource(),
+							rowWriteCheck,
+							() => currentRow(write.entry),
+							(existing) => {
+								// merged onto the base the commit uses: in false mode the stored row, not this instance
+								const next = fullUpdate
+									? recordUpdate
+									: (this.constructor as any).loadAsInstance === false
+										? updateAndFreeze(existing, recordUpdate)
+										: updateAndFreeze(this, recordUpdate, !tracksInstance);
+								// a patch that creates the row has no key until the commit fills it in
+								approvedImage = next && primaryKey && next[primaryKey] == null ? { ...next, [primaryKey]: id } : next;
+								return [existing, approvedImage];
+							},
+							(this.constructor as any).source,
+							id,
+							context
+						),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -9300,6 +9320,10 @@ export function makeTable(options): TableResourceClass {
 				TableResource.rowAccess && !options?.isNotification && !transaction.sourceApply && !transaction.isReplay
 					? TableResource._rowWriteCheck(context)
 					: undefined;
+			const sourceDelete =
+				(this.constructor as any).source?.delete && !(context as any)?.source
+					? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
+					: undefined;
 
 			const write: any = {
 				key: id,
@@ -9314,17 +9338,17 @@ export function makeTable(options): TableResourceClass {
 				nodeName: (context as any)?.nodeName,
 				recordVersion: options?.version,
 				lockHandle: undefined,
-				before: checkBeforeSource(
-					(this.constructor as any).source?.delete && !(context as any)?.source
-						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
-						: undefined,
-					rowWriteCheck,
-					() => currentRow(write.entry),
-					(existing) => [existing, null],
-					(this.constructor as any).source,
-					id,
-					context
-				),
+				before: !rowWriteCheck
+					? sourceDelete
+					: checkBeforeSource(
+							sourceDelete,
+							rowWriteCheck,
+							() => currentRow(write.entry),
+							(existing) => [existing, null],
+							(this.constructor as any).source,
+							id,
+							context
+						),
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
 					write.superseded = false; // reset per round, as in the update path
@@ -10081,6 +10105,7 @@ export function makeTable(options): TableResourceClass {
 			// the related records are read from the store directly, past the related table's @rowAccess scope
 			if (targetTable.rowAccess && targetTable._rowScope(context, 'read') !== true)
 				throw new AccessViolation(context?.user);
+			targetTable._refuseScopedConditionPaths(attribute.conditions ?? [], attribute.sort, context);
 			const offset = attribute.offset ?? 0;
 			const limit = attribute.limit ?? Infinity;
 			if (
@@ -11429,10 +11454,14 @@ export function makeTable(options): TableResourceClass {
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
 			const subContext = this.getContext() as any;
 			const applicationRowFilter = typeof request.rowFilter === 'function' ? request.rowFilter : undefined;
-			const rowFilter = inReadScope
+			// a rule change ends the subscription (recheckLiveSubscriptions); until then it delivers nothing
+			const rulesAtBind = inReadScope ? rowAccessRulesVersion() : undefined;
+			const scopeFilter =
+				inReadScope && ((record: any) => rowAccessRulesVersion() === rulesAtBind && inReadScope(record));
+			const rowFilter = scopeFilter
 				? applicationRowFilter
-					? (record: any, context: any) => inReadScope(record) && applicationRowFilter(record, context)
-					: (record: any) => inReadScope(record)
+					? (record: any, context: any) => scopeFilter(record) && applicationRowFilter(record, context)
+					: scopeFilter
 				: applicationRowFilter;
 			const eventFilter = typeof request.eventFilter === 'function' ? request.eventFilter : undefined;
 			if (applicationRowFilter?.constructor?.name === 'AsyncFunction') {
@@ -12250,9 +12279,10 @@ export function makeTable(options): TableResourceClass {
 					? TableResource._rowWriteCheck(context)
 					: undefined;
 			if (rowWriteCheck && !keyed) throw new AccessViolation((context as any)?.user);
-			// a message to a key with no record is checked as that key's row: its own primary key is the topic's
-			const publishedRow = (message: any, id: Id) =>
-				message != null && typeof message === 'object' ? { ...message, [primaryKey]: id } : { [primaryKey]: id };
+			const sourcePublish =
+				(this.constructor as any).source?.publish && !(context as any)?.source
+					? (this.constructor as any).source.publish.bind((this.constructor as any).source, id, message, context)
+					: undefined;
 			const write: any = {
 				key: id,
 				store: primaryStore,
@@ -12273,17 +12303,17 @@ export function makeTable(options): TableResourceClass {
 						if (!transaction.isReplay) this.validate(message);
 					}
 				},
-				before: checkBeforeSource(
-					(this.constructor as any).source?.publish && !(context as any)?.source
-						? (this.constructor as any).source.publish.bind((this.constructor as any).source, id, message, context)
-						: undefined,
-					rowWriteCheck,
-					() => currentRow(write.entry),
-					(existing) => [existing, existing == null ? publishedRow(message, id) : null],
-					(this.constructor as any).source,
-					id,
-					context
-				),
+				before: !rowWriteCheck
+					? sourcePublish
+					: checkBeforeSource(
+							sourcePublish,
+							rowWriteCheck,
+							() => currentRow(write.entry),
+							(existing) => [existing, existing == null ? publishedRow(message, id, primaryKey) : null],
+							(this.constructor as any).source,
+							id,
+							context
+						),
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.skipped = false;
 					write.stagedEntry = undefined;
@@ -12310,7 +12340,7 @@ export function makeTable(options): TableResourceClass {
 					}
 					if (rowWriteCheck) {
 						const existing = existingEntry?.value;
-						rowWriteCheck(existing, existing == null ? publishedRow(message, id) : null);
+						rowWriteCheck(existing, existing == null ? publishedRow(message, id, primaryKey) : null);
 					}
 					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
 					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;

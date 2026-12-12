@@ -2,7 +2,13 @@
 
 const assert = require('node:assert');
 const { generateKeyPairSync, createPublicKey } = require('node:crypto');
-const { getSigningKey, normalizeIssuer, clearJwksCache } = require('#src/security/authn/oidc/jwks');
+const { waitFor } = require('../../../waitFor');
+const {
+	getSigningKey,
+	normalizeIssuer,
+	clearJwksCache,
+	prefetchSigningKeys,
+} = require('#src/security/authn/oidc/jwks');
 
 const ISSUER = 'https://token.actions.githubusercontent.com';
 const JWKS_URI = 'https://token.actions.githubusercontent.com/.well-known/jwks';
@@ -285,6 +291,18 @@ describe('oidc jwks', () => {
 			const key = await getSigningKey(ISSUER, 'key-1');
 			assert.strictEqual(key.type, 'public');
 			assert.ok(requestLog.length > 0, 'expected the recovered issuer to be fetched again');
+		});
+
+		it('leaves the backoff of a cleared cache to the fetches made since', async () => {
+			let fail;
+			respond = () => new Promise((resolve, reject) => (fail = reject));
+			const prefetch = prefetchSigningKeys(ISSUER);
+			await waitFor(() => fail, { message: 'the prefetch never fetched' });
+			clearJwksCache();
+			fail(new Error('issuer is down'));
+			await prefetch;
+			respond = (url) => json(url === DISCOVERY_URI ? discoveryDocument() : jwksDocument([signingJwk]));
+			assert.strictEqual((await getSigningKey(ISSUER, 'key-1')).type, 'public');
 		});
 
 		it('requires a key id', async () => {

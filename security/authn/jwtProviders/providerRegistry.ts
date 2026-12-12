@@ -26,7 +26,6 @@ let loaded = false;
 let loadWaiters: (() => void)[] = [];
 const changeListeners = new Set<() => void>();
 
-/** Calls `listener` after a provider is changed, disabled or dropped on this thread. */
 export function onProvidersChanged(listener: () => void): void {
 	changeListeners.add(listener);
 }
@@ -63,7 +62,6 @@ export function hasIdentityProviders(): boolean {
 	return providersByIssuer.size > 0;
 }
 
-/** The active definition of a provider, enabled or not. */
 export function getIdentityProvider(name: string): IdentityProvider | undefined {
 	return activeProviders.get(name);
 }
@@ -149,7 +147,6 @@ interface TableWatch {
 }
 let watch: TableWatch | undefined;
 
-/** Starts following the table. Idempotent; called once per thread at startup. */
 export function startProviderRegistry(): void {
 	if (watch) return;
 	watch = { reading: false, dirty: false };

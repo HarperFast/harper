@@ -197,7 +197,6 @@ export function compileRowAccess(
 	return compiled;
 }
 
-/** Whether `user` is bound by row rules: identity-provider principals only. */
 export function isRowScopedUser(user: any): boolean {
 	return user?._identityProvider === true;
 }

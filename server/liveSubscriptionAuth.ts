@@ -234,7 +234,8 @@ function track(entry: LiveSubscription): void {
 		groups.set(entry.username, group);
 		indexRole(group);
 	} else if (entry.recordlessRoleId !== group.recordlessRoleId) {
-		// one name's tokens may map to different roles
+		// one name's tokens may map to different roles; a change already queued for the old one still reaches it
+		if (pendingRoleIds.has(group.roleId)) pendingRoleIds.add(ANY_ROLE);
 		group.recordlessRoleId = ANY_ROLE;
 		indexRole(group);
 	}

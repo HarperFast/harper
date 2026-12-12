@@ -836,6 +836,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		return session.terminated || disconnected || aborted || !liveConnections.has(connection);
 	}
 	function closeConnection(error?: Error) {
+		if (closing) return;
 		if (error) markClose(socket, closeCauseFor(error));
 		try {
 			if (mqttOptions.protocolVersion >= 5) {
@@ -954,7 +955,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		if (!isProviderPrincipal(user)) return false;
 		if (isCurrentProviderPrincipal(user)) {
 			const userChanges = userChangeCount();
-			const now = Date.now();
+			// monotonic, so a wall-clock step back does not postpone the recheck
+			const now = performance.now();
 			if (userChanges === seenUserChanges && now < nextRoleCheck) return false;
 			let current: boolean;
 			try {
@@ -1316,7 +1318,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							}
 							mqttSettings.sessions.add(session);
 							addClientSession(session);
-							if (disconnected || closing || admission === REFUSED) {
+							if (disconnected || closing || admission === REFUSED || providerChanged()) {
 								// the client left, is being closed, or was refused while this CONNECT waited, and nothing else will end its
 								// session; packets waiting on it must see none
 								const ended = session;
@@ -1396,7 +1398,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						delete subackPacket.properties;
 						suback = generate(subackPacket, mqttOptions);
 					}
-					sendPacket(send, suback, 'suback');
+					sendReply(suback, 'suback');
 					break;
 				case 'unsubscribe': {
 					const granted = [];
@@ -1450,7 +1452,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						pubrel[0] = 0x62;
 						pubrel[1] = 2;
 						pubrel.writeUInt16BE(packet.messageId, 2);
-						sendPacket(send, pubrel, 'pubrel');
+						sendReply(pubrel, 'pubrel');
 					} else generateAndSendPacket({ cmd: 'pubrel', messageId: packet.messageId, reasonCode: 0x92 }); // packet identifier not found
 					break;
 				}
@@ -1502,8 +1504,12 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				closeSocket(socket);
 			}
 		}
+		// a reply to a packet still being handled when the server sent its DISCONNECT is dropped
 		function generateAndSendPacket(packetData, path?) {
-			sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);
+			if (!closing) sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);
+		}
+		function sendReply(packet: Buffer, methodName: string) {
+			if (!closing) sendPacket(send, packet, methodName);
 		}
 		async function publish(packet) {
 			const responseCmd = packet.qos === 2 ? 'pubrec' : 'puback';

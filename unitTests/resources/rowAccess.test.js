@@ -289,10 +289,15 @@ describe('@rowAccess (#5166)', () => {
 					id: ID @primaryKey
 					ownerId: String @indexed
 				}
+				type RowAccessLocal @table(database: "row_access_test") @rowAccess(write: "ownerId==$user.id") {
+					id: ID @primaryKey
+					ownerId: String @indexed
+				}
 				type RowAccessLibrary @table(database: "row_access_test") {
 					id: ID @primaryKey
 					shelfId: ID
 					shelf: RowAccessShelf @relationship(from: shelfId) @enumerable
+					listedShelf: RowAccessShelf @relationship(from: shelfId)
 				}
 			`);
 			Shelves = databases.row_access_test.RowAccessShelf;
@@ -538,6 +543,17 @@ describe('@rowAccess (#5166)', () => {
 			libraryTarget.id = 'main';
 			libraryTarget.checkPermission = true;
 			assert.strictEqual(plain(await Libraries.get(libraryTarget, { user: admin })).shelf.featured.id, 'a1');
+			// a relationship named without a property list is the related record's own serialization
+			for (const name of ['shelf', 'listedShelf']) {
+				assert.ok(
+					!('featured' in plain(await Libraries.get({ id: 'main', select: ['id', name] }, { user: admin }))[name])
+				);
+				const listed = await Libraries.get(
+					{ id: 'main', select: ['id', { name, select: ['id', 'featured'] }] },
+					{ user: admin }
+				);
+				assert.strictEqual(plain(listed)[name].featured.id, 'a1', name);
+			}
 			assert.strictEqual(
 				plain(await Shelves.get({ id: 'alice', select: ['id', 'featured'] }, { user: admin })).featured.id,
 				'a1'
@@ -582,6 +598,18 @@ describe('@rowAccess (#5166)', () => {
 					async () => collect(Shelves.search(query, { user: bob })),
 					(error) => error.statusCode === 403,
 					JSON.stringify(query)
+				);
+			}
+			// a selection's own conditions and sort, one table removed
+			const Libraries = databases.row_access_test.RowAccessLibrary;
+			for (const shelf of [
+				{ name: 'shelf', conditions: [{ attribute: ['featured', 'notes'], value: 'alice private' }] },
+				{ name: 'shelf', sort: { attribute: ['featured', 'notes'] } },
+			]) {
+				await assert.rejects(
+					async () => collect(Libraries.search({ conditions: [], select: ['id', shelf] }, { user: bob })),
+					(error) => error.statusCode === 403,
+					JSON.stringify(shelf)
 				);
 			}
 			const matched = await collect(
@@ -715,6 +743,28 @@ describe('@rowAccess (#5166)', () => {
 			} finally {
 				Cached.loadAsInstance = loadAsInstance;
 			}
+		});
+
+		it('checks a write the source does not take against the row the source holds', async () => {
+			const Local = databases.row_access_test.RowAccessLocal;
+			const upstream = { l1: { id: 'l1', ownerId: 'alice' }, l2: { id: 'l2', ownerId: 'bob' } };
+			Local.sourcedFrom({ get: (id) => upstream[id] });
+			// not cached: the cache has no owner to check
+			await assert.rejects(
+				async () => Local.put('l1', { ownerId: 'bob' }, { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			// an invalidated row keeps the owner it had
+			await Local.get('l2');
+			await waitFor(() => Local.primaryStore.getEntry('l2')?.value, { message: 'l2 was never cached' });
+			upstream.l2 = { id: 'l2', ownerId: 'alice' };
+			await Local.invalidate('l2');
+			await assert.rejects(
+				async () => Local.patch('l2', { ownerId: 'bob' }, { user: bob }),
+				(error) => error.statusCode === 403
+			);
+			await Local.put('l3', { ownerId: 'bob' }, { user: bob });
+			assert.strictEqual((await Local.get('l3'))?.ownerId, 'bob');
 		});
 
 		it('refuses a source write when neither the cache nor the source can supply the row', async () => {
@@ -901,6 +951,27 @@ describe('@rowAccess (#5166)', () => {
 				const ids = events.filter((event) => event.type === 'put').map((event) => event.id);
 				assert.deepStrictEqual(ids, ['b3', 'a4']);
 			} finally {
+				subscription.end?.();
+			}
+		});
+
+		it('delivers nothing under rules that changed after the subscription bound them', async () => {
+			const events = [];
+			const subscription = await Notes.subscribe(
+				{ isCollection: true, omitCurrent: true, listener: (event) => events.push(event) },
+				undefined,
+				{ user: bob }
+			);
+			try {
+				Notes.setRowAccess({ read: 'ownerId==$user.id', write: 'ownerId==$user.id' });
+				await Notes.put('a5', { ownerId: 'alice', shared: true, notes: 'no longer shared with bob' });
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.deepStrictEqual(
+					events.filter((event) => event.type === 'put').map((event) => event.id),
+					[]
+				);
+			} finally {
+				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
 				subscription.end?.();
 			}
 		});

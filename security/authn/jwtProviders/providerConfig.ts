@@ -206,7 +206,6 @@ export function roleMapRecord(roleMap: readonly [string, string][]): Record<stri
 		: Object.fromEntries(roleMap);
 }
 
-/** The Harper role ids a provider can assign, for checking that each exists. */
 export function providerRoles(provider: IdentityProvider): string[] {
 	const roles = new Set(provider.roleMap.map(([, role]) => role));
 	if (provider.defaultRole) roles.add(provider.defaultRole);

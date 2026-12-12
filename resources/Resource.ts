@@ -1469,6 +1469,8 @@ export function transformForSelect(select, resource) {
 	const propertyResolvers = resource?.propertyResolvers;
 	const context = resource?.getContext?.();
 	let subTransforms: Map<any, (object: any) => any>;
+	// read once per select; null until the first wildcard copy
+	let wildcardOmissions: Set<string> | undefined | null = null;
 	if (
 		select === '*' ||
 		(!resource && Array.isArray(select) && select.length === 1 && select[0] === '*' && !(select as any).asArray)
@@ -1554,9 +1556,10 @@ export function transformForSelect(select, resource) {
 						resource._copyUnlistedAttributes(wildcardSource || object, selectedData);
 					else if (wildcardSource) {
 						// the copy walks a record's relationship getters, which read past a related table's row scope
-						const omitted = resource?._wildcardOmissions?.(context ?? contextStorage.getStore());
+						if (wildcardOmissions === null)
+							wildcardOmissions = resource?._wildcardOmissions?.(context ?? contextStorage.getStore());
 						for (const key in wildcardSource) {
-							if (omitted?.has(key)) continue;
+							if (wildcardOmissions?.has(key)) continue;
 							const value = wildcardSource[key];
 							if (typeof value === 'function') continue;
 							if (key === '__proto__') Object.defineProperty(selectedData, key, { ...ownDataProperty, value });

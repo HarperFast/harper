@@ -34,7 +34,6 @@ export interface ProviderPrincipal extends User {
 	_identityProvider: true;
 }
 
-/** Whether `user` was authenticated by an identity-provider token, as opposed to an hdb_user or a Harper token. */
 export function isProviderPrincipal(user: unknown): user is ProviderPrincipal {
 	return (user as any)?._identityProvider === true && typeof (user as any).provider === 'string';
 }

@@ -1091,7 +1091,7 @@ describe('identity providers (#5166)', function () {
 			try {
 				await assert.rejects(
 					addIdentityProvider({ name: 'acme_too', hdb_user: superUser, ...providerDefinition() }),
-					/already accepts tokens/
+					/'acme' already accepts tokens from .* for audience 'harper-app'/
 				);
 				await addIdentityProvider({
 					name: 'acme_too',

@@ -272,12 +272,14 @@ export function prefetchSigningKeys(source: string | KeySource, now: number = Da
 function refreshInBackground(normalizedIssuer: string, now: number): Promise<void> {
 	if (inFlightLoads.has(normalizedIssuer)) return inFlightLoads.get(normalizedIssuer)!.then(noop, noop);
 	if (now - (failedRefreshAt.get(normalizedIssuer) ?? 0) < FAILED_REFRESH_BACKOFF_MS) return Promise.resolve();
+	// a refresh that outlives clearJwksCache must not touch the backoff of the cache that replaced it
+	const generation = cacheGeneration;
 	return loadIssuerKeys(normalizedIssuer).then(
 		() => {
-			failedRefreshAt.delete(normalizedIssuer);
+			if (generation === cacheGeneration) failedRefreshAt.delete(normalizedIssuer);
 		},
 		(error) => {
-			failedRefreshAt.set(normalizedIssuer, now);
+			if (generation === cacheGeneration) failedRefreshAt.set(normalizedIssuer, now);
 			logger.warn?.(`Could not refresh signing keys for ${normalizedIssuer}: ${(error as Error).message}`);
 		}
 	);
