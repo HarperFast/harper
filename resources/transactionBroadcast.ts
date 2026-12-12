@@ -578,16 +578,26 @@ function failInterruptedHandoffs(
 	logName: string | undefined,
 	tableId: number | undefined
 ): void {
+	// the debts left, summarized again: one transaction for all of them restores the check by key and log
+	let owedKey: number | undefined;
+	let owedLogName: string | undefined;
 	for (const [subscription, owing] of owed) {
-		if (owing.key === key && (logName === undefined || owing.logName === logName)) continue;
 		if (
-			subscription.subscriptions?.tables?.tableId !== tableId ||
-			(!subscription.ungated && subscription.startTime >= key)
-		)
+			!(owing.key === key && (logName === undefined || owing.logName === logName)) &&
+			subscription.subscriptions?.tables?.tableId === tableId &&
+			(subscription.ungated || subscription.startTime < key)
+		) {
+			owed.delete(subscription);
+			failWholeTransactions(subscription, interruptedHandoff());
 			continue;
-		owed.delete(subscription);
-		failWholeTransactions(subscription, interruptedHandoff());
+		}
+		if (owedKey === undefined) {
+			owedKey = owing.key;
+			owedLogName = owing.logName;
+		} else if (owedKey !== owing.key || owedLogName !== owing.logName) owedKey = NaN;
 	}
+	subscriptions.owedKey = owedKey;
+	subscriptions.owedLogName = owedLogName;
 	if (owed.size === 0 && subscriptions.owedReplays === owed) subscriptions.owedReplays = undefined;
 }
 const incompleteTransaction = () => new ResumeHistoryUnavailableError(INCOMPLETE_TRANSACTION);
