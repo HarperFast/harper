@@ -631,7 +631,7 @@ export function httpServer(listener, options) {
 		if (typeof listener === 'function') {
 			const entry = {
 				listener,
-				port: options?.port || port,
+				port,
 				name: options?.name ?? getComponentName(),
 				before: options?.before,
 				after: options?.after,
@@ -2178,7 +2178,7 @@ function onUpgrade(listener: UpgradeListener, options: UpgradeOptions) {
 		if (!(listener as any).isDefaultWsUpgrade) warnIfUpgradeMiddlewareUnreachable(getComponentName(), port);
 		const entry = {
 			listener,
-			port: options?.port || port,
+			port,
 			name: options?.name ?? getComponentName(),
 			before: options?.before,
 			after: options?.after,
@@ -2276,7 +2276,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 
 		const server = getHTTPServer(port, secure, options);
 		const protocols = webSocketProtocols(port);
-		registerWebSocketProtocols(options?.port || port, subProtocols);
+		registerWebSocketProtocols(port, subProtocols);
 
 		const installUwsWsHandler = (cfg: any) => {
 			if (!cfg || cfg.wsHandler) return;
@@ -2413,7 +2413,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 
 		const wsEntry = {
 			listener,
-			port: options?.port || port,
+			port,
 			name: options?.name ?? getComponentName(),
 			before: options?.before,
 			after: options?.after,
