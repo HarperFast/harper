@@ -331,11 +331,13 @@ function readBody(request) {
 				return { status: 200, headers: { 'x a': 'b' }, body: 'x' };
 			case '/bad-stream-header':
 				return { status: 200, headers: { 'x-a': 'a\nb' }, body: chunkStream(['x']) };
-			case '/bad-header-failing-source': {
+			case '/bad-header-failing-source':
+			case '/failing-source': {
 				const source = new Readable({ read() {} });
 				setTimeout(() => source.destroy(new Error('the source failed after the response')), 20);
 				failingSources.push(source);
-				return { status: 200, headers: { 'x-a': 'a\nb' }, body: source };
+				const headers = request.pathname === '/failing-source' ? {} : { 'x-a': 'a\nb' };
+				return { status: 200, headers, body: source };
 			}
 			case '/status':
 				return { status: JSON.parse(request.headers.get('x-status')), body: 'x' };
@@ -534,22 +536,32 @@ function readBody(request) {
 		});
 	}
 
-	it('ends a streaming body whose head is refused, so its later error has a listener', async function () {
-		const res = await rawExchange(socketPath, '/bad-header-failing-source');
-		assert.match(res.raw, /^HTTP\/1\.1 500 Internal Server Error\r\n/);
-		const source = failingSources.at(-1);
-		assert.ok(source.destroyed, 'the source is destroyed with the refused response');
-		// the source's own timer fires here; an 'error' with no listener would fail the run
-		await new Promise((resolve) => setTimeout(resolve, 50));
-	});
-
-	it('sends no body with an error answering HEAD', async function () {
-		const res = await rawExchange(socketPath, null, {
-			request: 'HEAD /bad-header-value HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n',
+	for (const [method, route, status] of [
+		['GET', '/bad-header-failing-source', '500 Internal Server Error'],
+		['HEAD', '/bad-header-failing-source', '500 Internal Server Error'],
+		['HEAD', '/failing-source', '200 OK'],
+	]) {
+		it(`ends a source nothing will send, so its later error has a listener (${method} ${route})`, async function () {
+			const res = await rawExchange(socketPath, null, {
+				request: `${method} ${route} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n`,
+			});
+			assert.ok(res.raw.startsWith(`HTTP/1.1 ${status}\r\n`), res.raw);
+			const source = failingSources.at(-1);
+			assert.ok(source.destroyed, 'the source is destroyed with the response');
+			// the source's own timer fires here; an 'error' with no listener would fail the run
+			await new Promise((resolve) => setTimeout(resolve, 50));
 		});
-		assert.match(res.raw, /^HTTP\/1\.1 500 Internal Server Error\r\n/);
-		assert.strictEqual(res.body, '');
-	});
+	}
+
+	for (const route of ['/bad-header-value', '/miss']) {
+		it(`sends no body answering HEAD with ${route}`, async function () {
+			const res = await rawExchange(socketPath, null, {
+				request: `HEAD ${route} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n`,
+			});
+			assert.match(res.raw, /^HTTP\/1\.1 (500 Internal Server Error|404 Not Found)\r\n/);
+			assert.strictEqual(res.body, '');
+		});
+	}
 
 	for (const [status, expected] of [
 		[200.7, '200 OK'],
@@ -1047,6 +1059,7 @@ function readBody(request) {
 		// stall deadline, which must not close an upload that has finished arriving. uWS closes a
 		// connection that pipelines behind a pending response, so the next request waits for the first.
 		const port = await getFreeTcpPort();
+		let arrivedTogether;
 		server = await createUwsServer({
 			host: '127.0.0.1',
 			port,
@@ -1054,6 +1067,7 @@ function readBody(request) {
 			handler: async (request) => {
 				if (request.method === 'GET') return { status: 200, body: 'second' };
 				await waitFor(() => request.body.readableLength >= request.body.readableHighWaterMark);
+				arrivedTogether = request.body.readableEnded || request.body.readableLength === 96 * 1024;
 				const length = (await readBody(request)).length;
 				await new Promise((resolve) => setTimeout(resolve, 300));
 				return { status: 200, body: String(length) };
@@ -1079,6 +1093,8 @@ function readBody(request) {
 			});
 		});
 		assert.match(raw, /\r\n\r\n98304HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\nsecond$/);
+		// a read split before the terminator resumed the upload without reaching the case under test
+		if (!arrivedTogether) this.skip();
 	});
 
 	it('streams a response from the upload while the client reads it late', async function () {
@@ -1088,7 +1104,13 @@ function readBody(request) {
 		});
 		const size = 8 * 1024 * 1024;
 		const echoed = await new Promise((resolve, reject) => {
-			const req = http.request({ socketPath, method: 'PUT', path: '/', headers: { 'content-length': size } });
+			const req = http.request({
+				socketPath,
+				method: 'PUT',
+				path: '/',
+				headers: { 'content-length': size },
+				signal: AbortSignal.timeout(10_000),
+			});
 			req.on('response', (res) => {
 				let length = 0;
 				res.pause();
@@ -1374,6 +1396,7 @@ try {
 						await once(client, 'close', { signal: AbortSignal.timeout(10000) });
 						await closed;
 						await drained;
+						assert.strictEqual(serverSocket.closed, true, 'a waiting sender can tell nothing drained');
 						assert.ok(received.length <= sent);
 					} else {
 						assert.strictEqual(sent, count);

@@ -531,8 +531,7 @@ export class UwsRequest {
 // as it arrives off the socket, so consumers (streamToBuffer, future streaming deserializers) see a
 // real stream instead of a pre-buffered blob. Extends Readable so it matches the RequestBody/
 // BunRequestBody contract — on/pipe, `for await` async iteration, destroy() for abort handling.
-// The server pauses the socket when push() reports a full buffer; _read() is the consumer asking
-// for more, so it resumes the socket through onRead.
+// The server pauses the socket when push() reports a full buffer and resumes it through onRead.
 export class UwsRequestBody extends Readable {
 	onRead: (() => void) | undefined;
 	_read() {
