@@ -320,7 +320,6 @@ private:
             /* Mark that we are no longer parsing Http */
             httpContextData->parsingSocket = nullptr;
 
-            /* A handler stopped parsing the rest of the read */
             if (returnedSocket == STOPPTR) {
                 returnedSocket = s;
             }
@@ -347,10 +346,7 @@ private:
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                         if (((AsyncSocket<SSL> *) s)->getBufferedAmount() == 0) {
-                            ((AsyncSocket<SSL> *) s)->shutdown();
-                            /* We need to force close after sending FIN since we want to hinder
-                             * clients from keeping to send their huge data */
-                            ((AsyncSocket<SSL> *) s)->close();
+                            ((HttpResponse<SSL> *) s)->lingerClose();
                         }
                     }
                 }
@@ -461,10 +457,8 @@ private:
             /* Should we close this connection after a response - and is this response really done? */
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
-                    asyncSocket->shutdown();
-                    /* We need to force close after sending FIN since we want to hinder
-                     * clients from keeping to send their huge data */
-                    return asyncSocket->close();
+                    ((HttpResponse<SSL> *) s)->lingerClose();
+                    return s;
                 }
             }
 

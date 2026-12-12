@@ -58,9 +58,16 @@ private:
      * request once this exchange can be reused and its response has left. One already running is kept,
      * so that only received bytes move it */
     void settleReceiveDeadline(bool reading) {
+        /* A closing connection keeps the deadline lingerClose armed */
+        if (us_socket_is_shut_down(SSL, (us_socket_t *) this)) {
+            return;
+        }
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         bool owed;
-        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
+        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
+            /* Only a resume the poll refused leaves a finished exchange unread: the deadline closes it */
+            owed = true;
+        } else if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
             owed = false;
         } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
             owed = reading;
@@ -84,6 +91,15 @@ private:
         }
         Super::resume();
         settleReceiveDeadline(true);
+    }
+
+    /* Closing at once with input unread would reset the connection and could cost the peer the end of
+     * the reply it is still reading (RFC 9112 Section 9.6): send FIN and read on, dropping what arrives,
+     * until the peer closes or the receive deadline passes */
+    void lingerClose() {
+        Super::shutdown();
+        Super::resume();
+        Super::refreshReceiveDeadline();
     }
 
     /* Whether a Connection field value lists the close option (RFC 9112 9.6) */
@@ -183,8 +199,7 @@ private:
 #endif
     }
 
-    /* Returns true on success, indicating that it might be feasible to write more data.
-     * Will start timeout if stream reaches totalSize or write failure. */
+    /* Returns true on success, indicating that it might be feasible to write more data. */
     bool internalEnd(std::string_view data, uintmax_t totalSize, bool optional, bool allowContentLength = true, bool closeConnection = false) {
         /* Write status if not already done */
         writeStatus(HTTP_200_OK);
@@ -203,8 +218,9 @@ private:
              * It is a connection close when either of the two parties say so but the
              * one party must tell the other one so.
              *
-             * This check also serves to limit writing the header only once. */
-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) == 0) {
+             * This check also serves to limit writing the header only once. Once the body has started,
+             * the head is sent and the connection closes after the response unannounced. */
+            if ((httpResponseData->state & (HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_WRITE_CALLED)) == 0) {
                 writeHeader("Connection", "close");
             }
 
@@ -232,10 +248,7 @@ private:
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                         if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                            ((AsyncSocket<SSL> *) this)->shutdown();
-                            /* We need to force close after sending FIN since we want to hinder
-                                * clients from keeping to send their huge data */
-                            ((AsyncSocket<SSL> *) this)->close();
+                            lingerClose();
                             return true;
                         }
                     }
@@ -296,10 +309,7 @@ private:
                     if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                         if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                             if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                                ((AsyncSocket<SSL> *) this)->shutdown();
-                                /* We need to force close after sending FIN since we want to hinder
-                                * clients from keeping to send their huge data */
-                                ((AsyncSocket<SSL> *) this)->close();
+                                lingerClose();
                             }
                         }
                     }
@@ -564,13 +574,13 @@ public:
         }
     }
 
-    /* End the response with an optional data chunk. Always starts a timeout. */
+    /* End the response with an optional data chunk */
     void end(std::string_view data = {}, bool closeConnection = false) {
         internalEnd(data, data.length(), false, true, closeConnection);
     }
 
     /* Try and end the response. Returns [true, true] on success.
-     * Starts a timeout in some cases. Returns [ok, hasResponded] */
+     * Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
         bool ok = internalEnd(data, totalSize, true, true, closeConnection);
         /* Ending a Connection: close response can close the socket, which destroys its extension */
@@ -580,7 +590,7 @@ public:
         return {ok, hasResponded()};
     }
 
-    /* Write parts of the response in chunking fashion. Starts timeout if failed. */
+    /* Write parts of the response in chunking fashion */
     bool write(std::string_view data) {
         writeStatus(HTTP_200_OK);
 
@@ -672,10 +682,7 @@ public:
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                     if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                        ((AsyncSocket<SSL> *) this)->shutdown();
-                        /* We need to force close after sending FIN since we want to hinder
-                        * clients from keeping to send their huge data */
-                        ((AsyncSocket<SSL> *) this)->close();
+                        lingerClose();
                     }
                 }
             }

@@ -40,7 +40,14 @@ if (isMainThread) {
 		console.log('survived');
 		process.exit(0);
 	}
-	if (mode !== 'idle') {
+	if (mode === 'terminate-after-early-response') {
+		// The response ends before its body has arrived, so teardown closes a connection whose body is cut off.
+		const socket = connect(port, '127.0.0.1', () =>
+			socket.write('POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabcdefghij')
+		);
+		socket.on('error', () => {});
+		await next(2);
+	} else if (mode !== 'idle') {
 		const held = connect(port, '127.0.0.1', () => held.write('GET /hold HTTP/1.1\r\nHost: x\r\n\r\n'));
 		held.on('error', () => {});
 		const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
@@ -72,6 +79,12 @@ if (isMainThread) {
 				process.exit(0);
 			}
 		});
+	});
+	app.post('/early', (res) => {
+		res.onAborted(() => {});
+		res.onData(() => {});
+		res.end('early');
+		parentPort!.postMessage('early');
 	});
 	app.ws('/ws', {
 		message: () => {

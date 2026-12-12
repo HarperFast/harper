@@ -25,6 +25,7 @@ function pack(directory: string): string {
 	const npm = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', out], {
 		cwd: directory,
 		encoding: 'utf8',
+		timeout: 300_000,
 		shell: process.platform === 'win32',
 	});
 	if (npm.status !== 0) {

@@ -74,11 +74,47 @@ describe('sending', () => {
 		res.end('early');
 	});
 	app.get('/ok', (res) => res.end('ok'));
+	const message = Buffer.alloc(16 * MiB, 'm');
+	app.ws('/ws-from-writable', {
+		maxBackpressure: 64 * MiB,
+		// The upgrade waits for the previous response's queued bytes, so it runs inside a writable dispatch
+		upgrade(res, req, context) {
+			const key = req.getHeader('sec-websocket-key');
+			res.onAborted(() => {});
+			res.onWritable(() => {
+				res.upgrade({}, key, '', '', context);
+				return true;
+			});
+		},
+		open(ws) {
+			ws.send(message, true);
+		},
+	});
 
 	before(async () => {
 		({ port, socket: listenSocket } = await listen(app));
 	});
 	after(() => uws.us_listen_socket_close(listenSocket));
+
+	it('sends a large first message of a WebSocket an onWritable callback upgraded to', async () => {
+		const c = client(port, get('/blocked'), { reading: false });
+		await waitFor(() => blocked !== undefined);
+		blocked!.end();
+		blocked = undefined;
+		c.socket.write(
+			'GET /ws-from-writable HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+				'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+		);
+		await delay(100);
+		c.socket.resume();
+		// the blocked response, the 101 and the message's frame
+		await waitFor(
+			() => c.bytes > big.length + message.length,
+			10000,
+			() => `${c.bytes} bytes`
+		);
+		c.socket.destroy();
+	});
 
 	it('sends queued output on when an onWritable callback writes nothing', async () => {
 		const c = client(port, get('/silent-writable'), { reading: false });
@@ -215,8 +251,9 @@ describe('deadlines', () => {
 		assert.ok(!aborted.has('idle') && !clients.idle.closed);
 	});
 
-	it('closes a connection whose client stopped reading queued output', () => {
-		assert.ok(aborted.has('unread'));
+	it('closes a connection whose client stopped reading queued output', async () => {
+		// a client's kernel can still take a little of what is queued seconds later, which moves the deadline
+		await waitFor(() => aborted.has('unread'), 16000);
 	});
 
 	it('closes a connection whose client stalls mid-body, though nothing reads the body', () => {

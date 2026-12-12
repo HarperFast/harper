@@ -1,16 +1,18 @@
 An HTTP socket had one timer, re-armed by whichever path ran last. A pending response whose output had
 all left was closed 8 to 12 seconds after a burst, a pending response whose client stopped reading was
 never closed, bytes queued behind an onWritable callback that wrote nothing were never sent, and data
-arriving on a paused upload re-armed the timer the pause had stopped.
-
-The timer now follows two deadlines. The receive deadline runs while the peer owes request bytes we are
-reading, and between requests on a keep-alive connection. The send deadline runs while the kernel
-refuses queued output: a full send clears it, a short send that moves bytes refreshes it, and a send
-that moves nothing arms it if unarmed. HTTP sends use the timed variant of write and uncork; WebSocket
-sends compile to the code they had. A send that fails for good, told apart from would-block with
-bsd_send_failed_for_good, closes the socket at its next writable event. The writable handler drains
-the socket's own queue before it calls onWritable, stops polling for writable once nothing of its own is
-left, and returns the WebSocket an onWritable callback upgraded the socket to.
+arriving on a paused upload re-armed the timer the pause had stopped. The timer now follows two
+deadlines. The receive deadline runs while the peer owes request bytes we are reading, and between
+requests on a keep-alive connection. The send deadline runs while the kernel refuses queued output: a
+full send clears it, a short send that moves bytes refreshes it, and a send that moves nothing arms it
+if unarmed. HTTP sends use the timed variant of write and uncork; WebSocket sends compile to the code
+they had. A send that fails for good, told apart from would-block with bsd_send_failed_for_good, closes
+the socket at its next writable event. The writable handler drains the socket's own queue before it
+calls onWritable, stops polling for writable once nothing of its own is left, and returns the WebSocket
+an onWritable callback upgraded the socket to. A short us_socket_write2, as a WebSocket send makes,
+flags the loop as us_socket_write does, so that a writable dispatch that adopted the socket does not
+drop the interest the send asked for. A finished exchange whose read a resume could not restart keeps
+the receive deadline, which closes it.
 
 --- a/src/AsyncSocket.h
 +++ b/src/AsyncSocket.h
@@ -430,7 +432,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          /* This resets BloomFilter by construction, but later we also reset it again.
 --- a/src/HttpResponse.h
 +++ b/src/HttpResponse.h
-@@ -47,12 +47,37 @@ template <bool SSL>
+@@ -47,12 +47,40 @@ template <bool SSL>
  struct HttpResponse : public AsyncSocket<SSL> {
      /* Solely used for getHttpResponseData() */
      template <bool> friend struct TemplatedApp;
@@ -447,7 +449,10 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
 +    void settleReceiveDeadline(bool reading) {
 +        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
 +        bool owed;
-+        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
++        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
++            /* Only a resume the poll refused leaves a finished exchange unread: the deadline closes it */
++            owed = true;
++        } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
 +            owed = reading;
 +        } else {
 +            owed = !(httpResponseData->state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE))
@@ -468,7 +473,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
      /* Write an unsigned 32-bit integer in hex */
      void writeUnsignedHex(unsigned int value) {
          /* Buf really only needs to be 8 long but building with
-@@ -61,7 +86,7 @@ private:
+@@ -61,7 +89,7 @@ private:
          int length = utils::u32toaHex(value, buf);
  
          /* For now we do this copy */
@@ -477,7 +482,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
      }
  
      /* Write an unsigned 64-bit integer */
-@@ -70,7 +95,7 @@ private:
+@@ -70,7 +98,7 @@ private:
          int length = utils::u64toa(value, buf);
  
          /* For now we do this copy */
@@ -486,7 +491,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
      }
  
      /* Switch to chunked encoding and terminate headers if we have not already.
-@@ -85,7 +110,7 @@ private:
+@@ -85,7 +113,7 @@ private:
              httpResponseData->state |= HttpResponseData<SSL>::HTTP_WRITE_CALLED;
  
              /* Start of the body */
@@ -495,7 +500,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          }
      }
  
-@@ -94,9 +119,9 @@ private:
+@@ -94,9 +122,9 @@ private:
       * were queued, so the trailer must still be written. */
      bool writeChunk(std::string_view data) {
          writeUnsignedHex((unsigned int) data.length());
@@ -508,7 +513,17 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
      }
  
      /* Called only once per request */
-@@ -152,9 +177,10 @@ private:
+@@ -113,8 +141,7 @@ private:
+ #endif
+     }
+ 
+-    /* Returns true on success, indicating that it might be feasible to write more data.
+-     * Will start timeout if stream reaches totalSize or write failure. */
++    /* Returns true on success, indicating that it might be feasible to write more data. */
+     bool internalEnd(std::string_view data, uintmax_t totalSize, bool optional, bool allowContentLength = true, bool closeConnection = false) {
+         /* Write status if not already done */
+         writeStatus(HTTP_200_OK);
+@@ -152,9 +179,10 @@ private:
              }
  
              /* Terminating 0 chunk */
@@ -520,7 +535,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
  
              /* We need to check if we should close this socket here now */
              if (!Super::isCorked()) {
-@@ -172,7 +198,6 @@ private:
+@@ -172,7 +200,6 @@ private:
              }
  
              /* tryEnd can never fail when in chunked mode, since we do not have tryWrite (yet), only write */
@@ -528,7 +543,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
              return true;
          } else {
              /* Write content-length on first call */
-@@ -183,11 +208,11 @@ private:
+@@ -183,11 +210,11 @@ private:
                  /* WebSocket upgrades does not allow content-length */
                  if (allowContentLength) {
                      /* Even zero is a valid content-length */
@@ -543,7 +558,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
                  }
  
                  /* Mark end called */
-@@ -202,7 +227,7 @@ private:
+@@ -202,7 +229,7 @@ private:
              bool failed = false;
              while (written < data.length() && !failed) {
                  /* uSockets only deals with int sizes, so pass chunks of max signed int size */
@@ -552,7 +567,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
  
                  written += (size_t) writtenFailed.first;
                  failed = writtenFailed.second;
-@@ -213,17 +238,13 @@ private:
+@@ -213,17 +240,13 @@ private:
              /* Success is when we wrote the entire thing without any failures */
              bool success = written == data.length() && !failed;
  
@@ -571,7 +586,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
  
                  /* We need to check if we should close this socket here now */
                  if (!Super::isCorked()) {
-@@ -355,6 +376,8 @@ public:
+@@ -355,6 +378,8 @@ public:
          bool wasCorked = Super::isCorked();
          HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
          bool wasParsing = httpContextData->parsingSocket == this;
@@ -580,7 +595,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
  
          /* Adopting a socket invalidates it, do not rely on it directly to carry any data */
          WebSocket<SSL, true, UserData> *webSocket = (WebSocket<SSL, true, UserData> *) us_socket_context_adopt_socket(SSL,
-@@ -374,6 +397,11 @@ public:
+@@ -374,6 +399,11 @@ public:
              httpContextData->upgradedWebSocket = webSocket;
          }
  
@@ -592,7 +607,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          /* Arm maxLifetime timeout */
          us_socket_long_timeout(SSL, (us_socket_t *) webSocket, webSocketContextData->maxLifetime);
  
-@@ -404,7 +432,8 @@ public:
+@@ -404,7 +434,8 @@ public:
              return this;
          }
          Super::pause();
@@ -602,7 +617,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          return this;
      }
  
-@@ -413,7 +442,8 @@ public:
+@@ -413,7 +444,8 @@ public:
              return this;
          }
          Super::resume();
@@ -612,7 +627,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          return this;
      }
  
-@@ -422,7 +452,7 @@ public:
+@@ -422,7 +454,7 @@ public:
  
      /* Write 100 Continue, can be done any amount of times */
      HttpResponse *writeContinue() {
@@ -621,7 +636,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          return this;
      }
  
-@@ -438,9 +468,9 @@ public:
+@@ -438,9 +470,9 @@ public:
          /* Update status */
          httpResponseData->state |= HttpResponseData<SSL>::HTTP_STATUS_CALLED;
  
@@ -634,7 +649,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          return this;
      }
  
-@@ -448,10 +478,10 @@ public:
+@@ -448,10 +480,10 @@ public:
      HttpResponse *writeHeader(std::string_view key, std::string_view value) {
          writeStatus(HTTP_200_OK);
  
@@ -649,7 +664,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          return this;
      }
  
-@@ -459,10 +489,10 @@ public:
+@@ -459,10 +491,10 @@ public:
      HttpResponse *writeHeader(std::string_view key, uint64_t value) {
          writeStatus(HTTP_200_OK);
  
@@ -663,7 +678,32 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
          return this;
      }
  
-@@ -512,13 +542,8 @@ public:
+@@ -484,13 +516,13 @@ public:
+         }
+     }
+ 
+-    /* End the response with an optional data chunk. Always starts a timeout. */
++    /* End the response with an optional data chunk */
+     void end(std::string_view data = {}, bool closeConnection = false) {
+         internalEnd(data, data.length(), false, true, closeConnection);
+     }
+ 
+     /* Try and end the response. Returns [true, true] on success.
+-     * Starts a timeout in some cases. Returns [ok, hasResponded] */
++     * Returns [ok, hasResponded] */
+     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
+         bool ok = internalEnd(data, totalSize, true, true, closeConnection);
+         /* Ending a Connection: close response can close the socket, which destroys its extension */
+@@ -500,7 +532,7 @@ public:
+         return {ok, hasResponded()};
+     }
+ 
+-    /* Write parts of the response in chunking fashion. Starts timeout if failed. */
++    /* Write parts of the response in chunking fashion */
+     bool write(std::string_view data) {
+         writeStatus(HTTP_200_OK);
+ 
+@@ -512,13 +544,8 @@ public:
  
          ensureChunkedBodyStarted();
  
@@ -678,7 +718,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
      }
  
      /* Get the current byte write offset for this Http response */
-@@ -571,29 +596,26 @@ public:
+@@ -571,29 +598,26 @@ public:
                  return this;
              }
  
@@ -789,7 +829,16 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
  
 --- a/uSockets/src/socket.c
 +++ b/uSockets/src/socket.c
-@@ -182,7 +182,18 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
+@@ -164,6 +164,8 @@ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int hea
+ 
+     int written = bsd_write2(us_poll_fd(&s->p), header, header_length, payload, payload_length);
+     if (written != header_length + payload_length) {
++        /* As us_socket_write does, so that a writable dispatch leaves the interest this asks for */
++        s->context->loop->data.last_write_failed = 1;
+         us_poll_change(&s->p, s->context->loop, us_poll_events(&s->p) | LIBUS_SOCKET_WRITABLE);
+     }
+ 
+@@ -182,7 +184,18 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
      }
  }
  
@@ -808,7 +857,7 @@ left, and returns the WebSocket an onWritable callback upgraded the socket to.
  #ifndef LIBUS_NO_SSL
      if (ssl) {
          return us_internal_ssl_socket_write((struct us_internal_ssl_socket_t *) s, data, length, msg_more);
-@@ -195,6 +206,10 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
+@@ -195,6 +208,10 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
  
      int written = bsd_send(us_poll_fd(&s->p), data, length, msg_more);
      if (written != length) {

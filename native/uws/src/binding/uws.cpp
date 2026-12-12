@@ -1340,6 +1340,12 @@ napi_value ResOnData(napi_env env, napi_callback_info info) {
 		// Closing or upgrading the response inside fn destroys this callback, so nothing after fn reads a
 		// capture.
 		uint32_t selfSlot = slot, selfGen = gen;
+		bool aborted = remaining == uWS::HttpResponseData<false>::BODY_ABORTED;
+		// The connection closed after its response completed, possibly inside the call that completed it:
+		// the response is retired before fn hears, so fn cannot reach a closed socket through it.
+		if (aborted && selfSlot < S->res.size() && S->res[selfSlot].gen == selfGen && S->res[selfSlot].res)
+			freeRes(selfSlot);
+		if (S->tearingDown) return;
 		napi_env env = S->env;
 		napi_handle_scope scope;
 		napi_open_handle_scope(env, &scope);
@@ -1355,7 +1361,6 @@ napi_value ResOnData(napi_env env, napi_callback_info info) {
 		}
 		napi_get_global(env, &global);
 		// A connection that closes before the body's last chunk calls fn once more, with aborted true.
-		bool aborted = remaining == uWS::HttpResponseData<false>::BODY_ABORTED;
 		napi_value argv[3] = {chunk, boolean(env, remaining == 0), aborted ? boolean(env, true) : nullptr};
 		napi_status st = napi_make_callback(env, nullptr, global, fn, aborted ? 3 : 2, argv, &result);
 		if (st == napi_pending_exception) {
