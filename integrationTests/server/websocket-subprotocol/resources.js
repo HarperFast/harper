@@ -5,8 +5,9 @@ export class Protocol extends Resource {
 }
 
 export class Unread extends Resource {
-	async *connect(target, incomingMessages) {
+	async *connect(incomingMessages) {
+		const closed = new Promise((resolve) => incomingMessages.on('close', resolve));
 		yield { ready: true };
-		await new Promise((resolve) => incomingMessages.on('close', resolve));
+		await closed;
 	}
 }

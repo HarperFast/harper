@@ -9,7 +9,7 @@ const WebSocket = require('ws');
 
 const { server } = require('#src/server/Server');
 require('#src/server/threads/threadServer');
-const { uwsServeConfigs } = require('#src/server/http');
+const { uwsServeConfigs, _registerWebSocketProtocolsForTest, _webSocketProtocolsForTest } = require('#src/server/http');
 const { SERVERS, portServer } = require('#src/server/serverRegistry');
 const { handleApplication: handleMqtt } = require('#src/server/mqtt');
 const { waitFor } = require('../waitFor.js');
@@ -169,10 +169,25 @@ describe('WebSocket subprotocol selection on a Node-served port', () => {
 			}),
 			'the handshake'
 		);
-		// one chain runs both handlers, and the answer is one both registered on the port
 		await waitFor(() => seen.length === 2, 5000);
 		assert.strictEqual(client.protocol, 'two');
 		assert.deepStrictEqual(seen, ['two', 'two']);
+	});
+
+	it('holds the tokens registered on all in every port set, whichever was registered first', () => {
+		const earlier = nextPort++;
+		const later = nextPort++;
+		_registerWebSocketProtocolsForTest(earlier, ['earlier-only']);
+		_registerWebSocketProtocolsForTest('all', ['every-port']);
+		assert.deepStrictEqual([..._webSocketProtocolsForTest(earlier)], ['earlier-only', 'every-port']);
+		assert.deepStrictEqual([..._webSocketProtocolsForTest(String(later))], ['every-port']);
+		assert.ok(!_webSocketProtocolsForTest('all').has('earlier-only'));
+	});
+
+	it('reads an offer in linear time, however much whitespace it holds', () => {
+		const started = performance.now();
+		assert.strictEqual(offeredProtocols(`a${' '.repeat(40_000)}b`), undefined);
+		assert.ok(performance.now() - started < 200, `took ${performance.now() - started} ms`);
 	});
 
 	it('reads an offer as ws does: space and tab around each token, and nothing else', () => {
