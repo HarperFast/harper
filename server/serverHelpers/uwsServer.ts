@@ -188,6 +188,8 @@ function isBodyless(method: string): boolean {
 }
 
 const MAX_TIMER_DELAY = 2 ** 31 - 1;
+// uWS checks socket timeouts every 4 s, so a 10 s timeout fires 8 to 12 s after it is armed
+const KEEP_ALIVE_INTERVAL = 4000;
 
 export async function createUwsServer(options: UwsServerOptions): Promise<{ app: UwsApp; close: () => void }> {
 	// Not a literal: TypeScript would resolve the optional package, and a checkout without it could not build.
@@ -266,10 +268,15 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			let total = 0;
 			let ended = false;
 			let paused = false;
-			// uWS's resume() arms its fixed 10 s socket timeout, and only more of the upload clears it; so an
-			// upload that ended while paused stays paused until the response, or a slow handler would lose
-			// its connection
 			let stallTimer: ReturnType<typeof setTimeout> | undefined;
+			// uWS's resume() arms a fixed 10 s socket timeout that only more of the upload clears. An upload
+			// that ends while paused is resumed, so the client leaving is still seen, and resume() is repeated
+			// until the response starts, or a handler slower than 10 s would lose its connection.
+			let keepAlive: ReturnType<typeof setInterval> | undefined;
+			const stopKeepAlive = () => {
+				clearInterval(keepAlive);
+				keepAlive = undefined;
+			};
 			const resumeUpload = () => {
 				if (!paused) return;
 				paused = false;
@@ -279,12 +286,15 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			const closeStalledUpload = () => {
 				if (paused && responseLive) res.close();
 			};
-			body.onRead = () => {
-				if (!ended) resumeUpload();
+			const keepConnection = () => {
+				if (responseLive) res.resume();
+				else stopKeepAlive();
 			};
+			body.onRead = resumeUpload;
 			// After the response, nothing can pause the socket, so a body no one has started reading is
 			// dropped, as Node dumps one; a consumer already reading keeps receiving it.
 			release = () => {
+				stopKeepAlive();
 				resumeUpload();
 				if (body.readableFlowing === null && !body.readableDidRead) tearDownBody!();
 				responseLive = false;
@@ -295,14 +305,19 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			let pausable = true;
 			stopPausing = () => {
 				pausable = false;
-				// an ended upload stays paused: a short write made while paused still drains, and
-				// resuming would start uWS's 10 s timeout under the stream
-				if (!ended) resumeUpload();
+				if (keepAlive) {
+					// a stream does not re-arm the timeout, so it is written paused, where uWS keeps it
+					// off and a short write still drains (patch 0012)
+					stopKeepAlive();
+					paused = true;
+					res.pause();
+				} else resumeUpload();
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
 			tearDownBody = (error?: Error) => {
 				clearTimeout(stallTimer);
+				stopKeepAlive();
 				if (ended || body.destroyed) return;
 				ended = true;
 				body.destroy(error && body.listenerCount('error') > 0 ? error : undefined);
@@ -359,8 +374,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 				if (isLast) {
 					ended = true;
 					body.push(null);
-					// the client has sent everything, so the upload can no longer stall
-					clearTimeout(stallTimer);
+					if (paused) {
+						resumeUpload();
+						keepAlive = setInterval(keepConnection, KEEP_ALIVE_INTERVAL);
+						keepAlive.unref();
+					}
 				} else if (paused) {
 					// the rest of a paused read still arrives (several chunks of a chunked body), and uWS
 					// re-arms its timeout as it does
