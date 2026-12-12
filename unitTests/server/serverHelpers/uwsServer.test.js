@@ -972,15 +972,20 @@ function readBody(request) {
 		});
 	}
 
+	// The body length of a complete chunked response, or -1 if its framing is broken or it was cut off.
 	function chunkedBodyLength(raw) {
 		let offset = raw.indexOf('\r\n\r\n') + 4;
 		let body = 0;
 		for (;;) {
 			const lineEnd = raw.indexOf('\r\n', offset);
-			const size = parseInt(raw.slice(offset, lineEnd), 16);
-			if (!(size > 0)) return body;
+			if (lineEnd < 0) return -1;
+			const size = Number.parseInt(raw.slice(offset, lineEnd), 16);
+			if (Number.isNaN(size)) return -1;
+			if (size === 0) return raw.slice(lineEnd) === '\r\n\r\n' ? body : -1;
+			const end = lineEnd + 2 + size;
+			if (raw.slice(end, end + 2) !== '\r\n') return -1;
 			body += size;
-			offset = lineEnd + 2 + size + 2;
+			offset = end + 2;
 		}
 	}
 
@@ -1008,8 +1013,7 @@ function readBody(request) {
 			}
 		);
 		assert.match(raw, /^HTTP\/1\.1 200 OK\r\n/);
-		assert.ok(raw.endsWith('\r\n0\r\n\r\n'), 'the echo completes');
-		assert.strictEqual(chunkedBodyLength(raw), size);
+		assert.strictEqual(chunkedBodyLength(raw), size, 'the whole echo arrived');
 	});
 
 	it('closes a streamed response whose upload passes the body ceiling', async function () {
@@ -1176,6 +1180,16 @@ function readBody(request) {
 		let aborted;
 		let leaveReady;
 		let timeoutServer;
+		const sources = [];
+		const sourceClosed = {};
+		const whenSourceCloses = (path, deadline) =>
+			new Promise((resolve) => {
+				const timer = setTimeout(() => resolve(false), deadline);
+				sourceClosed[path] = () => {
+					clearTimeout(timer);
+					resolve(true);
+				};
+			});
 		before(async function () {
 			port = await getFreeTcpPort();
 			timeoutServer = await createUwsServer({
@@ -1193,6 +1207,21 @@ function readBody(request) {
 						});
 						await aborted;
 						return { status: 200 };
+					}
+					if (request.pathname === '/stuck' || request.pathname === '/stream-leave') {
+						// an event stream: /stuck sends 64 KiB every 20 ms to a client that never reads,
+						// /stream-leave sends nothing after it opens
+						const source = new Readable({ read() {} });
+						sources.push(source);
+						const producer =
+							request.pathname === '/stuck'
+								? setInterval(() => source.push(Buffer.alloc(64 * 1024, 0x63)), 20)
+								: undefined;
+						source.on('close', () => {
+							clearInterval(producer);
+							sourceClosed[request.pathname]?.();
+						});
+						return { status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: source };
 					}
 					if (request.pathname === '/stream') {
 						// 4 MiB over 13 s, so the late-reading client makes some writes short
@@ -1215,6 +1244,7 @@ function readBody(request) {
 			});
 		});
 		after(function () {
+			for (const source of sources) source.destroy();
 			timeoutServer?.close();
 		});
 		const exchange = (request, { readLate, halfCloseAfter } = {}) =>
@@ -1238,20 +1268,31 @@ function readBody(request) {
 			});
 		const put = (path) => `PUT ${path} HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n`;
 
-		it('keeps the connection of a handler slower than 10 s, and of a stream longer than 10 s', async function () {
+		it('keeps a connection past the timeout while the server works, not while its client stops reading', async function () {
 			const segment = `${(64 * 1024).toString(16)}\r\n${'a'.repeat(64 * 1024)}\r\n`;
-			const [endedReply, readerReply, streamedReply] = await Promise.all([
-				exchange(put('/ended') + ended),
-				// a read carries several chunks of this upload, so more arrives after the pause
-				exchange(put('/reader') + segment.repeat(64) + '0\r\n\r\n'),
-				exchange(put('/stream') + ended, { readLate: true }),
-			]);
-			assert.match(endedReply, /^HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\n98304$/);
-			assert.match(readerReply, /^HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\n4194304$/);
-			assert.match(streamedReply, /^HTTP\/1\.1 200 OK\r\n/);
-			assert.ok(streamedReply.endsWith('\r\n0\r\n\r\n'), 'the stream ended cleanly');
-			assert.strictEqual(chunkedBodyLength(streamedReply), 64 * 64 * 1024, 'the whole stream arrived');
-			if (!endedTogether['/ended'] || !endedTogether['/stream']) this.skip();
+			const stuckClosed = whenSourceCloses('/stuck', 25_000);
+			const stuckClient = net.connect({ host: '127.0.0.1', port }, () => {
+				stuckClient.pause();
+				stuckClient.write(put('/stuck') + ended);
+			});
+			stuckClient.on('error', () => {});
+			try {
+				const [endedReply, readerReply, streamedReply, stuckWasClosed] = await Promise.all([
+					exchange(put('/ended') + ended),
+					// a read carries several chunks of this upload, so more arrives after the pause
+					exchange(put('/reader') + segment.repeat(64) + '0\r\n\r\n'),
+					exchange(put('/stream') + ended, { readLate: true }),
+					stuckClosed,
+				]);
+				assert.match(endedReply, /^HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\n98304$/);
+				assert.match(readerReply, /^HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\n4194304$/);
+				assert.match(streamedReply, /^HTTP\/1\.1 200 OK\r\n/);
+				assert.strictEqual(chunkedBodyLength(streamedReply), 64 * 64 * 1024, 'the whole stream arrived');
+				assert.strictEqual(stuckWasClosed, true, 'a stream its client stopped reading is closed by the timeout');
+			} finally {
+				stuckClient.destroy();
+			}
+			if (!endedTogether['/ended'] || !endedTogether['/stream'] || !endedTogether['/stuck']) this.skip();
 		});
 
 		it('sees the client leave after an upload that ended while paused', async function () {
@@ -1259,6 +1300,26 @@ function readBody(request) {
 			await exchange(put('/leave') + ended, { halfCloseAfter: ready });
 			if (!endedTogether['/leave']) this.skip();
 			assert.strictEqual(await aborted, true, 'the handler is cancelled when the client leaves');
+		});
+
+		it('sees the client leave an idle stream that answered an upload that ended while paused', async function () {
+			const closed = whenSourceCloses('/stream-leave', 5000);
+			let opened;
+			const streamOpened = new Promise((resolve) => (opened = resolve));
+			const socket = net.connect({ host: '127.0.0.1', port }, () => socket.write(put('/stream-leave') + ended));
+			let received = '';
+			socket.on('data', (data) => {
+				received += data.toString('latin1');
+				// the SSE comment that opens the stream
+				if (received.includes(':\n\n')) opened();
+			});
+			socket.on('error', () => {});
+			await streamOpened;
+			socket.end();
+			const wasClosed = await closed;
+			socket.destroy();
+			if (!endedTogether['/stream-leave']) this.skip();
+			assert.strictEqual(wasClosed, true, 'the stream is closed when its client leaves');
 		});
 	});
 
