@@ -1,6 +1,10 @@
 import { basename } from 'node:path';
 import { warn } from '../utility/logging/harper_logger.ts';
-import { DatabaseClosingError, DatabaseGenerationChangedError } from '../utility/errors/hdbError.ts';
+import {
+	DatabaseClosingError,
+	DatabaseGenerationChangedError,
+	ResumeHistoryUnavailableError,
+} from '../utility/errors/hdbError.ts';
 import { IterableEventQueue, CLOSES_WHEN_ENDED } from './IterableEventQueue.ts';
 import { ORIGIN_FLOOR_TICK_MS, localStartBound, threadStartBound } from './originClosedFloor.ts';
 import {
@@ -87,6 +91,8 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		const auditStore = table.auditStore;
 		// A new subscriber receives only what commits after it registers (resources/DESIGN.md).
 		if (!databaseSubscriptions.activeCount) {
+			// counted on the range before
+			databaseSubscriptions.missedAtLastCheck = undefined;
 			// with rocksdb-js iterator we can and should not specify a start time so we just start at the end of the txn log
 			// and still match older version numbers that may commit in the future. But we have to start
 			// immediately so we are at the right position.
@@ -163,6 +169,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			trackLogPositions(databaseSubscriptions, table.auditStore.subscriptionLogRange);
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
+			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
 		}
 	} else if (committedThrough !== undefined) subscription.localResumeStart = committedThrough;
 	return subscription;
@@ -212,8 +219,12 @@ export function logPositions(subscription: any): Map<string, LogPosition | undef
 	return (subscriptions.logPositions ??= range.logPositions());
 }
 
+export const POSITION_GAP_REFUSAL =
+	'Part of the transaction log could not be read since this subscription started; read on from its last position';
+
 let dispatchedLog: string | undefined;
 let dispatchedBefore: LogPosition | undefined;
+let dispatchedRange: any;
 /** The transaction log the entry being dispatched came from, when the broadcast tracks log positions. */
 export function dispatchingLog(): string | undefined {
 	return dispatchedLog;
@@ -221,6 +232,62 @@ export function dispatchingLog(): string | undefined {
 /** That log's position just before the transaction of the entry being dispatched. */
 export function dispatchingPositionBefore(): LogPosition | undefined {
 	return dispatchedBefore;
+}
+/** Where that transaction starts in its log: with its timestamp, the position just after it. */
+export function dispatchingPlaceBefore(): { sequence: number; offset: number } | undefined {
+	return dispatchedRange?.lastPlaceBefore();
+}
+/** At a transaction's last entry: where that transaction ends in its log, as read. */
+export function dispatchingTransactionEnd(): { sequence: number; offset: number } | undefined {
+	return dispatchedRange?.lastTransactionEnd();
+}
+
+/**
+ * Whether the broadcast passed over an entry it could not route since `subscription` registered: an event it then
+ * delivers from that database can follow a change it never delivered.
+ */
+export function missedSinceRegistered(subscription: any): boolean {
+	return missedEntries(subscription.subscriptions?.tables?.envs) !== subscription.missedAtRegistration;
+}
+
+/** Ends `subscription` at the end of a drained pass of its database that missed an entry since it registered. */
+export function watchForGaps(subscription: any) {
+	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
+	if (databaseSubscriptions) (databaseSubscriptions.positioned ??= new Set()).add(subscription);
+}
+
+/** A missed entry ends a positioned feed even when no event of it follows, whose position could pass the gap. */
+function checkPositionedFeeds(subscriptions: any) {
+	if (!(subscriptions.positioned?.size > 0)) return;
+	const missed = missedEntries(subscriptions);
+	// every feed registered at this count of this range or was checked against it, so an idle one costs a pass nothing
+	if (missed === subscriptions.missedAtLastCheck) return;
+	subscriptions.missedAtLastCheck = missed;
+	for (const subscription of subscriptions.positioned) {
+		if (!missedSinceRegistered(subscription)) continue;
+		try {
+			subscription.close(new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL));
+		} catch (error) {
+			warn(error);
+		}
+	}
+}
+
+/** Whether a log of the broadcast `subscription` reads from has stopped on a failure: it delivers nothing more. */
+export function logStopped(subscription: any): boolean {
+	return rangeFailures(subscription.subscriptions?.tables?.envs?.auditStore?.subscriptionLogRange) > 0;
+}
+
+/** Entries the broadcast of a database could not read or route: a failed or corrupt log stops without one. */
+function missedEntries(databaseSubscriptions: any): number {
+	return (
+		(databaseSubscriptions?.unroutedEntries ?? 0) +
+		rangeFailures(databaseSubscriptions?.auditStore?.subscriptionLogRange)
+	);
+}
+
+function noteUnrouted(databaseSubscriptions: any) {
+	databaseSubscriptions.unroutedEntries = (databaseSubscriptions.unroutedEntries ?? 0) + 1;
 }
 
 /**
@@ -494,6 +561,7 @@ class Subscription extends IterableEventQueue {
 	declare reportsProgress?: boolean;
 	/** The broadcast tracks log positions for it (`logPositions`), and its events carry their log and position. */
 	declare keepsCursors?: boolean;
+	declare missedAtRegistration?: number;
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
 	/**
@@ -534,6 +602,7 @@ class Subscription extends IterableEventQueue {
 				if (envSubscriptions && !envSubscriptions.progressConsumers) stopOriginTracking(envSubscriptions);
 			}
 			if (this.keepsCursors) {
+				envSubscriptions?.positioned?.delete(this);
 				this.keepsCursors = false;
 				if (envSubscriptions) releaseLogPositions(envSubscriptions);
 			}
@@ -853,7 +922,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	// a listener can subscribe to another database, whose pass then runs inside this one's fan-out
 	const outerLog = dispatchedLog;
 	const outerBefore = dispatchedBefore;
-	dispatchedLog = dispatchedBefore = undefined;
+	const outerRange = dispatchedRange;
+	dispatchedLog = dispatchedBefore = dispatchedRange = undefined;
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
 	try {
@@ -867,6 +937,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		} catch (error) {
 			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
+			noteUnrouted(subscriptions);
+			checkPositionedFeeds(subscriptions);
 			if (trackProgress) stopProgress(subscriptions);
 			return; // before end_txn: open transactions finish in a later pass
 		}
@@ -887,6 +959,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				// commit reschedules another notify cycle.
 				warn('Audit log iterator failed during broadcast; stopping this pass', error);
 				iteratorFailed = true;
+				noteUnrouted(subscriptions);
 				if (trackProgress) stopProgress(subscriptions);
 				break;
 			}
@@ -898,16 +971,20 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			if (subscriptions.trackedRange === auditLogIterable) {
 				dispatchedLog = auditLogIterable.lastLogName();
 				dispatchedBefore = auditLogIterable.lastPositionBefore();
+				dispatchedRange = auditLogIterable;
 			}
 			if (trackProgress && timestamp !== progressKey) {
 				// a transaction's records share its key and are appended together, so a new key completes the last one
 				if (progressKey !== undefined) trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
 				progressKey = timestamp;
 			}
-			if (trackProgress && auditRecord.type === undefined) {
-				// the decoder's sentinel for an entry it could not read names no table to rule out
-				stopProgress(subscriptions);
-				trackProgress = false;
+			if (auditRecord.type === undefined) {
+				noteUnrouted(subscriptions);
+				if (trackProgress) {
+					// the decoder's sentinel for an entry it could not read names no table to rule out
+					stopProgress(subscriptions);
+					trackProgress = false;
+				}
 			}
 			// the transaction extent: RocksDB entries committed together share the log key (record
 			// versions may differ); LMDB's transaction-log key is per-entry, so version delimits there
@@ -916,10 +993,14 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				const tableSubscriptions = subscriptions[auditRecord.tableId];
 				if (tableSubscriptions) {
 					const recordId = auditRecord.recordId;
-					if (recordId === undefined && trackProgress) {
-						// a record id that failed to decode cannot be routed, so its subscribers miss it
-						stopProgress(subscriptions);
-						trackProgress = false;
+					// a damaged key can decode to null, which routes a record's change to the root alone
+					if (recordId === undefined || (recordId === null && auditRecord.type !== 'message')) {
+						noteUnrouted(subscriptions);
+						if (trackProgress) {
+							// a record id that failed to decode cannot be routed, so its subscribers miss it
+							stopProgress(subscriptions);
+							trackProgress = false;
+						}
 					}
 					// TODO: How to handle invalidation
 					let matchingKey = keyArrayToString(recordId);
@@ -1040,6 +1121,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					: undefined;
 			subscriptions.passCapture = undefined;
 		}
+		checkPositionedFeeds(subscriptions);
 		if (subscribersWithTxns) {
 			// any subscribers with open transactions need to have an event to indicate that their transaction has been ended
 			for (const subscription of subscribersWithTxns) {
@@ -1057,6 +1139,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		subscriptions.logPositions = undefined;
 		dispatchedLog = outerLog;
 		dispatchedBefore = outerBefore;
+		dispatchedRange = outerRange;
 		// If we yielded, the continuation owns notifyScheduled; otherwise (drain or any throw) we
 		// must clear it here so a stuck flag doesn't permanently silence future commits.
 		if (allowYield && !yielded) subscriptions.notifyScheduled = false;

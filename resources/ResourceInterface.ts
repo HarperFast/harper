@@ -345,6 +345,14 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * resume under another key starts fresh. Required to issue or resume a checkpoint with a filter.
 	 */
 	filterKey?: string;
+	/**
+	 * Each event read from a transaction log carries `logName`, the origin log it came from, and `logPosition`,
+	 * `[sequence, offset, timestamp]`, which `Table.readLogEvents` resumes after (RocksDB): just after the event's
+	 * transaction on that transaction's last entry in the log, else just before the transaction. Implies
+	 * `reportProgress`; refused with `startTime`, `previousCount`, `resume`, `databaseGeneration`, `checkRetention` or
+	 * `crossThreads: false`.
+	 */
+	logPositions?: boolean;
 	/** The count of previously recorded events to return */
 	previousCount?: number;
 	/** If the current record state should be omitted as the first event */
@@ -446,4 +454,11 @@ export interface ListenerPayload<Payload extends object = any> {
 	version: number;
 	type: string;
 	beginTxn: boolean;
+	/** With `logPositions`: the transaction log the event was read from. */
+	logName?: string;
+	/**
+	 * With `logPositions`: `[sequence, offset, timestamp]` in `logName`, just after the event's transaction on its last
+	 * entry, else just before the transaction.
+	 */
+	logPosition?: [sequence: number, offset: number, timestamp: number];
 }
