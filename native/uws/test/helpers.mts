@@ -18,6 +18,28 @@ export function tryEndBackedUp(res: uws.HttpResponse, body: Buffer, pieces = 4):
 	return result;
 }
 
+/** Writes `body` a piece at a time and stops at the first write that backs up, as `tryEndBackedUp` does. */
+export function writeBackedUp(res: uws.HttpResponse, body: Buffer, pieces = 4): boolean {
+	const size = Math.ceil(body.length / pieces);
+	for (let offset = 0; offset < body.length; offset += size) {
+		if (!res.write(body.subarray(offset, offset + size))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/** Sends `body` as binary messages a piece at a time until some of it stays queued; returns the bytes sent. */
+export function sendBackedUp(ws: uws.WebSocket<any>, body: Buffer, pieces = 4): number {
+	const size = Math.ceil(body.length / pieces);
+	let sent = 0;
+	while (sent < body.length && ws.getBufferedAmount() === 0) {
+		ws.send(body.subarray(sent, sent + size), true);
+		sent += Math.min(size, body.length - sent);
+	}
+	return sent;
+}
+
 /** Starts listening on an ephemeral loopback port. */
 export function listen(app: uws.TemplatedApp): Promise<{ port: number; socket: uws.ListenSocket }> {
 	return new Promise((resolve, reject) => {

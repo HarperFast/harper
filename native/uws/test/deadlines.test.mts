@@ -1,4 +1,4 @@
-import { listen, tryEndBackedUp, uws, waitFor } from './helpers.mts';
+import { listen, sendBackedUp, tryEndBackedUp, uws, waitFor, writeBackedUp } from './helpers.mts';
 import assert from 'node:assert';
 import { rmSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
@@ -316,16 +316,22 @@ describe('slow clients', { concurrency: true }, () => {
 	it('closes a TCP client that stopped reading', async () => {
 		const tcpApp = uws.App();
 		let aborted = false;
+		let backedUp = false;
 		tcpApp.get('/unread', (res) => {
 			res.onAborted(() => (aborted = true));
 			res.onWritable(() => true);
-			res.write(big);
+			backedUp = !writeBackedUp(res, big);
 		});
 		const { port, socket: listening } = await listen(tcpApp);
 		const reader = client(port, get('/unread'), { reading: false });
 		try {
 			// A TCP client's kernel can go on taking a little of the reply seconds later, which moves the deadline.
-			await waitFor(() => aborted, 30000);
+			await waitFor(
+				() => aborted,
+				30000,
+				() => `backed up: ${backedUp}`
+			);
+			assert.ok(backedUp);
 		} finally {
 			reader.socket.destroy();
 			uws.us_listen_socket_close(listening);
@@ -442,6 +448,7 @@ describe('a writable dispatch', () => {
 		const app = uws.App();
 		const sockets: Record<string, uws.WebSocket<{ name: string }>> = {};
 		let emptyDrains = 0;
+		let sentToB = 0;
 		app.ws<{ name: string }>('/ws/:name', {
 			maxBackpressure: 64 * MiB,
 			upgrade(res, req, context) {
@@ -454,10 +461,10 @@ describe('a writable dispatch', () => {
 				if (ws.getUserData().name !== 'a' || ws.getBufferedAmount() !== 0) {
 					return;
 				}
-				// A's own output is gone. A large frame to B, whose client does not read, falls short, which
-				// must not keep A polling for writable and calling this again.
+				// A's own output is gone. A send to B, whose client does not read, falls short, which must not
+				// keep A polling for writable and calling this again.
 				if (++emptyDrains === 1) {
-					sockets.b!.send(big, true);
+					sentToB = sendBackedUp(sockets.b!, big);
 				}
 			},
 		});
@@ -469,15 +476,17 @@ describe('a writable dispatch', () => {
 		const b = client(port, upgrade('b'), { reading: false });
 		try {
 			await waitFor(() => sockets.a !== undefined && sockets.b !== undefined);
-			sockets.a!.send(big, true);
+			const sentToA = sendBackedUp(sockets.a!, big);
+			assert.ok(sockets.a!.getBufferedAmount() > 0, `A took all ${sentToA} bytes`);
 			a.socket.resume();
 			await waitFor(
-				() => a.bytes > big.length,
+				() => a.bytes > sentToA,
 				10000,
 				() => `${a.bytes} bytes`
 			);
 			await delay(300);
 			assert.strictEqual(emptyDrains, 1);
+			assert.ok(sockets.b!.getBufferedAmount() > 0, `B took all ${sentToB} bytes`);
 		} finally {
 			a.socket.destroy();
 			b.socket.destroy();
