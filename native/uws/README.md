@@ -91,6 +91,19 @@ example with `buffer.slice(0)`.
   A chunked body's last `onData` call comes only after its trailer section, whose field lines must
   parse as headers do; a malformed one gets a 400 before that call. Before 0.1.1, as in
   uWebSockets.js, the last call came first.
+- **Pause and timeouts.** `pause()` stops only reading, so a response goes on sending while its
+  upload is paused. A connection closes 8 to 12 seconds after its client stops sending request bytes
+  the server is reading, stops taking queued output, or leaves the connection idle between requests.
+  A pending response whose output has all been sent stays open however long it waits, and so does an
+  upload the app paused.
+- **`Connection: close`.** A request that lists `close` in any `Connection` field, in any case, or a
+  response that writes `Connection: close` as a header, ends the connection after that response:
+  whatever the client sent after the request is neither handled nor answered. Text given to
+  `writeStatus` is not scanned for it, so pass `closeConnection` to `end` instead.
+- **A cut-off body after its response.** When the connection closes before a body ends whose response
+  has already ended, its `onData` callback is called once more with an empty buffer, `isLast` false and
+  a third argument, `aborted`, true. While the response is pending, `onAborted` reports the close
+  instead.
 - **Failed handlers.** Unlike uWebSockets.js, a route or upgrade handler that throws or returns a
   promise that rejects, or an `onData` or `onWritable` callback that throws, has a response it left
   pending closed; the error still reaches `uncaughtException` or `unhandledRejection`, even when the
@@ -113,7 +126,7 @@ package loads only the platform package its version pins.
 
 `deps/VERSION` records the uWebSockets commit vendored and the patches in `deps/patches` applied to
 it, which fix closing or upgrading a socket from inside its own callbacks or another socket's, pause and resume,
-`App.close`, libuv refusing a socket, Unix socket paths too long for the platform, and parts of
+timeouts, `Connection: close`, `App.close`, libuv refusing a socket, Unix socket paths too long for the platform, and parts of
 request framing. `sh scripts/updateUWebSockets.sh <tag or commit>` replaces `deps/` and
 reapplies the patches; remove a patch once upstream carries its fix. CI also runs the tests under
 AddressSanitizer with `scripts/asanTest.sh`, where reading a closed socket's state fails.

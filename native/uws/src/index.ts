@@ -164,7 +164,7 @@ interface NativeBinding {
 	resGetWriteOffset(h: Handle): number;
 	resPause(h: Handle): void;
 	resResume(h: Handle): void;
-	resOnData(h: Handle, fn: (chunk: ArrayBuffer, isLast: boolean) => void): void;
+	resOnData(h: Handle, fn: (chunk: ArrayBuffer, isLast: boolean, aborted?: boolean) => void): void;
 	resOnWritable(h: Handle): void;
 	resUpgrade(
 		h: Handle,
@@ -381,7 +381,7 @@ export class HttpResponse {
 		this.#onAborted = handler;
 		return this;
 	}
-	onData(handler: (chunk: ArrayBuffer, isLast: boolean) => void): HttpResponse {
+	onData(handler: (chunk: ArrayBuffer, isLast: boolean, aborted?: boolean) => void): HttpResponse {
 		native.resOnData(this.#handle, handler);
 		return this;
 	}

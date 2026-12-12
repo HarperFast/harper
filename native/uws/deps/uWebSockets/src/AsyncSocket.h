@@ -54,25 +54,10 @@ struct AsyncSocket {
 
 private:
     /* Helper, do not use directly (todo: move to uSockets or de-crazify) */
+    /* Pausing turns off only reading: queued output keeps draining while the application holds the
+     * request body back */
     void throttle_helper(int toggle) {
-        struct us_poll_t *p = (struct us_poll_t *) this;
-        struct us_loop_t *loop = us_socket_context_loop(SSL, us_socket_context(SSL, (us_socket_t *) this));
-        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
-
-        if (toggle) {
-            /* Pause, adding to what an earlier pause saved: a short write since then polls for
-             * writable alone */
-            asyncSocketData->pausedEvents |= us_poll_events(p);
-            us_poll_change(p, loop, 0);
-        } else {
-            /* Resume, keeping any writable interest a failed write added while paused, and keep the
-             * paused events until a restore takes */
-            int events = asyncSocketData->pausedEvents | us_poll_events(p);
-            us_poll_change(p, loop, events);
-            if (us_poll_events(p) == events) {
-                asyncSocketData->pausedEvents = 0;
-            }
-        }
+        us_socket_set_reading(SSL, (us_socket_t *) this, !toggle);
     }
 
 protected:
@@ -96,9 +81,100 @@ protected:
         us_socket_timeout(SSL, (us_socket_t *) this, seconds);
     }
 
+    /* An HTTP deadline falls this many 4-second ticks ahead, as us_socket_timeout(10) does */
+    static const unsigned int DEADLINE_TICKS = 3;
+
+    unsigned char deadlineFromNow() {
+        unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
+        return (unsigned char) ((now + DEADLINE_TICKS) % 240);
+    }
+
+    /* Point the socket timer at the nearer armed deadline */
+    void syncDeadlines() {
+        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+        unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
+        unsigned int nearest = 0;
+        for (unsigned int due : {(unsigned int) asyncSocketData->receiveDeadline, (unsigned int) asyncSocketData->sendDeadline}) {
+            if (due == AsyncSocketData<SSL>::NO_DEADLINE) {
+                continue;
+            }
+            unsigned int ticks = (due + 240 - now) % 240;
+            /* The timer closes the socket at its deadline, so one already due was not the nearer: it
+             * fires at the next tick */
+            if (!ticks || ticks > DEADLINE_TICKS) {
+                ticks = 1;
+            }
+            if (!nearest || ticks < nearest) {
+                nearest = ticks;
+            }
+        }
+        us_socket_timeout(SSL, (us_socket_t *) this, nearest * 4);
+    }
+
+    /* Arm the receive deadline if it is not running, keeping one that is, or stop it */
+    void setReceiveDeadline(bool armed) {
+        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+        if (armed == (asyncSocketData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE)) {
+            return;
+        }
+        asyncSocketData->receiveDeadline = armed ? deadlineFromNow() : AsyncSocketData<SSL>::NO_DEADLINE;
+        syncDeadlines();
+    }
+
+    void refreshReceiveDeadline() {
+        getAsyncSocketData()->receiveDeadline = deadlineFromNow();
+        syncDeadlines();
+    }
+
+    /* A timed send, which HTTP makes, runs the send deadline while the kernel refuses bytes: armed by
+     * a short send, moved by one that sends something, stopped by one that sends everything. A retry
+     * in the socket's writable handler that sends nothing keeps the deadline the handler found */
+    template <bool TIMED>
+    int send(const char *data, int length, int msgMore) {
+        if constexpr (!TIMED) {
+            return us_socket_write(SSL, (us_socket_t *) this, data, length, msgMore);
+        } else {
+            int failedForGood = 0;
+            int written = us_socket_write_checked(SSL, (us_socket_t *) this, data, length, msgMore, &failedForGood);
+            AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+            LoopData *loopData = nullptr;
+            if (written) {
+                loopData = getLoopData();
+                if (loopData->writableSocket == this) {
+                    loopData->writableSendDeadline = AsyncSocketData<SSL>::NO_DEADLINE;
+                }
+            }
+            if (written == length) {
+                if (asyncSocketData->sendDeadline != AsyncSocketData<SSL>::NO_DEADLINE) {
+                    asyncSocketData->sendDeadline = AsyncSocketData<SSL>::NO_DEADLINE;
+                    syncDeadlines();
+                }
+                return written;
+            }
+            if (failedForGood) {
+                asyncSocketData->sendFailed = true;
+            }
+            if (written) {
+                asyncSocketData->sendDeadline = deadlineFromNow();
+                syncDeadlines();
+            } else if (asyncSocketData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
+                loopData = getLoopData();
+                bool retried = loopData->writableSocket == this && loopData->writableSendDeadline != AsyncSocketData<SSL>::NO_DEADLINE;
+                asyncSocketData->sendDeadline = retried ? loopData->writableSendDeadline : deadlineFromNow();
+                syncDeadlines();
+            }
+            return written;
+        }
+    }
+
     /* Shutdown socket without any automatic drainage */
     void shutdown() {
         us_socket_shutdown(SSL, (us_socket_t *) this);
+    }
+
+    /* Whether reading is paused, which is also the case when a pause or resume could not change the poll */
+    bool isPaused() {
+        return !us_socket_is_reading(SSL, (us_socket_t *) this);
     }
 
     /* Experimental pause */
@@ -244,6 +320,7 @@ protected:
     /* Write in three levels of prioritization: cork-buffer, syscall, socket-buffer. Always drain if possible.
      * Returns pair of bytes written (anywhere) and whether or not this call resulted in the polling for
      * writable (or we are in a state that implies polling for writable). */
+    template <bool TIMED = false>
     std::pair<int, bool> write(const char *src, int length, bool optionally = false, int nextLength = 0) {
         /* Fake success if closed, simple fix to allow uncork of closed socket to succeed */
         if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
@@ -256,7 +333,7 @@ protected:
         /* We are limited if we have a per-socket buffer */
         if (asyncSocketData->buffer.length()) {
             /* Write off as much as we can */
-            int written = us_socket_write(SSL, (us_socket_t *) this, asyncSocketData->buffer.data(), (int) asyncSocketData->buffer.length(), /*nextLength != 0 | */length);
+            int written = send<TIMED>(asyncSocketData->buffer.data(), (int) asyncSocketData->buffer.length(), /*nextLength != 0 | */length);
 
             /* On failure return, otherwise continue down the function */
             if ((unsigned int) written < asyncSocketData->buffer.length()) {
@@ -295,16 +372,16 @@ protected:
                         memcpy(loopData->corkBuffer + loopData->corkOffset, src, stripped);
                         loopData->corkOffset = LoopData::CORK_BUFFER_SIZE;
 
-                        auto [written, failed] = uncork(src + stripped, length - (int) stripped, optionally);
+                        auto [written, failed] = uncork<TIMED>(src + stripped, length - (int) stripped, optionally);
                         return {written + (int) stripped, failed};
                     }
 
                     /* For non-SSL we take the penalty of two syscalls */
-                    return uncork(src, length, optionally);
+                    return uncork<TIMED>(src, length, optionally);
                 }
             } else {
                 /* We are not corked */
-                int written = us_socket_write(SSL, (us_socket_t *) this, src, length, nextLength != 0);
+                int written = send<TIMED>(src, length, nextLength != 0);
 
                 /* Did we fail? */
                 if (written < length) {
@@ -335,6 +412,7 @@ protected:
 
     /* Uncork this socket and flush or buffer any corked and/or passed data. It is essential to remember doing this. */
     /* It does NOT count bytes written from cork buffer (they are already accounted for in the write call responsible for its corking)! */
+    template <bool TIMED = false>
     std::pair<int, bool> uncork(const char *src = nullptr, int length = 0, bool optionally = false) {
         LoopData *loopData = getLoopData();
 
@@ -349,7 +427,7 @@ protected:
 
             if (loopData->corkOffset) {
                 /* Corked data is already accounted for via its write call */
-                auto [written, failed] = write(loopData->corkBuffer, (int) loopData->corkOffset, false, length);
+                auto [written, failed] = write<TIMED>(loopData->corkBuffer, (int) loopData->corkOffset, false, length);
                 loopData->corkOffset = 0;
 
                 if (failed) {
@@ -369,7 +447,7 @@ protected:
             }
 
             /* We should only return with new writes, not things written to cork already */
-            return write(src, length, optionally, 0);
+            return write<TIMED>(src, length, optionally, 0);
         } else {
             /* We are not even corked! */
             return {0, false};

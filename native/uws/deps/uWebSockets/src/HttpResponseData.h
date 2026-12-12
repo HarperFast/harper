@@ -90,6 +90,9 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     
         return ret;
     }
+    /* The remaining length a data handler gets once more when the connection closes before the last
+     * chunk of the body */
+    static const uint64_t BODY_ABORTED = UINT64_MAX - 1;
 private:
     /* Bits of status */
     enum {
@@ -97,7 +100,9 @@ private:
         HTTP_WRITE_CALLED = 2, // used
         HTTP_END_CALLED = 4, // used
         HTTP_RESPONSE_PENDING = 8, // used
-        HTTP_CONNECTION_CLOSE = 16 // used
+        HTTP_CONNECTION_CLOSE = 16, // used
+        HTTP_BODY_RECEIVED = 32, // the request's body, if any, has all arrived
+        HTTP_DISCARDING = 64 // committed to close: input is read and dropped, and nothing more dispatched
     };
 
     /* Per socket event handlers */

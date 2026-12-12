@@ -1,0 +1,200 @@
+A request whose Connection header listed close, in any field and in any case, was only marked when the
+value was exactly "close", and the parser went on with what followed it in the same read: a pipelined
+request after it was answered, and bytes that were no request drew a 400 instead of the reply the client
+waited for. A response header of Connection: close also left the connection open and was followed by a
+second Connection field. Once a response ends on a connection that closes, the socket now stops
+reading and parsing, sends what it queued, and closes. A Connection: close written as a response header
+marks the connection, so end() writes no second field. A status line given to the binding's raw
+writeStatus is not scanned; the caller passes closeConnection instead.
+
+--- a/src/HttpContext.h
++++ b/src/HttpContext.h
+@@ -139,6 +139,11 @@ private:
+ 
+             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+ 
++            /* A connection committed to close reads on only to drop what arrives */
++            if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
++                return s;
++            }
++
+             /* Cork this socket */
+             ((AsyncSocket<SSL> *) s)->cork();
+ 
+@@ -157,6 +162,12 @@ private:
+             auto [err, returnedSocket] = httpResponseData->consumePostPadded(data, (unsigned int) length, s, proxyParser, [httpContextData](void *s, HttpRequest *httpRequest) -> void * {
+                 /* Reset httpResponse */
+                 HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, (us_socket_t *) s);
++
++                /* A connection committed to close dispatches no further request */
++                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
++                    return STOPPTR;
++                }
++
+                 httpResponseData->offset = 0;
+ 
+                 /* Are we not ready for another request yet? Terminate the connection.
+@@ -170,8 +181,17 @@ private:
+                 /* Mark pending request and emit it */
+                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+ 
+-                /* Mark this response as connectionClose if ancient or connection: close */
+-                if (httpRequest->isAncient() || httpRequest->getHeader("connection").length() == 5) {
++                /* Mark this response as connectionClose if ancient or if a Connection field lists close */
++                bool asksToClose = httpRequest->isAncient();
++                if (!asksToClose && httpRequest->getHeader("connection").data()) {
++                    for (auto [key, value] : *httpRequest) {
++                        if (key == "connection" && HttpResponse<SSL>::listsClose(value)) {
++                            asksToClose = true;
++                            break;
++                        }
++                    }
++                }
++                if (asksToClose) {
+                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+                 }
+ 
+@@ -230,6 +250,12 @@ private:
+ 
+             }, [httpContextData, httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
+                 HttpResponse<SSL> *httpResponse = (HttpResponse<SSL> *) user;
++
++                /* A response that completed committed to close drops the rest of the body unread */
++                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
++                    return STOPPTR;
++                }
++
+                 if (maxRemainingBodyLength == 0) {
+                     /* The body is complete: the deadline that ran for it starts again for the next
+                      * request once the response has left */
+@@ -275,12 +301,25 @@ private:
+                         httpResponseData->inStream = nullptr;
+                     }
+                 }
++
++                /* A request committed to close is the connection's last: what follows is dropped unread,
++                 * also while its response is still to come */
++                if (maxRemainingBodyLength == 0 && (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) {
++                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_DISCARDING;
++                    httpResponse->resume();
++                    return STOPPTR;
++                }
+                 return user;
+             });
+ 
+             /* Mark that we are no longer parsing Http */
+             httpContextData->parsingSocket = nullptr;
+ 
++            /* A handler stopped parsing the rest of the read */
++            if (returnedSocket == STOPPTR) {
++                returnedSocket = s;
++            }
++
+             /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
+             if (returnedSocket == FULLPTR) {
+                 /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not. */
+--- a/src/HttpParser.h
++++ b/src/HttpParser.h
+@@ -41,6 +41,8 @@ namespace uWS {
+ /* We require at least this much post padding */
+ static const unsigned int MINIMUM_HTTP_POST_PADDING = 32;
+ static void *FULLPTR = (void *)~(uintptr_t)0;
++/* Returned by a handler to stop parsing what remains of the read, without an error */
++static void *STOPPTR = (void *)(~(uintptr_t)0 - 1);
+ 
+ /* STL needs one of these */
+ template <typename T>
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -60,7 +60,9 @@ private:
+     void settleReceiveDeadline(bool reading) {
+         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+         bool owed;
+-        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
++        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
++            owed = false;
++        } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+             owed = reading;
+         } else {
+             owed = !(httpResponseData->state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE))
+@@ -72,12 +74,55 @@ private:
+         Super::setReceiveDeadline(owed);
+     }
+ 
+-    /* Once the response is complete, read on, for the rest of the body or the next request */
++    /* Once the response is complete, read on, for the rest of the body or the next request. A
++     * connection committed to close dispatches nothing more: what still arrives is read and dropped, so
++     * that unread input does not turn the close into a reset */
+     void responseCompleted() {
++        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
++        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
++            httpResponseData->state |= HttpResponseData<SSL>::HTTP_DISCARDING;
++        }
+         Super::resume();
+         settleReceiveDeadline(true);
+     }
+ 
++    /* Whether a Connection field value lists the close option (RFC 9112 9.6) */
++    static bool listsClose(std::string_view value) {
++        while (value.length()) {
++            size_t comma = value.find(',');
++            std::string_view option = value.substr(0, comma);
++            value = comma == std::string_view::npos ? std::string_view() : value.substr(comma + 1);
++            while (option.length() && (option.front() == ' ' || option.front() == '\t')) {
++                option.remove_prefix(1);
++            }
++            while (option.length() && (option.back() == ' ' || option.back() == '\t')) {
++                option.remove_suffix(1);
++            }
++            if (option.length() == 5) {
++                bool close = true;
++                for (unsigned int i = 0; close && i < 5; i++) {
++                    close = (option[i] | 32) == "close"[i];
++                }
++                if (close) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    static bool isConnectionField(std::string_view key) {
++        if (key.length() != 10) {
++            return false;
++        }
++        for (unsigned int i = 0; i < 10; i++) {
++            if ((key[i] | 32) != "connection"[i]) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     /* Write an unsigned 32-bit integer in hex */
+     void writeUnsignedHex(unsigned int value) {
+         /* Buf really only needs to be 8 long but building with
+@@ -478,6 +523,11 @@ public:
+     HttpResponse *writeHeader(std::string_view key, std::string_view value) {
+         writeStatus(HTTP_200_OK);
+ 
++        /* A response that says it closes the connection does, and uWS writes no second such field */
++        if (isConnectionField(key) && listsClose(value)) {
++            getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
++        }
++
+         Super::template write<true>(key.data(), (int) key.length());
+         Super::template write<true>(": ", 2);
+         Super::template write<true>(value.data(), (int) value.length());
+--- a/src/HttpResponseData.h
++++ b/src/HttpResponseData.h
+@@ -98,7 +98,8 @@ private:
+         HTTP_END_CALLED = 4, // used
+         HTTP_RESPONSE_PENDING = 8, // used
+         HTTP_CONNECTION_CLOSE = 16, // used
+-        HTTP_BODY_RECEIVED = 32 // the request's body, if any, has all arrived
++        HTTP_BODY_RECEIVED = 32, // the request's body, if any, has all arrived
++        HTTP_DISCARDING = 64 // committed to close: input is read and dropped, and nothing more dispatched
+     };
+ 
+     /* Per socket event handlers */
