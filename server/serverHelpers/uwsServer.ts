@@ -248,6 +248,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		let responseLive = true;
 		let release = doNothing;
 		let stopPausing = doNothing;
+		let setWriteBlocked: (blocked: boolean) => void = doNothing;
 		res.onAborted(() => {
 			responseLive = false;
 			clearTimeout(bodyDrainTimeout);
@@ -271,8 +272,10 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			let stallTimer: ReturnType<typeof setTimeout> | undefined;
 			// uWS's resume() arms a fixed 10 s socket timeout that only more of the upload clears. An upload
 			// that ends while paused is resumed, so the client leaving is still seen, and resume() is repeated
-			// until the response starts, or a handler slower than 10 s would lose its connection.
+			// until the response ends, or a handler or stream longer than 10 s would lose its connection; but
+			// not while a write is blocked, so a client that stops reading still times out.
 			let keepAlive: ReturnType<typeof setInterval> | undefined;
+			let writeBlocked = false;
 			const stopKeepAlive = () => {
 				clearInterval(keepAlive);
 				keepAlive = undefined;
@@ -287,8 +290,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 				if (paused && responseLive) res.close();
 			};
 			const keepConnection = () => {
-				if (responseLive) res.resume();
-				else stopKeepAlive();
+				if (!responseLive) stopKeepAlive();
+				else if (!writeBlocked) res.resume();
+			};
+			setWriteBlocked = (blocked) => {
+				writeBlocked = blocked;
 			};
 			body.onRead = resumeUpload;
 			// After the response, nothing can pause the socket, so a body no one has started reading is
@@ -305,13 +311,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			let pausable = true;
 			stopPausing = () => {
 				pausable = false;
-				if (keepAlive) {
-					// a stream does not re-arm the timeout, so it is written paused, where uWS keeps it
-					// off and a short write still drains (patch 0012)
-					stopKeepAlive();
-					paused = true;
-					res.pause();
-				} else resumeUpload();
+				resumeUpload();
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
@@ -404,7 +404,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					return;
 				}
 				responseCompleted = true;
-				writeResponse(res, response, request, method, release, stopPausing);
+				writeResponse(res, response, request, method, release, stopPausing, setWriteBlocked);
 			},
 			(error) => {
 				if (request.isAborted || responseCompleted) return;
@@ -534,7 +534,8 @@ function writeResponse(
 	request: UwsRequest,
 	method: string,
 	release: () => void,
-	stopPausing: () => void
+	stopPausing: () => void,
+	setWriteBlocked: (blocked: boolean) => void
 ): void {
 	if (!response) {
 		release();
@@ -578,7 +579,7 @@ function writeResponse(
 	}
 	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
 	stopPausing();
-	streamResponse(res, head, isSse, body as any, request.signal, release);
+	streamResponse(res, head, isSse, body as any, request.signal, release, setWriteBlocked);
 }
 
 function discardSource(body: unknown): void {
@@ -615,7 +616,8 @@ function streamResponse(
 		errored?: Error | null;
 	},
 	signal: AbortSignal | undefined,
-	release: () => void
+	release: () => void,
+	setWriteBlocked: (blocked: boolean) => void
 ): void {
 	let finished = false;
 	const finish = (sourceEnded: boolean) => {
@@ -663,7 +665,10 @@ function streamResponse(
 		if (!ok) {
 			// Backpressure: pause the source until uWS drains, then resume.
 			source.pause();
+			setWriteBlocked(true);
+			// uWS clears its timeout before calling this
 			res.onWritable(() => {
+				setWriteBlocked(false);
 				if (!finished) source.resume();
 				return true;
 			});
