@@ -425,44 +425,67 @@ describe('wholeTransactions subscriptions', () => {
 			]);
 		});
 
-		it('ends one that opts in while a pass nothing watched is paused inside a transaction it then cannot finish', async () => {
+		for (const progressFirst of [false, true])
+			it(`ends one that opts in while a pass nothing watched is paused inside a transaction it then cannot finish${progressFirst ? ', after the first progress subscriber registers' : ''}`, async () => {
+				const T = freshTable();
+				let progress;
+				// the pass yields after 256 entries, inside this transaction
+				const ids = Array.from({ length: 300 }, (_, i) => `row${i}`);
+				const startTime = Date.now() - 1;
+				let opening;
+				let range;
+				const plain = await T.subscribe({
+					isCollection: true,
+					omitCurrent: true,
+					listener: (event) => {
+						// ahead of the pass's continuation, which the yield schedules after this
+						if (event.id === 'row255')
+							setImmediate(() => {
+								if (progressFirst) progress = T.subscribe({ isCollection: true, reportProgress: true });
+								opening = subscribe(T, { startTime });
+								// the rest of the transaction, as when its log is removed
+								range = registry.auditStore.subscriptionLogRange;
+								range[Symbol.iterator] = () => ({ next: () => ({ done: true, value: undefined }) });
+							});
+					},
+				});
+				opened.push(plain);
+				const registry = plain.subscriptions.tables.envs;
+				try {
+					registry.passYielded = registry.notifyScheduled = true;
+					await writeTransaction(T, ids);
+				} finally {
+					registry.passYielded = registry.notifyScheduled = false;
+				}
+				try {
+					await T.put('next', { name: 'next' });
+					await waitFor(() => opening);
+					const { subscription, events } = await opening;
+					await waitFor(() => subscription.closed, 3000);
+					assert.equal(shape(events).at(-1), 'error:410');
+				} finally {
+					if (range) delete range[Symbol.iterator];
+					if (progress) opened.push(await progress);
+				}
+			});
+
+		it('leaves no table marked as touched once a listener ends the last opt-in inside a transaction', async () => {
 			const T = freshTable();
-			// the pass yields after 256 entries, inside this transaction
 			const ids = Array.from({ length: 300 }, (_, i) => `row${i}`);
-			const startTime = Date.now() - 1;
-			let opening;
-			let range;
-			const plain = await T.subscribe({
-				isCollection: true,
-				omitCurrent: true,
+			const { subscription } = await subscribe(T, {
+				startTime: Date.now(),
 				listener: (event) => {
-					// ahead of the pass's continuation, which the yield schedules after this
-					if (event.id === 'row255')
-						setImmediate(() => {
-							opening = subscribe(T, { startTime });
-							// the rest of the transaction, as when its log is removed
-							range = registry.auditStore.subscriptionLogRange;
-							range[Symbol.iterator] = () => ({ next: () => ({ done: true, value: undefined }) });
-						});
+					if (event.id === 'row0') subscription.end();
 				},
 			});
+			let seen = 0;
+			const plain = await T.subscribe({ isCollection: true, omitCurrent: true, listener: () => seen++ });
 			opened.push(plain);
 			const registry = plain.subscriptions.tables.envs;
-			try {
-				registry.passYielded = registry.notifyScheduled = true;
-				await writeTransaction(T, ids);
-			} finally {
-				registry.passYielded = registry.notifyScheduled = false;
-			}
-			try {
-				await T.put('next', { name: 'next' });
-				await waitFor(() => opening);
-				const { subscription, events } = await opening;
-				await waitFor(() => subscription.closed, 3000);
-				assert.equal(shape(events).at(-1), 'error:410');
-			} finally {
-				if (range) delete range[Symbol.iterator];
-			}
+			await writeTransaction(T, ids);
+			await waitFor(() => seen >= ids.length);
+			assert.equal(registry.touchedTables.length, 0);
+			assert.equal(plain.subscriptions.tables.touchedBy, undefined);
 		});
 
 		it('delimits complete commits that two logs made at one key, in one pass', async () => {
