@@ -196,13 +196,12 @@ function readBody(request) {
 	});
 }
 
-/** Asserts that a raw HTTP/1.1 response's body is exactly as long as its framing declares. */
 function assertCompleteBody(raw) {
 	const headEnd = raw.indexOf('\r\n\r\n');
 	assert.ok(headEnd > 0, 'the response has a complete head');
 	const head = raw.slice(0, headEnd);
 	let body = raw.slice(headEnd + 4);
-	const declared = /\r\ncontent-length: (\d+)/i.exec(head);
+	const declared = /\r\ncontent-length: (\d+)(?:\r\n|$)/i.exec(head);
 	if (declared) {
 		assert.strictEqual(body.length, Number(declared[1]), 'the body matches its Content-Length');
 		return;
@@ -210,9 +209,8 @@ function assertCompleteBody(raw) {
 	assert.match(head, /\r\ntransfer-encoding: chunked/i);
 	for (;;) {
 		const sizeEnd = body.indexOf('\r\n');
-		assert.ok(sizeEnd > 0, 'each chunk has a size line');
+		assert.match(body.slice(0, Math.max(sizeEnd, 0)), /^[0-9a-f]+$/i, 'each chunk starts with a hexadecimal size line');
 		const size = parseInt(body.slice(0, sizeEnd), 16);
-		assert.ok(Number.isInteger(size), 'the chunk size is hexadecimal');
 		if (size === 0) {
 			assert.strictEqual(body.slice(sizeEnd), '\r\n\r\n', 'the last chunk ends the body');
 			return;
@@ -1015,6 +1013,15 @@ function assertCompleteBody(raw) {
 		}
 	}
 
+	it('refuses an upload stall timeout that is not a non-negative number, as Node refuses requestTimeout', async function () {
+		for (const uploadStallTimeout of ['120000', NaN, -1]) {
+			await assert.rejects(
+				createUwsServer({ socketPath, uploadStallTimeout, handler: () => ({ status: 200 }) }),
+				TypeError
+			);
+		}
+	});
+
 	it('echoes an upload to a client that reads the response late', async function () {
 		// The response's writes back up into the upload. uWS's pause would also hold the response's
 		// pending write, so the upload is not held while the response waits to be written. Over TCP
@@ -1078,6 +1085,7 @@ function assertCompleteBody(raw) {
 		});
 		const raw = await new Promise((resolve, reject) => {
 			let response = '';
+			let tailWritten = false;
 			const socket = net.connect(socketPath, async () => {
 				socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: ${64 * 1024}\r\n\r\n`);
 				socket.write(Buffer.alloc(8 * 1024));
@@ -1085,14 +1093,15 @@ function assertCompleteBody(raw) {
 				socket.write(Buffer.alloc(8 * 1024));
 				// the 413 must not wait for the rest of the upload
 				await waitFor(() => response.includes('\r\n\r\n'), 5000).catch(reject);
-				socket.write(Buffer.alloc(48 * 1024));
+				socket.write(Buffer.alloc(48 * 1024), (error) => (tailWritten = !error));
 			});
 			const timer = setTimeout(() => socket.destroy(new Error('no 413 within 5 s')), 5000);
 			socket.on('data', (data) => (response += data.toString('latin1')));
 			socket.on('error', reject);
 			socket.on('close', () => {
 				clearTimeout(timer);
-				resolve(response);
+				if (tailWritten) resolve(response);
+				else reject(new Error('the connection closed before the rest of the upload was sent'));
 			});
 		});
 		assert.match(raw, /^HTTP\/1\.1 413 /);
@@ -1392,8 +1401,8 @@ function assertCompleteBody(raw) {
 			const socket = net.connect({ host: '127.0.0.1', port }, () => socket.write(put('/stream-leave') + ended));
 			socket.on('error', () => {});
 			let wasClosed;
-			let openTimer;
 			try {
+				let openTimer;
 				await new Promise((resolve, reject) => {
 					let received = '';
 					socket.on('data', (data) => {
@@ -1402,11 +1411,10 @@ function assertCompleteBody(raw) {
 					});
 					socket.on('close', () => reject(new Error('the stream closed before it opened')));
 					openTimer = setTimeout(() => reject(new Error('the stream did not open within 5 s')), 5000);
-				});
+				}).finally(() => clearTimeout(openTimer));
 				socket.end();
 				wasClosed = await closed;
 			} finally {
-				clearTimeout(openTimer);
 				socket.destroy();
 			}
 			if (!endedTogether['/stream-leave']) this.skip();
