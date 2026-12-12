@@ -1,4 +1,4 @@
-import { listen, sendBackedUp, tryEndBackedUp, uws, waitFor, writeBackedUp } from './helpers.mts';
+import { listen, sendBackedUp, tryEndBackedUp, uws, waitFor } from './helpers.mts';
 import assert from 'node:assert';
 import { rmSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
@@ -316,22 +316,37 @@ describe('slow clients', { concurrency: true }, () => {
 	it('closes a TCP client that stopped reading', async () => {
 		const tcpApp = uws.App();
 		let aborted = false;
-		let backedUp = false;
+		let written = 0;
+		let backedUp = 0;
+		const piece = big.subarray(0, MiB);
 		tcpApp.get('/unread', (res) => {
+			// Windows' kernel can take all of a finite reply over time, leaving nothing queued and so no
+			// deadline, so this writes more whenever the socket takes some, as a stream would.
+			const produce = () => {
+				while (!aborted && written < 1024 * MiB) {
+					written += piece.length;
+					if (!res.write(piece)) {
+						backedUp++;
+						return;
+					}
+				}
+			};
 			res.onAborted(() => (aborted = true));
-			res.onWritable(() => true);
-			backedUp = !writeBackedUp(res, big);
+			res.onWritable(() => {
+				produce();
+				return true;
+			});
+			produce();
 		});
 		const { port, socket: listening } = await listen(tcpApp);
 		const reader = client(port, get('/unread'), { reading: false });
 		try {
-			// A TCP client's kernel can go on taking a little of the reply seconds later, which moves the deadline.
 			await waitFor(
 				() => aborted,
 				30000,
-				() => `backed up: ${backedUp}`
+				() => `${written / MiB} MiB written, backed up ${backedUp} times`
 			);
-			assert.ok(backedUp);
+			assert.ok(backedUp > 0);
 		} finally {
 			reader.socket.destroy();
 			uws.us_listen_socket_close(listening);
