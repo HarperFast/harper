@@ -1,6 +1,7 @@
 import { listen, rawRequest, uws, waitFor } from './helpers.mts';
 import assert from 'node:assert';
 import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -351,8 +352,15 @@ describe('HTTP', () => {
 	});
 
 	it('fires onAborted for res.close()', async () => {
-		await rawRequest(port, 'GET /close HTTP/1.1\r\nHost: x\r\n\r\n');
-		await waitFor(() => seen.closeAborted === true);
+		const socket = connect(port, '127.0.0.1', () => socket.write('GET /close HTTP/1.1\r\nHost: x\r\n\r\n'));
+		socket.on('error', () => {});
+		try {
+			// The server must be the one to close: a client giving up would fire onAborted as well.
+			await once(socket, 'close', { signal: AbortSignal.timeout(5000) });
+			await waitFor(() => seen.closeAborted === true);
+		} finally {
+			socket.destroy();
+		}
 	});
 
 	it('lets an onData callback keep a chunk it transfers', async () => {

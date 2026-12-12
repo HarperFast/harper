@@ -444,6 +444,12 @@ private:
                 if (httpResponseData->sendFailed) {
                     return asyncSocket->close();
                 }
+
+                /* The dispatch keeps polling after any short write the callback made, even one a later
+                 * send completed: only output still queued here is worth another writable event */
+                if (!httpResponseData->buffer.length() && httpResponseData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
+                    us_socket_stop_polling_writable(SSL, s);
+                }
                 return s;
             }
 

@@ -108,7 +108,7 @@ binding's raw writeStatus is not scanned; the caller passes closeConnection inst
                          }
                      }
                  }
-@@ -411,10 +445,8 @@ private:
+@@ -417,10 +451,8 @@ private:
              /* Should we close this connection after a response - and is this response really done? */
              if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                  if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
@@ -121,7 +121,7 @@ binding's raw writeStatus is not scanned; the caller passes closeConnection inst
                  }
              }
  
-@@ -424,10 +456,18 @@ private:
+@@ -430,10 +462,18 @@ private:
              return s;
          });
  

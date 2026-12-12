@@ -8,15 +8,15 @@ full send clears it, a short send that moves bytes moves it to a later tick, and
 nothing arms it if unarmed. HTTP sends use the timed variant of write and uncork; WebSocket sends
 compile to the code they had. A send that fails for good, told apart from would-block with
 bsd_send_failed_for_good, closes the socket at its next writable event. The writable handler drains the
-socket's own queue before it calls onWritable and returns the WebSocket an onWritable callback upgraded
-the socket to. A short us_socket_write2, as a WebSocket send makes, flags the loop as us_socket_write
-does, so that a writable dispatch that adopted the socket does not drop the interest the send asked for.
-Only a short write of the socket whose writable event is being dispatched, or of the WebSocket it
-became, sets that flag, so a write to another socket no longer keeps an emptied one polling for
-writable. A finished exchange whose read a resume could not restart keeps the receive deadline, which
-closes it. A deadline already due when the timer is re-armed, as a write from another socket's timeout
-callback in the same sweep re-arms it, fires in the sweep in progress rather than a tick later, with the
-new us_socket_timeout_due.
+socket's own queue before it calls onWritable, stops polling for writable once nothing of its own is
+left, and returns the WebSocket an onWritable callback upgraded the socket to. A short us_socket_write2,
+as a WebSocket send makes, flags the loop as us_socket_write does, so that a writable dispatch that
+adopted the socket does not drop the interest the send asked for. Only a short write of the socket whose
+writable event is being dispatched, or of the WebSocket it became, sets that flag, so a write to another
+socket no longer keeps an emptied one polling for writable. A finished exchange whose read a resume
+could not restart keeps the receive deadline, which closes it. A deadline already due when the timer is
+re-armed, as a write from another socket's timeout callback in the same sweep re-arms it, fires in the
+sweep in progress rather than a tick later, with the new us_socket_timeout_due.
 
 --- a/src/AsyncSocket.h
 +++ b/src/AsyncSocket.h
@@ -309,7 +309,7 @@ new us_socket_timeout_due.
  
                  /* We need to check if we should close this socket here now */
                  if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
-@@ -352,43 +352,74 @@ private:
+@@ -352,43 +352,80 @@ private:
              AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
              HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) asyncSocket->getAsyncSocketData();
  
@@ -372,11 +372,16 @@ new us_socket_timeout_due.
 +                if (us_socket_is_closed(SSL, s)) {
                      return s;
                  }
--
--                /* We don't want to fall through since we don't want to mess with timeout.
--                 * It makes little sense to drain any backpressure when the user has registered onWritable. */
 +                if (httpResponseData->sendFailed) {
 +                    return asyncSocket->close();
++                }
+ 
+-                /* We don't want to fall through since we don't want to mess with timeout.
+-                 * It makes little sense to drain any backpressure when the user has registered onWritable. */
++                /* The dispatch keeps polling after any short write the callback made, even one a later
++                 * send completed: only output still queued here is worth another writable event */
++                if (!httpResponseData->buffer.length() && httpResponseData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
++                    us_socket_stop_polling_writable(SSL, s);
 +                }
                  return s;
              }
@@ -848,10 +853,13 @@ new us_socket_timeout_due.
  // listen both on ipv6 and ipv4
 --- a/uSockets/src/libusockets.h
 +++ b/uSockets/src/libusockets.h
-@@ -297,6 +297,14 @@ int us_socket_is_reading(int ssl, struct us_socket_t *s);
+@@ -297,6 +297,17 @@ int us_socket_is_reading(int ssl, struct us_socket_t *s);
  /* Start or stop polling for input, leaving any polling for writable as it is */
  void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading);
  
++/* Stop polling for writable, which a short write started */
++void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s);
++
 +/* Fire the socket's timer at the earliest sweep that can still visit it: the one in progress if it is
 + * sweeping the socket's context, else the next */
 +void us_socket_timeout_due(int ssl, struct us_socket_t *s);
@@ -909,7 +917,7 @@ new us_socket_timeout_due.
          us_poll_change(&s->p, s->context->loop, us_poll_events(&s->p) | LIBUS_SOCKET_WRITABLE);
      }
  
-@@ -182,7 +186,20 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
+@@ -182,7 +186,27 @@ void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
      }
  }
  
@@ -922,6 +930,13 @@ new us_socket_timeout_due.
 +    }
 +}
 +
++void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s) {
++    int events = us_poll_events(&s->p);
++    if (events & LIBUS_SOCKET_WRITABLE) {
++        us_poll_change(&s->p, s->context->loop, events & LIBUS_SOCKET_READABLE);
++    }
++}
++
  int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more) {
 +    return us_socket_write_checked(ssl, s, data, length, msg_more, 0);
 +}
@@ -930,7 +945,7 @@ new us_socket_timeout_due.
  #ifndef LIBUS_NO_SSL
      if (ssl) {
          return us_internal_ssl_socket_write((struct us_internal_ssl_socket_t *) s, data, length, msg_more);
-@@ -195,7 +212,14 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
+@@ -195,7 +219,14 @@ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length
  
      int written = bsd_send(us_poll_fd(&s->p), data, length, msg_more);
      if (written != length) {
