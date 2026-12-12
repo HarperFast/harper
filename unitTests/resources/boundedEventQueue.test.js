@@ -73,6 +73,28 @@ describe('BoundedEventQueue', () => {
 		assert.ok(queue.canAccept(10));
 	});
 
+	it('keeps its byte count exact across many reads of a queue that never empties', () => {
+		const queue = new BoundedEventQueue(4, 1000);
+		let expected = 0;
+		for (let n = 1; n <= 3; n++) {
+			queue.deliver({ n }, n);
+			expected += n;
+		}
+		for (let n = 4; n <= 40; n++) {
+			assert.ok(queue.canAccept(n));
+			queue.deliver({ n }, n);
+			expected += n;
+			const read = queue.getNextMessage();
+			expected -= read.n;
+			assert.strictEqual(queue.queuedBytes, expected, `after reading ${read.n}`);
+		}
+		const rest = [];
+		let message;
+		while ((message = queue.getNextMessage()) !== undefined) rest.push(message.n);
+		assert.deepEqual(rest, [38, 39, 40]);
+		assert.strictEqual(queue.queuedBytes, 0);
+	});
+
 	it('delivers the whole backlog to a data listener that throws on part of it, then rethrows, keeping it installed', () => {
 		const queue = new BoundedEventQueue(4, 100);
 		queue.deliver({ n: 1 }, 5);

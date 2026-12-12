@@ -221,8 +221,10 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	readonly maxMessages: number;
 	readonly maxBytes: number;
 	queuedBytes = 0;
-	// parallel to `queue`: one entry for each queued message
+	// from #sizeHead on, parallel to `queue`: one entry for each queued message, read by index so a drain shifts
+	// only `queue`
 	#sizes: number[] | undefined;
+	#sizeHead = 0;
 	#pendingSize = 0;
 	#endsWhenRead = false;
 	constructor(maxMessages: number, maxBytes: number) {
@@ -251,7 +253,17 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	}
 	getNextMessage() {
 		const sizes = this.#sizes;
-		if (sizes?.length > 0) this.queuedBytes -= sizes.length === 1 ? sizes.pop() : sizes.shift();
+		if (sizes !== undefined && this.#sizeHead < sizes.length) {
+			this.queuedBytes -= sizes[this.#sizeHead++];
+			if (this.#sizeHead === sizes.length) {
+				sizes.length = 0;
+				this.#sizeHead = 0;
+			} else if (this.#sizeHead >= this.maxMessages) {
+				// a queue that never empties: the read entries are dropped once for every maxMessages read
+				sizes.splice(0, this.#sizeHead);
+				this.#sizeHead = 0;
+			}
+		}
 		const message = super.getNextMessage();
 		if (this.#endsWhenRead && !(this.queue?.length > 0)) {
 			this.#endsWhenRead = false;
@@ -273,6 +285,7 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	close(finalMessage?: Event) {
 		if (!this.closed) {
 			if (this.#sizes) this.#sizes.length = 0;
+			this.#sizeHead = 0;
 			this.queuedBytes = 0;
 		}
 		return super.close(finalMessage);
