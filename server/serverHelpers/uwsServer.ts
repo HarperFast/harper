@@ -189,7 +189,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 			// Stream the body: dispatch immediately with a push-based Readable and feed each chunk in as it
 			// arrives, so consumers (streamToBuffer, streaming deserializers) don't wait on — or hold — the
 			// whole body. streamToBuffer owns concatenation and the configurable per-request size limit;
-			// maxBodyBytes is only the coarse ceiling below, since uWS offers no way to pause the socket.
+			// maxBodyBytes is only the coarse ceiling below, since this adapter reads a body without pausing it.
 			let total = 0;
 			let ended = false;
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
