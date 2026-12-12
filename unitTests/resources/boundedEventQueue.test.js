@@ -210,6 +210,63 @@ describe('BoundedEventQueue', () => {
 		}
 	});
 
+	it('queues what a removeListener hook sends, also when the hook throws', () => {
+		const removers = [
+			(queue, listener) => queue.off('data', listener),
+			(queue) => queue.removeAllListeners('data'),
+			(queue) => queue.removeAllListeners(),
+		];
+		for (const remove of removers) {
+			for (const throws of [false, true]) {
+				const queue = new BoundedEventQueue(8, 100);
+				const listener = () => {};
+				queue.on('data', listener);
+				queue.on('removeListener', (name) => {
+					if (name !== 'data') return;
+					queue.deliver({ n: 1 }, 5);
+					if (throws) throw new Error('hook failure');
+				});
+				if (throws) assert.throws(() => remove(queue, listener), /hook failure/);
+				else remove(queue, listener);
+				queue.deliver({ n: 2 }, 5);
+				assert.strictEqual(queue.queuedBytes, 10);
+				const received = [];
+				queue.on('data', (message) => received.push(message.n));
+				assert.deepEqual(received, [1, 2]);
+			}
+		}
+	});
+
+	it('leaves every listener in place when removeAllListeners is given undefined', () => {
+		const queue = new BoundedEventQueue(8, 100);
+		const received = [];
+		queue.on('data', (message) => received.push(message.n));
+		queue.on('close', () => {});
+		queue.removeAllListeners(undefined);
+		queue.deliver({ n: 1 }, 5);
+		assert.deepEqual(received, [1]);
+		assert.strictEqual(queue.listenerCount('close'), 1);
+	});
+
+	it('gives the backlog to a data listener a newListener hook adds and to the one being added', () => {
+		for (const [add, expected] of [
+			['on', ['hooked 1', 'added 1']],
+			['prependListener', ['added 1', 'hooked 1']],
+		]) {
+			const queue = new BoundedEventQueue(8, 100);
+			queue.deliver({ n: 1 }, 5);
+			const received = [];
+			let hooked = false;
+			queue.on('newListener', (name) => {
+				if (name !== 'data' || hooked) return;
+				hooked = true;
+				queue.on('data', (message) => received.push(`hooked ${message.n}`));
+			});
+			queue[add]('data', (message) => received.push(`added ${message.n}`));
+			assert.deepEqual(received, expected, add);
+		}
+	});
+
 	it('tells a drain waiter only once a queued undefined leaves the queue empty', () => {
 		const queue = new BoundedEventQueue(4, 100);
 		queue.deliver(undefined, 1);

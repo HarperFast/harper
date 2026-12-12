@@ -1841,7 +1841,6 @@ const resolvedChainDescriptions: Record<string, Record<string, SerializedRoute[]
 	websocket: {},
 };
 
-// Keyed by string form, as chains are.
 const builtChainPorts: Record<string, Map<string, number | string>> = {
 	http: new Map(),
 	upgrade: new Map(),

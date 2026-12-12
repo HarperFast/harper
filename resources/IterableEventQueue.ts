@@ -138,8 +138,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	}
 	on(eventName: string | symbol, listener: ((data: Event) => void) | any) {
 		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog) return super.on(eventName, listener);
-		super.on(eventName, listener);
-		return this.takeBacklog();
+		return this.registerTakingBacklog(() => super.on(eventName, listener));
 	}
 	// the base `addListener` is the base `on`, and the base `prependListener` takes no backlog
 	addListener(eventName: string | symbol, listener: ((data: Event) => void) | any) {
@@ -148,8 +147,26 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	prependListener(eventName: string | symbol, listener: ((data: Event) => void) | any) {
 		if (eventName !== 'data' || this.hasDataListeners || this.drainingBacklog)
 			return super.prependListener(eventName, listener);
-		super.prependListener(eventName, listener);
+		return this.registerTakingBacklog(() => super.prependListener(eventName, listener));
+	}
+	// flagged as draining while the base runs its newListener hooks, so a data listener one adds joins this drain
+	private registerTakingBacklog(register: () => void) {
+		this.drainingBacklog = true;
+		try {
+			register();
+		} catch (error) {
+			this.drainingBacklog = false;
+			this.refreshDataListeners();
+			throw error;
+		}
+		this.drainingBacklog = false;
 		return this.takeBacklog();
+	}
+	/** Whether `send()` emits or queues, from the listeners there are now; a listener left takes what was queued. */
+	private refreshDataListeners() {
+		if (this.listenerCount('data') === 0) this.hasDataListeners = false;
+		else if (this.queue?.length > 0) this.takeBacklog();
+		else this.hasDataListeners = true;
 	}
 	/**
 	 * Delivers the backlog to the `data` listener just installed. Flagged after it, so a message sent meanwhile
@@ -184,10 +201,19 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	// torn down on disconnect). Without this it stayed stuck on `true` for the life
 	// of the queue once any 'data' listener had ever attached.
 	removeListener(eventName: string | symbol, listener: (...args: any[]) => void) {
-		const result = super.removeListener(eventName, listener);
 		// a backlog drain publishes it when it finishes, so nothing sent meanwhile overtakes the backlog
-		if (eventName === 'data' && !this.drainingBacklog) this.hasDataListeners = this.listenerCount('data') > 0;
-		return result;
+		if (eventName !== 'data' || this.drainingBacklog) return super.removeListener(eventName, listener);
+		return this.removeQueueing(() => super.removeListener(eventName, listener));
+	}
+	// queued while the base runs its removeListener hooks, which can send before the flag could follow, or throw
+	private removeQueueing(remove: () => void) {
+		this.hasDataListeners = false;
+		try {
+			remove();
+		} finally {
+			this.refreshDataListeners();
+		}
+		return this;
 	}
 	// `EventEmitter.off` is a direct alias of the *base* `removeListener`, so it
 	// would bypass the override above (and SSE teardown unsubscribes via `off`).
@@ -195,13 +221,10 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	off(eventName: string | symbol, listener: (...args: any[]) => void) {
 		return this.removeListener(eventName, listener);
 	}
-	removeAllListeners(eventName?: string | symbol) {
-		// by argument count: the base removes every event's listeners only when called with none
-		if (eventName === undefined) super.removeAllListeners();
-		else super.removeAllListeners(eventName);
-		if ((eventName === undefined || eventName === 'data') && !this.drainingBacklog)
-			this.hasDataListeners = this.listenerCount('data') > 0;
-		return this;
+	// passed on as given: the base removes every event's listeners only when called with no argument
+	removeAllListeners(...args: [eventName?: string | symbol]) {
+		if ((args.length > 0 && args[0] !== 'data') || this.drainingBacklog) return super.removeAllListeners(...args);
+		return this.removeQueueing(() => super.removeAllListeners(...args));
 	}
 }
 
