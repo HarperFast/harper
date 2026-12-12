@@ -559,7 +559,7 @@ function readBody(request) {
 			assert.ok(res.raw.startsWith(`HTTP/1.1 ${status}\r\n`), res.raw);
 			const source = failingSources.at(-1);
 			assert.ok(source.destroyed, 'the source is destroyed with the response');
-			// the source's own timer fires here; an 'error' with no listener would fail the run
+			// the source fails as it closes, a tick later; an 'error' with no listener would fail the run
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		});
 	}
@@ -574,7 +574,7 @@ function readBody(request) {
 		client.destroy();
 		await waitFor(() => failingSources.length > before, 5000);
 		await waitFor(() => failingSources.at(-1).destroyed, 5000);
-		// the source's own timer fires here; an 'error' with no listener would fail the run
+		// the source fails as it closes, a tick later; an 'error' with no listener would fail the run
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	});
 
@@ -1032,6 +1032,43 @@ function readBody(request) {
 		assert.strictEqual(request.body.readableLength, 0, 'its buffers are released');
 	});
 
+	it('discards what a paused body buffered when the upload passes the body ceiling', async function () {
+		let request;
+		let delivered = 0;
+		server = await createUwsServer({
+			socketPath,
+			maxBodyBytes: 12 * 1024,
+			handler: async (incoming) => {
+				request = incoming;
+				incoming.body.on('data', () => delivered++);
+				incoming.body.pause();
+				await new Promise((resolve) => incoming.signal.addEventListener('abort', resolve, { once: true }));
+				return { status: 200 };
+			},
+		});
+		const raw = await new Promise((resolve, reject) => {
+			let response = '';
+			const socket = net.connect(socketPath, async () => {
+				socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: ${64 * 1024}\r\n\r\n`);
+				socket.write(Buffer.alloc(8 * 1024));
+				// the over-limit write follows bytes the paused body already holds
+				await waitFor(() => request?.body.readableLength > 0, 5000).catch(reject);
+				socket.write(Buffer.alloc(56 * 1024));
+			});
+			const timer = setTimeout(() => socket.destroy(new Error('no 413 within 5 s')), 5000);
+			socket.on('data', (data) => (response += data.toString('latin1')));
+			socket.on('error', reject);
+			socket.on('close', () => {
+				clearTimeout(timer);
+				resolve(response);
+			});
+		});
+		assert.match(raw, /^HTTP\/1\.1 413 /);
+		assert.ok(request.body.destroyed, 'the rejected body is destroyed');
+		assert.strictEqual(request.body.readableLength, 0, 'its buffered bytes are released');
+		assert.strictEqual(delivered, 0, 'without reaching the paused consumer');
+	});
+
 	it('holds a slowly read upload to the stream buffer and one socket read', async function () {
 		let maxBuffered = 0;
 		server = await createUwsServer({
@@ -1129,42 +1166,63 @@ function readBody(request) {
 		if (!arrivedTogether) this.skip();
 	});
 
-	it("keeps a paused upload's connection past uWS's 10 s socket timeout", async function () {
-		// uWS arms a fixed 10 s timeout on resume(), and as data arrives in a read that a pause did not
-		// stop; either would close a connection whose handler is still working. Two chunked uploads run
-		// at once: one ends in the read that pauses it; the other is paused with megabytes still to come,
-		// and a read carries several of its chunks, so more arrives after the pause.
-		const port = await getFreeTcpPort();
-		let endedWhilePaused;
-		server = await createUwsServer({
-			host: '127.0.0.1',
-			port,
-			uploadStallTimeout: 60_000,
-			handler: async (request) => {
-				await waitFor(() => request.body.readableLength >= request.body.readableHighWaterMark);
-				if (request.pathname === '/ended') endedWhilePaused = request.body._readableState.ended;
-				if (request.pathname === '/stream') {
-					// 4 MiB over 13 s, so the late-reading client makes some writes short
-					let sent = 0;
-					const source = new Readable({ read() {} });
-					const timer = setInterval(() => {
-						source.push(Buffer.alloc(64 * 1024, 0x62));
-						if (++sent === 64) {
-							clearInterval(timer);
-							source.push(null);
-						}
-					}, 200);
-					return { status: 200, body: source };
-				}
-				await new Promise((resolve) => setTimeout(resolve, 13_000));
-				return { status: 200, body: String((await readBody(request)).length) };
-			},
+	describe("a paused upload and uWS's fixed 10 s socket timeout", function () {
+		// uWS arms a 10 s timeout on resume(), and as data arrives in a read that a pause did not stop;
+		// either would close a connection whose handler is still working. An upload that ends in the
+		// read that pauses it is the case only when the terminator shares that read, so it is recorded.
+		const ended = `${(96 * 1024).toString(16)}\r\n${'a'.repeat(96 * 1024)}\r\n0\r\n\r\n`;
+		const endedTogether = {};
+		let port;
+		let aborted;
+		let leaveReady;
+		let timeoutServer;
+		before(async function () {
+			port = await getFreeTcpPort();
+			timeoutServer = await createUwsServer({
+				host: '127.0.0.1',
+				port,
+				uploadStallTimeout: 60_000,
+				handler: async (request) => {
+					await waitFor(() => request.body.readableLength >= request.body.readableHighWaterMark);
+					endedTogether[request.pathname] = request.body._readableState.ended;
+					if (request.pathname === '/leave') {
+						leaveReady();
+						aborted = new Promise((resolve) => {
+							request.signal.addEventListener('abort', () => resolve(true), { once: true });
+							setTimeout(() => resolve(false), 3000);
+						});
+						await aborted;
+						return { status: 200 };
+					}
+					if (request.pathname === '/stream') {
+						// 4 MiB over 13 s, so the late-reading client makes some writes short
+						let sent = 0;
+						const source = new Readable({ read() {} });
+						const timer = setInterval(() => {
+							source.push(Buffer.alloc(64 * 1024, 0x62));
+							if (++sent === 64) {
+								clearInterval(timer);
+								source.push(null);
+							}
+						}, 200);
+						return { status: 200, body: source };
+					}
+					// /ended reads before it waits; /reader waits with megabytes still to come
+					const length = request.pathname === '/ended' ? (await readBody(request)).length : undefined;
+					await new Promise((resolve) => setTimeout(resolve, 13_000));
+					return { status: 200, body: String(length ?? (await readBody(request)).length) };
+				},
+			});
 		});
-		const exchange = (request, readLate) =>
+		after(function () {
+			timeoutServer?.close();
+		});
+		const exchange = (request, { readLate, halfCloseAfter } = {}) =>
 			new Promise((resolve, reject) => {
 				const chunks = [];
 				const socket = net.connect({ host: '127.0.0.1', port }, () => {
 					socket.write(request);
+					halfCloseAfter?.then(() => socket.end());
 					if (readLate) {
 						socket.pause();
 						setTimeout(() => socket.resume(), 2000);
@@ -1178,28 +1236,30 @@ function readBody(request) {
 					resolve(Buffer.concat(chunks).toString('latin1'));
 				});
 			});
-		const segment = `${(64 * 1024).toString(16)}\r\n${'a'.repeat(64 * 1024)}\r\n`;
-		const large = 64 * 64 * 1024;
-		const endedUpload = `${(96 * 1024).toString(16)}\r\n${'a'.repeat(96 * 1024)}\r\n0\r\n\r\n`;
-		const [ended, reader, streamed] = await Promise.all([
-			exchange(
-				`PUT /ended HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n${endedUpload}`
-			),
-			exchange(
-				`PUT /reader HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n` +
-					segment.repeat(64) +
-					'0\r\n\r\n'
-			),
-			exchange(
-				`PUT /stream HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n${endedUpload}`,
-				true
-			),
-		]);
-		assert.match(ended, /^HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\n98304$/);
-		assert.match(reader, new RegExp(`^HTTP/1\\.1 200 OK\\r\\n[\\s\\S]*\\r\\n\\r\\n${large}$`));
-		assert.ok(endedWhilePaused !== undefined, 'the handler saw the ended upload');
-		assert.match(streamed, /^HTTP\/1\.1 200 OK\r\n/);
-		assert.strictEqual(chunkedBodyLength(streamed), 64 * 64 * 1024, 'the whole stream arrived');
+		const put = (path) => `PUT ${path} HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n`;
+
+		it('keeps the connection of a handler slower than 10 s, and of a stream longer than 10 s', async function () {
+			const segment = `${(64 * 1024).toString(16)}\r\n${'a'.repeat(64 * 1024)}\r\n`;
+			const [endedReply, readerReply, streamedReply] = await Promise.all([
+				exchange(put('/ended') + ended),
+				// a read carries several chunks of this upload, so more arrives after the pause
+				exchange(put('/reader') + segment.repeat(64) + '0\r\n\r\n'),
+				exchange(put('/stream') + ended, { readLate: true }),
+			]);
+			assert.match(endedReply, /^HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\n98304$/);
+			assert.match(readerReply, /^HTTP\/1\.1 200 OK\r\n[\s\S]*\r\n\r\n4194304$/);
+			assert.match(streamedReply, /^HTTP\/1\.1 200 OK\r\n/);
+			assert.ok(streamedReply.endsWith('\r\n0\r\n\r\n'), 'the stream ended cleanly');
+			assert.strictEqual(chunkedBodyLength(streamedReply), 64 * 64 * 1024, 'the whole stream arrived');
+			if (!endedTogether['/ended'] || !endedTogether['/stream']) this.skip();
+		});
+
+		it('sees the client leave after an upload that ended while paused', async function () {
+			const ready = new Promise((resolve) => (leaveReady = resolve));
+			await exchange(put('/leave') + ended, { halfCloseAfter: ready });
+			if (!endedTogether['/leave']) this.skip();
+			assert.strictEqual(await aborted, true, 'the handler is cancelled when the client leaves');
+		});
 	});
 
 	it('streams a response from the upload while the client reads it late', async function () {
