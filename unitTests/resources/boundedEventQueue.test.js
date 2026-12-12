@@ -237,6 +237,56 @@ describe('BoundedEventQueue', () => {
 		}
 	});
 
+	it('hands the final message to the data listener left when a removal hook closes the queue', () => {
+		const queue = new BoundedEventQueue(8, 100);
+		const received = [];
+		const leaving = () => {};
+		queue.on('data', leaving);
+		queue.on('data', (message) => received.push(message.n));
+		queue.on('removeListener', (name) => {
+			if (name === 'data') queue.close({ n: 'final' });
+		});
+		// as a consumer cleaning up on close would
+		queue.on('close', () => queue.removeAllListeners('data'));
+		queue.off('data', leaving);
+		assert.deepEqual(received, ['final']);
+	});
+
+	it('gives the data listener a newListener hook puts in place of another what is sent after', () => {
+		const queue = new BoundedEventQueue(8, 100);
+		const replaced = () => {};
+		queue.on('data', replaced);
+		const received = [];
+		let hooked = false;
+		queue.on('newListener', (name) => {
+			if (name !== 'data' || hooked) return;
+			hooked = true;
+			queue.off('data', replaced);
+		});
+		queue.on('data', (message) => received.push(message.n));
+		queue.deliver({ n: 1 }, 5);
+		assert.deepEqual(received, [1]);
+		assert.strictEqual(queue.queuedBytes, 0);
+	});
+
+	it('throws what a newListener hook throws, also when the backlog it then hands over throws too', () => {
+		const queue = new BoundedEventQueue(8, 100);
+		queue.deliver({ n: 1 }, 5);
+		const handed = [];
+		let hooked = false;
+		queue.on('newListener', (name) => {
+			if (name !== 'data' || hooked) return;
+			hooked = true;
+			queue.on('data', (message) => {
+				handed.push(message.n);
+				throw new Error('listener failure');
+			});
+			throw new Error('hook failure');
+		});
+		assert.throws(() => queue.on('data', () => {}), /hook failure/);
+		assert.deepEqual(handed, [1]);
+	});
+
 	it('leaves every listener in place when removeAllListeners is given undefined', () => {
 		const queue = new BoundedEventQueue(8, 100);
 		const received = [];
