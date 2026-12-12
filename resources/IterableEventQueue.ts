@@ -47,21 +47,21 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	push(message: Event) {
 		return this.send(message);
 	}
-	send(message: Event) {
+	send(message: Event, byteLength?: number) {
 		if (this.closed) return false;
 		if (this.resolveNext) {
 			this.resolveNext({ value: message, done: false });
 			this.resolveNext = null;
 		} else if (!this.hasDataListeners) {
-			this.enqueue(message);
+			this.enqueue(message, byteLength);
 		} else if (!this.emit('data', message)) {
 			// no listener took it: the last one went, as from a removal hook, before the flag could follow
 			this.hasDataListeners = false;
-			this.enqueue(message);
+			this.enqueue(message, byteLength);
 		}
 		return true;
 	}
-	protected enqueue(message: Event) {
+	protected enqueue(message: Event, _byteLength?: number) {
 		if (!this.queue) this.queue = [];
 		if (this.queue.push(message) === 1) this.consumer?.wake();
 	}
@@ -75,7 +75,11 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		if (this.queue) this.queue.length = 0;
 		this.closedWith = finalMessage;
 		try {
-			if (finalMessage !== undefined) this.send(finalMessage);
+			if (finalMessage !== undefined) {
+				// a listener closing during a backlog drain: the backlog it would queue behind is gone, and 'close' follows it
+				if (this.drainingBacklog && this.listenerCount('data') > 0) this.emit('data', finalMessage);
+				else this.send(finalMessage);
+			}
 		} finally {
 			// a listener handling the final message may already have closed the queue
 			if (!this.closed) this.endIteration(true);
@@ -172,9 +176,8 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		return this.takeBacklog();
 	}
 	/**
-	 * Delivers the backlog to the `data` listener just installed. Flagged after it, so a message sent meanwhile
-	 * queues behind the backlog; emitted, so a listener added meanwhile gets the rest; all of it delivered before
-	 * the first throw is rethrown, and what is left when the last listener goes stays queued.
+	 * Delivers the backlog to the `data` listeners ahead of anything sent meanwhile, all of it before the first
+	 * listener error is rethrown; what is left when the last listener goes stays queued.
 	 */
 	private takeBacklog() {
 		this.drainingBacklog = true;
@@ -280,7 +283,6 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	// only `queue`
 	#sizes: number[] | undefined;
 	#sizeHead = 0;
-	#pendingSize = 0;
 	#endsWhenRead = false;
 	constructor(maxMessages: number, maxBytes: number) {
 		super();
@@ -293,18 +295,12 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		return queued === 0 || (queued < this.maxMessages && this.queuedBytes + byteLength <= this.maxBytes);
 	}
 	deliver(message: Event, byteLength: number) {
-		this.#pendingSize = byteLength;
-		try {
-			return this.send(message);
-		} finally {
-			this.#pendingSize = 0;
-		}
+		return this.send(message, byteLength);
 	}
-	protected enqueue(message: Event) {
-		const size = this.#pendingSize;
+	protected enqueue(message: Event, byteLength = 0) {
 		// recorded before the push, which can wake a consumer that reads it at once
-		(this.#sizes ??= []).push(size);
-		this.queuedBytes += size;
+		(this.#sizes ??= []).push(byteLength);
+		this.queuedBytes += byteLength;
 		super.enqueue(message);
 	}
 	getNextMessage() {
