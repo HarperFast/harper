@@ -474,16 +474,22 @@ export function routesTo(subscription: any, recordId: Id): boolean {
 	if (recordId === undefined) return false;
 	// the walk from any record ends at the root
 	if (subscriptionKey === null && subscription.includeDescendants && !subscription.onlyChildren) return true;
+	// past this depth no ancestor can match, so the walk stops there
+	const deepest = subscription.includeDescendants ? (subscription.onlyChildren ? 1 : Infinity) : 0;
 	let matchingKey = keyArrayToString(recordId);
+	// every key the walk visits is a prefix of the first
+	if (
+		typeof subscriptionKey === 'string' &&
+		typeof matchingKey === 'string' &&
+		!matchingKey.startsWith(subscriptionKey)
+	)
+		return false;
 	let ancestorLevel = 0;
 	while (true) {
-		if (matchingKey === subscriptionKey)
-			return (
-				ancestorLevel === 0 || (subscription.includeDescendants && !(subscription.onlyChildren && ancestorLevel > 1))
-			);
+		if (matchingKey === subscriptionKey) return true;
 		if (matchingKey == null) return false;
 		const lastSlash = matchingKey.lastIndexOf?.('/', matchingKey.length - 2);
-		if (lastSlash !== matchingKey.length - 1) ancestorLevel++;
+		if (lastSlash !== matchingKey.length - 1 && ++ancestorLevel > deepest) return false;
 		const parentKey = lastSlash > -1 ? matchingKey.slice(0, lastSlash + 1) : null;
 		matchingKey = parentKey === matchingKey ? null : parentKey;
 	}

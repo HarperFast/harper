@@ -228,10 +228,11 @@ describe('wholeTransactions subscriptions', () => {
 			['a prefix', { id: 'p/' }, ['p/a', 'p/a/b', 'p/a/b/c', 'p/z', ['p', 'a'], ['p', 'a', 'b']]],
 			['an exact key, children only', { id: 'p/a', onlyChildren: true }, ['p/a', ['p', 'a']]],
 			['a composite key, children only', { id: ['p', 'a'], onlyChildren: true }, ['p/a', ['p', 'a']]],
+			['the root, children only', { onlyChildren: true }, ['top']],
 		])
 			it(`replays to ${scope} what live delivery sends it`, async () => {
 				const T = freshTable();
-				const ids = ['p/a', 'p/a/b', 'p/a/b/c', 'p/z', 'q/a', ['p', 'a'], ['p', 'a', 'b']];
+				const ids = ['top', 'p/a', 'p/a/b', 'p/a/b/c', 'p/z', 'q/a', ['p', 'a'], ['p', 'a', 'b']];
 				const startTime = Date.now() - 1;
 				await writeTransaction(T, ids);
 				const { events } = await subscribe(T, { ...request, startTime });
