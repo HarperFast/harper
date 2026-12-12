@@ -52,7 +52,8 @@ function shape(events) {
 	);
 }
 
-// Yields `entries` before the range's own entries on the next pass, as a decode failure or a lost id would.
+// Yields `entries` before the range's own entries on the next pass, as a decode failure or a lost id would; an
+// entry's `logName` is the log the range reports it from.
 function injectEntry(range, ...entries) {
 	const original = range[Symbol.iterator];
 	range[Symbol.iterator] = function () {
@@ -60,7 +61,9 @@ function injectEntry(range, ...entries) {
 		return {
 			next() {
 				if (entries.length === 0) return iterator.next();
-				return { done: false, value: entries.shift() };
+				const { logName, ...entry } = entries.shift();
+				if (logName !== undefined) range.lastReturned.logName = logName;
+				return { done: false, value: entry };
 			},
 		};
 	};
@@ -552,7 +555,10 @@ describe('wholeTransactions subscriptions', () => {
 				opened.push(out);
 				assert.strictEqual(options().includeLogName, false);
 				const whole = await subscribe(T, { startTime: Date.now() });
-				assert.strictEqual(options().includeLogName, true);
+				assert.strictEqual(options().includeLogName, 'range');
+				await T.put('named', { name: 'named' });
+				await waitFor(() => whole.events.some((event) => event.id === 'named'));
+				assert.strictEqual(T.auditStore.subscriptionLogRange.lastReturned.logName, 'local');
 				whole.subscription.end();
 				assert.strictEqual(options().includeLogName, false);
 			});
