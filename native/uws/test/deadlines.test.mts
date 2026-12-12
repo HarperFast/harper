@@ -225,7 +225,9 @@ describe('deadlines', () => {
 		clients.resumed = client(port, body('/resumed-body'));
 		clients.keepAlive = client(port, get('/small'));
 		// About 256 KiB a second: the response stays queued well past every deadline.
-		const slow = (clients.slow = client(port, get('/large'), { reading: false }));
+		const slow = (clients.slow = client(port, get('/large'), {
+			reading: false,
+		}));
 		const trickle = setInterval(() => {
 			slow.socket.once('data', () => slow.socket.pause());
 			slow.socket.resume();
@@ -270,35 +272,111 @@ describe('deadlines', () => {
 });
 
 // Node's client connects to a named pipe on Windows, while uSockets listens on AF_UNIX.
-describe('a client that stops reading', { skip: process.platform === 'win32' }, () => {
-	it('is closed 8 to 12 seconds after its kernel stopped taking the reply', async () => {
-		// A Unix socket's buffers do not grow as TCP's do, so the kernel stops taking the reply at once and
-		// for good.
-		const path = join(tmpdir(), `uws-unread-${process.pid}.sock`);
-		rmSync(path, { force: true });
-		let startedAt = 0;
-		let abortedAt = 0;
-		const unixApp = uws.App().get('/unread', (res) => {
-			res.onAborted(() => (abortedAt = Date.now()));
+/** Listens on a fresh Unix socket, whose buffers do not grow as TCP's do: a client that stops reading stops
+ * the kernel taking the reply at once and for good. */
+async function listenUnix(app: uws.TemplatedApp, name: string): Promise<string> {
+	const path = join(tmpdir(), `uws-${name}-${process.pid}.sock`);
+	rmSync(path, { force: true });
+	const listening = await new Promise<uws.ListenSocket | false>((resolve) => app.listen_unix(resolve, path));
+	assert(listening);
+	return path;
+}
+
+describe('slow clients', { concurrency: true }, () => {
+	it(
+		'closes a Unix socket client 8 to 12 seconds after its kernel stopped taking the reply',
+		{
+			skip: process.platform === 'win32',
+		},
+		async () => {
+			let startedAt = 0;
+			let abortedAt = 0;
+			const unixApp = uws.App().get('/unread', (res) => {
+				res.onAborted(() => (abortedAt = Date.now()));
+				res.onWritable(() => true);
+				startedAt = Date.now();
+				res.write(big);
+			});
+			const path = await listenUnix(unixApp, 'unread');
+			const reader = connect(path, () => reader.write(get('/unread')));
+			reader.pause();
+			reader.on('error', () => {});
+			try {
+				await waitFor(() => abortedAt !== 0, 16000);
+				const elapsed = abortedAt - startedAt;
+				assert.ok(elapsed >= 7500 && elapsed <= 13000, `closed ${elapsed} ms after the reply stopped leaving`);
+			} finally {
+				reader.destroy();
+				unixApp.close();
+				rmSync(path, { force: true });
+			}
+		}
+	);
+
+	it('closes a TCP client that stopped reading', async () => {
+		const tcpApp = uws.App();
+		let aborted = false;
+		tcpApp.get('/unread', (res) => {
+			res.onAborted(() => (aborted = true));
 			res.onWritable(() => true);
-			startedAt = Date.now();
 			res.write(big);
 		});
-		const listening = await new Promise<uws.ListenSocket | false>((resolve) => unixApp.listen_unix(resolve, path));
-		assert(listening);
-		const reader = connect(path, () => reader.write(get('/unread')));
-		reader.pause();
-		reader.on('error', () => {});
+		const { port, socket: listening } = await listen(tcpApp);
+		const reader = client(port, get('/unread'), { reading: false });
 		try {
-			await waitFor(() => abortedAt !== 0, 16000);
-			const elapsed = abortedAt - startedAt;
-			assert.ok(elapsed >= 7500 && elapsed <= 13000, `closed ${elapsed} ms after the reply stopped leaving`);
+			// A TCP client's kernel can go on taking a little of the reply seconds later, which moves the deadline.
+			await waitFor(() => aborted, 30000);
 		} finally {
-			reader.destroy();
-			unixApp.close();
-			rmSync(path, { force: true });
+			reader.socket.destroy();
+			uws.us_listen_socket_close(listening);
 		}
 	});
+
+	it(
+		'sends all of an early reply to a client that half-closes mid-upload and reads slowly',
+		{
+			skip: process.platform === 'win32',
+		},
+		async () => {
+			const unixApp = uws.App().post('/early', (res) => {
+				res.onData(() => {});
+				res.end(big);
+			});
+			const path = await listenUnix(unixApp, 'early');
+			let bytes = 0;
+			let ended = false;
+			const reader = connect(path, () =>
+				reader.write('POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabcdefghij')
+			);
+			reader.pause();
+			reader.on('data', (chunk) => (bytes += chunk.length));
+			reader.on('end', () => (ended = true));
+			reader.on('error', () => {});
+			const trickle = setInterval(() => {
+				reader.once('data', () => reader.pause());
+				reader.resume();
+			}, 250);
+			try {
+				await delay(200);
+				// The upload stops for good, so nothing but the reply's own progress may bound the wait.
+				reader.end();
+				await delay(14000);
+				clearInterval(trickle);
+				reader.resume();
+				await waitFor(
+					() => ended,
+					10000,
+					() => `${bytes} bytes`
+				);
+				assert.ok(bytes > big.length, `${bytes} bytes`);
+			} finally {
+				clearInterval(trickle);
+				reader.destroy();
+				unixApp.close();
+				rmSync(path, { force: true });
+			}
+		}
+	);
 });
 
 describe('the timer sweep', () => {
@@ -306,9 +384,13 @@ describe('the timer sweep', () => {
 		const app = uws.App();
 		const responses: Record<string, uws.HttpResponse> = {};
 		const abortedAt: Record<string, number> = {};
+		let wroteToOlder = false;
 		app.post('/stall/:name', (res, req) => {
 			const name = req.getParameter(0)!;
 			responses[name] = res;
+			res.onData(() => {});
+			// A paused upload has no receive deadline: both start in the same tick once resumed together.
+			res.pause();
 			res.onAborted(() => {
 				abortedAt[name] = Date.now();
 				// The sweep visits the newer connection first. Its timeout writes more to the older one than
@@ -316,6 +398,7 @@ describe('the timer sweep', () => {
 				// in the same tick: that deadline must not move on.
 				if (name === 'newer' && !abortedAt.older) {
 					responses.older!.write(big);
+					wroteToOlder = true;
 				}
 			});
 		});
@@ -325,8 +408,11 @@ describe('the timer sweep', () => {
 		await waitFor(() => responses.older !== undefined);
 		const newer = client(port, body('newer'));
 		await waitFor(() => responses.newer !== undefined);
+		responses.older!.resume();
+		responses.newer!.resume();
 		try {
 			await waitFor(() => abortedAt.older !== undefined && abortedAt.newer !== undefined, 16000);
+			assert.ok(wroteToOlder, 'the older connection closed before the newer');
 			assert.ok(
 				abortedAt.older! - abortedAt.newer! < 1500,
 				`the older connection closed ${abortedAt.older! - abortedAt.newer!} ms after the newer`
@@ -383,6 +469,42 @@ describe('a writable dispatch', () => {
 		} finally {
 			a.socket.destroy();
 			b.socket.destroy();
+			uws.us_listen_socket_close(listening);
+		}
+	});
+});
+
+describe('a WebSocket end', () => {
+	it('sends what was queued, then its close frame, when the queue is over maxBackpressure', async () => {
+		const app = uws.App();
+		app.ws('/ws-end', {
+			maxBackpressure: 1024,
+			open(ws) {
+				ws.send(big, true);
+				ws.end(1000, 'done');
+			},
+		});
+		const { port, socket: listening } = await listen(app);
+		const c = client(
+			port,
+			'GET /ws-end HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+				'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+			{ reading: false }
+		);
+		let tail = Buffer.alloc(0);
+		c.socket.on('data', (chunk: Buffer) => (tail = Buffer.concat([tail, chunk]).subarray(-16)));
+		try {
+			await delay(200);
+			c.socket.resume();
+			await waitFor(
+				() => c.closed,
+				10000,
+				() => `${c.bytes} bytes`
+			);
+			assert.ok(c.bytes > big.length, `${c.bytes} bytes`);
+			assert.deepStrictEqual(tail.subarray(-8), Buffer.from([0x88, 6, 0x03, 0xe8, ...Buffer.from('done')]));
+		} finally {
+			c.socket.destroy();
 			uws.us_listen_socket_close(listening);
 		}
 	});

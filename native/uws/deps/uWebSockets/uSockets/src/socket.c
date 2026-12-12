@@ -195,13 +195,6 @@ void us_socket_timeout_due(int ssl, struct us_socket_t *s) {
     }
 }
 
-void us_socket_stop_polling_writable(int ssl, struct us_socket_t *s) {
-    int events = us_poll_events(&s->p);
-    if (events & LIBUS_SOCKET_WRITABLE) {
-        us_poll_change(&s->p, s->context->loop, events & LIBUS_SOCKET_READABLE);
-    }
-}
-
 int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more) {
     return us_socket_write_checked(ssl, s, data, length, msg_more, 0);
 }

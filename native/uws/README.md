@@ -103,9 +103,10 @@ example with `buffer.slice(0)`.
   has been sent, the server half-closes the connection and reads and drops what the client still
   sends until the client closes or 8 to 12 seconds pass, so the client can read the whole response.
 - **`onWritable`.** The callback runs once the output the connection already had queued has been
-  sent, and its return value is ignored. Its offset, like `getWriteOffset()`, counts the bytes the
-  response has accepted, including any still queued, not the bytes the client has received: retry a
-  `tryEnd` from that offset.
+  sent, and its return value is ignored. Its offset, like `getWriteOffset()`, counts the body bytes
+  `tryEnd` has accepted, including any still queued, not the bytes the client has received: retry a
+  `tryEnd` from that offset. `write()` does not advance it, so a chunked producer tracks its own
+  progress.
 - **A cut-off body after its response.** When the connection closes before a body ends whose response
   has already ended, its `onData` callback is called once more with an empty buffer, `isLast` false and
   a third argument, `aborted`, true. While the response is pending, `onAborted` reports the close

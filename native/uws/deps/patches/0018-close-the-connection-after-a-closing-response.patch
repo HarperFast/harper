@@ -6,11 +6,11 @@ second Connection field. Once a response ends on a connection that closes, the s
 sends what it queued, and then half-closes: it reads on and drops what arrives until the peer closes or
 the receive deadline passes, since closing with input unread would reset the connection and could cost
 the peer the end of the reply. A client that half-closes after its request still gets the rest of a
-finished response that is still queued: the connection then closes once it has left, as after
-Connection: close. A Connection: close written as a response header marks the connection, so end()
-writes no second field, and end() or tryEnd() asked to close the connection after the body has started
-no longer writes a Connection field into the body. A status line given to the binding's raw writeStatus
-is not scanned; the caller passes closeConnection instead.
+finished response that is still queued, bounded by the send deadline alone: the connection then closes
+once it has left, as after Connection: close. A Connection: close written as a response header marks the
+connection, so end() writes no second field, and end() or tryEnd() asked to close the connection after
+the body has started no longer writes a Connection field into the body. A status line given to the
+binding's raw writeStatus is not scanned; the caller passes closeConnection instead.
 
 --- a/src/HttpContext.h
 +++ b/src/HttpContext.h
@@ -108,7 +108,7 @@ is not scanned; the caller passes closeConnection instead.
                          }
                      }
                  }
-@@ -417,10 +451,8 @@ private:
+@@ -411,10 +445,8 @@ private:
              /* Should we close this connection after a response - and is this response really done? */
              if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                  if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
@@ -121,21 +121,27 @@ is not scanned; the caller passes closeConnection instead.
                  }
              }
  
-@@ -433,6 +465,14 @@ private:
-         /* Handle FIN, HTTP does not support half-closed sockets, so simply close */
+@@ -424,10 +456,18 @@ private:
+             return s;
+         });
+ 
+-        /* Handle FIN, HTTP does not support half-closed sockets, so simply close */
          us_socket_context_on_end(SSL, getSocketContext(), [](us_socket_t *s) {
  
+-            /* We do not care for half closed sockets */
 +            /* A finished response still leaving goes out first: closing now would drop what the peer is
-+             * still reading. Once it has left, the connection closes as after Connection: close */
++             * still reading. Once it has left, the connection closes as after Connection: close. Nothing
++             * more can arrive, so only the send deadline bounds the wait */
 +            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
 +            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length()) {
 +                httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;
++                ((HttpResponse<SSL> *) s)->setReceiveDeadline(false);
 +                return s;
 +            }
 +
-             /* We do not care for half closed sockets */
              AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
              return asyncSocket->close();
+ 
 --- a/src/HttpParser.h
 +++ b/src/HttpParser.h
 @@ -41,6 +41,8 @@ namespace uWS {
@@ -149,7 +155,7 @@ is not scanned; the caller passes closeConnection instead.
  template <typename T>
 --- a/src/HttpResponse.h
 +++ b/src/HttpResponse.h
-@@ -58,11 +58,17 @@ private:
+@@ -55,11 +55,17 @@ private:
       * request once this exchange can be reused and its response has left. One already running is kept,
       * so that only received bytes move it */
      void settleReceiveDeadline(bool reading) {
@@ -167,7 +173,7 @@ is not scanned; the caller passes closeConnection instead.
          } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
              owed = reading;
          } else {
-@@ -75,12 +81,64 @@ private:
+@@ -72,12 +78,64 @@ private:
          Super::setReceiveDeadline(owed);
      }
  
@@ -233,7 +239,7 @@ is not scanned; the caller passes closeConnection instead.
      /* Write an unsigned 32-bit integer in hex */
      void writeUnsignedHex(unsigned int value) {
          /* Buf really only needs to be 8 long but building with
-@@ -160,8 +218,9 @@ private:
+@@ -157,8 +215,9 @@ private:
               * It is a connection close when either of the two parties say so but the
               * one party must tell the other one so.
               *
@@ -245,7 +251,7 @@ is not scanned; the caller passes closeConnection instead.
                  writeHeader("Connection", "close");
              }
  
-@@ -189,10 +248,7 @@ private:
+@@ -186,10 +245,7 @@ private:
                  if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                      if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                          if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
@@ -257,7 +263,7 @@ is not scanned; the caller passes closeConnection instead.
                              return true;
                          }
                      }
-@@ -253,10 +309,7 @@ private:
+@@ -250,10 +306,7 @@ private:
                      if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                          if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                              if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
@@ -269,7 +275,7 @@ is not scanned; the caller passes closeConnection instead.
                              }
                          }
                      }
-@@ -480,6 +533,11 @@ public:
+@@ -475,6 +528,11 @@ public:
      HttpResponse *writeHeader(std::string_view key, std::string_view value) {
          writeStatus(HTTP_200_OK);
  
@@ -281,7 +287,15 @@ is not scanned; the caller passes closeConnection instead.
          Super::template write<true>(key.data(), (int) key.length());
          Super::template write<true>(": ", 2);
          Super::template write<true>(value.data(), (int) value.length());
-@@ -624,10 +682,7 @@ public:
+@@ -520,7 +578,6 @@ public:
+      * Returns [ok, hasResponded] */
+     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
+         bool ok = internalEnd(data, totalSize, true, true, closeConnection);
+-        /* Ending a Connection: close response can close the socket, which destroys its extension */
+         if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
+             return {ok, true};
+         }
+@@ -619,10 +676,7 @@ public:
              if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                  if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                      if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {

@@ -444,12 +444,6 @@ private:
                 if (httpResponseData->sendFailed) {
                     return asyncSocket->close();
                 }
-
-                /* Only this socket's own blocked output keeps it polling for writable: a short write the
-                 * callback made to another socket flags the loop as well */
-                if (!httpResponseData->buffer.length() && httpResponseData->sendDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
-                    us_socket_stop_polling_writable(SSL, s);
-                }
                 return s;
             }
 
@@ -467,18 +461,18 @@ private:
             return s;
         });
 
-        /* Handle FIN, HTTP does not support half-closed sockets, so simply close */
         us_socket_context_on_end(SSL, getSocketContext(), [](us_socket_t *s) {
 
             /* A finished response still leaving goes out first: closing now would drop what the peer is
-             * still reading. Once it has left, the connection closes as after Connection: close */
+             * still reading. Once it has left, the connection closes as after Connection: close. Nothing
+             * more can arrive, so only the send deadline bounds the wait */
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
             if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length()) {
                 httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;
+                ((HttpResponse<SSL> *) s)->setReceiveDeadline(false);
                 return s;
             }
 
-            /* We do not care for half closed sockets */
             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
             return asyncSocket->close();
 
