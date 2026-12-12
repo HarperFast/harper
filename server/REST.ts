@@ -1031,7 +1031,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			(ws as any).on('message', holdFrame);
 			let iterator;
 			let responseReleased = false;
-			// once, for an iterator that arrives after the connection ended too, and never letting its failure escape
+			// also for an iterator that arrives after the close
 			const releaseResponse = () => {
 				if (responseReleased || !iterator) return;
 				responseReleased = true;

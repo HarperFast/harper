@@ -180,7 +180,6 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		let failed = false;
 		let failure: unknown;
 		try {
-			// by length: a message can be undefined
 			while (this.queue?.length > 0 && this.listenerCount('data') > 0) {
 				try {
 					this.emit('data', this.getNextMessage());
@@ -234,7 +233,6 @@ class EventQueueIterator<Event extends object = any> implements AsyncIterator<Ev
 	}
 	// @ts-expect-error TypeScript is wrong, the JS engine accepts MaybePromise<...>
 	next(): IteratorResult<Event> | Promise<IteratorResult<Event>> {
-		// by length: a message can be undefined
 		const queued = this.queue.queue?.length > 0;
 		const message = this.queue.getNextMessage();
 		if (queued) {

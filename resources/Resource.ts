@@ -91,6 +91,8 @@ export const PREPARE_DEFAULT_SUBSCRIPTION = Symbol('prepareDefaultSubscription')
  */
 export const RESOLVED_SUBSCRIBER = Symbol('resolvedSubscriber');
 
+function ignore() {}
+
 /**
  * This is the main class that can be extended for any resource in Harper and provides the essential reusable
  * uniform interface for interacting with data, defining the API for providing data (data sources) and for consuming
@@ -597,7 +599,11 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 		incomingMessages: IterableEventQueue<Record>
 	): AsyncIterable<Record> | Promise<AsyncIterable<Record>> {
 		// convert subscription to an (async) iterator
-		const query = (this.constructor as any).loadAsInstance === false ? target : incomingMessages;
+		const loadsAsInstance = (this.constructor as any).loadAsInstance !== false;
+		const query = loadsAsInstance ? incomingMessages : target;
+		const input = loadsAsInstance ? target : incomingMessages;
+		// this subscription never reads what the client sends: drop it as it arrives, rather than leave it unread
+		if (this.connect === Resource.prototype.connect && input instanceof IterableEventQueue) input.on('data', ignore);
 		if ((query as any)?.subscribe !== false) {
 			// subscribing is the default action, but can be turned off
 			(this.getContext() as any)?.[PREPARE_DEFAULT_SUBSCRIPTION]?.(this, query);
