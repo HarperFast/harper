@@ -1205,13 +1205,15 @@ function copyTargetProperties(to: any, from: any, skip?: Set<string | symbol>) {
 		if (ITERATOR_KEYS.has(key) || skip?.has(key) || (typeof key === 'string' && ARRAY_INDEX.test(key))) continue;
 		Object.defineProperty(to, key, { value: from[key], writable: true, enumerable: true, configurable: true });
 	}
-	// options held on a prototype object, and a prototype's permission flag, still apply to the copy
+	// options held on a prototype still apply to the copy
 	for (const key in from) {
 		if (Object.hasOwn(from, key) || ITERATOR_KEYS.has(key) || skip?.has(key)) continue;
 		Object.defineProperty(to, key, { value: from[key], writable: true, enumerable: true, configurable: true });
 	}
-	if (!Object.hasOwn(to, 'checkPermission') && from.checkPermission !== undefined)
-		to.checkPermission = from.checkPermission;
+	if (!Object.hasOwn(to, 'checkPermission')) {
+		const checkPermission = from.checkPermission;
+		if (checkPermission !== undefined) to.checkPermission = checkPermission;
+	}
 }
 
 function isOneShotIterator(value: any): boolean {
@@ -1232,7 +1234,7 @@ function isOneShotIterator(value: any): boolean {
 
 function bufferConditions(query: any, source: Iterable<any>, method: string) {
 	if (!acceptsPlainAssignment(query, 'conditions')) {
-		// a read leaves it to the table, which reads it once; a hook could spend it first, and a delete would then run unfiltered
+		// a read leaves it to the table, which reads it once; a delete would run unfiltered if a hook spent it first
 		if (method !== 'delete') return;
 		throw new ClientError('Conditions given as an iterator must be a writable property of the target, or an array');
 	}
@@ -1241,7 +1243,10 @@ function bufferConditions(query: any, source: Iterable<any>, method: string) {
 	if (!acceptsPlainAssignment(query, 'conditions'))
 		throw new ClientError('The conditions of this target were changed while they were read');
 	// an empty iterator is passed on as given; an empty array would mean no conditions
-	if (conditions.length > 0) query.conditions = conditions;
+	if (conditions.length === 0) return;
+	query.conditions = conditions;
+	// a target that forwards or ignores the write would still hand the table the spent iterator
+	if (query.conditions !== conditions) throw new ClientError('The conditions of this target could not be replaced');
 }
 
 function acceptsPlainAssignment(object: any, key: string): boolean {
