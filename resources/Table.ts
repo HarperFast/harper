@@ -1788,7 +1788,10 @@ interface TableResourceClass {
 	subscribeOnThisThread(workerIndex: any, options: any): boolean;
 	/** The committed head of every transaction log of the table's database (RocksDB). */
 	getLogHeads(): LogVector;
-	/** The table's events after transaction-log positions, up to `through` (RocksDB). */
+	/**
+	 * The table's events after transaction-log positions, up to `through` (RocksDB). Log entries carry no checksum:
+	 * an entry damaged so that it still decodes is returned as what it decodes to.
+	 */
 	readLogEvents(request: {
 		from: LogVector;
 		through?: LogVector;
