@@ -9,3 +9,4 @@ A key position is this node's watermark, and another origin can commit below it 
 - No key bounds an arrival-order read, so the replay's highest key is the scalar candidate only once every log is read to the handoff (`subscribeLogCursors.test.js`).
 - Heads are `lastCommittedPosition`, advanced only once a commit is visible (`logHeadVisibility.test.js`).
 - An event passes its transaction only at the transaction's last entry (`logPositionOf`); one committed before the subscription registered never passes (`committedAtRegistration`), since the heads read after subscribing cover it.
+- **Positions trust the log's storage.** A log entry carries no checksum (rocksdb-js), and positions add none: an entry damaged so that it still decodes is read as what it decodes to. Detecting that needs a per-entry checksum, a log-format change; only a read that fails ends a feed (`ResumeHistoryUnavailableError`).
