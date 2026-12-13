@@ -492,29 +492,85 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.deepStrictEqual([...received.target], [RED]);
 		});
 
-		it('closes the cursor it opens to classify a reusable iterable that has a next()', async function () {
-			let opened = 0;
-			let closed = 0;
-			const reusable = {
-				isCollection: true,
-				next: () => ({ done: true }),
+		it(
+			'keeps every condition of a conditions adapter that hands out one shared cursor',
+			withRows(
+				() => Rows,
+				async (remainingIds) => {
+					const shared = generate(RED, LARGE);
+					const adapter = { next: () => shared.next(), [Symbol.iterator]: () => shared };
+					await Rows.delete({ isCollection: true, conditions: adapter });
+					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+				}
+			)
+		);
+
+		it(
+			'keeps every condition of a target that hands out one shared cursor',
+			withRows(
+				() => Rows,
+				async (remainingIds) => {
+					const shared = generate(RED, LARGE);
+					await Rows.delete(collection({ next: () => shared.next(), [Symbol.iterator]: () => shared }));
+					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+				}
+			)
+		);
+
+		it('does not carry a prototype index or a name the array already has', async function () {
+			const proto = { 0: { attribute: 'size', value: LARGE.value }, map: 'not a function', limit: 3 };
+			const source = Object.assign(Object.create(proto), generate(RED, LARGE));
+			const target = Object.setPrototypeOf(source, proto);
+			Object.defineProperties(target, {
+				next: { value: () => ({ done: true }) },
+				[Symbol.iterator]: { value: () => [RED][Symbol.iterator]() },
+			});
+			await Probe.delete(Object.assign(target, { slice: undefined, sort: undefined }));
+			assert.deepStrictEqual([...received.target], [RED]);
+			assert.strictEqual(received.target.map, Array.prototype.map);
+			assert.strictEqual(received.target.limit, 3);
+		});
+
+		it('carries a row filter and a limit held non-enumerably on a prototype', async function () {
+			const rowFilter = () => true;
+			const proto = {};
+			Object.defineProperty(proto, 'rowFilter', { value: rowFilter });
+			Object.defineProperty(proto, 'limit', { get: () => 2 });
+			let next = 0;
+			const source = Object.create(proto, {
+				next: { value: () => (next++ ? { done: true } : { value: RED, done: false }) },
+				[Symbol.iterator]: {
+					value() {
+						return this;
+					},
+				},
+			});
+			await Probe.delete(source);
+			assert.strictEqual(received.target.rowFilter, rowFilter);
+			assert.strictEqual(received.target.limit, 2);
+		});
+
+		it('refuses a conditions iterator that replaces its own property with an empty array', async function () {
+			const target = { isCollection: true };
+			target.conditions = {
+				next() {
+					target.conditions = [];
+					return { done: true };
+				},
 				[Symbol.iterator]() {
-					opened++;
-					return {
-						next: () => ({ done: true }),
-						return() {
-							closed++;
-							return {};
-						},
-						[Symbol.iterator]() {
-							return this;
-						},
-					};
+					return this;
 				},
 			};
-			await Probe.delete(reusable);
-			assert.strictEqual(closed, 1);
-			assert(opened > closed);
+			received = undefined;
+			await assert.rejects(Probe.delete(target), /changed while they were read/);
+			assert.strictEqual(received, undefined);
+		});
+
+		it('refuses a conditions iterator that cannot be written when authorization is requested', async function () {
+			const conditions = generate(RED, LARGE);
+			const target = Object.defineProperty({ isCollection: true }, 'conditions', { value: conditions });
+			assert.throws(() => Probe.search(target, { authorize: true }), ClientError);
+			assert.deepStrictEqual([...conditions], [RED, LARGE]);
 		});
 
 		it('carries enumerable options held on a prototype, reading each once', async function () {
