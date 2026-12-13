@@ -77,7 +77,7 @@ type StorageInfo = {
 	end?: number;
 	saving?: Promise<void>;
 	saved?: boolean; // saving settled successfully; distinguishes durable from still-streaming when fileId is already assigned
-	restoreEpoch?: number; // blobRestoreEpochs at save start
+	restoreEpoch?: number;
 	asString?: string;
 	deleteOnFailure?: boolean;
 	// Slices share this state with their source, so condemning either instance invalidates every view

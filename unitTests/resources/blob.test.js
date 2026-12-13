@@ -2185,6 +2185,9 @@ describe('Blob test', () => {
 			const path = getFilePathForBlob(blob);
 			assert(existsSync(path), 'the failed save leaves its partial file');
 			deleteUncommittedBlob(blob);
+			const state = getBlobHoldStateForTesting(store, getFileId(blob));
+			assert.strictEqual(state.pendingReclamation, true);
+			assert.strictEqual(Atomics.load(state.table, state.slot), 0, 'queued, not claimed for an unlink');
 			await delay(200);
 			assert(existsSync(path), 'a failed save waits out the retention window');
 			await deleteBlobAndWait(blob);
