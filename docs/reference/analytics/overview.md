@@ -270,6 +270,8 @@ These cover connected sessions only. A durable session whose client is disconnec
 | ----------------------- | --------------------------------------- | -------- | ------ | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `subscription-overflow` | `sse`, `ws`, `mqtt`, `ndjson` or `http` |          |        | count | Subscribers disconnected for falling more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) behind; `http` is a subscription streamed in any other format (JSON, CBOR, MessagePack, CSV) |
 
+An MQTT connection closed for an overflow is also counted in `mqtt-disconnect`, under the `server-error` cause.
+
 ### Replication Metrics
 
 | `metric`              | `path`              | `method`      | `type`    | Unit  | Description                                                |
