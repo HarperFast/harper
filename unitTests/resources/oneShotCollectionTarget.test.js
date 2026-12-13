@@ -309,10 +309,7 @@ describe('a one-shot collection target keeps every condition', function () {
 				() => Rows,
 				async (remainingIds) => {
 					const { iterator, closed } = failingAfterRed();
-					await assert.rejects(
-						async () => Rows.delete({ isCollection: true, conditions: iterator }),
-						/conditions failed/
-					);
+					await assert.rejects(Rows.delete({ isCollection: true, conditions: iterator }), /conditions failed/);
 					assert.strictEqual(closed(), true);
 					assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
 				}
@@ -384,7 +381,7 @@ describe('a one-shot collection target keeps every condition', function () {
 			};
 			for (const conditions of [iterator, failsFirst]) {
 				const target = { isCollection: true, conditions };
-				await assert.rejects(async () => Probe.delete(target), /conditions failed/);
+				await assert.rejects(Probe.delete(target), /conditions failed/);
 				assert.strictEqual(target.conditions, conditions);
 			}
 		});
