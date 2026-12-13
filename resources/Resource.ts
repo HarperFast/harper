@@ -918,7 +918,7 @@ function transactional(
 					// get the id part from an iterable query
 					let bufferedOneShot = false;
 					try {
-						if (isOneShotIterator(idOrQuery)) {
+						if (isIterator(idOrQuery)) {
 							const conditions = Array.from(idOrQuery as Iterable<any>);
 							if (conditions.length > 0) {
 								copyTargetProperties(conditions, idOrQuery);
@@ -942,13 +942,10 @@ function transactional(
 						if (idPartCount === 1 && typeof id[0] === 'string') id = id[0];
 						if (query.slice) {
 							const keyed = query;
-							// the buffered array may carry an own `slice` from the iterator it replaced
-							query = bufferedOneShot
-								? Array.prototype.slice.call(keyed, idPartCount)
-								: keyed.slice(idPartCount, keyed.length);
+							query = query.slice(idPartCount, query.length);
 							const keyOnly = query.length === 0;
 							if (keyOnly) query = new RequestTarget();
-							// its other options apply to what remains; what it addresses was set by its key
+							// the key set what it addresses; its other options apply to what remains
 							if (bufferedOneShot) copyTargetProperties(query, keyed, ADDRESSING_KEYS);
 							if (keyOnly) query.id = id;
 						}
@@ -959,7 +956,7 @@ function transactional(
 				}
 				try {
 					const queryConditions = query.conditions;
-					if (isOneShotIterator(queryConditions)) bufferConditions(query, queryConditions, options.method);
+					if (isIterator(queryConditions)) bufferConditions(query, queryConditions, options.method, context);
 				} catch (error) {
 					return failDispatch(error, options.method);
 				}
@@ -1190,7 +1187,9 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
-const ITERATOR_KEYS = new Set<string | symbol>(['length', 'constructor', 'next', 'return', 'throw', Symbol.iterator]);
+const ITERATOR_KEYS = new Set<string | symbol>(['next', 'return', 'throw']);
+// read by name from the original target, so one held non-enumerably on a prototype still applies
+const POLICY_KEYS = ['checkPermission', 'rowFilter', 'limit'];
 const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
 const ADDRESSING_KEYS = new Set<string | symbol>(['id', 'isCollection', 'conditions']);
 
@@ -1200,47 +1199,47 @@ function failDispatch(error: unknown, method: string): Promise<never> {
 	return Promise.reject(error);
 }
 
+// a name the array already has is not carried: it would shadow a method or an element
+function carries(key: string | symbol, skip?: Set<string | symbol>): boolean {
+	return !(
+		ITERATOR_KEYS.has(key) ||
+		skip?.has(key) ||
+		key in Array.prototype ||
+		(typeof key === 'string' && ARRAY_INDEX.test(key))
+	);
+}
+
 function copyTargetProperties(to: any, from: any, skip?: Set<string | symbol>) {
-	for (const key of Reflect.ownKeys(from)) {
-		if (ITERATOR_KEYS.has(key) || skip?.has(key) || (typeof key === 'string' && ARRAY_INDEX.test(key))) continue;
+	const define = (key: string | symbol) =>
 		Object.defineProperty(to, key, { value: from[key], writable: true, enumerable: true, configurable: true });
-	}
-	// options held on a prototype still apply to the copy
-	for (const key in from) {
-		if (Object.hasOwn(from, key) || ITERATOR_KEYS.has(key) || skip?.has(key)) continue;
-		Object.defineProperty(to, key, { value: from[key], writable: true, enumerable: true, configurable: true });
-	}
-	if (!Object.hasOwn(to, 'checkPermission')) {
-		const checkPermission = from.checkPermission;
-		if (checkPermission !== undefined) to.checkPermission = checkPermission;
+	for (const key of Reflect.ownKeys(from)) if (carries(key, skip)) define(key);
+	for (const key in from) if (!Object.hasOwn(from, key) && carries(key, skip)) define(key);
+	for (const key of POLICY_KEYS) {
+		if (Object.hasOwn(to, key)) continue;
+		const value = from[key];
+		if (value !== undefined) to[key] = value;
 	}
 }
 
-function isOneShotIterator(value: any): boolean {
-	if (
-		typeof value !== 'object' ||
-		value === null ||
-		Array.isArray(value) ||
-		typeof value.next !== 'function' ||
-		typeof value[Symbol.iterator] !== 'function'
-	)
-		return false;
-	const cursor = value[Symbol.iterator]();
-	if (cursor === value) return true;
-	// a reusable iterable with a next() hands out a fresh cursor, which was opened only to be compared
-	cursor?.return?.();
-	return false;
+function isIterator(value: any): boolean {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		!Array.isArray(value) &&
+		typeof value.next === 'function' &&
+		typeof value[Symbol.iterator] === 'function'
+	);
 }
 
-function bufferConditions(query: any, source: Iterable<any>, method: string) {
+function bufferConditions(query: any, source: Iterable<any>, method: string, context?: Context) {
 	if (!acceptsPlainAssignment(query, 'conditions')) {
-		// a read leaves it to the table, which reads it once; a delete would run unfiltered if a hook spent it first
-		if (method !== 'delete') return;
+		// without a delete or an authorization hook nothing reads it before the table does, and the table reads it once
+		if (method !== 'delete' && !context?.authorize && !query.checkPermission) return;
 		throw new ClientError('Conditions given as an iterator must be a writable property of the target, or an array');
 	}
 	const conditions = Array.from(source);
-	// the iterator ran caller code, which may have changed the property
-	if (!acceptsPlainAssignment(query, 'conditions'))
+	// the iterator ran caller code, which may have replaced the property
+	if (query.conditions !== source || !acceptsPlainAssignment(query, 'conditions'))
 		throw new ClientError('The conditions of this target were changed while they were read');
 	// an empty iterator is passed on as given; an empty array would mean no conditions
 	if (conditions.length === 0) return;
