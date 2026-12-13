@@ -57,9 +57,13 @@ for (const nativeBun of process.env.HARPER_RUNTIME === 'bun' ? [false, true] : [
 			for (const response of responses) assert([200, 503].includes(response.status));
 			// The first read after the burst can still be measured against the probe stamp taken just after
 			// the burst's last read, so a stall past the 1ms limit (preemption, GC) sheds it by design.
+			const recoverBy = performance.now() + 5000;
+			const stillShed = 'reads were still shed 5s after the burst ended';
 			await waitFor(
 				async () => {
-					const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+					const remaining = recoverBy - performance.now();
+					assert(remaining > 0, stillShed);
+					const response = await fetch(url, { signal: AbortSignal.timeout(Math.ceil(remaining)) });
 					if (response.status === 503) {
 						assert.equal(await response.text(), 'Service unavailable, exceeded request queue limit');
 						return false;
@@ -68,7 +72,7 @@ for (const nativeBun of process.env.HARPER_RUNTIME === 'bun' ? [false, true] : [
 					assert.deepEqual(await response.json(), { ok: true });
 					return true;
 				},
-				{ timeout: 5000, interval: 50, message: 'reads were still shed 5s after the burst ended' }
+				{ timeout: 5000, interval: 50, message: stillShed }
 			);
 		});
 
