@@ -470,6 +470,82 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.deepStrictEqual([...received.target], [RED]);
 		});
 
+		it('splits a key from conditions with the built-in slice, not an own one copied from the iterator', async function () {
+			await Probe.delete(
+				Object.assign(['key', RED].values(), {
+					slice() {
+						throw new Error('conditions failed');
+					},
+				})
+			);
+			assert.deepStrictEqual([...received.target], [RED]);
+		});
+
+		it('closes the cursor it opens to classify a reusable iterable that has a next()', async function () {
+			let opened = 0;
+			let closed = 0;
+			const reusable = {
+				isCollection: true,
+				next: () => ({ done: true }),
+				[Symbol.iterator]() {
+					opened++;
+					return {
+						next: () => ({ done: true }),
+						return() {
+							closed++;
+							return {};
+						},
+						[Symbol.iterator]() {
+							return this;
+						},
+					};
+				},
+			};
+			await Probe.delete(reusable);
+			assert.strictEqual(closed, 1);
+			assert(opened > closed);
+		});
+
+		it('carries enumerable options held on a prototype, reading each once', async function () {
+			let reads = 0;
+			const proto = { limit: 3, select: ['id'] };
+			Object.defineProperty(proto, 'checkPermission', {
+				get() {
+					reads++;
+					return false;
+				},
+				enumerable: true,
+			});
+			let next = 0;
+			const source = Object.create(proto, {
+				next: { value: () => (next++ ? { done: true } : { value: RED, done: false }) },
+				[Symbol.iterator]: {
+					value() {
+						return this;
+					},
+				},
+			});
+			await Probe.delete(source);
+			assert.strictEqual(received.target.limit, 3);
+			assert.deepStrictEqual(received.target.select, ['id']);
+			assert.strictEqual(received.target.checkPermission, false);
+			assert.strictEqual(reads, 1);
+		});
+
+		it('refuses a conditions iterator that ends empty after changing its own property', async function () {
+			const target = { isCollection: true };
+			target.conditions = {
+				next() {
+					Object.defineProperty(target, 'conditions', { get: () => [], configurable: true });
+					return { done: true };
+				},
+				[Symbol.iterator]() {
+					return this;
+				},
+			};
+			await assert.rejects(Probe.delete(target), /changed while they were read/);
+		});
+
 		it('reads an own permission getter once', async function () {
 			let reads = 0;
 			const source = Object.defineProperty([RED].values(), 'checkPermission', {
