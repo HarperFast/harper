@@ -466,7 +466,6 @@ describe('Write after ensureLoaded() on a caching table', function () {
 					sourceGate = undefined;
 					releaseSource();
 					await secondLoad;
-					// a second fill over a record one step below the pin is not stored above the pin
 					assert.equal((await settledEntry('repeat-cold')).version, firstEntry.version);
 				} else {
 					await Target.get('repeat-cold', context);
