@@ -342,8 +342,10 @@ describe('a one-shot collection target keeps every condition', function () {
 			const source = collection(generate(RED, LARGE));
 			Object.defineProperty(source, 'select', { value: ['id'], writable: false });
 			Object.assign(source, { length: 0, 0: { attribute: 'other', value: 'x' } });
+			Object.defineProperty(source, '__proto__', { value: {}, enumerable: true, writable: true, configurable: true });
 			await Probe.delete(source);
 			assert.deepStrictEqual([...received.target], [RED, LARGE]);
+			assert.strictEqual(Object.getPrototypeOf(received.target), Array.prototype);
 			assert.deepStrictEqual(received.target.select, ['id']);
 			assert.strictEqual(received.target.length, 2);
 		});

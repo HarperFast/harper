@@ -922,7 +922,12 @@ function transactional(
 						if (conditions.length > 0) {
 							for (const key of Reflect.ownKeys(idOrQuery)) {
 								if (!ITERATOR_KEYS.has(key) && !(typeof key === 'string' && ARRAY_INDEX.test(key)))
-									conditions[key as any] = idOrQuery[key as any];
+									Object.defineProperty(conditions, key, {
+										value: idOrQuery[key as any],
+										writable: true,
+										enumerable: true,
+										configurable: true,
+									});
 							}
 							query = idOrQuery = conditions;
 						}
@@ -1179,7 +1184,6 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
-// own keys of an iterator that must not become properties of the array that replaces it
 const ITERATOR_KEYS = new Set<string | symbol>(['length', 'next', 'return', 'throw', Symbol.iterator]);
 const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
 
