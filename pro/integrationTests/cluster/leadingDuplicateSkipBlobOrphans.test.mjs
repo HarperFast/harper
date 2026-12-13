@@ -61,7 +61,7 @@ function blobStoreFiles(dataRootDir, db = 'data') {
 }
 
 const DEFAULT_BLOB_RETENTION_MS = 2000;
-// Longer than the whole suite, so a file that waits on the retention timer is still on disk when its node stops.
+// Outlasts the suite.
 const HELD_BLOB_RETENTION_MS = 3600000;
 const sharedConfig = (host, blobRetention = DEFAULT_BLOB_RETENTION_MS) => ({
 	analytics: { aggregatePeriod: -1 },
