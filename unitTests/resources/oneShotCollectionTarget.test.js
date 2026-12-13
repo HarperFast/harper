@@ -8,7 +8,7 @@ const { Resource } = require('#src/resources/Resource');
 
 describe('a one-shot collection target keeps every condition', function () {
 	this.timeout(20000);
-	let Rows, Guarded;
+	let Rows, Guarded, Keyed;
 	let hookReads;
 	const RED = { attribute: 'color', value: 'red' };
 	const LARGE = { attribute: 'size', value: 'L' };
@@ -23,6 +23,11 @@ describe('a one-shot collection target keeps every condition', function () {
 			{ name: 'size', indexed: true },
 		];
 		Rows = table({ table: 'OneShotRows', database: 'one_shot_target', attributes });
+		Keyed = table({
+			table: 'OneShotKeyed',
+			database: 'one_shot_target',
+			attributes: [{ name: 'id', isPrimaryKey: true, type: 'String' }],
+		});
 		class GuardedRows extends table({ table: 'OneShotGuarded', database: 'one_shot_target', attributes }) {
 			allowDelete(_user, target) {
 				for (let read = 0; read < 2; read++)
@@ -330,6 +335,30 @@ describe('a one-shot collection target keeps every condition', function () {
 		);
 	});
 
+	describe('a key-only target', function () {
+		async function remainingAfter(target) {
+			await transaction((context) => Promise.all(['a', 'ab', 'b'].map((id) => Keyed.put({ id }, context))));
+			try {
+				await Keyed.delete(target);
+				const ids = [];
+				for await (const record of Keyed.search([{ attribute: 'id', comparator: 'greater_than_equal', value: '' }]))
+					ids.push(record.id);
+				return ids.sort();
+			} finally {
+				await transaction(async (context) => {
+					for (const id of ['a', 'ab', 'b']) await Keyed.delete(id, context);
+				});
+			}
+		}
+
+		it('deletes exactly its key when marked as a collection, as the array form does', async function () {
+			const viaArray = await remainingAfter(collection(['a']));
+			assert.deepStrictEqual(viaArray, ['ab', 'b']);
+			assert.deepStrictEqual(await remainingAfter(collection(['a'].values())), viaArray);
+			assert.deepStrictEqual(await remainingAfter(collection(generate('a'))), viaArray);
+		});
+	});
+
 	describe('the target a resource receives', function () {
 		let received;
 		class Probe extends Resource {
@@ -410,14 +439,11 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.throws(() => Probe.search(throwing), /conditions failed/);
 		});
 
-		it('keeps the options set on a one-shot target through the key split', async function () {
+		it('keeps the options set on a one-shot target through the key split, but not what it addresses', async function () {
 			const options = { limit: 2, select: ['id'], checkPermission: false };
-			await Probe.delete(Object.assign(['key'].values(), { isCollection: true, ...options }));
+			await Probe.delete(Object.assign(['key'].values(), { isCollection: true, id: 'other', ...options }));
 			assert.strictEqual(received.target.id, 'key');
-			assert.deepStrictEqual(
-				{ isCollection: received.target.isCollection, ...options },
-				{ isCollection: true, ...options }
-			);
+			assert.notStrictEqual(received.target.isCollection, true);
 			assert.strictEqual(received.target.limit, 2);
 			assert.deepStrictEqual(received.target.select, ['id']);
 			assert.strictEqual(received.target.checkPermission, false);
@@ -425,6 +451,37 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.deepStrictEqual([...received.target], [RED]);
 			assert.strictEqual(received.target.limit, 2);
 			assert.deepStrictEqual(received.target.select, ['id']);
+		});
+
+		it('reads an own permission getter once', async function () {
+			let reads = 0;
+			const source = Object.defineProperty([RED].values(), 'checkPermission', {
+				get() {
+					reads++;
+					return false;
+				},
+				enumerable: true,
+			});
+			await Probe.delete(source);
+			assert.strictEqual(reads, 1);
+			assert.strictEqual(received.target.checkPermission, false);
+		});
+
+		it('rejects a delete whose iterator factory or option getter throws', async function () {
+			const factory = {
+				next: () => ({ done: true }),
+				[Symbol.iterator]() {
+					throw new Error('conditions failed');
+				},
+			};
+			await assert.rejects(Probe.delete(factory), /conditions failed/);
+			const option = Object.defineProperty([RED].values(), 'select', {
+				get() {
+					throw new Error('conditions failed');
+				},
+				enumerable: true,
+			});
+			await assert.rejects(Probe.delete(option), /conditions failed/);
 		});
 
 		it('reads a permission flag inherited by a one-shot target', async function () {

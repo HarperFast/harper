@@ -917,18 +917,17 @@ function transactional(
 				} else if (idOrQuery[Symbol.iterator]) {
 					// get the id part from an iterable query
 					let bufferedOneShot = false;
-					if (isOneShotIterator(idOrQuery)) {
-						let conditions: any[];
-						try {
-							conditions = Array.from(idOrQuery as Iterable<any>);
-						} catch (error) {
-							return failDispatch(error, options.method);
+					try {
+						if (isOneShotIterator(idOrQuery)) {
+							const conditions = Array.from(idOrQuery as Iterable<any>);
+							if (conditions.length > 0) {
+								copyTargetProperties(conditions, idOrQuery);
+								query = idOrQuery = conditions;
+								bufferedOneShot = true;
+							}
 						}
-						if (conditions.length > 0) {
-							copyTargetProperties(conditions, idOrQuery);
-							query = idOrQuery = conditions;
-							bufferedOneShot = true;
-						}
+					} catch (error) {
+						return failDispatch(error, options.method);
 					}
 					id = [];
 					isCollection = true;
@@ -946,8 +945,8 @@ function transactional(
 							query = query.slice(idPartCount, query.length);
 							const keyOnly = query.length === 0;
 							if (keyOnly) query = new RequestTarget();
-							// options set on a one-shot target belong to the whole target, not to its conditions
-							if (bufferedOneShot) copyTargetProperties(query, keyed);
+							// its other options apply to what remains; what it addresses was set by its key
+							if (bufferedOneShot) copyTargetProperties(query, keyed, ADDRESSING_KEYS);
 							if (keyOnly) query.id = id;
 						}
 					}
@@ -1190,6 +1189,7 @@ function authorizeSearchResult(result: any, user: any) {
 
 const ITERATOR_KEYS = new Set<string | symbol>(['length', 'next', 'return', 'throw', Symbol.iterator]);
 const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
+const ADDRESSING_KEYS = new Set<string | symbol>(['id', 'isCollection', 'conditions']);
 
 // delete returns a promise, so a failing conditions iterator rejects; search callers iterate the result
 function failDispatch(error: unknown, method: string): Promise<never> {
@@ -1197,13 +1197,14 @@ function failDispatch(error: unknown, method: string): Promise<never> {
 	return Promise.reject(error);
 }
 
-function copyTargetProperties(to: any, from: any) {
+function copyTargetProperties(to: any, from: any, skip?: Set<string | symbol>) {
 	for (const key of Reflect.ownKeys(from)) {
-		if (ITERATOR_KEYS.has(key) || (typeof key === 'string' && ARRAY_INDEX.test(key))) continue;
+		if (ITERATOR_KEYS.has(key) || skip?.has(key) || (typeof key === 'string' && ARRAY_INDEX.test(key))) continue;
 		Object.defineProperty(to, key, { value: from[key], writable: true, enumerable: true, configurable: true });
 	}
-	// an inherited permission flag is read through the iterator as well
-	if (from.checkPermission !== undefined) to.checkPermission = from.checkPermission;
+	// a flag held on the prototype still applies to the copy
+	if (!Object.hasOwn(from, 'checkPermission') && from.checkPermission !== undefined)
+		to.checkPermission = from.checkPermission;
 }
 
 function isOneShotIterator(value: any): boolean {
@@ -1221,7 +1222,7 @@ function readConditionsOnce(query: any, source: Iterable<any>) {
 	// reading a source that cannot be replaced would spend it
 	if (!acceptsPlainAssignment(query, 'conditions')) return;
 	const conditions = Array.from(source);
-	// stays an iterator so the table can tell an empty one from no conditions
+	// an empty iterator is passed on as given; an empty array would mean no conditions
 	if (conditions.length === 0) return;
 	// the iterator ran caller code, which may have changed the property
 	if (!acceptsPlainAssignment(query, 'conditions'))
