@@ -956,7 +956,7 @@ function transactional(
 				}
 				try {
 					const queryConditions = query.conditions;
-					if (isOneShotIterator(queryConditions)) readConditionsOnce(query, queryConditions);
+					if (isOneShotIterator(queryConditions)) query = bufferConditions(query, queryConditions);
 				} catch (error) {
 					return failDispatch(error, options.method);
 				}
@@ -1218,16 +1218,14 @@ function isOneShotIterator(value: any): boolean {
 	);
 }
 
-function readConditionsOnce(query: any, source: Iterable<any>) {
-	// reading a source that cannot be replaced would spend it
-	if (!acceptsPlainAssignment(query, 'conditions')) return;
+function bufferConditions(query: any, source: Iterable<any>) {
 	const conditions = Array.from(source);
 	// an empty iterator is passed on as given; an empty array would mean no conditions
-	if (conditions.length === 0) return;
-	// the iterator ran caller code, which may have changed the property
-	if (!acceptsPlainAssignment(query, 'conditions'))
-		throw new ClientError('The conditions of this target were changed while they were read');
+	if (conditions.length === 0) return query;
+	// the iterator ran caller code; a target that cannot take the list is copied, as the table copies one for its scan
+	if (!acceptsPlainAssignment(query, 'conditions')) query = Object.assign(new RequestTarget(), query);
 	query.conditions = conditions;
+	return query;
 }
 
 function acceptsPlainAssignment(object: any, key: string): boolean {
