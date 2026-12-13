@@ -57,7 +57,7 @@ for (const nativeBun of process.env.HARPER_RUNTIME === 'bun' ? [false, true] : [
 			for (const response of responses) assert([200, 503].includes(response.status));
 			// The first read after the burst can still be measured against the probe stamp taken just after
 			// the burst's last read, so a stall past the 1ms limit (preemption, GC) sheds it by design.
-			const recovered = await waitFor(
+			await waitFor(
 				async () => {
 					const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
 					if (response.status === 503) {
@@ -65,11 +65,11 @@ for (const nativeBun of process.env.HARPER_RUNTIME === 'bun' ? [false, true] : [
 						return false;
 					}
 					assert.equal(response.status, 200);
-					return response.json();
+					assert.deepEqual(await response.json(), { ok: true });
+					return true;
 				},
 				{ timeout: 5000, interval: 50, message: 'reads were still shed 5s after the burst ended' }
 			);
-			assert.deepEqual(recovered, { ok: true });
 		});
 
 		test('preserves write admission on each runtime', { timeout: 30_000 }, async () => {
