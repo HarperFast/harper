@@ -956,7 +956,14 @@ function transactional(
 					if (id == null) query.isCollection = true;
 				}
 				const queryConditions = query.conditions;
-				if (isOneShotIterator(queryConditions)) readConditionsOnce(query, queryConditions);
+				if (isOneShotIterator(queryConditions)) {
+					try {
+						readConditionsOnce(query, queryConditions);
+					} catch (error) {
+						// the table rejected for a failing conditions iterator before this read moved here
+						return Promise.reject(error);
+					}
+				}
 			} else {
 				id = idOrQuery;
 				query = new RequestTarget();
@@ -1202,7 +1209,7 @@ function readConditionsOnce(query: any, source: Iterable<any>) {
 	// an accessor or read-only property cannot take the array, so the table reads the unread iterator itself
 	if (!Object.getOwnPropertyDescriptor(query, 'conditions')?.writable) return;
 	const conditions = Array.from(source);
-	// a table can refuse an empty iterator, where an empty array means no conditions
+	// an empty array would read as no conditions, which a delete runs over every record
 	if (conditions.length > 0) query.conditions = conditions;
 }
 
