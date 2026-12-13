@@ -1,0 +1,4 @@
+type MetricsFeed @table @export {
+	id: ID @primaryKey
+	value: String
+}
