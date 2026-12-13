@@ -12,7 +12,7 @@ export interface EventStreamCursor {
 	holdsToken: boolean;
 	/**
 	 * What follows a log key in an id: the database generation and the table the key belongs to, or in `position`
-	 * mode the table alone, so another node can resume it; empty on LMDB, which has no generation. Undefined when
+	 * mode the table and its incarnation, so another node can resume it; empty on LMDB, which has no generation. Undefined when
 	 * RocksDB has no generation to name, so no log key is issued.
 	 */
 	logKeyScope: string | undefined;
