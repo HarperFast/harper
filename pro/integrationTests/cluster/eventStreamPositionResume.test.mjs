@@ -285,7 +285,8 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 		await stream.idOf('g1');
 		await put(ctx.nodeA, 'g2');
 		const skipped = await stream.idOf('g2');
-		// the copy carries no deleted row, so nothing it copies is keyed above g2: only the fence covers it
+		// the copy carries no deleted row, but g1 is copied, so the table's reload marker refuses g2 as well as the fence
+		// does; eventStreamPositionCopyFence.test.mjs covers a table the fence alone refuses
 		await remove(ctx.nodeA, 'g2');
 		await stream.idOf('g2', 'delete');
 
@@ -333,7 +334,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 			deepEqual(resumed.received(), [`put:${first}`, `put:${second}`]);
 			resumed.close();
 		}
-		// the copy's bounds have settled to what it copied, leaving the fence alone to cover g2
+		// the copy's bounds have settled to what it copied
 		await expectFenced('after the copy settled');
 		// a restart fences a copy that has none at its own time, which would refuse the later id too
 		await restartNode(ctx.nodeC);
