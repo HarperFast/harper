@@ -15,6 +15,7 @@ const {
 	getFilePathForBlob,
 	deleteBlob,
 	deleteBlobAndWait,
+	deleteUncommittedBlob,
 	captureBlobReclamation,
 	setDeletionDelay,
 	holdBlobFile,
@@ -1925,6 +1926,77 @@ describe('Blob test', () => {
 			resumeBlobSavesForRestore('restore-orphan-cleanup');
 			for (const path of paths) if (existsSync(path)) unlinkSync(path);
 		}
+	});
+
+	describe('deleteUncommittedBlob', () => {
+		const savedStreamBlob = async (fill) => {
+			const store = BlobTest.primaryStore.rootStore;
+			const blob = createBlob(Readable.from([Buffer.alloc(20000, fill)]));
+			await decodeFromDatabase(() => saveBlob(blob).saving, store);
+			return { blob, store, path: getFilePathForBlob(blob) };
+		};
+		const isQueued = ({ blob, store }) => getBlobHoldStateForTesting(store, getFileId(blob)).pendingReclamation;
+		afterEach(() => setDeletionDelay(500));
+
+		it('unlinks a completed save without waiting out the retention window', async () => {
+			setDeletionDelay(3000);
+			const uncommitted = await savedStreamBlob('u');
+			const superseded = await savedStreamBlob('s');
+			deleteBlob(superseded.blob);
+			deleteUncommittedBlob(uncommitted.blob);
+			await waitFor(() => !existsSync(uncommitted.path), {
+				timeout: 1500,
+				message: 'a never-committed blob file must not wait for storage.blobRetention',
+			});
+			assert(existsSync(superseded.path), 'deleteBlob still retains its file for the window');
+			await assert.rejects(async () => BlobTest.put({ id: 320, blob: uncommitted.blob }), /discarded/);
+			await deleteBlobAndWait(superseded.blob);
+		});
+
+		it('leaves a failed save to the retention queue', async () => {
+			setDeletionDelay(0);
+			const store = BlobTest.primaryStore.rootStore;
+			const source = new PassThrough();
+			const blob = createBlob(source);
+			const saving = decodeFromDatabase(() => saveBlob(blob).saving, store);
+			source.write(Buffer.alloc(20000, 'f'));
+			source.destroy(new Error('source dropped'));
+			await assert.rejects(saving, /source dropped/);
+			deleteUncommittedBlob(blob);
+			assert.strictEqual(isQueued({ blob, store }), true);
+			await deleteBlobAndWait(blob);
+			assert(!existsSync(getFilePathForBlob(blob)));
+		});
+
+		it('queues instead of unlinking while the hold slot is taken', async () => {
+			setDeletionDelay(0);
+			const held = await savedStreamBlob('h');
+			const release = holdBlobFile(held.blob);
+			deleteUncommittedBlob(held.blob);
+			assert.strictEqual(isQueued(held), true);
+			await delay(50);
+			assert(existsSync(held.path), 'a held slot must defer the unlink');
+			release();
+			await waitFor(() => !existsSync(held.path), { timeout: 8000, message: 'reclaimed once the hold is released' });
+		});
+
+		it('leaves a path alone once a restore has replaced the generation that saved it', async () => {
+			const fenced = await savedStreamBlob('r');
+			const stale = await savedStreamBlob('t');
+			try {
+				await blockBlobSavesForRestore(fenced.store.databaseName, 'restore-uncommitted');
+				deleteUncommittedBlob(fenced.blob);
+				assert.strictEqual(isQueued(fenced), true, 'a fenced delete is queued for the restore to rule on');
+			} finally {
+				resumeBlobSavesForRestore('restore-uncommitted');
+			}
+			deleteUncommittedBlob(stale.blob);
+			assert.strictEqual(isQueued(stale), false);
+			await delay(50);
+			assert(existsSync(fenced.path) && existsSync(stale.path), 'the restored generation owns both paths');
+			unlinkSync(fenced.path);
+			unlinkSync(stale.path);
+		});
 	});
 
 	it('blocks new blob saves during restore and drains saves that already started', async () => {
