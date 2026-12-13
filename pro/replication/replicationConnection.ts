@@ -288,6 +288,7 @@ import {
 	decodeWithBlobCallback,
 	collectRetainedFileIds,
 	deleteBlob,
+	deleteUncommittedBlob,
 	saveBlob,
 	getFileId,
 	findBlobsInObject,
@@ -7648,7 +7649,7 @@ export function replicateOverWS(
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
 	const skippedBlobReclaimer = createSkippedBlobReclaimer<Blob>(
-		deleteBlob,
+		deleteUncommittedBlob,
 		(blob, error) =>
 			logger.debug?.(connectionId, 'could not reclaim the blob of a fast-skipped record', getFileId(blob), error),
 		(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
