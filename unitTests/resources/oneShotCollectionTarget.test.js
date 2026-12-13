@@ -6,9 +6,6 @@ const { transaction } = require('#src/resources/transaction');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { Resource } = require('#src/resources/Resource');
 
-// The static entry points read an iterable target for its id parts before the table sees it, and run
-// allow* hooks on it. A one-shot iterator (an array iterator, a generator) is spent by the first read,
-// so the table used to run the delete on whatever conditions were left (harper#5350).
 describe('a one-shot collection target keeps every condition', function () {
 	this.timeout(20000);
 	let Rows, Guarded;
@@ -28,7 +25,6 @@ describe('a one-shot collection target keeps every condition', function () {
 		Rows = table({ table: 'OneShotRows', database: 'one_shot_target', attributes });
 		class GuardedRows extends table({ table: 'OneShotGuarded', database: 'one_shot_target', attributes }) {
 			allowDelete(_user, target) {
-				// a hook that reads the conditions twice, the way a row filter and a logger might
 				for (let read = 0; read < 2; read++)
 					hookReads.push([...(target.conditions ?? target)].map((condition) => condition.attribute));
 				return true;
@@ -41,7 +37,6 @@ describe('a one-shot collection target keeps every condition', function () {
 		await resetDatabases();
 	});
 
-	// ids 1..6: color is red for 1-3 and blue for 4-6; size is L for odd ids and S for even ids
 	async function seed(Class = Rows) {
 		hookReads = [];
 		await transaction((context) =>
@@ -65,7 +60,6 @@ describe('a one-shot collection target keeps every condition', function () {
 		});
 	}
 
-	// runs a body against freshly seeded rows, whatever the outcome; the table is read when the test runs
 	function withRows(tableOf, body) {
 		return async function () {
 			const Class = tableOf();
@@ -82,7 +76,6 @@ describe('a one-shot collection target keeps every condition', function () {
 	function* generate(...conditions) {
 		yield* conditions;
 	}
-	// yields RED, then fails; `closed()` says whether the iterator's cleanup ran
 	function failingAfterRed() {
 		let closed = false;
 		const iterator = (function* () {
@@ -279,6 +272,28 @@ describe('a one-shot collection target keeps every condition', function () {
 		);
 
 		it(
+			'is left unreplaced, and nothing is deleted, when the target does not keep the list it is given',
+			withRows(
+				() => Rows,
+				async (remainingIds) => {
+					const source = generate(RED, LARGE);
+					let stored = source;
+					const forgetful = {
+						isCollection: true,
+						get conditions() {
+							return stored;
+						},
+						set conditions(value) {
+							if (value === source) stored = value;
+						},
+					};
+					await assert.rejects(async () => Rows.delete(forgetful), /could not be replaced/);
+					assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
+				}
+			)
+		);
+
+		it(
 			'closes a failing iterator and deletes nothing',
 			withRows(
 				() => Rows,
@@ -295,7 +310,6 @@ describe('a one-shot collection target keeps every condition', function () {
 		);
 	});
 
-	// What the table is handed, whatever the table then does with it
 	describe('the target a resource receives', function () {
 		let received;
 		class Probe extends Resource {
@@ -313,6 +327,16 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.deepStrictEqual([...received.target], [RED, LARGE]);
 			assert.strictEqual(received.target.isCollection, true);
 			assert.deepStrictEqual(received.target.select, ['id']);
+		});
+
+		it('keeps the properties set on a one-shot target, whether or not they can be listed, but not its length', async function () {
+			const source = collection(generate(RED, LARGE));
+			Object.defineProperty(source, 'select', { value: ['id'], writable: true });
+			source.length = 0;
+			await Probe.delete(source);
+			assert.deepStrictEqual([...received.target], [RED, LARGE]);
+			assert.deepStrictEqual(received.target.select, ['id']);
+			assert.strictEqual(received.target.length, 2);
 		});
 
 		it('is a one-shot target that yields nothing, as given', async function () {
@@ -334,6 +358,23 @@ describe('a one-shot collection target keeps every condition', function () {
 			await Probe.delete(Object.defineProperty({ isCollection: true }, 'conditions', { value: conditions }));
 			assert.strictEqual(received.target.conditions, conditions);
 			assert.deepStrictEqual([...conditions], [RED, LARGE]);
+		});
+
+		it('keeps the iterator it could not read as the conditions, whether it fails before or after a condition', async function () {
+			const { iterator } = failingAfterRed();
+			const failsFirst = {
+				next() {
+					throw new Error('conditions failed');
+				},
+				[Symbol.iterator]() {
+					return this;
+				},
+			};
+			for (const conditions of [iterator, failsFirst]) {
+				const target = { isCollection: true, conditions };
+				await assert.rejects(async () => Probe.delete(target), /conditions failed/);
+				assert.strictEqual(target.conditions, conditions);
+			}
 		});
 
 		it('has a conditions member that is not an iterator, untouched', async function () {

@@ -20,7 +20,7 @@ import {
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { IterableEventQueue } from './IterableEventQueue.ts';
 import { _assignPackageExport } from '../globals.js';
-import { ClientError, AccessViolation } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError, AccessViolation } from '../utility/errors/hdbError.ts';
 import { transaction, contextStorage } from './transaction.ts';
 import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
@@ -917,9 +917,15 @@ function transactional(
 				} else if (idOrQuery[Symbol.iterator]) {
 					// get the id part from an iterable query
 					if (isOneShotIterator(idOrQuery)) {
-						// the id walk would spend it before the table reads the conditions; an empty one stays as given
+						// the id walk below would spend it; an empty one stays as given
 						const conditions = Array.from(idOrQuery as Iterable<any>);
-						if (conditions.length > 0) query = idOrQuery = Object.assign(conditions, idOrQuery);
+						if (conditions.length > 0) {
+							for (const key of Reflect.ownKeys(idOrQuery)) {
+								if (key !== 'length')
+									Object.defineProperty(conditions, key, Object.getOwnPropertyDescriptor(idOrQuery, key)!);
+							}
+							query = idOrQuery = conditions;
+						}
 					}
 					id = [];
 					isCollection = true;
@@ -944,6 +950,7 @@ function transactional(
 					id = (idOrQuery as any).id ?? null;
 					if (id == null) query.isCollection = true;
 				}
+				if (isOneShotIterator(query.conditions)) readConditionsOnce(query);
 			} else {
 				id = idOrQuery;
 				query = new RequestTarget();
@@ -987,7 +994,6 @@ function transactional(
 				if (Object.prototype.hasOwnProperty.call(data, 'sort')) query.sort = data.sort;
 			}
 		}
-		if (isOneShotIterator(query.conditions)) readConditionsOnce(query);
 		isCollection = query.isCollection;
 		if (options.method === 'post' && query.id === null && !isCollection) {
 			if (this.prototype.post === Resource.prototype.post) {
@@ -1172,7 +1178,6 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
-/** An iterator that is its own iterable (an array iterator, a generator): one read spends it. */
 function isOneShotIterator(value: any): boolean {
 	return (
 		typeof value === 'object' &&
@@ -1184,23 +1189,17 @@ function isOneShotIterator(value: any): boolean {
 	);
 }
 
-/**
- * Swaps a one-shot `conditions` for an array before `allow*` hooks and the table each read it. The array is attached
- * first, because draining a source the target cannot swap would leave the table an empty one. A source that yields
- * nothing, or fails, is put back untouched, so an empty iterator stays distinct from an empty array.
- */
+/** Replaces a one-shot `conditions` with the array it yields, so `allow*` hooks and the table each read all of it. */
 function readConditionsOnce(query: any) {
 	const source = query.conditions;
-	const conditions: any[] = [];
-	let kept = Reflect.set(query, 'conditions', conditions) && query.conditions === conditions;
-	try {
-		if (kept) {
-			for (const condition of source) conditions.push(condition);
-			kept = conditions.length > 0;
-		}
-	} finally {
-		if (!kept) Reflect.set(query, 'conditions', source);
-	}
+	// a target that cannot take the array keeps the unread iterator, for the table to read once
+	if (!Reflect.set(query, 'conditions', source)) return;
+	const conditions = Array.from(source as Iterable<any>);
+	// an empty iterator stays one: a table refuses it, where an empty array means no conditions
+	if (conditions.length === 0) return;
+	// the source is spent, so a replacement that did not stick must not reach the table as an empty list
+	if (!Reflect.set(query, 'conditions', conditions) || query.conditions !== conditions)
+		throw new ServerError('The conditions of this target could not be replaced after they were read');
 }
 
 function cloneRequestTarget(source: any): RequestTarget {
