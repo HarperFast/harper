@@ -473,6 +473,24 @@ describe('Write after ensureLoaded() on a caching table', function () {
 		assert.equal(sourceGets, 1);
 	});
 
+	it('orders a write after ensureLoaded() in database B above its fill after writing database A', async function () {
+		if (isLMDB) return this.skip();
+		const context = {};
+		let inherited, fillVersion;
+		await transaction(context, async () => {
+			await OtherDb.put('cross-db-a4', { value: 1 }, context);
+			inherited = context.transaction.timestamp;
+			await writerAfterLoad(async (id) => {
+				fillVersion = (await settledEntry(id)).version;
+			}).put('cross-db-order', { value: 8 }, context);
+		});
+		assert.ok(inherited > 0);
+		assert.ok(fillVersion > inherited);
+		const entry = await settledEntry('cross-db-order');
+		assert.equal(entry.value.value, 8);
+		assert.ok(entry.version > fillVersion);
+	});
+
 	it('honors an explicit context.timestamp on a fill', async function () {
 		const explicitTimestamp = Date.now() - 500;
 		const context = { timestamp: explicitTimestamp };
