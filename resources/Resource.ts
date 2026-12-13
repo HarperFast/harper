@@ -959,7 +959,7 @@ function transactional(
 				}
 				try {
 					const queryConditions = query.conditions;
-					if (isOneShotIterator(queryConditions)) bufferConditions(query, queryConditions);
+					if (isOneShotIterator(queryConditions)) bufferConditions(query, queryConditions, options.method);
 				} catch (error) {
 					return failDispatch(error, options.method);
 				}
@@ -1230,10 +1230,12 @@ function isOneShotIterator(value: any): boolean {
 	return false;
 }
 
-function bufferConditions(query: any, source: Iterable<any>) {
-	// a hook could spend a source that dispatch cannot replace before the table reads it
-	if (!acceptsPlainAssignment(query, 'conditions'))
+function bufferConditions(query: any, source: Iterable<any>, method: string) {
+	if (!acceptsPlainAssignment(query, 'conditions')) {
+		// a read leaves it to the table, which reads it once; a hook could spend it first, and a delete would then run unfiltered
+		if (method !== 'delete') return;
 		throw new ClientError('Conditions given as an iterator must be a writable property of the target, or an array');
+	}
 	const conditions = Array.from(source);
 	// the iterator ran caller code, which may have changed the property
 	if (!acceptsPlainAssignment(query, 'conditions'))
