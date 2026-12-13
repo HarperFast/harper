@@ -308,6 +308,37 @@ describe('Write after ensureLoaded() on a caching table', function () {
 		assert.equal(sourceGets, 1);
 	});
 
+	it('keeps a write over an uncapped fill when the record that lifted its cap is removed before the fill commits', async function () {
+		if (isLMDB) return this.skip();
+		this.timeout(30_000);
+		await Target.get('warm');
+		await settledValue('warm');
+		let releaseSource;
+		sourceGate = new Promise((resolve) => (releaseSource = resolve));
+		const fetching = new Promise((resolve) => (sourceStarted = resolve));
+		sourceValue = 9;
+		try {
+			const context = {};
+			await transaction(context, async () => {
+				await Target.get('warm', context);
+				await separateTxn((other) => Target.put('stale-removed', { value: 1 }, other));
+				const loading = Target.get('stale-removed', context);
+				await fetching;
+				sourceGate = undefined;
+				await Target.put('stale-removed-pin', { value: 2 }, context);
+				assert.ok(context.transaction.timestamp < Target.primaryStore.getEntry('stale-removed').version);
+				const removed = loading.then(() => Target.primaryStore.removeSync('stale-removed'));
+				releaseSource();
+				assert.equal((await loading).value, 9);
+				await removed;
+				await Target.put('stale-removed', { value: 8 }, context);
+			});
+		} finally {
+			releaseSource();
+		}
+		assert.equal(await settledValue('stale-removed'), 8);
+	});
+
 	it('caches a fresher fill over an earlier concurrent put when a stale-snapshot transaction pins its clock mid-fill', async function () {
 		this.timeout(30_000);
 		await Target.get('warm');
