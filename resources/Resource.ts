@@ -916,20 +916,13 @@ function transactional(
 					}
 				} else if (idOrQuery[Symbol.iterator]) {
 					// get the id part from an iterable query
+					let bufferedOneShot = false;
 					if (isOneShotIterator(idOrQuery)) {
-						// the id walk below would spend it
 						const conditions = Array.from(idOrQuery as Iterable<any>);
 						if (conditions.length > 0) {
-							for (const key of Reflect.ownKeys(idOrQuery)) {
-								if (!ITERATOR_KEYS.has(key) && !(typeof key === 'string' && ARRAY_INDEX.test(key)))
-									Object.defineProperty(conditions, key, {
-										value: idOrQuery[key as any],
-										writable: true,
-										enumerable: true,
-										configurable: true,
-									});
-							}
+							copyTargetProperties(conditions, idOrQuery);
 							query = idOrQuery = conditions;
+							bufferedOneShot = true;
 						}
 					}
 					id = [];
@@ -944,25 +937,26 @@ function transactional(
 						// `['a']` and `'a'` are one stored key; `[5]` and `5` are two, so only a string unwraps
 						if (idPartCount === 1 && typeof id[0] === 'string') id = id[0];
 						if (query.slice) {
+							const keyed = query;
 							query = query.slice(idPartCount, query.length);
-							if (query.length === 0) {
-								query = new RequestTarget();
-								query.id = id;
-							}
+							const keyOnly = query.length === 0;
+							if (keyOnly) query = new RequestTarget();
+							// options set on a one-shot target belong to the whole target, not to its conditions
+							if (bufferedOneShot) copyTargetProperties(query, keyed);
+							if (keyOnly) query.id = id;
 						}
 					}
 				} else if (id === undefined) {
 					id = (idOrQuery as any).id ?? null;
 					if (id == null) query.isCollection = true;
 				}
-				const queryConditions = query.conditions;
-				if (isOneShotIterator(queryConditions)) {
-					try {
-						readConditionsOnce(query, queryConditions);
-					} catch (error) {
-						// the table rejected for a failing conditions iterator before this read moved here
-						return Promise.reject(error);
-					}
+				try {
+					const queryConditions = query.conditions;
+					if (isOneShotIterator(queryConditions)) readConditionsOnce(query, queryConditions);
+				} catch (error) {
+					// delete returns a promise, so a failing conditions iterator rejects
+					if (options.method !== 'delete') throw error;
+					return Promise.reject(error);
 				}
 			} else {
 				id = idOrQuery;
@@ -1194,6 +1188,16 @@ function authorizeSearchResult(result: any, user: any) {
 const ITERATOR_KEYS = new Set<string | symbol>(['length', 'next', 'return', 'throw', Symbol.iterator]);
 const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
 
+/** Copies a one-shot target's request properties onto its buffered array: not its elements or iterator methods. */
+function copyTargetProperties(to: any, from: any) {
+	for (const key of Reflect.ownKeys(from)) {
+		if (ITERATOR_KEYS.has(key) || (typeof key === 'string' && ARRAY_INDEX.test(key))) continue;
+		Object.defineProperty(to, key, { value: from[key], writable: true, enumerable: true, configurable: true });
+	}
+	// an inherited permission flag is read through the iterator as well
+	if (from.checkPermission !== undefined) to.checkPermission = from.checkPermission;
+}
+
 function isOneShotIterator(value: any): boolean {
 	return (
 		typeof value === 'object' &&
@@ -1206,11 +1210,19 @@ function isOneShotIterator(value: any): boolean {
 }
 
 function readConditionsOnce(query: any, source: Iterable<any>) {
-	// an accessor or read-only property cannot take the array, so the table reads the unread iterator itself
-	if (!Object.getOwnPropertyDescriptor(query, 'conditions')?.writable) return;
+	// reading a source that cannot be replaced would spend it
+	if (!acceptsPlainAssignment(query, 'conditions')) return;
 	const conditions = Array.from(source);
-	// an empty array would read as no conditions, which a delete runs over every record
+	// stays an iterator so the table can tell an empty one from no conditions
 	if (conditions.length > 0) query.conditions = conditions;
+}
+
+function acceptsPlainAssignment(object: any, key: string): boolean {
+	for (let holder = object; holder !== null; holder = Object.getPrototypeOf(holder)) {
+		const descriptor = Object.getOwnPropertyDescriptor(holder, key);
+		if (descriptor) return descriptor.writable === true && (holder === object || Object.isExtensible(object));
+	}
+	return Object.isExtensible(object);
 }
 
 function cloneRequestTarget(source: any): RequestTarget {
