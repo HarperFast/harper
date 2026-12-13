@@ -59,10 +59,14 @@ function blobStoreFiles(dataRootDir, db = 'data') {
 	return files.sort();
 }
 
-const sharedConfig = (host) => ({
+const DEFAULT_BLOB_RETENTION_MS = 2000;
+// Longer than the whole suite, so a file that waits on the retention timer is still on disk when its node stops.
+const HELD_BLOB_RETENTION_MS = 3600000;
+const sharedConfig = (host, blobRetention = DEFAULT_BLOB_RETENTION_MS) => ({
 	analytics: { aggregatePeriod: -1 },
 	logging: { colors: false, stdStreams: false, console: true, level: 'trace' },
 	replication: { securePort: host + ':9933', databases: ['data'] },
+	storage: { blobRetention },
 });
 
 async function op(node, operation, timeoutMs = OP_TIMEOUT_MS) {
@@ -199,6 +203,10 @@ async function waitForBlobFileCount(node, expected) {
 
 suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 600000 }, (ctx) => {
 	const seededIds = Array.from({ length: RECORD_COUNT }, (_, id) => id);
+	const freshIds = Array.from({ length: RECORD_COUNT }, (_, i) => 100 + i);
+	const restart = async (node, blobRetention) =>
+		(await startHarper({ name: ctx.name, harper: node }, { config: sharedConfig(node.hostname, blobRetention) }))
+			.harper;
 
 	before(async () => {
 		const [hostnameA, hostnameB] = [await getNextAvailableLoopbackAddress(), await getNextAvailableLoopbackAddress()];
@@ -241,7 +249,6 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 
 	test('a follower restart that fast-skips blob records, then applies their live re-puts, keeps one file per record', async () => {
 		// Fresh ids, so the resume tail holds exactly one version of each: a tie the skip drops.
-		const freshIds = Array.from({ length: RECORD_COUNT }, (_, i) => 100 + i);
 		for (const id of freshIds) await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + id);
 		await waitForRecords(ctx.follower, freshIds, (id) => 'blob-copy-' + id);
 		const allIds = [...seededIds, RECORD_COUNT, ...freshIds];
@@ -251,9 +258,7 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 		await killHarper({ harper: ctx.follower });
 		const touched = (id) => 'touched-' + id;
 		for (const id of freshIds) await callUntilAccepted(ctx.source, `/TouchBlobCopyRecord/${id}?name=${touched(id)}`);
-		ctx.follower = (
-			await startHarper({ name: ctx.name, harper: ctx.follower }, { config: sharedConfig(ctx.follower.hostname) })
-		).harper;
+		ctx.follower = await restart(ctx.follower);
 		await waitForRecords(ctx.follower, freshIds, touched);
 		const skipped = await waitForBlobSkips(ctx.follower, followerMark);
 		console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
@@ -264,5 +269,30 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 
 		await waitForBlobFileCount(ctx.follower, allIds.length);
 		assert.deepStrictEqual(await blobFailures(ctx.follower, allIds), []);
+	});
+
+	test('a follower that stops inside the blob retention window keeps no file of a record it fast-skipped', async () => {
+		const newId = 200;
+		const allIds = [...seededIds, RECORD_COUNT, ...freshIds, newId];
+		await killHarper({ harper: ctx.follower });
+		ctx.follower = await restart(ctx.follower, HELD_BLOB_RETENTION_MS);
+		await waitForRecords(ctx.follower, freshIds, (id) => 'touched-' + id);
+
+		const mark = await logMark(ctx.follower);
+		await restartNode(ctx.source);
+		await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + newId);
+		await waitForRecords(ctx.follower, [newId], (id) => 'blob-copy-' + id);
+		const skipped = await waitForBlobSkips(ctx.follower, mark);
+		console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
+
+		await waitForBlobFileCount(ctx.follower, allIds.length);
+		await killHarper({ harper: ctx.follower });
+		assert.strictEqual(blobStoreFiles(ctx.follower.dataRootDir).length, allIds.length);
+
+		// The source stays down while the follower serves every blob, so a re-stream cannot stand in for a deleted file.
+		await killHarper({ harper: ctx.source });
+		ctx.follower = await restart(ctx.follower);
+		assert.deepStrictEqual(await blobFailures(ctx.follower, allIds), []);
+		ctx.source = await restart(ctx.source);
 	});
 });

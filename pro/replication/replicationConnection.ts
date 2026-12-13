@@ -288,6 +288,7 @@ import {
 	decodeWithBlobCallback,
 	collectRetainedFileIds,
 	deleteBlob,
+	deleteUncommittedBlob,
 	saveBlob,
 	getFileId,
 	findBlobsInObject,
@@ -7771,7 +7772,7 @@ export function replicateOverWS(
 	let sweepMintedBlobs: WeakSet<object> | undefined;
 	let sweepSaves: WeakMap<object, Promise<unknown>> | undefined;
 	const skippedBlobReclaimer = createSkippedBlobReclaimer<Blob>(
-		deleteBlob,
+		deleteUncommittedBlob,
 		(blob, error) =>
 			logger.debug?.(connectionId, 'could not reclaim the blob of a fast-skipped record', getFileId(blob), error),
 		(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
