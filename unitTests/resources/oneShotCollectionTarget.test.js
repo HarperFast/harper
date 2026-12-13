@@ -195,7 +195,7 @@ describe('a one-shot collection target keeps every condition', function () {
 			() => Rows,
 			async (remainingIds) => {
 				const { iterator, closed } = failingAfterRed();
-				await assert.rejects(async () => Rows.delete(collection(iterator)), /conditions failed/);
+				await assert.rejects(Rows.delete(collection(iterator)), /conditions failed/);
 				assert.strictEqual(closed(), true);
 				assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
 			}
@@ -444,6 +444,29 @@ describe('a one-shot collection target keeps every condition', function () {
 			await Probe.delete(target);
 			assert.strictEqual(received.target.checkPermission, false);
 			assert.deepStrictEqual([...received.target], [RED]);
+		});
+
+		it('rejects a delete, and calls no setter, when the iterator changes the conditions property while it is read', async function () {
+			const writes = [];
+			const target = { isCollection: true };
+			target.conditions = (function* () {
+				yield RED;
+				Object.defineProperty(target, 'conditions', {
+					get: () => [],
+					set: (value) => {
+						writes.push(value);
+					},
+					configurable: true,
+				});
+			})();
+			await assert.rejects(Probe.delete(target), /changed while they were read/);
+			assert.deepStrictEqual(writes, []);
+		});
+
+		it('rejects a delete whose one-shot target fails, and throws from a search', async function () {
+			const failing = () => collection(failingAfterRed().iterator);
+			await assert.rejects(Probe.delete(failing()), /conditions failed/);
+			assert.throws(() => Probe.search(failing()), /conditions failed/);
 		});
 
 		it('has a conditions member that is not an iterator, untouched', async function () {

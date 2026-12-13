@@ -918,7 +918,12 @@ function transactional(
 					// get the id part from an iterable query
 					let bufferedOneShot = false;
 					if (isOneShotIterator(idOrQuery)) {
-						const conditions = Array.from(idOrQuery as Iterable<any>);
+						let conditions: any[];
+						try {
+							conditions = Array.from(idOrQuery as Iterable<any>);
+						} catch (error) {
+							return failDispatch(error, options.method);
+						}
 						if (conditions.length > 0) {
 							copyTargetProperties(conditions, idOrQuery);
 							query = idOrQuery = conditions;
@@ -954,9 +959,7 @@ function transactional(
 					const queryConditions = query.conditions;
 					if (isOneShotIterator(queryConditions)) readConditionsOnce(query, queryConditions);
 				} catch (error) {
-					// delete returns a promise, so a failing conditions iterator rejects
-					if (options.method !== 'delete') throw error;
-					return Promise.reject(error);
+					return failDispatch(error, options.method);
 				}
 			} else {
 				id = idOrQuery;
@@ -1188,7 +1191,12 @@ function authorizeSearchResult(result: any, user: any) {
 const ITERATOR_KEYS = new Set<string | symbol>(['length', 'next', 'return', 'throw', Symbol.iterator]);
 const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
 
-/** Copies a one-shot target's request properties onto its buffered array: not its elements or iterator methods. */
+// delete returns a promise, so a failing conditions iterator rejects; search callers iterate the result
+function failDispatch(error: unknown, method: string): Promise<never> {
+	if (method !== 'delete') throw error;
+	return Promise.reject(error);
+}
+
 function copyTargetProperties(to: any, from: any) {
 	for (const key of Reflect.ownKeys(from)) {
 		if (ITERATOR_KEYS.has(key) || (typeof key === 'string' && ARRAY_INDEX.test(key))) continue;
@@ -1214,7 +1222,11 @@ function readConditionsOnce(query: any, source: Iterable<any>) {
 	if (!acceptsPlainAssignment(query, 'conditions')) return;
 	const conditions = Array.from(source);
 	// stays an iterator so the table can tell an empty one from no conditions
-	if (conditions.length > 0) query.conditions = conditions;
+	if (conditions.length === 0) return;
+	// the iterator ran caller code, which may have changed the property
+	if (!acceptsPlainAssignment(query, 'conditions'))
+		throw new ClientError('The conditions of this target were changed while they were read');
+	query.conditions = conditions;
 }
 
 function acceptsPlainAssignment(object: any, key: string): boolean {
