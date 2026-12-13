@@ -5,6 +5,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { Resource } = require('#src/resources/Resource');
+const { ClientError } = require('#src/utility/errors/hdbError');
 
 describe('a one-shot collection target keeps every condition', function () {
 	this.timeout(20000);
@@ -263,15 +264,10 @@ describe('a one-shot collection target keeps every condition', function () {
 		}
 
 		it(
-			'is read once by the table when the target cannot take another list',
+			'is refused, and nothing is deleted, when a getter-only conditions would be read by the table',
 			withRows(
 				() => Rows,
 				async (remainingIds) => {
-					const readOnly = Object.defineProperty({ isCollection: true }, 'conditions', { value: generate(RED, LARGE) });
-					await Rows.delete(readOnly);
-					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
-					await cleanup();
-					await seed();
 					const getterOnly = {
 						isCollection: true,
 						source: generate(RED, LARGE),
@@ -279,8 +275,8 @@ describe('a one-shot collection target keeps every condition', function () {
 							return this.source;
 						},
 					};
-					await Rows.delete(getterOnly);
-					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+					await assert.rejects(Rows.delete(getterOnly), ClientError);
+					assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
 				}
 			)
 		);
@@ -299,7 +295,7 @@ describe('a one-shot collection target keeps every condition', function () {
 		);
 
 		it(
-			'is replayed to a consuming hook and the table when conditions is an accessor, without calling its setter',
+			'is refused, unread and without calling its setter, when conditions is an accessor',
 			withRows(
 				() => Guarded,
 				async (remainingIds) => {
@@ -314,23 +310,24 @@ describe('a one-shot collection target keeps every condition', function () {
 							writes.push(value);
 						},
 					};
-					await Guarded.delete(accessor, { authorize: true, user: { username: 'u' } });
+					await assert.rejects(Guarded.delete(accessor, { authorize: true, user: { username: 'u' } }), ClientError);
 					assert.deepStrictEqual(writes, []);
-					assert.deepStrictEqual(hookReads, HOOK_SAW_BOTH_TWICE);
-					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+					assert.deepStrictEqual(hookReads, []);
+					assert.deepStrictEqual([...source], [RED, LARGE]);
+					assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
 				}
 			)
 		);
 
 		it(
-			'is replayed to a consuming hook and the table when conditions is read-only',
+			'is refused, and nothing is deleted, when conditions is read-only',
 			withRows(
 				() => Guarded,
 				async (remainingIds) => {
 					const target = Object.defineProperty({ isCollection: true }, 'conditions', { value: generate(RED, LARGE) });
-					await Guarded.delete(target, { authorize: true, user: { username: 'u' } });
-					assert.deepStrictEqual(hookReads, HOOK_SAW_BOTH_TWICE);
-					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+					await assert.rejects(Guarded.delete(target, { authorize: true, user: { username: 'u' } }), ClientError);
+					assert.deepStrictEqual(hookReads, []);
+					assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
 				}
 			)
 		);
@@ -418,16 +415,12 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.strictEqual(received.target.conditions, empty);
 		});
 
-		it('has a conditions iterator that cannot be written, on a copy of the target', async function () {
+		it('refuses a conditions iterator that cannot be written, leaving it unread', async function () {
 			const conditions = generate(RED, LARGE);
-			const original = Object.defineProperty({ isCollection: true, select: ['id'] }, 'conditions', {
-				value: conditions,
-			});
-			await Probe.delete(original);
-			assert.notStrictEqual(received.target, original);
-			assert.deepStrictEqual(received.target.conditions, [RED, LARGE]);
-			assert.deepStrictEqual(received.target.select, ['id']);
-			assert.strictEqual(original.conditions, conditions);
+			const target = Object.defineProperty({ isCollection: true }, 'conditions', { value: conditions });
+			await assert.rejects(Probe.delete(target), ClientError);
+			assert.throws(() => Probe.search(target), ClientError);
+			assert.deepStrictEqual([...conditions], [RED, LARGE]);
 		});
 
 		it('keeps the iterator it could not read as the conditions, whether it fails before or after a condition', async function () {
@@ -470,6 +463,11 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.deepStrictEqual([...received.target], [RED]);
 			assert.strictEqual(received.target.limit, 2);
 			assert.deepStrictEqual(received.target.select, ['id']);
+		});
+
+		it('keeps an own constructor value off the array it slices', async function () {
+			await Probe.delete(Object.assign(['key', RED].values(), { constructor: 'not a constructor' }));
+			assert.deepStrictEqual([...received.target], [RED]);
 		});
 
 		it('reads an own permission getter once', async function () {
@@ -522,7 +520,7 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.deepStrictEqual([...received.target], [RED]);
 		});
 
-		it('has the conditions on a copy, and calls no setter, when the iterator changes the property while it is read', async function () {
+		it('refuses, and calls no setter, when the iterator changes the conditions property while it is read', async function () {
 			const writes = [];
 			const target = { isCollection: true };
 			target.conditions = (function* () {
@@ -535,9 +533,8 @@ describe('a one-shot collection target keeps every condition', function () {
 					configurable: true,
 				});
 			})();
-			await Probe.delete(target);
+			await assert.rejects(Probe.delete(target), /changed while they were read/);
 			assert.deepStrictEqual(writes, []);
-			assert.deepStrictEqual(received.target.conditions, [RED]);
 		});
 
 		it('rejects a delete whose one-shot target fails, and throws from a search', async function () {

@@ -956,7 +956,7 @@ function transactional(
 				}
 				try {
 					const queryConditions = query.conditions;
-					if (isOneShotIterator(queryConditions)) query = bufferConditions(query, queryConditions);
+					if (isOneShotIterator(queryConditions)) bufferConditions(query, queryConditions);
 				} catch (error) {
 					return failDispatch(error, options.method);
 				}
@@ -1187,7 +1187,7 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
-const ITERATOR_KEYS = new Set<string | symbol>(['length', 'next', 'return', 'throw', Symbol.iterator]);
+const ITERATOR_KEYS = new Set<string | symbol>(['length', 'constructor', 'next', 'return', 'throw', Symbol.iterator]);
 const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
 const ADDRESSING_KEYS = new Set<string | symbol>(['id', 'isCollection', 'conditions']);
 
@@ -1219,13 +1219,16 @@ function isOneShotIterator(value: any): boolean {
 }
 
 function bufferConditions(query: any, source: Iterable<any>) {
+	// a hook could spend a source that dispatch cannot replace before the table reads it
+	if (!acceptsPlainAssignment(query, 'conditions'))
+		throw new ClientError('Conditions given as an iterator must be a writable property of the target, or an array');
 	const conditions = Array.from(source);
 	// an empty iterator is passed on as given; an empty array would mean no conditions
-	if (conditions.length === 0) return query;
-	// the iterator ran caller code; a target that cannot take the list is copied, as the table copies one for its scan
-	if (!acceptsPlainAssignment(query, 'conditions')) query = Object.assign(new RequestTarget(), query);
+	if (conditions.length === 0) return;
+	// the iterator ran caller code, which may have changed the property
+	if (!acceptsPlainAssignment(query, 'conditions'))
+		throw new ClientError('The conditions of this target were changed while they were read');
 	query.conditions = conditions;
-	return query;
 }
 
 function acceptsPlainAssignment(object: any, key: string): boolean {
