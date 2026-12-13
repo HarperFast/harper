@@ -1954,7 +1954,7 @@ describe('Blob test', () => {
 		});
 
 		it('leaves a failed save to the retention queue', async () => {
-			setDeletionDelay(0);
+			setDeletionDelay(1000);
 			const store = BlobTest.primaryStore.rootStore;
 			const source = new PassThrough();
 			const blob = createBlob(source);
@@ -1962,10 +1962,13 @@ describe('Blob test', () => {
 			source.write(Buffer.alloc(20000, 'f'));
 			source.destroy(new Error('source dropped'));
 			await assert.rejects(saving, /source dropped/);
+			const path = getFilePathForBlob(blob);
+			assert(existsSync(path), 'the failed save leaves its partial file');
 			deleteUncommittedBlob(blob);
-			assert.strictEqual(isQueued({ blob, store }), true);
+			await delay(200);
+			assert(existsSync(path), 'a failed save waits out the retention window');
 			await deleteBlobAndWait(blob);
-			assert(!existsSync(getFilePathForBlob(blob)));
+			assert(!existsSync(path));
 		});
 
 		it('queues instead of unlinking while the hold slot is taken', async () => {
@@ -1995,6 +1998,30 @@ describe('Blob test', () => {
 			await delay(50);
 			assert(existsSync(fenced.path) && existsSync(stale.path), 'the restored generation owns both paths');
 			unlinkSync(fenced.path);
+			unlinkSync(stale.path);
+		});
+
+		it('still unlinks at once after a restore that aborted without replacing anything', async () => {
+			setDeletionDelay(3000);
+			const kept = await savedStreamBlob('k');
+			await blockBlobSavesForRestore(kept.store.databaseName, 'restore-aborted');
+			resumeBlobSavesForRestore('restore-aborted', false);
+			deleteUncommittedBlob(kept.blob);
+			await waitFor(() => !existsSync(kept.path), { timeout: 1500, message: 'the save still owns its path' });
+		});
+
+		it('does not queue a stale path during a later restore that then aborts', async () => {
+			setDeletionDelay(0);
+			const stale = await savedStreamBlob('a');
+			await blockBlobSavesForRestore(stale.store.databaseName, 'restore-first');
+			writeFileSync(stale.path, 'restored bytes');
+			resumeBlobSavesForRestore('restore-first');
+			await blockBlobSavesForRestore(stale.store.databaseName, 'restore-second');
+			deleteUncommittedBlob(stale.blob);
+			resumeBlobSavesForRestore('restore-second', false);
+			assert.strictEqual(isQueued(stale), false);
+			await delay(50);
+			assert.strictEqual(readFileSync(stale.path, 'utf8'), 'restored bytes');
 			unlinkSync(stale.path);
 		});
 

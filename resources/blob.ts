@@ -77,7 +77,7 @@ type StorageInfo = {
 	end?: number;
 	saving?: Promise<void>;
 	saved?: boolean; // saving settled successfully; distinguishes durable from still-streaming when fileId is already assigned
-	restoreEpoch?: number; // the database's restore epoch when this process started the save
+	restoreEpoch?: number; // blobRestoreEpochs at save start
 	asString?: string;
 	deleteOnFailure?: boolean;
 	// Slices share this state with their source, so condemning either instance invalidates every view
@@ -1675,7 +1675,6 @@ function runReclamation(): void {
 	if (earliest !== Infinity) scheduleReclamation(earliest);
 }
 
-/** Unlink a reclamation entry's file. The caller holds the reclaim claim, or has let the age cap override the holders. */
 function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation): void {
 	const storageInfo = pending.fileInfo;
 	// Keep the entry until the unlink lands so a concurrent re-reference can tell that the file is
@@ -1720,14 +1719,10 @@ export function deleteUncommittedBlob(blob: Blob): void {
 	const filePath = getFilePathForBlob(blob as any);
 	if (!filePath) return;
 	const store = storageInfo.store;
-	if (isBlobRestoreFenced(store)) {
-		// The restore rules on its queue when it lifts the fence.
-		queueBlobReclamation(blob);
-		return;
-	}
-	// A restore that ran since the save owns this path now, whatever it holds: neither unlink nor queue.
-	if (storageInfo.restoreEpoch !== undefined && storageInfo.restoreEpoch !== blobRestoreEpoch(store)) return;
-	if (!storageInfo.saved || pendingReclamation.has(filePath)) {
+	// A restore that replaced the blob roots since the save owns this path now, whatever it holds:
+	// neither unlink nor queue. One that aborted left the file this save wrote.
+	if (blobRootsReplacedSince(store, storageInfo.restoreEpoch)) return;
+	if (!storageInfo.saved || pendingReclamation.has(filePath) || isBlobRestoreFenced(store)) {
 		queueBlobReclamation(blob);
 		return;
 	}
@@ -1912,6 +1907,10 @@ const blobRestoreFences = new Map<string, string>();
 // entire restore happen while it awaits an unlink, and then keep deleting on a verdict reached
 // against the generation that restore replaced. Long-running work captures this instead.
 const blobRestoreEpochs = new Map<string, number>();
+// The restore epoch at which a database's blob roots were last replaced. A restore that aborts before
+// destroying anything bumps the epoch above without moving this, so a file saved before it is still
+// the file at its path.
+const blobRootReplacementEpochs = new Map<string, number>();
 const inFlightBlobSaves = new Map<string, Set<Promise<void>>>();
 // Count of blob-root unlinks dispatched per database, with the waiters a fence parks on until that
 // count reaches zero. A counter rather than a set of promises: this sits on the deletion path for
@@ -1980,6 +1979,8 @@ function liftBlobRestoreFences(databaseNames: string[], generationReplaced: bool
 	// reclamations still condemn the files they were queued against. Discarding those would strand
 	// every superseded blob the database had pending at the moment an admission check happened to fail.
 	if (!generationReplaced) return;
+	for (const databaseName of databaseNames)
+		blobRootReplacementEpochs.set(databaseName, blobRestoreEpochs.get(databaseName) ?? 0);
 	// Every queued reclamation for this database belongs to the generation the restore just replaced:
 	// its file paths were condemned against records that no longer exist. Draining them now would
 	// unlink restored bytes at the same paths, so they are dropped rather than resumed.
@@ -1989,6 +1990,12 @@ function liftBlobRestoreFences(databaseNames: string[], generationReplaced: bool
 function blobRestoreEpoch(store: any): number {
 	const databaseName = blobSaveDatabaseName(store);
 	return databaseName ? (blobRestoreEpochs.get(databaseName) ?? 0) : 0;
+}
+
+function blobRootsReplacedSince(store: any, savedAtEpoch: number | undefined): boolean {
+	const databaseName = blobSaveDatabaseName(store);
+	if (!databaseName || savedAtEpoch === undefined) return false;
+	return (blobRootReplacementEpochs.get(databaseName) ?? 0) > savedAtEpoch;
 }
 
 function isBlobRestoreFenced(store: any): boolean {
