@@ -1997,6 +1997,26 @@ describe('Blob test', () => {
 			unlinkSync(fenced.path);
 			unlinkSync(stale.path);
 		});
+
+		it('does not queue a failed save whose path a restore has since rewritten', async () => {
+			setDeletionDelay(0);
+			const store = BlobTest.primaryStore.rootStore;
+			const source = new PassThrough();
+			const blob = createBlob(source);
+			const saving = decodeFromDatabase(() => saveBlob(blob).saving, store);
+			source.destroy(new Error('source dropped'));
+			await assert.rejects(saving, /source dropped/);
+			const path = getFilePathForBlob(blob);
+			await waitFor(() => existsSync(path) && statSync(path).size > 0, { message: 'the failed save writes its stub' });
+			await blockBlobSavesForRestore(store.databaseName, 'restore-failed-save');
+			writeFileSync(path, 'restored bytes');
+			resumeBlobSavesForRestore('restore-failed-save');
+			deleteUncommittedBlob(blob);
+			assert.strictEqual(isQueued({ blob, store }), false);
+			await delay(50);
+			assert.strictEqual(readFileSync(path, 'utf8'), 'restored bytes');
+			unlinkSync(path);
+		});
 	});
 
 	it('blocks new blob saves during restore and drains saves that already started', async () => {
