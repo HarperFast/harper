@@ -287,6 +287,10 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 		await waitForRecords(ctx.follower, [liveId], (id) => 'blob-copy-' + id);
 		const skipped = await waitForBlobSkips(ctx.follower, mark);
 		console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
+		assert.ok(
+			tailIds.some((id) => skipped.includes(id)),
+			`precondition: B fast-skipped none of the records seeded just before it stopped (skipped ${skipped.join(',')})`
+		);
 
 		await waitForBlobFileCount(ctx.follower, allIds.length);
 		await killHarper({ harper: ctx.follower });
