@@ -259,9 +259,9 @@ describe('delete tombstones in a base copy', function () {
 		];
 		for (const window of windows) {
 			await connect(buildLocalCapabilities(90_000, false, true));
-			// the peer's start of 0 still makes it a copy
+			// the peer's start of 0 forces a copy, where only startCutoff filters this node's rows
 			const records = await copiedRecords(false, [
-				{ name: getThisNodeName(), tables: [], replicateByDefault: true, ...window },
+				{ name: getThisNodeName(), tables: [], replicateByDefault: true, startCutoff: window.startTime, ...window },
 			]);
 			assert.equal(records.get('published-over-delete'), undefined, 'premise: the window filters copy rows');
 			assert.equal(records.get('under-later-publish')?.entry.type, 'delete', JSON.stringify(window));
