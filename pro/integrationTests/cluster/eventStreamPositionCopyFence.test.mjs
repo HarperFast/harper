@@ -31,7 +31,6 @@ function nodeConfig(hostname) {
 		config: {
 			analytics: { aggregatePeriod: -1 },
 			logging: { colors: false, stdStreams: false, console: true },
-			// several HTTP threads, so the concurrent resumes below are not all served by one
 			threads: { count: 4 },
 			replication: { securePort: hostname + ':9933', databases: ['data'] },
 		},
@@ -122,7 +121,6 @@ async function resume(node, lastEventId, admitWaitMs) {
 	}
 }
 
-/** Outcome counts of `n` concurrent resumes. */
 async function tally(node, lastEventId, n, admitWaitMs = 15_000) {
 	const counts = {};
 	for (const outcome of await Promise.all(Array.from({ length: n }, () => resume(node, lastEventId, admitWaitMs))))
@@ -150,7 +148,6 @@ suite('Event stream position resume refused by the copy fence alone (harper#5378
 	before(async () => {
 		const hostnames = await Promise.all([1, 2, 3].map(() => getNextAvailableLoopbackAddress()));
 		const nodeCtxs = hostnames.map((hostname) => ({ name: ctx.name, harper: { hostname } }));
-		// settle every start before reading the handles, so teardown reaches the nodes that did start
 		const started = await Promise.allSettled(
 			nodeCtxs.map((nodeCtx) => startHarper(nodeCtx, nodeConfig(nodeCtx.harper.hostname)))
 		);

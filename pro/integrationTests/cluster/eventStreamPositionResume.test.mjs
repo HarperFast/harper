@@ -193,9 +193,14 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 		]);
 		const ctxA = { name: ctx.name, harper: { hostname: hostnameA } };
 		const ctxB = { name: ctx.name, harper: { hostname: hostnameB } };
-		await Promise.all([startHarper(ctxA, nodeConfig(hostnameA)), startHarper(ctxB, nodeConfig(hostnameB))]);
+		const started = await Promise.allSettled([
+			startHarper(ctxA, nodeConfig(hostnameA)),
+			startHarper(ctxB, nodeConfig(hostnameB)),
+		]);
 		ctx.nodeA = ctxA.harper;
 		ctx.nodeB = ctxB.harper;
+		const failed = started.find((result) => result.status === 'rejected');
+		if (failed) throw failed.reason;
 		await Promise.all([deploy(ctx.nodeA), deploy(ctx.nodeB)]);
 		await Promise.all([restReady(ctx.nodeA), restReady(ctx.nodeB)]);
 		await addNode(ctx.nodeB, ctx.nodeA);
