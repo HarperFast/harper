@@ -1976,22 +1976,29 @@ function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation
  * Delete the file of a blob that no committed record version or retained log entry has ever
  * referenced, which the caller must have established (replication: a file it minted for a record it
  * then skipped). Nothing can have resolved such a file, so once this process has saved it completely
- * it is unlinked now rather than after `storage.blobRetention`: that wait is an in-memory timer, and
- * a process that stops inside it keeps the file. Anything else is handed to {@link deleteBlob}. A
- * save that did not complete must wait, because its failure path writes a stub into the file without
- * awaiting it and an unlink ahead of that write would be undone.
+ * the unlink is submitted now rather than after `storage.blobRetention`: that wait is an in-memory
+ * timer, and a process that stops inside it keeps the file. A save that did not complete must wait,
+ * because its failure path writes a stub into the file without awaiting it and an unlink ahead of
+ * that write would be undone. So must a file whose hash slot something holds, and one already
+ * queued. Those take {@link deleteBlob}'s queue, and can still be left behind by a stop inside the
+ * window, as can an unlink the process exits before completing.
  */
 export function deleteUncommittedBlob(blob: Blob): void {
 	const storageInfo = storageInfoForBlob.get(blob);
 	const filePath = getFilePathForBlob(blob as any);
 	if (!filePath) return;
 	const store = storageInfo.store;
-	if (!storageInfo.saved || pendingReclamation.has(filePath) || isBlobRestoreFenced(store)) {
+	if (isBlobRestoreFenced(store)) {
+		// The restore rules on its queue when it lifts the fence.
 		queueBlobReclamation(blob);
 		return;
 	}
-	// A restore that ran since the save owns this path now, whatever it holds.
-	if (blobRestoreEpoch(store) !== storageInfo.restoreEpoch) return;
+	// A restore that ran since the save owns this path now, whatever it holds: neither unlink nor queue.
+	if (storageInfo.restoreEpoch !== undefined && storageInfo.restoreEpoch !== blobRestoreEpoch(store)) return;
+	if (!storageInfo.saved || pendingReclamation.has(filePath)) {
+		queueBlobReclamation(blob);
+		return;
+	}
 	try {
 		// The slot is shared by hash, so another file's consumer can hold it.
 		if (isBlobHeld(storageInfo, true)) {
