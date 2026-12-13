@@ -17063,7 +17063,9 @@ export function makeTable(options): TableResourceClass {
 							let committedVersion: number | undefined;
 							try {
 								committedVersion = committedEntry(id)?.version;
-							} catch {}
+							} catch (error) {
+								logger.debug?.(`Capping a source fill in ${tableName}: the committed version could not be read`, error);
+							}
 							if (committedVersion > requesterPin) uncappedAtPin = requesterPin;
 							else sourceVersion = cap;
 						}
