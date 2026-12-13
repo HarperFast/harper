@@ -377,6 +377,10 @@ describe('a one-shot collection target keeps every condition', function () {
 				received = { target, id: this.getId() };
 				return true;
 			}
+			search(target) {
+				received = { target, id: this.getId() };
+				return [];
+			}
 		}
 
 		it('is every condition of a one-shot target, in an array that keeps the properties set on it', async function () {
@@ -419,7 +423,14 @@ describe('a one-shot collection target keeps every condition', function () {
 			const conditions = generate(RED, LARGE);
 			const target = Object.defineProperty({ isCollection: true }, 'conditions', { value: conditions });
 			await assert.rejects(Probe.delete(target), ClientError);
-			assert.throws(() => Probe.search(target), ClientError);
+			assert.deepStrictEqual([...conditions], [RED, LARGE]);
+		});
+
+		it('leaves a conditions iterator that cannot be written to the table for a read, unread', async function () {
+			const conditions = generate(RED, LARGE);
+			const target = Object.defineProperty({ isCollection: true }, 'conditions', { value: conditions });
+			await Probe.search(target);
+			assert.strictEqual(received.target.conditions, conditions);
 			assert.deepStrictEqual([...conditions], [RED, LARGE]);
 		});
 
