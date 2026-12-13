@@ -610,19 +610,19 @@ async function prepareShutdownWills(
 			protocolVersion: 5,
 		});
 		for (const connection of liveConnections) {
-			if (connection.closing) continue;
-			// its DISCONNECT is its last packet too
+			// one already closing has sent its DISCONNECT, its last packet, and ended its socket
+			const alreadyClosing = connection.closing;
 			connection.closing = true;
 			try {
 				// recorded now: the close events can arrive after the exit flush has sent its last report
 				markClose(connection.socket, MQTT_REASON.SHUTDOWN);
 				recordConnectionEnd(connection, closeCauseOf(connection.socket));
-				if (connection.mqttOptions.protocolVersion >= 5) connection.send(disconnectPacket);
+				if (!alreadyClosing && connection.mqttOptions.protocolVersion >= 5) connection.send(disconnectPacket);
 			} catch (error) {
 				mqttLog.debug?.('Could not notify MQTT connection of shutdown', error);
 			} finally {
 				try {
-					closeSocket(connection.socket);
+					if (!alreadyClosing) closeSocket(connection.socket);
 				} catch (error) {
 					mqttLog.debug?.('Could not close MQTT connection during shutdown', error);
 				}

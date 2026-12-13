@@ -10,6 +10,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { addAnalyticsListener, checkAnalyticsEnabled, setAnalyticsEnabled } = require('#src/resources/analytics/write');
 const { waitFor } = require('../waitFor');
 const { setTimeout: delay } = require('node:timers/promises');
 require('#src/server/serverHelpers/serverUtilities');
@@ -58,6 +59,21 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
 		});
 		Resources.resources.set(name, T, { mqtt: true });
+		const analyticsWasEnabled = checkAnalyticsEnabled(false);
+		if (!analyticsWasEnabled) setAnalyticsEnabled(true);
+		const reports = [];
+		const removeListener = addAnalyticsListener((metrics) => reports.push(metrics));
+		after(() => {
+			removeListener();
+			if (!analyticsWasEnabled) setAnalyticsEnabled(false);
+		});
+		const disconnectsCounted = (cause) => {
+			let total = 0;
+			for (const metrics of reports)
+				for (const entry of metrics)
+					if (entry.metric === 'mqtt-disconnect' && entry.path === cause) total += entry.count;
+			return total;
+		};
 		const { handleApplication, disconnectClientsForShutdown } = freshMqtt();
 		let listener;
 		handleApplication({
@@ -111,12 +127,21 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 		);
 		await waitFor(() => packetsSentTo(newer).some((packet) => packet.cmd === 'suback'));
 
+		// what earlier connections on this thread ended with has been reported by then
+		const reported = reports.length;
+		await waitFor(() => reports.length > reported + 1, 10_000);
+		const takeovers = disconnectsCounted('takeover');
+		const shutdowns = disconnectsCounted('shutdown');
 		await disconnectClientsForShutdown(Date.now() + 5000);
 
 		assert.strictEqual((await T.get('older'))?.value, 'older');
 		assert.deepStrictEqual(disconnectsSentTo(older), [SESSION_TAKEN_OVER]);
 		assert.deepStrictEqual(disconnectsSentTo(newer), [SERVER_SHUTTING_DOWN]);
-
+		// the shutdown counts the end of both, since neither close may land before the last report
+		await waitFor(
+			() => disconnectsCounted('takeover') === takeovers + 1 && disconnectsCounted('shutdown') === shutdowns + 1,
+			10_000
+		);
 		// neither a reply nor a delivery follows it
 		const sent = newer.sends.length;
 		newer.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }));
