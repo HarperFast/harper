@@ -281,6 +281,19 @@ describe('a one-shot collection target keeps every condition', function () {
 		);
 
 		it(
+			'is replayed to a consuming hook and the table when conditions is inherited and writable',
+			withRows(
+				() => Guarded,
+				async (remainingIds) => {
+					const target = Object.assign(Object.create({ conditions: generate(RED, LARGE) }), { isCollection: true });
+					await Guarded.delete(target, { authorize: true, user: { username: 'u' } });
+					assert.deepStrictEqual(hookReads, HOOK_SAW_BOTH_TWICE);
+					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+				}
+			)
+		);
+
+		it(
 			'is never written through a setter, and is read once by the table',
 			withRows(
 				() => Rows,
@@ -384,6 +397,53 @@ describe('a one-shot collection target keeps every condition', function () {
 				await assert.rejects(Probe.delete(target), /conditions failed/);
 				assert.strictEqual(target.conditions, conditions);
 			}
+		});
+
+		it('rejects a delete whose conditions getter throws, and throws from a search', async function () {
+			const throwing = {
+				isCollection: true,
+				get conditions() {
+					throw new Error('conditions failed');
+				},
+			};
+			await assert.rejects(Probe.delete(throwing), /conditions failed/);
+			assert.throws(() => Probe.search(throwing), /conditions failed/);
+		});
+
+		it('keeps the options set on a one-shot target through the key split', async function () {
+			const options = { limit: 2, select: ['id'], checkPermission: false };
+			await Probe.delete(Object.assign(['key'].values(), { isCollection: true, ...options }));
+			assert.strictEqual(received.target.id, 'key');
+			assert.deepStrictEqual(
+				{ isCollection: received.target.isCollection, ...options },
+				{ isCollection: true, ...options }
+			);
+			assert.strictEqual(received.target.limit, 2);
+			assert.deepStrictEqual(received.target.select, ['id']);
+			assert.strictEqual(received.target.checkPermission, false);
+			await Probe.delete(Object.assign(['key', RED].values(), { limit: 2, select: ['id'] }));
+			assert.deepStrictEqual([...received.target], [RED]);
+			assert.strictEqual(received.target.limit, 2);
+			assert.deepStrictEqual(received.target.select, ['id']);
+		});
+
+		it('reads a permission flag inherited by a one-shot target', async function () {
+			let next = 0;
+			const target = Object.create(
+				{ checkPermission: false },
+				{
+					isCollection: { value: true, enumerable: true },
+					next: { value: () => (next++ ? { done: true } : { value: RED, done: false }) },
+					[Symbol.iterator]: {
+						value() {
+							return this;
+						},
+					},
+				}
+			);
+			await Probe.delete(target);
+			assert.strictEqual(received.target.checkPermission, false);
+			assert.deepStrictEqual([...received.target], [RED]);
 		});
 
 		it('has a conditions member that is not an iterator, untouched', async function () {
