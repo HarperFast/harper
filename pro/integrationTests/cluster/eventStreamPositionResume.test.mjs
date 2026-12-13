@@ -334,7 +334,6 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 			deepEqual(resumed.received(), [`put:${first}`, `put:${second}`]);
 			resumed.close();
 		}
-		// the copy's bounds have settled to what it copied
 		await expectFenced('after the copy settled');
 		// a restart fences a copy that has none at its own time, which would refuse the later id too
 		await restartNode(ctx.nodeC);
