@@ -370,6 +370,8 @@ A `logPositions` subscription delivers events as it reads them. A read from a po
 
 `not-found` means the log does not hold a transaction with that timestamp at that place: the position is from before a restart that lost the end of the log, or it is damaged. A position is checked by its timestamp only, so after a machine crash that rewrote the end of a log, a transaction delivered again at its old place behind entries of the same total length is accepted, and a read from it can then skip or repeat the transactions around it without an error. Nothing in a position can detect that case; a client that must rule it out reads the current state again after a node crashes, after first reading the heads, and from then on uses those heads in place of its saved positions.
 
+Positions trust the storage the transaction log is on. A log entry carries no checksum, and positions add no integrity check of their own: an entry that is damaged but still decodes as a valid entry is read, delivered or skipped as what it decodes to, without an error. Damage that leaves an entry unreadable ends the read or the subscription with a `ResumeHistoryUnavailableError`.
+
 ```javascript
 // a component handling a client that last saw `seen` (a LogVector it kept)
 const heads = tables.Product.getLogHeads();
