@@ -92,6 +92,15 @@ describe('a one-shot collection target keeps every condition', function () {
 		'an array iterator': (...conditions) => collection(conditions.values()),
 		'a generator': (...conditions) => collection(generate(...conditions)),
 		'an iterator helper': (...conditions) => collection(conditions.values().map((condition) => condition)),
+		'a hand-written iterator object': (...conditions) => {
+			let next = 0;
+			return collection({
+				next: () => (next < conditions.length ? { value: conditions[next++], done: false } : { done: true }),
+				[Symbol.iterator]() {
+					return this;
+				},
+			});
+		},
 	};
 	const reusableShapes = {
 		'an array': (...conditions) => collection([...conditions]),
@@ -329,10 +338,10 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.deepStrictEqual(received.target.select, ['id']);
 		});
 
-		it('keeps the properties set on a one-shot target, whether or not they can be listed, but not its length', async function () {
+		it('keeps the properties set on a one-shot target, but not its length, its index keys or its protocol', async function () {
 			const source = collection(generate(RED, LARGE));
-			Object.defineProperty(source, 'select', { value: ['id'], writable: true });
-			source.length = 0;
+			Object.defineProperty(source, 'select', { value: ['id'], writable: false });
+			Object.assign(source, { length: 0, 0: { attribute: 'other', value: 'x' } });
 			await Probe.delete(source);
 			assert.deepStrictEqual([...received.target], [RED, LARGE]);
 			assert.deepStrictEqual(received.target.select, ['id']);

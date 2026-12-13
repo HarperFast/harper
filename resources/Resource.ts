@@ -917,12 +917,12 @@ function transactional(
 				} else if (idOrQuery[Symbol.iterator]) {
 					// get the id part from an iterable query
 					if (isOneShotIterator(idOrQuery)) {
-						// the id walk below would spend it; an empty one stays as given
+						// the id walk below would spend it
 						const conditions = Array.from(idOrQuery as Iterable<any>);
 						if (conditions.length > 0) {
 							for (const key of Reflect.ownKeys(idOrQuery)) {
-								if (key !== 'length')
-									Object.defineProperty(conditions, key, Object.getOwnPropertyDescriptor(idOrQuery, key)!);
+								if (!ITERATOR_KEYS.has(key) && !(typeof key === 'string' && ARRAY_INDEX.test(key)))
+									conditions[key as any] = idOrQuery[key as any];
 							}
 							query = idOrQuery = conditions;
 						}
@@ -950,7 +950,8 @@ function transactional(
 					id = (idOrQuery as any).id ?? null;
 					if (id == null) query.isCollection = true;
 				}
-				if (isOneShotIterator(query.conditions)) readConditionsOnce(query);
+				const queryConditions = query.conditions;
+				if (isOneShotIterator(queryConditions)) readConditionsOnce(query, queryConditions);
 			} else {
 				id = idOrQuery;
 				query = new RequestTarget();
@@ -1178,6 +1179,10 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
+// own keys of an iterator that must not become properties of the array that replaces it
+const ITERATOR_KEYS = new Set<string | symbol>(['length', 'next', 'return', 'throw', Symbol.iterator]);
+const ARRAY_INDEX = /^(0|[1-9]\d*)$/;
+
 function isOneShotIterator(value: any): boolean {
 	return (
 		typeof value === 'object' &&
@@ -1189,15 +1194,12 @@ function isOneShotIterator(value: any): boolean {
 	);
 }
 
-/** Replaces a one-shot `conditions` with the array it yields, so `allow*` hooks and the table each read all of it. */
-function readConditionsOnce(query: any) {
-	const source = query.conditions;
-	// a target that cannot take the array keeps the unread iterator, for the table to read once
+function readConditionsOnce(query: any, source: Iterable<any>) {
+	// writability probe: an unreplaceable target keeps its unread iterator
 	if (!Reflect.set(query, 'conditions', source)) return;
-	const conditions = Array.from(source as Iterable<any>);
+	const conditions = Array.from(source);
 	// an empty iterator stays one: a table refuses it, where an empty array means no conditions
 	if (conditions.length === 0) return;
-	// the source is spent, so a replacement that did not stick must not reach the table as an empty list
 	if (!Reflect.set(query, 'conditions', conditions) || query.conditions !== conditions)
 		throw new ServerError('The conditions of this target could not be replaced after they were read');
 }
