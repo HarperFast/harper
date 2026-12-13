@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { PREPARE_DEFAULT_SUBSCRIPTION, Resource } from '../../resources/Resource.ts';
 import { isTableSubscribe, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
 import { getDatabaseGeneration } from '../../resources/auditStore.ts';
-import { isClusterReplicatedTable } from '../../resources/databases.ts';
+import { isClusterReplicatedTable, tableIncarnation } from '../../resources/databases.ts';
+import { getThisNodeName } from '../nodeName.ts';
 import { ORIGIN_FLOOR_TICK_MS } from '../../resources/originClosedFloor.ts';
 import { positionBefore, validateCheckpoint } from '../../resources/subscriptionCheckpoint.ts';
 import { ClientError, DatabaseGenerationChangedError } from '../../utility/errors/hdbError.ts';
@@ -24,8 +25,9 @@ export function setEventStreamCheckpointIntervalForTests(milliseconds: number = 
 /**
  * What a log key of this table is only a position in: this database generation, and this incarnation of this
  * table. A restored database, another node, another table or one dropped and created again has another. A
- * portable position names the database and the table only, since neither a generation nor a table incarnation is
- * the same on every node; the node it reaches checks it against its own history instead.
+ * portable position names the database, the table and the incarnation every node derives from the drops it has
+ * applied (`tableIncarnation`), since a generation is not the same on every node; the node it reaches checks it
+ * against its own history too. A table this node cannot place gets a scope no other node issues.
  */
 function logKeyScope(tableClass: any, portable: boolean): string | undefined {
 	if (tableClass.storageEngine !== 'rocksdb') return '';
@@ -35,16 +37,21 @@ function logKeyScope(tableClass: any, portable: boolean): string | undefined {
 	const table = createHash('sha256')
 		.update(
 			portable
-				? `${tableClass.databaseName}\0${tableClass.tableName}`
+				? `${tableClass.databaseName}\0${tableClass.tableName}\0${tableIncarnation(tableClass) ?? unplacedIncarnation(tableClass)}`
 				: `${tableClass.tableName}\0${tableClass.storageGeneration ?? ''}`
 		)
 		.digest('hex');
 	return portable ? `@${table.slice(0, 16)}` : `@${generation}.${table.slice(0, 16)}`;
 }
 
+/** No other node issues it, and no other state of the table here. */
+function unplacedIncarnation(tableClass: any): string {
+	return `?${getThisNodeName()}\0${tableClass.storageGeneration ?? ''}\0${tableClass.createdTime ?? ''}`;
+}
+
 function idOfAnotherStream(): ClientError {
 	return new ClientError(
-		'Last-Event-ID was issued for another table, or by a stream that resumes another way; reconnect without it to resynchronize',
+		'Last-Event-ID was issued for another table, another incarnation of this one, or by a stream that resumes another way; reconnect without it to resynchronize',
 		409
 	);
 }

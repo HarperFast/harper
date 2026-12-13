@@ -7,6 +7,7 @@ import {
 	checkpointGradeRow,
 	collectRelayableCertificates,
 	copyBoundReservation,
+	copyFenceFor,
 	cursorBelowFloor,
 	encodeOriginCertificate,
 	mergePersistedCopyBounds,
@@ -31,6 +32,28 @@ const names = new Map([
 const nameForId = (id) => names.get(id);
 const nameToId = { peer: 1, relayed: 2, other: 3 };
 const isMember = () => true;
+
+describe('copyFenceFor', () => {
+	it('fences a copy at its start, or at a relayed origin anchor above it', () => {
+		assert.strictEqual(copyFenceFor(T), T);
+		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T - 50]])), T);
+		assert.strictEqual(
+			copyFenceFor(
+				T,
+				new Map([
+					['relayed', T + 50],
+					['other', T + 20],
+				])
+			),
+			T + 50
+		);
+	});
+	it("takes a leader's own fence above both, and ignores one that is not a position", () => {
+		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), T + 80), T + 80);
+		assert.strictEqual(copyFenceFor(T, undefined, T - 80), T);
+		for (const invalid of [Infinity, NaN, '9', undefined]) assert.strictEqual(copyFenceFor(T, undefined, invalid), T);
+	});
+});
 
 describe('cursorBelowFloor', () => {
 	it('is the greatest float64 below the floor, so an exclusive start at it still delivers the floor key', () => {
@@ -912,6 +935,32 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		assert.strictEqual(loaded.get(1), T + 500);
 		assert.strictEqual(loaded.get(2), T + 900);
 		// a malformed row is not read as no bound: the relay that reads it certifies nothing
+		// a copy's fence commits with its reservation, rises with each pass and is never lowered by settling
+		const fenceRow = () => dbisDB.getSync([Symbol.for('copyFence'), 7]);
+		assert.strictEqual(
+			await persistMergedCopyBounds(dbisDB, new Map([[2, T + 300]]), 7, rootStore, 'p7', T + 300),
+			true
+		);
+		assert.deepStrictEqual(fenceRow(), { fence: T + 300 });
+		assert.deepStrictEqual(dbisDB.getSync([Symbol.for('copyBound'), 7, 'reserved', 'p7']), { 2: T + 300 });
+		assert.strictEqual(await settleCopyBounds(dbisDB, new Map([[2, T + 120]]), 7, rootStore, 'p7'), true);
+		assert.deepStrictEqual(fenceRow(), { fence: T + 300 });
+		assert.strictEqual(await persistMergedCopyBounds(dbisDB, new Map(), 7, rootStore, 'p8', T + 200), false);
+		assert.deepStrictEqual(fenceRow(), { fence: T + 300 });
+		assert.strictEqual(await persistMergedCopyBounds(dbisDB, new Map(), 7, rootStore, 'p9', T + 400), true);
+		assert.deepStrictEqual(fenceRow(), { fence: T + 400 });
+		store.set(keyOf([Symbol.for('copyFence'), 8]), { fence: 'x' });
+		await assert.rejects(
+			() => persistMergedCopyBounds(dbisDB, new Map(), 8, rootStore, 'p', T + 500),
+			(error) => error.statusCode === 410
+		);
+		store.delete(keyOf([Symbol.for('copyFence'), 8]));
+		for (const key of [
+			[Symbol.for('copyFence'), 7],
+			[Symbol.for('copyBound'), 7],
+		])
+			store.delete(keyOf(key));
+
 		const corrupt = { ...dbisDB, getRange: () => [{ key: [Symbol.for('copyBound'), 4], value: { 2: 'x' } }] };
 		assert.throws(
 			() => mergePersistedCopyBounds(new Map(), corrupt),
