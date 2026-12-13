@@ -31,7 +31,7 @@ function nodeConfig(hostname) {
 		config: {
 			analytics: { aggregatePeriod: -1 },
 			logging: { colors: false, stdStreams: false, console: true },
-			// resumes land on every HTTP thread, each with its own view of the table's history
+			// several HTTP threads, so the concurrent resumes below are not all served by one
 			threads: { count: 4 },
 			replication: { securePort: hostname + ':9933', databases: ['data'] },
 		},
@@ -61,7 +61,11 @@ async function holds(node, table, id) {
 }
 
 function until(probe, description, timeoutMs = 120_000) {
-	return waitForCondition(() => Promise.resolve(probe()).catch(() => false), { timeoutMs, pollMs: 250, description });
+	return waitForCondition((signal) => Promise.resolve(probe(signal)).catch(() => false), {
+		timeoutMs,
+		pollMs: 250,
+		description,
+	});
 }
 
 /** A live SSE stream of QuietFeed on `node`. Headers wait for the first frame, so this does not await the response. */
@@ -94,13 +98,15 @@ function watch(node) {
 
 /**
  * Resumes QuietFeed on `node` from `lastEventId`. A refusal answers at once with its status and title; an admitted
- * resume with nothing to replay sends no headers, so a stream still silent after `admitWaitMs` counts as admitted.
+ * resume with nothing to replay sends no headers, so only a request with no headers after `admitWaitMs` counts as
+ * admitted. Once headers arrive the status decides, whether or not the body can be read in time.
  */
 async function resume(node, lastEventId, admitWaitMs) {
 	const controller = new AbortController();
 	const silent = setTimeout(() => controller.abort(), admitWaitMs);
+	let response;
 	try {
-		const response = await fetch(`${node.httpURL}/QuietFeed/`, {
+		response = await fetch(`${node.httpURL}/QuietFeed/`, {
 			headers: { 'Authorization': authOf(node), 'Accept': 'text/event-stream', 'Last-Event-ID': lastEventId },
 			signal: controller.signal,
 		});
@@ -108,15 +114,15 @@ async function resume(node, lastEventId, admitWaitMs) {
 		const body = await response.text();
 		return `${response.status} ${/"title":"([^"]*)"/.exec(body)?.[1] ?? body}`;
 	} catch (error) {
-		if (controller.signal.aborted) return 'admitted';
-		throw error;
+		if (!controller.signal.aborted) throw error;
+		return response ? `${response.status} (body unread)` : 'admitted';
 	} finally {
 		clearTimeout(silent);
 		controller.abort();
 	}
 }
 
-/** Outcome counts of `n` concurrent resumes, which the node spreads over its HTTP threads. */
+/** Outcome counts of `n` concurrent resumes. */
 async function tally(node, lastEventId, n, admitWaitMs = 15_000) {
 	const counts = {};
 	for (const outcome of await Promise.all(Array.from({ length: n }, () => resume(node, lastEventId, admitWaitMs))))
@@ -124,8 +130,8 @@ async function tally(node, lastEventId, n, admitWaitMs = 15_000) {
 	return counts;
 }
 
-async function connected(node, peers) {
-	const status = await sendOperation(node, { operation: 'cluster_status' });
+async function connected(node, peers, signal) {
+	const status = await sendOperation(node, { operation: 'cluster_status' }, { signal });
 	return status.connections.filter((c) => c.database_sockets?.some((s) => s.connected)).length >= peers;
 }
 
@@ -143,13 +149,14 @@ suite('Event stream position resume refused by the copy fence alone (harper#5378
 	let A, B, C;
 	before(async () => {
 		const hostnames = await Promise.all([1, 2, 3].map(() => getNextAvailableLoopbackAddress()));
-		[A, B, C] = await Promise.all(
-			hostnames.map(async (hostname) => {
-				const nodeCtx = { name: ctx.name, harper: { hostname } };
-				await startHarper(nodeCtx, nodeConfig(hostname));
-				return nodeCtx.harper;
-			})
+		const nodeCtxs = hostnames.map((hostname) => ({ name: ctx.name, harper: { hostname } }));
+		// settle every start before reading the handles, so teardown reaches the nodes that did start
+		const started = await Promise.allSettled(
+			nodeCtxs.map((nodeCtx) => startHarper(nodeCtx, nodeConfig(nodeCtx.harper.hostname)))
 		);
+		[A, B, C] = nodeCtxs.map((nodeCtx) => nodeCtx.harper);
+		const failed = started.find((result) => result.status === 'rejected');
+		if (failed) throw failed.reason;
 		const payload = await targz(FIXTURE);
 		await Promise.all(
 			[A, B, C].map(async (node) => {
@@ -163,7 +170,10 @@ suite('Event stream position resume refused by the copy fence alone (harper#5378
 		);
 		await addNode(B, A);
 		await addNode(A, B);
-		await until(async () => (await connected(A, 1)) && (await connected(B, 1)), 'A and B connected');
+		await until(
+			async (signal) => (await connected(A, 1, signal)) && (await connected(B, 1, signal)),
+			'A and B connected'
+		);
 	});
 
 	after(async () => {

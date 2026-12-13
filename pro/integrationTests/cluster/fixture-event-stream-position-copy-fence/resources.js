@@ -16,7 +16,7 @@ export class CopyBounds extends Resource {
 	}
 }
 
-/** Removes QuietFeed's history and deletion tombstones on this node, as the retention cleanup does. */
+/** Removes QuietFeed's deletion tombstones on this node, as the retention cleanup does. */
 export class PurgeQuietFeed extends Resource {
 	static loadAsInstance = false;
 	async post() {
