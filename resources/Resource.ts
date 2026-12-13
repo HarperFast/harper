@@ -916,6 +916,11 @@ function transactional(
 					}
 				} else if (idOrQuery[Symbol.iterator]) {
 					// get the id part from an iterable query
+					if (isOneShotIterator(idOrQuery)) {
+						// the id walk would spend it before the table reads the conditions; an empty one stays as given
+						const conditions = Array.from(idOrQuery as Iterable<any>);
+						if (conditions.length > 0) query = idOrQuery = Object.assign(conditions, idOrQuery);
+					}
 					id = [];
 					isCollection = true;
 					for (const part of idOrQuery) {
@@ -982,6 +987,7 @@ function transactional(
 				if (Object.prototype.hasOwnProperty.call(data, 'sort')) query.sort = data.sort;
 			}
 		}
+		if (isOneShotIterator(query.conditions)) readConditionsOnce(query);
 		isCollection = query.isCollection;
 		if (options.method === 'post' && query.id === null && !isCollection) {
 			if (this.prototype.post === Resource.prototype.post) {
@@ -1164,6 +1170,37 @@ function authorizeSearchResult(result: any, user: any) {
 				return result;
 			})
 		: result;
+}
+
+/** An iterator that is its own iterable (an array iterator, a generator): one read spends it. */
+function isOneShotIterator(value: any): boolean {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		!Array.isArray(value) &&
+		typeof value.next === 'function' &&
+		typeof value[Symbol.iterator] === 'function' &&
+		value[Symbol.iterator]() === value
+	);
+}
+
+/**
+ * Swaps a one-shot `conditions` for an array before `allow*` hooks and the table each read it. The array is attached
+ * first, because draining a source the target cannot swap would leave the table an empty one. A source that yields
+ * nothing, or fails, is put back untouched, so an empty iterator stays distinct from an empty array.
+ */
+function readConditionsOnce(query: any) {
+	const source = query.conditions;
+	const conditions: any[] = [];
+	let kept = Reflect.set(query, 'conditions', conditions) && query.conditions === conditions;
+	try {
+		if (kept) {
+			for (const condition of source) conditions.push(condition);
+			kept = conditions.length > 0;
+		}
+	} finally {
+		if (!kept) Reflect.set(query, 'conditions', source);
+	}
 }
 
 function cloneRequestTarget(source: any): RequestTarget {

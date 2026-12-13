@@ -1,0 +1,369 @@
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { table, resetDatabases } = require('#src/resources/databases');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { transaction } = require('#src/resources/transaction');
+const { RequestTarget } = require('#src/resources/RequestTarget');
+const { Resource } = require('#src/resources/Resource');
+
+// The static entry points read an iterable target for its id parts before the table sees it, and run
+// allow* hooks on it. A one-shot iterator (an array iterator, a generator) is spent by the first read,
+// so the table used to run the delete on whatever conditions were left (harper#5350).
+describe('a one-shot collection target keeps every condition', function () {
+	this.timeout(20000);
+	let Rows, Guarded;
+	let hookReads;
+	const RED = { attribute: 'color', value: 'red' };
+	const LARGE = { attribute: 'size', value: 'L' };
+	const user = { username: 'tester' };
+
+	before(function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		const attributes = [
+			{ name: 'id', isPrimaryKey: true, type: 'Int' },
+			{ name: 'color', indexed: true },
+			{ name: 'size', indexed: true },
+		];
+		Rows = table({ table: 'OneShotRows', database: 'one_shot_target', attributes });
+		class GuardedRows extends table({ table: 'OneShotGuarded', database: 'one_shot_target', attributes }) {
+			allowDelete(_user, target) {
+				// a hook that reads the conditions twice, the way a row filter and a logger might
+				for (let read = 0; read < 2; read++)
+					hookReads.push([...(target.conditions ?? target)].map((condition) => condition.attribute));
+				return true;
+			}
+		}
+		Guarded = GuardedRows;
+	});
+
+	after(async function () {
+		await resetDatabases();
+	});
+
+	// ids 1..6: color is red for 1-3 and blue for 4-6; size is L for odd ids and S for even ids
+	async function seed(Class = Rows) {
+		hookReads = [];
+		await transaction((context) =>
+			Promise.all(
+				[1, 2, 3, 4, 5, 6].map((id) =>
+					Class.put({ id, color: id <= 3 ? 'red' : 'blue', size: id % 2 ? 'L' : 'S' }, context)
+				)
+			)
+		);
+		return async function remainingIds() {
+			const ids = [];
+			for await (const record of Class.search([{ attribute: 'id', comparator: 'greater_than_equal', value: 0 }]))
+				ids.push(record.id);
+			return ids.sort();
+		};
+	}
+
+	async function cleanup(Class = Rows) {
+		await transaction(async (context) => {
+			for (let id = 1; id <= 6; id++) await Class.delete(id, context);
+		});
+	}
+
+	// runs a body against freshly seeded rows, whatever the outcome; the table is read when the test runs
+	function withRows(tableOf, body) {
+		return async function () {
+			const Class = tableOf();
+			const remainingIds = await seed(Class);
+			try {
+				await body(remainingIds);
+			} finally {
+				await cleanup(Class);
+			}
+		};
+	}
+
+	const collection = (target) => Object.assign(target, { isCollection: true });
+	function* generate(...conditions) {
+		yield* conditions;
+	}
+	// yields RED, then fails; `closed()` says whether the iterator's cleanup ran
+	function failingAfterRed() {
+		let closed = false;
+		const iterator = (function* () {
+			try {
+				yield RED;
+				throw new Error('conditions failed');
+			} finally {
+				closed = true;
+			}
+		})();
+		return { iterator, closed: () => closed };
+	}
+	const oneShotShapes = {
+		'an array iterator': (...conditions) => collection(conditions.values()),
+		'a generator': (...conditions) => collection(generate(...conditions)),
+		'an iterator helper': (...conditions) => collection(conditions.values().map((condition) => condition)),
+	};
+	const reusableShapes = {
+		'an array': (...conditions) => collection([...conditions]),
+		'a Set': (...conditions) => collection(new Set(conditions)),
+	};
+	const BOTH_DELETED = [2, 4, 5, 6];
+	const HOOK_SAW_BOTH_TWICE = [
+		['color', 'size'],
+		['color', 'size'],
+	];
+
+	for (const [shape, build] of Object.entries(oneShotShapes)) {
+		describe(`with ${shape}`, function () {
+			it(
+				'deletes only the rows every condition matches',
+				withRows(
+					() => Rows,
+					async (remainingIds) => {
+						await Rows.delete(build(RED, LARGE));
+						assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+					}
+				)
+			);
+
+			it(
+				'applies a single condition as given',
+				withRows(
+					() => Rows,
+					async (remainingIds) => {
+						await Rows.delete(build(RED));
+						assert.deepStrictEqual(await remainingIds(), [4, 5, 6]);
+					}
+				)
+			);
+
+			it(
+				'deletes what the same target as an array deletes',
+				withRows(
+					() => Rows,
+					async (remainingIds) => {
+						await Rows.delete(reusableShapes['an array'](LARGE, RED));
+						const viaArray = await remainingIds();
+						await cleanup();
+						await seed();
+						await Rows.delete(build(LARGE, RED));
+						assert.deepStrictEqual(await remainingIds(), viaArray);
+					}
+				)
+			);
+
+			it(
+				'searches by every condition',
+				withRows(
+					() => Rows,
+					async () => {
+						const ids = [];
+						for await (const record of Rows.search(build(RED, LARGE))) ids.push(record.id);
+						assert.deepStrictEqual(ids, [1, 3]);
+					}
+				)
+			);
+
+			it(
+				'gets by every condition',
+				withRows(
+					() => Rows,
+					async () => {
+						const ids = [];
+						for await (const record of await Rows.get(build(RED, LARGE))) ids.push(record.id);
+						assert.deepStrictEqual(ids, [1, 3]);
+					}
+				)
+			);
+
+			it(
+				'leaves every condition to an allowDelete hook that reads them twice, then to the delete',
+				withRows(
+					() => Guarded,
+					async (remainingIds) => {
+						await Guarded.delete(build(RED, LARGE), { authorize: true, user });
+						assert.deepStrictEqual(hookReads, HOOK_SAW_BOTH_TWICE);
+						assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+					}
+				)
+			);
+		});
+	}
+
+	it(
+		'closes a failing one-shot target and deletes nothing',
+		withRows(
+			() => Rows,
+			async (remainingIds) => {
+				const { iterator, closed } = failingAfterRed();
+				await assert.rejects(async () => Rows.delete(collection(iterator)), /conditions failed/);
+				assert.strictEqual(closed(), true);
+				assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
+			}
+		)
+	);
+
+	for (const [shape, build] of Object.entries(reusableShapes)) {
+		it(
+			`deletes by every condition of ${shape}`,
+			withRows(
+				() => Rows,
+				async (remainingIds) => {
+					await Rows.delete(build(RED, LARGE));
+					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+				}
+			)
+		);
+	}
+
+	it(
+		'deletes one record by an explicit key',
+		withRows(
+			() => Rows,
+			async (remainingIds) => {
+				await Rows.delete(1);
+				assert.deepStrictEqual(await remainingIds(), [2, 3, 4, 5, 6]);
+			}
+		)
+	);
+
+	describe('a one-shot conditions iterator', function () {
+		const targets = {
+			'on a RequestTarget': (conditions) => Object.assign(new RequestTarget(), { isCollection: true, conditions }),
+			'on a plain object': (conditions) => ({ isCollection: true, conditions }),
+		};
+
+		for (const [where, build] of Object.entries(targets)) {
+			it(
+				`deletes only the rows every condition matches, ${where}`,
+				withRows(
+					() => Rows,
+					async (remainingIds) => {
+						await Rows.delete(build(generate(RED, LARGE)));
+						assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+					}
+				)
+			);
+
+			it(
+				`is whole for an allowDelete hook that reads it twice, ${where}`,
+				withRows(
+					() => Guarded,
+					async (remainingIds) => {
+						await Guarded.delete(build(generate(RED, LARGE)), { authorize: true, user });
+						assert.deepStrictEqual(hookReads, HOOK_SAW_BOTH_TWICE);
+						assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+					}
+				)
+			);
+		}
+
+		it(
+			'is read once by the table when the target cannot take another list',
+			withRows(
+				() => Rows,
+				async (remainingIds) => {
+					const readOnly = Object.defineProperty({ isCollection: true }, 'conditions', { value: generate(RED, LARGE) });
+					await Rows.delete(readOnly);
+					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+					await cleanup();
+					await seed();
+					const getterOnly = {
+						isCollection: true,
+						source: generate(RED, LARGE),
+						get conditions() {
+							return this.source;
+						},
+					};
+					await Rows.delete(getterOnly);
+					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
+				}
+			)
+		);
+
+		it(
+			'closes a failing iterator and deletes nothing',
+			withRows(
+				() => Rows,
+				async (remainingIds) => {
+					const { iterator, closed } = failingAfterRed();
+					await assert.rejects(
+						async () => Rows.delete({ isCollection: true, conditions: iterator }),
+						/conditions failed/
+					);
+					assert.strictEqual(closed(), true);
+					assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
+				}
+			)
+		);
+	});
+
+	// What the table is handed, whatever the table then does with it
+	describe('the target a resource receives', function () {
+		let received;
+		class Probe extends Resource {
+			delete(target) {
+				received = { target, id: this.getId() };
+				return true;
+			}
+		}
+
+		it('is every condition of a one-shot target, in an array that keeps the properties set on it', async function () {
+			const source = collection(generate(RED, LARGE));
+			source.select = ['id'];
+			await Probe.delete(source);
+			assert(Array.isArray(received.target));
+			assert.deepStrictEqual([...received.target], [RED, LARGE]);
+			assert.strictEqual(received.target.isCollection, true);
+			assert.deepStrictEqual(received.target.select, ['id']);
+		});
+
+		it('is a one-shot target that yields nothing, as given', async function () {
+			const empty = collection(generate());
+			await Probe.delete(empty);
+			assert.strictEqual(received.target, empty);
+		});
+
+		it('has a one-shot conditions iterator as an array, or as given when it yields nothing', async function () {
+			await Probe.delete(Object.assign(new RequestTarget(), { isCollection: true, conditions: generate(RED, LARGE) }));
+			assert.deepStrictEqual(received.target.conditions, [RED, LARGE]);
+			const empty = generate();
+			await Probe.delete(Object.assign(new RequestTarget(), { isCollection: true, conditions: empty }));
+			assert.strictEqual(received.target.conditions, empty);
+		});
+
+		it('has a conditions iterator that cannot be replaced, unread', async function () {
+			const conditions = generate(RED, LARGE);
+			await Probe.delete(Object.defineProperty({ isCollection: true }, 'conditions', { value: conditions }));
+			assert.strictEqual(received.target.conditions, conditions);
+			assert.deepStrictEqual([...conditions], [RED, LARGE]);
+		});
+
+		it('has a conditions member that is not an iterator, untouched', async function () {
+			const notIterable = { next: () => ({ done: true }) };
+			await Probe.delete(Object.assign(new RequestTarget(), { isCollection: true, conditions: notIterable }));
+			assert.strictEqual(received.target.conditions, notIterable);
+		});
+
+		it('is a reusable target, untouched', async function () {
+			for (const build of Object.values(reusableShapes)) {
+				const target = build(RED, LARGE);
+				await Probe.delete(target);
+				assert.strictEqual(received.target, target);
+				assert.strictEqual(received.id, undefined);
+			}
+		});
+
+		it('is the same for a leading key in a one-shot target as in an array', async function () {
+			await Probe.delete(['key', RED, LARGE]);
+			const viaArray = received;
+			await Probe.delete(['key', RED, LARGE].values());
+			assert.deepStrictEqual(
+				{ ...received, target: [...received.target] },
+				{ ...viaArray, target: [...viaArray.target] }
+			);
+		});
+
+		it('is the key for an explicit key', async function () {
+			await Probe.delete('key');
+			assert.strictEqual(received.id, 'key');
+		});
+	});
+});
