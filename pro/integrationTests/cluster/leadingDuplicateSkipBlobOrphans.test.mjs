@@ -273,16 +273,18 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 	});
 
 	test('a follower that stops inside the blob retention window keeps no file of a record it fast-skipped', async () => {
-		const newId = 200;
-		const allIds = [...seededIds, RECORD_COUNT, ...freshIds, newId];
-		await killHarper({ harper: ctx.follower });
-		ctx.follower = await restart(ctx.follower, HELD_BLOB_RETENTION_MS);
-		await waitForRecords(ctx.follower, freshIds, (id) => 'touched-' + id);
+		const tailIds = Array.from({ length: RECORD_COUNT }, (_, i) => 200 + i);
+		const liveId = 300;
+		const allIds = [...seededIds, RECORD_COUNT, ...freshIds, ...tailIds, liveId];
+		for (const id of tailIds) await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + id);
+		await waitForRecords(ctx.follower, tailIds, (id) => 'blob-copy-' + id);
+		await waitForBlobFileCount(ctx.follower, allIds.length - 1);
 
 		const mark = await logMark(ctx.follower);
-		await restartNode(ctx.source);
-		await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + newId);
-		await waitForRecords(ctx.follower, [newId], (id) => 'blob-copy-' + id);
+		await killHarper({ harper: ctx.follower });
+		ctx.follower = await restart(ctx.follower, HELD_BLOB_RETENTION_MS);
+		await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + liveId);
+		await waitForRecords(ctx.follower, [liveId], (id) => 'blob-copy-' + id);
 		const skipped = await waitForBlobSkips(ctx.follower, mark);
 		console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
 
