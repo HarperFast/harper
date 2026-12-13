@@ -311,32 +311,74 @@ describe('Write after ensureLoaded() on a caching table', function () {
 	it('keeps a write over an uncapped fill when the record that lifted its cap is removed before the fill commits', async function () {
 		if (isLMDB) return this.skip();
 		this.timeout(30_000);
-		await Target.get('warm');
-		await settledValue('warm');
-		let releaseSource;
+		// an embed hook is the one await between a fill resolving and its write being staged
+		let embedGate, embedStarted;
+		const Embedded = table({
+			database: 'write_after_ensure_loaded',
+			table: 'Embedded',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'value' },
+				{ name: 'embedding', type: 'Array', embed: { source: 'value', model: 'default' } },
+			],
+		});
+		Embedded.setEmbedAttribute('embedding', async () => {
+			if (embedGate) {
+				embedStarted();
+				await embedGate;
+			}
+			return [1];
+		});
+		Embedded.sourcedFrom(
+			class extends Resource {
+				async get() {
+					if (sourceGate) {
+						sourceStarted();
+						await sourceGate;
+					}
+					return { id: this.getId(), value: 9 };
+				}
+				put() {}
+			}
+		);
+		const store = Embedded.primaryStore;
+		await Embedded.get('warm');
+		await waitFor(() => !store.hasLock('warm'));
+		let releaseSource, releaseEmbed;
 		sourceGate = new Promise((resolve) => (releaseSource = resolve));
 		const fetching = new Promise((resolve) => (sourceStarted = resolve));
-		sourceValue = 9;
 		try {
 			const context = {};
 			await transaction(context, async () => {
-				await Target.get('warm', context);
-				await separateTxn((other) => Target.put('stale-removed', { value: 1 }, other));
-				const loading = Target.get('stale-removed', context);
+				await Embedded.get('warm', context);
+				await separateTxn((other) => Embedded.put('removed', { value: 1 }, other));
+				const loading = Embedded.get('removed', context);
 				await fetching;
 				sourceGate = undefined;
-				await Target.put('stale-removed-pin', { value: 2 }, context);
-				assert.ok(context.transaction.timestamp < Target.primaryStore.getEntry('stale-removed').version);
-				const removed = loading.then(() => Target.primaryStore.removeSync('stale-removed'));
+				await Embedded.put('removed-pin', { value: 2 }, context);
+				const pin = context.transaction.timestamp;
+				assert.ok(pin > 0 && pin < store.getEntry('removed').version);
+				embedGate = new Promise((resolve) => (releaseEmbed = resolve));
+				const embedding = new Promise((resolve) => (embedStarted = resolve));
 				releaseSource();
-				assert.equal((await loading).value, 9);
-				await removed;
-				await Target.put('stale-removed', { value: 8 }, context);
+				const loaded = await loading;
+				assert.equal(loaded.value, 9);
+				assert.ok(loaded.getUpdatedTime() > pin);
+				await embedding;
+				embedGate = undefined;
+				assert.equal(store.getEntry('removed').value.value, 1);
+				store.removeSync('removed');
+				releaseEmbed();
+				await waitFor(() => !store.hasLock('removed'));
+				assert.equal(store.getEntry('removed'), undefined);
+				await Embedded.put('removed', { value: 8 }, context);
 			});
 		} finally {
+			sourceGate = embedGate = undefined;
 			releaseSource();
+			releaseEmbed?.();
 		}
-		assert.equal(await settledValue('stale-removed'), 8);
+		assert.equal(store.getEntry('removed').value.value, 8);
 	});
 
 	it('caches a fresher fill over an earlier concurrent put when a stale-snapshot transaction pins its clock mid-fill', async function () {

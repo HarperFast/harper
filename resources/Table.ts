@@ -17064,7 +17064,7 @@ export function makeTable(options): TableResourceClass {
 							try {
 								committedVersion = committedEntry(id)?.version;
 							} catch {}
-							if (committedVersion >= requesterPin) uncappedAtPin = requesterPin;
+							if (committedVersion > requesterPin) uncappedAtPin = requesterPin;
 							else sourceVersion = cap;
 						}
 					}
@@ -17178,8 +17178,9 @@ export function makeTable(options): TableResourceClass {
 							// The source wrote this key through its context: that write is ahead of the fill in this
 							// transaction, and LMDB's optimistic path reads existingEntry as committed, which cannot show it.
 							(!isRocksDB && followsAppliedWrite(sourceWrite)) ||
-							// The record that lifted the requester's cap is gone, so this fill would outrank its later write.
-							(uncappedAtPin && !(racedVersion >= uncappedAtPin)) ||
+							// An uncapped fill is stored only over a record above its requester's pin, or it would outrank
+							// that requester's own write; the record seen at resolve can be gone by now.
+							(uncappedAtPin && !(racedVersion > uncappedAtPin)) ||
 							(racedVersion !== existingVersion &&
 								// Revalidations retain exact-CAS semantics; first fills use deterministic ordering.
 								(existingVersion != null || !updatedRecord || !replacesRacedRecord))
