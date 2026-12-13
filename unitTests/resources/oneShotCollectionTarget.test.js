@@ -543,6 +543,43 @@ describe('a one-shot collection target keeps every condition', function () {
 			assert.strictEqual(reads, 1);
 		});
 
+		it('reads an inherited permission getter that is not enumerable once', async function () {
+			let reads = 0;
+			const proto = {};
+			Object.defineProperty(proto, 'checkPermission', {
+				get() {
+					reads++;
+					return false;
+				},
+			});
+			let next = 0;
+			const source = Object.create(proto, {
+				next: { value: () => (next++ ? { done: true } : { value: RED, done: false }) },
+				[Symbol.iterator]: {
+					value() {
+						return this;
+					},
+				},
+			});
+			await Probe.delete(source);
+			assert.strictEqual(received.target.checkPermission, false);
+			assert.strictEqual(reads, 1);
+		});
+
+		it('is refused, before the handler runs, when the target ignores the write of the conditions it read', async function () {
+			const target = new Proxy(
+				{ isCollection: true, conditions: generate(RED, LARGE) },
+				{
+					set() {
+						return true;
+					},
+				}
+			);
+			received = undefined;
+			await assert.rejects(Probe.delete(target), ClientError);
+			assert.strictEqual(received, undefined);
+		});
+
 		it('refuses a conditions iterator that ends empty after changing its own property', async function () {
 			const target = { isCollection: true };
 			target.conditions = {
