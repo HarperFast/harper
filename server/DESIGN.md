@@ -259,6 +259,10 @@ Clean stream completion does not prove completeness; clients must inspect SSE fo
 
 The operations API keeps the same line for a request refused before its progress stream starts (authentication, the role allowlist, validation): the Fastify `preSerialization` hook in `contentTypes.ts` answers an error-status reply that would negotiate `text/event-stream` as JSON, unless the route itself set `text/event-stream`. A stream payload never reaches that hook, which is how the progress stream (`progressEmitter.ts`) keeps its in-band `event: error` at status 200. The hook is shared with the legacy custom-functions server (`fastifyRoutes.ts`), whose untyped errors follow the same rule. `harper deploy` unwraps the unnamed frame older servers still send in that case.
 
+### Search openings
+
+REST reads (GET, HEAD, QUERY) and `search_by_conditions` (`afterOpening` in `dataLayer/harperBridge/ResourceBridge.ts`) await a deferred search's `SEARCH_OPENING` (`searchOpening`; [Request admission](../resources/DESIGN.md#request-admission-authorizes-exactly-what-the-dispatch-runs)), which a settled `SEARCH_AUTHORIZATION` does not imply, before any row leaves. REST chooses its status after it, so a failure to open sets the status; a later failure follows the [stream contract](#streaming-startup-errors). A write keeps its status, which must not deny what it committed. Awaiting it starts every search a `concat` joined, and a cursor closes only the one it reads, so the opening must be released (`releaseSearchOpening`): `afterOpening` releases it when it rejects, and REST when its body closes or is complete (`releaseWithBody`), on a discard (`discardReadResponse`), and when the request fails. Those triggers can overlap; a joined opening releases each part once. A non-stream async-iterable body it serialized is adapted with `Readable.from`, as every transport adapts one; a Web stream, a synchronous iterable, or a body a resource supplies that is neither a stream nor complete is released only on a discard or failure.
+
 ### Deferred credential rejection (#2418)
 
 `authentication` runs before route matching, so when it meets an `Authorization` header it cannot
