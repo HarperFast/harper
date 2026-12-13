@@ -15621,7 +15621,7 @@ export function makeTable(options): TableResourceClass {
 			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
 				const start = performance.now();
-				let updatedRecord, createdTimeToAssign, sourceVersion;
+				let updatedRecord, createdTimeToAssign, sourceVersion, uncappedAtPin: number;
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
 				try {
@@ -15755,7 +15755,8 @@ export function makeTable(options): TableResourceClass {
 							try {
 								committedVersion = committedEntry(id)?.version;
 							} catch {}
-							if (!(committedVersion >= requesterPin)) sourceVersion = cap;
+							if (committedVersion >= requesterPin) uncappedAtPin = requesterPin;
+							else sourceVersion = cap;
 						}
 					}
 					resolved = true;
@@ -15868,6 +15869,8 @@ export function makeTable(options): TableResourceClass {
 							// The source wrote this key through its context: that write is ahead of the fill in this
 							// transaction, and LMDB's optimistic path reads existingEntry as committed, which cannot show it.
 							(!isRocksDB && followsAppliedWrite(sourceWrite)) ||
+							// The record that lifted the requester's cap is gone, so this fill would outrank its later write.
+							(uncappedAtPin && !(racedVersion >= uncappedAtPin)) ||
 							(racedVersion !== existingVersion &&
 								// Revalidations retain exact-CAS semantics; first fills use deterministic ordering.
 								(existingVersion != null || !updatedRecord || !replacesRacedRecord))
