@@ -20,7 +20,7 @@ import {
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { IterableEventQueue } from './IterableEventQueue.ts';
 import { _assignPackageExport } from '../globals.js';
-import { ClientError, ServerError, AccessViolation } from '../utility/errors/hdbError.ts';
+import { ClientError, AccessViolation } from '../utility/errors/hdbError.ts';
 import { transaction, contextStorage } from './transaction.ts';
 import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
@@ -1199,13 +1199,11 @@ function isOneShotIterator(value: any): boolean {
 }
 
 function readConditionsOnce(query: any, source: Iterable<any>) {
-	// writability probe: an unreplaceable target keeps its unread iterator
-	if (!Reflect.set(query, 'conditions', source)) return;
+	// an accessor or read-only property cannot take the array, so the table reads the unread iterator itself
+	if (!Object.getOwnPropertyDescriptor(query, 'conditions')?.writable) return;
 	const conditions = Array.from(source);
-	// an empty iterator stays one: a table refuses it, where an empty array means no conditions
-	if (conditions.length === 0) return;
-	if (!Reflect.set(query, 'conditions', conditions) || query.conditions !== conditions)
-		throw new ServerError('The conditions of this target could not be replaced after they were read');
+	// a table can refuse an empty iterator, where an empty array means no conditions
+	if (conditions.length > 0) query.conditions = conditions;
 }
 
 function cloneRequestTarget(source: any): RequestTarget {

@@ -281,23 +281,24 @@ describe('a one-shot collection target keeps every condition', function () {
 		);
 
 		it(
-			'is left unreplaced, and nothing is deleted, when the target does not keep the list it is given',
+			'is never written through a setter, and is read once by the table',
 			withRows(
 				() => Rows,
 				async (remainingIds) => {
+					const writes = [];
 					const source = generate(RED, LARGE);
-					let stored = source;
-					const forgetful = {
+					const accessor = {
 						isCollection: true,
 						get conditions() {
-							return stored;
+							return source;
 						},
 						set conditions(value) {
-							if (value === source) stored = value;
+							writes.push(value);
 						},
 					};
-					await assert.rejects(async () => Rows.delete(forgetful), /could not be replaced/);
-					assert.deepStrictEqual(await remainingIds(), [1, 2, 3, 4, 5, 6]);
+					await Rows.delete(accessor);
+					assert.deepStrictEqual(writes, []);
+					assert.deepStrictEqual(await remainingIds(), BOTH_DELETED);
 				}
 			)
 		);
