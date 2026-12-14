@@ -280,8 +280,60 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 // At most one recycle per this window: a replacement that wedges the same way again (a deterministic native
 // hang) must not churn threads, each of which may never exit.
 export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
-const refusedRecycleReported = new Set<object>();
-let lastRecycleAt: number | undefined;
+export interface RecycleState {
+	lastRecycleAt: number | undefined;
+	// Workers that raised replication.recycle-refused, so it is raised once and resolved when they recover or leave.
+	refusedReported: Set<object>;
+}
+const recycleState: RecycleState = { lastRecycleAt: undefined, refusedReported: new Set() };
+
+/**
+ * One on-cadence reconcile step of the sole-worker recovery (harper#5189): recycle the worker
+ * pickWorkerToRecycle chooses, arming the cooldown only when a recycle actually starts, and otherwise raise one
+ * replication.recycle-refused per kept silent worker that will not be recycled, resolving it once none is left.
+ */
+export function recycleOnReconcileTick(args: {
+	state: RecycleState;
+	confirmedSilent: readonly any[];
+	pool: readonly any[];
+	now: number;
+	dedicatedPool: boolean;
+	silenceOf: (worker: any, now: number) => number | undefined;
+	canRecycle: (worker: any) => boolean;
+	lastingRefusal: (worker: any) => string | undefined;
+	recycle: (worker: any, reason: string) => boolean;
+	status: (options: { problem?: string; resolves?: string }) => { error: (...args: any[]) => void } | undefined;
+}): void {
+	const { state, confirmedSilent, pool, now, dedicatedPool, silenceOf, recycle, status } = args;
+	const worker =
+		confirmedSilent.length === 0
+			? undefined
+			: pickWorkerToRecycle({ ...args, lastRecycleAt: state.lastRecycleAt, confirmedSilent, pool });
+	if (worker) {
+		const silence = Math.round((silenceOf(worker, now) ?? 0) / 1000);
+		const reason = `replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`;
+		if (recycle(worker, reason)) state.lastRecycleAt = now;
+		return;
+	}
+	for (const reported of state.refusedReported) {
+		if (confirmedSilent.includes(reported) && pool.includes(reported)) continue;
+		if (state.refusedReported.size === 1) status({ resolves: 'replication.recycle-refused' });
+		state.refusedReported.delete(reported);
+	}
+	if (!dedicatedPool) return;
+	for (const silent of confirmedSilent) {
+		// A recycled worker that has not exited is reported by the recycle itself (threads.recycle-stuck).
+		if (silent.recycled || !pool.includes(silent) || state.refusedReported.has(silent)) continue;
+		if ((silenceOf(silent, now) ?? 0) < WORKER_RECYCLE_SILENCE_MS) continue;
+		const refusal = args.lastingRefusal(silent);
+		if (!refusal) continue;
+		status({ problem: 'replication.recycle-refused' })?.error(
+			`Replication worker thread ${silent.threadId} stopped yielding and will not be recycled (${refusal}); ` +
+				`only a process restart recovers its subscriptions`
+		);
+		state.refusedReported.add(silent);
+	}
+}
 
 /**
  * The confirmed non-yielding worker to recycle this tick, if any: one the placement pool had to keep (no
@@ -2098,63 +2150,24 @@ export async function startOnMainThread(options) {
 			/* a failing log sink is not worth the recovery path */
 		}
 	}
-	// Once per worker: a kept silent replication worker that will not be recycled needs a process restart.
-	function reportRefusedRecycles(replicationPool: any[], now: number) {
-		// A refused worker that recovered or left clears the status it raised.
-		for (const worker of refusedRecycleReported) {
-			if (confirmedSilentWorkers.includes(worker) && replicationPool.includes(worker)) continue;
-			if (refusedRecycleReported.size === 1) logger.status({ resolves: 'replication.recycle-refused' });
-			refusedRecycleReported.delete(worker);
-		}
-		if (!isWorkerPoolActive(THREAD_TYPES.REPLICATION)) return;
-		for (const worker of confirmedSilentWorkers) {
-			// A recycled worker that has not exited is reported by the recycle itself (threads.recycle-stuck).
-			if (worker.recycled || !replicationPool.includes(worker) || refusedRecycleReported.has(worker)) continue;
-			if ((sinceLastWorkerReport(worker, now) ?? 0) < WORKER_RECYCLE_SILENCE_MS) continue;
-			const reason = lastingRecycleRefusal(worker);
-			if (!reason) continue;
-			logger
-				.status({ problem: 'replication.recycle-refused' })
-				.error(
-					`Replication worker thread ${worker.threadId} stopped yielding and will not be recycled (${reason}); ` +
-						`only a process restart recovers its subscriptions`
-				);
-			refusedRecycleReported.add(worker);
-		}
-	}
-	function recycleKeptSilentWorker(replicationPool: any[], now: number) {
-		if (confirmedSilentWorkers.length === 0) {
-			if (refusedRecycleReported.size > 0) reportRefusedRecycles(replicationPool, now);
-			return;
-		}
-		const worker = pickWorkerToRecycle({
-			confirmedSilent: confirmedSilentWorkers,
-			pool: replicationPool,
-			now,
-			lastRecycleAt,
-			dedicatedPool: isWorkerPoolActive(THREAD_TYPES.REPLICATION),
-			silenceOf: sinceLastWorkerReport,
-			canRecycle: canRecycleWorker,
-		});
-		if (!worker) {
-			reportRefusedRecycles(replicationPool, now);
-			return;
-		}
-		const silence = Math.round((sinceLastWorkerReport(worker, now) ?? 0) / 1000);
-		if (
-			recycleWorker(
-				worker,
-				`replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`
-			)
-		)
-			lastRecycleAt = now;
-	}
 	function reconcileWorkers(onCadence = true) {
 		const now = Date.now();
 		// Pool members that stopped yielding are absent from replicationPool but still threads to retire.
 		const liveWorkers = replicationWorkers();
 		const replicationPool = updateSilenceTracking(liveWorkers, now, onCadence);
-		if (onCadence) recycleKeptSilentWorker(replicationPool, now);
+		if (onCadence)
+			recycleOnReconcileTick({
+				state: recycleState,
+				confirmedSilent: confirmedSilentWorkers,
+				pool: replicationPool,
+				now,
+				dedicatedPool: isWorkerPoolActive(THREAD_TYPES.REPLICATION),
+				silenceOf: sinceLastWorkerReport,
+				canRecycle: canRecycleWorker,
+				lastingRefusal: lastingRecycleRefusal,
+				recycle: recycleWorker,
+				status: (options) => logger.status(options),
+			});
 		// Diagnostics for the two lifecycle corrections below, batched into one line each so a mass worker
 		// exit does not emit one log per (database, peer). Allocated only once something is actually wrong.
 		let stampedDeadOwner: string[] | undefined;

@@ -103,6 +103,15 @@ describe('startReplacementWithRetry', () => {
 	});
 	afterEach(() => setTerminateTimeout(timeout));
 
+	it('restarts a crashed worker of any type once, unchanged, when its start succeeds', async () => {
+		let exhausted = 0;
+		const plainHttpWorker = stalledWorker({ name: 'http', threadId: 7 });
+		startReplacementWithRetry(plainHttpWorker, () => exhausted++);
+		await delay(100);
+		assert.strictEqual(plainHttpWorker.replacements, 1);
+		assert.strictEqual(exhausted, 0);
+	});
+
 	it('retries a start that throws, with backoff, until one succeeds', async () => {
 		let attempts = 0;
 		let started = 0;

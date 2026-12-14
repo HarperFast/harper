@@ -1,6 +1,10 @@
 import assert from 'node:assert';
 import { WORKER_RECYCLE_SILENCE_MS, WORKER_SILENCE_THRESHOLD_MS } from '#src/pro/replication/replicationWorkers';
-import { pickWorkerToRecycle, WORKER_RECYCLE_COOLDOWN_MS } from '#src/pro/replication/subscriptionManager';
+import {
+	pickWorkerToRecycle,
+	recycleOnReconcileTick,
+	WORKER_RECYCLE_COOLDOWN_MS,
+} from '#src/pro/replication/subscriptionManager';
 
 const NOW = 1_700_000_000_000;
 const sole = { threadId: 1 };
@@ -53,5 +57,66 @@ describe('pickWorkerToRecycle', () => {
 	it('picks one worker when every worker is silent', () => {
 		const other = { threadId: 3 };
 		assert.strictEqual(pick({ confirmedSilent: [sole, other], pool: [sole, other] }), sole);
+	});
+});
+
+describe('recycleOnReconcileTick', () => {
+	function tick(overrides = {}) {
+		const calls = { recycled: [], statuses: [] };
+		const args = {
+			state: { lastRecycleAt: undefined, refusedReported: new Set() },
+			confirmedSilent: [sole],
+			pool: [sole],
+			now: NOW,
+			dedicatedPool: true,
+			silenceOf: () => WORKER_RECYCLE_SILENCE_MS,
+			canRecycle: () => true,
+			lastingRefusal: () => undefined,
+			recycle: (worker) => {
+				calls.recycled.push(worker);
+				return true;
+			},
+			status: (options) => {
+				calls.statuses.push(options);
+				return { error() {} };
+			},
+			...overrides,
+		};
+		recycleOnReconcileTick(args);
+		return { calls, state: args.state, args };
+	}
+
+	it('recycles the worker the picker chooses and arms the cooldown', () => {
+		const { calls, state } = tick();
+		assert.deepStrictEqual(calls.recycled, [sole]);
+		assert.strictEqual(state.lastRecycleAt, NOW);
+	});
+	it('leaves the cooldown unarmed when the recycle does not start', () => {
+		const { calls, state } = tick({ recycle: () => false });
+		assert.strictEqual(state.lastRecycleAt, undefined);
+		assert.deepStrictEqual(calls.statuses, []);
+	});
+	it('raises one replication.recycle-refused for a lasting refusal, not again on later ticks', () => {
+		const state = { lastRecycleAt: undefined, refusedReported: new Set() };
+		const refused = { canRecycle: () => false, lastingRefusal: () => 'it serves uWebSockets.js sockets', state };
+		const first = tick(refused);
+		assert.deepStrictEqual(first.calls.statuses, [{ problem: 'replication.recycle-refused' }]);
+		assert.deepStrictEqual(first.calls.recycled, []);
+		const second = tick(refused);
+		assert.deepStrictEqual(second.calls.statuses, []);
+	});
+	it('resolves that status once the refused worker recovers or leaves the pool', () => {
+		const state = { lastRecycleAt: undefined, refusedReported: new Set([sole]) };
+		const recovered = tick({ state, confirmedSilent: [] });
+		assert.deepStrictEqual(recovered.calls.statuses, [{ resolves: 'replication.recycle-refused' }]);
+		assert.strictEqual(state.refusedReported.size, 0);
+		const leftState = { lastRecycleAt: undefined, refusedReported: new Set([sole]) };
+		const left = tick({ state: leftState, pool: [sibling], canRecycle: () => false });
+		assert.deepStrictEqual(left.calls.statuses, [{ resolves: 'replication.recycle-refused' }]);
+	});
+	it('reports nothing for a temporary state or for replication on HTTP workers', () => {
+		assert.deepStrictEqual(tick({ canRecycle: () => false }).calls.statuses, []);
+		const httpPool = tick({ canRecycle: () => false, lastingRefusal: () => 'x', dedicatedPool: false });
+		assert.deepStrictEqual(httpPool.calls.statuses, []);
 	});
 });
