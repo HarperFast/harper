@@ -46,7 +46,7 @@ When a query is executed, conditions are evaluated against the database. Indexed
 | `not_equal` with a non-null value                                    | No                 | Full scan required (unless combined with selective indexed condition); a `sort` on the same attribute runs in memory, except on the primary key |
 | `contains`                                                           | No                 | Full scan required                                                                                                                              |
 | `ends_with`                                                          | No                 | Full scan required                                                                                                                              |
-| `!= null`                                                            | Yes (special case) | Can use indexes to find non-null records; only helpful for sparse fields                                                                        |
+| `!= null`                                                            | Yes (special case) | Can use indexes to find non-null records; only helpful for sparse fields. Not on an attribute typed `Any`, `ID` or `Bytes`, or with no type     |
 
 **Rule of thumb**: Use `equals`, range operators, and `starts_with` on indexed fields. Avoid `contains`, `ends_with`, and `not_equal` as the sole or first condition in large datasets.
 

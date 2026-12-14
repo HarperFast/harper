@@ -111,6 +111,10 @@ ORDER BY d.dog_name
 - `<>` and `NOT IN` with non-null values exclude `NULL` and omitted values.
 - <VersionBadge type="changed" version="v5.4.0" /> With the default `auto` engine, a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) compared with a `NULL` literal matches no rows. Before v5.4.0, it could fail with an `Invalid value for attribute` error, and `BETWEEN NULL AND x` could return rows whose value is `NULL`. This change is pending release; see [Match null and omitted values the same way whether a condition leads the scan or filters](https://github.com/HarperFast/harper/pull/3925).
 
+<VersionBadge type="changed" version="v5.4.6" /> An empty array, an array that holds only `null`, and an object are values, not `NULL`: `IS NULL` does not match them and `IS NOT NULL` does. Against an array, `<>` and `NOT IN` are true when the array is empty or holds an element other than the listed values, so `tags <> 'sale'` matches `[]` and `['sale', 'new']` and does not match `['sale']`. Before v5.4.6, the new engine read such a column by its elements when the column was indexed: `IS NULL` also matched `[]` and `[null]`, so an `UPDATE` or `DELETE` with it changed those rows, and `IS NOT NULL`, `<>` and `NOT IN` skipped them, along with objects in some plans.
+
+This affects an indexed attribute that can hold an array or an object: a list such as `[String]`, `Any`, `Bytes`, an `ID` other than the primary key, or an attribute with no declared type, as `create_attribute` creates. On such an attribute the new engine checks these four predicates against each row an index-driving condition selects, so they do not drive an index themselves. A statement whose only condition is one of them follows [the fallback contract](#the-fallback-contract).
+
 Use `IS NULL` and `IS NOT NULL` to test for `NULL`. REST and Resource API conditions follow different rules: `ne` with a non-null value matches null and omitted values, and a `null` lower bound means no lower bound. See [Null and Omitted Values](../rest/querying.md#null-and-omitted-values).
 
 ### Falsy, Blank and NaN Values
