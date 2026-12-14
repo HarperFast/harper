@@ -66,7 +66,6 @@ describe('Cache fill retried behind a raced write', function () {
 			await waitFor(() => !fillTxn.writes.includes(fillWrite));
 			assert.ok(native.retries > 0, 'the raced put must cause a real native conflict');
 			assert.equal(fillWrite.skipped, true, 'the retry must skip the fill behind the raced put');
-			assert.equal(fillWrite.blobsAuditReferenced, true);
 			assert.equal((await T.get(id)).name, 'raced');
 			const audited = [...T.auditStore.getRange({ start: 1 })].find(
 				(entry) =>
@@ -78,6 +77,7 @@ describe('Cache fill retried behind a raced write', function () {
 			assert.doesNotThrow(() => saveBlob(fillBlob), 'skip cleanup must not discard the audit-owned blob');
 			const bytes = await audited.getValue(T.primaryStore).blob.bytes();
 			assert.deepEqual(Buffer.from(bytes), Buffer.alloc(20000, 'f'));
+			assert.equal(fillWrite.blobsAuditReferenced, true);
 		} finally {
 			setDeletionDelay(undefined);
 		}

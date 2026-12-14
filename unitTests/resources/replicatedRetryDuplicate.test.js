@@ -828,7 +828,6 @@ for (const markers of [true, false])
 				});
 				assert.ok(native.retries > 0, 'the other key must cause a real native conflict');
 				assert.equal(write.skipped, true);
-				assert.equal(write.blobsAuditReferenced, true);
 				assert.equal((await T.get('counter')).count, 3);
 				const audited = [...T.auditStore.getRange({ start: 1 })].find(
 					(entry) => entry.tableId === T.tableId && entry.recordId === 'counter' && entry.version === version
@@ -838,6 +837,7 @@ for (const markers of [true, false])
 				assert.equal(getFileId(auditedBlob), getFileId(blobs[0]));
 				assert.doesNotThrow(() => saveBlob(blobs[0]), 'skip cleanup must not discard the audit-owned blob');
 				assert.deepEqual(Buffer.from(await auditedBlob.bytes()), Buffer.alloc(20000, 'a'));
+				assert.equal(write.blobsAuditReferenced, true);
 			} finally {
 				setDeletionDelay(undefined);
 			}
