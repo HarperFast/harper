@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797233200512,
+  "lastUpdate": 1797237326689,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -42793,6 +42793,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 3931.28,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "8133a315adbe90b7684ec9951b113bc1e675faca",
+          "message": "Keep the overlapping-fills test's short lock tenure on the older fill only (fix red Unit Test on main) (#5354)\n\n* Keep the overlapping-fills test's short lock tenure on the older fill only (fix red Unit Test on main)\n\nwriteAfterEnsureLoaded's \"keeps the newer of two overlapping fills\"\nshortened the source-fill lock tenure to 50 ms for the whole test, so\nthe warm-up fill and the newer overlapped fill got it too.\nsettledValue() waits for a fill's lock as its sign that the commit\nlanded; on LMDB a commit slower than 50 ms let the tenure drop the lock\nfirst, and the read found no record (TypeError at settledValue). It\nfailed on LMDB legs of main at 84842fb24, edf867cee and 5d6f9d554.\n\nSet the 50 ms tenure just before the older fetch and restore the\ndefault once its source has started (its timer is already armed), and\nwait for its lock to lapse instead of sleeping 120 ms.\n\nDispatch-Task: main-red-kriszyp_harper_5d6f9d554_4d7eefda\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Name the older fill's lock in the overlapping-fills wait's failure message\n\nDispatch-Task: main-red-kriszyp_harper_5d6f9d554_4d7eefda\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* State why only the older fill gets the short lock tenure\n\nDispatch-Task: main-red-kriszyp_harper_5d6f9d554_4d7eefda\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-13T02:02:03Z",
+          "url": "https://github.com/HarperFast/harper/commit/8133a315adbe90b7684ec9951b113bc1e675faca"
+        },
+        "date": 1797237320377,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 4706.26,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 18517,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 13840.06,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 5514.49,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 4394.62,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 3791.64,
             "unit": "ops/sec"
           }
         ]
