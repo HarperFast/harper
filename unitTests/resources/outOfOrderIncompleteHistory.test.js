@@ -39,7 +39,6 @@ for (const loadAsInstance of [true, false]) {
 			if (Rows.indexingOperation) await Rows.indexingOperation;
 		});
 
-		// the context and options the source-apply handler passes for a replicated write
 		function applyFrom(nodeName, id, update, version, { fullUpdate = false, isCopyApply = false } = {}) {
 			const context = { source: {}, sourceApply: true, timestamp: version };
 			return transaction(context, async () => {
@@ -108,7 +107,9 @@ for (const loadAsInstance of [true, false]) {
 			const seeded = await seedCopiedRow();
 			const { id, version } = seeded;
 			const before = { ...Rows.primaryStore.getEntry(id).value };
-			await applyFrom('incomplete-history-late', id, { tag: 'stale', count: 1 }, version - 50);
+			const staleBlob = await createBlob(randomBytes(25000));
+			await applyFrom('incomplete-history-late', id, { tag: 'stale', data: staleBlob, count: 1 }, version - 50);
+			assert.ok(existsSync(getFilePathForBlob(staleBlob)), 'the audit entry still references the late blob');
 			await assertNewerFieldsKept(id, seeded);
 			const entry = Rows.primaryStore.getEntry(id);
 			assert.strictEqual(entry.value.count, 10);
