@@ -242,12 +242,16 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 	let listenSocket: unknown;
 	// Worker shutdown: responses in flight finish and close their connections, as closeServers lets a
 	// Node server's do. Connections left idle close with the worker, as its WebSockets do.
-	const inFlight = new Set<UwsResponse>();
+	// an intrusive list, not a Set: a Set of response objects doubled RSS under load
+	type InFlight = { res: UwsResponse | undefined; prev: InFlight | null; next: InFlight | null };
+	const inFlight: InFlight = { res: undefined, prev: null, next: null };
+	inFlight.prev = inFlight.next = inFlight;
+	let inFlightCount = 0;
 	let draining = false;
 	let onDrained: (() => void) | undefined;
 	let drainBackstop: ReturnType<typeof setTimeout> | undefined;
 	const finishDrain = () => {
-		if (!onDrained || inFlight.size > 0) return;
+		if (!onDrained || inFlightCount > 0) return;
 		const done = onDrained;
 		onDrained = undefined;
 		clearTimeout(drainBackstop);
@@ -273,8 +277,14 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			return;
 		}
 		// once the response is complete or aborted; the next turn, so a completion's write goes out first
+		const entry: InFlight = { res, prev: null, next: null };
 		const settle = () => {
-			if (inFlight.delete(res) && onDrained && inFlight.size === 0) setImmediate(finishDrain);
+			const { prev, next } = entry;
+			if (!prev) return;
+			prev.next = next;
+			next!.prev = prev;
+			entry.prev = entry.next = null;
+			if (--inFlightCount === 0 && onDrained) setImmediate(finishDrain);
 		};
 		const url = query ? path + '?' + query : path;
 		const headers = parseHeaderBlock(headerBlock);
@@ -293,11 +303,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		// uWS retires the response handle once the response completes or aborts, and pause/resume
 		// throw on a retired handle, so the upload is released while it is still live.
 		let responseLive = true;
-		let release = doNothing;
-		const complete = () => {
-			release();
-			settle();
-		};
+		let release = settle;
 		res.onAborted(() => {
 			settle();
 			responseLive = false;
@@ -307,7 +313,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			request._abort();
 		});
 		// only once an abort settles it, so the drain's backstop never closes a retired response
-		inFlight.add(res);
+		entry.prev = inFlight.prev;
+		entry.next = inFlight;
+		inFlight.prev!.next = entry;
+		inFlight.prev = entry;
+		inFlightCount++;
 		// A second handler response is invalid in uWS. The deferred 413 end instead uses its
 		// own finisher, which native onAborted invalidates independently of handler cancellation.
 		let responseCompleted = false;
@@ -343,6 +353,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 				// even a body that has all arrived, which a teardown leaves to the reader it may have
 				if (body.readableFlowing === null && !body.readableDidRead) discardBody();
 				responseLive = false;
+				settle();
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
@@ -437,12 +448,12 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					return;
 				}
 				responseCompleted = true;
-				writeResponse(res, response, request, method, complete, draining);
+				writeResponse(res, response, request, method, release, draining);
 			},
 			(error) => {
 				if (request.isAborted || responseCompleted) return;
 				responseCompleted = true;
-				respondWithError(res, method, complete, error, draining);
+				respondWithError(res, method, release, error, draining);
 			}
 		);
 	};
@@ -494,8 +505,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			clearTimeout(drainBackstop);
 			drainBackstop = setTimeout(() => {
 				// each close runs its onAborted, which settles it
-				for (const res of [...inFlight]) res.close();
-				inFlight.clear();
+				const stuck: UwsResponse[] = [];
+				for (let e = inFlight.next!; e !== inFlight; e = e.next!) stuck.push(e.res!);
+				for (const res of stuck) res.close();
 				finishDrain();
 			}, backstopMs);
 			drainBackstop.unref();
@@ -503,8 +515,6 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		},
 	};
 }
-
-function doNothing(): void {}
 
 function respondWithError(
 	res: UwsResponse,
