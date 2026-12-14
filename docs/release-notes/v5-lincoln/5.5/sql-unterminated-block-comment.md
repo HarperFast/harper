@@ -2,10 +2,12 @@
 section: SQL
 ---
 
-### Unterminated SQL Block Comments Are Refused
+### Unclosed and Ambiguous SQL Block Comments Are Refused
 
-A `sql` operation whose `/*` comment has no closing `*/` now returns a 400 error, `Unterminated block comment: a /* has no closing */`, and runs nothing. Before, comment removal also cut the two characters in front of the `/*`, and the shortened statement ran on every SQL engine: `DELETE FROM dev.dog WHERE id = 123/*old` deleted record `1` and returned 200. A comment that closes, and `/*` inside a string, a quoted name or a `--` comment, work as before.
+A `sql` operation whose `/*` comment has no closing `*/` now returns a 400 error, `Unterminated block comment: a /* has no closing */`, and runs nothing. Before, comment removal also cut the two characters in front of the `/*`, and the shortened statement ran on every SQL engine: `DELETE FROM dev.dog WHERE id = 123/*old` deleted record `1` and returned 200.
 
-A block comment now ends at the first `*/` after its `/*`. Before, `/*/` was a whole comment, so text after it that the writer meant to comment out ran: `WHERE id = 1 /*/ OR id = 2 /* note */` matched `id = 2` too. Now `/*/ OR id = 2 /* note */` is one comment, and a `/*/` with no later `*/` is refused.
+`/*/` is refused the same way, with `Ambiguous block comment: write /*/ as /**/ for an empty comment, or /* / to start one`. Harper read `/*/` as a whole comment, while standard SQL reads it as the start of one, so the same text meant two different statements: Harper ran `WHERE id = 1 /*/ OR id = 2 /* note */` with the `OR id = 2`, which standard SQL comments out.
 
-**Upgrade impact:** a statement ending in an unclosed `/*` now fails instead of running. If you sent `UPDATE`, `DELETE` or `INSERT` statements like that, check the records they changed: each ran with the two characters before the `/*` removed.
+A comment that closes, and `/*` inside a string, a quoted name or a `--` comment, work as before.
+
+**Upgrade impact:** a statement with an unclosed `/*`, or with `/*/`, now fails instead of running. If you sent `UPDATE`, `DELETE` or `INSERT` statements like that, check the records they changed: each one that succeeded ran with the two characters before an unclosed `/*` removed, or with the text after `/*/` as part of the statement.

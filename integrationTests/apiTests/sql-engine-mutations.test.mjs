@@ -107,7 +107,7 @@ suite('New SQL engine — mutations (phase 4)', (ctx) => {
 	});
 
 	// Record 7 is what `id = 789/*old` selects if the two characters before the /* are cut.
-	test('a statement whose block comment does not close is refused with 400 and writes nothing', async () => {
+	test('a statement whose block comment does not close or is /*/ is refused with 400 and writes nothing', async () => {
 		await client
 			.req()
 			.send({
@@ -121,13 +121,18 @@ suite('New SQL engine — mutations (phase 4)', (ctx) => {
 			})
 			.expect(200);
 
-		for (const statement of [
-			'DELETE FROM dev.widget WHERE id = 789/*old',
-			"UPDATE dev.widget SET name = 'changed' WHERE id = 789/*old",
-			"INSERT INTO dev.widget (id, name, qty) VALUES (8, 'eight', 8)  /*old",
+		const unterminated = 'Unterminated block comment: a /* has no closing */';
+		for (const [statement, message] of [
+			['DELETE FROM dev.widget WHERE id = 789/*old', unterminated],
+			["UPDATE dev.widget SET name = 'changed' WHERE id = 789/*old", unterminated],
+			["INSERT INTO dev.widget (id, name, qty) VALUES (8, 'eight', 8)  /*old", unterminated],
+			[
+				'DELETE FROM dev.widget WHERE id >= 7 /*/ AND id = 789 /* x */',
+				'Ambiguous block comment: write /*/ as /**/ for an empty comment, or /* / to start one',
+			],
 		]) {
 			const res = await sql(statement).expect(400);
-			assert.equal(res.body.error, 'Unterminated block comment: a /* has no closing */', statement);
+			assert.equal(res.body.error, message, statement);
 		}
 		const read = await byHash('widget', [7, 8, 789]).expect(200);
 		assert.deepEqual(

@@ -381,7 +381,8 @@ function backtickedEnd(chars: string[], at: number): number {
  * Removes `--` line comments and `/* *\/` block comments outside quoted text, as AlaSQL did before parsing.
  * Single and double quotes quote, ending where the lexer ends them, and so do the backticked spans the lexer reads
  * as one token. `[` (not `@[` or `ARRAY[`) quotes up to the next `]`. A block comment ends at the first `*\/` after
- * its `/*`, and one with no `*\/` is refused rather than run to the end of the text.
+ * its `/*`. A `/*` with no `*\/` is refused rather than run to the end of the text, and so is `/*\/`, which AlaSQL read
+ * as a whole comment and standard SQL reads as the start of one.
  */
 export function uncomment(sql: string): string {
 	const chars = ('__' + sql + '__').split('');
@@ -427,6 +428,9 @@ export function uncomment(sql: string): string {
 			chars[i] = '';
 			lineComment = true;
 		} else if (chars[i] === '/' && chars[i + 1] === '*') {
+			if (chars[i + 2] === '/') {
+				throw new ClientError('Ambiguous block comment: write /*/ as /**/ for an empty comment, or /* / to start one');
+			}
 			chars[i] = chars[i + 1] = '';
 			blockComment = true;
 			i++;

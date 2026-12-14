@@ -122,7 +122,6 @@ export function convertSQLToAST(sql: string) {
 		astResponse.ast = ast;
 		astResponse.variant = variant;
 	} catch (e) {
-		// Still an HdbError: chooseOperation() reports any other error as a 500.
 		if (e instanceof ClientError) throw handleHDBError(e, e.message, e.statusCode);
 		let splitError = e.message.split('\n');
 		if (splitError[1]) {
