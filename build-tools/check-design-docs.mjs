@@ -513,27 +513,22 @@ export async function checkDesignDocs({ root, base, push, baseLabel = base, env 
 const IDENT = 'design-docs-check';
 // No GIT_* variable, no user or system config or attributes: a merge driver or attribute set on one machine only would
 // make the merge differ from CI's. The repository's own config and attributes still apply, except the settings that
-// would change what the scratch tree holds (hooks, a sparse checkout). Ownership trust is kept: it is not merge policy.
-export const isolatedEnv = (hooks) => {
-	const trusted = ['--global', '--system'].flatMap((scope) =>
-		(spawnSync('git', ['config', scope, '--get-all', 'safe.directory'], { encoding: 'utf8' }).stdout ?? '')
-			.split('\n')
-			.filter(Boolean)
-	);
-	const config = [
-		['core.attributesFile', os.devNull],
-		['core.hooksPath', hooks],
-		['core.sparseCheckout', 'false'],
-		...trusted.map((directory) => ['safe.directory', directory]),
-	];
+// would change what the scratch tree holds (hooks, a sparse checkout). A checkout owned by another user is therefore
+// refused by git with its own message, which the error carries.
+const isolatedEnv = (hooks) => {
+	const config = {
+		'core.attributesFile': os.devNull,
+		'core.hooksPath': hooks,
+		'core.sparseCheckout': 'false',
+	};
 	return {
 		...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
 		GIT_CONFIG_GLOBAL: os.devNull,
 		GIT_CONFIG_NOSYSTEM: '1',
 		GIT_ATTR_NOSYSTEM: '1',
-		GIT_CONFIG_COUNT: String(config.length),
+		GIT_CONFIG_COUNT: String(Object.keys(config).length),
 		...Object.fromEntries(
-			config.flatMap(([key, value], n) => [
+			Object.entries(config).flatMap(([key, value], n) => [
 				[`GIT_CONFIG_KEY_${n}`, key],
 				[`GIT_CONFIG_VALUE_${n}`, value],
 			])
@@ -586,9 +581,9 @@ export async function checkDesignDocsOnto({ root, onto, head = 'HEAD' } = {}) {
 	} finally {
 		for (const remove of [
 			() => {
-				if (!fs.existsSync(tree)) return;
 				const removed = run(root, 'worktree', 'remove', '--force', '--force', tree);
-				if (removed.status !== 0) throw new Error(removed.stderr.trim());
+				if (removed.status !== 0 && !/is not a working tree/.test(removed.stderr))
+					throw new Error(removed.stderr.trim());
 			},
 			() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }),
 		]) {
