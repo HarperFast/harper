@@ -8661,7 +8661,7 @@ export function makeTable(options): TableResourceClass {
 								localOnly: options?.localOnly,
 								copyFrame: options?.copyFrame,
 								copyApply: isCopyApply,
-								unchangedValue: keepsHeadValue,
+								unchangedValue: keepsHeadValue && !omitLocalRecord,
 							},
 							type,
 							false,
