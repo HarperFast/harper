@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797233196387,
+  "lastUpdate": 1797233200512,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -26048,6 +26048,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 114.43,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "8133a315adbe90b7684ec9951b113bc1e675faca",
+          "message": "Keep the overlapping-fills test's short lock tenure on the older fill only (fix red Unit Test on main) (#5354)\n\n* Keep the overlapping-fills test's short lock tenure on the older fill only (fix red Unit Test on main)\n\nwriteAfterEnsureLoaded's \"keeps the newer of two overlapping fills\"\nshortened the source-fill lock tenure to 50 ms for the whole test, so\nthe warm-up fill and the newer overlapped fill got it too.\nsettledValue() waits for a fill's lock as its sign that the commit\nlanded; on LMDB a commit slower than 50 ms let the tenure drop the lock\nfirst, and the read found no record (TypeError at settledValue). It\nfailed on LMDB legs of main at 84842fb24, edf867cee and 5d6f9d554.\n\nSet the 50 ms tenure just before the older fetch and restore the\ndefault once its source has started (its timer is already armed), and\nwait for its lock to lapse instead of sleeping 120 ms.\n\nDispatch-Task: main-red-kriszyp_harper_5d6f9d554_4d7eefda\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Name the older fill's lock in the overlapping-fills wait's failure message\n\nDispatch-Task: main-red-kriszyp_harper_5d6f9d554_4d7eefda\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* State why only the older fill gets the short lock tenure\n\nDispatch-Task: main-red-kriszyp_harper_5d6f9d554_4d7eefda\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-13T02:02:03Z",
+          "url": "https://github.com/HarperFast/harper/commit/8133a315adbe90b7684ec9951b113bc1e675faca"
+        },
+        "date": 1797233199465,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 9.11,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 9.95,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 14.99,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 12.45,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 20.41,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 13.26,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 26.88,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 9.47,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 11.75,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 109.85,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 103.38,
             "unit": "ms"
           }
         ]
