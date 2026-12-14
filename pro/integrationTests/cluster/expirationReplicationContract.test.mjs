@@ -272,6 +272,16 @@ async function inspectRec(baseUrl, table, id, readBlob = 1, signal) {
 	return r.json();
 }
 
+function withDeadline(promise, description, timeoutMs = 15_000) {
+	const controller = new AbortController();
+	return Promise.race([
+		promise,
+		delay(timeoutMs, undefined, { signal: controller.signal }).then(() => {
+			throw new Error(`Timed out after ${timeoutMs}ms waiting for ${description}`);
+		}),
+	]).finally(() => controller.abort());
+}
+
 const SHORT_LIVED_ROWS = [
 	['PlainExpiryAsset', 'plain-short'],
 	['PlainExpiryAsset', 'plain-expired'],
@@ -569,14 +579,13 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			ssePlain = openSseSubscriber(nodeB, '/PlainExpiryAsset/');
 			wsLong = openWsSubscriber(nodeB, '/LongTtlMedia/');
 			wsPlain = openWsSubscriber(nodeB, '/PlainExpiryAsset/');
-			const [sseLongConnection, ssePlainConnection] = await Promise.race([
-				Promise.all([sseLong.connected, ssePlain.connected, wsLong.connected, wsPlain.connected]),
-				delay(15_000).then(() => {
-					throw new Error('the subscribers on Node B did not connect before the join');
-				}),
-			]);
-			strictEqual(sseLongConnection.statusCode, 200, 'SSE /LongTtlMedia/ must connect 200');
-			strictEqual(ssePlainConnection.statusCode, 200, 'SSE /PlainExpiryAsset/ must connect 200');
+			// On LMDB an SSE response starts with its first event, so only RocksDB can wait for that handshake here.
+			const sseConnections = Promise.all([sseLong.connected, ssePlain.connected]);
+			sseConnections.catch(() => {});
+			await withDeadline(
+				Promise.all([wsLong.connected, wsPlain.connected, ...(engine === 'rocksdb' ? [sseConnections] : [])]),
+				'the subscribers on Node B to connect before the join'
+			);
 			await delay(250);
 
 			// Join Node B to Node A (full base copy A -> B)
@@ -668,6 +677,13 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				},
 				{ timeoutMs: 60_000, pollMs: 400, description: `Node B full-copy convergence (${engine})` }
 			);
+
+			const [sseLongConnection, ssePlainConnection] = await withDeadline(
+				sseConnections,
+				'the SSE subscribers on Node B to connect'
+			);
+			strictEqual(sseLongConnection.statusCode, 200, 'SSE /LongTtlMedia/ must connect 200');
+			strictEqual(ssePlainConnection.statusCode, 200, 'SSE /PlainExpiryAsset/ must connect 200');
 
 			// Wait past ShortTtlMedia eviction window (expiration: 2s + eviction: 1s) & plain-short/long-custom-short (5s)
 			await waitForCondition(
