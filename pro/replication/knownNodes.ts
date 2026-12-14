@@ -337,9 +337,11 @@ export function isValidNodeRecord(record: unknown): boolean {
  *
  * Returns a valid node record, or `undefined` when the hostname is genuinely unknown (not range-
  * visible and no route). `isValidNodeRecord` is retained as defense-in-depth at the call sites.
+ * `reconstruct: false` skips the key-only identity: it carries no `revoked_certificates`, so
+ * identifying a peer after admission (`identifyReplicationPeer`) waits for a decodable row.
  */
-export function readNodeForAuth(name: string, routeRecord?: any): any {
-	return resolveNodeForAuth(getHDBNodeTable().primaryStore, name, routeRecord);
+export function readNodeForAuth(name: string, routeRecord?: any, reconstruct = true): any {
+	return resolveNodeForAuth(getHDBNodeTable().primaryStore, name, routeRecord, reconstruct);
 }
 
 /**
@@ -347,7 +349,7 @@ export function readNodeForAuth(name: string, routeRecord?: any): any {
  * unit-tested against a real (or fake) store without standing up a server. See readNodeForAuth
  * for the full root-cause rationale (harper-pro#352).
  */
-export function resolveNodeForAuth(store: any, name: string, routeRecord?: any): any {
+export function resolveNodeForAuth(store: any, name: string, routeRecord?: any, reconstruct = true): any {
 	let record: any;
 	try {
 		// Synchronous point read. RocksDB get() is a MaybePromise (a Promise on a block-cache miss);
@@ -367,7 +369,7 @@ export function resolveNodeForAuth(store: any, name: string, routeRecord?: any):
 	// lists v5-era rows even while the point decode transiently misreads — harper-pro#352), this is
 	// a known peer: reconstruct its identity from the key so a cryptographically-validated peer is
 	// not stranded by a transiently-undecodable descriptor.
-	if (storeRecordRangeVisible(store, name)) {
+	if (reconstruct && storeRecordRangeVisible(store, name)) {
 		logger.warn?.(
 			'hdb_nodes record for',
 			name,

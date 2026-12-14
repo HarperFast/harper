@@ -101,6 +101,13 @@ describe('resolveNodeForAuth', () => {
 		expect(resolveNodeForAuth(store, 'ipnode4', route)).to.equal(route);
 	});
 
+	it('does not reconstruct a range-visible key when reconstruction is off (identity after admission)', () => {
+		const store = fakeStore({ data: { ipnode4: [] }, present: new Set(['ipnode4']) });
+		expect(resolveNodeForAuth(store, 'ipnode4', undefined, false)).to.equal(undefined);
+		const route = { name: 'ipnode4', url: 'wss://ipnode4:9933' };
+		expect(resolveNodeForAuth(store, 'ipnode4', route, false)).to.equal(route);
+	});
+
 	it('does not reconstruct for an unknown hostname even with an invalid route record', () => {
 		const store = fakeStore({ data: {}, present: new Set() });
 		expect(resolveNodeForAuth(store, 'stranger', [])).to.equal(undefined);
