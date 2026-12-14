@@ -40,11 +40,11 @@ while read -r number sha repo ref; do
 	for run in $runs; do
 		# Pull requests that share a head commit can match the same fork run.
 		[[ "$reran" == *" $run "* ]] && continue
-		reran+="$run "
 		if gh api -X POST "repos/$GH_REPO/actions/runs/$run/rerun" --silent; then
+			reran+="$run "
 			echo "#$number: re-ran Lint run $run"
 		else
-			echo "::warning::#$number: could not re-run Lint run $run; one older than 30 days or from before this check needs a push to the pull request"
+			echo "::warning::#$number: could not re-run Lint run $run; if it is older than 30 days or from before this check, push to the pull request"
 			failed=1
 		fi
 	done

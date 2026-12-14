@@ -166,8 +166,17 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 	it('warns, carries on and exits 1 when a run cannot be re-run', function () {
 		const result = recheck({ FAIL_RERUN: 'repos/o/r/actions/runs/101/rerun' });
 		assert.strictEqual(result.status, 1, result.stderr);
-		assert.match(result.stdout, /^::warning::#1: could not re-run Lint run 101; one older than 30 days/m);
+		assert.match(result.stdout, /^::warning::#1: could not re-run Lint run 101; if it is older than 30 days/m);
 		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107', '108', '209', '109']);
+	});
+
+	it('asks again for a run a twin pull request shares when the first request failed', function () {
+		const result = recheck({ FAIL_RERUN: 'repos/o/r/actions/runs/209/rerun' });
+		assert.strictEqual(result.status, 1, result.stderr);
+		assert.deepStrictEqual(
+			reruns().filter((run) => run === '209'),
+			['209', '209']
+		);
 	});
 
 	it('warns, carries on and exits 1 when one pull request cannot be looked up', function () {
