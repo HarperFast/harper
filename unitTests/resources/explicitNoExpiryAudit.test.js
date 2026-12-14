@@ -120,17 +120,6 @@ describe(`a write asked to never expire is logged as such (${ENGINE})`, function
 		assert(entry(Table, 'default').expiresAt > Date.now());
 	});
 
-	it('an applied invalidate keeps the expiry its frame states', async () => {
-		const expiresAt = Date.now() + 60_000;
-		const Table = subscribe(newTable(), [
-			{ type: 'invalidate', id: 'stub', value: { id: 'stub' }, timestamp: NOW + 1, version: NOW + 1, expiresAt },
-			{ type: 'invalidate', id: 'bare', value: { id: 'bare' }, timestamp: NOW + 2, version: NOW + 2, expiresAt: -1 },
-		]);
-		await waitFor(() => entry(Table, 'stub') && entry(Table, 'bare'));
-		assert.strictEqual(entry(Table, 'stub').expiresAt, expiresAt);
-		assert.strictEqual(entry(Table, 'bare').expiresAt, undefined);
-	});
-
 	it('an older -1 write arriving after a newer expiring one logs -1 and leaves the newer expiry stored', async () => {
 		const Table = newTable();
 		await Table.put('row', { id: 'row', v: 0 });

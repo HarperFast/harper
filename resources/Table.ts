@@ -3970,8 +3970,6 @@ export function makeTable(options): TableResourceClass {
 					if (event.finished) await event.finished;
 					// an aborted source transaction's released context would otherwise commit this write on its own
 					if (context.sourceAborted) return;
-					// a source event that only invalidates the cached entry gives it no lifetime
-					if (shouldRevalidateEvents && (event.type === 'put' || event.type === 'patch')) options.expiresAt = undefined;
 					switch (event.type) {
 						case 'put':
 							return shouldRevalidateEvents
@@ -6491,7 +6489,6 @@ export function makeTable(options): TableResourceClass {
 							residencySlot,
 							nodeId: options?.nodeId,
 							viaNodeId: options?.viaNodeId,
-							expiresAt: options?.expiresAt,
 							transaction,
 							write,
 							tableToTrack: isCopyApply ? null : tableName,
@@ -6525,7 +6522,6 @@ export function makeTable(options): TableResourceClass {
 						residencyId: residencyPolicy ? undefined : options?.residencyId,
 						residencySlot,
 					};
-					if (options?.expiresAt >= 0) write.stagedEntry.expiresAt = options.expiresAt;
 					write.blobsAuditReferenced = !isCopyApply && Boolean(audit);
 					if (priorStagedOp) priorStagedOp.superseded = true;
 					if (write.trackRecordVersion) write.recordVersionApplied = true;
