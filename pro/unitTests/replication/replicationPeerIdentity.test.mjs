@@ -1,13 +1,8 @@
-/**
- * identifyReplicationPeer is the one lookup both the replication upgrade and a later operation on an already-open socket
- * use to say which hdb_nodes node a peer's connection proves it is. Run against real hdb_nodes rows.
- */
 import assert from 'node:assert';
 import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
 import { identifyReplicationPeer } from '#src/pro/replication/replicationPeerIdentity';
 
 const SERIAL = 'ABCDEF0123';
-// verification turned off, as for a node whose certificate the TLS handshake already verified
 const NO_VERIFICATION = false;
 
 function certificateFor(...names) {
@@ -82,6 +77,21 @@ describe('identifyReplicationPeer', function () {
 		const identity = await identifyReplicationPeer(evidence, NO_VERIFICATION, routes);
 		assert.strictEqual(identity.outcome, 'revoked');
 		assert.strictEqual(identity.node.name, CERT_NODE);
+	});
+
+	it("verifies a connection's certificate once, and still reads its revocations on every later lookup", async () => {
+		await getHDBNodeTable().put(CERT_NODE, { name: CERT_NODE, replicates: true });
+		const evidence = { authorized: true, peerCertificate: certificateFor(CERT_NODE) };
+		const first = identifyReplicationPeer(evidence, NO_VERIFICATION, routes, false);
+		assert.ok(first instanceof Promise);
+		assert.strictEqual((await first).outcome, 'certificate');
+
+		const later = identifyReplicationPeer(evidence, NO_VERIFICATION, routes, false);
+		assert.ok(!(later instanceof Promise));
+		assert.strictEqual(later.outcome, 'certificate');
+
+		await getHDBNodeTable().put(CERT_NODE, { name: CERT_NODE, replicates: true, revoked_certificates: [SERIAL] });
+		assert.strictEqual(identifyReplicationPeer(evidence, NO_VERIFICATION, routes, false).outcome, 'revoked');
 	});
 
 	it('stops identifying a node once its row is removed', async () => {

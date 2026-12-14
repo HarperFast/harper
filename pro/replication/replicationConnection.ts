@@ -79,7 +79,7 @@ import {
 	stampTableCreatedTime,
 	tableLifecycleTime,
 } from '../../resources/databases.ts';
-import { TableGenerationDroppedError, DatabaseShardingHeldError } from '../../utility/errors/hdbError.ts';
+import { ClientError, TableGenerationDroppedError, DatabaseShardingHeldError } from '../../utility/errors/hdbError.ts';
 import { validateDropMarkers, mergeDropMarkers, rowsAround, MAX_DROP_MARKERS_PER_FRAME } from './tableLifecycle.ts';
 import type { TableDropMarker } from '../../resources/databases.ts';
 import {
@@ -5914,19 +5914,14 @@ export function operationAnswerError(answer: { error: unknown; statusCode?: unkn
 }
 
 /** Bounds `identifyPeer`, whose certificate check can wait on CRL/OCSP. */
-const PEER_IDENTIFICATION_TIMEOUT_MS = 15_000;
+const PEER_IDENTIFICATION_TIMEOUT_MS = Number(process.env.HARPER_TEST_PEER_IDENTIFICATION_TIMEOUT_MS) || 15_000;
 
 /**
  * This handles both incoming and outgoing WS allowing either one to issue a subscription and get replication and/or handle subscription requests.
- * `identifyPeer` resolves the `hdb_nodes` node an inbound socket's transport identifies now: the operations of a peer
- * admitted before its row arrived run as that node.
+ * `identifyPeer` returns (or resolves) the `hdb_nodes` node an inbound socket's transport identifies now, or `false` where the
+ * upgrade would refuse it: each operation of a peer admitted before its row arrived runs as that node.
  */
-export function replicateOverWS(
-	ws: ReplicationWebSocket,
-	options: any,
-	authorization: any,
-	identifyPeer?: () => Promise<any>
-) {
+export function replicateOverWS(ws: ReplicationWebSocket, options: any, authorization: any, identifyPeer?: () => any) {
 	const p = options.port || options.securePort;
 	const connectionId =
 		(process.pid % 1000) +
@@ -9018,12 +9013,15 @@ export function replicateOverWS(
 						const requestId = takeRequestId(data);
 						try {
 							if (identifyPeer && !authorization?.name) {
-								// Detached, as every operation's execution is: a certificate check must not hold this socket's frames.
-								nodePrincipal()
-									.then((principal) => {
-										if (!wsClosed) receiveOperationRequest(data, requestId, principal);
-									})
-									.catch((error) => answerOperationError(data, requestId, error));
+								const principal = operationPrincipal();
+								if (principal instanceof Promise) {
+									// Detached, as every operation's execution is: a certificate check must not hold this socket's frames.
+									principal
+										.then((resolved) => {
+											if (!wsClosed && ws.readyState === WebSocket.OPEN) receiveOperationRequest(data, requestId, resolved);
+										})
+										.catch((error) => answerOperationError(data, requestId, error));
+								} else receiveOperationRequest(data, requestId, principal);
 								break;
 							}
 							receiveOperationRequest(data, requestId, authorization);
@@ -13250,7 +13248,7 @@ export function replicateOverWS(
 		// connection sends no NODE_NAME, so the peer is named by its authorization.
 		const replicatedFrom =
 			isAuthorizedNode && data?.operation === 'drop_table'
-				? (remoteNodeName ?? principal.name ?? principal.username)
+				? ((principal === authorization ? remoteNodeName : undefined) ?? principal.name ?? principal.username)
 				: undefined;
 		server.operation(data, { user: principal, replicatedFrom }, !isAuthorizedNode).then(
 			async (response) => {
@@ -13270,27 +13268,34 @@ export function replicateOverWS(
 			}
 		);
 	}
-	// Operations only: subscriptions keep the authorization they were admitted under. Bound for the socket's life, as an
-	// upgrade-time node principal is, while it agrees with the name the peer announced.
-	let identifiedNode: any;
-	let identifiedFor: string | undefined;
+	// Operations only: subscriptions keep the authorization they were admitted under. Identified per operation, so a
+	// node's removal or a newly revoked serial applies to the next one.
 	let peerIdentification: Promise<any> | undefined;
 	let identityMismatchLogged = false;
-	async function nodePrincipal() {
-		if (identifiedNode && identifiedFor === remoteNodeName) return identifiedNode;
-		identifiedNode = undefined;
-		if (!peerIdentification) {
-			const attempt = identifyPeer().catch((error) => {
-				logger.warn?.(connectionId, 'Could not identify replication peer', remoteNodeName, error);
-				return undefined;
-			});
-			peerIdentification = attempt;
-			attempt.finally(() => {
-				if (peerIdentification === attempt) peerIdentification = undefined;
-			});
+	let loggedNodeName: string | undefined;
+	function operationPrincipal() {
+		if (peerIdentification) return peerIdentification.then(principalOfPeer);
+		let identified: any;
+		try {
+			identified = identifyPeer();
+		} catch (error) {
+			identified = peerIdentificationFailed(error);
 		}
-		const node = await awaitWithTimeout(peerIdentification, PEER_IDENTIFICATION_TIMEOUT_MS);
-		if (!node?.name || wsClosed) return authorization;
+		if (!(identified instanceof Promise)) return principalOfPeer(identified);
+		const attempt = awaitWithTimeout(identified.catch(peerIdentificationFailed), PEER_IDENTIFICATION_TIMEOUT_MS);
+		peerIdentification = attempt;
+		attempt.finally(() => {
+			if (peerIdentification === attempt) peerIdentification = undefined;
+		});
+		return attempt.then(principalOfPeer);
+	}
+	function peerIdentificationFailed(error: unknown) {
+		logger.warn?.(connectionId, 'Could not identify replication peer', remoteNodeName, error);
+		return undefined;
+	}
+	function principalOfPeer(node: any) {
+		if (node === false) throw new ClientError("The replication peer's certificate is refused", 403);
+		if (!node?.name) return authorization;
 		if (remoteNodeName !== undefined) {
 			try {
 				configuredPeerIdentity(node, options, remoteNodeName, configuredPeerName);
@@ -13301,18 +13306,16 @@ export function replicateOverWS(
 				return authorization;
 			}
 		}
-		logger.info?.(
-			connectionId,
-			'Replication peer',
-			remoteNodeName ?? node.name,
-			'admitted as',
-			authorization?.username,
-			'is node',
-			node.name,
-			'for its operations'
-		);
-		identifiedNode = node;
-		identifiedFor = remoteNodeName;
+		if (loggedNodeName !== node.name) {
+			logger.info?.(
+				connectionId,
+				'Replication peer',
+				remoteNodeName ?? node.name,
+				'runs its operations as node',
+				node.name
+			);
+			loggedNodeName = node.name;
+		}
 		return node;
 	}
 	// The requester stops waiting at its own deadline or when it restarts, and this node's work goes on,

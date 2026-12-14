@@ -51,6 +51,7 @@ import { hasProgressingBlobSends, drainBlobSends } from './blobSendDrain.ts';
 import { server } from '../../server/Server.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
+import { when } from '../../utility/when.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
 import {
 	subscribeToNodeUpdates,
@@ -60,7 +61,11 @@ import {
 	getReplicationSharedStatus,
 	getNodeURL,
 } from './knownNodes.ts';
-import { identifyReplicationPeer } from './replicationPeerIdentity.ts';
+import {
+	identifyReplicationPeer,
+	type ReplicationPeerEvidence,
+	type ReplicationPeerIdentity,
+} from './replicationPeerIdentity.ts';
 import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
 import { isWorkerPoolActive, isWorkerPoolPending } from '../../server/threads/workerPools.ts';
 import { exportIdMapping, getIdOfRemoteNode } from '../../resources/nodeIdMapping.ts';
@@ -229,13 +234,14 @@ export async function start(options) {
 				? { ...request.user, [SHARDING_CERTIFICATE_PRINCIPAL]: certificatePrincipal }
 				: request?.user;
 		});
-		const evidence = { authorized: request.authorized, peerCertificate: request.peerCertificate, ip: request.ip };
-		replicateOverWS(ws, options, authPromise, async () => {
-			const identity = await identifyReplicationPeer(evidence, options.mtls, routeByHostname, false);
-			if (identity.outcome === 'certificate')
-				return { ...identity.node, [SHARDING_CERTIFICATE_PRINCIPAL]: identity.node.name };
-			return identity.outcome === 'address' ? identity.node : undefined;
-		});
+		const evidence: ReplicationPeerEvidence = {
+			authorized: request.authorized,
+			peerCertificate: request.peerCertificate,
+			ip: request.ip,
+		};
+		replicateOverWS(ws, options, authPromise, () =>
+			when(identifyReplicationPeer(evidence, options.mtls, routeByHostname, false), operationPrincipalOf)
+		);
 		ws.on('error', (error) => {
 			if (error.code !== 'ECONNREFUSED') logger.error('Error in connection to ' + this.url, error.message);
 		});
@@ -367,6 +373,19 @@ export async function start(options) {
 		for (const updateContexts of contextUpdaters) updateContexts();
 	});
 }
+/** What an operation on an inbound socket admitted without a node runs as: the node, or `false` where the upgrade would refuse. */
+function operationPrincipalOf(identity: ReplicationPeerIdentity) {
+	switch (identity.outcome) {
+		case 'certificate':
+			return { ...identity.node, [SHARDING_CERTIFICATE_PRINCIPAL]: identity.node.name };
+		case 'address':
+			return identity.node;
+		case 'unverified':
+		case 'revoked':
+			return false;
+	}
+}
+
 export function monitorNodeCAs(listener: () => void) {
 	let lastCaCount = 0;
 	// keyed 'ca-monitor' so this watcher runs concurrently with the subscription-manager and

@@ -1,9 +1,6 @@
 /**
- * A peer that dials before its hdb_nodes row reaches this node is admitted, at upgrade, as whatever core
- * authentication falls back to: the local principal under `authorizeLocal`, or a retained credential. That
- * principal names no node, so every record-lock RPC the peer sent over the socket was refused 403 for the
- * socket's whole life. An operation on such a socket now identifies the peer again, as a reconnect would.
- * Driven through the real operation dispatch and record-lock operations.
+ * A peer that dials before its hdb_nodes row arrives is admitted as core authentication's fallback principal, which
+ * names no node. Each operation on such a socket identifies the peer again, as a reconnect would.
  */
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
@@ -11,11 +8,9 @@ import { decode, encode } from 'msgpackr';
 // recordLockTransport first, as every production load order does: it installs recordLockRpc's
 // ownership readers at module scope.
 import '#src/pro/replication/recordLockTransport';
-// Registers record_lock_delegate / record_lock_barrier.
 import '#src/pro/replication/recordLockRpc';
 import { OPERATION_REQUEST, replicateOverWS } from '#src/pro/replication/replicationConnection';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
-// Registers server.operation, which the receive path dispatches through.
 import '#src/server/serverHelpers/serverUtilities';
 import { server } from '#src/server/Server';
 import { localPrincipal } from '#src/security/user';
@@ -23,6 +18,7 @@ import { localPrincipal } from '#src/security/user';
 const OPERATION_RESPONSE = 137;
 const NODE_NAME = 140;
 const OPEN = 1;
+const CLOSING = 2;
 const CLOSED = 3;
 const PEER = 'peer-c';
 const OTHER_PEER = 'peer-d';
@@ -50,19 +46,15 @@ class FakeSocket extends EventEmitter {
 let nextRequestId = 1;
 async function answerTo(socket, operation) {
 	const requestId = nextRequestId++;
-	const before = socket.sent.length;
 	socket.emit('message', encode([OPERATION_REQUEST, { operation, requestId }]));
-	for (let turn = 0; turn < 200 && socket.sent.length === before; turn++) {
-		await new Promise((resolve) => setImmediate(resolve));
-	}
-	const answers = socket.sent.slice(before).filter(([command]) => command === OPERATION_RESPONSE);
-	assert.strictEqual(answers.length, 1, `one answer to ${operation}`);
-	const [, answer] = answers[0];
-	assert.strictEqual(answer.requestId, requestId);
-	return answer;
+	const answers = () =>
+		socket.sent.filter(([command, answer]) => command === OPERATION_RESPONSE && answer?.requestId === requestId);
+	for (const deadline = Date.now() + 5_000; !answers().length && Date.now() < deadline;)
+		await new Promise((resolve) => setTimeout(resolve, 2));
+	assert.strictEqual(answers().length, 1, `one answer to ${operation}`);
+	return answers()[0][1];
 }
 
-/** The identity gate's refusal, as opposed to the next check a caller that passed it meets. */
 function refusedAsNonNode(answer) {
 	return answer.statusCode === 403 && /cluster nodes only/.test(answer.error);
 }
@@ -97,7 +89,7 @@ describe('operations from a peer whose node row arrived after it connected', fun
 	it('refuses the local principal while the peer is unknown, then serves it as the node once its row is here', async () => {
 		let row;
 		let lookups = 0;
-		const socket = open(localPrincipal(), async () => {
+		const socket = open(localPrincipal(), () => {
 			lookups++;
 			return row;
 		});
@@ -114,8 +106,23 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			assert.strictEqual(answer.statusCode, 400);
 			assert.match(answer.error, /database and table are required/);
 		}
-		assert.strictEqual(lookupsBeforeRow, 2, 'an unidentified peer is looked up again on each operation');
-		assert.strictEqual(lookups, 3, 'an identified peer is not looked up again');
+		assert.strictEqual(lookupsBeforeRow, 2);
+		assert.strictEqual(lookups, 4, 'each operation identifies the peer');
+	});
+
+	it('stops serving the peer as the node once its row is gone, and refuses it where the upgrade would', async () => {
+		let identified = { name: PEER, replicates: true };
+		const socket = open(localPrincipal(), async () => identified);
+		assert.ok(!refusedAsNonNode(await answerTo(socket, 'record_lock_delegate')));
+
+		identified = undefined;
+		assert.ok(refusedAsNonNode(await answerTo(socket, 'record_lock_delegate')));
+
+		identified = false;
+		const answer = await answerTo(socket, 'record_lock_delegate');
+		assert.strictEqual(answer.statusCode, 403);
+		assert.match(answer.error, /certificate is refused/);
+		assert.strictEqual(socket.readyState, OPEN);
 	});
 
 	it('keeps refusing a peer that never becomes a known node', async () => {
@@ -162,12 +169,8 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			server.operation = realOperation;
 		});
 
-		it('runs every operation on the socket as the identified node, looked up once', async () => {
-			let lookups = 0;
-			const socket = open(localPrincipal(), async () => {
-				lookups++;
-				return { name: PEER, replicates: true };
-			});
+		it('runs every operation on the socket as the identified node', async () => {
+			const socket = open(localPrincipal(), async () => ({ name: PEER, replicates: true }));
 			await answerTo(socket, 'record_lock_delegate');
 			await answerTo(socket, 'not_a_registered_operation');
 			assert.deepStrictEqual(
@@ -177,7 +180,30 @@ describe('operations from a peer whose node row arrived after it connected', fun
 					['not_a_registered_operation', PEER],
 				]
 			);
-			assert.strictEqual(lookups, 1);
+		});
+
+		it('shares one pending lookup, and starts another once it outlasts its bound', async () => {
+			const lookups = [];
+			const socket = open(localPrincipal(), () => new Promise((resolve) => lookups.push(resolve)));
+			const stalled = [answerTo(socket, 'record_lock_delegate'), answerTo(socket, 'record_lock_barrier')];
+			for (let turn = 0; turn < 20 && !lookups.length; turn++) await new Promise((resolve) => setImmediate(resolve));
+			assert.strictEqual(lookups.length, 1);
+			for (const answer of await Promise.all(stalled)) assert.ok(refusedAsNonNode(answer), JSON.stringify(answer));
+
+			const next = answerTo(socket, 'record_lock_delegate');
+			for (let turn = 0; turn < 20 && lookups.length < 2; turn++) await new Promise((resolve) => setImmediate(resolve));
+			assert.strictEqual(lookups.length, 2);
+			lookups[1]({ name: PEER, replicates: true });
+			assert.ok(!refusedAsNonNode(await next));
+			lookups[0]({ name: PEER, replicates: true });
+			assert.deepStrictEqual(
+				dispatched.map(({ operation, user }) => [operation, user?.name]),
+				[
+					['record_lock_delegate', undefined],
+					['record_lock_barrier', undefined],
+					['record_lock_delegate', PEER],
+				]
+			);
 		});
 
 		it('keeps processing frames while a lookup is pending', async () => {
@@ -201,16 +227,21 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			);
 		});
 
-		it('drops a request whose socket closed while its peer was being identified', async () => {
-			let resolveLookup;
-			const socket = open(localPrincipal(), () => new Promise((resolve) => (resolveLookup = resolve)));
-			socket.emit('message', encode([OPERATION_REQUEST, { operation: 'record_lock_delegate', requestId: 0 }]));
-			for (let turn = 0; turn < 20 && !resolveLookup; turn++) await new Promise((resolve) => setImmediate(resolve));
-			socket.close(1000);
-			resolveLookup({ name: PEER, replicates: true });
-			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-			assert.strictEqual(dispatched.length, 0);
-		});
+		for (const [state, leave] of [
+			['closing', (socket) => (socket.readyState = CLOSING)],
+			['closed', (socket) => socket.close(1000)],
+		]) {
+			it(`drops a request whose socket is ${state} once its peer is identified`, async () => {
+				let resolveLookup;
+				const socket = open(localPrincipal(), () => new Promise((resolve) => (resolveLookup = resolve)));
+				socket.emit('message', encode([OPERATION_REQUEST, { operation: 'record_lock_delegate', requestId: 0 }]));
+				for (let turn = 0; turn < 20 && !resolveLookup; turn++) await new Promise((resolve) => setImmediate(resolve));
+				leave(socket);
+				resolveLookup({ name: PEER, replicates: true });
+				for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+				assert.strictEqual(dispatched.length, 0);
+			});
+		}
 	});
 
 	it('answers the operation with an error, and keeps the socket, when the lookup itself fails', async () => {
