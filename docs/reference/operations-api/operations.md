@@ -2282,19 +2282,20 @@ Each `componentStatus` entry is one status key: a component, or a key set with [
 
 Harper reports some keys itself. With [health checks](../configuration/options.md#status) on, the main thread sets `system.disk`, `system.memory` and `system.cpu`. The keys below record a problem in Harper's own operation. These names are what the current release reports; read `componentStatus` for the full set on a running node.
 
-| Key                                                    | Reported when                                                                          | Clears               |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------- | -------------------- |
-| `threads.worker-error`, `threads.uncaught-exception`   | A worker thread has an error or an uncaught exception                                  | after 120 s          |
-| `threads.cwd`                                          | A worker could not restore its working directory                                       | after 120 s          |
-| `threads.restart-limit`                                | A worker thread stopped restarting after repeated failures                             | on restart           |
-| `server.port-bind`                                     | A Bun server could not bind its port                                                   | on restart           |
-| `database.write-queue-overloaded`                      | A new write arrived while an earlier commit was taking too long                        | after 60 s           |
-| `database.txn-open-too-long`                           | A write transaction stayed open too long and was aborted                               | after 120 s          |
-| `database.read-txn-long`, `database.read-txn-critical` | A read transaction stayed open too long; at `critical` it was ended. LMDB storage only | after 60 s and 120 s |
-| `database.record-decode`                               | A stored record could not be decoded                                                   | after 120 s          |
-| `database.attribute-update`, `database.primary-key`    | A table's attributes or primary key could not be updated                               | on restart           |
-| `custom-functions.routes`                              | A legacy custom-functions route failed to load                                         | on restart           |
-| `system.time-reversal`                                 | The system clock is earlier than the newest audit log entry                            | on restart           |
+| Key                                                    | Reported when                                                                                                                | Clears                                           |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `threads.worker-error`, `threads.uncaught-exception`   | A worker thread has an error or an uncaught exception                                                                        | after 120 s                                      |
+| `threads.cwd`                                          | A worker could not restore its working directory                                                                             | after 120 s                                      |
+| `threads.restart-limit`                                | A worker thread stopped restarting after repeated failures                                                                   | on restart                                       |
+| `threads.recycle-stuck`                                | A recycled or half-started worker thread did not exit within the termination timeout; its slot is not refilled until it does | when every such worker has exited, or on restart |
+| `server.port-bind`                                     | A Bun server could not bind its port                                                                                         | on restart                                       |
+| `database.write-queue-overloaded`                      | A new write arrived while an earlier commit was taking too long                                                              | after 60 s                                       |
+| `database.txn-open-too-long`                           | A write transaction stayed open too long and was aborted                                                                     | after 120 s                                      |
+| `database.read-txn-long`, `database.read-txn-critical` | A read transaction stayed open too long; at `critical` it was ended. LMDB storage only                                       | after 60 s and 120 s                             |
+| `database.record-decode`                               | A stored record could not be decoded                                                                                         | after 120 s                                      |
+| `database.attribute-update`, `database.primary-key`    | A table's attributes or primary key could not be updated                                                                     | on restart                                       |
+| `custom-functions.routes`                              | A legacy custom-functions route failed to load                                                                               | on restart                                       |
+| `system.time-reversal`                                 | The system clock is earlier than the newest audit log entry                                                                  | on restart                                       |
 
 For worker errors, uncaught exceptions, aborted write transactions and records that fail to decode, the status carries only the key, and the details, which can hold application data, stay in the log. The other keys can carry an error message.
 
