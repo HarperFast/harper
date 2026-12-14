@@ -28,7 +28,7 @@ while read -r number sha repo ref; do
 			| (map(select(any(.pull_requests[]?; .number == $number)))[:1]) as $own
 			| (if ($own | length) > 0 then $own
 				else map(select((.pull_requests | length) == 0 and .head_branch == $ref and .head_repository.full_name == $repo)) end)
-			| .[] | select(.status == "completed") | .id'); then
+			| .[] | select(.status == "completed" and .conclusion != "action_required") | .id'); then
 		echo "::warning::#$number: could not list its Lint runs"
 		failed=1
 		continue

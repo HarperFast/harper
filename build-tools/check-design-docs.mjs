@@ -513,13 +513,15 @@ export async function checkDesignDocs({ root, base, push, baseLabel = base, env 
 const IDENT = 'design-docs-check';
 // No GIT_* variable, no user or system config or attributes: a merge driver or attribute set on one machine only would
 // make the merge differ from CI's. The repository's own config and attributes still apply, except the settings that
-// would change what the scratch tree holds (hooks, a sparse checkout). A checkout owned by another user is therefore
+// would change what the scratch tree holds or whether it builds (hooks, a sparse checkout, fsmonitor, signature checks). A checkout owned by another user is therefore
 // refused by git with its own message, which the error carries.
 const isolatedEnv = (hooks) => {
 	const config = {
 		'core.attributesFile': os.devNull,
 		'core.hooksPath': hooks,
 		'core.sparseCheckout': 'false',
+		'core.fsmonitor': 'false',
+		'merge.verifySignatures': 'false',
 	};
 	return {
 		...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),

@@ -39,9 +39,10 @@ const FILES = {
 	9: ['e.ts', 'DESIGN.md'],
 	10: ['e.ts', 'DESIGN.md'],
 };
-const lintRun = (id, status, pulls = [], from = {}) => ({
+const lintRun = (id, status, pulls = [], from = {}, conclusion = 'success') => ({
 	id,
 	status,
+	conclusion,
 	pull_requests: pulls.map((number) => ({ number })),
 	head_branch: from.ref,
 	head_repository: { full_name: from.repo },
@@ -51,7 +52,7 @@ const lintRun = (id, status, pulls = [], from = {}) => ({
 const RUNS = {
 	[sha('a')]: [lintRun(101, 'completed', [1])],
 	[sha('b')]: [lintRun(102, 'completed', [2])],
-	[sha('c')]: [],
+	[sha('c')]: [lintRun(103, 'completed', [3], {}, 'action_required')],
 	[sha('d')]: [lintRun(104, 'in_progress', [4])],
 	[sha('e')]: [lintRun(105, 'completed', [5])],
 	[sha('f')]: [lintRun(206, 'completed', [60]), lintRun(106, 'completed', [6])],
