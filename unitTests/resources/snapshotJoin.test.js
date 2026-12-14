@@ -13,7 +13,10 @@ const { getThisNodeId, exportIdMapping, getIdOfRemoteNode } = require('#src/reso
 const {
 	commitAuditMetadata,
 	getDatabaseGeneration,
+	ownLogProvenWhole,
 	persistOriginClosedFloor,
+	proveOwnLogWhole,
+	readLocalIssuanceCeiling,
 	readOriginClosedFloor,
 	readSnapshotJoin,
 	stampDatabaseDirectory,
@@ -305,6 +308,46 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		assert.deepStrictEqual(await stampSnapshotJoin(copy.path, identity()), first);
 		assert.deepStrictEqual(logNames(copy.name), [PEER, SOURCE]);
 		await assert.rejects(stampSnapshotJoin(copy.path, identity({ sourceName: PEER })), SnapshotJoinRefused);
+	});
+
+	it('keeps the joining node from minting at or below the floor its log starts from', async () => {
+		const copy = await sourceCopy({
+			prepare: (Node) =>
+				commitAuditMetadata(
+					Node.auditStore,
+					() => [[Symbol.for('local-issuance-ceiling'), new Uint8Array(new Float64Array([1]).buffer)]],
+					'test'
+				),
+		});
+		await stampSnapshotJoin(copy.path, identity());
+		await stampDatabaseDirectory(copy.path, { carriesLog: true });
+		useNodeName(JOINER);
+		const Node = openTable(copy.name);
+		assert.ok(readLocalIssuanceCeiling(Node.auditStore) >= copy.floor);
+		await Node.put('mine', { id: 'mine', value: 'from-clone' });
+		assert.ok(entriesIn(Node, 'local')[0].txnLogKey > copy.floor);
+	});
+
+	it('holds the proof that the own log is whole only until a table of the database runs unaudited', async () => {
+		const copy = await sourceCopy();
+		await stampSnapshotJoin(copy.path, identity());
+		await stampDatabaseDirectory(copy.path, { carriesLog: true });
+		useNodeName(JOINER);
+		const { rootStore } = openTable(copy.name).auditStore;
+		assert.strictEqual(ownLogProvenWhole(rootStore), false);
+		assert.strictEqual(proveOwnLogWhole(rootStore, true), true);
+		assert.strictEqual(ownLogProvenWhole(rootStore), true);
+		table({ database: copy.name, table: 'Unlogged', audit: false, attributes: [{ name: 'id', isPrimaryKey: true }] });
+		assert.strictEqual(ownLogProvenWhole(rootStore), false);
+		assert.strictEqual(proveOwnLogWhole(rootStore, true), false);
+	});
+
+	it('proves nothing for a database with an unaudited table', async () => {
+		const copy = await sourceCopy();
+		useNodeName(SOURCE);
+		const { rootStore } = openTable(copy.name).auditStore;
+		assert.strictEqual(proveOwnLogWhole(rootStore, false), false);
+		assert.strictEqual(proveOwnLogWhole(rootStore, true), false);
 	});
 
 	describe('refuses, leaving the copy as it was', () => {

@@ -11,6 +11,7 @@ const { closeDatabase, getDatabases, resolveDatabasePath, table } = require('#sr
 const { getBlobPathsForDatabaseName } = require('#src/resources/blob');
 const { setAnalyticsEnabled } = require('#src/resources/analytics/write');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { transaction } = require('#src/resources/transaction');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { clearThisNodeName } = require('#src/server/nodeName');
@@ -75,12 +76,21 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		...extra,
 	});
 
-	async function sourceArchive({ floor = true, replicate } = {}) {
+	function applyFromOrigin(Items, id, nodeId) {
+		const version = Date.now() - 60_000;
+		const context = { source: {}, sourceApply: true, timestamp: version };
+		return transaction(context, async () => {
+			const resource = await Items.getResource(id, context);
+			return resource._writeUpdate(id, { id, label: 'from-origin' }, true, { isNotification: true, nodeId, version });
+		});
+	}
+	async function sourceArchive({ floor = true, replicate, prepare } = {}) {
 		useNodeName(SOURCE);
 		const name = `join_source_${process.pid}_${++sequence}`;
 		created.push(name);
 		const Items = table(definition(name, replicate === undefined ? undefined : { replicate }));
 		await Items.put({ id: 'a', label: 'from-source' });
+		await prepare?.(Items);
 		if (floor) {
 			const rootStore = Items.auditStore.rootStore;
 			let certified = certifyOriginFloor(rootStore);
@@ -168,6 +178,19 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 	for (const [label, options, pattern] of [
 		['records no origin-closed floor', { floor: false }, /no origin-closed floor/],
 		['holds a table that does not replicate', { replicate: false }, /do not replicate: Items/],
+		[
+			'holds a row of an origin id it has no name for',
+			{ prepare: (Items) => applyFromOrigin(Items, 'stray', 4242) },
+			/origin id 4242, which it has no name for/,
+		],
+		[
+			'holds a row under the id the joining node would take',
+			{
+				prepare: (Items) =>
+					applyFromOrigin(Items, 'stray', Math.max(...Object.values(exportIdMapping(Items.auditStore))) + 1),
+			},
+			/which snapshot-joiner takes/,
+		],
 	]) {
 		it(`leaves nothing behind when the archive ${label}`, async function () {
 			const archive = await sourceArchive(options);

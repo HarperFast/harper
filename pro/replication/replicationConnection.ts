@@ -102,11 +102,15 @@ import {
 	getAuditFloor,
 	getLogPurgeBounds,
 	getLogPurgeTrackedFrom,
+	ownLogProvenWhole,
+	readSnapshotJoin,
+	type SnapshotJoin,
 } from '../../resources/auditStore.ts';
 import { isValidFloor, originFloorsDurable } from '../../resources/originClosedFloor.ts';
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
+	positionBefore,
 	readCopyBounds,
 	readOriginStateEpoch,
 	writeCopyBounds,
@@ -839,6 +843,40 @@ export function retainedLogCoversStart(
 		if (bound === undefined || bound > trackedFrom) return false;
 	}
 	return true;
+}
+
+/**
+ * Why a node still owes a base copy to a requester that holds no position for it; undefined when the node joined
+ * its cluster from a snapshot in this process, so its own log from the join floor is its whole history, and
+ * every other origin it holds reaches the requester directly (`excluded`) or by replay from the requester's own
+ * cursor for it (`originCursors`, which a removed origin has). The caller then resumes from below the floor.
+ */
+export function logAnswerRefusal(state: {
+	thisNodeName: string;
+	joined: SnapshotJoin | undefined;
+	ownLogWhole: boolean;
+	/** An inbound copy records the origins it carried, so no record of this node's id means none of its rows came by copy. */
+	recordsCopyBounds: boolean;
+	ownRowsCopiedIn: boolean;
+	heldOrigins: Iterable<string>;
+	excluded: readonly string[] | undefined;
+	originCursors: { has(name: string): boolean } | undefined;
+	plainRequest: boolean;
+	peerRecordsPosition: boolean;
+}): string | undefined {
+	if (!state.plainRequest) return "the request asks for more than this node's own log";
+	if (state.joined?.node !== state.thisNodeName || !isValidFloor(state.joined.floor))
+		return 'this node did not join from a snapshot';
+	if (!state.ownLogWhole) return 'its log is not proven to hold every write it made';
+	if (!state.recordsCopyBounds || state.ownRowsCopiedIn) return 'rows of its own may have arrived by copy';
+	if (!state.peerRecordsPosition) return 'the requester cannot record a position without a copy';
+	if (!state.excluded) return 'the request excludes no origin';
+	for (const name of state.heldOrigins) {
+		if (name === 'local' || name === state.thisNodeName) continue;
+		if (!state.excluded.includes(name) && !state.originCursors?.has(name))
+			return `the requester has no other route to ${name}`;
+	}
+	return undefined;
 }
 
 /**
@@ -10724,6 +10762,51 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									originFloorById = originFloors.size > 0 ? [] : undefined;
 									for (const [name, floor] of originFloors) originFloorById[nameToId[name]] = floor;
 								}
+								if (ownSubscription?.noCursor === true && currentSequenceId === 0) {
+									let refusal: string | undefined;
+									let joined: SnapshotJoin | undefined;
+									const ownId = getThisNodeId(auditStore);
+									try {
+										joined = readSnapshotJoin(auditStore);
+										const held = (auditStore.loadLogs?.() ?? []).map((log: any) => log?.name).filter(Boolean);
+										refusal = logAnswerRefusal({
+											thisNodeName: getThisNodeName(),
+											joined,
+											ownLogWhole: ownLogProvenWhole(auditStore.rootStore),
+											recordsCopyBounds: supportsCheckpointFloors(),
+											ownRowsCopiedIn: mergePersistedCopyBounds(new Map(), getDatabaseStores().dbisDB).has(ownId),
+											heldOrigins: [...held, ...Object.keys(exportIdMapping(auditStore))],
+											excluded: excludedNodes,
+											originCursors: originFloors,
+											plainRequest:
+												databaseName !== 'system' &&
+												!restrictedSendingOrigins &&
+												!refusesCopies &&
+												!ownSubscription.isLeader &&
+												!ownSubscription.copyResume &&
+												!ownSubscription.shardingProjection &&
+												ownSubscription.startCutoff === undefined &&
+												nodeSubscriptions.every(
+													(subscription) => subscription === ownSubscription || subscription === ownOriginRange
+												),
+											peerRecordsPosition: certifiesCheckpointFloors(),
+										});
+									} catch (error) {
+										refusal = `its join record could not be read (${(error as Error).message})`;
+									}
+									if (refusal) {
+										logger.debug?.(connectionId, `copying ${databaseName} to ${remoteNodeName}: ${refusal}`);
+									} else {
+										const start = positionBefore(joined!.floor);
+										ownSubscription.startTime = start;
+										subscribedNodeIds[ownId] = { startTime: start, endTime: ownSubscription.endTime };
+										currentSequenceId = start;
+										logger.info?.(
+											connectionId,
+											`Replaying this node's log of ${databaseName} to ${remoteNodeName} from its snapshot join, with no base copy`
+										);
+									}
+								}
 
 								sendDBSchema(databaseName, subscriptionSetupRequestId);
 								if (!schemaUpdateListener) {
@@ -14376,6 +14459,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					directFloorOnlyStart = startTime;
 					directFloorOnlyGeneration = floorOnlyGeneration;
 				}
+				let cursorless = false;
 				if (forceFullCopyOnWidening) {
 					startTime = 0;
 				} else if (startTime === 1) {
@@ -14402,6 +14486,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							);
 						}
 						startTime = 0; // use this to indicate that we want to fully copy
+						cursorless = true;
 					}
 				}
 				let shardingProjection = false;
@@ -14447,6 +14532,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						shardingCertificate(databaseName) !== ownedCopyPending.layout
 					) {
 						startTime = 0;
+						cursorless = false;
 						logger.warn?.(
 							`Requesting full copy of database ${databaseName} from ${getNodeURL(node)}: its owned copy was not certified`
 						);
@@ -14528,6 +14614,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						!shardingProjection && { resumeAfter: ownLogResumeAfter }),
 					// carried on its own, so a copy the sender forces still honors it
 					...(startCutoff !== undefined && { startCutoff }),
+					// the zero has one cause, a source this node holds no position for: a sender whose log is
+					// its whole history may answer from it; every other zero is owed its copy
+					...(cursorless &&
+						startTime === 0 &&
+						!copyCursor &&
+						!shardingProjection &&
+						certifiesOriginFloors() && { noCursor: true }),
 				};
 			});
 		if (

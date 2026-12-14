@@ -8,9 +8,11 @@ import { ClientError } from '../utility/errors/hdbError.ts';
 import { isUnsupportedSyncError } from '../utility/fsync.ts';
 import {
 	getDatabaseGeneration,
+	joinedOriginIdCheck,
 	SnapshotJoinRefused,
 	stampDatabaseDirectory,
 	stampSnapshotJoin,
+	type SnapshotJoin,
 	type SnapshotJoinIdentity,
 } from '../resources/auditStore.ts';
 import {
@@ -75,6 +77,8 @@ interface ApplyAndProveArgs {
 	probe: boolean;
 	interrupted: boolean;
 	acceptUnverifiedBlobs?: boolean;
+	/** The join the staged copy was stamped with: its rows and history are checked for ids the join cannot own. */
+	joined?: SnapshotJoin;
 }
 
 export interface RestoreEvidence {
@@ -258,7 +262,22 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 		// an archive's file IDs are its own choice, so a reference outside its roots is refused, never waived
 		let outsideRoots = 0;
 		const checkIn = options.checkBlobsIn ?? options.blobRoots;
+		// after the replay, so an id only the log carried is checked as the row it became
+		const refusedOrigin = args.joined && joinedOriginIdCheck(generation.rootStore, args.joined);
+		let joinRefusal: string | undefined;
+		const checkOrigin = refusedOrigin && ((id: number | undefined) => void (joinRefusal ??= refusedOrigin(id)));
+		const checkRefs = (refs?: Array<{ nodeId: number }>) => {
+			if (refs) for (const ref of refs) checkOrigin!(ref.nodeId);
+		};
 		const { blobIntegrity, ...assessment } = await assessBlobReferences(generation.tables, {
+			inspect:
+				checkOrigin &&
+				((entry) => {
+					checkOrigin(entry.nodeId);
+					checkRefs(entry.additionalAuditRefs);
+					checkRefs(entry.receivedIdentityRefs);
+					if (entry.copiedDeleteBoundary) checkOrigin(entry.copiedDeleteBoundary.nodeId);
+				}),
 			resolvePath:
 				staged &&
 				((path) => {
@@ -292,8 +311,21 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 		const readHistory = !options.recheck && (staged || options.engineOnly);
 		await raiseBlobFileIdFloor(
 			auditStore,
-			Math.max(assessment.highestFileId, readHistory ? await highestAuditedBlobFileId(auditStore) : 0)
+			Math.max(
+				assessment.highestFileId,
+				readHistory
+					? await highestAuditedBlobFileId(
+							auditStore,
+							checkOrigin &&
+								((auditRecord) => {
+									checkOrigin(auditRecord.nodeId);
+									checkRefs(auditRecord.previousAdditionalAuditRefs);
+								})
+						)
+					: 0
+			)
 		);
+		if (joinRefusal) throw new ClientError(joinRefusal, 409);
 		const blobs: RestoreEvidence['blobs'] =
 			blobIntegrity === 'failed'
 				? { blob_integrity: 'unverified', waived: true, ...assessment }
@@ -468,9 +500,10 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
 		throw new ClientError('The archive holds no Harper database (it has no RocksDB CURRENT file)');
 	}
 	await validateTransactionLogs(databasePath);
+	let joined: SnapshotJoin | undefined;
 	if (args.join) {
 		try {
-			await stampSnapshotJoin(databasePath, args.join);
+			joined = await stampSnapshotJoin(databasePath, args.join);
 		} catch (error) {
 			if (error instanceof SnapshotJoinRefused) throw new ClientError(error.message, 409);
 			throw error;
@@ -486,6 +519,7 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
 		probe: false,
 		interrupted: false,
 		acceptUnverifiedBlobs: args.acceptUnverifiedBlobs,
+		joined,
 	};
 	const evidence = isEngineOnly(record)
 		? await proveAgainstLiveBlobs(proveArgs, args.stagingDir, getBlobPathsForDatabaseName(args.databaseName), true)

@@ -219,8 +219,10 @@ database directory and next to each blob root), and installed by rename (harper#
 
 - **A joining node's archive is stamped before it is proven.** `restoreJoinSnapshot` passes `prove-staged` a
   join identity, and `stampSnapshotJoin` runs on the staged engine part before the generation stamp, so the
-  proof and the swap see the database the node will open. A refusal answers 409 with nothing at the
-  destination. Its interrupted restore is finished only by the same join, which the receipt's `restored_from` names. No operation carries the identity (harper#5119).
+  proof and the swap see the database the node will open. The proof's own walks of every row and retained
+  log entry then refuse an origin id the joining node takes or the copy has no name for
+  (`joinedOriginIdCheck`), after the replay, so an id only the log carried is seen as the row it became. A
+  refusal answers 409 with nothing at the destination. Its interrupted restore is finished only by the same join, which the receipt's `restored_from` names. No operation carries the identity (harper#5119).
 - **The staged proof precedes destruction.** `prove-staged` runs the restore proof against the staged
   parts while the target serves: blob references resolve through `databasePaths` set to the staged
   roots, so replay and `assessBlobReferences` never touch the live ones, and every opened store is read

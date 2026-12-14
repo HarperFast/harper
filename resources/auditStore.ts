@@ -2137,6 +2137,10 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 							[ORIGIN_CLOSED_FLOOR_KEY, encodeAuditFloor(0)],
 							[SNAPSHOT_JOIN_KEY, pack(joined)],
 						];
+						// this node mints nothing at or below the floor, so its log from there is its whole history
+						const ceiling = decodeAuditFloor(read(LOCAL_ISSUANCE_CEILING_KEY));
+						if (!(Number.isFinite(ceiling) && ceiling >= floor))
+							writes.push([LOCAL_ISSUANCE_CEILING_KEY, encodeAuditFloor(floor)]);
 						const bounds = read(LOG_PURGE_BOUNDS_KEY);
 						const recorded = bounds === undefined ? undefined : unpack(bounds);
 						if (recorded?.logs || recorded?.positions) {
@@ -2185,6 +2189,58 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 	} finally {
 		root.close();
 	}
+}
+
+const OWN_LOG_PROVEN = 1;
+const OWN_LOG_REVOKED = 2;
+const ownLogProofs = new WeakMap<object, Int32Array>();
+function ownLogProof(rootStore: any): Int32Array | undefined {
+	if (typeof rootStore?.getUserSharedBuffer !== 'function') return undefined;
+	let proof = ownLogProofs.get(rootStore);
+	if (!proof) {
+		proof = new Int32Array(rootStore.getUserSharedBuffer('snapshot-join-own-log', new ArrayBuffer(4)));
+		ownLogProofs.set(rootStore, proof);
+	}
+	return proof;
+}
+/**
+ * Records, for this process only, whether the `local` log of a database just joined from a snapshot holds every
+ * write this node makes to it: `whole` is false when a table runs unaudited. Nothing persists it, since a build
+ * that does not know to revoke it could write between two runs of one that does.
+ */
+export function proveOwnLogWhole(rootStore: any, whole: boolean): boolean {
+	const proof = ownLogProof(rootStore);
+	if (!proof) return false;
+	if (!whole) Atomics.store(proof, 0, OWN_LOG_REVOKED);
+	else Atomics.compareExchange(proof, 0, 0, OWN_LOG_PROVEN);
+	return Atomics.load(proof, 0) === OWN_LOG_PROVEN;
+}
+/** A table of this database is about to take writes that reach no log. Never undone. */
+export function revokeOwnLogWhole(rootStore: any): void {
+	const proof = ownLogProof(rootStore);
+	if (proof) Atomics.store(proof, 0, OWN_LOG_REVOKED);
+}
+export function ownLogProvenWhole(rootStore: any): boolean {
+	const proof = ownLogProof(rootStore);
+	return proof !== undefined && Atomics.load(proof, 0) === OWN_LOG_PROVEN;
+}
+
+/**
+ * A check for the origin ids a joined copy's rows and retained history may carry: every id the copy names but
+ * the joining node's own. A row under the joining node's id, or under an id with no name (which is the next
+ * one a mapping hands out), would count as this node's write with nothing in its log. Returns why an id is refused.
+ */
+export function joinedOriginIdCheck(
+	rootStore: any,
+	joined: SnapshotJoin
+): (id: number | undefined) => string | undefined {
+	const named = mappedIds(rootStore.getBinarySync(REMOTE_NODE_IDS_KEY));
+	return (id) => {
+		const originId = id ?? 0;
+		if (originId === joined.ownNodeId)
+			return `The copy holds rows of origin id ${originId}, which ${joined.node} takes`;
+		if (!named.has(originId)) return `The copy holds rows of origin id ${originId}, which it has no name for`;
+	};
 }
 
 export function setAuditRetention(retentionTime, defaultDelay = DEFAULT_AUDIT_CLEANUP_DELAY) {

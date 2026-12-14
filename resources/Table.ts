@@ -257,6 +257,7 @@ import {
 	getDatabaseGeneration,
 	auditHistoryAbortMarked,
 	type AuditRecord,
+	revokeOwnLogWhole,
 } from './auditStore.ts';
 import { abortMarkersEnabled } from './transactionLogAbortMarkers.ts';
 import {
@@ -2525,6 +2526,7 @@ export function makeTable(options): TableResourceClass {
 	const tableRootPath = tableRootStore.path;
 	registerResidencyRoot(databaseName, tableRootStore, !!options.residency);
 	let { expirationMS: expirationMs, evictionMS: evictionMs, audit, trackDeletes } = options;
+	if (!audit) revokeOwnLogWhole(tableRootStore);
 	const isRocksDB = primaryStore instanceof RocksDatabase;
 	let residencyPolicy: Readonly<ResidencyPolicy> | undefined =
 		options.residency && normalizeResidencyPolicy(options.residency);

@@ -1,0 +1,58 @@
+import assert from 'node:assert';
+import { logAnswerRefusal } from '#src/pro/replication/replicationConnection';
+
+describe('Answering a request with no position from the log of a snapshot-born node', () => {
+	const answerable = (overrides) => ({
+		thisNodeName: 'born',
+		joined: { source: 'leader', node: 'born', sourceId: 0, ownNodeId: 3, floor: 1_700_000_000_000 },
+		ownLogWhole: true,
+		recordsCopyBounds: true,
+		ownRowsCopiedIn: false,
+		heldOrigins: ['local', 'born', 'leader', 'member'],
+		excluded: ['requester', 'leader', 'member'],
+		originCursors: undefined,
+		plainRequest: true,
+		peerRecordsPosition: true,
+		...overrides,
+	});
+
+	it('owes no copy when every other origin reaches the requester directly', () => {
+		assert.strictEqual(logAnswerRefusal(answerable()), undefined);
+	});
+	it('owes no copy for an origin the requester sent its own cursor for', () => {
+		const state = answerable({
+			heldOrigins: ['local', 'leader', 'member', 'removed'],
+			originCursors: new Map([['removed', 5]]),
+		});
+		assert.strictEqual(logAnswerRefusal(state), undefined);
+	});
+	for (const [label, overrides, pattern] of [
+		['a node that did not join from a snapshot', { joined: undefined }, /did not join from a snapshot/],
+		[
+			'a join stamp carried over from the source’s own join',
+			{ joined: { source: 'older', node: 'leader', sourceId: 0, ownNodeId: 1, floor: 5 } },
+			/did not join from a snapshot/,
+		],
+		[
+			'a stamp with no floor',
+			{ joined: { source: 'leader', node: 'born', sourceId: 0, ownNodeId: 3, floor: 0 } },
+			/did not join from a snapshot/,
+		],
+		['a log not proven whole in this process', { ownLogWhole: false }, /not proven/],
+		['a node that records no copy bounds', { recordsCopyBounds: false }, /arrived by copy/],
+		['a copy that carried this node’s own rows in', { ownRowsCopiedIn: true }, /arrived by copy/],
+		['a requester with no exclusion list', { excluded: undefined }, /excludes no origin/],
+		['an origin the requester neither excludes nor has a cursor for', { excluded: ['requester', 'leader'] }, /member/],
+		[
+			'a removed origin the requester never received from',
+			{ heldOrigins: ['local', 'leader', 'member', 'removed'] },
+			/no other route to removed/,
+		],
+		['a request for more than the own log', { plainRequest: false }, /more than this node's own log/],
+		['a peer that cannot take a position', { peerRecordsPosition: false }, /cannot record a position/],
+	]) {
+		it(`owes the copy to ${label}`, () => {
+			assert.match(logAnswerRefusal(answerable(overrides)), pattern);
+		});
+	}
+});

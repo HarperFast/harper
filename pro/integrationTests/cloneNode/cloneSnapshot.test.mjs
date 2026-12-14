@@ -233,9 +233,10 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 			await Promise.all(writers);
 		}
 		await assertRestoredFromSnapshot(ctx.clone);
-		// No deletion here: one made on a node its members connected to while it was still cloning does not
-		// reach every member, with or without the snapshot.
 		await put(ctx.clone, [record('from-clone', 'clone'), record('seed-4', 'clone-overwrote')]);
+		// a base copy of the clone carries puts only (harper#4860); members replay its log, which holds the delete
+		await remove(ctx.clone, ['seed-5']);
+		expected.delete('seed-5');
 		await waitForSameRows([ctx.leader, ctx.member, ctx.clone], expected, 'all three nodes to agree');
 		assertBlobs(ctx.clone, ctx.leader);
 		const status = await sendOperation(ctx.clone, { operation: 'cluster_status' });
@@ -265,11 +266,8 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 	test('a node joins from a member that itself joined by snapshot', async () => {
 		ctx.second = await startClone(ctx, ctx.member);
 		await waitForAvailable(ctx.second);
-		// The member is refused as a source while a copy it began from the first clone stands unsettled, which
-		// nothing reports. The join itself is covered in unitTests/dataLayer/restoreJoinSnapshot.test.js.
-		const log = await readLog(ctx.second);
-		if (!log.includes('The source holds a base copy that was never settled'))
-			await assertRestoredFromSnapshot(ctx.second);
+		// the member copied nothing from the first clone, so it holds no unsettled copy to refuse it as a source
+		await assertRestoredFromSnapshot(ctx.second);
 		await put(ctx.second, [record('from-second', 'second')]);
 		await put(ctx.leader, [record('leader-after-second', 'leader')]);
 		const nodes = [ctx.leader, ctx.member, ctx.clone, ctx.second];

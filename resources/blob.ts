@@ -4095,7 +4095,7 @@ const REPORTED_BLOB_FAILURES = 20;
  */
 export async function assessBlobReferences(
 	database: Record<string, any>,
-	{ resolvePath }: { resolvePath?: (path: string) => string } = {}
+	{ resolvePath, inspect }: { resolvePath?: (path: string) => string; inspect?: (entry: any) => void } = {}
 ): Promise<BlobReferenceAssessment> {
 	const { HAS_BLOBS } = await import('./auditStore.ts');
 	const { decodeStrictly } = await import('./RecordEncoder.ts');
@@ -4122,6 +4122,7 @@ export async function assessBlobReferences(
 			for (let step = decodeStrictly(() => entries.next()); !step.done; step = decodeStrictly(() => entries.next())) {
 				entry = step.value;
 				scanned++;
+				inspect?.(entry);
 				const value = entry.value;
 				if (entry.metadataFlags & HAS_BLOBS && value) {
 					const references: { path: string; size?: number }[] = [];
@@ -4167,11 +4168,12 @@ export async function assessBlobReferences(
  * does, as the orphan scan recognizes, so a floor from current records alone could let a new blob take the
  * path of one a historical read still returns.
  */
-export async function highestAuditedBlobFileId(auditStore: any): Promise<number> {
+export async function highestAuditedBlobFileId(auditStore: any, inspect?: (auditRecord: any) => void): Promise<number> {
 	let highest = 0;
 	if (!auditStore?.tableStores) return highest;
 	let i = 0;
 	for (const auditRecord of auditStore.getRange({ start: 1, snapshot: false })) {
+		inspect?.(auditRecord);
 		const primaryStore = auditStore.tableStores[auditRecord.tableId];
 		if (primaryStore) {
 			let value: unknown;

@@ -1423,7 +1423,7 @@ async function cloneSnapshots(
 		return;
 	}
 	const { databases } = await import('../../resources/databases.ts');
-	const { readSnapshotJoin } = await import('../../resources/auditStore.ts');
+	const { readSnapshotJoin, proveOwnLogWhole } = await import('../../resources/auditStore.ts');
 	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
 	for (const dbName of Object.keys(allDb ?? {})) {
 		const describe = allDb[dbName];
@@ -1455,6 +1455,12 @@ async function cloneSnapshots(
 			);
 			log(`Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`);
 			restart = restored.restart;
+			const tables: any[] = Object.values(databases[dbName] ?? {});
+			if (!restart && tables.length > 0)
+				proveOwnLogWhole(
+					tables[0].primaryStore.rootStore,
+					tables.every((table) => table.audit === true)
+				);
 		} catch (err) {
 			if (err instanceof SnapshotJoinBlocked) throw err;
 			log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
