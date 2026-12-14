@@ -150,7 +150,6 @@ describe('orphaned blob receive streams (harper-pro#659)', function () {
 
 describe('blobs a record claims (harper-pro#659)', function () {
 	this.timeout(20_000);
-	// Above FILE_STORAGE_THRESHOLD, so the row stores its payload as a blob file.
 	const PAYLOAD = 'claimed bytes '.repeat(1024);
 	const TABLE_ID = 41;
 	// Its own database: a blob row in a shared one would reach other suites' full copies of it.
@@ -169,6 +168,8 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		await Rows.put({ id: 'donor', payload: PAYLOAD });
 		donor = Rows.primaryStore.getEntry('donor');
 		assert.ok(donor.metadataFlags & HAS_BLOBS, 'premise: the donor row stores a blob');
+		// Every test advertises the encoder's structures once, so the plain rows' shape must exist before any does.
+		Rows.primaryStore.encoder.encode({ id: 'shape', body: 'row' });
 		lastVersion = Date.now();
 	});
 
@@ -196,21 +197,16 @@ describe('blobs a record claims (harper-pro#659)', function () {
 	});
 	afterEach(() => socket?.close());
 
-	// the sender's copy-row encode, so the blob reference travels as in production
 	function donorRecord(onBlob = () => {}) {
 		return Buffer.from(encodeCopyRecordValue(Rows.primaryStore, donor.value, onBlob));
 	}
 	function send(recordId, version, options) {
 		socket.emit('message', recordFrame(Rows, recordId, version, { tableId: TABLE_ID, ...options }));
 	}
-	function sendBlob(fileId, transferId) {
+	function sendBlob(fileId, transferId, bytes = PAYLOAD) {
 		socket.emit(
 			'message',
-			encode([
-				BLOB_CHUNK,
-				{ fileId, transferId, size: Buffer.byteLength(PAYLOAD), finished: true },
-				Buffer.from(PAYLOAD),
-			])
+			encode([BLOB_CHUNK, { fileId, transferId, size: Buffer.byteLength(bytes), finished: true }, Buffer.from(bytes)])
 		);
 	}
 	async function barrier() {
@@ -235,7 +231,9 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		const announced = [];
 		const encodedRecord = donorRecord((blob) => announced.push(blob));
 		const fileId = getFileId(announced[0]);
-		sendBlob(fileId);
+		// same length as the donor's, different bytes: reading them back proves the received ones were saved
+		const received = PAYLOAD.toUpperCase();
+		sendBlob(fileId, undefined, received);
 		const version = (lastVersion += 10);
 		send('claimed', version, { encodedRecord, extendedType: HAS_BLOBS });
 		send('after-claim-1', version + 1);
@@ -243,8 +241,8 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		await barrier();
 
 		const claimed = await applied('claimed');
-		assert.equal(await claimed.payload.text(), PAYLOAD, 'two later settled frames leave the claimed blob whole');
 		await until(() => !isBlobReceiveInFlight(fileId), 'the claimed save to settle');
+		assert.equal(await claimed.payload.text(), received, 'two later settled frames leave the claimed blob whole');
 		assert.deepEqual(socket.closes, []);
 	});
 
