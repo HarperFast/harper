@@ -24,9 +24,13 @@ describe('BoundedEventQueue', () => {
 		queue.deliver({ n: 2 }, 6);
 		queue.deliver({ n: 3 }, 4);
 		assert.ok(!queue.exceedsLimit(), 'at both limits');
+		assert.ok(!queue.canAccept(0), 'no more messages');
+		assert.ok(queue.canAccept(0, 3), 'a larger message count when given one');
+		assert.ok(!queue.canAccept(1, 3), 'never more bytes');
 		queue.deliver({ n: 4 }, 0);
 		assert.ok(queue.exceedsLimit(), 'over the message limit');
 		queue.getNextMessage();
+		assert.ok(!queue.exceedsLimit(), 'a partial drain clears it');
 		queue.getNextMessage();
 		queue.deliver({ n: 5 }, 11);
 		assert.ok(queue.exceedsLimit(), 'over the byte limit');

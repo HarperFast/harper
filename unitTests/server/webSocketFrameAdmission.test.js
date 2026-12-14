@@ -596,13 +596,22 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});
 
-		it('refuses a message to a resource already behind before decoding it', async () => {
+		it('closes a connection when one turn delivers more bytes than the limit to a reader that kept up', async () => {
+			const { client, connects } = await admittedClient(readsEveryMessage);
+			const large = Buffer.from(JSON.stringify({ padding: 'x'.repeat(PRE_VERDICT_MAX_BYTES / 4) }));
+			for (let i = 0; i < 6; i++) serverSockets[0].ws.emit('message', large);
+
+			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
+			assert.ok(connects[0].received.length < 6);
+		});
+
+		it('holds a resource already behind to the message limit, refusing before decoding', async () => {
 			const { client } = await admittedClient(neverResponds);
-			client.send(JSON.stringify({ sequence: 0 }));
-			await waitFor(() => serverSockets[0].frames === 1);
+			deliverInOneTurn(1);
 			await new Promise((resolve) => setImmediate(resolve));
+			deliverInOneTurn(PRE_VERDICT_MAX_FRAMES - 1);
 			// not JSON: decoded, it would close with 1007
-			client.send('x'.repeat(PRE_VERDICT_MAX_BYTES));
+			serverSockets[0].ws.emit('message', Buffer.from('x'));
 
 			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});

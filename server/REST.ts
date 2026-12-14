@@ -1022,7 +1022,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
 	};
 	if (startedMounts.has(mountKey)) return declareResumeMode();
-	// before either registration: one that throws must not leave the mount marked started
+	// so an invalid token cannot leave the route marked started without its WebSocket handler
 	if ((httpOptions as any).webSocket !== false) registeredProtocolTokens((httpOptions as any).subProtocol);
 	scope.server.http(
 		(request: any, nextHandler) =>
@@ -1068,8 +1068,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
 			};
 			// A transport emits every message of one read in one turn, and a reader resumes only in the microtasks
-			// after it. So a reader that had read everything when the turn began takes the turn's burst, judged
-			// once it has had its turn; one that had fallen behind is held to the bound per message, before decoding.
+			// after it, so a reader that had read everything when the turn began may take up to UNREAD_BURST_MAX_FRAMES
+			// in the turn, judged in checkUnread once it has had its turn; one already behind is held to the bound per
+			// message. Both are refused before decoding. The queue only grows within a turn, so its length before the
+			// turn's first queued message says which.
 			let turnBacklog: boolean | undefined;
 			const endTurn = () => (turnBacklog = undefined);
 			let unreadCheck: ReturnType<typeof setImmediate> | undefined;
@@ -1078,15 +1080,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				if (!closed && !refused && incomingMessages.exceedsLimit()) refuseUnread();
 			};
 			const deliver = (body) => {
-				if (turnBacklog === undefined) {
-					turnBacklog = (incomingMessages.queue?.length ?? 0) > 0;
-					queueMicrotask(endTurn);
-				}
-				if (
-					turnBacklog
-						? !incomingMessages.canAccept(body.length)
-						: (incomingMessages.queue?.length ?? 0) >= UNREAD_BURST_MAX_FRAMES
-				) {
+				const behind = turnBacklog ?? (incomingMessages.queue?.length ?? 0) > 0;
+				if (!incomingMessages.canAccept(body.length, behind ? PRE_VERDICT_MAX_FRAMES : UNREAD_BURST_MAX_FRAMES)) {
 					refuseUnread();
 					return false;
 				}
@@ -1106,6 +1101,11 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
 				incomingMessages.deliver(data, body.length);
+				// a message a waiting reader took leaves nothing to judge
+				if (turnBacklog === undefined && incomingMessages.queue?.length > 0) {
+					turnBacklog = behind;
+					queueMicrotask(endTurn);
+				}
 				if (unreadCheck === undefined && incomingMessages.exceedsLimit()) unreadCheck = setImmediate(checkUnread);
 				return true;
 			};
