@@ -222,6 +222,7 @@ export {
 	recycleRefusal,
 	lastingRecycleRefusal,
 	startReplacementWithRetry,
+	startUnexpectedReplacementFor,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
@@ -518,7 +519,33 @@ function startReplacementWithRetry(
 	}
 }
 
+/**
+ * Start `worker`'s replacement now, or hold it behind an armed release. Failed starts count against the budget, so a
+ * slot that keeps failing cannot reset it; a held start that throws takes the same retry-or-exhaust step.
+ */
+function startUnexpectedReplacementFor(
+	worker: any,
+	options: any,
+	failedStarts: number,
+	start: () => void,
+	defer: (options: any, start: () => void) => boolean
+): void {
+	options.unexpectedRestarts = worker.unexpectedRestarts + 1 + failedStarts;
+	const restart = () => {
+		if (replacementStillWanted(worker)) start();
+	};
+	const deferred = () => {
+		try {
+			restart();
+		} catch (error) {
+			retryFailedReplacement(worker, error, failedStarts);
+		}
+	};
+	if (!defer(options, deferred)) restart();
+}
+
 // Shared by an immediate start and one held behind a release, so both are charged and bounded the same way.
+// A start that threw left no live worker behind: startWorker retires one it constructed before rethrowing.
 function retryFailedReplacement(worker: any, error: unknown, attempt: number): void {
 	const onExhausted = worker.replacementExhausted ?? (() => {});
 	// threadId reads -1 once the worker has exited.
@@ -1713,91 +1740,97 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		...options,
 		env: compileCacheWorkerEnv(options.env),
 	});
-	worker.startedAt = Date.now();
-	// now that we have the new thread ids, we can finishing connecting the channel and notify the existing
-	// worker of the new port with thread id.
-	const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
-	for (let { port1, existingPort } of channelsToConnect) {
-		existingPort.postMessage(
-			{
-				type: ADDED_PORT,
-				port: port1,
-				threadId: worker.threadId,
-				isJobWorker,
-			},
-			[port1]
-		);
-	}
-	addPort(worker, true, isJobWorker);
-	worker.usesUwsBackend =
-		!isJobWorker && usesUwsBackend(options.env && typeof options.env === 'object' ? options.env : process.env);
-	worker.unexpectedRestarts = options.unexpectedRestarts || 0;
-	worker.startCopy = (copyOptions) => {
-		// in a shutdown sequence we use overlapping restarts, starting the new thread while waiting for the old thread
-		// to die, to ensure there is no loss of service and maximum availability.
-		return startWorker(path, options, copyOptions);
-	};
-	worker.startUnexpectedReplacement = (failedStarts = 0) => {
-		// Failed starts count against the budget, so a slot that keeps failing cannot reset it.
-		options.unexpectedRestarts = worker.unexpectedRestarts + 1 + failedStarts;
-		const restart = () => {
-			if (replacementStillWanted(worker)) startWorker(path, options);
-		};
-		const deferred = () => {
-			try {
-				restart();
-			} catch (error) {
-				retryFailedReplacement(worker, error, failedStarts);
-			}
-		};
-		if (!deferStartBehindCertification(options, deferred)) restart();
-	};
-	worker.autoRestartRefused = () => options.autoRestart === false || options.shouldAutoRestart?.(worker) === false;
-	worker.on('error', (error) => {
-		// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
-		// way)
-		harperLogger.status({ problem: 'threads.worker-error', expires: 120 });
-		harperLogger.error(`Worker index ${options.workerIndex} error:`, error);
-	});
-	const exitedThreadId = worker.threadId;
-	worker.on('exit', (_code) => {
-		workers.splice(workers.indexOf(worker), 1);
-		// Its native handles are closed by now, so the origin-floor bounds it published are stale; every
-		// thread retires them for the databases it has open, since this one need not have them all.
-		const { ORIGIN_FLOOR_RETIRE, retireOriginFloorSlots } = loadRuntimeModule('resources/originClosedFloor');
-		retireOriginFloorSlots(exitedThreadId);
-		broadcast({ type: ORIGIN_FLOOR_RETIRE, threadId: exitedThreadId });
-		const unexpected = exitedUnexpectedly(worker);
-		// An option rather than a listener on the returned worker, so that `startCopy`'s replacement
-		// inherits it — see server/jobs/DESIGN.md.
-		if (unexpected) runExitHandler(options.onUnexpectedExit, 'onUnexpectedExit', worker, exitedThreadId);
-		else if (!processShuttingDown && worker.wasPermanentlyStopped)
-			runExitHandler(options.onPermanentStop, 'onPermanentStop', worker, exitedThreadId);
-		// Re-read: the handler may have begun process shutdown.
-		if (exitedUnexpectedly(worker) && options.autoRestart !== false && options.shouldAutoRestart?.(worker) !== false) {
-			// if this wasn't an intentional shutdown, restart now (unless we have tried too many times)
-			worker.exitedThreadId = exitedThreadId;
-			const exhausted = (_error?: unknown, failedStarts = 0) => {
-				const restarts = worker.unexpectedRestarts + failedStarts;
-				harperLogger
-					.status({ problem: 'threads.restart-limit' })
-					.error(`Thread has been restarted or failed to restart ${restarts} times and will not be restarted`);
-				options.onRestartExhausted?.(worker);
-			};
-			if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) startReplacementWithRetry(worker, exhausted);
-			else exhausted();
+	try {
+		worker.startedAt = Date.now();
+		// now that we have the new thread ids, we can finishing connecting the channel and notify the existing
+		// worker of the new port with thread id.
+		const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
+		for (let { port1, existingPort } of channelsToConnect) {
+			existingPort.postMessage(
+				{
+					type: ADDED_PORT,
+					port: port1,
+					threadId: worker.threadId,
+					isJobWorker,
+				},
+				[port1]
+			);
 		}
-		notifyWorkerRelease();
-	});
-	workers.push(worker);
-	startMonitoring();
-	if (options.onStarted) options.onStarted(worker); // notify that it is ready
-	worker.name = options.name;
-	worker.workerIndex = options.workerIndex;
-	worker.application = options.application; // the isolated application this worker is dedicated to, if any
-	if (certify) holdStart(worker, gated, startOptions);
-	else if (options.name === hdbTerms.THREAD_TYPES.HTTP) admitOnReport(worker, startOptions);
-	return worker;
+		addPort(worker, true, isJobWorker);
+		worker.usesUwsBackend =
+			!isJobWorker && usesUwsBackend(options.env && typeof options.env === 'object' ? options.env : process.env);
+		worker.unexpectedRestarts = options.unexpectedRestarts || 0;
+		worker.startCopy = (copyOptions) => {
+			// in a shutdown sequence we use overlapping restarts, starting the new thread while waiting for the old thread
+			// to die, to ensure there is no loss of service and maximum availability.
+			return startWorker(path, options, copyOptions);
+		};
+		worker.startUnexpectedReplacement = (failedStarts = 0) =>
+			startUnexpectedReplacementFor(
+				worker,
+				options,
+				failedStarts,
+				() => startWorker(path, options),
+				deferStartBehindCertification
+			);
+		worker.autoRestartRefused = () => options.autoRestart === false || options.shouldAutoRestart?.(worker) === false;
+		worker.on('error', (error) => {
+			// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
+			// way)
+			harperLogger.status({ problem: 'threads.worker-error', expires: 120 });
+			harperLogger.error(`Worker index ${options.workerIndex} error:`, error);
+		});
+		const exitedThreadId = worker.threadId;
+		worker.on('exit', (_code) => {
+			workers.splice(workers.indexOf(worker), 1);
+			// Its native handles are closed by now, so the origin-floor bounds it published are stale; every
+			// thread retires them for the databases it has open, since this one need not have them all.
+			const { ORIGIN_FLOOR_RETIRE, retireOriginFloorSlots } = loadRuntimeModule('resources/originClosedFloor');
+			retireOriginFloorSlots(exitedThreadId);
+			broadcast({ type: ORIGIN_FLOOR_RETIRE, threadId: exitedThreadId });
+			const unexpected = exitedUnexpectedly(worker);
+			// An option rather than a listener on the returned worker, so that `startCopy`'s replacement
+			// inherits it — see server/jobs/DESIGN.md.
+			if (unexpected) runExitHandler(options.onUnexpectedExit, 'onUnexpectedExit', worker, exitedThreadId);
+			else if (!processShuttingDown && worker.wasPermanentlyStopped)
+				runExitHandler(options.onPermanentStop, 'onPermanentStop', worker, exitedThreadId);
+			// Re-read: the handler may have begun process shutdown.
+			if (
+				exitedUnexpectedly(worker) &&
+				options.autoRestart !== false &&
+				options.shouldAutoRestart?.(worker) !== false
+			) {
+				// if this wasn't an intentional shutdown, restart now (unless we have tried too many times)
+				worker.exitedThreadId = exitedThreadId;
+				const exhausted = (_error?: unknown, failedStarts = 0) => {
+					const restarts = worker.unexpectedRestarts + failedStarts;
+					harperLogger
+						.status({ problem: 'threads.restart-limit' })
+						.error(`Thread has been restarted or failed to restart ${restarts} times and will not be restarted`);
+					options.onRestartExhausted?.(worker);
+				};
+				if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) startReplacementWithRetry(worker, exhausted);
+				else exhausted();
+			}
+			notifyWorkerRelease();
+		});
+		workers.push(worker);
+		startMonitoring();
+		if (options.onStarted) options.onStarted(worker); // notify that it is ready
+		worker.name = options.name;
+		worker.workerIndex = options.workerIndex;
+		worker.application = options.application; // the isolated application this worker is dedicated to, if any
+		if (certify) holdStart(worker, gated, startOptions);
+		else if (options.name === hdbTerms.THREAD_TYPES.HTTP) admitOnReport(worker, startOptions);
+		return worker;
+	} catch (error) {
+		// Constructed but not fully wired: retire it before the error reaches a retry that would start another.
+		worker.wasShutdown = true;
+		try {
+			Promise.resolve(forceWorkerExit(worker)).catch(() => {});
+		} catch {}
+		throw error;
+	}
 }
 
 const OVERLAPPING_RESTART_TYPES: any = [hdbTerms.THREAD_TYPES.HTTP, hdbTerms.THREAD_TYPES.REPLICATION];

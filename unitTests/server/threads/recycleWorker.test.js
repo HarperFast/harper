@@ -2,11 +2,14 @@
 
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
+const path = require('node:path');
 const {
 	recycleWorker,
 	canRecycleWorker,
 	recycleRefusal,
 	startReplacementWithRetry,
+	startUnexpectedReplacementFor,
+	startWorker,
 	workers,
 	setTerminateTimeout,
 	getTerminateTimeout,
@@ -176,5 +179,116 @@ describe('startReplacementWithRetry', () => {
 		});
 		startReplacementWithRetry(worker, () => exhausted++);
 		assert.strictEqual(exhausted, 1);
+	});
+});
+
+describe('startUnexpectedReplacementFor (the real replacement start)', () => {
+	let timeout;
+	beforeEach(() => {
+		timeout = getTerminateTimeout();
+		setTerminateTimeout(20);
+	});
+	afterEach(() => setTerminateTimeout(timeout));
+
+	// A worker whose startUnexpectedReplacement is the production one, with startWorker and the release hold injected.
+	function realWorker({ unexpectedRestarts = 0, start, defer = () => false }) {
+		const options = {};
+		const worker = stalledWorker({ unexpectedRestarts });
+		worker.startUnexpectedReplacement = (failedStarts = 0) =>
+			startUnexpectedReplacementFor(worker, options, failedStarts, start, defer);
+		return { worker, options };
+	}
+
+	it('charges exactly one restart for a start that succeeds', () => {
+		let starts = 0;
+		const { worker, options } = realWorker({ unexpectedRestarts: 3, start: () => starts++ });
+		startReplacementWithRetry(worker, () => assert.fail('not exhausted'));
+		assert.strictEqual(starts, 1);
+		assert.strictEqual(options.unexpectedRestarts, 4);
+	});
+
+	it('charges each failed immediate start and retries with backoff', async () => {
+		const charged = [];
+		let attempts = 0;
+		const holder = {};
+		const { worker, options } = realWorker({
+			unexpectedRestarts: 2,
+			start: () => {
+				charged.push(holder.options.unexpectedRestarts);
+				if (++attempts < 3) throw new Error('no threads left');
+			},
+		});
+		holder.options = options;
+		startReplacementWithRetry(worker, () => assert.fail('not exhausted'));
+		const deadline = Date.now() + 5_000;
+		while (attempts < 3 && Date.now() < deadline) await delay(10);
+		assert.deepStrictEqual(charged, [3, 4, 5], 'restarts + 1 + failed starts');
+	});
+
+	it('sends a held start that throws through the same retry, keeping its failed-start count', async () => {
+		let held;
+		const charged = [];
+		const holder = {};
+		let attempts = 0;
+		const { worker, options } = realWorker({
+			start: () => {
+				charged.push(holder.options.unexpectedRestarts);
+				if (++attempts < 2) throw new Error('no threads left');
+			},
+			defer: (_options, start) => {
+				if (held) return false; // the release has been decided by the retry
+				held = start;
+				return true;
+			},
+		});
+		holder.options = options;
+		startReplacementWithRetry(worker, () => assert.fail('not exhausted'));
+		assert.strictEqual(attempts, 0, 'held behind the release');
+		held();
+		const deadline = Date.now() + 5_000;
+		while (attempts < 2 && Date.now() < deadline) await delay(10);
+		assert.deepStrictEqual(charged, [1, 2]);
+	});
+
+	it('reports exhaustion when a held start throws with the budget spent', () => {
+		let held;
+		let exhausted = 0;
+		const { worker } = realWorker({
+			unexpectedRestarts: 49,
+			start: () => {
+				throw new Error('no threads left');
+			},
+			defer: (_options, start) => {
+				held = start;
+				return true;
+			},
+		});
+		startReplacementWithRetry(worker, () => exhausted++);
+		held();
+		assert.strictEqual(exhausted, 1);
+	});
+});
+
+describe('startWorker when wiring a constructed worker throws', () => {
+	it('retires and terminates that worker before rethrowing, so a retry cannot leave two', async () => {
+		let constructed;
+		assert.throws(
+			() =>
+				startWorker(path.join(__dirname, 'stuckWorker-fixture.cjs'), {
+					name: 'http-test',
+					workerIndex: 0,
+					threadCount: 1,
+					autoRestart: false,
+					argv: ['--acknowledge'],
+					onStarted(worker) {
+						constructed = worker;
+						throw new Error('onStarted failed');
+					},
+				}),
+			/onStarted failed/
+		);
+		assert.strictEqual(constructed.wasShutdown, true);
+		await new Promise((resolve) => (constructed.threadId === -1 ? resolve() : constructed.once('exit', resolve)));
+		assert.strictEqual(workers.includes(constructed), false);
 	});
 });
