@@ -554,6 +554,16 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-isof'), STATUS.HEALTHY);
 	});
 
+	it('lets an application that is no longer isolated write over its old dedicated-worker report', async () => {
+		lifecycle.failed('status-unisolated', new Error('dedicated worker did not start'), 'failed to load');
+		lifecycle.claimedByDedicatedWorker('status-unisolated');
+		await application('status-unisolated', 'statusLoadsProbe: {}\n');
+
+		await scan();
+
+		assert.equal(statusOf('status-unisolated'), STATUS.HEALTHY);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();

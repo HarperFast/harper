@@ -143,8 +143,9 @@ function recordLoaderReport(application: string | undefined, componentStatusName
 function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
 	if (!current) return true;
-	// main loads no isolated application, so what its dedicated worker reported here is never this load's
-	if (componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return false;
+	// another application's load leaves a dedicated worker's report; the application itself, no longer isolated, may not
+	if (application !== componentStatusName && componentLifecycle.isClaimedByDedicatedWorker(componentStatusName))
+		return false;
 	if (application === undefined) return true;
 	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return true;
 	if (current.source !== undefined) return false;
@@ -180,7 +181,6 @@ function recordLoadFailure(
 	message?: string
 ): void {
 	if (application !== undefined) applicationsToReload.add(application);
-	// another application's failure still retries, but leaves a dedicated worker's report standing
 	if (application !== componentStatusName && componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return;
 	componentLifecycle.failed(componentStatusName, error, message);
 	recordLoaderReport(application, componentStatusName);
