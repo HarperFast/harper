@@ -7,6 +7,8 @@ export interface ReplicationPeerEvidence {
 	authorized: boolean;
 	peerCertificate?: any;
 	ip?: string;
+	/** Set once the certificate verifies: a connection's later lookups skip verification, as an upgrade-time identity never repeats it. */
+	verified?: boolean;
 }
 
 export type ReplicationPeerIdentity =
@@ -19,14 +21,14 @@ export type ReplicationPeerIdentity =
 /**
  * The `hdb_nodes` node a replication peer's connection identifies: a TLS-verified certificate's names, else
  * its source address. A certificate that names no node, fails verification or is revoked never falls back
- * to the address.
+ * to the address. Synchronous unless the certificate still has to be verified.
  */
-export async function identifyReplicationPeer(
+export function identifyReplicationPeer(
 	evidence: ReplicationPeerEvidence,
 	mtls: unknown,
 	routeByHostname: Map<string, any>,
 	reconstruct = true
-): Promise<ReplicationPeerIdentity> {
+): ReplicationPeerIdentity | Promise<ReplicationPeerIdentity> {
 	const { peerCertificate } = evidence;
 	if (evidence.authorized && peerCertificate?.subjectaltname) {
 		const hostnames: string[] = getHostnamesFromCertificate(peerCertificate);
@@ -42,13 +44,19 @@ export async function identifyReplicationPeer(
 			}
 		}
 		if (!matchedHostname) return { outcome: 'unknown-certificate', hostnames };
-		const verification = await verifyCertificate(peerCertificate, mtls);
-		if (!verification.valid) return { outcome: 'unverified', node: matched, status: verification.status };
 		// The revocation list that applies is the row as it stands once verification has settled.
-		const node = read(matchedHostname);
-		if (!isValidNodeRecord(node)) return { outcome: 'unknown-certificate', hostnames };
-		if (node.revoked_certificates?.includes(peerCertificate.serialNumber)) return { outcome: 'revoked', node };
-		return { outcome: 'certificate', node };
+		const verifiedIdentity = (): ReplicationPeerIdentity => {
+			const node = read(matchedHostname);
+			if (!isValidNodeRecord(node)) return { outcome: 'unknown-certificate', hostnames };
+			if (node.revoked_certificates?.includes(peerCertificate.serialNumber)) return { outcome: 'revoked', node };
+			return { outcome: 'certificate', node };
+		};
+		if (evidence.verified) return verifiedIdentity();
+		return verifyCertificate(peerCertificate, mtls).then((verification): ReplicationPeerIdentity => {
+			if (!verification.valid) return { outcome: 'unverified', node: matched, status: verification.status };
+			evidence.verified = true;
+			return verifiedIdentity();
+		});
 	}
 	if (!evidence.ip) return { outcome: 'none' };
 	const node = readNodeForAuth(evidence.ip, routeByHostname.get(evidence.ip), reconstruct);

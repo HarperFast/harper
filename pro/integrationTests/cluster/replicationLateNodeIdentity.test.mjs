@@ -1,12 +1,7 @@
 /**
- * A peer can open its replication socket to a node before that node holds the peer's hdb_nodes row: during mesh
- * formation it learns the node through a third member and dials while the row is still on its way. The upgrade's
- * node lookup misses and authentication falls back to a non-node user (here the local principal, since the harness
- * runs with authorizeLocal and the peer is on loopback). The socket used to keep that user for its life, so every
- * record-lock RPC the peer sent over it was refused 403 and lock callers saw LOCK_UNAVAILABLE until it closed.
- *
- * The peer here is a raw replication socket bound to the peer's address, which makes the order deterministic: it
- * connects first, then the node writes the peer's row through the receiver side of a join (add_node_back).
+ * A replication socket opened before the node holds the peer's hdb_nodes row is admitted as authentication's fallback
+ * (the local principal: the harness runs with authorizeLocal). A raw socket bound to the peer's address makes the order
+ * deterministic: it connects first, then add_node_back writes the peer's row.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
@@ -69,7 +64,6 @@ function requestOperation(socket, operation) {
 	});
 }
 
-/** The identity gate's refusal, as opposed to the next check a caller that passed it meets. */
 function refusedAsNonNode(answer) {
 	return answer.statusCode === 403 && /cluster nodes only/.test(answer.error);
 }
