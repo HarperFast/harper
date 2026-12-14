@@ -82,8 +82,8 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
 		const cond = leafToCondition(e, attributes);
-		// `ne` and a null value match an array by its elements, so on a column that can hold one they are not the SQL
-		// predicate: `[]` has no element that differs from null or from `'x'`. The row filter reads the whole value.
+		// `ne` matches an array by its elements, so on a column that can hold one it is not the SQL predicate: `[]`
+		// has no element that differs from null or from `'x'`. The row filter reads the whole value.
 		if (cond && attributes !== undefined && matchesByElement(cond, attributes)) {
 			residuals.push(everyLeafIndexed(cond, attributes) ? asPushedInequality(e, attributes) : e);
 			continue;
@@ -172,8 +172,7 @@ function splitUnpushableNullGuards(
 
 function matchesByElement(cond: ConditionNode, attributes: IndexedAttribute[]): boolean {
 	if ('conditions' in cond) return cond.conditions.some((c) => matchesByElement(c, attributes));
-	if (cond.comparator !== 'ne' && cond.value !== null) return false;
-	return attributes.find((x) => x.name === cond.attribute)?.nonScalar === true;
+	return cond.comparator === 'ne' && attributes.find((x) => x.name === cond.attribute)?.nonScalar === true;
 }
 
 function everyLeafIndexed(cond: ConditionNode, attributes: IndexedAttribute[]): boolean {
