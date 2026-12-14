@@ -1580,6 +1580,7 @@ function afterCompleteResponse(raw) {
 	let dispatched;
 	let stream;
 	let source;
+	let consumerAttached;
 	beforeEach(async function () {
 		port = await getFreeTcpPort();
 		release = undefined;
@@ -1612,8 +1613,19 @@ function afterCompleteResponse(raw) {
 					request.body.on('data', () => {
 						throw new Error('consumer failed');
 					});
+					consumerAttached = true;
 					// waits on an 'end' that never comes
 					return new Promise((resolve) => request.body.on('end', () => resolve({ status: 200, body: 'ok' })));
+				}
+				if (request.pathname === '/consumer-throws-streaming') {
+					request.body.on('data', () => {
+						throw new Error('consumer failed');
+					});
+					consumerAttached = true;
+					// a response that ends only once the upload has
+					stream = new PassThrough();
+					request.body.on('end', () => stream.end('done'));
+					return { status: 200, body: stream };
 				}
 				if (request.pathname === '/pause-throws') {
 					stream = new PassThrough();
@@ -1747,10 +1759,25 @@ function afterCompleteResponse(raw) {
 	});
 
 	it('fails the request body when its consumer throws, and answers the pending request', async function () {
+		consumerAttached = false;
 		const client = await connection();
-		client.socket.write('POST /consumer-throws HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello');
+		client.socket.write('POST /consumer-throws HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n');
+		// the body arrives after the consumer attached, so it is delivered inside push()
+		await waitFor(() => consumerAttached, 5000);
+		client.socket.write('hello');
 		await waitFor(() => /\r\n\r\n/.test(client.text), 5000);
 		assert.match(client.text, /^HTTP\/1\.1 500 /);
+	});
+
+	it('closes a streamed response when the body consumer throws', async function () {
+		consumerAttached = false;
+		const client = await connection();
+		client.socket.write('POST /consumer-throws-streaming HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n');
+		// the response is under way once its status line is out
+		await waitFor(() => consumerAttached && client.text.startsWith('HTTP/1.1 200'), 5000);
+		client.socket.write('hello');
+		await waitFor(() => client.closed, 5000);
+		assert.ok(!client.text.endsWith('done\r\n0\r\n\r\n'), client.text);
 	});
 
 	it('fails a streamed response whose source throws from pause()', async function () {

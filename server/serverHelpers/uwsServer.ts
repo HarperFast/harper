@@ -434,7 +434,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					// that throws on a later, buffered delivery escapes, as from Node's IncomingMessage.
 					clearTimeout(stallTimer);
 					discardBody(error as Error);
-					onError(error);
+					// a response already under way may be waiting on this body, so its connection closes
+					if (responseCompleted) closeIfLive(res);
+					else onError(error);
 					return;
 				}
 				// reading again, so the client leaving is seen; uWS times no read once the body has ended
