@@ -8415,6 +8415,22 @@ export function makeTable(options): TableResourceClass {
 								write.skipped = true;
 								return;
 							}
+							if (
+								precedesExisting < 0 &&
+								(auditWalkCapped || auditHistoryMissing) &&
+								existingRecord != null &&
+								// A head this transaction staged has no committed entry to walk; it hides nothing from a
+								// write that follows the committed head.
+								!(priorChange && followsCommittedHead(id, txnTime, options?.nodeId))
+							) {
+								// The head already includes the newer writes the walk could not collect, so an older plain
+								// value must not replace one it holds. The audit entry keeps the whole write, and its blobs.
+								incrementalUpdateToApply = remainingAgainstRecord(
+									incrementalUpdateToApply ?? recordUpdate,
+									existingRecord
+								);
+								if (!incrementalUpdateToApply) return writeCommit(false);
+							}
 						} else if (belowAuditFloor) {
 							// The walk cannot reach this write, so it may contribute only what is order-independent: its
 							// commutative ops. Whether a plain field survives depends on what newer writes did to that key,
@@ -16090,6 +16106,11 @@ export function makeTable(options): TableResourceClass {
 
 	function committedEntry(id: Id): Entry | undefined {
 		return primaryStore.getEntry(id, COMMITTED_READ);
+	}
+
+	function followsCommittedHead(id: Id, version: number, nodeId: number | undefined): boolean {
+		const committed = committedEntry(id);
+		return !committed || precedesExistingVersion(version, committed, nodeId) > 0;
 	}
 
 	function needsOwnerBody(id: Id, entry: Partial<Entry> | undefined): boolean {

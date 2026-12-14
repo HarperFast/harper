@@ -356,7 +356,8 @@ describe('Resolved audit references fold once', function () {
 				}
 				assert.deepStrictEqual(
 					{ ...(await T.get('victim')) },
-					{ id: 'victim', label: 'newest', middle: true, second: true, unknown: 'new', retained: true }
+					// the head has no audit entry, so the older `label` patch could not replace the value it holds
+					{ id: 'victim', label: 'seed', middle: true, second: true, unknown: 'new', retained: true }
 				);
 				await T.put('reset', { count: 0, omitted: true });
 				const resetSeed = T.primaryStore.getEntry('reset').version;
