@@ -2548,11 +2548,7 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 										? recordValue.length === 0 || recordValue.some(differsWhole)
 										: differsWhole(recordValue);
 				} else {
-					// kept on the condition: a join builds this filter for each row it probes with
-					const holdsObjects =
-						value === null &&
-						(searchCondition.holdsObjects ??= Boolean(Table) && !holdsIndexedValues(Table, attribute));
-					const differs = holdsObjects ? differsWhole : compares;
+					const differs = value === null && Table && !holdsIndexedValues(Table, attribute) ? differsWhole : compares;
 					valueDiffers = (recordValue) =>
 						Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
 				}

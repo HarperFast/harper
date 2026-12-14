@@ -6,6 +6,8 @@ const { conditionDrivesIndex, scansInAttributeOrder } = require('#src/resources/
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
+const configUtils = require('#src/config/configUtils');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const SHAPES = {
 	null: null,
@@ -303,6 +305,50 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val != 'a'`, engine), ['two']);
 			});
 		}
+	});
+
+	describe('with sql.allowFullScan on', () => {
+		let allowFullScan;
+		before(() => {
+			allowFullScan = configUtils.getConfigValue(CONFIG_PARAMS.SQL_ALLOWFULLSCAN);
+			configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, true);
+		});
+		after(() => configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, allowFullScan));
+
+		it('runs a lone IS NOT NULL, also under an ORDER BY on an indexed column', async () => {
+			const Table = tables.any;
+			await seed(Table, SHAPES);
+			assert.deepStrictEqual(await selected(Table, 'val IS NOT NULL', 'new'), NOT_NULL);
+			const ordered = await sql(`SELECT id FROM test.${Table.tableName} WHERE val IS NOT NULL ORDER BY grp, id`, 'new');
+			assert.deepStrictEqual(
+				ordered.map((row) => row.id),
+				NOT_NULL
+			);
+			assert.deepStrictEqual(
+				sorted(
+					(await sql(`SELECT id FROM test.${Table.tableName} WHERE val IS NOT NULL ORDER BY grp`, 'new')).map(
+						(row) => row.id
+					)
+				),
+				NOT_NULL
+			);
+			assert.deepStrictEqual(
+				sorted(
+					(await sql(`SELECT id FROM test.${Table.tableName} WHERE val IS NOT NULL ORDER BY val`, 'new')).map(
+						(row) => row.id
+					)
+				),
+				NOT_NULL
+			);
+			const scalar = tables.scalar;
+			await seed(scalar, { null: null, absent: undefined, text: 'x', otherText: 'y' });
+			assert.deepStrictEqual(
+				(await sql(`SELECT id FROM test.${scalar.tableName} WHERE val IS NOT NULL ORDER BY val`, 'new')).map(
+					(row) => row.id
+				),
+				['text', 'otherText']
+			);
+		});
 	});
 
 	describe('a Bytes column', () => {

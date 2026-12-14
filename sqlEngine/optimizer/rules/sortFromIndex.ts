@@ -12,6 +12,7 @@
  */
 
 import type { LogicalPlan } from '../../logical/op.ts';
+import { whereToConditions, conditionUsesIndex } from '../whereToConditions.ts';
 
 export function sortFromIndex(plan: LogicalPlan): LogicalPlan | null {
 	return rewrite(plan);
@@ -26,8 +27,15 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const key = plan.keys[0];
 				if (key.expr.kind !== 'column') return { ...plan, input: child };
 				const attribute = key.expr.name;
-				const indexed = child.boundTable?.attributes.some((a) => a.name === attribute && a.indexed);
-				if (!indexed) return { ...plan, input: child };
+				const attributes = child.boundTable?.attributes;
+				const column = attributes?.find((a) => a.name === attribute);
+				if (!column?.indexed) return { ...plan, input: child };
+				// Table.search refuses a sort on a secondary index that no condition drives: it would have to scan
+				if (
+					!column.isPrimaryKey &&
+					!whereToConditions(child.pushedFilter, attributes).conditions.some((c) => conditionUsesIndex(c, attributes))
+				)
+					return { ...plan, input: child };
 				return { ...child, pushedSort: [key] };
 			}
 			return { ...plan, input: child };
