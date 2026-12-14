@@ -282,7 +282,6 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
 export interface RecycleState {
 	lastRecycleAt: number | undefined;
-	// Workers that raised replication.recycle-refused, so it is raised once and resolved when they recover or leave.
 	refusedReported: Set<object>;
 }
 const recycleState: RecycleState = { lastRecycleAt: undefined, refusedReported: new Set() };

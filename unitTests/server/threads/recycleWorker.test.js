@@ -250,6 +250,24 @@ describe('startUnexpectedReplacementFor (the real replacement start)', () => {
 		assert.deepStrictEqual(charged, [1, 2]);
 	});
 
+	it('waits for a half-started worker to exit before the next attempt', async () => {
+		const partial = new EventEmitter();
+		partial.threadId = 77;
+		let attempts = 0;
+		const { worker } = realWorker({
+			start: () => {
+				if (++attempts === 1) throw Object.assign(new Error('onStarted failed'), { partialWorker: partial });
+			},
+		});
+		startReplacementWithRetry(worker, () => assert.fail('not exhausted'));
+		await delay(150);
+		assert.strictEqual(attempts, 1, 'no second start while the first constructed worker is alive');
+		partial.emit('exit');
+		const deadline = Date.now() + 5_000;
+		while (attempts < 2 && Date.now() < deadline) await delay(10);
+		assert.strictEqual(attempts, 2);
+	});
+
 	it('reports exhaustion when a held start throws with the budget spent', () => {
 		let held;
 		let exhausted = 0;

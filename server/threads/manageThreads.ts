@@ -544,8 +544,6 @@ function startUnexpectedReplacementFor(
 	if (!defer(options, deferred)) restart();
 }
 
-// Shared by an immediate start and one held behind a release, so both are charged and bounded the same way.
-// A start that threw left no live worker behind: startWorker retires one it constructed before rethrowing.
 function retryFailedReplacement(worker: any, error: unknown, attempt: number): void {
 	const onExhausted = worker.replacementExhausted ?? (() => {});
 	// threadId reads -1 once the worker has exited.
@@ -557,7 +555,21 @@ function retryFailedReplacement(worker: any, error: unknown, attempt: number): v
 	}
 	const delay = Math.min(threadTerminationTimeout * 2 ** attempt, MAX_REPLACEMENT_RETRY_MS);
 	harperLogger.error(`Could not start a replacement for worker thread ${threadId}; retrying in ${delay}ms`, error);
-	setTimeout(() => startReplacementWithRetry(worker, onExhausted, attempt + 1), delay).unref();
+	const schedule = () => setTimeout(() => startReplacementWithRetry(worker, onExhausted, attempt + 1), delay).unref();
+	// A worker the failed start constructed must be gone before the next one, or two would hold the slot.
+	const partial = (error as any)?.partialWorker;
+	if (!partial || partial.threadId === -1) return void schedule();
+	const notExited = setTimeout(() => {
+		harperLogger
+			.status({ problem: 'threads.recycle-stuck' })
+			.error(
+				`A half-started replacement for worker thread ${threadId} has not exited; the slot is retried once it does`
+			);
+	}, threadTerminationTimeout).unref();
+	partial.once('exit', () => {
+		clearTimeout(notExited);
+		schedule();
+	});
 }
 
 // Recycled workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
@@ -1742,9 +1754,18 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 	});
 	try {
 		worker.startedAt = Date.now();
+		// Before anything below can throw, so the catch can retire this worker safely.
+		const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
+		worker.usesUwsBackend =
+			!isJobWorker && usesUwsBackend(options.env && typeof options.env === 'object' ? options.env : process.env);
+		worker.on('error', (error) => {
+			// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
+			// way)
+			harperLogger.status({ problem: 'threads.worker-error', expires: 120 });
+			harperLogger.error(`Worker index ${options.workerIndex} error:`, error);
+		});
 		// now that we have the new thread ids, we can finishing connecting the channel and notify the existing
 		// worker of the new port with thread id.
-		const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
 		for (let { port1, existingPort } of channelsToConnect) {
 			existingPort.postMessage(
 				{
@@ -1757,8 +1778,6 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 			);
 		}
 		addPort(worker, true, isJobWorker);
-		worker.usesUwsBackend =
-			!isJobWorker && usesUwsBackend(options.env && typeof options.env === 'object' ? options.env : process.env);
 		worker.unexpectedRestarts = options.unexpectedRestarts || 0;
 		worker.startCopy = (copyOptions) => {
 			// in a shutdown sequence we use overlapping restarts, starting the new thread while waiting for the old thread
@@ -1774,12 +1793,6 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 				deferStartBehindCertification
 			);
 		worker.autoRestartRefused = () => options.autoRestart === false || options.shouldAutoRestart?.(worker) === false;
-		worker.on('error', (error) => {
-			// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
-			// way)
-			harperLogger.status({ problem: 'threads.worker-error', expires: 120 });
-			harperLogger.error(`Worker index ${options.workerIndex} error:`, error);
-		});
 		const exitedThreadId = worker.threadId;
 		worker.on('exit', (_code) => {
 			workers.splice(workers.indexOf(worker), 1);
@@ -1824,11 +1837,12 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		else if (options.name === hdbTerms.THREAD_TYPES.HTTP) admitOnReport(worker, startOptions);
 		return worker;
 	} catch (error) {
-		// Constructed but not fully wired: retire it before the error reaches a retry that would start another.
+		// Constructed but not fully wired: retire it, and let a retry wait for its exit before starting another.
 		worker.wasShutdown = true;
 		try {
 			Promise.resolve(forceWorkerExit(worker)).catch(() => {});
 		} catch {}
+		if (error && typeof error === 'object') (error as any).partialWorker = worker;
 		throw error;
 	}
 }
