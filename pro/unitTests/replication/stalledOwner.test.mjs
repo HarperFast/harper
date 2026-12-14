@@ -205,7 +205,7 @@ describe('trustWorkerSilence', () => {
 	});
 });
 
-// harper#5328 items 5 and 6: report ages are wall-clock and measured at main-thread receipt, so a forward clock
+// Report ages are wall-clock and measured at main-thread receipt, so a forward clock
 // step or a main-thread stall of 30s or more makes every healthy worker read silent at once. Both also open a gap
 // past two reconcile intervals between ticks, which is what the consumer refuses to confirm on.
 describe('silence tracking across a clock step and a main-thread stall', () => {
@@ -476,13 +476,17 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		assertFenced(reports[0]);
 	});
 
-	// The close reports asynchronously, so let it land while the handlers are still captured: skipped for a
-	// socket that has already closed, and a socket still open after 2s is terminated, so this cannot hang.
-	async function unsubscribeAndSettle(connection, request) {
+	// The close reports asynchronously, so let it land while the handlers are still captured. 'close' alone
+	// settles it: ws emits it after any 'error'.
+	async function unsubscribeAndSettle(connection) {
 		const socket = connection.socket;
-		const closed = socket && socket.readyState !== socket.CLOSED ? once(socket, 'close').catch(() => {}) : undefined;
+		const closed =
+			socket && socket.readyState !== socket.CLOSED
+				? new Promise((resolve) => socket.once('close', resolve))
+				: undefined;
 		try {
-			await unsubscribeFromNode(request);
+			await unsubscribeFromNode(requests.at(-1));
+			requests.pop();
 		} finally {
 			if (closed) {
 				let timer;
@@ -514,7 +518,7 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 				}
 				assertFenced(reports.find(({ handler }) => handler === 'connectedToNode'));
 			} finally {
-				await unsubscribeAndSettle(connection, requests.pop());
+				await unsubscribeAndSettle(connection);
 			}
 		} finally {
 			for (const client of server.clients) client.terminate();

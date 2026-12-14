@@ -40,6 +40,8 @@ const DB = 'data';
 const TABLE = 'StallTest';
 const CONNECT_TIMEOUT_MS = 60_000;
 const POLL_MS = 500;
+// A single cluster_status probe's bound, matching the StallWorker request's.
+const PROBE_FLOOR_MS = 3_000;
 // The injector self-resumes a stalled worker after this long (keep in sync with workerStallInjector.mjs). The
 // test does not resume it over HTTP: while a worker is blocked, a reusePort listener cannot reliably route a
 // request onto a responsive sibling (deterministic per-client routing on macOS), so an HTTP resume can hang.
@@ -223,10 +225,11 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		// drains (DESIGN item 10).
 		const fenceDeadline = Date.now() + 5_000;
 		do {
-			// Bounded by the window, with one poll interval of slack for a probe started just before it closes.
-			const signal = AbortSignal.timeout(Math.max(POLL_MS, fenceDeadline - Date.now()));
+			// Bounded by the window, with a request-scale floor for a probe started just before it closes.
+			const signal = AbortSignal.timeout(Math.max(PROBE_FLOOR_MS, fenceDeadline - Date.now()));
 			const settled = await dataSocket(subscriber, signal).catch((error) => {
-				throw new Error(`cluster_status did not answer within the fence window: ${error.message}`);
+				if (!signal.aborted) throw error;
+				throw new Error('cluster_status did not answer within the fence window', { cause: error });
 			});
 			notEqual(settled?.threadId, resumedThreadId, 'the resumed owner must not take the subscription back');
 			await new Promise((resolve) => setTimeout(resolve, POLL_MS));
