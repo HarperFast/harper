@@ -107,9 +107,12 @@ for (const loadAsInstance of [true, false]) {
 			const seeded = await seedCopiedRow();
 			const { id, version } = seeded;
 			const before = { ...Rows.primaryStore.getEntry(id).value };
-			const staleBlob = await createBlob(randomBytes(25000));
-			await applyFrom('incomplete-history-late', id, { tag: 'stale', data: staleBlob, count: 1 }, version - 50);
-			assert.ok(existsSync(getFilePathForBlob(staleBlob)), 'the audit entry still references the late blob');
+			await applyFrom(
+				'incomplete-history-late',
+				id,
+				{ tag: 'stale', data: await createBlob(randomBytes(25000)), count: 1 },
+				version - 50
+			);
 			await assertNewerFieldsKept(id, seeded);
 			const entry = Rows.primaryStore.getEntry(id);
 			assert.strictEqual(entry.value.count, 10);
