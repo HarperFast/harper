@@ -96,7 +96,6 @@ import {
 	commitHooksRunning,
 	registerStoreTable,
 	requestAbortedError,
-	transactionOpenTooLongError,
 } from './DatabaseTransaction.ts';
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
@@ -667,81 +666,16 @@ export function ignoreAlreadyDropped(error: any): void {
 }
 
 /**
- * A source write hook that first runs a @rowAccess-scoped principal's write check on the record it is about to change.
- * Source hooks run before the commit, so the commit-time check alone would refuse a write the source already took.
+ * A @rowAccess-scoped principal does not write to a table with a source: the source holds the rows, and what it applies
+ * itself (a `context.source` write) is not checked here. Checked per write, as a source can be attached after declaration.
  */
-function checkBeforeSource<Result>(
-	hook: (() => Result) | undefined,
-	rowWriteCheck: (existing: any, next: any) => void,
-	pendingWrite: () => any,
-	images: (existing: any, fromSource?: boolean) => [existing: any, next: any],
-	source: any,
-	id: Id,
-	context: any
-): (() => Result | Promise<Result>) | undefined {
-	if (!hook) {
-		// with no source write the commit checks the row, but a stub's or an uncached row's owner is the source's
-		if (context?.source || !source?.get || (source.get.reliesOnPrototype && !source.prototype?.get)) return undefined;
-		hook = noSourceWrite as () => Result;
-	}
-	// the commit refuses a request cancelled, or a transaction timed out, during the read, so the source must not
-	// take its write either
-	const afterRead = (transaction: any) => {
-		context?.signal?.throwIfAborted?.();
-		if (transaction?.timedOut || transaction?.postSubmitPoisoned) throw transactionOpenTooLongError();
-		if (transaction?.disconnected) throw requestAbortedError();
-		return hook();
-	};
-	return () => {
-		const write = pendingWrite();
-		const existing = currentRow(write.entry);
-		if (existing != null) {
-			rowWriteCheck(...images(existing));
-			return hook();
-		}
-		// the cache need not hold the row the source has, and a write must not reach a row it could not read
-		if (!source?.get || (source.get.reliesOnPrototype && !source.prototype?.get))
-			throw new AccessViolation(context?.user);
-		// set before the commit runs, which this read's result then gates
-		write.readsSourceRow = true;
-		const transaction = currentCommitHook()?.root;
-		return new Promise((resolve) =>
-			resolve(source.get(id, { requestContext: context, source, noCacheStore: true }))
-		).then(
-			(upstream) => {
-				rowWriteCheck(...images(upstream != null && typeof upstream === 'object' ? upstream : null, true));
-				return afterRead(transaction);
-			},
-			(error) => {
-				if (error?.statusCode !== 404 && error?.statusCode !== 410) throw error;
-				rowWriteCheck(...images(null, true));
-				return afterRead(transaction);
-			}
-		);
-	};
-}
-
-/**
- * Whether the before hook checked a scoped write against the source's row, which then stands for the commit's: a stub
- * or expired row's owner may be one the source no longer has, and a patch merges onto its old values.
- */
-function sourceRowChecked(write: any, entry: any): boolean {
-	return write.readsSourceRow === true && currentRow(entry) === undefined;
-}
-
-function noSourceWrite(): undefined {
-	return undefined;
+function refuseScopedSourceWrite(tableClass: any, context: any): void {
+	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
 }
 
 /** A message to a key with no record is checked as that key's row: its own primary key is the topic's. */
 function publishedRow(message: any, id: Id, primaryKey: string): any {
 	return message != null && typeof message === 'object' ? { ...message, [primaryKey]: id } : { [primaryKey]: id };
-}
-
-/** A cached row's value; undefined for an expired row, or a stub an invalidation or eviction left. */
-function currentRow(entry: any): any {
-	if (!entry || entry.metadataFlags & (INVALIDATED | EVICTED)) return undefined;
-	return entry.expiresAt != null && entry.expiresAt < Date.now() ? undefined : entry.value;
 }
 
 /** An out-of-scope read, reported as a missing row: with no version or refresh time, which would date a row that exists. */
@@ -7514,6 +7448,7 @@ export function makeTable(options): TableResourceClass {
 			assertDerivedIndexAdmission(options, transaction);
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
 			const rowWriteCheck = writtenHere && TableResource.rowAccess ? TableResource._rowWriteCheck(context) : undefined;
+			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
 			const localShardingWrite = residencyPolicy && !replaying && !isReplicationApply(transaction);
 			const writerReplicaEligible = Boolean(
 				residencyPolicy && writtenHere && replicaExpirationMs && hasSecondaryIndices()
@@ -7589,8 +7524,6 @@ export function makeTable(options): TableResourceClass {
 			const loadedEntry = this.#entry;
 			const entry = entryBeforeWrite(this.#entry, id, transaction, reloadsCommitBase);
 			const baseReadTxn = this.#commitBaseTxn(id);
-			// the image a scoped principal's write check approved, which a put-only source then takes in place of a patch
-			let approvedImage: any;
 			const writeToSource = () => {
 				if (!(this.constructor as any).source || (context as any)?.source) return;
 				if (fullUpdate) {
@@ -7609,11 +7542,7 @@ export function makeTable(options): TableResourceClass {
 					} else if ((this.constructor as any).source.put) {
 						// if this is incremental, but only have put, we can use that by generating the full record (at least the expected one)
 						return () =>
-							(this.constructor as any).source.put(
-								id,
-								approvedImage ?? updateAndFreeze(this, recordUpdate, !tracksInstance),
-								context
-							);
+							(this.constructor as any).source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
 					}
 				}
 			};
@@ -7725,28 +7654,7 @@ export function makeTable(options): TableResourceClass {
 						return false;
 					}
 				},
-				before: !rowWriteCheck
-					? writeToSource()
-					: checkBeforeSource(
-							writeToSource(),
-							rowWriteCheck,
-							() => write,
-							(existing, fromSource) => {
-								// merged onto the row it applies to: in false mode, or when the source's row stands for a stub
-								// this instance was loaded from, that row, not this instance
-								const next = fullUpdate
-									? recordUpdate
-									: fromSource || (this.constructor as any).loadAsInstance === false
-										? updateAndFreeze(existing, recordUpdate)
-										: updateAndFreeze(this, recordUpdate, !tracksInstance);
-								// a patch that creates the row has no key until the commit fills it in
-								approvedImage = next && primaryKey && next[primaryKey] == null ? { ...next, [primaryKey]: id } : next;
-								return [existing, approvedImage];
-							},
-							(this.constructor as any).source,
-							id,
-							context
-						),
+				before: writeToSource(),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -8812,7 +8720,7 @@ export function makeTable(options): TableResourceClass {
 					if (!fullUpdate && existingRecord == null && recordToStore)
 						recordToStore = completeCreatedRecord(recordToStore, id, options?.version ?? txnTime);
 					// on the record this commit is based on, so a concurrent write cannot move a row past the rule
-					if (priorStagedOp || !sourceRowChecked(write, existingEntry)) rowWriteCheck?.(existingRecord, recordToStore);
+					rowWriteCheck?.(existingRecord, recordToStore);
 					this.#record = recordToStore;
 					if (recordToStore && recordToStore.getRecord)
 						throw new Error('Can not assign a record to a record, check for circular references');
@@ -9345,10 +9253,7 @@ export function makeTable(options): TableResourceClass {
 				TableResource.rowAccess && !options?.isNotification && !transaction.sourceApply && !transaction.isReplay
 					? TableResource._rowWriteCheck(context)
 					: undefined;
-			const sourceDelete =
-				(this.constructor as any).source?.delete && !(context as any)?.source
-					? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
-					: undefined;
+			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
 
 			const write: any = {
 				key: id,
@@ -9363,17 +9268,10 @@ export function makeTable(options): TableResourceClass {
 				nodeName: (context as any)?.nodeName,
 				recordVersion: options?.version,
 				lockHandle: undefined,
-				before: !rowWriteCheck
-					? sourceDelete
-					: checkBeforeSource(
-							sourceDelete,
-							rowWriteCheck,
-							() => write,
-							(existing) => [existing, null],
-							(this.constructor as any).source,
-							id,
-							context
-						),
+				before:
+					(this.constructor as any).source?.delete && !(context as any)?.source
+						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
+						: undefined,
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
 					write.superseded = false; // reset per round, as in the update path
@@ -9423,7 +9321,7 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
-					if (priorStaged || !sourceRowChecked(write, existingEntry)) rowWriteCheck?.(existingRecord, null);
+					rowWriteCheck?.(existingRecord, null);
 					let residencySlot: number | undefined;
 					if (residencyPolicy) {
 						residencySlot = residencyPolicy.byAttribute
@@ -12301,10 +12199,7 @@ export function makeTable(options): TableResourceClass {
 					? TableResource._rowWriteCheck(context)
 					: undefined;
 			if (rowWriteCheck && !keyed) throw new AccessViolation((context as any)?.user);
-			const sourcePublish =
-				(this.constructor as any).source?.publish && !(context as any)?.source
-					? (this.constructor as any).source.publish.bind((this.constructor as any).source, id, message, context)
-					: undefined;
+			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
 			const write: any = {
 				key: id,
 				store: primaryStore,
@@ -12325,17 +12220,10 @@ export function makeTable(options): TableResourceClass {
 						if (!transaction.isReplay) this.validate(message);
 					}
 				},
-				before: !rowWriteCheck
-					? sourcePublish
-					: checkBeforeSource(
-							sourcePublish,
-							rowWriteCheck,
-							() => write,
-							(existing) => [existing, existing == null ? publishedRow(message, id, primaryKey) : null],
-							(this.constructor as any).source,
-							id,
-							context
-						),
+				before:
+					(this.constructor as any).source?.publish && !(context as any)?.source
+						? (this.constructor as any).source.publish.bind((this.constructor as any).source, id, message, context)
+						: undefined,
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.skipped = false;
 					write.stagedEntry = undefined;
@@ -12360,7 +12248,7 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
-					if (rowWriteCheck && !sourceRowChecked(write, existingEntry)) {
+					if (rowWriteCheck) {
 						const existing = existingEntry?.value;
 						rowWriteCheck(existing, existing == null ? publishedRow(message, id, primaryKey) : null);
 					}

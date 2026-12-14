@@ -9,8 +9,6 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { compileRowAccess, bindRowAccess, rowAccessPrincipalKey } = require('#src/resources/rowAccess');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { contextStorage } = require('#src/resources/transaction');
-const { Resource } = require('#src/resources/Resource');
-const { currentCommitHook } = require('#src/resources/DatabaseTransaction');
 
 const ATTRIBUTES = [
 	{ name: 'id', isPrimaryKey: true },
@@ -225,7 +223,7 @@ describe('@rowAccess (#5166)', () => {
 	});
 
 	describe('on a table', function () {
-		let Notes, Owners, Sourced, Shelves, Profiles, Upstream, WriteOnly, Missing;
+		let Notes, Owners, Sourced, Shelves;
 		const alice = principal('alice', { tenant: 't1' });
 		const bob = principal('bob', { tenant: 't2' });
 		const admin = { username: 'admin', role: { permission: { super_user: true } } };
@@ -259,26 +257,6 @@ describe('@rowAccess (#5166)', () => {
 					notes: [RowAccessNote] @relationship(to: ownerId)
 					shelf: RowAccessShelf @relationship(from: shelfId)
 				}
-				type RowAccessUpstream @table(database: "row_access_test") @rowAccess(
-					read: "ownerId==$user.id",
-					write: "ownerId==$user.id"
-				) {
-					id: ID @primaryKey
-					ownerId: String @indexed
-					notes: String
-				}
-				type RowAccessWriteOnly @table(database: "row_access_test") @rowAccess(write: "ownerId==$user.id") {
-					id: ID @primaryKey
-					ownerId: String @indexed
-				}
-				type RowAccessMissing @table(database: "row_access_test") @rowAccess(write: "ownerId==$user.id") {
-					id: ID @primaryKey
-					ownerId: String @indexed
-				}
-				type RowAccessProfile @table(database: "row_access_test") @rowAccess(read: "id==$user.id", write: "id==$user.id") {
-					id: ID @primaryKey
-					notes: String
-				}
 				type RowAccessShelf @table(database: "row_access_test") {
 					id: ID @primaryKey
 					featuredId: ID
@@ -286,10 +264,6 @@ describe('@rowAccess (#5166)', () => {
 					notes: [RowAccessNote] @relationship(to: ownerId) @enumerable
 				}
 				type RowAccessCached @table(database: "row_access_test") @rowAccess(read: "ownerId==$user.id") {
-					id: ID @primaryKey
-					ownerId: String @indexed
-				}
-				type RowAccessLocal @table(database: "row_access_test") @rowAccess(write: "ownerId==$user.id") {
 					id: ID @primaryKey
 					ownerId: String @indexed
 				}
@@ -301,10 +275,6 @@ describe('@rowAccess (#5166)', () => {
 				}
 			`);
 			Shelves = databases.row_access_test.RowAccessShelf;
-			Profiles = databases.row_access_test.RowAccessProfile;
-			Upstream = databases.row_access_test.RowAccessUpstream;
-			WriteOnly = databases.row_access_test.RowAccessWriteOnly;
-			Missing = databases.row_access_test.RowAccessMissing;
 			await Shelves.put('alice', { featuredId: 'a1' });
 			Owners = databases.row_access_test.RowAccessOwner;
 			Sourced = databases.row_access_test.RowAccessSourced;
@@ -621,8 +591,9 @@ describe('@rowAccess (#5166)', () => {
 			);
 		});
 
-		it('refuses an out-of-scope write before the source sees it', async () => {
+		it('refuses every scoped write to a table with a source, before the source sees it', async () => {
 			const calls = [];
+			// attached after the table was declared, as sourcedFrom may be
 			Sourced.sourcedFrom({
 				get: () => undefined,
 				put: (id) => calls.push(['put', id]),
@@ -630,14 +601,15 @@ describe('@rowAccess (#5166)', () => {
 				delete: (id) => calls.push(['delete', id]),
 				publish: (id) => calls.push(['publish', id]),
 			});
-			await Sourced.put('s1', { ownerId: 'alice', notes: 'alice' });
+			await Sourced.put('s1', { ownerId: 'bob', notes: 'bob' });
 			calls.length = 0;
+			// in scope or not, the source holds the rows, so a scoped principal writes none of them
 			for (const write of [
-				() => Sourced.put('s2', { ownerId: 'alice' }, { user: bob }),
-				() => Sourced.put('s1', { ownerId: 'bob' }, { user: bob }),
+				() => Sourced.put('s2', { ownerId: 'bob' }, { user: bob }),
+				() => Sourced.put('s1', { ownerId: 'bob', notes: 'edited' }, { user: bob }),
 				() => Sourced.patch('s1', { notes: 'bob was here' }, { user: bob }),
 				() => Sourced.delete('s1', { user: bob }),
-				() => Sourced.publish('s1', { hello: 'alice' }, { user: bob }),
+				() => Sourced.publish('s1', { hello: 'bob' }, { user: bob }),
 			]) {
 				await assert.rejects(
 					async () => write(),
@@ -645,120 +617,20 @@ describe('@rowAccess (#5166)', () => {
 				);
 			}
 			assert.deepStrictEqual(calls, []);
-			await Sourced.put('s3', { ownerId: 'bob' }, { user: bob });
-			assert.deepStrictEqual(calls, [['put', 's3']]);
-		});
-
-		it('checks a source write against the row the source holds when the cache does not', async () => {
-			const calls = [];
-			const sent = {};
-			const upstream = { s9: { id: 's9', ownerId: 'alice', notes: 'alice upstream' } };
-			Upstream.sourcedFrom({
-				get: (id, context) => {
-					if ((id === 's13' || id === 's20') && context) context.expiresAt = Date.now() + 20;
-					return upstream[id];
-				},
-				put: (id, record) => {
-					calls.push(['put', id]);
-					sent[id] = record;
-				},
-				delete: (id) => calls.push(['delete', id]),
-				publish: (id) => calls.push(['publish', id]),
-			});
-			for (const write of [
-				() => Upstream.put('s9', { ownerId: 'bob' }, { user: bob }),
-				() => Upstream.delete('s9', { user: bob }),
-				() => Upstream.publish('s9', { ownerId: 'bob' }, { user: bob }),
-			]) {
-				await assert.rejects(
-					async () => write(),
-					(error) => error.statusCode === 403,
-					write.toString()
-				);
-			}
-			assert.deepStrictEqual(calls, []);
-			await Upstream.put('s10', { ownerId: 'bob' }, { user: bob });
-			assert.deepStrictEqual(calls, [['put', 's10']]);
-			// in false mode a patch is checked as the stored row with the patch applied, as the commit stores it
-			await Upstream.put('s11', { ownerId: 'bob', notes: 'bob' }, { user: bob });
-			const loadAsInstance = Upstream.loadAsInstance;
-			Upstream.loadAsInstance = false;
-			try {
-				await Upstream.patch('s11', { notes: 'edited' }, { user: bob });
-			} finally {
-				Upstream.loadAsInstance = loadAsInstance;
-			}
-			assert.deepStrictEqual(calls.at(-1), ['put', 's11']);
-			// a source with no patch of its own takes the image the check approved
-			assert.deepStrictEqual({ ...sent.s11 }, { id: 's11', ownerId: 'bob', notes: 'edited' });
-			assert.strictEqual((await Upstream.get('s11'))?.notes, 'edited');
-			// an invalidated stub keeps the indexed owner it had, which the source may have changed since
-			upstream.s12 = { id: 's12', ownerId: 'bob', notes: 'bob' };
-			await Upstream.get('s12');
-			upstream.s12 = { id: 's12', ownerId: 'alice', notes: 'now alice' };
-			await Upstream.invalidate('s12');
-			calls.length = 0;
-			await assert.rejects(
-				async () => Upstream.delete('s12', { user: bob }),
-				(error) => error.statusCode === 403
-			);
-			assert.deepStrictEqual(calls, []);
-			// so does an expired row
-			upstream.s13 = { id: 's13', ownerId: 'bob', notes: 'bob' };
-			await Upstream.get('s13');
-			await waitFor(() => Upstream.primaryStore.getEntry('s13')?.expiresAt < Date.now(), {
-				message: 'the cached row never expired',
-			});
-			upstream.s13 = { id: 's13', ownerId: 'alice', notes: 'now alice' };
-			await assert.rejects(
-				async () => Upstream.delete('s13', { user: bob }),
-				(error) => error.statusCode === 403
-			);
-			assert.deepStrictEqual(calls, []);
-			// and a stub whose source row is now the principal's takes the write the source took
-			for (const id of ['s14', 's15', 's16', 's17', 's18']) {
-				upstream[id] = { id, ownerId: 'alice', notes: 'alice' };
-				await Upstream.get(id);
-				await waitFor(() => Upstream.primaryStore.getEntry(id)?.value, { message: `${id} was never cached` });
-				upstream[id] = { id, ownerId: 'bob', notes: 'now bob' };
-				await Upstream.invalidate(id);
-			}
-			await Upstream.put('s14', { ownerId: 'bob', notes: 'bob edit' }, { user: bob });
-			await Upstream.delete('s15', { user: bob });
-			await Upstream.publish('s16', { ownerId: 'bob' }, { user: bob });
-			// a message or patch without the owner is checked as the source's row takes it
-			await Upstream.publish('s17', { notes: 'to bob' }, { user: bob });
-			await Upstream.patch('s18', { notes: 'patched' }, { user: bob });
-			upstream.s19 = { id: 's19', ownerId: 'bob', notes: 'never cached' };
-			await Upstream.publish('s19', { notes: 'to bob' }, { user: bob });
+			// an unscoped principal's writes still reach the source
+			await Sourced.put('s3', { ownerId: 'bob' }, { user: admin });
+			await Sourced.patch('s3', { notes: 'admin' }, { user: admin });
+			await Sourced.publish('s3', { hello: 'admin' }, { user: admin });
+			await Sourced.delete('s3', { user: admin });
 			assert.deepStrictEqual(calls, [
-				['put', 's14'],
-				['delete', 's15'],
-				['publish', 's16'],
-				['publish', 's17'],
-				['put', 's18'],
-				['publish', 's19'],
+				['put', 's3'],
+				['patch', 's3'],
+				['publish', 's3'],
+				['delete', 's3'],
 			]);
-			assert.deepStrictEqual({ ...sent.s18 }, { id: 's18', ownerId: 'bob', notes: 'patched' });
-			assert.strictEqual((await Upstream.get('s14'))?.notes, 'bob edit');
-			// a patch onto an expired row merges onto the row the source holds, never the expired one
-			upstream.s20 = { id: 's20', ownerId: 'alice', notes: 'alice' };
-			await Upstream.get('s20');
-			await waitFor(() => Upstream.primaryStore.getEntry('s20')?.expiresAt < Date.now(), {
-				message: 's20 never expired',
-			});
-			upstream.s20 = { id: 's20', ownerId: 'bob', notes: 'now bob' };
-			Upstream.loadAsInstance = false;
-			try {
-				await Upstream.patch('s20', { notes: 'patched' }, { user: bob });
-			} finally {
-				Upstream.loadAsInstance = loadAsInstance;
-			}
-			assert.deepStrictEqual({ ...sent.s20 }, { id: 's20', ownerId: 'bob', notes: 'patched' });
-			assert.strictEqual((await Upstream.get('s20'))?.ownerId, 'bob');
 		});
 
-		it('reports a cached row outside the scope as not cached to a cache-only read', async () => {
+		it('filters a scoped read of a caching table, and reports a cached row outside the scope as not cached', async () => {
 			const Cached = databases.row_access_test.RowAccessCached;
 			Cached.sourcedFrom({
 				get: (id) => ({ c1: { id: 'c1', ownerId: 'alice' }, c2: { id: 'c2', ownerId: 'bob' } })[id],
@@ -780,102 +652,12 @@ describe('@rowAccess (#5166)', () => {
 							`${id} (loadAsInstance ${mode})`
 						);
 					assert.strictEqual((await Cached.get('c2', { user: bob, onlyIfCached: true }))?.ownerId, 'bob');
+					assert.equal(await Cached.get('c1', { user: bob }), undefined, `loadAsInstance ${mode}`);
+					assert.strictEqual((await Cached.get('c2', { user: bob }))?.ownerId, 'bob');
 				}
 			} finally {
 				Cached.loadAsInstance = loadAsInstance;
 			}
-		});
-
-		it('checks a write the source does not take against the row the source holds', async () => {
-			const Local = databases.row_access_test.RowAccessLocal;
-			const upstream = { l1: { id: 'l1', ownerId: 'alice' }, l2: { id: 'l2', ownerId: 'bob' } };
-			Local.sourcedFrom({ get: (id) => upstream[id] });
-			// not cached: the cache has no owner to check
-			await assert.rejects(
-				async () => Local.put('l1', { ownerId: 'bob' }, { user: bob }),
-				(error) => error.statusCode === 403
-			);
-			// an invalidated row keeps the owner it had
-			await Local.get('l2');
-			await waitFor(() => Local.primaryStore.getEntry('l2')?.value, { message: 'l2 was never cached' });
-			upstream.l2 = { id: 'l2', ownerId: 'alice' };
-			await Local.invalidate('l2');
-			await assert.rejects(
-				async () => Local.patch('l2', { ownerId: 'bob' }, { user: bob }),
-				(error) => error.statusCode === 403
-			);
-			await Local.put('l3', { ownerId: 'bob' }, { user: bob });
-			assert.strictEqual((await Local.get('l3'))?.ownerId, 'bob');
-			// a stub whose source row is now the principal's is the principal's to replace
-			upstream.l4 = { id: 'l4', ownerId: 'alice' };
-			await Local.get('l4');
-			await waitFor(() => Local.primaryStore.getEntry('l4')?.value, { message: 'l4 was never cached' });
-			upstream.l4 = { id: 'l4', ownerId: 'bob' };
-			await Local.invalidate('l4');
-			await Local.put('l4', { ownerId: 'bob', notes: 'bob' }, { user: bob });
-			assert.strictEqual((await Local.get('l4'))?.notes, 'bob');
-		});
-
-		it('refuses a source write when neither the cache nor the source can supply the row', async () => {
-			const calls = [];
-			class WriteOnlySource extends Resource {
-				put() {
-					calls.push('put');
-				}
-			}
-			WriteOnly.sourcedFrom(WriteOnlySource);
-			await assert.rejects(
-				async () => WriteOnly.put('w1', { ownerId: 'bob' }, { user: bob }),
-				(error) => error.statusCode === 403
-			);
-			assert.deepStrictEqual(calls, []);
-		});
-
-		it('takes a source that reports a missing row as not found as having none', async () => {
-			const calls = [];
-			let releaseRead;
-			Missing.sourcedFrom({
-				get: (id) => {
-					if (id === 'm3') return new Promise((resolve) => (releaseRead = resolve));
-					// the open-transaction monitor gives up on the transaction while the source reads
-					if (id === 'm4') currentCommitHook().root.abortDueToTimeout();
-					throw Object.assign(new Error('not found'), { statusCode: 404 });
-				},
-				put: (id) => calls.push(id),
-			});
-			await Missing.put('m1', { ownerId: 'bob' }, { user: bob });
-			await assert.rejects(
-				async () => Missing.put('m2', { ownerId: 'alice' }, { user: bob }),
-				(error) => error.statusCode === 403
-			);
-			assert.deepStrictEqual(calls, ['m1']);
-			// a request cancelled while the source read its row writes nothing upstream, as it writes nothing here
-			const controller = new AbortController();
-			const writing = Missing.put('m3', { ownerId: 'bob' }, { user: bob, signal: controller.signal });
-			await waitFor(() => releaseRead, { message: 'the source read never started' });
-			controller.abort();
-			releaseRead(undefined);
-			await assert.rejects(writing);
-			assert.deepStrictEqual(calls, ['m1']);
-			// LMDB runs source hooks outside the commit-hook scope this case reaches the transaction through
-			if (process.env.HARPER_STORAGE_ENGINE !== 'lmdb') {
-				await assert.rejects(
-					async () => Missing.put('m4', { ownerId: 'bob' }, { user: bob }),
-					(error) => error.statusCode !== 404
-				);
-				assert.deepStrictEqual(calls, ['m1']);
-			}
-		});
-
-		it('checks a patch that creates a row by the key it will have', async () => {
-			const calls = [];
-			Profiles.sourcedFrom({ get: () => undefined, patch: (id) => calls.push(id) });
-			await Profiles.patch('bob', { notes: 'mine' }, { user: bob });
-			await assert.rejects(
-				async () => Profiles.patch('alice', { notes: 'not mine' }, { user: bob }),
-				(error) => error.statusCode === 403
-			);
-			assert.deepStrictEqual(calls, ['bob']);
 		});
 
 		it('hides the table size from a scoped principal', async () => {
