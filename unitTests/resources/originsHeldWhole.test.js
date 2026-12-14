@@ -2,7 +2,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
-const { originsHeldWhole } = require('#src/resources/subscriptionCheckpoint');
+const { heldOriginGeneration, originsHeldWhole } = require('#src/resources/subscriptionCheckpoint');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
 const isRocksDB = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
@@ -47,7 +47,25 @@ describe('The origins a node holds the whole history of', function () {
 		await dbis.put([COPY_BOUND, getIdOfRemoteNode('whole', T.auditStore)], {
 			[getIdOfRemoteNode('copied', T.auditStore)]: 900,
 		});
-		const names = ['whole', 'late', 'partial', 'some-tables', 'holed', 'revoked', 'copied', 'unknown'];
-		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis, names), ['whole']);
+		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { whole: 1_000 });
+	});
+
+	it('reports the generation recorded for an origin, and whether anything of it is held', async () => {
+		const T = table({
+			table: 'Generations',
+			database: 'origins_held_whole',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const dbis = T.auditStore.rootStore.dbisDb;
+		const id = getIdOfRemoteNode('routed', T.auditStore);
+		await dbis.put([SEQ, id], { seqId: 2_000, nodes: [{ id, originLogKey: 2_000, originGeneration: 'g1' }] });
+		const copiedId = getIdOfRemoteNode('copied-only', T.auditStore);
+		await dbis.put([COPY_BOUND, copiedId], { [copiedId]: 900 });
+		getIdOfRemoteNode('named-only', T.auditStore);
+		assert.strictEqual(heldOriginGeneration(T.auditStore, dbis, 'routed', false), 'g1');
+		assert.strictEqual(heldOriginGeneration(T.auditStore, dbis, 'copied-only', false), null);
+		assert.strictEqual(heldOriginGeneration(T.auditStore, dbis, 'named-only', true), null);
+		assert.strictEqual(heldOriginGeneration(T.auditStore, dbis, 'named-only', false), undefined);
 	});
 });

@@ -5,7 +5,7 @@ import { ClientError, ResumeHistoryUnavailableError } from '../utility/errors/hd
 import { getAuditResumeFloor, getDatabaseGeneration } from './auditStore.ts';
 import { commitTrackedRocksTransaction } from './DatabaseTransaction.ts';
 import { RecordObject } from './RecordEncoder.ts';
-import { getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
+import { exportIdMapping, getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
 import { getOriginClosedFloor, isValidFloor, originFloorsDurable } from './originClosedFloor.ts';
 
 /**
@@ -310,12 +310,35 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 	return states;
 }
 
-/** The names among `names` whose whole history this node holds: a route certified from the origin's first entry. */
-export function originsHeldWhole(auditStore: any, dbisDb: any, names: Iterable<string>): string[] {
-	const states = readOriginStates(auditStore, dbisDb);
-	const whole = new Set<string>();
-	for (const state of states.values()) if (qualifies(state) && state.certifiedFrom === 0) whole.add(state.name);
-	return [...names].filter((name) => whole.has(name));
+/**
+ * The origins whose whole history this node holds, each with the floor it holds it through: the route that
+ * certified that floor did so from the origin's first entry.
+ */
+export function originsHeldWhole(auditStore: any, dbisDb: any): Record<string, number> {
+	const whole: Record<string, number> = {};
+	for (const state of readOriginStates(auditStore, dbisDb).values()) {
+		if (state.nodeId !== getThisNodeId(auditStore) && qualifies(state) && state.certifiedFrom === 0)
+			whole[state.name] = state.floor!;
+	}
+	return whole;
+}
+
+/**
+ * The database generation this node recorded for an origin: undefined when it holds nothing of that origin (no
+ * log, no route entry, no copied rows), null when it holds some with no generation recorded.
+ */
+export function heldOriginGeneration(
+	auditStore: any,
+	dbisDb: any,
+	name: string,
+	hasLog: boolean
+): string | null | undefined {
+	for (const state of readOriginStates(auditStore, dbisDb).values()) {
+		if (state.name === name) return state.generation ?? null;
+	}
+	const mapping = exportIdMapping(auditStore);
+	const id = Object.hasOwn(mapping, name) ? mapping[name] : undefined;
+	return hasLog || (typeof id === 'number' && readCopyBounds(dbisDb).has(id)) ? null : undefined;
 }
 
 /**

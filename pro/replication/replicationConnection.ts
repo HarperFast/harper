@@ -111,6 +111,7 @@ import { isValidFloor, originFloorsDurable } from '../../resources/originClosedF
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
+	heldOriginGeneration,
 	originsHeldWhole,
 	positionBefore,
 	readCopyBounds,
@@ -859,6 +860,8 @@ export function retainedLogCoversStart(
 export function logAnswerRefusal(state: {
 	thisNodeName: string;
 	requesterName: string | undefined;
+	/** The requester's database is the one whose writes this node recorded, or this node holds none of them. */
+	requesterHistoryIntact: boolean;
 	joined: SnapshotJoin | undefined;
 	ownLogWhole: boolean;
 	/** An inbound copy records the origins it carried, so no record of this node's id means none of its rows came by copy. */
@@ -866,9 +869,10 @@ export function logAnswerRefusal(state: {
 	ownRowsCopiedIn: boolean;
 	heldOrigins: Iterable<string>;
 	excluded: readonly string[] | undefined;
-	originCursors: { has(name: string): boolean } | undefined;
-	/** Origins the requester holds whole, so its cursor for one is a position in a complete history. */
-	wholeOrigins: readonly string[] | undefined;
+	/** Where the requester's own cursor for each origin starts the replay. */
+	originCursors: { get(name: string): number | undefined } | undefined;
+	/** Origins the requester holds whole, each with the floor it holds it through. */
+	wholeOrigins: Readonly<Record<string, number>> | undefined;
 	plainRequest: boolean;
 	peerRecordsPosition: boolean;
 }): string | undefined {
@@ -880,22 +884,34 @@ export function logAnswerRefusal(state: {
 	if (!state.peerRecordsPosition) return 'the requester cannot record a position without a copy';
 	if (!state.excluded) return 'the request excludes no origin';
 	for (const name of state.heldOrigins) {
-		if (name === 'local' || name === state.thisNodeName || name === state.requesterName) continue;
+		if (name === 'local' || name === state.thisNodeName) continue;
+		if (name === state.requesterName && state.requesterHistoryIntact) continue;
 		if (state.excluded.includes(name)) continue;
-		if (!state.originCursors?.has(name)) return `the requester has no other route to ${name}`;
-		if (!state.wholeOrigins?.includes(name)) return `the requester does not hold the whole history of ${name}`;
+		const start = state.originCursors?.get(name);
+		if (start === undefined) return `the requester has no other route to ${name}`;
+		const through =
+			state.wholeOrigins && Object.hasOwn(state.wholeOrigins, name) ? state.wholeOrigins[name] : undefined;
+		if (!isValidFloor(through)) return `the requester does not hold the whole history of ${name}`;
+		if (start > through) return `the requester's cursor for ${name} is past the history it holds whole`;
 	}
 	return undefined;
 }
 
 /** An unreadable copy bound proves nothing whole, so the request claims no origin. */
-function wholeOriginsOrNone(auditStore: any, dbisDB: any): string[] {
-	if (!auditStore || !dbisDB) return [];
+function wholeOriginsOrNone(auditStore: any, dbisDB: any): Record<string, number> {
+	if (!auditStore || !dbisDB) return {};
 	try {
-		return originsHeldWhole(auditStore, dbisDB, Object.keys(exportIdMapping(auditStore)));
+		return originsHeldWhole(auditStore, dbisDB);
 	} catch {
-		return [];
+		return {};
 	}
+}
+
+function parseWholeOrigins(value: unknown): Record<string, number> | undefined {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+	const whole: Record<string, number> = {};
+	for (const [name, through] of Object.entries(value)) if (isValidFloor(through)) whole[name] = through as number;
+	return whole;
 }
 
 /**
@@ -10813,9 +10829,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									try {
 										joined = readSnapshotJoin(auditStore);
 										const held = (auditStore.loadLogs?.() ?? []).map((log: any) => log?.name).filter(Boolean);
+										const recordedGeneration = heldOriginGeneration(
+											auditStore,
+											getDatabaseStores().dbisDB,
+											remoteNodeName,
+											held.includes(remoteNodeName)
+										);
 										refusal = logAnswerRefusal({
 											thisNodeName: getThisNodeName(),
 											requesterName: remoteNodeName,
+											requesterHistoryIntact:
+												recordedGeneration === undefined ||
+												(typeof ownSubscription.generation === 'string' &&
+													recordedGeneration === ownSubscription.generation),
 											joined,
 											ownLogWhole: ownLogProvenWhole(auditStore.rootStore),
 											recordsCopyBounds: supportsCheckpointFloors(),
@@ -10823,9 +10849,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											heldOrigins: [...held, ...Object.keys(exportIdMapping(auditStore))],
 											excluded: excludedNodes,
 											originCursors: originFloors,
-											wholeOrigins: Array.isArray(ownSubscription.wholeOrigins)
-												? ownSubscription.wholeOrigins.filter((name: unknown) => typeof name === 'string')
-												: undefined,
+											wholeOrigins: parseWholeOrigins(ownSubscription.wholeOrigins),
 											plainRequest:
 												databaseName !== 'system' &&
 												!restrictedSendingOrigins &&
@@ -14666,7 +14690,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						!shardingProjection && { resumeAfter: ownLogResumeAfter }),
 					// carried on its own, so a copy the sender forces still honors it
 					...(startCutoff !== undefined && { startCutoff }),
-					...(asksLogAnswer && { noCursor: true, wholeOrigins: wholeOriginsOrNone(auditStore, dbisDB) }),
+					...(asksLogAnswer && {
+						noCursor: true,
+						wholeOrigins: wholeOriginsOrNone(auditStore, dbisDB),
+						generation: getDatabaseGeneration(auditStore)?.id,
+					}),
 				};
 			});
 		if (

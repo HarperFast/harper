@@ -5,6 +5,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 	const answerable = (overrides) => ({
 		thisNodeName: 'born',
 		requesterName: 'requester',
+		requesterHistoryIntact: true,
 		joined: { source: 'leader', node: 'born', sourceId: 0, ownNodeId: 3, floor: 1_700_000_000_000 },
 		ownLogWhole: true,
 		recordsCopyBounds: true,
@@ -12,7 +13,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		heldOrigins: ['local', 'born', 'leader', 'member'],
 		excluded: ['leader', 'member'],
 		originCursors: undefined,
-		wholeOrigins: [],
+		wholeOrigins: {},
 		plainRequest: true,
 		peerRecordsPosition: true,
 		...overrides,
@@ -25,7 +26,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		const state = answerable({
 			heldOrigins: ['local', 'leader', 'member', 'removed'],
 			originCursors: new Map([['removed', 5]]),
-			wholeOrigins: ['removed'],
+			wholeOrigins: { removed: 5 },
 		});
 		assert.strictEqual(logAnswerRefusal(state), undefined);
 	});
@@ -58,6 +59,20 @@ describe('Answering a request with no position from the log of a snapshot-born n
 			'a requester whose cursor for a removed origin is not in a whole history',
 			{ heldOrigins: ['local', 'leader', 'member', 'removed'], originCursors: new Map([['removed', 5]]) },
 			/does not hold the whole history of removed/,
+		],
+		[
+			'a requester cursor past the history it holds whole of a removed origin',
+			{
+				heldOrigins: ['local', 'leader', 'member', 'removed'],
+				originCursors: new Map([['removed', 9]]),
+				wholeOrigins: { removed: 5 },
+			},
+			/cursor for removed is past/,
+		],
+		[
+			'the requester’s own writes when its database is not the one this node recorded',
+			{ heldOrigins: ['local', 'leader', 'requester'], requesterHistoryIntact: false },
+			/no other route to requester/,
 		],
 		['a request for more than the own log', { plainRequest: false }, /more than this node's own log/],
 		['a peer that cannot take a position', { peerRecordsPosition: false }, /cannot record a position/],
