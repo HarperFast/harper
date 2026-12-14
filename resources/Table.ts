@@ -8273,17 +8273,15 @@ export function makeTable(options): TableResourceClass {
 								write.skipped = true;
 								return;
 							}
-							if (
-								precedesExisting < 0 &&
-								(auditWalkCapped || auditHistoryMissing) &&
-								existingRecord != null &&
-								// A head this transaction staged has no committed entry for the walk to find, so the flag
-								// says nothing about a write that follows the committed head: it merges unfiltered.
-								!(priorChange && followsCommittedHead(id, txnTime, options?.nodeId))
-							) {
+							if (precedesExisting < 0 && (auditWalkCapped || auditHistoryMissing) && existingRecord != null) {
+								let remaining = incrementalUpdateToApply ?? recordUpdate;
+								// A head this transaction staged has no committed entry for the walk to find. For a write
+								// that follows the committed head, the transaction's own writes are every newer write.
+								if (priorChange && followsCommittedHead(id, txnTime, options?.nodeId))
+									remaining = rebuildBeforeStagedWrites(remaining, write, txnTime, fullUpdate);
+								else remaining = remainingAgainstRecord(remaining, existingRecord);
 								// A write with nothing left still merges, as an empty update: the row then carries its
 								// receipt, placement and audit ref like any merged write.
-								const remaining = remainingAgainstRecord(incrementalUpdateToApply ?? recordUpdate, existingRecord);
 								keepsHeadValue = !remaining;
 								incrementalUpdateToApply = remaining ?? {};
 								logger.debug?.('Audit history incomplete, keeping the fields the head holds for', id);
@@ -15440,6 +15438,22 @@ export function makeTable(options): TableResourceClass {
 
 	function committedEntry(id: Id): Entry | undefined {
 		return primaryStore.getEntry(id, COMMITTED_READ);
+	}
+
+	// Folds the newer writes this transaction staged to the key onto `update`, oldest first. Null when none of it is left.
+	function rebuildBeforeStagedWrites(update: any, write: any, version: number, fullUpdate: boolean) {
+		let newer: any[] | undefined;
+		for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
+			if (!prior.skipped && prior.recordVersion > version && prior.pendingChanges) (newer ??= []).push(prior);
+		}
+		if (!newer) return update;
+		newer.sort((a, b) => a.recordVersion - b.recordVersion);
+		for (const prior of newer) {
+			if (prior.fullUpdate) return null;
+			update = rebuildUpdateBefore(update, prior.pendingChanges, fullUpdate);
+			if (!update) return null;
+		}
+		return update;
 	}
 
 	function followsCommittedHead(id: Id, version: number, nodeId: number | undefined): boolean {
