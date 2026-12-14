@@ -11424,10 +11424,11 @@ export function makeTable(options): TableResourceClass {
 				(request.reportProgress ||
 					request.resume !== undefined ||
 					request.databaseGeneration !== undefined ||
-					request.rawEvents)
+					request.rawEvents ||
+					request.wholeTransactions)
 			) {
 				throw new ClientError(
-					'portablePositions can not be combined with reportProgress, resume, databaseGeneration or rawEvents'
+					'portablePositions can not be combined with reportProgress, resume, databaseGeneration, rawEvents or wholeTransactions'
 				);
 			}
 			// a branch, and a table not held whole on every node, differs between nodes under the same names

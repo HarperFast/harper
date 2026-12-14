@@ -185,6 +185,14 @@ describe('wholeTransactions subscriptions', () => {
 					JSON.stringify(request)
 				);
 			}
+			// a portable resume's last copy-bound check runs after the point a whole-transactions replay hands over
+			for (const request of [{ portablePositions: true }, { portablePositions: true, checkRetention: true }]) {
+				await assert.rejects(
+					T.subscribe({ isCollection: true, startTime: 0, wholeTransactions: true, ...request }),
+					(error) => error.statusCode === 400 && /wholeTransactions/.test(error.message),
+					JSON.stringify(request)
+				);
+			}
 			const prior = setAbortMarkersForTests(false);
 			try {
 				await assert.rejects(T.subscribe({ isCollection: true, startTime: 0, wholeTransactions: true }), {

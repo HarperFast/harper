@@ -335,8 +335,8 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * table rather than a generation, and refuses it with a 410 when it is below the start of this database
 	 * generation, the table's creation here, or a copy bound (rows a copy wrote with no history), or, for a collection,
 	 * below the resume floor. A write that committed or arrived with a key below the position is not replayed. Refused
-	 * with a 400 together with `reportProgress`, `resume`, `databaseGeneration` or `rawEvents`, and on an application
-	 * branch or a table not replicated whole to every node.
+	 * with a 400 together with `reportProgress`, `resume`, `databaseGeneration`, `rawEvents` or `wholeTransactions`,
+	 * and on an application branch or a table not replicated whole to every node.
 	 */
 	portablePositions?: boolean;
 	/**
@@ -345,7 +345,8 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * replay's bound split completes on its live suffix first, and every `replayed` or `end_txn` means each event
 	 * before it belongs to a complete transaction. A record that cannot be read or routed, a failed log, or a
 	 * failed listener ends the subscription with an error, and nothing follows. Implies `supportsTransactions`
-	 * and `includeSuperseded`; refused with `previousCount`, `reportProgress`, `resume` or `crossThreads: false`.
+	 * and `includeSuperseded`; refused with `previousCount`, `reportProgress`, `resume`, `portablePositions` or
+	 * `crossThreads: false`.
 	 */
 	wholeTransactions?: boolean;
 	/**
