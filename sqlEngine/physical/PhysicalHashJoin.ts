@@ -20,11 +20,7 @@ import type { ExprNode } from '../parser/ast.ts';
 import type { PhysicalOp } from './op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import { compileExpr, compilePredicate, neverEqual } from '../expressions/compile.ts';
-<<<<<<< HEAD
-=======
 import { valueKey } from '../expressions/values.ts';
-import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
->>>>>>> 589afa867 (Compare, sort and group BigInt values by number in SQL v2)
 import { EngineUnsupportedError } from '../errors.ts';
 
 export interface HashJoinOptions {
