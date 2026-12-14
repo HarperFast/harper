@@ -1149,6 +1149,7 @@ export function searchByIndex(
 		throw new ClientError(`Search condition for ${attribute_name} must have a value`);
 	}
 	let needFullScan;
+	let readsPrimaryStore: boolean | undefined;
 	// `[indexedValue, primaryKey]` is unique, so a scan that stays inside one indexed value cannot
 	// reach a record twice and skips the collapse below
 	let scansOneIndexedValue;
@@ -1353,7 +1354,9 @@ export function searchByIndex(
 				needFullScan = true;
 				break;
 			case 'ne':
-				if (value === null && (!index || isPrimaryKey || rangeHoldsEveryValue(Table, attribute_name))) {
+				readsPrimaryStore =
+					index && !isPrimaryKey && bypassesSecondaryIndex(Table, attribute_name, searchCondition, 'ne', value);
+				if (value === null && !readsPrimaryStore) {
 					// since null is the lowest value in an index, we can treat anything higher as a non-null
 					start = value;
 					exclusiveStart = true;
@@ -1393,8 +1396,13 @@ export function searchByIndex(
 		inclusiveEnd = newEnd;
 	}
 	const skipIndex =
-		index && !isPrimaryKey && bypassesSecondaryIndex(Table, attribute_name, searchCondition, resolvedComparator, value);
-	if (!index || index.isIndexing || needFullScan || (value === null && !index.indexNulls) || skipIndex) {
+		readsPrimaryStore ??
+		(index &&
+			!isPrimaryKey &&
+			bypassesSecondaryIndex(Table, attribute_name, searchCondition, resolvedComparator, value));
+	// `ne null` read from the primary store needs no null entries in the index
+	const needsNullEntries = value === null && index && !index.indexNulls && !readsPrimaryStore;
+	if (!index || index.isIndexing || needFullScan || needsNullEntries || skipIndex) {
 		// no indexed searching available, need a full scan
 		if (allowFullScan === false && !index)
 			throw new ClientError(`"${attribute_name}" is not indexed, can not search for this attribute`, 404);
@@ -1407,7 +1415,7 @@ export function searchByIndex(
 			);
 		if (index?.isIndexing)
 			throw new IndexRebuildingError(`"${attribute_name}" is not indexed yet, can not search for this attribute`);
-		if (value === null && index && !index.indexNulls)
+		if (needsNullEntries)
 			throw new ClientError(
 				`"${attribute_name}" is not indexed for nulls, index needs to be rebuilt to search for nulls, can not search for this attribute`,
 				400
@@ -2528,9 +2536,13 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				// whole values reach this predicate (allowObjectMatching), so it applies the per-element array rule itself
 				const differs = (element) =>
 					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
+				let arrayDiffers = (elements) => elements.some(differs);
+				// SQL: no array is NULL, and an empty one equals no value
+				if (searchCondition.wholeNull)
+					arrayDiffers = value === null ? () => true : (elements) => elements.length === 0 || elements.some(differs);
 				baseFilter = attributeComparator(
 					attribute,
-					(recordValue) => (Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue)),
+					(recordValue) => (Array.isArray(recordValue) ? arrayDiffers(recordValue) : differs(recordValue)),
 					false,
 					true
 				);
@@ -2822,10 +2834,12 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 export const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
 
 /**
- * Whether a secondary-index range reads each record holding a non-null value once. An object or an empty array has no
- * entry, and an array outside a declared list has one per element, which only a list's range collapses.
+ * Whether the `ne null` range of a secondary index is the condition's answer, each record once. An object or an empty
+ * array has no entry, and an array outside a declared list has one per element, which only a list's range collapses.
+ * A `wholeNull` condition (SQL) also matches an empty list, which has no entry either.
  */
-function rangeHoldsEveryValue(table, attributeName): boolean {
+function nullRangeAnswers(table, attributeName, condition): boolean {
+	if (condition.wholeNull) return false;
 	const attribute = findAttribute(table.attributes, attributeName);
 	return SCALAR_TYPES.has(attribute?.elements ? attribute.elements.type : attribute?.type);
 }
@@ -2838,7 +2852,7 @@ function rangeHoldsEveryValue(table, attributeName): boolean {
 function bypassesSecondaryIndex(table, attributeName, condition, comparator: string, value): boolean {
 	return (
 		Boolean(condition.negated) ||
-		(comparator === 'ne' && (value !== null || !rangeHoldsEveryValue(table, attributeName)))
+		(comparator === 'ne' && (value !== null || !nullRangeAnswers(table, attributeName, condition)))
 	);
 }
 
@@ -2894,9 +2908,9 @@ export function conditionDrivesIndex(table, condition): boolean {
 		if (attributeName.length !== 1) return false;
 		attributeName = attributeName[0];
 	}
-	return scanDrivesIndex(table, attributeName, comparator, value);
+	return scanDrivesIndex(table, attributeName, comparator, value, condition);
 }
-function scanDrivesIndex(table, attributeName, comparator, value): boolean {
+function scanDrivesIndex(table, attributeName, comparator, value, condition?): boolean {
 	if (fullTextComparatorMode(comparator))
 		return (
 			typeof attributeName === 'string' &&
@@ -2911,7 +2925,11 @@ function scanDrivesIndex(table, attributeName, comparator, value): boolean {
 			return false;
 		case 'ne':
 			if (value !== null) return false;
-			if (attributeName != null && attributeName !== table.primaryKey && !rangeHoldsEveryValue(table, attributeName))
+			if (
+				attributeName != null &&
+				attributeName !== table.primaryKey &&
+				!nullRangeAnswers(table, attributeName, condition ?? {})
+			)
 				return false;
 			break;
 		case 'starts_with':

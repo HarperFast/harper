@@ -80,11 +80,9 @@ export type BinaryOp = '=' | '!=' | '<>' | '<' | '<=' | '>' | '>=' | '+' | '-' |
 export type ExprNode =
 	| { kind: 'column'; table?: string; name: string }
 	| { kind: 'literal'; value: unknown; sqlType: SqlType }
-	// `byElement`: an array operand of `!=` or NOT IN differs when it is empty or one of its elements differs, the
-	// rule Table.search's `ne` applied while the optimizer pushed these (optimizer/whereToConditions.ts)
-	| { kind: 'binop'; op: BinaryOp; left: ExprNode; right: ExprNode; byElement?: boolean }
+	| { kind: 'binop'; op: BinaryOp; left: ExprNode; right: ExprNode }
 	| { kind: 'logical'; op: 'and' | 'or' | 'not'; args: ExprNode[] }
-	| { kind: 'in'; expr: ExprNode; list: ExprNode[] | SelectNode; negated: boolean; byElement?: boolean }
+	| { kind: 'in'; expr: ExprNode; list: ExprNode[] | SelectNode; negated: boolean }
 	| { kind: 'between'; expr: ExprNode; low: ExprNode; high: ExprNode; negated: boolean }
 	| { kind: 'like'; expr: ExprNode; pattern: ExprNode; escape?: string; negated: boolean }
 	| { kind: 'isNull'; expr: ExprNode; negated: boolean }

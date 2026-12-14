@@ -36,7 +36,6 @@ const TAG_VALUES: Record<string, unknown> = {
 };
 const TAG_NOT_NULL = ['empty', 'null-element', 'one', 'two'];
 
-// the default `sql.engine` (`auto`) through the operations API, and REST queries, on a real instance
 suite('SQL null and negation predicates on indexed columns holding arrays and objects', (ctx: ContextWithHarper) => {
 	let rest: (path: string, init?: RequestInit) => Promise<Response>;
 	let operation: (body: Record<string, unknown>) => Promise<any>;
@@ -198,7 +197,6 @@ suite('SQL null and negation predicates on indexed columns holding arrays and ob
 		});
 		deepStrictEqual([...deleted.deleted_hashes].sort(), ['is-null', 'is-omitted']);
 		deepStrictEqual(await labels('TaggedProduct', Object.keys(TAG_VALUES)), kept(TAG_NOT_NULL));
-		// the scalar column beside it still answers from its index
 		deepStrictEqual(await selected(`SELECT id FROM data.TaggedProduct WHERE category IS NOT NULL`), TAG_NOT_NULL);
 	});
 

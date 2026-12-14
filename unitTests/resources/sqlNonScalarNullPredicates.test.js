@@ -7,7 +7,6 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
 
-// one row per stored shape of the indexed column; `grp` is the indexed driver every row shares
 const SHAPES = {
 	null: null,
 	absent: undefined,
@@ -35,8 +34,7 @@ const TAGGED = ['emptyArray', 'one', 'other', 'two'];
 const IDS = { null: null, absent: undefined, one: 'a', two: ['a', 'b'] };
 
 const without = (ids, ...dropped) => ids.filter((id) => !dropped.includes(id));
-// [predicate, the rows it selects, rows legacy selects besides]. An array differs from a value when it is empty or
-// one of its elements differs, as it did while Table.search answered these; legacy's NOT IN never matches an array.
+// [predicate, the rows it selects, rows legacy selects besides]: legacy's NOT IN never matches an array
 const MIXED_CASES = [
 	[`val != 'x'`, without(NOT_NULL, 'text', 'oneTextArray'), []],
 	[`val <> 'x'`, without(NOT_NULL, 'text', 'oneTextArray'), []],
@@ -82,7 +80,6 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				{ name: 'note', type: 'String' },
 			],
 		});
-		// what `create_attribute` leaves: an indexed attribute with no declared type
 		tables.untyped = table({
 			table: 'SqlNonScalarUntyped',
 			database: 'test',
@@ -118,7 +115,6 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 	});
 
 	before(() => {
-		// a secondary `ID` admits an array of strings, which the index holds as one entry per element
 		tables.id = table({
 			table: 'SqlNonScalarId',
 			database: 'test',
@@ -241,6 +237,20 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 						});
 					}
 
+					it('val IS NULL OR val = x keeps matching an element', async () => {
+						const where = `grp = 'g' AND (val IS NULL OR val = 'x')`;
+						const equal = Object.keys(column.shapes).filter((id) => {
+							const value = column.shapes[id];
+							return value === 'x' || (Array.isArray(value) && value.includes('x'));
+						});
+						assert.deepStrictEqual(await selected(Table, where, engine), sorted([...NULLS, ...equal]));
+						assert.deepStrictEqual(
+							await selected(Table, `grp = 'g' AND val = 'x'`, engine),
+							sorted(equal),
+							'the equality alone'
+						);
+					});
+
 					it('a DELETE by != leaves the rows whose every element is the value', async () => {
 						await sql(`DELETE FROM test.${Table.tableName} WHERE grp = 'g' AND val != 'x'`, engine);
 						const state = await stored(Table, column.shapes);
@@ -321,6 +331,43 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 			assert.deepStrictEqual(await searched(Table, [NE_NULL]), ['one', 'two']);
 			assert.deepStrictEqual(await searched(Table, [DRIVER, NE_NULL]), ['one', 'two']);
 			assert.strictEqual(conditionDrivesIndex(Table, NE_NULL), false);
+		});
+
+		it('leads on an index that holds no null entries', async () => {
+			const Table = table({
+				table: 'SqlNonScalarSparse',
+				database: 'test',
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'grp', indexed: true },
+					{ name: 'val', indexed: true, indexNulls: false },
+					{ name: 'note' },
+				],
+			});
+			assert.strictEqual(Table.indices.val.indexNulls, false);
+			await seed(Table, SHAPES);
+			assert.deepStrictEqual(await searched(Table, [NE_NULL]), SEARCH_NOT_NULL);
+			assert.deepStrictEqual(await searched(Table, [DRIVER, NE_NULL]), SEARCH_NOT_NULL);
+			for (const engine of ['new', 'auto']) {
+				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NULL`, engine), NULLS);
+				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, engine), NOT_NULL);
+				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val != 'x'`, engine), MIXED_CASES[0][1]);
+			}
+		});
+
+		it('refuses to lead when full scans are refused', async () => {
+			const Table = tables.any;
+			await seed(Table, SHAPES);
+			await assert.rejects(
+				async () => {
+					for await (const _record of Table.search({ conditions: [NE_NULL], allowFullScan: false }));
+				},
+				{ statusCode: 403 }
+			);
+			const ids = [];
+			for await (const record of Table.search({ conditions: [NE_NULL, DRIVER], allowFullScan: false }))
+				ids.push(record.id);
+			assert.deepStrictEqual(sorted(ids), SEARCH_NOT_NULL);
 		});
 
 		it('still reads a scalar column from its index', async () => {

@@ -45,13 +45,10 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 			const readLeft = textReader();
 			const readRight = textReader();
 			const op = expr.op;
-			const byElement = expr.byElement === true && (op === '!=' || op === '<>');
 			return {
 				eval: (row) => {
 					const a = l.eval(row);
 					const b = r.eval(row);
-					if (byElement && b != null && Array.isArray(a)) return someElementDiffers(a, b, readLeft, readRight);
-					if (byElement && a != null && Array.isArray(b)) return someElementDiffers(b, a, readRight, readLeft);
 					return applyBinaryOp(op, a, b, readLeft, readRight);
 				},
 				type: arithmeticType(op),
@@ -106,22 +103,15 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 			const readTarget = textReader();
 			const readItem = expr.list.map(textReader);
 			const negated = expr.negated;
-			const byElement = expr.byElement === true && negated;
 			return {
 				eval: (row) => {
 					const v = target.eval(row);
 					if (v == null) return null;
-					const elements = byElement && Array.isArray(v) ? v : undefined;
 					let sawNull = false;
 					for (let i = 0; i < list.length; i++) {
 						const lv = list[i].eval(row);
 						if (lv == null) sawNull = true;
-						else if (
-							elements
-								? !someElementDiffers(elements, lv, readTarget, readItem[i])
-								: looseEquals(v, lv, readTarget, readItem[i])
-						)
-							return !negated;
+						else if (looseEquals(v, lv, readTarget, readItem[i])) return !negated;
 					}
 					if (sawNull) return null;
 					return negated;
@@ -249,13 +239,6 @@ export function compilePredicate(expr: ExprNode, qualified = false): (row: Row) 
 // NaN matches NaN in Table.search and in a JSON hash key, so a join skips such a key
 export function neverEqual(v: unknown): boolean {
 	return v == null || Number.isNaN(v);
-}
-
-function someElementDiffers(elements: unknown[], other: unknown, readElement: TextReader, readOther: TextReader) {
-	if (elements.length === 0) return true;
-	for (const element of elements)
-		if (element == null || !looseEquals(element, other, readElement, readOther)) return true;
-	return false;
 }
 
 function applyBinaryOp(op: string, a: unknown, b: unknown, readA: TextReader, readB: TextReader): unknown {

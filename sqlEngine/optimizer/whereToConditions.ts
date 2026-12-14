@@ -26,6 +26,8 @@ export interface DirectCondition {
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
+	/** On `ne`: no array is NULL, and an empty one equals no value (`filterByType` in resources/search.ts). */
+	wholeNull?: boolean;
 }
 
 export interface CompoundCondition {
@@ -82,12 +84,6 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
 		const cond = leafToCondition(e, attributes);
-		// `ne` matches an array by its elements, so on a column that can hold one it is not the SQL predicate: `[]`
-		// has no element that differs from null or from `'x'`. The row filter reads the whole value.
-		if (cond && attributes !== undefined && matchesByElement(cond, attributes)) {
-			residuals.push(everyLeafIndexed(cond, attributes) ? asPushedInequality(e, attributes) : e);
-			continue;
-		}
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
 		// each condition and throws "…is not indexed" for an unindexed attribute.
@@ -170,55 +166,6 @@ function splitUnpushableNullGuards(
 	return undefined;
 }
 
-function matchesByElement(cond: ConditionNode, attributes: IndexedAttribute[]): boolean {
-	if ('conditions' in cond) return cond.conditions.some((c) => matchesByElement(c, attributes));
-	return cond.comparator === 'ne' && attributes.find((x) => x.name === cond.attribute)?.nonScalar === true;
-}
-
-function everyLeafIndexed(cond: ConditionNode, attributes: IndexedAttribute[]): boolean {
-	if ('conditions' in cond) return cond.conditions.every((c) => everyLeafIndexed(c, attributes));
-	return attributes.find((x) => x.name === cond.attribute)?.indexed === true;
-}
-
-// Keeps the rows a conjunct selected while its `ne` legs were pushed, so a statement does not start updating or
-// deleting others: an array differs by its elements (`byElement`), and a quoted boolean also names the stored
-// boolean (`equalityBranches`, and `autoCast` on an untyped attribute).
-function asPushedInequality(expr: ExprNode, attributes: IndexedAttribute[]): ExprNode {
-	const nonScalar = (column: ExprNode) =>
-		column.kind === 'column' && attributes.find((x) => x.name === column.name)?.nonScalar === true;
-	switch (expr.kind) {
-		case 'logical':
-			if (expr.op !== 'and' && expr.op !== 'or') return expr;
-			return { ...expr, args: expr.args.map((arg) => asPushedInequality(arg, attributes)) };
-		case 'binop': {
-			if (BINARY_TO_COMPARATOR[expr.op] !== 'ne') return expr;
-			const literalIsLeft = expr.left.kind === 'literal';
-			const literal = literalIsLeft ? expr.left : expr.right;
-			if (literal.kind !== 'literal' || !nonScalar(literalIsLeft ? expr.right : expr.left)) return expr;
-			const byElement: ExprNode = { ...expr, byElement: true };
-			const variant = booleanVariant(literal.value);
-			if (variant === undefined) return byElement;
-			const twin: ExprNode = { ...literal, value: variant, sqlType: 'boolean' };
-			return {
-				kind: 'logical',
-				op: 'and',
-				args: [byElement, literalIsLeft ? { ...byElement, left: twin } : { ...byElement, right: twin }],
-			};
-		}
-		case 'in': {
-			if (!expr.negated || !Array.isArray(expr.list) || !nonScalar(expr.expr)) return expr;
-			const twins: ExprNode[] = [];
-			for (const item of expr.list) {
-				const variant = item.kind === 'literal' ? booleanVariant(item.value) : undefined;
-				if (variant !== undefined) twins.push({ ...item, value: variant, sqlType: 'boolean' } as ExprNode);
-			}
-			return { ...expr, byElement: true, list: [...expr.list, ...twins] };
-		}
-		default:
-			return expr;
-	}
-}
-
 /**
  * Comparators that force a full scan even on an indexed attribute, because they
  * can't seek/range a B-tree index (suffix/substring match). These mirror
@@ -268,7 +215,7 @@ export function conditionUsesIndex(cond: ConditionNode, attributes: IndexedAttri
 		// searchByIndex answers a negated condition with a full scan
 		if (cond.negated) return false;
 		if (FULL_SCAN_COMPARATORS.has(cond.comparator ?? '')) return false;
-		if (cond.comparator === 'ne' && cond.value !== null) return false;
+		if (cond.comparator === 'ne' && (cond.value !== null || cond.wholeNull)) return false;
 		// A null-valued condition can only seek an index that indexes nulls.
 		if (cond.value === null && !a.indexNulls) return false;
 		return true;
@@ -389,7 +336,18 @@ function fuseRangeBounds(conditions: ConditionNode[], attributes?: IndexedAttrib
 }
 
 function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
-	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
+	if (withheldBigintBound(expr, attributes) !== undefined) return undefined;
+	const condition = convertLeaf(expr, attributes);
+	if (condition && attributes?.some((attribute) => attribute.nonScalar)) markWholeNull(condition, attributes);
+	return condition;
+}
+
+// Table.search's `ne` matches an array by its elements, so `[]` and `[null]` would be NULL and `[]` would equal `'x'`
+function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[]): void {
+	if ('conditions' in condition) {
+		for (const child of condition.conditions) markWholeNull(child, attributes);
+	} else if (condition.comparator === 'ne' && attributes.find((x) => x.name === condition.attribute)?.nonScalar)
+		condition.wholeNull = true;
 }
 
 // the indexed BigInt attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan
