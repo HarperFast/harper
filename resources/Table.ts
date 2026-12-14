@@ -8439,7 +8439,6 @@ export function makeTable(options): TableResourceClass {
 							}
 							if (headHidesNewerWrites) {
 								let remaining = supersededByStaged ? null : (incrementalUpdateToApply ?? recordUpdate);
-								// Behind the committed head too, its history is as unknown as the walk left it.
 								if (remaining && !(priorChange && followsCommittedHead(id, txnTime, options?.nodeId)))
 									remaining = remainingAgainstRecord(remaining, existingRecord);
 								// Emptied, it still stores the row: its receipt, placement and audit ref ride on that write.
@@ -8815,7 +8814,8 @@ export function makeTable(options): TableResourceClass {
 								localOnly: options?.localOnly,
 								copyFrame: options?.copyFrame,
 								copyApply: isCopyApply,
-								// as in stampExpiry: only where full-text admission would drop a row flagged as reusing its version
+								// Full-text admission drops a row flagged as reusing its version; elsewhere that flag is what
+								// makes another thread re-read the header.
 								unchangedValue:
 									keepsHeadValue &&
 									Boolean(TableResource.fullTextIndexes?.length) &&
@@ -16153,10 +16153,10 @@ export function makeTable(options): TableResourceClass {
 			else update = rebuildUpdateBefore(update, prior.pendingChanges);
 		}
 		if (newer) {
-			if (newer.length > 1)
-				newer.sort(
-					(a, b) => (a.recordVersion ?? frameVersion ?? Infinity) - (b.recordVersion ?? frameVersion ?? Infinity)
-				);
+			if (newer.length > 1) {
+				const versionOf = (prior: any) => prior.recordVersion ?? frameVersion ?? Infinity;
+				newer.sort((a, b) => (versionOf(a) === versionOf(b) ? 0 : versionOf(a) < versionOf(b) ? -1 : 1));
+			}
 			for (const prior of newer) update = rebuildUpdateBefore(update, prior.pendingChanges, true);
 		}
 		return update;
