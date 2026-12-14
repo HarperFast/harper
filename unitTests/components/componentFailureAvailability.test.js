@@ -233,22 +233,11 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		assert.strictEqual((await availability())?.status, 'Unavailable');
 	});
 
-	it("a nested package named like another application does not clear that application's failure", async () => {
-		const parent = 'availability-mall';
-		const variable = 'HARPER_AVAILABILITY_DRAIN_TEST_COLLIDING_APP';
-		const collidingDir = path.join(tempRoot, `${parent}.eu`);
-		mkdirSync(collidingDir, { recursive: true });
-		writeFileSync(path.join(collidingDir, 'config.yaml'), `env:\n  ${variable}:\n    required: true\n`);
+	// The package is found by its key, so the if-installed case runs once `eu` is gone.
+	async function loadCollidingPackage(parent) {
 		const parentDir = path.join(tempRoot, parent);
 		mkdirSync(path.join(parentDir, 'node_modules', 'eu'), { recursive: true });
 		writeFileSync(path.join(parentDir, 'node_modules', 'eu', 'config.yaml'), '');
-		for (const key of loadedPaths.keys()) if (key.includes(parent)) loadedPaths.delete(key);
-		delete process.env[variable];
-
-		await loadComponent(collidingDir, resources, 'test-origin', { isRoot: false, appName: `${parent}.eu` });
-		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailed, true, 'fixture guard');
-
-		// The package is found by its key, so the if-installed case runs once `eu` is gone.
 		for (const [loadComponentOption, written] of [
 			['always', /processed/],
 			['dev-only', /skipped \(dev-only\)/],
@@ -264,8 +253,32 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 			const recorded = componentStatusRegistry.getStatus(`${parent}.eu`);
 			assert.match(String(recorded?.message), written, 'fixture guard: the case reaches its own site');
 			assert.strictEqual(recorded?.loadFailed, true, `after a ${loadComponentOption} package`);
-			assert.strictEqual((await availability())?.status, 'Unavailable');
+			const result = await availability();
+			assert.strictEqual(result?.status, 'Unavailable');
+			assert.match(result.message, new RegExp(`${parent}\\.eu`));
 		}
+	}
+
+	it("a nested package named like another application does not clear that application's failure", async () => {
+		const parent = 'availability-mall';
+		const variable = 'HARPER_AVAILABILITY_DRAIN_TEST_COLLIDING_APP';
+		const collidingDir = path.join(tempRoot, `${parent}.eu`);
+		mkdirSync(collidingDir, { recursive: true });
+		writeFileSync(path.join(collidingDir, 'config.yaml'), `env:\n  ${variable}:\n    required: true\n`);
+		for (const key of loadedPaths.keys()) if (key.includes(parent)) loadedPaths.delete(key);
+		delete process.env[variable];
+
+		await loadComponent(collidingDir, resources, 'test-origin', { isRoot: false, appName: `${parent}.eu` });
+		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailed, true, 'fixture guard');
+		await loadCollidingPackage(parent);
+	});
+
+	// Main never loads an isolated application, so its load of that key is always another application's.
+	it("a nested package named like an isolated application does not clear that application's worker failure", async () => {
+		const parent = 'availability-depot';
+		lifecycle.workerFailed(`${parent}.eu`, new Error('synthetic dedicated worker failure'));
+		await loadCollidingPackage(parent);
+		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailedOnWorker, true);
 	});
 
 	it('stays out when a root-config package application fails as a whole', async () => {

@@ -160,8 +160,10 @@ function recordLoadFailure(
 }
 
 // A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so a
-// load ends only the failures its own application recorded.
+// load ends only the failures its own application recorded. A dedicated worker's failure is never this thread's: main
+// does not load an isolated application.
 function failureRecordedByAnother(application: string | undefined, statusName: string): boolean {
+	if (statusForComponent(statusName).get()?.loadFailedOnWorker) return true;
 	for (const [owner, failures] of loaderFailures) if (owner !== application && failures.has(statusName)) return true;
 	return false;
 }
