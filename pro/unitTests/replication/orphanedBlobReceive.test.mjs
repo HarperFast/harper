@@ -3,12 +3,18 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
-import { table } from '#src/resources/databases';
-import { createAuditEntry } from '#src/resources/auditStore';
-import { isBlobReceiveInFlight } from '#src/resources/blob';
+import { loadGQLSchema } from '#src/resources/graphql';
+import { databases, table } from '#src/resources/databases';
+import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
+import { getFileId, isBlobReceiveInFlight } from '#src/resources/blob';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
-import { databaseSubscriptions, replicateOverWS } from '#src/pro/replication/replicationConnection';
+import {
+	databaseSubscriptions,
+	encodeCopyRecordValue,
+	encodeWithCopyBlobTransferTags,
+	replicateOverWS,
+} from '#src/pro/replication/replicationConnection';
 import { setReplicator } from '#src/pro/replication/replicator';
 
 const NODE_NAME = 140;
@@ -50,18 +56,19 @@ async function until(predicate, what) {
 	}
 }
 
-function recordFrame(Table, recordId, version) {
+function recordFrame(Table, recordId, version, { tableId = Table.tableId, encodedRecord, extendedType } = {}) {
 	const frame = new FrameWriter();
 	frame.writeFloat64(version);
 	const entry = Buffer.from(
 		createAuditEntry({
 			type: 'put',
-			tableId: Table.tableId,
+			tableId,
 			recordId,
 			version,
 			previousVersion: null,
 			nodeId: 0,
-			encodedRecord: Buffer.from(Table.primaryStore.encoder.encode({ id: recordId, body: 'row' })),
+			extendedType,
+			encodedRecord: encodedRecord ?? Buffer.from(Table.primaryStore.encoder.encode({ id: recordId, body: 'row' })),
 		})
 	);
 	const start = entry[0] === 66 ? 8 : 0;
@@ -137,6 +144,131 @@ describe('orphaned blob receive streams (harper-pro#659)', function () {
 		socket.emit('message', recordFrame(Rows, 'second', version + 1));
 		await barrier('after-second');
 		assert.equal(isBlobReceiveInFlight(orphan), false, 'the second settled frame releases it');
+		assert.deepEqual(socket.closes, []);
+	});
+});
+
+describe('blobs a record claims (harper-pro#659)', function () {
+	this.timeout(20_000);
+	// Above FILE_STORAGE_THRESHOLD, so the row stores its payload as a blob file.
+	const PAYLOAD = 'claimed bytes '.repeat(1024);
+	const TABLE_ID = 41;
+	// Its own database: a blob row in a shared one would reach other suites' full copies of it.
+	const DATABASE = 'orphan_blob_claim';
+	let Rows, donor, socket, barrierId;
+
+	before(async () => {
+		setHdbBasePath(process.env.STORAGE_PATH);
+		await loadGQLSchema(
+			`type OrphanClaimRows @table(database: "${DATABASE}") { id: ID @primaryKey body: String payload: Blob }`
+		);
+		Rows = databases[DATABASE].OrphanClaimRows;
+		setReplicator(DATABASE, Rows, {});
+		await until(() => databaseSubscriptions.get(DATABASE)?.auditStore, 'the subscription');
+		await Rows.put({ id: 'donor', payload: PAYLOAD });
+		donor = Rows.primaryStore.getEntry('donor');
+		assert.ok(donor.metadataFlags & HAS_BLOBS, 'premise: the donor row stores a blob');
+	});
+
+	beforeEach(async () => {
+		socket = new FakeSocket();
+		replicateOverWS(socket, {}, { name: PEER, replicates: true });
+		socket.emit('message', encode([NODE_NAME, PEER, DATABASE, [], buildLocalCapabilities(90_000, false, true)]));
+		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME) || socket.closes.length, 'the handshake');
+		socket.emit('message', encode([NODE_NAME_TO_ID_MAP, { [PEER]: 0 }, [PEER]]));
+		const encoder = Rows.primaryStore.encoder;
+		socket.emit(
+			'message',
+			encode([
+				TABLE_FIXED_STRUCTURE,
+				{
+					structures: encoder.structures,
+					typedStructs: encoder.typedStructs,
+					attributes: Rows.attributes,
+					schemaDefined: true,
+				},
+				TABLE_ID,
+				Rows.tableName,
+			])
+		);
+	});
+	afterEach(() => socket.close());
+
+	// The sender's own copy-row encode of the donor, so the blob reference travels as in production.
+	function donorRecord(onBlob = () => {}) {
+		return Buffer.from(encodeCopyRecordValue(Rows.primaryStore, donor.value, onBlob));
+	}
+	function send(recordId, version, options) {
+		socket.emit('message', recordFrame(Rows, recordId, version, { tableId: TABLE_ID, ...options }));
+	}
+	function sendBlob(fileId, transferId) {
+		socket.emit(
+			'message',
+			encode([
+				BLOB_CHUNK,
+				{ fileId, transferId, size: Buffer.byteLength(PAYLOAD), finished: true },
+				Buffer.from(PAYLOAD),
+			])
+		);
+	}
+	async function barrier() {
+		const requestId = `claim-barrier-${++barrierId}`;
+		socket.emit('message', encode([GET_RECORD, requestId, TABLE_ID, 'absent', Rows.tableName]));
+		await until(
+			() => socket.sent.some((frame) => frame[0] === GET_RECORD_RESPONSE && frame[1] === requestId),
+			requestId
+		);
+	}
+	async function applied(recordId) {
+		for (let turn = 0; turn < 300; turn++) {
+			const record = await Rows.get(recordId);
+			if (record) return record;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		return undefined;
+	}
+	barrierId = 0;
+
+	it('saves a blob whose chunks arrived before its record, and later frames leave it whole', async () => {
+		const announced = [];
+		const encodedRecord = donorRecord((blob) => announced.push(blob));
+		const fileId = getFileId(announced[0]);
+		sendBlob(fileId);
+		const version = Date.now();
+		send('claimed', version, { encodedRecord, extendedType: HAS_BLOBS });
+		send('after-claim-1', version + 1);
+		send('after-claim-2', version + 2);
+		await barrier();
+
+		const claimed = await applied('claimed');
+		assert.equal(await claimed.payload.text(), PAYLOAD, 'two later settled frames leave the claimed blob whole');
+		assert.deepEqual(socket.closes, []);
+	});
+
+	it('fails the save of a record that arrives for a released copy transfer at once, as a transient blob failure', async () => {
+		let transferId;
+		const encodedRecord = encodeWithCopyBlobTransferTags(donor.value, () => {
+			transferId = donor.value.payload.replicationTransferId;
+			return donorRecord();
+		});
+		assert.ok(transferId !== undefined, 'premise: the encode tagged a copy transfer');
+		const fileId = getFileId(donor.value.payload);
+		sendBlob(fileId, transferId);
+		const version = Date.now();
+		send('before-late-1', version);
+		send('before-late-2', version + 1);
+		await barrier();
+		assert.ok(await applied('before-late-2'));
+		assert.equal(isBlobReceiveInFlight(fileId), false, 'premise: two settled record frames released the transfer');
+
+		send('late', version + 2, { encodedRecord, extendedType: HAS_BLOBS });
+		await barrier();
+		const late = await applied('late');
+		assert.ok(late, 'the late record itself applies');
+		// Its save fails at once, as a transient blob failure (which holds the resume cursor for the reconnect),
+		// instead of waiting blobTimeout on a stream nothing feeds: the marker is already released, the blob pending.
+		assert.equal(isBlobReceiveInFlight(fileId), false, 'the late save already settled');
+		await assert.rejects(late.payload.text(), /pending replication/);
 		assert.deepEqual(socket.closes, []);
 	});
 });
