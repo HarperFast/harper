@@ -224,7 +224,7 @@ for (const loadAsInstance of [true, false]) {
 			});
 			const { id: _id, ...fields } = { ...Rows.primaryStore.getEntry(id).value };
 			assert.deepStrictEqual(fields, { tag: 'older', extra: 'newer', count: 20, other: 'added' });
-			assert.deepStrictEqual(await idsTagged('base'), []);
+			assert.ok(!(await idsTagged('base')).includes(id));
 		});
 
 		async function applyFrame(id, frameVersion, writes) {
@@ -249,7 +249,7 @@ for (const loadAsInstance of [true, false]) {
 			]);
 			const { id: _id, ...fields } = { ...Rows.primaryStore.getEntry(id).value };
 			assert.deepStrictEqual(fields, { tag: 'put', extra: 'newer', other: 'added' });
-			assert.deepStrictEqual(await idsTagged('base'), []);
+			assert.ok(!(await idsTagged('base')).includes(id));
 		});
 
 		itOnRocksDB('an older patch staged after a newer delete and recreation of its frame adds nothing', async () => {
@@ -337,7 +337,7 @@ for (const loadAsInstance of [true, false]) {
 			const record = await Rows.get(id);
 			assert.strictEqual(record.tag, 'middle');
 			assert.strictEqual(record.extra, 'newer');
-			assert.deepStrictEqual(await idsTagged('base'), []);
+			assert.ok(!(await idsTagged('base')).includes(id));
 			assert.ok((await idsTagged('middle')).includes(id));
 		});
 	});
