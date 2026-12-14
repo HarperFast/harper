@@ -671,6 +671,58 @@ describe('identity providers (#5166)', function () {
 				await databases.system.hdb_session.delete(sessionId);
 			});
 
+			it('lets no earlier copy of a provider session undo a sign-out, account switch or login made since', async () => {
+				for (const replace of [
+					(other) => other.session.update({ user: null }),
+					(other) => other.login('admin', 'password'),
+				]) {
+					const { response } = await authenticate(
+						request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+					);
+					const cookie = sessionCookie(response);
+					const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+					await authentication(request({ cookie }), async (stale) => {
+						assert.ok(isProviderPrincipal(stale.user));
+						// another request on the same cookie replaces the provider identity while this one runs
+						await authentication(request({ cookie }), async (other) => {
+							await replace(other);
+							return { status: 200, headers: new Headers() };
+						});
+						// a login's session write is not awaited; the check reads committed rows, so wait for it to land
+						await waitFor(
+							async () => (await databases.system.hdb_session.get(sessionId))?.identityPrincipal === undefined,
+							{ message: 'the replacement never committed' }
+						);
+						await stale.session.update({ ...stale.session, theme: 'dark' });
+						return { status: 200, headers: new Headers() };
+					});
+					const stored = await databases.system.hdb_session.get(sessionId);
+					assert.strictEqual(stored.identityPrincipal, undefined, String(replace));
+					const { user } = await authenticate(request({ cookie }));
+					assert.ok(!isProviderPrincipal(user), String(replace));
+					await databases.system.hdb_session.delete(sessionId);
+				}
+			});
+
+			it('keeps a loaded provider session through an update no other request overtook', async () => {
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+				);
+				const cookie = sessionCookie(response);
+				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+				await authentication(request({ cookie }), async (authenticated) => {
+					await authenticated.session.update({ ...authenticated.session, theme: 'dark' });
+					await authenticated.session.update({ ...authenticated.session, theme: 'light' });
+					return { status: 200, headers: new Headers() };
+				});
+				const stored = await databases.system.hdb_session.get(sessionId);
+				assert.strictEqual(stored.theme, 'light');
+				assert.strictEqual(stored.identityPrincipal.provider, 'acme');
+				const { user } = await authenticate(request({ cookie }));
+				assert.ok(isProviderPrincipal(user));
+				await databases.system.hdb_session.delete(sessionId);
+			});
+
 			it('sends no session cookie when the session cannot be stored', async () => {
 				const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 				let failure;

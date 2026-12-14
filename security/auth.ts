@@ -517,6 +517,7 @@ export async function authentication(request, nextHandler) {
 				responseHeaders,
 				response: undefined,
 				storedIdentityPrincipal: session?.identityPrincipal,
+				principalLoaded: session?.identityPrincipal !== undefined,
 			};
 			// bound rather than closures assigned to a property: security/DESIGN.md
 			request.session.update = updateSession.bind(sessionState);
@@ -642,6 +643,31 @@ interface SessionState {
 	response: any;
 	/** The identity-provider principal the loaded session holds, the only value an update may keep. */
 	storedIdentityPrincipal?: unknown;
+	/** Whether that principal came with the row this request loaded, rather than one this request wrote. */
+	principalLoaded?: boolean;
+}
+
+const COMMITTED_SESSION_READ = { uncachedRead: true };
+/** The session row as last committed, not as this request's read snapshot or a cache holds it. */
+function committedSessionRow(sessionId: string) {
+	const store = getSessionTable().primaryStore;
+	store.resetReadTxn?.();
+	return store.getEntry(sessionId, COMMITTED_SESSION_READ)?.value;
+}
+
+/** The same provider principal, as stored in a session row. */
+function sameStoredPrincipal(stored: any, other: any): boolean {
+	return (
+		stored != null &&
+		other != null &&
+		stored.username === other.username &&
+		stored.provider === other.provider &&
+		stored.id === other.id &&
+		stored.roleId === other.roleId &&
+		stored.authExpiresAt === other.authExpiresAt &&
+		stored.providerRevision === other.providerRevision &&
+		JSON.stringify(stored.claims) === JSON.stringify(other.claims)
+	);
 }
 
 function updateSession(this: SessionState, updatedSession) {
@@ -699,7 +725,16 @@ function updateSession(this: SessionState, updatedSession) {
 	let expiresAt = expires ? Date.now() + convertToMS(expires) : undefined;
 	// A provider principal is only ever written by startProviderSession: an update that carries the field (by spreading
 	// the session) keeps the stored one, so a value from request data can never become a principal. Its row expires
-	// with the token.
+	// with the token. One this request loaded stands only while the row still holds it: a sign-out, account switch or
+	// login another request made since must not be undone by this request's earlier copy.
+	if (
+		this.principalLoaded &&
+		Object.hasOwn(updatedSession, 'identityPrincipal') &&
+		!sameStoredPrincipal(committedSessionRow(this.sessionId)?.identityPrincipal, this.storedIdentityPrincipal)
+	) {
+		this.storedIdentityPrincipal = undefined;
+		this.principalLoaded = false;
+	}
 	if (Object.hasOwn(updatedSession, 'identityPrincipal')) {
 		updatedSession.identityPrincipal = this.storedIdentityPrincipal;
 		const tokenExpiresAt = (this.storedIdentityPrincipal as any)?.authExpiresAt * 1000;
@@ -720,12 +755,15 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	const queuedHeaders = this.responseHeaders?.length;
 	// updateSession takes the principal from this state, never from the update data
 	this.storedIdentityPrincipal = storedProviderPrincipal(user);
+	const principalLoaded = this.principalLoaded;
+	this.principalLoaded = false;
 	// a fresh id, so a session id planted before authentication never becomes an authenticated one
 	this.sessionId = undefined;
 	try {
 		await updateSession.call(this, { identityPrincipal: this.storedIdentityPrincipal });
 	} catch (error) {
 		this.storedIdentityPrincipal = previous.principal;
+		this.principalLoaded = principalLoaded;
 		this.sessionId = previous.sessionId;
 		if (queuedHeaders !== undefined) this.responseHeaders.length = queuedHeaders;
 		throw error;
@@ -754,6 +792,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		: await server.authenticateUser(username, password, request));
 	// a login of another kind ends the provider session this request held, here and in a later update's spread
 	this.storedIdentityPrincipal = undefined;
+	this.principalLoaded = false;
 	delete request.session.identityPrincipal;
 	request.session.update({ user: user && (user.getId?.() ?? user.username) });
 }
