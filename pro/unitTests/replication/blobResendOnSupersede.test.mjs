@@ -90,15 +90,22 @@ describe('a superseding subscription resends a live blob still in flight (harper
 		socket._socket.emit('drain');
 		await turns(60);
 	}
+	// One more send of the same file queues behind any send still pending for it, so once this one finishes
+	// every earlier send has been counted; returns the total, this one included.
+	async function sendsOnceSettled(expectedBefore) {
+		await until(() => finishedSends() >= expectedBefore, 'the earlier sends to finish');
+		await requestRow();
+		await until(() => finishedSends() >= expectedBefore + 1, 'the settling send to finish');
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		return finishedSends();
+	}
 
 	it('does not send a blob twice within one subscription', async () => {
 		await connect(buildLocalCapabilities(90_000, false, true));
 		await requestRow();
 		await requestRow();
 		await releaseBackpressure();
-		await until(() => finishedSends() >= 1, 'the blob send to finish');
-		await turns(60);
-		assert.equal(finishedSends(), 1);
+		assert.equal(await sendsOnceSettled(1), 2, 'the second request in the subscription sent nothing');
 	});
 
 	it('resends it after a new subscription request from a peer that takes resends', async () => {
@@ -108,7 +115,7 @@ describe('a superseding subscription resends a live blob still in flight (harper
 		await turns();
 		await requestRow();
 		await releaseBackpressure();
-		await until(() => finishedSends() >= 2, 'the blob to be sent again');
+		assert.equal(await sendsOnceSettled(2), 3, 'the request after the new subscription sent the blob again');
 		assert.deepEqual(socket.closes, []);
 	});
 
@@ -119,8 +126,6 @@ describe('a superseding subscription resends a live blob still in flight (harper
 		await turns();
 		await requestRow();
 		await releaseBackpressure();
-		await until(() => finishedSends() >= 1, 'the blob send to finish');
-		await turns(60);
-		assert.equal(finishedSends(), 1);
+		assert.equal(await sendsOnceSettled(1), 2, 'no resend to a peer without blobResend');
 	});
 });
