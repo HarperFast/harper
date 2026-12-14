@@ -1138,8 +1138,7 @@ export function recordUpdater(
 		if (replicaDeadlineNextEncoding !== undefined) assignMetadata |= HAS_REPLICA_DEADLINE;
 		metadataInNextEncoding = assignMetadata;
 		expiresAtNextEncoding = expiresAt;
-		// auditExpiresAt: -1 logs a write asked never to expire, since an entry that states nothing takes each
-		// applying node's default; null logs nothing whatever the header holds.
+		// -1 logs a write asked never to expire; null logs nothing, whatever the header holds
 		const statedExpiresAt = options?.auditExpiresAt;
 		const auditExpiresAt = statedExpiresAt === undefined ? expiresAt : statedExpiresAt;
 		// A rewrite of the unchanged value keeps the row's own answer: its version still identifies that value.

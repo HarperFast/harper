@@ -135,7 +135,7 @@ function openSseSubscriber(node, path, { lastEventId } = {}) {
 					incoming.on('data', (chunk) => {
 						bodyOnError += chunk;
 					});
-					incoming.on('end', () => {
+					incoming.on('close', () => {
 						if (!settled) {
 							settled = true;
 							resolve({ statusCode, bodyOnError });
@@ -171,7 +171,7 @@ function openSseSubscriber(node, path, { lastEventId } = {}) {
 							}
 							events.push({ event: evType, id: evId, data: parsed });
 							applyToClientModel(model, parsed);
-							if (evId) latestEventId = evId;
+							if (evId !== null) latestEventId = evId || null;
 						}
 					}
 				});
@@ -242,9 +242,9 @@ function openWsSubscriber(node, path) {
 
 async function waitHealth(baseUrl) {
 	await waitForCondition(
-		async () => {
+		async (signal) => {
 			try {
-				const r = await fetchWithRetry(`${baseUrl}/HealthPing/`, { retries: 0 });
+				const r = await fetchWithRetry(`${baseUrl}/HealthPing/`, { retries: 0, signal });
 				return r.status === 200;
 			} catch {
 				return false;
@@ -263,13 +263,21 @@ async function writeRec(baseUrl, params) {
 	return body;
 }
 
-async function inspectRec(baseUrl, table, id, readBlob = 1) {
+async function inspectRec(baseUrl, table, id, readBlob = 1, signal) {
 	const r = await fetchWithRetry(
-		`${baseUrl}/EntryInspector/?table=${encodeURIComponent(table)}&id=${encodeURIComponent(id)}&readBlob=${readBlob}`
+		`${baseUrl}/EntryInspector/?table=${encodeURIComponent(table)}&id=${encodeURIComponent(id)}&readBlob=${readBlob}`,
+		signal && { retries: 0, signal }
 	);
 	strictEqual(r.status, 200, `EntryInspector HTTP ${r.status} for ${table}/${id}`);
 	return r.json();
 }
+
+const SHORT_LIVED_ROWS = [
+	['PlainExpiryAsset', 'plain-short'],
+	['PlainExpiryAsset', 'plain-expired'],
+	['LongTtlMedia', 'long-expired'],
+	['LongTtlMedia', 'long-custom-short'],
+];
 
 function assertNoUncaughtErrors(logText, label) {
 	const bad = logText.split('\n').filter((l) => /uncaughtException|unhandledRejection/i.test(l));
@@ -299,7 +307,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 		let longCustomShortExp;
 		let longCustomExactExp;
 		let shortCustomLongExp;
-		// what the joiner held right after the copy, before any of these rows could be evicted
+		// each row as the joiner first held it, before it could be evicted there
 		const copiedBeforeExpiry = {};
 
 		const sharedConfig = (hostname) => ({
@@ -562,6 +570,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			wsLong = openWsSubscriber(nodeB, '/LongTtlMedia/');
 			wsPlain = openWsSubscriber(nodeB, '/PlainExpiryAsset/');
 			await Promise.all([wsLong.connected, wsPlain.connected]);
+			await Promise.race([Promise.all([sseLong.connected, ssePlain.connected]), delay(5_000)]);
 			await delay(250);
 
 			// Join Node B to Node A (full base copy A -> B)
@@ -614,18 +623,27 @@ for (const engine of ['rocksdb', 'lmdb']) {
 
 			// Wait for Node B to converge on healthy records + mid-copy writes + ENOENT advancement
 			await waitForCondition(
-				async () => {
-					const mNew = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-midcopy-new', 1);
-					const mOvr = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-overwrite', 1);
-					const mDel = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-delete', 0);
-					const pPat = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-patch-me', 1);
-					const f2 = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-fault-2', 1);
-					const f1 = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-fault-1', 1);
-					const sLong = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-custom-long', 0);
-					const aStatus = await sendOperation(nodeA, { operation: 'cluster_status' }).catch(() => ({}));
-					const copying = (aStatus.connections ?? [])
-						.flatMap((connection) => connection.database_sockets ?? [])
-						.some((socket) => socket.database === 'data' && socket.sendingMessage === 'Copying');
+				async (signal) => {
+					for (const [table, id] of SHORT_LIVED_ROWS) {
+						if (copiedBeforeExpiry[id]) continue;
+						const copied = await inspectRec(nodeB.httpURL, table, id, 0, signal);
+						if (copied.present) copiedBeforeExpiry[id] = copied;
+					}
+					const mNew = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-midcopy-new', 1, signal);
+					const mOvr = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-overwrite', 1, signal);
+					const mDel = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-delete', 0, signal);
+					const pPat = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-patch-me', 1, signal);
+					const f2 = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-fault-2', 1, signal);
+					const f1 = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-fault-1', 1, signal);
+					const sLong = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-custom-long', 0, signal);
+					const aStatus = await sendOperation(nodeA, { operation: 'cluster_status' }, { signal }).catch(
+						() => undefined
+					);
+					const copying =
+						!aStatus ||
+						(aStatus.connections ?? [])
+							.flatMap((connection) => connection.database_sockets ?? [])
+							.some((socket) => socket.database === 'data' && socket.sendingMessage === 'Copying');
 					return (
 						mNew.present &&
 						mNew.blobSha256 === expectedBlobHash(209, 0) &&
@@ -646,23 +664,15 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				{ timeoutMs: 60_000, pollMs: 400, description: `Node B full-copy convergence (${engine})` }
 			);
 
-			for (const [table, id] of [
-				['PlainExpiryAsset', 'plain-short'],
-				['PlainExpiryAsset', 'plain-expired'],
-				['LongTtlMedia', 'long-expired'],
-				['LongTtlMedia', 'long-custom-short'],
-			])
-				copiedBeforeExpiry[id] = await inspectRec(nodeB.httpURL, table, id, 0);
-
 			const [s1, s2] = await Promise.all([sseLong.connected, ssePlain.connected]);
 			strictEqual(s1.statusCode, 200, 'SSE /LongTtlMedia/ must connect 200');
 			strictEqual(s2.statusCode, 200, 'SSE /PlainExpiryAsset/ must connect 200');
 
 			// Wait past ShortTtlMedia eviction window (expiration: 2s + eviction: 1s) & plain-short/long-custom-short (5s)
 			await waitForCondition(
-				async () => {
-					const rA = await fetchWithRetry(`${nodeA.httpURL}/ShortTtlMedia/short-default`, { retries: 0 });
-					const rB = await fetchWithRetry(`${nodeB.httpURL}/ShortTtlMedia/short-default`, { retries: 0 });
+				async (signal) => {
+					const rA = await fetchWithRetry(`${nodeA.httpURL}/ShortTtlMedia/short-default`, { retries: 0, signal });
+					const rB = await fetchWithRetry(`${nodeB.httpURL}/ShortTtlMedia/short-default`, { retries: 0, signal });
 					return rA.status === 404 && rB.status === 404 && Date.now() > plainShortExp + 500;
 				},
 				{ timeoutMs: 20_000, pollMs: 300, description: `ShortTtlMedia default expiry & eviction (${engine})` }
@@ -971,19 +981,19 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			});
 
 			await waitForCondition(
-				async () => {
-					const a = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-immortal-live', 1);
-					const b = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-immortal-live', 1);
-					const c = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-live-default', 0);
+				async (signal) => {
+					const a = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-immortal-live', 1, signal);
+					const b = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-immortal-live', 1, signal);
+					const c = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-live-default', 0, signal);
 					return a.present && b.present && c.present;
 				},
 				{ timeoutMs: 15_000, pollMs: 200, description: `Live replication of immortal & control records (${engine})` }
 			);
 
 			await waitForCondition(
-				async () => {
-					const rA = await fetchWithRetry(`${nodeA.httpURL}/ShortTtlMedia/short-live-default`, { retries: 0 });
-					const rB = await fetchWithRetry(`${nodeB.httpURL}/ShortTtlMedia/short-live-default`, { retries: 0 });
+				async (signal) => {
+					const rA = await fetchWithRetry(`${nodeA.httpURL}/ShortTtlMedia/short-live-default`, { retries: 0, signal });
+					const rB = await fetchWithRetry(`${nodeB.httpURL}/ShortTtlMedia/short-live-default`, { retries: 0, signal });
 					return rA.status === 404 && rB.status === 404;
 				},
 				{ timeoutMs: 15_000, pollMs: 250, description: `short-live-default control expiration (${engine})` }
@@ -1053,9 +1063,10 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			});
 
 			await waitForCondition(
-				async () =>
-					(await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-gap-create', 0)).present &&
-					(await fetchWithRetry(`${nodeB.httpURL}/LongTtlMedia/long-resume-anchor`, { retries: 0 })).status === 404,
+				async (signal) =>
+					(await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-gap-create', 0, signal)).present &&
+					(await fetchWithRetry(`${nodeB.httpURL}/LongTtlMedia/long-resume-anchor`, { retries: 0, signal })).status ===
+						404,
 				{ timeoutMs: 15_000, pollMs: 200, description: `gap writes on Node B before the resume (${engine})` }
 			);
 			const resumed = openSseSubscriber(nodeB, '/LongTtlMedia/', { lastEventId: resumeId });
