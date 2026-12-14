@@ -12,7 +12,6 @@ import { copyFrameExpiresAt, copyFrameExtendedType } from '#src/pro/replication/
 
 const VERSION = 1_800_000_000_000;
 
-// what the copy walk sends for a row, decoded as its receiver decodes it
 function copied(entry, { isStub = false, isReplica = false, legacyStubCopy = false } = {}) {
 	const expiresAt = copyFrameExpiresAt(entry, isStub);
 	const extendedType = copyFrameExtendedType(entry, isReplica, legacyStubCopy, expiresAt);

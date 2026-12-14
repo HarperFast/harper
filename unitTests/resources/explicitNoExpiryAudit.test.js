@@ -1,7 +1,8 @@
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
-const { table } = require('#src/resources/databases');
 const { waitFor } = require('../waitFor');
+const { table, databases, database } = require('#src/resources/databases');
+const { replayLogs } = require('#src/resources/replayLogs');
 
 const DATABASE = 'explicit-no-expiry';
 const NOW = Date.now();
@@ -120,6 +121,20 @@ describe(`a write asked to never expire is logged as such (${ENGINE})`, function
 		assert(entry(Table, 'default').expiresAt > Date.now());
 	});
 
+	it('logs -1 for a record its source asked never to expire', async () => {
+		const Cache = newTable({ expiration: 3600 });
+		Cache.sourcedFrom({
+			get(id, context) {
+				context.expiresAt = -1;
+				return { id, v: 1 };
+			},
+		});
+		assert.strictEqual((await Cache.get('filled')).v, 1);
+		await waitFor(() => entry(Cache, 'filled')?.value);
+		assert.strictEqual(entry(Cache, 'filled').expiresAt, undefined);
+		assert.deepStrictEqual(await loggedExpiries(Cache, 'filled'), [-1]);
+	});
+
 	it('an older -1 write arriving after a newer expiring one logs -1 and leaves the newer expiry stored', async () => {
 		const Table = newTable();
 		await Table.put('row', { id: 'row', v: 0 });
@@ -132,4 +147,29 @@ describe(`a write asked to never expire is logged as such (${ENGINE})`, function
 		assert(expiries.includes(-1), `the late write's own -1 is logged, got ${expiries}`);
 		assert(expiries.includes(headExpiresAt));
 	});
+
+	(ENGINE === 'lmdb' ? it.skip : it)(
+		'replays a -1 write with no expiry, and a default write with its logged one',
+		async () => {
+			const Rows = table({
+				database: 'noexpiryreplay',
+				table: 'Rows',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'v' }],
+				audit: true,
+				expiration: 3600,
+			});
+			await Rows.put('kept', { id: 'kept', v: 1 }, { expiresAt: -1 });
+			await Rows.put('default', { id: 'default', v: 1 });
+			const defaultExpiresAt = entry(Rows, 'default').expiresAt;
+			// as after a crash that lost the rows but kept the log
+			await Rows.primaryStore.remove('kept');
+			await Rows.primaryStore.remove('default');
+			assert.strictEqual(entry(Rows, 'kept'), undefined);
+
+			await replayLogs(database({ database: 'noexpiryreplay', table: undefined }), databases.noexpiryreplay, true);
+			assert.strictEqual(entry(Rows, 'kept').value.v, 1);
+			assert.strictEqual(entry(Rows, 'kept').expiresAt, undefined);
+			assert.strictEqual(entry(Rows, 'default').expiresAt, defaultExpiresAt);
+		}
+	);
 });
