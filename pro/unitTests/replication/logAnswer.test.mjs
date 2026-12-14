@@ -11,6 +11,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		heldOrigins: ['local', 'born', 'leader', 'member'],
 		excluded: ['requester', 'leader', 'member'],
 		originCursors: undefined,
+		wholeOrigins: [],
 		plainRequest: true,
 		peerRecordsPosition: true,
 		...overrides,
@@ -19,10 +20,11 @@ describe('Answering a request with no position from the log of a snapshot-born n
 	it('owes no copy when every other origin reaches the requester directly', () => {
 		assert.strictEqual(logAnswerRefusal(answerable()), undefined);
 	});
-	it('owes no copy for an origin the requester sent its own cursor for', () => {
+	it('owes no copy for an origin the requester holds whole and sent its own cursor for', () => {
 		const state = answerable({
 			heldOrigins: ['local', 'leader', 'member', 'removed'],
 			originCursors: new Map([['removed', 5]]),
+			wholeOrigins: ['removed'],
 		});
 		assert.strictEqual(logAnswerRefusal(state), undefined);
 	});
@@ -47,6 +49,11 @@ describe('Answering a request with no position from the log of a snapshot-born n
 			'a removed origin the requester never received from',
 			{ heldOrigins: ['local', 'leader', 'member', 'removed'] },
 			/no other route to removed/,
+		],
+		[
+			'a requester whose cursor for a removed origin is not in a whole history',
+			{ heldOrigins: ['local', 'leader', 'member', 'removed'], originCursors: new Map([['removed', 5]]) },
+			/does not hold the whole history of removed/,
 		],
 		['a request for more than the own log', { plainRequest: false }, /more than this node's own log/],
 		['a peer that cannot take a position', { peerRecordsPosition: false }, /cannot record a position/],

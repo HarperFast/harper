@@ -234,10 +234,17 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 		}
 		await assertRestoredFromSnapshot(ctx.clone);
 		await put(ctx.clone, [record('from-clone', 'clone'), record('seed-4', 'clone-overwrote')]);
-		// a base copy of the clone carries puts only (harper#4860); members replay its log, which holds the delete
+		// a base copy carries puts only (harper#4860); the replay asserted below carries the delete
 		await remove(ctx.clone, ['seed-5']);
 		expected.delete('seed-5');
 		await waitForSameRows([ctx.leader, ctx.member, ctx.clone], expected, 'all three nodes to agree');
+		const cloneLog = await readLog(ctx.clone);
+		for (const node of [ctx.leader, ctx.member]) {
+			ok(
+				cloneLog.includes(`Replaying this node's log of ${DATABASE} to ${node.hostname} from its snapshot join`),
+				`${node.hostname} copied the database back from the clone instead of replaying its log`
+			);
+		}
 		assertBlobs(ctx.clone, ctx.leader);
 		const status = await sendOperation(ctx.clone, { operation: 'cluster_status' });
 		equal(status.connections.length, 2);

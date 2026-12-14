@@ -110,6 +110,7 @@ import { isValidFloor, originFloorsDurable } from '../../resources/originClosedF
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
+	originsHeldWhole,
 	positionBefore,
 	readCopyBounds,
 	readOriginStateEpoch,
@@ -861,6 +862,8 @@ export function logAnswerRefusal(state: {
 	heldOrigins: Iterable<string>;
 	excluded: readonly string[] | undefined;
 	originCursors: { has(name: string): boolean } | undefined;
+	/** Origins the requester holds whole, so its cursor for one is a position in a complete history. */
+	wholeOrigins: readonly string[] | undefined;
 	plainRequest: boolean;
 	peerRecordsPosition: boolean;
 }): string | undefined {
@@ -873,10 +876,21 @@ export function logAnswerRefusal(state: {
 	if (!state.excluded) return 'the request excludes no origin';
 	for (const name of state.heldOrigins) {
 		if (name === 'local' || name === state.thisNodeName) continue;
-		if (!state.excluded.includes(name) && !state.originCursors?.has(name))
-			return `the requester has no other route to ${name}`;
+		if (state.excluded.includes(name)) continue;
+		if (!state.originCursors?.has(name)) return `the requester has no other route to ${name}`;
+		if (!state.wholeOrigins?.includes(name)) return `the requester does not hold the whole history of ${name}`;
 	}
 	return undefined;
+}
+
+/** An unreadable copy bound proves nothing whole, so the request claims no origin. */
+function wholeOriginsOrNone(auditStore: any, dbisDB: any): string[] {
+	if (!auditStore || !dbisDB) return [];
+	try {
+		return originsHeldWhole(auditStore, dbisDB, Object.keys(exportIdMapping(auditStore)));
+	} catch {
+		return [];
+	}
 }
 
 /**
@@ -8414,6 +8428,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const leadingDupCursorByNode: Map<number, number> = new Map();
 	let ownNodeIdStore: any;
 	let ownNodeId: number | undefined;
+	function ownNodeIdOf(store: any): number {
+		if (ownNodeIdStore !== store || ownNodeId === undefined) {
+			ownNodeIdStore = store;
+			ownNodeId = getThisNodeId(store);
+		}
+		return ownNodeId;
+	}
 
 	/**
 	 * Decide whether an incoming record is a *provably-already-applied* leading duplicate that can be
@@ -9746,10 +9767,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									// the writer by name: the reader's retrieval socket has no map for this node's ids, and an
 									// id this node cannot name is left unnamed rather than claimed
 									originNode:
-										(entry.nodeId ?? 0) ===
-										(ownNodeIdStore === table.auditStore && ownNodeId !== undefined
-											? ownNodeId
-											: getThisNodeId(table.auditStore))
+										(entry.nodeId ?? 0) === ownNodeIdOf(table.auditStore)
 											? server.hostname
 											: getNodeNameForId(table.auditStore, entry.nodeId ?? 0, true),
 									user: entry.user,
@@ -10778,6 +10796,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											heldOrigins: [...held, ...Object.keys(exportIdMapping(auditStore))],
 											excluded: excludedNodes,
 											originCursors: originFloors,
+											wholeOrigins: Array.isArray(ownSubscription.wholeOrigins)
+												? ownSubscription.wholeOrigins.filter((name: unknown) => typeof name === 'string')
+												: undefined,
 											plainRequest:
 												databaseName !== 'system' &&
 												!restrictedSendingOrigins &&
@@ -12109,10 +12130,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Read only after proving the header is there: a body shorter than its own 8-byte header is
 			// malformed, and getFloat64 would throw a RangeError past every graceful path below.
 			const frameTxnLogKey = body.byteLength >= 8 ? decoder.getFloat64(0) : NaN;
-			if (ownNodeIdStore !== auditStore || ownNodeId === undefined) {
-				ownNodeIdStore = auditStore;
-				ownNodeId = getThisNodeId(auditStore);
-			}
+			ownNodeIdOf(auditStore);
 			if (!isValidFrameTxnLogKey(frameTxnLogKey)) {
 				// Hold rather than skip, as the missing-table-decoder path does: nothing durable or
 				// status-visible has moved yet, so closing leaves the cursor where it was and the peer
@@ -14620,7 +14638,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						startTime === 0 &&
 						!copyCursor &&
 						!shardingProjection &&
-						certifiesOriginFloors() && { noCursor: true }),
+						certifiesOriginFloors() && {
+							noCursor: true,
+							wholeOrigins: wholeOriginsOrNone(auditStore, dbisDB),
+						}),
 				};
 			});
 		if (

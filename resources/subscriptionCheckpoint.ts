@@ -310,6 +310,14 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 	return states;
 }
 
+/** The names among `names` whose whole history this node holds: a route certified from the origin's first entry. */
+export function originsHeldWhole(auditStore: any, dbisDb: any, names: Iterable<string>): string[] {
+	const states = readOriginStates(auditStore, dbisDb);
+	const whole = new Set<string>();
+	for (const state of states.values()) if (qualifies(state) && state.certifiedFrom === 0) whole.add(state.name);
+	return [...names].filter((name) => whole.has(name));
+}
+
 /**
  * The origin's generation its rows show current: the one its direct route last certified, when that route saw it
  * replace every other generation the rows name, or else the only one they name; either way one a row certifies at

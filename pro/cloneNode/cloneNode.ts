@@ -1361,10 +1361,6 @@ async function cloneApplications(): Promise<void> {
 	});
 }
 
-/**
- * Must run before `cloneSchemas` creates the databases empty. A database it does not restore is left to the base
- * copy, unless the restore left it reserved: then setup stops, and the next start finishes that restore.
- */
 /** The leader's `hdb_nodes` rows; a leader that cannot list them reads as restricted, so nothing is restored. */
 async function leaderNodeRows(): Promise<unknown[]> {
 	try {
@@ -1383,6 +1379,10 @@ async function leaderNodeRows(): Promise<unknown[]> {
 	return [{ replicates: false }];
 }
 
+/**
+ * Must run before `cloneSchemas` creates the databases empty. A database it does not restore is left to the base
+ * copy, unless the restore left it reserved: then setup stops, and the next start finishes that restore.
+ */
 async function cloneSnapshots(
 	leaderName: unknown,
 	shardedDatabases: readonly string[],
