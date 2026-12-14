@@ -375,6 +375,14 @@ function afterCompleteResponse(raw) {
 			}
 			case '/status':
 				return { status: JSON.parse(request.headers.get('x-status')), body: 'x' };
+			case '/bodyless': {
+				const length = request.headers.get('x-length');
+				return {
+					status: Number(request.headers.get('x-status')),
+					headers: length ? { 'content-length': length } : {},
+					body: 'hello',
+				};
+			}
 			case '/bad-body':
 				return { status: 200, body: 42 };
 			case '/latin1':
@@ -608,6 +616,63 @@ function afterCompleteResponse(raw) {
 			});
 			assert.match(res.raw, /^HTTP\/1\.1 (500 Internal Server Error|404 Not Found)\r\n/);
 			assert.strictEqual(res.body, '');
+		});
+	}
+
+	// what Node's ServerResponse sends: no Content-Length of its own on a response without a body, and the
+	// handler's own passed through
+	for (const [method, route, status, length, contentLength, body] of [
+		['HEAD', '/bodyless', 200, '', null, ''],
+		['HEAD', '/bodyless', 200, '5', '5', ''],
+		['GET', '/bodyless', 204, '', null, ''],
+		['GET', '/bodyless', 204, '5', '5', ''],
+		['GET', '/bodyless', 304, '5', '5', ''],
+		['GET', '/bodyless', 200, '', '5', 'hello'],
+		['HEAD', '/miss', 404, '', null, ''],
+		['HEAD', '/boom', 500, '', null, ''],
+	]) {
+		it(`frames ${method} ${route} ${status}${length ? ' with its own Content-Length' : ''} as Node does`, async function () {
+			const res = await rawExchange(socketPath, null, {
+				request: `${method} ${route} HTTP/1.1\r\nHost: h\r\nX-Status: ${status}\r\nX-Length: ${length}\r\nConnection: close\r\n\r\n`,
+			});
+			assert.ok(res.raw.startsWith(`HTTP/1.1 ${status} `), res.raw);
+			const lengths = [...res.raw.slice(0, res.raw.indexOf('\r\n\r\n')).matchAll(/\r\ncontent-length: *(\d+)/gi)];
+			assert.deepStrictEqual(
+				lengths.map((match) => match[1]),
+				contentLength == null ? [] : [contentLength]
+			);
+			assert.strictEqual(res.body, body);
+		});
+	}
+
+	for (const [method, status] of [
+		['HEAD', 200],
+		['GET', 204],
+		['GET', 304],
+	]) {
+		it(`answers the next request on a connection after a ${method} ${status} without a body`, async function () {
+			const raw = await new Promise((resolve, reject) => {
+				let text = '';
+				const socket = net.connect(socketPath, () =>
+					socket.write(`${method} /bodyless HTTP/1.1\r\nHost: h\r\nX-Status: ${status}\r\n\r\n`)
+				);
+				const timer = setTimeout(() => socket.destroy(new Error(`no second response: ${JSON.stringify(text)}`)), 5000);
+				socket.setEncoding('latin1');
+				socket.on('data', (chunk) => {
+					const first = !text;
+					text += chunk;
+					if (first) socket.write('GET /bodyless HTTP/1.1\r\nHost: h\r\nX-Status: 200\r\nConnection: close\r\n\r\n');
+				});
+				socket.on('error', reject);
+				socket.on('close', () => {
+					clearTimeout(timer);
+					resolve(text);
+				});
+			});
+			assert.match(
+				raw,
+				new RegExp(`^HTTP/1\\.1 ${status} [^]*?\\r\\n\\r\\nHTTP/1\\.1 200 OK\\r\\n[^]*\\r\\n\\r\\nhello$`)
+			);
 		});
 	}
 

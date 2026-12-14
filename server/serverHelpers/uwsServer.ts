@@ -450,7 +450,17 @@ function respondWithError(res: UwsResponse, method: string, release: () => void,
 	}
 	// the same renderer as the Node and Bun terminal handlers: the class name is the
 	// error code a client branches on, and it must not depend on the runtime
-	res.respond(head + '\r\ncontent-type: text/plain', method === 'HEAD' ? undefined : errorToString(error));
+	if (method === 'HEAD') respondWithoutBody(res, head + '\r\ncontent-type: text/plain', false);
+	else res.respond(head + '\r\ncontent-type: text/plain', errorToString(error));
+}
+
+// uWS's end() writes Content-Length: 0 for an empty body, where Node writes none on a response that has
+// no body and passes through one the handler set (a HEAD's is the length a GET would have)
+function respondWithoutBody(res: UwsResponse, head: string | Buffer, closeConnection: boolean): void {
+	res.cork(() => {
+		res.writeStatus(head);
+		res.endWithoutBody(undefined, closeConnection);
+	});
 }
 
 const statusLines: string[] = [];
@@ -480,12 +490,13 @@ let headClosesConnection = false;
 /**
  * The status line and header lines for uWS's writeStatus, checked as Node's writeHead checks them, so a
  * header Node would reject throws before anything is written. uWS frames the body itself, so
- * Content-Length and Transfer-Encoding are left out, and characters 0x80–0xff go out as the single
+ * Content-Length and Transfer-Encoding are left out, except a Content-Length on a response without a
+ * body (HEAD, 204, 304), which Node passes through; characters 0x80–0xff go out as the single
  * bytes Node writes rather than as UTF-8. uWS does not read the head it is given, so a Connection field
  * that lists close is left out too and reported in {@link headClosesConnection}, for uWS to write and
  * act on.
  */
-function renderHead(status: unknown, headers: Headers): string | Buffer {
+function renderHead(status: unknown, headers: Headers, bodyless: boolean): string | Buffer {
 	let head = statusLine(status);
 	headClosesConnection = false;
 	// WHATWG Headers comma-join Set-Cookie on iteration, which merges multiple cookies into one and
@@ -498,10 +509,17 @@ function renderHead(status: unknown, headers: Headers): string | Buffer {
 		if (value == null) continue;
 		// toLowerCase() never shortens a string and only lengthens one with non-ASCII, so other lengths cannot match
 		const length = (name as string).length;
-		if (
-			(length === 14 && (name as string).toLowerCase() === 'content-length') ||
-			(length === 17 && (name as string).toLowerCase() === 'transfer-encoding')
-		) {
+		if (length === 14 && (name as string).toLowerCase() === 'content-length') {
+			if (bodyless) {
+				if (Array.isArray(value)) for (const element of value) head = headerLine(head, name, element);
+				else head = headerLine(head, name, value);
+				continue;
+			}
+			if (Array.isArray(value)) for (const element of value) validateHeaderValue(name, element);
+			else validateHeaderValue(name, value);
+			continue;
+		}
+		if (length === 17 && (name as string).toLowerCase() === 'transfer-encoding') {
 			// uWS writes the framing itself, but a value Node would refuse is still refused
 			if (Array.isArray(value)) for (const element of value) validateHeaderValue(name, element);
 			else validateHeaderValue(name, value);
@@ -534,13 +552,16 @@ function writeResponse(
 ): void {
 	if (!response) {
 		release();
-		res.respond('404 Not Found', method === 'HEAD' ? undefined : 'Not found\n');
+		if (method === 'HEAD') respondWithoutBody(res, '404 Not Found', false);
+		else res.respond('404 Not Found', 'Not found\n');
 		return;
 	}
-	// A HEAD response must carry no body. The REST layer already nulls it, but uWS (unlike Node's
-	// ServerResponse) has no HEAD guard, so enforce it here for any handler that returns one.
+	const status = response.status || 200;
+	const code = (status as number) | 0;
+	// Node's ServerResponse sends no body for these whatever the handler returns; uWS has no such guard
+	const bodyless = method === 'HEAD' || code === 204 || code === 304;
 	let body = response.body;
-	if (method === 'HEAD' && body != null) {
+	if (bodyless && body != null) {
 		discardSource(body);
 		body = null;
 	}
@@ -557,7 +578,7 @@ function writeResponse(
 	const streaming = body != null && typeof (body as any).pipe === 'function';
 	let head: string | Buffer;
 	try {
-		head = renderHead(response.status || 200, headers);
+		head = renderHead(status, headers, bodyless);
 	} catch (error) {
 		discardSource(body);
 		// the request was already recorded with the handler's status, so this is where the 500 shows
@@ -567,7 +588,8 @@ function writeResponse(
 	if (!streaming) {
 		release();
 		try {
-			res.respond(head, (body ?? undefined) as any, headClosesConnection);
+			if (bodyless) respondWithoutBody(res, head, headClosesConnection);
+			else res.respond(head, (body ?? undefined) as any, headClosesConnection);
 		} catch (error) {
 			// thrown before anything was written: a body type uWS cannot send
 			logError(errorForLog(error));
