@@ -9,12 +9,17 @@
 //                      ceiling to cutting that file to the floor
 //   --push             <ref> is the tip a push replaced, so the range can hold changes made against other bases:
 //                      skip the floor rule, which judges one change
+//   --onto <ref>       judge the committed --head (default HEAD) as merged onto <ref>'s tip, with --base's rules against
+//                      that tip: a pull request's own merge commit is as old as its last push, so two changes that each
+//                      fit can pass separately and overflow together. A merge conflict fails; needs the history that
+//                      links the two. Excludes --base, --push, --stale and --update-ceilings
 //   --update-ceilings  rewrite CEILINGS_FILE from current sizes
 //   --stale            report-only: dead backticked paths and symbols, and files over ceiling (markdown, exit 0)
 //   --limit <chars>    cap the --stale report at about this many characters
 //   --root <dir>       check another tree (tests)
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -173,14 +178,17 @@ function textAt(root, commit, file) {
 	return git(root, 'cat-file', 'blob', `${commit}:${file}`).replace(/\r\n/g, '\n');
 }
 
-function baseState(root, base) {
-	let commit;
+function resolveCommit(root, ref, flag) {
 	try {
-		if (base.startsWith('-')) throw new Error('an option, not a ref');
-		commit = git(root, 'rev-parse', '--verify', '--quiet', `${base}^{commit}`).trim();
+		if (ref.startsWith('-')) throw new Error('an option, not a ref');
+		return git(root, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`).trim();
 	} catch {
-		throw new Error(`--base ${base} does not resolve to a commit in this checkout`);
+		throw new Error(`${flag} ${ref} does not resolve to a commit in this checkout`);
 	}
+}
+
+function baseState(root, base) {
+	const commit = resolveCommit(root, base, '--base');
 	const changed = new Set(
 		[
 			...git(root, 'diff', '--name-only', '-z', '--no-renames', commit, '--').split('\0'),
@@ -382,7 +390,7 @@ function checkLinks(root, design, errors) {
 	}
 }
 
-export async function checkDesignDocs({ root, base, push } = {}) {
+export async function checkDesignDocs({ root, base, push, baseLabel = base } = {}) {
 	const errors = [];
 	const warnings = [];
 	const { design, maps } = docFiles(root);
@@ -395,7 +403,7 @@ export async function checkDesignDocs({ root, base, push } = {}) {
 		!baseline || baseline.changed.has(file) || (ceilingsChanged && ceilings[file] !== baseline.ceilings?.[file]);
 	const report = (file, message) => {
 		if (inScope(file)) errors.push(message);
-		else warnings.push(`${message} (unchanged since ${base}, so not failing this change)`);
+		else warnings.push(`${message} (unchanged since ${baseLabel}, so not failing this change)`);
 	};
 	const update = 'run `npm run check:design-docs -- --update-ceilings`';
 	const floorText = (ceiling) => {
@@ -469,7 +477,7 @@ export async function checkDesignDocs({ root, base, push } = {}) {
 			const added = addedBytes(before, text);
 			if (size <= ceiling && size > ceilingFloor(ceiling) && added > room)
 				errors.push(
-					`${file}: this change adds ${formatBytes(added)} bytes of new text to a file ${formatBytes(Math.abs(room))} bytes ${room < 0 ? 'over' : 'under'} its ceiling of ${formatBytes(ceiling)} at ${base}, and cuts it back only to ${formatBytes(size)}; a change that has to cut to fit cuts to at most ${floorText(ceiling)} — prune ${formatBytes(size - ceilingFloor(ceiling))} more, then ${update}`
+					`${file}: this change adds ${formatBytes(added)} bytes of new text to a file ${formatBytes(Math.abs(room))} bytes ${room < 0 ? 'over' : 'under'} its ceiling of ${formatBytes(ceiling)} at ${baseLabel}, and cuts it back only to ${formatBytes(size)}; a change that has to cut to fit cuts to at most ${floorText(ceiling)} — prune ${formatBytes(size - ceilingFloor(ceiling))} more, then ${update}`
 				);
 		}
 	}
@@ -497,6 +505,60 @@ export async function checkDesignDocs({ root, base, push } = {}) {
 			errors.push(`${map}:${problem.line} \`${problem.text}\`: ${problem.why}`);
 	}
 	return { errors, warnings };
+}
+
+const IDENT = 'design-docs-check';
+// No GIT_* variable and no user or system config: a merge driver or attribute set on one machine only would make the
+// merge differ between a developer's run and CI's.
+const isolatedEnv = () => ({
+	...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+	GIT_CONFIG_GLOBAL: os.devNull,
+	GIT_CONFIG_NOSYSTEM: '1',
+	GIT_AUTHOR_NAME: IDENT,
+	GIT_AUTHOR_EMAIL: `${IDENT}@localhost`,
+	GIT_COMMITTER_NAME: IDENT,
+	GIT_COMMITTER_EMAIL: `${IDENT}@localhost`,
+});
+
+// Merges the committed `head` into a throwaway worktree of `onto`'s tip and judges that tree against the tip, so
+// `root` is never touched. `head` and `onto` need the history that links them: git derives the merge base itself.
+export async function checkDesignDocsOnto({ root, onto, head = 'HEAD' } = {}) {
+	const tip = resolveCommit(root, onto, '--onto');
+	const change = resolveCommit(root, head, '--head');
+	const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'design-docs-onto-'));
+	const tree = path.join(scratch, 'tree');
+	const hooks = path.join(scratch, 'hooks');
+	fs.mkdirSync(hooks);
+	const env = isolatedEnv();
+	const run = (cwd, ...args) => spawnSync('git', args, { cwd, env, encoding: 'utf8', maxBuffer: 1 << 26 });
+	try {
+		const added = run(root, '-c', `core.hooksPath=${hooks}`, 'worktree', 'add', '--quiet', '--detach', tree, tip);
+		if (added.status !== 0) throw new Error(`cannot check out ${onto} to merge onto: ${added.stderr.trim()}`);
+		const merged = run(tree, 'merge', '--no-commit', '--no-ff', '--no-edit', change);
+		if (merged.status !== 0) {
+			const conflicts = run(tree, 'diff', '--name-only', '--diff-filter=U').stdout.split('\n').filter(Boolean);
+			if (!conflicts.length)
+				throw new Error(
+					`cannot merge ${head} onto ${onto}: ${(merged.stderr || merged.stdout).trim()} (does the checkout hold the history that links them?)`
+				);
+			return {
+				errors: [
+					`${head} does not merge cleanly onto ${onto}; conflicts in ${conflicts.join(', ')} — merge or rebase it, which runs this check again`,
+				],
+				warnings: [],
+				tip,
+				change,
+			};
+		}
+		return { ...(await checkDesignDocs({ root: tree, base: tip, baseLabel: onto })), tip, change };
+	} finally {
+		try {
+			fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+		} catch (error) {
+			console.error(`warning: could not remove ${scratch}: ${error.message}`);
+		}
+		run(root, 'worktree', 'prune');
+	}
 }
 
 // Names that are live for a DESIGN.md reference: every identifier, private name and word of a string or
@@ -698,6 +760,8 @@ async function main(args) {
 	let push = false;
 	let mode = 'check';
 	let limit;
+	let onto;
+	let head;
 	const value = (i) => {
 		if (args[i + 1] === undefined) throw new Error(`${args[i]} needs a value`);
 		return args[i + 1];
@@ -705,6 +769,8 @@ async function main(args) {
 	for (let i = 0; i < args.length; i++) {
 		if (args[i] === '--base') base = value(i++);
 		else if (args[i] === '--root') root = path.resolve(value(i++));
+		else if (args[i] === '--onto') onto = value(i++);
+		else if (args[i] === '--head') head = value(i++);
 		else if (args[i] === '--push') push = true;
 		else if (args[i] === '--stale') mode = 'stale';
 		else if (args[i] === '--update-ceilings') mode = 'update';
@@ -713,6 +779,14 @@ async function main(args) {
 			console.error(`check-design-docs: unknown argument ${args[i]}`);
 			return 2;
 		}
+	}
+	if (head !== undefined && onto === undefined) {
+		console.error('check-design-docs: --head needs --onto');
+		return 2;
+	}
+	if (onto !== undefined && (base !== undefined || push || mode !== 'check')) {
+		console.error('check-design-docs: --onto cannot combine with --base, --push, --stale or --update-ceilings');
+		return 2;
 	}
 	if (mode === 'stale') {
 		const text = await staleReport({ root, limit });
@@ -727,7 +801,9 @@ async function main(args) {
 		);
 		return 0;
 	}
-	const { errors, warnings } = await checkDesignDocs({ root, base, push });
+	const { errors, warnings, tip, change } =
+		onto === undefined ? await checkDesignDocs({ root, base, push }) : await checkDesignDocsOnto({ root, onto, head });
+	if (tip) console.log(`design docs: ${change.slice(0, 10)} merged onto ${onto} (${tip.slice(0, 10)})`);
 	for (const warning of warnings) console.error(`warning: ${warning}`);
 	if (errors.length) {
 		console.error(errors.map((e) => `error: ${e}`).join('\n'));
