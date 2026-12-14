@@ -8254,6 +8254,27 @@ export function makeTable(options): TableResourceClass {
 									: rebuildUpdateBefore(incrementalUpdateToApply ?? recordUpdate, newerUpdate, fullUpdate);
 								if (!incrementalUpdateToApply) return writeCommit(false); // if all changes are overwritten, nothing left to do
 							}
+							const headHidesNewerWrites =
+								precedesExisting < 0 && (auditWalkCapped || auditHistoryMissing) && existingRecord != null;
+							let supersededByStaged = false;
+							if (headHidesNewerWrites && priorChange) {
+								// A head this transaction staged has no committed entry for the walk to find, but its
+								// newer writes to the key are known: fold them like collected patches.
+								const collected = incrementalUpdateToApply ?? recordUpdate;
+								const folded = rebuildBeforeStagedWrites(
+									collected,
+									write,
+									txnTime,
+									options?.nodeId,
+									transaction?.getTimestamp?.(),
+									fullUpdate
+								);
+								if (folded !== collected) {
+									auditRecordToStore = recordUpdate;
+									if (folded) incrementalUpdateToApply = folded;
+									else supersededByStaged = true;
+								}
+							}
 							if (
 								fullUpdate &&
 								!incrementalUpdateToApply &&
@@ -8273,19 +8294,9 @@ export function makeTable(options): TableResourceClass {
 								write.skipped = true;
 								return;
 							}
-							if (precedesExisting < 0 && (auditWalkCapped || auditHistoryMissing) && existingRecord != null) {
-								let remaining = incrementalUpdateToApply ?? recordUpdate;
-								// A head this transaction staged has no committed entry for the walk to find. For a write
-								// that follows the committed head, the transaction's own writes are every newer write.
-								if (priorChange)
-									remaining = rebuildBeforeStagedWrites(
-										remaining,
-										write,
-										txnTime,
-										options?.nodeId,
-										transaction?.getTimestamp?.(),
-										fullUpdate
-									);
+							if (headHidesNewerWrites) {
+								let remaining = supersededByStaged ? null : (incrementalUpdateToApply ?? recordUpdate);
+								// Behind the committed head too, its history is as unknown as the walk left it.
 								if (remaining && !(priorChange && followsCommittedHead(id, txnTime, options?.nodeId)))
 									remaining = remainingAgainstRecord(remaining, existingRecord);
 								// Emptied, it still stores the row: its receipt, placement and audit ref ride on that write.
@@ -15458,13 +15469,15 @@ export function makeTable(options): TableResourceClass {
 	) {
 		let newer: any[] | undefined;
 		for (let prior = write.priorWrite; prior && update; prior = prior.priorWrite) {
-			if (prior.skipped || !prior.pendingChanges) continue;
+			const staged = prior.stagedEntry;
+			const removes = staged !== undefined && staged.value === undefined && !(staged.metadataFlags & INVALIDATED);
+			if (prior.skipped || !(prior.pendingChanges || removes)) continue;
 			const priorVersion = prior.recordVersion ?? frameVersion ?? Infinity;
 			if (
 				precedesExistingVersion(version, { version: priorVersion, nodeId: prior.nodeId, key: write.key }, nodeId) >= 0
 			)
 				continue;
-			if (prior.fullUpdate) return null;
+			if (removes || prior.fullUpdate) return null;
 			if (fullUpdate) (newer ??= []).unshift(prior);
 			else update = rebuildUpdateBefore(update, prior.pendingChanges);
 		}

@@ -227,6 +227,45 @@ for (const loadAsInstance of [true, false]) {
 			assert.deepStrictEqual(await idsTagged('base'), []);
 		});
 
+		async function applyFrame(id, frameVersion, writes) {
+			const nodeId = getIdOfRemoteNode('incomplete-history-late', Rows.auditStore);
+			const context = { source: {}, sourceApply: true, timestamp: frameVersion };
+			await transaction(context, async () => {
+				for (const [type, version, update] of writes) {
+					const resource = await Rows.getResource(id, context);
+					if (type === 'delete') await resource._writeDelete(id, { nodeId, version });
+					else await resource._writeUpdate(id, update, type === 'put', { isNotification: true, nodeId, version });
+				}
+			});
+		}
+
+		itOnRocksDB('an older full put staged after a newer patch of its frame merges under that patch', async () => {
+			const id = `frame-${nextId++}`;
+			const version = (nextTimestamp += 10_000);
+			await Rows.put(id, { tag: 'base', extra: 'base' }, { timestamp: version });
+			await applyFrame(id, version + 200, [
+				['patch', version + 100, { extra: 'newer' }],
+				['put', version + 50, { id, tag: 'put', extra: 'put', other: 'added' }],
+			]);
+			const { id: _id, ...fields } = { ...Rows.primaryStore.getEntry(id).value };
+			assert.deepStrictEqual(fields, { tag: 'put', extra: 'newer', other: 'added' });
+			assert.deepStrictEqual(await idsTagged('base'), []);
+		});
+
+		itOnRocksDB('an older patch staged after a newer delete and recreation of its frame adds nothing', async () => {
+			const id = `frame-${nextId++}`;
+			const version = (nextTimestamp += 10_000);
+			await Rows.put(id, { tag: 'base', extra: 'base' }, { timestamp: version });
+			await applyFrame(id, version + 200, [
+				['delete', version + 100],
+				['patch', version + 150, { extra: 'recreated' }],
+				['patch', version + 50, { tag: 'older', other: 'older' }],
+			]);
+			const { id: _id, ...fields } = { ...Rows.primaryStore.getEntry(id).value };
+			assert.deepStrictEqual(fields, { extra: 'recreated' });
+			assert.ok(!(await idsTagged('older')).includes(id));
+		});
+
 		itOnRocksDB('a late patch keeps newer fields beyond the audit walk depth cap', async () => {
 			const id = `capped-${nextId++}`;
 			const timestamp = (nextTimestamp += 100_000);
