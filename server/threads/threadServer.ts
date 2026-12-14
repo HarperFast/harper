@@ -231,7 +231,7 @@ function closeServers() {
 					clearTimeout(forceExit);
 					requestsDrained();
 					resolve();
-				});
+				}, requestsDrained);
 			})
 		);
 	}
@@ -670,8 +670,12 @@ function listenOnUwsServer(key: string, cfg: any) {
 	return createUwsServer(cfg).then(({ drain }) => {
 		// no closeIdleConnections: closeServers() waits on drain() instead of its Node keep-alive loop
 		SERVERS[key] = {
-			close(callback) {
-				drain(() => callback?.());
+			// Requests drain first; like a Node server, the listener is closed once its WebSockets are too.
+			close(callback, requestsDrained) {
+				drain(() => {
+					requestsDrained?.();
+					httpComponent.whenUwsWebSocketsClosed(cfg).then(() => callback?.());
+				});
 			},
 		};
 		// createUwsServer() only resolves once uWS's own listen_unix() confirms the bind, so

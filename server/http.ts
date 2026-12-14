@@ -2015,6 +2015,15 @@ const websocketListeners = [],
 // A uWS-served port's WebSockets, which no ws server tracks
 const uwsWebSockets = new Set<any>();
 let uwsWebSocketsClosing = false;
+// Each uWS listener's open WebSockets, by its serve config
+const uwsListenerWebSockets = new WeakMap<object, { open: Set<any>; closed?: PromiseWithResolvers<void> }>();
+/** Settles once the listener serving `cfg` has no WebSocket open, as a Node server's close() waits for its upgraded sockets. */
+export function whenUwsWebSocketsClosed(cfg: object): Promise<void> {
+	const listener = uwsListenerWebSockets.get(cfg);
+	if (!listener?.open.size) return Promise.resolve();
+	listener.closed ??= Promise.withResolvers<void>();
+	return listener.closed.promise;
+}
 export function hasOpenWebSockets(): boolean {
 	if (uwsWebSockets.size > 0) return true;
 	for (const port in websocketServers) {
@@ -2070,7 +2079,16 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 				// after closeWebSockets(), where a ws server answers an upgrade 503, uWS has already sent 101
 				if (uwsWebSocketsClosing) return ws.close(1001, 'Server shutting down');
 				uwsWebSockets.add(ws);
-				ws.once('close', () => uwsWebSockets.delete(ws));
+				let listener = uwsListenerWebSockets.get(cfg);
+				if (!listener) uwsListenerWebSockets.set(cfg, (listener = { open: new Set() }));
+				listener.open.add(ws);
+				ws.once('close', () => {
+					uwsWebSockets.delete(ws);
+					listener.open.delete(ws);
+					if (listener.open.size > 0) return;
+					listener.closed?.resolve();
+					listener.closed = undefined;
+				});
 				try {
 					// UwsRequest.signal falls back to a controller nothing can fire. Wire a real one, the
 					// same way uwsServer.ts's HTTP path wires res.onAborted.
