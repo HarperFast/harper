@@ -2,9 +2,10 @@
 // own maxPayload (server/http.ts). The pre-verdict pair also bounds what an admitted connection leaves unread.
 export const PRE_VERDICT_MAX_BYTES = 4 * 1024 * 1024;
 export const PRE_VERDICT_MAX_FRAMES = 1024;
-// what one turn may queue for a reader that had read everything before it: more than a 64 KiB read of minimal
-// frames holds, and short of the length (about 15,000 on Node 24) past which draining by shift() turns quadratic
-export const UNREAD_BURST_MAX_FRAMES = 10 * PRE_VERDICT_MAX_FRAMES;
+// An admitted connection's unread messages. A transport emits every message of one read before a reader can resume:
+// up to 10,923 empty masked frames from a 64 KiB TCP read, about 13,650 when TLS also completes a buffered record,
+// after the 1,024 held before admission.
+export const UNREAD_MAX_FRAMES = 16 * PRE_VERDICT_MAX_FRAMES;
 export const REFUSED_CLOSE_GRACE_MS = 2000;
 export const REFUSED_MAX_DISCARDED_BYTES = 64 * 1024;
 

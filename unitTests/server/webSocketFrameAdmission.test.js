@@ -24,7 +24,7 @@ const {
 	PRE_VERDICT_MAX_FRAMES,
 	REFUSED_CLOSE_GRACE_MS,
 	REFUSED_MAX_DISCARDED_BYTES,
-	UNREAD_BURST_MAX_FRAMES,
+	UNREAD_MAX_FRAMES,
 } = require('#src/server/serverHelpers/webSocketAdmission');
 const { registeredProtocolTokens } = require('#src/server/serverHelpers/webSocketProtocol');
 const { waitFor } = require('../waitFor');
@@ -522,7 +522,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 
 		it('closes a connection whose resource leaves more messages unread than the limit', async () => {
 			const { client } = await admittedClient(neverResponds);
-			for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
+			for (let i = 0; i <= UNREAD_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
 
 			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});
@@ -552,7 +552,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				incomingMessages.on('data', (message) => connection.received.push(message));
 				return new IterableEventQueue();
 			});
-			const total = PRE_VERDICT_MAX_FRAMES * 2;
+			const total = UNREAD_MAX_FRAMES * 2;
 			for (let i = 0; i < total; i++) client.send(JSON.stringify({ sequence: i }));
 
 			await waitFor(() => connects[0].received.length === total);
@@ -561,8 +561,8 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 
 		it('keeps open a connection whose resource iterates every message, past the limit in total', async () => {
 			const { client } = await admittedClient();
-			const window = PRE_VERDICT_MAX_FRAMES / 4;
-			const total = PRE_VERDICT_MAX_FRAMES * 2;
+			const window = UNREAD_MAX_FRAMES / 4;
+			const total = UNREAD_MAX_FRAMES * 2;
 			for (let sent = 0; sent < total;) {
 				for (const end = sent + window; sent < end; sent++) client.send(JSON.stringify({ sequence: sent }));
 				await waitFor(() => client.messages.length === sent);
@@ -579,24 +579,25 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				for await (const message of incomingMessages) connection.received.push(message);
 			})();
 
-		it('keeps open a connection whose resource reads every message, through one turn past the limit', async () => {
+		it('keeps open a connection whose resource reads every message, through one turn of the limit', async () => {
 			const { client, connects } = await admittedClient(readsEveryMessage);
-			const total = PRE_VERDICT_MAX_FRAMES * 4;
-			deliverInOneTurn(total);
+			deliverInOneTurn(UNREAD_MAX_FRAMES);
 
-			await waitFor(() => connects[0].received.length === total);
+			await waitFor(() => connects[0].received.length === UNREAD_MAX_FRAMES);
 			await new Promise((resolve) => setImmediate(resolve));
 			assert.strictEqual(client.readyState, WebSocket.OPEN);
 		});
 
-		it('closes a connection when one turn delivers more than a reader that kept up may take', async () => {
-			const { client } = await admittedClient(readsEveryMessage);
-			deliverInOneTurn(UNREAD_BURST_MAX_FRAMES + 2);
+		it('keeps open a connection whose resource reads every message, through 50,000 sent without waiting', async () => {
+			const { client, connects } = await admittedClient(readsEveryMessage);
+			const total = 50000;
+			for (let i = 0; i < total; i++) client.send(JSON.stringify({ sequence: i }));
 
-			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
+			await waitFor(() => connects[0].received.length === total || client.readyState !== WebSocket.OPEN);
+			assert.strictEqual(client.readyState, WebSocket.OPEN);
 		});
 
-		it('closes a connection when one turn delivers more bytes than the limit to a reader that kept up', async () => {
+		it('closes a connection when one turn delivers more bytes than the limit to a resource that reads every message', async () => {
 			const { client, connects } = await admittedClient(readsEveryMessage);
 			const large = Buffer.from(JSON.stringify({ padding: 'x'.repeat(PRE_VERDICT_MAX_BYTES / 4) }));
 			for (let i = 0; i < 6; i++) serverSockets[0].ws.emit('message', large);
@@ -605,11 +606,9 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			assert.ok(connects[0].received.length < 6);
 		});
 
-		it('holds a resource already behind to the message limit, refusing before decoding', async () => {
+		it('refuses the message past the limit before decoding it', async () => {
 			const { client } = await admittedClient(neverResponds);
-			deliverInOneTurn(1);
-			await new Promise((resolve) => setImmediate(resolve));
-			deliverInOneTurn(PRE_VERDICT_MAX_FRAMES - 1);
+			deliverInOneTurn(UNREAD_MAX_FRAMES);
 			// not JSON: decoded, it would close with 1007
 			serverSockets[0].ws.emit('message', Buffer.from('x'));
 
@@ -626,7 +625,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 					}
 				})()
 			);
-			for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES * 4; i++) client.send(JSON.stringify({ sequence: i }));
+			for (let i = 0; i <= UNREAD_MAX_FRAMES * 2; i++) client.send(JSON.stringify({ sequence: i }));
 
 			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});
@@ -655,7 +654,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			try {
 				const client = await connectClient();
 				await waitFor(() => serverSockets[0]);
-				for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
+				for (let i = 0; i <= UNREAD_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
 				code = (await client.closed).code;
 				await waitFor(() => aborts === 1 && response.returns === 1);
 			} finally {
@@ -705,7 +704,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		it('returns the response once when the server refuses a connection that then closes', async () => {
 			const response = countingResponse();
 			const { client } = await admittedClient(() => response);
-			for (let i = 0; i <= PRE_VERDICT_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
+			for (let i = 0; i <= UNREAD_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
 			await client.closed;
 			await waitFor(() => serverSockets[0].closed);
 

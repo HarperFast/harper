@@ -154,12 +154,11 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
 - After admission REST's `BoundedEventQueue` bounds what the resource leaves unread and closes with
   1009 past it. A message handed to a waiting reader or `data` listener is never counted, and a lone
   message is held whatever its size (the transport's `maxPayload` bounds it), so a busy resource
-  still gets a large one. A transport emits every message of one read synchronously and a `for await`
-  reader resumes only in the microtasks after, so a per-message check closed a reader that keeps up.
-  `deliver` therefore judges by turn: a resource that had read everything when the turn began
-  (`turnBacklog`) takes up to `UNREAD_BURST_MAX_FRAMES` messages (bytes stay bounded), and
-  `checkUnread` applies the bound in a `setImmediate`; one already behind is held to `canAccept` per
-  message. Both refuse before decoding, so nothing past the bound is decoded. The queue closes before `refuse()`, whose uWS close
+  still gets a large one. `deliver` checks `canAccept` before decoding, so nothing past the bound is
+  decoded. A transport emits every message of one read before a `for await` reader resumes, so the
+  bound, `UNREAD_MAX_FRAMES`, is sized above what one turn can deliver (see its comment); 1,024 closed
+  a reader that keeps up. The queue drains by head index (`getNextMessage`), since `shift()` past about
+  16,000 entries copies the array per call. The queue closes before `refuse()`, whose uWS close
   runs the socket's close listeners synchronously, and a throw from a resource's close listener is
   caught so the refusal runs.
 - A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from

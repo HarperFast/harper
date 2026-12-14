@@ -16,24 +16,22 @@ describe('BoundedEventQueue', () => {
 		assert.ok(queue.canAccept(9));
 	});
 
-	it('reports what it holds unread past its bound, never one message alone', () => {
-		const queue = new BoundedEventQueue(2, 10);
-		queue.deliver({ n: 1 }, 60);
-		assert.ok(!queue.exceedsLimit(), 'one message alone, whatever its size');
-		queue.getNextMessage();
-		queue.deliver({ n: 2 }, 6);
-		queue.deliver({ n: 3 }, 4);
-		assert.ok(!queue.exceedsLimit(), 'at both limits');
-		assert.ok(!queue.canAccept(0), 'no more messages');
-		assert.ok(queue.canAccept(0, 3), 'a larger message count when given one');
-		assert.ok(!queue.canAccept(1, 3), 'never more bytes');
-		queue.deliver({ n: 4 }, 0);
-		assert.ok(queue.exceedsLimit(), 'over the message limit');
-		queue.getNextMessage();
-		assert.ok(!queue.exceedsLimit(), 'a partial drain clears it');
-		queue.getNextMessage();
-		queue.deliver({ n: 5 }, 11);
-		assert.ok(queue.exceedsLimit(), 'over the byte limit');
+	it('keeps order and its counts across reads that leave messages unread', () => {
+		const queue = new BoundedEventQueue(5000, 1e9);
+		let sent = 0;
+		let read = 0;
+		// past the head index's compaction, with messages left unread each time
+		for (let round = 0; round < 4; round++) {
+			for (let i = 0; i < 3000; i++) queue.deliver({ n: sent++ }, 2);
+			for (let i = 0; i < 2500; i++) assert.strictEqual(queue.getNextMessage().n, read++);
+			assert.strictEqual(queue.unreadCount, sent - read);
+			assert.strictEqual(queue.queuedBytes, 2 * (sent - read));
+			assert.strictEqual(queue.canAccept(0), sent - read < 5000);
+		}
+		while (read < sent) assert.strictEqual(queue.getNextMessage().n, read++);
+		assert.strictEqual(queue.queue.length, 0, 'emptied once read, so the base still sees no unread message');
+		assert.strictEqual(queue.queuedBytes, 0);
+		assert.strictEqual(queue.getNextMessage(), undefined);
 	});
 
 	it('counts the bytes of a lone oversized message, so the next one is refused', () => {
@@ -171,10 +169,10 @@ describe('BoundedEventQueue', () => {
 		const received = [];
 		queue.once('data', (message) => received.push(message.n));
 		assert.deepEqual(received, [1]);
-		assert.strictEqual(queue.queue.length, 2);
+		assert.strictEqual(queue.unreadCount, 2);
 		assert.strictEqual(queue.queuedBytes, 10);
 		queue.deliver({ n: 4 }, 5);
-		assert.strictEqual(queue.queue.length, 3, 'buffered, not emitted to no one');
+		assert.strictEqual(queue.unreadCount, 3, 'buffered, not emitted to no one');
 	});
 
 	it('keeps a message sent during a backlog drain behind the backlog, when a listener replaces itself', () => {

@@ -41,10 +41,9 @@ import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import {
 	PRE_VERDICT_LIMIT_REASON,
 	PRE_VERDICT_MAX_BYTES,
-	PRE_VERDICT_MAX_FRAMES,
 	UNDECODABLE_MESSAGE_REASON,
-	UNREAD_BURST_MAX_FRAMES,
 	UNREAD_LIMIT_REASON,
+	UNREAD_MAX_FRAMES,
 	WEBSOCKET_INVALID_PAYLOAD,
 	WEBSOCKET_MESSAGE_TOO_BIG,
 	WEBSOCKET_OPEN,
@@ -1036,7 +1035,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 	scope.server.ws(
 		async (ws, request: any, chainCompletion) => {
 			connectionCount++;
-			const incomingMessages = new BoundedEventQueue(PRE_VERDICT_MAX_FRAMES, PRE_VERDICT_MAX_BYTES);
+			const incomingMessages = new BoundedEventQueue(UNREAD_MAX_FRAMES, PRE_VERDICT_MAX_BYTES);
 			if (!addedMetrics) {
 				addedMetrics = true;
 				addAnalyticsListener(reportConnections);
@@ -1058,31 +1057,15 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				if (withinPreVerdictBudget(body.length)) heldFrames?.push(body);
 				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
 			};
-			const refuseUnread = () => {
-				try {
-					// first: uWS runs the socket's close listeners inside the close that refuse() sends
-					incomingMessages.close();
-				} catch (error) {
-					harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
-				}
-				refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
-			};
-			// A transport emits every message of one read in one turn, and a reader resumes only in the microtasks
-			// after it, so a reader that had read everything when the turn began may take up to UNREAD_BURST_MAX_FRAMES
-			// in the turn, judged in checkUnread once it has had its turn; one already behind is held to the bound per
-			// message. Both are refused before decoding. The queue only grows within a turn, so its length before the
-			// turn's first queued message says which.
-			let turnBacklog: boolean | undefined;
-			const endTurn = () => (turnBacklog = undefined);
-			let unreadCheck: ReturnType<typeof setImmediate> | undefined;
-			const checkUnread = () => {
-				unreadCheck = undefined;
-				if (!closed && !refused && incomingMessages.exceedsLimit()) refuseUnread();
-			};
 			const deliver = (body) => {
-				const behind = turnBacklog ?? (incomingMessages.queue?.length ?? 0) > 0;
-				if (!incomingMessages.canAccept(body.length, behind ? PRE_VERDICT_MAX_FRAMES : UNREAD_BURST_MAX_FRAMES)) {
-					refuseUnread();
+				if (!incomingMessages.canAccept(body.length)) {
+					try {
+						// first: uWS runs the socket's close listeners inside the close that refuse() sends
+						incomingMessages.close();
+					} catch (error) {
+						harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
+					}
+					refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
 					return false;
 				}
 				let data;
@@ -1101,12 +1084,6 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
 				incomingMessages.deliver(data, body.length);
-				// a message a waiting reader took leaves nothing to judge
-				if (turnBacklog === undefined && incomingMessages.queue?.length > 0) {
-					turnBacklog = behind;
-					queueMicrotask(endTurn);
-				}
-				if (unreadCheck === undefined && incomingMessages.exceedsLimit()) unreadCheck = setImmediate(checkUnread);
 				return true;
 			};
 			let messageListener = holdFrame;

@@ -296,32 +296,31 @@ class EventQueueIterator<Event extends object = any> implements AsyncIterator<Ev
 
 /**
  * A queue with a bound on what it holds unread: a message count and the bytes of the messages a sender passed to
- * `deliver()`. A message handed straight to a waiting reader or a 'data' listener is never counted, and a
- * message's bytes are released before it is handed out. The sender decides when to judge the bound.
+ * `deliver()`, which checks `canAccept()` first. A message handed straight to a waiting reader or a 'data' listener
+ * is never counted, and a message's bytes are released before it is handed out.
  */
 export class BoundedEventQueue<Event extends object = any> extends IterableEventQueue<Event> {
 	readonly maxMessages: number;
 	readonly maxBytes: number;
 	queuedBytes = 0;
-	// from #sizeHead on, parallel to `queue`: one entry for each queued message, read by index so a drain shifts
-	// only `queue`
+	// Unread messages are `queue` from #head on, read by index: shift() on an array past about 16,000 entries copies
+	// the rest on every call. `queue` is emptied when the last is read, so the base class's `queue.length > 0` still
+	// means unread messages remain. #sizes runs parallel to `queue`.
+	#head = 0;
 	#sizes: number[] | undefined;
-	#sizeHead = 0;
 	#endsWhenRead = false;
 	constructor(maxMessages: number, maxBytes: number) {
 		super();
 		this.maxMessages = maxMessages;
 		this.maxBytes = maxBytes;
 	}
-	/** Whether a message of `byteLength` fits; an empty queue takes any one message, which its transport bounds. */
-	canAccept(byteLength: number, maxMessages = this.maxMessages): boolean {
-		const queued = this.queue?.length ?? 0;
-		return queued === 0 || (queued < maxMessages && this.queuedBytes + byteLength <= this.maxBytes);
+	get unreadCount(): number {
+		return (this.queue?.length ?? 0) - this.#head;
 	}
-	/** Whether what it holds unread is past its bound; one message alone never is. */
-	exceedsLimit(): boolean {
-		const queued = this.queue?.length ?? 0;
-		return queued > 1 && (queued > this.maxMessages || this.queuedBytes > this.maxBytes);
+	/** Whether a message of `byteLength` fits; an empty queue takes any one message, which its transport bounds. */
+	canAccept(byteLength: number): boolean {
+		const queued = this.unreadCount;
+		return queued === 0 || (queued < this.maxMessages && this.queuedBytes + byteLength <= this.maxBytes);
 	}
 	deliver(message: Event, byteLength: number) {
 		return this.send(message, byteLength);
@@ -333,19 +332,26 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		return super.enqueue(message);
 	}
 	getNextMessage() {
-		const sizes = this.#sizes;
-		if (sizes !== undefined && this.#sizeHead < sizes.length) {
-			this.queuedBytes -= sizes[this.#sizeHead++];
-			if (this.#sizeHead === sizes.length) {
-				sizes.length = 0;
-				this.#sizeHead = 0;
-			} else if (this.#sizeHead >= this.maxMessages) {
-				sizes.splice(0, this.#sizeHead);
-				this.#sizeHead = 0;
-			}
+		const queue = this.queue;
+		// empty: the base reports it as it always does
+		if (!queue || this.#head >= queue.length) return super.getNextMessage();
+		const sizes = this.#sizes!;
+		const head = this.#head;
+		const message = queue[head];
+		queue[head] = undefined;
+		this.queuedBytes -= sizes[head];
+		this.#head = head + 1;
+		if (this.#head === queue.length) {
+			queue.length = 0;
+			sizes.length = 0;
+			this.#head = 0;
+		} else if (this.#head >= 1024 && this.#head * 2 >= queue.length) {
+			// read entries are at least half the array, so the copy is paid for by the reads that made them
+			queue.splice(0, this.#head);
+			sizes.splice(0, this.#head);
+			this.#head = 0;
 		}
-		const message = super.getNextMessage();
-		if (this.#endsWhenRead && !(this.queue?.length > 0)) {
+		if (this.#endsWhenRead && !(queue.length > 0)) {
 			this.#endsWhenRead = false;
 			// without a second 'close': its listeners were told when the sender went away
 			this.endIteration(false);
@@ -365,7 +371,7 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	close(finalMessage?: Event) {
 		if (!this.closed) {
 			if (this.#sizes) this.#sizes.length = 0;
-			this.#sizeHead = 0;
+			this.#head = 0;
 			this.queuedBytes = 0;
 			if (this.#endsWhenRead) {
 				// 'close' was emitted when the sender went away, and a sender that is gone sends no final message
