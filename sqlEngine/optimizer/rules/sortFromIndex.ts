@@ -5,7 +5,7 @@
  * Sort sits directly above the Scan (with no Filter that would change row
  * order), push the sort into Scan.pushedSort so Table.search returns rows in
  * the requested order. A sort on a secondary index is pushed only onto a scan
- * that a condition drives. The Resource API only supports a single primary sort
+ * that a condition drives from an index: Table.search refuses it otherwise. The Resource API only supports a single primary sort
  * with an optional `next` chain; phase 1 only handles the single-key case.
  *
  * If pushdown is not possible the Sort stays in place and the executor sorts
@@ -31,10 +31,11 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const attributes = child.boundTable?.attributes;
 				const column = attributes?.find((a) => a.name === attribute);
 				if (!column?.indexed) return { ...plan, input: child };
-				// Table.search refuses a sort on a secondary index that no condition drives: it would have to scan
 				if (
 					!column.isPrimaryKey &&
-					!whereToConditions(child.pushedFilter, attributes).conditions.some((c) => conditionUsesIndex(c, attributes))
+					!whereToConditions(child.pushedFilter, attributes).conditions.some((c) =>
+						conditionUsesIndex(c, attributes, true)
+					)
 				)
 					return { ...plan, input: child };
 				return { ...child, pushedSort: [key] };

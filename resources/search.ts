@@ -2535,18 +2535,19 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				// whole values reach this predicate (allowObjectMatching), so it applies the per-element array rule itself
 				const compares = (element) =>
 					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
-				// `compareKeys` reads an object by its `0` property, and no object is null
-				const differsWhole = () => (element) => isObjectValue(element) || compares(element);
 				let valueDiffers;
 				if (!searchCondition.wholeNull) {
-					const differs = value === null && Table && !holdsIndexedValues(Table, attribute) ? differsWhole() : compares;
+					// `compareKeys` reads an object by its `0` property, and no object is null
+					const differs =
+						value === null && Table && !holdsIndexedValues(Table, attribute)
+							? (element) => isObjectValue(element) || compares(element)
+							: compares;
 					valueDiffers = (recordValue) =>
 						Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
-				}
-				// SQL: an array or object is a value, so it is not NULL, and an empty array or an object equals no scalar
-				else if (value === null) valueDiffers = (recordValue) => recordValue != null;
+				} else if (value === null) valueDiffers = (recordValue) => recordValue != null;
 				else {
-					const differs = differsWhole();
+					// SQL: an empty array or an object equals no scalar
+					const differs = (element) => isObjectValue(element) || compares(element);
 					valueDiffers = (recordValue) =>
 						Array.isArray(recordValue) ? recordValue.length === 0 || recordValue.some(differs) : differs(recordValue);
 				}
@@ -3083,12 +3084,12 @@ export function estimateCondition(table) {
 					searchType === 'ne' &&
 					(!index || nullRangeAnswers(table, attribute_name, condition))
 				) {
-					// a list with a null element has a null entry and still matches
-					const nullEntries =
-						index && SCALAR_TYPES.has(findAttribute(table.attributes, attribute_name)?.type)
-							? index.getValuesCount(null)
-							: 0;
-					condition.estimated_count = Math.max(estimatedEntryCount(table.primaryStore) - nullEntries, 0);
+					const records = estimatedEntryCount(table.primaryStore);
+					const nullEntries = index ? index.getValuesCount(null) : 0;
+					// a list holds an entry per element, and one with a null element still matches
+					condition.estimated_count = findAttribute(table.attributes, attribute_name)?.elements
+						? Math.min(records, Math.max(estimatedEntryCount(index) - nullEntries, 0))
+						: Math.max(records - nullEntries, 0);
 				} else condition.estimated_count = Infinity;
 			} else if (searchType === 'in') {
 				const attribute_name = condition[0] ?? condition.attribute;

@@ -165,12 +165,19 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 		});
 	});
 
-	it('never drives a scan with IS NOT NULL on the column', () => {
+	it('drives a statement with IS NOT NULL on the column, but not from an index range', () => {
 		const { conditions } = whereToConditions(isNull('val', true), attrs);
 		assert.deepStrictEqual(conditions, [ne('val', null)]);
-		assert.strictEqual(conditionUsesIndex(conditions[0], attrs), false);
+		assert.strictEqual(conditionUsesIndex(conditions[0], attrs), true);
+		assert.strictEqual(conditionUsesIndex(conditions[0], attrs, true), false);
 		assert.strictEqual(conditionIsPushable(conditions[0], attrs), true);
-		assert.strictEqual(conditionUsesIndex({ attribute: 'name', comparator: 'ne', value: null }, attrs), true);
+		const scalar = { attribute: 'name', comparator: 'ne', value: null };
+		assert.strictEqual(conditionUsesIndex(scalar, attrs, true), true);
+		const excluded = whereToConditions(notIn('val', 'x'), attrs).conditions[0];
+		assert.strictEqual(conditionUsesIndex(excluded, attrs), true);
+		assert.strictEqual(conditionUsesIndex(excluded, attrs, true), false);
+		const isNullCondition = whereToConditions(isNull('val'), attrs).conditions[0];
+		assert.strictEqual(conditionUsesIndex(isNullCondition, attrs), false);
 	});
 
 	it('keeps the null guard of an index without null entries in the row filter', () => {

@@ -243,6 +243,17 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 						});
 					}
 
+					it('runs IS NOT NULL, != and NOT IN with no other condition', async () => {
+						assert.deepStrictEqual(await selected(Table, 'val IS NOT NULL', engine), column.notNull);
+						for (const [predicate, expected] of column.cases)
+							assert.deepStrictEqual(await selected(Table, predicate, engine), expected, predicate);
+						await sql(`DELETE FROM test.${Table.tableName} WHERE val NOT IN ('x')`, engine);
+						const state = await stored(Table, column.shapes);
+						const deleted = column.cases.find(([predicate]) => predicate === `val NOT IN ('x')`)[1];
+						for (const id of Object.keys(column.shapes))
+							assert.strictEqual(state[id], deleted.includes(id) ? null : 'kept', id);
+					});
+
 					it('val IS NULL OR val = x keeps matching an element', async () => {
 						const where = `grp = 'g' AND (val IS NULL OR val = 'x')`;
 						const equal = Object.keys(column.shapes).filter((id) => {
