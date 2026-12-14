@@ -102,6 +102,7 @@ import {
 	getAuditFloor,
 	getLogPurgeBounds,
 	getLogPurgeTrackedFrom,
+	awaitOwnLogProof,
 	ownLogProvenWhole,
 	readSnapshotJoin,
 	type SnapshotJoin,
@@ -362,6 +363,9 @@ const OWN_ORIGIN_RETRY_MAX_MS = 300_000;
 // advertising `confirmationMarkers`.
 const CONFIRMATION_MARKER = 152;
 const CONFIRMATION_MARKER_ACK = 153;
+// sender -> receiver: a snapshot-born node answers a request with no position for it from its own log, which is
+// its whole history; carries the replay start and this database's generation. Sent only to a `noCursor` request.
+const LOG_ANSWER = 154;
 // Identifies the table ordering the leader copies in (see orderTablesForCopy). The resume skip-loop
 // trusts that every table before the cursor's currentTable was already copied — only true if the
 // resume runs under the SAME order that built the cursor. Bump this whenever orderTablesForCopy
@@ -854,6 +858,7 @@ export function retainedLogCoversStart(
  */
 export function logAnswerRefusal(state: {
 	thisNodeName: string;
+	requesterName: string | undefined;
 	joined: SnapshotJoin | undefined;
 	ownLogWhole: boolean;
 	/** An inbound copy records the origins it carried, so no record of this node's id means none of its rows came by copy. */
@@ -875,7 +880,7 @@ export function logAnswerRefusal(state: {
 	if (!state.peerRecordsPosition) return 'the requester cannot record a position without a copy';
 	if (!state.excluded) return 'the request excludes no origin';
 	for (const name of state.heldOrigins) {
-		if (name === 'local' || name === state.thisNodeName) continue;
+		if (name === 'local' || name === state.thisNodeName || name === state.requesterName) continue;
 		if (state.excluded.includes(name)) continue;
 		if (!state.originCursors?.has(name)) return `the requester has no other route to ${name}`;
 		if (!state.wholeOrigins?.includes(name)) return `the requester does not hold the whole history of ${name}`;
@@ -3407,6 +3412,8 @@ export function collectLastTxnTimes(seqEntries: Iterable<{ value: any }>): Map<a
  * what may have landed late rather than skip it. Not a proven bound — harper-pro#922's closed floor replaces it.
  */
 export const ORIGIN_CURSOR_OVERLAP_MS = 60_000;
+/** How long a node still cloning holds a peer's request for the proof that follows its restore. */
+const OWN_LOG_PROOF_WAIT_MS = 60_000;
 
 /**
  * How often a sender certifies floors to one peer: the idle wake of its subscription loop and the minimum interval
@@ -8012,6 +8019,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	let copyWasResumed = false;
 	let copyResumedWithWidening = false;
 	let requestIsCopy = false;
+	/** The peer's id when the latest request asked it, with no position for it, to answer from its log. */
+	let logAnswerAskedOf: number | undefined;
 	const holesByPass = new Map<
 		string,
 		{ revision: number; origins: Set<number>; lossKey: number; slot?: (string | number)[] }
@@ -9363,6 +9372,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							databaseName ? `(db: "${databaseName}")` : '',
 							new Date(copyModeStartTime)
 						);
+						break;
+					}
+					case LOG_ANSWER: {
+						// the sender replays its whole log, so this route holds its history from the first entry; a
+						// copy that starts later replaces this mark (COPY_START marks partial history)
+						const peerId = logAnswerAskedOf;
+						if (peerId === undefined || inCopyMode || !isValidFrameTxnLogKey(data)) break;
+						const generation = typeof message[2] === 'string' ? message[2] : undefined;
+						logAnswerAskedOf = undefined;
+						if (partialMarked.has(peerId) || pendingRouteState.hasPendingPartialHistory(peerId)) break;
+						pendingRouteState.certifiedFrom(peerId, 0, generation);
+						optimisticCertifiedOrigins.set(peerId, { start: 0, generation });
 						break;
 					}
 					case OWN_ORIGIN_SENT: {
@@ -10784,11 +10805,17 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									let refusal: string | undefined;
 									let joined: SnapshotJoin | undefined;
 									const ownId = getThisNodeId(auditStore);
+									// a peer can ask while this process is still between the restore and its proof
+									if (cloneHoldsNewDatabases() && readSnapshotJoin(auditStore)?.node === getThisNodeName()) {
+										await awaitOwnLogProof(auditStore.rootStore, OWN_LOG_PROOF_WAIT_MS);
+										if (closed || wsClosed || connectionSuperseded()) return;
+									}
 									try {
 										joined = readSnapshotJoin(auditStore);
 										const held = (auditStore.loadLogs?.() ?? []).map((log: any) => log?.name).filter(Boolean);
 										refusal = logAnswerRefusal({
 											thisNodeName: getThisNodeName(),
+											requesterName: remoteNodeName,
 											joined,
 											ownLogWhole: ownLogProvenWhole(auditStore.rootStore),
 											recordsCopyBounds: supportsCheckpointFloors(),
@@ -10822,6 +10849,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										ownSubscription.startTime = start;
 										subscribedNodeIds[ownId] = { startTime: start, endTime: ownSubscription.endTime };
 										currentSequenceId = start;
+										ws.send(encode([LOG_ANSWER, start, getDatabaseGeneration(auditStore)?.id]));
 										logger.info?.(
 											connectionId,
 											`Replaying this node's log of ${databaseName} to ${remoteNodeName} from its snapshot join, with no base copy`
@@ -14129,6 +14157,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		requestedNodeNames = [];
 		lastSentBareFloorCursors.clear();
 		requestIsCopy = false;
+		logAnswerAskedOf = undefined;
 		copyWasResumed = false;
 		copyResumedWithWidening = false;
 		let directFloorOnlyNodeId: number | undefined;
@@ -14614,6 +14643,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				}
 				// a full copy's rows carry no audit entries either, so its request proves no prefix for anyone
 				if (startTime === 0) requestIsCopy = true;
+				// the zero has one cause, a source this node holds no position for: a sender whose log is
+				// its whole history may answer from it; every other zero is owed its copy
+				const asksLogAnswer =
+					cursorless && startTime === 0 && !copyCursor && !shardingProjection && certifiesOriginFloors();
+				if (asksLogAnswer && node.name === remoteNodeName) logAnswerAskedOf = nodeId;
 				return {
 					name: node.name,
 					replicateByDefault,
@@ -14632,16 +14666,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						!shardingProjection && { resumeAfter: ownLogResumeAfter }),
 					// carried on its own, so a copy the sender forces still honors it
 					...(startCutoff !== undefined && { startCutoff }),
-					// the zero has one cause, a source this node holds no position for: a sender whose log is
-					// its whole history may answer from it; every other zero is owed its copy
-					...(cursorless &&
-						startTime === 0 &&
-						!copyCursor &&
-						!shardingProjection &&
-						certifiesOriginFloors() && {
-							noCursor: true,
-							wholeOrigins: wholeOriginsOrNone(auditStore, dbisDB),
-						}),
+					...(asksLogAnswer && { noCursor: true, wholeOrigins: wholeOriginsOrNone(auditStore, dbisDB) }),
 				};
 			});
 		if (

@@ -13,6 +13,7 @@ const { getThisNodeId, exportIdMapping, getIdOfRemoteNode } = require('#src/reso
 const {
 	commitAuditMetadata,
 	getDatabaseGeneration,
+	awaitOwnLogProof,
 	ownLogProvenWhole,
 	persistOriginClosedFloor,
 	proveOwnLogWhole,
@@ -340,6 +341,20 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		table({ database: copy.name, table: 'Unlogged', audit: false, attributes: [{ name: 'id', isPrimaryKey: true }] });
 		assert.strictEqual(ownLogProvenWhole(rootStore), false);
 		assert.strictEqual(proveOwnLogWhole(rootStore, true), false);
+	});
+
+	it('lets a waiter learn the proof as soon as the clone records it', async () => {
+		const copy = await sourceCopy();
+		await stampSnapshotJoin(copy.path, identity());
+		await stampDatabaseDirectory(copy.path, { carriesLog: true });
+		useNodeName(JOINER);
+		const { rootStore } = openTable(copy.name).auditStore;
+		const waited = awaitOwnLogProof(rootStore, 30_000);
+		setTimeout(() => proveOwnLogWhole(rootStore, true), 50);
+		const started = Date.now();
+		assert.strictEqual(await waited, true);
+		assert.ok(Date.now() - started < 10_000);
+		assert.strictEqual(await awaitOwnLogProof(rootStore, 30_000), true);
 	});
 
 	it('proves nothing for a database with an unaudited table', async () => {

@@ -4,12 +4,13 @@ import { logAnswerRefusal } from '#src/pro/replication/replicationConnection';
 describe('Answering a request with no position from the log of a snapshot-born node', () => {
 	const answerable = (overrides) => ({
 		thisNodeName: 'born',
+		requesterName: 'requester',
 		joined: { source: 'leader', node: 'born', sourceId: 0, ownNodeId: 3, floor: 1_700_000_000_000 },
 		ownLogWhole: true,
 		recordsCopyBounds: true,
 		ownRowsCopiedIn: false,
 		heldOrigins: ['local', 'born', 'leader', 'member'],
-		excluded: ['requester', 'leader', 'member'],
+		excluded: ['leader', 'member'],
 		originCursors: undefined,
 		wholeOrigins: [],
 		plainRequest: true,
@@ -28,6 +29,9 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		});
 		assert.strictEqual(logAnswerRefusal(state), undefined);
 	});
+	it('owes no copy of the requester’s own writes', () => {
+		assert.strictEqual(logAnswerRefusal(answerable({ heldOrigins: ['local', 'leader', 'requester'] })), undefined);
+	});
 	for (const [label, overrides, pattern] of [
 		['a node that did not join from a snapshot', { joined: undefined }, /did not join from a snapshot/],
 		[
@@ -44,7 +48,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		['a node that records no copy bounds', { recordsCopyBounds: false }, /arrived by copy/],
 		['a copy that carried this node’s own rows in', { ownRowsCopiedIn: true }, /arrived by copy/],
 		['a requester with no exclusion list', { excluded: undefined }, /excludes no origin/],
-		['an origin the requester neither excludes nor has a cursor for', { excluded: ['requester', 'leader'] }, /member/],
+		['an origin the requester neither excludes nor has a cursor for', { excluded: ['leader'] }, /member/],
 		[
 			'a removed origin the requester never received from',
 			{ heldOrigins: ['local', 'leader', 'member', 'removed'] },

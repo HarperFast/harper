@@ -101,6 +101,9 @@ written in between. Every other origin the node holds must reach the requester d
 exclusion list) or by replay from the requester's own cursor for it, which a removed node has. That cursor counts
 only for an origin the requester says it holds whole (`originsHeldWhole`: a route certified from the origin's first
 entry, nothing copied in), since a cursor alone says nothing about rows below it; otherwise the copy runs as before.
+Only a log answer certifies a route from that first entry: the sender announces it (`LOG_ANSWER`) before replaying,
+and the requester marks the route certified from zero unless a copy has started. A peer can ask while the clone is
+still between its restore and the proof, so the sender waits for the proof first (`awaitOwnLogProof`).
 
 Nothing else creates a user database on the clone before that decision. `CLONE_SNAPSHOT_HOLD_ENV` is set
 before `main()` starts any worker and cleared right before the worker restart; while a thread holds it the

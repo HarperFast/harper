@@ -65,6 +65,7 @@ The protocol decoder. Reads incoming binary commands — each is a top-level nam
 | `RECORD_LOCK_HOMES_DIGEST`                 | 150       | Record-lock home-map digest for one database; sender-gated like the lock control entries                         |
 | `OWN_ORIGIN_SENT`                          | 151       | Sender → receiver: the receiver's own-origin recovery range was sent in full; see invariant 39 (harper-pro#1364) |
 | `CONFIRMATION_MARKER` / `_ACK`             | 152 / 153 | `replicatedConfirmation` delivery proof; see "Removing a live node"; to `confirmationMarkers` peers only         |
+| `LOG_ANSWER`                               | 154       | Sender → receiver: a snapshot-born node answers a `noCursor` request from its whole log; see cloneNode/DESIGN.md |
 
 A code this build does not know falls to the switch's `default:`, which counts it on the connection and warns through a throttle shared by every socket in that worker thread, then keeps processing. It does **not** close: an unknown code means the peer is running a NEWER build, so closing would hard-loop the link — the reconnect replays the same frame. Note the consequence: the durable resume cursor still advances past a frame this build did not understand. Sender-side gating (below) is the invariant that makes that safe.
 

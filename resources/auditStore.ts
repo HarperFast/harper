@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, renameSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -2218,11 +2219,21 @@ export function proveOwnLogWhole(rootStore: any, whole: boolean): boolean {
 /** A table of this database is about to take writes that reach no log. Never undone. */
 export function revokeOwnLogWhole(rootStore: any): void {
 	const proof = ownLogProof(rootStore);
-	if (proof) Atomics.store(proof, 0, OWN_LOG_REVOKED);
+	if (!proof) return;
+	Atomics.store(proof, 0, OWN_LOG_REVOKED);
 }
 export function ownLogProvenWhole(rootStore: any): boolean {
 	const proof = ownLogProof(rootStore);
 	return proof !== undefined && Atomics.load(proof, 0) === OWN_LOG_PROVEN;
+}
+/** Waits, up to `timeoutMs`, for a clone still restoring in this process to prove or revoke the own log. */
+export async function awaitOwnLogProof(rootStore: any, timeoutMs: number): Promise<boolean> {
+	const proof = ownLogProof(rootStore);
+	if (!proof) return false;
+	// the engine's shared buffer is not a SharedArrayBuffer, so it cannot be waited on
+	const deadline = performance.now() + timeoutMs;
+	while (Atomics.load(proof, 0) === 0 && performance.now() < deadline) await delay(50);
+	return Atomics.load(proof, 0) === OWN_LOG_PROVEN;
 }
 
 /**
