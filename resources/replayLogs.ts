@@ -358,7 +358,11 @@ export function replayLogs(
 						tableInstance._writeDelete(recordId, options);
 						break;
 					case 'invalidate':
-						tableInstance._writeInvalidate(recordId, record, options);
+						tableInstance._writeInvalidate(
+							recordId,
+							record,
+							expiresAt === undefined ? options : { ...options, expiresAt }
+						);
 						break;
 					case 'structures': {
 						const structuresAsBinary = auditRecord.getBinaryValue(primaryStore);

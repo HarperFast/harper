@@ -3970,6 +3970,8 @@ export function makeTable(options): TableResourceClass {
 					if (event.finished) await event.finished;
 					// an aborted source transaction's released context would otherwise commit this write on its own
 					if (context.sourceAborted) return;
+					// a source event that only invalidates the cached entry gives it no lifetime
+					if (shouldRevalidateEvents && (event.type === 'put' || event.type === 'patch')) options.expiresAt = undefined;
 					switch (event.type) {
 						case 'put':
 							return shouldRevalidateEvents
@@ -6489,6 +6491,7 @@ export function makeTable(options): TableResourceClass {
 							residencySlot,
 							nodeId: options?.nodeId,
 							viaNodeId: options?.viaNodeId,
+							expiresAt: options?.expiresAt,
 							transaction,
 							write,
 							tableToTrack: isCopyApply ? null : tableName,
@@ -6522,6 +6525,7 @@ export function makeTable(options): TableResourceClass {
 						residencyId: residencyPolicy ? undefined : options?.residencyId,
 						residencySlot,
 					};
+					if (options?.expiresAt >= 0) write.stagedEntry.expiresAt = options.expiresAt;
 					write.blobsAuditReferenced = !isCopyApply && Boolean(audit);
 					if (priorStagedOp) priorStagedOp.superseded = true;
 					if (write.trackRecordVersion) write.recordVersionApplied = true;
@@ -7956,6 +7960,7 @@ export function makeTable(options): TableResourceClass {
 						const contextExpiresAt = context?.expiresAt;
 						if (contextExpiresAt != undefined && !options?.isNotification) expiresAt = contextExpiresAt;
 					}
+					const noExpiration = expiresAt < 0;
 					let auditExpiresAt: number | undefined;
 					let additionalAuditRefs: Array<{ version: number; nodeId: number }> = []; // track additional audit refs to store
 					let receivedIdentityRefs: Array<{ version: number; nodeId: number }> | undefined;
@@ -9144,6 +9149,7 @@ export function makeTable(options): TableResourceClass {
 								replicaDeadline,
 								expiresAt,
 								auditExpiresAt,
+								noExpiration,
 								recordVersion: txnTime,
 								// an absent stored id is the holder of 0, which is not this node unless its id is 0
 								recordNodeId:
@@ -17292,6 +17298,7 @@ export function makeTable(options): TableResourceClass {
 								{
 									user: (sourceContext as any)?.user,
 									expiresAt: sourceContext.expiresAt,
+									noExpiration: sourceContext.expiresAt < 0,
 									residencyId,
 									residencySlot: residencyPolicy?.byAttribute ? slot : undefined,
 									transaction,
