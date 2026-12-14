@@ -340,6 +340,11 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				),
 				NOT_NULL
 			);
+			const driven = await sql(
+				`SELECT id FROM test.${Table.tableName} WHERE grp = 'g' AND val IS NOT NULL ORDER BY val`,
+				'new'
+			);
+			assert.deepStrictEqual(sorted(driven.map((row) => row.id)), NOT_NULL);
 			const scalar = tables.scalar;
 			await seed(scalar, { null: null, absent: undefined, text: 'x', otherText: 'y' });
 			assert.deepStrictEqual(

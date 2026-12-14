@@ -2536,20 +2536,20 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				const compares = (element) =>
 					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
 				// `compareKeys` reads an object by its `0` property, and no object is null
-				const differsWhole = (element) => isObjectValue(element) || compares(element);
+				const differsWhole = () => (element) => isObjectValue(element) || compares(element);
 				let valueDiffers;
 				if (!searchCondition.wholeNull) {
-					const differs = value === null && Table && !holdsIndexedValues(Table, attribute) ? differsWhole : compares;
+					const differs = value === null && Table && !holdsIndexedValues(Table, attribute) ? differsWhole() : compares;
 					valueDiffers = (recordValue) =>
 						Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
 				}
 				// SQL: an array or object is a value, so it is not NULL, and an empty array or an object equals no scalar
 				else if (value === null) valueDiffers = (recordValue) => recordValue != null;
-				else
+				else {
+					const differs = differsWhole();
 					valueDiffers = (recordValue) =>
-						Array.isArray(recordValue)
-							? recordValue.length === 0 || recordValue.some(differsWhole)
-							: differsWhole(recordValue);
+						Array.isArray(recordValue) ? recordValue.length === 0 || recordValue.some(differs) : differs(recordValue);
+				}
 				baseFilter = attributeComparator(attribute, valueDiffers, false, true);
 			}
 			break;
@@ -3078,16 +3078,17 @@ export function estimateCondition(table) {
 			} else if (searchType === 'contains' || searchType === 'ends_with' || searchType === 'ne') {
 				const attribute_name = condition[0] ?? condition.attribute;
 				const index = usableIndex(table, attribute_name);
-				// a list with a null element has a null entry and matches, so only a single value's null entries are subtracted
 				if (
 					condition.value === null &&
 					searchType === 'ne' &&
-					(!index || (!condition.wholeNull && SCALAR_TYPES.has(findAttribute(table.attributes, attribute_name)?.type)))
+					(!index || nullRangeAnswers(table, attribute_name, condition))
 				) {
-					condition.estimated_count = Math.max(
-						estimatedEntryCount(table.primaryStore) - (index ? index.getValuesCount(null) : 0),
-						0
-					);
+					// a list with a null element has a null entry and still matches
+					const nullEntries =
+						index && SCALAR_TYPES.has(findAttribute(table.attributes, attribute_name)?.type)
+							? index.getValuesCount(null)
+							: 0;
+					condition.estimated_count = Math.max(estimatedEntryCount(table.primaryStore) - nullEntries, 0);
 				} else condition.estimated_count = Infinity;
 			} else if (searchType === 'in') {
 				const attribute_name = condition[0] ?? condition.attribute;
