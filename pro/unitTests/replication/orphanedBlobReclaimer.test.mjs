@@ -169,4 +169,23 @@ describe('createOrphanedBlobReclaimer (harper-pro#659)', () => {
 		expect(reclaimer.awaitingRecordCount).to.equal(0);
 		expect(reclaimer.recordFrameProcessed(blobsInFlight, () => expect.fail('nothing to reclaim'))).to.equal(0);
 	});
+
+	it('after a resubscription, leaves live file streams to the timeout sweep but still releases copy transfers', () => {
+		const reclaimer = createOrphanedBlobReclaimer();
+		const before = makeStream();
+		const copy = makeStream();
+		const after = makeStream();
+		const blobsInFlight = new Map([
+			['file:before', before],
+			['transfer:copy', copy],
+			['file:after', after],
+		]);
+		reclaimer.completedUnconnected('file:before', before);
+		reclaimer.completedUnconnected('transfer:copy', copy);
+		reclaimer.resubscribed();
+		reclaimer.completedUnconnected('file:after', after);
+
+		expect(settleFrames(reclaimer, blobsInFlight, 3).map(([key]) => key)).to.deep.equal(['transfer:copy']);
+		expect([...blobsInFlight.keys()]).to.deep.equal(['file:before', 'file:after']);
+	});
 });

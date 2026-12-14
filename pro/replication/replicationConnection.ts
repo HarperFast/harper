@@ -1757,16 +1757,30 @@ type ReclaimableBlobStream = { connectedToBlob?: boolean };
  */
 export function createOrphanedBlobReclaimer(maxTombstones: number = ORPHANED_BLOB_TOMBSTONE_MAX) {
 	let recordFramesProcessed = 0;
+	let fileKeysExempt = false;
 	// insertion order is completion order, so the due entries are always at the front
 	const awaitingRecord = new Map<string, { stream: ReclaimableBlobStream; frames: number }>();
 	const reclaimed = new Map<string, number>();
 	return {
 		completedUnconnected(streamKey: string, stream: ReclaimableBlobStream): void {
+			if (fileKeysExempt && streamKey.startsWith('file:')) return;
 			awaitingRecord.delete(streamKey);
 			awaitingRecord.set(streamKey, { stream, frames: recordFramesProcessed });
 		},
 		forget(streamKey: string): void {
 			awaitingRecord.delete(streamKey);
+		},
+		/**
+		 * The receiver asked for a new subscription on this socket. The sender drops the superseded
+		 * subscription's unflushed frame but may still be finishing a blob that frame's record started, and
+		 * replays that record later without resending a live (`file:`) blob it still counts as in flight, so
+		 * frame order no longer bounds a `file:` stream: leave those to the `blobTimeout` sweep for the rest
+		 * of the connection. A copy transfer is re-sent under a new id, so its old stream stays an orphan.
+		 */
+		resubscribed(): void {
+			fileKeysExempt = true;
+			for (const streamKey of awaitingRecord.keys())
+				if (streamKey.startsWith('file:')) awaitingRecord.delete(streamKey);
 		},
 		recordFrameProcessed<S extends ReclaimableBlobStream>(
 			blobsInFlight: Map<string, S>,
@@ -14402,6 +14416,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				const requestId = peerSupportsSubscriptionSetupAck ? ++nextSubscriptionSetupRequestId : undefined;
 				const originCursors = currentOriginCursorVector(true);
 				logger.debug?.(connectionId, 'per-origin resume cursors', originCursors);
+				if (subscriptionRequestSent) orphanedBlobs.resubscribed();
 				// a downgraded peer sends no update to carry a revocation, so the marks ride one of this node's own
 				flushRouteState();
 				ws.send(
