@@ -117,7 +117,6 @@ describe(`a write asked to never expire is logged as such (${ENGINE})`, function
 		await waitFor(() => entry(Table, 'kept') && entry(Table, 'default'));
 		assert.strictEqual(entry(Table, 'kept').expiresAt, undefined);
 		assert.deepStrictEqual(await loggedExpiries(Table, 'kept'), [-1]);
-		// a write that states nothing still takes this node's table default
 		assert(entry(Table, 'default').expiresAt > Date.now());
 	});
 

@@ -79,7 +79,7 @@ export class ExpiryWriter extends Resource {
 		const seed = requiredInt(query, 'seed');
 		const variant = requiredInt(query, 'variant');
 		const tag = requiredParam(query, 'tag');
-		const mode = requiredParam(query, 'expiryMode'); // 'default' | 'explicit'
+		const mode = requiredParam(query, 'expiryMode');
 		const context = this.getContext() ?? {};
 		if (mode === 'explicit') {
 			context.expiresAt = requiredInt(query, 'expiresAt');
