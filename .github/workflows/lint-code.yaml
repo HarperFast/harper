@@ -38,8 +38,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         # A push compares against the tip it replaced, so every commit of a multi-commit push is covered; --push
         # skips the floor rule, which judges one change against the base it was made on.
-        # A pull request is judged as its head merged onto the base branch's tip as of this run, not on GitHub's merge
-        # commit, which a re-run keeps. This step is last because it replaces the checkout.
+        # A pull request is merged onto the base branch's tip in place, so this step is last.
         run: |
           base=
           push=

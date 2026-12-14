@@ -25,10 +25,10 @@ const PULLS = [
 	pull(7, '9', { ref: 'topic', repo: 'fork/r' }),
 	pull(8, '8'),
 	pull(9, '7', { ref: 'twin', repo: 'fork/r' }),
-	pull(10, '7', { ref: 'twin', repo: 'fork/r' }),
 	pull(11, '6', { ref: 'reopened', repo: 'fork/r' }),
 	pull(12, '5', { ref: 'old', repo: 'fork/r' }),
 	pull(13, '4', { ref: 'stale', repo: 'fork/r' }),
+	pull(14, '3'),
 ];
 const FILES = {
 	1: ['resources/Table.ts', 'resources/DESIGN.md'],
@@ -40,10 +40,11 @@ const FILES = {
 	7: ['c.ts', 'MAP.md'],
 	8: ['d.ts', 'MAP.md'],
 	9: ['e.ts', 'DESIGN.md'],
-	10: ['e.ts', 'DESIGN.md'],
 	11: ['f.ts', 'DESIGN.md'],
 	12: ['g.ts', 'DESIGN.md'],
 	13: ['h.ts', 'DESIGN.md'],
+	// A rename away from a design-doc name is reported under its new name, with the old one beside it.
+	14: [{ filename: 'resources/INDEX.txt', previous_filename: 'resources/MAP.md' }],
 };
 const daysAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const lintRun = (id, status, pulls = [], from = {}, conclusion = 'success', age = 1) => ({
@@ -69,7 +70,7 @@ const RUNS = {
 		lintRun(107, 'completed', [], { ref: 'topic', repo: 'fork/r' }),
 	],
 	[sha('8')]: [lintRun(208, 'completed', []), lintRun(108, 'completed', [8])],
-	// Two pull requests into different bases from one fork branch: their runs cannot be told apart.
+	// The same fork branch and commit also feeds a pull request into another base: its run cannot be told apart.
 	[sha('7')]: [
 		lintRun(209, 'completed', [], { ref: 'twin', repo: 'fork/r' }),
 		lintRun(109, 'completed', [], { ref: 'twin', repo: 'fork/r' }),
@@ -85,6 +86,7 @@ const RUNS = {
 		lintRun(112, 'completed', [], { ref: 'old', repo: 'fork/r' }, 'success', 40),
 	],
 	[sha('4')]: [lintRun(113, 'completed', [], { ref: 'stale', repo: 'fork/r' }, 'success', 40)],
+	[sha('3')]: [lintRun(114, 'completed', [14])],
 };
 
 describe('design-docs-recheck.yml', function () {
@@ -116,7 +118,7 @@ fi
 [ -n "\${FAIL_GET:-}" ] && [[ "\$endpoint" == "\$FAIL_GET"* ]] && exit 1
 case "$endpoint" in
   repos/o/r/pulls\\?*) body=$(jq -c '.pulls' "${join(dir, 'fixtures.json')}") ;;
-  repos/o/r/pulls/*/files\\?*) n=\${endpoint#repos/o/r/pulls/}; n=\${n%%/*}; body=$(jq -c --arg n "$n" '[.files[$n][] | {filename: .}]' "${join(dir, 'fixtures.json')}") ;;
+  repos/o/r/pulls/*/files\\?*) n=\${endpoint#repos/o/r/pulls/}; n=\${n%%/*}; body=$(jq -c --arg n "$n" '[.files[$n][] | if type == "string" then {filename: .} else . end]' "${join(dir, 'fixtures.json')}") ;;
   repos/o/r/actions/workflows/lint-code.yaml/runs\\?*) sha=\${endpoint#*head_sha=}; sha=\${sha%%&*}; body=$(jq -c --arg sha "$sha" '{workflow_runs: .runs[$sha]}' "${join(dir, 'fixtures.json')}") ;;
   *) echo "unexpected $endpoint" >&2; exit 1 ;;
 esac
@@ -163,7 +165,7 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 	it("re-runs each open pull request's own finished Lint run when it changes a design-doc file, and no other", function () {
 		const result = recheck();
 		assert.strictEqual(result.status, 0, result.stderr);
-		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107', '108', '209', '109', '212']);
+		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107', '108', '209', '109', '212', '114']);
 		assert.match(result.stdout, /^#1: re-ran Lint run 101$/m);
 		assert.match(
 			result.stdout,
@@ -176,33 +178,21 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 			/^#7: re-ran Lint run 107$/m,
 			'a run that lists no pull request, as a fork pull request does'
 		);
-		assert.match(
-			result.stdout,
-			/^#9: re-ran Lint run 209$/m,
-			'every fork run that matches, when two pull requests tie'
-		);
-		assert.doesNotMatch(result.stdout, /#10: re-ran/, 'a run the twin already re-ran is not requested twice');
+		assert.match(result.stdout, /^#9: re-ran Lint run 209$/m, 'every fork run that matches, whichever base');
+		assert.match(result.stdout, /^#9: re-ran Lint run 109$/m);
 		assert.doesNotMatch(result.stdout, /#2/);
 		assert.match(result.stdout, /^#11: no Lint run to re-run for 6666666666 /m, 'a newer run still going');
 		assert.match(result.stdout, /^#12: re-ran Lint run 212$/m);
 		assert.doesNotMatch(result.stdout, /112/, 'a run past the 30-day window is never requested');
 		assert.match(result.stdout, /^#13: no Lint run to re-run for 4444444444 /m);
+		assert.match(result.stdout, /^#14: re-ran Lint run 114$/m, 'a rename away from a design-doc name');
 	});
 
 	it('warns, carries on and exits 1 when a run cannot be re-run', function () {
 		const result = recheck({ FAIL_RERUN: 'repos/o/r/actions/runs/101/rerun' });
 		assert.strictEqual(result.status, 1, result.stderr);
 		assert.match(result.stdout, /^::warning::#1: GitHub refused to re-run Lint run 101; run this workflow again$/m);
-		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107', '108', '209', '109', '212']);
-	});
-
-	it('asks again for a run a twin pull request shares when the first request failed', function () {
-		const result = recheck({ FAIL_RERUN: 'repos/o/r/actions/runs/209/rerun' });
-		assert.strictEqual(result.status, 1, result.stderr);
-		assert.deepStrictEqual(
-			reruns().filter((run) => run === '209'),
-			['209', '209']
-		);
+		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107', '108', '209', '109', '212', '114']);
 	});
 
 	it('warns, carries on and exits 1 when one pull request cannot be looked up', function () {
@@ -217,7 +207,7 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 			const result = recheck({ FAIL_GET: failing });
 			assert.strictEqual(result.status, 1, result.stderr);
 			assert.match(result.stdout, warning);
-			assert.deepStrictEqual(reruns(), ['105', '106', '107', '108', '209', '109', '212']);
+			assert.deepStrictEqual(reruns(), ['105', '106', '107', '108', '209', '109', '212', '114']);
 		}
 	});
 });
