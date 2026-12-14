@@ -790,6 +790,66 @@ describe('replicate: false on the receive path (harper-pro#883)', function () {
 		}
 	});
 
+	it('announces no gap for a stored-table record whose write transaction fails after its blob gap is recorded (harper#2134)', async () => {
+		const table = tables.ReplicateFalseBlobs;
+		await table.put({ id: 'failed-donor', payload: createBlob(BLOB_BYTES) });
+		const donorRow = table.primaryStore.getEntry('failed-donor');
+		const announcedBlobs = [];
+		const encodedRecord = Buffer.from(
+			encodeCopyRecordValue(table.primaryStore, donorRow.value, (blob) => announcedBlobs.push(blob))
+		);
+		const fileId = getFileId(announcedBlobs[0]);
+		assert.ok(fileId, 'premise: the record carries a file-backed blob');
+		const gaps = [];
+		const stop = onBlobGapAnnounced((gap) => {
+			if (gap.id === 'failed-row') gaps.push(gap);
+		});
+		// Fail this frame's write transaction: core never sees the record or its end_txn, and the frame's
+		// onFailure runs as core runs it when a commit fails.
+		const subscription = databaseSubscriptions.get('data');
+		const send = subscription.send;
+		let failing = false;
+		let failed = 0;
+		subscription.send = function (event) {
+			if (event?.id === 'failed-row') {
+				failing = true;
+				return true;
+			}
+			// the frame's own end_txn reports failure with (error, position, afterCommit); a sequence update's does not
+			if (failing && event?.type === 'end_txn' && event.onFailure?.length === 3) {
+				failing = false;
+				failed++;
+				// core commits frames in order, so a frame's failure is reported before any later frame's commit;
+				// the blob's gap settles afterwards, once its save has failed
+				queueMicrotask(() => event.onFailure?.(new Error('forced commit failure'), event.localTime, false));
+				return true;
+			}
+			return send.apply(this, arguments);
+		};
+		try {
+			socket = new FakeSocket();
+			replicateOverWS(socket, {}, { replicates: true });
+			socket.emit('message', encode([NODE_NAME, 'peer-a', 'data', [], buildLocalCapabilities(90_000, false, true)]));
+			await settle(socket, 1);
+			socket.emit('message', encode([NODE_NAME_TO_ID_MAP, { 'peer-a': 0 }, ['peer-a']]));
+			socket.emit('message', structureFrame(table, 43));
+			socket.emit(
+				'message',
+				encode([BLOB_CHUNK, { fileId, finished: true, error: 'gone at source', errorCode: 'ENOENT' }, Buffer.alloc(0)])
+			);
+			socket.emit(
+				'message',
+				oldSenderFrame(table, 43, { id: 'failed-row' }, { encodedRecord, extendedType: HAS_BLOBS })
+			);
+			for (let turn = 0; turn < 60; turn++) await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(failed, 1, 'premise: the frame carrying the record failed');
+			assert.deepEqual(gaps, [], 'no gap is announced for a record whose transaction failed');
+		} finally {
+			subscription.send = send;
+			stop();
+		}
+	});
+
 	it("drops a pre-fix sender's row for a table this node declares replicate: false, and applies the replicated one", async () => {
 		const local = tables.ReplicateFalseLocal;
 		const shared = tables.ReplicateFalseShared;
