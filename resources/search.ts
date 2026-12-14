@@ -2537,9 +2537,7 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
 				// `compareKeys` reads an object by its `0` property, and no object is null
 				const differsWhole = (element) => isObjectValue(element) || compares(element);
-				const differs = value === null && Table && !holdsIndexedValues(Table, attribute) ? differsWhole : compares;
-				let valueDiffers = (recordValue) =>
-					Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
+				let valueDiffers;
 				if (searchCondition.wholeNull) {
 					// SQL: an array or object is a value, so it is not NULL, and an empty array or an object equals no scalar
 					valueDiffers =
@@ -2549,6 +2547,14 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 									Array.isArray(recordValue)
 										? recordValue.length === 0 || recordValue.some(differsWhole)
 										: differsWhole(recordValue);
+				} else {
+					// kept on the condition: a join builds this filter for each row it probes with
+					const holdsObjects =
+						value === null &&
+						(searchCondition.holdsObjects ??= Boolean(Table) && !holdsIndexedValues(Table, attribute));
+					const differs = holdsObjects ? differsWhole : compares;
+					valueDiffers = (recordValue) =>
+						Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
 				}
 				baseFilter = attributeComparator(attribute, valueDiffers, false, true);
 			}
@@ -3078,10 +3084,11 @@ export function estimateCondition(table) {
 			} else if (searchType === 'contains' || searchType === 'ends_with' || searchType === 'ne') {
 				const attribute_name = condition[0] ?? condition.attribute;
 				const index = usableIndex(table, attribute_name);
+				// a list with a null element has a null entry and matches, so only a single value's null entries are subtracted
 				if (
 					condition.value === null &&
 					searchType === 'ne' &&
-					(!index || nullRangeAnswers(table, attribute_name, condition))
+					(!index || (!condition.wholeNull && SCALAR_TYPES.has(findAttribute(table.attributes, attribute_name)?.type)))
 				) {
 					condition.estimated_count = Math.max(
 						estimatedEntryCount(table.primaryStore) - (index ? index.getValuesCount(null) : 0),

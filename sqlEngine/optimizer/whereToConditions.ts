@@ -507,7 +507,7 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
-			// `IS NOT NULL` is the `ne null` index range, which excludes null and omitted values. An omitted value is
+			// `IS NOT NULL` is `ne null`, an index range that excludes null and omitted values. An omitted value is
 			// NULL too, but no index holds an entry for it, so `IS NULL` goes as the filter-only `NOT (IS NOT NULL)`.
 			const condition: DirectCondition = { attribute: expr.expr.name, comparator: 'ne', value: null };
 			if (!expr.negated) condition.negated = true;
