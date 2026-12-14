@@ -513,17 +513,27 @@ export async function checkDesignDocs({ root, base, push, baseLabel = base, env 
 const IDENT = 'design-docs-check';
 // No GIT_* variable, no user or system config or attributes: a merge driver or attribute set on one machine only would
 // make the merge differ from CI's. The repository's own config and attributes still apply, except the settings that
-// would change what the scratch tree holds: hooks and a sparse checkout.
-const isolatedEnv = (hooks) => {
-	const config = { 'core.attributesFile': os.devNull, 'core.hooksPath': hooks, 'core.sparseCheckout': 'false' };
+// would change what the scratch tree holds (hooks, a sparse checkout). Ownership trust is kept: it is not merge policy.
+export const isolatedEnv = (hooks) => {
+	const trusted = ['--global', '--system'].flatMap((scope) =>
+		(spawnSync('git', ['config', scope, '--get-all', 'safe.directory'], { encoding: 'utf8' }).stdout ?? '')
+			.split('\n')
+			.filter(Boolean)
+	);
+	const config = [
+		['core.attributesFile', os.devNull],
+		['core.hooksPath', hooks],
+		['core.sparseCheckout', 'false'],
+		...trusted.map((directory) => ['safe.directory', directory]),
+	];
 	return {
 		...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
 		GIT_CONFIG_GLOBAL: os.devNull,
 		GIT_CONFIG_NOSYSTEM: '1',
 		GIT_ATTR_NOSYSTEM: '1',
-		GIT_CONFIG_COUNT: String(Object.keys(config).length),
+		GIT_CONFIG_COUNT: String(config.length),
 		...Object.fromEntries(
-			Object.entries(config).flatMap(([key, value], n) => [
+			config.flatMap(([key, value], n) => [
 				[`GIT_CONFIG_KEY_${n}`, key],
 				[`GIT_CONFIG_VALUE_${n}`, value],
 			])

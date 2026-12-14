@@ -109,6 +109,8 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 			git(work, 'commit', '-q', '-m', message);
 			return git(work, 'rev-parse', 'HEAD');
 		};
+		write({ 'seed.txt': 'a parent for the commit the pull request forks from\n' });
+		commit('seed');
 		const base = BUDGET - 400;
 		write({ 'DESIGN.md': '- [Note](lib/DESIGN.md#note) — one line.\n', 'lib/DESIGN.md': note(base) });
 		commit('base');
