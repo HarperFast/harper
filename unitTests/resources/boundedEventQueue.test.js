@@ -34,6 +34,18 @@ describe('BoundedEventQueue', () => {
 		assert.strictEqual(queue.getNextMessage(), undefined);
 	});
 
+	it('tells a drain waiter when it hands out a falsy last message, as the base queue does', () => {
+		const queue = new BoundedEventQueue(4, 100);
+		queue.deliver({ n: 1 }, 1);
+		queue.deliver(null, 1);
+		const drained = queue.waitForDrain();
+		queue.getNextMessage();
+		assert.strictEqual(queue.getNextMessage(), null);
+		// a waiter not yet told would see the close instead
+		queue.close();
+		return drained.then((result) => assert.strictEqual(result, true));
+	});
+
 	it('counts the bytes of a lone oversized message, so the next one is refused', () => {
 		const queue = new BoundedEventQueue(10, 10);
 		queue.deliver({ n: 1 }, 50);

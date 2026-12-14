@@ -296,8 +296,8 @@ class EventQueueIterator<Event extends object = any> implements AsyncIterator<Ev
 
 /**
  * A queue with a bound on what it holds unread: a message count and the bytes of the messages a sender passed to
- * `deliver()`, which checks `canAccept()` first. A message handed straight to a waiting reader or a 'data' listener
- * is never counted, and a message's bytes are released before it is handed out.
+ * `deliver()`; the sender checks `canAccept()` before each. A message handed straight to a waiting reader or a 'data'
+ * listener is never counted, and a message's bytes are released before it is handed out.
  */
 export class BoundedEventQueue<Event extends object = any> extends IterableEventQueue<Event> {
 	readonly maxMessages: number;
@@ -333,7 +333,6 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	}
 	getNextMessage() {
 		const queue = this.queue;
-		// empty: the base reports it as it always does
 		if (!queue || this.#head >= queue.length) return super.getNextMessage();
 		const sizes = this.#sizes!;
 		const head = this.#head;
@@ -346,11 +345,14 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 			sizes.length = 0;
 			this.#head = 0;
 		} else if (this.#head >= 1024 && this.#head * 2 >= queue.length) {
-			// read entries are at least half the array, so the copy is paid for by the reads that made them
-			queue.splice(0, this.#head);
-			sizes.splice(0, this.#head);
+			queue.copyWithin(0, this.#head);
+			queue.length -= this.#head;
+			sizes.copyWithin(0, this.#head);
+			sizes.length -= this.#head;
 			this.#head = 0;
 		}
+		// as the base does
+		if (!message && queue.length === 0 && this.drainWaiters > 0) this.emit('drained');
 		if (this.#endsWhenRead && !(queue.length > 0)) {
 			this.#endsWhenRead = false;
 			// without a second 'close': its listeners were told when the sender went away
