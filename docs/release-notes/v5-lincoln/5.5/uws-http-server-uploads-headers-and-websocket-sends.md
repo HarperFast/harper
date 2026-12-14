@@ -6,7 +6,6 @@ section: 'Configuration'
 
 With `HARPER_UWS_HTTP` or `HARPER_UWS_UDS` set:
 
-- A request without a body that gets a complete (not streamed) response takes about 13% less server CPU than on v5.4's uWebSockets.js with many requests in flight, and about 4% less with one, because the request and the response each cross into the native layer once.
 - An upload into a handler that reads it slowly no longer piles up in memory: the server stops reading from the client until the handler catches up, as the Node HTTP server does. An upload held this way for longer than `http.timeout` closes the connection. A request body the handler never started reading is discarded once the response is sent.
 - A streamed response, such as an event stream, that goes quiet after a burst is no longer closed 8 to 12 seconds later, and a client that stops reading a response is now disconnected after 8 to 12 seconds instead of holding the connection open.
 - A response with a `Connection: close` header now closes the connection after it is sent, and a request whose `Connection` header lists `close` among other options is treated as asking to close.
