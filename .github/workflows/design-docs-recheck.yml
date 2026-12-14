@@ -1,8 +1,7 @@
 name: Recheck design docs on open pull requests
 
-# Refreshes the design-doc check of open pull requests when the base branch gains a design-doc change: it narrows the
-# window in which two changes that each fit the byte budget are green separately and overflow it together. See
-# lint-code.yaml for what the check measures.
+# Re-runs the design-doc check of open pull requests when the base branch gains a design-doc change; .github/DESIGN.md
+# says why and what it leaves out.
 on:
   push:
     branches: [main, 'v[0-9]+.[0-9]+', 'release_*']

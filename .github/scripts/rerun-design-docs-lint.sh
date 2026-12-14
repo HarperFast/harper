@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Re-runs the latest finished Lint run of each open pull request into $BRANCH that changes a design-doc file, so its
-# budget check measures it against the tip $BRANCH has now. A run still going is skipped: the check is its last step.
-# A stale map reference in a code-only pull request is left to Lint on $BRANCH. Needs GH_TOKEN, GH_REPO and BRANCH;
-# exits 1 if any pull request could not be handled.
+# Re-runs the Lint run of each open pull request into $BRANCH that changes a design-doc file. Needs GH_TOKEN, GH_REPO and
+# BRANCH; exits 1 if any pull request could not be handled. See .github/DESIGN.md for what it skips and why.
 set -euo pipefail
 
 pattern='(^|/)(DESIGN|MAP)\.md$|^build-tools/design-docs-ceilings\.json$'
@@ -20,31 +18,33 @@ while read -r number sha repo ref; do
 		continue
 	fi
 	grep -Eq "$pattern" <<<"$files" || continue
-	# Pull requests can share a head commit. A run lists its pull request unless it came from a fork; a fork's runs are
-	# matched by branch and repository, and every match is re-run because they cannot be told apart by base.
+	# A run lists its pull request unless it came from a fork; a fork's runs are matched by branch and repository, and
+	# every match is re-run because they cannot be told apart by base. A match still going skips the pull request, and
+	# one older than GitHub's 30-day re-run window is left out.
 	if ! runs=$(gh api "repos/$GH_REPO/actions/workflows/lint-code.yaml/runs?event=pull_request&head_sha=$sha&per_page=20" |
 		jq -r --argjson number "$number" --arg repo "$repo" --arg ref "$ref" '
-			.workflow_runs
+			(now - 30 * 86400) as $oldest
+			| .workflow_runs
 			| (map(select(any(.pull_requests[]?; .number == $number)))[:1]) as $own
 			| (if ($own | length) > 0 then $own
-				else map(select((.pull_requests | length) == 0 and .head_branch == $ref and .head_repository.full_name == $repo)) end)
-			| .[] | select(.status == "completed" and .conclusion != "action_required") | .id'); then
+				else map(select((.pull_requests | length) == 0 and .head_branch == $ref and .head_repository.full_name == $repo)) end) as $matches
+			| if any($matches[]; .status != "completed") then empty
+				else $matches[] | select(.conclusion != "action_required" and (.created_at | fromdateiso8601) > $oldest) | .id end'); then
 		echo "::warning::#$number: could not list its Lint runs"
 		failed=1
 		continue
 	fi
 	if [ -z "$runs" ]; then
-		echo "#$number: no finished Lint run for ${sha:0:10}, skipped"
+		echo "#$number: no Lint run to re-run for ${sha:0:10} (none finished, or all older than 30 days), skipped"
 		continue
 	fi
 	for run in $runs; do
-		# Pull requests that share a head commit can match the same fork run.
 		[[ "$reran" == *" $run "* ]] && continue
 		if gh api -X POST "repos/$GH_REPO/actions/runs/$run/rerun" --silent; then
 			reran+="$run "
 			echo "#$number: re-ran Lint run $run"
 		else
-			echo "::warning::#$number: could not re-run Lint run $run; if it is older than 30 days or from before this check, push to the pull request"
+			echo "::warning::#$number: GitHub refused to re-run Lint run $run; run this workflow again"
 			failed=1
 		fi
 	done

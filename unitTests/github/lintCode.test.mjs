@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { parse } from 'yaml';
@@ -41,9 +41,11 @@ describe('lint-code.yaml design-docs step', function () {
 
 	it("judges a pull request's head merged onto its base branch's current tip", function () {
 		assert.deepStrictEqual(callsFor({ EVENT: 'pull_request', BEFORE: '', BASE_REF: 'v5.4', HEAD_SHA: HEAD }), [
+			'git rev-parse HEAD:package-lock.json',
 			'git fetch --no-tags --filter=blob:none --depth=2147483647 origin +refs/heads/v5.4:refs/remotes/origin/v5.4',
 			'git checkout --quiet --force --detach origin/v5.4',
 			`git -c user.name=design-docs -c user.email=design-docs@invalid merge --no-commit --no-ff ${HEAD}`,
+			'git hash-object package-lock.json',
 			'git rev-parse --short origin/v5.4',
 			'npm run check:design-docs -- --base origin/v5.4',
 		]);
@@ -86,8 +88,8 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 	};
 
 	// `advance`: false leaves the base branch where GitHub built the merge ref; 'clean' adds a note edit that merges
-	// with the pull request's; 'conflict' edits the lines the pull request edited.
-	const fixture = ({ advance }) => {
+	// with the pull request's; 'conflict' edits the lines the pull request edited. `lock` changes package-lock.json there.
+	const fixture = ({ advance, lock = false }) => {
 		dir = mkdtempSync(join(tmpdir(), 'lint-code-pr-'));
 		const config = join(dir, 'gitconfig');
 		writeFileSync(config, '[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n');
@@ -117,7 +119,11 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 		write({ 'seed.txt': 'a parent for the commit the pull request forks from\n' });
 		commit('seed');
 		const base = BUDGET - 400;
-		write({ 'DESIGN.md': '- [Note](lib/DESIGN.md#note) — one line.\n', 'lib/DESIGN.md': note(base) });
+		write({
+			'DESIGN.md': '- [Note](lib/DESIGN.md#note) — one line.\n',
+			'lib/DESIGN.md': note(base),
+			'package-lock.json': 'lock 1\n',
+		});
 		commit('base');
 		git(work, 'push', '-q', 'origin', 'main');
 
@@ -146,6 +152,11 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 			commit('a');
 			git(work, 'push', '-q', 'origin', 'main');
 		}
+		if (lock) {
+			write({ 'package-lock.json': 'lock 2\n' });
+			commit('lock');
+			git(work, 'push', '-q', 'origin', 'main');
+		}
 
 		// What actions/checkout leaves for a pull_request event: the merge commit and its two parents, nothing else.
 		const ci = join(dir, 'ci');
@@ -157,7 +168,11 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 		const bin = join(dir, 'bin');
 		mkdirSync(bin);
 		const npm = join(bin, 'npm');
-		writeFileSync(npm, `#!/bin/sh\nshift 3\nexec "${process.execPath}" "${CHECKER}" --root "$PWD" "$@"\n`);
+		const installs = join(dir, 'installs');
+		writeFileSync(
+			npm,
+			`#!/bin/sh\nif [ "$1" = ci ]; then echo ci >> "${installs}"; exit 0; fi\nshift 3\nexec "${process.execPath}" "${CHECKER}" --root "$PWD" "$@"\n`
+		);
 		chmodSync(npm, 0o755);
 		const script = join(dir, 'step.sh');
 		writeFileSync(script, step.run);
@@ -179,7 +194,8 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 				encoding: 'utf8',
 				timeout: 120_000,
 			});
-		return { run, git, ci, head };
+		const installed = () => existsSync(installs);
+		return { run, git, ci, head, installed };
 	};
 
 	it('fails a pull request whose stale merge commit passes once the base branch has moved', function () {
@@ -209,8 +225,17 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 	});
 
 	it('passes the same pull request while the base branch has not moved', function () {
-		const result = fixture({ advance: false }).run();
+		const { run, installed } = fixture({ advance: false });
+		const result = run();
 		assert.strictEqual(result.status, 0, result.stderr);
 		assert.match(result.stdout, /merged onto origin\/main/);
+		assert.strictEqual(installed(), false, 'dependencies stay as installed when the lockfile did not change');
+	});
+
+	it('installs again when the merge changes the lockfile, so the checker and its dependencies match', function () {
+		const { run, installed } = fixture({ advance: false, lock: true });
+		const result = run();
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.strictEqual(installed(), true);
 	});
 });
