@@ -166,7 +166,21 @@ export const lifecycle = {
 	retired(componentName: string, keepUnder?: string[]): void {
 		componentStatusRegistry.retire(componentName, keepUnder);
 	},
+
+	/** The status `componentName` holds now reports a dedicated worker, which a load on this thread must not replace */
+	claimedByDedicatedWorker(componentName: string): void {
+		const current = componentStatusRegistry.getStatus(componentName);
+		if (current) dedicatedWorkerRevisions.add(current.lastChecked);
+	},
+
+	isClaimedByDedicatedWorker(componentName: string): boolean {
+		const current = componentStatusRegistry.getStatus(componentName);
+		return current !== undefined && dedicatedWorkerRevisions.has(current.lastChecked);
+	},
 };
+
+// by revision: every status write replaces `lastChecked`, so a later report on the key is no longer claimed
+const dedicatedWorkerRevisions = new WeakSet<Date>();
 
 /**
  * Reset all component statuses (useful for testing)

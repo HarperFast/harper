@@ -8,7 +8,7 @@ const os = require('node:os');
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
-const { internal: statusInternal, statusForComponent, STATUS } = require('#src/components/status/index');
+const { internal: statusInternal, statusForComponent, STATUS, lifecycle } = require('#src/components/status/index');
 const configUtils = require('#src/config/configUtils');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { ComponentPreparationLockTimeoutError } = require('#js/components/componentPreparationLock');
@@ -525,6 +525,19 @@ describe('application status across directory scans', function () {
 		await scan();
 
 		assert.equal(loads, 1);
+	});
+
+	it("keeps a dedicated worker's failure that a colliding load on this thread would write over", async () => {
+		// an isolated `status-iso.eu` whose dedicated worker failed to start, as the routing thread records it
+		lifecycle.failed('status-iso.eu', new Error('dedicated worker did not start'), 'failed to load');
+		lifecycle.claimedByDedicatedWorker('status-iso.eu');
+		const shop = await application('status-iso', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'statusLoadsProbe: {}\n');
+
+		await scan();
+
+		assert.equal(statusOf('status-iso.eu'), STATUS.ERROR);
+		assert.equal(registry.getStatus('status-iso.eu').message, 'failed to load');
 	});
 
 	it('retires a removed application and everything under it on the next scan', async () => {

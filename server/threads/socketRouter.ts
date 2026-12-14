@@ -199,6 +199,7 @@ const dedicatedWorkerReports = new Map<string, Date>();
 
 function reportDedicatedWorker(application: string, report: () => void) {
 	report();
+	componentLifecycle.claimedByDedicatedWorker(application);
 	dedicatedWorkerReports.set(application, statusForComponent(application).get()!.lastChecked);
 }
 

@@ -144,6 +144,8 @@ function loaderMayWrite(application: string | undefined, componentStatusName: st
 	const current = statusForComponent(componentStatusName).get();
 	if (!current || application === undefined) return true;
 	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return true;
+	// main loads no isolated application, so what its dedicated worker reported here is never this load's
+	if (componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return false;
 	if (current.source !== undefined) return false;
 	for (const [owner, reports] of loaderReports) {
 		if (owner !== application && reports.get(componentStatusName) === current.lastChecked) return false;
