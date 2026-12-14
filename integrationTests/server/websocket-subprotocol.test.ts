@@ -106,6 +106,22 @@ suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => 
 		strictEqual(packets[0]?.returnCode, 0);
 	});
 
+	test(
+		'keeps open a connection whose resource reads every message, through 50,000 sent without waiting',
+		{ timeout: 30_000 },
+		async () => {
+			const ws = await open('/Counted/', []);
+			await until(() => ws.received.length > 0, 'the resource to start');
+			// more than the unread limit, in as few reads as the transport makes of it
+			const total = 50_000;
+			for (let i = 0; i < total; i++) ws.send(JSON.stringify({ sequence: i }));
+			ws.send(JSON.stringify({ done: true }));
+			await until(() => ws.received.length > 1 || ws.readyState !== WebSocket.OPEN, 'the count', 20_000);
+			strictEqual(ws.readyState, WebSocket.OPEN);
+			deepStrictEqual(JSON.parse(ws.received[1].toString()), { count: total });
+		}
+	);
+
 	test('closes a connection whose resource leaves more than the limit unread', { timeout: 30_000 }, async () => {
 		const ws = await open('/Unread/', []);
 		// accepted: the resource has started, so the burst meets the unread limit, not the one before acceptance

@@ -11,3 +11,14 @@ export class Unread extends Resource {
 		await closed;
 	}
 }
+
+export class Counted extends Resource {
+	async *connect(incomingMessages) {
+		yield { ready: true };
+		let count = 0;
+		for await (const message of incomingMessages) {
+			if (message?.done) yield { count };
+			else count++;
+		}
+	}
+}

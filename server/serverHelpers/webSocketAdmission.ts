@@ -4,7 +4,7 @@ export const PRE_VERDICT_MAX_BYTES = 4 * 1024 * 1024;
 export const PRE_VERDICT_MAX_FRAMES = 1024;
 // An admitted connection's unread messages: more than Node's transport emits from one read before a reader can resume
 // (10,923 empty masked frames in a 64 KiB TCP read, about 13,650 when TLS completes a buffered record), after the
-// 1,024 held before admission. Not measured for uWS.
+// 1,024 held before admission. uWS emits fewer.
 export const UNREAD_MAX_FRAMES = 16 * PRE_VERDICT_MAX_FRAMES;
 export const REFUSED_CLOSE_GRACE_MS = 2000;
 export const REFUSED_MAX_DISCARDED_BYTES = 64 * 1024;
