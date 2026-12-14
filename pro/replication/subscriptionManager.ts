@@ -287,7 +287,6 @@ export interface RecycleState {
 }
 const recycleState: RecycleState = { lastRecycleAt: undefined, refusedReported: new Set() };
 
-// The sole-worker recovery step of each on-cadence reconcile (harper#5189).
 export function recycleOnReconcileTick(args: {
 	state: RecycleState;
 	confirmedSilent: readonly any[];

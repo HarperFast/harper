@@ -154,14 +154,9 @@ describe('startReplacementWithRetry', () => {
 			},
 		});
 		startReplacementWithRetry(worker, () => {});
-		await delay(200);
+		const deadline = Date.now() + 5_000;
+		while (charged.length < 3 && Date.now() < deadline) await delay(10);
 		assert.deepStrictEqual(charged, [0, 1, 2]);
-	});
-
-	it('does not start once its slot was retired by a stop, even after the worker exited', () => {
-		const worker = stalledWorker({ slotRetired: () => true });
-		startReplacementWithRetry(worker, () => {});
-		assert.strictEqual(worker.replacements, 0);
 	});
 
 	it('does not start for a worker stopped for good', () => {

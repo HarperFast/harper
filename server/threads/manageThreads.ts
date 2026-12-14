@@ -387,7 +387,6 @@ function workersForApplication(application?: any) {
  */
 function stopWorker(worker?: any, exitDeadline?: number) {
 	worker.wasPermanentlyStopped = true;
-	worker.retireSlot?.();
 	worker.wasShutdown = true;
 	return new Promise<any>((resolve) => {
 		armWorkerTerminate(worker, threadTerminationTimeout * 2);
@@ -499,12 +498,7 @@ function canRecycleWorker(worker: any): boolean {
 }
 
 function replacementStillWanted(worker: any): boolean {
-	return !(
-		processShuttingDown ||
-		worker.wasPermanentlyStopped ||
-		worker.slotRetired?.() ||
-		worker.autoRestartRefused?.()
-	);
+	return !(processShuttingDown || worker.wasPermanentlyStopped || worker.autoRestartRefused?.());
 }
 
 // A replacement start that throws is retried with backoff for as long as the slot is still wanted, within the
@@ -533,12 +527,12 @@ function startReplacementWithRetry(
 	}
 }
 
+// Recycled workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
+const stuckRecycledWorkers = new Set<any>();
 /**
  * Terminate a worker whose event loop has stopped turning over; its exit takes the crash restart. See
  * server/threads/DESIGN.md. Returns whether the recycle started.
  */
-// Recycled workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
-const stuckRecycledWorkers = new Set<any>();
 function recycleWorker(worker: any, reason: string): boolean {
 	if (!canRecycleWorker(worker)) return false;
 	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
@@ -1757,12 +1751,6 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		if (!deferStartBehindCertification(options, deferred)) restart();
 	};
 	worker.autoRestartRefused = () => options.autoRestart === false || options.shouldAutoRestart?.(worker) === false;
-	// A stop reaches this worker only while it is alive; the flag on the shared options also reaches a replacement
-	// still pending after it exited.
-	worker.retireSlot = () => {
-		options.slotRetired = true;
-	};
-	worker.slotRetired = () => options.slotRetired === true;
 	worker.on('error', (error) => {
 		// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
 		// way)
