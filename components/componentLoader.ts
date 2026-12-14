@@ -160,7 +160,7 @@ function recordLoadFailure(
 }
 
 // A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so a
-// load ends only the failures its own application recorded; the status it writes there is unchanged.
+// load ends only the failures its own application recorded.
 function failureRecordedByAnother(application: string | undefined, statusName: string): boolean {
 	for (const [owner, failures] of loaderFailures) if (owner !== application && failures.has(statusName)) return true;
 	return false;
@@ -1171,7 +1171,11 @@ export async function loadComponent(
 			try {
 				if (pkg) {
 					if (loadComponentOption === 'dev-only' && !process.env.DEV_MODE) {
-						componentLifecycle.loaded(componentStatusName, `Component '${componentStatusName}' skipped (dev-only)`);
+						componentLifecycle.loaded(
+							componentStatusName,
+							`Component '${componentStatusName}' skipped (dev-only)`,
+							failureRecordedByAnother(entryApplication, componentStatusName)
+						);
 						noteBootSkipped(entryApplication);
 						continue;
 					}
@@ -1212,7 +1216,8 @@ export async function loadComponent(
 					} else if (loadComponentOption === 'if-installed') {
 						componentLifecycle.loaded(
 							componentStatusName,
-							`Component '${componentStatusName}' skipped (not installed)`
+							`Component '${componentStatusName}' skipped (not installed)`,
+							failureRecordedByAnother(entryApplication, componentStatusName)
 						);
 						noteBootSkipped(entryApplication);
 						continue;
@@ -1226,7 +1231,11 @@ export async function loadComponent(
 				if (!extensionModule) {
 					// This is an application-only component (no extension module)
 					// Mark it as loaded since it exists in the config, unless loading its tree reported otherwise
-					markLoadedUnlessReported(componentStatusName, `Application component '${componentStatusName}' processed`);
+					markLoadedUnlessReported(
+						componentStatusName,
+						`Application component '${componentStatusName}' processed`,
+						failureRecordedByAnother(entryApplication, componentStatusName)
+					);
 					continue;
 				}
 				if (isRoot && subApplicationScope.branches?.size) {

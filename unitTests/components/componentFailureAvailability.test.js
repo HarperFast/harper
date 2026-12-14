@@ -233,6 +233,41 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		assert.strictEqual((await availability())?.status, 'Unavailable');
 	});
 
+	it("a nested package named like another application does not clear that application's failure", async () => {
+		const parent = 'availability-mall';
+		const variable = 'HARPER_AVAILABILITY_DRAIN_TEST_COLLIDING_APP';
+		const collidingDir = path.join(tempRoot, `${parent}.eu`);
+		mkdirSync(collidingDir, { recursive: true });
+		writeFileSync(path.join(collidingDir, 'config.yaml'), `env:\n  ${variable}:\n    required: true\n`);
+		const parentDir = path.join(tempRoot, parent);
+		mkdirSync(path.join(parentDir, 'node_modules', 'eu'), { recursive: true });
+		writeFileSync(path.join(parentDir, 'node_modules', 'eu', 'config.yaml'), '');
+		for (const key of loadedPaths.keys()) if (key.includes(parent)) loadedPaths.delete(key);
+		delete process.env[variable];
+
+		await loadComponent(collidingDir, resources, 'test-origin', { isRoot: false, appName: `${parent}.eu` });
+		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailed, true, 'fixture guard');
+
+		// The package is found by its key, so the if-installed case runs once `eu` is gone.
+		for (const [loadComponentOption, written] of [
+			['always', /processed/],
+			['dev-only', /skipped \(dev-only\)/],
+			['if-installed', /skipped \(not installed\)/],
+		]) {
+			if (loadComponentOption === 'if-installed') rmSync(path.join(parentDir, 'node_modules'), { recursive: true });
+			writeFileSync(
+				path.join(parentDir, 'config.yaml'),
+				`eu:\n  package: eu\n  loadComponent: ${loadComponentOption}\n`
+			);
+			for (const key of loadedPaths.keys()) if (key.endsWith(parent)) loadedPaths.delete(key);
+			await loadComponent(parentDir, resources, 'test-origin', { isRoot: false, appName: parent });
+			const recorded = componentStatusRegistry.getStatus(`${parent}.eu`);
+			assert.match(String(recorded?.message), written, 'fixture guard: the case reaches its own site');
+			assert.strictEqual(recorded?.loadFailed, true, `after a ${loadComponentOption} package`);
+			assert.strictEqual((await availability())?.status, 'Unavailable');
+		}
+	});
+
 	it('stays out when a root-config package application fails as a whole', async () => {
 		const root = path.join(tempRoot, 'root');
 		const packageDir = path.join(root, 'components', 'broken-package-app');
