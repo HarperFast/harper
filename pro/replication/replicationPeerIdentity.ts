@@ -7,7 +7,8 @@ export interface ReplicationPeerEvidence {
 	authorized: boolean;
 	peerCertificate?: any;
 	ip?: string;
-	/** Set once the certificate verifies: a connection's later lookups skip verification, as an upgrade-time identity never repeats it. */
+	/** A connection's later lookups share one verification and skip it once it passes, as an upgrade-time identity does. */
+	verification?: Promise<{ valid: boolean; status?: string }>;
 	verified?: boolean;
 }
 
@@ -44,18 +45,27 @@ export function identifyReplicationPeer(
 			}
 		}
 		if (!matchedHostname) return { outcome: 'unknown-certificate', hostnames };
-		// The revocation list that applies is the row as it stands once verification has settled.
-		const verifiedIdentity = (): ReplicationPeerIdentity => {
-			const node = read(matchedHostname);
+		const unlessRevoked = (node: any): ReplicationPeerIdentity => {
 			if (!isValidNodeRecord(node)) return { outcome: 'unknown-certificate', hostnames };
 			if (node.revoked_certificates?.includes(peerCertificate.serialNumber)) return { outcome: 'revoked', node };
 			return { outcome: 'certificate', node };
 		};
-		if (evidence.verified) return verifiedIdentity();
-		return verifyCertificate(peerCertificate, mtls).then((verification): ReplicationPeerIdentity => {
-			if (!verification.valid) return { outcome: 'unverified', node: matched, status: verification.status };
-			evidence.verified = true;
-			return verifiedIdentity();
+		if (evidence.verified) return unlessRevoked(matched);
+		const verification = (evidence.verification ??= verifyCertificate(peerCertificate, mtls).then(
+			(result) => {
+				if (result.valid) evidence.verified = true;
+				else evidence.verification = undefined;
+				return result;
+			},
+			(error) => {
+				evidence.verification = undefined;
+				throw error;
+			}
+		));
+		return verification.then((result): ReplicationPeerIdentity => {
+			if (!result.valid) return { outcome: 'unverified', node: matched, status: result.status };
+			// a revocation written while verification was in flight applies
+			return unlessRevoked(read(matchedHostname));
 		});
 	}
 	if (!evidence.ip) return { outcome: 'none' };
