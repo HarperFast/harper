@@ -1,7 +1,5 @@
 /**
  * A record's expiry crosses base copy and live replication unchanged, on RocksDB and LMDB.
- *
- * T1 is the control: the copy itself works, so T2 to T6 can fail only for a record's expiry.
  */
 
 // requires-isolation
