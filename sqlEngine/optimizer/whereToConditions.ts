@@ -18,6 +18,8 @@
 
 import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
+import { isBigintSpelling } from '../expressions/values.ts';
+import { autoCast } from '../../utility/common_utils.ts';
 
 export interface DirectCondition {
 	attribute?: string;
@@ -331,6 +333,63 @@ function fuseRangeBounds(conditions: ConditionNode[], attributes?: IndexedAttrib
 }
 
 function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
+	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
+}
+
+// the indexed BigInt attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan
+export function findWithheldBound(
+	predicate: ExprNode | undefined,
+	attributes: IndexedAttribute[] | undefined
+): string | undefined {
+	if (!predicate) return undefined;
+	if (predicate.kind === 'logical') {
+		if (predicate.op === 'not') return undefined;
+		for (const arg of predicate.args) {
+			const found = findWithheldBound(arg, attributes);
+			if (found !== undefined) return found;
+		}
+		return undefined;
+	}
+	const name = withheldBigintBound(predicate, attributes);
+	return name !== undefined && attributes?.find((attribute) => attribute.name === name)?.indexed ? name : undefined;
+}
+
+function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | undefined): string | undefined {
+	let name: string;
+	let bounds: ExprNode[];
+	let nullable = false;
+	if (expr.kind === 'binop') {
+		const column = expr.left.kind === 'column' ? expr.left : expr.right;
+		if (column.kind !== 'column' || !BINARY_TO_COMPARATOR[expr.op]) return undefined;
+		name = column.name;
+		bounds = [column === expr.left ? expr.right : expr.left];
+		nullable = true;
+	} else if (expr.kind === 'in') {
+		if (expr.expr.kind !== 'column' || !Array.isArray(expr.list)) return undefined;
+		name = expr.expr.name;
+		bounds = expr.list;
+	} else if (expr.kind === 'between') {
+		if (expr.expr.kind !== 'column') return undefined;
+		name = expr.expr.name;
+		bounds = [expr.low, expr.high];
+		nullable = true;
+	} else return undefined;
+	if (typeOf(name, attributes) !== 'BigInt') return undefined;
+	let withheld = false;
+	for (const bound of bounds) {
+		if (bound.kind !== 'literal') return undefined;
+		const { value } = bound;
+		if (value == null ? nullable : typeof value === 'number' ? Number.isInteger(value) : isIntegerText(value)) continue;
+		withheld = true;
+	}
+	return withheld ? name : undefined;
+}
+
+function isIntegerText(value: unknown): boolean {
+	return typeof value === 'string' && isBigintSpelling(value);
+}
+
+function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
 	switch (expr.kind) {
 		case 'binop': {
 			const baseComparator = BINARY_TO_COMPARATOR[expr.op];
@@ -364,13 +423,16 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			const attribute = expr.expr.name;
 			const variants: unknown[] = [];
 			const seen = new Set<unknown>();
+			const type = typeOf(attribute, attributes);
+			// Table.search reads either form with BigInt(), and beyond 2^53 the other form spells another integer
+			const asWritten = type === 'BigInt';
 			for (const item of expr.list) {
 				if (item.kind !== 'literal') return undefined;
 				// Legacy AlaSQL evaluates IN with loose (`==`) membership, so a quoted
 				// numeric (`id IN ('5')`) matches a numeric value (and vice versa).
 				// Single `=` is NOT loose in legacy, so this coercion is IN-only.
 				// Expanding to both forms keeps each branch an indexed equality lookup.
-				for (const variant of looseEqualVariants(item.value)) {
+				for (const variant of asWritten ? [item.value] : looseEqualVariants(item.value)) {
 					if (!seen.has(variant)) {
 						seen.add(variant);
 						variants.push(variant);
@@ -390,6 +452,8 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
+			// Table.search refuses an `or` of one condition
+			if (conditions.length === 1) return isReadAsWritten(variants[0], type) ? conditions[0] : undefined;
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {
@@ -405,7 +469,7 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 		case 'like': {
 			if (expr.expr.kind !== 'column') return undefined;
 			const name = expr.expr.name;
-			if (attributes?.find((attribute) => attribute.name === name)?.type !== 'String') return undefined;
+			if (typeOf(name, attributes) !== 'String') return undefined;
 			if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
 			if (expr.negated) return undefined;
 			const tokens = tokenizeLike(expr.pattern.value, expr.escape);
@@ -457,6 +521,26 @@ function pickColumnAndLiteral(
 	if (a.kind === 'column' && b.kind === 'literal') return { column: a.name, value: b.value, reversed: false };
 	if (b.kind === 'column' && a.kind === 'literal') return { column: b.name, value: a.value, reversed: true };
 	return undefined;
+}
+
+// whether Table.search reads a lone IN item as the residual does: it casts a literal of another kind than the
+// attribute's (`coerceType`), and on an untyped attribute a string such as 'null' or 'true' (`autoCast`)
+function isReadAsWritten(value: unknown, type: string | undefined): boolean {
+	const untyped = type === undefined || type === 'Any';
+	switch (typeof value) {
+		case 'number':
+			return untyped || type === 'Int' || type === 'Long' || type === 'Float' || type === 'BigInt' || type === 'ID';
+		case 'string':
+			if (untyped) return autoCast(value) === value;
+			return type === 'String' || type === 'BigInt' || (type === 'ID' && value !== '');
+		case 'boolean':
+			return untyped || type === 'Boolean';
+	}
+	return false;
+}
+
+function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
+	return attributes?.find((attribute) => attribute.name === name)?.type;
 }
 
 /**

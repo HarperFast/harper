@@ -113,6 +113,7 @@ function lowerJoin(join: LogicalJoin): PhysicalOp {
 			innerResource: inner.boundTable?.resource,
 			innerAlias: analysis.rightAlias,
 			innerAttribute: probe.attribute,
+			innerAttributeType: inner.boundTable?.attributes.find((attribute) => attribute.name === probe.attribute)?.type,
 			outerKey: probe.pair.outer,
 			innerBaseConditions: conditions,
 			innerOperator: operator,

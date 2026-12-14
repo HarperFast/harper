@@ -8,6 +8,7 @@
  */
 
 import { functionRegistry } from './registry.ts';
+import { strictEquals } from '../expressions/values.ts';
 
 let registered = false;
 
@@ -77,6 +78,6 @@ export function registerStandardFunctions(): void {
 		aliases: ['NULLIF'],
 		kind: 'scalar',
 		returnType: 'unknown',
-		impl: (args: unknown[]) => (args[0] === args[1] ? null : args[0]),
+		impl: (args: unknown[]) => (strictEquals(args[0], args[1]) ? null : args[0]),
 	});
 }
