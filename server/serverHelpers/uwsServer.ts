@@ -406,7 +406,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 								bodyDrainTimeout.unref();
 							} else {
 								responseLive = false;
-								res.end();
+								res.end(undefined, draining);
 								settle();
 							}
 						});
@@ -995,13 +995,15 @@ export class UwsWebSocket extends EventEmitter {
 	};
 	close(code?: number, reason?: string): void {
 		if (!this.#open) return;
-		this.#open = false;
 		try {
 			if (code != null) this.#raw.end(code, reason);
 			else this.#raw.end();
-		} catch {
+		} catch (error) {
+			// an invalid code or reason leaves the socket open, and the caller sees it, as with `ws`
+			if (error instanceof RangeError || error instanceof TypeError) throw error;
 			/* already closed by the peer */
 		}
+		this.#open = false;
 	}
 	terminate(): void {
 		if (!this.#open) return;

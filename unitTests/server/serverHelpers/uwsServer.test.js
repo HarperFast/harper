@@ -1652,7 +1652,6 @@ function afterCompleteResponse(raw) {
 		server.close();
 	});
 
-	// a keep-alive connection that collects every byte and notes when the server closes it
 	async function connection() {
 		const state = { socket: net.connect(port, '127.0.0.1'), text: '', closed: false };
 		state.socket.setEncoding('latin1');
@@ -1703,6 +1702,40 @@ function afterCompleteResponse(raw) {
 		assert.match(client.text, /^HTTP\/1\.1 408 Request Timeout\r\n/);
 		assert.match(client.text, /\r\nConnection: close\r\n/i);
 		assert.strictEqual(dispatched, 1, 'the handler is not called');
+	});
+
+	it('closes a keep-alive connection whose upload crosses the limit while draining', async function () {
+		const limitedPort = await getFreeTcpPort();
+		let uploading = false;
+		const limited = await createUwsServer({
+			host: '127.0.0.1',
+			port: limitedPort,
+			maxBodyBytes: 16,
+			handler: () => {
+				uploading = true;
+				return new Promise(() => {});
+			},
+		});
+		try {
+			const socket = net.connect(limitedPort, '127.0.0.1');
+			let text = '';
+			let closed = false;
+			socket.setEncoding('latin1');
+			socket.on('data', (chunk) => (text += chunk));
+			socket.on('error', () => {});
+			socket.on('close', () => (closed = true));
+			await once(socket, 'connect');
+			socket.write('PUT /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 64\r\n\r\n' + 'a'.repeat(8));
+			await waitFor(() => uploading, 5000);
+			let drained = false;
+			limited.drain(() => (drained = true));
+			socket.write('a'.repeat(56));
+			await waitFor(() => closed && drained, 5000);
+			assert.match(text, /^HTTP\/1\.1 413 Payload Too Large\r\n/);
+			assert.match(text, /\r\nConnection: close\r\n/i);
+		} finally {
+			limited.close();
+		}
 	});
 
 	it('answers 408 to a WebSocket upgrade on a connection that was idle when the drain started', async function () {
@@ -1839,6 +1872,7 @@ try {
 		let port;
 		const opened = [];
 		const closedOnClose = {};
+		let invalidClose;
 
 		before(async function () {
 			port = await getFreeTcpPort();
@@ -1850,6 +1884,15 @@ try {
 					body: req.pathname === '/ip' ? String(req.ip) : req.pathname === '/head' ? 'should-be-suppressed' : 'http',
 				}),
 				wsHandler: (ws, upgrade) => {
+					if (upgrade.url === '/invalid-close') {
+						try {
+							ws.close(70000);
+						} catch (error) {
+							invalidClose = { name: error.name, readyState: ws.readyState };
+						}
+						ws.close(1000, 'after');
+						return;
+					}
 					if (upgrade.url === '/close' || upgrade.url === '/terminate') {
 						if (upgrade.url === '/close') ws.close(1000, 'done');
 						else ws.terminate();
@@ -2017,6 +2060,13 @@ try {
 				assert.strictEqual(closedOnClose[route], true);
 			});
 		}
+
+		it('throws on an invalid close code and leaves the socket open, as ws does', async function () {
+			const client = new WebSocket(`ws://127.0.0.1:${port}/invalid-close`);
+			const [code] = await once(client, 'close');
+			assert.deepStrictEqual(invalidClose, { name: 'RangeError', readyState: 1 });
+			assert.strictEqual(code, 1000);
+		});
 
 		it('accepts an upgrade, exposes url/headers/ip, and round-trips text and binary frames', function (done) {
 			const client = new WebSocket(`ws://127.0.0.1:${port}/sub?x=1`, { headers: { authorization: 'Bearer t' } });
