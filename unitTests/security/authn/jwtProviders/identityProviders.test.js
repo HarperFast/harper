@@ -1002,6 +1002,24 @@ describe('identity providers (#5166)', function () {
 				}
 			});
 
+			it('closes a connection at its next packet once any @rowAccess rules change', async () => {
+				const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const client = await connect({ username: 'acme', password: sign() });
+				assert.strictEqual(client.connack.reasonCode, 0);
+				const ping = () =>
+					client.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
+				const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+				ping();
+				await waitFor(() => client.parse().some((packet) => packet.cmd === 'pingresp'), { message: 'no PINGRESP' });
+				assert.strictEqual(disconnect(), undefined, 'unchanged rules keep it open');
+				// a rule change ends its table subscriptions, so the client must reconnect and resubscribe
+				noteRowAccessRulesChanged();
+				ping();
+				await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
+				assert.strictEqual(disconnect().reasonCode, 0x87);
+			});
+
 			it('sends nothing to a connection that closed while its token was verified', async () => {
 				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 0 }) }], { prefetch: false });
 				let releaseKeys;

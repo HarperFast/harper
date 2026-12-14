@@ -33,6 +33,7 @@ import {
 import { recordAction, addAnalyticsListener, recordActionBinary } from '../resources/analytics/write.ts';
 import { get } from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS, AUTH_AUDIT_STATUS, AUTH_AUDIT_TYPES } from '../utility/hdbTerms.ts';
+import { rowAccessRulesVersion } from '../resources/rowAccess.ts';
 import { loggerWithTag } from '../utility/logging/logger.ts';
 import { forComponent as loggerForComponent } from '../utility/logging/harper_logger.ts';
 import { EventEmitter } from 'node:events';
@@ -948,8 +949,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	}
 	let seenUserChanges: number | undefined;
 	let nextRoleCheck = 0;
-	// closed at its next packet or delivery once its provider or role changes: the client reconnects with its token,
-	// verified under the provider and role as they are now. A role is reread after a change notification, and at
+	let rulesAtAuthentication = rowAccessRulesVersion();
+	// closed at its next packet or delivery once its provider, role or @rowAccess rules change: the client reconnects
+	// with its token, verified under the provider and role as they are now, and resubscribes under the rules as they are
+	// now (a rule change has already ended its table subscriptions). A role is reread after a change notification, and at
 	// most ROLE_RECHECK_MS apart regardless, since an hdb_role that keeps no audit log sends none.
 	function providerChanged(): boolean {
 		if (!principalStale()) return false;
@@ -958,7 +961,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	}
 	function principalStale(): boolean {
 		if (!isProviderPrincipal(user)) return false;
-		if (isCurrentProviderPrincipal(user)) {
+		if (isCurrentProviderPrincipal(user) && rowAccessRulesVersion() === rulesAtAuthentication) {
 			const userChanges = userChangeCount();
 			// monotonic, so a wall-clock step back does not postpone the recheck
 			const now = performance.now();
@@ -1178,6 +1181,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					if (packet.username || providerPayload) {
 						try {
 							if (providerPayload) {
+								rulesAtAuthentication = rowAccessRulesVersion();
 								user = await authenticateProviderToken(password, providerPayload);
 								userProvenance = undefined;
 							} else {
