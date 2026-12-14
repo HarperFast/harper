@@ -323,6 +323,8 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NULL`, engine), NULLS);
 				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, engine), ['bytes', 'empty']);
 				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, 'legacy'), ['bytes', 'empty']);
+				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val != 'zz'`, engine), ['bytes', 'empty']);
+				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val != 5`, engine), ['bytes', 'empty']);
 			});
 		}
 	});
