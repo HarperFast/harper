@@ -9,6 +9,7 @@ base=$(jq -rn --arg branch "$BRANCH" '$branch | @uri')
 
 pulls=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&base=$base&per_page=100" \
 	--jq '.[] | "\(.number) \(.head.sha) \(.head.repo.full_name // "-") \(.head.ref)"')
+pulls=$(awk '!seen[$1]++' <<<"$pulls")
 while read -r number sha repo ref; do
 	[ -n "$number" ] || continue
 	if ! files=$(gh api --paginate "repos/$GH_REPO/pulls/$number/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)'); then
@@ -43,6 +44,6 @@ while read -r number sha repo ref; do
 			failed=1
 		fi
 	done
-done < <(awk '!seen[$1]++' <<<"$pulls")
+done <<<"$pulls"
 
 exit "$failed"

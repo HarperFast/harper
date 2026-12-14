@@ -72,17 +72,14 @@ const RUNS = {
 		lintRun(107, 'completed', [], { ref: 'topic', repo: 'fork/r' }),
 	],
 	[sha('8')]: [lintRun(208, 'completed', []), lintRun(108, 'completed', [8])],
-	// The same fork branch and commit also feeds a pull request into another base: its run cannot be told apart.
 	[sha('7')]: [
 		lintRun(209, 'completed', [], { ref: 'twin', repo: 'fork/r' }),
 		lintRun(109, 'completed', [], { ref: 'twin', repo: 'fork/r' }),
 	],
-	// A fork pull request reopened at the same commit: the newer run is still going, so the older one is not re-run.
 	[sha('6')]: [
 		lintRun(211, 'in_progress', [], { ref: 'reopened', repo: 'fork/r' }),
 		lintRun(111, 'completed', [], { ref: 'reopened', repo: 'fork/r' }),
 	],
-	// Past GitHub's 30-day re-run window, a run cannot be re-run.
 	[sha('5')]: [
 		lintRun(212, 'completed', [], { ref: 'old', repo: 'fork/r' }),
 		lintRun(112, 'completed', [], { ref: 'old', repo: 'fork/r' }, 'success', 40),

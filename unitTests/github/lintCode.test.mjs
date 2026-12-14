@@ -88,7 +88,7 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 	};
 
 	// `advance`: false leaves the base branch where GitHub built the merge ref; 'clean' adds a note edit that merges
-	// with the pull request's; 'conflict' edits the lines the pull request edited. `lock` changes package-lock.json there.
+	// with the pull request's; 'conflict' edits the lines the pull request edited.
 	const fixture = ({ advance, lock = false }) => {
 		dir = mkdtempSync(join(tmpdir(), 'lint-code-pr-'));
 		const config = join(dir, 'gitconfig');
