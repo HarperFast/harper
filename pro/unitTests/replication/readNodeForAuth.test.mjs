@@ -101,11 +101,24 @@ describe('resolveNodeForAuth', () => {
 		expect(resolveNodeForAuth(store, 'ipnode4', route)).to.equal(route);
 	});
 
-	it('does not reconstruct a range-visible key when reconstruction is off (identity after admission)', () => {
-		const store = fakeStore({ data: { ipnode4: [] }, present: new Set(['ipnode4']) });
-		expect(resolveNodeForAuth(store, 'ipnode4', undefined, false)).to.equal(undefined);
-		const route = { name: 'ipnode4', url: 'wss://ipnode4:9933' };
-		expect(resolveNodeForAuth(store, 'ipnode4', route, false)).to.equal(route);
+	describe('identity after admission (tolerant: false)', () => {
+		it('does not reconstruct a range-visible key whose row is gone', () => {
+			const store = fakeStore({ data: { ipnode4: null }, present: new Set(['ipnode4']) });
+			expect(resolveNodeForAuth(store, 'ipnode4', undefined, false)).to.equal(undefined);
+		});
+
+		it('throws, rather than reading absence, when the row is not a node record or cannot be read', () => {
+			const malformed = fakeStore({ data: { ipnode4: [] }, present: new Set(['ipnode4']) });
+			expect(() => resolveNodeForAuth(malformed, 'ipnode4', undefined, false)).to.throw(/not a node record/);
+			const unreadable = fakeStore({ present: new Set(['ipnode4']), throwOnGet: new Set(['ipnode4']) });
+			expect(() => resolveNodeForAuth(unreadable, 'ipnode4', undefined, false)).to.throw();
+		});
+
+		it('still takes a configured route', () => {
+			const store = fakeStore({ data: { ipnode4: [] }, present: new Set(['ipnode4']) });
+			const route = { name: 'ipnode4', url: 'wss://ipnode4:9933' };
+			expect(resolveNodeForAuth(store, 'ipnode4', route, false)).to.equal(route);
+		});
 	});
 
 	it('does not reconstruct for an unknown hostname even with an invalid route record', () => {

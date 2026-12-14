@@ -7,6 +7,7 @@ export interface ReplicationPeerEvidence {
 	authorized: boolean;
 	peerCertificate?: any;
 	ip?: string;
+	hostnames?: string[];
 	/** A connection's later lookups share one verification and skip it once it passes, as an upgrade-time identity does. */
 	verification?: Promise<{ valid: boolean; status?: string }>;
 	verified?: boolean;
@@ -28,12 +29,12 @@ export function identifyReplicationPeer(
 	evidence: ReplicationPeerEvidence,
 	mtls: unknown,
 	routeByHostname: Map<string, any>,
-	reconstruct = true
+	tolerant = true
 ): ReplicationPeerIdentity | Promise<ReplicationPeerIdentity> {
 	const { peerCertificate } = evidence;
 	if (evidence.authorized && peerCertificate?.subjectaltname) {
-		const hostnames: string[] = getHostnamesFromCertificate(peerCertificate);
-		const read = (hostname: string) => readNodeForAuth(hostname, routeByHostname.get(hostname), reconstruct);
+		const hostnames = (evidence.hostnames ??= [...new Set<string>(getHostnamesFromCertificate(peerCertificate))]);
+		const read = (hostname: string) => readNodeForAuth(hostname, routeByHostname.get(hostname), tolerant);
 		let matchedHostname: string;
 		let matched: any;
 		for (const hostname of hostnames) {
@@ -69,6 +70,6 @@ export function identifyReplicationPeer(
 		});
 	}
 	if (!evidence.ip) return { outcome: 'none' };
-	const node = readNodeForAuth(evidence.ip, routeByHostname.get(evidence.ip), reconstruct);
+	const node = readNodeForAuth(evidence.ip, routeByHostname.get(evidence.ip), tolerant);
 	return isValidNodeRecord(node) ? { outcome: 'address', node } : { outcome: 'unknown-address' };
 }

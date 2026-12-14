@@ -157,7 +157,12 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			realOperation = server.operation;
 			dispatched = [];
 			server.operation = (data, context) => {
-				dispatched.push({ operation: data.operation, user: context.user, replicatedFrom: context.replicatedFrom });
+				dispatched.push({
+					operation: data.operation,
+					requestId: data.requestId,
+					user: context.user,
+					replicatedFrom: context.replicatedFrom,
+				});
 				return realOperation.call(server, data, context, false);
 			};
 		});
@@ -235,12 +240,40 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			);
 		});
 
-		it('does not run a request that arrives on a closing socket', async () => {
-			const socket = open(localPrincipal(), () => ({ name: PEER, replicates: true }));
-			socket.readyState = CLOSING;
-			socket.emit('message', encode([OPERATION_REQUEST, { operation: 'record_lock_delegate', requestId: 0 }]));
+		it('does not look up or run a request that arrives on a closing socket', async () => {
+			let lookups = 0;
+			const late = open(localPrincipal(), () => {
+				lookups++;
+				return { name: PEER, replicates: true };
+			});
+			const node = open({ name: PEER, replicates: true });
+			for (const socket of [late, node]) {
+				await answerTo(socket, 'record_lock_delegate');
+				socket.readyState = CLOSING;
+				socket.emit('message', encode([OPERATION_REQUEST, { operation: 'record_lock_delegate', requestId: 0 }]));
+			}
 			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-			assert.strictEqual(dispatched.length, 0);
+			assert.strictEqual(dispatched.length, 2);
+			assert.strictEqual(lookups, 1);
+		});
+
+		it('answers a retryable error once the bodies waiting on a lookup reach the receive budget', async () => {
+			const lookups = [];
+			const socket = open(localPrincipal(), () => new Promise((resolve) => lookups.push(resolve)));
+			const large = (requestId) =>
+				encode([OPERATION_REQUEST, { operation: 'record_lock_delegate', requestId, padding: 'x'.repeat(20_000_000) }]);
+			socket.emit('message', large(1));
+			socket.emit('message', large(2));
+			const refused = () =>
+				socket.sent.find(([command, answer]) => command === OPERATION_RESPONSE && answer?.requestId === 2);
+			for (let turn = 0; turn < 200 && !refused(); turn++) await new Promise((resolve) => setImmediate(resolve));
+			assert.strictEqual(refused()?.[1].statusCode, 503, JSON.stringify(refused()?.[1].error));
+			lookups[0]({ name: PEER, replicates: true });
+			assert.ok(!refusedAsNonNode(await answerTo(socket, 'record_lock_delegate')));
+			assert.deepStrictEqual(
+				dispatched.map(({ requestId }) => requestId),
+				[1, nextRequestId - 1]
+			);
 		});
 
 		for (const [state, leave] of [

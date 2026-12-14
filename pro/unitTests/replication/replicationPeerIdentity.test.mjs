@@ -36,7 +36,7 @@ describe('identifyReplicationPeer', function () {
 		const evidence = { authorized: true, peerCertificate: certificateFor('unknown-name', CERT_NODE), ip: ADDRESS_NODE };
 		assert.deepStrictEqual(await identifyReplicationPeer(evidence, NO_VERIFICATION, routes), {
 			outcome: 'unknown-certificate',
-			hostnames: ['unknown-name', 'unknown-name', CERT_NODE],
+			hostnames: ['unknown-name', CERT_NODE],
 		});
 		await getHDBNodeTable().put(CERT_NODE, { name: CERT_NODE, replicates: true });
 		const identity = await identifyReplicationPeer(evidence, NO_VERIFICATION, routes);

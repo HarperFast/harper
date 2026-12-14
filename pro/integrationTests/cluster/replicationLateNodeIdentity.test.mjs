@@ -112,7 +112,6 @@ suite('a replication peer whose node row arrives after it connected', { timeout:
 			hostname: ctx.peerAddress,
 			url: `ws://${ctx.peerAddress}:9933`,
 		});
-		// A socket opened now is admitted as the node at upgrade: the row is visible to replication.
 		await waitForCondition(
 			async () => {
 				const fresh = await openReplicationSocket(ctx.node, ctx.peerAddress);
