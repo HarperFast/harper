@@ -980,6 +980,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		return true;
 	}
+	/** A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. */
+	function admissionLapsed(): boolean {
+		return principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
+	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);
 		// setTimeout holds at most 2^31-1 ms; a later expiry re-arms when that fires
@@ -1242,11 +1246,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					};
 					// refused while its credentials were being checked
 					if (admission === REFUSED) return;
-					if (isProviderPrincipal(user)) {
-						// closed while its token was verified: no timer that onClose would never clear
-						if (disconnected || closing || aborted) return;
-						armAuthExpiry(user.authExpiresAt);
-					}
+					// closed while its token was verified
+					if (isProviderPrincipal(user) && (disconnected || closing || aborted)) return;
 					try {
 						// TODO: Do we want to prefix the user name to the client id (to prevent collisions when poor ids are used) or is this sufficient?
 						try {
@@ -1284,8 +1285,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									if (previous) await beforeDeadline(previous, deadline, packet.protocolVersion);
 									// a client that left while it waited takes nothing over
 									if (disconnected || closing || admission === REFUSED || draining) return;
-									// nor does one whose provider or role changed meanwhile
-									if (principalStale())
+									// nor does one whose provider or role changed, or whose token lapsed, meanwhile
+									if (admissionLapsed())
 										return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 									// a durable session has one owner: an older connection for this client on this thread gives
 									// way, to a clean start too, and its last save lands before this one reads or deletes
@@ -1300,9 +1301,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 										if (disconnected || closing || admission === REFUSED || draining) return;
 									}
 								}
-								// [MQTT-3.2.0-1] a CONNACK answers a provider or role change made while this CONNECT waited,
-								// before the session is read
-								if (principalStale())
+								// [MQTT-3.2.0-1] a CONNACK answers a provider or role change made, or a token that lapsed, while this
+								// CONNECT waited, before the session is read
+								if (admissionLapsed())
 									return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 								return getSession({
 									user,
@@ -1333,7 +1334,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							}
 							mqttSettings.sessions.add(session);
 							addClientSession(session);
-							const stale = principalStale();
+							const stale = admissionLapsed();
 							if (disconnected || closing || admission === REFUSED || stale) {
 								// the client left, is being closed, or was refused while this CONNECT waited, and nothing else will end its
 								// session; packets waiting on it must see none
@@ -1348,6 +1349,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								return;
 							}
 							admission = SESSION_READY;
+							// armed only once admitted: no DISCONNECT may precede the CONNACK [MQTT-3.2.0-1], so a token that
+							// lapses before this is refused above
+							if (isProviderPrincipal(user)) armAuthExpiry(user.authExpiresAt);
 						} finally {
 							releaseClaim?.();
 						}

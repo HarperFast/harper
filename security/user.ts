@@ -603,6 +603,8 @@ export interface UserProvenance {
 	roleStamp: RecordStamp;
 	/** No hdb_user record had the user's name before or after a component's server.getUser resolved it. */
 	recordless?: boolean;
+	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
+	identityProvider?: true;
 }
 
 // An own property of a user this module built, so a spread copy carries it without a WeakMap write
@@ -677,8 +679,8 @@ type ProviderPrincipalFailure = 'missing-role' | 'privileged-role';
 
 /**
  * A principal for an identity-provider token: no hdb_user record behind it, and the stored role `roleId`.
- * Its provenance records no user record (so it is recordless, and a record created later under its name is another
- * principal's) and the role's version, so a change to the role re-resolves a cached principal. A provider can never
+ * Its provenance records no user record and the role's version, so a change to the role re-resolves a cached
+ * principal. An hdb_user that happens to share its `provider:id` name is never read for it. A provider can never
  * grant `super_user` or `cluster_user`: those roles are refused rather than mapped.
  */
 function providerPrincipal(
@@ -702,6 +704,7 @@ function providerPrincipal(
 		roleId,
 		roleStamp: stampOf(roleEntry),
 		recordless: true,
+		identityProvider: true,
 	} satisfies UserProvenance;
 	return user;
 }
@@ -999,7 +1002,11 @@ function isRoleRequirementLatched(key: unknown): boolean {
 function isCurrentUser(user: User, admitted?: UserProvenance): boolean {
 	const provenance = recordedProvenance(user, admitted);
 	if (!provenance) return true;
-	if (!isUnchanged(systemStore(USER_TABLE_NAME), provenance.username, provenance.userStamp)) return false;
+	if (
+		!provenance.identityProvider &&
+		!isUnchanged(systemStore(USER_TABLE_NAME), provenance.username, provenance.userStamp)
+	)
+		return false;
 	return (
 		provenance.roleId == null || isUnchanged(systemStore(ROLE_TABLE_NAME), provenance.roleId, provenance.roleStamp)
 	);

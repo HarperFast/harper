@@ -10,7 +10,7 @@ import { contextStorage } from '../../../resources/transaction.ts';
 import * as terms from '../../../utility/hdbTerms.ts';
 import { loggerWithTag } from '../../../utility/logging/logger.ts';
 import { normalizeProvider, type IdentityProvider } from './providerConfig.ts';
-import { prefetchSigningKeys } from '../oidc/jwks.ts';
+import { forgetSigningKeys, prefetchSigningKeys } from '../oidc/jwks.ts';
 
 const logger = loggerWithTag('identity-provider');
 export const PROVIDER_TABLE = terms.SYSTEM_TABLE_NAMES.IDENTITY_PROVIDER_TABLE_NAME;
@@ -76,6 +76,7 @@ export function rowDefinition(row: any): Record<string, unknown> {
 		roles: row.roles ?? undefined,
 		clockTolerance: row.clockTolerance ?? undefined,
 		enabled: row.enabled,
+		trustEpoch: row.trustEpoch ?? undefined,
 	};
 }
 
@@ -105,6 +106,16 @@ function rebuild(): void {
 	const previous = activeProviders;
 	activeProviders = merged;
 	providersByIssuer = byIssuer;
+	for (const [name, before] of previous) {
+		if (!before.enabled || merged.get(name)?.revision === before.revision) continue;
+		// keys fetched under a definition no longer in effect, possibly one disabled over a compromised key, are not
+		// kept for the next: re-enabling fetches the key set the provider publishes then
+		try {
+			forgetSigningKeys({ issuer: before.issuer, jwksUri: before.jwksUri });
+		} catch (error) {
+			logger.warn?.(`Could not drop the cached keys of identity provider '${name}'`, error);
+		}
+	}
 	for (const [name, before] of previous) {
 		const after = merged.get(name);
 		if (after?.revision === before.revision && after.enabled === before.enabled) continue;

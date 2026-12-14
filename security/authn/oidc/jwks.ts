@@ -99,6 +99,16 @@ export function clearJwksCache(): void {
 	failedRefreshAt.clear();
 }
 
+/** Drops one key source's cached key set, so its next use fetches the keys the issuer publishes then. */
+export function forgetSigningKeys(source: string | KeySource): void {
+	const key = sourceKey(source);
+	cacheGeneration++;
+	issuerKeyCache.delete(key);
+	inFlightLoads.delete(key);
+	unknownKidRefetchAt.delete(key);
+	failedRefreshAt.delete(key);
+}
+
 /**
  * Canonicalizes an issuer URL. The result is both the cache key and the discovery base, so a policy
  * stored with a trailing slash and one without must not become two entries for the same issuer.

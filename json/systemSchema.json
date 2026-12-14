@@ -668,6 +668,9 @@
 				"attribute": "enabled"
 			},
 			{
+				"attribute": "trustEpoch"
+			},
+			{
 				"attribute": "description"
 			},
 			{

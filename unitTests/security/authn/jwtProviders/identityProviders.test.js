@@ -16,6 +16,7 @@ const {
 	getIdentityProvider,
 	hasIdentityProviders,
 	resetProviderRegistry,
+	rowDefinition,
 	startProviderRegistry,
 } = require('#src/security/authn/jwtProviders/providerRegistry');
 const {
@@ -476,6 +477,21 @@ describe('identity providers (#5166)', function () {
 			assert.deepStrictEqual(fetched, [JWKS_URI], 'the explicit jwksUri skips discovery and is fetched once');
 		});
 
+		it('fetches its keys again once it is disabled and enabled, not the ones cached before', async () => {
+			assert.ok(isProviderPrincipal(await verify(sign())));
+			const rotatedOut = signing;
+			try {
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ enabled: false }) }], { prefetch: false });
+				// the provider rotates its key while disabled, then is enabled again unchanged
+				signing = otherKey;
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				await rejection(sign({}, { key: rotatedOut }));
+				assert.ok(isProviderPrincipal(await verify(sign())));
+			} finally {
+				signing = rotatedOut;
+			}
+		});
+
 		describe('through the authentication middleware', () => {
 			const { authentication } = require('#src/security/auth');
 
@@ -600,6 +616,25 @@ describe('identity providers (#5166)', function () {
 				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 30 }) }], { prefetch: false });
 				assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
 				await databases.system.hdb_session.delete(cookie.slice(cookie.indexOf('=') + 1));
+			});
+
+			it('does not revive a provider session when its provider is disabled and enabled again', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition(), trustEpoch: 'epoch-1' }], { prefetch: false });
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+				);
+				const cookie = sessionCookie(response);
+				try {
+					assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user));
+					applyProviderRows([{ id: 'acme', ...providerDefinition({ enabled: false }), trustEpoch: 'epoch-2' }], {
+						prefetch: false,
+					});
+					// add_identity_provider renews the epoch when it enables a disabled provider
+					applyProviderRows([{ id: 'acme', ...providerDefinition(), trustEpoch: 'epoch-3' }], { prefetch: false });
+					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
+				} finally {
+					await databases.system.hdb_session.delete(cookie.slice(cookie.indexOf('=') + 1));
+				}
 			});
 
 			it('exchanges into a fresh session id, never the one the request arrived with', async () => {
@@ -893,7 +928,7 @@ describe('identity providers (#5166)', function () {
 				listener.mqtt = mqtt;
 			});
 
-			async function connect({ username, password, awaitConnack = true }) {
+			async function connect({ username, password, awaitConnack = true, clientId = `idp-${++sequence}` }) {
 				const socket = { sends: [], handlers: {}, closes: 0, _socket: { remoteAddress: '127.0.0.1' } };
 				socket.close = () => socket.closes++;
 				socket.terminate = () => setImmediate(() => socket.handlers.close?.());
@@ -923,7 +958,7 @@ describe('identity providers (#5166)', function () {
 							cmd: 'connect',
 							protocolId: 'MQTT',
 							protocolVersion: 5,
-							clientId: `idp-${++sequence}`,
+							clientId,
 							clean: true,
 							username,
 							password: password && Buffer.from(password),
@@ -974,6 +1009,34 @@ describe('identity providers (#5166)', function () {
 				client.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
 				await new Promise((resolve) => setTimeout(resolve, 100));
 				assert.ok(!client.parse().some((packet) => packet.cmd === 'suback' || packet.cmd === 'pingresp'));
+			});
+
+			it('answers a token that lapses while CONNECT waits with a CONNACK, not a DISCONNECT', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 0 }) }], { prefetch: false });
+				const clientId = `idp-takeover-${++sequence}`;
+				const older = await connect({ username: 'acme', password: sign(), clientId });
+				assert.strictEqual(older.connack.reasonCode, 0);
+				// hold the takeover on the older connection's last save until the newer token has lapsed
+				let release;
+				older.session.yieldTo = () => {};
+				older.session.writes = new Promise((resolve) => (release = resolve));
+				const token = sign({}, { expiresIn: 1 });
+				const { exp } = jwt.decode(token);
+				const newer = await connect({ username: 'acme', password: token, clientId, awaitConnack: false });
+				try {
+					// past the expiry, by enough that a timer armed at verification would have fired
+					await waitFor(() => Date.now() > exp * 1000 + 100, { timeout: 5000, message: 'token did not lapse' });
+					release();
+					await waitFor(() => newer.parse().find((packet) => packet.cmd === 'connack'), { message: 'no CONNACK' });
+					const packets = newer.parse();
+					assert.strictEqual(packets[0].cmd, 'connack', 'no packet precedes the CONNACK');
+					assert.strictEqual(packets[0].reasonCode, 0x87);
+					assert.ok(!packets.some((packet) => packet.cmd === 'disconnect'));
+				} finally {
+					release();
+					newer.socket.handlers.close?.();
+					older.socket.handlers.close?.();
+				}
 			});
 
 			it('closes a connection at its next packet or delivery once its provider changes', async () => {
@@ -1070,6 +1133,31 @@ describe('identity providers (#5166)', function () {
 				ping();
 				await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
 				assert.strictEqual(disconnect().reasonCode, 0x87);
+			});
+
+			it('is not refused by an hdb_user that shares its provider:id name', async () => {
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const open = await connect({ username: 'acme', password: sign() });
+				assert.strictEqual(open.connack.reasonCode, 0);
+				const ping = () =>
+					open.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
+				await databases.system.hdb_user.put({ username: 'acme:user-1', role: APP_ROLE, active: true });
+				try {
+					// the record is another principal's: neither a new CONNECT nor an open connection reads it
+					const client = await connect({ username: 'acme', password: sign() });
+					assert.strictEqual(client.connack.reasonCode, 0);
+					assert.strictEqual(client.session.user.username, 'acme:user-1');
+					ping();
+					await waitFor(() => open.parse().some((packet) => packet.cmd === 'pingresp'), { message: 'no PINGRESP' });
+					assert.strictEqual(
+						open.parse().find((packet) => packet.cmd === 'disconnect'),
+						undefined
+					);
+					client.socket.handlers.close?.();
+				} finally {
+					await databases.system.hdb_user.delete('acme:user-1');
+					open.socket.handlers.close?.();
+				}
 			});
 
 			it('sends nothing to a connection that closed while its token was verified', async () => {
@@ -1221,6 +1309,35 @@ describe('identity providers (#5166)', function () {
 				assert.strictEqual(error.statusCode, 404);
 				return true;
 			});
+		});
+		it('renews the trust epoch when it enables or re-adds a provider, and keeps it across an edit', async () => {
+			const row = () => databases.system.hdb_identity_provider.get('acme');
+			const revision = async () => normalizeProvider('acme', rowDefinition(await row())).revision;
+			try {
+				await addIdentityProvider({ name: 'acme', hdb_user: superUser, ...providerDefinition() });
+				const first = (await row()).trustEpoch;
+				const firstRevision = await revision();
+				assert.strictEqual(typeof first, 'string');
+				await addIdentityProvider({
+					name: 'acme',
+					hdb_user: superUser,
+					description: 'edited',
+					...providerDefinition(),
+				});
+				assert.strictEqual((await row()).trustEpoch, first, 'an edit while enabled keeps what it admitted');
+				assert.strictEqual(await revision(), firstRevision);
+				await addIdentityProvider({ name: 'acme', hdb_user: superUser, ...providerDefinition({ enabled: false }) });
+				await addIdentityProvider({ name: 'acme', hdb_user: superUser, ...providerDefinition() });
+				const reenabled = (await row()).trustEpoch;
+				assert.notStrictEqual(reenabled, first);
+				// an unchanged definition enabled again is a new revision, so what the old one admitted is not honored
+				assert.notStrictEqual(await revision(), firstRevision);
+				await dropIdentityProvider({ name: 'acme', hdb_user: superUser });
+				await addIdentityProvider({ name: 'acme', hdb_user: superUser, ...providerDefinition() });
+				assert.notStrictEqual((await row()).trustEpoch, reenabled);
+			} finally {
+				if (await row()) await dropIdentityProvider({ name: 'acme', hdb_user: superUser });
+			}
 		});
 	});
 });

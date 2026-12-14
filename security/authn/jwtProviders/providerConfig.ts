@@ -196,7 +196,11 @@ export function normalizeProvider(name: unknown, definition: unknown): IdentityP
 		clockTolerance,
 		enabled: definition.enabled !== false,
 	};
-	return { ...provider, revision: createHash('sha256').update(JSON.stringify(provider)).digest('base64url') };
+	// the stored trust epoch changes whenever trust is restored, so re-enabling or re-adding an unchanged definition
+	// does not revive the sessions and wills its earlier revision admitted
+	const trustEpoch = typeof definition.trustEpoch === 'string' ? definition.trustEpoch : null;
+	const hashed = JSON.stringify({ ...provider, trustEpoch });
+	return { ...provider, revision: createHash('sha256').update(hashed).digest('base64url') };
 }
 
 /** `roles.map` as stored and listed: an object unless a key is integer-like, which only the pair list keeps in place. */

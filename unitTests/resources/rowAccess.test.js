@@ -9,6 +9,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { compileRowAccess, bindRowAccess, rowAccessPrincipalKey } = require('#src/resources/rowAccess');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { contextStorage } = require('#src/resources/transaction');
+const { publishedRow } = require('#src/resources/Table');
 
 const ATTRIBUTES = [
 	{ name: 'id', isPrimaryKey: true },
@@ -687,6 +688,23 @@ describe('@rowAccess (#5166)', () => {
 					(error) => error.statusCode === 403
 				);
 				await Notes.publish('bob', { hello: 'world' }, { user: bob });
+			} finally {
+				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+			}
+		});
+
+		it('checks a binary or array publish to a key with no record as the bare key', async () => {
+			// spreading the payload would copy it into the checked row one byte or element at a time
+			for (const payload of [Buffer.alloc(8), new Uint8Array(8), new ArrayBuffer(8), [1, 2, 3]])
+				assert.deepStrictEqual(publishedRow(payload, 'k1', 'id'), { id: 'k1' });
+			assert.deepStrictEqual(publishedRow({ ownerId: 'bob' }, 'k1', 'id'), { ownerId: 'bob', id: 'k1' });
+			Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'id==$user.id' });
+			try {
+				await assert.rejects(
+					async () => Notes.publish('alice', Buffer.alloc(1 << 20), { user: bob }),
+					(error) => error.statusCode === 403
+				);
+				await Notes.publish('bob', Buffer.alloc(1 << 20), { user: bob });
 			} finally {
 				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
 			}

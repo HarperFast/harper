@@ -673,9 +673,18 @@ function refuseScopedSourceWrite(tableClass: any, context: any): void {
 	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
 }
 
-/** A message to a key with no record is checked as that key's row: its own primary key is the topic's. */
-function publishedRow(message: any, id: Id, primaryKey: string): any {
-	return message != null && typeof message === 'object' ? { ...message, [primaryKey]: id } : { [primaryKey]: id };
+/**
+ * A message to a key with no record is checked as that key's row: its own primary key is the topic's. Only a plain
+ * record contributes fields; a binary or array payload has none, and spreading it would copy it one entry at a time.
+ */
+export function publishedRow(message: any, id: Id, primaryKey: string): any {
+	return message != null &&
+		typeof message === 'object' &&
+		!Array.isArray(message) &&
+		!ArrayBuffer.isView(message) &&
+		!(message instanceof ArrayBuffer)
+		? { ...message, [primaryKey]: id }
+		: { [primaryKey]: id };
 }
 
 /** An out-of-scope read, reported as a missing row: with no version or refresh time, which would date a row that exists. */
@@ -2500,8 +2509,10 @@ function wasMergedInto(entry: any, txnLogKey: number, nodeId: number | undefined
 	);
 }
 
-// a rule change ends a provider principal's subscription at the first row it would send, before the recheck does, so no
-// checkpoint passes a row it withheld
+// a rule change ends a provider principal's subscription at the first row it would send, before the recheck does, so a
+// narrowed rule sends nothing it no longer admits. The old rule still filters first: a row only a widened rule admits is
+// skipped until the recheck ends the subscription, and a resume that restarts from a time rather than a checkpoint
+// (whose key includes the bound scope) can pass it
 function rulesMoved(state: SubscriberState, event: any): boolean {
 	return (
 		state.rulesAtBind !== undefined &&

@@ -5,6 +5,7 @@
 // Rows reach peers through system-table replication, so these operations do not call replicateOperation. Each
 // thread's registry follows the table (providerRegistry.ts), so a change applies without a restart.
 
+import { randomUUID } from 'node:crypto';
 import { databases } from '../../../resources/databases.ts';
 import { ClientError, hdbErrors } from '../../../utility/errors/hdbError.ts';
 import * as terms from '../../../utility/hdbTerms.ts';
@@ -104,6 +105,13 @@ export async function addIdentityProvider(req: any) {
 			}
 		}
 	}
+	// trust is restored, by an enable or by adding a provider anew, under a new epoch, so the sessions and wills the
+	// provider admitted before it was disabled or dropped are not honored again; an edit while enabled keeps it
+	const stored = await providerTable().get(name);
+	const trustEpoch =
+		provider.enabled && stored && stored.enabled !== false && typeof stored.trustEpoch === 'string'
+			? stored.trustEpoch
+			: randomUUID();
 	await providerTable().put({
 		id: name,
 		issuer: provider.issuer,
@@ -118,6 +126,7 @@ export async function addIdentityProvider(req: any) {
 		},
 		clockTolerance: provider.clockTolerance,
 		enabled: provider.enabled,
+		trustEpoch,
 		description: req.description ?? null,
 		updatedBy: req.hdb_user?.username ?? null,
 	});
