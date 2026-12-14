@@ -223,7 +223,11 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		// drains (DESIGN item 10).
 		const fenceDeadline = Date.now() + 5_000;
 		do {
-			const settled = await dataSocket(subscriber);
+			// Bounded by the window, with one poll interval of slack for a probe started just before it closes.
+			const signal = AbortSignal.timeout(Math.max(POLL_MS, fenceDeadline - Date.now()));
+			const settled = await dataSocket(subscriber, signal).catch((error) => {
+				throw new Error(`cluster_status did not answer within the fence window: ${error.message}`);
+			});
 			notEqual(settled?.threadId, resumedThreadId, 'the resumed owner must not take the subscription back');
 			await new Promise((resolve) => setTimeout(resolve, POLL_MS));
 		} while (Date.now() < fenceDeadline);
