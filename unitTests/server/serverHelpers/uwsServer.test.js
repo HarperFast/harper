@@ -1582,15 +1582,18 @@ function afterCompleteResponse(raw) {
 	let source;
 	let consumerAttached;
 	let consumerThrows = 0;
+	let upgraded;
 	beforeEach(async function () {
 		port = await getFreeTcpPort();
 		release = undefined;
 		dispatched = 0;
 		stream = undefined;
 		source = undefined;
+		upgraded = 0;
 		server = await createUwsServer({
 			host: '127.0.0.1',
 			port,
+			wsHandler: () => upgraded++,
 			handler: (request) => {
 				dispatched++;
 				if (request.pathname === '/slow')
@@ -1700,6 +1703,21 @@ function afterCompleteResponse(raw) {
 		assert.match(client.text, /^HTTP\/1\.1 408 Request Timeout\r\n/);
 		assert.match(client.text, /\r\nConnection: close\r\n/i);
 		assert.strictEqual(dispatched, 1, 'the handler is not called');
+	});
+
+	it('answers 408 to a WebSocket upgrade on a connection that was idle when the drain started', async function () {
+		const client = await connection();
+		client.socket.write('GET /quick HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => client.text.endsWith('quick'), 5000);
+		server.drain(() => {});
+		client.text = '';
+		client.socket.write(
+			'GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+				'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+		);
+		await waitFor(() => client.closed, 5000);
+		assert.match(client.text, /^HTTP\/1\.1 408 Request Timeout\r\n/);
+		assert.strictEqual(upgraded, 0);
 	});
 
 	it('closes the connection of a response still in flight at the backstop', async function () {

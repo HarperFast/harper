@@ -261,7 +261,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
 	// HTTP route so uWS routes upgrade requests here; other requests reach the route below.
-	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes);
+	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes, isDraining);
 
 	// Unlike uWS's HttpRequest, the route's arguments stay valid after this call returns.
 	const onRequest = (
@@ -535,7 +535,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					// copied first: each close runs its onAborted, which unlinks its entry
 					const stuck: UwsResponse[] = [];
 					for (let e = inFlight.next!; e !== inFlight; e = e.next!) stuck.push(e.res!);
-					for (const res of stuck) res.close();
+					// an abort listener can complete another of them first
+					for (const res of stuck) closeIfLive(res);
 					finishDrain();
 				}, backstopMs);
 				drainBackstop.unref();
@@ -865,7 +866,8 @@ const WS_SEND_DROPPED = 2;
 function registerWsBehavior(
 	app: UwsApp,
 	wsHandler: (ws: UwsWebSocket, upgrade: UwsUpgrade) => void,
-	maxPayload: number
+	maxPayload: number,
+	isDraining: () => boolean
 ): void {
 	app.ws('/*', {
 		// uWS's option key — a plain `maxPayload` is silently ignored (default 16 KiB cap)
@@ -874,6 +876,8 @@ function registerWsBehavior(
 		// Capture the upgrade request synchronously (uWS's HttpRequest is only valid here) and upgrade.
 		// Auth runs after open() in the ws chain, matching the Node path (which upgrades then authorizes).
 		upgrade: (res: UwsResponse, req: UwsRequestRaw, context: unknown) => {
+			// as a plain request on a connection that was idle when the drain started
+			if (isDraining()) return respondWithoutBody(res, '408 Request Timeout', true);
 			const query = req.getQuery();
 			const url = req.getUrl() + (query ? '?' + query : '');
 			const headers: Record<string, string | string[]> = {};

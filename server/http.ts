@@ -2015,7 +2015,6 @@ const websocketListeners = [],
 // A uWS-served port's WebSockets, which no ws server tracks
 const uwsWebSockets = new Set<any>();
 let uwsWebSocketsClosing = false;
-// Each uWS listener's open WebSockets, by its serve config
 const uwsListenerWebSockets = new WeakMap<object, { open: Set<any>; closed?: PromiseWithResolvers<void> }>();
 /** Settles once the listener serving `cfg` has no WebSocket open, as a Node server's close() waits for its upgraded sockets. */
 export function whenUwsWebSocketsClosed(cfg: object): Promise<void> {
