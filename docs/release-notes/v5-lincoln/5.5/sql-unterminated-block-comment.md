@@ -10,4 +10,4 @@ A `sql` operation whose `/*` comment has no closing `*/` now returns a 400 error
 
 A comment that closes, and `/*` inside a string, a quoted name or a `--` comment, work as before.
 
-**Upgrade impact:** a statement with an unclosed `/*`, or with `/*/`, now fails instead of running. If you sent `UPDATE`, `DELETE` or `INSERT` statements like that, check the records they changed: each one that succeeded ran with the two characters before an unclosed `/*` removed, or with the text after `/*/` as part of the statement.
+**Upgrade impact:** a statement with an unclosed `/*`, or with `/*/`, now always fails, where before it could run. If you sent `UPDATE`, `DELETE` or `INSERT` statements like that, check the records they changed: each one that succeeded ran with the two characters before an unclosed `/*` removed, or with the text after `/*/` as part of the statement.
