@@ -1581,6 +1581,7 @@ function afterCompleteResponse(raw) {
 	let stream;
 	let source;
 	let consumerAttached;
+	let consumerThrows = 0;
 	beforeEach(async function () {
 		port = await getFreeTcpPort();
 		release = undefined;
@@ -1619,10 +1620,10 @@ function afterCompleteResponse(raw) {
 				}
 				if (request.pathname === '/consumer-throws-streaming') {
 					request.body.on('data', () => {
+						consumerThrows++;
 						throw new Error('consumer failed');
 					});
 					consumerAttached = true;
-					// a response that ends only once the upload has
 					stream = new PassThrough();
 					request.body.on('end', () => stream.end('done'));
 					return { status: 200, body: stream };
@@ -1771,12 +1772,13 @@ function afterCompleteResponse(raw) {
 
 	it('closes a streamed response when the body consumer throws', async function () {
 		consumerAttached = false;
+		consumerThrows = 0;
 		const client = await connection();
 		client.socket.write('POST /consumer-throws-streaming HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n');
-		// the response is under way once its status line is out
 		await waitFor(() => consumerAttached && client.text.startsWith('HTTP/1.1 200'), 5000);
 		client.socket.write('hello');
 		await waitFor(() => client.closed, 5000);
+		assert.strictEqual(consumerThrows, 1);
 		assert.ok(!client.text.endsWith('done\r\n0\r\n\r\n'), client.text);
 	});
 
