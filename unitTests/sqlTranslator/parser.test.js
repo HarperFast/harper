@@ -243,8 +243,6 @@ describe('SQL parser', function () {
 				'SELECT a, bcd/* x',
 				'/*',
 				'SELECT 1 /**',
-				'SELECT 1 /*/',
-				'SELECT 1 /*/*',
 				'SELECT 1; SELECT 2 /* x',
 				"SELECT 'a' /* x",
 				"SELECT 'a\\' /* x",
@@ -258,29 +256,46 @@ describe('SQL parser', function () {
 			}
 		});
 
-		it('do not refuse a /* that the lexer reads as text', function () {
+		// AlaSQL read /*/ as a whole comment; standard SQL reads it as the start of one.
+		it('refuse /*/, which reads as two different statements', function () {
+			const refusal = {
+				statusCode: 400,
+				message: 'Ambiguous block comment: write /*/ as /**/ for an empty comment, or /* / to start one',
+			};
+			for (const sql of [
+				'DELETE FROM dev.t WHERE id = 1 /*/ OR id = 2 /* x */',
+				'DELETE FROM dev.t WHERE id > 0 /*/ AND id = 1 /* x */',
+				'SELECT 1 /*/',
+				'SELECT 1 /*/*/ + 2',
+				'SELECT 1 /*/*',
+			]) {
+				assert.throws(() => uncomment(sql), refusal, sql);
+				assert.throws(() => parse(sql), refusal, sql);
+			}
+		});
+
+		it('do not refuse a /* or /*/ that the lexer reads as text', function () {
 			for (const sql of [
 				"SELECT '/*' FROM t",
-				'SELECT "/*" FROM t',
+				'SELECT "/*/" FROM t',
 				"SELECT 'a\\'/*' FROM t",
 				'SELECT [a /* b] FROM t',
+				'SELECT [a /*/ b] FROM t',
 				'SELECT `a/*b` FROM t',
 				'SELECT ``x /* y`` FROM t',
 			]) {
 				assert.strictEqual(uncomment(sql), sql);
 			}
-			assert.strictEqual(uncomment('SELECT a FROM t -- /* x'), 'SELECT a FROM t ');
+			assert.strictEqual(uncomment('SELECT a FROM t -- /* x /*/'), 'SELECT a FROM t ');
 		});
 
-		it('end a block comment at the first */ after its /*', function () {
-			for (const comment of ['/**/', '/***/', '/*/*/', '/* a */']) {
-				assert.strictEqual(uncomment(`SELECT 1 ${comment} + 2`), 'SELECT 1  + 2');
+		it('remove a block comment through the first */ after its /*', function () {
+			for (const comment of ['/**/', '/***/', '/* / */', '/* a */']) {
+				assert.strictEqual(uncomment(`SELECT 1 ${comment}+ 2`), 'SELECT 1 + 2');
 			}
-			assert.strictEqual(uncomment('SELECT 1 /*/ + 2 /* x */'), 'SELECT 1 ');
-			assert.strictEqual(first('DELETE FROM dev.t WHERE id = 1 /*/ OR id = 2 /* x */').where.op, '=');
 		});
 
-		it('are removed from every short text exactly where the lexer does not read a string, and refuse an unclosed /*', function () {
+		it('are removed from every short text exactly where the lexer does not read a string, or refuse it', function () {
 			const expected = (input) => {
 				let out = '';
 				let at = 0;
@@ -296,6 +311,7 @@ describe('SQL parser', function () {
 						out += input.slice(at, at + length);
 						at += length;
 					} else if (input.startsWith('/*', at)) {
+						if (input[at + 2] === '/') return undefined;
 						const close = input.indexOf('*/', at + 2);
 						if (close < 0) return undefined;
 						at = close + 2;
