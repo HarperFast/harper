@@ -1281,7 +1281,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									// a client that left while it waited takes nothing over
 									if (disconnected || closing || admission === REFUSED || draining) return;
 									// nor does one whose provider or role changed meanwhile
-									if (principalStale()) return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized);
+									if (principalStale())
+										return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 									// a durable session has one owner: an older connection for this client on this thread gives
 									// way, to a clean start too, and its last save lands before this one reads or deletes
 									const older = clientSessionsOf(clientId);
@@ -1297,7 +1298,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								}
 								// [MQTT-3.2.0-1] a CONNACK answers a provider or role change made while this CONNECT waited,
 								// before the session is read
-								if (principalStale()) return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized);
+								if (principalStale())
+									return void refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 								return getSession({
 									user,
 									...packet,
@@ -1338,7 +1340,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								ended.disconnect(stale);
 								mqttSettings.sessions.delete(ended);
 								releaseClientSession(ended);
-								if (stale) refuseWithConnack(CONNACK_REFUSALS.notAuthorized);
+								if (stale) refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 								return;
 							}
 							admission = SESSION_READY;
