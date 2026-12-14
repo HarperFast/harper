@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
-import { setHdbBasePath } from '#src/utility/environment/environmentManager';
+import { get as getEnv, setHdbBasePath, setProperty } from '#src/utility/environment/environmentManager';
 import { loadGQLSchema } from '#src/resources/graphql';
 import { databases, table } from '#src/resources/databases';
 import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
@@ -298,6 +298,41 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		await until(() => !isBlobReceiveInFlight(fileId), 'the late save to fail');
 		await assert.rejects(late.payload.text(), /pending replication/);
 		assert.deepEqual(socket.closes, []);
+	});
+
+	it('fails a late record for a released live blob the sender does not resend once blobTimeout passes', async () => {
+		const priorBlobTimeout = getEnv('replication_blobTimeout');
+		setProperty('replication_blobTimeout', 1500);
+		try {
+			await connect();
+			const announced = [];
+			const encodedRecord = donorRecord((blob) => announced.push(blob));
+			const fileId = getFileId(announced[0]);
+			sendBlob(fileId);
+			const version = (lastVersion += 10);
+			send('before-late-live-1', version);
+			send('before-late-live-2', version + 1);
+			await barrier();
+			assert.equal(isBlobReceiveInFlight(fileId), false, 'premise: two settled record frames released the live blob');
+
+			send('late-live', version + 2, { encodedRecord, extendedType: HAS_BLOBS });
+			await barrier();
+			const late = await applied('late-live');
+			// A live key is not tombstoned (a later send of the file reuses it), so the record waits on a fresh stream.
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.equal(isBlobReceiveInFlight(fileId), true, 'the late record waits for chunks');
+			// blobTimeout (the sweep, or the stream's idle watchdog) then fails the save as a transient gap: the cursor
+			// holds and the reconnect resends, so the record is late, not lost.
+			const end = Date.now() + 10_000;
+			while (isBlobReceiveInFlight(fileId)) {
+				assert.ok(Date.now() < end, 'blobTimeout should fail the late save');
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			await assert.rejects(late.payload.text(), /pending replication/);
+			assert.deepEqual(socket.closes, []);
+		} finally {
+			setProperty('replication_blobTimeout', priorBlobTimeout);
+		}
 	});
 
 	it('takes the same file sent again in place of a completed, unclaimed copy', async () => {
