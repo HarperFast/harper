@@ -1337,11 +1337,13 @@ export function boundaryOutranksHead(
 /**
  * The expiry a base-copy frame states for a row: the row's own, or -1 when a row with a body has none, so the
  * receiver stores what the source holds and applies no default of its own. A stub or replica is copied as the
- * stub its holder would send, which states none, and neither does a bodyless row.
+ * stub its holder would send, which states none, and neither does a bodyless row. Nor does a row whose only
+ * expiry is its @expiresAt field: the receiver takes the field's, as the source's next cleanup scan will.
  */
-export function copyFrameExpiresAt(entry: any, isStub: boolean): number | undefined {
+export function copyFrameExpiresAt(entry: any, isStub: boolean, expiresAtField?: string): number | undefined {
 	if (isStub || entry.value == null) return undefined;
-	return entry.expiresAt >= 0 ? entry.expiresAt : -1;
+	if (entry.expiresAt >= 0) return entry.expiresAt;
+	return expiresAtField !== undefined && entry.value[expiresAtField] != null ? undefined : -1;
 }
 export function copyFrameExtendedType(
 	entry: any,
@@ -12494,6 +12496,7 @@ export function replicateOverWS(
 												for (const tableName of legacyCopy ? [] : orderedTableNames) {
 													const table = tables[tableName];
 													if (!tableToTableEntry(table)) continue; // if we aren't replicating this table, skip it
+													const expiresAtField = table?.attributes?.find((attribute: any) => attribute.expiresAt)?.name;
 													if (!reachedResumeTable) {
 														if (tableName !== resumeCurrentTable) continue; // already committed on the follower
 														reachedResumeTable = true;
@@ -12598,7 +12601,7 @@ export function replicateOverWS(
 															if (createdTimeName && entry.value[createdTimeName] != null)
 																copyValue[createdTimeName] = entry.value[createdTimeName];
 														}
-														const copyExpiresAt = copyFrameExpiresAt(entry, isStub);
+														const copyExpiresAt = copyFrameExpiresAt(entry, isStub, expiresAtField);
 														const copyExtendedType = copyFrameExtendedType(
 															entry,
 															isReplica,
