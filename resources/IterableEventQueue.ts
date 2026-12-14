@@ -168,7 +168,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	}
 	on(eventName: string | symbol, listener: ((data: Event) => void) | any) {
 		if (eventName !== 'data' || this.drainingBacklog) return super.on(eventName, listener);
-		return this.registerTakingBacklog(() => super.on(eventName, listener));
+		return this.registerTakingBacklog(eventName, listener, false);
 	}
 	// the base `addListener` is the base `on`, and the base `prependListener` takes no backlog
 	addListener(eventName: string | symbol, listener: ((data: Event) => void) | any) {
@@ -176,14 +176,15 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	}
 	prependListener(eventName: string | symbol, listener: ((data: Event) => void) | any) {
 		if (eventName !== 'data' || this.drainingBacklog) return super.prependListener(eventName, listener);
-		return this.registerTakingBacklog(() => super.prependListener(eventName, listener));
+		return this.registerTakingBacklog(eventName, listener, true);
 	}
 	// Flagged as draining while the base runs its newListener hooks, so a data listener a hook adds joins this
 	// drain, and one a hook removes cannot leave the flag behind the listeners there are.
-	private registerTakingBacklog(register: () => void) {
+	private registerTakingBacklog(eventName: string | symbol, listener: (data: Event) => void, prepend: boolean) {
 		this.drainingBacklog = true;
 		try {
-			register();
+			if (prepend) super.prependListener(eventName, listener);
+			else super.on(eventName, listener);
 		} catch (error) {
 			this.drainingBacklog = false;
 			try {
@@ -296,7 +297,7 @@ class EventQueueIterator<Event extends object = any> implements AsyncIterator<Ev
 /**
  * A queue with a bound on what it holds unread: a message count and the bytes of the messages a sender passed to
  * `deliver()`. A message handed straight to a waiting reader or a 'data' listener is never counted, and a
- * message's bytes are released before it is handed out. The sender decides when to check the bound.
+ * message's bytes are released before it is handed out, so a consumer that keeps up is never refused.
  */
 export class BoundedEventQueue<Event extends object = any> extends IterableEventQueue<Event> {
 	readonly maxMessages: number;
@@ -312,7 +313,12 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		this.maxMessages = maxMessages;
 		this.maxBytes = maxBytes;
 	}
-	/** Whether what it holds unread is past its bound; one message alone never is, as its transport bounds it. */
+	/** Whether a message of `byteLength` fits; an empty queue takes any one message, which its transport bounds. */
+	canAccept(byteLength: number): boolean {
+		const queued = this.queue?.length ?? 0;
+		return queued === 0 || (queued < this.maxMessages && this.queuedBytes + byteLength <= this.maxBytes);
+	}
+	/** Whether what it holds unread is past its bound; one message alone never is. */
 	exceedsLimit(): boolean {
 		const queued = this.queue?.length ?? 0;
 		return queued > 1 && (queued > this.maxMessages || this.queuedBytes > this.maxBytes);

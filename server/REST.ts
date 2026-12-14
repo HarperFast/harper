@@ -43,6 +43,7 @@ import {
 	PRE_VERDICT_MAX_BYTES,
 	PRE_VERDICT_MAX_FRAMES,
 	UNDECODABLE_MESSAGE_REASON,
+	UNREAD_BURST_MAX_FRAMES,
 	UNREAD_LIMIT_REASON,
 	WEBSOCKET_INVALID_PAYLOAD,
 	WEBSOCKET_MESSAGE_TOO_BIG,
@@ -51,6 +52,7 @@ import {
 	closeAndStopReading,
 } from './serverHelpers/webSocketAdmission.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
+import { registeredProtocolTokens } from './serverHelpers/webSocketProtocol.ts';
 import {
 	EVENT_STREAM_RESUME_MODES,
 	resumeTableEventStream,
@@ -1020,6 +1022,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
 	};
 	if (startedMounts.has(mountKey)) return declareResumeMode();
+	// before either registration: one that throws must not leave the mount marked started
+	if ((httpOptions as any).webSocket !== false) registeredProtocolTokens((httpOptions as any).subProtocol);
 	scope.server.http(
 		(request: any, nextHandler) =>
 			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
@@ -1054,12 +1058,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				if (withinPreVerdictBudget(body.length)) heldFrames?.push(body);
 				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
 			};
-			let unreadCheck: ReturnType<typeof setImmediate> | undefined;
-			// after the turn that delivered: a transport emits every message of one read synchronously, and a
-			// reader resumes only in the microtasks that follow
-			const checkUnread = () => {
-				unreadCheck = undefined;
-				if (closed || refused || !incomingMessages.exceedsLimit()) return;
+			const refuseUnread = () => {
 				try {
 					// first: uWS runs the socket's close listeners inside the close that refuse() sends
 					incomingMessages.close();
@@ -1068,7 +1067,29 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				}
 				refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
 			};
+			// A transport emits every message of one read in one turn, and a reader resumes only in the microtasks
+			// after it. So a reader that had read everything when the turn began takes the turn's burst, judged
+			// once it has had its turn; one that had fallen behind is held to the bound per message, before decoding.
+			let turnBacklog: boolean | undefined;
+			const endTurn = () => (turnBacklog = undefined);
+			let unreadCheck: ReturnType<typeof setImmediate> | undefined;
+			const checkUnread = () => {
+				unreadCheck = undefined;
+				if (!closed && !refused && incomingMessages.exceedsLimit()) refuseUnread();
+			};
 			const deliver = (body) => {
+				if (turnBacklog === undefined) {
+					turnBacklog = (incomingMessages.queue?.length ?? 0) > 0;
+					queueMicrotask(endTurn);
+				}
+				if (
+					turnBacklog
+						? !incomingMessages.canAccept(body.length)
+						: (incomingMessages.queue?.length ?? 0) >= UNREAD_BURST_MAX_FRAMES
+				) {
+					refuseUnread();
+					return false;
+				}
 				let data;
 				try {
 					if (!deserializer)

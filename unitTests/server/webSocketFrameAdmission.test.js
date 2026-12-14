@@ -24,7 +24,9 @@ const {
 	PRE_VERDICT_MAX_FRAMES,
 	REFUSED_CLOSE_GRACE_MS,
 	REFUSED_MAX_DISCARDED_BYTES,
+	UNREAD_BURST_MAX_FRAMES,
 } = require('#src/server/serverHelpers/webSocketAdmission');
+const { registeredProtocolTokens } = require('#src/server/serverHelpers/webSocketProtocol');
 const { waitFor } = require('../waitFor');
 
 // A refused or not-yet-admitted WebSocket peer must not be able to make the server keep its frames.
@@ -569,19 +571,41 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			assert.strictEqual(client.readyState, WebSocket.OPEN);
 		});
 
-		it('keeps open a connection whose resource iterates every message as it arrives, through a burst past the limit', async () => {
-			const { client, connects } = await admittedClient((connection, incomingMessages) =>
-				(async function* () {
-					for await (const message of incomingMessages) connection.received.push(message);
-				})()
-			);
-			// arrives in few reads, whose messages the transport emits before the reader resumes
+		// as a transport delivers one read: every message in the same turn, before the reader can resume
+		function deliverInOneTurn(count) {
+			for (let i = 0; i < count; i++) serverSockets[0].ws.emit('message', Buffer.from(JSON.stringify({ sequence: i })));
+		}
+		const readsEveryMessage = (connection, incomingMessages) =>
+			(async function* () {
+				for await (const message of incomingMessages) connection.received.push(message);
+			})();
+
+		it('keeps open a connection whose resource reads every message, through one turn past the limit', async () => {
+			const { client, connects } = await admittedClient(readsEveryMessage);
 			const total = PRE_VERDICT_MAX_FRAMES * 4;
-			for (let i = 0; i < total; i++) client.send(JSON.stringify({ sequence: i }));
+			deliverInOneTurn(total);
 
 			await waitFor(() => connects[0].received.length === total);
 			await new Promise((resolve) => setImmediate(resolve));
 			assert.strictEqual(client.readyState, WebSocket.OPEN);
+		});
+
+		it('closes a connection when one turn delivers more than a reader that kept up may take', async () => {
+			const { client } = await admittedClient(readsEveryMessage);
+			deliverInOneTurn(UNREAD_BURST_MAX_FRAMES + 2);
+
+			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
+		});
+
+		it('refuses a message to a resource already behind before decoding it', async () => {
+			const { client } = await admittedClient(neverResponds);
+			client.send(JSON.stringify({ sequence: 0 }));
+			await waitFor(() => serverSockets[0].frames === 1);
+			await new Promise((resolve) => setImmediate(resolve));
+			// not JSON: decoded, it would close with 1007
+			client.send('x'.repeat(PRE_VERDICT_MAX_BYTES));
+
+			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});
 
 		it('closes a connection whose resource iterates more slowly than its peer sends', async () => {
@@ -1101,5 +1125,26 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				assert.strictEqual(packets[0].returnCode, 0);
 			});
 		});
+	});
+});
+
+describe('A REST registration with an invalid subProtocol', () => {
+	it('throws before marking its route started, so a corrected one still registers its WebSocket handler', () => {
+		const route = `/ws-invalid-subprotocol-${mountCounter++}`;
+		const registrations = [];
+		const scopeWith = (subProtocol) => ({
+			resources: { getMatch: () => undefined },
+			options: { getAll: () => ({ subProtocol }) },
+			routeFor: () => ({ host: undefined, urlPath: route }),
+			server: {
+				http: () => registrations.push('http'),
+				// validates as server.ws does
+				ws: (listener, options) => (registeredProtocolTokens(options?.subProtocol), registrations.push('ws'), []),
+			},
+		});
+		assert.throws(() => handleRest(scopeWith('two words')), TypeError);
+		assert.deepStrictEqual(registrations, []);
+		handleRest(scopeWith('valid-token'));
+		assert.deepStrictEqual(registrations, ['http', 'ws']);
 	});
 });

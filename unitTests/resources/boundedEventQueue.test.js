@@ -5,16 +5,30 @@ const { Resource } = require('#src/resources/Resource');
 describe('BoundedEventQueue', () => {
 	it('counts only what it holds unread, by message and by byte', () => {
 		const queue = new BoundedEventQueue(2, 10);
+		assert.ok(queue.canAccept(100), 'an empty queue takes any one message');
 		queue.deliver({ n: 1 }, 6);
-		queue.deliver({ n: 2 }, 4);
-		assert.ok(!queue.exceedsLimit(), 'at both limits');
-		queue.deliver({ n: 3 }, 0);
-		assert.ok(queue.exceedsLimit(), 'over the message limit');
+		assert.ok(queue.canAccept(4));
+		assert.ok(!queue.canAccept(5), 'over the byte limit');
+		queue.deliver({ n: 2 }, 1);
+		assert.ok(!queue.canAccept(0), 'over the message limit');
 		assert.deepEqual(queue.getNextMessage(), { n: 1 });
-		assert.strictEqual(queue.queuedBytes, 4);
-		assert.ok(!queue.exceedsLimit());
-		assert.deepEqual(queue.getNextMessage(), { n: 2 });
-		queue.deliver({ n: 4 }, 11);
+		assert.strictEqual(queue.queuedBytes, 1);
+		assert.ok(queue.canAccept(9));
+	});
+
+	it('reports what it holds unread past its bound, never one message alone', () => {
+		const queue = new BoundedEventQueue(2, 10);
+		queue.deliver({ n: 1 }, 60);
+		assert.ok(!queue.exceedsLimit(), 'one message alone, whatever its size');
+		queue.getNextMessage();
+		queue.deliver({ n: 2 }, 6);
+		queue.deliver({ n: 3 }, 4);
+		assert.ok(!queue.exceedsLimit(), 'at both limits');
+		queue.deliver({ n: 4 }, 0);
+		assert.ok(queue.exceedsLimit(), 'over the message limit');
+		queue.getNextMessage();
+		queue.getNextMessage();
+		queue.deliver({ n: 5 }, 11);
 		assert.ok(queue.exceedsLimit(), 'over the byte limit');
 	});
 
@@ -22,9 +36,7 @@ describe('BoundedEventQueue', () => {
 		const queue = new BoundedEventQueue(10, 10);
 		queue.deliver({ n: 1 }, 50);
 		assert.strictEqual(queue.queuedBytes, 50);
-		assert.ok(!queue.exceedsLimit(), 'one message alone is within the limit, whatever its size');
-		queue.deliver({ n: 2 }, 1);
-		assert.ok(queue.exceedsLimit());
+		assert.ok(!queue.canAccept(1));
 	});
 
 	it('never counts a message handed straight to a waiting reader or a data listener', async () => {
@@ -42,7 +54,7 @@ describe('BoundedEventQueue', () => {
 		listened.deliver({ n: 2 }, 8);
 		assert.strictEqual(received.length, 2);
 		assert.strictEqual(listened.queuedBytes, 0);
-		assert.ok(!listened.exceedsLimit());
+		assert.ok(listened.canAccept(10));
 	});
 
 	it('releases a message before a data listener that attaches later is given it', () => {
@@ -72,11 +84,10 @@ describe('BoundedEventQueue', () => {
 		const queue = new BoundedEventQueue(2, 10);
 		queue.send({ n: 1 });
 		queue.push({ n: 2 });
-		queue.push({ n: 3 });
 		assert.strictEqual(queue.queuedBytes, 0);
-		assert.ok(queue.exceedsLimit());
+		assert.ok(!queue.canAccept(0));
 		queue.getNextMessage();
-		assert.ok(!queue.exceedsLimit());
+		assert.ok(queue.canAccept(10));
 	});
 
 	it('keeps its byte count exact across many reads of a queue that never empties', () => {
@@ -87,8 +98,8 @@ describe('BoundedEventQueue', () => {
 			expected += n;
 		}
 		for (let n = 4; n <= 40; n++) {
+			assert.ok(queue.canAccept(n));
 			queue.deliver({ n }, n);
-			assert.ok(!queue.exceedsLimit());
 			expected += n;
 			const read = queue.getNextMessage();
 			expected -= read.n;
@@ -426,7 +437,7 @@ describe('BoundedEventQueue', () => {
 		queue.deliver({ n: 'sized' }, 8);
 		assert.strictEqual(queue.queue.length, 1);
 		assert.strictEqual(queue.queuedBytes, 0);
-		assert.ok(!queue.exceedsLimit());
+		assert.ok(queue.canAccept(5));
 	});
 
 	it('hands a data listener closing the queue as it takes the backlog its final message', () => {
@@ -459,7 +470,7 @@ describe('The default Resource connect()', () => {
 			else resource.connect(input, target);
 			for (let i = 0; i < 5; i++) input.deliver({ i }, 10);
 			assert.strictEqual(input.queue?.length ?? 0, 0, String(loadAsInstance));
-			assert.ok(!input.exceedsLimit());
+			assert.ok(input.canAccept(10));
 		}
 	});
 
