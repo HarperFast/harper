@@ -154,8 +154,12 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
 - After admission REST's `BoundedEventQueue` bounds what the resource leaves unread and closes with
   1009 past it. A message handed to a waiting reader or `data` listener is never counted, and a lone
   message is held whatever its size (the transport's `maxPayload` bounds it), so a busy resource
-  still gets a large one. The queue closes before `refuse()`, whose uWS close runs the socket's close
-  listeners synchronously, and a throw from a resource's close listener is caught so the refusal runs.
+  still gets a large one. `checkUnread` judges the bound in a `setImmediate` after the delivering
+  turn, not per message: `ws` emits every message of one read synchronously and a `for await` reader
+  resumes only in the microtasks after, so a per-message check closed a reader that keeps up; a poll
+  phase's reads bound what queues before the check. The queue closes before `refuse()`, whose uWS close
+  runs the socket's close listeners synchronously, and a throw from a resource's close listener is
+  caught so the refusal runs.
 - A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
   a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
   (`parseFailed`).

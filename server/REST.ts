@@ -1054,17 +1054,21 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				if (withinPreVerdictBudget(body.length)) heldFrames?.push(body);
 				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
 			};
-			const deliver = (body) => {
-				if (!incomingMessages.canAccept(body.length)) {
-					try {
-						// first: uWS runs the socket's close listeners inside the close that refuse() sends
-						incomingMessages.close();
-					} catch (error) {
-						harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
-					}
-					refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
-					return false;
+			let unreadCheck: ReturnType<typeof setImmediate> | undefined;
+			// after the turn that delivered: a transport emits every message of one read synchronously, and a
+			// reader resumes only in the microtasks that follow
+			const checkUnread = () => {
+				unreadCheck = undefined;
+				if (closed || refused || !incomingMessages.exceedsLimit()) return;
+				try {
+					// first: uWS runs the socket's close listeners inside the close that refuse() sends
+					incomingMessages.close();
+				} catch (error) {
+					harperLogger.warn('A WebSocket close listener failed:', errorForLog(error));
 				}
+				refuse(WEBSOCKET_MESSAGE_TOO_BIG, UNREAD_LIMIT_REASON);
+			};
+			const deliver = (body) => {
 				let data;
 				try {
 					if (!deserializer)
@@ -1081,6 +1085,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
 				incomingMessages.deliver(data, body.length);
+				if (unreadCheck === undefined && incomingMessages.exceedsLimit()) unreadCheck = setImmediate(checkUnread);
 				return true;
 			};
 			let messageListener = holdFrame;

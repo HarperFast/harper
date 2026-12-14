@@ -296,7 +296,7 @@ class EventQueueIterator<Event extends object = any> implements AsyncIterator<Ev
 /**
  * A queue with a bound on what it holds unread: a message count and the bytes of the messages a sender passed to
  * `deliver()`. A message handed straight to a waiting reader or a 'data' listener is never counted, and a
- * message's bytes are released before it is handed out, so a consumer that keeps up is never refused.
+ * message's bytes are released before it is handed out. The sender decides when to check the bound.
  */
 export class BoundedEventQueue<Event extends object = any> extends IterableEventQueue<Event> {
 	readonly maxMessages: number;
@@ -312,10 +312,10 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		this.maxMessages = maxMessages;
 		this.maxBytes = maxBytes;
 	}
-	/** Whether a message of `byteLength` fits; an empty queue takes any one message, which its transport bounds. */
-	canAccept(byteLength: number): boolean {
+	/** Whether what it holds unread is past its bound; one message alone never is, as its transport bounds it. */
+	exceedsLimit(): boolean {
 		const queued = this.queue?.length ?? 0;
-		return queued === 0 || (queued < this.maxMessages && this.queuedBytes + byteLength <= this.maxBytes);
+		return queued > 1 && (queued > this.maxMessages || this.queuedBytes > this.maxBytes);
 	}
 	deliver(message: Event, byteLength: number) {
 		return this.send(message, byteLength);

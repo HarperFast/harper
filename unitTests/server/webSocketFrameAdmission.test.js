@@ -569,6 +569,21 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			assert.strictEqual(client.readyState, WebSocket.OPEN);
 		});
 
+		it('keeps open a connection whose resource iterates every message as it arrives, through a burst past the limit', async () => {
+			const { client, connects } = await admittedClient((connection, incomingMessages) =>
+				(async function* () {
+					for await (const message of incomingMessages) connection.received.push(message);
+				})()
+			);
+			// arrives in few reads, whose messages the transport emits before the reader resumes
+			const total = PRE_VERDICT_MAX_FRAMES * 4;
+			for (let i = 0; i < total; i++) client.send(JSON.stringify({ sequence: i }));
+
+			await waitFor(() => connects[0].received.length === total);
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.strictEqual(client.readyState, WebSocket.OPEN);
+		});
+
 		it('closes a connection whose resource iterates more slowly than its peer sends', async () => {
 			const { client } = await admittedClient((connection, incomingMessages) =>
 				(async function* () {
