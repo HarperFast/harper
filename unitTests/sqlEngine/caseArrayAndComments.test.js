@@ -162,6 +162,28 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 				assert.deepStrictEqual(Object.keys(await stored('note')), ['1', '2', '3']);
 			});
 
+			it('refuses a statement whose block comment does not close, and writes nothing', async () => {
+				await T.put({ id: 123, n: 123, note: 'seed' });
+				const before = await stored('note');
+				for (const text of [
+					`DELETE FROM ${TABLE} WHERE id = 123/*old`,
+					`UPDATE ${TABLE} SET note = 'changed' WHERE id = 123/*old`,
+					// Two spaces before the /*, so cutting the two characters before it leaves an INSERT that runs.
+					`INSERT INTO ${TABLE} (id, n, note) VALUES (4, 4, 'new')  /*old`,
+					`SELECT id, note FROM ${TABLE} WHERE id = 123/*old`,
+				]) {
+					const outcome = await sql(engine, text).then(
+						(result) => result,
+						(error) => error
+					);
+					assert.deepStrictEqual(await stored('note'), before, text);
+					assert.strictEqual(outcome.statusCode, 400, text);
+					assert.strictEqual(outcome.http_resp_msg, 'Unterminated block comment: a /* has no closing */', text);
+				}
+				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE id = 123/*old*/`);
+				assert.deepStrictEqual(deleted.deleted_hashes, [123]);
+			});
+
 			it('UPDATE and SELECT read a quote in a backticked name as part of the name', async () => {
 				const updated = await sql(
 					engine,

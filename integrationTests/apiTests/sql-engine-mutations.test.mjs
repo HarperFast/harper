@@ -106,6 +106,42 @@ suite('New SQL engine — mutations (phase 4)', (ctx) => {
 		assert.equal(read.body.length, 0);
 	});
 
+	// Record 7 is what `id = 789/*old` selects if the two characters before the /* are cut.
+	test('a statement whose block comment does not close is refused with 400 and writes nothing', async () => {
+		await client
+			.req()
+			.send({
+				operation: 'insert',
+				schema: 'dev',
+				table: 'widget',
+				records: [
+					{ id: 7, name: 'seven', qty: 7 },
+					{ id: 789, name: 'big', qty: 789 },
+				],
+			})
+			.expect(200);
+
+		for (const statement of [
+			'DELETE FROM dev.widget WHERE id = 789/*old',
+			"UPDATE dev.widget SET name = 'changed' WHERE id = 789/*old",
+			"INSERT INTO dev.widget (id, name, qty) VALUES (8, 'eight', 8)  /*old",
+		]) {
+			const res = await sql(statement).expect(400);
+			assert.equal(res.body.error, 'Unterminated block comment: a /* has no closing */', statement);
+		}
+		const read = await byHash('widget', [7, 8, 789]).expect(200);
+		assert.deepEqual(
+			read.body.map(({ id, name }) => ({ id, name })).sort((a, b) => a.id - b.id),
+			[
+				{ id: 7, name: 'seven' },
+				{ id: 789, name: 'big' },
+			]
+		);
+
+		const deleted = await sql('DELETE FROM dev.widget WHERE id = 789/*old*/').expect(200);
+		assert.deepEqual(deleted.body.deleted_hashes, [789]);
+	});
+
 	// F-146 regression: a self-referential `SET col = col + N` must apply as an
 	// atomic increment. Read-compute-write of an absolute value loses updates when
 	// statements race — this fires many concurrent `qty = qty + 1` and asserts
