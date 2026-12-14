@@ -844,6 +844,9 @@ describe('replicate: false on the receive path (harper-pro#883)', function () {
 			for (let turn = 0; turn < 60; turn++) await new Promise((resolve) => setTimeout(resolve, 10));
 			assert.equal(failed, 1, 'premise: the frame carrying the record failed');
 			assert.deepEqual(gaps, [], 'no gap is announced for a record whose transaction failed');
+			// a failed frame closes the link to replay it (replication.failedFrameReplays), so no later frame commits on
+			// this connection; the skip path, where one does, is covered by createFrameGapGate's own tests
+			assert.ok(socket.closes.length > 0, 'the failed frame closes the link so it is replayed');
 		} finally {
 			subscription.send = send;
 			stop();
