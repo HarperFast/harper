@@ -528,8 +528,7 @@ describe('application status across directory scans', function () {
 	});
 
 	it("keeps a dedicated worker's failure that a colliding load on this thread would write over", async () => {
-		lifecycle.failed('status-iso.eu', new Error('dedicated worker did not start'), 'failed to load');
-		lifecycle.claimedByDedicatedWorker('status-iso.eu');
+		lifecycle.dedicatedWorkerFailed('status-iso.eu', new Error('dedicated worker did not start'), 'failed to load');
 		const shop = await application('status-iso', 'eu:\n  package: eu\n');
 		await nestedPackage(shop, 'eu', 'statusLoadsProbe: {}\n');
 
@@ -540,8 +539,7 @@ describe('application status across directory scans', function () {
 	});
 
 	it("keeps a dedicated worker's failure through a colliding load's failure, and after it is fixed", async () => {
-		lifecycle.failed('status-isof.eu', new Error('dedicated worker did not start'), 'failed to load');
-		lifecycle.claimedByDedicatedWorker('status-isof.eu');
+		lifecycle.dedicatedWorkerFailed('status-isof.eu', new Error('dedicated worker did not start'), 'failed to load');
 		const shop = await application('status-isof', 'eu:\n  package: eu\n');
 		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
 		await scan();
@@ -555,13 +553,46 @@ describe('application status across directory scans', function () {
 	});
 
 	it('lets an application that is no longer isolated write over its old dedicated-worker report', async () => {
-		lifecycle.failed('status-unisolated', new Error('dedicated worker did not start'), 'failed to load');
-		lifecycle.claimedByDedicatedWorker('status-unisolated');
+		lifecycle.dedicatedWorkerFailed('status-unisolated', new Error('dedicated worker did not start'), 'failed to load');
 		await application('status-unisolated', 'statusLoadsProbe: {}\n');
 
 		await scan();
 
 		assert.equal(statusOf('status-unisolated'), STATUS.HEALTHY);
+	});
+
+	it("keeps a dedicated worker's running report through a colliding load's failure", async () => {
+		lifecycle.dedicatedWorkerRunning('status-isor.eu', 'dedicated worker is running');
+		const shop = await application('status-isor', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+
+		await scan();
+
+		assert.equal(statusOf('status-isor.eu'), STATUS.HEALTHY);
+		assert.equal(registry.getStatus('status-isor.eu').message, 'dedicated worker is running');
+	});
+
+	it('has the routing thread write dedicated-worker statuses only through the calls that claim them', async () => {
+		const source = await fs.readFile(path.join(__dirname, '../../server/threads/socketRouter.ts'), 'utf8');
+		assert.doesNotMatch(source, /componentLifecycle\.(failed|loaded)\(/);
+		assert.match(source, /componentLifecycle\.dedicatedWorkerFailed\(/);
+		assert.match(source, /componentLifecycle\.dedicatedWorkerRunning\(/);
+	});
+
+	it('reloads an application a deferred retry stops covering, once that retry settles', async () => {
+		const shop = await application('status-deferred-cover', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-deferred-cover.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-deferred-cover.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
+
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n');
+		componentLoader.trackBootOutcomes(['status-deferred-cover']);
+		const waiting = new ComponentPreparationLockTimeoutError('preparation in progress');
+		await scan(new Map([['status-deferred-cover', waiting]]));
+		await waitFor(() => componentLoader.bootVerdictOf('status-deferred-cover').outcome !== 'pending', 5000);
+
+		await waitFor(() => statusOf('status-deferred-cover.eu') === STATUS.HEALTHY, 5000);
 	});
 
 	it('retires a removed application and everything under it on the next scan', async () => {

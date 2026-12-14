@@ -591,6 +591,21 @@ export async function loadComponentDirectories(
 			recordLoadFailure(appName, appName, loadError, `Component '${appName}' failed to load`);
 		});
 	};
+	// An application released from under another after its own turn in the scan, gated as the scan gates it. The listing
+	// predates the awaited loads, so the directory is checked again, and an overlapping scan keeps the entries this one's
+	// gates leave out.
+	const directoryApplications = new Set(applicationEntries.map((entry) => entry.name));
+	const loadReleased = async () => {
+		const released = [...coveredToReload].filter(
+			(appName) =>
+				directoryApplications.has(appName) &&
+				!failClosed?.has(appName) &&
+				!failedRecoveries.has(appName) &&
+				existsSync(join(getComponentsRoot(), appName))
+		);
+		for (const appName of released) coveredToReload.delete(appName);
+		await Promise.all(released.map((appName) => loadApplication(appName)));
+	};
 	const deferComponentLoad = (appName: string) => {
 		// It may load once its preparation settles, after this thread has reported what it loaded, and under whatever
 		// config is live then: so it is recorded now, unchecked, since an extra entry only widens a restart.
@@ -641,7 +656,11 @@ export async function loadComponentDirectories(
 						);
 					}
 				})
-				.finally(() => settleCovered(appName))
+				.finally(() => {
+					settleCovered(appName);
+					// settled after the scan's own pass for released applications has run
+					return loadReleased();
+				})
 		);
 		trackDeferredBootLoad(appName, deferredLoad);
 	};
@@ -713,18 +732,7 @@ export async function loadComponentDirectories(
 	} finally {
 		for (const appName of [...coveredByRetry.keys()]) if (!loadInFlight(appName)) settleCovered(appName);
 	}
-	// the listing predates the awaited loads, so an application may have gone meanwhile
-	const directoryApplications = new Set(applicationEntries.map((entry) => entry.name));
-	const released = [...coveredToReload].filter(
-		(appName) =>
-			directoryApplications.has(appName) &&
-			!failClosed?.has(appName) &&
-			!failedRecoveries.has(appName) &&
-			existsSync(join(getComponentsRoot(), appName))
-	);
-	// an overlapping scan may hold entries this one's gates leave out
-	for (const appName of released) coveredToReload.delete(appName);
-	await Promise.all(released.map((appName) => loadApplication(appName)));
+	await loadReleased();
 	watchesSetup = true;
 }
 

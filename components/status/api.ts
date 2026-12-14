@@ -167,10 +167,16 @@ export const lifecycle = {
 		componentStatusRegistry.retire(componentName, keepUnder);
 	},
 
-	/** The status `componentName` holds now reports a dedicated worker; another application's load leaves it standing */
-	claimedByDedicatedWorker(componentName: string): void {
-		const current = componentStatusRegistry.getStatus(componentName);
-		if (current) dedicatedWorkerRevisions.add(current.lastChecked);
+	/** An isolated application's dedicated worker failed; another application's load leaves this report standing */
+	dedicatedWorkerFailed(componentName: string, error: Error | string, message?: string): void {
+		componentStatusRegistry.markFailed(componentName, error, message);
+		claimForDedicatedWorker(componentName);
+	},
+
+	/** An isolated application's dedicated worker is running; another application's load leaves this report standing */
+	dedicatedWorkerRunning(componentName: string, message?: string): void {
+		componentStatusRegistry.markLoaded(componentName, message);
+		claimForDedicatedWorker(componentName);
 	},
 
 	isClaimedByDedicatedWorker(componentName: string): boolean {
@@ -181,6 +187,10 @@ export const lifecycle = {
 
 // by revision: every status write replaces `lastChecked`, so a later report on the key is no longer claimed
 const dedicatedWorkerRevisions = new WeakSet<Date>();
+
+function claimForDedicatedWorker(componentName: string): void {
+	dedicatedWorkerRevisions.add(componentStatusRegistry.getStatus(componentName)!.lastChecked);
+}
 
 /**
  * Reset all component statuses (useful for testing)

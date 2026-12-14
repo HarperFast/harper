@@ -199,12 +199,11 @@ const dedicatedWorkerReports = new Map<string, Date>();
 
 function reportDedicatedWorker(application: string, report: () => void) {
 	report();
-	componentLifecycle.claimedByDedicatedWorker(application);
 	dedicatedWorkerReports.set(application, statusForComponent(application).get()!.lastChecked);
 }
 
 function reportIsolatedFailure(application: string, error: Error, message: string) {
-	reportDedicatedWorker(application, () => componentLifecycle.failed(application, error, message));
+	reportDedicatedWorker(application, () => componentLifecycle.dedicatedWorkerFailed(application, error, message));
 }
 
 function dedicatedWorkerOwnsStatus(application: string): boolean {
@@ -258,7 +257,9 @@ function reportIsolatedRefusal(name: string, refusal: string) {
 		`Application '${name}' is isolated but gets no dedicated worker: ${refusal}; it is not loaded anywhere`
 	);
 	harperLogger.error(error.message);
-	reportDedicatedWorker(name, () => componentLifecycle.failed(name, error, `Component '${name}' failed to load`));
+	reportDedicatedWorker(name, () =>
+		componentLifecycle.dedicatedWorkerFailed(name, error, `Component '${name}' failed to load`)
+	);
 }
 
 /**
@@ -280,7 +281,7 @@ function watchDedicatedStart(application: string, slot: IsolatedSlot): Promise<b
 		.then(() => {
 			if (isolatedSlots.get(application) === slot && dedicatedWorkerOwnsStatus(application)) {
 				reportDedicatedWorker(application, () =>
-					componentLifecycle.loaded(application, `Dedicated worker for '${application}' is running`)
+					componentLifecycle.dedicatedWorkerRunning(application, `Dedicated worker for '${application}' is running`)
 				);
 			}
 			return true;
