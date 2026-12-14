@@ -2538,20 +2538,18 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				// `compareKeys` reads an object by its `0` property, and no object is null
 				const differsWhole = (element) => isObjectValue(element) || compares(element);
 				let valueDiffers;
-				if (searchCondition.wholeNull) {
-					// SQL: an array or object is a value, so it is not NULL, and an empty array or an object equals no scalar
-					valueDiffers =
-						value === null
-							? (recordValue) => recordValue != null
-							: (recordValue) =>
-									Array.isArray(recordValue)
-										? recordValue.length === 0 || recordValue.some(differsWhole)
-										: differsWhole(recordValue);
-				} else {
+				if (!searchCondition.wholeNull) {
 					const differs = value === null && Table && !holdsIndexedValues(Table, attribute) ? differsWhole : compares;
 					valueDiffers = (recordValue) =>
 						Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
 				}
+				// SQL: an array or object is a value, so it is not NULL, and an empty array or an object equals no scalar
+				else if (value === null) valueDiffers = (recordValue) => recordValue != null;
+				else
+					valueDiffers = (recordValue) =>
+						Array.isArray(recordValue)
+							? recordValue.length === 0 || recordValue.some(differsWhole)
+							: differsWhole(recordValue);
 				baseFilter = attributeComparator(attribute, valueDiffers, false, true);
 			}
 			break;
