@@ -220,12 +220,6 @@ const reportedNonMemberStatus = new Set<string>();
 const reportedUnstampedDeadOwner = new Set<string>();
 const connectionReplicationMap = new Map<string, DBReplicationStatusMap>();
 let nextAssignment = 0;
-let lastReconcileAt: number | undefined;
-// The live workers that read silent on the previous reconcile tick, and those the latest tick confirmed
-// silent across two ticks. Only the reconcile updates these (updateSilenceTracking); every other placement
-// caller reads the confirmed set rather than re-measuring report ages, which are stale right after a pause.
-let previouslySilentWorkers: any[] = [];
-let confirmedSilentWorkers: any[] = [];
 
 /**
  * Whether a worker's report silence says anything about that worker. A gap longer than two reconcile
@@ -274,29 +268,41 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 	return confirmedSilent.includes(worker) && pool.includes(worker);
 }
 
+/**
+ * The reconcile's silence tracking. `update` is its only writer: it refreshes the confirmed non-yielding set
+ * from this tick and the previous one and returns the pool to place on this tick. Every other placement caller
+ * reads `confirmed()` rather than re-measuring report ages, which are stale right after a pause.
+ */
+export function createSilenceTracker(isSilent: (worker: any, now: number) => boolean = isWorkerSilent) {
+	let lastTickAt: number | undefined;
+	let previouslySilent: any[] = [];
+	let confirmed: any[] = [];
+	return {
+		confirmed: () => confirmed,
+		update(liveWorkers: any[], now: number, onCadence: boolean): any[] {
+			// Only the interval timer advances the two-tick confirmation and its trust clock: two worker exits handled
+			// off cadence before queued reports drain must not confirm healthy workers silent (harper#4923).
+			if (!onCadence) return poolMinusSilent(liveWorkers, confirmed);
+			const result = confirmSilentWorkers({
+				liveWorkers,
+				previouslySilent,
+				now,
+				trusted: trustWorkerSilence(lastTickAt, now),
+				isSilent,
+			});
+			previouslySilent = result.silentNow;
+			confirmed = result.confirmed;
+			lastTickAt = now;
+			return poolMinusSilent(liveWorkers, confirmed);
+		},
+	};
+}
+const silenceTracking = createSilenceTracker();
+
 // The workers a subscription may be placed on or dispatched to right now: live membership (read fresh, so an
 // exited worker is never a target) minus the reconcile's confirmed non-yielding set (harper#4923).
 function placementPool(): any[] {
-	return poolMinusSilent(replicationWorkers(), confirmedSilentWorkers);
-}
-
-// Refresh the confirmed non-yielding set from this reconcile tick and the previous one, and return the pool
-// to place on this tick. The only writer of the tracking state the other callers read through placementPool.
-function updateSilenceTracking(liveWorkers: any[], now: number, onCadence: boolean): any[] {
-	// Only the interval timer advances the two-tick confirmation and its trust clock: two worker exits handled
-	// off cadence before queued reports drain must not confirm healthy workers silent (harper#4923).
-	if (!onCadence) return poolMinusSilent(liveWorkers, confirmedSilentWorkers);
-	const { silentNow, confirmed } = confirmSilentWorkers({
-		liveWorkers,
-		previouslySilent: previouslySilentWorkers,
-		now,
-		trusted: trustWorkerSilence(lastReconcileAt, now),
-		isSilent: isWorkerSilent,
-	});
-	previouslySilentWorkers = silentNow;
-	confirmedSilentWorkers = confirmed;
-	lastReconcileAt = now;
-	return poolMinusSilent(liveWorkers, confirmed);
+	return poolMinusSilent(replicationWorkers(), silenceTracking.confirmed());
 }
 
 /**
@@ -2046,7 +2052,7 @@ export async function startOnMainThread(options) {
 					if (reason) (unstamped ??= []).push(`${databaseName}/${nodeName} ${reason}`);
 				})
 			)
-				reconcileWorkers(false); // off cadence, see updateSilenceTracking
+				reconcileWorkers(false); // off cadence, see createSilenceTracker
 			reportUnstamped('worker exit', unstamped);
 		});
 	}
@@ -2082,7 +2088,7 @@ export async function startOnMainThread(options) {
 		const now = Date.now();
 		// Pool members that stopped yielding are absent from replicationPool but still threads to retire.
 		const liveWorkers = replicationWorkers();
-		const replicationPool = updateSilenceTracking(liveWorkers, now, onCadence);
+		const replicationPool = silenceTracking.update(liveWorkers, now, onCadence);
 		// Diagnostics for the two lifecycle corrections below, batched into one line each so a mass worker
 		// exit does not emit one log per (database, peer). Allocated only once something is actually wrong.
 		let stampedDeadOwner: string[] | undefined;
@@ -2289,7 +2295,7 @@ export async function startOnMainThread(options) {
 					if (!replicationPool.includes(worker)) continue;
 					// Stamping disconnectedAt keeps findWedgedNodeUrls on its normal cadence; a pending re-drive
 					// timer already owns the entry, so count only a claim.
-					if (isSuppressedSilentReDrive(worker, confirmedSilentWorkers, replicationPool)) {
+					if (isSuppressedSilentReDrive(worker, silenceTracking.confirmed(), replicationPool)) {
 						if (claimRecovery(entry, 'disconnectedAt', reconcileNow)) suppressedSilentNoTarget++;
 						continue;
 					}

@@ -17,6 +17,7 @@ import {
 import { setActiveWorkerPools } from '#src/server/threads/workerPools';
 import {
 	confirmSilentWorkers,
+	createSilenceTracker,
 	dispatchSubscriptionRequest,
 	findStaleNodeUrls,
 	hasDeadOwner,
@@ -210,21 +211,12 @@ describe('trustWorkerSilence', () => {
 // past two reconcile intervals between ticks, which is what the consumer refuses to confirm on.
 describe('silence tracking across a clock step and a main-thread stall', () => {
 	const INTERVAL = 5_000; // subscriptionManager.ts RECONCILE_INTERVAL_MS
-	// updateSilenceTracking is private; this repeats its on-cadence path.
+	// The reconcile's own tracker, driven on cadence; returns the confirmed set after each tick.
 	function tracker() {
-		let previouslySilent = [];
-		let lastTickAt;
+		const tracking = createSilenceTracker();
 		return (liveWorkers, now) => {
-			const { silentNow, confirmed } = confirmSilentWorkers({
-				liveWorkers,
-				previouslySilent,
-				now,
-				trusted: trustWorkerSilence(lastTickAt, now),
-				isSilent: isWorkerSilent,
-			});
-			previouslySilent = silentNow;
-			lastTickAt = now;
-			return confirmed;
+			tracking.update(liveWorkers, now, true);
+			return tracking.confirmed();
 		};
 	}
 	const worker = (threadId, updated) => ({ name: 'http', threadId, resources: { updated } });
@@ -277,6 +269,17 @@ describe('silence tracking across a clock step and a main-thread stall', () => {
 		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
 		for (const w of healthy) w.resources.updated = resumed + INTERVAL + 10;
 		assert.deepStrictEqual(tick(healthy, resumed + 2 * INTERVAL), []);
+	});
+
+	it('never confirms on an off-cadence update, however many run between ticks', () => {
+		const tracking = createSilenceTracker();
+		const stalled = worker(1, NOW - WORKER_SILENCE_THRESHOLD_MS);
+		tracking.update([stalled], NOW, true);
+		tracking.update([stalled], NOW + 100, false);
+		tracking.update([stalled], NOW + 200, false);
+		assert.deepStrictEqual(tracking.confirmed(), []);
+		tracking.update([stalled], NOW + INTERVAL, true);
+		assert.deepStrictEqual(tracking.confirmed(), [stalled]);
 	});
 
 	it('leaves no trusted gap long enough for a healthy worker to read silent', () => {
