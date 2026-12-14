@@ -107,7 +107,7 @@ describe('requestLeaderSnapshot', () => {
 		});
 		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 	});
-	after(() => new Promise((resolve) => server.close(resolve)));
+	after(() => server && new Promise((resolve) => server.close(resolve)));
 	const target = () => ({
 		url: `http://127.0.0.1:${server.address().port}`,
 		authorization: 'Bearer test',
