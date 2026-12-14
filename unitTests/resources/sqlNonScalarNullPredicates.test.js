@@ -28,7 +28,7 @@ const NULLS = ['absent', 'null'];
 const NOT_NULL = Object.keys(SHAPES)
 	.filter((id) => !NULLS.includes(id))
 	.sort();
-const { nullKeyedObject: _nullKeyed, textKeyedObject: _textKeyed, ...SEARCH_SHAPES } = SHAPES;
+const SEARCH_SHAPES = SHAPES;
 const SEARCH_NOT_NULL = Object.keys(SEARCH_SHAPES)
 	.filter((id) => !NULLS.includes(id) && id !== 'emptyArray' && id !== 'nullArray')
 	.sort();

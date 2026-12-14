@@ -20,6 +20,7 @@ import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 import { isBigintSpelling } from '../expressions/values.ts';
 import { autoCast } from '../../utility/common_utils.ts';
+import { SCALAR_TYPES } from '../../resources/search.ts';
 
 export interface DirectCondition {
 	attribute?: string;
@@ -66,7 +67,6 @@ export type IndexedAttribute = {
 	indexed: boolean;
 	isPrimaryKey?: boolean;
 	indexNulls?: boolean;
-	nonScalar?: boolean;
 };
 
 // Single-sided range comparators, split by which bound they set, and the fused
@@ -82,10 +82,9 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const conjuncts = flattenAnd(predicate);
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
-	const holdsContainers = attributes?.some((attribute) => attribute.nonScalar);
 	for (const e of conjuncts) {
 		const cond = leafToCondition(e, attributes);
-		if (cond && holdsContainers) markWholeNull(cond, attributes!);
+		if (cond && attributes) markWholeNull(cond, attributes);
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
 		// each condition and throws "…is not indexed" for an unindexed attribute.
@@ -173,7 +172,7 @@ function splitUnpushableNullGuards(
  * can't seek/range a B-tree index (suffix/substring match). These mirror
  * `core/resources/search.ts`'s `needFullScan` set. `ne` against a non-null value
  * is the same (an inequality can't seek); `ne null` (IS NOT NULL) is a range and
- * stays index-servable.
+ * stays index-servable unless it is marked `wholeNull`.
  */
 const FULL_SCAN_COMPARATORS = new Set(['ends_with', 'contains']);
 
@@ -344,8 +343,11 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[]): void {
 	if ('conditions' in condition) {
 		for (const child of condition.conditions) markWholeNull(child, attributes);
-	} else if (condition.comparator === 'ne' && attributes.find((x) => x.name === condition.attribute)?.nonScalar)
-		condition.wholeNull = true;
+	} else if (condition.comparator === 'ne') {
+		const attribute = attributes.find((x) => x.name === condition.attribute);
+		// a list is typed 'array'; search compares a primary key as one value
+		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string)) condition.wholeNull = true;
+	}
 }
 
 // the indexed BigInt attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan

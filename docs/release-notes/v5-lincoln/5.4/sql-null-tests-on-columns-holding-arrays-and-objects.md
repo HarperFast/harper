@@ -11,7 +11,7 @@ The columns affected are indexed attributes that can hold an array or an object:
 **Upgrade impact:**
 
 - An `UPDATE` or `DELETE` with `IS NULL` on such a column changes fewer rows, and one with `IS NOT NULL`, `<>` or `NOT IN` changes the empty-array and object rows as well.
-- `IS NOT NULL` no longer drives an index on such a column, and neither does the null check inside `<>` and `NOT IN`. A statement with no other index-driving condition runs on the legacy engine under `sql.engine: auto`, and is rejected with a 400 error under `sql.engine: new` unless `sql.allowFullScan` is `true`.
+- `IS NOT NULL` no longer drives an index on such a column, and neither does the null check inside `<>` and `NOT IN`. A statement with no other index-driving condition runs on the legacy engine under `sql.engine: auto`, and is rejected with a 400 error under `sql.engine: new` unless `sql.allowFullScan` is `true`. With an `ORDER BY` on an attribute other than the primary key, `new` rejects it either way.
 - In REST and Resource API queries, `ne=null` on an indexed `Any`, `ID`, `Bytes` or untyped attribute now returns the records that hold an object, returns each record once, and reads every record when no other indexed condition narrows the query.
 
 See [NULL and Omitted Values](/reference/v5/operations-api/sql#null-and-omitted-values) and [Null and Omitted Values](/reference/v5/rest/querying#null-and-omitted-values).

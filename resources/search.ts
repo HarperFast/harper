@@ -2533,14 +2533,15 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				baseFilter = attributeComparator(attribute, (primaryKey) => !equals(primaryKey));
 			} else {
 				// whole values reach this predicate (allowObjectMatching), so it applies the per-element array rule itself
-				const differs = (element) =>
+				const compares = (element) =>
 					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
+				// `compareKeys` reads an object by its `0` property, and no object is null
+				const differsWhole = (element) => isObjectValue(element) || compares(element);
+				const differs = value === null && Table && !holdsIndexedValues(Table, attribute) ? differsWhole : compares;
 				let valueDiffers = (recordValue) =>
 					Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
 				if (searchCondition.wholeNull) {
-					// SQL: an array or object is a value, so it is not NULL, and an empty array or an object equals no
-					// scalar. `compareKeys` would read an object by its `0` property.
-					const differsWhole = (element) => isObjectValue(element) || differs(element);
+					// SQL: an array or object is a value, so it is not NULL, and an empty array or an object equals no scalar
 					valueDiffers =
 						value === null
 							? (recordValue) => recordValue != null
@@ -2852,7 +2853,9 @@ function isObjectValue(value): boolean {
  * array has no entry, and an array outside a declared list has one per element, which only a list's range collapses.
  */
 function nullRangeAnswers(table, attributeName, condition): boolean {
-	if (condition.wholeNull) return false;
+	return !condition.wholeNull && holdsIndexedValues(table, attributeName);
+}
+function holdsIndexedValues(table, attributeName): boolean {
 	const attribute = findAttribute(table.attributes, attributeName);
 	return SCALAR_TYPES.has(attribute?.elements ? attribute.elements.type : attribute?.type);
 }
@@ -3075,7 +3078,11 @@ export function estimateCondition(table) {
 			} else if (searchType === 'contains' || searchType === 'ends_with' || searchType === 'ne') {
 				const attribute_name = condition[0] ?? condition.attribute;
 				const index = usableIndex(table, attribute_name);
-				if (condition.value === null && searchType === 'ne') {
+				if (
+					condition.value === null &&
+					searchType === 'ne' &&
+					(!index || nullRangeAnswers(table, attribute_name, condition))
+				) {
 					condition.estimated_count = Math.max(
 						estimatedEntryCount(table.primaryStore) - (index ? index.getValuesCount(null) : 0),
 						0

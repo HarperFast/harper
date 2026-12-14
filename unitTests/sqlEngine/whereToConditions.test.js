@@ -73,9 +73,9 @@ describe('sqlEngine whereToConditions: index-aware residualization', () => {
 
 	it('pushes IS NULL as a filter-only condition, since no index holds an omitted attribute', () => {
 		const attrs = [
-			{ name: 'status', indexed: true },
-			{ name: 'b', indexed: true, indexNulls: true },
-			{ name: 'sparse', indexed: true, indexNulls: false },
+			{ name: 'status', type: 'String', indexed: true },
+			{ name: 'b', type: 'Int', indexed: true, indexNulls: true },
+			{ name: 'sparse', type: 'Int', indexed: true, indexNulls: false },
 		];
 		const isNull = (name) => ({ kind: 'isNull', expr: col(name), negated: false });
 		const isNullCondition = { attribute: 'b', comparator: 'ne', value: null, negated: true };
@@ -120,8 +120,10 @@ describe('sqlEngine whereToConditions: index-aware residualization', () => {
 describe('sqlEngine whereToConditions: a column that can hold an array or object', () => {
 	const attrs = [
 		{ name: 'grp', type: 'String', indexed: true },
-		{ name: 'val', indexed: true, indexNulls: true, nonScalar: true },
-		{ name: 'sparse', indexed: true, indexNulls: false, nonScalar: true },
+		{ name: 'id', type: 'ID', indexed: true, isPrimaryKey: true },
+		{ name: 'val', indexed: true, indexNulls: true },
+		{ name: 'tags', type: 'array', indexed: true, indexNulls: true },
+		{ name: 'sparse', type: 'Any', indexed: true, indexNulls: false },
 		{ name: 'name', type: 'String', indexed: true, indexNulls: true },
 	];
 	const driver = binop('=', 'grp', 'g');
@@ -175,6 +177,12 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 		const { conditions, residual } = whereToConditions(and(driver, binop('!=', 'sparse', 'x')), attrs);
 		assert.deepStrictEqual(conditions, [pushedDriver, ne('sparse', 'x')]);
 		assert.deepStrictEqual(residual, isNull('sparse', true));
+	});
+
+	it('marks a list and leaves the primary key unmarked', () => {
+		const { conditions } = whereToConditions(and(isNull('tags', true), binop('!=', 'id', 'x')), attrs);
+		assert.deepStrictEqual(conditions[0], ne('tags', null));
+		assert.deepStrictEqual(conditions[1], { attribute: 'id', comparator: 'ne', value: 'x' });
 	});
 
 	it('leaves a scalar column unmarked', () => {
