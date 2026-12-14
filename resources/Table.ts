@@ -7548,6 +7548,7 @@ export function makeTable(options): TableResourceClass {
 					this.#version = txnTime;
 					let incrementalUpdateToApply: any;
 					let applyAsReplacement = fullUpdate;
+					let keepsHeadValue = false;
 
 					this.#savingOperation = null;
 					write.stagedIn = undefined; // nothing may pin this write's transaction past its commit
@@ -8426,8 +8427,9 @@ export function makeTable(options): TableResourceClass {
 								// The head already includes the newer writes the walk could not collect, so an older plain
 								// value must not replace one it holds. A write with nothing left still merges, as an empty
 								// update: the row then carries its receipt, placement and audit ref like any merged write.
-								incrementalUpdateToApply =
-									remainingAgainstRecord(incrementalUpdateToApply ?? recordUpdate, existingRecord) ?? {};
+								const remaining = remainingAgainstRecord(incrementalUpdateToApply ?? recordUpdate, existingRecord);
+								keepsHeadValue = !remaining;
+								incrementalUpdateToApply = remaining ?? {};
 								logger.debug?.('Audit history incomplete, keeping the fields the head holds for', id);
 							}
 						} else if (belowAuditFloor) {
@@ -8798,6 +8800,7 @@ export function makeTable(options): TableResourceClass {
 								localOnly: options?.localOnly,
 								copyFrame: options?.copyFrame,
 								copyApply: isCopyApply,
+								unchangedValue: keepsHeadValue,
 							},
 							type,
 							false,

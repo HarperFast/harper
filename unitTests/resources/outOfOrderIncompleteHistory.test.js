@@ -7,6 +7,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { createBlob, getFilePathForBlob } = require('#src/resources/blob');
+const { VERSION_REUSED } = require('#src/resources/RecordEncoder');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 // A base copy writes no audit entry on RocksDB only; LMDB audits it, so its history is complete.
@@ -115,6 +116,7 @@ for (const loadAsInstance of [true, false]) {
 			assert.strictEqual(entry.value.count, 10);
 			assert.deepStrictEqual(Object.keys(entry.value), Object.keys(before));
 			assert.strictEqual(entry.version, version);
+			assert.ok(!(entry.metadataFlags & VERSION_REUSED), 'an unchanged row keeps its version as its identity');
 			assert.deepStrictEqual(
 				loggedAt(id, version - 50),
 				['patch'],
