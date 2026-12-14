@@ -519,10 +519,6 @@ function startReplacementWithRetry(
 	}
 }
 
-/**
- * Start `worker`'s replacement now, or hold it behind an armed release. Failed starts count against the budget, so a
- * slot that keeps failing cannot reset it; a held start that throws takes the same retry-or-exhaust step.
- */
 function startUnexpectedReplacementFor(
 	worker: any,
 	options: any,
@@ -560,6 +556,7 @@ function retryFailedReplacement(worker: any, error: unknown, attempt: number): v
 	const partial = (error as any)?.partialWorker;
 	if (!partial || partial.threadId === -1) return void schedule();
 	const notExited = setTimeout(() => {
+		stuckRecycledWorkers.add(partial);
 		harperLogger
 			.status({ problem: 'threads.recycle-stuck' })
 			.error(
@@ -568,6 +565,8 @@ function retryFailedReplacement(worker: any, error: unknown, attempt: number): v
 	}, threadTerminationTimeout).unref();
 	partial.once('exit', () => {
 		clearTimeout(notExited);
+		if (stuckRecycledWorkers.delete(partial) && stuckRecycledWorkers.size === 0)
+			harperLogger.status({ resolves: 'threads.recycle-stuck' });
 		schedule();
 	});
 }
@@ -1842,8 +1841,13 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		try {
 			Promise.resolve(forceWorkerExit(worker)).catch(() => {});
 		} catch {}
-		if (error && typeof error === 'object') (error as any).partialWorker = worker;
-		throw error;
+		// A frozen or primitive error cannot carry the worker, so it travels on a wrapper instead.
+		const carrier =
+			error instanceof Error && Object.isExtensible(error)
+				? error
+				: new Error(`Could not start worker: ${(error as any)?.message ?? String(error)}`, { cause: error });
+		(carrier as any).partialWorker = worker;
+		throw carrier;
 	}
 }
 

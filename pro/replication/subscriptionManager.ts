@@ -282,7 +282,7 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
 export interface RecycleState {
 	lastRecycleAt: number | undefined;
-	refusedReported: Set<object>;
+	refusedReported: Set<any>;
 }
 const recycleState: RecycleState = { lastRecycleAt: undefined, refusedReported: new Set() };
 
@@ -310,7 +310,7 @@ export function recycleOnReconcileTick(args: {
 		return;
 	}
 	for (const reported of state.refusedReported) {
-		if (confirmedSilent.includes(reported) && pool.includes(reported)) continue;
+		if (!reported.recycled && confirmedSilent.includes(reported) && pool.includes(reported)) continue;
 		if (state.refusedReported.size === 1) status({ resolves: 'replication.recycle-refused' });
 		state.refusedReported.delete(reported);
 	}

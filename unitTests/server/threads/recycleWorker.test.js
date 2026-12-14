@@ -309,4 +309,28 @@ describe('startWorker when wiring a constructed worker throws', () => {
 		await new Promise((resolve) => (constructed.threadId === -1 ? resolve() : constructed.once('exit', resolve)));
 		assert.strictEqual(workers.includes(constructed), false);
 	});
+
+	it('carries the worker on a wrapper when the thrown error cannot take it', async () => {
+		let constructed;
+		const frozen = Object.freeze(new Error('frozen failure'));
+		let caught;
+		try {
+			startWorker(path.join(__dirname, 'stuckWorker-fixture.cjs'), {
+				name: 'http-test',
+				workerIndex: 0,
+				threadCount: 1,
+				autoRestart: false,
+				argv: ['--acknowledge'],
+				onStarted(worker) {
+					constructed = worker;
+					throw frozen;
+				},
+			});
+		} catch (error) {
+			caught = error;
+		}
+		assert.strictEqual(caught.partialWorker, constructed);
+		assert.strictEqual(caught.cause, frozen);
+		await new Promise((resolve) => (constructed.threadId === -1 ? resolve() : constructed.once('exit', resolve)));
+	});
 });

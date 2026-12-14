@@ -114,6 +114,17 @@ describe('recycleOnReconcileTick', () => {
 		const left = tick({ state: leftState, pool: [sibling], canRecycle: () => false });
 		assert.deepStrictEqual(left.calls.statuses, [{ resolves: 'replication.recycle-refused' }]);
 	});
+	it('resolves that status once the refused worker is recycled', () => {
+		const recycledWorker = { threadId: 5, recycled: true };
+		const state = { lastRecycleAt: undefined, refusedReported: new Set([recycledWorker]) };
+		const { calls } = tick({
+			state,
+			confirmedSilent: [recycledWorker],
+			pool: [recycledWorker],
+			canRecycle: () => false,
+		});
+		assert.deepStrictEqual(calls.statuses, [{ resolves: 'replication.recycle-refused' }]);
+	});
 	it('reports nothing for a temporary state or for replication on HTTP workers', () => {
 		assert.deepStrictEqual(tick({ canRecycle: () => false }).calls.statuses, []);
 		const httpPool = tick({ canRecycle: () => false, lastingRefusal: () => 'x', dedicatedPool: false });
