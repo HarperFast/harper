@@ -2067,7 +2067,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 			// Honor a configured WebSocket maxPayload on the uWS transport too (else it defaults to 100 MiB).
 			if (options.maxPayload != null) cfg.wsMaxPayload = options.maxPayload;
 			cfg.wsHandler = (ws: any, upgrade: any) => {
-				// as a ws server refuses an upgrade once it has closed
+				// after closeWebSockets(), where a ws server answers an upgrade 503, uWS has already sent 101
 				if (uwsWebSocketsClosing) return ws.close(1001, 'Server shutting down');
 				uwsWebSockets.add(ws);
 				ws.once('close', () => uwsWebSockets.delete(ws));

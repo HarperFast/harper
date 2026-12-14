@@ -242,7 +242,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 	let listenSocket: unknown;
 	// Worker shutdown: responses in flight finish and close their connections, as closeServers lets a
 	// Node server's do. Connections left idle close with the worker.
-	// an intrusive list, not a Set: a Set of response objects doubled RSS under load
+	// an intrusive list: a Set of responses doubles RSS under load
 	type InFlight = { res: UwsResponse | undefined; prev: InFlight | null; next: InFlight | null };
 	const inFlight: InFlight = { res: undefined, prev: null, next: null };
 	inFlight.prev = inFlight.next = inFlight;
@@ -278,8 +278,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			respondWithoutBody(res, '408 Request Timeout', true);
 			return;
 		}
-		// Linked only once onAborted is set, so the backstop's close settles every linked response;
-		// finishDrain waits a turn, so a completed response's write goes out before its callback.
+		// linked once onAborted is set, so the backstop's close settles it; the callback waits a turn
 		const entry: InFlight = { res, prev: null, next: null };
 		const settle = () => {
 			const { prev, next } = entry;
@@ -440,9 +439,20 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			});
 		}
 
+		const onError = (error: unknown) => {
+			if (request.isAborted || responseCompleted) return;
+			responseCompleted = true;
+			respondWithError(res, method, release, error, draining);
+		};
+		let handled: ReturnType<typeof handler>;
+		try {
+			handled = handler(request);
+		} catch (error) {
+			return onError(error);
+		}
 		// when() keeps a synchronously-returning handler synchronous (no extra microtask/promise).
 		when(
-			handler(request),
+			handled,
 			(response) => {
 				if (request.isAborted || responseCompleted) {
 					// the stream may hold a subscription or file open, and nothing else will read or end it
@@ -459,11 +469,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					closeIfLive(res);
 				}
 			},
-			(error) => {
-				if (request.isAborted || responseCompleted) return;
-				responseCompleted = true;
-				respondWithError(res, method, release, error, draining);
-			}
+			onError
 		);
 	};
 
@@ -751,11 +757,7 @@ function streamResponse(
 		// a stream that began before a worker shutdown still closes its connection once it ends
 		if (sourceEnded) res.cork(() => res.end(undefined, closeConnection || isClosing()));
 		else {
-			try {
-				source.destroy?.();
-			} catch (error) {
-				warn(errorForLog(error));
-			}
+			destroySource();
 			// runs onAborted, so `finished` has to be set by now
 			res.close();
 		}
@@ -765,10 +767,17 @@ function streamResponse(
 		if (error) warn(errorForLog(error));
 		finish(false);
 	};
+	const destroySource = () => {
+		try {
+			source.destroy?.();
+		} catch (error) {
+			warn(errorForLog(error));
+		}
+	};
 	function onAbort() {
 		if (finished) return;
 		finished = true;
-		source.destroy?.();
+		destroySource();
 	}
 	// Attached before anything can return: destroy(error) emits on a later tick, and an 'error' with
 	// no listener is thrown. Not once(), because a source may emit more than one.
@@ -785,18 +794,28 @@ function streamResponse(
 		if (isSse) res.write(':\n\n'); // SSE comment: flushes headers immediately, ignored by clients
 	});
 	// uWS calls this once the socket takes queued output again; the source pauses below until it does
+	// a producer that throws from resume() or pause() fails the response rather than escaping
 	res.onWritable(() => {
-		if (!finished) source.resume();
+		if (finished) return true;
+		try {
+			source.resume();
+		} catch (error) {
+			fail(error);
+		}
 		return true;
 	});
 
 	source.on('data', (chunk: Buffer) => {
 		if (finished) return;
-		let ok = true;
-		res.cork(() => {
-			ok = res.write(chunk);
-		});
-		if (!ok) source.pause();
+		try {
+			let ok = true;
+			res.cork(() => {
+				ok = res.write(chunk);
+			});
+			if (!ok) source.pause();
+		} catch (error) {
+			fail(error);
+		}
 	});
 	source.once('end', () => finish(true));
 	source.once('close', () => fail());

@@ -668,9 +668,7 @@ function listenOnUwsServer(key: string, cfg: any) {
 	}
 	const { createUwsServer } = uwsServerRuntimeModule;
 	return createUwsServer(cfg).then(({ drain }) => {
-		// A minimal server-like entry, so closeServers() drains it: drain() stops accepting and calls back
-		// once no response is in flight. Without closeIdleConnections, the Node keep-alive drain loop
-		// (which would spin and then force-exit noisily against this shim) is skipped.
+		// no closeIdleConnections: closeServers() waits on drain() instead of its Node keep-alive loop
 		SERVERS[key] = {
 			close(callback) {
 				drain(() => callback?.());

@@ -1607,6 +1607,14 @@ function afterCompleteResponse(raw) {
 					});
 					return { status: 200, body: source };
 				}
+				if (request.pathname === '/throw-sync') throw new Error('handler failed');
+				if (request.pathname === '/pause-throws') {
+					stream = new PassThrough();
+					stream.on('pause', () => {
+						throw new Error('pause failed');
+					});
+					return { status: 200, body: stream };
+				}
 				if (request.pathname === '/throwing-response')
 					return Promise.resolve({
 						get status() {
@@ -1719,6 +1727,30 @@ function afterCompleteResponse(raw) {
 		source.emit('error', new Error('source failed'));
 		await waitFor(() => client.closed, 5000);
 		assert.ok(!/\r\n0\r\n\r\n$/.test(client.text), 'not ended as a complete response');
+	});
+
+	it('answers a handler that throws synchronously with a 500 and serves the next request', async function () {
+		const client = await connection();
+		client.socket.write('GET /throw-sync HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => /\r\n\r\n/.test(client.text), 5000);
+		assert.match(client.text, /^HTTP\/1\.1 500 /);
+		client.text = '';
+		client.socket.write('GET /quick HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => client.text.endsWith('quick'), 5000);
+	});
+
+	it('fails a streamed response whose source throws from pause()', async function () {
+		const client = await connection();
+		client.socket.pause();
+		client.socket.write('GET /pause-throws HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => stream, 5000);
+		const chunk = Buffer.alloc(1024 * 1024, 120);
+		// write until the response backs up, at which point the adapter pauses the source
+		for (let i = 0; i < 256 && !stream.destroyed; i++) {
+			stream.write(chunk);
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		await waitFor(() => stream.destroyed, 5000);
 	});
 
 	it('closes the connection when writing a handler response throws', async function () {
