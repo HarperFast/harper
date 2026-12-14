@@ -40,7 +40,7 @@ const DB = 'data';
 const TABLE = 'StallTest';
 const CONNECT_TIMEOUT_MS = 60_000;
 const POLL_MS = 500;
-// A single cluster_status probe's bound, matching the StallWorker request's.
+// The bound on a single HTTP probe of the subscriber, so one that never answers fails rather than hangs.
 const PROBE_FLOOR_MS = 3_000;
 // The injector self-resumes a stalled worker after this long (keep in sync with workerStallInjector.mjs). The
 // test does not resume it over HTTP: while a worker is blocked, a reusePort listener cannot reliably route a
@@ -96,7 +96,9 @@ async function waitForReplicated(subscriber, peer, id, timeoutMs, description) {
 // worker serves the request arms the stall on the target whether or not its own HTTP response survives the
 // block. The relocation below is the confirmation that it landed.
 async function stallWorker(subscriber, threadId) {
-	await fetch(`${subscriber.httpURL}/StallWorker/${threadId}`, { signal: AbortSignal.timeout(3_000) }).catch(() => {});
+	await fetch(`${subscriber.httpURL}/StallWorker/${threadId}`, { signal: AbortSignal.timeout(PROBE_FLOOR_MS) }).catch(
+		() => {}
+	);
 }
 
 suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 }, (ctx) => {
@@ -225,7 +227,6 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		// drains (DESIGN item 10).
 		const fenceDeadline = Date.now() + 5_000;
 		do {
-			// Bounded by the window, with a request-scale floor for a probe started just before it closes.
 			const signal = AbortSignal.timeout(Math.max(PROBE_FLOOR_MS, fenceDeadline - Date.now()));
 			const settled = await dataSocket(subscriber, signal).catch((error) => {
 				if (!signal.aborted) throw error;
