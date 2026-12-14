@@ -5914,7 +5914,6 @@ export function operationAnswerError(answer: { error: unknown; statusCode?: unkn
 }
 
 const PEER_UNIDENTIFIED = Symbol('replication peer unidentified');
-/** Bounds `identifyPeer`, whose certificate check can wait on CRL/OCSP. */
 const PEER_IDENTIFICATION_TIMEOUT_MS = Number(process.env.HARPER_TEST_PEER_IDENTIFICATION_TIMEOUT_MS) || 15_000;
 
 /**
@@ -9014,16 +9013,29 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					case OPERATION_REQUEST: {
 						const requestId = takeRequestId(data);
 						try {
+							// work started on a closing socket can stage state whose answer never arrives
+							if (!connectionOpen()) break;
 							if (identifyPeer && !authorization?.name) {
-								const principal = operationPrincipal();
-								if (principal instanceof Promise) {
-									// detached: a certificate check must not hold this socket's frames
-									principal
-										.then((resolved) => {
-											if (connectionOpen()) receiveOperationRequest(data, requestId, resolved);
-										})
-										.catch((error) => answerOperationError(data, requestId, error));
-								} else if (connectionOpen()) receiveOperationRequest(data, requestId, principal);
+								const identified = identifyPeerForOperation();
+								if (!(identified instanceof Promise)) {
+									receiveOperationRequest(data, requestId, principalOfPeer(identified));
+									break;
+								}
+								// Detached so a certificate check does not hold this socket's frames, which leaves the
+								// waiting bodies outside the receive queue's accounting: they get a budget of their own.
+								const bytes = body.byteLength;
+								if (bytesAwaitingIdentification + bytes > RECEIVE_QUEUE_HIGH_WATER_MARK)
+									throw new ClientError(
+										'Too many operations are waiting for the replication peer to be identified; retry',
+										503
+									);
+								bytesAwaitingIdentification += bytes;
+								identified
+									.then((node) => {
+										if (connectionOpen()) receiveOperationRequest(data, requestId, principalOfPeer(node));
+									})
+									.catch((error) => answerOperationError(data, requestId, error))
+									.finally(() => (bytesAwaitingIdentification -= bytes));
 								break;
 							}
 							receiveOperationRequest(data, requestId, authorization);
@@ -13275,23 +13287,25 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	// Operations only: subscriptions keep the authorization they were admitted under.
 	let peerIdentification: Promise<any> | undefined;
+	let bytesAwaitingIdentification = 0;
 	let identityMismatchLogged = false;
 	let loggedNodeName: string | undefined;
-	function operationPrincipal() {
-		if (peerIdentification) return peerIdentification.then(principalOfPeer);
+	/** The node `identifyPeer` finds, or a promise of it that never rejects. */
+	function identifyPeerForOperation() {
+		if (peerIdentification) return peerIdentification;
 		let identified: any;
 		try {
 			identified = identifyPeer();
 		} catch (error) {
-			identified = peerIdentificationFailed(error);
+			return peerIdentificationFailed(error);
 		}
-		if (!(identified instanceof Promise)) return principalOfPeer(identified);
+		if (!(identified instanceof Promise)) return identified;
 		const attempt = awaitWithTimeoutOutcome(identified.catch(peerIdentificationFailed), PEER_IDENTIFICATION_TIMEOUT_MS);
 		peerIdentification = attempt;
 		attempt.finally(() => {
 			if (peerIdentification === attempt) peerIdentification = undefined;
 		});
-		return attempt.then(principalOfPeer);
+		return attempt;
 	}
 	function peerIdentificationFailed(error: unknown) {
 		logger.warn?.(connectionId, 'Could not identify replication peer', remoteNodeName, error);
@@ -13303,7 +13317,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (node === PEER_UNIDENTIFIED || node === SETUP_TIMED_OUT)
 			throw new ClientError('The replication peer could not be identified; retry', 503);
 		if (!node?.name) return authorization;
-		if (remoteNodeName !== undefined) {
+		if (remoteNodeName !== undefined && remoteNodeName !== node.name) {
 			try {
 				configuredPeerIdentity(node, options, remoteNodeName, configuredPeerName);
 			} catch (error) {

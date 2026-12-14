@@ -382,6 +382,8 @@ function operationPrincipalOf(identity: ReplicationPeerIdentity) {
 		case 'unverified':
 		case 'revoked':
 			return false;
+		default:
+			return undefined;
 	}
 }
 
