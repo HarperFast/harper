@@ -106,15 +106,21 @@ function rebuild(): void {
 	const previous = activeProviders;
 	activeProviders = merged;
 	providersByIssuer = byIssuer;
-	for (const [name, before] of previous) {
-		if (!before.enabled || merged.get(name)?.revision === before.revision) continue;
-		// keys fetched under a definition no longer in effect, possibly one disabled over a compromised key, are not
-		// kept for the next: re-enabling fetches the key set the provider publishes then
+	// keys fetched under a definition no longer in effect, possibly one disabled over a compromised key, are not kept
+	// for the next; nor are keys another provider of the same key set cached meanwhile, once this one is enabled or
+	// added again: it starts from the key set the provider publishes then
+	const forget = (name: string, provider: IdentityProvider) => {
 		try {
-			forgetSigningKeys({ issuer: before.issuer, jwksUri: before.jwksUri });
+			forgetSigningKeys({ issuer: provider.issuer, jwksUri: provider.jwksUri });
 		} catch (error) {
 			logger.warn?.(`Could not drop the cached keys of identity provider '${name}'`, error);
 		}
+	};
+	for (const [name, before] of previous) {
+		if (before.enabled && merged.get(name)?.revision !== before.revision) forget(name, before);
+	}
+	for (const [name, after] of merged) {
+		if (after.enabled && previous.get(name)?.revision !== after.revision) forget(name, after);
 	}
 	for (const [name, before] of previous) {
 		const after = merged.get(name);

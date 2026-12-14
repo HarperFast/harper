@@ -196,6 +196,14 @@ describe('@rowAccess (#5166)', () => {
 					assert.strictEqual(bindRowAccess(compiled, 'read', principal('u1', { tenants })), false, rule);
 				assert.strictEqual(typeof bindRowAccess(compiled, 'read', principal('u1', { tenants: 't1' })), 'object', rule);
 			}
+			// the search accepts `in` only with a list, so a negated one against a single value binds a list of one
+			const notIn = compileRowAccess({ read: 'tenantId=not_in=$user.claims.tenants' }, ATTRIBUTES);
+			assert.deepStrictEqual(bindRowAccess(notIn, 'read', principal('u1', { tenants: 't1' })), {
+				attribute: 'tenantId',
+				comparator: 'in',
+				value: ['t1'],
+				negated: true,
+			});
 			const notBanned = compileRowAccess({ read: '$user.claims.roles=not_in=(banned)' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: ['member'] })), false);
 			assert.strictEqual(bindRowAccess(notBanned, 'read', principal('u1', { roles: [] })), false);
@@ -705,6 +713,17 @@ describe('@rowAccess (#5166)', () => {
 					(error) => error.statusCode === 403
 				);
 				await Notes.publish('bob', Buffer.alloc(1 << 20), { user: bob });
+			} finally {
+				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+			}
+		});
+
+		it('reads through a negated in rule against a single value', async () => {
+			Notes.setRowAccess({ read: 'ownerId=not_in=$user.id', write: 'ownerId==$user.id' });
+			try {
+				const rows = await collect(Notes.search({ conditions: [] }, { user: bob }));
+				assert.ok(rows.length > 0, "premise: rows other than bob's exist");
+				assert.ok(rows.every((row) => row.ownerId !== 'bob'));
 			} finally {
 				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
 			}

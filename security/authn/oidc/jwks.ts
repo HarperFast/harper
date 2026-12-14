@@ -62,6 +62,14 @@ const FAILED_REFRESH_BACKOFF_MS = 30_000;
  * issued precisely because the cached key is wrong means the re-read silently does nothing.
  */
 let cacheGeneration = 0;
+/** As `cacheGeneration`, for one source: set by forgetSigningKeys, so a fetch for another source still caches. */
+const forgottenAt = new Map<string, number>();
+let forgetCount = 0;
+
+/** Whether a fetch that sampled these values may still write the cache or the backoff of `source`. */
+function unchangedSince(source: string, generation: number, forgotten: number | undefined): boolean {
+	return generation === cacheGeneration && forgottenAt.get(source) === forgotten;
+}
 
 /**
  * Where an issuer's keys come from: discovery from the issuer, or an identity provider's own `jwksUri`. An
@@ -97,12 +105,13 @@ export function clearJwksCache(): void {
 	inFlightLoads.clear();
 	unknownKidRefetchAt.clear();
 	failedRefreshAt.clear();
+	forgottenAt.clear();
 }
 
 /** Drops one key source's cached key set, so its next use fetches the keys the issuer publishes then. */
 export function forgetSigningKeys(source: string | KeySource): void {
 	const key = sourceKey(source);
-	cacheGeneration++;
+	forgottenAt.set(key, ++forgetCount);
 	issuerKeyCache.delete(key);
 	inFlightLoads.delete(key);
 	unknownKidRefetchAt.delete(key);
@@ -212,6 +221,7 @@ function toSigningKey(jwk: any): KeyObject | undefined {
 async function fetchIssuerKeys(issuer: string): Promise<IssuerKeys> {
 	// Sampled before the first await, so any clear during the fetch is detectable at the end.
 	const generation = cacheGeneration;
+	const forgotten = forgottenAt.get(issuer);
 	const jwksUri = issuer.startsWith(EXPLICIT_SOURCE_PREFIX)
 		? issuer.slice(EXPLICIT_SOURCE_PREFIX.length)
 		: await discoverJwksUri(issuer);
@@ -228,7 +238,7 @@ async function fetchIssuerKeys(issuer: string): Promise<IssuerKeys> {
 	const entry: IssuerKeys = { keys, fetchedAt: Date.now() };
 	// Still returned to the caller that asked for it — it is freshly fetched and valid — but only
 	// cached if no clear happened while this was in flight.
-	if (generation === cacheGeneration) issuerKeyCache.set(issuer, entry);
+	if (unchangedSince(issuer, generation, forgotten)) issuerKeyCache.set(issuer, entry);
 	logger.debug?.(`Loaded ${keys.size} signing key(s) for ${issuer}`);
 	return entry;
 }
@@ -282,14 +292,15 @@ export function prefetchSigningKeys(source: string | KeySource, now: number = Da
 function refreshInBackground(normalizedIssuer: string, now: number): Promise<void> {
 	if (inFlightLoads.has(normalizedIssuer)) return inFlightLoads.get(normalizedIssuer)!.then(noop, noop);
 	if (now - (failedRefreshAt.get(normalizedIssuer) ?? 0) < FAILED_REFRESH_BACKOFF_MS) return Promise.resolve();
-	// a refresh that outlives clearJwksCache must not touch the backoff of the cache that replaced it
+	// a refresh that outlives a clear or forget must not touch the backoff of the cache that replaced it
 	const generation = cacheGeneration;
+	const forgotten = forgottenAt.get(normalizedIssuer);
 	return loadIssuerKeys(normalizedIssuer).then(
 		() => {
-			if (generation === cacheGeneration) failedRefreshAt.delete(normalizedIssuer);
+			if (unchangedSince(normalizedIssuer, generation, forgotten)) failedRefreshAt.delete(normalizedIssuer);
 		},
 		(error) => {
-			if (generation === cacheGeneration) failedRefreshAt.set(normalizedIssuer, now);
+			if (unchangedSince(normalizedIssuer, generation, forgotten)) failedRefreshAt.set(normalizedIssuer, now);
 			logger.warn?.(`Could not refresh signing keys for ${normalizedIssuer}: ${(error as Error).message}`);
 		}
 	);
@@ -339,17 +350,19 @@ export async function getSigningKey(
 	}
 
 	let refreshed: IssuerKeys;
+	const generation = cacheGeneration;
+	const forgotten = forgottenAt.get(normalizedIssuer);
 	try {
 		refreshed = await loadIssuerKeys(normalizedIssuer);
 	} catch (error) {
 		// Recorded whether or not a stale key rescues this request, so the backoff also covers the
 		// issuer whose keys we have never held.
-		failedRefreshAt.set(normalizedIssuer, now);
+		if (unchangedSince(normalizedIssuer, generation, forgotten)) failedRefreshAt.set(normalizedIssuer, now);
 		if (!staleKey) throw error;
 		logger.warn?.(`Using cached signing key for ${normalizedIssuer}; refresh failed: ${(error as Error).message}`);
 		return staleKey;
 	}
-	failedRefreshAt.delete(normalizedIssuer);
+	if (unchangedSince(normalizedIssuer, generation, forgotten)) failedRefreshAt.delete(normalizedIssuer);
 
 	const key = refreshed.keys.get(kid);
 	if (!key) throw new ClientError('Token signing key is not recognized', 401);

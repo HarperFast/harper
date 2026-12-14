@@ -342,6 +342,8 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 		if (comparator === 'in') {
 			const values = Array.isArray(value) ? [...new Set(value)] : [value];
 			if (values.length === 0) return node.negated;
+			// a negated `in` keeps the comparator, which the search only accepts with a list
+			value = values;
 			if (!node.negated) {
 				// equalities each use the attribute's index, where the planner reads every row for an `in`
 				const equalities = values.map((each) => ({ attribute: node.attribute, comparator: 'eq', value: each }));

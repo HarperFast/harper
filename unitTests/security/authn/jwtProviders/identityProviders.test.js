@@ -492,6 +492,23 @@ describe('identity providers (#5166)', function () {
 			}
 		});
 
+		it('fetches its keys again when it is enabled, not the ones a provider of the same key set cached meanwhile', async () => {
+			const sibling = { id: 'acme_ops', ...providerDefinition({ audience: 'ops-api' }) };
+			const rotatedOut = signing;
+			try {
+				applyProviderRows([{ id: 'acme', ...providerDefinition({ enabled: false }) }, sibling], { prefetch: false });
+				// the sibling refills the shared key set while the provider is disabled
+				assert.ok(isProviderPrincipal(await verify(sign({}, { audience: 'ops-api' }))));
+				// the issuer rotates that key out, then the provider is enabled again
+				signing = otherKey;
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }, sibling], { prefetch: false });
+				await rejection(sign({}, { key: rotatedOut }));
+				assert.ok(isProviderPrincipal(await verify(sign())));
+			} finally {
+				signing = rotatedOut;
+			}
+		});
+
 		describe('through the authentication middleware', () => {
 			const { authentication } = require('#src/security/auth');
 
@@ -634,6 +651,27 @@ describe('identity providers (#5166)', function () {
 					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
 				} finally {
 					await databases.system.hdb_session.delete(cookie.slice(cookie.indexOf('=') + 1));
+				}
+			});
+
+			it('ends a provider session with an update that sets user, one that spreads the session included', async () => {
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+				);
+				const cookie = sessionCookie(response);
+				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+				try {
+					assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user));
+					await authentication(request({ cookie }), async (authenticated) => {
+						await authenticated.session.update({ ...authenticated.session, user: null, theme: 'dark' });
+						return { status: 200, headers: new Headers() };
+					});
+					const stored = await databases.system.hdb_session.get(sessionId);
+					assert.strictEqual(stored.theme, 'dark');
+					assert.strictEqual(stored.identityPrincipal, undefined);
+					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
+				} finally {
+					await databases.system.hdb_session.delete(sessionId);
 				}
 			});
 

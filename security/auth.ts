@@ -727,7 +727,11 @@ function updateSession(this: SessionState, updatedSession) {
 	// the session) keeps the stored one, so a value from request data can never become a principal. Its row expires
 	// with the token. One this request loaded stands only while the row still holds it: a sign-out, account switch or
 	// login another request made since must not be undone by this request's earlier copy.
-	if (
+	// setting `user`, to null included, signs in or out, which ends a provider session even through a spread
+	if (Object.hasOwn(updatedSession, 'user')) {
+		this.storedIdentityPrincipal = undefined;
+		this.principalLoaded = false;
+	} else if (
 		this.principalLoaded &&
 		Object.hasOwn(updatedSession, 'identityPrincipal') &&
 		!sameStoredPrincipal(committedSessionRow(this.sessionId)?.identityPrincipal, this.storedIdentityPrincipal)
@@ -795,7 +799,8 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	this.principalLoaded = false;
 	delete request.session.identityPrincipal;
 	const stored = { user: user && (user.getId?.() ?? user.username) };
-	request.session.update(stored);
+	// a login whose session was not stored has not signed anyone in
+	await request.session.update(stored);
 	// a later update spreads request.session, so it must carry the user this login stored
 	request.session.user = stored.user;
 }
