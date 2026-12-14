@@ -1757,30 +1757,16 @@ type ReclaimableBlobStream = { connectedToBlob?: boolean };
  */
 export function createOrphanedBlobReclaimer(maxTombstones: number = ORPHANED_BLOB_TOMBSTONE_MAX) {
 	let recordFramesProcessed = 0;
-	let fileKeysExempt = false;
 	// insertion order is completion order, so the due entries are always at the front
 	const awaitingRecord = new Map<string, { stream: ReclaimableBlobStream; frames: number }>();
 	const reclaimed = new Map<string, number>();
 	return {
 		completedUnconnected(streamKey: string, stream: ReclaimableBlobStream): void {
-			if (fileKeysExempt && streamKey.startsWith('file:')) return;
 			awaitingRecord.delete(streamKey);
 			awaitingRecord.set(streamKey, { stream, frames: recordFramesProcessed });
 		},
 		forget(streamKey: string): void {
 			awaitingRecord.delete(streamKey);
-		},
-		/**
-		 * The receiver asked for a new subscription on this socket. The sender drops the superseded
-		 * subscription's unflushed frame but may still be finishing a blob that frame's record started, and
-		 * replays that record later without resending a live (`file:`) blob it still counts as in flight, so
-		 * frame order no longer bounds a `file:` stream: leave those to the `blobTimeout` sweep for the rest
-		 * of the connection. A copy transfer is re-sent under a new id, so its old stream stays an orphan.
-		 */
-		resubscribed(): void {
-			fileKeysExempt = true;
-			for (const streamKey of awaitingRecord.keys())
-				if (streamKey.startsWith('file:')) awaitingRecord.delete(streamKey);
 		},
 		recordFrameProcessed<S extends ReclaimableBlobStream>(
 			blobsInFlight: Map<string, S>,
@@ -1823,6 +1809,32 @@ export function createOrphanedBlobReclaimer(maxTombstones: number = ORPHANED_BLO
 		},
 		get reclaimedCount(): number {
 			return reclaimed.size;
+		},
+	};
+}
+
+/**
+ * Which blobs a connection is already sending, so a second record referencing the same blob does not
+ * send it twice. A claim belongs to the subscription that made it: a superseding subscription drops the
+ * old one's unflushed frame and replays its records, so the old claim must not stop the replay from
+ * resending (`sendBlobs` still waits for the old send of that file to finish before starting), and the
+ * old send's release must not drop the replay's claim.
+ */
+export function createBlobSendClaims() {
+	const claims = new Map<unknown, number>();
+	let generation = 0;
+	return {
+		/** Returns a release function, or undefined when this subscription already sends the blob. */
+		claim(key: unknown): (() => void) | undefined {
+			if (claims.get(key) === generation) return undefined;
+			const claimedIn = generation;
+			claims.set(key, claimedIn);
+			return () => {
+				if (claims.get(key) === claimedIn) claims.delete(key);
+			};
+		},
+		superseded(): void {
+			generation++;
 		},
 	};
 }
@@ -9456,6 +9468,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							}
 							break;
 						}
+						if (stream?.writableEnded && !stream.destroyed && !stream.connectedToBlob) {
+							// A completed transfer gets no more chunks, so this one is the same file sent again (a
+							// superseding subscription's replay): take it in place of the unclaimed copy.
+							blobsInFlight.delete(streamKey);
+							orphanedBlobs.forget(streamKey);
+							unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
+							stream.destroy();
+							stream = undefined;
+						}
 						if (!stream) {
 							stream = createBlobReceiveStream(blobTimeout);
 							stream.fileId = fileId;
@@ -10056,6 +10077,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// any subscription will supersede the previous subscription, so end that one
 							logger.debug?.(connectionId, 'stopping previous subscription', databaseName);
 							auditSubscription.emit('close');
+							blobsBeingSent.superseded();
 						}
 						activeNodeSubscriptions = nodeSubscriptions;
 						updateSendingSubscription = undefined;
@@ -13008,7 +13030,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Track the blobs being sent, so we can wait for them to finish before sending the next blob.
 	// The same blobs can't be sent concurrently of the packets will get mixed up. The receiving
 	// end should handle aggregated the results of the same blob for separate record requests.
-	const blobsBeingSent = new Set();
+	const blobsBeingSent = createBlobSendClaims();
 	// Copy frames use a per-record transfer id so a skipped record cannot suppress an applied record
 	// with the same file id. Keep those transfers serialized by file id: a mixed-version receiver only
 	// knows the file id and would otherwise merge concurrent streams into one corrupt blob.
@@ -13042,10 +13064,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const id = getFileId(blob);
 		const transferId = (blob as Blob & { replicationTransferId?: number }).replicationTransferId;
 		const blobSendKey = transferId ?? id;
-		if (blobsBeingSent.has(blobSendKey)) {
-			logger.debug?.('Blob already being sent', id);
-			return;
-		}
 		if (wsClosed) {
 			warnBlobSendDeclined(id, 'connection closed');
 			return;
@@ -13056,7 +13074,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			warnBlobSendDeclined(id, 'worker draining for shutdown');
 			return;
 		}
-		blobsBeingSent.add(blobSendKey);
+		const releaseBlobSendClaim = blobsBeingSent.claim(blobSendKey);
+		if (!releaseBlobSendClaim) {
+			logger.debug?.('Blob already being sent', id);
+			return;
+		}
 		// Retain the file for as long as this send needs it. The blob was resolved from the record
 		// being replicated, but the file is not opened until `blob.stream()` below — and between here
 		// and there this send can park on the outstanding-sends cap for an unbounded time. A write
@@ -13091,7 +13113,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// recovery the wsClosed early-returns below rely on.
 					storedBody.close();
 					releaseBlobHold?.();
-					blobsBeingSent.delete(blobSendKey);
+					releaseBlobSendClaim();
 					logger.debug?.(
 						`Blob ${id} codec announcement send failed; releasing and deferring to reconnect`,
 						announceError
@@ -13128,7 +13150,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			await new Promise((resolve) => blobSentCallbacks.push(resolve));
 			if (wsClosed) {
 				clearTimeout(parkWarnTimer);
-				blobsBeingSent.delete(blobSendKey);
+				releaseBlobSendClaim();
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -13139,7 +13161,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// pre-queue check above).
 				clearTimeout(parkWarnTimer);
 				warnBlobSendDeclined(id, 'worker draining for shutdown (while parked on the outstanding-sends cap)');
-				blobsBeingSent.delete(blobSendKey);
+				releaseBlobSendClaim();
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -13161,7 +13183,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				else blobFileSentCallbacks.set(id, [resolve]);
 			});
 			if (wsClosed) {
-				blobsBeingSent.delete(blobSendKey);
+				releaseBlobSendClaim();
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -13356,7 +13378,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			}
 		} finally {
 			if (drainToken) endBlobSend(drainToken);
-			blobsBeingSent.delete(blobSendKey);
+			releaseBlobSendClaim();
 			storedBody?.close();
 			releaseBlobHold?.();
 			if (fileSendClaimed) {
@@ -14416,7 +14438,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				const requestId = peerSupportsSubscriptionSetupAck ? ++nextSubscriptionSetupRequestId : undefined;
 				const originCursors = currentOriginCursorVector(true);
 				logger.debug?.(connectionId, 'per-origin resume cursors', originCursors);
-				if (subscriptionRequestSent) orphanedBlobs.resubscribed();
 				// a downgraded peer sends no update to carry a revocation, so the marks ride one of this node's own
 				flushRouteState();
 				ws.send(

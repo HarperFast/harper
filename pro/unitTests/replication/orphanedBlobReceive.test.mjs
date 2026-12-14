@@ -276,7 +276,22 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		assert.deepEqual(socket.closes, []);
 	});
 
-	it('keeps a live blob for its record across a resubscription on the same socket', async () => {
+	it('takes the same file sent again in place of a completed, unclaimed copy', async () => {
+		const announced = [];
+		const encodedRecord = donorRecord((blob) => announced.push(blob));
+		const fileId = getFileId(announced[0]);
+		sendBlob(fileId, undefined, PAYLOAD.toLowerCase());
+		const resent = PAYLOAD.toUpperCase();
+		sendBlob(fileId, undefined, resent);
+		send('resent-owner', (lastVersion += 10), { encodedRecord, extendedType: HAS_BLOBS });
+
+		const owner = await applied('resent-owner');
+		await until(() => !isBlobReceiveInFlight(fileId), 'the owner save to settle');
+		assert.equal(await owner.payload.text(), resent);
+		assert.deepEqual(socket.closes, []);
+	});
+
+	it('saves a live blob its record replays after a resubscription on the same socket', async () => {
 		const connection = new EventEmitter();
 		connection.nodeSubscriptions = [{ name: PEER, replicateByDefault: true }];
 		await connect(connection);
@@ -286,22 +301,21 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		const announced = [];
 		const encodedRecord = donorRecord((blob) => announced.push(blob));
 		const fileId = getFileId(announced[0]);
-		const received = PAYLOAD.toUpperCase();
-		sendBlob(fileId, undefined, received);
-		// The sender drops the superseded subscription's unflushed frame and replays the blob's record later,
-		// without resending a blob it is still finishing, so frames arriving in between prove nothing.
+		sendBlob(fileId, undefined, PAYLOAD.toLowerCase());
 		connection.emit('subscriptions-updated');
 		await until(() => subscriptionRequests() === 2 || socket.closes.length, 'the replacement subscription request');
+		// the superseding subscription replays records, then the owner with its blob sent again
 		const version = (lastVersion += 10);
 		send('replayed-1', version);
 		send('replayed-2', version + 1);
 		await barrier();
-		assert.equal(isBlobReceiveInFlight(fileId), true, 'the live blob is still held for its record');
-
+		const resent = PAYLOAD.toUpperCase();
+		sendBlob(fileId, undefined, resent);
 		send('replayed-owner', version + 2, { encodedRecord, extendedType: HAS_BLOBS });
+
 		const owner = await applied('replayed-owner');
 		await until(() => !isBlobReceiveInFlight(fileId), 'the owner save to settle');
-		assert.equal(await owner.payload.text(), received);
+		assert.equal(await owner.payload.text(), resent);
 		assert.deepEqual(socket.closes, []);
 	});
 });

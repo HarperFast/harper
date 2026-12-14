@@ -1,6 +1,10 @@
 /** createOrphanedBlobReclaimer (harper-pro#659); the ordering argument is replication/DESIGN.md item 40. */
 import { expect } from 'chai';
-import { createOrphanedBlobReclaimer, ORPHANED_BLOB_RECORD_FRAMES } from '#src/pro/replication/replicationConnection';
+import {
+	createBlobSendClaims,
+	createOrphanedBlobReclaimer,
+	ORPHANED_BLOB_RECORD_FRAMES,
+} from '#src/pro/replication/replicationConnection';
 
 const makeStream = () => ({ connectedToBlob: false });
 
@@ -169,23 +173,27 @@ describe('createOrphanedBlobReclaimer (harper-pro#659)', () => {
 		expect(reclaimer.awaitingRecordCount).to.equal(0);
 		expect(reclaimer.recordFrameProcessed(blobsInFlight, () => expect.fail('nothing to reclaim'))).to.equal(0);
 	});
+});
 
-	it('after a resubscription, leaves live file streams to the timeout sweep but still releases copy transfers', () => {
-		const reclaimer = createOrphanedBlobReclaimer();
-		const before = makeStream();
-		const copy = makeStream();
-		const after = makeStream();
-		const blobsInFlight = new Map([
-			['file:before', before],
-			['transfer:copy', copy],
-			['file:after', after],
-		]);
-		reclaimer.completedUnconnected('file:before', before);
-		reclaimer.completedUnconnected('transfer:copy', copy);
-		reclaimer.resubscribed();
-		reclaimer.completedUnconnected('file:after', after);
+describe('createBlobSendClaims (harper-pro#659)', () => {
+	it('sends a blob once per subscription', () => {
+		const claims = createBlobSendClaims();
+		const release = claims.claim('file-1');
+		expect(release).to.be.a('function');
+		expect(claims.claim('file-1'), 'a second record in the same subscription does not resend').to.equal(undefined);
+		release();
+		expect(claims.claim('file-1'), 'a finished send frees the claim').to.be.a('function');
+	});
 
-		expect(settleFrames(reclaimer, blobsInFlight, 3).map(([key]) => key)).to.deep.equal(['transfer:copy']);
-		expect([...blobsInFlight.keys()]).to.deep.equal(['file:before', 'file:after']);
+	it("lets a superseding subscription resend, and the old send's release keeps the new claim", () => {
+		const claims = createBlobSendClaims();
+		const releaseOld = claims.claim('file-1');
+		claims.superseded();
+		const releaseNew = claims.claim('file-1');
+		expect(releaseNew, 'the replay resends a blob the old subscription still sends').to.be.a('function');
+		releaseOld();
+		expect(claims.claim('file-1'), "the old send's release leaves the replay's claim").to.equal(undefined);
+		releaseNew();
+		expect(claims.claim('file-1')).to.be.a('function');
 	});
 });
