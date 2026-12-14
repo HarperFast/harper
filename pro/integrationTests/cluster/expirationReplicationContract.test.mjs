@@ -1,15 +1,7 @@
 /**
  * A record's expiry crosses base copy and live replication unchanged, on RocksDB and LMDB.
  *
- *   T1: control. The base copy itself (blob save faults healed, a blob missing at the source skipped and
- *       reported in cluster_status, blob bytes equal, no uncaught errors), so T2 to T6 fail only for expiry.
- *   T2: plain @table, add_node copy. A future expiresAt arrives unchanged, a near one expires, an
- *       already-expired row not yet evicted stays hidden from REST, SSE and WS, a row with none keeps none.
- *   T3: @table(expiration), add_node copy. A custom short TTL is not stretched to the table's, a custom
- *       long one is not cut to it (the row and its blob outlive eviction), an expired row stays hidden.
- *   T4: expiresAt -1 on @table(expiration), add_node copy: the row has no expiry on the joiner.
- *   T5: expiresAt -1 on @table(expiration), live replication, beside a default-TTL row that does expire.
- *   T6: the joiner keeps all of it through a Last-Event-ID resume and a full restart.
+ * T1 is the control: the copy itself works, so T2 to T6 can fail only for a record's expiry.
  */
 
 // requires-isolation
@@ -564,7 +556,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				expiryMode: 'default',
 			});
 
-			// Unlink long-missing-blob's backing blob file on Node A to force permanent source ENOENT
 			const targetHash = expectedBlobHash(207, 0);
 			const blobFilesA = walkBlobFiles(nodeA.dataRootDir, 'data');
 			let unlinked = false;
@@ -592,6 +583,11 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				'the subscribers on Node B to connect before the join'
 			);
 			for (const connection of preJoinSse ?? []) strictEqual(connection.statusCode, 200, 'SSE must connect 200');
+			deepStrictEqual(
+				[...sseLong.errors, ...ssePlain.errors],
+				[],
+				'the SSE subscriptions must be accepted before the join'
+			);
 			await delay(250);
 
 			const tokenResp = await sendOperation(nodeA, {
@@ -690,7 +686,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			strictEqual(sseLongConnection.statusCode, 200, 'SSE /LongTtlMedia/ must connect 200');
 			strictEqual(ssePlainConnection.statusCode, 200, 'SSE /PlainExpiryAsset/ must connect 200');
 
-			// Wait past ShortTtlMedia eviction window (expiration: 2s + eviction: 1s) & plain-short/long-custom-short (5s)
 			await waitForCondition(
 				async (signal) => {
 					const rA = await fetchWithRetry(`${nodeA.httpURL}/ShortTtlMedia/short-default`, { retries: 0, signal });
@@ -794,7 +789,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			);
 			const rExpB = await fetchWithRetry(`${nodeB.httpURL}/PlainExpiryAsset/plain-expired`, { retries: 0 });
 			strictEqual(rExpB.status, 404, `Expired plain-expired must return 404 on Node B, got ${rExpB.status}`);
-			// Fresh post-copy SSE & WS subscribers on BOTH engines run initial scan and must filter expired rows
 			const freshSsePlain = openSseSubscriber(nodeB, '/PlainExpiryAsset/');
 			const freshWsPlain = openWsSubscriber(nodeB, '/PlainExpiryAsset/');
 			try {
@@ -858,7 +852,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			);
 			const rLExpB = await fetchWithRetry(`${nodeB.httpURL}/LongTtlMedia/long-expired`, { retries: 0 });
 			strictEqual(rLExpB.status, 404, `long-expired must return 404 on Node B, got ${rLExpB.status}`);
-			// Fresh post-copy SSE & WS subscribers on BOTH engines run initial scan and must filter expired rows
 			const freshSseLong = openSseSubscriber(nodeB, '/LongTtlMedia/');
 			const freshWsLong = openWsSubscriber(nodeB, '/LongTtlMedia/');
 			try {
