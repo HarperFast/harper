@@ -2012,7 +2012,11 @@ type OnWebSocketOptions = {
 };
 const websocketListeners = [],
 	websocketChains = {};
+// A uWS-served port's WebSockets, which no ws server tracks
+const uwsWebSockets = new Set<any>();
+let uwsWebSocketsClosing = false;
 export function hasOpenWebSockets(): boolean {
+	if (uwsWebSockets.size > 0) return true;
 	for (const port in websocketServers) {
 		if (websocketServers[port].clients.size > 0) return true;
 	}
@@ -2023,6 +2027,11 @@ export function closeWebSockets() {
 	for (const port in websocketServers) {
 		closed.push(new Promise<void>((resolve) => websocketServers[port].close(() => resolve()))); // an upgrade still arriving gets a 503
 		for (const ws of websocketServers[port].clients) ws.close(1001, 'Server shutting down');
+	}
+	uwsWebSocketsClosing = true;
+	for (const ws of uwsWebSockets) {
+		closed.push(new Promise<void>((resolve) => ws.once('close', () => resolve())));
+		ws.close(1001, 'Server shutting down');
 	}
 	return Promise.all(closed);
 }
@@ -2058,6 +2067,10 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 			// Honor a configured WebSocket maxPayload on the uWS transport too (else it defaults to 100 MiB).
 			if (options.maxPayload != null) cfg.wsMaxPayload = options.maxPayload;
 			cfg.wsHandler = (ws: any, upgrade: any) => {
+				// as a ws server refuses an upgrade once it has closed
+				if (uwsWebSocketsClosing) return ws.close(1001, 'Server shutting down');
+				uwsWebSockets.add(ws);
+				ws.once('close', () => uwsWebSockets.delete(ws));
 				try {
 					// UwsRequest.signal falls back to a controller nothing can fire. Wire a real one, the
 					// same way uwsServer.ts's HTTP path wires res.onAborted.

@@ -241,7 +241,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 	const app: UwsApp = uWS.App();
 	let listenSocket: unknown;
 	// Worker shutdown: responses in flight finish and close their connections, as closeServers lets a
-	// Node server's do. Connections left idle close with the worker, as its WebSockets do.
+	// Node server's do. Connections left idle close with the worker.
 	// an intrusive list, not a Set: a Set of response objects doubled RSS under load
 	type InFlight = { res: UwsResponse | undefined; prev: InFlight | null; next: InFlight | null };
 	const inFlight: InFlight = { res: undefined, prev: null, next: null };
