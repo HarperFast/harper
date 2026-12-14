@@ -1,0 +1,56 @@
+import { verifyCertificate } from '../../security/certificateVerification/index.ts';
+import { getHostnamesFromCertificate } from '../../security/keys.js';
+import { isValidNodeRecord, readNodeForAuth } from './knownNodes.ts';
+
+/** What a replication upgrade's transport proved about its peer, captured so a later lookup needs no request. */
+export interface ReplicationPeerEvidence {
+	authorized: boolean;
+	peerCertificate?: any;
+	ip?: string;
+}
+
+export type ReplicationPeerIdentity =
+	| { outcome: 'certificate' | 'address'; node: any }
+	| { outcome: 'unverified'; node: any; status: string }
+	| { outcome: 'revoked'; node: any }
+	| { outcome: 'unknown-certificate'; hostnames: string[] }
+	| { outcome: 'unknown-address' | 'none' };
+
+/**
+ * The `hdb_nodes` node a replication peer's connection identifies: a TLS-verified certificate's names, else
+ * its source address. A certificate that names no node, fails verification or is revoked never falls back
+ * to the address.
+ */
+export async function identifyReplicationPeer(
+	evidence: ReplicationPeerEvidence,
+	mtls: unknown,
+	routeByHostname: Map<string, any>,
+	reconstruct = true
+): Promise<ReplicationPeerIdentity> {
+	const { peerCertificate } = evidence;
+	if (evidence.authorized && peerCertificate?.subjectaltname) {
+		const hostnames: string[] = getHostnamesFromCertificate(peerCertificate);
+		const read = (hostname: string) => readNodeForAuth(hostname, routeByHostname.get(hostname), reconstruct);
+		let matchedHostname: string;
+		let matched: any;
+		for (const hostname of hostnames) {
+			if (!hostname) continue;
+			matched = read(hostname);
+			if (isValidNodeRecord(matched)) {
+				matchedHostname = hostname;
+				break;
+			}
+		}
+		if (!matchedHostname) return { outcome: 'unknown-certificate', hostnames };
+		const verification = await verifyCertificate(peerCertificate, mtls);
+		if (!verification.valid) return { outcome: 'unverified', node: matched, status: verification.status };
+		// The revocation list that applies is the row as it stands once verification has settled.
+		const node = read(matchedHostname);
+		if (!isValidNodeRecord(node)) return { outcome: 'unknown-certificate', hostnames };
+		if (node.revoked_certificates?.includes(peerCertificate.serialNumber)) return { outcome: 'revoked', node };
+		return { outcome: 'certificate', node };
+	}
+	if (!evidence.ip) return { outcome: 'none' };
+	const node = readNodeForAuth(evidence.ip, routeByHostname.get(evidence.ip), reconstruct);
+	return isValidNodeRecord(node) ? { outcome: 'address', node } : { outcome: 'unknown-address' };
+}
