@@ -167,13 +167,13 @@ export const lifecycle = {
 		componentStatusRegistry.retire(componentName, keepUnder);
 	},
 
-	/** An isolated application's dedicated worker failed; another application's load leaves this report standing */
+	/** Claimed: another application's load leaves this report standing */
 	dedicatedWorkerFailed(componentName: string, error: Error | string, message?: string): void {
 		componentStatusRegistry.markFailed(componentName, error, message);
 		claimForDedicatedWorker(componentName);
 	},
 
-	/** An isolated application's dedicated worker is running; another application's load leaves this report standing */
+	/** Claimed like `dedicatedWorkerFailed` */
 	dedicatedWorkerRunning(componentName: string, message?: string): void {
 		componentStatusRegistry.markLoaded(componentName, message);
 		claimForDedicatedWorker(componentName);

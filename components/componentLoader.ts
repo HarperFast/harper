@@ -143,9 +143,9 @@ function recordLoaderReport(application: string | undefined, componentStatusName
 function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
 	if (!current) return true;
-	// another application's load leaves a dedicated worker's report; the application itself, no longer isolated, may not
-	if (application !== componentStatusName && componentLifecycle.isClaimedByDedicatedWorker(componentStatusName))
-		return false;
+	// A dedicated worker's report belongs to its application: only that application's own load, once it is no longer
+	// isolated, may replace it.
+	if (componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return application === componentStatusName;
 	if (application === undefined) return true;
 	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return true;
 	if (current.source !== undefined) return false;
@@ -656,11 +656,7 @@ export async function loadComponentDirectories(
 						);
 					}
 				})
-				.finally(() => {
-					settleCovered(appName);
-					// settled after the scan's own pass for released applications has run
-					return loadReleased();
-				})
+				.finally(() => settleCovered(appName))
 		);
 		trackDeferredBootLoad(appName, deferredLoad);
 	};

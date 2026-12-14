@@ -579,20 +579,14 @@ describe('application status across directory scans', function () {
 		assert.match(source, /componentLifecycle\.dedicatedWorkerRunning\(/);
 	});
 
-	it('reloads an application a deferred retry stops covering, once that retry settles', async () => {
-		const shop = await application('status-deferred-cover', 'eu:\n  package: eu\n');
-		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
-		await application('status-deferred-cover.eu', 'statusLoadsProbe: {}\n');
+	it('lets an application no longer isolated replace its claimed report, whatever source it inherited', async () => {
+		statusForComponent('status-sourced').error('reported by the application');
+		lifecycle.dedicatedWorkerFailed('status-sourced', new Error('dedicated worker did not start'), 'failed to load');
+		await application('status-sourced', 'statusLoadsProbe: {}\n');
+
 		await scan();
-		assert.equal(statusOf('status-deferred-cover.eu'), STATUS.ERROR, 'precondition: the nested failure stands over it');
 
-		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n');
-		componentLoader.trackBootOutcomes(['status-deferred-cover']);
-		const waiting = new ComponentPreparationLockTimeoutError('preparation in progress');
-		await scan(new Map([['status-deferred-cover', waiting]]));
-		await waitFor(() => componentLoader.bootVerdictOf('status-deferred-cover').outcome !== 'pending', 5000);
-
-		await waitFor(() => statusOf('status-deferred-cover.eu') === STATUS.HEALTHY, 5000);
+		assert.equal(statusOf('status-sourced'), STATUS.HEALTHY);
 	});
 
 	it('retires a removed application and everything under it on the next scan', async () => {
