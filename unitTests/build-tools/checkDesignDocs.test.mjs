@@ -20,6 +20,7 @@ import {
 	MAP_LINES,
 	checkDesignDocs,
 	checkDesignDocsOnto,
+	isolatedEnv,
 	classifySpan,
 	codeSpans,
 	staleReport,
@@ -772,6 +773,18 @@ describe('build-tools/check-design-docs.mjs', function () {
 			rmSync(ran, { force: true });
 			assert.strictEqual(hooksRan, false, 'no hook ran');
 			assert.strictEqual(git('config', '--get', 'core.sparseCheckout'), 'true', "the caller's setting is left alone");
+		});
+
+		it('keeps the ownership trust of the user-level git config and nothing else from it', async function () {
+			const config = join(dir, '.git-test-trust');
+			git('config', '--file', config, '--add', 'safe.directory', '/srv/shared-checkout');
+			git('config', '--file', config, 'merge.probe.driver', 'true');
+			const settings = await withEnv({ GIT_CONFIG_GLOBAL: config }, () => {
+				const env = isolatedEnv(join(dir, 'no-hooks'));
+				return execFileSync('git', ['config', '--list'], { cwd: dir, env, encoding: 'utf8' });
+			});
+			assert.match(settings, /^safe\.directory=\/srv\/shared-checkout$/m);
+			assert.doesNotMatch(settings, /merge\.probe/);
 		});
 
 		it('reads the merged tree, not the repository an inherited GIT_DIR names', async function () {

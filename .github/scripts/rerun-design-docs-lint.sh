@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Re-runs the latest finished Lint Source Code run of each open pull request into $BRANCH that changes a design-doc
-# file, so its budget check measures the pull request against the tip $BRANCH has now (see lint-code.yaml). A run still
-# going is skipped: its design-doc check is the last step and reads the tip when it starts. Refreshes budget and
-# ceiling changes; a reference a map change leaves stale in a code-only pull request is caught by Lint on $BRANCH.
-# Needs GH_TOKEN, GH_REPO and BRANCH, the branch that moved. Exits 1 if any pull request could not be handled.
+# Re-runs the latest finished Lint run of each open pull request into $BRANCH that changes a design-doc file, so its
+# budget check measures it against the tip $BRANCH has now. A run still going is skipped: the check is its last step.
+# A stale map reference in a code-only pull request is left to Lint on $BRANCH. Needs GH_TOKEN, GH_REPO and BRANCH;
+# exits 1 if any pull request could not be handled.
 set -euo pipefail
 
 pattern='(^|/)(DESIGN|MAP)\.md$|^build-tools/design-docs-ceilings\.json$'
