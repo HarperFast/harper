@@ -549,6 +549,14 @@ describe('identity providers (#5166)', function () {
 				return response.headers.get('Set-Cookie')?.split(';')[0];
 			}
 
+			// a provider session's principal is a row of its own, keyed by the session id
+			const principalRow = async (sessionId) =>
+				(await databases.system.hdb_session.get('idp:' + sessionId)) ?? undefined;
+			async function dropSession(sessionId) {
+				await databases.system.hdb_session.delete('idp:' + sessionId);
+				await databases.system.hdb_session.delete(sessionId);
+			}
+
 			it('exchanges a provider token for a session that holds its principal', async () => {
 				const token = sign({}, { expiresIn: 300 });
 				const { response } = await authenticate(
@@ -557,18 +565,33 @@ describe('identity providers (#5166)', function () {
 				const cookie = sessionCookie(response);
 				assert.ok(cookie, 'the exchange sets a session cookie');
 				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+				assert.ok(sessionId.startsWith('idp_'), sessionId);
+				assert.strictEqual((await principalRow(sessionId)).identityPrincipal.provider, 'acme');
 				const stored = await databases.system.hdb_session.get(sessionId);
-				assert.strictEqual(stored.identityPrincipal.provider, 'acme');
+				assert.strictEqual(stored.identityPrincipal, undefined, 'the session row the application updates holds none');
 				assert.strictEqual(stored.user, undefined, 'never resolved by name');
 				const { user } = await authenticate(request({ cookie }));
 				assert.ok(isProviderPrincipal(user));
 				assert.strictEqual(user.username, 'acme:user-1');
 				assert.deepStrictEqual({ ...user.claims }, { tenant: 'org-9', email: 'a@example.com' });
-				await databases.system.hdb_session.delete(sessionId);
+				// a cookie cannot name the principal row itself
+				const named = await authentication(
+					request({ cookie: `example_com-hdb-session=idp:${sessionId}` }),
+					async (req) => {
+						assert.strictEqual(req.user, undefined);
+						assert.deepStrictEqual(
+							Object.keys(req.session).filter((key) => typeof req.session[key] !== 'function'),
+							[]
+						);
+						return { status: 200, headers: new Headers() };
+					}
+				);
+				assert.strictEqual(named.status, 200);
+				await dropSession(sessionId);
 			});
 
 			it('treats a session past its token expiry as anonymous', async () => {
-				const sessionId = 'idp-expired-session';
+				const sessionId = 'idp_expired-session';
 				const stored = (authExpiresAt) => ({
 					_identityProvider: true,
 					username: 'acme:user-1',
@@ -581,11 +604,11 @@ describe('identity providers (#5166)', function () {
 				});
 				const cookie = `example_com-hdb-session=${sessionId}`;
 				const now = Math.floor(Date.now() / 1000);
-				await databases.system.hdb_session.put({ id: sessionId, identityPrincipal: stored(now + 600) });
+				await databases.system.hdb_session.put({ id: 'idp:' + sessionId, identityPrincipal: stored(now + 600) });
 				assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user), 'the session is read');
-				await databases.system.hdb_session.put({ id: sessionId, identityPrincipal: stored(now - 1) });
+				await databases.system.hdb_session.put({ id: 'idp:' + sessionId, identityPrincipal: stored(now - 1) });
 				assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
-				await databases.system.hdb_session.delete(sessionId);
+				await dropSession(sessionId);
 			});
 
 			it('never lets a session update write a principal', async () => {
@@ -605,10 +628,11 @@ describe('identity providers (#5166)', function () {
 				});
 				const cookie = sessionCookie(first);
 				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
-				assert.strictEqual((await databases.system.hdb_session.get(sessionId)).identityPrincipal, undefined);
+				assert.ok(!sessionId.startsWith('idp_'), sessionId);
+				assert.strictEqual(await principalRow(sessionId), undefined);
 				const { user } = await authenticate(request({ cookie }));
 				assert.strictEqual(user, undefined);
-				await databases.system.hdb_session.delete(sessionId);
+				await dropSession(sessionId);
 			});
 
 			it('stops reusing a cached principal once its provider changes or is disabled', async () => {
@@ -632,7 +656,7 @@ describe('identity providers (#5166)', function () {
 				assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user));
 				applyProviderRows([{ id: 'acme', ...providerDefinition({ clockTolerance: 30 }) }], { prefetch: false });
 				assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
-				await databases.system.hdb_session.delete(cookie.slice(cookie.indexOf('=') + 1));
+				await dropSession(cookie.slice(cookie.indexOf('=') + 1));
 			});
 
 			it('does not revive a provider session when its provider is disabled and enabled again', async () => {
@@ -650,7 +674,7 @@ describe('identity providers (#5166)', function () {
 					applyProviderRows([{ id: 'acme', ...providerDefinition(), trustEpoch: 'epoch-3' }], { prefetch: false });
 					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
 				} finally {
-					await databases.system.hdb_session.delete(cookie.slice(cookie.indexOf('=') + 1));
+					await dropSession(cookie.slice(cookie.indexOf('=') + 1));
 				}
 			});
 
@@ -668,10 +692,10 @@ describe('identity providers (#5166)', function () {
 					});
 					const stored = await databases.system.hdb_session.get(sessionId);
 					assert.strictEqual(stored.theme, 'dark');
-					assert.strictEqual(stored.identityPrincipal, undefined);
+					assert.strictEqual(await principalRow(sessionId), undefined);
 					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
 				} finally {
-					await databases.system.hdb_session.delete(sessionId);
+					await dropSession(sessionId);
 				}
 			});
 
@@ -689,10 +713,10 @@ describe('identity providers (#5166)', function () {
 				assert.ok(cookie, 'the exchange sets a new session cookie');
 				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
 				assert.notStrictEqual(sessionId, planted);
-				assert.strictEqual((await databases.system.hdb_session.get(planted))?.identityPrincipal, undefined);
-				assert.strictEqual((await databases.system.hdb_session.get(sessionId)).identityPrincipal.provider, 'acme');
-				await databases.system.hdb_session.delete(planted);
-				await databases.system.hdb_session.delete(sessionId);
+				assert.strictEqual(await principalRow(planted), undefined);
+				assert.strictEqual((await principalRow(sessionId)).identityPrincipal.provider, 'acme');
+				await dropSession(planted);
+				await dropSession(sessionId);
 			});
 
 			it('keeps the principal through a later session update in the same request', async () => {
@@ -707,8 +731,8 @@ describe('identity providers (#5166)', function () {
 				);
 				const stored = await databases.system.hdb_session.get(sessionId);
 				assert.strictEqual(stored.theme, 'dark');
-				assert.strictEqual(stored.identityPrincipal.provider, 'acme');
-				await databases.system.hdb_session.delete(sessionId);
+				assert.strictEqual((await principalRow(sessionId)).identityPrincipal.provider, 'acme');
+				await dropSession(sessionId);
 			});
 
 			it('carries no earlier login into the session a token starts', async () => {
@@ -722,26 +746,30 @@ describe('identity providers (#5166)', function () {
 					return { status: 200, headers: new Headers() };
 				});
 				const stored = await databases.system.hdb_session.get(sessionId);
-				assert.strictEqual(stored.identityPrincipal.provider, 'acme');
+				assert.strictEqual((await principalRow(sessionId)).identityPrincipal.provider, 'acme');
 				assert.strictEqual(stored.user, undefined);
 				assert.strictEqual(stored.csrfToken, undefined);
-				await databases.system.hdb_session.delete(sessionId);
+				await dropSession(sessionId);
 			});
 
-			it('ends the provider session a password login replaces', async () => {
-				let sessionId;
+			it('ends the provider session a password login replaces, continuing under a fresh id', async () => {
+				let providerSessionId, sessionId;
 				await authentication(
 					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' }),
 					async (authenticated) => {
+						providerSessionId = authenticated.session.id;
+						assert.ok(await principalRow(providerSessionId), 'the exchange stored the principal');
 						await authenticated.login('admin', 'password');
 						await authenticated.session.update({ ...authenticated.session });
 						sessionId = authenticated.session.id;
 						return { status: 200, headers: new Headers() };
 					}
 				);
-				const stored = await databases.system.hdb_session.get(sessionId);
-				assert.strictEqual(stored.identityPrincipal, undefined);
-				await databases.system.hdb_session.delete(sessionId);
+				assert.ok(providerSessionId.startsWith('idp_') && !sessionId.startsWith('idp_'), sessionId);
+				assert.strictEqual(await principalRow(providerSessionId), undefined);
+				assert.strictEqual((await databases.system.hdb_session.get(providerSessionId)) ?? undefined, undefined);
+				assert.strictEqual((await databases.system.hdb_session.get(sessionId)).user, 'admin');
+				await dropSession(sessionId);
 			});
 
 			it('lets no earlier copy of a provider session undo a sign-out, account switch or login made since', async () => {
@@ -761,19 +789,15 @@ describe('identity providers (#5166)', function () {
 							await replace(other);
 							return { status: 200, headers: new Headers() };
 						});
-						// a login's session write is not awaited; the check reads committed rows, so wait for it to land
-						await waitFor(
-							async () => (await databases.system.hdb_session.get(sessionId))?.identityPrincipal === undefined,
-							{ message: 'the replacement never committed' }
-						);
+						assert.strictEqual(await principalRow(sessionId), undefined, 'the replacement ended it');
+						// the stale request still holds its copy of the session, and replaces the row with it
 						await stale.session.update({ ...stale.session, theme: 'dark' });
 						return { status: 200, headers: new Headers() };
 					});
-					const stored = await databases.system.hdb_session.get(sessionId);
-					assert.strictEqual(stored.identityPrincipal, undefined, String(replace));
+					assert.strictEqual(await principalRow(sessionId), undefined, String(replace));
 					const { user } = await authenticate(request({ cookie }));
 					assert.ok(!isProviderPrincipal(user), String(replace));
-					await databases.system.hdb_session.delete(sessionId);
+					await dropSession(sessionId);
 				}
 			});
 
@@ -790,10 +814,10 @@ describe('identity providers (#5166)', function () {
 				});
 				const stored = await databases.system.hdb_session.get(sessionId);
 				assert.strictEqual(stored.theme, 'light');
-				assert.strictEqual(stored.identityPrincipal.provider, 'acme');
+				assert.strictEqual((await principalRow(sessionId)).identityPrincipal.provider, 'acme');
 				const { user } = await authenticate(request({ cookie }));
 				assert.ok(isProviderPrincipal(user));
-				await databases.system.hdb_session.delete(sessionId);
+				await dropSession(sessionId);
 			});
 
 			it('sends no session cookie when the session cannot be stored', async () => {

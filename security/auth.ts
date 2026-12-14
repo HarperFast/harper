@@ -86,6 +86,13 @@ let LOG_AUTH_FAILED: boolean = false;
 function getSessionTable() {
 	return _sessionTable;
 }
+// A provider session keeps its principal in a row of its own, keyed by the session id: application session updates,
+// which replace their row (often by spreading `request.session`), can then never write or restore it. Only
+// startProviderSession writes it; a sign-out or a login of another kind deletes it.
+const PROVIDER_SESSION_PREFIX = 'idp_';
+const PRINCIPAL_ROW_PREFIX = 'idp:';
+const isProviderSessionId = (sessionId: unknown): sessionId is string =>
+	typeof sessionId === 'string' && sessionId.startsWith(PROVIDER_SESSION_PREFIX);
 function envFlag(value: string | undefined): boolean | undefined {
 	if (value === undefined) return undefined;
 	const normalized = value.trim().toLowerCase();
@@ -215,6 +222,7 @@ export async function authentication(request, nextHandler) {
 		}
 		let sessionId;
 		let session;
+		let principalRow;
 		if (ENABLE_SESSIONS) {
 			// we prefix the cookie name with the origin so that we can partition/separate session/authentications
 			// host, to protect against CSRF
@@ -225,7 +233,15 @@ export async function authentication(request, nextHandler) {
 					if (entry.startsWith(cookiePrefix)) {
 						const end = entry.indexOf(';');
 						sessionId = entry.slice(cookiePrefix.length, end === -1 ? entry.length : end);
+						// a principal row is not a session a cookie can name
+						if (sessionId.startsWith(PRINCIPAL_ROW_PREFIX)) {
+							sessionId = undefined;
+							break;
+						}
 						session = await getSessionTable().get(sessionId);
+						// a session of any other kind looks up no principal
+						if (isProviderSessionId(sessionId))
+							principalRow = await getSessionTable().get(PRINCIPAL_ROW_PREFIX + sessionId);
 						break;
 					}
 				}
@@ -484,11 +500,11 @@ export async function authentication(request, nextHandler) {
 			}
 
 			request.user = newUser;
-		} else if (session?.identityPrincipal && !request.isOperationsServer) {
-			// a session an identity-provider token started holds its principal, since there is no record to
+		} else if (principalRow?.identityPrincipal && !request.isOperationsServer) {
+			// a session an identity-provider token started has its principal stored, since there is no record to
 			// resolve by name; rebuilt with the provider and role as they are now, and anonymous once the token's exp
 			// passes, whatever the row's own expiry
-			const principal = principalFromStored(session.identityPrincipal);
+			const principal = principalFromStored(principalRow.identityPrincipal);
 			if (principal && principal.authExpiresAt * 1000 > Date.now()) request.user = principal;
 		} else if (session?.user) {
 			try {
@@ -516,8 +532,7 @@ export async function authentication(request, nextHandler) {
 				origin,
 				responseHeaders,
 				response: undefined,
-				storedIdentityPrincipal: session?.identityPrincipal,
-				principalLoaded: session?.identityPrincipal !== undefined,
+				providerExpiresAt: principalRow?.identityPrincipal?.authExpiresAt * 1000 || undefined,
 			};
 			// bound rather than closures assigned to a property: security/DESIGN.md
 			request.session.update = updateSession.bind(sessionState);
@@ -641,33 +656,10 @@ interface SessionState {
 	// the authentication middleware's pending response headers until it has applied them
 	responseHeaders: any[] | null;
 	response: any;
-	/** The identity-provider principal the loaded session holds, the only value an update may keep. */
-	storedIdentityPrincipal?: unknown;
-	/** Whether that principal came with the row this request loaded, rather than one this request wrote. */
-	principalLoaded?: boolean;
-}
-
-const COMMITTED_SESSION_READ = { uncachedRead: true };
-/** The session row as last committed, not as this request's read snapshot or a cache holds it. */
-function committedSessionRow(sessionId: string) {
-	const store = getSessionTable().primaryStore;
-	store.resetReadTxn?.();
-	return store.getEntry(sessionId, COMMITTED_SESSION_READ)?.value;
-}
-
-/** The same provider principal, as stored in a session row. */
-function sameStoredPrincipal(stored: any, other: any): boolean {
-	return (
-		stored != null &&
-		other != null &&
-		stored.username === other.username &&
-		stored.provider === other.provider &&
-		stored.id === other.id &&
-		stored.roleId === other.roleId &&
-		stored.authExpiresAt === other.authExpiresAt &&
-		stored.providerRevision === other.providerRevision &&
-		JSON.stringify(stored.claims) === JSON.stringify(other.claims)
-	);
+	/** When a provider session's token expires (ms): its rows expire with it. */
+	providerExpiresAt?: number;
+	/** The id the next session cookie issues, in place of a random one. */
+	nextSessionId?: string;
 }
 
 function updateSession(this: SessionState, updatedSession) {
@@ -679,7 +671,8 @@ function updateSession(this: SessionState, updatedSession) {
 		headers.host?.startsWith('127.0.0.1:') ||
 		headers.host?.startsWith('::1');
 	if (!this.sessionId) {
-		this.sessionId = uuid();
+		this.sessionId = this.nextSessionId ?? uuid();
+		this.nextSessionId = undefined;
 		const domains = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_DOMAINS);
 		const expiresString = expires ? new Date(Date.now() + convertToMS(expires)).toUTCString() : DEFAULT_COOKIE_EXPIRES;
 		const domain =
@@ -723,27 +716,15 @@ function updateSession(this: SessionState, updatedSession) {
 	}
 	updatedSession.id = this.sessionId;
 	let expiresAt = expires ? Date.now() + convertToMS(expires) : undefined;
-	// A provider principal is only ever written by startProviderSession: an update that carries the field (by spreading
-	// the session) keeps the stored one, so a value from request data can never become a principal. Its row expires
-	// with the token. One this request loaded stands only while the row still holds it: a sign-out, account switch or
-	// login another request made since must not be undone by this request's earlier copy.
-	// setting `user`, to null included, signs in or out, which ends a provider session even through a spread
-	if (Object.hasOwn(updatedSession, 'user')) {
-		this.storedIdentityPrincipal = undefined;
-		this.principalLoaded = false;
-	} else if (
-		this.principalLoaded &&
-		Object.hasOwn(updatedSession, 'identityPrincipal') &&
-		!sameStoredPrincipal(committedSessionRow(this.sessionId)?.identityPrincipal, this.storedIdentityPrincipal)
-	) {
-		this.storedIdentityPrincipal = undefined;
-		this.principalLoaded = false;
-	}
-	if (Object.hasOwn(updatedSession, 'identityPrincipal')) {
-		updatedSession.identityPrincipal = this.storedIdentityPrincipal;
-		const tokenExpiresAt = (this.storedIdentityPrincipal as any)?.authExpiresAt * 1000;
-		if (Number.isFinite(tokenExpiresAt)) expiresAt = Math.min(expiresAt ?? tokenExpiresAt, tokenExpiresAt);
-		if (updatedSession.identityPrincipal === undefined) delete updatedSession.identityPrincipal;
+	let signedOut: Promise<unknown> | undefined;
+	if (isProviderSessionId(this.sessionId)) {
+		// setting `user`, to null included, signs in or out, which ends a provider session even through a spread
+		if (Object.hasOwn(updatedSession, 'user')) {
+			this.providerExpiresAt = undefined;
+			signedOut = getSessionTable().delete(PRINCIPAL_ROW_PREFIX + this.sessionId);
+		} else if (this.providerExpiresAt !== undefined) {
+			expiresAt = Math.min(expiresAt ?? this.providerExpiresAt, this.providerExpiresAt);
+		}
 	}
 	// trust in the transport must not become a cookie that works from anywhere else
 	if (
@@ -751,32 +732,43 @@ function updateSession(this: SessionState, updatedSession) {
 		(isLocalPrincipal(request.user) && updatedSession.user === request.user.username)
 	)
 		delete updatedSession.user;
+	// the principal goes first, so no crash between the two writes leaves it signed in
+	if (signedOut) return signedOut.then(() => getSessionTable().put(updatedSession, { expiresAt }));
 	return getSessionTable().put(updatedSession, { expiresAt });
 }
 
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
-	const previous = { principal: this.storedIdentityPrincipal, sessionId: this.sessionId };
+	const previous = { sessionId: this.sessionId, providerExpiresAt: this.providerExpiresAt };
 	const queuedHeaders = this.responseHeaders?.length;
-	// updateSession takes the principal from this state, never from the update data
-	this.storedIdentityPrincipal = storedProviderPrincipal(user);
-	const principalLoaded = this.principalLoaded;
-	this.principalLoaded = false;
+	const identityPrincipal = storedProviderPrincipal(user);
 	// a fresh id, so a session id planted before authentication never becomes an authenticated one
+	const sessionId = PROVIDER_SESSION_PREFIX + uuid();
+	const providerExpiresAt = identityPrincipal.authExpiresAt * 1000;
+	const sessions = getSessionTable();
+	// the principal first: a cookie is only handed out for a session whose principal is stored
+	const principalRow: any = { id: PRINCIPAL_ROW_PREFIX + sessionId, identityPrincipal };
+	await sessions.put(principalRow, { expiresAt: providerExpiresAt });
 	this.sessionId = undefined;
+	this.nextSessionId = sessionId;
+	this.providerExpiresAt = providerExpiresAt;
 	try {
-		await updateSession.call(this, { identityPrincipal: this.storedIdentityPrincipal });
+		await updateSession.call(this, {});
 	} catch (error) {
-		this.storedIdentityPrincipal = previous.principal;
-		this.principalLoaded = principalLoaded;
 		this.sessionId = previous.sessionId;
+		this.nextSessionId = undefined;
+		this.providerExpiresAt = previous.providerExpiresAt;
 		if (queuedHeaders !== undefined) this.responseHeaders.length = queuedHeaders;
+		// the row expires with the token in any case
+		sessions
+			.delete(PRINCIPAL_ROW_PREFIX + sessionId)
+			.catch((cleanup) => authEventLog.debug?.('Could not delete the principal of a session not stored', cleanup));
 		throw error;
 	}
-	// a later update in this request spreads request.session, so it must hold what was stored, and nothing from the
-	// session it replaced: neither the user it was logged in as nor a value set before authentication
+	// a later update in this request spreads request.session, so it must hold nothing from the session it replaced:
+	// neither the user it was logged in as nor a value set before authentication
 	const session = this.request.session;
 	for (const key of Object.keys(session)) if (typeof session[key] !== 'function') delete session[key];
-	Object.assign(session, { id: this.sessionId, identityPrincipal: this.storedIdentityPrincipal });
+	session.id = this.sessionId;
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
@@ -794,15 +786,21 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	const user: any = (request.user = token
 		? await validateLoginToken(token)
 		: await server.authenticateUser(username, password, request));
-	// a login of another kind ends the provider session this request held, here and in a later update's spread
-	this.storedIdentityPrincipal = undefined;
-	this.principalLoaded = false;
-	delete request.session.identityPrincipal;
+	// a login of another kind ends the provider session this request held: its principal goes first, and the login
+	// continues under a fresh id, so no copy of the provider session's id names a session again
+	if (isProviderSessionId(this.sessionId)) {
+		const sessions = getSessionTable();
+		await sessions.delete(PRINCIPAL_ROW_PREFIX + this.sessionId);
+		await sessions.delete(this.sessionId);
+		this.sessionId = undefined;
+		this.providerExpiresAt = undefined;
+	}
 	const stored = { user: user && (user.getId?.() ?? user.username) };
 	// a login whose session was not stored has not signed anyone in
 	await request.session.update(stored);
 	// a later update spreads request.session, so it must carry the user this login stored
 	request.session.user = stored.user;
+	request.session.id = this.sessionId;
 }
 
 let started = false;
