@@ -15,6 +15,8 @@ const SHAPES = {
 	emptyObject: {},
 	objectArray: [{}],
 	object: { a: 1 },
+	nullKeyedObject: { 0: null, 1: 'a' },
+	textKeyedObject: { 0: 'x' },
 	text: 'x',
 	otherText: 'y',
 	number: 5,
@@ -26,8 +28,10 @@ const NULLS = ['absent', 'null'];
 const NOT_NULL = Object.keys(SHAPES)
 	.filter((id) => !NULLS.includes(id))
 	.sort();
-// `Table.search` matches an array by its elements, so one with no non-null element is not `ne null`
-const SEARCH_NOT_NULL = NOT_NULL.filter((id) => id !== 'emptyArray' && id !== 'nullArray');
+const { nullKeyedObject: _nullKeyed, textKeyedObject: _textKeyed, ...SEARCH_SHAPES } = SHAPES;
+const SEARCH_NOT_NULL = Object.keys(SEARCH_SHAPES)
+	.filter((id) => !NULLS.includes(id) && id !== 'emptyArray' && id !== 'nullArray')
+	.sort();
 const TAGS = { null: null, absent: undefined, emptyArray: [], one: ['x'], two: ['x', 'y'], other: ['z'] };
 const TAGGED = ['emptyArray', 'one', 'other', 'two'];
 
@@ -301,6 +305,28 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 		}
 	});
 
+	describe('a Bytes column', () => {
+		for (const engine of ['new', 'auto']) {
+			it(`separates null from a value on sql.engine ${engine}`, async () => {
+				const Table = table({
+					table: 'SqlNonScalarBytes',
+					database: 'test',
+					schemaDefined: true,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true, type: 'String' },
+						{ name: 'grp', type: 'String', indexed: true },
+						{ name: 'val', type: 'Bytes', indexed: true },
+						{ name: 'note', type: 'String' },
+					],
+				});
+				await seed(Table, { null: null, absent: undefined, bytes: Buffer.from('ab'), empty: Buffer.alloc(0) });
+				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NULL`, engine), NULLS);
+				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, engine), ['bytes', 'empty']);
+				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, 'legacy'), ['bytes', 'empty']);
+			});
+		}
+	});
+
 	describe('Table.search ne null', () => {
 		const NE_NULL = { attribute: 'val', comparator: 'ne', value: null };
 		const DRIVER = { attribute: 'grp', value: 'g' };
@@ -308,7 +334,7 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 		for (const key of ['any', 'untyped']) {
 			it(`returns the same rows leading and filtered on the ${key} column`, async () => {
 				const Table = tables[key];
-				await seed(Table, SHAPES);
+				await seed(Table, SEARCH_SHAPES);
 				assert.deepStrictEqual(await searched(Table, [DRIVER, NE_NULL]), SEARCH_NOT_NULL);
 				assert.deepStrictEqual(await searched(Table, [NE_NULL]), SEARCH_NOT_NULL);
 				assert.deepStrictEqual(await searched(Table, [NE_NULL, DRIVER]), SEARCH_NOT_NULL);
@@ -345,9 +371,10 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				],
 			});
 			assert.strictEqual(Table.indices.val.indexNulls, false);
-			await seed(Table, SHAPES);
+			await seed(Table, SEARCH_SHAPES);
 			assert.deepStrictEqual(await searched(Table, [NE_NULL]), SEARCH_NOT_NULL);
 			assert.deepStrictEqual(await searched(Table, [DRIVER, NE_NULL]), SEARCH_NOT_NULL);
+			await seed(Table, SHAPES);
 			for (const engine of ['new', 'auto']) {
 				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NULL`, engine), NULLS);
 				assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, engine), NOT_NULL);
@@ -357,7 +384,8 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 
 		it('refuses to lead when full scans are refused', async () => {
 			const Table = tables.any;
-			await seed(Table, SHAPES);
+			for (const id of Object.keys(SHAPES)) await Table.delete(id);
+			await seed(Table, SEARCH_SHAPES);
 			await assert.rejects(
 				async () => {
 					for await (const _record of Table.search({ conditions: [NE_NULL], allowFullScan: false }));

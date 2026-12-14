@@ -40,8 +40,7 @@ interface AttributeInfo {
 	 * search.ts rejects null-valued searches on an index without indexNulls,
 	 * and the primary key never indexes nulls. */
 	indexNulls: boolean;
-	/** Whether a value can be an array or an object, which a search condition matches by its elements. The
-	 * primary key is never marked: search compares it as one value. */
+	/** Whether a value can be an array or an object; never the primary key, which search compares as one value. */
 	nonScalar: boolean;
 }
 

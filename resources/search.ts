@@ -1400,8 +1400,7 @@ export function searchByIndex(
 		(index &&
 			!isPrimaryKey &&
 			bypassesSecondaryIndex(Table, attribute_name, searchCondition, resolvedComparator, value));
-	// `ne null` read from the primary store needs no null entries in the index
-	const needsNullEntries = value === null && index && !index.indexNulls && !readsPrimaryStore;
+	const needsNullEntries = value === null && index && !index.indexNulls && !skipIndex;
 	if (!index || index.isIndexing || needFullScan || needsNullEntries || skipIndex) {
 		// no indexed searching available, need a full scan
 		if (allowFullScan === false && !index)
@@ -2536,16 +2535,21 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				// whole values reach this predicate (allowObjectMatching), so it applies the per-element array rule itself
 				const differs = (element) =>
 					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
-				let arrayDiffers = (elements) => elements.some(differs);
-				// SQL: no array is NULL, and an empty one equals no value
-				if (searchCondition.wholeNull)
-					arrayDiffers = value === null ? () => true : (elements) => elements.length === 0 || elements.some(differs);
-				baseFilter = attributeComparator(
-					attribute,
-					(recordValue) => (Array.isArray(recordValue) ? arrayDiffers(recordValue) : differs(recordValue)),
-					false,
-					true
-				);
+				let valueDiffers = (recordValue) =>
+					Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
+				if (searchCondition.wholeNull) {
+					// SQL: an array or object is a value, so it is not NULL, and an empty array or an object equals no
+					// scalar. `compareKeys` would read an object by its `0` property.
+					const differsWhole = (element) => isObjectValue(element) || differs(element);
+					valueDiffers =
+						value === null
+							? (recordValue) => recordValue != null
+							: (recordValue) =>
+									Array.isArray(recordValue)
+										? recordValue.length === 0 || recordValue.some(differsWhole)
+										: differsWhole(recordValue);
+				}
+				baseFilter = attributeComparator(attribute, valueDiffers, false, true);
 			}
 			break;
 		}
@@ -2833,10 +2837,19 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 // declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
 export const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
 
+function isObjectValue(value): boolean {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		!Array.isArray(value) &&
+		!(value instanceof Date) &&
+		!ArrayBuffer.isView(value)
+	);
+}
+
 /**
  * Whether the `ne null` range of a secondary index is the condition's answer, each record once. An object or an empty
  * array has no entry, and an array outside a declared list has one per element, which only a list's range collapses.
- * A `wholeNull` condition (SQL) also matches an empty list, which has no entry either.
  */
 function nullRangeAnswers(table, attributeName, condition): boolean {
 	if (condition.wholeNull) return false;

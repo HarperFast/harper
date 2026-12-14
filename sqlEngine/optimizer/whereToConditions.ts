@@ -26,7 +26,7 @@ export interface DirectCondition {
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
-	/** On `ne`: no array is NULL, and an empty one equals no value (`filterByType` in resources/search.ts). */
+	/** SQL's reading of `ne` on a value that is an array or object: `filterByType` in resources/search.ts. */
 	wholeNull?: boolean;
 }
 
@@ -82,8 +82,10 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const conjuncts = flattenAnd(predicate);
 	const conditions: ConditionNode[] = [];
 	const residuals: ExprNode[] = [];
+	const holdsContainers = attributes?.some((attribute) => attribute.nonScalar);
 	for (const e of conjuncts) {
 		const cond = leafToCondition(e, attributes);
+		if (cond && holdsContainers) markWholeNull(cond, attributes!);
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
 		// each condition and throws "…is not indexed" for an unindexed attribute.
@@ -336,13 +338,9 @@ function fuseRangeBounds(conditions: ConditionNode[], attributes?: IndexedAttrib
 }
 
 function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
-	if (withheldBigintBound(expr, attributes) !== undefined) return undefined;
-	const condition = convertLeaf(expr, attributes);
-	if (condition && attributes?.some((attribute) => attribute.nonScalar)) markWholeNull(condition, attributes);
-	return condition;
+	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
 }
 
-// Table.search's `ne` matches an array by its elements, so `[]` and `[null]` would be NULL and `[]` would equal `'x'`
 function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[]): void {
 	if ('conditions' in condition) {
 		for (const child of condition.conditions) markWholeNull(child, attributes);

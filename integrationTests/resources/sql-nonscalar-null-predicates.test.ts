@@ -22,7 +22,6 @@ const ANY_NULL = ['is-null', 'is-omitted'];
 const ANY_NOT_NULL = Object.keys(ANY_VALUES)
 	.filter((id) => !ANY_NULL.includes(id))
 	.sort();
-// REST matches an array by its elements, so one with no non-null element is not `ne=null`
 const ANY_REST_NOT_NULL = ANY_NOT_NULL.filter((id) => id !== 'empty-array' && id !== 'null-array');
 const ANY_NOT_HELLO = ANY_NOT_NULL.filter((id) => id !== 'scalar' && id !== 'hello-array');
 
