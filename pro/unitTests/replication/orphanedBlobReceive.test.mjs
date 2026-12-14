@@ -218,12 +218,13 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		);
 	}
 	async function applied(recordId) {
-		for (let turn = 0; turn < 300; turn++) {
+		const end = Date.now() + 5000;
+		for (;;) {
 			const record = await Rows.get(recordId);
 			if (record) return record;
+			assert.ok(Date.now() < end, `timed out waiting for ${recordId} to apply`);
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
-		return undefined;
 	}
 	barrierId = 0;
 
@@ -231,7 +232,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		const announced = [];
 		const encodedRecord = donorRecord((blob) => announced.push(blob));
 		const fileId = getFileId(announced[0]);
-		// same length as the donor's, different bytes: reading them back proves the received ones were saved
+		// the record's blob reference carries the donor's size
 		const received = PAYLOAD.toUpperCase();
 		sendBlob(fileId, undefined, received);
 		const version = (lastVersion += 10);
@@ -259,13 +260,12 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		send('before-late-1', version);
 		send('before-late-2', version + 1);
 		await barrier();
-		assert.ok(await applied('before-late-2'));
+		await applied('before-late-2');
 		assert.equal(isBlobReceiveInFlight(fileId), false, 'premise: two settled record frames released the transfer');
 
 		send('late', version + 2, { encodedRecord, extendedType: HAS_BLOBS });
 		await barrier();
 		const late = await applied('late');
-		assert.ok(late, 'the late record itself applies');
 		// Bounded far below blobTimeout: without the tombstone the save waits on a stream nothing feeds.
 		await until(() => !isBlobReceiveInFlight(fileId), 'the late save to fail');
 		await assert.rejects(late.payload.text(), /pending replication/);
