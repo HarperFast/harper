@@ -248,14 +248,16 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 	inFlight.prev = inFlight.next = inFlight;
 	let inFlightCount = 0;
 	let draining = false;
-	let onDrained: (() => void) | undefined;
+	let onDrained: (() => void)[] | undefined;
 	let drainBackstop: ReturnType<typeof setTimeout> | undefined;
+	const isDraining = () => draining;
 	const finishDrain = () => {
 		if (!onDrained || inFlightCount > 0) return;
-		const done = onDrained;
+		const callbacks = onDrained;
 		onDrained = undefined;
 		clearTimeout(drainBackstop);
-		done();
+		drainBackstop = undefined;
+		for (const done of callbacks) done();
 	};
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
@@ -276,7 +278,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			respondWithoutBody(res, '408 Request Timeout', true);
 			return;
 		}
-		// once the response is complete or aborted; the next turn, so a completion's write goes out first
+		// Linked only once onAborted is set, so the backstop's close settles every linked response;
+		// finishDrain waits a turn, so a completed response's write goes out before its callback.
 		const entry: InFlight = { res, prev: null, next: null };
 		const settle = () => {
 			const { prev, next } = entry;
@@ -312,7 +315,6 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			tearDownBody?.(new Error('request aborted'));
 			request._abort();
 		});
-		// only once an abort settles it, so the drain's backstop never closes a retired response
 		entry.prev = inFlight.prev;
 		entry.next = inFlight;
 		inFlight.prev!.next = entry;
@@ -448,7 +450,14 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					return;
 				}
 				responseCompleted = true;
-				writeResponse(res, response, request, method, release, draining);
+				try {
+					writeResponse(res, response, request, method, release, draining, isDraining);
+				} catch (error) {
+					// the response may be part-written, so closing the connection is all that is safe
+					logError(errorForLog(error));
+					release();
+					closeIfLive(res);
+				}
 			},
 			(error) => {
 				if (request.isAborted || responseCompleted) return;
@@ -501,16 +510,17 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 				draining = true;
 				if (listenSocket) uWS.us_listen_socket_close(listenSocket);
 			}
-			onDrained = done;
-			clearTimeout(drainBackstop);
-			drainBackstop = setTimeout(() => {
-				// each close runs its onAborted, which settles it
-				const stuck: UwsResponse[] = [];
-				for (let e = inFlight.next!; e !== inFlight; e = e.next!) stuck.push(e.res!);
-				for (const res of stuck) res.close();
-				finishDrain();
-			}, backstopMs);
-			drainBackstop.unref();
+			(onDrained ??= []).push(done);
+			if (!drainBackstop) {
+				drainBackstop = setTimeout(() => {
+					// copied first: each close runs its onAborted, which unlinks its entry
+					const stuck: UwsResponse[] = [];
+					for (let e = inFlight.next!; e !== inFlight; e = e.next!) stuck.push(e.res!);
+					for (const res of stuck) res.close();
+					finishDrain();
+				}, backstopMs);
+				drainBackstop.unref();
+			}
 			setImmediate(finishDrain);
 		},
 	};
@@ -631,7 +641,8 @@ function writeResponse(
 	request: UwsRequest,
 	method: string,
 	release: () => void,
-	closing: boolean
+	closing: boolean,
+	isClosing: () => boolean
 ): void {
 	if (!response) {
 		release();
@@ -682,7 +693,7 @@ function writeResponse(
 		return;
 	}
 	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
-	streamResponse(res, head, closeConnection, isSse, body as any, request.signal, release);
+	streamResponse(res, head, closeConnection, isClosing, isSse, body as any, request.signal, release);
 }
 
 function discardSource(body: unknown): void {
@@ -693,6 +704,14 @@ function discardSource(body: unknown): void {
 }
 
 function ignoreError(): void {}
+
+function closeIfLive(res: UwsResponse): void {
+	try {
+		res.close();
+	} catch {
+		// already complete: uWS retired the handle
+	}
+}
 
 /**
  * Stream a Node Readable to the uWS response with backpressure. uWS only flushes the status/headers
@@ -709,6 +728,7 @@ function streamResponse(
 	res: UwsResponse,
 	head: string | Buffer,
 	closeConnection: boolean,
+	isClosing: () => boolean,
 	isSse: boolean,
 	source: {
 		on: Function;
@@ -728,10 +748,15 @@ function streamResponse(
 		finished = true;
 		signal?.removeEventListener('abort', onAbort);
 		release();
-		if (sourceEnded) res.cork(() => res.end());
+		// a stream that began before a worker shutdown still closes its connection once it ends
+		if (sourceEnded) res.cork(() => res.end(undefined, closeConnection || isClosing()));
 		else {
-			source.destroy?.();
-			// runs the onAborted callback, so `finished` has to be set by now
+			try {
+				source.destroy?.();
+			} catch (error) {
+				warn(errorForLog(error));
+			}
+			// runs onAborted, so `finished` has to be set by now
 			res.close();
 		}
 	};
@@ -799,8 +824,9 @@ function isLastPeer(bytes: Uint8Array): boolean {
 	return true;
 }
 
-// uWS refuses a send once a connection already has this much queued (its default is 64 KiB). Harper's
-// senders wait for 'drain' after each message, so a backlog this deep means a reader that has stopped.
+// uWS refuses a send once a connection already has this much queued (its default is 64 KiB), so a
+// connection holds at most this plus the message that crossed it. Harper's senders wait for 'drain'
+// after each message, so a backlog this deep means a reader that has stopped.
 const WS_MAX_BACKPRESSURE = 16 * 1024 * 1024;
 const WS_SEND_DROPPED = 2;
 

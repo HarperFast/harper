@@ -12,7 +12,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const net = require('node:net');
 const { Readable, PassThrough } = require('node:stream');
-const { once } = require('node:events');
+const { once, EventEmitter } = require('node:events');
 const { waitFor } = require('../../waitFor.js');
 const { closeAndStopReading } = require('#src/server/serverHelpers/webSocketAdmission');
 
@@ -1578,10 +1578,14 @@ function afterCompleteResponse(raw) {
 	let port;
 	let release;
 	let dispatched;
+	let stream;
+	let source;
 	beforeEach(async function () {
 		port = await getFreeTcpPort();
 		release = undefined;
 		dispatched = 0;
+		stream = undefined;
+		source = undefined;
 		server = await createUwsServer({
 			host: '127.0.0.1',
 			port,
@@ -1590,6 +1594,25 @@ function afterCompleteResponse(raw) {
 				if (request.pathname === '/slow')
 					return new Promise((resolve) => (release = () => resolve({ status: 200, body: 'slow' })));
 				if (request.pathname === '/stuck') return new Promise(() => {});
+				if (request.pathname === '/stream') return { status: 200, body: (stream = new PassThrough()) };
+				if (request.pathname === '/throwing-destroy') {
+					// a pipe-able source that is not a Node stream, whose destroy() throws
+					source = Object.assign(new EventEmitter(), {
+						pipe() {},
+						pause() {},
+						resume() {},
+						destroy() {
+							throw new Error('destroy failed');
+						},
+					});
+					return { status: 200, body: source };
+				}
+				if (request.pathname === '/throwing-response')
+					return Promise.resolve({
+						get status() {
+							throw new Error('status failed');
+						},
+					});
 				return { status: 200, body: 'quick' };
 			},
 		});
@@ -1660,6 +1683,48 @@ function afterCompleteResponse(raw) {
 		server.drain(() => (drained = true), 200);
 		await waitFor(() => drained && client.closed, 5000);
 		assert.ok(Date.now() - started >= 190, 'not before the backstop');
+		assert.strictEqual(client.text, '');
+	});
+
+	it('closes the connection of a stream that began before the drain once it ends', async function () {
+		const client = await connection();
+		client.socket.write('GET /stream HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => stream, 5000);
+		stream.write('first');
+		await waitFor(() => client.text.includes('first'), 5000);
+		let drained = false;
+		server.drain(() => (drained = true));
+		stream.end('last');
+		await waitFor(() => client.closed && drained, 5000);
+		assert.ok(client.text.endsWith('4\r\nlast\r\n0\r\n\r\n'), client.text);
+	});
+
+	it('calls every drain callback once the requests in flight finish', async function () {
+		const client = await connection();
+		client.socket.write('GET /slow HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => release, 5000);
+		const calls = [];
+		server.drain(() => calls.push('first'));
+		server.drain(() => calls.push('second'));
+		release();
+		await waitFor(() => calls.length === 2, 5000);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.deepStrictEqual(calls, ['first', 'second']);
+	});
+
+	it('closes the connection when a failed stream source throws from destroy()', async function () {
+		const client = await connection();
+		client.socket.write('GET /throwing-destroy HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => source && source.listenerCount('error') > 0, 5000);
+		source.emit('error', new Error('source failed'));
+		await waitFor(() => client.closed, 5000);
+		assert.ok(!/\r\n0\r\n\r\n$/.test(client.text), 'not ended as a complete response');
+	});
+
+	it('closes the connection when writing a handler response throws', async function () {
+		const client = await connection();
+		client.socket.write('GET /throwing-response HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => client.closed, 5000);
 		assert.strictEqual(client.text, '');
 	});
 });
