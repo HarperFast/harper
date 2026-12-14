@@ -563,7 +563,6 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			const { client } = await admittedClient();
 			const window = PRE_VERDICT_MAX_FRAMES / 4;
 			const total = PRE_VERDICT_MAX_FRAMES * 2;
-			// the limit is on what is left unread, so a sender that waits for its replies is never refused
 			for (let sent = 0; sent < total;) {
 				for (const end = sent + window; sent < end; sent++) client.send(JSON.stringify({ sequence: sent }));
 				await waitFor(() => client.messages.length === sent);

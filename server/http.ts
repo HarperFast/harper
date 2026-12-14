@@ -2230,7 +2230,6 @@ function webSocketProtocols(port: number | string): Set<string> {
 	}
 	return protocols;
 }
-/** Under the port the handler's chain entry has, so a handshake answers only what that port's chain runs. */
 function registerWebSocketProtocols(port: number | string, tokens: readonly string[]) {
 	for (const token of tokens) webSocketProtocols(port).add(token);
 	if (String(port) !== 'all') return;
