@@ -8276,21 +8276,16 @@ export function makeTable(options): TableResourceClass {
 								precedesExisting < 0 &&
 								(auditWalkCapped || auditHistoryMissing) &&
 								existingRecord != null &&
-								// A head this transaction staged has no committed entry for the walk to find. A write that
-								// follows the committed head merges onto it unfiltered, as it did before this filter.
+								// A head this transaction staged has no committed entry for the walk to find, so the flag
+								// says nothing about a write that follows the committed head: it merges unfiltered.
 								!(priorChange && followsCommittedHead(id, txnTime, options?.nodeId))
 							) {
 								// The head already includes the newer writes the walk could not collect, so an older plain
-								// value must not replace one it holds.
-								incrementalUpdateToApply = remainingAgainstRecord(
-									incrementalUpdateToApply ?? recordUpdate,
-									existingRecord
-								);
-								logger.debug?.(
-									'Rebuilding update against the head, audit history incomplete:',
-									incrementalUpdateToApply
-								);
-								if (!incrementalUpdateToApply) return writeCommit(false);
+								// value must not replace one it holds. A write with nothing left still merges, as an empty
+								// update: the row then carries its receipt, placement and audit ref like any merged write.
+								incrementalUpdateToApply =
+									remainingAgainstRecord(incrementalUpdateToApply ?? recordUpdate, existingRecord) ?? {};
+								logger.debug?.('Audit history incomplete, keeping the fields the head holds for', id);
 							}
 						} else if (belowAuditFloor) {
 							// The walk cannot reach this write, so it may contribute only what is order-independent: its
@@ -8677,10 +8672,10 @@ export function makeTable(options): TableResourceClass {
 						// publish what this write left for the key, for any later write to it in this
 						// transaction (an audit-only commit stored no record, so it stages nothing and the
 						// earlier staged record, if any, remains the basis)
-						// blobs this write saved are referenced by its audit entry (if it wrote one), which
-						// then owns their lifetime; an audit-only commit logs the whole write too
-						write.blobsAuditReferenced = Boolean(isCopyApply ? false : audit);
 						if (storeRecord) {
+							// blobs this write saved are referenced by its audit entry (if it wrote one), which
+							// then owns their lifetime
+							write.blobsAuditReferenced = Boolean(isCopyApply ? false : audit);
 							// an id-based omission stores no row, so the stored or earlier staged one stays the basis
 							if (recordToStore !== undefined) {
 								const staged: Partial<Entry> = { value: recordToStore };

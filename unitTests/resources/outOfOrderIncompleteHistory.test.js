@@ -251,6 +251,24 @@ for (const loadAsInstance of [true, false]) {
 			assert.ok(!(await idsTagged('stale')).includes(id), 'the late patch was indexed');
 		});
 
+		itOnLmdb('a re-delivered late patch that changes nothing is logged once', async () => {
+			const id = `missing-${nextId++}`;
+			const timestamp = (nextTimestamp += 10_000);
+			await Rows.put(id, { tag: 'base' }, { timestamp });
+			await Rows.patch(id, { tag: 'newer' }, { timestamp: timestamp + 10 });
+			const middle = [...Rows.auditStore.getRange({ start: 0, end: Infinity })].find(
+				(entry) => entry.recordId === id && entry.version === timestamp + 10
+			);
+			await Rows.patch(id, { latest: 'newest' }, { timestamp: timestamp + 20 });
+			await Rows.auditStore.remove(middle.key);
+			for (let i = 0; i < 3; i++) await Rows.patch(id, { tag: 'stale' }, { timestamp: timestamp + 5 });
+			assert.strictEqual((await Rows.get(id)).tag, 'newer');
+			const logged = [...Rows.auditStore.getRange({ start: 0, end: Infinity })].filter(
+				(entry) => entry.recordId === id && entry.version === timestamp + 5
+			);
+			assert.strictEqual(logged.length, 1);
+		});
+
 		it('a late patch with complete history still sets a field no newer write set', async () => {
 			const id = `complete-${nextId++}`;
 			const timestamp = (nextTimestamp += 10_000);
