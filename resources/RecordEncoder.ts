@@ -1138,7 +1138,9 @@ export function recordUpdater(
 		if (replicaDeadlineNextEncoding !== undefined) assignMetadata |= HAS_REPLICA_DEADLINE;
 		metadataInNextEncoding = assignMetadata;
 		expiresAtNextEncoding = expiresAt;
-		const auditExpiresAt = options?.auditExpiresAt ?? expiresAt;
+		// noExpiration: the writer asked for no expiry. The audit entry says so with -1, since an entry that
+		// states nothing lets each node that applies it use its own table's default.
+		const auditExpiresAt = options?.noExpiration ? -1 : (options?.auditExpiresAt ?? expiresAt);
 		// A rewrite of the unchanged value keeps the row's own answer: its version still identifies that value.
 		if (
 			record !== undefined &&
@@ -1231,7 +1233,10 @@ export function recordUpdater(
 				extendedType |= HAS_PREVIOUS_RESIDENCY_ID;
 				if (!previousResidencyId) previousResidencyId = 0;
 			}
-			if (options?.auditExpiresAt === undefined ? assignMetadata & HAS_EXPIRATION : auditExpiresAt >= 0)
+			if (
+				options?.noExpiration ||
+				(options?.auditExpiresAt === undefined ? assignMetadata & HAS_EXPIRATION : auditExpiresAt >= 0)
+			)
 				extendedType |= HAS_EXPIRATION_EXTENDED_TYPE; // we need to record the expiration in the audit log
 			if (options?.originatingOperation) extendedType |= HAS_ORIGINATING_OPERATION;
 			if (options?.copyFrame) extendedType |= COPIED_RECORD;

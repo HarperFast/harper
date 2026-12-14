@@ -1146,6 +1146,32 @@ export function isValidFrameTxnLogKey(value: unknown): boolean {
 export function isValidRecordVersion(value: unknown): boolean {
 	return isValidReplicationClock(value);
 }
+/**
+ * The expiry a base-copy frame states for a row: the row's own, or -1 when a row with a body has none, so the
+ * receiver stores what the source holds and applies no default of its own. A replica's lifetime is its holder's
+ * and a bodyless row has none, so those state nothing.
+ */
+export function copyFrameExpiresAt(entry: any, isReplica: boolean): number | undefined {
+	if (isReplica || entry.value == null) return undefined;
+	return entry.expiresAt >= 0 ? entry.expiresAt : -1;
+}
+export function copyFrameExtendedType(
+	entry: any,
+	isReplica: boolean,
+	legacyStubCopy: boolean,
+	expiresAt: number | undefined
+): number {
+	return (
+		(entry.metadataFlags &
+			~0xff &
+			~(HAS_RESIDENCY_SLOT | FULL_WRITE_HEAD) &
+			~(ACTION_32_BIT << 24) &
+			~HAS_EXPIRATION_EXTENDED_TYPE &
+			(isReplica ? ~HAS_BLOBS : -1)) |
+		(entry.residencyId && !legacyStubCopy ? HAS_CURRENT_RESIDENCY_ID : 0) |
+		(expiresAt === undefined ? 0 : HAS_EXPIRATION_EXTENDED_TYPE)
+	);
+}
 export function getCopyTxnLogKey(entry: any, auditStore: any, tableId: number, recordNodeId = entry.nodeId): number {
 	if (STORAGE_IS_ROCKSDB && entry.additionalAuditRefs?.length) {
 		let readError: unknown;
@@ -11480,13 +11506,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 															if (createdTimeName && entry.value[createdTimeName] != null)
 																copyValue[createdTimeName] = entry.value[createdTimeName];
 														}
-														const copyExtendedType =
-															(entry.metadataFlags &
-																~0xff &
-																~(HAS_RESIDENCY_SLOT | FULL_WRITE_HEAD) &
-																~(ACTION_32_BIT << 24) &
-																(isReplica ? ~(HAS_EXPIRATION_EXTENDED_TYPE | HAS_BLOBS) : -1)) |
-															(entry.residencyId && !legacyStubCopy ? HAS_CURRENT_RESIDENCY_ID : 0);
+														const copyExpiresAt = copyFrameExpiresAt(entry, isReplica);
+														const copyExtendedType = copyFrameExtendedType(
+															entry,
+															isReplica,
+															legacyStubCopy,
+															copyExpiresAt
+														);
 														const encodeCopyRecord = () =>
 															createAuditEntry({
 																version: entry.version,
@@ -11502,7 +11528,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 																residencyId: entry.residencyId,
 																residencySlot: entry.residencySlot,
 																previousResidencyId: null,
-																expiresAt: isReplica ? undefined : entry.expiresAt,
+																expiresAt: copyExpiresAt,
 															} as any);
 														let encoded: Buffer | undefined;
 														const encodeCopy = () =>
@@ -11525,7 +11551,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 																residencySlot: entry.residencySlot,
 																nodeId: recordNodeId,
 																extendedType: copyExtendedType,
-																expiresAt: isReplica ? undefined : entry.expiresAt,
+																expiresAt: copyExpiresAt,
 															},
 															copyTxnLogKey,
 															nodeId,
