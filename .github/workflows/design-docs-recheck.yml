@@ -1,8 +1,8 @@
 name: Recheck design docs on open pull requests
 
-# lint-code.yaml judges a pull request as its head merged onto the base branch's tip as of its run. A pull request that
-# went green before another design-doc change landed is not run again by GitHub, so two changes that each fit the byte
-# budget could both merge and overflow it. Re-running its Lint run makes the check fetch the tip as it is now.
+# Refreshes the design-doc check of open pull requests when the base branch gains a design-doc change: it narrows the
+# window in which two changes that each fit the byte budget are green separately and overflow it together. See
+# lint-code.yaml for what the check measures.
 on:
   push:
     branches: [main, 'v[0-9]+.[0-9]+', 'release_*']

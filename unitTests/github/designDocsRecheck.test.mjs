@@ -11,14 +11,19 @@ const workflow = parse(readFileSync(join(ROOT, '.github/workflows/design-docs-re
 const hasJq = spawnSync('jq', ['--version']).status === 0;
 
 const sha = (letter) => letter.repeat(40);
+const pull = (number, letter, head = { ref: `topic-${number}`, repo: 'o/r' }) => ({
+	number,
+	head: { sha: sha(letter), ref: head.ref, repo: { full_name: head.repo } },
+});
 const PULLS = [
-	{ number: 1, head: { sha: sha('a') } },
-	{ number: 2, head: { sha: sha('b') } },
-	{ number: 3, head: { sha: sha('c') } },
-	{ number: 4, head: { sha: sha('d') } },
-	{ number: 5, head: { sha: sha('e') } },
-	{ number: 6, head: { sha: sha('f') } },
-	{ number: 7, head: { sha: sha('9') } },
+	pull(1, 'a'),
+	pull(2, 'b'),
+	pull(3, 'c'),
+	pull(4, 'd'),
+	pull(5, 'e'),
+	pull(6, 'f'),
+	pull(7, '9', { ref: 'topic', repo: 'fork/r' }),
+	pull(8, '8'),
 ];
 const FILES = {
 	1: ['resources/Table.ts', 'resources/DESIGN.md'],
@@ -28,17 +33,29 @@ const FILES = {
 	5: ['a.ts', 'DESIGN.md'],
 	6: ['b.ts', 'config/DESIGN.md'],
 	7: ['c.ts', 'MAP.md'],
+	8: ['d.ts', 'MAP.md'],
 };
-const lintRun = (id, status, ...pulls) => ({ id, status, pull_requests: pulls.map((number) => ({ number })) });
-// Newest first, as the API lists them. #6 shares its head commit with #60, an open pull request into a release branch.
+const lintRun = (id, status, pulls = [], from = {}) => ({
+	id,
+	status,
+	pull_requests: pulls.map((number) => ({ number })),
+	head_branch: from.ref,
+	head_repository: { full_name: from.repo },
+});
+// Newest first, as the API lists them. Pull request 60, into a release branch, shares #6's head commit and has the newer
+// run; a fork's run lists no pull request.
 const RUNS = {
-	[sha('a')]: [lintRun(101, 'completed', 1)],
-	[sha('b')]: [lintRun(102, 'completed', 2)],
+	[sha('a')]: [lintRun(101, 'completed', [1])],
+	[sha('b')]: [lintRun(102, 'completed', [2])],
 	[sha('c')]: [],
-	[sha('d')]: [lintRun(104, 'in_progress', 4)],
-	[sha('e')]: [lintRun(105, 'completed', 5)],
-	[sha('f')]: [lintRun(206, 'completed', 60), lintRun(106, 'completed', 6)],
-	[sha('9')]: [lintRun(107, 'completed')],
+	[sha('d')]: [lintRun(104, 'in_progress', [4])],
+	[sha('e')]: [lintRun(105, 'completed', [5])],
+	[sha('f')]: [lintRun(206, 'completed', [60]), lintRun(106, 'completed', [6])],
+	[sha('9')]: [
+		lintRun(207, 'completed', [], { ref: 'other-topic', repo: 'fork/r' }),
+		lintRun(107, 'completed', [], { ref: 'topic', repo: 'fork/r' }),
+	],
+	[sha('8')]: [lintRun(208, 'completed', []), lintRun(108, 'completed', [8])],
 };
 
 describe('design-docs-recheck.yml', function () {
@@ -117,7 +134,7 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 	it("re-runs each open pull request's own finished Lint run when it changes a design-doc file, and no other", function () {
 		const result = recheck();
 		assert.strictEqual(result.status, 0, result.stderr);
-		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107']);
+		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107', '108']);
 		assert.match(result.stdout, /^#1: re-ran Lint run 101$/m);
 		assert.match(result.stdout, /^#3: no finished Lint run for cccccccccc, skipped$/m);
 		assert.match(result.stdout, /^#4: no finished Lint run for dddddddddd, skipped$/m);
@@ -133,8 +150,8 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 	it('warns, carries on and exits 1 when a run cannot be re-run', function () {
 		const result = recheck({ FAIL_RERUN: 'repos/o/r/actions/runs/101/rerun' });
 		assert.strictEqual(result.status, 1, result.stderr);
-		assert.match(result.stdout, /^::warning::#1: could not re-run Lint run 101$/m);
-		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107']);
+		assert.match(result.stdout, /^::warning::#1: could not re-run Lint run 101; one older than 30 days/m);
+		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107', '108']);
 	});
 
 	it('warns, carries on and exits 1 when one pull request cannot be looked up', function () {
@@ -149,7 +166,7 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 			const result = recheck({ FAIL_GET: failing });
 			assert.strictEqual(result.status, 1, result.stderr);
 			assert.match(result.stdout, warning);
-			assert.deepStrictEqual(reruns(), ['105', '106', '107']);
+			assert.deepStrictEqual(reruns(), ['105', '106', '107', '108']);
 		}
 	});
 });

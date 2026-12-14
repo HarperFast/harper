@@ -38,9 +38,8 @@ jobs:
         # A push compares against the tip it replaced, so every commit of a multi-commit push is covered; --push
         # skips the floor rule, which judges one change against the base it was made on.
         # A pull request is judged as its head merged onto the base branch's tip as of this run, not on GitHub's merge
-        # commit, which is as old as the last push and which a re-run keeps: two changes that each fit would pass and
-        # overflow together. design-docs-recheck.yml re-runs this job when such a file lands on the base branch, and
-        # skips a run still going, so this step runs last: it reads the tip when it starts.
+        # commit, which is as old as the last push and which a re-run keeps. design-docs-recheck.yml re-runs this job
+        # when the base branch gains a design-doc change; this step is last because that skips a run still going.
         run: |
           base=
           push=
