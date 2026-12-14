@@ -148,8 +148,8 @@ export const lifecycle = {
 	/**
 	 * Mark component as successfully loaded
 	 */
-	loaded(componentName: string, message?: string): void {
-		componentStatusRegistry.markLoaded(componentName, message);
+	loaded(componentName: string, message?: string, keepLoadFailed = false): void {
+		componentStatusRegistry.markLoaded(componentName, message, keepLoadFailed);
 	},
 
 	completed(componentName: string): void {

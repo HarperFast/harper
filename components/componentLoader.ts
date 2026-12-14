@@ -127,16 +127,18 @@ function flattenLoadFailure(key: string, error: unknown): BootLoadFailure {
 
 // A plugin may report its own warning/unknown/error while loading; only the loader's own `loading` is
 // replaced by the automatic success status.
-function markLoadedUnlessReported(componentStatusName: string, message: string): void {
+function markLoadedUnlessReported(componentStatusName: string, message: string, keepLoadFailed = false): void {
 	const current = statusForComponent(componentStatusName).get()?.status;
-	if (current === undefined || current === STATUS.LOADING) componentLifecycle.loaded(componentStatusName, message);
+	if (current === undefined || current === STATUS.LOADING)
+		componentLifecycle.loaded(componentStatusName, message, keepLoadFailed);
 }
 
 // Only a plugin's own load succeeding ends a load failure; an application-only entry shares its key with a
 // nested package load whose failure must stand.
-function markPluginLoaded(componentStatusName: string, message: string): void {
-	markLoadedUnlessReported(componentStatusName, message);
-	componentLifecycle.completed(componentStatusName);
+function markPluginLoaded(application: string | undefined, componentStatusName: string, message: string): void {
+	const foreign = failureRecordedByAnother(application, componentStatusName);
+	markLoadedUnlessReported(componentStatusName, message, foreign);
+	if (!foreign) componentLifecycle.completed(componentStatusName);
 }
 
 // Failures the loader itself recorded, by the application whose load recorded them, unlike health a component reports
@@ -157,12 +159,15 @@ function recordLoadFailure(
 	failures.set(componentStatusName, statusForComponent(componentStatusName).get()!.lastChecked);
 }
 
-// A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so this
-// clears a failure only when no other application's load recorded it. The colliding application's own end-of-load
-// status write still clears it, until the loader writes only the statuses it owns (#5388).
+// A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so a
+// load ends only the failures its own application recorded; the status it writes there is unchanged.
+function failureRecordedByAnother(application: string | undefined, statusName: string): boolean {
+	for (const [owner, failures] of loaderFailures) if (owner !== application && failures.has(statusName)) return true;
+	return false;
+}
+
 function markApplicationLoaded(application: string | undefined, statusName: string): void {
-	for (const [owner, failures] of loaderFailures) if (owner !== application && failures.has(statusName)) return;
-	componentLifecycle.completed(statusName);
+	if (!failureRecordedByAnother(application, statusName)) componentLifecycle.completed(statusName);
 }
 
 function clearLoaderFailures(appName: string): boolean {
@@ -1358,7 +1363,11 @@ export async function loadComponent(
 					}
 
 					// Mark component as loaded after successful handleApplication call
-					markPluginLoaded(componentStatusName, `Component '${componentStatusName}' loaded successfully`);
+					markPluginLoaded(
+						loadingApplication,
+						componentStatusName,
+						`Component '${componentStatusName}' loaded successfully`
+					);
 					noteBootExecuted(entryApplication);
 
 					continue;
@@ -1459,7 +1468,11 @@ export async function loadComponent(
 				}
 
 				// Mark component as healthy after successful loading
-				markPluginLoaded(componentStatusName, `Component '${componentStatusName}' loaded successfully`);
+				markPluginLoaded(
+					loadingApplication,
+					componentStatusName,
+					`Component '${componentStatusName}' loaded successfully`
+				);
 				noteBootExecuted(entryApplication);
 			} catch (thrown) {
 				const error = loadFailure(
@@ -1560,6 +1573,11 @@ export async function loadComponent(
 			noteBootFailure(loadingApplication, statusName, error);
 		}
 	} finally {
-		if (ownsApplicationStatus) markLoadedUnlessReported(statusName, `Application '${statusName}' loaded`);
+		if (ownsApplicationStatus)
+			markLoadedUnlessReported(
+				statusName,
+				`Application '${statusName}' loaded`,
+				failureRecordedByAnother(loadingApplication, statusName)
+			);
 	}
 }

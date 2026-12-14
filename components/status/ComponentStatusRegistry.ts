@@ -136,9 +136,9 @@ export class ComponentStatusRegistry {
 	/**
 	 * Mark component as successfully loaded
 	 */
-	public markLoaded(componentName: string, message?: string): void {
+	public markLoaded(componentName: string, message?: string, keepLoadFailed = false): void {
 		this.setStatus(componentName, COMPONENT_STATUS_LEVELS.HEALTHY, message || 'Component loaded successfully');
-		this.markLoadSucceeded(componentName);
+		if (!keepLoadFailed) this.markLoadSucceeded(componentName);
 		this.markLoadEnded(componentName);
 	}
 

@@ -208,6 +208,31 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		assert.strictEqual((await availability())?.status, 'Available', 'a retired application no longer drains');
 	});
 
+	it("an application named like another's nested package does not clear that package's failure", async () => {
+		const parent = 'availability-shop';
+		const variable = 'HARPER_AVAILABILITY_DRAIN_TEST_COLLIDING';
+		const nestedDir = path.join(tempRoot, parent, 'node_modules', 'eu');
+		mkdirSync(nestedDir, { recursive: true });
+		writeFileSync(path.join(nestedDir, 'config.yaml'), `env:\n  ${variable}:\n    required: true\n`);
+		const collidingDir = path.join(tempRoot, `${parent}.eu`);
+		mkdirSync(collidingDir, { recursive: true });
+		writeFileSync(path.join(collidingDir, 'config.yaml'), `${PLUGIN_NAME}:\n  timeout: 30000\n`);
+		for (const key of loadedPaths.keys()) if (key.endsWith('eu')) loadedPaths.delete(key);
+		delete process.env[variable];
+
+		await loadComponent(nestedDir, resources, 'test-origin', {
+			isRoot: false,
+			appName: parent,
+			statusName: `${parent}.eu`,
+			applicationScope: new ApplicationScope(parent, resources, server, false),
+		});
+		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailed, true, 'fixture guard');
+
+		await loadComponent(collidingDir, resources, 'test-origin', { isRoot: false, appName: `${parent}.eu` });
+		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailed, true);
+		assert.strictEqual((await availability())?.status, 'Unavailable');
+	});
+
 	it('stays out when a root-config package application fails as a whole', async () => {
 		const root = path.join(tempRoot, 'root');
 		const packageDir = path.join(root, 'components', 'broken-package-app');
