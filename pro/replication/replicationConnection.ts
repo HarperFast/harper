@@ -6395,6 +6395,7 @@ function hasReplicationPrincipal(authorization: any): boolean {
 	return hasNodeOrReplicationGrant(authorization) || !!authorization?.role?.permission?.super_user;
 }
 
+const PEER_UNIDENTIFIED = Symbol('replication peer unidentified');
 /** Bounds `identifyPeer`, whose certificate check can wait on CRL/OCSP. */
 const PEER_IDENTIFICATION_TIMEOUT_MS = Number(process.env.HARPER_TEST_PEER_IDENTIFICATION_TIMEOUT_MS) || 15_000;
 
@@ -9189,6 +9190,7 @@ export function replicateOverWS(
 			return;
 		}
 		remoteNodeName ??= authorization.name;
+		if (authorization.name) identifyPeer = undefined;
 		if (databaseName) {
 			setDatabase(databaseName);
 			bindSharedRouteSafety();
@@ -9573,13 +9575,13 @@ export function replicateOverWS(
 							if (identifyPeer && !authorization?.name) {
 								const principal = operationPrincipal();
 								if (principal instanceof Promise) {
-									// Detached, as every operation's execution is: a certificate check must not hold this socket's frames.
+									// detached: a certificate check must not hold this socket's frames
 									principal
 										.then((resolved) => {
-											if (!wsClosed && ws.readyState === WebSocket.OPEN) receiveOperationRequest(data, requestId, resolved);
+											if (connectionOpen()) receiveOperationRequest(data, requestId, resolved);
 										})
 										.catch((error) => answerOperationError(data, requestId, error));
-								} else receiveOperationRequest(data, requestId, principal);
+								} else if (connectionOpen()) receiveOperationRequest(data, requestId, principal);
 								break;
 							}
 							receiveOperationRequest(data, requestId, authorization);
@@ -14052,6 +14054,9 @@ export function replicateOverWS(
 			logger.error?.(connectionId, 'Error closing connection', error);
 		}
 	}
+	function connectionOpen() {
+		return !wsClosed && ws.readyState === WebSocket.OPEN;
+	}
 	function receiveOperationRequest(data, requestId, principal) {
 		if (data?.operation === SHARDING_BOOTSTRAP_OPERATION) {
 			receiveShardingBootstrap(data, principal)
@@ -14091,8 +14096,7 @@ export function replicateOverWS(
 			}
 		);
 	}
-	// Operations only: subscriptions keep the authorization they were admitted under. Identified per operation, so a
-	// node's removal or a newly revoked serial applies to the next one.
+	// Operations only: subscriptions keep the authorization they were admitted under.
 	let peerIdentification: Promise<any> | undefined;
 	let identityMismatchLogged = false;
 	let loggedNodeName: string | undefined;
@@ -14105,7 +14109,7 @@ export function replicateOverWS(
 			identified = peerIdentificationFailed(error);
 		}
 		if (!(identified instanceof Promise)) return principalOfPeer(identified);
-		const attempt = awaitWithTimeout(identified.catch(peerIdentificationFailed), PEER_IDENTIFICATION_TIMEOUT_MS);
+		const attempt = awaitWithTimeoutOutcome(identified.catch(peerIdentificationFailed), PEER_IDENTIFICATION_TIMEOUT_MS);
 		peerIdentification = attempt;
 		attempt.finally(() => {
 			if (peerIdentification === attempt) peerIdentification = undefined;
@@ -14114,10 +14118,13 @@ export function replicateOverWS(
 	}
 	function peerIdentificationFailed(error: unknown) {
 		logger.warn?.(connectionId, 'Could not identify replication peer', remoteNodeName, error);
-		return undefined;
+		return PEER_UNIDENTIFIED;
 	}
 	function principalOfPeer(node: any) {
 		if (node === false) throw new ClientError("The replication peer's certificate is refused", 403);
+		// unlike a peer no node matches, one that may yet be a node is not served as its fallback principal
+		if (node === PEER_UNIDENTIFIED || node === SETUP_TIMED_OUT)
+			throw new ClientError('The replication peer could not be identified; retry', 503);
 		if (!node?.name) return authorization;
 		if (remoteNodeName !== undefined) {
 			try {

@@ -408,7 +408,6 @@ export function certificateRejectReason(authorizationError: string): string {
 		remedy = '; check its validity dates';
 	return `certificate not accepted (${authorizationError})${remedy}`;
 }
-/** What an operation on an inbound socket admitted without a node runs as: the node, or `false` where the upgrade would refuse. */
 function operationPrincipalOf(identity: ReplicationPeerIdentity) {
 	switch (identity.outcome) {
 		case 'certificate':
