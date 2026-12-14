@@ -242,7 +242,6 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 	let listenSocket: unknown;
 	// Worker shutdown: responses in flight finish and close their connections, as closeServers lets a
 	// Node server's do. Connections left idle close with the worker.
-	// an intrusive list: a Set of responses doubles RSS under load
 	type InFlight = { res: UwsResponse | undefined; prev: InFlight | null; next: InFlight | null };
 	const inFlight: InFlight = { res: undefined, prev: null, next: null };
 	inFlight.prev = inFlight.next = inFlight;
@@ -421,14 +420,22 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					}
 					return;
 				}
-				// each chunk is an ArrayBuffer of its own that stays intact, so the Buffer can share it
-				const wantsMore = body.push(Buffer.from(chunk));
-				if (isLast) {
-					ended = true;
-					body.push(null);
-					// reading again, so the client leaving is seen; uWS times no read once the body has ended
-					resumeUpload();
-				} else if (!wantsMore && !paused && responseLive) {
+				let wantsMore: boolean;
+				try {
+					// each chunk is an ArrayBuffer of its own that stays intact, so the Buffer can share it
+					wantsMore = body.push(Buffer.from(chunk));
+					if (isLast) {
+						ended = true;
+						body.push(null);
+					}
+				} catch (error) {
+					// a consumer's 'data' listener threw inside push(): the body fails, not the native callback
+					tearDownBody?.(error as Error);
+					return;
+				}
+				// reading again, so the client leaving is seen; uWS times no read once the body has ended
+				if (isLast) resumeUpload();
+				else if (!wantsMore && !paused && responseLive) {
 					paused = true;
 					res.pause();
 					if (uploadStallTimeout > 0) {
@@ -706,7 +713,15 @@ function discardSource(body: unknown): void {
 	if (body == null || typeof (body as any).pipe !== 'function' || typeof (body as any).on !== 'function') return;
 	// nothing reads this source, so a later failure would otherwise throw
 	(body as any).on('error', ignoreError);
-	(body as any).destroy?.();
+	destroyQuietly(body);
+}
+
+function destroyQuietly(source: { destroy?: Function }): void {
+	try {
+		source.destroy?.();
+	} catch (error) {
+		warn(errorForLog(error));
+	}
 }
 
 function ignoreError(): void {}
@@ -757,7 +772,7 @@ function streamResponse(
 		// a stream that began before a worker shutdown still closes its connection once it ends
 		if (sourceEnded) res.cork(() => res.end(undefined, closeConnection || isClosing()));
 		else {
-			destroySource();
+			destroyQuietly(source);
 			// runs onAborted, so `finished` has to be set by now
 			res.close();
 		}
@@ -767,17 +782,10 @@ function streamResponse(
 		if (error) warn(errorForLog(error));
 		finish(false);
 	};
-	const destroySource = () => {
-		try {
-			source.destroy?.();
-		} catch (error) {
-			warn(errorForLog(error));
-		}
-	};
 	function onAbort() {
 		if (finished) return;
 		finished = true;
-		destroySource();
+		destroyQuietly(source);
 	}
 	// Attached before anything can return: destroy(error) emits on a later tick, and an 'error' with
 	// no listener is thrown. Not once(), because a source may emit more than one.
@@ -794,7 +802,6 @@ function streamResponse(
 		if (isSse) res.write(':\n\n'); // SSE comment: flushes headers immediately, ignored by clients
 	});
 	// uWS calls this once the socket takes queued output again; the source pauses below until it does
-	// a producer that throws from resume() or pause() fails the response rather than escaping
 	res.onWritable(() => {
 		if (finished) return true;
 		try {
