@@ -571,7 +571,7 @@ function retryFailedReplacement(worker: any, error: unknown, attempt: number): v
 	});
 }
 
-// Recycled workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
+// Recycled or half-started workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
 const stuckRecycledWorkers = new Set<any>();
 /**
  * Terminate a worker whose event loop has stopped turning over; its exit takes the crash restart. See
@@ -1845,7 +1845,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		const carrier =
 			error instanceof Error && Object.isExtensible(error)
 				? error
-				: new Error(`Could not start worker: ${(error as any)?.message ?? String(error)}`, { cause: error });
+				: new Error('Could not finish starting a worker', { cause: error });
 		(carrier as any).partialWorker = worker;
 		throw carrier;
 	}
