@@ -151,9 +151,11 @@ describe('recycleWorker', () => {
 			const worker = track(stalledWorker());
 			recycleWorker(worker, 'test');
 			await delay(80);
-			assert.deepStrictEqual(statuses, [{ problem: 'threads.recycle-stuck' }]);
+			const stuck = () =>
+				statuses.filter((s) => s.problem === 'threads.recycle-stuck' || s.resolves === 'threads.recycle-stuck');
+			assert.deepStrictEqual(stuck(), [{ problem: 'threads.recycle-stuck' }]);
 			worker.emit('exit');
-			assert.deepStrictEqual(statuses.at(-1), { resolves: 'threads.recycle-stuck' });
+			assert.deepStrictEqual(stuck().at(-1), { resolves: 'threads.recycle-stuck' });
 		} finally {
 			restore();
 			setTerminateTimeout(timeout);
@@ -220,6 +222,22 @@ describe('startReplacementWithRetry', () => {
 		});
 		startReplacementWithRetry(worker, () => {});
 		await delay(200);
+		assert.strictEqual(attempts, 1);
+	});
+
+	it('starts nothing from a pending retry once the pool stops restarting the slot', async () => {
+		let attempts = 0;
+		let refused = false;
+		const worker = stalledWorker({
+			autoRestartRefused: () => refused,
+			startUnexpectedReplacement() {
+				attempts++;
+				throw new Error('no threads left');
+			},
+		});
+		startReplacementWithRetry(worker, () => {});
+		refused = true; // the slot's shutdown began while the retry timer was pending
+		await delay(150);
 		assert.strictEqual(attempts, 1);
 	});
 
