@@ -1,7 +1,6 @@
 /**
- * A replication socket opened before the node holds the peer's hdb_nodes row is admitted as authentication's fallback
- * (the local principal: the harness runs with authorizeLocal). A raw socket bound to the peer's address makes the order
- * deterministic: it connects first, then add_node_back writes the peer's row.
+ * The harness runs with authorizeLocal, so the early socket is admitted as the local principal. A raw socket bound to
+ * the peer's address makes the order deterministic: it connects first, then add_node_back writes the peer's row.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';

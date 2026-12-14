@@ -94,6 +94,23 @@ describe('identifyReplicationPeer', function () {
 		assert.strictEqual(identifyReplicationPeer(evidence, NO_VERIFICATION, routes, false).outcome, 'revoked');
 	});
 
+	it('keeps a failed certificate check for a while before checking again', async () => {
+		await getHDBNodeTable().put(CERT_NODE, { name: CERT_NODE, replicates: true });
+		const evidence = {
+			authorized: true,
+			peerCertificate: certificateFor(CERT_NODE),
+			verification: Promise.resolve({ valid: false, status: 'revoked' }),
+			retryVerificationAt: Date.now() + 60_000,
+		};
+		assert.strictEqual((await identifyReplicationPeer(evidence, NO_VERIFICATION, routes, false)).outcome, 'unverified');
+		evidence.retryVerificationAt = Date.now();
+		assert.strictEqual(
+			(await identifyReplicationPeer(evidence, NO_VERIFICATION, routes, false)).outcome,
+			'certificate'
+		);
+		assert.strictEqual(evidence.retryVerificationAt, undefined);
+	});
+
 	it('stops identifying a node once its row is removed', async () => {
 		await getHDBNodeTable().put(CERT_NODE, { name: CERT_NODE, replicates: true });
 		const evidence = { authorized: true, peerCertificate: certificateFor(CERT_NODE) };

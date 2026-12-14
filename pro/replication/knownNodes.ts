@@ -4,6 +4,7 @@
  */
 import { table } from '../../resources/databases.ts';
 import { contextStorage } from '../../resources/transaction.ts';
+import { decodeStrictly } from '../../resources/RecordEncoder.ts';
 import { forEachReplicatedDatabase } from './replicator.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
 import { replicationConfirmation, setReplicationConfirmationDefaults } from '../../resources/DatabaseTransaction.ts';
@@ -357,7 +358,8 @@ export function resolveNodeForAuth(store: any, name: string, routeRecord?: any, 
 		// Synchronous point read. RocksDB get() is a MaybePromise (a Promise on a block-cache miss);
 		// an un-awaited get() would return a pending Promise that isValidNodeRecord rejects, stranding
 		// the peer. getSync forces the inline read. See selfNodeReplicates.
-		record = store.getSync(name);
+		// a late lookup must see a decode fault, which a lenient decode returns as null
+		record = tolerant ? store.getSync(name) : decodeStrictly(() => store.getSync(name));
 	} catch (error) {
 		// Defensive: a tolerant read falls through to the range-visibility check rather than
 		// treating the peer as unknown.

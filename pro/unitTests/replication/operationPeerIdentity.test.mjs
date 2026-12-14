@@ -257,6 +257,24 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			assert.strictEqual(lookups, 1);
 		});
 
+		it('answers a retryable error once the operations waiting on a lookup reach the receive queue frame limit', async () => {
+			let resolveLookup;
+			const socket = open(localPrincipal(), () => new Promise((resolve) => (resolveLookup = resolve)));
+			const limit = (32 * 1024 * 1024) / 65536;
+			for (let requestId = 1; requestId <= limit + 1; requestId++)
+				socket.emit('message', encode([OPERATION_REQUEST, { operation: 'record_lock_delegate', requestId }]));
+			const answer = (requestId) =>
+				socket.sent.find(([command, answer]) => command === OPERATION_RESPONSE && answer?.requestId === requestId)?.[1];
+			for (let turn = 0; turn < 2000 && !answer(limit + 1); turn++)
+				await new Promise((resolve) => setImmediate(resolve));
+			assert.strictEqual(answer(limit + 1)?.statusCode, 503);
+			assert.strictEqual(answer(limit), undefined);
+			resolveLookup({ name: PEER, replicates: true });
+			for (let turn = 0; turn < 2000 && dispatched.length < limit; turn++)
+				await new Promise((resolve) => setImmediate(resolve));
+			assert.strictEqual(dispatched.length, limit);
+		});
+
 		it('answers a retryable error once the bodies waiting on a lookup reach the receive budget', async () => {
 			const lookups = [];
 			const socket = open(localPrincipal(), () => new Promise((resolve) => lookups.push(resolve)));
