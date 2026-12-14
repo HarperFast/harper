@@ -82,7 +82,6 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 		return build(pad);
 	};
 
-	// A bare origin, a stale merge ref for pull request 1 (b merged onto main), then main moving on with a's change.
 	const fixture = ({ advance }) => {
 		dir = mkdtempSync(join(tmpdir(), 'lint-code-pr-'));
 		const config = join(dir, 'gitconfig');
@@ -115,9 +114,16 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 		commit('base');
 		git(work, 'push', '-q', 'origin', 'main');
 
+		// The pull request forks at base with two commits; main moves once before GitHub builds the merge ref and once after.
 		git(work, 'checkout', '-q', '-b', 'b');
+		write({ 'lib/other.txt': 'first commit of the pull request\n' });
+		commit('b1');
 		write({ 'lib/DESIGN.md': note(base + 300, { tail: words('b', 300) }) });
-		const head = commit('b');
+		const head = commit('b2');
+		git(work, 'checkout', '-q', 'main');
+		write({ 'unrelated.txt': 'main moves before the merge ref is built\n' });
+		commit('main 1');
+		git(work, 'push', '-q', 'origin', 'main');
 		git(work, 'checkout', '-q', '--detach', 'main');
 		git(work, 'merge', '-q', '--no-ff', '-m', 'merge b', 'b');
 		git(work, 'push', '-q', 'origin', 'HEAD:refs/pull/1/merge');
@@ -162,7 +168,10 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 
 	it('fails a pull request whose stale merge commit passes once the base branch has moved', function () {
 		const { run, git, ci, head } = fixture({ advance: true });
-		const stale = spawnSync(process.execPath, [CHECKER, '--root', ci, '--base', 'HEAD^1'], { encoding: 'utf8' });
+		const stale = spawnSync(process.execPath, [CHECKER, '--root', ci, '--base', 'HEAD^1'], {
+			encoding: 'utf8',
+			timeout: 60_000,
+		});
 		assert.strictEqual(stale.status, 0, `the check this step replaced passes the stale merge commit: ${stale.stderr}`);
 		const result = run();
 		assert.strictEqual(result.status, 1, result.stderr);

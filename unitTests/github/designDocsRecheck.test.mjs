@@ -10,14 +10,15 @@ const SCRIPT = join(ROOT, '.github/scripts/rerun-design-docs-lint.sh');
 const workflow = parse(readFileSync(join(ROOT, '.github/workflows/design-docs-recheck.yml'), 'utf8'));
 const hasJq = spawnSync('jq', ['--version']).status === 0;
 
-// Pull requests into main: #1 changes a note, #2 only code, #3 the ceilings file with no finished run, #4 a map whose run is
-// still going, #5 a note on a second page of files.
+const sha = (letter) => letter.repeat(40);
 const PULLS = [
-	{ number: 1, head: { sha: 'a1'.repeat(20) } },
-	{ number: 2, head: { sha: 'b2'.repeat(20) } },
-	{ number: 3, head: { sha: 'c3'.repeat(20) } },
-	{ number: 4, head: { sha: 'd4'.repeat(20) } },
-	{ number: 5, head: { sha: 'e5'.repeat(20) } },
+	{ number: 1, head: { sha: sha('a') } },
+	{ number: 2, head: { sha: sha('b') } },
+	{ number: 3, head: { sha: sha('c') } },
+	{ number: 4, head: { sha: sha('d') } },
+	{ number: 5, head: { sha: sha('e') } },
+	{ number: 6, head: { sha: sha('f') } },
+	{ number: 7, head: { sha: sha('9') } },
 ];
 const FILES = {
 	1: ['resources/Table.ts', 'resources/DESIGN.md'],
@@ -25,13 +26,19 @@ const FILES = {
 	3: ['build-tools/design-docs-ceilings.json'],
 	4: ['server/MAP.md'],
 	5: ['a.ts', 'DESIGN.md'],
+	6: ['b.ts', 'config/DESIGN.md'],
+	7: ['c.ts', 'MAP.md'],
 };
+const lintRun = (id, status, ...pulls) => ({ id, status, pull_requests: pulls.map((number) => ({ number })) });
+// Newest first, as the API lists them. #6 shares its head commit with #60, an open pull request into a release branch.
 const RUNS = {
-	[PULLS[0].head.sha]: [{ id: 101, status: 'completed' }],
-	[PULLS[1].head.sha]: [{ id: 102, status: 'completed' }],
-	[PULLS[2].head.sha]: [],
-	[PULLS[3].head.sha]: [{ id: 104, status: 'in_progress' }],
-	[PULLS[4].head.sha]: [{ id: 105, status: 'completed' }],
+	[sha('a')]: [lintRun(101, 'completed', 1)],
+	[sha('b')]: [lintRun(102, 'completed', 2)],
+	[sha('c')]: [],
+	[sha('d')]: [lintRun(104, 'in_progress', 4)],
+	[sha('e')]: [lintRun(105, 'completed', 5)],
+	[sha('f')]: [lintRun(206, 'completed', 60), lintRun(106, 'completed', 6)],
+	[sha('9')]: [lintRun(107, 'completed')],
 };
 
 describe('design-docs-recheck.yml', function () {
@@ -40,7 +47,6 @@ describe('design-docs-recheck.yml', function () {
 		if (!hasJq) this.skip();
 		dir = mkdtempSync(join(tmpdir(), 'design-docs-recheck-'));
 		writeFileSync(join(dir, 'fixtures.json'), JSON.stringify({ pulls: PULLS, files: FILES, runs: RUNS }));
-		// Answers each REST call from the fixture and applies the caller's --jq filter with the real jq, as gh does.
 		const stub = join(dir, 'gh');
 		writeFileSync(
 			stub,
@@ -61,6 +67,7 @@ if [ "$method" = POST ]; then
   [ "\${FAIL_RERUN:-}" = "\${endpoint}" ] && exit 1
   exit 0
 fi
+[ -n "\${FAIL_GET:-}" ] && [[ "\$endpoint" == "\$FAIL_GET"* ]] && exit 1
 case "$endpoint" in
   repos/o/r/pulls\\?*) body=$(jq -c '.pulls' "${join(dir, 'fixtures.json')}") ;;
   repos/o/r/pulls/*/files\\?*) n=\${endpoint#repos/o/r/pulls/}; n=\${n%%/*}; body=$(jq -c --arg n "$n" '[.files[$n][] | {filename: .}]' "${join(dir, 'fixtures.json')}") ;;
@@ -76,7 +83,7 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 		if (dir) rmSync(dir, { recursive: true, force: true });
 	});
 
-	const run = (env = {}) =>
+	const recheck = (env = {}) =>
 		spawnSync('bash', [SCRIPT], {
 			env: {
 				PATH: `${dir}${delimiter}${process.env.PATH}`,
@@ -90,10 +97,11 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 	const reruns = () =>
 		readFileSync(join(dir, 'calls'), 'utf8')
 			.split('\n')
-			.filter((line) => line.startsWith('api -X POST'));
+			.filter((line) => line.startsWith('api -X POST'))
+			.map((line) => line.match(/runs\/(\d+)\/rerun/)[1]);
 
-	it('triggers on a push to main that changes a design-doc file, and can be started by hand', function () {
-		assert.deepStrictEqual(workflow.on.push.branches, ['main']);
+	it('runs on pushes to main and release lines that change a design-doc file, and by hand', function () {
+		assert.deepStrictEqual(workflow.on.push.branches, ['main', 'v[0-9]+.[0-9]+', 'release_*']);
 		assert.deepStrictEqual(workflow.on.push.paths, [
 			'**/DESIGN.md',
 			'**/MAP.md',
@@ -106,24 +114,42 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 		assert.strictEqual(step.run, 'bash .github/scripts/rerun-design-docs-lint.sh');
 	});
 
-	it('re-runs the finished Lint run of each open pull request that changes a design-doc file, and no other', function () {
-		const result = run();
+	it("re-runs each open pull request's own finished Lint run when it changes a design-doc file, and no other", function () {
+		const result = recheck();
 		assert.strictEqual(result.status, 0, result.stderr);
-		assert.deepStrictEqual(reruns(), [
-			'api -X POST repos/o/r/actions/runs/101/rerun --silent',
-			'api -X POST repos/o/r/actions/runs/105/rerun --silent',
-		]);
+		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107']);
 		assert.match(result.stdout, /^#1: re-ran Lint run 101$/m);
-		assert.match(result.stdout, /^#3: no finished Lint run for c3c3c3c3c3, skipped$/m);
-		assert.match(result.stdout, /^#4: no finished Lint run for d4d4d4d4d4, skipped$/m);
-		assert.match(result.stdout, /^#5: re-ran Lint run 105$/m);
+		assert.match(result.stdout, /^#3: no finished Lint run for cccccccccc, skipped$/m);
+		assert.match(result.stdout, /^#4: no finished Lint run for dddddddddd, skipped$/m);
+		assert.match(result.stdout, /^#6: re-ran Lint run 106$/m, 'not the run of #60, which shares its head commit');
+		assert.match(
+			result.stdout,
+			/^#7: re-ran Lint run 107$/m,
+			'a run that lists no pull request, as a fork pull request does'
+		);
 		assert.doesNotMatch(result.stdout, /#2/);
 	});
 
-	it('warns and carries on when a run cannot be re-run', function () {
-		const result = run({ FAIL_RERUN: 'repos/o/r/actions/runs/101/rerun' });
-		assert.strictEqual(result.status, 0, result.stderr);
+	it('warns, carries on and exits 1 when a run cannot be re-run', function () {
+		const result = recheck({ FAIL_RERUN: 'repos/o/r/actions/runs/101/rerun' });
+		assert.strictEqual(result.status, 1, result.stderr);
 		assert.match(result.stdout, /^::warning::#1: could not re-run Lint run 101$/m);
-		assert.match(result.stdout, /^#5: re-ran Lint run 105$/m);
+		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107']);
+	});
+
+	it('warns, carries on and exits 1 when one pull request cannot be looked up', function () {
+		for (const [failing, warning] of [
+			['repos/o/r/pulls/1/files', /^::warning::#1: could not list its files$/m],
+			[
+				'repos/o/r/actions/workflows/lint-code.yaml/runs?event=pull_request&head_sha=aaaaaaaaaa',
+				/^::warning::#1: could not list its Lint runs$/m,
+			],
+		]) {
+			rmSync(join(dir, 'calls'), { force: true });
+			const result = recheck({ FAIL_GET: failing });
+			assert.strictEqual(result.status, 1, result.stderr);
+			assert.match(result.stdout, warning);
+			assert.deepStrictEqual(reruns(), ['105', '106', '107']);
+		}
 	});
 });
