@@ -5913,10 +5913,20 @@ export function operationAnswerError(answer: { error: unknown; statusCode?: unkn
 	return error;
 }
 
+/** Bounds `identifyPeer`, whose certificate check can wait on CRL/OCSP. */
+const PEER_IDENTIFICATION_TIMEOUT_MS = 15_000;
+
 /**
- * This handles both incoming and outgoing WS allowing either one to issue a subscription and get replication and/or handle subscription requests
+ * This handles both incoming and outgoing WS allowing either one to issue a subscription and get replication and/or handle subscription requests.
+ * `identifyPeer` resolves the `hdb_nodes` node an inbound socket's transport identifies now: the operations of a peer
+ * admitted before its row arrived run as that node.
  */
-export function replicateOverWS(ws: ReplicationWebSocket, options: any, authorization: any) {
+export function replicateOverWS(
+	ws: ReplicationWebSocket,
+	options: any,
+	authorization: any,
+	identifyPeer?: () => Promise<any>
+) {
 	const p = options.port || options.securePort;
 	const connectionId =
 		(process.pid % 1000) +
@@ -9007,43 +9017,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					case OPERATION_REQUEST: {
 						const requestId = takeRequestId(data);
 						try {
-							if (data?.operation === SHARDING_BOOTSTRAP_OPERATION) {
-								receiveShardingBootstrap(data, authorization)
-									.then(
-										(response) => answerOperation(data, { ...response, requestId }),
-										(error) => answerOperationError(data, requestId, error)
-									)
-									.catch((error) => logger.warn?.('Could not answer private sharding bootstrap request', error));
+							if (identifyPeer && !authorization?.name) {
+								// Detached, as every operation's execution is: a certificate check must not hold this socket's frames.
+								nodePrincipal()
+									.then((principal) => {
+										if (!wsClosed) receiveOperationRequest(data, requestId, principal);
+									})
+									.catch((error) => answerOperationError(data, requestId, error));
 								break;
 							}
-							const isAuthorizedNode = authorization?.replicates || authorization?.subscribers || authorization?.name;
-							// data may carry a secret (registry token / ssh key / password); redact before
-							// logging. The conditional logger skips arg evaluation when debug is inactive.
-							logger.debug?.('Received operation request', redactOperationForLog(data), 'from', remoteNodeName);
-							// Core's drop_table applies a forwarded drop as a peer's (conditional on its time, never to a
-							// node-local table); the context carries that, where a client's body cannot. An operation
-							// connection sends no NODE_NAME, so the peer is named by its authorization.
-							const replicatedFrom =
-								isAuthorizedNode && data?.operation === 'drop_table'
-									? (remoteNodeName ?? authorization.name ?? authorization.username)
-									: undefined;
-							server.operation(data, { user: authorization, replicatedFrom }, !isAuthorizedNode).then(
-								async (response) => {
-									try {
-										logger.debug?.('Requested request from finished', remoteNodeName, response);
-										// Drain streaming responses (e.g. get_analytics) into a concrete value so this
-										// single replication message can be encoded — see materializeOperationResponse.
-										answerOperationResult(data, requestId, await materializeOperationResponse(response));
-									} catch (error) {
-										logger.debug?.('Failed encoding operation response for', remoteNodeName, error);
-										answerOperationError(data, requestId, error);
-									}
-								},
-								(error) => {
-									logger.debug?.('Failed requested operation from', remoteNodeName, error);
-									answerOperationError(data, requestId, error);
-								}
-							);
+							receiveOperationRequest(data, requestId, authorization);
 						} catch (error) {
 							answerOperationError(data, requestId, error);
 						}
@@ -13247,6 +13230,90 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		} catch (error) {
 			logger.error?.(connectionId, 'Error closing connection', error);
 		}
+	}
+	function receiveOperationRequest(data, requestId, principal) {
+		if (data?.operation === SHARDING_BOOTSTRAP_OPERATION) {
+			receiveShardingBootstrap(data, principal)
+				.then(
+					(response) => answerOperation(data, { ...response, requestId }),
+					(error) => answerOperationError(data, requestId, error)
+				)
+				.catch((error) => logger.warn?.('Could not answer private sharding bootstrap request', error));
+			return;
+		}
+		const isAuthorizedNode = principal?.replicates || principal?.subscribers || principal?.name;
+		// data may carry a secret (registry token / ssh key / password); redact before
+		// logging. The conditional logger skips arg evaluation when debug is inactive.
+		logger.debug?.('Received operation request', redactOperationForLog(data), 'from', remoteNodeName);
+		// Core's drop_table applies a forwarded drop as a peer's (conditional on its time, never to a
+		// node-local table); the context carries that, where a client's body cannot. An operation
+		// connection sends no NODE_NAME, so the peer is named by its authorization.
+		const replicatedFrom =
+			isAuthorizedNode && data?.operation === 'drop_table'
+				? (remoteNodeName ?? principal.name ?? principal.username)
+				: undefined;
+		server.operation(data, { user: principal, replicatedFrom }, !isAuthorizedNode).then(
+			async (response) => {
+				try {
+					logger.debug?.('Requested request from finished', remoteNodeName, response);
+					// Drain streaming responses (e.g. get_analytics) into a concrete value so this
+					// single replication message can be encoded — see materializeOperationResponse.
+					answerOperationResult(data, requestId, await materializeOperationResponse(response));
+				} catch (error) {
+					logger.debug?.('Failed encoding operation response for', remoteNodeName, error);
+					answerOperationError(data, requestId, error);
+				}
+			},
+			(error) => {
+				logger.debug?.('Failed requested operation from', remoteNodeName, error);
+				answerOperationError(data, requestId, error);
+			}
+		);
+	}
+	// Operations only: subscriptions keep the authorization they were admitted under. Bound for the socket's life, as an
+	// upgrade-time node principal is, while it agrees with the name the peer announced.
+	let identifiedNode: any;
+	let identifiedFor: string | undefined;
+	let peerIdentification: Promise<any> | undefined;
+	let identityMismatchLogged = false;
+	async function nodePrincipal() {
+		if (identifiedNode && identifiedFor === remoteNodeName) return identifiedNode;
+		identifiedNode = undefined;
+		if (!peerIdentification) {
+			const attempt = identifyPeer().catch((error) => {
+				logger.warn?.(connectionId, 'Could not identify replication peer', remoteNodeName, error);
+				return undefined;
+			});
+			peerIdentification = attempt;
+			attempt.finally(() => {
+				if (peerIdentification === attempt) peerIdentification = undefined;
+			});
+		}
+		const node = await awaitWithTimeout(peerIdentification, PEER_IDENTIFICATION_TIMEOUT_MS);
+		if (!node?.name || wsClosed) return authorization;
+		if (remoteNodeName !== undefined) {
+			try {
+				configuredPeerIdentity(node, options, remoteNodeName, configuredPeerName);
+			} catch (error) {
+				if (!identityMismatchLogged)
+					logger.warn?.(connectionId, 'Replication peer identity mismatch', node.name, (error as Error)?.message);
+				identityMismatchLogged = true;
+				return authorization;
+			}
+		}
+		logger.info?.(
+			connectionId,
+			'Replication peer',
+			remoteNodeName ?? node.name,
+			'admitted as',
+			authorization?.username,
+			'is node',
+			node.name,
+			'for its operations'
+		);
+		identifiedNode = node;
+		identifiedFor = remoteNodeName;
+		return node;
 	}
 	// The requester stops waiting at its own deadline or when it restarts, and this node's work goes on,
 	// so an answer can be ready after its connection is gone. A send then drops it without a trace.
