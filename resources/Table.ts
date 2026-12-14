@@ -7594,8 +7594,7 @@ export function makeTable(options): TableResourceClass {
 						const contextExpiresAt = context?.expiresAt;
 						if (contextExpiresAt != undefined && !options?.isNotification) expiresAt = contextExpiresAt;
 					}
-					const noExpiration = expiresAt < 0;
-					let auditExpiresAt: number | undefined;
+					let auditExpiresAt: number | null | undefined = expiresAt < 0 ? -1 : undefined;
 					let additionalAuditRefs: Array<{ version: number; nodeId: number }> = []; // track additional audit refs to store
 					let receivedIdentityRefs: Array<{ version: number; nodeId: number }> | undefined;
 					// Bulk base-copy snapshot apply: store current-state directly with no audit/transaction-log entry
@@ -8641,7 +8640,7 @@ export function makeTable(options): TableResourceClass {
 					// The head is what the write merged onto; not existingEntry once the transaction wrote the key, since
 					// RocksDB reloads that through the transaction and LMDB does not.
 					if (precedesExisting < 0 && Object.is(fieldExpiresAtMs(recordToStore), fieldExpiresAtMs(existingRecord))) {
-						auditExpiresAt = expiresAt;
+						auditExpiresAt ??= expiresAt >= 0 ? expiresAt : null;
 						expiresAt = (priorStaged ?? existingEntry).expiresAt ?? -1;
 					}
 					if (!fullUpdate && type !== 'put') {
@@ -8770,7 +8769,6 @@ export function makeTable(options): TableResourceClass {
 								replicaDeadline,
 								expiresAt,
 								auditExpiresAt,
-								noExpiration,
 								recordVersion: txnTime,
 								recordNodeId: precedesExisting < 0 ? existingEntry?.nodeId : options?.nodeId,
 								nodeId: options?.nodeId,
@@ -16613,7 +16611,7 @@ export function makeTable(options): TableResourceClass {
 								{
 									user: (sourceContext as any)?.user,
 									expiresAt: sourceContext.expiresAt,
-									noExpiration: sourceContext.expiresAt < 0,
+									auditExpiresAt: sourceContext.expiresAt < 0 ? -1 : undefined,
 									residencyId,
 									residencySlot: residencyPolicy?.byAttribute ? slot : undefined,
 									transaction,

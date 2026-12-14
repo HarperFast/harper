@@ -162,16 +162,17 @@ function openSseSubscriber(node, path, { lastEventId } = {}) {
 							else if (line.startsWith('id:')) evId = line.slice(3).trim();
 							else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
 						}
-						if (evId) latestEventId = evId;
 						if (dataLines.length > 0) {
+							let parsed;
 							try {
-								const parsed = JSON.parse(dataLines.join('\n'));
-								events.push({ event: evType, id: evId, data: parsed });
-								applyToClientModel(model, parsed);
+								parsed = JSON.parse(dataLines.join('\n'));
 							} catch {
-								// ignore non-JSON keepalives
+								continue;
 							}
+							events.push({ event: evType, id: evId, data: parsed });
+							applyToClientModel(model, parsed);
 						}
+						if (evId) latestEventId = evId;
 					}
 				});
 			}
@@ -249,9 +250,7 @@ async function waitHealth(baseUrl) {
 				return false;
 			}
 		},
-		30_000,
-		200,
-		`HealthPing on ${baseUrl}`
+		{ timeoutMs: 30_000, pollMs: 200, description: `HealthPing on ${baseUrl}` }
 	);
 }
 
@@ -300,6 +299,8 @@ for (const engine of ['rocksdb', 'lmdb']) {
 		let longCustomShortExp;
 		let longCustomExactExp;
 		let shortCustomLongExp;
+		// what the joiner held right after the copy, before any of these rows could be evicted
+		const copiedBeforeExpiry = {};
 
 		const sharedConfig = (hostname) => ({
 			analytics: { aggregatePeriod: -1 },
@@ -620,8 +621,11 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					const pPat = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-patch-me', 1);
 					const f2 = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-fault-2', 1);
 					const f1 = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-fault-1', 1);
-					const bStatus = await sendOperation(nodeB, { operation: 'cluster_status' }).catch(() => ({}));
-					const dataSock = bStatus.connections?.[0]?.database_sockets?.find((s) => s.database === 'data');
+					const sLong = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-custom-long', 0);
+					const aStatus = await sendOperation(nodeA, { operation: 'cluster_status' }).catch(() => ({}));
+					const copying = (aStatus.connections ?? [])
+						.flatMap((connection) => connection.database_sockets ?? [])
+						.some((socket) => socket.database === 'data' && socket.sendingMessage === 'Copying');
 					return (
 						mNew.present &&
 						mNew.blobSha256 === expectedBlobHash(209, 0) &&
@@ -635,14 +639,20 @@ for (const engine of ['rocksdb', 'lmdb']) {
 						f2.blobSha256 === expectedBlobHash(208, 0) &&
 						f1.present &&
 						f1.blobSha256 === expectedBlobHash(105, 0) &&
-						dataSock &&
-						dataSock.sendingMessage !== 'Copying'
+						sLong.present &&
+						!copying
 					);
 				},
-				60_000,
-				400,
-				`Node B full-copy convergence (${engine})`
+				{ timeoutMs: 60_000, pollMs: 400, description: `Node B full-copy convergence (${engine})` }
 			);
+
+			for (const [table, id] of [
+				['PlainExpiryAsset', 'plain-short'],
+				['PlainExpiryAsset', 'plain-expired'],
+				['LongTtlMedia', 'long-expired'],
+				['LongTtlMedia', 'long-custom-short'],
+			])
+				copiedBeforeExpiry[id] = await inspectRec(nodeB.httpURL, table, id, 0);
 
 			const [s1, s2] = await Promise.all([sseLong.connected, ssePlain.connected]);
 			strictEqual(s1.statusCode, 200, 'SSE /LongTtlMedia/ must connect 200');
@@ -655,9 +665,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					const rB = await fetchWithRetry(`${nodeB.httpURL}/ShortTtlMedia/short-default`, { retries: 0 });
 					return rA.status === 404 && rB.status === 404 && Date.now() > plainShortExp + 500;
 				},
-				20_000,
-				300,
-				`ShortTtlMedia default expiry & eviction (${engine})`
+				{ timeoutMs: 20_000, pollMs: 300, description: `ShortTtlMedia default expiry & eviction (${engine})` }
 			);
 			await delay(2500);
 		});
@@ -737,28 +745,24 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			);
 			strictEqual(pFutureB.blobSha256, expectedBlobHash(101, 0));
 
-			const pShortB = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-short', 0);
-			if (pShortB.present) {
-				strictEqual(
-					pShortB.expiresAt,
-					plainShortExp,
-					`plain-short expiresAt must be preserved (${plainShortExp}), got ${pShortB.expiresAt}`
-				);
-			}
+			strictEqual(copiedBeforeExpiry['plain-short']?.present, true, 'plain-short must be copied to Node B');
+			strictEqual(
+				copiedBeforeExpiry['plain-short'].expiresAt,
+				plainShortExp,
+				`plain-short expiresAt must be the source's (${plainShortExp}), got ${copiedBeforeExpiry['plain-short'].expiresAt}`
+			);
 			const rShortB = await fetchWithRetry(`${nodeB.httpURL}/PlainExpiryAsset/plain-short`, { retries: 0 });
 			strictEqual(rShortB.status, 404, `Expired plain-short must return 404 on Node B, got ${rShortB.status}`);
 
-			const pExpB = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-expired', 0);
-			if (pExpB.present) {
-				strictEqual(
-					pExpB.expiresAt,
-					plainExpiredExp,
-					`plain-expired expiresAt must be preserved (${plainExpiredExp}), got ${pExpB.expiresAt}`
-				);
-			}
+			strictEqual(copiedBeforeExpiry['plain-expired']?.present, true, 'plain-expired must be copied to Node B');
+			strictEqual(
+				copiedBeforeExpiry['plain-expired'].expiresAt,
+				plainExpiredExp,
+				`plain-expired expiresAt must be the source's (${plainExpiredExp}), got ${copiedBeforeExpiry['plain-expired'].expiresAt}`
+			);
 			const rExpB = await fetchWithRetry(`${nodeB.httpURL}/PlainExpiryAsset/plain-expired`, { retries: 0 });
 			strictEqual(rExpB.status, 404, `Expired plain-expired must return 404 on Node B, got ${rExpB.status}`);
-			// Fresh post-copy SSE & WS subscribers on BOTH engines run initial scan (Table.ts:11480) and must filter expired rows
+			// Fresh post-copy SSE & WS subscribers on BOTH engines run initial scan and must filter expired rows
 			const freshSsePlain = openSseSubscriber(nodeB, '/PlainExpiryAsset/');
 			const freshWsPlain = openWsSubscriber(nodeB, '/PlainExpiryAsset/');
 			try {
@@ -767,9 +771,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				strictEqual(freshSseConn.statusCode, 200);
 				await waitForCondition(
 					() => freshSsePlain.model.has('plain-future') && freshWsPlain.model.has('plain-future'),
-					10_000,
-					100,
-					`Fresh post-copy PlainExpiryAsset subscribers (${engine})`
+					{ timeoutMs: 10_000, pollMs: 100, description: `Fresh post-copy PlainExpiryAsset subscribers (${engine})` }
 				);
 				strictEqual(
 					freshSsePlain.model.has('plain-expired'),
@@ -785,7 +787,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				freshSsePlain.close();
 				freshWsPlain.close();
 			}
-			// On RocksDB, pre-copy subscribers receive copy rows via emitCopyReloadMarkers -> reload scan (Table.ts:13940)
+			// On RocksDB, pre-copy subscribers receive copy rows via emitCopyReloadMarkers -> reload scan
 			if (engine === 'rocksdb') {
 				strictEqual(
 					ssePlain.model.has('plain-future'),
@@ -816,17 +818,15 @@ for (const engine of ['rocksdb', 'lmdb']) {
 		});
 
 		test('T3: @table(expiration): custom short and long TTLs and an expired row keep their expiresAt after an add_node copy', async () => {
-			const lExpB = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-expired', 0);
-			if (lExpB.present) {
-				strictEqual(
-					lExpB.expiresAt,
-					longExpiredExp,
-					`long-expired expiresAt must stay ${longExpiredExp}, got ${lExpB.expiresAt}`
-				);
-			}
+			strictEqual(copiedBeforeExpiry['long-expired']?.present, true, 'long-expired must be copied to Node B');
+			strictEqual(
+				copiedBeforeExpiry['long-expired'].expiresAt,
+				longExpiredExp,
+				`long-expired expiresAt must be the source's (${longExpiredExp}), got ${copiedBeforeExpiry['long-expired'].expiresAt}`
+			);
 			const rLExpB = await fetchWithRetry(`${nodeB.httpURL}/LongTtlMedia/long-expired`, { retries: 0 });
 			strictEqual(rLExpB.status, 404, `long-expired must return 404 on Node B, got ${rLExpB.status}`);
-			// Fresh post-copy SSE & WS subscribers on BOTH engines run initial scan (Table.ts:11480) and must filter expired rows
+			// Fresh post-copy SSE & WS subscribers on BOTH engines run initial scan and must filter expired rows
 			const freshSseLong = openSseSubscriber(nodeB, '/LongTtlMedia/');
 			const freshWsLong = openWsSubscriber(nodeB, '/LongTtlMedia/');
 			try {
@@ -835,9 +835,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				strictEqual(freshSseConn.statusCode, 200);
 				await waitForCondition(
 					() => freshSseLong.model.has('long-midcopy-new') && freshWsLong.model.has('long-midcopy-new'),
-					10_000,
-					100,
-					`Fresh post-copy LongTtlMedia subscribers (${engine})`
+					{ timeoutMs: 10_000, pollMs: 100, description: `Fresh post-copy LongTtlMedia subscribers (${engine})` }
 				);
 				strictEqual(
 					freshSseLong.model.has('long-expired'),
@@ -853,7 +851,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				freshSseLong.close();
 				freshWsLong.close();
 			}
-			// On RocksDB, pre-copy subscribers receive copy rows via emitCopyReloadMarkers -> reload scan (Table.ts:13940)
+			// On RocksDB, pre-copy subscribers receive copy rows via emitCopyReloadMarkers -> reload scan
 			if (engine === 'rocksdb') {
 				strictEqual(
 					sseLong.model.has('long-midcopy-new'),
@@ -877,14 +875,12 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				);
 			}
 
-			const lShortB = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-custom-short', 0);
-			if (lShortB.present) {
-				strictEqual(
-					lShortB.expiresAt,
-					longCustomShortExp,
-					`long-custom-short expiresAt must stay ${longCustomShortExp}, got ${lShortB.expiresAt}`
-				);
-			}
+			strictEqual(copiedBeforeExpiry['long-custom-short']?.present, true, 'long-custom-short must be copied to Node B');
+			strictEqual(
+				copiedBeforeExpiry['long-custom-short'].expiresAt,
+				longCustomShortExp,
+				`long-custom-short expiresAt must be the source's (${longCustomShortExp}), got ${copiedBeforeExpiry['long-custom-short'].expiresAt}`
+			);
 			const rLShortB = await fetchWithRetry(`${nodeB.httpURL}/LongTtlMedia/long-custom-short`, { retries: 0 });
 			strictEqual(rLShortB.status, 404, `long-custom-short must expire (404) on Node B, got ${rLShortB.status}`);
 
@@ -981,9 +977,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					const c = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-live-default', 0);
 					return a.present && b.present && c.present;
 				},
-				15_000,
-				200,
-				`Live replication of immortal & control records (${engine})`
+				{ timeoutMs: 15_000, pollMs: 200, description: `Live replication of immortal & control records (${engine})` }
 			);
 
 			await waitForCondition(
@@ -992,9 +986,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					const rB = await fetchWithRetry(`${nodeB.httpURL}/ShortTtlMedia/short-live-default`, { retries: 0 });
 					return rA.status === 404 && rB.status === 404;
 				},
-				15_000,
-				250,
-				`short-live-default control expiration (${engine})`
+				{ timeoutMs: 15_000, pollMs: 250, description: `short-live-default control expiration (${engine})` }
 			);
 			await delay(2500);
 
@@ -1036,12 +1028,11 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				tag: 'anchor',
 				expiryMode: 'default',
 			});
-			await waitForCondition(
-				() => postSse.model.has('long-resume-anchor') && postSse.latestEventId !== null,
-				15_000,
-				200,
-				`Post-copy SSE anchor (${engine})`
-			);
+			await waitForCondition(() => postSse.model.has('long-resume-anchor') && postSse.latestEventId !== null, {
+				timeoutMs: 15_000,
+				pollMs: 200,
+				description: `Post-copy SSE anchor (${engine})`,
+			});
 			const resumeId = postSse.latestEventId;
 			postSse.close();
 
@@ -1061,6 +1052,12 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				action: 'delete',
 			});
 
+			await waitForCondition(
+				async () =>
+					(await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-gap-create', 0)).present &&
+					(await fetchWithRetry(`${nodeB.httpURL}/LongTtlMedia/long-resume-anchor`, { retries: 0 })).status === 404,
+				{ timeoutMs: 15_000, pollMs: 200, description: `gap writes on Node B before the resume (${engine})` }
+			);
 			const resumed = openSseSubscriber(nodeB, '/LongTtlMedia/', { lastEventId: resumeId });
 			const conn2 = await resumed.connected;
 			strictEqual(conn2.statusCode, 200, `Resumed SSE must return 200, got ${conn2.statusCode}`);
@@ -1070,9 +1067,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					resumed.events.some(
 						(e) => (e.data?.id ?? e.data?.value?.id) === 'long-resume-anchor' && e.data?.type === 'delete'
 					),
-				15_000,
-				200,
-				`Resumed SSE gap delivery (${engine})`
+				{ timeoutMs: 15_000, pollMs: 200, description: `Resumed SSE gap delivery (${engine})` }
 			);
 			strictEqual(resumed.model.has('long-gap-create'), true);
 			strictEqual(resumed.model.has('long-resume-anchor'), false);
