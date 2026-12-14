@@ -232,7 +232,8 @@ describe('Resolved audit references fold once', function () {
 				const key = T.primaryStore.getEntry('local-0').version;
 				async function setHead(version, refs = []) {
 					const entry = T.primaryStore.getEntry('victim');
-					const { folded, ...value } = entry.value;
+					const value = { ...entry.value };
+					delete value.folded;
 					await root.transaction((native) =>
 						recordUpdater(T.primaryStore, T.tableId, T.auditStore)('victim', value, entry, version, 0, false, {
 							transaction: native,

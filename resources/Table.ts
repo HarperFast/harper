@@ -8281,9 +8281,8 @@ export function makeTable(options): TableResourceClass {
 								// says nothing about a write that follows the committed head: it merges unfiltered.
 								!(priorChange && followsCommittedHead(id, txnTime, options?.nodeId))
 							) {
-								// The head already includes the newer writes the walk could not collect, so an older plain
-								// value must not replace one it holds. A write with nothing left still merges, as an empty
-								// update: the row then carries its receipt, placement and audit ref like any merged write.
+								// A write with nothing left still merges, as an empty update: the row then carries its
+								// receipt, placement and audit ref like any merged write.
 								const remaining = remainingAgainstRecord(incrementalUpdateToApply ?? recordUpdate, existingRecord);
 								keepsHeadValue = !remaining;
 								incrementalUpdateToApply = remaining ?? {};
@@ -8661,7 +8660,7 @@ export function makeTable(options): TableResourceClass {
 								localOnly: options?.localOnly,
 								copyFrame: options?.copyFrame,
 								copyApply: isCopyApply,
-								unchangedValue: keepsHeadValue && !omitLocalRecord,
+								unchangedValue: keepsHeadValue && !(omitLocalRecord && !keepWriterReplica),
 							},
 							type,
 							false,
