@@ -184,8 +184,9 @@ function resolveCommit(root, ref, flag, env = process.env) {
 	try {
 		if (ref.startsWith('-')) throw new Error('an option, not a ref');
 		return gitIn(root, env, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`).trim();
-	} catch {
-		throw new Error(`${flag} ${ref} does not resolve to a commit in this checkout`);
+	} catch (error) {
+		const reason = String(error.stderr ?? '').trim();
+		throw new Error(`${flag} ${ref} does not resolve to a commit in this checkout${reason ? `: ${reason}` : ''}`);
 	}
 }
 
@@ -511,50 +512,59 @@ export async function checkDesignDocs({ root, base, push, baseLabel = base, env 
 
 const IDENT = 'design-docs-check';
 // No GIT_* variable, no user or system config or attributes: a merge driver or attribute set on one machine only would
-// make the merge differ from CI's. The repository's own config and attributes still apply.
-const isolatedEnv = () => ({
-	...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
-	GIT_CONFIG_GLOBAL: os.devNull,
-	GIT_CONFIG_NOSYSTEM: '1',
-	GIT_ATTR_NOSYSTEM: '1',
-	GIT_AUTHOR_NAME: IDENT,
-	GIT_AUTHOR_EMAIL: `${IDENT}@localhost`,
-	GIT_COMMITTER_NAME: IDENT,
-	GIT_COMMITTER_EMAIL: `${IDENT}@localhost`,
-});
+// make the merge differ from CI's. The repository's own config and attributes still apply, except the settings that
+// would change what the scratch tree holds: hooks and a sparse checkout.
+const isolatedEnv = (hooks) => {
+	const config = { 'core.attributesFile': os.devNull, 'core.hooksPath': hooks, 'core.sparseCheckout': 'false' };
+	return {
+		...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+		GIT_CONFIG_GLOBAL: os.devNull,
+		GIT_CONFIG_NOSYSTEM: '1',
+		GIT_ATTR_NOSYSTEM: '1',
+		GIT_CONFIG_COUNT: String(Object.keys(config).length),
+		...Object.fromEntries(
+			Object.entries(config).flatMap(([key, value], n) => [
+				[`GIT_CONFIG_KEY_${n}`, key],
+				[`GIT_CONFIG_VALUE_${n}`, value],
+			])
+		),
+		GIT_AUTHOR_NAME: IDENT,
+		GIT_AUTHOR_EMAIL: `${IDENT}@localhost`,
+		GIT_COMMITTER_NAME: IDENT,
+		GIT_COMMITTER_EMAIL: `${IDENT}@localhost`,
+	};
+};
 
 // `head` and `onto` need the history that links them: git finds the merge base itself.
 export async function checkDesignDocsOnto({ root, onto, head = 'HEAD' } = {}) {
-	const env = isolatedEnv();
-	const tip = resolveCommit(root, onto, '--onto', env);
-	const change = resolveCommit(root, head, '--head', env);
+	const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'design-docs-onto-'));
+	const tree = path.join(scratch, 'tree');
+	const hooks = path.join(scratch, 'hooks');
+	const env = isolatedEnv(hooks);
 	const run = (cwd, ...args) => {
-		const result = spawnSync('git', ['-c', `core.attributesFile=${os.devNull}`, ...args], {
-			cwd,
-			env,
-			encoding: 'utf8',
-			maxBuffer: 1 << 26,
-		});
+		const result = spawnSync('git', args, { cwd, env, encoding: 'utf8', maxBuffer: 1 << 26 });
 		if (result.error || result.signal)
 			throw new Error(`git ${args[0]} did not finish: ${result.error?.message ?? `killed by ${result.signal}`}`);
 		return result;
 	};
-	const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'design-docs-onto-'));
-	const tree = path.join(scratch, 'tree');
 	try {
-		const hooks = path.join(scratch, 'hooks');
 		fs.mkdirSync(hooks);
-		const added = run(root, '-c', `core.hooksPath=${hooks}`, 'worktree', 'add', '--quiet', '--detach', tree, tip);
+		const tip = resolveCommit(root, onto, '--onto', env);
+		const change = resolveCommit(root, head, '--head', env);
+		const added = run(root, 'worktree', 'add', '--quiet', '--detach', tree, tip);
 		if (added.status !== 0) throw new Error(`cannot check out ${onto} to merge onto: ${added.stderr.trim()}`);
-		const merged = run(tree, 'merge', '--no-commit', '--no-ff', '--no-edit', change);
+		const merged = change === tip ? { status: 0 } : run(tree, 'merge', '--no-commit', '--no-ff', '--no-edit', change);
 		if (merged.status !== 0) {
 			const unmerged = run(tree, 'diff', '--name-only', '--diff-filter=U');
 			if (unmerged.status !== 0) throw new Error(`cannot list the conflicts: ${unmerged.stderr.trim()}`);
 			const conflicts = unmerged.stdout.split('\n').filter(Boolean);
-			if (!conflicts.length)
-				throw new Error(
-					`cannot merge ${head} onto ${onto}: ${(merged.stderr || merged.stdout).trim()} (does the checkout hold the history that links them?)`
-				);
+			if (!conflicts.length) {
+				const output = (merged.stderr || merged.stdout).trim();
+				const history = /unrelated histories|not something we can merge|shallow/i.test(output)
+					? ' (does the checkout hold the history that links them?)'
+					: '';
+				throw new Error(`cannot merge ${head} onto ${onto}: ${output}${history}`);
+			}
 			return {
 				errors: [
 					`${head} (${change.slice(0, 10)}) does not merge cleanly onto ${onto} (${tip.slice(0, 10)}); conflicts in ${conflicts.join(', ')} — merge or rebase it, which runs this check again`,
@@ -565,7 +575,11 @@ export async function checkDesignDocsOnto({ root, onto, head = 'HEAD' } = {}) {
 		return { ...(await checkDesignDocs({ root: tree, base: tip, baseLabel: onto, env })), tip, change };
 	} finally {
 		for (const remove of [
-			() => run(root, 'worktree', 'remove', '--force', tree),
+			() => {
+				if (!fs.existsSync(tree)) return;
+				const removed = run(root, 'worktree', 'remove', '--force', '--force', tree);
+				if (removed.status !== 0) throw new Error(removed.stderr.trim());
+			},
 			() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }),
 		]) {
 			try {

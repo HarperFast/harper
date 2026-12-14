@@ -114,7 +114,7 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 		commit('base');
 		git(work, 'push', '-q', 'origin', 'main');
 
-		// The pull request forks at base with two commits; main moves once before GitHub builds the merge ref and once after.
+		// Main moves once before GitHub builds the merge ref and once after, so the checkout lacks the merge base.
 		git(work, 'checkout', '-q', '-b', 'b');
 		write({ 'lib/other.txt': 'first commit of the pull request\n' });
 		commit('b1');

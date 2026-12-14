@@ -1,6 +1,15 @@
 import assert from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -741,6 +750,28 @@ describe('build-tools/check-design-docs.mjs', function () {
 			const union = () =>
 				withEnv({ XDG_CONFIG_HOME: xdg }, () => checkDesignDocsOnto({ root: dir, onto: 'c', head: 'd' }));
 			assert.match((await union()).errors.join('\n'), /conflicts in lib\/DESIGN\.md/, 'a user-level union merge');
+		});
+
+		it("runs none of the repository's hooks and checks out the whole tree despite a sparse checkout", async function () {
+			if (process.platform === 'win32') this.skip();
+			const ran = `${dir}-hook-ran`;
+			const hooks = join(dir, '.git', 'hooks');
+			mkdirSync(hooks, { recursive: true });
+			for (const hook of ['post-checkout', 'post-merge', 'post-index-change']) {
+				writeFileSync(join(hooks, hook), `#!/bin/sh\necho ${hook} >> "${ran}"\n`);
+				chmodSync(join(hooks, hook), 0o755);
+			}
+			branch('a', { 'lib/DESIGN.md': noteOf(base + 100, { head: prose('a', 100) }) });
+			branch('b', { 'lib/DESIGN.md': noteOf(base + 100, { tail: prose('b', 100) }) });
+			git('sparse-checkout', 'set', '--cone', 'elsewhere');
+			assert.strictEqual(existsSync(join(dir, 'lib')), false, 'the caller checkout is sparse');
+			rmSync(ran, { force: true });
+			const result = await checkDesignDocsOnto({ root: dir, onto: 'a', head: 'b' });
+			assert.deepStrictEqual(result.errors, [], 'the index links into lib, which the sparse checkout omits');
+			const hooksRan = existsSync(ran);
+			rmSync(ran, { force: true });
+			assert.strictEqual(hooksRan, false, 'no hook ran');
+			assert.strictEqual(git('config', '--get', 'core.sparseCheckout'), 'true', "the caller's setting is left alone");
 		});
 
 		it('reads the merged tree, not the repository an inherited GIT_DIR names', async function () {
