@@ -13,8 +13,8 @@ import { copyFrameExpiresAt, copyFrameExtendedType } from '#src/pro/replication/
 const VERSION = 1_800_000_000_000;
 
 // what the copy walk sends for a row, decoded as its receiver decodes it
-function copied(entry, { isReplica = false, legacyStubCopy = false } = {}) {
-	const expiresAt = copyFrameExpiresAt(entry, isReplica);
+function copied(entry, { isStub = false, isReplica = false, legacyStubCopy = false } = {}) {
+	const expiresAt = copyFrameExpiresAt(entry, isStub);
 	const extendedType = copyFrameExtendedType(entry, isReplica, legacyStubCopy, expiresAt);
 	const decoded = readAuditEntry(
 		Buffer.from(
@@ -65,7 +65,7 @@ describe('the expiry a base-copy frame states', () => {
 		assert.strictEqual(decoded.expiresAt, -1);
 	});
 
-	it('states nothing for a bodyless row or a replica, so the flag never travels without a value', () => {
+	it('states nothing for a bodyless row, a stub or a replica, so the flag never travels without a value', () => {
 		for (const entry of [
 			{ value: null, metadataFlags: FULL_WRITE_HEAD },
 			{ value: undefined, expiresAt: VERSION, metadataFlags: HAS_EXPIRATION },
@@ -74,12 +74,14 @@ describe('the expiry a base-copy frame states', () => {
 			assert.strictEqual(expiresAt, undefined);
 			assert.strictEqual(copyFrameExtendedType(entry, false, false, expiresAt) & HAS_EXPIRATION_EXTENDED_TYPE, 0);
 		}
-		const replica = copied(
-			{ value: { id: 'row' }, expiresAt: VERSION, metadataFlags: HAS_EXPIRATION | HAS_BLOBS },
-			{ isReplica: true }
-		);
-		assert.strictEqual(replica.extendedType & HAS_EXPIRATION_EXTENDED_TYPE, 0);
-		assert.strictEqual(replica.decoded.expiresAt, undefined);
+		for (const isReplica of [false, true]) {
+			const stub = copied(
+				{ value: { id: 'row' }, expiresAt: VERSION, metadataFlags: HAS_EXPIRATION | HAS_BLOBS },
+				{ isStub: true, isReplica }
+			);
+			assert.strictEqual(stub.extendedType & HAS_EXPIRATION_EXTENDED_TYPE, 0);
+			assert.strictEqual(stub.decoded.expiresAt, undefined);
+		}
 		assert.strictEqual(
 			copyFrameExtendedType({ value: { id: 'row' }, metadataFlags: HAS_BLOBS }, true, false, undefined) & HAS_BLOBS,
 			0,

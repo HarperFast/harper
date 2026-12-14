@@ -1148,11 +1148,11 @@ export function isValidRecordVersion(value: unknown): boolean {
 }
 /**
  * The expiry a base-copy frame states for a row: the row's own, or -1 when a row with a body has none, so the
- * receiver stores what the source holds and applies no default of its own. A replica's lifetime is its holder's
- * and a bodyless row has none, so those state nothing.
+ * receiver stores what the source holds and applies no default of its own. A stub or replica is copied as the
+ * stub its holder would send, which states none, and neither does a bodyless row.
  */
-export function copyFrameExpiresAt(entry: any, isReplica: boolean): number | undefined {
-	if (isReplica || entry.value == null) return undefined;
+export function copyFrameExpiresAt(entry: any, isStub: boolean): number | undefined {
+	if (isStub || entry.value == null) return undefined;
 	return entry.expiresAt >= 0 ? entry.expiresAt : -1;
 }
 export function copyFrameExtendedType(
@@ -11506,7 +11506,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 															if (createdTimeName && entry.value[createdTimeName] != null)
 																copyValue[createdTimeName] = entry.value[createdTimeName];
 														}
-														const copyExpiresAt = copyFrameExpiresAt(entry, isReplica);
+														const copyExpiresAt = copyFrameExpiresAt(entry, isStub);
 														const copyExtendedType = copyFrameExtendedType(
 															entry,
 															isReplica,
