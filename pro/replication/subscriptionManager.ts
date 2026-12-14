@@ -17,7 +17,12 @@ import {
 	lastingRecycleRefusal,
 } from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
-import { isWorkerSilent, replicationWorkers, WORKER_RECYCLE_SILENCE_MS } from './replicationWorkers.ts';
+import {
+	isWorkerSilent,
+	replicationWorkers,
+	WORKER_RECYCLE_SILENCE_MS,
+	WORKER_SILENCE_THRESHOLD_MS,
+} from './replicationWorkers.ts';
 import { isWorkerPoolActive } from '../../server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
 import { lastTimeInAuditStore } from '../../resources/nodeIdMapping.ts';
@@ -310,7 +315,12 @@ export function recycleOnReconcileTick(args: {
 		return;
 	}
 	for (const reported of state.refusedReported) {
-		if (!reported.recycled && confirmedSilent.includes(reported) && pool.includes(reported)) continue;
+		// Recovered means reporting again, not merely unconfirmed: an untrusted tick (a paused main thread) confirms
+		// nothing while the worker is still silent.
+		const stillStalled =
+			pool.includes(reported) &&
+			(confirmedSilent.includes(reported) || (silenceOf(reported, now) ?? 0) >= WORKER_SILENCE_THRESHOLD_MS);
+		if (!reported.recycled && stillStalled) continue;
 		if (state.refusedReported.size === 1) status({ resolves: 'replication.recycle-refused' });
 		state.refusedReported.delete(reported);
 	}

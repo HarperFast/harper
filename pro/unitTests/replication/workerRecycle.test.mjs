@@ -107,12 +107,18 @@ describe('recycleOnReconcileTick', () => {
 	});
 	it('resolves that status once the refused worker recovers or leaves the pool', () => {
 		const state = { lastRecycleAt: undefined, refusedReported: new Set([sole]) };
-		const recovered = tick({ state, confirmedSilent: [] });
+		const recovered = tick({ state, confirmedSilent: [], silenceOf: () => 0 });
 		assert.deepStrictEqual(recovered.calls.statuses, [{ resolves: 'replication.recycle-refused' }]);
 		assert.strictEqual(state.refusedReported.size, 0);
 		const leftState = { lastRecycleAt: undefined, refusedReported: new Set([sole]) };
 		const left = tick({ state: leftState, pool: [sibling], canRecycle: () => false });
 		assert.deepStrictEqual(left.calls.statuses, [{ resolves: 'replication.recycle-refused' }]);
+	});
+	it('keeps that status through an untrusted tick that confirms nothing while the worker is still silent', () => {
+		const state = { lastRecycleAt: undefined, refusedReported: new Set([sole]) };
+		const { calls } = tick({ state, confirmedSilent: [], canRecycle: () => false });
+		assert.deepStrictEqual(calls.statuses, []);
+		assert.strictEqual(state.refusedReported.has(sole), true);
 	});
 	it('resolves that status once the refused worker is recycled', () => {
 		const recycledWorker = { threadId: 5, recycled: true };
