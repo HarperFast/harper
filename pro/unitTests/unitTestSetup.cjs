@@ -12,6 +12,7 @@ process.env.STORAGE_PATH = testDir;
 process.env._DISABLE_NATS = 'true';
 process.env.LOGGING_STDSTREAMS = 'false';
 process.env.HARPER_TEST_RECORD_LOCK_REFRESH_RETRY_MS = '10';
+process.env.HARPER_TEST_PEER_IDENTIFICATION_TIMEOUT_MS = '1000';
 
 function removeTestDir() {
 	try {
