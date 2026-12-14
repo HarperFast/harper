@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -10,6 +10,7 @@ import {
 	MAP_BUDGET,
 	MAP_LINES,
 	checkDesignDocs,
+	checkDesignDocsOnto,
 	classifySpan,
 	codeSpans,
 	staleReport,
@@ -538,6 +539,226 @@ describe('build-tools/check-design-docs.mjs', function () {
 		it('fails on a base that does not resolve rather than skipping the ratchet', async function () {
 			await assert.rejects(errorsOf({ base: 'no-such-ref' }), /--base no-such-ref does not resolve to a commit/);
 			await assert.rejects(errorsOf({ base: '--output=x' }), /--base --output=x does not resolve to a commit/);
+		});
+	});
+
+	describe('--onto', function () {
+		const over = DESIGN_BUDGET + 4096;
+		const KEY = /lib\/DESIGN\.md is [\d,]+ bytes, over its budget/;
+		const filler = Array.from({ length: 30 }, (_, i) => `Filler line ${i}.`).join('\n');
+		// Head and tail sit far enough apart for two changes, one in each, to merge cleanly.
+		const noteOf = (size, { head = '', tail = '' } = {}) => {
+			const build = (pad) => `## Note\n\n${head}\n\n${prose('pad', pad)}\n${filler}\n\n${tail}\n`;
+			let pad = size - bytesOf(build(2));
+			pad += size - bytesOf(build(pad));
+			const doc = build(pad);
+			assert.strictEqual(bytesOf(doc), size);
+			return doc;
+		};
+		const base = DESIGN_BUDGET - 400;
+		let git;
+		let commit;
+		let fork;
+		const branch = (name, files, from = 'main') => {
+			git('checkout', '-q', '-B', name, from);
+			write(dir, files);
+			return commit(name);
+		};
+		const unrelated = () => {
+			git('checkout', '-q', '--orphan', 'unrelated');
+			git('rm', '-rfq', '.');
+			write(dir, { '.gitignore': '.git-test-config\n', 'DESIGN.md': INDEX, 'lib/DESIGN.md': NOTE });
+			return commit('unrelated');
+		};
+		const worktrees = () => git('worktree', 'list').split('\n').length;
+		const TMP_VARS = ['TMPDIR', 'TEMP', 'TMP'];
+		const withEnv = async (vars, fn) => {
+			const saved = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
+			Object.assign(process.env, vars);
+			try {
+				return await fn();
+			} finally {
+				for (const [key, value] of Object.entries(saved)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+			}
+		};
+		beforeEach(function () {
+			dir = createTree({ 'lib/DESIGN.md': noteOf(base) });
+			({ git, commit } = isolatedGit(dir));
+			fork = commit('base');
+		});
+
+		it('fails the second of two changes that each fit but overflow together, which the stale base passes', async function () {
+			branch('a', { 'lib/DESIGN.md': noteOf(base + 300, { head: prose('a', 300) }) });
+			branch('b', { 'lib/DESIGN.md': noteOf(base + 300, { tail: prose('b', 300) }) });
+			assert.deepStrictEqual(await errorsOf({ base: fork }), [], 'b fits against the base it was made on');
+			git('checkout', '-q', 'main');
+			git('merge', '-q', '--no-ff', '-m', 'merge a', 'a');
+			git('checkout', '-q', 'b');
+			assert.deepStrictEqual(await errorsOf({ base: fork }), [], 'the base GitHub built its merge on still passes');
+
+			const { errors, tip, change } = await checkDesignDocsOnto({ root: dir, onto: 'main' });
+			assert.match(errors.join('\n'), KEY);
+			assert.strictEqual(tip, git('rev-parse', 'main'));
+			assert.strictEqual(change, git('rev-parse', 'b'));
+			git('checkout', '-q', 'a');
+			assert.deepStrictEqual(
+				(await checkDesignDocsOnto({ root: dir, onto: 'main' })).errors,
+				[],
+				'a merged first and fits'
+			);
+		});
+
+		it('merges the head, not the merge commit that already holds the base side of a hunk', async function () {
+			const hunk = prose('h', 200);
+			const tail = prose('t', 250);
+			const p = branch('p', { 'lib/DESIGN.md': noteOf(base + 200, { head: hunk }) });
+			branch('main', { 'lib/DESIGN.md': noteOf(base + 200, { head: hunk }) });
+			git('checkout', '-q', '--detach', 'main');
+			git('merge', '-q', '--no-ff', '-m', 'the merge ref GitHub built', p);
+			const event = git('rev-parse', 'HEAD');
+			branch('main', { 'lib/DESIGN.md': noteOf(base + 250, { tail }) });
+			git('checkout', '-q', '--detach', event);
+			assert.deepStrictEqual(await errorsOf({ base: 'HEAD^1' }), []);
+
+			assert.match((await checkDesignDocsOnto({ root: dir, onto: 'main', head: p })).errors.join('\n'), KEY);
+			assert.deepStrictEqual(
+				(await checkDesignDocsOnto({ root: dir, onto: 'main' })).errors,
+				[],
+				'the old merge commit lost the head side of the hunk the new tip reverted'
+			);
+		});
+
+		it('fails a conflict, naming the paths, and a head that shares no history with the tip', async function () {
+			branch('a', { 'lib/DESIGN.md': noteOf(base, { head: prose('a', 90) }) });
+			branch('b', { 'lib/DESIGN.md': noteOf(base, { head: prose('b', 90) }) });
+			git('checkout', '-q', 'main');
+			git('merge', '-q', '--no-ff', '-m', 'merge a', 'a');
+			git('checkout', '-q', 'b');
+			const { errors } = await checkDesignDocsOnto({ root: dir, onto: 'main' });
+			assert.deepStrictEqual(errors, [
+				'HEAD does not merge cleanly onto main; conflicts in lib/DESIGN.md — merge or rebase it, which runs this check again',
+			]);
+
+			unrelated();
+			await assert.rejects(
+				checkDesignDocsOnto({ root: dir, onto: 'main' }),
+				/cannot merge HEAD onto main: .*unrelated histories/
+			);
+		});
+
+		it('judges against the tip: a file left over its ceiling there stays a warning for a change that does not touch it', async function () {
+			write(dir, {
+				'lib/DESIGN.md': sized(over),
+				'lib/code.ts': 'export const a = 1;\n',
+				[CEILINGS_FILE]: ceilings({ 'lib/DESIGN.md': over - 50 }),
+			});
+			branch('feature', { 'lib/code.ts': 'export const a = 2;\n' }, commit('main left red by a race'));
+			const { errors, warnings } = await checkDesignDocsOnto({ root: dir, onto: 'main' });
+			assert.deepStrictEqual(errors, []);
+			assert.match(warnings.join('\n'), /over its ceiling .*unchanged since main/);
+			write(dir, { 'lib/DESIGN.md': `${sized(over)}more\n` });
+			const touched = commit('touches it');
+			assert.match(
+				(await checkDesignDocsOnto({ root: dir, onto: 'main', head: touched })).errors.join('\n'),
+				/over its ceiling/
+			);
+		});
+
+		it('judges a head that descends from the tip, and a tip that holds the head', async function () {
+			branch('b', { 'lib/DESIGN.md': noteOf(base + 500, { tail: prose('b', 500) }) });
+			assert.match((await checkDesignDocsOnto({ root: dir, onto: 'main' })).errors.join('\n'), KEY);
+			assert.deepStrictEqual((await checkDesignDocsOnto({ root: dir, onto: 'b' })).errors, []);
+			assert.deepStrictEqual((await checkDesignDocsOnto({ root: dir, onto: 'b', head: 'main' })).errors, []);
+		});
+
+		it('leaves the checkout, its worktree list and the temp directory as it found them', async function () {
+			const tmp = mkdtempSync(join(tmpdir(), 'design-docs-private-'));
+			try {
+				await withEnv(Object.fromEntries(TMP_VARS.map((key) => [key, tmp])), async () => {
+					branch('a', { 'lib/DESIGN.md': noteOf(base + 500, { head: prose('a', 500) }) });
+					write(dir, { 'lib/uncommitted.txt': 'x\n' });
+					await checkDesignDocsOnto({ root: dir, onto: 'main' });
+					assert.deepStrictEqual(readdirSync(tmp), []);
+					assert.strictEqual(worktrees(), 1);
+					assert.strictEqual(git('status', '--porcelain'), '?? lib/uncommitted.txt');
+					await assert.rejects(
+						checkDesignDocsOnto({ root: dir, onto: 'no-such-ref' }),
+						/--onto no-such-ref does not resolve/
+					);
+					await assert.rejects(
+						checkDesignDocsOnto({ root: dir, onto: 'main', head: '--all' }),
+						/--head --all does not resolve/
+					);
+					await assert.rejects(
+						checkDesignDocsOnto({ root: dir, onto: '--output=x' }),
+						/--onto --output=x does not resolve/
+					);
+					unrelated();
+					await assert.rejects(checkDesignDocsOnto({ root: dir, onto: 'main' }), /cannot merge HEAD onto main/);
+					assert.deepStrictEqual(readdirSync(tmp), []);
+					assert.strictEqual(worktrees(), 1);
+				});
+			} finally {
+				rmSync(tmp, { recursive: true, force: true });
+			}
+		});
+
+		it('ignores git configuration outside the repository, as CI has none', async function () {
+			if (process.platform === 'win32') this.skip();
+			const driver = join(dir, 'driver-ran');
+			writeFileSync(join(dir, '.gitattributes'), 'lib/DESIGN.md merge=probe\n');
+			commit('attributes');
+			branch('a', { 'lib/DESIGN.md': noteOf(base, { head: prose('a', 90) }) });
+			branch('b', { 'lib/DESIGN.md': noteOf(base, { head: prose('b', 90) }) });
+			const config = join(dir, '.git-test-config');
+			git(
+				'config',
+				'--file',
+				config,
+				'merge.probe.driver',
+				`sh -c 'echo ran > "${driver}"; cp %A %A.out; mv %A.out %A'`
+			);
+			const { errors } = await withEnv({ GIT_CONFIG_GLOBAL: config }, () =>
+				checkDesignDocsOnto({ root: dir, onto: 'a', head: 'b' })
+			);
+			assert.match(errors.join('\n'), /conflicts in lib\/DESIGN\.md/);
+			assert.throws(() => readFileSync(driver), /ENOENT/);
+		});
+
+		describe('command line', function () {
+			const run = (...args) =>
+				spawnSync(process.execPath, [CLI, '--root', dir, ...args], { encoding: 'utf8', timeout: DEADLINE });
+
+			it('exits 1 with the error and the merge it judged, 0 when the merge fits', function () {
+				branch('a', { 'lib/DESIGN.md': noteOf(base + 300, { head: prose('a', 300) }) });
+				branch('b', { 'lib/DESIGN.md': noteOf(base + 300, { tail: prose('b', 300) }) }, fork);
+				git('checkout', '-q', 'main');
+				git('merge', '-q', '--no-ff', '-m', 'merge a', 'a');
+				const failing = run('--onto', 'main', '--head', 'b');
+				assert.strictEqual(failing.status, 1, failing.stderr);
+				assert.match(failing.stdout, /^design docs: [0-9a-f]{10} merged onto main \([0-9a-f]{10}\)$/m);
+				assert.match(failing.stderr, KEY);
+				const passing = run('--onto', 'main', '--head', 'a');
+				assert.strictEqual(passing.status, 0, passing.stderr);
+			});
+
+			it('exits 2 for flags that do not combine, and for refs that do not resolve', function () {
+				for (const args of [
+					['--onto', 'main', '--base', 'main'],
+					['--onto', 'main', '--push'],
+					['--onto', 'main', '--stale'],
+					['--onto', 'main', '--update-ceilings'],
+					['--head', 'main'],
+					['--onto'],
+					['--onto', 'no-such-ref'],
+				]) {
+					const result = run(...args);
+					assert.strictEqual(result.status, 2, `${args.join(' ')}: ${result.stderr}`);
+				}
+			});
 		});
 	});
 

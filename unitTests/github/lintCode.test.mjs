@@ -1,6 +1,6 @@
 import assert from 'node:assert';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { parse } from 'yaml';
@@ -9,6 +9,7 @@ const ROOT = resolve(import.meta.dirname, '../..');
 const workflow = parse(readFileSync(join(ROOT, '.github/workflows/lint-code.yaml'), 'utf8'));
 const step = workflow.jobs.runLinter.steps.find((candidate) => candidate.name === 'Check design docs');
 const BEFORE = '0123456789abcdef0123456789abcdef01234567';
+const HEAD = 'fedcba9876543210fedcba9876543210fedcba98';
 
 describe('lint-code.yaml design-docs step', function () {
 	let dir;
@@ -38,9 +39,10 @@ describe('lint-code.yaml design-docs step', function () {
 		return readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n');
 	};
 
-	it('compares a pull request with its base and holds it to the floor rule', function () {
-		assert.deepStrictEqual(callsFor({ EVENT: 'pull_request', BEFORE: '' }), [
-			'npm run check:design-docs -- --base HEAD^1',
+	it("judges a pull request's head merged onto its base branch's current tip", function () {
+		assert.deepStrictEqual(callsFor({ EVENT: 'pull_request', BEFORE: '', BASE_REF: 'v5.4', HEAD_SHA: HEAD }), [
+			'git fetch --no-tags --filter=blob:none --depth=2147483647 origin +refs/heads/v5.4:refs/remotes/origin/v5.4',
+			`npm run check:design-docs -- --onto origin/v5.4 --head ${HEAD}`,
 		]);
 	});
 
@@ -55,5 +57,124 @@ describe('lint-code.yaml design-docs step', function () {
 		assert.deepStrictEqual(callsFor({ EVENT: 'push', BEFORE: '0'.repeat(40) }), ['npm run check:design-docs --']);
 		rmSync(join(dir, 'calls'));
 		assert.deepStrictEqual(callsFor({ EVENT: 'schedule', BEFORE: '' }), ['npm run check:design-docs --']);
+	});
+});
+
+describe('lint-code.yaml design-docs step on a pull request', function () {
+	const CHECKER = join(ROOT, 'build-tools/check-design-docs.mjs');
+	const BUDGET = 40 * 1024;
+	let dir;
+	afterEach(function () {
+		if (dir) rmSync(dir, { recursive: true, force: true });
+		dir = undefined;
+	});
+
+	const words = (seed, bytes) => {
+		let text = '';
+		for (let i = 0; text.length < bytes; i++) text += ` ${seed}${i}`;
+		return `${text.slice(1, bytes)}\n`;
+	};
+	// A note of `size` bytes whose head and tail paragraphs are far enough apart for two edits to merge cleanly.
+	const note = (size, { head = '', tail = '' } = {}) => {
+		const build = (pad) => `## Note\n\n${head}\n\n${words('pad', pad)}\n${tail}\n`;
+		let pad = size - Buffer.byteLength(build(2));
+		pad += size - Buffer.byteLength(build(pad));
+		return build(pad);
+	};
+
+	// A bare origin, a stale merge ref for pull request 1 (b merged onto main), then main moving on with a's change.
+	const fixture = ({ advance }) => {
+		dir = mkdtempSync(join(tmpdir(), 'lint-code-pr-'));
+		const config = join(dir, 'gitconfig');
+		writeFileSync(config, '[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n');
+		const env = {
+			...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+			GIT_CONFIG_GLOBAL: config,
+			GIT_CONFIG_NOSYSTEM: '1',
+		};
+		const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8', timeout: 60_000 }).trim();
+		const origin = join(dir, 'origin.git');
+		git(dir, 'init', '-q', '--bare', '-b', 'main', origin);
+		git(origin, 'config', 'uploadpack.allowFilter', 'true');
+		git(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+		const url = `file://${origin}`;
+		const work = join(dir, 'work');
+		mkdirSync(join(work, 'lib'), { recursive: true });
+		git(work, 'init', '-q', '-b', 'main');
+		git(work, 'remote', 'add', 'origin', url);
+		const write = (files) => {
+			for (const [file, text] of Object.entries(files)) writeFileSync(join(work, file), text);
+		};
+		const commit = (message) => {
+			git(work, 'add', '-A');
+			git(work, 'commit', '-q', '-m', message);
+			return git(work, 'rev-parse', 'HEAD');
+		};
+		const base = BUDGET - 400;
+		write({ 'DESIGN.md': '- [Note](lib/DESIGN.md#note) — one line.\n', 'lib/DESIGN.md': note(base) });
+		commit('base');
+		git(work, 'push', '-q', 'origin', 'main');
+
+		git(work, 'checkout', '-q', '-b', 'b');
+		write({ 'lib/DESIGN.md': note(base + 300, { tail: words('b', 300) }) });
+		const head = commit('b');
+		git(work, 'checkout', '-q', '--detach', 'main');
+		git(work, 'merge', '-q', '--no-ff', '-m', 'merge b', 'b');
+		git(work, 'push', '-q', 'origin', 'HEAD:refs/pull/1/merge');
+
+		git(work, 'checkout', '-q', 'main');
+		if (advance) {
+			write({ 'lib/DESIGN.md': note(base + 300, { head: words('a', 300) }) });
+			commit('a');
+			git(work, 'push', '-q', 'origin', 'main');
+		}
+
+		// What actions/checkout leaves for a pull_request event: the merge commit and its two parents, nothing else.
+		const ci = join(dir, 'ci');
+		mkdirSync(ci);
+		git(ci, 'init', '-q', '-b', 'main');
+		git(ci, 'remote', 'add', 'origin', url);
+		git(ci, 'fetch', '-q', '--no-tags', '--depth=2', 'origin', 'refs/pull/1/merge');
+		git(ci, 'checkout', '-q', '--detach', 'FETCH_HEAD');
+		const bin = join(dir, 'bin');
+		mkdirSync(bin);
+		const npm = join(bin, 'npm');
+		writeFileSync(npm, `#!/bin/sh\nshift 3\nexec "${process.execPath}" "${CHECKER}" --root "$PWD" "$@"\n`);
+		chmodSync(npm, 0o755);
+		const script = join(dir, 'step.sh');
+		writeFileSync(script, step.run);
+		const run = () =>
+			spawnSync('bash', ['--noprofile', '--norc', '-e', script], {
+				cwd: ci,
+				env: {
+					...env,
+					PATH: `${bin}${delimiter}${process.env.PATH}`,
+					EVENT: 'pull_request',
+					BEFORE: '',
+					BASE_REF: 'main',
+					HEAD_SHA: head,
+				},
+				encoding: 'utf8',
+				timeout: 120_000,
+			});
+		return { run, git, ci, head };
+	};
+
+	it('fails a pull request whose stale merge commit passes once the base branch has moved', function () {
+		const { run, git, ci, head } = fixture({ advance: true });
+		const stale = spawnSync(process.execPath, [CHECKER, '--root', ci, '--base', 'HEAD^1'], { encoding: 'utf8' });
+		assert.strictEqual(stale.status, 0, `the check this step replaced passes the stale merge commit: ${stale.stderr}`);
+		const result = run();
+		assert.strictEqual(result.status, 1, result.stderr);
+		assert.match(result.stdout, new RegExp(`design docs: ${head.slice(0, 10)} merged onto origin/main`));
+		assert.match(result.stderr, /lib\/DESIGN\.md is [\d,]+ bytes, over its budget/);
+		assert.strictEqual(git(ci, 'status', '--porcelain'), '', 'the job checkout is left as it was');
+		assert.strictEqual(git(ci, 'worktree', 'list').split('\n').length, 1);
+	});
+
+	it('passes the same pull request while the base branch has not moved', function () {
+		const result = fixture({ advance: false }).run();
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.match(result.stdout, /merged onto origin\/main/);
 	});
 });

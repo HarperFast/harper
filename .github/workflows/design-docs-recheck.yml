@@ -1,0 +1,38 @@
+name: Recheck design docs on open pull requests
+
+# lint-code.yaml judges a pull request as its head merged onto the base branch's tip as of its run. A pull request that
+# went green before another design-doc change landed is not run again by GitHub, so two changes that each fit the byte
+# budget could both merge and overflow it. Re-running its Lint run makes the check fetch the tip as it is now.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/DESIGN.md'
+      - '**/MAP.md'
+      - build-tools/design-docs-ceilings.json
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+# A run for each push would only repeat the newest one's work, so a waiting run is replaced; a running one finishes.
+concurrency:
+  group: design-docs-recheck
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+      - name: Re-run Lint on open pull requests that change design docs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: bash .github/scripts/rerun-design-docs-lint.sh
