@@ -4,8 +4,8 @@
  * If a Sort's keys all reference indexed attributes on a leaf Scan and the
  * Sort sits directly above the Scan (with no Filter that would change row
  * order), push the sort into Scan.pushedSort so Table.search returns rows in
- * the requested order. Table.search refuses a sort on a secondary index as a
- * scan's only driver, so that sort stays above the scan. The Resource API only supports a single primary sort
+ * the requested order. A sort on a secondary index cannot drive a scan alone:
+ * Table.search refuses it when full scans are off. The Resource API only supports a single primary sort
  * with an optional `next` chain; phase 1 only handles the single-key case.
  *
  * If pushdown is not possible the Sort stays in place and the executor sorts
