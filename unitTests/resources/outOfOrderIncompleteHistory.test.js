@@ -207,6 +207,26 @@ for (const loadAsInstance of [true, false]) {
 			assert.strictEqual(record.other, 'added');
 		});
 
+		itOnRocksDB('an older write staged after a newer write of its frame keeps the fields that write set', async () => {
+			const id = `frame-${nextId++}`;
+			const version = (nextTimestamp += 10_000);
+			await Rows.put(id, { tag: 'base', extra: 'base', count: 10 }, { timestamp: version });
+			const nodeId = getIdOfRemoteNode('incomplete-history-late', Rows.auditStore);
+			const context = { source: {}, sourceApply: true, timestamp: version + 200 };
+			await transaction(context, async () => {
+				for (const [update, writeVersion] of [
+					[{ extra: 'newer', count: 20 }, version + 100],
+					[{ tag: 'older', extra: 'older', count: { __op__: 'add', value: 1 }, other: 'added' }, version + 50],
+				])
+					await (
+						await Rows.getResource(id, context)
+					)._writeUpdate(id, update, false, { isNotification: true, nodeId, version: writeVersion });
+			});
+			const { id: _id, ...fields } = { ...Rows.primaryStore.getEntry(id).value };
+			assert.deepStrictEqual(fields, { tag: 'older', extra: 'newer', count: 20, other: 'added' });
+			assert.deepStrictEqual(await idsTagged('base'), []);
+		});
+
 		itOnRocksDB('a late patch keeps newer fields beyond the audit walk depth cap', async () => {
 			const id = `capped-${nextId++}`;
 			const timestamp = (nextTimestamp += 100_000);
