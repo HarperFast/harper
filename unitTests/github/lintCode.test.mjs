@@ -42,7 +42,10 @@ describe('lint-code.yaml design-docs step', function () {
 	it("judges a pull request's head merged onto its base branch's current tip", function () {
 		assert.deepStrictEqual(callsFor({ EVENT: 'pull_request', BEFORE: '', BASE_REF: 'v5.4', HEAD_SHA: HEAD }), [
 			'git fetch --no-tags --filter=blob:none --depth=2147483647 origin +refs/heads/v5.4:refs/remotes/origin/v5.4',
-			`npm run check:design-docs -- --onto origin/v5.4 --head ${HEAD}`,
+			'git checkout --quiet --force --detach origin/v5.4',
+			`git -c user.name=design-docs -c user.email=design-docs@invalid merge --no-commit --no-ff ${HEAD}`,
+			'git rev-parse --short origin/v5.4',
+			'npm run check:design-docs -- --base origin/v5.4',
 		]);
 	});
 
@@ -82,6 +85,8 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 		return build(pad);
 	};
 
+	// `advance`: false leaves the base branch where GitHub built the merge ref; 'clean' adds a note edit that merges
+	// with the pull request's; 'conflict' edits the lines the pull request edited.
 	const fixture = ({ advance }) => {
 		dir = mkdtempSync(join(tmpdir(), 'lint-code-pr-'));
 		const config = join(dir, 'gitconfig');
@@ -132,7 +137,12 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 
 		git(work, 'checkout', '-q', 'main');
 		if (advance) {
-			write({ 'lib/DESIGN.md': note(base + 300, { head: words('a', 300) }) });
+			write({
+				'lib/DESIGN.md': note(
+					base + 300,
+					advance === 'conflict' ? { tail: words('a', 300) } : { head: words('a', 300) }
+				),
+			});
 			commit('a');
 			git(work, 'push', '-q', 'origin', 'main');
 		}
@@ -151,11 +161,15 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 		chmodSync(npm, 0o755);
 		const script = join(dir, 'step.sh');
 		writeFileSync(script, step.run);
+		// A runner has no git identity, and git asks for one even for a merge that stops before committing.
+		const noIdentity = join(dir, 'gitconfig-no-identity');
+		writeFileSync(noIdentity, '[user]\n\tuseConfigOnly = true\n[commit]\n\tgpgsign = false\n');
 		const run = () =>
 			spawnSync('bash', ['--noprofile', '--norc', '-e', script], {
 				cwd: ci,
 				env: {
 					...env,
+					GIT_CONFIG_GLOBAL: noIdentity,
 					PATH: `${bin}${delimiter}${process.env.PATH}`,
 					EVENT: 'pull_request',
 					BEFORE: '',
@@ -169,7 +183,7 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 	};
 
 	it('fails a pull request whose stale merge commit passes once the base branch has moved', function () {
-		const { run, git, ci, head } = fixture({ advance: true });
+		const { run, git, ci, head } = fixture({ advance: 'clean' });
 		const stale = spawnSync(process.execPath, [CHECKER, '--root', ci, '--base', 'HEAD^1'], {
 			encoding: 'utf8',
 			timeout: 60_000,
@@ -179,8 +193,19 @@ describe('lint-code.yaml design-docs step on a pull request', function () {
 		assert.strictEqual(result.status, 1, result.stderr);
 		assert.match(result.stdout, new RegExp(`design docs: ${head.slice(0, 10)} merged onto origin/main`));
 		assert.match(result.stderr, /lib\/DESIGN\.md is [\d,]+ bytes, over its budget/);
-		assert.strictEqual(git(ci, 'status', '--porcelain'), '', 'the job checkout is left as it was');
-		assert.strictEqual(git(ci, 'worktree', 'list').split('\n').length, 1);
+		assert.strictEqual(
+			git(ci, 'rev-parse', 'HEAD'),
+			git(ci, 'rev-parse', 'origin/main'),
+			'the merge is never committed'
+		);
+	});
+
+	it('fails a pull request that no longer merges onto the base branch, naming the file', function () {
+		const result = fixture({ advance: 'conflict' }).run();
+		assert.strictEqual(result.status, 1, result.stderr);
+		assert.match(result.stdout, /CONFLICT \(content\): Merge conflict in lib\/DESIGN\.md/);
+		assert.match(result.stderr, /does not merge onto the current tip of main; rebase it/);
+		assert.doesNotMatch(result.stdout, /merged onto/);
 	});
 
 	it('passes the same pull request while the base branch has not moved', function () {

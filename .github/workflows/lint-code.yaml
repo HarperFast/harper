@@ -40,17 +40,21 @@ jobs:
         # skips the floor rule, which judges one change against the base it was made on.
         # A pull request is judged as its head merged onto the base branch's tip as of this run, not on GitHub's merge
         # commit, which is as old as the last push and which a re-run keeps. design-docs-recheck.yml re-runs this job
-        # when the base branch gains a design-doc change; this step is last because that skips a run still going.
+        # when the base branch gains a design-doc change; this step is last because it rewrites the checkout, and
+        # because that re-run skips a job still going.
         run: |
           base=
           push=
-          onto=
           if [ "$EVENT" = pull_request ]; then
             git fetch --no-tags --filter=blob:none --depth=2147483647 origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
-            onto=origin/$BASE_REF
+            git checkout --quiet --force --detach "origin/$BASE_REF"
+            git -c user.name=design-docs -c user.email=design-docs@invalid merge --no-commit --no-ff "$HEAD_SHA" ||
+              { echo "::error::$HEAD_SHA does not merge onto the current tip of $BASE_REF; rebase it" >&2; exit 1; }
+            echo "design docs: ${HEAD_SHA:0:10} merged onto origin/$BASE_REF ($(git rev-parse --short origin/$BASE_REF))"
+            base=origin/$BASE_REF
           elif [ "$EVENT" = push ] && [ -n "${BEFORE//0/}" ]; then
             git fetch --no-tags --depth=1 origin "$BEFORE"
             base=$BEFORE
             push=--push
           fi
-          npm run check:design-docs -- ${base:+--base "$base"} ${onto:+--onto "$onto" --head "$HEAD_SHA"} $push
+          npm run check:design-docs -- ${base:+--base "$base"} $push
