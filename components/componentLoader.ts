@@ -142,10 +142,11 @@ function recordLoaderReport(application: string | undefined, componentStatusName
 // (`shop.eu` is also `shop`'s nested package `eu`).
 function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
-	if (!current || application === undefined) return true;
-	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return true;
+	if (!current) return true;
 	// main loads no isolated application, so what its dedicated worker reported here is never this load's
 	if (componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return false;
+	if (application === undefined) return true;
+	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return true;
 	if (current.source !== undefined) return false;
 	for (const [owner, reports] of loaderReports) {
 		if (owner !== application && reports.get(componentStatusName) === current.lastChecked) return false;
@@ -178,9 +179,11 @@ function recordLoadFailure(
 	error: Error | string,
 	message?: string
 ): void {
+	if (application !== undefined) applicationsToReload.add(application);
+	// another application's failure still retries, but leaves a dedicated worker's report standing
+	if (application !== componentStatusName && componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return;
 	componentLifecycle.failed(componentStatusName, error, message);
 	recordLoaderReport(application, componentStatusName);
-	if (application !== undefined) applicationsToReload.add(application);
 }
 
 // Released only after the retried application's reload, so a parent that keeps failing does not reload the other each scan.

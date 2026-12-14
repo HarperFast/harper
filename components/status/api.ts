@@ -167,7 +167,7 @@ export const lifecycle = {
 		componentStatusRegistry.retire(componentName, keepUnder);
 	},
 
-	/** The status `componentName` holds now reports a dedicated worker, which a load on this thread must not replace */
+	/** The status `componentName` holds now reports a dedicated worker; another application's load leaves it standing */
 	claimedByDedicatedWorker(componentName: string): void {
 		const current = componentStatusRegistry.getStatus(componentName);
 		if (current) dedicatedWorkerRevisions.add(current.lastChecked);

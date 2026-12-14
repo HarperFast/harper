@@ -528,7 +528,6 @@ describe('application status across directory scans', function () {
 	});
 
 	it("keeps a dedicated worker's failure that a colliding load on this thread would write over", async () => {
-		// an isolated `status-iso.eu` whose dedicated worker failed to start, as the routing thread records it
 		lifecycle.failed('status-iso.eu', new Error('dedicated worker did not start'), 'failed to load');
 		lifecycle.claimedByDedicatedWorker('status-iso.eu');
 		const shop = await application('status-iso', 'eu:\n  package: eu\n');
@@ -538,6 +537,21 @@ describe('application status across directory scans', function () {
 
 		assert.equal(statusOf('status-iso.eu'), STATUS.ERROR);
 		assert.equal(registry.getStatus('status-iso.eu').message, 'failed to load');
+	});
+
+	it("keeps a dedicated worker's failure through a colliding load's failure, and after it is fixed", async () => {
+		lifecycle.failed('status-isof.eu', new Error('dedicated worker did not start'), 'failed to load');
+		lifecycle.claimedByDedicatedWorker('status-isof.eu');
+		const shop = await application('status-isof', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await scan();
+		assert.equal(registry.getStatus('status-isof.eu')?.message, 'failed to load', 'after the colliding failure');
+
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n');
+		await scan();
+
+		assert.equal(registry.getStatus('status-isof.eu')?.message, 'failed to load', 'after the fix');
+		assert.equal(statusOf('status-isof'), STATUS.HEALTHY);
 	});
 
 	it('retires a removed application and everything under it on the next scan', async () => {
