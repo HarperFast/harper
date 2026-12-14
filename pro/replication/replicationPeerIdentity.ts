@@ -8,10 +8,13 @@ export interface ReplicationPeerEvidence {
 	peerCertificate?: any;
 	ip?: string;
 	hostnames?: string[];
-	/** A connection's later lookups share one verification and skip it once it passes, as an upgrade-time identity does. */
 	verification?: Promise<{ valid: boolean; status?: string }>;
 	verified?: boolean;
+	retryVerificationAt?: number;
 }
+
+/** How long a failed certificate check answers for a connection before its next operation checks again. */
+const VERIFICATION_RETRY_MS = 30_000;
 
 export type ReplicationPeerIdentity =
 	| { outcome: 'certificate' | 'address'; node: any }
@@ -52,10 +55,11 @@ export function identifyReplicationPeer(
 			return { outcome: 'certificate', node };
 		};
 		if (evidence.verified) return unlessRevoked(matched);
+		if (evidence.retryVerificationAt <= Date.now()) evidence.verification = evidence.retryVerificationAt = undefined;
 		const verification = (evidence.verification ??= verifyCertificate(peerCertificate, mtls).then(
 			(result) => {
 				if (result.valid) evidence.verified = true;
-				else evidence.verification = undefined;
+				else evidence.retryVerificationAt = Date.now() + VERIFICATION_RETRY_MS;
 				return result;
 			},
 			(error) => {

@@ -5914,6 +5914,9 @@ export function operationAnswerError(answer: { error: unknown; statusCode?: unkn
 }
 
 const PEER_UNIDENTIFIED = Symbol('replication peer unidentified');
+// The receive queue's budget, kept finite where its backpressure is configured off (0).
+const IDENTIFICATION_WAIT_BYTES = RECEIVE_QUEUE_HIGH_WATER_MARK || receiveQueueBudget(undefined);
+const IDENTIFICATION_WAIT_OPERATIONS = Math.max(1, Math.floor(IDENTIFICATION_WAIT_BYTES / SOCKET_READ_CHUNK_BYTES));
 const PEER_IDENTIFICATION_TIMEOUT_MS = Number(process.env.HARPER_TEST_PEER_IDENTIFICATION_TIMEOUT_MS) || 15_000;
 
 /**
@@ -9024,18 +9027,25 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								// Detached so a certificate check does not hold this socket's frames, which leaves the
 								// waiting bodies outside the receive queue's accounting: they get a budget of their own.
 								const bytes = body.byteLength;
-								if (bytesAwaitingIdentification + bytes > RECEIVE_QUEUE_HIGH_WATER_MARK)
+								if (
+									operationsAwaitingIdentification >= IDENTIFICATION_WAIT_OPERATIONS ||
+									bytesAwaitingIdentification + bytes > IDENTIFICATION_WAIT_BYTES
+								)
 									throw new ClientError(
 										'Too many operations are waiting for the replication peer to be identified; retry',
 										503
 									);
+								operationsAwaitingIdentification++;
 								bytesAwaitingIdentification += bytes;
 								identified
 									.then((node) => {
 										if (connectionOpen()) receiveOperationRequest(data, requestId, principalOfPeer(node));
 									})
 									.catch((error) => answerOperationError(data, requestId, error))
-									.finally(() => (bytesAwaitingIdentification -= bytes));
+									.finally(() => {
+										operationsAwaitingIdentification--;
+										bytesAwaitingIdentification -= bytes;
+									});
 								break;
 							}
 							receiveOperationRequest(data, requestId, authorization);
@@ -13287,10 +13297,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	// Operations only: subscriptions keep the authorization they were admitted under.
 	let peerIdentification: Promise<any> | undefined;
+	let operationsAwaitingIdentification = 0;
 	let bytesAwaitingIdentification = 0;
 	let identityMismatchLogged = false;
 	let loggedNodeName: string | undefined;
-	/** The node `identifyPeer` finds, or a promise of it that never rejects. */
 	function identifyPeerForOperation() {
 		if (peerIdentification) return peerIdentification;
 		let identified: any;
