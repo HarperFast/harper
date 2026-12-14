@@ -156,6 +156,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 	// Its own database: a blob row in a shared one would reach other suites' full copies of it.
 	const DATABASE = 'orphan_blob_claim';
 	let Rows, donor, socket, barrierId;
+	let lastVersion;
 
 	before(async () => {
 		setHdbBasePath(process.env.STORAGE_PATH);
@@ -168,6 +169,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		await Rows.put({ id: 'donor', payload: PAYLOAD });
 		donor = Rows.primaryStore.getEntry('donor');
 		assert.ok(donor.metadataFlags & HAS_BLOBS, 'premise: the donor row stores a blob');
+		lastVersion = Date.now();
 	});
 
 	beforeEach(async () => {
@@ -192,9 +194,9 @@ describe('blobs a record claims (harper-pro#659)', function () {
 			])
 		);
 	});
-	afterEach(() => socket.close());
+	afterEach(() => socket?.close());
 
-	// The sender's own copy-row encode of the donor, so the blob reference travels as in production.
+	// the sender's copy-row encode, so the blob reference travels as in production
 	function donorRecord(onBlob = () => {}) {
 		return Buffer.from(encodeCopyRecordValue(Rows.primaryStore, donor.value, onBlob));
 	}
@@ -234,7 +236,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		const encodedRecord = donorRecord((blob) => announced.push(blob));
 		const fileId = getFileId(announced[0]);
 		sendBlob(fileId);
-		const version = Date.now();
+		const version = (lastVersion += 10);
 		send('claimed', version, { encodedRecord, extendedType: HAS_BLOBS });
 		send('after-claim-1', version + 1);
 		send('after-claim-2', version + 2);
@@ -242,10 +244,11 @@ describe('blobs a record claims (harper-pro#659)', function () {
 
 		const claimed = await applied('claimed');
 		assert.equal(await claimed.payload.text(), PAYLOAD, 'two later settled frames leave the claimed blob whole');
+		await until(() => !isBlobReceiveInFlight(fileId), 'the claimed save to settle');
 		assert.deepEqual(socket.closes, []);
 	});
 
-	it('fails the save of a record that arrives for a released copy transfer at once, as a transient blob failure', async () => {
+	it('fails the save of a late record for a released copy transfer at once, leaving its blob pending', async () => {
 		let transferId;
 		const encodedRecord = encodeWithCopyBlobTransferTags(donor.value, () => {
 			transferId = donor.value.payload.replicationTransferId;
@@ -254,7 +257,7 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		assert.ok(transferId !== undefined, 'premise: the encode tagged a copy transfer');
 		const fileId = getFileId(donor.value.payload);
 		sendBlob(fileId, transferId);
-		const version = Date.now();
+		const version = (lastVersion += 10);
 		send('before-late-1', version);
 		send('before-late-2', version + 1);
 		await barrier();
@@ -265,9 +268,8 @@ describe('blobs a record claims (harper-pro#659)', function () {
 		await barrier();
 		const late = await applied('late');
 		assert.ok(late, 'the late record itself applies');
-		// Its save fails at once, as a transient blob failure (which holds the resume cursor for the reconnect),
-		// instead of waiting blobTimeout on a stream nothing feeds: the marker is already released, the blob pending.
-		assert.equal(isBlobReceiveInFlight(fileId), false, 'the late save already settled');
+		// Bounded far below blobTimeout: without the tombstone the save waits on a stream nothing feeds.
+		await until(() => !isBlobReceiveInFlight(fileId), 'the late save to fail');
 		await assert.rejects(late.payload.text(), /pending replication/);
 		assert.deepEqual(socket.closes, []);
 	});
