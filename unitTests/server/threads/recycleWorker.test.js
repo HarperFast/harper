@@ -43,10 +43,13 @@ const harperLogger =
 // Fails the test, rather than hanging the suite, if a retired worker never exits.
 function exitOf(worker, ms = 5_000) {
 	if (worker.threadId === -1) return Promise.resolve();
+	let timer;
 	return Promise.race([
 		new Promise((resolve) => worker.once('exit', resolve)),
-		delay(ms).then(() => assert.fail(`worker ${worker.threadId} did not exit within ${ms}ms`)),
-	]);
+		new Promise((_, reject) => {
+			timer = setTimeout(() => reject(new Error(`worker ${worker.threadId} did not exit within ${ms}ms`)), ms);
+		}),
+	]).finally(() => clearTimeout(timer));
 }
 
 function recordStatuses() {
@@ -128,6 +131,14 @@ describe('recycleWorker', () => {
 			})
 		);
 		assert.strictEqual(recycleWorker(worker, 'test'), false);
+		assert.notStrictEqual(worker.recycled, true);
+		assert.strictEqual(recycleRefusal(worker), undefined);
+	});
+
+	it('leaves the worker unrecycled when its terminate rejects while it is still running', async () => {
+		const worker = track(stalledWorker({ terminate: () => Promise.reject(new Error('terminate failed')) }));
+		assert.strictEqual(recycleWorker(worker, 'test'), true);
+		await delay(0);
 		assert.notStrictEqual(worker.recycled, true);
 		assert.strictEqual(recycleRefusal(worker), undefined);
 	});

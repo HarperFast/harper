@@ -598,9 +598,12 @@ function recycleWorker(worker: any, reason: string): boolean {
 	);
 	worker.recycled = true;
 	try {
-		Promise.resolve(forceWorkerExit(worker)).catch((error) =>
-			harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error)
-		);
+		Promise.resolve(forceWorkerExit(worker)).catch((error) => {
+			harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error);
+			if (worker.threadId === -1) return;
+			worker.recycled = false;
+			cancelWatch();
+		});
 	} catch (error) {
 		// The terminate never began, so the worker is as it was: not recycled, and free to be picked again.
 		harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error);
