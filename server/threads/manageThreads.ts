@@ -544,6 +544,10 @@ function retryFailedReplacement(worker: any, error: unknown, attempt: number): v
 	const onExhausted = worker.replacementExhausted ?? (() => {});
 	// threadId reads -1 once the worker has exited.
 	const threadId = worker.exitedThreadId ?? worker.threadId;
+	if (!replacementStillWanted(worker)) {
+		harperLogger.error(`Could not start a replacement for worker thread ${threadId}; it is no longer wanted`, error);
+		return;
+	}
 	if (worker.unexpectedRestarts + attempt + 1 >= MAX_UNEXPECTED_RESTARTS) {
 		harperLogger.error(`Could not start a replacement for worker thread ${threadId}`, error);
 		onExhausted(error, attempt + 1);
@@ -554,25 +558,29 @@ function retryFailedReplacement(worker: any, error: unknown, attempt: number): v
 	const schedule = () => setTimeout(() => startReplacementWithRetry(worker, onExhausted, attempt + 1), delay).unref();
 	// A worker the failed start constructed must be gone before the next one, or two would hold the slot.
 	const partial = (error as any)?.partialWorker;
-	if (!partial || partial.threadId === -1) return void schedule();
-	const notExited = setTimeout(() => {
-		stuckRecycledWorkers.add(partial);
-		harperLogger
-			.status({ problem: 'threads.recycle-stuck' })
-			.error(
-				`A half-started replacement for worker thread ${threadId} has not exited; the slot is retried once it does`
-			);
-	}, threadTerminationTimeout).unref();
-	partial.once('exit', () => {
-		clearTimeout(notExited);
-		if (stuckRecycledWorkers.delete(partial) && stuckRecycledWorkers.size === 0)
-			harperLogger.status({ resolves: 'threads.recycle-stuck' });
-		schedule();
-	});
+	if (!partial || partial.threadId === -1) schedule();
+	else partial.once('exit', schedule);
 }
 
 // Recycled or half-started workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
 const stuckRecycledWorkers = new Set<any>();
+/** Raise threads.recycle-stuck if a worker being stopped outlives threadTerminationTimeout. Returns a cancel. */
+function watchForExit(worker: any, stuckMessage: string): () => void {
+	const notExited = setTimeout(() => {
+		stuckRecycledWorkers.add(worker);
+		harperLogger.status({ problem: 'threads.recycle-stuck' }).error(stuckMessage);
+	}, threadTerminationTimeout).unref();
+	const exited = () => {
+		clearTimeout(notExited);
+		if (stuckRecycledWorkers.delete(worker) && stuckRecycledWorkers.size === 0)
+			harperLogger.status({ resolves: 'threads.recycle-stuck' });
+	};
+	worker.once('exit', exited);
+	return () => {
+		worker.off('exit', exited);
+		exited();
+	};
+}
 /**
  * Terminate a worker whose event loop has stopped turning over; its exit takes the crash restart. See
  * server/threads/DESIGN.md. Returns whether the recycle started.
@@ -583,27 +591,22 @@ function recycleWorker(worker: any, reason: string): boolean {
 	const threadId = worker.threadId;
 	// Replaced by the crash restart once it exits, never beside it: a thread blocked in native code keeps its
 	// listener, its ports and any storage locks.
-	const notExited = setTimeout(() => {
-		stuckRecycledWorkers.add(worker);
-		harperLogger
-			.status({ problem: 'threads.recycle-stuck' })
-			.error(
-				`Recycled worker thread ${threadId} has not exited after ${threadTerminationTimeout}ms, likely blocked ` +
-					`in native code; it is replaced only once it exits, and a process restart recovers it now`
-			);
-	}, threadTerminationTimeout).unref();
-	worker.once('exit', () => {
-		clearTimeout(notExited);
-		if (stuckRecycledWorkers.delete(worker) && stuckRecycledWorkers.size === 0)
-			harperLogger.status({ resolves: 'threads.recycle-stuck' });
-	});
+	const cancelWatch = watchForExit(
+		worker,
+		`Recycled worker thread ${threadId} has not exited after ${threadTerminationTimeout}ms, likely blocked ` +
+			`in native code; it is replaced only once it exits, and a process restart recovers it now`
+	);
 	worker.recycled = true;
 	try {
 		Promise.resolve(forceWorkerExit(worker)).catch((error) =>
 			harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error)
 		);
 	} catch (error) {
+		// The terminate never began, so the worker is as it was: not recycled, and free to be picked again.
 		harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error);
+		worker.recycled = false;
+		cancelWatch();
+		return false;
 	}
 	return true;
 }
@@ -1753,16 +1756,16 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 	});
 	try {
 		worker.startedAt = Date.now();
-		// Before anything below can throw, so the catch can retire this worker safely.
-		const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
-		worker.usesUwsBackend =
-			!isJobWorker && usesUwsBackend(options.env && typeof options.env === 'object' ? options.env : process.env);
 		worker.on('error', (error) => {
 			// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
 			// way)
 			harperLogger.status({ problem: 'threads.worker-error', expires: 120 });
 			harperLogger.error(`Worker index ${options.workerIndex} error:`, error);
 		});
+		// Before anything below can throw, so the catch can retire this worker safely.
+		const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
+		worker.usesUwsBackend =
+			!isJobWorker && usesUwsBackend(options.env && typeof options.env === 'object' ? options.env : process.env);
 		// now that we have the new thread ids, we can finishing connecting the channel and notify the existing
 		// worker of the new port with thread id.
 		for (let { port1, existingPort } of channelsToConnect) {
@@ -1795,7 +1798,8 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		worker.autoRestartRefused = () => options.autoRestart === false || options.shouldAutoRestart?.(worker) === false;
 		const exitedThreadId = worker.threadId;
 		worker.on('exit', (_code) => {
-			workers.splice(workers.indexOf(worker), 1);
+			const index = workers.indexOf(worker);
+			if (index !== -1) workers.splice(index, 1);
 			// Its native handles are closed by now, so the origin-floor bounds it published are stale; every
 			// thread retires them for the databases it has open, since this one need not have them all.
 			const { ORIGIN_FLOOR_RETIRE, retireOriginFloorSlots } = loadRuntimeModule('resources/originClosedFloor');
@@ -1839,6 +1843,11 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 	} catch (error) {
 		// Constructed but not fully wired: retire it, and let a retry wait for its exit before starting another.
 		worker.wasShutdown = true;
+		// Out of placement now, not at its exit, which a thread blocked in native code may never reach.
+		const index = workers.indexOf(worker);
+		if (index !== -1) workers.splice(index, 1);
+		const threadId = worker.threadId;
+		watchForExit(worker, `Worker thread ${threadId} failed to finish starting and has not exited`);
 		try {
 			Promise.resolve(forceWorkerExit(worker)).catch(() => {});
 		} catch {}
@@ -1847,7 +1856,8 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 			error instanceof Error && Object.isExtensible(error)
 				? error
 				: new Error('Could not finish starting a worker', { cause: error });
-		(carrier as any).partialWorker = worker;
+		// Not enumerable, so logging the error does not print the whole Worker.
+		Object.defineProperty(carrier, 'partialWorker', { value: worker, configurable: true, writable: true });
 		throw carrier;
 	}
 }

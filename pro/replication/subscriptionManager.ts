@@ -285,7 +285,7 @@ export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly
 // At most one recycle per this window: a replacement that wedges the same way again (a deterministic native
 // hang) must not churn threads, each of which may never exit.
 export const WORKER_RECYCLE_COOLDOWN_MS = 10 * 60_000;
-export interface RecycleState {
+interface RecycleState {
 	lastRecycleAt: number | undefined;
 	refusedReported: Set<any>;
 }

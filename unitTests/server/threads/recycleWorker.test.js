@@ -37,6 +37,27 @@ function stalledWorker(overrides = {}) {
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const harperLogger =
+	require('#src/utility/logging/harper_logger').default || require('#src/utility/logging/harper_logger');
+
+// Fails the test, rather than hanging the suite, if a retired worker never exits.
+function exitOf(worker, ms = 5_000) {
+	if (worker.threadId === -1) return Promise.resolve();
+	return Promise.race([
+		new Promise((resolve) => worker.once('exit', resolve)),
+		delay(ms).then(() => assert.fail(`worker ${worker.threadId} did not exit within ${ms}ms`)),
+	]);
+}
+
+function recordStatuses() {
+	const statuses = [];
+	const original = harperLogger.status;
+	harperLogger.status = (options) => {
+		statuses.push(options);
+		return { error() {}, warn() {} };
+	};
+	return { statuses, restore: () => (harperLogger.status = original) };
+}
 
 describe('recycleWorker', () => {
 	let tracked = [];
@@ -97,6 +118,36 @@ describe('recycleWorker', () => {
 		assert.strictEqual(recycleWorker(worker, 'test'), false);
 		assert.strictEqual(worker.terminated, 0);
 	});
+
+	it('leaves the worker unrecycled, and pickable again, when its terminate throws', () => {
+		const worker = track(
+			stalledWorker({
+				terminate() {
+					throw new Error('terminate failed');
+				},
+			})
+		);
+		assert.strictEqual(recycleWorker(worker, 'test'), false);
+		assert.notStrictEqual(worker.recycled, true);
+		assert.strictEqual(recycleRefusal(worker), undefined);
+	});
+
+	it('raises threads.recycle-stuck while a recycled worker has not exited, and resolves it at exit', async () => {
+		const timeout = getTerminateTimeout();
+		const { statuses, restore } = recordStatuses();
+		setTerminateTimeout(20);
+		try {
+			const worker = track(stalledWorker());
+			recycleWorker(worker, 'test');
+			await delay(80);
+			assert.deepStrictEqual(statuses, [{ problem: 'threads.recycle-stuck' }]);
+			worker.emit('exit');
+			assert.deepStrictEqual(statuses.at(-1), { resolves: 'threads.recycle-stuck' });
+		} finally {
+			restore();
+			setTerminateTimeout(timeout);
+		}
+	});
 });
 
 describe('startReplacementWithRetry', () => {
@@ -130,6 +181,19 @@ describe('startReplacementWithRetry', () => {
 		while (started === 0 && Date.now() < deadline) await delay(10);
 		assert.strictEqual(attempts, 3);
 		assert.strictEqual(started, 1);
+	});
+
+	it('does not retry, or report exhaustion, once the slot is no longer wanted', () => {
+		let exhausted = 0;
+		const worker = stalledWorker({
+			unexpectedRestarts: 49,
+			startUnexpectedReplacement() {
+				this.wasPermanentlyStopped = true;
+				throw new Error('no threads left');
+			},
+		});
+		startReplacementWithRetry(worker, () => exhausted++);
+		assert.strictEqual(exhausted, 0);
 	});
 
 	it('stops retrying once its pool no longer restarts workers', async () => {
@@ -306,8 +370,8 @@ describe('startWorker when wiring a constructed worker throws', () => {
 			/onStarted failed/
 		);
 		assert.strictEqual(constructed.wasShutdown, true);
-		await new Promise((resolve) => (constructed.threadId === -1 ? resolve() : constructed.once('exit', resolve)));
-		assert.strictEqual(workers.includes(constructed), false);
+		assert.strictEqual(workers.includes(constructed), false, 'out of placement before it exits');
+		await exitOf(constructed);
 	});
 
 	it('carries the worker on a wrapper when the thrown error cannot take it', async () => {
@@ -331,6 +395,7 @@ describe('startWorker when wiring a constructed worker throws', () => {
 		}
 		assert.strictEqual(caught.partialWorker, constructed);
 		assert.strictEqual(caught.cause, frozen);
-		await new Promise((resolve) => (constructed.threadId === -1 ? resolve() : constructed.once('exit', resolve)));
+		assert.strictEqual(Object.keys(caught).includes('partialWorker'), false, 'logging the error skips the Worker');
+		await exitOf(constructed);
 	});
 });

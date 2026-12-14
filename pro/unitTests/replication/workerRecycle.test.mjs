@@ -1,5 +1,6 @@
 import assert from 'node:assert';
 import { WORKER_RECYCLE_SILENCE_MS, WORKER_SILENCE_THRESHOLD_MS } from '#src/pro/replication/replicationWorkers';
+import { canRecycleWorker, lastingRecycleRefusal, workers } from '#src/server/threads/manageThreads';
 import {
 	pickWorkerToRecycle,
 	recycleOnReconcileTick,
@@ -18,7 +19,7 @@ function pick(overrides = {}) {
 		lastRecycleAt: undefined,
 		dedicatedPool: true,
 		silenceOf: () => WORKER_RECYCLE_SILENCE_MS,
-		canRecycle: (worker) => !worker.wasShutdown,
+		canRecycle: (worker) => !worker.recycled,
 		...overrides,
 	});
 }
@@ -45,7 +46,7 @@ describe('pickWorkerToRecycle', () => {
 		assert.strictEqual(pick({ lastRecycleAt: NOW - WORKER_RECYCLE_COOLDOWN_MS }), sole);
 	});
 	it('skips a recycled predecessor that never exited, so its stalled replacement is picked', () => {
-		const predecessor = { threadId: 4, wasShutdown: true };
+		const predecessor = { threadId: 4, recycled: true };
 		assert.strictEqual(pick({ confirmedSilent: [predecessor, sole], pool: [predecessor, sole] }), sole);
 	});
 	it('picks nothing it could not recycle, rather than retrying a refusal every tick', () => {
@@ -130,6 +131,22 @@ describe('recycleOnReconcileTick', () => {
 			canRecycle: () => false,
 		});
 		assert.deepStrictEqual(calls.statuses, [{ resolves: 'replication.recycle-refused' }]);
+	});
+	it('with the real refusal checks, passes over a recycled worker that has not exited without reporting a refusal', () => {
+		const recycledWorker = { threadId: 6, recycled: true, unexpectedRestarts: 0 };
+		workers.push(recycledWorker);
+		try {
+			const { calls } = tick({
+				confirmedSilent: [recycledWorker],
+				pool: [recycledWorker],
+				canRecycle: canRecycleWorker,
+				lastingRefusal: lastingRecycleRefusal,
+			});
+			assert.deepStrictEqual(calls.recycled, []);
+			assert.deepStrictEqual(calls.statuses, []);
+		} finally {
+			workers.splice(workers.indexOf(recycledWorker), 1);
+		}
 	});
 	it('reports nothing for a temporary state or for replication on HTTP workers', () => {
 		assert.deepStrictEqual(tick({ canRecycle: () => false }).calls.statuses, []);
