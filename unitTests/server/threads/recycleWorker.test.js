@@ -123,7 +123,8 @@ describe('startReplacementWithRetry', () => {
 			},
 		});
 		startReplacementWithRetry(worker, () => assert.fail('not exhausted'));
-		await delay(200);
+		const deadline = Date.now() + 5_000;
+		while (started === 0 && Date.now() < deadline) await delay(10);
 		assert.strictEqual(attempts, 3);
 		assert.strictEqual(started, 1);
 	});

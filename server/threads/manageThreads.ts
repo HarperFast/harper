@@ -511,20 +511,26 @@ function startReplacementWithRetry(
 ): void {
 	if (!replacementStillWanted(worker)) return;
 	worker.replacementExhausted = onExhausted;
-	// threadId reads -1 once the worker has exited.
-	const threadId = worker.exitedThreadId ?? worker.threadId;
 	try {
 		worker.startUnexpectedReplacement(attempt);
 	} catch (error) {
-		if (worker.unexpectedRestarts + attempt + 1 >= MAX_UNEXPECTED_RESTARTS) {
-			harperLogger.error(`Could not start a replacement for worker thread ${threadId}`, error);
-			onExhausted(error, attempt + 1);
-			return;
-		}
-		const delay = Math.min(threadTerminationTimeout * 2 ** attempt, MAX_REPLACEMENT_RETRY_MS);
-		harperLogger.error(`Could not start a replacement for worker thread ${threadId}; retrying in ${delay}ms`, error);
-		setTimeout(() => startReplacementWithRetry(worker, onExhausted, attempt + 1), delay).unref();
+		retryFailedReplacement(worker, error, attempt);
 	}
+}
+
+// Shared by an immediate start and one held behind a release, so both are charged and bounded the same way.
+function retryFailedReplacement(worker: any, error: unknown, attempt: number): void {
+	const onExhausted = worker.replacementExhausted ?? (() => {});
+	// threadId reads -1 once the worker has exited.
+	const threadId = worker.exitedThreadId ?? worker.threadId;
+	if (worker.unexpectedRestarts + attempt + 1 >= MAX_UNEXPECTED_RESTARTS) {
+		harperLogger.error(`Could not start a replacement for worker thread ${threadId}`, error);
+		onExhausted(error, attempt + 1);
+		return;
+	}
+	const delay = Math.min(threadTerminationTimeout * 2 ** attempt, MAX_REPLACEMENT_RETRY_MS);
+	harperLogger.error(`Could not start a replacement for worker thread ${threadId}; retrying in ${delay}ms`, error);
+	setTimeout(() => startReplacementWithRetry(worker, onExhausted, attempt + 1), delay).unref();
 }
 
 // Recycled workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
@@ -1741,11 +1747,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 			try {
 				restart();
 			} catch (error) {
-				harperLogger.error(`Could not start a held replacement for worker thread ${worker.exitedThreadId}`, error);
-				setTimeout(
-					() => startReplacementWithRetry(worker, worker.replacementExhausted ?? (() => {}), 1),
-					threadTerminationTimeout
-				).unref();
+				retryFailedReplacement(worker, error, failedStarts);
 			}
 		};
 		if (!deferStartBehindCertification(options, deferred)) restart();
