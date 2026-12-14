@@ -1476,6 +1476,36 @@ function afterCompleteResponse(raw) {
 		assert.strictEqual(request.body.readableLength, 0, 'buffered bytes are released');
 		assert.strictEqual(delivered, 0, 'teardown never delivers buffered bytes to the paused consumer');
 	});
+
+	it('keeps a streamed response whose handler destroys the body once its upload has paused', async function () {
+		let destroyed = false;
+		server = await createUwsServer({
+			socketPath,
+			uploadStallTimeout: 300,
+			handler: (request) => {
+				const destroy = () => {
+					destroyed = true;
+					request.body.destroy();
+				};
+				waitFor(() => request.body.readableLength >= request.body.readableHighWaterMark).then(destroy, () => {});
+				const source = new Readable({ read() {} });
+				let sent = 0;
+				const ticker = setInterval(() => {
+					source.push('x'.repeat(10));
+					if (++sent === 8) {
+						clearInterval(ticker);
+						source.push(null);
+					}
+				}, 100);
+				return { status: 200, body: source };
+			},
+		});
+		const size = 4 * 1024 * 1024;
+		const raw = await upload(`PUT / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: ${size}\r\n\r\n`, size);
+		assert.ok(destroyed, 'the handler destroyed the body');
+		assert.strictEqual(afterCompleteResponse(raw), '', 'the stall deadline left the response whole');
+		assert.strictEqual(raw.slice(raw.indexOf('\r\n\r\n') + 4).match(/x{10}/g)?.length, 8);
+	});
 });
 
 let WebSocket;

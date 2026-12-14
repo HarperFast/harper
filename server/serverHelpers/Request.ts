@@ -537,6 +537,11 @@ export class UwsRequestBody extends Readable {
 	_read() {
 		this.onRead?.();
 	}
+	// a destroyed body is never read again, so a paused upload resumes and its rest is dropped
+	_destroy(error: Error | null, callback: (error?: Error | null) => void) {
+		this.onRead?.();
+		callback(error);
+	}
 }
 
 class RequestBody {
