@@ -637,10 +637,14 @@ describe('build-tools/check-design-docs.mjs', function () {
 			git('checkout', '-q', 'main');
 			git('merge', '-q', '--no-ff', '-m', 'merge a', 'a');
 			git('checkout', '-q', 'b');
-			const { errors } = await checkDesignDocsOnto({ root: dir, onto: 'main' });
-			assert.deepStrictEqual(errors, [
-				'HEAD does not merge cleanly onto main; conflicts in lib/DESIGN.md — merge or rebase it, which runs this check again',
-			]);
+			const { errors, tip, change } = await checkDesignDocsOnto({ root: dir, onto: 'main' });
+			assert.strictEqual(tip, undefined, 'a merge that did not happen is not reported as one');
+			assert.strictEqual(change, undefined);
+			assert.strictEqual(errors.length, 1);
+			assert.match(
+				errors[0],
+				/^HEAD \([0-9a-f]{10}\) does not merge cleanly onto main \([0-9a-f]{10}\); conflicts in lib\/DESIGN\.md — merge or rebase it/
+			);
 
 			unrelated();
 			await assert.rejects(
@@ -706,7 +710,7 @@ describe('build-tools/check-design-docs.mjs', function () {
 			}
 		});
 
-		it('ignores git configuration outside the repository, as CI has none', async function () {
+		it('ignores git configuration and attributes outside the repository, as CI has none', async function () {
 			if (process.platform === 'win32') this.skip();
 			const driver = join(dir, 'driver-ran');
 			writeFileSync(join(dir, '.gitattributes'), 'lib/DESIGN.md merge=probe\n');
@@ -721,11 +725,39 @@ describe('build-tools/check-design-docs.mjs', function () {
 				'merge.probe.driver',
 				`sh -c 'echo ran > "${driver}"; cp %A %A.out; mv %A.out %A'`
 			);
-			const { errors } = await withEnv({ GIT_CONFIG_GLOBAL: config }, () =>
-				checkDesignDocsOnto({ root: dir, onto: 'a', head: 'b' })
-			);
-			assert.match(errors.join('\n'), /conflicts in lib\/DESIGN\.md/);
+			const conflicts = () =>
+				withEnv({ GIT_CONFIG_GLOBAL: config }, () => checkDesignDocsOnto({ root: dir, onto: 'a', head: 'b' }));
+			assert.match((await conflicts()).errors.join('\n'), /conflicts in lib\/DESIGN\.md/);
 			assert.throws(() => readFileSync(driver), /ENOENT/);
+
+			git('checkout', '-q', 'main');
+			git('rm', '-q', '.gitattributes');
+			commit('without repository attributes');
+			branch('c', { 'lib/DESIGN.md': noteOf(base, { head: prose('c', 90) }) });
+			branch('d', { 'lib/DESIGN.md': noteOf(base, { head: prose('d', 90) }) });
+			const xdg = join(dir, 'xdg');
+			mkdirSync(join(xdg, 'git'), { recursive: true });
+			writeFileSync(join(xdg, 'git', 'attributes'), 'lib/DESIGN.md merge=union\n');
+			const union = () =>
+				withEnv({ XDG_CONFIG_HOME: xdg }, () => checkDesignDocsOnto({ root: dir, onto: 'c', head: 'd' }));
+			assert.match((await union()).errors.join('\n'), /conflicts in lib\/DESIGN\.md/, 'a user-level union merge');
+		});
+
+		it('reads the merged tree, not the repository an inherited GIT_DIR names', async function () {
+			branch('a', { 'lib/DESIGN.md': noteOf(base + 500, { head: prose('a', 500) }) });
+			const decoy = join(dir, '..', `${dir.split(/[\\/]/).pop()}-decoy`);
+			execFileSync('git', ['clone', '-q', '--branch', 'main', dir, decoy], {
+				env: { PATH: process.env.PATH },
+				timeout: DEADLINE,
+			});
+			try {
+				const { errors } = await withEnv({ GIT_DIR: join(decoy, '.git'), GIT_WORK_TREE: decoy }, () =>
+					checkDesignDocsOnto({ root: dir, onto: 'main', head: 'a' })
+				);
+				assert.match(errors.join('\n'), KEY);
+			} finally {
+				rmSync(decoy, { recursive: true, force: true });
+			}
 		});
 
 		describe('command line', function () {

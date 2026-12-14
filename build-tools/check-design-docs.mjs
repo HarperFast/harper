@@ -148,14 +148,16 @@ const relativeTo = (root, docDir, target) => resolveFrom(root, docDir, target) !
 const isKeyword = (ts, reference) =>
 	!reference.call && reference.parts.length === 1 && ts.stringToToken(reference.parts[0]) !== undefined;
 
-function git(root, ...args) {
+function gitIn(root, env, ...args) {
 	return execFileSync('git', args, {
 		cwd: root,
+		env,
 		encoding: 'utf8',
 		stdio: ['ignore', 'pipe', 'pipe'],
 		maxBuffer: 1 << 26,
 	});
 }
+const git = (root, ...args) => gitIn(root, process.env, ...args);
 
 function parseCeilings(text, source) {
 	const ceilings = JSON.parse(text);
@@ -173,29 +175,29 @@ function readCeilings(root) {
 	return fs.existsSync(file) ? parseCeilings(fs.readFileSync(file, 'utf8'), CEILINGS_FILE) : {};
 }
 
-function textAt(root, commit, file) {
-	if (!git(root, 'ls-tree', '--name-only', commit, '--', file)) return undefined;
-	return git(root, 'cat-file', 'blob', `${commit}:${file}`).replace(/\r\n/g, '\n');
+function textAt(root, commit, file, env) {
+	if (!gitIn(root, env, 'ls-tree', '--name-only', commit, '--', file)) return undefined;
+	return gitIn(root, env, 'cat-file', 'blob', `${commit}:${file}`).replace(/\r\n/g, '\n');
 }
 
-function resolveCommit(root, ref, flag) {
+function resolveCommit(root, ref, flag, env = process.env) {
 	try {
 		if (ref.startsWith('-')) throw new Error('an option, not a ref');
-		return git(root, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`).trim();
+		return gitIn(root, env, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`).trim();
 	} catch {
 		throw new Error(`${flag} ${ref} does not resolve to a commit in this checkout`);
 	}
 }
 
-function baseState(root, base) {
-	const commit = resolveCommit(root, base, '--base');
+function baseState(root, base, env) {
+	const commit = resolveCommit(root, base, '--base', env);
 	const changed = new Set(
 		[
-			...git(root, 'diff', '--name-only', '-z', '--no-renames', commit, '--').split('\0'),
-			...git(root, 'ls-files', '-z', '--others', '--exclude-standard').split('\0'),
+			...gitIn(root, env, 'diff', '--name-only', '-z', '--no-renames', commit, '--').split('\0'),
+			...gitIn(root, env, 'ls-files', '-z', '--others', '--exclude-standard').split('\0'),
 		].filter(Boolean)
 	);
-	const ceilingsText = textAt(root, commit, CEILINGS_FILE);
+	const ceilingsText = textAt(root, commit, CEILINGS_FILE, env);
 	const ceilings = ceilingsText === undefined ? undefined : parseCeilings(ceilingsText, `${base}:${CEILINGS_FILE}`);
 	return { commit, changed, ceilings };
 }
@@ -390,14 +392,14 @@ function checkLinks(root, design, errors) {
 	}
 }
 
-export async function checkDesignDocs({ root, base, push, baseLabel = base } = {}) {
+export async function checkDesignDocs({ root, base, push, baseLabel = base, env = process.env } = {}) {
 	const errors = [];
 	const warnings = [];
 	const { design, maps } = docFiles(root);
 	checkLinks(root, design, errors);
 
 	const ceilings = readCeilings(root);
-	const baseline = base ? baseState(root, base) : undefined;
+	const baseline = base ? baseState(root, base, env) : undefined;
 	const ceilingsChanged = baseline?.changed.has(CEILINGS_FILE);
 	const inScope = (file) =>
 		!baseline || baseline.changed.has(file) || (ceilingsChanged && ceilings[file] !== baseline.ceilings?.[file]);
@@ -469,7 +471,7 @@ export async function checkDesignDocs({ root, base, push, baseLabel = base } = {
 		// one. Judged against the base ceiling, the one the change's new text had to fit under.
 		for (const [file, ceiling] of push ? [] : Object.entries(baseline.ceilings)) {
 			if (!baseline.changed.has(file) || !fs.existsSync(path.join(root, file))) continue;
-			const before = textAt(root, baseline.commit, file);
+			const before = textAt(root, baseline.commit, file, env);
 			if (before === undefined) continue;
 			const text = readText(root, file);
 			const size = byteSize(text);
@@ -508,56 +510,70 @@ export async function checkDesignDocs({ root, base, push, baseLabel = base } = {
 }
 
 const IDENT = 'design-docs-check';
-// No GIT_* variable and no user or system config: a merge driver or attribute set on one machine only would make the
-// merge differ between a developer's run and CI's.
+// No GIT_* variable, no user or system config or attributes: a merge driver or attribute set on one machine only would
+// make the merge differ from CI's. The repository's own config and attributes still apply.
 const isolatedEnv = () => ({
 	...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
 	GIT_CONFIG_GLOBAL: os.devNull,
 	GIT_CONFIG_NOSYSTEM: '1',
+	GIT_ATTR_NOSYSTEM: '1',
 	GIT_AUTHOR_NAME: IDENT,
 	GIT_AUTHOR_EMAIL: `${IDENT}@localhost`,
 	GIT_COMMITTER_NAME: IDENT,
 	GIT_COMMITTER_EMAIL: `${IDENT}@localhost`,
 });
 
-// Merges the committed `head` into a throwaway worktree of `onto`'s tip and judges that tree against the tip, so
-// `root` is never touched. `head` and `onto` need the history that links them: git derives the merge base itself.
+// `head` and `onto` need the history that links them: git finds the merge base itself.
 export async function checkDesignDocsOnto({ root, onto, head = 'HEAD' } = {}) {
-	const tip = resolveCommit(root, onto, '--onto');
-	const change = resolveCommit(root, head, '--head');
+	const env = isolatedEnv();
+	const tip = resolveCommit(root, onto, '--onto', env);
+	const change = resolveCommit(root, head, '--head', env);
+	const run = (cwd, ...args) => {
+		const result = spawnSync('git', ['-c', `core.attributesFile=${os.devNull}`, ...args], {
+			cwd,
+			env,
+			encoding: 'utf8',
+			maxBuffer: 1 << 26,
+		});
+		if (result.error || result.signal)
+			throw new Error(`git ${args[0]} did not finish: ${result.error?.message ?? `killed by ${result.signal}`}`);
+		return result;
+	};
 	const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'design-docs-onto-'));
 	const tree = path.join(scratch, 'tree');
-	const hooks = path.join(scratch, 'hooks');
-	fs.mkdirSync(hooks);
-	const env = isolatedEnv();
-	const run = (cwd, ...args) => spawnSync('git', args, { cwd, env, encoding: 'utf8', maxBuffer: 1 << 26 });
 	try {
+		const hooks = path.join(scratch, 'hooks');
+		fs.mkdirSync(hooks);
 		const added = run(root, '-c', `core.hooksPath=${hooks}`, 'worktree', 'add', '--quiet', '--detach', tree, tip);
 		if (added.status !== 0) throw new Error(`cannot check out ${onto} to merge onto: ${added.stderr.trim()}`);
 		const merged = run(tree, 'merge', '--no-commit', '--no-ff', '--no-edit', change);
 		if (merged.status !== 0) {
-			const conflicts = run(tree, 'diff', '--name-only', '--diff-filter=U').stdout.split('\n').filter(Boolean);
+			const unmerged = run(tree, 'diff', '--name-only', '--diff-filter=U');
+			if (unmerged.status !== 0) throw new Error(`cannot list the conflicts: ${unmerged.stderr.trim()}`);
+			const conflicts = unmerged.stdout.split('\n').filter(Boolean);
 			if (!conflicts.length)
 				throw new Error(
 					`cannot merge ${head} onto ${onto}: ${(merged.stderr || merged.stdout).trim()} (does the checkout hold the history that links them?)`
 				);
 			return {
 				errors: [
-					`${head} does not merge cleanly onto ${onto}; conflicts in ${conflicts.join(', ')} — merge or rebase it, which runs this check again`,
+					`${head} (${change.slice(0, 10)}) does not merge cleanly onto ${onto} (${tip.slice(0, 10)}); conflicts in ${conflicts.join(', ')} — merge or rebase it, which runs this check again`,
 				],
 				warnings: [],
-				tip,
-				change,
 			};
 		}
-		return { ...(await checkDesignDocs({ root: tree, base: tip, baseLabel: onto })), tip, change };
+		return { ...(await checkDesignDocs({ root: tree, base: tip, baseLabel: onto, env })), tip, change };
 	} finally {
-		try {
-			fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
-		} catch (error) {
-			console.error(`warning: could not remove ${scratch}: ${error.message}`);
+		for (const remove of [
+			() => run(root, 'worktree', 'remove', '--force', tree),
+			() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }),
+		]) {
+			try {
+				remove();
+			} catch (error) {
+				console.error(`warning: could not remove ${scratch}: ${error.message}`);
+			}
 		}
-		run(root, 'worktree', 'prune');
 	}
 }
 

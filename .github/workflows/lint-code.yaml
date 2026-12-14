@@ -26,6 +26,10 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npm run lint:required
+      - run: npm run check:unit-partition
+      - run: npm run check:pro-boundary
+      - run: npm run check:harper-pack
+      - run: npm run typecheck:native
       - name: Check design docs
         env:
           EVENT: ${{ github.event_name }}
@@ -36,8 +40,8 @@ jobs:
         # skips the floor rule, which judges one change against the base it was made on.
         # A pull request is judged as its head merged onto the base branch's tip as of this run, not on GitHub's merge
         # commit, which is as old as the last push and which a re-run keeps: two changes that each fit would pass and
-        # overflow together. design-docs-recheck.yml re-runs this job when such a file lands on the base branch. The
-        # fetch brings commits and trees only; the merge fetches the few blobs it reads.
+        # overflow together. design-docs-recheck.yml re-runs this job when such a file lands on the base branch, and
+        # skips a run still going, so this step runs last: it reads the tip when it starts.
         run: |
           base=
           push=
@@ -51,7 +55,3 @@ jobs:
             push=--push
           fi
           npm run check:design-docs -- ${base:+--base "$base"} ${onto:+--onto "$onto" --head "$HEAD_SHA"} $push
-      - run: npm run check:unit-partition
-      - run: npm run check:pro-boundary
-      - run: npm run check:harper-pack
-      - run: npm run typecheck:native

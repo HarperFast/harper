@@ -5,7 +5,7 @@ name: Recheck design docs on open pull requests
 # budget could both merge and overflow it. Re-running its Lint run makes the check fetch the tip as it is now.
 on:
   push:
-    branches: [main]
+    branches: [main, 'v[0-9]+.[0-9]+', 'release_*']
     paths:
       - '**/DESIGN.md'
       - '**/MAP.md'
@@ -17,9 +17,8 @@ permissions:
   contents: read
   pull-requests: read
 
-# A run for each push would only repeat the newest one's work, so a waiting run is replaced; a running one finishes.
 concurrency:
-  group: design-docs-recheck
+  group: design-docs-recheck-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
