@@ -1612,9 +1612,8 @@ function afterCompleteResponse(raw) {
 					request.body.on('data', () => {
 						throw new Error('consumer failed');
 					});
-					return new Promise((resolve) =>
-						request.body.on('close', () => resolve({ status: 200, body: 'body failed' }))
-					);
+					// waits on an 'end' that never comes
+					return new Promise((resolve) => request.body.on('end', () => resolve({ status: 200, body: 'ok' })));
 				}
 				if (request.pathname === '/pause-throws') {
 					stream = new PassThrough();
@@ -1747,11 +1746,11 @@ function afterCompleteResponse(raw) {
 		await waitFor(() => client.text.endsWith('quick'), 5000);
 	});
 
-	it('fails the request body when its consumer throws, and still answers', async function () {
+	it('fails the request body when its consumer throws, and answers the pending request', async function () {
 		const client = await connection();
 		client.socket.write('POST /consumer-throws HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello');
-		await waitFor(() => client.text.endsWith('body failed'), 5000);
-		assert.match(client.text, /^HTTP\/1\.1 200 OK\r\n/);
+		await waitFor(() => /\r\n\r\n/.test(client.text), 5000);
+		assert.match(client.text, /^HTTP\/1\.1 500 /);
 	});
 
 	it('fails a streamed response whose source throws from pause()', async function () {

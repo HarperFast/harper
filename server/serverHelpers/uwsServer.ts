@@ -347,7 +347,8 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			};
 			body.onRead = resumeUpload;
 			// After the response, nothing can pause the socket, so a body no one has started reading is
-			// dropped, as Node dumps one; a consumer already reading keeps receiving it.
+			// dropped, as Node dumps one; a consumer already reading keeps receiving it unless the reply
+			// closes the connection.
 			release = () => {
 				resumeUpload();
 				// even a body that has all arrived, which a teardown leaves to the reader it may have
@@ -429,8 +430,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 						body.push(null);
 					}
 				} catch (error) {
-					// a consumer's 'data' listener threw inside push(): the body fails, not the native callback
-					tearDownBody?.(error as Error);
+					// A listener threw inside push(): the body fails and a pending response is answered. One
+					// that throws on a later, buffered delivery escapes, as from Node's IncomingMessage.
+					clearTimeout(stallTimer);
+					discardBody(error as Error);
+					onError(error);
 					return;
 				}
 				// reading again, so the client leaving is seen; uWS times no read once the body has ended
