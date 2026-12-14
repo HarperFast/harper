@@ -10085,8 +10085,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// any subscription will supersede the previous subscription, so end that one
 							logger.debug?.(connectionId, 'stopping previous subscription', databaseName);
 							auditSubscription.emit('close');
-							if (peerSupportsBlobResend(peerCapabilities)) blobsBeingSent.superseded();
 						}
+						// a send this connection started earlier may still hold its claim even with no subscription open
+						if (peerSupportsBlobResend(peerCapabilities)) blobsBeingSent.superseded();
 						activeNodeSubscriptions = nodeSubscriptions;
 						updateSendingSubscription = undefined;
 						if (nodeSubscriptions.length === 0)
