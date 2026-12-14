@@ -43,6 +43,6 @@ while read -r number sha repo ref; do
 			failed=1
 		fi
 	done
-done <<<"$pulls"
+done < <(awk '!seen[$1]++' <<<"$pulls")
 
 exit "$failed"

@@ -1,7 +1,5 @@
 name: Recheck design docs on open pull requests
 
-# Re-runs the design-doc check of open pull requests when the base branch gains a design-doc change; .github/DESIGN.md
-# says why and what it leaves out.
 on:
   push:
     branches: [main, 'v[0-9]+.[0-9]+', 'release_*']

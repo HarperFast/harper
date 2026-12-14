@@ -15,7 +15,9 @@ const pull = (number, letter, head = { ref: `topic-${number}`, repo: 'o/r' }) =>
 	number,
 	head: { sha: sha(letter), ref: head.ref, repo: { full_name: head.repo } },
 });
+// Pagination can list a pull request twice when the list shifts under it.
 const PULLS = [
+	pull(1, 'a'),
 	pull(1, 'a'),
 	pull(2, 'b'),
 	pull(3, 'c'),
