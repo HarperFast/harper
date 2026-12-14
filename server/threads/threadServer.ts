@@ -667,15 +667,13 @@ function listenOnUwsServer(key: string, cfg: any) {
 		if (existsSync(cfg.socketPath)) unlinkSync(cfg.socketPath);
 	}
 	const { createUwsServer } = uwsServerRuntimeModule;
-	return createUwsServer(cfg).then(({ close }) => {
-		// Register a minimal server-like entry so closeServers() can tear it down. uWS's
-		// close() is synchronous and takes no callback, so wrap it to invoke the callback
-		// closeServers() passes; omit closeIdleConnections so the Node keep-alive drain loop
+	return createUwsServer(cfg).then(({ drain }) => {
+		// A minimal server-like entry, so closeServers() drains it: drain() stops accepting and calls back
+		// once no response is in flight. Without closeIdleConnections, the Node keep-alive drain loop
 		// (which would spin and then force-exit noisily against this shim) is skipped.
 		SERVERS[key] = {
 			close(callback) {
-				close();
-				callback?.();
+				drain(() => callback?.());
 			},
 		};
 		// createUwsServer() only resolves once uWS's own listen_unix() confirms the bind, so

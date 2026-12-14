@@ -1573,6 +1573,97 @@ function afterCompleteResponse(raw) {
 	});
 });
 
+(uwsAvailable ? describe : describe.skip)('uWS drain on worker shutdown', function () {
+	let server;
+	let port;
+	let release;
+	let dispatched;
+	beforeEach(async function () {
+		port = await getFreeTcpPort();
+		release = undefined;
+		dispatched = 0;
+		server = await createUwsServer({
+			host: '127.0.0.1',
+			port,
+			handler: (request) => {
+				dispatched++;
+				if (request.pathname === '/slow')
+					return new Promise((resolve) => (release = () => resolve({ status: 200, body: 'slow' })));
+				if (request.pathname === '/stuck') return new Promise(() => {});
+				return { status: 200, body: 'quick' };
+			},
+		});
+	});
+	afterEach(function () {
+		server.close();
+	});
+
+	// a keep-alive connection that collects every byte and notes when the server closes it
+	async function connection() {
+		const state = { socket: net.connect(port, '127.0.0.1'), text: '', closed: false };
+		state.socket.setEncoding('latin1');
+		state.socket.on('data', (chunk) => (state.text += chunk));
+		state.socket.on('error', () => {});
+		state.socket.on('close', () => (state.closed = true));
+		await once(state.socket, 'connect');
+		return state;
+	}
+
+	function refused() {
+		return new Promise((resolve) => {
+			const socket = net.connect(port, '127.0.0.1');
+			socket.on('connect', () => {
+				socket.destroy();
+				resolve(false);
+			});
+			socket.on('error', (error) => resolve(error.code === 'ECONNREFUSED'));
+		});
+	}
+
+	it('lets a response in flight finish, closes its connection, then reports drained', async function () {
+		const client = await connection();
+		client.socket.write('GET /slow HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => release, 5000);
+		let drained = false;
+		server.drain(() => (drained = true));
+		assert.ok(await refused(), 'a new connection is refused');
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.strictEqual(drained, false, 'not drained while a response is in flight');
+		release();
+		await waitFor(() => client.closed && drained, 5000);
+		assert.match(client.text, /^HTTP\/1\.1 200 OK\r\n/);
+		assert.match(client.text, /\r\nConnection: close\r\n/i);
+		assert.ok(client.text.endsWith('\r\n\r\nslow'), client.text);
+	});
+
+	it('answers 408 and closes a connection that was idle when the drain started', async function () {
+		const client = await connection();
+		client.socket.write('GET /quick HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => client.text.endsWith('quick'), 5000);
+		let drained = false;
+		server.drain(() => (drained = true));
+		await waitFor(() => drained, 5000);
+		client.text = '';
+		client.socket.write('GET /quick HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => client.closed, 5000);
+		assert.match(client.text, /^HTTP\/1\.1 408 Request Timeout\r\n/);
+		assert.match(client.text, /\r\nConnection: close\r\n/i);
+		assert.strictEqual(dispatched, 1, 'the handler is not called');
+	});
+
+	it('closes the connection of a response still in flight at the backstop', async function () {
+		const client = await connection();
+		client.socket.write('GET /stuck HTTP/1.1\r\nHost: h\r\n\r\n');
+		await waitFor(() => dispatched === 1, 5000);
+		let drained = false;
+		const started = Date.now();
+		server.drain(() => (drained = true), 200);
+		await waitFor(() => drained && client.closed, 5000);
+		assert.ok(Date.now() - started >= 190, 'not before the backstop');
+		assert.strictEqual(client.text, '');
+	});
+});
+
 let WebSocket;
 try {
 	({ WebSocket } = require('ws'));

@@ -9,6 +9,7 @@ const { SERVERS } = require('#src/server/serverRegistry');
 const { listenOnDomainSocket, listenOnPorts, listenOnUwsServer } = require('#src/server/threads/threadServer');
 const { registerUdsCleanupPaths, cleanupUdsFiles } = require('#src/server/http');
 const { getDomainSocketPathMaxBytes } = require('#src/utility/domainSocket');
+const { waitFor } = require('../../waitFor.js');
 
 /**
  * An overlong path is the only domain-socket bind failure that startup may tolerate. Node versions
@@ -46,6 +47,40 @@ describe('threadServer listenOnPorts — domain socket fail-soft', () => {
 		const result = await listenOnUwsServer(overlongPath, { socketPath: overlongPath, secure: true, handler() {} });
 		assert.deepStrictEqual(result, { port: overlongPath, failed: true });
 		assert.strictEqual(SERVERS[overlongPath], undefined);
+	});
+
+	it('reports a uWS mirror closed only once its response in flight is sent', async function () {
+		try {
+			require('@harperfast/uws');
+		} catch {
+			this.skip(); // optional, platform-specific dependency
+		}
+		const socketPath = path.join(os.tmpdir(), `harper-uws-drain-${process.pid}.sock`);
+		if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
+		let release;
+		const handler = () => new Promise((resolve) => (release = () => resolve({ status: 200, body: 'sent' })));
+		await listenOnUwsServer(socketPath, { socketPath, handler });
+		try {
+			let reply = '';
+			const socket = net.connect(socketPath, () => socket.write('GET / HTTP/1.1\r\nHost: h\r\n\r\n'));
+			socket.setEncoding('latin1');
+			socket.on('data', (chunk) => (reply += chunk));
+			const ended = new Promise((resolve) => socket.on('close', resolve));
+			await waitFor(() => release, 5000);
+			let closed = false;
+			SERVERS[socketPath].close(() => (closed = true));
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			assert.strictEqual(closed, false, 'reported closed with a response in flight');
+			release();
+			await ended;
+			await waitFor(() => closed, 5000);
+			assert.match(reply, /^HTTP\/1\.1 200 OK\r\n/);
+			assert.match(reply, /\r\nConnection: close\r\n/i);
+			assert.ok(reply.endsWith('\r\n\r\nsent'), reply);
+		} finally {
+			delete SERVERS[socketPath];
+			if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
+		}
 	});
 
 	it('removes its bind-error listener after a successful listen', async () => {

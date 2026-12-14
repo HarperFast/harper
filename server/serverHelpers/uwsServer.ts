@@ -195,10 +195,24 @@ function listsClose(value: unknown): boolean {
 	return typeof value === 'string' && /(?:^|,)[ \t]*close[ \t]*(?:,|$)/i.test(value);
 }
 
-export async function createUwsServer(options: UwsServerOptions): Promise<{ app: UwsApp; close: () => void }> {
+export interface UwsServer {
+	app: UwsApp;
+	/** Closes every connection at once. */
+	close: () => void;
+	/**
+	 * Stops accepting connections and calls `done` once no response is in flight, closing the
+	 * connections of those still in flight after `backstopMs`.
+	 */
+	drain: (done: () => void, backstopMs?: number) => void;
+}
+
+// closeServers forces a Node server's connections after 100 rounds of 25 ms
+const DRAIN_BACKSTOP_MS = 2_500;
+
+export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
 	// Not a literal: TypeScript would resolve the optional package, and a checkout without it could not build.
 	const moduleName = '@harperfast/uws';
-	let uWS: { App(): UwsApp };
+	let uWS: { App(): UwsApp; us_listen_socket_close(listenSocket: unknown): void };
 	try {
 		({ default: uWS } = await import(moduleName));
 	} catch (error) {
@@ -225,6 +239,20 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 	}
 	const uploadStallTimeout = Math.min(stallOption, MAX_TIMER_DELAY);
 	const app: UwsApp = uWS.App();
+	let listenSocket: unknown;
+	// Worker shutdown: responses in flight finish and close their connections, as closeServers lets a
+	// Node server's do. Connections left idle close with the worker, as its WebSockets do.
+	const inFlight = new Set<UwsResponse>();
+	let draining = false;
+	let onDrained: (() => void) | undefined;
+	let drainBackstop: ReturnType<typeof setTimeout> | undefined;
+	const finishDrain = () => {
+		if (!onDrained || inFlight.size > 0) return;
+		const done = onDrained;
+		onDrained = undefined;
+		clearTimeout(drainBackstop);
+		done();
+	};
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
 	// HTTP route so uWS routes upgrade requests here; other requests reach the route below.
@@ -239,6 +267,15 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		headerBlock: string,
 		remoteAddress: ArrayBuffer | undefined
 	) => {
+		if (draining) {
+			// as closeServers answers a request on a Node connection that was idle when it closed
+			respondWithoutBody(res, '408 Request Timeout', true);
+			return;
+		}
+		// once the response is complete or aborted; the next turn, so a completion's write goes out first
+		const settle = () => {
+			if (inFlight.delete(res) && onDrained && inFlight.size === 0) setImmediate(finishDrain);
+		};
 		const url = query ? path + '?' + query : path;
 		const headers = parseHeaderBlock(headerBlock);
 		const method = methodName(rawMethod);
@@ -257,13 +294,20 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 		// throw on a retired handle, so the upload is released while it is still live.
 		let responseLive = true;
 		let release = doNothing;
+		const complete = () => {
+			release();
+			settle();
+		};
 		res.onAborted(() => {
+			settle();
 			responseLive = false;
 			clearTimeout(bodyDrainTimeout);
 			finishRejectedResponse = undefined;
 			tearDownBody?.(new Error('request aborted'));
 			request._abort();
 		});
+		// only once an abort settles it, so the drain's backstop never closes a retired response
+		inFlight.add(res);
 		// A second handler response is invalid in uWS. The deferred 413 end instead uses its
 		// own finisher, which native onAborted invalidates independently of handler cancellation.
 		let responseCompleted = false;
@@ -287,7 +331,9 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 				if (responseLive) res.resume();
 			};
 			const closeStalledUpload = () => {
-				if (paused && responseLive) res.close();
+				if (!paused || !responseLive) return;
+				res.close();
+				settle();
 			};
 			body.onRead = resumeUpload;
 			// After the response, nothing can pause the socket, so a body no one has started reading is
@@ -342,12 +388,14 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 									clearTimeout(bodyDrainTimeout);
 									responseLive = false;
 									res.cork(() => res.end());
+									settle();
 								};
 								bodyDrainTimeout = setTimeout(finishRejectedResponse, 1_000);
 								bodyDrainTimeout.unref();
 							} else {
 								responseLive = false;
 								res.end();
+								settle();
 							}
 						});
 					}
@@ -357,6 +405,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					if (responseUnderWay && responseLive) {
 						responseLive = false;
 						res.close();
+						settle();
 					}
 					return;
 				}
@@ -388,12 +437,12 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 					return;
 				}
 				responseCompleted = true;
-				writeResponse(res, response, request, method, release);
+				writeResponse(res, response, request, method, complete, draining);
 			},
 			(error) => {
 				if (request.isAborted || responseCompleted) return;
 				responseCompleted = true;
-				respondWithError(res, method, release, error);
+				respondWithError(res, method, complete, error, draining);
 			}
 		);
 	};
@@ -413,11 +462,12 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 				new Error(`uWS timed out waiting to bind ${host ?? ''}:${port ?? socketPath} (listen callback never fired)`)
 			);
 		}, 30_000);
-		const onListen = (listenSocket: unknown) => {
+		const onListen = (socket: unknown) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(bindTimeout);
-			if (listenSocket) resolve();
+			listenSocket = socket;
+			if (socket) resolve();
 			else reject(new Error(`uWS failed to bind ${host ?? ''}:${port ?? socketPath}`));
 		};
 		// uWS shares the port across workers (SO_REUSEPORT) by default, matching the Node reusePort path.
@@ -435,12 +485,34 @@ export async function createUwsServer(options: UwsServerOptions): Promise<{ app:
 	return {
 		app,
 		close: () => app.close(),
+		drain(done, backstopMs = DRAIN_BACKSTOP_MS) {
+			if (!draining) {
+				draining = true;
+				if (listenSocket) uWS.us_listen_socket_close(listenSocket);
+			}
+			onDrained = done;
+			clearTimeout(drainBackstop);
+			drainBackstop = setTimeout(() => {
+				// each close runs its onAborted, which settles it
+				for (const res of [...inFlight]) res.close();
+				inFlight.clear();
+				finishDrain();
+			}, backstopMs);
+			drainBackstop.unref();
+			setImmediate(finishDrain);
+		},
 	};
 }
 
 function doNothing(): void {}
 
-function respondWithError(res: UwsResponse, method: string, release: () => void, error: any): void {
+function respondWithError(
+	res: UwsResponse,
+	method: string,
+	release: () => void,
+	error: any,
+	closeConnection = false
+): void {
 	release();
 	let head: string;
 	try {
@@ -450,8 +522,8 @@ function respondWithError(res: UwsResponse, method: string, release: () => void,
 	}
 	// the same renderer as the Node and Bun terminal handlers: the class name is the
 	// error code a client branches on, and it must not depend on the runtime
-	if (method === 'HEAD') respondWithoutBody(res, head + '\r\ncontent-type: text/plain', false);
-	else res.respond(head + '\r\ncontent-type: text/plain', errorToString(error));
+	if (method === 'HEAD') respondWithoutBody(res, head + '\r\ncontent-type: text/plain', closeConnection);
+	else res.respond(head + '\r\ncontent-type: text/plain', errorToString(error), closeConnection);
 }
 
 // uWS's end() writes Content-Length: 0 for an empty body, where Node writes none on a response that has
@@ -548,12 +620,13 @@ function writeResponse(
 	response: HarperResponse | undefined,
 	request: UwsRequest,
 	method: string,
-	release: () => void
+	release: () => void,
+	closing: boolean
 ): void {
 	if (!response) {
 		release();
-		if (method === 'HEAD') respondWithoutBody(res, '404 Not Found', false);
-		else res.respond('404 Not Found', 'Not found\n');
+		if (method === 'HEAD') respondWithoutBody(res, '404 Not Found', closing);
+		else res.respond('404 Not Found', 'Not found\n', closing);
 		return;
 	}
 	const status = response.status || 200;
@@ -583,22 +656,23 @@ function writeResponse(
 		discardSource(body);
 		// the request was already recorded with the handler's status, so this is where the 500 shows
 		logError(errorForLog(error));
-		return respondWithError(res, method, release, error);
+		return respondWithError(res, method, release, error, closing);
 	}
+	const closeConnection = headClosesConnection || closing;
 	if (!streaming) {
 		release();
 		try {
-			if (bodyless) respondWithoutBody(res, head, headClosesConnection);
-			else res.respond(head, (body ?? undefined) as any, headClosesConnection);
+			if (bodyless) respondWithoutBody(res, head, closeConnection);
+			else res.respond(head, (body ?? undefined) as any, closeConnection);
 		} catch (error) {
 			// thrown before anything was written: a body type uWS cannot send
 			logError(errorForLog(error));
-			respondWithError(res, method, release, error);
+			respondWithError(res, method, release, error, closing);
 		}
 		return;
 	}
 	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
-	streamResponse(res, head, headClosesConnection, isSse, body as any, request.signal, release);
+	streamResponse(res, head, closeConnection, isSse, body as any, request.signal, release);
 }
 
 function discardSource(body: unknown): void {
