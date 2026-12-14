@@ -171,8 +171,8 @@ function openSseSubscriber(node, path, { lastEventId } = {}) {
 							}
 							events.push({ event: evType, id: evId, data: parsed });
 							applyToClientModel(model, parsed);
+							if (evId) latestEventId = evId;
 						}
-						if (evId) latestEventId = evId;
 					}
 				});
 			}
@@ -365,7 +365,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			plainFutureExp = baseNow + 180_000;
 			plainShortExp = baseNow + 5_000;
 			plainExpiredExp = baseNow - 50_000;
-			longExpiredExp = baseNow - 50_000;
+			longExpiredExp = baseNow - 5_000;
 			longCustomShortExp = baseNow + 5_000;
 			longCustomExactExp = baseNow + 90_000;
 			shortCustomLongExp = baseNow + 3_600_000;
