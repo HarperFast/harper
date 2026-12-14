@@ -373,7 +373,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			plainFutureExp = baseNow + 180_000;
 			plainShortExp = baseNow + 5_000;
 			plainExpiredExp = baseNow - 50_000;
-			longExpiredExp = baseNow - 5_000;
+			longExpiredExp = baseNow - 2_000;
 			longCustomShortExp = baseNow + 5_000;
 			longCustomExactExp = baseNow + 90_000;
 			shortCustomLongExp = baseNow + 3_600_000;
@@ -569,8 +569,14 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			ssePlain = openSseSubscriber(nodeB, '/PlainExpiryAsset/');
 			wsLong = openWsSubscriber(nodeB, '/LongTtlMedia/');
 			wsPlain = openWsSubscriber(nodeB, '/PlainExpiryAsset/');
-			await Promise.all([wsLong.connected, wsPlain.connected]);
-			await Promise.race([Promise.all([sseLong.connected, ssePlain.connected]), delay(5_000)]);
+			const [sseLongConnection, ssePlainConnection] = await Promise.race([
+				Promise.all([sseLong.connected, ssePlain.connected, wsLong.connected, wsPlain.connected]),
+				delay(15_000).then(() => {
+					throw new Error('the subscribers on Node B did not connect before the join');
+				}),
+			]);
+			strictEqual(sseLongConnection.statusCode, 200, 'SSE /LongTtlMedia/ must connect 200');
+			strictEqual(ssePlainConnection.statusCode, 200, 'SSE /PlainExpiryAsset/ must connect 200');
 			await delay(250);
 
 			// Join Node B to Node A (full base copy A -> B)
@@ -589,7 +595,7 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				authorization: 'Bearer ' + tokenResp.operation_token,
 			});
 
-			// Concurrent mid-copy live writes on Node A
+			// Writes on Node A once the join has started: each reaches B in the copy or in the live stream after it
 			await delay(100);
 			await writeRec(nodeA.httpURL, {
 				table: 'LongTtlMedia',
@@ -621,7 +627,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				tag: 'patched-tag',
 			});
 
-			// Wait for Node B to converge on healthy records + mid-copy writes + ENOENT advancement
 			await waitForCondition(
 				async (signal) => {
 					for (const [table, id] of SHORT_LIVED_ROWS) {
@@ -639,11 +644,10 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					const aStatus = await sendOperation(nodeA, { operation: 'cluster_status' }, { signal }).catch(
 						() => undefined
 					);
-					const copying =
-						!aStatus ||
-						(aStatus.connections ?? [])
-							.flatMap((connection) => connection.database_sockets ?? [])
-							.some((socket) => socket.database === 'data' && socket.sendingMessage === 'Copying');
+					const dataSockets = (aStatus?.connections ?? [])
+						.flatMap((connection) => connection.database_sockets ?? [])
+						.filter((socket) => socket.database === 'data');
+					const copying = dataSockets.length === 0 || dataSockets.some((socket) => socket.sendingMessage === 'Copying');
 					return (
 						mNew.present &&
 						mNew.blobSha256 === expectedBlobHash(209, 0) &&
@@ -658,15 +662,12 @@ for (const engine of ['rocksdb', 'lmdb']) {
 						f1.present &&
 						f1.blobSha256 === expectedBlobHash(105, 0) &&
 						sLong.present &&
+						SHORT_LIVED_ROWS.every(([, id]) => copiedBeforeExpiry[id]) &&
 						!copying
 					);
 				},
 				{ timeoutMs: 60_000, pollMs: 400, description: `Node B full-copy convergence (${engine})` }
 			);
-
-			const [s1, s2] = await Promise.all([sseLong.connected, ssePlain.connected]);
-			strictEqual(s1.statusCode, 200, 'SSE /LongTtlMedia/ must connect 200');
-			strictEqual(s2.statusCode, 200, 'SSE /PlainExpiryAsset/ must connect 200');
 
 			// Wait past ShortTtlMedia eviction window (expiration: 2s + eviction: 1s) & plain-short/long-custom-short (5s)
 			await waitForCondition(

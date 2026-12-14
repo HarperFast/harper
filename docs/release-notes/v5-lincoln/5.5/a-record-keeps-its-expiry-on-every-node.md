@@ -11,5 +11,6 @@ The copy now carries the expiry of each record the sending node holds in full, a
 What this does not change:
 
 - Records copied or replicated before the upgrade keep the expiry they were given. Copying again into a node that already holds them does not correct it, because a record the node already has at the same version is skipped. To correct a node, remove it from the cluster and add a new, empty node that copies from a node holding the correct expiry, such as the one the records were written on. A node that received them before the upgrade passes on the expiry it stored.
-- `expiresAt: -1` reaches a node only through peers that run this release. An older node in between passes the write on without it.
+- `expiresAt: -1` reaches a node only when the node that takes the write and every node that passes it on run this release. An older node logs and passes on the write without it, so during a rolling upgrade such a record can still take a table's `expiration` on other nodes.
+- A copied record's frame is 8 to 11 bytes larger. A copy whose frames were already within that margin of `replication.maxPayload` needs the limit raised.
 - A record a node holds only as a placeholder for data stored on other nodes is still copied without its expiry.
