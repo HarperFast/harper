@@ -143,4 +143,47 @@ describe('sqlEngine compiled predicate semantics', () => {
 			});
 		}
 	});
+
+	describe('an inequality marked byElement', () => {
+		const notIn = (...values) => ({ kind: 'in', expr: v, list: values.map(lit), negated: true, byElement: true });
+		// [stored value, != 'x', NOT IN ('x', 'y')]
+		const CASES = [
+			[[], true, true],
+			[[null], true, true],
+			[['x'], false, false],
+			[['x', 'x'], false, false],
+			[['x', 'y'], true, true],
+			[['y'], true, false],
+			[['x', null], true, true],
+			[[{}], true, true],
+			[{}, true, true],
+			['x', false, false],
+			['z', true, true],
+			[null, null, null],
+			[undefined, null, null],
+		];
+		for (const [value, differs, outside] of CASES) {
+			it(`${JSON.stringify(value)} != 'x' is ${differs} and NOT IN ('x', 'y') is ${outside}`, () => {
+				assert.strictEqual(evaluate({ ...bin('!=', v, lit('x')), byElement: true }, value), differs);
+				assert.strictEqual(evaluate({ ...bin('<>', lit('x'), v), byElement: true }, value), differs);
+				assert.strictEqual(evaluate(notIn('x', 'y'), value), outside);
+			});
+		}
+
+		it('reads an element as it reads a value', () => {
+			assert.strictEqual(evaluate({ ...bin('!=', v, lit('5')), byElement: true }, [5]), false);
+			assert.strictEqual(evaluate(notIn(5), ['5']), false);
+			assert.strictEqual(evaluate(notIn('x', null), ['z']), null);
+			assert.strictEqual(evaluate({ ...bin('!=', v, lit(null)), byElement: true }, ['x']), null);
+		});
+
+		it('leaves an unmarked inequality comparing the array as one value', () => {
+			assert.strictEqual(evaluate(bin('!=', v, lit('x')), ['x']), true);
+			assert.strictEqual(evaluate({ kind: 'in', expr: v, list: [lit('x')], negated: true }, ['x']), true);
+			assert.strictEqual(
+				evaluate({ kind: 'in', expr: v, list: [lit('x')], negated: false, byElement: true }, ['x']),
+				false
+			);
+		});
+	});
 });

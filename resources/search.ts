@@ -1353,7 +1353,7 @@ export function searchByIndex(
 				needFullScan = true;
 				break;
 			case 'ne':
-				if (value === null) {
+				if (value === null && (!index || isPrimaryKey || rangeHoldsEveryValue(Table, attribute_name))) {
 					// since null is the lowest value in an index, we can treat anything higher as a non-null
 					start = value;
 					exclusiveStart = true;
@@ -1392,7 +1392,8 @@ export function searchByIndex(
 		exclusiveStart = !inclusiveEnd;
 		inclusiveEnd = newEnd;
 	}
-	const skipIndex = index && !isPrimaryKey && bypassesSecondaryIndex(searchCondition, resolvedComparator, value);
+	const skipIndex =
+		index && !isPrimaryKey && bypassesSecondaryIndex(Table, attribute_name, searchCondition, resolvedComparator, value);
 	if (!index || index.isIndexing || needFullScan || (value === null && !index.indexNulls) || skipIndex) {
 		// no indexed searching available, need a full scan
 		if (allowFullScan === false && !index)
@@ -2817,12 +2818,28 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 	return group.operator === 'or' ? group.conditions.every(drives) : group.conditions.some(drives);
 }
 
+// declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
+export const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
+
+/**
+ * Whether a secondary-index range reads each record holding a non-null value once. An object or an empty array has no
+ * entry, and an array outside a declared list has one per element, which only a list's range collapses.
+ */
+function rangeHoldsEveryValue(table, attributeName): boolean {
+	const attribute = findAttribute(table.attributes, attributeName);
+	return SCALAR_TYPES.has(attribute?.elements ? attribute.elements.type : attribute?.type);
+}
+
 /**
  * Conditions searchByIndex answers from the primary store even on an indexed attribute: their record predicate
- * admits values no secondary-index range reaches, a null below its open start or an omitted one with no entry.
+ * admits values no secondary-index range reaches, a null below its open start, an omitted one with no entry, or
+ * for `ne null` a value the index holds no single entry for.
  */
-function bypassesSecondaryIndex(condition, comparator: string, value): boolean {
-	return Boolean(condition.negated) || (comparator === 'ne' && value !== null);
+function bypassesSecondaryIndex(table, attributeName, condition, comparator: string, value): boolean {
+	return (
+		Boolean(condition.negated) ||
+		(comparator === 'ne' && (value !== null || !rangeHoldsEveryValue(table, attributeName)))
+	);
 }
 
 /**
@@ -2851,7 +2868,7 @@ export function scansInAttributeOrder(table, condition): boolean {
 	if (attributeName == null || attributeName === table.primaryKey) return true;
 	if (!conditionIndex(table, attributeName)) return false;
 	const comparator = ALTERNATE_COMPARATOR_NAMES[condition.comparator] || condition.comparator;
-	return !bypassesSecondaryIndex(condition, comparator, value);
+	return !bypassesSecondaryIndex(table, attributeName, condition, comparator, value);
 }
 
 // must follow searchByIndex's `needFullScan` and missing-index decisions (resources/DESIGN.md)
@@ -2894,6 +2911,8 @@ function scanDrivesIndex(table, attributeName, comparator, value): boolean {
 			return false;
 		case 'ne':
 			if (value !== null) return false;
+			if (attributeName != null && attributeName !== table.primaryKey && !rangeHoldsEveryValue(table, attributeName))
+				return false;
 			break;
 		case 'starts_with':
 			if (!value?.toString().length) return false;

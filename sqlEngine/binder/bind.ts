@@ -29,6 +29,7 @@ import type {
 import { EngineUnsupportedError } from '../errors.ts';
 import { _setDatabasesLoader, loadDatabases, findDatabasesWithTable } from './defaultDatabase.ts';
 import { declaringTables } from './columnScope.ts';
+import { SCALAR_TYPES } from '../../resources/search.ts';
 
 interface AttributeInfo {
 	name: string;
@@ -39,6 +40,9 @@ interface AttributeInfo {
 	 * search.ts rejects null-valued searches on an index without indexNulls,
 	 * and the primary key never indexes nulls. */
 	indexNulls: boolean;
+	/** Whether a value can be an array or an object, which a search condition matches by its elements. The
+	 * primary key is never marked: search compares it as one value. */
+	nonScalar: boolean;
 }
 
 export interface BoundTable {
@@ -171,7 +175,7 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 	}
 	const r = resource as {
 		primaryKey?: string;
-		attributes?: { name: string; type?: string; indexed?: boolean; indexNulls?: boolean }[];
+		attributes?: { name: string; type?: string; elements?: unknown; indexed?: boolean; indexNulls?: boolean }[];
 		indices?: Record<string, { indexNulls?: boolean } | unknown>;
 	};
 	const primaryKey = r.primaryKey;
@@ -186,6 +190,7 @@ function bindTableRef(ref: TableRefNode, databases: Record<string, Record<string
 		indexNulls:
 			a.name !== primaryKey &&
 			(!!a.indexNulls || !!(indices[a.name] as { indexNulls?: boolean } | undefined)?.indexNulls),
+		nonScalar: a.name !== primaryKey && (!!a.elements || !SCALAR_TYPES.has(a.type as string)),
 	}));
 
 	return {

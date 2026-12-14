@@ -1,0 +1,213 @@
+import { suite, test, before, after } from 'node:test';
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import { resolve } from 'node:path';
+import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
+
+const FIXTURE_PATH = resolve(import.meta.dirname, 'sql-nonscalar-null-predicates');
+
+const ANY_VALUES: Record<string, unknown> = {
+	'scalar': 'hello',
+	'number': 42,
+	'object': { tier: 'gold' },
+	'empty-object': {},
+	'empty-array': [],
+	'object-array': [{ a: 1 }],
+	'null-array': [null],
+	'mixed-array': [null, 'x'],
+	'hello-array': ['hello'],
+	'is-null': null,
+	'is-omitted': undefined,
+};
+const ANY_NULL = ['is-null', 'is-omitted'];
+const ANY_NOT_NULL = Object.keys(ANY_VALUES)
+	.filter((id) => !ANY_NULL.includes(id))
+	.sort();
+// REST matches an array by its elements, so one with no non-null element is not `ne=null`
+const ANY_REST_NOT_NULL = ANY_NOT_NULL.filter((id) => id !== 'empty-array' && id !== 'null-array');
+const ANY_NOT_HELLO = ANY_NOT_NULL.filter((id) => id !== 'scalar' && id !== 'hello-array');
+
+const TAG_VALUES: Record<string, unknown> = {
+	'two': ['sale', 'new'],
+	'one': ['sale'],
+	'empty': [],
+	'null-element': [null],
+	'is-null': null,
+	'is-omitted': undefined,
+};
+const TAG_NOT_NULL = ['empty', 'null-element', 'one', 'two'];
+
+// the default `sql.engine` (`auto`) through the operations API, and REST queries, on a real instance
+suite('SQL null and negation predicates on indexed columns holding arrays and objects', (ctx: ContextWithHarper) => {
+	let rest: (path: string, init?: RequestInit) => Promise<Response>;
+	let operation: (body: Record<string, unknown>) => Promise<any>;
+
+	before(async () => {
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, { config: { threads: { count: 1 } } });
+		const { admin, httpURL, operationsAPIURL } = ctx.harper;
+		const headers = {
+			'authorization': 'Basic ' + Buffer.from(`${admin.username}:${admin.password}`).toString('base64'),
+			'content-type': 'application/json',
+		};
+		rest = (path, init = {}) => fetch(`${httpURL}${path}`, { ...init, headers });
+		operation = async (body) => {
+			const response = await fetch(operationsAPIURL, { method: 'POST', headers, body: JSON.stringify(body) });
+			const text = await response.text();
+			strictEqual(response.status, 200, `${JSON.stringify(body)}: ${text}`);
+			return JSON.parse(text);
+		};
+		await operation({ operation: 'create_table', database: 'data', table: 'DynIndexed', primary_key: 'id' });
+		for (const attribute of ['grp', 'payload'])
+			await operation({
+				operation: 'create_attribute',
+				database: 'data',
+				table: 'DynIndexed',
+				attribute,
+				indexed: true,
+			});
+	});
+
+	after(async () => {
+		await teardownHarper(ctx);
+	});
+
+	async function seed() {
+		for (const [id, attrValue] of Object.entries(ANY_VALUES)) {
+			const response = await rest(`/EntityAttribute/${id}`, {
+				method: 'PUT',
+				body: JSON.stringify({ id, entityId: 'e1', attrValue, label: 'kept' }),
+			});
+			ok(response.status < 300, `seeding ${id}: ${response.status} ${await response.text()}`);
+		}
+		for (const [id, tags] of Object.entries(TAG_VALUES)) {
+			const response = await rest(`/TaggedProduct/${id}`, {
+				method: 'PUT',
+				body: JSON.stringify({ id, category: 'books', tags, label: 'kept' }),
+			});
+			ok(response.status < 300, `seeding ${id}: ${response.status} ${await response.text()}`);
+		}
+		await operation({
+			operation: 'upsert',
+			database: 'data',
+			table: 'DynIndexed',
+			records: Object.entries(ANY_VALUES).map(([id, payload]) => ({ id, grp: 'g1', payload, label: 'kept' })),
+		});
+	}
+
+	async function selected(statement: string) {
+		const rows = (await operation({ operation: 'sql', sql: statement })) as { id: string }[];
+		return rows.map((row) => row.id).sort();
+	}
+
+	async function queried(path: string) {
+		const response = await rest(path);
+		const text = await response.text();
+		strictEqual(response.status, 200, `${path}: ${text}`);
+		return (JSON.parse(text) as { id: string }[]).map((row) => row.id).sort();
+	}
+
+	async function labels(table: string, ids: string[]) {
+		const rows = (await operation({
+			operation: 'search_by_id',
+			database: 'data',
+			table,
+			ids,
+			get_attributes: ['id', 'label'],
+		})) as { id: string; label: string }[];
+		return Object.fromEntries(rows.map((row) => [row.id, row.label]));
+	}
+
+	const kept = (ids: string[]) => Object.fromEntries(ids.map((id) => [id, 'kept']));
+
+	const TABLES = [
+		{ name: 'EntityAttribute', column: 'attrValue', driver: `entityId = 'e1'` },
+		{ name: 'DynIndexed', column: 'payload', driver: `grp = 'g1'` },
+	];
+
+	for (const { name, column, driver } of TABLES) {
+		test(`${name}.${column}: SELECT separates null from empty and object values`, async () => {
+			await seed();
+			deepStrictEqual(await selected(`SELECT id FROM data.${name} WHERE ${driver} AND ${column} IS NULL`), ANY_NULL);
+			deepStrictEqual(
+				await selected(`SELECT id FROM data.${name} WHERE ${driver} AND ${column} IS NOT NULL`),
+				ANY_NOT_NULL
+			);
+			deepStrictEqual(await selected(`SELECT id FROM data.${name} WHERE ${column} IS NOT NULL`), ANY_NOT_NULL);
+			deepStrictEqual(
+				await selected(`SELECT id FROM data.${name} WHERE ${driver} AND ${column} != 'hello'`),
+				ANY_NOT_HELLO
+			);
+			deepStrictEqual(
+				await selected(`SELECT id FROM data.${name} WHERE ${driver} AND ${column} NOT IN ('hello', 'foo')`),
+				ANY_NOT_HELLO
+			);
+		});
+
+		test(`${name}.${column}: UPDATE ... IS NULL writes only null rows`, async () => {
+			await seed();
+			const result = await operation({
+				operation: 'sql',
+				sql: `UPDATE data.${name} SET label = 'hit' WHERE ${driver} AND ${column} IS NULL`,
+			});
+			deepStrictEqual([...result.update_hashes].sort(), ANY_NULL);
+			deepStrictEqual(await labels(name, ANY_NOT_NULL), kept(ANY_NOT_NULL));
+		});
+
+		test(`${name}.${column}: DELETE ... IS NULL deletes only null rows`, async () => {
+			await seed();
+			const result = await operation({
+				operation: 'sql',
+				sql: `DELETE FROM data.${name} WHERE ${driver} AND ${column} IS NULL`,
+			});
+			deepStrictEqual([...result.deleted_hashes].sort(), ANY_NULL);
+			deepStrictEqual(await labels(name, Object.keys(ANY_VALUES)), kept(ANY_NOT_NULL));
+		});
+
+		test(`${name}.${column}: DELETE ... != keeps null rows and the rows holding only that value`, async () => {
+			await seed();
+			const result = await operation({
+				operation: 'sql',
+				sql: `DELETE FROM data.${name} WHERE ${driver} AND ${column} != 'hello'`,
+			});
+			deepStrictEqual([...result.deleted_hashes].sort(), ANY_NOT_HELLO);
+			const remaining = [...ANY_NULL, 'hello-array', 'scalar'].sort();
+			deepStrictEqual(await labels(name, Object.keys(ANY_VALUES)), kept(remaining));
+		});
+	}
+
+	test('TaggedProduct.tags: a [String] column separates null from an empty list', async () => {
+		await seed();
+		const driver = `category = 'books'`;
+		deepStrictEqual(
+			await selected(`SELECT id FROM data.TaggedProduct WHERE ${driver} AND tags IS NOT NULL`),
+			TAG_NOT_NULL
+		);
+		deepStrictEqual(await selected(`SELECT id FROM data.TaggedProduct WHERE tags IS NOT NULL`), TAG_NOT_NULL);
+		deepStrictEqual(await selected(`SELECT id FROM data.TaggedProduct WHERE ${driver} AND tags != 'sale'`), [
+			'empty',
+			'null-element',
+			'two',
+		]);
+		const updated = await operation({
+			operation: 'sql',
+			sql: `UPDATE data.TaggedProduct SET label = 'hit' WHERE ${driver} AND tags IS NULL`,
+		});
+		deepStrictEqual([...updated.update_hashes].sort(), ['is-null', 'is-omitted']);
+		const deleted = await operation({
+			operation: 'sql',
+			sql: `DELETE FROM data.TaggedProduct WHERE ${driver} AND tags IS NULL`,
+		});
+		deepStrictEqual([...deleted.deleted_hashes].sort(), ['is-null', 'is-omitted']);
+		deepStrictEqual(await labels('TaggedProduct', Object.keys(TAG_VALUES)), kept(TAG_NOT_NULL));
+		// the scalar column beside it still answers from its index
+		deepStrictEqual(await selected(`SELECT id FROM data.TaggedProduct WHERE category IS NOT NULL`), TAG_NOT_NULL);
+	});
+
+	test('REST ne=null returns the same rows leading and filtered', async () => {
+		await seed();
+		deepStrictEqual(await queried('/EntityAttribute/?attrValue=ne=null'), ANY_REST_NOT_NULL);
+		deepStrictEqual(await queried('/EntityAttribute/?entityId=e1&attrValue=ne=null'), ANY_REST_NOT_NULL);
+		deepStrictEqual(await queried('/TaggedProduct/?tags=ne=null'), ['one', 'two']);
+		deepStrictEqual(await queried('/TaggedProduct/?category=books&tags=ne=null'), ['one', 'two']);
+		deepStrictEqual(await queried('/TaggedProduct/?category=ne=null'), Object.keys(TAG_VALUES).sort());
+	});
+});

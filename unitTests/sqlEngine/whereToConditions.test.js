@@ -117,6 +117,101 @@ describe('sqlEngine whereToConditions: index-aware residualization', () => {
 	});
 });
 
+describe('sqlEngine whereToConditions: a column that can hold an array or object', () => {
+	const attrs = [
+		{ name: 'grp', type: 'String', indexed: true },
+		{ name: 'val', indexed: true, indexNulls: true, nonScalar: true },
+		{ name: 'name', type: 'String', indexed: true, indexNulls: true },
+		{ name: 'plain', nonScalar: true, indexed: false },
+	];
+	const driver = binop('=', 'grp', 'g');
+	const and = (...args) => ({ kind: 'logical', op: 'and', args });
+	const or = (...args) => ({ kind: 'logical', op: 'or', args });
+	const isNull = (name, negated = false) => ({ kind: 'isNull', expr: col(name), negated });
+	const notIn = (name, ...values) => ({ kind: 'in', expr: col(name), list: values.map(lit), negated: true });
+	const pushedDriver = [{ attribute: 'grp', comparator: 'equals', value: 'g' }];
+
+	it('leaves IS NULL and IS NOT NULL to the row filter', () => {
+		for (const leaf of [isNull('val'), isNull('val', true)]) {
+			const { conditions, residual } = whereToConditions(and(driver, leaf), attrs);
+			assert.deepStrictEqual(conditions, pushedDriver);
+			assert.deepStrictEqual(residual, leaf);
+		}
+	});
+
+	it('leaves != and NOT IN to the row filter, comparing an array by its elements', () => {
+		const ne = whereToConditions(and(driver, binop('!=', 'val', 'x')), attrs);
+		assert.deepStrictEqual(ne.conditions, pushedDriver);
+		assert.deepStrictEqual(ne.residual, { ...binop('!=', 'val', 'x'), byElement: true });
+
+		const list = whereToConditions(and(driver, notIn('val', 'x', 5)), attrs);
+		assert.deepStrictEqual(list.conditions, pushedDriver);
+		assert.deepStrictEqual(list.residual, { ...notIn('val', 'x', 5), byElement: true });
+	});
+
+	it('keeps a quoted boolean matching the stored boolean', () => {
+		const ne = whereToConditions(and(driver, binop('!=', 'val', 'true')), attrs);
+		assert.deepStrictEqual(
+			ne.residual,
+			and(
+				{ ...binop('!=', 'val', 'true'), byElement: true },
+				{ kind: 'binop', op: '!=', left: col('val'), right: { ...lit(true), sqlType: 'boolean' }, byElement: true }
+			)
+		);
+		const reversed = whereToConditions(
+			and(driver, { kind: 'binop', op: '<>', left: lit('FALSE'), right: col('val') }),
+			attrs
+		);
+		assert.deepStrictEqual(reversed.residual.args[1], {
+			kind: 'binop',
+			op: '<>',
+			left: { ...lit(false), sqlType: 'boolean' },
+			right: col('val'),
+			byElement: true,
+		});
+		const list = whereToConditions(and(driver, notIn('val', 'true', 'x')), attrs);
+		assert.deepStrictEqual(list.residual.list, [lit('true'), lit('x'), { ...lit(true), sqlType: 'boolean' }]);
+	});
+
+	it('keeps an OR holding such a leaf whole in the row filter', () => {
+		const predicate = or(isNull('val'), binop('!=', 'val', 'x'), binop('=', 'name', 'n'));
+		const { conditions, residual } = whereToConditions(and(driver, predicate), attrs);
+		assert.deepStrictEqual(conditions, pushedDriver);
+		assert.deepStrictEqual(
+			residual,
+			or(isNull('val'), { ...binop('!=', 'val', 'x'), byElement: true }, binop('=', 'name', 'n'))
+		);
+	});
+
+	it('still pushes = and IN, which match an element as the index does', () => {
+		const { conditions, residual } = whereToConditions(and(driver, binop('=', 'val', 'x')), attrs);
+		assert.deepStrictEqual(conditions, [...pushedDriver, { attribute: 'val', comparator: 'equals', value: 'x' }]);
+		assert.strictEqual(residual, undefined);
+	});
+
+	it('does not change a conjunct an unindexed column already kept in the row filter', () => {
+		const predicate = or(binop('!=', 'val', 'x'), binop('=', 'plain', 1));
+		assert.deepStrictEqual(whereToConditions(and(driver, predicate), attrs).residual, predicate);
+		assert.deepStrictEqual(
+			whereToConditions(and(driver, binop('!=', 'plain', 'x')), attrs).residual,
+			binop('!=', 'plain', 'x')
+		);
+	});
+
+	it('pushes the same predicates on a scalar column', () => {
+		const { conditions, residual } = whereToConditions(
+			and(driver, isNull('name'), isNull('name', true), binop('!=', 'name', 'x'), notIn('name', 'x', 'y')),
+			attrs
+		);
+		assert.strictEqual(residual, undefined);
+		assert.deepStrictEqual(conditions.slice(1, 3), [
+			{ attribute: 'name', comparator: 'ne', value: null, negated: true },
+			{ attribute: 'name', comparator: 'ne', value: null },
+		]);
+		assert.strictEqual(conditions.length, 5);
+	});
+});
+
 describe('sqlEngine whereToConditions: literal-on-the-left comparisons', () => {
 	const PK_ATTRS = [{ name: 'id', indexed: true, isPrimaryKey: true }];
 	const litBinop = (op, v, name) => ({ kind: 'binop', op, left: lit(v), right: col(name) });
