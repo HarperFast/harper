@@ -356,6 +356,13 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				'new'
 			);
 			assert.deepStrictEqual(sorted(driven.map((row) => row.id)), NOT_NULL);
+			await Table.put({ id: 'unprintable', grp: 'g', val: { toString: null }, note: 'kept' });
+			const withUnprintable = await sql(
+				`SELECT id FROM test.${Table.tableName} WHERE val IS NOT NULL ORDER BY val`,
+				'new'
+			);
+			assert.strictEqual(withUnprintable.length, NOT_NULL.length + 1);
+			await Table.delete('unprintable');
 			const scalar = tables.scalar;
 			await seed(scalar, { null: null, absent: undefined, text: 'x', otherText: 'y' });
 			assert.deepStrictEqual(
