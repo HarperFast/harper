@@ -13191,7 +13191,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				if (callbacks) callbacks.push(resolve);
 				else blobFileSentCallbacks.set(id, [resolve]);
 			});
-			if (wsClosed) {
+			if (wsClosed || isDrainingBlobSends()) {
+				if (!wsClosed) warnBlobSendDeclined(id, 'worker draining for shutdown (while waiting for the same file id)');
 				blobsBeingSent.release(blobSendKey, sendClaim);
 				storedBody?.close();
 				releaseBlobHold?.();
@@ -13453,53 +13454,59 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		// saving fresh would let the tie-skipped record keep its damaged reference while the cursor advances.
 		let localBlob: any;
 		let finished: Promise<void> | undefined;
-		if (repairTarget && !stream.blob) {
-			const sizesMatch =
-				repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
-			if (sizesMatch) {
-				// Bound the inflater by the LOCAL repair descriptor, not the peer-announced expectedSize:
-				// sizesMatch above already proves repairTarget.size and remoteBlob.size agree whenever both
-				// are known, so this is the same value without a wire-controlled path to it. This bound must
-				// be fixed now, before any bytes reach the inflater.
-				const repairSize = repairTarget.size ?? remoteBlob.size;
-				const repairSource = stream.codec ? createRepairInflater(stream, repairSize) : stream;
-				// The verification callback below runs lazily at stream-finish (core/resources/blob.ts), by
-				// which point a record-before-chunks race (record frame processed before this transfer's own
-				// chunks) may have since populated stream.expectedSize from a later chunk. Re-read it live
-				// here rather than freezing it alongside repairSize above, or that race permanently wedges
-				// every retry of a repair whose local descriptor never carries a size (harper-pro#699).
+		try {
+			if (repairTarget && !stream.blob) {
+				const sizesMatch =
+					repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
+				if (sizesMatch) {
+					// Bound the inflater by the LOCAL repair descriptor, not the peer-announced expectedSize:
+					// sizesMatch above already proves repairTarget.size and remoteBlob.size agree whenever both
+					// are known, so this is the same value without a wire-controlled path to it. This bound must
+					// be fixed now, before any bytes reach the inflater.
+					const repairSize = repairTarget.size ?? remoteBlob.size;
+					const repairSource = stream.codec ? createRepairInflater(stream, repairSize) : stream;
+					// The verification callback below runs lazily at stream-finish (core/resources/blob.ts), by
+					// which point a record-before-chunks race (record frame processed before this transfer's own
+					// chunks) may have since populated stream.expectedSize from a later chunk. Re-read it live
+					// here rather than freezing it alongside repairSize above, or that race permanently wedges
+					// every retry of a repair whose local descriptor never carries a size (harper-pro#699).
+					finished = decodeFromDatabase(
+						() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
+						tableSubscriptionToReplicator.auditStore?.rootStore
+					);
+				}
+				if (!finished) {
+					const reason = sizesMatch ? 'repair-start-declined' : 'repair-size-mismatch';
+					repairDeclines[reason] = (repairDeclines[reason] ?? 0) + 1;
+					const error = new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (${reason})`);
+					stream.destroy(error);
+					finished = Promise.reject(error);
+				}
+				localBlob = repairTarget;
+				inPlaceRepairedBlobs.add(repairTarget);
+			}
+			if (!localBlob) {
+				// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
+				localBlob =
+					stream.blob ??
+					(stream.codec
+						? createBlobFromStoredBody(stream, {
+								type: (remoteBlob as { type?: string }).type,
+								size: (remoteBlob as { size?: number }).size,
+								codec: stream.codec,
+							})
+						: createBlob(stream, remoteBlob));
+				// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
+				// we would skip this
 				finished = decodeFromDatabase(
-					() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
+					() => saveBlob(localBlob).saving,
 					tableSubscriptionToReplicator.auditStore?.rootStore
 				);
 			}
-			if (!finished) {
-				const reason = sizesMatch ? 'repair-start-declined' : 'repair-size-mismatch';
-				repairDeclines[reason] = (repairDeclines[reason] ?? 0) + 1;
-				const error = new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (${reason})`);
-				stream.destroy(error);
-				finished = Promise.reject(error);
-			}
-			localBlob = repairTarget;
-			inPlaceRepairedBlobs.add(repairTarget);
-		}
-		if (!localBlob) {
-			// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
-			localBlob =
-				stream.blob ??
-				(stream.codec
-					? createBlobFromStoredBody(stream, {
-							type: (remoteBlob as { type?: string }).type,
-							size: (remoteBlob as { size?: number }).size,
-							codec: stream.codec,
-						})
-					: createBlob(stream, remoteBlob));
-			// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
-			// we would skip this
-			finished = decodeFromDatabase(
-				() => saveBlob(localBlob).saving,
-				tableSubscriptionToReplicator.auditStore?.rootStore
-			);
+		} catch (error) {
+			// Outside blobsInFlight, no sweep or close would release the marker a failed setup leaves.
+			if (reclaimedBeforeRecord) unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			throw error;
 		}
 		stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
 		if (reclaimedBeforeRecord && !stream.destroyed) {
