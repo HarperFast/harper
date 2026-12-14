@@ -8277,11 +8277,18 @@ export function makeTable(options): TableResourceClass {
 								let remaining = incrementalUpdateToApply ?? recordUpdate;
 								// A head this transaction staged has no committed entry for the walk to find. For a write
 								// that follows the committed head, the transaction's own writes are every newer write.
-								if (priorChange && followsCommittedHead(id, txnTime, options?.nodeId))
-									remaining = rebuildBeforeStagedWrites(remaining, write, txnTime, fullUpdate);
-								else remaining = remainingAgainstRecord(remaining, existingRecord);
-								// A write with nothing left still merges, as an empty update: the row then carries its
-								// receipt, placement and audit ref like any merged write.
+								if (priorChange)
+									remaining = rebuildBeforeStagedWrites(
+										remaining,
+										write,
+										txnTime,
+										options?.nodeId,
+										transaction?.getTimestamp?.(),
+										fullUpdate
+									);
+								if (remaining && !(priorChange && followsCommittedHead(id, txnTime, options?.nodeId)))
+									remaining = remainingAgainstRecord(remaining, existingRecord);
+								// Emptied, it still stores the row: its receipt, placement and audit ref ride on that write.
 								keepsHeadValue = !remaining;
 								incrementalUpdateToApply = remaining ?? {};
 								logger.debug?.('Audit history incomplete, keeping the fields the head holds for', id);
@@ -15440,18 +15447,33 @@ export function makeTable(options): TableResourceClass {
 		return primaryStore.getEntry(id, COMMITTED_READ);
 	}
 
-	// Folds the newer writes this transaction staged to the key onto `update`, oldest first. Null when none of it is left.
-	function rebuildBeforeStagedWrites(update: any, write: any, version: number, fullUpdate: boolean) {
+	// A patch loses the same fields to newer writes in any order; a full update takes their values oldest first.
+	function rebuildBeforeStagedWrites(
+		update: any,
+		write: any,
+		version: number,
+		nodeId: number | undefined,
+		frameVersion: number | undefined,
+		fullUpdate: boolean
+	) {
 		let newer: any[] | undefined;
-		for (let prior = write.priorWrite; prior; prior = prior.priorWrite) {
-			if (!prior.skipped && prior.recordVersion > version && prior.pendingChanges) (newer ??= []).push(prior);
-		}
-		if (!newer) return update;
-		newer.sort((a, b) => a.recordVersion - b.recordVersion);
-		for (const prior of newer) {
+		for (let prior = write.priorWrite; prior && update; prior = prior.priorWrite) {
+			if (prior.skipped || !prior.pendingChanges) continue;
+			const priorVersion = prior.recordVersion ?? frameVersion ?? Infinity;
+			if (
+				precedesExistingVersion(version, { version: priorVersion, nodeId: prior.nodeId, key: write.key }, nodeId) >= 0
+			)
+				continue;
 			if (prior.fullUpdate) return null;
-			update = rebuildUpdateBefore(update, prior.pendingChanges, fullUpdate);
-			if (!update) return null;
+			if (fullUpdate) (newer ??= []).unshift(prior);
+			else update = rebuildUpdateBefore(update, prior.pendingChanges);
+		}
+		if (newer) {
+			if (newer.length > 1)
+				newer.sort(
+					(a, b) => (a.recordVersion ?? frameVersion ?? Infinity) - (b.recordVersion ?? frameVersion ?? Infinity)
+				);
+			for (const prior of newer) update = rebuildUpdateBefore(update, prior.pendingChanges, true);
 		}
 		return update;
 	}
