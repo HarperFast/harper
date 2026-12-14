@@ -794,7 +794,10 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	this.storedIdentityPrincipal = undefined;
 	this.principalLoaded = false;
 	delete request.session.identityPrincipal;
-	request.session.update({ user: user && (user.getId?.() ?? user.username) });
+	const stored = { user: user && (user.getId?.() ?? user.username) };
+	request.session.update(stored);
+	// a later update spreads request.session, so it must carry the user this login stored
+	request.session.user = stored.user;
 }
 
 let started = false;
