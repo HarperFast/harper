@@ -64,6 +64,13 @@ describe('the expiry a base-copy frame states', () => {
 		assert.strictEqual(decoded.expiresAt, -1);
 	});
 
+	it('leaves a row whose only expiry is its @expiresAt field to the receiver, which reads the field', () => {
+		const row = { value: { id: 'row', until: VERSION + 5_000 }, metadataFlags: HAS_NODE_ID };
+		assert.strictEqual(copyFrameExpiresAt(row, false, 'until'), undefined);
+		assert.strictEqual(copyFrameExpiresAt({ ...row, value: { id: 'row' } }, false, 'until'), -1);
+		assert.strictEqual(copyFrameExpiresAt({ ...row, expiresAt: VERSION }, false, 'until'), VERSION);
+	});
+
 	it('states nothing for a bodyless row, a stub or a replica, so the flag never travels without a value', () => {
 		for (const entry of [
 			{ value: null, metadataFlags: FULL_WRITE_HEAD },

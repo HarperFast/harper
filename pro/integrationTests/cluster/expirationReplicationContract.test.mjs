@@ -112,6 +112,7 @@ function applyToClientModel(model, data) {
 
 function openSseSubscriber(node, path, { lastEventId } = {}) {
 	const events = [];
+	const errors = [];
 	const model = new Map();
 	let latestEventId = lastEventId ?? null;
 	let statusCode = null;
@@ -170,6 +171,7 @@ function openSseSubscriber(node, path, { lastEventId } = {}) {
 								continue;
 							}
 							events.push({ event: evType, id: evId, data: parsed });
+							if (evType === 'harper-error') errors.push(parsed);
 							applyToClientModel(model, parsed);
 							if (evId !== null) latestEventId = evId || null;
 						}
@@ -189,6 +191,7 @@ function openSseSubscriber(node, path, { lastEventId } = {}) {
 	return {
 		connected,
 		events,
+		errors,
 		model,
 		get latestEventId() {
 			return latestEventId;
@@ -282,6 +285,14 @@ function withDeadline(promise, description, timeoutMs = 15_000) {
 	]).finally(() => controller.abort());
 }
 
+const COPIED_ROWS = [
+	['PlainExpiryAsset', 'plain-future'],
+	['PlainExpiryAsset', 'plain-immortal'],
+	['LongTtlMedia', 'long-custom-exact'],
+	['LongTtlMedia', 'long-immortal-copy'],
+	['ShortTtlMedia', 'short-custom-long'],
+	['ShortTtlMedia', 'short-immortal-copy'],
+];
 const SHORT_LIVED_ROWS = [
 	['PlainExpiryAsset', 'plain-short'],
 	['PlainExpiryAsset', 'plain-expired'],
@@ -388,8 +399,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			longCustomExactExp = baseNow + 90_000;
 			shortCustomLongExp = baseNow + 3_600_000;
 
-			// Seed Node A BEFORE add_node full copy
-			// 1) PlainExpiryAsset (no table expiration)
 			await writeRec(nodeA.httpURL, {
 				table: 'PlainExpiryAsset',
 				id: 'plain-future',
@@ -448,7 +457,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				expiryMode: 'default',
 			});
 
-			// 2) LongTtlMedia (@table(expiration: 600, eviction: 60))
 			await writeRec(nodeA.httpURL, {
 				table: 'LongTtlMedia',
 				id: 'long-expired',
@@ -526,7 +534,6 @@ for (const engine of ['rocksdb', 'lmdb']) {
 				expiryMode: 'default',
 			});
 
-			// 3) ShortTtlMedia (@table(expiration: 2, eviction: 1))
 			await writeRec(nodeA.httpURL, {
 				table: 'ShortTtlMedia',
 				id: 'short-custom-long',
@@ -571,10 +578,8 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			}
 			strictEqual(unlinked, true, 'Must locate and unlink long-missing-blob on Node A');
 
-			// Arm transient blob-save faults on Node B
 			await writeFile(join(faultDir, 'armed'), '1');
 
-			// Attach live SSE + WS subscribers on Node B BEFORE add_node
 			sseLong = openSseSubscriber(nodeB, '/LongTtlMedia/');
 			ssePlain = openSseSubscriber(nodeB, '/PlainExpiryAsset/');
 			wsLong = openWsSubscriber(nodeB, '/LongTtlMedia/');
@@ -582,13 +587,13 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			// On LMDB an SSE response starts with its first event, so only RocksDB can wait for that handshake here.
 			const sseConnections = Promise.all([sseLong.connected, ssePlain.connected]);
 			sseConnections.catch(() => {});
-			await withDeadline(
+			const [, , preJoinSse] = await withDeadline(
 				Promise.all([wsLong.connected, wsPlain.connected, ...(engine === 'rocksdb' ? [sseConnections] : [])]),
 				'the subscribers on Node B to connect before the join'
 			);
+			for (const connection of preJoinSse ?? []) strictEqual(connection.statusCode, 200, 'SSE must connect 200');
 			await delay(250);
 
-			// Join Node B to Node A (full base copy A -> B)
 			const tokenResp = await sendOperation(nodeA, {
 				operation: 'create_authentication_tokens',
 				username: nodeA.admin.username,
@@ -649,7 +654,8 @@ for (const engine of ['rocksdb', 'lmdb']) {
 					const pPat = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-patch-me', 1, signal);
 					const f2 = await inspectRec(nodeB.httpURL, 'LongTtlMedia', 'long-fault-2', 1, signal);
 					const f1 = await inspectRec(nodeB.httpURL, 'PlainExpiryAsset', 'plain-fault-1', 1, signal);
-					const sLong = await inspectRec(nodeB.httpURL, 'ShortTtlMedia', 'short-custom-long', 0, signal);
+					for (const [table, id] of COPIED_ROWS)
+						if (!(await inspectRec(nodeB.httpURL, table, id, 0, signal)).present) return false;
 					const aStatus = await sendOperation(nodeA, { operation: 'cluster_status' }, { signal }).catch(
 						() => undefined
 					);
@@ -670,12 +676,11 @@ for (const engine of ['rocksdb', 'lmdb']) {
 						f2.blobSha256 === expectedBlobHash(208, 0) &&
 						f1.present &&
 						f1.blobSha256 === expectedBlobHash(105, 0) &&
-						sLong.present &&
 						SHORT_LIVED_ROWS.every(([, id]) => copiedBeforeExpiry[id]) &&
 						!copying
 					);
 				},
-				{ timeoutMs: 60_000, pollMs: 400, description: `Node B full-copy convergence (${engine})` }
+				{ timeoutMs: 45_000, pollMs: 400, description: `Node B full-copy convergence (${engine})` }
 			);
 
 			const [sseLongConnection, ssePlainConnection] = await withDeadline(
@@ -1090,18 +1095,21 @@ for (const engine of ['rocksdb', 'lmdb']) {
 			const conn2 = await resumed.connected;
 			strictEqual(conn2.statusCode, 200, `Resumed SSE must return 200, got ${conn2.statusCode}`);
 			await waitForCondition(
-				() =>
-					resumed.events.some((e) => (e.data?.id ?? e.data?.value?.id) === 'long-gap-create') &&
-					resumed.events.some(
-						(e) => (e.data?.id ?? e.data?.value?.id) === 'long-resume-anchor' && e.data?.type === 'delete'
-					),
+				() => {
+					if (resumed.errors.length > 0) throw new Error(`the resume was refused: ${JSON.stringify(resumed.errors)}`);
+					return (
+						resumed.events.some((e) => (e.data?.id ?? e.data?.value?.id) === 'long-gap-create') &&
+						resumed.events.some(
+							(e) => (e.data?.id ?? e.data?.value?.id) === 'long-resume-anchor' && e.data?.type === 'delete'
+						)
+					);
+				},
 				{ timeoutMs: 15_000, pollMs: 200, description: `Resumed SSE gap delivery (${engine})` }
 			);
 			strictEqual(resumed.model.has('long-gap-create'), true);
 			strictEqual(resumed.model.has('long-resume-anchor'), false);
 			resumed.close();
 
-			// Restart Node B cleanly (re-passing full config & env without fault injector)
 			sseLong.close();
 			ssePlain.close();
 			wsLong.close();
