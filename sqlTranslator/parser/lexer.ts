@@ -4,6 +4,7 @@
  * one that matches wins (not the longest), keywords are case-insensitive and must end at a word boundary, and
  * a handful of rules (`DATABASE`, `SCHEMA`, `MAX(`/`MIN(`) have quirks that statements in the wild depend on.
  */
+import { ClientError } from '../../utility/errors/hdbError.ts';
 
 export interface Token {
 	type: string;
@@ -379,7 +380,8 @@ function backtickedEnd(chars: string[], at: number): number {
 /**
  * Removes `--` line comments and `/* *\/` block comments outside quoted text, as AlaSQL did before parsing.
  * Single and double quotes quote, ending where the lexer ends them, and so do the backticked spans the lexer reads
- * as one token. `[` (not `@[` or `ARRAY[`) quotes up to the next `]`.
+ * as one token. `[` (not `@[` or `ARRAY[`) quotes up to the next `]`. A block comment ends at the first `*\/` after
+ * its `/*`, and one with no `*\/` is refused rather than run to the end of the text.
  */
 export function uncomment(sql: string): string {
 	const chars = ('__' + sql + '__').split('');
@@ -425,9 +427,11 @@ export function uncomment(sql: string): string {
 			chars[i] = '';
 			lineComment = true;
 		} else if (chars[i] === '/' && chars[i + 1] === '*') {
-			chars[i] = '';
+			chars[i] = chars[i + 1] = '';
 			blockComment = true;
+			i++;
 		}
 	}
+	if (blockComment) throw new ClientError('Unterminated block comment: a /* has no closing */');
 	return chars.join('').slice(2, -2);
 }
