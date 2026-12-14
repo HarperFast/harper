@@ -2837,7 +2837,7 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 	return group.operator === 'or' ? group.conditions.every(drives) : group.conditions.some(drives);
 }
 
-// set by the SQL planner on a `ne` condition: read null and equality against the whole value (`filterByType`)
+// set by the SQL planner on a `ne` condition: no array or object is null (`filterByType`)
 export const WHOLE_NULL = Symbol('wholeNull');
 
 // declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
@@ -3088,13 +3088,10 @@ export function estimateCondition(table) {
 					searchType === 'ne' &&
 					(!index || nullRangeAnswers(table, attribute_name, condition))
 				) {
-					const records = estimatedEntryCount(table.primaryStore);
-					const nullEntries = index ? index.getValuesCount(null) : 0;
-					// a list holds an entry per element, and one with a null element still matches
-					condition.estimated_count =
-						index && findAttribute(table.attributes, attribute_name)?.elements
-							? Math.min(records, Math.max(estimatedEntryCount(index) - nullEntries, 0))
-							: Math.max(records - nullEntries, 0);
+					condition.estimated_count = Math.max(
+						estimatedEntryCount(table.primaryStore) - (index ? index.getValuesCount(null) : 0),
+						0
+					);
 				} else condition.estimated_count = Infinity;
 			} else if (searchType === 'in') {
 				const attribute_name = condition[0] ?? condition.attribute;

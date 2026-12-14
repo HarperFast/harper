@@ -55,7 +55,6 @@ function lower(plan: LogicalPlan, qualified: boolean): PhysicalOp {
 			// non-PK sort keeps its D-219 handling.
 			const attributes = plan.boundTable?.attributes;
 			const indexDriven = conditions.some((c) => conditionUsesIndex(c, attributes, true));
-			// a `WHOLE_NULL` `ne null` drives the statement as its index range did, read from the primary store
 			const allowFullScan =
 				!indexDriven &&
 				(conditions.some((c) => conditionUsesIndex(c, attributes)) ||
