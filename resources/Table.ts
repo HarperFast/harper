@@ -8799,7 +8799,11 @@ export function makeTable(options): TableResourceClass {
 								localOnly: options?.localOnly,
 								copyFrame: options?.copyFrame,
 								copyApply: isCopyApply,
-								unchangedValue: keepsHeadValue && !(omitLocalRecord && !keepWriterReplica),
+								// as in stampExpiry: only where full-text admission would drop a row flagged as reusing its version
+								unchangedValue:
+									keepsHeadValue &&
+									Boolean(TableResource.fullTextIndexes?.length) &&
+									!(omitLocalRecord && !keepWriterReplica),
 							},
 							type,
 							false,
