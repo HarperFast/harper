@@ -867,6 +867,9 @@ export const CONFIG_PARAMS = {
 	STORAGE_LONGTRANSACTIONREPORTTHRESHOLD: 'storage_longTransactionReportThreshold',
 	STORAGE_PATH: 'storage_path',
 	STORAGE_BACKUPPATH: 'storage_backupPath',
+	STORAGE_RESTOREPULL_ALLOWPRIVATENETWORKS: 'storage_restorePull_allowPrivateNetworks',
+	STORAGE_RESTOREPULL_TIMEOUT: 'storage_restorePull_timeout',
+	STORAGE_RESTOREPULL_IDLETIMEOUT: 'storage_restorePull_idleTimeout',
 	STORAGE_BLOBPATHS: 'storage_blobPaths',
 	STORAGE_BLOBS_COMPRESSION: 'storage_blobs_compression',
 	STORAGE_BLOBCLEANUPSPEED: 'storage_blobCleanupSpeed',
@@ -940,6 +943,12 @@ export const CONFIG_PARAMS = {
 export const STUDIO_CONFIG_PARAMS = {
 	NAVIGATION: 'studio_navigation',
 	LANDING: 'studio_landing',
+} as const;
+
+// storage.restorePull's durations, in ms; the config validator holds a configured value to these bounds
+export const RESTORE_PULL_TIMEOUTS = {
+	timeout: { default: '6h', min: 1000, max: 7 * 24 * 3600_000 },
+	idleTimeout: { default: '60s', min: 1000, max: 3600_000 },
 } as const;
 
 /**

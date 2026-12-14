@@ -852,6 +852,25 @@
 					"type": "string",
 					"description": "Directory for managed database backups (RocksDB directory backups created by create_backup), one subdirectory per database. Default: <rootPath>/backup"
 				},
+				"restorePull": {
+					"type": "object",
+					"description": "Limits on restore_backup_archive pulling an archive from a URL, Amazon S3 or Azure Blob Storage.",
+					"additionalProperties": false,
+					"properties": {
+						"allowPrivateNetworks": {
+							"type": "boolean",
+							"description": "Allow a pull from a private address (RFC 1918, 100.64.0.0/10, fc00::/7). Loopback, link-local, metadata and other special-purpose addresses stay refused. Default: false"
+						},
+						"timeout": {
+							"type": ["string", "number"],
+							"description": "The longest a pull may take, from the first connection to the last byte. A string accepts ms, s, m, h or d; a number is seconds. Between 1s and 7d. Default: '6h'"
+						},
+						"idleTimeout": {
+							"type": ["string", "number"],
+							"description": "The longest a pull may wait for the source while the restore is waiting for bytes. A string accepts ms, s, m, h or d; a number is seconds. Between 1s and 1h. Default: '60s'"
+						}
+					}
+				},
 				"blobPaths": {
 					"oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
 					"description": "Path or array of paths for blob storage. Default: <rootPath>/blobs"

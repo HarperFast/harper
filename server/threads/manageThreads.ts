@@ -65,6 +65,11 @@ function getImportModules() {
 		);
 	return importModules;
 }
+/** Test seam: the preloads are resolved once per process, at the first spawn, which any earlier suite may make. */
+function resetPreloadModules() {
+	importModules = undefined;
+	requireModules = undefined;
+}
 let requireModules;
 function getRequireModules() {
 	if (requireModules === undefined)
@@ -237,7 +242,6 @@ export {
 	isDedicatedWorker,
 	markBranchStorePath,
 	ownsStoreMaintenance,
-	ownsStoreExpiration,
 	workersForApplication,
 	stopWorker,
 	stopWorkersForExit,
@@ -285,6 +289,7 @@ export {
 	failedClosedInMemory,
 	setCanaryVerdictTimeout,
 	setRootComponentsReload,
+	resetPreloadModules,
 	processIncarnation,
 	whenThreadsStarted,
 	threadsHaveStarted,
@@ -354,11 +359,6 @@ function markBranchStorePath(path?: any, isBranch: any = true) {
 function ownsStoreMaintenance(storePath?: any) {
 	if (workerData?.isolatedApplication !== undefined) return branchStorePaths.has(storePath);
 	return getWorkerIndex() === getWorkerCount() - 1;
-}
-/** The "worker 0" counterpart: expiration eviction for `storePath`. */
-function ownsStoreExpiration(storePath?: any) {
-	if (workerData?.isolatedApplication !== undefined) return branchStorePaths.has(storePath);
-	return getWorkerIndex() === 0;
 }
 /**
  * Whether a singleton set up by APPLICATION CODE runs here (a caching table's `sourcedFrom`
@@ -1778,6 +1778,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		}
 		addPort(worker, true, isJobWorker);
 		worker.unexpectedRestarts = options.unexpectedRestarts || 0;
+		worker.replaceable = options.replaceable !== false;
 		worker.startCopy = (copyOptions) => {
 			// in a shutdown sequence we use overlapping restarts, starting the new thread while waiting for the old thread
 			// to die, to ensure there is no loss of service and maximum availability.
@@ -2138,6 +2139,8 @@ async function replaceWorkers(
 			// A refusal ends the rollout wherever it was decided, including by a crash restart's canary.
 			if (certification?.decision && refusesRelease(certification.decision)) break;
 			if ((name && !typeMatches(name, worker.name)) || worker.wasShutdown) continue; // filter by type, if specified
+			// a one-shot worker is left to finish: a copy would re-run its work without what only its first spawn was given
+			if (startReplacementThreads && worker.replaceable === false) continue;
 			// exited on its own since the snapshot; its exit handler restarts it (or holds that start for a decision)
 			if (!workers.includes(worker)) continue;
 			if (application !== '*' && worker.application !== application && !(withPool && !worker.application)) continue;

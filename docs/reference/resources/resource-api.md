@@ -486,7 +486,7 @@ class MySource extends Resource {
 | `table`     | Target table name (for cross-table writes inside a `transaction`) |
 | `timestamp` | Timestamp of the change                                           |
 
-An event can also carry `expiresAt`: when its record expires (milliseconds epoch), or `-1` for never. Without it, the record's `@expiresAt` field or the table's `expiration` applies. Each write in a `transaction` uses only its own `expiresAt`, never the `transaction` event's or another write's.
+An event can also carry `expiresAt`: when its record expires (milliseconds epoch), or `-1` for never. Without it, the record's `@expiresAt` field or the table's `expiration` applies. On an `@expiresAt` table, a `-1` record whose field holds a timestamp takes that timestamp at the next cleanup scan. Each write in a `transaction` uses only its own `expiresAt`, never the `transaction` event's or another write's.
 
 By default, `subscribe` runs on a single thread to avoid duplicate notifications and race conditions. To run on multiple threads:
 
@@ -655,6 +655,8 @@ export class ProductInventory extends Resource {
 ```
 
 For complex types and nested structures, JSON Schema vocabulary applies (`type`, `enum`, `required`, `additionalProperties`, etc.). Per-property `description` flows into both MCP `inputSchema.properties[*].description` and OpenAPI `components.schemas[*].properties[*].description`.
+
+A programmatic Resource marks a property deprecated with `deprecated: true`, optionally with `deprecationReason` (a string) and `sunset` (an ISO 8601 date, `YYYY-MM-DD`), the same declaration a schema's [`@deprecated`](../database/schema.md#deprecated) directive makes <VersionBadge version="v5.5.0" />. MCP and OpenAPI mark the property `deprecated: true` and append the reason and sunset to its description. A `deprecationReason` or `sunset` without `deprecated: true` makes the declaration invalid, and a property flagged `primaryKey: true` is never marked.
 
 **Inheritance composes naturally.** Extend a `@table @export` Resource and override individual entries with spread:
 

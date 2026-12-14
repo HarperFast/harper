@@ -126,9 +126,9 @@ import {
 	fullTextClearInProgress,
 	fullTextRetirementInProgress,
 } from './derivedIndexRegistry.ts';
-import { totalmem } from 'node:os';
 import { RocksIndexStore } from './RocksIndexStore.ts';
 import {
+	availableMemory,
 	resolveRecordCacheSize,
 	resolveRocksArenaBlockSize,
 	resolveRocksMemoryConfig,
@@ -144,7 +144,7 @@ import {
 	type FullTextDefinition,
 	type FullTextIndexGenerations,
 } from './fullTextSchema.ts';
-import { projectAttributesToProperties } from './jsonSchemaTypes.ts';
+import { type AttributeDeprecation, projectAttributesToProperties } from './jsonSchemaTypes.ts';
 import {
 	definitionsEqual,
 	mergePeerFullTextDefinitions,
@@ -231,6 +231,7 @@ type PersistedRelationship = {
 	elements?: { type: string };
 	relationship: { from?: string; to?: string; filterMissing?: boolean };
 	target: RelationshipTarget;
+	deprecated?: AttributeDeprecation;
 };
 
 type RelationshipHydration = {
@@ -265,6 +266,7 @@ function normalizeRelationships(attributes: any[]): PersistedRelationship[] {
 			target: { database: target.database, table: target.table },
 		};
 		if (attribute.type === 'array') definition.elements = { type: attribute.elements?.type };
+		if (attribute.deprecated) definition.deprecated = attribute.deprecated;
 		relationships.push(definition);
 	}
 	return relationships;
@@ -279,7 +281,8 @@ function relationshipEquals(left: any, right: any): boolean {
 		left?.relationship?.to === right?.relationship?.to &&
 		left?.relationship?.filterMissing === right?.relationship?.filterMissing &&
 		left?.target?.database === right?.target?.database &&
-		left?.target?.table === right?.target?.table
+		left?.target?.table === right?.target?.table &&
+		JSON.stringify(left?.deprecated) === JSON.stringify(right?.deprecated)
 	);
 }
 
@@ -489,7 +492,7 @@ function sizeVerificationTable(): void {
 	const verificationTableEntries = resolveVerificationTableEntries({
 		recordCacheSize: resolveRecordCacheSize(envGet(CONFIG_PARAMS.STORAGE_RECORDCACHESIZE)),
 		threadCount: plannedTableThreadCount(),
-		availableMemory: Math.min(process.constrainedMemory?.() || Infinity, totalmem()),
+		availableMemory: availableMemory(),
 	});
 	try {
 		RocksDatabase.config({ verificationTableEntries });
@@ -538,7 +541,7 @@ export function openRocksDatabase(path: string, options: RocksDatabaseOptions & 
 			configuredCostToCache: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERCOSTTOCACHE),
 			configuredAllowStall: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERALLOWSTALL),
 			configuredFlushPolicy: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERFLUSHPOLICY),
-			availableMemory: Math.min(process.constrainedMemory?.() ?? Infinity, totalmem()),
+			availableMemory: availableMemory(),
 		}),
 		transactionLogAbortMarkers: latchAbortMarkers(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGABORTMARKERS)),
 		transactionLogWriteIntents: latchWriteIntents(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGWRITEINTENTS)),
@@ -812,6 +815,7 @@ const DECLARED_METADATA_FIELDS = [
 	'description',
 	'enum',
 	'authorizedRoles',
+	'deprecated',
 ];
 // A declared primary key keeps its own fields on the table's settings row.
 const PRIMARY_KEY_DECLARED_FIELDS = ['nullable', ...DECLARED_METADATA_FIELDS];
@@ -1056,6 +1060,28 @@ export function isDroppedPeerGeneration(databaseName: string, tableName: string,
 }
 export function isNodeLocalTable(table: { replicate?: boolean; dbisDB: any; tableName: string; primaryKey?: string }) {
 	return replicateIsFalse(primaryCatalogRowFor(table)?.value, table);
+}
+/**
+ * Whether every node of the cluster holds this table's whole history, conservatively: a table not declared
+ * node-local whose records reside on every node, in a database `replication.databases` names without a shard
+ * restriction (every database when it is unset or `*`). An explicit `replicate: true` in a database left out does not
+ * count, since a node receives only the databases it replicates.
+ */
+export function isClusterReplicatedTable(table: {
+	replicate?: boolean;
+	dbisDB: any;
+	databaseName: string;
+	tableName: string;
+	primaryKey?: string;
+	residesOnSubset?: () => boolean;
+}): boolean {
+	if (isNodeLocalTable(table) || table.residesOnSubset?.() !== false) return false;
+	const configured: any = envGet(CONFIG_PARAMS.REPLICATION_DATABASES);
+	if (configured == null || configured === '*') return true;
+	return (
+		Array.isArray(configured) &&
+		configured.some((entry) => entry === table.databaseName || (entry?.name === table.databaseName && !entry.sharded))
+	);
 }
 /**
  * A declared `replicate` is persisted on the primary catalog row, which another thread may have redeclared since this
@@ -1796,6 +1822,7 @@ function createCatalogRelationship(definition: PersistedRelationship, targetTabl
 		relationship: { ...definition.relationship },
 		target: { ...definition.target },
 	};
+	if (definition.deprecated) attribute.deprecated = { ...definition.deprecated };
 	const targetDefinition = {
 		tableClass: targetTable,
 		type: targetTable.tableName,
@@ -4676,6 +4703,13 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 	let releaseExclusiveLock: (() => void) | undefined;
 
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
+	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
+	const storedExpiresAt = () => {
+		if (Table?.attributes.some((attribute: any) => attribute.expiresAt)) return true;
+		for (const { value } of attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? [])
+			if (value?.expiresAt === true) return true;
+		return false;
+	};
 	const persistedPrimaryDescriptor = (catalog: any) => {
 		const declaredPrimaryKey = attributes.find((attribute) => attribute.isPrimaryKey)?.name ?? Table?.primaryKey;
 		if (declaredPrimaryKey) {
@@ -4752,7 +4786,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				attribute.name = attribute.attribute;
 				attribute.indexed = true;
 			} else attribute.attribute = attribute.name;
-			if (attribute.expiresAt) attribute.indexed = true;
 			if (attribute.indexed?.type === 'HNSW' && origin !== 'cluster') {
 				const existingAttribute = Table?.attributes.find((existing: any) => existing.name === attribute.name);
 				const persistedIndexed =
@@ -5512,6 +5545,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			primaryKeyAttribute.tableId = primaryStore.tableId;
 			if (generation) primaryKeyAttribute.generation = generation;
 			else delete primaryKeyAttribute.generation;
+			if (declaresExpiresAt) primaryKeyAttribute.expiryScan = true;
 			Table = makeTable({
 				isBranch: Boolean(target.branch),
 				primaryStore,
@@ -6088,7 +6122,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		((expiration === 0 || eviction === 0) && (Table.expirationMS || Table.evictionMS)) ||
 		replicaExpiration !== undefined ||
 		replicaRefreshFraction !== undefined ||
-		attributes.some((attribute) => attribute.expiresAt)
+		declaresExpiresAt
 	)
 		Table.setTTLExpiration({
 			expiration,
@@ -6137,6 +6171,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				ttlChanged(eviction, attributeDescriptor.eviction) ||
 				(replicaExpiration != null && replicaExpiration !== attributeDescriptor.replicaExpiration) ||
 				(replicaRefreshFraction != null && replicaRefreshFraction !== attributeDescriptor.replicaRefreshFraction) ||
+				(!attributeDescriptor.expiryScan && (declaresExpiresAt || storedExpiresAt())) ||
 				attribute.type !== attributeDescriptor.type)
 		) {
 			exclusiveLock();
@@ -6148,11 +6183,14 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				if (audit) Table.enableAuditing();
 				updatedPrimaryAttribute.audit = audit;
 			}
-			// Rows already stamped under a TTL being cleared keep their expiry, and only a cleanup scan removes
-			// them: a load of a table marked this way keeps the daily scan a table without a TTL would not arm.
+			// Rows already stamped under a TTL being cleared, or by an @expiresAt field, keep their expiry, and only a
+			// cleanup scan removes them: a load of a table marked this way keeps the daily scan a table without a TTL
+			// would not arm, also after the directive is removed.
 			if (
 				(expiration === 0 && savedTtlSeconds(currentPrimaryAttribute.expiration)) ||
-				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction))
+				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction)) ||
+				declaresExpiresAt ||
+				storedExpiresAt()
 			)
 				updatedPrimaryAttribute.expiryScan = true;
 			if (expiration) updatedPrimaryAttribute.expiration = expiration;
