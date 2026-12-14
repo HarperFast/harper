@@ -2535,7 +2535,6 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				// whole values reach this predicate (allowObjectMatching), so it applies the per-element array rule itself
 				const sql = searchCondition[WHOLE_NULL];
 				let valueDiffers;
-				// SQL: an array or object is a value, so it is not NULL, and an empty array equals no value
 				if (sql && value === null) valueDiffers = (recordValue) => recordValue != null;
 				else {
 					const compares = (element) =>
@@ -2837,7 +2836,7 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 	return group.operator === 'or' ? group.conditions.every(drives) : group.conditions.some(drives);
 }
 
-// set by the SQL planner on a `ne` condition: no array or object is null (`filterByType`)
+// SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
 export const WHOLE_NULL = Symbol('wholeNull');
 
 // declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
