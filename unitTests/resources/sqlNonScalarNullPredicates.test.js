@@ -40,7 +40,7 @@ const TAGGED = ['emptyArray', 'one', 'other', 'two'];
 const IDS = { null: null, absent: undefined, one: 'a', two: ['a', 'b'] };
 
 const without = (ids, ...dropped) => ids.filter((id) => !dropped.includes(id));
-// [predicate, the rows it selects, rows legacy selects besides]: legacy's NOT IN never matches an array
+// [predicate, the rows it selects, rows legacy selects besides]: to legacy's NOT IN an array is never one of the values
 const MIXED_CASES = [
 	[`val != 'x'`, without(NOT_NULL, 'text', 'oneTextArray'), []],
 	[`val <> 'x'`, without(NOT_NULL, 'text', 'oneTextArray'), []],

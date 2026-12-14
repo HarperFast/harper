@@ -93,6 +93,8 @@ describe('a store estimating zero entries', () => {
 			attributes: [{ name: 'tags', type: 'array', elements: { type: 'String' } }],
 		};
 		assert.strictEqual(estimateCondition(listed)({ attribute: 'tags', comparator: 'ne', value: null }), 10);
+		const unindexed = { ...listed, indices: {} };
+		assert.strictEqual(estimateCondition(unindexed)({ attribute: 'tags', comparator: 'ne', value: null }), 100);
 		listed.indices.tags.getStats = () => ({ entryCount: 500 });
 		listed.indices.tags.estimatedEntryCountExpires = 0;
 		assert.strictEqual(estimateCondition(listed)({ attribute: 'tags', comparator: 'ne', value: null }), 100);

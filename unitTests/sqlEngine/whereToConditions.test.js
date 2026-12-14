@@ -16,6 +16,7 @@ const {
 	conditionUsesIndex,
 	conditionIsPushable,
 } = require('#src/sqlEngine/optimizer/whereToConditions');
+const { WHOLE_NULL } = require('#src/resources/search');
 
 const col = (name) => ({ kind: 'column', name });
 const lit = (value) => ({ kind: 'literal', value });
@@ -131,7 +132,7 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 	const or = (...args) => ({ kind: 'logical', op: 'or', args });
 	const isNull = (name, negated = false) => ({ kind: 'isNull', expr: col(name), negated });
 	const notIn = (name, ...values) => ({ kind: 'in', expr: col(name), list: values.map(lit), negated: true });
-	const ne = (attribute, value) => ({ attribute, comparator: 'ne', value, wholeNull: true });
+	const ne = (attribute, value) => ({ attribute, comparator: 'ne', value, [WHOLE_NULL]: true });
 	const pushedDriver = { attribute: 'grp', comparator: 'equals', value: 'g' };
 
 	it('marks every ne condition it pushes on the column', () => {
@@ -190,6 +191,12 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 		const { conditions } = whereToConditions(and(isNull('tags', true), binop('!=', 'id', 'x')), attrs);
 		assert.deepStrictEqual(conditions[0], ne('tags', null));
 		assert.deepStrictEqual(conditions[1], { attribute: 'id', comparator: 'ne', value: 'x' });
+	});
+
+	it('marks with a symbol, which no request body can carry', () => {
+		const [condition] = whereToConditions(isNull('val', true), attrs).conditions;
+		assert.strictEqual(condition[WHOLE_NULL], true);
+		assert.strictEqual(JSON.stringify(condition), '{"attribute":"val","comparator":"ne","value":null}');
 	});
 
 	it('leaves a scalar column unmarked', () => {

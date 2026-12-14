@@ -2533,23 +2533,24 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 				baseFilter = attributeComparator(attribute, (primaryKey) => !equals(primaryKey));
 			} else {
 				// whole values reach this predicate (allowObjectMatching), so it applies the per-element array rule itself
-				const compares = (element) =>
-					compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
+				const sql = searchCondition[WHOLE_NULL];
 				let valueDiffers;
-				if (!searchCondition.wholeNull) {
-					// `compareKeys` reads an object by its `0` property, and no object is null
+				// SQL: an array or object is a value, so it is not NULL, and an empty array equals no value
+				if (sql && value === null) valueDiffers = (recordValue) => recordValue != null;
+				else {
+					const compares = (element) =>
+						compareKeys((element instanceof Date ? element.getTime() : element) ?? null, value) !== 0;
+					// `compareKeys` reads an object by its `0` property, and no object is null or a scalar
 					const differs =
-						value === null && Table && !holdsIndexedValues(Table, attribute)
+						sql || (value === null && Table && !holdsIndexedValues(Table, attribute))
 							? (element) => isObjectValue(element) || compares(element)
 							: compares;
-					valueDiffers = (recordValue) =>
-						Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue);
-				} else if (value === null) valueDiffers = (recordValue) => recordValue != null;
-				else {
-					// SQL: an empty array or an object equals no scalar
-					const differs = (element) => isObjectValue(element) || compares(element);
-					valueDiffers = (recordValue) =>
-						Array.isArray(recordValue) ? recordValue.length === 0 || recordValue.some(differs) : differs(recordValue);
+					valueDiffers = sql
+						? (recordValue) =>
+								Array.isArray(recordValue)
+									? recordValue.length === 0 || recordValue.some(differs)
+									: differs(recordValue)
+						: (recordValue) => (Array.isArray(recordValue) ? recordValue.some(differs) : differs(recordValue));
 				}
 				baseFilter = attributeComparator(attribute, valueDiffers, false, true);
 			}
@@ -2836,6 +2837,9 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 	return group.operator === 'or' ? group.conditions.every(drives) : group.conditions.some(drives);
 }
 
+// set by the SQL planner on a `ne` condition: read null and equality against the whole value (`filterByType`)
+export const WHOLE_NULL = Symbol('wholeNull');
+
 // declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
 export const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
 
@@ -2854,7 +2858,7 @@ function isObjectValue(value): boolean {
  * array has no entry, and an array outside a declared list has one per element, which only a list's range collapses.
  */
 function nullRangeAnswers(table, attributeName, condition): boolean {
-	return !condition.wholeNull && holdsIndexedValues(table, attributeName);
+	return !condition[WHOLE_NULL] && holdsIndexedValues(table, attributeName);
 }
 function holdsIndexedValues(table, attributeName): boolean {
 	const attribute = findAttribute(table.attributes, attributeName);
@@ -3087,9 +3091,10 @@ export function estimateCondition(table) {
 					const records = estimatedEntryCount(table.primaryStore);
 					const nullEntries = index ? index.getValuesCount(null) : 0;
 					// a list holds an entry per element, and one with a null element still matches
-					condition.estimated_count = findAttribute(table.attributes, attribute_name)?.elements
-						? Math.min(records, Math.max(estimatedEntryCount(index) - nullEntries, 0))
-						: Math.max(records - nullEntries, 0);
+					condition.estimated_count =
+						index && findAttribute(table.attributes, attribute_name)?.elements
+							? Math.min(records, Math.max(estimatedEntryCount(index) - nullEntries, 0))
+							: Math.max(records - nullEntries, 0);
 				} else condition.estimated_count = Infinity;
 			} else if (searchType === 'in') {
 				const attribute_name = condition[0] ?? condition.attribute;

@@ -20,15 +20,14 @@ import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 import { isBigintSpelling } from '../expressions/values.ts';
 import { autoCast } from '../../utility/common_utils.ts';
-import { SCALAR_TYPES } from '../../resources/search.ts';
+import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
 
 export interface DirectCondition {
 	attribute?: string;
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
-	/** SQL's reading of `ne` on a value that is an array or object: `filterByType` in resources/search.ts. */
-	wholeNull?: boolean;
+	[WHOLE_NULL]?: boolean;
 }
 
 export interface CompoundCondition {
@@ -172,7 +171,7 @@ function splitUnpushableNullGuards(
  * can't seek/range a B-tree index (suffix/substring match). These mirror
  * `core/resources/search.ts`'s `needFullScan` set. `ne` against a non-null value
  * is the same (an inequality can't seek); `ne null` (IS NOT NULL) is a range and
- * stays index-servable unless it is marked `wholeNull`.
+ * stays index-servable unless it is marked `WHOLE_NULL`.
  */
 const FULL_SCAN_COMPARATORS = new Set(['ends_with', 'contains']);
 
@@ -209,7 +208,7 @@ export function conditionIsPushable(cond: ConditionNode, attributes: IndexedAttr
  * excludes full-scan comparators and unseekable inequalities. Shared with the R8
  * validateScannable rule so scannability and pushdown decisions can't drift.
  *
- * A `wholeNull` `ne null` drives too, as the range it replaces did, but Table.search
+ * A `WHOLE_NULL` `ne null` drives too, as the range it replaces did, but Table.search
  * reads it from the primary store: `rangeOnly` leaves it out.
  */
 export function conditionUsesIndex(
@@ -223,7 +222,7 @@ export function conditionUsesIndex(
 		// searchByIndex answers a negated condition with a full scan
 		if (cond.negated) return false;
 		if (FULL_SCAN_COMPARATORS.has(cond.comparator ?? '')) return false;
-		if (cond.comparator === 'ne' && (cond.value !== null || (rangeOnly && cond.wholeNull))) return false;
+		if (cond.comparator === 'ne' && (cond.value !== null || (rangeOnly && cond[WHOLE_NULL]))) return false;
 		// A null-valued condition can only seek an index that indexes nulls.
 		if (cond.value === null && !a.indexNulls) return false;
 		return true;
@@ -353,7 +352,8 @@ function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[])
 	} else if (condition.comparator === 'ne') {
 		const attribute = attributes.find((x) => x.name === condition.attribute);
 		// a list is typed 'array'; search compares a primary key as one value
-		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string)) condition.wholeNull = true;
+		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string))
+			condition[WHOLE_NULL] = true;
 	}
 }
 
