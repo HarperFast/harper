@@ -354,9 +354,9 @@ describe('Resolved audit references fold once', function () {
 					assert.strictEqual((await T.get('victim')).retained, true);
 					return;
 				}
+				assert.ok(chargedReads.at(-1)?.count >= 1, 'the known branch is still read');
 				assert.deepStrictEqual(
 					{ ...(await T.get('victim')) },
-					// the head has no audit entry, so the older `label` patch could not replace the value it holds
 					{ id: 'victim', label: 'seed', middle: true, second: true, unknown: 'new', retained: true }
 				);
 				await T.put('reset', { count: 0, omitted: true });
