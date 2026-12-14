@@ -256,7 +256,6 @@ describe('SQL parser', function () {
 			}
 		});
 
-		// AlaSQL read /*/ as a whole comment; standard SQL reads it as the start of one.
 		it('refuse /*/, which reads as two different statements', function () {
 			const refusal = {
 				statusCode: 400,
@@ -339,7 +338,7 @@ describe('SQL parser', function () {
 			visit(["'", '"', '`', 'a', '\n', '/*x*/', '--y'], '', 7);
 			visit(["'", '`', '\\', 'a', '\n', '/*', '*/', '--y'], '', 6);
 			// A regression can mismatch hundreds of thousands of texts; a diff of all of them exhausts memory.
-			assert.deepStrictEqual(mismatches.slice(0, 10), []);
+			assert.deepStrictEqual(mismatches.slice(0, 10), [], `${mismatches.length} mismatches`);
 		});
 
 		it('are kept in a string after an odd run of backslashes and a quote', function () {
