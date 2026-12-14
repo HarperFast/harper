@@ -1,4 +1,4 @@
-import { listen, tryEndBackedUp, uws, waitFor } from './helpers.mts';
+import { listen, RESUMED_TRANSFER_MS, tryEndBackedUp, uws, waitFor } from './helpers.mts';
 import assert from 'node:assert';
 import { once } from 'node:events';
 import { connect, type Socket } from 'node:net';
@@ -460,7 +460,7 @@ describe('closing a connection inside its own callback', () => {
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		assert.strictEqual(seen.readWhilePaused, undefined);
 		pausedOnData!.resume();
-		await waitFor(() => reply.endsWith(String(body.length)));
+		await waitFor(() => reply.endsWith(String(body.length)), RESUMED_TRANSFER_MS);
 		client.destroy();
 	});
 
@@ -495,7 +495,7 @@ describe('closing a connection inside its own callback', () => {
 		client.resume();
 		await waitFor(
 			() => received >= big.length,
-			5000,
+			RESUMED_TRANSFER_MS,
 			() => `received ${received} bytes; onWritable ran ${seen.parkedWritable} times`
 		);
 		client.destroy();

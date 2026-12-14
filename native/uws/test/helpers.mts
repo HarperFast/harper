@@ -42,6 +42,12 @@ export function listen(app: uws.TemplatedApp): Promise<{ port: number; socket: u
 	});
 }
 
+/**
+ * How long a wait for megabytes a paused reader resumed gives them: on macOS x64 runners, such a
+ * transfer that takes 150 ms has taken over 5 s.
+ */
+export const RESUMED_TRANSFER_MS = 30_000;
+
 /** Polls until `condition` holds, failing after `timeoutMs`. */
 export async function waitFor(condition: () => boolean, timeoutMs = 5000, state?: () => string): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
