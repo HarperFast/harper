@@ -46,6 +46,7 @@ describe('recycleWorker', () => {
 		for (const worker of tracked) {
 			const index = workers.indexOf(worker);
 			if (index !== -1) workers.splice(index, 1);
+			worker.emit('exit'); // clears its watchdog and the module's stuck set
 		}
 		tracked = [];
 	});
@@ -141,6 +142,26 @@ describe('startReplacementWithRetry', () => {
 		startReplacementWithRetry(worker, () => {});
 		await delay(200);
 		assert.strictEqual(attempts, 1);
+	});
+
+	it('charges failed starts to the replacement’s restart count', async () => {
+		let attempts = 0;
+		const charged = [];
+		const worker = stalledWorker({
+			startUnexpectedReplacement(failedStarts) {
+				charged.push(failedStarts);
+				if (++attempts < 3) throw new Error('no threads left');
+			},
+		});
+		startReplacementWithRetry(worker, () => {});
+		await delay(200);
+		assert.deepStrictEqual(charged, [0, 1, 2]);
+	});
+
+	it('does not start once its slot was retired by a stop, even after the worker exited', () => {
+		const worker = stalledWorker({ slotRetired: () => true });
+		startReplacementWithRetry(worker, () => {});
+		assert.strictEqual(worker.replacements, 0);
 	});
 
 	it('does not start for a worker stopped for good', () => {

@@ -287,11 +287,7 @@ export interface RecycleState {
 }
 const recycleState: RecycleState = { lastRecycleAt: undefined, refusedReported: new Set() };
 
-/**
- * One on-cadence reconcile step of the sole-worker recovery (harper#5189): recycle the worker
- * pickWorkerToRecycle chooses, arming the cooldown only when a recycle actually starts, and otherwise raise one
- * replication.recycle-refused per kept silent worker that will not be recycled, resolving it once none is left.
- */
+// The sole-worker recovery step of each on-cadence reconcile (harper#5189).
 export function recycleOnReconcileTick(args: {
 	state: RecycleState;
 	confirmedSilent: readonly any[];
@@ -335,11 +331,7 @@ export function recycleOnReconcileTick(args: {
 	}
 }
 
-/**
- * The confirmed non-yielding worker to recycle this tick, if any: one the placement pool had to keep (no
- * responsive sibling to move its subscriptions to) and silent for WORKER_RECYCLE_SILENCE_MS. Only a dedicated
- * replication pool worker qualifies; an HTTP worker carries requests and application code (harper#5189).
- */
+// Only a dedicated replication pool worker qualifies: an HTTP worker carries requests and application code.
 export function pickWorkerToRecycle(args: {
 	confirmedSilent: readonly any[];
 	pool: readonly any[];

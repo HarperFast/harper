@@ -387,6 +387,7 @@ function workersForApplication(application?: any) {
  */
 function stopWorker(worker?: any, exitDeadline?: number) {
 	worker.wasPermanentlyStopped = true;
+	worker.retireSlot?.();
 	worker.wasShutdown = true;
 	return new Promise<any>((resolve) => {
 		armWorkerTerminate(worker, threadTerminationTimeout * 2);
@@ -476,7 +477,6 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 	}));
 }
 
-/** Why recycleWorker would refuse `worker`, or undefined when it would act on it. */
 function recycleRefusal(worker: any): string | undefined {
 	if (processShuttingDown) return 'the process is shutting down';
 	if (!workers.includes(worker)) return 'it is not a worker this thread manages';
@@ -489,7 +489,6 @@ function recycleRefusal(worker: any): string | undefined {
 	if (worker.autoRestartRefused?.()) return 'its pool does not restart workers';
 }
 
-/** A refusal that lasts, so a process restart is the only recovery: not a stop or shutdown already under way. */
 function lastingRecycleRefusal(worker: any): string | undefined {
 	if (processShuttingDown || !workers.includes(worker) || worker.wasShutdown || worker.recycled) return undefined;
 	return recycleRefusal(worker);
@@ -499,9 +498,13 @@ function canRecycleWorker(worker: any): boolean {
 	return recycleRefusal(worker) === undefined;
 }
 
-/** A deferred replacement runs long after it was decided: the slot may have been stopped or its pool may no longer restart. */
 function replacementStillWanted(worker: any): boolean {
-	return !(processShuttingDown || worker.wasPermanentlyStopped || worker.autoRestartRefused?.());
+	return !(
+		processShuttingDown ||
+		worker.wasPermanentlyStopped ||
+		worker.slotRetired?.() ||
+		worker.autoRestartRefused?.()
+	);
 }
 
 // A replacement start that throws is retried with backoff for as long as the slot is still wanted, within the
@@ -513,12 +516,11 @@ function startReplacementWithRetry(
 	attempt = 0
 ): void {
 	if (!replacementStillWanted(worker)) return;
-	// A start held behind a release retries through here too, with the caller's exhaustion handling.
 	worker.replacementExhausted = onExhausted;
 	// threadId reads -1 once the worker has exited.
 	const threadId = worker.exitedThreadId ?? worker.threadId;
 	try {
-		worker.startUnexpectedReplacement();
+		worker.startUnexpectedReplacement(attempt);
 	} catch (error) {
 		if (worker.unexpectedRestarts + attempt + 1 >= MAX_UNEXPECTED_RESTARTS) {
 			harperLogger.error(`Could not start a replacement for worker thread ${threadId}`, error);
@@ -1735,11 +1737,9 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		// to die, to ensure there is no loss of service and maximum availability.
 		return startWorker(path, options, copyOptions);
 	};
-	// A crash restart and a recycle (recycleWorker) both count against the unexpected-restart limit and wait
-	// behind an armed release.
-	worker.startUnexpectedReplacement = () => {
-		options.unexpectedRestarts = worker.unexpectedRestarts + 1;
-		// A start held behind a release can run long after a stop retired this slot.
+	worker.startUnexpectedReplacement = (failedStarts = 0) => {
+		// Failed starts count against the budget, so a slot that keeps failing cannot reset it.
+		options.unexpectedRestarts = worker.unexpectedRestarts + 1 + failedStarts;
 		const restart = () => {
 			if (replacementStillWanted(worker)) startWorker(path, options);
 		};
@@ -1757,6 +1757,12 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		if (!deferStartBehindCertification(options, deferred)) restart();
 	};
 	worker.autoRestartRefused = () => options.autoRestart === false || options.shouldAutoRestart?.(worker) === false;
+	// A stop reaches this worker only while it is alive; the flag on the shared options also reaches a replacement
+	// still pending after it exited.
+	worker.retireSlot = () => {
+		options.slotRetired = true;
+	};
+	worker.slotRetired = () => options.slotRetired === true;
 	worker.on('error', (error) => {
 		// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
 		// way)
