@@ -351,12 +351,15 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 			sizes.length -= this.#head;
 			this.#head = 0;
 		}
-		// as the base does
-		if (!message && queue.length === 0 && this.drainWaiters > 0) this.emit('drained');
-		if (this.#endsWhenRead && !(queue.length > 0)) {
-			this.#endsWhenRead = false;
-			// without a second 'close': its listeners were told when the sender went away
-			this.endIteration(false);
+		try {
+			if (!message && queue.length === 0 && this.drainWaiters > 0) this.emit('drained');
+		} finally {
+			// also when a 'drained' listener throws, so a reader still ends
+			if (this.#endsWhenRead && !(queue.length > 0)) {
+				this.#endsWhenRead = false;
+				// without a second 'close': its listeners were told when the sender went away
+				this.endIteration(false);
+			}
 		}
 		return message;
 	}

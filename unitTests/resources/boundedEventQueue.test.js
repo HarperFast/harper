@@ -46,6 +46,20 @@ describe('BoundedEventQueue', () => {
 		return drained.then((result) => assert.strictEqual(result, true));
 	});
 
+	it('still ends a reader whose sender has gone when a drained listener throws', () => {
+		const queue = new BoundedEventQueue(4, 100);
+		queue.deliver(null, 1);
+		queue.endWhenRead();
+		queue.drainWaiters++;
+		queue.once('drained', () => {
+			throw new Error('listener failed');
+		});
+		const iterator = queue[Symbol.asyncIterator]();
+		assert.throws(() => iterator.next(), /listener failed/);
+		assert.ok(queue.closed);
+		assert.deepStrictEqual(iterator.next(), { value: undefined, done: true });
+	});
+
 	it('counts the bytes of a lone oversized message, so the next one is refused', () => {
 		const queue = new BoundedEventQueue(10, 10);
 		queue.deliver({ n: 1 }, 50);
