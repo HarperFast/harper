@@ -89,8 +89,7 @@ describe('orphaned blob receive streams (harper-pro#659)', function () {
 		while (sockets.length) sockets.pop().close();
 	});
 
-	it('releases a completed blob no record claimed after two record frames settle', async () => {
-		const database = 'orphan_blob_receive';
+	async function connectRows(database, capabilities) {
 		const Rows = table({
 			database,
 			table: 'Rows',
@@ -103,7 +102,7 @@ describe('orphaned blob receive streams (harper-pro#659)', function () {
 		const socket = new FakeSocket();
 		sockets.push(socket);
 		replicateOverWS(socket, {}, { name: PEER, replicates: true });
-		socket.emit('message', encode([NODE_NAME, PEER, database, [], buildLocalCapabilities(90_000, true, true)]));
+		socket.emit('message', encode([NODE_NAME, PEER, database, [], capabilities]));
 		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME) || socket.closes.length, 'the handshake');
 		assert.deepEqual(socket.closes, []);
 		socket.emit('message', encode([NODE_NAME_TO_ID_MAP, { [PEER]: 0 }, [PEER]]));
@@ -122,11 +121,6 @@ describe('orphaned blob receive streams (harper-pro#659)', function () {
 				Rows.tableName,
 			])
 		);
-
-		const orphan = 'orphan-659-file';
-		socket.emit('message', encode([BLOB_CHUNK, { fileId: orphan, size: 4, finished: true }, Buffer.from('lost')]));
-		await until(() => isBlobReceiveInFlight(orphan), 'the orphan to be received');
-
 		// Inbound frames are handled one at a time, so the answer to a record request proves every frame
 		// before it has settled.
 		const barrier = async (requestId) => {
@@ -136,6 +130,18 @@ describe('orphaned blob receive streams (harper-pro#659)', function () {
 				`the ${requestId} barrier`
 			);
 		};
+		return { Rows, socket, barrier };
+	}
+
+	it('releases a completed blob no record claimed after two record frames settle', async () => {
+		const { Rows, socket, barrier } = await connectRows(
+			'orphan_blob_receive',
+			buildLocalCapabilities(90_000, true, true)
+		);
+		const orphan = 'orphan-659-file';
+		socket.emit('message', encode([BLOB_CHUNK, { fileId: orphan, size: 4, finished: true }, Buffer.from('lost')]));
+		await until(() => isBlobReceiveInFlight(orphan), 'the orphan to be received');
+
 		const version = Date.now();
 		socket.emit('message', recordFrame(Rows, 'first', version));
 		await barrier('after-first');
@@ -145,6 +151,24 @@ describe('orphaned blob receive streams (harper-pro#659)', function () {
 		socket.emit('message', recordFrame(Rows, 'second', version + 1));
 		await barrier('after-second');
 		assert.equal(isBlobReceiveInFlight(orphan), false, 'the second settled frame releases it');
+		assert.deepEqual(socket.closes, []);
+	});
+
+	it('keeps a live blob from a peer that may replay its record without resending it', async () => {
+		const { Rows, socket, barrier } = await connectRows('orphan_blob_receive_legacy', {
+			...buildLocalCapabilities(90_000, true, true),
+			blobResend: 0,
+		});
+		const live = 'live-659-file';
+		socket.emit('message', encode([BLOB_CHUNK, { fileId: live, size: 4, finished: true }, Buffer.from('kept')]));
+		await until(() => isBlobReceiveInFlight(live), 'the live blob to be received');
+
+		const version = Date.now();
+		socket.emit('message', recordFrame(Rows, 'first', version));
+		socket.emit('message', recordFrame(Rows, 'second', version + 1));
+		socket.emit('message', recordFrame(Rows, 'third', version + 2));
+		await barrier('after-third');
+		assert.equal(isBlobReceiveInFlight(live), true, 'left to the blobTimeout sweep');
 		assert.deepEqual(socket.closes, []);
 	});
 });

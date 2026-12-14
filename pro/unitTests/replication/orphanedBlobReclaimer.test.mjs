@@ -74,7 +74,7 @@ describe('createOrphanedBlobReclaimer (harper-pro#659)', () => {
 
 		expect(settleFrames(reclaimer, blobsInFlight, 3)).to.deep.equal([]);
 		expect([...blobsInFlight.keys()]).to.deep.equal(['transfer:a', 'transfer:b']);
-		expect(reclaimer.takeReclaimed('transfer:a')).to.equal(false);
+		expect(reclaimer.wasReclaimed('transfer:a')).to.equal(false);
 	});
 
 	it('ignores an entry whose stream already left the map or was replaced', () => {
@@ -92,16 +92,16 @@ describe('createOrphanedBlobReclaimer (harper-pro#659)', () => {
 		expect(reclaimer.awaitingRecordCount).to.equal(0);
 	});
 
-	it('tombstones a reclaimed transfer once, so a late record fails fast', () => {
+	it('keeps a reclaimed transfer tombstoned, so every late record for it fails fast', () => {
 		const reclaimer = createOrphanedBlobReclaimer();
 		const stream = makeStream();
 		const blobsInFlight = new Map([['transfer:late', stream]]);
 		reclaimer.completedUnconnected('transfer:late', stream);
 		settleFrames(reclaimer, blobsInFlight, 2);
 
-		expect(reclaimer.takeReclaimed('transfer:late')).to.equal(true);
-		expect(reclaimer.takeReclaimed('transfer:late')).to.equal(false);
-		expect(reclaimer.takeReclaimed('transfer:never')).to.equal(false);
+		expect(reclaimer.wasReclaimed('transfer:late')).to.equal(true);
+		expect(reclaimer.wasReclaimed('transfer:late')).to.equal(true);
+		expect(reclaimer.wasReclaimed('transfer:never')).to.equal(false);
 	});
 
 	it('caps the tombstones, dropping the oldest first', () => {
@@ -115,8 +115,8 @@ describe('createOrphanedBlobReclaimer (harper-pro#659)', () => {
 		settleFrames(reclaimer, blobsInFlight, 2);
 
 		expect(reclaimer.reclaimedCount).to.equal(2);
-		expect(reclaimer.takeReclaimed('transfer:1')).to.equal(false);
-		expect(reclaimer.takeReclaimed('transfer:3')).to.equal(true);
+		expect(reclaimer.wasReclaimed('transfer:1')).to.equal(false);
+		expect(reclaimer.wasReclaimed('transfer:3')).to.equal(true);
 	});
 
 	it('expires tombstones reclaimed at or before the cutoff', () => {
@@ -134,8 +134,8 @@ describe('createOrphanedBlobReclaimer (harper-pro#659)', () => {
 		}
 		reclaimer.expireReclaimed(1_000);
 
-		expect(reclaimer.takeReclaimed('transfer:early')).to.equal(false);
-		expect(reclaimer.takeReclaimed('transfer:late')).to.equal(true);
+		expect(reclaimer.wasReclaimed('transfer:early')).to.equal(false);
+		expect(reclaimer.wasReclaimed('transfer:late')).to.equal(true);
 	});
 
 	it('re-completing a transfer restarts its wait', () => {
@@ -154,12 +154,13 @@ describe('createOrphanedBlobReclaimer (harper-pro#659)', () => {
 
 	it('tombstones only copy transfers: a file key is reused by later sends of the same file', () => {
 		const reclaimer = createOrphanedBlobReclaimer();
+		reclaimer.peerResendsBlobs(true);
 		const stream = makeStream();
 		const blobsInFlight = new Map([['file:reused', stream]]);
 		reclaimer.completedUnconnected('file:reused', stream);
 
 		expect(settleFrames(reclaimer, blobsInFlight, 2)).to.have.length(1);
-		expect(reclaimer.takeReclaimed('file:reused')).to.equal(false);
+		expect(reclaimer.wasReclaimed('file:reused')).to.equal(false);
 	});
 
 	it('counts no frames while nothing waits, and forgets a stream removed elsewhere', () => {
@@ -173,27 +174,42 @@ describe('createOrphanedBlobReclaimer (harper-pro#659)', () => {
 		expect(reclaimer.awaitingRecordCount).to.equal(0);
 		expect(reclaimer.recordFrameProcessed(blobsInFlight, () => expect.fail('nothing to reclaim'))).to.equal(0);
 	});
+
+	it('leaves live file streams to the timeout sweep unless the peer resends blobs, and always releases copy transfers', () => {
+		const reclaimer = createOrphanedBlobReclaimer();
+		const live = makeStream();
+		const copy = makeStream();
+		const blobsInFlight = new Map([
+			['file:live', live],
+			['transfer:copy', copy],
+		]);
+		reclaimer.completedUnconnected('file:live', live);
+		reclaimer.completedUnconnected('transfer:copy', copy);
+
+		expect(settleFrames(reclaimer, blobsInFlight, 3).map(([key]) => key)).to.deep.equal(['transfer:copy']);
+		expect(blobsInFlight.has('file:live')).to.equal(true);
+	});
 });
 
 describe('createBlobSendClaims (harper-pro#659)', () => {
 	it('sends a blob once per subscription', () => {
 		const claims = createBlobSendClaims();
-		const release = claims.claim('file-1');
-		expect(release).to.be.a('function');
+		const claimed = claims.claim('file-1');
+		expect(claimed).to.be.a('number');
 		expect(claims.claim('file-1'), 'a second record in the same subscription does not resend').to.equal(undefined);
-		release();
-		expect(claims.claim('file-1'), 'a finished send frees the claim').to.be.a('function');
+		claims.release('file-1', claimed);
+		expect(claims.claim('file-1'), 'a finished send frees the claim').to.be.a('number');
 	});
 
 	it("lets a superseding subscription resend, and the old send's release keeps the new claim", () => {
 		const claims = createBlobSendClaims();
-		const releaseOld = claims.claim('file-1');
+		const old = claims.claim('file-1');
 		claims.superseded();
-		const releaseNew = claims.claim('file-1');
-		expect(releaseNew, 'the replay resends a blob the old subscription still sends').to.be.a('function');
-		releaseOld();
+		const replay = claims.claim('file-1');
+		expect(replay, 'the replay resends a blob the old subscription still sends').to.be.a('number');
+		claims.release('file-1', old);
 		expect(claims.claim('file-1'), "the old send's release leaves the replay's claim").to.equal(undefined);
-		releaseNew();
-		expect(claims.claim('file-1')).to.be.a('function');
+		claims.release('file-1', replay);
+		expect(claims.claim('file-1')).to.be.a('number');
 	});
 });

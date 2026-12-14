@@ -202,6 +202,7 @@ import {
 	peerSupportsConfirmationMarkers,
 	peerSupportsOriginCursors,
 	peerSupportsOwnOriginRecovery,
+	peerSupportsBlobResend,
 	peerSupportsOriginFloors,
 	peerCertifiesCheckpointFloors,
 	peerSupportsRecordLocks,
@@ -1757,16 +1758,22 @@ type ReclaimableBlobStream = { connectedToBlob?: boolean };
  */
 export function createOrphanedBlobReclaimer(maxTombstones: number = ORPHANED_BLOB_TOMBSTONE_MAX) {
 	let recordFramesProcessed = 0;
+	// A sender without BLOB_RESEND_CAPABILITY may replay a live blob's record without resending it.
+	let releaseFileKeys = false;
 	// insertion order is completion order, so the due entries are always at the front
 	const awaitingRecord = new Map<string, { stream: ReclaimableBlobStream; frames: number }>();
 	const reclaimed = new Map<string, number>();
 	return {
 		completedUnconnected(streamKey: string, stream: ReclaimableBlobStream): void {
+			if (!releaseFileKeys && streamKey.startsWith('file:')) return;
 			awaitingRecord.delete(streamKey);
 			awaitingRecord.set(streamKey, { stream, frames: recordFramesProcessed });
 		},
 		forget(streamKey: string): void {
 			awaitingRecord.delete(streamKey);
+		},
+		peerResendsBlobs(resends: boolean): void {
+			releaseFileKeys = resends;
 		},
 		recordFrameProcessed<S extends ReclaimableBlobStream>(
 			blobsInFlight: Map<string, S>,
@@ -1795,8 +1802,8 @@ export function createOrphanedBlobReclaimer(maxTombstones: number = ORPHANED_BLO
 			}
 			return count;
 		},
-		takeReclaimed(streamKey: string): boolean {
-			return reclaimed.delete(streamKey);
+		wasReclaimed(streamKey: string): boolean {
+			return reclaimed.has(streamKey);
 		},
 		expireReclaimed(cutoff: number): void {
 			for (const [streamKey, reclaimedAt] of reclaimed) {
@@ -1824,14 +1831,14 @@ export function createBlobSendClaims() {
 	const claims = new Map<unknown, number>();
 	let generation = 0;
 	return {
-		/** Returns a release function, or undefined when this subscription already sends the blob. */
-		claim(key: unknown): (() => void) | undefined {
+		/** The claim's generation, for `release`; undefined when this subscription already sends the blob. */
+		claim(key: unknown): number | undefined {
 			if (claims.get(key) === generation) return undefined;
-			const claimedIn = generation;
-			claims.set(key, claimedIn);
-			return () => {
-				if (claims.get(key) === claimedIn) claims.delete(key);
-			};
+			claims.set(key, generation);
+			return generation;
+		},
+		release(key: unknown, claimedIn: number): void {
+			if (claims.get(key) === claimedIn) claims.delete(key);
 		},
 		superseded(): void {
 			generation++;
@@ -8705,6 +8712,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							peerAcceptedBlobCodecs = parseAcceptedBlobCodecs(message[4]);
 							subscriptionSetupTimeoutMs = setupCapability.timeoutMs;
 							peerCapabilitiesLearned = true;
+							orphanedBlobs.peerResendsBlobs(peerSupportsBlobResend(peerCapabilities));
 							// The slot must stay replaceable — this object outlives the socket and is re-mirrored
 							// on every handshake.
 							if (options.connection) options.connection.peerCapabilities = peerCapabilities;
@@ -10077,7 +10085,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// any subscription will supersede the previous subscription, so end that one
 							logger.debug?.(connectionId, 'stopping previous subscription', databaseName);
 							auditSubscription.emit('close');
-							blobsBeingSent.superseded();
+							if (peerSupportsBlobResend(peerCapabilities)) blobsBeingSent.superseded();
 						}
 						activeNodeSubscriptions = nodeSubscriptions;
 						updateSendingSubscription = undefined;
@@ -13074,8 +13082,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			warnBlobSendDeclined(id, 'worker draining for shutdown');
 			return;
 		}
-		const releaseBlobSendClaim = blobsBeingSent.claim(blobSendKey);
-		if (!releaseBlobSendClaim) {
+		const sendClaim = blobsBeingSent.claim(blobSendKey);
+		if (sendClaim === undefined) {
 			logger.debug?.('Blob already being sent', id);
 			return;
 		}
@@ -13113,7 +13121,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// recovery the wsClosed early-returns below rely on.
 					storedBody.close();
 					releaseBlobHold?.();
-					releaseBlobSendClaim();
+					blobsBeingSent.release(blobSendKey, sendClaim);
 					logger.debug?.(
 						`Blob ${id} codec announcement send failed; releasing and deferring to reconnect`,
 						announceError
@@ -13150,7 +13158,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			await new Promise((resolve) => blobSentCallbacks.push(resolve));
 			if (wsClosed) {
 				clearTimeout(parkWarnTimer);
-				releaseBlobSendClaim();
+				blobsBeingSent.release(blobSendKey, sendClaim);
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -13161,7 +13169,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// pre-queue check above).
 				clearTimeout(parkWarnTimer);
 				warnBlobSendDeclined(id, 'worker draining for shutdown (while parked on the outstanding-sends cap)');
-				releaseBlobSendClaim();
+				blobsBeingSent.release(blobSendKey, sendClaim);
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -13183,7 +13191,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				else blobFileSentCallbacks.set(id, [resolve]);
 			});
 			if (wsClosed) {
-				releaseBlobSendClaim();
+				blobsBeingSent.release(blobSendKey, sendClaim);
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -13378,7 +13386,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			}
 		} finally {
 			if (drainToken) endBlobSend(drainToken);
-			releaseBlobSendClaim();
+			blobsBeingSent.release(blobSendKey, sendClaim);
 			storedBody?.close();
 			releaseBlobHold?.();
 			if (fileSendClaimed) {
@@ -13423,10 +13431,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			orphanedBlobs.forget(streamKey);
 			if (stream.writableEnded) blobsInFlight.delete(streamKey);
 		} else {
-			reclaimedBeforeRecord = orphanedBlobs.takeReclaimed(streamKey);
+			// No chunk of a released transfer comes again, so its late record's stream stays out of
+			// blobsInFlight; the tombstone stays to fail any other record of that transfer the same way.
+			reclaimedBeforeRecord = orphanedBlobs.wasReclaimed(streamKey);
 			stream = createBlobReceiveStream(blobTimeout);
 			stream.fileId = blobId;
-			blobsInFlight.set(streamKey, stream);
+			if (!reclaimedBeforeRecord) blobsInFlight.set(streamKey, stream);
 			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
 		}
 		stream.connectedToBlob = true;
