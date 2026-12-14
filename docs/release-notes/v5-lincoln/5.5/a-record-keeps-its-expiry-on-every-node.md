@@ -10,6 +10,6 @@ The copy now carries the expiry of each record the sending node holds in full, a
 
 What this does not change:
 
-- Records copied or replicated before the upgrade keep the expiry they were given. Copying again into a node that already holds them does not correct it, because a record the node already has at the same version is skipped. To correct a node, remove it from the cluster and add a new, empty node.
+- Records copied or replicated before the upgrade keep the expiry they were given. Copying again into a node that already holds them does not correct it, because a record the node already has at the same version is skipped. To correct a node, remove it from the cluster and add a new, empty node that copies from a node holding the correct expiry, such as the one the records were written on. A node that received them before the upgrade passes on the expiry it stored.
 - `expiresAt: -1` reaches a node only through peers that run this release. An older node in between passes the write on without it.
 - A record a node holds only as a placeholder for data stored on other nodes is still copied without its expiry.
