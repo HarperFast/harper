@@ -390,13 +390,13 @@ describe(`An out-of-order write keeps the newer head's expiry (${ENGINE})`, func
 	});
 
 	describe('the cleanup scan of an @expiresAt table', function () {
-		function sweptTable() {
+		function sweptTable(options = { scanInterval: 0.02 }) {
 			return newTable(
 				[
 					{ name: 'deadline', expiresAt: true },
 					{ name: 'tag', indexed: true },
 				],
-				{ scanInterval: 0.02 }
+				options
 			);
 		}
 
@@ -420,10 +420,12 @@ describe(`An out-of-order write keeps the newer head's expiry (${ENGINE})`, func
 		});
 
 		it('evicts on the stored deadline when the field is a date string', async function () {
-			const Table = sweptTable();
+			// the scan is armed only after the precondition: a running one can evict the expired row before it is read
+			const Table = sweptTable({});
 			const pastMs = Date.now() - 6_000;
 			await Table.put('iso', { id: 'iso', deadline: new Date(pastMs).toISOString(), tag: 'iso' });
 			assert.strictEqual(Table.primaryStore.getEntry('iso').expiresAt, pastMs, 'precondition: the deadline is stored');
+			Table.setTTLExpiration({ scanInterval: 0.02 });
 
 			await waitFor(() => Table.primaryStore.getEntry('iso') === undefined, 5_000);
 		});

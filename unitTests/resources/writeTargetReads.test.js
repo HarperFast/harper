@@ -159,8 +159,10 @@ describe('Reads of a write target', () => {
 		// LMDB diffs this write's index against the entry the eviction mutated (harper#2937)
 		if (isLMDB) this.skip();
 		const Target = freshTable();
-		// no cleanup scan and no eviction write: the stored row stays, and only ensureLoaded() sees it as expired
-		Target.setTTLExpiration({ expiration: 0.005, scanInterval: 3600 });
+		// no cleanup scan and no eviction write: the stored row stays, and only ensureLoaded() sees it as expired.
+		// Scans run on a grid anchored at the start of the year, so an hourly interval armed in the first second
+		// of an hour scans at once; a grid longer than a year has no point before the test ends.
+		Target.setTTLExpiration({ expiration: 0.005, scanInterval: 400 * 86_400 });
 		Target.evict = () => Promise.resolve();
 		await Target.put('expired', { value: 1 });
 		await new Promise((resolve) => setTimeout(resolve, 20));
