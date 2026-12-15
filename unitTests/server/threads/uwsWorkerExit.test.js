@@ -16,7 +16,7 @@ const NO_UWS = { HARPER_UWS_UDS: '', HARPER_UWS_HTTP: '' };
 
 let uwsAvailable = false;
 try {
-	require('@harperfast/uws');
+	require('#src/native/lib/addon').loadAddon();
 	uwsAvailable = true;
 } catch {}
 

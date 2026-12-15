@@ -11,7 +11,7 @@ import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
+import { loadAddon } from '../../native/lib/addon.ts';
 import type { ChildProcess } from 'node:child_process';
 
 import { startHarper, teardownHarper, sendOperation, type ContextWithHarper } from '@harperfast/integration-testing';
@@ -19,7 +19,7 @@ import { waitFor } from '../../unitTests/waitFor.js';
 
 function uwsInstalled() {
 	try {
-		createRequire(import.meta.url)('@harperfast/uws');
+		loadAddon();
 		return true;
 	} catch {
 		return false;
@@ -30,7 +30,7 @@ const skipSuite =
 		? 'uWS serves only on Node'
 		: uwsInstalled()
 			? false
-			: '@harperfast/uws is not installed for this platform';
+			: "Harper's native addon is not built or installed here";
 
 async function exitOf(proc: ChildProcess, limitMs = 60_000) {
 	if (proc.exitCode !== null || proc.signalCode !== null) return { code: proc.exitCode, signal: proc.signalCode };

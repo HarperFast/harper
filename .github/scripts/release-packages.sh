@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The npm archives of one release, in one directory:
-#   harper-<version>.tgz, harperfast-harper-<version>.tgz and, when the tree has pro/, harperfast-harper-pro-<version>.tgz.
+#   harper-<version>.tgz, harperfast-harper-<version>.tgz, harperfast-harper-<target>-<version>.tgz for each
+#   target native/scripts/targets.mts names and, when the tree has pro/, harperfast-harper-pro-<version>.tgz.
 #
 #   release-packages.sh alias <harper archive> <output archive>       harper renamed to @harperfast/harper
 #   release-packages.sh download <tag> <dir> <version> <has-pro>     the archives and manifest of a GitHub release
@@ -16,19 +17,53 @@ fail() {
 	exit 1
 }
 
+targets() {
+	node --no-warnings "$root/native/scripts/targets.mts" || fail 'could not read the native targets'
+}
+
+# The platform archives first: npm must serve each before a package that pins it is published.
 archives() {
-	local version=$1 hasPro=$2
+	local version=$1 hasPro=$2 target
+	for target in $(targets); do echo "harperfast-harper-$target-$version.tgz"; done
 	echo "harper-$version.tgz"
 	echo "harperfast-harper-$version.tgz"
 	if [[ "$hasPro" == true ]]; then echo "harperfast-harper-pro-$version.tgz"; fi
 }
 
 packageName() {
+	local target
+	for target in $(targets); do
+		if [[ "$1" == "harperfast-harper-$target-"* ]]; then
+			echo "@harperfast/harper-$target"
+			return
+		fi
+	done
 	case "$1" in
 		harperfast-harper-pro-*) echo '@harperfast/harper-pro' ;;
 		harperfast-harper-*) echo '@harperfast/harper' ;;
 		harper-*) echo harper ;;
 	esac
+}
+
+# A platform package carries its addon, LICENSE and NOTICE only, for its own platform.
+checkPlatform() {
+	local extracted=$1 target=$2 platform arch libc expected
+	[[ "$(cd "$extracted" && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')" == 'LICENSE NOTICE harper.node package.json ' ]] ||
+		fail "the $target archive holds $(cd "$extracted" && find . -type f | tr '\n' ' ')"
+	IFS=- read -r platform arch libc <<< "$target"
+	expected=$(jq -cn --arg os "$platform" --arg cpu "$arch" --arg libc "$libc" \
+		'{os: [$os], cpu: [$cpu]} + (if $libc == "" then {} else {libc: [$libc]} end)')
+	[[ "$(jq -c '{os, cpu} + (if .libc then {libc} else {} end)' "$extracted/package.json")" == "$expected" ]] ||
+		fail "the $target archive is not limited to $target"
+}
+
+# A main package pins exactly every platform package, at its own version.
+checkNativePins() {
+	local manifest=$1 version=$2 expected
+	expected=$(for target in $(targets); do echo "@harperfast/harper-$target=$version"; done | sort)
+	[[ "$(jq -r '.optionalDependencies // {} | to_entries[] | select(.key | test("^@harperfast/harper-(darwin|linux|win32)-")) |
+		"\(.key)=\(.value)"' "$manifest" | sort)" == "$expected" ]] ||
+		fail "$manifest does not pin exactly the platform packages at $version"
 }
 
 requireArchives() {
@@ -101,7 +136,9 @@ case "$command" in
 			[[ "$name" == "$(packageName "$archive")" ]] || fail "$archive is $name, not $(packageName "$archive")"
 			[[ "$packageVersion" == "$version" ]] || fail "$archive is version $packageVersion, not $version"
 		done
+		for target in $(targets); do checkPlatform "$work/harperfast-harper-$target-$version" "$target"; done
 		node "$root/build-tools/check-harper-pack.mts" --packed "$work/harper-$version"
+		checkNativePins "$work/harper-$version/package.json" "$version"
 		harper="$work/harper-$version"
 		alias="$work/harperfast-harper-$version"
 		[[ "$(jq -S 'del(.name)' "$harper/package.json")" == "$(jq -S 'del(.name)' "$alias/package.json")" ]] ||
@@ -111,6 +148,7 @@ case "$command" in
 			fail "harperfast-harper-$version.tgz holds files that differ from harper-$version.tgz"
 		if [[ "$hasPro" == true ]]; then
 			node "$root/pro/build-tools/proPackage.mts" check "$work/harperfast-harper-pro-$version"
+			checkNativePins "$work/harperfast-harper-pro-$version/package.json" "$version"
 		fi
 		echo "Release archives for $version: $(archives "$version" "$hasPro" | tr '\n' ' ')- names, versions and contents check out"
 		;;

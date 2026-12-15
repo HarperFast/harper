@@ -108,6 +108,16 @@ jobs:
         timeout-minutes: 3
         run: npm run build
 
+      # The uWS tests in this shard load the checkout's own native addon; without it they would skip.
+      - name: Build the native addon
+        if: matrix.shard == 'server'
+        timeout-minutes: 5
+        run: npm run build:native
+
+      - name: Verify the native addon loads
+        if: matrix.shard == 'server'
+        run: node -e "require('./dist/native/lib/uws.js').App().close()"
+
       - name: Type contract tests
         if: matrix.shard == 'main' && matrix.node-version == 26
         timeout-minutes: 3
@@ -323,8 +333,11 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Verify the uWS native binding loads
-        run: node -e "require('@harperfast/uws').App().close()"
+      - name: Build the native addon
+        run: npm run build:native
+
+      - name: Verify the native addon loads
+        run: node -e "require('./dist/native/lib/uws.js').App().close()"
 
       - name: Oversized TCP upload regressions
         run: npx mocha unitTests/server/serverHelpers/uwsServer.test.js --grep 'uWS oversized TCP uploads' --forbid-pending --fail-zero
@@ -380,8 +393,8 @@ jobs:
           unitTests/resources/nativeFullTextIndexUpgradeCrash.test.js
           --forbid-pending --fail-zero
 
-  uws-changes:
-    name: uWS binding changes
+  native-changes:
+    name: Native addon changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -398,39 +411,45 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
-        run: .github/scripts/uws-changes.sh "$EVENT" "$BEFORE"
+        run: .github/scripts/native-changes.sh "$EVENT" "$BEFORE"
 
-  uws:
-    name: uWS binding
-    needs: uws-changes
-    if: needs.uws-changes.outputs.build == 'true'
-    uses: ./.github/workflows/uws-build.yml
-    # A dispatched run keeps its archives: it builds the dispatched commit itself, where a pull request
-    # builds its merge commit, so their gitHead names a commit that stays in the history.
-    with:
-      upload: ${{ github.event_name == 'workflow_dispatch' }}
+  native:
+    name: Native addon
+    needs: native-changes
+    if: needs.native-changes.outputs.build == 'true'
+    uses: ./.github/workflows/native-build.yml
 
   # The one required check for this workflow: branch protection names this job rather than the
   # legs, so legs can be added or renamed without touching the ruleset. `always()` rather than
-  # `!cancelled()`, because a skipped required check reads as passing. Every job above but `uws` runs
-  # unconditionally, so `success` is the only passing result, and `uws` may skip only when
-  # `uws-changes` passed and found nothing to build.
+  # `!cancelled()`, because a skipped required check reads as passing. Every job above but `native` runs
+  # unconditionally, so `success` is the only passing result, and `native` may skip only when
+  # `native-changes` passed and found nothing to build.
   unit-test-result:
     name: Unit Test
     if: always()
-    needs: [unit-test, unit-test-source, unit-test-windows, hnsw-plane, uws-tcp-macos, fulltext-plane, uws-changes, uws]
+    needs:
+      [
+        unit-test,
+        unit-test-source,
+        unit-test-windows,
+        hnsw-plane,
+        uws-tcp-macos,
+        fulltext-plane,
+        native-changes,
+        native,
+      ]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Every unit-test job passed
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
-          UWS_BUILD: ${{ needs.uws-changes.outputs.build }}
-          UWS_RESULT: ${{ needs.uws.result }}
+          NATIVE_BUILD: ${{ needs.native-changes.outputs.build }}
+          NATIVE_RESULT: ${{ needs.native.result }}
         run: |
           echo "$RESULTS"
           excused=
-          if [ "$UWS_BUILD" = false ] && [ "$UWS_RESULT" = skipped ]; then excused=1; fi
+          if [ "$NATIVE_BUILD" = false ] && [ "$NATIVE_RESULT" = skipped ]; then excused=1; fi
           for result in $RESULTS; do
             if [ "$result" = success ]; then continue; fi
             if [ "$result" = skipped ] && [ -n "$excused" ]; then excused=; continue; fi

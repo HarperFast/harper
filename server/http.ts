@@ -56,6 +56,7 @@ import { isolatedApplicationUnavailable } from './isolatedHostGuard.ts';
 import { corsAccessListAllows } from '../utility/corsAccessList.ts';
 import { WebSocketServer } from 'ws';
 import { loadNativePackage } from '../utility/packageUtils.js';
+import { uwsUsable } from './serverHelpers/uwsServer.ts';
 
 const { errorToString, errorForLog } = harperLogger;
 const websocketServers = {};
@@ -76,7 +77,7 @@ export const universalHeaders: [string, string][] = [];
 // Bun-specific: stores fetch handler configs per port, used by threadServer.js to call Bun.serve()
 export const bunServeConfigs: Record<string | number, any> = {};
 // uWS backend (#914): stores { socketPath, secure, handler } configs keyed by UDS path. When
-// HARPER_UWS_UDS is set, the per-worker UDS mirror is served by uWS (@harperfast/uws) instead of a Node
+// HARPER_UWS_UDS is set, the per-worker UDS mirror is served by uWS (Harper's native addon) instead of a Node
 // http server; threadServer.js consumes these and calls createUwsServer(). Symphony must forward
 // client identity via X-Forwarded-For (not the PROXY protocol) on these sockets, as the Bun path does.
 export const uwsServeConfigs: Record<string, any> = {};
@@ -879,7 +880,8 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			!secure &&
 			!isOperationsServer &&
 			!String(port).includes('/') &&
-			!Number.isNaN(uwsPort)
+			!Number.isNaN(uwsPort) &&
+			uwsUsable()
 		) {
 			uwsServeConfigs[port] = {
 				port: uwsPort,
@@ -1166,7 +1168,8 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			const yamlPath = join(socketsDir, `${socketName}.yaml`);
 			if (threadType) claimListener(udsPath, threadType);
 
-			if (process.env.HARPER_UWS_UDS) {
+			const uwsMirror = Boolean(process.env.HARPER_UWS_UDS) && uwsUsable();
+			if (uwsMirror) {
 				// uWS backend (#914): serve the UDS mirror with uWS instead of a Node http
 				// server. threadServer.js consumes uwsServeConfigs and calls createUwsServer(). uWS does
 				// not parse the PROXY protocol, so symphony must use sourceAddressHeader: 'xForwardedFor'
@@ -1214,7 +1217,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			}
 			registerUdsCleanupPaths(udsPath, yamlPath);
 
-			const writeMetadata = () => writeUdsMetadata(yamlPath, port, server, undefined, !process.env.HARPER_UWS_UDS);
+			const writeMetadata = () => writeUdsMetadata(yamlPath, port, server, undefined, !uwsMirror);
 			publishUdsMetadata(udsPath, options.SNICallback.ready, server, writeMetadata);
 
 			// Optional cleartext HTTP/2 mirror (spike: HARPER_H2C_UDS=1). A separate socket

@@ -6,7 +6,7 @@
 #    rebuilt against the pointer-compression V8 ABI (the upstream prebuilds
 #    link the raw V8 ABI and segfault on a pointer-compression node); harper-pro
 #    v5.4's Dockerfile swaps it in, while later versions serve uWS through the
-#    Node-API @harperfast/uws and ignore it
+#    Node-API addon Harper builds itself (native/) and ignore it
 #
 # Node-API addons (rocksdb-js, lmdb, msgpackr/cbor-extract, argon2, ...) are
 # unaffected — Node-API is ABI-stable across this flag. Only raw-V8-ABI addons

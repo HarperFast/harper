@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Fails when the harper npm package would contain a file from pro/ (Elastic-2.0), pro's build output
-// (dist/pro/), or native/ (the uWS binding, which ships as its own packages): from `npm pack --dry-run`
-// of the checkout (the lint job), or from an extracted release archive with --packed (build.sh).
+// (dist/pro/), native/'s sources, or a native addon of its own (harper.node ships in the
+// @harperfast/harper-<target> platform packages): from `npm pack --dry-run` of the checkout (the lint
+// job), or from an extracted release archive with --packed (build.sh).
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 const forbidden = [
 	/^pro\//,
 	/^native\//,
+	/^(?!(?:.*\/)?node_modules\/).*\.node$/,
 	/^dist\/pro\//,
 	/(?:^|\/)node_modules\/@harperfast\/harper-pro(?:\/|$)/,
 	/^harperfast-harper-pro-/,

@@ -51,9 +51,9 @@ describe('threadServer listenOnPorts — domain socket fail-soft', () => {
 
 	it('reports a uWS mirror closed only once its response in flight is sent', async function () {
 		try {
-			require('@harperfast/uws');
+			require('#src/native/lib/addon').loadAddon();
 		} catch {
-			this.skip(); // optional, platform-specific dependency
+			this.skip(); // Harper's native addon is not built or installed here
 		}
 		const socketPath = path.join(os.tmpdir(), `harper-uws-drain-${process.pid}.sock`);
 		if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
@@ -179,9 +179,9 @@ describe('threadServer listenOnDomainSocket — per-thread mirrors survive the p
 	it('the uWS mirror keeps its direct bind because uWS close() never unlinks a listen_unix path', async function () {
 		let uWS;
 		try {
-			uWS = require('@harperfast/uws');
+			uWS = require('#src/native/lib/uws');
 		} catch {
-			this.skip(); // optional, platform-specific dependency
+			this.skip(); // Harper's native addon is not built or installed here
 		}
 		const uwsPath = path.join(socketsDir, '2-9926.sock');
 		const listenUnix = (app) =>

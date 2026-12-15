@@ -16,6 +16,9 @@ COPY . .
 
 RUN env NO_USE_GIT=true npm run pro:package
 
+# Harper's native addon, packed as the platform package the release publishes for this target.
+RUN npm run build:native && node native/scripts/pack.mts current native-pack
+
 FROM ${RUN_IMAGE} AS run
 
 # Change node user to harper
@@ -64,6 +67,8 @@ RUN <<-EOF
   chown harperdb:harperdb /home/harperdb/harper
 EOF
 RUN --mount=type=bind,from=build,source=/usr/src/harper-pro,target=/tmp/harper-pro-source \
+  sh /tmp/harper-pro-source/native/scripts/installPlatform.sh /tmp/harper-pro-source/native-pack \
+    "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" && \
   node /tmp/harper-pro-source/build-tools/bundleDependencies.ts installed \
     "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" /tmp/harper-pro-source/node_modules/.cache/harper-pro-package-lock.json
 
@@ -96,8 +101,9 @@ RUN <<-EOF
   fi
 EOF
 
-# npm skips an optional dependency it cannot install, so check that the uWS binding loads.
-RUN (cd "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" && node -e "require('@harperfast/uws').App().close()")
+# The release publishes this platform package with the image, so npm cannot have installed it yet; check
+# that Harper loads it.
+RUN (cd "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" && node -e "require('./dist/native/lib/uws.js').App().close()")
 
 # Set after the install steps so the build runs on glibc; see build-tools/DESIGN.md.
 # A preload the loader cannot resolve only warns and falls back to glibc, so check

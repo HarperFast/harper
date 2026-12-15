@@ -5,7 +5,14 @@ import { createRequire, findPackageJSON } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundlePlan, checkBundle, prepareBundle } from '../../build-tools/bundleDependencies.ts';
+import {
+	bundlePlan,
+	checkBundle,
+	NATIVE_TARGETS,
+	nativePackages,
+	prepareBundle,
+} from '../../build-tools/bundleDependencies.ts';
+import { platformPackageName, TARGETS } from '../../native/lib/addon.ts';
 
 describe('portable production dependency bundle', function () {
 	this.timeout(120_000);
@@ -93,7 +100,15 @@ describe('portable production dependency bundle', function () {
 		);
 		const consumer = join(directory, 'consumer');
 		mkdirSync(consumer);
-		writeFileSync(join(consumer, 'package.json'), JSON.stringify({ name: 'consumer', private: true }));
+		// The registry serves a release's platform packages; offline, local ones stand in for them.
+		const overrides = {};
+		for (const name of Object.keys(nativePackages('1.0.0'))) {
+			const platform = join(directory, 'platform', name);
+			mkdirSync(platform, { recursive: true });
+			writeFileSync(join(platform, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+			overrides[name] = `file:${platform}`;
+		}
+		writeFileSync(join(consumer, 'package.json'), JSON.stringify({ name: 'consumer', private: true, overrides }));
 		const options = { cwd: consumer, encoding: 'utf8', timeout: 60_000 };
 		execFileSync(
 			'npm',
@@ -251,13 +266,28 @@ describe('portable production dependency bundle', function () {
 		assert.throws(() => checkBundle(stage, join(source, 'package-lock.json')), /development host override/);
 	});
 
-	it('pins @harperfast/uws as an exact optional dependency in the real manifest', () => {
+	it("pins every target's platform package at the release's own version, and only in the release", () => {
+		assert.deepStrictEqual(NATIVE_TARGETS, [...TARGETS]);
+		const stage = prepare();
+		const staged = JSON.parse(readFileSync(join(stage, 'package.json')));
+		assert.deepStrictEqual(
+			Object.fromEntries(
+				TARGETS.map((target) => [platformPackageName(target), staged.optionalDependencies[platformPackageName(target)]])
+			),
+			nativePackages('1.0.0')
+		);
+		delete staged.optionalDependencies[platformPackageName('linux-x64-musl')];
+		writeFileSync(join(stage, 'package.json'), JSON.stringify(staged));
+		assert.throws(
+			() => checkBundle(stage, join(source, 'package-lock.json')),
+			/native package @harperfast\/harper-linux-x64-musl as an optional dependency at 1\.0\.0/
+		);
 		const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url)));
 		const realLock = JSON.parse(readFileSync(new URL('../../package-lock.json', import.meta.url)));
-		const version = manifest.optionalDependencies['@harperfast/uws'];
-		assert.strictEqual(realLock.packages['node_modules/@harperfast/uws'].version, version);
-		assert.ok(!manifest.dependencies['@harperfast/uws'] && !manifest.devDependencies['@harperfast/uws']);
-		assert.ok(!bundlePlan(realLock).packages.has('node_modules/@harperfast/uws'));
+		for (const name of Object.keys(nativePackages(manifest.version))) {
+			assert.ok(!manifest.optionalDependencies[name]);
+			assert.ok(!realLock.packages[`node_modules/${name}`]);
+		}
 	});
 
 	function installedEngineFixture(engine, names) {

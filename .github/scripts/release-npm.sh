@@ -25,10 +25,19 @@ output() {
 	if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
 }
 
+# Sets viewed to `npm view <args> --json`, empty for a package never published (E404 on the package itself,
+# which a release's first publish of a new platform package creates). Any other failure returns non-zero.
+viewPackage() {
+	if viewed=$(npm view "$@" --json 2> /dev/null); then return 0; fi
+	[[ "$(jq -r '.error.code? // empty' <<< "$viewed" 2> /dev/null)" == E404 ]] || return 1
+	viewed=
+}
+
 # Sets distTags. The whole map in one call: a per-tag lookup reports E404 both for an absent tag and for a
 # 404 on the package, and reading the second as the first would hand `latest` to an older release.
 readDistTags() {
-	distTags=$(npm view "$1" dist-tags --json) || fail "could not read the dist-tags of $1"
+	viewPackage "$1" dist-tags || fail "could not read the dist-tags of $1"
+	distTags=${viewed:-'{}'}
 }
 
 taggedVersion() {
@@ -47,7 +56,8 @@ advances() {
 }
 
 readVersions() {
-	versions=$(npm view "$1" versions --json) || fail "could not read the versions of $1"
+	viewPackage "$1" versions || fail "could not read the versions of $1"
+	versions=${viewed:-'[]'}
 }
 
 # <line> is X.Y or X. A stable release compares only with stable ones.

@@ -139,10 +139,18 @@ describe('pro boundary check', () => {
 });
 
 describe('harper package contents check', () => {
-	it('reports the uWS binding sources, which ship as their own packages', () => {
+	it("reports native/'s sources and any addon outside node_modules, which the platform packages carry", () => {
 		assert.deepStrictEqual(
-			forbiddenPackFiles(['native/uws/src/binding/uws.cpp', 'native/uws/package.json', 'utility/native/notes.md']),
-			['native/uws/src/binding/uws.cpp', 'native/uws/package.json']
+			forbiddenPackFiles([
+				'native/src/uws/binding.cpp',
+				'native/binding.gyp',
+				'native/build/Release/harper.node',
+				'dist/harper.node',
+				'dist/native/lib/uws.js',
+				'utility/native/notes.md',
+				'node_modules/lmdb/build/Release/lmdb.node',
+			]),
+			['native/src/uws/binding.cpp', 'native/binding.gyp', 'native/build/Release/harper.node', 'dist/harper.node']
 		);
 	});
 

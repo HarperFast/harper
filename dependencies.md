@@ -67,22 +67,22 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 - Can be deferred: Yes, this only loaded when secure sand-boxing is enabled and modules are loaded.
 - Eventual removal: Same as above
 
-## @harperfast/uws (optional dependency)
+## @harperfast/harper-\* platform packages (optional dependencies of the published packages)
 
-- Need for usage: The optional HTTP/WebSocket backend (#914), off by default behind HARPER_UWS_UDS (plaintext UDS behind symphony) and HARPER_UWS_HTTP (direct plaintext TCP), and loaded only when one is set. Built in this repository from `native/uws` (below).
-- Size/memory cost: The JavaScript package is about 54 KB unpacked, plus one platform package: 0.1–0.5 MB to download, 0.3–1.3 MB installed.
-- Security: First-party Apache-2.0 package published from this repository with npm provenance. Harper exact-pins it, and it exact-pins each platform package to its own version.
-- Transitive dependencies: Only its exact-version platform packages, one per supported platform; no JavaScript dependency tree.
+- Need for usage: Harper's native addon, `harper.node`, built in this repository from `native/` (below). Its only part today is the uWS HTTP/WebSocket backend (#914), off by default behind HARPER_UWS_UDS (plaintext UDS behind symphony) and HARPER_UWS_HTTP (direct plaintext TCP), and loaded only when one is set; Harper serves with Node's server where it does not load.
+- Size/memory cost: One platform package per install: 0.1–0.5 MB to download, 0.3–1.3 MB installed. The JavaScript ships in Harper's own package.
+- Security: First-party Apache-2.0 packages published by Harper's own release, at Harper's version, from the release's commit. The release manifest pins all seven exactly; they are absent from the source `package.json` and lockfile, since a version is published only by its release (`build-tools/bundleDependencies.ts` adds them when it stages the published manifest).
+- Transitive dependencies: None.
 - Overlap: Overlaps `ws` (WebSockets) and the Node/Bun HTTP paths; this is an alternative transport, not an addition.
-- Eventual removal: Kept as long as it demonstrates a meaningful throughput/latency win over the Node path; the flags let it be dropped without touching the default path.
+- Eventual removal: The uWS part is kept as long as it demonstrates a meaningful throughput/latency win over the Node path; the flags let it be dropped without touching the default path. The packages stay while any native part does.
 
-## uWebSockets and uSockets (vendored in `native/uws/deps`), node-gyp (devDependency)
+## uWebSockets and uSockets (vendored in `native/deps`), node-gyp (devDependency)
 
-- Need for usage: `native/uws` builds `@harperfast/uws`, a Node-API binding over the uWebSockets C++ server. uWebSockets and the uSockets commit it pins are copied in as plain files, only their `src` directories and both licenses; `native/uws/deps/VERSION` names both commits and `native/uws/scripts/updateUWebSockets.sh` reproduces the tree from a release tag. node-gyp 13.1.0, already in the lock through `re2`, builds it.
-- Size/memory cost: ~750 KB of C and C++ source in the repository, none of it in harper's npm package (`build-tools/check-harper-pack.mts` forbids `native/`). Each published platform package is 0.1–0.5 MB to download and 0.3–1.3 MB installed.
-- Security: The same library uWebSockets.js wraps, built without TLS (`LIBUS_NO_SSL`).
-- Binary compilation: Only in CI (`.github/workflows/uws-build.yml`), published as seven `@harperfast/uws-<platform>` packages (macOS arm64 and x64, Linux arm64 and x64 on glibc 2.31+ and on musl, Windows x64; no Windows arm64); nothing compiles on install.
-- Eventual removal: With `@harperfast/uws`.
+- Need for usage: `native/` builds `harper.node`, whose uWS part binds the uWebSockets C++ server. uWebSockets and the uSockets commit it pins are copied in as plain files, only their `src` directories and both licenses; `native/deps/VERSION` names both commits and `native/scripts/updateUWebSockets.sh` reproduces the tree from a release tag. uWebSockets is not published to npm on its own, at its authors' request: it ships only inside Harper's addon. node-gyp 13.1.0, already in the lock through `re2`, builds it.
+- Size/memory cost: ~750 KB of C and C++ source in the repository, none of it in harper's npm package (`build-tools/check-harper-pack.mts` forbids `native/` and any addon outside `node_modules`).
+- Security: The same library uWebSockets.js wraps, built without TLS (`LIBUS_NO_SSL`), with PROXY protocol framing that an app opts into.
+- Binary compilation: Only in CI (`.github/workflows/native-build.yml`) and in the Docker images' build stage, published as the seven `@harperfast/harper-<target>` packages (macOS arm64 and x64, Linux arm64 and x64 on glibc 2.31+ and on musl, Windows x64; no Windows arm64); nothing compiles on install. A checkout builds it with `npm run build:native`.
+- Eventual removal: With the last native part.
 
 ## ws
 

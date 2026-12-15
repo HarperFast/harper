@@ -54,13 +54,16 @@ jobs:
           tar -tzf "${packages[0]}" > package-contents.txt
           grep -qx 'package/node_modules/fastify/package.json' package-contents.txt
           for unexpected in npm-shrinkwrap.json node_modules/re2/package.json node_modules/@datadog/pprof/package.json \
-            node_modules/argon2/package.json node_modules/@harperfast/rocksdb-js/package.json node_modules/lmdb/package.json \
-            node_modules/@harperfast/uws/package.json; do
+            node_modules/argon2/package.json node_modules/@harperfast/rocksdb-js/package.json node_modules/lmdb/package.json; do
             if grep -qx "package/$unexpected" package-contents.txt; then
               echo "The release must not contain $unexpected" >&2
               exit 1
             fi
           done
+          if grep -E '\.node$' package-contents.txt | grep -v '/node_modules/'; then
+            echo 'The release must not contain a native addon of its own; harper.node ships in the platform packages' >&2
+            exit 1
+          fi
           mkdir package-artifact
           cp "${packages[0]}" package-artifact/harper-pro.tgz
 

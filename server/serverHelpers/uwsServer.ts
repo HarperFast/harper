@@ -13,7 +13,8 @@
  *    symphony upstream, real client IP via X-Forwarded-For, so this server never touches certs.
  *  - HARPER_UWS_HTTP: a direct plaintext TCP HTTP port (real peer IP from the socket).
  *
- * `@harperfast/uws` is an optional dependency whose binding package npm installs only on supported platforms.
+ * uWS is part of Harper's native addon (native/), which npm installs from an optional platform package;
+ * {@link uwsUsable} keeps HTTP on Node's server where it does not load.
  */
 import { STATUS_CODES, validateHeaderName, validateHeaderValue } from 'node:http';
 import { EventEmitter } from 'node:events';
@@ -23,8 +24,8 @@ import { formatPeerAddress } from './peerAddress.ts';
 import { when } from '../../utility/when.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { errorToString, errorForLog, warn, error as logError } from '../../utility/logging/harper_logger.ts';
+import { loadAddon } from '../../native/lib/addon.ts';
 
-// Imported lazily so harper loads where no binding is installed.
 type UwsApp = any;
 type UwsResponse = any;
 type UwsRequestRaw = any;
@@ -209,16 +210,32 @@ export interface UwsServer {
 // closeServers forces a Node server's connections after 100 rounds of 25 ms
 const DRAIN_BACKSTOP_MS = 2_500;
 
-export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
-	// Not a literal: TypeScript would resolve the optional package, and a checkout without it could not build.
-	const moduleName = '@harperfast/uws';
-	let uWS: { App(): UwsApp; us_listen_socket_close(listenSocket: unknown): void };
-	try {
-		({ default: uWS } = await import(moduleName));
-	} catch (error) {
-		(error as Error).message += ' To serve HTTP without uWS, unset HARPER_UWS_HTTP and HARPER_UWS_UDS.';
-		throw error;
+const usable = new Map<() => unknown, boolean>();
+
+/**
+ * Whether this thread can serve HTTP through uWS: whether Harper's native addon loads. The first
+ * caller on a thread that cannot logs why; its listeners stay on Node's server.
+ */
+export function uwsUsable(load: () => unknown = loadAddon): boolean {
+	let result = usable.get(load);
+	if (result === undefined) {
+		try {
+			load();
+			result = true;
+		} catch (error) {
+			result = false;
+			warn(
+				`HARPER_UWS_HTTP or HARPER_UWS_UDS is set, but Harper's native addon did not load, so Node's HTTP server serves instead: ${(error as Error).message}`
+			);
+		}
+		usable.set(load, result);
 	}
+	return result;
+}
+
+export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
+	// Loaded on first use: the facade loads the addon when it is imported.
+	const uWS = await import('../../native/lib/uws.ts');
 	const {
 		socketPath,
 		port,
@@ -239,7 +256,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 	}
 	const uploadStallTimeout = Math.min(stallOption, MAX_TIMER_DELAY);
 	const app: UwsApp = uWS.App();
-	let listenSocket: unknown;
+	let listenSocket: object | undefined;
 	// Worker shutdown: responses in flight finish and close their connections, as closeServers lets a
 	// Node server's do. Connections left idle close with the worker.
 	type InFlight = { res: UwsResponse | undefined; prev: InFlight | null; next: InFlight | null };
@@ -501,11 +518,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 				new Error(`uWS timed out waiting to bind ${host ?? ''}:${port ?? socketPath} (listen callback never fired)`)
 			);
 		}, 30_000);
-		const onListen = (socket: unknown) => {
+		const onListen = (socket: object | false) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(bindTimeout);
-			listenSocket = socket;
+			listenSocket = socket || undefined;
 			if (socket) resolve();
 			else reject(new Error(`uWS failed to bind ${host ?? ''}:${port ?? socketPath}`));
 		};
