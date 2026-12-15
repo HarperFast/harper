@@ -137,9 +137,9 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   a second CONNECT (each would start a credential check). A CONNECT publishes a pending promise in
   `session` as its first statement, before it checks credentials, so packets behind it wait on that
   one promise, in arrival order: at most `MAX_PACKETS_BEFORE_SESSION` of them. `releaseConnect()` settles
-  it after the CONNACK is sent and the listener is set, when the CONNECT is refused (`finally` in
-  `case 'connect'`), or when the connection closes (`onClose`). A waiter runs its packet only if
-  `admission` is `SESSION_READY` and the connection is open. The CONNECT checks `connection.refused`
+  it in the `finally` of `case 'connect'` or in `onClose`. `admission` becomes `SESSION_READY` only
+  after the CONNACK is sent and the listener is set, and a waiter runs its packet only if it is
+  `SESSION_READY` and the connection is open, so a CONNECT that fails at any step drops them. The CONNECT checks `connection.refused`
   rather than `admission` after each wait, because `parseFailed` sets only that. `refuse()` stops the parser mid-message, so the rest is never parsed,
   and a CONNECT refused with a CONNACK closes the socket (`refuseWithConnack`). Bytes are counted per
   read, before parsing, and capped at `MAX_BYTES_BEFORE_CONNECT` until the session is ready. The state
