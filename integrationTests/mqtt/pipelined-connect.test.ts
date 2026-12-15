@@ -1,12 +1,11 @@
 /**
  * harper#3033: a client may send packets right behind its CONNECT without waiting for the CONNACK (MQTT 3.1.1 and
- * 5.0, section 3.1.4). When the CONNECT carries a username and password, Harper checks them before it has a session,
- * and a packet that arrived meanwhile used to close the connection. It now waits for the CONNECT and is served once
- * the CONNECT is accepted, or dropped with a refused one.
+ * 5.0, section 3.1.4). A packet that arrives while Harper checks a CONNECT's password waits for it: it is served once
+ * the CONNECT is accepted, and dropped if the CONNECT is refused.
  *
  * The clients here are raw sockets, since mqtt.js sends nothing before it has the CONNACK.
  *
- * PIPELINED_CONNECT_ITERATIONS repeats the accepted case. Run the suite under both engines:
+ * PIPELINED_CONNECT_ITERATIONS repeats the accepted case. Run it on RocksDB (the default) and on LMDB:
  *   npm run test:integration -- "integrationTests/mqtt/pipelined-connect.test.ts"
  *   HARPER_STORAGE_ENGINE=lmdb npm run test:integration -- "integrationTests/mqtt/pipelined-connect.test.ts"
  */
@@ -32,7 +31,6 @@ const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === '
 
 type Transport = 'tcp' | 'websocket';
 
-/** A client that writes whatever the test hands it, in the reads the test chooses. */
 class RawClient {
 	packets: any[] = [];
 	closed = false;
@@ -63,12 +61,10 @@ class RawClient {
 		}
 	}
 
-	/** One write per packet, as a client does that sends each as soon as it has built it. */
 	writeEach(...packets: Buffer[]) {
 		for (const packet of packets) this.#write(packet);
 	}
 
-	/** All the packets in one write, so the server reads them in a single turn. */
 	writeTogether(...packets: Buffer[]) {
 		this.#write(Buffer.concat(packets));
 	}
@@ -126,19 +122,18 @@ suite(
 		const subscribePacket = (client: RawClient, topic: string) =>
 			client.generate({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic, qos: 1 }] });
 
-		const publishPacket = (client: RawClient, topic: string, value: unknown) =>
+		const publishPacket = (client: RawClient, topic: string, value: unknown, retain = false) =>
 			client.generate({
 				cmd: 'publish',
 				topic,
 				payload: Buffer.from(JSON.stringify(value)),
 				qos: 1,
 				messageId: 2,
-				retain: false,
+				retain,
 			});
 
 		const topicName = (what: string) => `PipelinedConnect/${what}-${runId}-${++sequence}`;
 
-		/** What the watcher has been sent on `topic`, waited for. */
 		async function watchedOn(topic: string, count = 1) {
 			const deadline = Date.now() + WAIT_MS;
 			while ((watched.get(topic)?.length ?? 0) < count) {
@@ -201,7 +196,6 @@ suite(
 							subscribePacket(client, subscribed),
 							publishPacket(client, published, { iteration }),
 						];
-						// alternate one read with the packets in it and a write for each
 						if (iteration % 2 === 0) client.writeTogether(...packets);
 						else client.writeEach(...packets);
 						try {
@@ -219,7 +213,6 @@ suite(
 							const [delivered] = await watchedOn(published);
 							strictEqual(delivered.iteration, iteration, 'the publish behind the CONNECT was delivered');
 
-							// the subscription made behind the CONNECT is live
 							await watcher.publishAsync(subscribed, JSON.stringify({ iteration, from: 'watcher' }), { qos: 1 });
 							await client.until(
 								() => client.packetsOf('publish').some((packet) => packet.topic === subscribed),
@@ -247,7 +240,7 @@ suite(
 						const packets = [
 							connectPacket(client, `refused-${runId}-${sequence}`, 'not-the-password'),
 							subscribePacket(client, refusedTopic),
-							publishPacket(client, refusedTopic, { poison: true }),
+							publishPacket(client, refusedTopic, { poison: true }, true),
 						];
 						client.writeTogether(...packets);
 						await client.until(() => client.closed, 'close of a refused connection');

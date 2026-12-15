@@ -136,11 +136,11 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   before its first `await`, so in the turn that parsed it: any packet with no CONNECT before it, and
   a second CONNECT (each would start a credential check). A CONNECT publishes a pending promise in
   `session` as its first statement, before it checks credentials, so packets behind it wait on that
-  one promise, in arrival order: at most `MAX_PACKETS_BEFORE_SESSION` of them. It settles when the
-  CONNECT is accepted or refused (`finally` in `case 'connect'`) or the connection closes
-  (`onClose`); a waiter that finds no session, or a `disconnected` connection, drops its packet.
-  The CONNECT checks `connection.refused` rather than `admission` after each wait, because
-  `parseFailed` sets only that. `refuse()` stops the parser mid-message, so the rest is never parsed,
+  one promise, in arrival order: at most `MAX_PACKETS_BEFORE_SESSION` of them. `releaseConnect()` settles
+  it after the CONNACK is sent and the listener is set, when the CONNECT is refused (`finally` in
+  `case 'connect'`), or when the connection closes (`onClose`). A waiter runs its packet only if
+  `admission` is `SESSION_READY` and the connection is open. The CONNECT checks `connection.refused`
+  rather than `admission` after each wait, because `parseFailed` sets only that. `refuse()` stops the parser mid-message, so the rest is never parsed,
   and a CONNECT refused with a CONNACK closes the socket (`refuseWithConnack`). Bytes are counted per
   read, before parsing, and capped at `MAX_BYTES_BEFORE_CONNECT` until the session is ready. The state
   is one variable (`admission`).

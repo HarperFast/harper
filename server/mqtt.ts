@@ -808,8 +808,12 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
-	/** Settles the promise `session` holds from a CONNECT's receipt until the CONNECT is accepted or refused. */
-	let settleConnect: () => void;
+	let settleConnect: (() => void) | undefined;
+	function releaseConnect() {
+		const settle = settleConnect;
+		settleConnect = undefined;
+		settle?.();
+	}
 	/** A SUBSCRIBE that settles after the session or the connection ended was cancelled, not refused. */
 	function subscriberGone() {
 		return session.terminated || disconnected || aborted || !liveConnections.has(connection);
@@ -933,11 +937,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		numberOfConnections--;
 		liveConnections.delete(connection);
 		recordConnectionEnd(connection, closeCauseOf(socket) ?? MQTT_REASON.CONNECTION_LOST);
-		if ((session as any)?.then) {
-			// what waits behind a CONNECT is dropped now, not when its credential check returns
-			session = undefined;
-			settleConnect();
-		}
+		// what waits behind a CONNECT is dropped now, not when its credential check returns
+		if ((session as any)?.then) session = undefined;
+		releaseConnect();
 		if (!disconnected) {
 			disconnected = true;
 			session?.disconnect?.(false, connection.drainingWill);
@@ -1083,8 +1085,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				if (++packetsBeforeSession > MAX_PACKETS_BEFORE_SESSION)
 					return refuse('Received too much data before the MQTT CONNECT was accepted', reading);
 				await session;
-				// the CONNECT answered its own refusal, or the connection ended while this packet waited
-				if (!session || disconnected) return;
+				if (!session || disconnected || admission !== SESSION_READY) return;
 			}
 		} else if (command !== 'connect') {
 			// no CONNECT yet, or one that was refused
@@ -1163,7 +1164,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									: MQTT_REASON.SESSION_FAILURE
 							);
 						};
-						// the client left or was refused while its credentials were being checked
 						if (disconnected || connection.refused) return;
 						try {
 							// TODO: Do we want to prefix the user name to the client id (to prevent collisions when poor ids are used) or is this sufficient?
@@ -1186,7 +1186,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							const clientId = packet.clientId;
 							let releaseClaim: (() => void) | undefined;
 							try {
-								let claimed = true;
+								let claimed = !draining;
 								if (clientId) {
 									// simultaneous CONNECTs for one client id take the session over in turn
 									const previous = connecting.get(clientId);
@@ -1260,7 +1260,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						}
 					} finally {
 						if ((session as any) === connectPending) session = undefined;
-						settleConnect();
+						if (admission !== SESSION_READY) releaseConnect();
 					}
 					emitMqttEvent(mqttSettings, 'connected', session, socket);
 					recordActionBinary(true, 'connection', 'mqtt', 'connect');
@@ -1273,6 +1273,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						properties: { receiveMaximum: RECEIVE_MAXIMUM },
 					});
 					session.setListener(listener);
+					releaseConnect();
 					if (session.sessionWasPresent) {
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
 						for (const messageId of session.awaitingCompletion?.keys() ?? [])
@@ -1416,10 +1417,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					cmd: 'disconnect',
 				});
 		}
-		// [MQTT-3.2.2-5]: a refused CONNECT ends the connection, so nothing sent behind it is read
+		// [MQTT-3.2.2-5]: a refused CONNECT ends the connection
 		function refuseWithConnack(refusal, reason: MqttReason) {
-			// a packet sent behind the CONNECT has already ended the connection
-			if (admission === REFUSED) return;
+			if (admission === REFUSED || disconnected || connection.refused) return;
 			refuseConnection(connection, reason);
 			admission = REFUSED;
 			try {
