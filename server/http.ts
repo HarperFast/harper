@@ -87,6 +87,8 @@ export const bunServeConfigs: Record<string | number, any> = {};
 // uWS backend (#914): serve configs keyed by UDS path (the per-worker mirrors, see servesDomainSocketWithUws)
 // or by port (HARPER_UWS_HTTP); threadServer.ts consumes these and calls createUwsServer().
 export const uwsServeConfigs: Record<string, any> = {};
+// The servers registerServer() cascaded behind each port's own server, by port
+const cascadedServers = new Map<string, Set<any>>();
 
 /**
  * Whether a secure port's per-worker HTTP/1.1 mirror is served by uWS (`http.domainSocketServer`, default
@@ -570,6 +572,9 @@ export function registerServer(server, port, checkPort = true) {
 		if (lastServer === server) throw new Error(`Can not register the same server twice for the same port ${port}`);
 		if (checkPort && Boolean(lastServer.sessionIdContext) !== Boolean(server.sessionIdContext) && +port)
 			throw new Error(`Can not mix secure HTTPS and insecure HTTP on the same port ${port}`);
+		let cascaded = cascadedServers.get(String(port));
+		if (!cascaded) cascadedServers.set(String(port), (cascaded = new Set()));
+		cascaded.add(server);
 		lastServer.off('unhandled', defaultNotFound);
 		lastServer.on('unhandled', (request, response) => {
 			// fastify can't clean up properly, and as soon as we have received a fastify request, must mark our mode
@@ -1415,6 +1420,7 @@ export function makeUwsHandler(
 		let body = response.body;
 		// framed with its length when the blob knows it, as the Node mirror does
 		const contentLength = body instanceof Blob && body.size > 0 ? body.size : undefined;
+		if (contentLength !== undefined && request.method === 'HEAD') headers.set('content-length', String(contentLength));
 		if (body instanceof Blob && contentLength === undefined && request.method !== 'HEAD') {
 			try {
 				body = await startBlobStream(body, request);
@@ -1841,6 +1847,17 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
  * method to send the request through its internal router without needing a real socket.
  */
 let fastifyInstances: Record<string | number, any> = {};
+/**
+ * Whether a request the port's chain leaves unhandled cascades to a Node server registered with
+ * server.http(nodeServer) that the uWS mirror cannot reach: it reaches only a registered Fastify instance,
+ * through inject().
+ */
+export function hasCascadedNodeServer(port: number | string): boolean {
+	const fastifyServer = fastifyInstances[port]?.server;
+	for (const listener of cascadedServers.get(String(port)) ?? []) if (listener !== fastifyServer) return true;
+	return false;
+}
+
 export function registerFastifyInstance(port: string | number, instance: any) {
 	fastifyInstances[port] = instance;
 }

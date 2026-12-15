@@ -540,13 +540,25 @@ export class UwsRequest {
 	withNodeAdapter(
 		handler: (request: NodeIncomingMessage, response: NodeServerResponse) => void | Promise<void>
 	): Promise<AdaptedResponse> {
-		const socket = { remoteAddress: this.ip || undefined, encrypted: this.#isSecure };
-		return adaptToNode(this, this.body, undefined, handler, {
+		const body = this.body;
+		// readable and complete as on-finished reads an IncomingMessage: finished once its body has ended
+		const socket = {
+			remoteAddress: this.ip || undefined,
+			encrypted: this.#isSecure,
+			writable: true,
+			get readable() {
+				return !body.readableEnded;
+			},
+		};
+		return adaptToNode(this, body, undefined, handler, {
 			httpVersion: '1.1',
 			httpVersionMajor: 1,
 			httpVersionMinor: 1,
 			socket,
 			connection: socket,
+			get complete() {
+				return body.readableEnded;
+			},
 		});
 	}
 	sendEarlyHints(_link: string, _headers: Record<string, any> = {}) {
