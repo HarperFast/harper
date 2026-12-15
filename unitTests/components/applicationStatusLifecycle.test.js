@@ -600,6 +600,19 @@ describe('application status across directory scans', function () {
 		assert.equal(registry.getStatus('status-isokeep')?.loadFailedOnWorker, true);
 	});
 
+	it("does not end another application's failure when an application no longer isolated loads", async () => {
+		lifecycle.dedicatedWorkerFailed('status-unheld.eu', new Error('dedicated worker did not start'), 'failed to load');
+		const shop = await application('status-unheld', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await scan();
+		assert.equal(registry.getStatus('status-unheld.eu')?.loadFailed, true, 'precondition');
+		await application('status-unheld.eu', 'statusLoadsProbe: {}\n');
+
+		await scan();
+
+		assert.equal(registry.getStatus('status-unheld.eu')?.loadFailed, true);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();

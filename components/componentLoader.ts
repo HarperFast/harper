@@ -174,9 +174,10 @@ function endLoadFailure(componentStatusName: string): void {
 function reportedByAnother(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
 	if (!current) return false;
-	if (heldByDedicatedWorker(componentStatusName)) return application !== componentStatusName;
+	if (heldByDedicatedWorker(componentStatusName) && application !== componentStatusName) return true;
 	if (application === undefined) return false;
 	if (failureOwnedByAnother(application, componentStatusName)) return true;
+	if (heldByDedicatedWorker(componentStatusName)) return false;
 	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return false;
 	for (const [owner, reports] of loaderReports) {
 		if (owner !== application && reports.get(componentStatusName) === current.lastChecked) return true;
@@ -229,17 +230,17 @@ function recordLoadFailure(
 	error: Error | string,
 	message?: string
 ): void {
-	if (application !== undefined) applicationsToReload.add(application);
-	if (application !== componentStatusName && heldByDedicatedWorker(componentStatusName)) return;
 	const standing = statusForComponent(componentStatusName).get()?.loadFailed
 		? loadFailureOwners.get(componentStatusName)
 		: undefined;
+	if (application !== undefined) {
+		applicationsToReload.add(application);
+		loadFailureOwners.set(componentStatusName, (standing ?? new Set<string>()).add(application));
+	}
+	// the failure is recorded, but under the worker's report
+	if (application !== componentStatusName && heldByDedicatedWorker(componentStatusName)) return;
 	componentLifecycle.failed(componentStatusName, error, message);
 	recordLoaderReport(application, componentStatusName);
-	if (application === undefined) return;
-	const owners = standing ?? new Set<string>();
-	owners.add(application);
-	loadFailureOwners.set(componentStatusName, owners);
 }
 
 // Released only after the retried application's reload, so a parent that keeps failing does not reload the other each scan.
@@ -273,12 +274,11 @@ function clearLoaderReports(appName: string, retrying = false): void {
 }
 
 function releaseCoveredKey(key: string, owner: string): void {
-	// One that cannot load again here keeps what it reported itself, its own recorded failure, and its own entry unless
-	// only the cleared application's failure stands there, rather than losing them until restart.
+	// One that cannot load again here keeps what it reported itself, and its own entry unless the cleared application's
+	// failure stands there, rather than losing them until restart.
 	if (!reloadableHere(owner)) {
 		if (key === owner ? statusForComponent(key).get()?.status !== STATUS.ERROR : loaderReports.get(owner)?.has(key))
 			return;
-		if (statusForComponent(key).get()?.loadFailed && loadFailureOwners.get(key)?.has(owner)) return;
 	}
 	componentLifecycle.cleared(key);
 	if (reloadableHere(owner) && (key === owner || loaderReports.get(owner)?.has(key))) {
