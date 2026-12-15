@@ -18,7 +18,7 @@ if (!installed || !['uws', 'node'].includes(expected)) {
 	throw new Error('usage: smokeHarper.mts <installed harper> <uws|node>');
 }
 const harper = resolve(installed);
-const WARNING = "Harper's native addon did not load, so Node's HTTP server serves instead";
+const WARNING = "The uWS HTTP server cannot load, so Node's HTTP server serves instead";
 
 function freePort(): Promise<number> {
 	return new Promise((resolvePort, reject) => {

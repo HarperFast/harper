@@ -96,6 +96,8 @@ export const uwsServeConfigs: Record<string, any> = {};
  */
 function servesDomainSocketWithUws(isOperationsServer: boolean, verifiesClientCerts = false): boolean {
 	return (
+		// listenOnPorts() reads a Windows path (no '/') as a TCP address and skips the Node mirror; uWS would bind it
+		process.platform !== 'win32' &&
 		!isOperationsServer &&
 		!verifiesClientCerts &&
 		(env.get(terms.CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER) ?? 'uws') === 'uws'
