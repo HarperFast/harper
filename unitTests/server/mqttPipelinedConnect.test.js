@@ -308,7 +308,6 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 			client.socket.emit('close');
 			await waitFor(() => disconnected.length === 1);
 			assert.strictEqual(disconnected[0][0], undefined, 'the event is given a session only once there is one');
-			// the check returns after the client left
 			attempts[0].accept();
 			await delay(20);
 			assert.deepStrictEqual(client.commands(), []);
@@ -375,7 +374,8 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		);
 		await waitFor(() => attempts.length === 1);
 		attempts[0].accept();
-		await delay(50);
+		await waitFor(() => client.commands().includes('disconnect'));
+		await delay(20);
 		assert.ok(!client.commands().includes('puback'), 'a publish behind a CONNECT with no CONNACK was acknowledged');
 		assert.ok(!(await T.get('a')), 'a publish behind a CONNECT with no CONNACK took effect');
 	});
@@ -393,7 +393,8 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 			);
 			await waitFor(() => attempts.length === 1);
 			attempts[0].accept();
-			await delay(50);
+			await waitFor(() => client.commands().includes('connack'));
+			await delay(20);
 		} finally {
 			open.events.removeListener('connected', closeIt);
 		}

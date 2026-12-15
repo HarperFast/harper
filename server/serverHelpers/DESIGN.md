@@ -135,7 +135,7 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   can hold millions of packets. `handlePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses
   before its first `await`, so in the turn that parsed it: any packet with no CONNECT before it, and
   a second CONNECT (each would start a credential check). A CONNECT publishes a pending promise in
-  `session` as its first statement, before it checks credentials, so packets behind it wait on that
+  `session` before its first wait, before it checks credentials, so packets behind it wait on that
   one promise, in arrival order: at most `MAX_PACKETS_BEFORE_SESSION` of them. `releaseConnect()` settles
   it in the `finally` of `case 'connect'` or in `onClose`. `admission` becomes `SESSION_READY` only
   after the CONNACK is sent and the listener is set, and a waiter runs its packet only if it is
