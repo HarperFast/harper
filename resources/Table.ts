@@ -10713,6 +10713,8 @@ export function makeTable(options): TableResourceClass {
 						return SKIP;
 					}
 					if (
+						// unset when the query began before the table had a source
+						loadForSelect &&
 						((checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
 							(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))) &&
 						!sortLoaded?.has(entry)
@@ -10948,7 +10950,7 @@ export function makeTable(options): TableResourceClass {
 					for (const child of Object.values(relationshipSelections)) (child as any).return?.();
 				if (transformCache) for (const child of transformCache.values()) (child as any).return?.();
 			};
-			if (ensure_loaded && (hasSourceGet || sourceLoad))
+			if (ensure_loaded && loadForSelect)
 				(transform as any).prepareForSort = (entry: Entry) => {
 					if (selectionStopped) return SKIP;
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;

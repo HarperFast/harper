@@ -331,6 +331,28 @@ describe('a query loads each entry from its source at most once', function () {
 		});
 	});
 
+	describe('a table given its source while a query is open', () => {
+		it('the open query serves the rows it began with', async function () {
+			const Table = makeTable('SourcedMidQuery');
+			for (const id of ['a', 'b']) await Table.put(id, { id, name: 'seed', rank: 1 }, { expiresAt: PAST() });
+			const results = Table.search({ conditions: [{ attribute: 'name', value: 'seed' }] }, {});
+			Table.sourcedFrom({
+				get(id) {
+					return { id, name: 'source', rank: 1 };
+				},
+			});
+			const records = [];
+			for await (const record of results) records.push(record);
+			assert.deepStrictEqual(
+				byId(records).map(({ id, name }) => ({ id, name })),
+				[
+					{ id: 'a', name: 'seed' },
+					{ id: 'b', name: 'seed' },
+				]
+			);
+		});
+	});
+
 	describe('a resident copy past its expiry on a source that allows stale-while-revalidate', () => {
 		let Table;
 		const residentLoads = new Map();
