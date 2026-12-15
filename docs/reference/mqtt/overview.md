@@ -119,7 +119,7 @@ Harper handles structured data natively. Messages can be published and received 
 
 <VersionBadge version="v5.5.0" />
 
-Every message Harper delivers to an MQTT v5 subscriber carries a `type` [user property](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901116) naming the event that produced it. The values are the same as the `type` field of [server-sent events](../rest/server-sent-events.md) and [WebSocket](../rest/websockets.md) messages:
+A message Harper delivers to an MQTT v5 subscriber carries a `type` [user property](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901116) naming the event that produced it, except in the cases listed below the example. The values are the same as the `type` field of [server-sent events](../rest/server-sent-events.md) and [WebSocket](../rest/websockets.md) messages:
 
 | `type`    | Delivered for                                                                                 |
 | --------- | --------------------------------------------------------------------------------------------- |
@@ -132,8 +132,10 @@ A subscriber can therefore tell a deleted record from a record whose value is `n
 
 ```javascript
 client.on('message', (topic, payload, packet) => {
-	if (packet.properties?.userProperties?.type === 'delete') removeLocalCopy(topic);
-	else applyUpdate(topic, JSON.parse(payload));
+	const type = packet.properties?.userProperties?.type;
+	if (type === 'delete') removeLocalCopy(topic);
+	else if (type) applyUpdate(topic, JSON.parse(payload));
+	else refetchRecord(topic); // no type: a null payload may be a delete or a null value
 });
 ```
 

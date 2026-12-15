@@ -262,7 +262,11 @@ suite('QA-675 REST delete discriminator', { skip: skipSuite }, (ctx: ContextWith
 		client.on('message', (_topic, payload, packet) =>
 			messages.push({ payload: Buffer.from(payload), properties: packet.properties })
 		);
-		await new Promise<void>((resolvePromise, reject) => {
+		await new Promise<void>((resolvePromise, rejectPromise) => {
+			const reject = (error: Error) => {
+				client.end(true);
+				rejectPromise(error);
+			};
 			const timer = setTimeout(() => reject(new Error(`MQTT v${protocolVersion} subscribe timed out`)), 9_000);
 			client.once('error', (error) => {
 				clearTimeout(timer);

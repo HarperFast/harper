@@ -43,7 +43,7 @@ function splitFrames(data) {
 	return frames;
 }
 
-/** A tables's or resource's subscribers each get every event sent, the same object, as a fan-out does. */
+/** Every subscriber gets the same event object, as from a table's fan-out, so they share one encoding. */
 function feedTopic() {
 	const name = `EventTypeFeed${++sequence}`;
 	const queues = new Set();
@@ -101,7 +101,6 @@ describe('MQTT 5 event type on deliveries', function () {
 		for (const client of clients.splice(0)) client.socket.handlers.close?.();
 	});
 
-	/** A connected client; `frames()` splits what its socket was sent into frames, each with its parsed packet. */
 	async function connect({ protocolVersion = 5, accept, properties } = {}) {
 		const socket = { sends: [], handlers: {}, closes: [], _socket: { remoteAddress: '127.0.0.1' } };
 		socket.close = () => socket.closes.push(true);
@@ -155,7 +154,7 @@ describe('MQTT 5 event type on deliveries', function () {
 		return client;
 	}
 
-	/** Each PUBLISH is exactly the frame mqtt-packet encodes for it: no stray bytes, lengths right, one property at most. */
+	/** mqtt-packet's encoding is the oracle for every frame's bytes. */
 	function assertCanonical(client) {
 		for (const { raw, packet } of client.publishes()) {
 			const type = typeOf(packet);
@@ -275,8 +274,9 @@ describe('MQTT 5 event type on deliveries', function () {
 			}
 		}
 		const value = Object.freeze({ n: 1 });
-		send({ type: 'put', id: 'r', value, version: 7 });
-		send({ type: 'message', id: 'r', value, version: 7 });
+		const acknowledged = { put: 0, message: 0 };
+		send({ type: 'put', id: 'r', value, version: 7, acknowledge: () => acknowledged.put++ });
+		send({ type: 'message', id: 'r', value, version: 7, acknowledge: () => acknowledged.message++ });
 		const all = [...byQos[0], ...byQos[1]];
 		await waitFor(() => all.every((client) => client.publishes().length === 2));
 		for (const client of all) {
@@ -284,13 +284,14 @@ describe('MQTT 5 event type on deliveries', function () {
 			assert.deepStrictEqual(packets.map(typeOf), ['put', 'message']);
 			assertCanonical(client);
 		}
-		for (const client of byQos[1]) {
-			const [first, second] = client.publishes().map(({ packet }) => packet);
-			assert.ok(first.messageId > 0 && second.messageId > 0 && first.messageId !== second.messageId);
-			// the identifier each copy carries is the one its session waits on
-			client.send({ cmd: 'puback', messageId: first.messageId });
-			client.send({ cmd: 'puback', messageId: second.messageId });
-		}
+		// identifiers come from one process-wide counter, so a copy that kept its template's would repeat one
+		const ids = byQos[1].flatMap((client) => client.publishes().map(({ packet }) => packet.messageId));
+		assert.strictEqual(new Set(ids).size, 6);
+		// QoS 0 acknowledges on sending; a QoS 1 session only on a PUBACK naming an identifier it sent
+		assert.deepStrictEqual(acknowledged, { put: 3, message: 3 });
+		for (const client of byQos[1])
+			for (const { packet } of client.publishes()) client.send({ cmd: 'puback', messageId: packet.messageId });
+		await waitFor(() => acknowledged.put === 6 && acknowledged.message === 6);
 	});
 
 	it('keeps the payload bytes in JSON, CBOR, MessagePack and a binary pass-through', async () => {
@@ -354,6 +355,24 @@ describe('MQTT 5 event type on deliveries', function () {
 			assertCanonical(v5);
 		} finally {
 			contentTypes.delete(DEFERRED);
+		}
+	});
+
+	it('fails a delivery whose serializer returns neither text nor bytes on v5 as on v3.1.1', async () => {
+		const NUMERIC = 'application/x-event-type-numeric';
+		contentTypes.set(NUMERIC, { serialize: () => 7, q: 1 });
+		try {
+			const { name, send } = feedTopic();
+			const v5 = await connect({ accept: NUMERIC });
+			const v4 = await connect({ protocolVersion: 4, accept: NUMERIC });
+			await v5.subscribe(`${name}/#`);
+			await v4.subscribe(`${name}/#`);
+			send({ type: 'put', id: 'r', value: { n: 1 }, version: 1 });
+			await waitFor(() => v5.socket.terminated && v4.socket.terminated);
+			assert.strictEqual(v5.publishes().length, 0);
+			assert.strictEqual(v4.publishes().length, 0);
+		} finally {
+			contentTypes.delete(NUMERIC);
 		}
 	});
 
