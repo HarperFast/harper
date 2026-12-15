@@ -383,6 +383,20 @@ describe('threadServer listenOnUwsServer — a UDS mirror falls back to the Node
 		}
 	});
 
+	it('binds the Node server instead when such a server registers while uWS is binding', async function () {
+		if (!uwsAvailable) this.skip();
+		const cfg = mirror();
+		try {
+			const listening = listenOnUwsServer(cfg.socketPath, cfg);
+			server.http(http.createServer(), { port: cfg.chainPort });
+			await listening;
+			assert.strictEqual(cfg.servedBy, 'node');
+			assert.strictEqual(await get(cfg.socketPath), 'node');
+		} finally {
+			delete SERVERS[cfg.chainPort];
+		}
+	});
+
 	it('serves an eligible mirror with uWS, published by rename so no temp name is left behind', async function () {
 		if (!uwsAvailable) this.skip();
 		const cfg = mirror();

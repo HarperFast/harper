@@ -669,17 +669,8 @@ function listenOnUwsServer(key: string, cfg: any) {
 			harperLogger.debug?.(`Serving ${key} with the Node.js HTTP server: the uWS server cannot load`);
 			return listenOnNodeMirror(key, cfg);
 		}
-		// such middleware may hand the connection's socket to another server, which uWS cannot do
-		if (httpComponent.hasUpgradeMiddleware(cfg.chainPort)) {
-			harperLogger.info(
-				`Serving ${key} with the Node.js HTTP server: port ${cfg.chainPort} has server.upgrade() middleware`
-			);
-			return listenOnNodeMirror(key, cfg);
-		}
-		if (httpComponent.hasCascadedServer(cfg.chainPort)) {
-			harperLogger.info(
-				`Serving ${key} with the Node.js HTTP server: port ${cfg.chainPort} has a server registered with server.http()`
-			);
+		if (nodeServesPort(cfg.chainPort)) {
+			harperLogger.info(`Serving ${key} with the Node.js HTTP server: ${new NodeServesPort(cfg.chainPort).message}`);
 			return listenOnNodeMirror(key, cfg);
 		}
 	}
@@ -699,6 +690,8 @@ function listenOnUwsServer(key: string, cfg: any) {
 			// the mirror still serving this path.
 			try {
 				if (serversClosing || isProcessShuttingDown()) throw new Error(`Not publishing ${key}: shutting down`);
+				// registered while uWS was binding: the Node server is what serves such a port
+				if (fallbackServer && nodeServesPort(cfg.chainPort)) throw new NodeServesPort(cfg.chainPort);
 				// published by rename, as listenOnDomainSocket does, so the path never stops naming a listener
 				if (bindPath !== socketPath) renameSync(bindPath, socketPath);
 			} catch (error) {
@@ -730,9 +723,25 @@ function listenOnUwsServer(key: string, cfg: any) {
 		})
 		.catch((error) => {
 			if (!fallbackServer || serversClosing || isProcessShuttingDown()) throw error;
-			harperLogger.error(`Serving ${key} with the Node.js HTTP server: the uWS server could not bind it`, error);
+			if (error instanceof NodeServesPort)
+				harperLogger.info(`Serving ${key} with the Node.js HTTP server: ${error.message}`);
+			else harperLogger.error(`Serving ${key} with the Node.js HTTP server: the uWS server could not bind it`, error);
 			return listenOnNodeMirror(key, cfg);
 		});
+}
+
+class NodeServesPort extends Error {
+	constructor(port: number | string) {
+		super(`port ${port} has server.upgrade() middleware or a server registered with server.http()`);
+	}
+}
+
+/**
+ * Upgrade middleware may hand the connection's socket to another server, and a server registered with
+ * server.http(server) is reached through the Node server's 'unhandled' cascade: uWS can do neither.
+ */
+function nodeServesPort(port: number | string): boolean {
+	return httpComponent.hasUpgradeMiddleware(port) || httpComponent.hasCascadedServer(port);
 }
 
 function listenOnNodeMirror(key: string, cfg: any) {

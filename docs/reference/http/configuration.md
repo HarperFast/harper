@@ -90,6 +90,8 @@ The Node.js HTTP server serves a socket whatever this is set to when:
 - its port has a server registered with [`server.http(server)`](./api.md#serverhttplistener-options), such as a legacy Fastify application, which a request the port's handlers do not answer is passed to;
 - uWebSockets cannot load on the platform or cannot listen on the socket. Harper logs a warning or an error and keeps serving.
 
+This is decided when the socket starts listening: middleware or a server registered after that logs a warning and needs a restart to be served there.
+
 To go back to the Node.js HTTP server, set `node` and restart:
 
 ```yaml
