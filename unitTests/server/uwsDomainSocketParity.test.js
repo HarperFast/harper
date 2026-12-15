@@ -45,6 +45,26 @@ try {
 const PORT = 19760;
 const SECURE_PORT = 19761;
 const FILE_SIZE = 8 * 1024 * 1024;
+/** A Blob still being written: its size is not known yet. */
+class UnsizedBlob extends Blob {
+	get size() {
+		return 0;
+	}
+}
+
+/** One that fails before its first byte, as a blob still pending replication can. */
+class UnsizedFailingBlob extends UnsizedBlob {
+	stream() {
+		const error = new Error('blob not yet available');
+		error.statusCode = 503;
+		return new ReadableStream({
+			pull(controller) {
+				controller.error(error);
+			},
+		});
+	}
+}
+
 // past the 64 KiB PassThrough a static response's head and body go through
 const BODY_WITHOUT_FILE = Buffer.alloc(200 * 1024, 'r');
 
@@ -135,6 +155,8 @@ function rawHead(socketPath, pathName) {
 					};
 					return { handlesHeaders: true, body: sendStream };
 				}
+				if (request.pathname === '/blob-failing') return { status: 200, body: new UnsizedFailingBlob([]) };
+				if (request.pathname === '/blob-unsized') return { status: 200, body: new UnsizedBlob([fileContent]) };
 				if (request.pathname === '/blob') return { status: 200, body: new StreamOnlyBlob([fileContent]) };
 				if (request.pathname.startsWith('/as-user/')) request.user = { username: 'chain-user' };
 				return next(request);
@@ -286,6 +308,17 @@ function rawHead(socketPath, pathName) {
 			assert.strictEqual(response.status, 200);
 			assert.strictEqual(response.headers['content-length'], String(FILE_SIZE));
 			assert.ok(response.body.equals(fileContent));
+		});
+
+		it('of unknown size stream every byte', async () => {
+			const response = await request(socketPath, '/blob-unsized');
+			assert.strictEqual(response.status, 200);
+			assert.ok(response.body.equals(fileContent));
+		});
+
+		it('of unknown size that fail before their first byte answer with the error status, as on Node', async () => {
+			const response = await request(socketPath, '/blob-failing');
+			assert.strictEqual(response.status, 503);
 		});
 	});
 
