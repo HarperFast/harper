@@ -9,7 +9,6 @@ COPY . .
 
 RUN env NO_USE_GIT=true npm run package
 
-# Harper's native addon, packed as the platform package the release publishes for this target.
 RUN npm run build:native && node native/scripts/pack.mts current native-pack
 
 FROM docker.io/node:${NODE_VERSION} AS run

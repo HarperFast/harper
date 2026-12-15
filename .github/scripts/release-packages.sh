@@ -45,10 +45,9 @@ packageName() {
 	esac
 }
 
-# A platform package carries its addon, LICENSE and NOTICE only, for its own platform.
 checkPlatform() {
 	local extracted=$1 target=$2 platform arch libc expected
-	[[ "$(cd "$extracted" && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')" == 'LICENSE NOTICE harper.node package.json ' ]] ||
+	[[ "$(cd "$extracted" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | tr '\n' ' ')" == 'LICENSE NOTICE harper.node package.json ' ]] ||
 		fail "the $target archive holds $(cd "$extracted" && find . -type f | tr '\n' ' ')"
 	IFS=- read -r platform arch libc <<< "$target"
 	expected=$(jq -cn --arg os "$platform" --arg cpu "$arch" --arg libc "$libc" \
@@ -57,7 +56,6 @@ checkPlatform() {
 		fail "the $target archive is not limited to $target"
 }
 
-# A main package pins exactly every platform package, at its own version.
 checkNativePins() {
 	local manifest=$1 version=$2 expected
 	expected=$(for target in $(targets); do echo "@harperfast/harper-$target=$version"; done | sort)

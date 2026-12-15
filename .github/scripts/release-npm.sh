@@ -25,10 +25,12 @@ output() {
 	if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
 }
 
-# Sets viewed to `npm view <args> --json`, empty for a package never published (E404 on the package itself,
-# which a release's first publish of a new platform package creates). Any other failure returns non-zero.
+# Sets viewed to `npm view <name> <field> --json`. A platform package a release has not created yet reads
+# E404, which leaves viewed empty; for any other package, as for any other failure, it returns non-zero, since
+# reading an existing package as empty would let a moving tag go backwards.
 viewPackage() {
 	if viewed=$(npm view "$@" --json 2> /dev/null); then return 0; fi
+	[[ "$1" =~ ^@harperfast/harper-(darwin|linux|win32)- ]] || return 1
 	[[ "$(jq -r '.error.code? // empty' <<< "$viewed" 2> /dev/null)" == E404 ]] || return 1
 	viewed=
 }

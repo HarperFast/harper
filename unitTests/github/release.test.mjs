@@ -376,6 +376,13 @@ if (args[0] === 'view') {
 			assert.deepStrictEqual(current()[name].tags, { latest: '5.5.0' });
 		});
 
+		it('fails rather than read a 404 for harper, which always exists, as a package never published', () => {
+			registry({});
+			const result = run('release-npm.sh', ['dist-tag', 'harper', '5.5.0']);
+			assert.notStrictEqual(result.status, 0);
+			assert.match(result.stderr, /could not read the dist-tags of harper/);
+		});
+
 		describe('publish and promote', function () {
 			let archive;
 			beforeEach(() => {

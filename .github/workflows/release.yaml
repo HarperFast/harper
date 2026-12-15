@@ -112,7 +112,6 @@ jobs:
           token: ${{ secrets.SLACK_BOT_TOKEN }}
           payload: ${{ steps.message.outputs.payload }}
 
-  # Every target's @harperfast/harper-<target> package, packed at the release's version from its commit.
   native:
     name: Build the native platform packages
     needs: plan
