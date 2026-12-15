@@ -368,6 +368,25 @@ describe('threadServer listenOnUwsServer — a UDS mirror falls back to the Node
 		assert.strictEqual(await get(cfg.socketPath), 'node');
 	});
 
+	it('binds the Node server when the port cascades to a Node server registered with server.http(), which uWS cannot reach', async function () {
+		if (!uwsAvailable) this.skip();
+		const { hasCascadedNodeServer, registerFastifyInstance } = require('#src/server/http');
+		const cfg = mirror();
+		const nodeServer = http.createServer();
+		try {
+			server.http(nodeServer, { port: cfg.chainPort });
+			assert.strictEqual(hasCascadedNodeServer(cfg.chainPort), true);
+			await listenOnUwsServer(cfg.socketPath, cfg);
+			assert.strictEqual(cfg.servedBy, 'node');
+			// a legacy Fastify app's server is reached through inject(), so it keeps uWS eligible
+			registerFastifyInstance(cfg.chainPort, { server: nodeServer });
+			assert.strictEqual(hasCascadedNodeServer(cfg.chainPort), false);
+		} finally {
+			registerFastifyInstance(cfg.chainPort, undefined);
+			delete SERVERS[cfg.chainPort];
+		}
+	});
+
 	it('serves an eligible mirror with uWS, published by rename so no temp name is left behind', async function () {
 		if (!uwsAvailable) this.skip();
 		const cfg = mirror();

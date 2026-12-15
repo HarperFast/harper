@@ -20,6 +20,7 @@ const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
 const WebSocket = require('ws');
 const send = require('send');
+const onFinished = require('on-finished');
 const fastify = require('fastify');
 
 const env = require('#src/utility/environment/environmentManager');
@@ -163,6 +164,7 @@ function rawHead(socketPath, pathName) {
 					return request.withNodeAdapter((req, res) => {
 						const chunks = [];
 						req.on('data', (chunk) => chunks.push(chunk));
+						const finishedBeforeBody = onFinished.isFinished(req);
 						req.on('end', () => {
 							res.setHeader('Content-Type', 'application/json');
 							res.end(
@@ -173,6 +175,8 @@ function rawHead(socketPath, pathName) {
 									httpVersion: req.httpVersion,
 									remoteAddress: req.socket.remoteAddress,
 									body: Buffer.concat(chunks).toString(),
+									finishedBeforeBody,
+									finishedAfterBody: onFinished.isFinished(req),
 								})
 							);
 						});
@@ -353,6 +357,8 @@ function rawHead(socketPath, pathName) {
 				httpVersion: '1.1',
 				remoteAddress: '203.0.113.9',
 				body: 'uploaded body',
+				finishedBeforeBody: false,
+				finishedAfterBody: true,
 			});
 		});
 	});
@@ -363,6 +369,8 @@ function rawHead(socketPath, pathName) {
 			assert.strictEqual(response.status, 200);
 			assert.strictEqual(response.headers['content-length'], String(FILE_SIZE));
 			assert.ok(response.body.equals(fileContent));
+			const head = await request(socketPath, '/blob', { method: 'HEAD' });
+			assert.strictEqual(head.headers['content-length'], String(FILE_SIZE));
 		});
 
 		it('of unknown size stream every byte', async () => {

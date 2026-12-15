@@ -78,7 +78,7 @@ Default: `uws`
 
 Which server answers on the Unix domain socket that [`tls.unixDomainSockets`](../configuration/options.md#tls) gives each worker thread for each secure HTTP port. A proxy on the same host, such as one that terminates TLS, forwards HTTP/1.1 to these sockets.
 
-- `uws` serves them with uWebSockets, which uses less CPU per request than the Node.js HTTP server.
+- `uws` serves them with uWebSockets.
 - `node` serves them with the Node.js HTTP server, as before v5.5.0.
 
 The Node.js HTTP server serves a socket whatever this is set to when:
