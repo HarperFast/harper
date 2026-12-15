@@ -1,4 +1,7 @@
 import assert from 'node:assert';
+import { createRequire } from 'node:module';
+import { table } from '#src/resources/databases';
+import { lastTimeInAuditStore } from '#src/resources/nodeIdMapping';
 import {
 	clearWorkerFromEntries,
 	createSubscribeSetupScheduler,
@@ -12,6 +15,7 @@ const MIN_DELAY = 200;
 const MAX_DELAY = 30_000;
 
 const NODES = [{ name: 'peer-a', url: URL_A }];
+const { setupTestDBPath } = createRequire(import.meta.url)('../testUtils.js');
 
 function createManualTimers() {
 	let now = 0;
@@ -453,5 +457,37 @@ describe('self-catchup dispatch', () => {
 		);
 		assert.equal(nodes.length, 1);
 		assert.equal(consumed, 0);
+	});
+
+	describe('on RocksDB', () => {
+		let Audited;
+		before(async function () {
+			setupTestDBPath();
+			Audited = table({
+				database: 'selfCatchupRocks',
+				table: 'Audited',
+				audit: true,
+				attributes: [{ name: 'id', isPrimaryKey: true }],
+			});
+			// a transaction-log audit store keeps each origin's log apart; LMDB's does not
+			if (Audited.auditStore.reusableIterable !== true) this.skip();
+			await Audited.put('written', { id: 'written' });
+		});
+
+		it('sends no rider, since a transaction-log audit store reports no last key', () => {
+			assert.ok([...Audited.auditStore.getRange({ start: 1 })].length > 0, 'the audit store holds a write');
+			const startTime = lastTimeInAuditStore(Audited.auditStore);
+			assert.strictEqual(startTime, undefined);
+			const nodes = [{ name: 'peer-a', url: URL_A }];
+			let dispatched;
+			dispatchSubscriptionNodes(nodes, {
+				startTime,
+				nodeName: 'self',
+				dispatch: (value) => (dispatched = value),
+				retain: () => assert.fail('no rider to retain'),
+				consume: () => assert.fail('no rider to consume'),
+			});
+			assert.strictEqual(dispatched, nodes);
+		});
 	});
 });
