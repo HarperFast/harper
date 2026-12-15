@@ -52,13 +52,13 @@ describe('copyFenceFor', () => {
 			T + 50
 		);
 	});
-	it("takes a leader's advertised fence above both, and ignores one that is not a position", () => {
+	it("takes a leader's advertised fence above both", () => {
 		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), T + 80, NOW), T + 80);
 		assert.strictEqual(copyFenceFor(T, undefined, T - 80, NOW), T);
-		for (const invalid of [Infinity, NaN, '9', 0]) assert.strictEqual(copyFenceFor(T, undefined, invalid, NOW), T);
 	});
-	it('fences at now a copy from a leader that advertises no fence', () => {
-		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), undefined, NOW), NOW);
+	it('fences at now a copy from a leader that advertises no fence, or one that is not a position', () => {
+		for (const missing of [undefined, null, Infinity, NaN, '9', -1])
+			assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), missing, NOW), NOW);
 	});
 });
 

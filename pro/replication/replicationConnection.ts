@@ -4376,9 +4376,9 @@ export function persistMergedCopyBounds(
 
 /**
  * Where a copy's skipped log ends: the copy start, a relayed origin's anchor above it, from which this node resumes
- * that origin's log (`drainCopyOriginAnchors`), or the fence the leader advertised (`advertisedCopyFence`). A leader
- * from before copy fences advertises none and may have pruned history above its copy start, so that copy is fenced
- * at `now`.
+ * that origin's log (`drainCopyOriginAnchors`), or the fence the leader advertised (`advertisedCopyFence`, 0 when it has
+ * none and pruned nothing). A leader from before copy fences advertises none and may have pruned history above its
+ * copy start, so that copy, or one advertising anything but a position, is fenced at `now`.
  */
 export function copyFenceFor(
 	copyStart: number,
@@ -4388,8 +4388,8 @@ export function copyFenceFor(
 ): number {
 	let fence = copyStart;
 	for (const anchor of originAnchors?.values() ?? []) if (anchor > fence) fence = anchor;
-	const advertised = leaderFence === undefined ? now : leaderFence;
-	if (isValidFrameTxnLogKey(advertised) && (advertised as number) > fence) fence = advertised as number;
+	const advertised = leaderFence === 0 || isValidFrameTxnLogKey(leaderFence) ? (leaderFence as number) : now;
+	if (advertised > fence) fence = advertised;
 	return fence;
 }
 
