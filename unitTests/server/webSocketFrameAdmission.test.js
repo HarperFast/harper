@@ -1062,14 +1062,8 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				return pings;
 			};
 
-			it('holds only as many packets behind a CONNECT whose credentials are being checked as may wait', async () => {
-				const listener = mqttListener({ requireAuthentication: true });
-				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
-				const client = await connectClient('/', 'mqtt');
-				client.removeAllListeners('message');
-				let answers = 0;
-				client.on('message', () => answers++);
-				const connect = mqttPacket.generate({
+			const badCredentialsConnect = () =>
+				mqttPacket.generate({
 					cmd: 'connect',
 					protocolId: 'MQTT',
 					protocolVersion: 4,
@@ -1079,15 +1073,43 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 					password: Buffer.from('wrong'),
 				});
 
-				const held = await heapHeldBy(client, Buffer.concat([connect, manyPings()]));
+			it('holds only as many packets behind a CONNECT whose credentials are being checked as may wait', async () => {
+				const listener = mqttListener({ requireAuthentication: true });
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				let answers = 0;
+				client.on('message', () => answers++);
+				const held = await heapHeldBy(client, Buffer.concat([badCredentialsConnect(), manyPings()]));
 
 				await client.closed;
 				assert.ok(
 					parsed <= MAX_PACKETS_BEFORE_SESSION + 3,
 					`parsed ${parsed} packets behind a CONNECT with bad credentials`
 				);
-				assert.strictEqual(answers, 0, 'no PINGRESP, and no CONNACK to a connection already ended');
+				assert.strictEqual(answers, 0, 'the connection was closed at the packet limit, with no reply');
 				assert.ok(held < HEAP_ALLOWANCE, `the message left ${held} bytes of heap held`);
+			});
+
+			it('answers a CONNECT with bad credentials with its failure CONNACK alone, whatever waited behind it', async () => {
+				const listener = mqttListener({ requireAuthentication: true });
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				const packets = [];
+				const parser = mqttPacket.parser({ protocolVersion: 4 });
+				parser.on('packet', (packet) => packets.push(packet));
+				client.on('message', (data) => parser.parse(data));
+				await new Promise((resolve) => setImmediate(resolve));
+				const ping = mqttPacket.generate({ cmd: 'pingreq' });
+				client.send(Buffer.concat([badCredentialsConnect(), ping, ping, ping]));
+
+				await client.closed;
+				assert.deepStrictEqual(
+					packets.map((packet) => packet.cmd),
+					['connack']
+				);
+				assert.notStrictEqual(packets[0].returnCode, 0);
 			});
 
 			it('closes a connection that sends more packets than may wait behind an accepted CONNECT', async () => {

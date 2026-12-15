@@ -1,8 +1,4 @@
-/**
- * harper#3033: MQTT lets a client send packets right behind its CONNECT without waiting for the CONNACK
- * ([MQTT-3.1.4]). A CONNECT that carries a username holds the connection's session until the password check
- * settles, so what arrives meanwhile has to wait for it, and takes effect only once the CONNECT is accepted.
- */
+/** harper#3033: packets a client sends behind a CONNECT with a password, before the password check settles. */
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -92,7 +88,6 @@ const publishPacket = (topic, value, messageId, retain = true) =>
 		retain,
 	});
 
-/** A table over a topic, so a publish is a record that a subscriber is sent. */
 function topicTable() {
 	const name = `PipelinedConnect${++sequence}`;
 	const T = table({
@@ -104,7 +99,6 @@ function topicTable() {
 	return { T, name };
 }
 
-/** The password check of each CONNECT is held until the test settles it. */
 function holdLogins() {
 	const attempts = [];
 	server.getUser = (username, password) =>
@@ -158,7 +152,7 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		assert.ok(!(await T.get('a')), 'a publish behind a refused or pending CONNECT took effect');
 
 		attempts[0].accept();
-		await waitFor(() => client.commands().includes('puback'));
+		await waitFor(() => ['puback', 'suback'].every((command) => client.commands().includes(command)));
 		const commands = client.commands();
 		assert.strictEqual(commands[0], 'connack');
 		assert.strictEqual(client.packets()[0].reasonCode, 0);
@@ -185,9 +179,8 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		await delay(20);
 		assert.ok(client.open(), 'the connection was closed while its password was being checked');
 		attempts[0].accept();
-		await waitFor(() => client.commands().includes('puback'));
+		await waitFor(() => ['puback', 'suback'].every((command) => client.commands().includes(command)));
 		assert.strictEqual(client.commands()[0], 'connack');
-		assert.ok(client.commands().includes('suback'));
 		client.socket.emit('close');
 	});
 
@@ -329,6 +322,47 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		}
 	});
 
+	it('sends no CONNACK to a connection that closed during its password check, when the check then fails', async () => {
+		const { name } = topicTable();
+		const attempts = holdLogins();
+		const client = open();
+		client.send(
+			connectPacket('pipelined-left-refused', { username: 'someone', password: Buffer.from('secret') }),
+			subscribePacket(`${name}/#`)
+		);
+		await waitFor(() => attempts.length === 1);
+		client.socket.emit('close');
+		attempts[0].reject(new ClientError('Invalid password', 401));
+		await delay(20);
+		assert.deepStrictEqual(client.commands(), []);
+	});
+
+	it('drops what waited when the CONNECT fails after its session was made', async () => {
+		const { T, name } = topicTable();
+		const attempts = holdLogins();
+		const client = open();
+		const sessions = client.sessions;
+		sessions.add = () => {
+			delete sessions.add;
+			throw new Error('the session could not be registered');
+		};
+		try {
+			client.send(
+				connectPacket('pipelined-register-fails', { username: 'someone', password: Buffer.from('secret') }),
+				publishPacket(`${name}/a`, 'never', 9)
+			);
+			await waitFor(() => attempts.length === 1);
+			attempts[0].accept();
+			await waitFor(() => !client.open());
+		} finally {
+			delete sessions.add;
+		}
+		await delay(20);
+		assert.deepStrictEqual(client.commands(), ['connack']);
+		assert.ok(client.packets()[0].reasonCode !== 0, 'the CONNECT was accepted');
+		assert.ok(!(await T.get('a')), 'a publish behind a CONNECT that failed took effect');
+	});
+
 	it('makes no session for a connection whose next read was malformed, even if the check returns before its close', async () => {
 		const { T, name } = topicTable();
 		const attempts = holdLogins();
@@ -386,12 +420,11 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		const attempts = holdLogins();
 		const client = open();
 		const large = Buffer.alloc(MAX_BYTES_BEFORE_CONNECT + 1024, 0x61);
-		client.send(
-			connectPacket('pipelined-large', { username: 'someone', password: Buffer.from('secret') }),
-			generate({ cmd: 'publish', topic: `${name}/a`, payload: large, qos: 0, retain: true }, 5)
-		);
+		client.send(connectPacket('pipelined-large', { username: 'someone', password: Buffer.from('secret') }));
+		await waitFor(() => attempts.length === 1);
+		client.send(generate({ cmd: 'publish', topic: `${name}/a`, payload: large, qos: 0, retain: true }, 5));
 		await waitFor(() => !client.open());
-		attempts[0]?.accept();
+		attempts[0].accept();
 		await delay(20);
 		assert.deepStrictEqual(client.commands(), []);
 		assert.ok(!(await T.get('a')), 'a publish over the byte limit took effect');
