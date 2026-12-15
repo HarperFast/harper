@@ -370,12 +370,14 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		};
 		client.send(
 			connectPacket('pipelined-connack-fails', { username: 'someone', password: Buffer.from('secret') }),
-			publishPacket(`${name}/a`, 'never', 11)
+			publishPacket(`${name}/a`, 'never', 11),
+			generate({ cmd: 'pingreq' })
 		);
 		await waitFor(() => attempts.length === 1);
 		attempts[0].accept();
 		await waitFor(() => client.commands().includes('disconnect'));
-		await delay(20);
+		await delay(0);
+		assert.ok(!client.commands().includes('pingresp'), 'a packet behind a CONNECT with no CONNACK was served');
 		assert.ok(!client.commands().includes('puback'), 'a publish behind a CONNECT with no CONNACK was acknowledged');
 		assert.ok(!(await T.get('a')), 'a publish behind a CONNECT with no CONNACK took effect');
 	});
@@ -384,20 +386,26 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		const { T, name } = topicTable();
 		const attempts = holdLogins();
 		const client = open();
-		const closeIt = () => client.socket.close();
+		let closed = false;
+		const closeIt = () => {
+			closed = true;
+			client.socket.close();
+		};
 		open.events.once('connected', closeIt);
 		try {
 			client.send(
 				connectPacket('pipelined-listener-closes', { username: 'someone', password: Buffer.from('secret') }),
-				publishPacket(`${name}/a`, 'never', 12)
+				publishPacket(`${name}/a`, 'never', 12),
+				generate({ cmd: 'pingreq' })
 			);
 			await waitFor(() => attempts.length === 1);
 			attempts[0].accept();
-			await waitFor(() => client.commands().includes('connack'));
-			await delay(20);
+			await waitFor(() => closed);
+			await delay(0);
 		} finally {
 			open.events.removeListener('connected', closeIt);
 		}
+		assert.ok(!client.commands().includes('pingresp'), 'a packet behind a closed connection was served');
 		assert.ok(!client.commands().includes('puback'), 'a publish behind a closed connection was acknowledged');
 		assert.ok(!(await T.get('a')), 'a publish behind a closed connection took effect');
 	});
@@ -412,7 +420,6 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		);
 		await waitFor(() => attempts.length === 1);
 		client.send(Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]));
-		// the socket's close event has not been delivered yet
 		attempts[0].accept();
 		await waitFor(() => !client.open());
 		await delay(20);
