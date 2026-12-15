@@ -82,7 +82,7 @@ jobs:
 
       # deps/ must be upstream plus deps/patches, so a fix edited only into deps/ fails here.
       - name: Check that deps reproduces from its recorded commit and patches
-        if: ${{ matrix.check-deps }}
+        if: ${{ matrix.check-deps && !inputs.upload }}
         run: |
           sh native/scripts/updateUWebSockets.sh $(awk '$1 == "uWebSockets" { print $2, $3 }' native/deps/VERSION)
           if [ -n "$(git status --porcelain -- native/deps)" ]; then

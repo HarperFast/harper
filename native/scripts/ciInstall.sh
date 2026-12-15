@@ -1,9 +1,8 @@
 #!/bin/sh
-# Installs a packed harper as a consumer does, beside this machine's platform package built from the checkout,
-# and checks that Harper serves HTTP through uWS from it; then installs harper without its platform package, as
-# on a platform the release has none for, and checks that it serves with Node's server and one warning. (It
-# cannot start with every optional dependency omitted: its storage engines' binaries are optional packages
-# too.) Run from the checkout root.
+# A packed harper installed beside this machine's platform package serves through uWS; without the package, as
+# on a platform the release has none for, it serves with Node's server and one warning. Only Harper's platform
+# package is removed: with every optional dependency omitted Harper cannot start, since its storage engines'
+# binaries are optional packages too.
 #
 #   sh native/scripts/ciInstall.sh harper.tgz
 set -eu

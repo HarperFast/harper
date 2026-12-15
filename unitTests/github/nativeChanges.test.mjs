@@ -101,6 +101,18 @@ describe('native-changes.sh', function () {
 		assert.strictEqual(result.build, 'true');
 	});
 
+	it("builds when package.json changes the addon's scripts, and not for another change to it", () => {
+		const manifest = (scripts) => JSON.stringify({ scripts: { 'build:native': 'node-gyp rebuild', ...scripts } });
+		pullRequest(
+			{ 'package.json': manifest({ 'build:native': 'node-gyp rebuild --directory native' }) },
+			{ base: { 'package.json': manifest() } }
+		);
+		assert.strictEqual(run('pull_request').build, 'true');
+		rmSync(repo(), { recursive: true, force: true });
+		pullRequest({ 'package.json': manifest({ lint: 'oxlint' }) }, { base: { 'package.json': manifest() } });
+		assert.strictEqual(run('pull_request').build, 'false');
+	});
+
 	it('builds on a schedule or dispatch whatever changed', () => {
 		pullRequest({ 'server/http.ts': 'changed\n' });
 		for (const event of ['schedule', 'workflow_dispatch']) {
