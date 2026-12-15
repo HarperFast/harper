@@ -1,14 +1,7 @@
 /**
- * harper-pro#1426 item 1: a message a node really lost is returned by every peer that holds it during own-origin
- * recovery (replication/DESIGN.md note 39). The node applies the first return under a fresh key, so the log tie at
- * the returned key cannot find it, and every later return must still be skipped.
- *
- * A publishes on one topic while B and C hold the messages. The power loss is forced as in
- * `powerLossOwnOriginRecovery.test.mjs`: A is killed with no flush since a snapshot of its own log (`local`), and the
- * snapshot is restored. The sync-failure marker makes the next start recover. Each node runs two workers, so A
- * usually receives B's and C's returns on different threads. A's own log is the oracle: every message must be logged
- * there once. Without the fix, a second return is tied only when its message is the topic's row at that moment, so
- * most of them are logged twice.
+ * harper#5089: a message lost from its origin's own log is returned by every peer that holds it, and must be applied
+ * once. The loss is forced as in `powerLossOwnOriginRecovery.test.mjs`. Two workers per node let B's and C's returns
+ * land on different threads.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
@@ -73,7 +66,6 @@ async function postToFixture(node, resource, body, signal) {
 	return response.json();
 }
 
-/** Versions of TOPIC's messages in `log` on `node`, with how many times each is logged there. */
 const loggedOn = (node, log, signal) => postToFixture(node, 'LoggedMessages', { peer: log, topic: TOPIC }, signal);
 
 async function fileSizes(directory) {
@@ -230,8 +222,6 @@ suite('a message lost from its origin is applied once however many peers return 
 	test("A's own log holds each lost message once after both peers returned it", async (t) => {
 		if (!A) return t.skip('RocksDB only');
 		assert.ok(lostVersions, 'runs only after the loss was simulated');
-		// a return skipped while another held the message's claim is asked again on the retry backoff
-		await delay(10_000);
 		const onA = await loggedOn(A, 'local');
 		t.diagnostic(`A's own log: ${JSON.stringify(onA)}`);
 		for (const peer of [B, C])

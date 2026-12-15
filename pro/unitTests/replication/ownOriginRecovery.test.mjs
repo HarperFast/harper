@@ -387,7 +387,6 @@ describe('a returned own message', () => {
 		});
 
 		it('stays applied after its views are collected', async () => {
-			// RocksDB frees a shared buffer once every view of it is collected
 			setFlagsFromString('--expose-gc');
 			const gc = runInNewContext('gc');
 			settleRecoveredOwnMessage(claim('collected', 10), true);

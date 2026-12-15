@@ -4123,11 +4123,14 @@ export function makeTable(options): TableResourceClass {
 									if (stream.held) {
 										// The source is replaying from before an earlier failure, which re-delivers this
 										// transaction too: commit it, but record nothing past the failure. onCommit and
-										// onFailure are not called; onHeldSettle reports only whether the writes landed.
+										// onFailure are not called; onHeldSettle reports only whether the writes landed,
+										// which an earlier segment of this frame failing (a later beginTxn closed it) rules out.
+										const segmentFailed = stream.failure !== undefined;
+										stream.failure = undefined;
 										let heldCommitted = false;
 										try {
 											if (committingTxn) await committingTxn.committed;
-											heldCommitted = true;
+											heldCommitted = !segmentFailed;
 										} finally {
 											txnInProgress = stream.txn = undefined;
 											event.onHeldSettle?.(heldCommitted);

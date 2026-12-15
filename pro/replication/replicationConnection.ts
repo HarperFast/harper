@@ -14042,8 +14042,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// request's report is not clean; the next request's pass re-sends it. Counted, not flagged: a frame can
 	// fail after a newer request is sent, and it counts against every request still settling.
 	let ownOriginFrameSkips = 0;
-	// Lost own messages claimed (`claimRecoveredOwnMessage`) by the frame being decoded. Once its end_txn is queued,
-	// only that frame's onCommit or onFailure settles them: a queued frame still commits after the socket closes.
+	// Lost own messages claimed by the frame being decoded. Once its end_txn is queued, only that frame's onCommit,
+	// onFailure or onHeldSettle settles them: a queued frame still commits after the socket closes.
 	let decodingOwnMessageClaims: Int32Array[] | undefined;
 	function settleOwnMessageClaims(claims: Int32Array[], applied: boolean) {
 		for (const claim of claims) settleRecoveredOwnMessage(claim, applied);
