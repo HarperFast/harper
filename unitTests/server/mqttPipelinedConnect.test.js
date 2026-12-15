@@ -20,6 +20,7 @@ let sequence = 0;
 
 function mqttListener() {
 	let listener;
+	const sockets = [];
 	const mqtt = { sessions: new Set(), events: new EventEmitter() };
 	mqtt.events.on('error', () => {});
 	handleApplication({
@@ -53,6 +54,7 @@ function mqttListener() {
 			Promise.resolve({ status: 200 }),
 			() => {}
 		);
+		sockets.push(socket);
 		const client = {
 			socket,
 			sessions: mqtt.sessions,
@@ -70,6 +72,9 @@ function mqttListener() {
 		return client;
 	};
 	open.events = mqtt.events;
+	open.closeAll = () => {
+		for (const socket of sockets.splice(0)) if (socket.readyState !== 3) socket.emit('close');
+	};
 	return open;
 }
 
@@ -119,6 +124,7 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 	});
 	afterEach(() => {
 		server.getUser = getUser;
+		open.closeAll();
 	});
 
 	async function subscribedClient(name) {
