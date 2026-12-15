@@ -680,6 +680,29 @@ describeUnlessLmdb('restore publication', function () {
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
 		});
 
+		it("releases a failed claim's minted and inherited pins before its record, so a death between them strands none", async function () {
+			const fixture = await seededDatabase();
+			const second = (await createBackup({ database: fixture.name })).backup_id;
+			await abandonClaim(fixture, 'offline');
+
+			const repair = breakBackup(fixture, second);
+			const dies = replaceExport(restoreReceiptModule, 'removeRestoreReceipt', () => {
+				throw new Error('the process died before removing the record');
+			});
+			try {
+				await assert.rejects(restoreBackupOffline(fixture.name, second), /failed verification/);
+			} finally {
+				dies();
+				repair();
+			}
+			assert.deepStrictEqual(pinsOf(fixture), [], 'only the record named these pins, so they go first');
+			assert.strictEqual(receiptOf(fixture.dir).state, 'applying');
+
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent', 'startup drops the record left behind');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+		});
+
 		it('retires every other pin when one of them cannot be released', async function () {
 			const fixture = await seededDatabase();
 			const pinFile = (pinId) => join(backupPinsDir(fixture.backupDir), `${pinId}.json`);
@@ -778,6 +801,26 @@ describeUnlessLmdb('restore publication', function () {
 	});
 
 	describe('startup discovery', function () {
+		it("releases an abandoned claim's pins before dropping its record, so a death between them strands none", async function () {
+			const fixture = await seededDatabase();
+			await abandonClaim(fixture, 'offline');
+
+			const dies = replaceExport(restoreReceiptModule, 'removeRestoreReceipt', () => {
+				throw new Error('the process died before removing the record');
+			});
+			try {
+				await boot(fixture.name);
+			} finally {
+				dies();
+			}
+			assert.deepStrictEqual(pinsOf(fixture), []);
+			assert.strictEqual(receiptOf(fixture.dir).state, 'applying');
+
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live);
+		});
+
 		// SCHEMAS_DATA_PATH places the data database where getDatabases looks for it; recovery must look there too
 		it('scans SCHEMAS_DATA_PATH for receipts, so an unfinished restore of data there is found', function () {
 			const dataRoot = mkdtempSync(join(tmpdir(), 'harper.unit-test.schemas-data-path-'));

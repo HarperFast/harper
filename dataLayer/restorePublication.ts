@@ -715,10 +715,11 @@ async function abandonOrRelease(
 	}
 	try {
 		clearRestoringMarker(lock);
-		// the receipt first: a pin left behind lapses on its own, an applying receipt reserves the database
-		removeRestoreReceipt(lock, receipt.operation_id);
-		// nothing marked or replaced the target, so neither this claim's pin nor those it took over protect anything
+		// nothing marked or replaced the target, so neither this claim's pin nor those it took over protect
+		// anything. Pins before the receipt: only the receipt names the minted and inherited ids, and an
+		// applying, marker-less receipt left behind is dropped at startup (`dropAbandonedClaim`).
 		releaseReceiptPins(receipt);
+		removeRestoreReceipt(lock, receipt.operation_id);
 	} catch (cleanupError) {
 		logger.error(`Could not release the claim of the failed restore of '${request.targetDatabase}'`, cleanupError);
 	} finally {
@@ -837,8 +838,8 @@ function dropAbandonedClaim(receipt: RestoreReceipt): boolean {
 			!claimAbandonedBeforeDestruction(again.receipt)
 		)
 			return false;
-		removeRestoreReceipt(lock, receipt.operation_id);
 		releaseReceiptPins(receipt);
+		removeRestoreReceipt(lock, receipt.operation_id);
 		logger.warn(
 			`Dropped the claim of a restore of '${receipt.database}' that stopped before replacing anything; the database loads as it was`
 		);
