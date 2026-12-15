@@ -83,9 +83,8 @@ Which server answers on the Unix domain socket that [`tls.unixDomainSockets`](..
 
 uWebSockets accepts at most 98 header fields in a request, counting `Host`, and answers `400` to one with more, where the Node.js HTTP server accepts up to 2000.
 
-The Node.js HTTP server serves a socket whatever this is set to when:
+Windows and Bun keep their own mirrors whatever this is set to. The Node.js HTTP server serves a socket whatever this is set to when:
 
-- the platform is Windows, or the runtime is Bun, which keep their own mirrors;
 - the socket belongs to the operations API;
 - it is the HTTP/2 socket;
 - its port verifies client certificates ([`http.mtls`](#httpmtls)), so the certificate the proxy forwards is checked;
