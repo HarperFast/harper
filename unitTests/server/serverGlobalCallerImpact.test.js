@@ -4,7 +4,8 @@
 //  - v5.1.26 (#2019, backport of #2015): a secure port's per-worker Node UDS mirror gets the port's 'upgrade'
 //    dispatch, and the port's server carries `udsMirror`. v5.1.x has no uWS backend.
 //  - v5.2.0 (#1841, #1858, #2010): TLS listeners carry `appliedCiphers`, `verifiesClientCerts`, `mtlsRequired`.
-//    v5.2.0 also first ships the opt-in uWS mirror (HARPER_UWS_UDS, `udsMirrorUwsConfig`).
+//    v5.2.0 also first ships the opt-in uWS mirror (`udsMirrorUwsConfig`), the default from v5.5.0
+//    (`http.domainSocketServer`).
 
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
@@ -31,13 +32,16 @@ const UPGRADE_REQUEST =
 	'GET /impact HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
 	'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n';
 
-function withUnixDomainSockets(enabled, register) {
+function withUnixDomainSockets(enabled, register, domainSocketServer = 'node') {
 	const before = env.get(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS);
+	const serverBefore = env.get(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER);
 	env.setProperty(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS, enabled);
+	env.setProperty(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER, domainSocketServer);
 	try {
 		return register();
 	} finally {
 		env.setProperty(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS, before);
+		env.setProperty(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER, serverBefore);
 	}
 }
 
@@ -68,14 +72,7 @@ function withDeadline(promise, what, ms = 5000) {
 }
 
 function withUwsUnixDomainSockets(register) {
-	const before = process.env.HARPER_UWS_UDS;
-	process.env.HARPER_UWS_UDS = '1';
-	try {
-		return withUnixDomainSockets(true, register);
-	} finally {
-		if (before === undefined) delete process.env.HARPER_UWS_UDS;
-		else process.env.HARPER_UWS_UDS = before;
-	}
+	return withUnixDomainSockets(true, register, 'uws');
 }
 
 // Raw socket: reports the bytes the server sent before it closed, sent a complete response head, or `ms` elapsed.
@@ -230,40 +227,54 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(httpServer.listenerCount('upgrade'), 1);
 		});
 
-		it('server.ws(listener, { securePort }) under HARPER_UWS_UDS: the uWS mirror config gets the WebSocket handler', () => {
-			// New with v5.2.0's opt-in uWS backend.
+		it('server.ws(listener, { securePort }) by default: the uWS mirror config gets the WebSocket handler', () => {
+			// New with v5.2.0's opt-in uWS backend, the default from v5.5.0. The Node mirror is still built, as its fallback.
 			const securePort = nextPort++;
 			const [httpServer] = withUwsUnixDomainSockets(() => server.ws(() => {}, { securePort }));
-			assert.strictEqual(httpServer.udsMirror, undefined);
 			assert.strictEqual(typeof httpServer.udsMirrorUwsConfig?.wsHandler, 'function');
+			assert.strictEqual(httpServer.udsMirror, httpServer.udsMirrorUwsConfig.fallbackServer);
+			assert.strictEqual(mirrorKeyOf(securePort), undefined);
 		});
 
-		it('server.upgrade(middleware) under HARPER_UWS_UDS: the uWS mirror runs server.ws listeners but not upgrade middleware', async () => {
-			// New with v5.2.0's opt-in uWS backend: uWS accepts the handshake natively, so the upgrade chain is never
-			// consulted (warnIfUpgradeMiddlewareUnreachable only logs).
+		it('server.upgrade(middleware) on the uWS mirror: the middleware decides the handshake before the server.ws listener runs', async () => {
+			// Before v5.5.0 uWS accepted the handshake natively and the upgrade chain was never consulted.
 			const securePort = nextPort++;
-			let middlewareCalls = 0;
+			const middlewareSaw = [];
 			let reached;
 			const listenerReached = new Promise((resolve) => (reached = resolve));
 			const [httpServer] = withUwsUnixDomainSockets(() => {
 				server.upgrade(
 					(request, socket, head, next) => {
-						middlewareCalls++;
+						middlewareSaw.push(request.url);
+						request.annotation = 'from-middleware';
 						return next(request, socket, head);
 					},
 					{ securePort, name: 'callerImpactUwsUpgradeMiddleware' }
 				);
-				return server.ws((ws, request) => reached(request.url), { securePort });
+				return server.ws((ws, request) => reached(request.nodeRequest?.annotation), { securePort });
 			});
+			const config = httpServer.udsMirrorUwsConfig;
+			const upgrade = { url: '/impact-uws', headers: { host: 'localhost' }, ip: '127.0.0.1' };
+			let accepted = 0;
+			config.wsUpgradeHandler(upgrade, {
+				settled: false,
+				accept() {
+					accepted++;
+					this.settled = true;
+				},
+				reject() {
+					throw new Error('the handshake was refused');
+				},
+				close() {
+					throw new Error('the handshake was dropped');
+				},
+			});
+			assert.deepStrictEqual(middlewareSaw, ['/impact-uws']);
+			assert.strictEqual(accepted, 1);
 			const ws = new EventEmitter();
 			ws.close = () => {};
-			httpServer.udsMirrorUwsConfig.wsHandler(ws, {
-				url: '/impact-uws',
-				headers: { host: 'localhost' },
-				ip: '127.0.0.1',
-			});
-			assert.strictEqual(await withDeadline(listenerReached, 'the server.ws listener'), '/impact-uws');
-			assert.strictEqual(middlewareCalls, 0);
+			config.wsHandler(ws, upgrade);
+			assert.strictEqual(await withDeadline(listenerReached, 'the server.ws listener'), 'from-middleware');
 		});
 	});
 

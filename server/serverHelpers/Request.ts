@@ -405,6 +405,7 @@ export class UwsRequest {
 	#signal: AbortSignal | undefined;
 	#abortController: AbortController | undefined;
 	#transportAborted = false;
+	#nodeRequest: object | undefined;
 	public _nodeRequest: any = null;
 	public _nodeResponse: any = null;
 	public method: string;
@@ -426,8 +427,11 @@ export class UwsRequest {
 		secure?: boolean;
 		body?: UwsRequestBody;
 		signal?: AbortSignal;
+		/** The IncomingMessage-shaped request a WebSocket handshake's upgrade middleware saw. */
+		nodeRequest?: object;
 	}) {
 		this.method = source.method;
+		this.#nodeRequest = source.nodeRequest;
 		this.url = source.url;
 		this.headers = new RequestHeaders(source.headers);
 		this.#isSecure = !!source.secure;
@@ -520,7 +524,7 @@ export class UwsRequest {
 		this.#abortController?.abort();
 	}
 	get nodeRequest() {
-		return null;
+		return this.#nodeRequest ?? null;
 	}
 	sendEarlyHints(_link: string, _headers: Record<string, any> = {}) {
 		// Early hints not wired for the uWS path
