@@ -141,3 +141,15 @@ it under open sessions.
 `integrationTests/cloneNode/cloneSnapshot.test.mjs`; core
 `unitTests/resources/snapshotJoin.test.js`, `unitTests/dataLayer/restoreJoinSnapshot.test.js`;
 `unitTests/replication/logAnswer.test.mjs`.
+
+## The clone status record is a report, never an input
+
+`cloneStatus.ts` publishes the `clone` record in `system.hdb_status` for `get_status`. Nothing in the
+clone, replication or readiness reads it back to decide anything: resume and recovery come from the
+sync marker, the attempt marker and the snapshot-join stamp. So a write that fails, stalls or is lost in
+a crash costs only the report. `createCloneStatus` keeps one write in flight and coalesces the rest, so a
+slow store cannot queue work or let an older state land after a newer one, and every URL in a reason or
+message passes `safeStatusText`, because `stopUnfinishedClone`'s reasons interpolate the leader URL, which
+can carry credentials. A resumed attempt reuses the per-database entries of a `Cloning` record for the
+same leader; `settleFinishedCloneStatus` closes one left `Cloning` by a stop after the node was marked
+cloned. Tests: `unitTests/cloneNode/cloneStatus.test.mjs`.

@@ -1,5 +1,5 @@
 import { suite, test, before, after } from 'node:test';
-import { deepEqual, equal } from 'node:assert';
+import { deepEqual, equal, ok } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -17,6 +17,7 @@ import {
 	remove,
 	startClone,
 	waitForAvailable,
+	waitForCloneStatus,
 	waitForSameRows,
 } from './snapshotShared.mjs';
 
@@ -100,6 +101,18 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 		ctx.member = await startClone(ctx, ctx.leader);
 		await waitForAvailable(ctx.member);
 		await assertRestoredFromSnapshot(ctx.member);
+		const status = await waitForCloneStatus(ctx.member, (found) => found.status === 'Complete', 'report Complete');
+		equal(status.step, 'complete');
+		equal(status.syncVerified, true);
+		equal(status.leader, `http://${ctx.leader.hostname}:9925`);
+		const restored = status.databases[DATABASE];
+		deepEqual([restored.method, restored.state], ['snapshot', 'restored']);
+		ok(restored.bytesReceived > 0 && restored.finishedAt >= restored.startedAt, JSON.stringify(restored));
+		const summary = await sendOperation(ctx.member, { operation: 'get_status' });
+		ok(
+			summary.systemStatus.some((entry) => entry.id === 'clone' && entry.status === 'Complete'),
+			JSON.stringify(summary.systemStatus)
+		);
 		await put(ctx.member, [record('from-member', 'member'), record('seed-1', 'member-overwrote')]);
 		await put(ctx.leader, [record('after-member', 'leader')]);
 		await remove(ctx.leader, ['seed-2']);

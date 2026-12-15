@@ -1,0 +1,130 @@
+import assert from 'node:assert';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { createCloneStatus, leaderOrigin, safeStatusText } from '#src/pro/cloneNode/cloneStatus';
+
+const settle = () => sleep(5);
+
+describe('cloneStatus', () => {
+	it('keeps only the origin of the leader URL', () => {
+		assert.equal(
+			leaderOrigin('https://admin:secret@leader.example:9925/path?token=abc'),
+			'https://leader.example:9925'
+		);
+		assert.equal(leaderOrigin('not a url'), undefined);
+		assert.equal(leaderOrigin(undefined), undefined);
+	});
+
+	it('strips credentials and queries from URLs in text, and bounds it to one line', () => {
+		assert.equal(
+			safeStatusText('Clone from https://admin:secret@leader:9925/x?token=abc failed\n  (reset)'),
+			'Clone from https://leader:9925/x failed (reset)'
+		);
+		assert.equal(safeStatusText('a'.repeat(2000)).length, 512);
+		assert.equal(safeStatusText(undefined), undefined);
+	});
+
+	it('writes each transition, in order, with a snapshot the clone cannot later change', async () => {
+		const written = [];
+		const status = createCloneStatus({
+			write: (record) => written.push(record),
+			leader: 'http://l:9925',
+			startedAt: 1,
+		});
+		status.update({ step: 'snapshots' });
+		await settle();
+		status.database('data', { method: 'snapshot', state: 'downloading' });
+		await settle();
+		status.database('data', { state: 'restored' });
+		await status.flush();
+		assert.deepEqual(
+			written.map((record) => [record.step, record.databases.data?.state]),
+			[
+				['snapshots', undefined],
+				['snapshots', 'downloading'],
+				['snapshots', 'restored'],
+			]
+		);
+		assert.equal(written[0].leader, 'http://l:9925');
+		assert.equal(written[0].startedAt, 1);
+	});
+
+	it('coalesces updates made while a write is in flight, and the last state is the last write', async () => {
+		const written = [];
+		let release;
+		const status = createCloneStatus({
+			write: (record) => {
+				written.push(record);
+				if (written.length === 1) return new Promise((resolve) => (release = resolve));
+			},
+			startedAt: 1,
+		});
+		status.update({ step: 'snapshots' });
+		await settle();
+		status.update({ step: 'applications' });
+		status.update({ step: 'joining' });
+		status.update({ status: 'Failed', message: 'x' });
+		assert.equal(written.length, 1);
+		release();
+		await status.flush();
+		assert.deepEqual(
+			written.map((record) => record.status),
+			['Cloning', 'Failed']
+		);
+	});
+
+	it('does not write byte progress at once, and a transition carries it', async () => {
+		const written = [];
+		const status = createCloneStatus({ write: (record) => written.push(record), startedAt: 1 });
+		status.database('data', { method: 'snapshot', state: 'downloading' });
+		await settle();
+		status.progress('data', 100);
+		status.progress('data', 200);
+		await settle();
+		assert.equal(written.length, 1);
+		status.database('data', { state: 'restored' });
+		await status.flush();
+		assert.equal(written.at(-1).databases.data.bytesReceived, 200);
+	});
+
+	it('survives a writer that throws, rejects or never settles', async () => {
+		const warnings = [];
+		for (const write of [
+			() => {
+				throw new Error('sync');
+			},
+			() => Promise.reject(new Error('async')),
+			() => new Promise(() => {}),
+		]) {
+			const status = createCloneStatus({ write, startedAt: 1, warn: (message) => warnings.push(message) });
+			status.update({ step: 'snapshots' });
+			status.update({ status: 'Failed' });
+			await status.flush(20);
+		}
+		assert.equal(warnings.length, 2);
+	});
+
+	it('a resumed attempt keeps its databases only from a Cloning record for the same leader', () => {
+		const prior = {
+			status: 'Cloning',
+			leader: 'http://l:9925',
+			databases: { data: { method: 'snapshot', state: 'restored' } },
+		};
+		const resume = (overrides, leader = 'http://l:9925') =>
+			createCloneStatus({ write() {}, leader, startedAt: 1, prior: { ...prior, ...overrides } }).record.databases;
+		assert.deepEqual(resume({}), prior.databases);
+		assert.deepEqual(resume({ status: 'Failed' }), {});
+		assert.deepEqual(resume({}, 'http://other:9925'), {});
+	});
+
+	it('scrubs reasons and messages, and caps the databases it lists', async () => {
+		const status = createCloneStatus({ write() {}, startedAt: 1 });
+		status.update({ status: 'Failed', message: 'from http://u:p@l:9925 failed' });
+		assert.equal(status.record.message, 'from http://l:9925 failed');
+		status.database('data', { reason: 'refused by http://u:p@l:9925/?k=v' });
+		assert.equal(status.record.databases.data.reason, 'refused by http://l:9925/');
+		for (let index = 0; index < 250; index++) status.database(`db${index}`, { state: 'copying' });
+		assert.equal(Object.keys(status.record.databases).length, 200);
+		assert.equal(status.record.databasesOmitted, 51);
+		await status.flush();
+	});
+});

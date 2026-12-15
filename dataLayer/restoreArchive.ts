@@ -145,6 +145,7 @@ export async function stageArchive(
 		restoredFrom: string;
 		contentLength?: number;
 		removeInBackground?: boolean;
+		progress?: { archiveBytes: number };
 	}
 ): Promise<StagedArchive> {
 	const plan = planStaging(target.databaseDir, target.blobRoots, mintStagingId());
@@ -178,6 +179,7 @@ export async function stageArchive(
 				router,
 				budgets: budgets.remaining,
 				allowMissingManifest: target.acceptIncompatible,
+				progress: target.progress,
 			});
 			if (target.sha256 && extracted.sha256 !== target.sha256) {
 				throw new ClientError(
@@ -445,7 +447,8 @@ function restoreReserves(databaseDir: string): boolean {
 export async function restoreJoinSnapshot(
 	databaseName: string,
 	archive: () => Readable | Promise<Readable>,
-	identity: SnapshotJoinIdentity
+	identity: SnapshotJoinIdentity,
+	progress?: { archiveBytes: number }
 ): Promise<{ adopted: boolean; restart?: () => void }> {
 	const { databaseDir, blobRoots } = archiveTarget(databaseName);
 	const { restoreStagedOnline } = await import('./rocksdbBackup.ts');
@@ -505,6 +508,7 @@ export async function restoreJoinSnapshot(
 			blobRoots,
 			acceptIncompatible: false,
 			restoredFrom: joinArchiveLabel(identity),
+			progress,
 		});
 		const restart = await restoreStagedArchive(
 			{ databaseName, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false, join: identity },

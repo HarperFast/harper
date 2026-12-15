@@ -262,6 +262,27 @@ export async function waitForLogLine(node, text, description, timeoutMs = 120_00
 	});
 }
 
+/** The node's clone status record, once `isReady` accepts it. */
+export async function waitForCloneStatus(node, isReady, description, timeoutMs = 120_000) {
+	let last;
+	try {
+		return await waitForCondition(
+			async (signal) => {
+				last = await sendOperation(node, { operation: 'get_status', id: 'clone' }, { signal });
+				return last && isReady(last) ? last : undefined;
+			},
+			{ timeoutMs }
+		);
+	} catch (error) {
+		throw new Error(
+			`Timed out waiting for the clone status of ${node.hostname} to ${description}: ${JSON.stringify(last)}`,
+			{
+				cause: error,
+			}
+		);
+	}
+}
+
 // The marker cloneNode moves through intent -> replication established -> setup complete.
 export async function waitForCloneMarker(dataRootDir, isReady, description, timeoutMs = 120_000) {
 	const markerPath = join(dataRootDir, 'tmp', 'clone-sync-started.json');

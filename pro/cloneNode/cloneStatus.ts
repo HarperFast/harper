@@ -1,0 +1,160 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+
+export const CLONE_STATUS_ID = 'clone';
+const PROGRESS_WRITE_INTERVAL_MS = 5000;
+const WRITE_WARNING_INTERVAL_MS = 60_000;
+const MAX_TEXT_LENGTH = 512;
+const MAX_DATABASES = 200;
+
+export type CloneStep = 'config' | 'snapshots' | 'applications' | 'joining' | 'keys' | 'syncing' | 'complete';
+
+export interface CloneDatabaseStatus {
+	method: 'snapshot' | 'copy';
+	state: 'waiting' | 'downloading' | 'restored' | 'copying' | 'copied';
+	/** Why this database is copied, or what a snapshot is waiting on. */
+	reason?: string;
+	/** Compressed archive bytes read so far in the current download. */
+	bytesReceived?: number;
+	startedAt?: number;
+	finishedAt?: number;
+}
+
+export interface CloneStatusRecord {
+	status: 'Cloning' | 'Complete' | 'Failed';
+	step: CloneStep;
+	leader?: string;
+	startedAt: number;
+	updatedAt: number;
+	completedAt?: number;
+	/** False when the clone finished without confirming it had caught up with the leader. */
+	syncVerified?: boolean;
+	message?: string;
+	/** Why no database was offered a snapshot. */
+	snapshotsSkipped?: string;
+	databases: Record<string, CloneDatabaseStatus>;
+	/** Databases past the cap, which the log still reports. */
+	databasesOmitted?: number;
+}
+
+/** A URL's origin, so no credentials, path or query of the leader's reach a status record. */
+export function leaderOrigin(url: string | undefined): string | undefined {
+	try {
+		const origin = url ? new URL(url).origin : undefined;
+		return origin && origin !== 'null' ? origin : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** One bounded line with the credentials and query of any URL in it removed. */
+export function safeStatusText(text: unknown): string | undefined {
+	if (text === undefined || text === null) return undefined;
+	const line = String(text)
+		.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1')
+		.replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#]\S*/gi, '$1')
+		.replace(/\s+/g, ' ')
+		.trim();
+	return line.length > MAX_TEXT_LENGTH ? `${line.slice(0, MAX_TEXT_LENGTH - 1)}…` : line;
+}
+
+export interface CloneStatus {
+	readonly record: CloneStatusRecord;
+	update(fields: Partial<Omit<CloneStatusRecord, 'databases'>>): void;
+	database(name: string, fields: Partial<CloneDatabaseStatus>): void;
+	/** Byte progress: written at most every few seconds, never on its own schedule ahead of a transition. */
+	progress(name: string, bytesReceived: number): void;
+	/** Waits, up to `timeoutMs`, for the latest record to be written: before a restart or a terminal state. */
+	flush(timeoutMs?: number): Promise<void>;
+}
+
+/**
+ * Publishes what a clone is doing. Advisory only: one write is in flight at a time, later updates coalesce
+ * into the next, and a write that fails or never settles costs the clone nothing but its status.
+ */
+export function createCloneStatus(options: {
+	write: (record: CloneStatusRecord) => unknown;
+	leader?: string;
+	startedAt: number;
+	/** The record a resumed attempt left, whose per-database entries it keeps. */
+	prior?: Partial<CloneStatusRecord> | null;
+	warn?: (message: string) => void;
+	now?: () => number;
+}): CloneStatus {
+	const now = options.now ?? Date.now;
+	const leader = leaderOrigin(options.leader);
+	const prior = options.prior;
+	const resumed = prior?.status === 'Cloning' && prior.leader === leader && prior.databases;
+	const record: CloneStatusRecord = {
+		status: 'Cloning',
+		step: 'config',
+		leader,
+		startedAt: options.startedAt,
+		updatedAt: now(),
+		databases: resumed ? structuredClone(prior.databases!) : {},
+	};
+	let dirty = false;
+	let writing: Promise<void> | undefined;
+	let timer: NodeJS.Timeout | undefined;
+	let lastWarning = 0;
+
+	const pump = (): Promise<void> => {
+		if (timer) clearTimeout(timer);
+		timer = undefined;
+		writing ??= (async () => {
+			while (dirty) {
+				dirty = false;
+				try {
+					await options.write(structuredClone(record));
+				} catch (error) {
+					if (now() - lastWarning >= WRITE_WARNING_INTERVAL_MS) {
+						lastWarning = now();
+						options.warn?.(`Could not record the clone's status: ${error}`);
+					}
+				}
+			}
+			writing = undefined;
+		})();
+		return writing;
+	};
+	const changed = (soon: boolean) => {
+		record.updatedAt = now();
+		dirty = true;
+		if (soon) void pump();
+		else timer ??= setTimeout(pump, PROGRESS_WRITE_INTERVAL_MS).unref();
+	};
+
+	return {
+		record,
+		update(fields) {
+			Object.assign(record, fields);
+			if ('message' in fields) record.message = safeStatusText(fields.message);
+			if ('snapshotsSkipped' in fields) record.snapshotsSkipped = safeStatusText(fields.snapshotsSkipped);
+			changed(true);
+		},
+		database(name, fields) {
+			let entry = record.databases[name];
+			if (!entry) {
+				if (Object.keys(record.databases).length >= MAX_DATABASES) {
+					record.databasesOmitted = (record.databasesOmitted ?? 0) + 1;
+					return changed(true);
+				}
+				entry = record.databases[name] = { method: 'copy', state: 'copying' };
+			}
+			Object.assign(entry, fields);
+			if ('reason' in fields) entry.reason = safeStatusText(fields.reason);
+			changed(true);
+		},
+		progress(name, bytesReceived) {
+			const entry = record.databases[name];
+			if (!entry || entry.bytesReceived === bytesReceived) return;
+			entry.bytesReceived = bytesReceived;
+			changed(false);
+		},
+		async flush(timeoutMs = 5000) {
+			if (!dirty && !writing) return;
+			const abort = new AbortController();
+			await Promise.race([pump(), sleep(timeoutMs, undefined, { signal: abort.signal, ref: false }).catch(() => {})]);
+			abort.abort();
+		},
+	};
+}

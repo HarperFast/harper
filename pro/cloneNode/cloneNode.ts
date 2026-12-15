@@ -52,6 +52,7 @@ import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader }
 import { assertResumedShard, chooseCloneShard, CloneShardRefusedError, requireLeaderMaps } from './cloneShard.ts';
 import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
 import { monitorSyncLoop } from './syncMonitor.ts';
+import { CLONE_STATUS_ID, createCloneStatus, type CloneStatus } from './cloneStatus.ts';
 import {
 	CLONE_COPY_FAILURE_MESSAGE,
 	CLONE_PROOF_PENDING_ENV,
@@ -135,6 +136,8 @@ const VERSION_PROBE_MAX_DELAY_MS = 4000;
 // Under Central Manager's 30-minute stall rule: a clone waiting on a busy source does not grow on disk.
 const SNAPSHOT_WAIT_LIMIT_MS = 20 * 60 * 1000;
 const SNAPSHOT_RETRY_MIN_DELAY_MS = 1000;
+const SNAPSHOT_PROGRESS_SAMPLE_MS = 2000;
+const SNAPSHOT_PROGRESS_LOG_INTERVAL_MS = 30_000;
 const SNAPSHOT_RETRY_MAX_DELAY_MS = 30 * 1000;
 // Floor for the size-derived sync-wait ceiling, which guarantees the wait terminates even when data
 // keeps arriving without ever converging (arrivals slide the stall deadline).
@@ -221,6 +224,7 @@ let hdbConfig: Record<string, any> = {};
 let localConfig: Record<string, any> = {};
 let freshClone: boolean = false;
 let shardRecord: Pick<SyncStartedMarker, 'shardAware' | 'shard' | 'shardedDatabases'> = {};
+let cloneStatus: CloneStatus | undefined;
 const copyFailures = new Map<string, { count: number; message: string }>();
 
 export async function cloneNode(): Promise<void> {
@@ -274,7 +278,9 @@ export async function cloneNode(): Promise<void> {
 		log(`Skipping clone, instance already marked as cloned. Starting ${PRODUCT_NAME}.`);
 		envMgr.initSync();
 		const { main } = await import('../../bin/run.js');
-		return main();
+		await main();
+		await settleFinishedCloneStatus();
+		return;
 	}
 	startCloneAttempt();
 
@@ -352,6 +358,7 @@ export async function cloneNode(): Promise<void> {
 	if (resumeMarker?.targetTimestamps && !resumeMarker.targetsExcludeLocalTables)
 		log('Re-deriving clone sync targets: the resumed marker predates excluding non-replicating tables');
 	let totalBytes: number = resumeMarker?.totalBytes ?? 0;
+	cloneStatus = await openCloneStatus(syncStartedAt, Boolean(resumeMarker));
 
 	try {
 		// A marker that is not shard-aware was written by a binary that copied the leader's shard and pre-created
@@ -386,6 +393,7 @@ export async function cloneNode(): Promise<void> {
 		}
 
 		if (!resumeMarker?.setupComplete) {
+			cloneStatus.update({ step: 'keys' });
 			if (!(await finishCloneSetup())) return;
 			writeSyncStartedMarker({
 				startedAt: syncStartedAt,
@@ -412,6 +420,7 @@ export async function cloneNode(): Promise<void> {
 	// Monitor synchronization after cloning. Only finalize the clone (mark it cloned, log complete)
 	// once sync is confirmed and availability has been published as Available — a timeout or failure
 	// must not be treated as success.
+	cloneStatus.update({ step: 'syncing' });
 	const syncOutcome = await monitorSync(syncStartedAt, targetTimestamps, totalBytes);
 	if (syncOutcome === 'failed') {
 		// Return (don't throw) so Harper stays running and queryable. Clearing `cloned` matters: a forced
@@ -467,7 +476,53 @@ export async function cloneNode(): Promise<void> {
 	if (completedAttemptId) setTimeout(() => clearCloneAttempt(completedAttemptId), CLONE_COMPLETION_GRACE_MS).unref();
 	else clearCloneAttempt();
 
+	const copied = syncOutcome === 'synced';
+	if (copied)
+		for (const [name, entry] of Object.entries(cloneStatus.record.databases))
+			if (entry.state === 'copying') cloneStatus.database(name, { state: 'copied', finishedAt: completedAt });
+	cloneStatus.update({ status: 'Complete', step: 'complete', completedAt, syncVerified: copied });
+	await cloneStatus.flush();
 	log(`Clone from leader node ${leaderURL} complete`);
+}
+
+/** The status record for this attempt; a resumed one keeps what it had recorded for each database. */
+async function openCloneStatus(startedAt: number, resumed: boolean): Promise<CloneStatus> {
+	const statusTable: any = await import('../../server/status/index.js');
+	let prior: any;
+	if (resumed) {
+		try {
+			// a stored record does not spread or clone as a plain object
+			prior = JSON.parse(JSON.stringify((await statusTable.get({ id: CLONE_STATUS_ID })) ?? null));
+		} catch {}
+	}
+	const status = createCloneStatus({
+		write: (record) => statusTable.setRecord(CLONE_STATUS_ID, record),
+		leader: leaderURL,
+		startedAt,
+		prior,
+		warn: (message) => harperLogger?.warn?.(message),
+	});
+	status.update({});
+	return status;
+}
+
+/** A clone that stopped between marking itself cloned and recording it would report Cloning for good. */
+async function settleFinishedCloneStatus(): Promise<void> {
+	try {
+		const statusTable: any = await import('../../server/status/index.js');
+		const record = JSON.parse(JSON.stringify((await statusTable.get({ id: CLONE_STATUS_ID })) ?? null));
+		if (record?.status !== 'Cloning') return;
+		const { id: _id, ...fields } = record;
+		await statusTable.setRecord(CLONE_STATUS_ID, {
+			...fields,
+			status: 'Complete',
+			step: 'complete',
+			completedAt: Date.now(),
+			updatedAt: Date.now(),
+		});
+	} catch (error) {
+		log(`Could not settle the clone's status record: ${error}`, 'debug');
+	}
 }
 
 /**
@@ -546,6 +601,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 			await leaderNodeRows(),
 			Array.from(getHDBNodeTable().search([])),
 		].some(routesRestrictReplication);
+	cloneStatus?.update({ step: 'snapshots' });
 	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases, restrictedRoutes);
 	// Test hook: holds the window between the snapshots and accepting this node onto the leader
 	const snapshotDelayMs = parseInt(process.env.CLONE_SIMULATE_AFTER_SNAPSHOT_DELAY_MS, 10);
@@ -553,6 +609,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 
 	// After the snapshots: an application's schema would create its database first, and a retried attempt
 	// would then find it existing and copy it.
+	cloneStatus?.update({ step: 'applications' });
 	await cloneApplications();
 	if (!usingCertAuth) await cloneSchemas(shardedDatabases);
 
@@ -599,6 +656,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 
 	// Restarting workers to ensure new configuration it loaded.
 	log('Restarting workers to apply new configuration');
+	cloneStatus?.update({ step: 'joining' });
 	// Not before: a worker started while setup can still fail would create the databases the next start's
 	// snapshot needs absent.
 	delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
@@ -674,6 +732,8 @@ async function stopUnfinishedClone(reason: string, { keepAttempt = false } = {})
 	// that copy because it had lost them. Retiring the attempt costs a retry a fresh base copy, which is
 	// why a stop a restart can resume from keeps it.
 	if (!keepAttempt) clearCloneAttempt();
+	cloneStatus?.update({ status: 'Failed', message: reason });
+	await cloneStatus?.flush();
 	log(`${reason}; node is running but Unavailable${unmarked ? ' and not marked as cloned' : ''}`, 'error');
 }
 
@@ -1421,22 +1481,27 @@ async function cloneSnapshots(
 			snapshotJoinIdentity(leaderName, getThisNodeName())
 		);
 		log(`Finished the interrupted restore of database '${dbName}' from the leader's snapshot`);
+		cloneStatus?.database(dbName, { method: 'snapshot', state: 'restored', finishedAt: Date.now() });
 		if (!restart) await proveRestored(dbName);
 		finish(dbName, restart);
 	}
-	if (skipSnapshot || typeof leaderName !== 'string' || !leaderName) return;
-	if ((process.env.HARPER_STORAGE_ENGINE || envMgr.get(CONFIG_PARAMS.STORAGE_ENGINE)) === 'lmdb') return;
+	const skipped = (reason: string) => cloneStatus?.update({ snapshotsSkipped: reason });
+	if (skipSnapshot) return skipped('CLONE_SKIP_SNAPSHOT is set');
+	if (typeof leaderName !== 'string' || !leaderName)
+		return skipped('the clone authenticates with a certificate, or the leader reported no node name');
+	if ((process.env.HARPER_STORAGE_ENGINE || envMgr.get(CONFIG_PARAMS.STORAGE_ENGINE)) === 'lmdb')
+		return skipped('this node uses LMDB');
 	const version = await leaderVersion();
 	if (!leaderSnapshotJoins(version, packageJson.version)) {
 		log(`Databases are copied, not restored from a snapshot: the leader runs ${version ?? 'an unknown release'}`);
-		return;
+		return skipped(`the leader runs ${version ?? 'an unknown release'}`);
 	}
 	let allDb: Record<string, any>;
 	try {
 		allDb = await leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL });
 	} catch (err) {
 		log(`Could not describe the leader's databases to clone from a snapshot (${err}); copying instead`);
-		return;
+		return skipped(`the leader's databases could not be described (${err})`);
 	}
 	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
 	for (const dbName of Object.keys(allDb ?? {})) {
@@ -1453,11 +1518,13 @@ async function cloneSnapshots(
 		const joined = loaded?.auditStore && readSnapshotJoin(loaded.auditStore);
 		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) {
 			log(`Database '${dbName}' was already restored from the leader's snapshot`);
+			cloneStatus?.database(dbName, { method: 'snapshot', state: 'restored' });
 			await proveRestored(dbName);
 			continue;
 		}
 		if (refusal) {
 			log(`Database '${dbName}' is not restored from a snapshot: ${refusal}`);
+			cloneStatus?.database(dbName, { method: 'copy', state: 'copying', reason: refusal });
 			continue;
 		}
 		const started = Date.now();
@@ -1471,6 +1538,24 @@ async function cloneSnapshots(
 			budgetMs: waitLimitMs,
 		});
 		for (;;) {
+			const progress = { archiveBytes: 0 };
+			const attemptStarted = Date.now();
+			cloneStatus?.database(dbName, {
+				method: 'snapshot',
+				state: 'downloading',
+				reason: undefined,
+				bytesReceived: 0,
+				startedAt: started,
+			});
+			let lastLogged = attemptStarted;
+			const sample = setInterval(() => {
+				cloneStatus?.progress(dbName, progress.archiveBytes);
+				if (Date.now() - lastLogged < SNAPSHOT_PROGRESS_LOG_INTERVAL_MS || progress.archiveBytes === 0) return;
+				lastLogged = Date.now();
+				log(
+					`Restoring database '${dbName}' from the leader's snapshot: ${(progress.archiveBytes / 1e6).toFixed(1)} MB received in ${Math.round((lastLogged - attemptStarted) / 1000)}s`
+				);
+			}, SNAPSHOT_PROGRESS_SAMPLE_MS).unref();
 			try {
 				const restored = await restoreJoinSnapshot(
 					dbName,
@@ -1483,9 +1568,15 @@ async function cloneSnapshots(
 						}
 						return requestLeaderSnapshot(leaderHTTPTarget(), dbName);
 					},
-					identity
+					identity,
+					progress
 				);
 				log(`Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`);
+				cloneStatus?.database(dbName, {
+					state: 'restored',
+					bytesReceived: progress.archiveBytes || undefined,
+					finishedAt: Date.now(),
+				});
 				restart = restored.restart;
 				if (!restart) await proveRestored(dbName);
 				break;
@@ -1493,9 +1584,11 @@ async function cloneSnapshots(
 				if (err instanceof SnapshotJoinBlocked) throw err;
 				if (!snapshotRestoreRetries(err)) {
 					log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
+					cloneStatus?.database(dbName, { method: 'copy', state: 'copying', reason: String(err) });
 					break;
 				}
 				const delay = backoff.nextDelay();
+				cloneStatus?.database(dbName, { state: 'waiting', reason: String(err) });
 				if (delay === undefined)
 					throw new Error(
 						`Could not restore database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms: ${err}. Setup resumes on the next start; set CLONE_SKIP_SNAPSHOT=true to copy every database row by row instead`,
@@ -1504,7 +1597,10 @@ async function cloneSnapshots(
 				log(
 					`Database '${dbName}' cannot be restored from the leader's snapshot yet (${err}); trying again in ${delay}ms`
 				);
+				clearInterval(sample);
 				await sleep(delay);
+			} finally {
+				clearInterval(sample);
 			}
 		}
 		finish(dbName, restart);

@@ -30,6 +30,7 @@ import {
 	startSeededLeader,
 	teardownStarted,
 	waitForAvailable,
+	waitForCloneStatus,
 	waitForCloneMarker,
 	waitForFloorOf,
 	waitForLogLine,
@@ -432,6 +433,9 @@ suite(
 			ok(!log.includes(`Requesting full copy of database ${DATABASE} `), log);
 			const status = await sendOperation(node, { operation: 'get_status', id: 'availability' });
 			ok(status?.status !== 'Available', JSON.stringify(status));
+			const clone = await waitForCloneStatus(node, (found) => found.status === 'Failed', 'report Failed');
+			ok(clone.message.includes(`Could not restore database '${DATABASE}'`), JSON.stringify(clone));
+			ok(clone.databases[DATABASE].reason.includes('receiving a base copy'), JSON.stringify(clone));
 			await killHarper(cloneCtx);
 		});
 
@@ -440,6 +444,13 @@ suite(
 			started.push(joiner);
 			await waitForLogLine(joiner, WAITING);
 			ok((await readLog(joiner)).includes('receiving a base copy'));
+			const waiting = await waitForCloneStatus(
+				joiner,
+				(found) => found.databases?.[DATABASE]?.state === 'waiting',
+				'report the wait'
+			);
+			ok(waiting.status === 'Cloning' && waiting.step === 'snapshots', JSON.stringify(waiting));
+			ok(waiting.databases[DATABASE].reason.includes('receiving a base copy'), JSON.stringify(waiting));
 			await waitForAvailable(joiner, 300_000);
 			await assertRestoredFromSnapshot(joiner, ctx.leader);
 			await waitForSameRows([ctx.leader, ctx.member, joiner], expected, 'the waiting joiner and the members to agree');
@@ -591,6 +602,11 @@ for (const [build, env, reason, copyLine] of [
 			ctx.older = await startClone(ctx, ctx.leader, { env: { ...env, CLONE_SKIP_SNAPSHOT: 'true' } });
 			started.push(ctx.older);
 			await waitForAvailable(ctx.older);
+			const copied = await waitForCloneStatus(ctx.older, (found) => found.status === 'Complete', 'report Complete');
+			ok(
+				copied.snapshotsSkipped === 'CLONE_SKIP_SNAPSHOT is set' && !copied.databases[DATABASE],
+				JSON.stringify(copied)
+			);
 		});
 
 		after(() => teardownStarted(started));

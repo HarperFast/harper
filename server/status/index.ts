@@ -62,6 +62,11 @@ function getStatusTable(): any {
 	return _statusTable;
 }
 
+/** Stores a record a built-in writer owns, under an id and with fields `set_status` does not accept. */
+export function setRecord(id: string, fields: Record<string, unknown>): Promise<void> {
+	return getStatusTable().put(id, fields);
+}
+
 // Export Status as a getter for compatibility with modules that need direct table access
 export const Status = {
 	get primaryStore() {
