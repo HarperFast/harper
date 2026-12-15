@@ -4041,8 +4041,14 @@ export class PendingRouteState {
 	): void {
 		if (epoch !== this.ownerEpoch) marks = safetyMarksOf(marks);
 		if (settled) {
+			// the value is the newest settle's: this batch's rollback leaves it alone once a later batch took the version
+			for (const [originId, { previous, set }] of settled.partialValues) {
+				if (this.settledPartialVersion.get(originId) !== settled.partials.get(originId)?.set) continue;
+				if (this.settledPartialValue.get(originId) !== set) continue;
+				if (previous === undefined) this.settledPartialValue.delete(originId);
+				else this.settledPartialValue.set(originId, previous);
+			}
 			rollBackSettled(this.settledPartialVersion, settled.partials);
-			rollBackSettled(this.settledPartialValue, settled.partialValues);
 			rollBackSettled(this.settledMarkVersion, settled.marks);
 			rollBackSettled(this.settledClearVersion, settled.clears);
 			rollBackSettled(this.settledRevokeVersion, settled.revocations);
@@ -4245,10 +4251,7 @@ export class PendingRouteState {
 					}
 					// a level-1 floor is cleared rather than revoked, and a later certificate may floor it again
 					if (gen === undefined && typeof node?.originGeneration !== 'string') continue;
-					if (node?.floorRevoked !== true) {
-						batchPersisted = false;
-						break;
-					}
+					if (node?.floorRevoked !== true) batchPersisted = false;
 				}
 			}
 			if (!batchPersisted) {
@@ -6412,7 +6415,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		);
 		for (const [originId, gen] of requeue) {
 			pendingRouteState.partialHistory(originId, false, gen);
-			if (holedOrigins.has(originId)) pendingRouteState.hole(originId, holedOrigins.get(originId) ?? gen);
+			// a hole held under another generation would replace this one's `false` and never land on the row
+			const holeGen = holedOrigins.get(originId);
+			if (holedOrigins.has(originId) && (holeGen === undefined || gen === undefined || holeGen === gen))
+				pendingRouteState.hole(originId, holeGen ?? gen);
 		}
 		return restored;
 	}
