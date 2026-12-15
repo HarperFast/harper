@@ -39,6 +39,28 @@ describe('admittedTargetSnapshot', () => {
 		assert.strictEqual(cloneRequestTarget(routed).set, 'v');
 	});
 
+	it('compares a role select by its names, however long, rather than keying it', () => {
+		const names = (count, prefix = 'attribute') => Array.from({ length: count }, (_, index) => `${prefix}_${index}`);
+		const first = admittedTargetSnapshot(target('/names', { select: names(500) }));
+		assert.strictEqual(admittedTargetSnapshot(target('/names', { select: names(500) })), first);
+		assert.ok(Object.isFrozen(first.select));
+		const fewer = admittedTargetSnapshot(target('/names', { select: names(499) }));
+		const other = admittedTargetSnapshot(target('/names', { select: names(500, 'other') }));
+		assert.notStrictEqual(fewer, first);
+		assert.notStrictEqual(other, first);
+		assert.notStrictEqual(admittedTargetSnapshot(target('/names')), first, 'no select is not the same target');
+		// a relationship's select carries its name, so it is keyed in full and compared by key
+		const related = () => target('/names', { select: Object.assign(['name'], { name: 'brand' }) });
+		assert.strictEqual(admittedTargetSnapshot(related()), admittedTargetSnapshot(related()));
+		assert.notStrictEqual(
+			admittedTargetSnapshot(related()),
+			admittedTargetSnapshot(target('/names', { select: ['name'] }))
+		);
+		// still shared with the other roles' selects on the same target
+		assert.strictEqual(admittedTargetSnapshot(target('/names', { select: names(499) })), fewer);
+		assert.strictEqual(admittedTargetSnapshot(target('/names', { select: names(500) })), first);
+	});
+
 	it('does not share the caller’s objects, or freeze them', () => {
 		const select = ['a'];
 		const query = target('/unshared', { select });
@@ -109,7 +131,7 @@ describe('admittedTargetSnapshot', () => {
 				target('/own', {
 					conditions: Object.defineProperty([{ attribute: 'a' }], '__proto__', { value: {}, enumerable: true }),
 				}),
-			() => target('/own', { select: Array.from({ length: 500 }, (_, index) => `attribute_${index}`) }),
+			() => target('/own', { limit: Array.from({ length: 2000 }, (_, index) => index) }),
 		];
 		for (const make of unkeyable) {
 			const first = admittedTargetSnapshot(make());

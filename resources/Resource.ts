@@ -1051,9 +1051,11 @@ function transactional(
 			const runAction = (data: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
-				// shared only when admitted by a principal a recheck will re-read; a handler may still set one later
+				// Shared only when a principal a recheck will re-read (a handler may still set one later) was narrowed by
+				// its role to a select: that select is the copy worth sharing. Any other target, such as a topic distinct
+				// per connection, keeps its own copy with no key built.
 				const admittedTarget = isSubscribeAction
-					? admittedTargetSnapshot(query, isReauthorized(context?.user))
+					? admittedTargetSnapshot(query, !selectedByCaller && query?.select != null && isReauthorized(context?.user))
 					: undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
@@ -1189,43 +1191,74 @@ export function cloneRequestTarget(
 }
 
 // A fan-out admits thousands of subscriptions with the same target (an MQTT topic), and each one keeps its
-// snapshot for its whole life, so the snapshots of recently admitted targets are shared. A shared snapshot is
-// frozen: a recheck clones it (readEvaluator), and _referencesRelationship reads it without writing as long as
-// string conditions, which it would rewrite in place, stay unshared (admissionKey). The cache is bounded
-// rather than weak, so a workload of distinct targets keeps no more per subscription than one snapshot.
-const sharedSnapshots = new Map<string, RequestTarget>();
+// snapshot for its whole life, so the snapshots of recently admitted targets whose role narrowed the select are
+// shared; that select is most of a snapshot. A shared snapshot is frozen: a recheck clones it (readEvaluator), and
+// _referencesRelationship reads it without writing as long as string conditions, which it would rewrite in place,
+// stay unshared (admissionKey). The cache is bounded rather than weak (MAX_SHARED_SNAPSHOTS keys, each holding up
+// to MAX_SELECTS_PER_TARGET snapshots), so a workload of distinct targets keeps one snapshot per subscription.
+const sharedSnapshots = new Map<string, SharedAdmission[]>();
 let newestSnapshotKey: string | undefined;
 // beyond this many targets subscribed in a cycle, a least-recently-used cache would never hit
 const MAX_SHARED_SNAPSHOTS = 1024;
-// room for the select a role with attribute permissions writes; past it, a target keeps a clone of its own
+// past this, a target keeps a clone of its own; a role-narrowed select is compared apart from the key
 const MAX_ADMISSION_KEY_LENGTH = 4096;
+
+// the snapshots kept under one key: one per distinct role select on the same target
+const MAX_SELECTS_PER_TARGET = 8;
+
+interface SharedAdmission {
+	/** The role-narrowed select, compared by its names rather than hashed into the key. */
+	names: readonly string[] | undefined;
+	snapshot: RequestTarget;
+}
 
 /** @internal */
 export function admittedTargetSnapshot(query: any, shareable = true): RequestTarget {
+	if (!shareable) return cloneRequestTarget(query);
 	const search = query instanceof URLSearchParams ? query.toString() : undefined;
 	// the copy reads each property once; keying it rather than the query keeps a getter from making them disagree
 	const copy = cloneRequestTarget(query, search, AdmittedTarget);
 	// an own __proto__ was assigned through the setter, giving the copy a prototype deepFreeze would not reach
-	if (!shareable || Object.getPrototypeOf(copy) !== AdmittedTarget.prototype) return copy;
+	if (Object.getPrototypeOf(copy) !== AdmittedTarget.prototype) return copy;
+	// a role's select is a long list of names: comparing it costs less than hashing it into the key
+	const names = isNameList(copy.select) ? copy.select : undefined;
 	// null, not undefined: the copy is a URLSearchParams, but a query that was not has no search to key
-	const key = admissionKey(copy, search ?? null);
+	const key = admissionKey(copy, search ?? null, names !== undefined);
 	if (key === undefined) return copy;
-	let snapshot = sharedSnapshots.get(key);
-	if (snapshot) {
-		if (key === newestSnapshotKey) return snapshot;
-		sharedSnapshots.delete(key);
-	} else {
-		snapshot = copy;
-		userRuntimeModule.deepFreeze(snapshot);
+	let shared = sharedSnapshots.get(key);
+	if (shared === undefined) {
 		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
+		sharedSnapshots.set(key, (shared = []));
+	} else if (key !== newestSnapshotKey) {
+		sharedSnapshots.delete(key);
+		sharedSnapshots.set(key, shared);
 	}
-	sharedSnapshots.set(key, snapshot);
 	newestSnapshotKey = key;
-	return snapshot;
+	for (const admission of shared) if (sameNames(admission.names, names)) return admission.snapshot;
+	userRuntimeModule.deepFreeze(copy);
+	if (shared.length >= MAX_SELECTS_PER_TARGET) shared.shift();
+	shared.push({ names, snapshot: copy });
+	return copy;
+}
+
+/** A plain array of strings with no holes or other properties: what a role-narrowed select is. */
+function isNameList(value: any): value is string[] {
+	if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return false;
+	for (let index = 0; index < value.length; index++) if (typeof value[index] !== 'string') return false;
+	return Object.keys(value).length === value.length;
+}
+
+function sameNames(stored: readonly string[] | undefined, names: readonly string[] | undefined): boolean {
+	if (stored === names) return true;
+	if (stored === undefined || names === undefined || stored.length !== names.length) return false;
+	for (let index = 0; index < names.length; index++) if (stored[index] !== names[index]) return false;
+	return true;
 }
 
 interface AdmissionKeyBuilder {
 	source: any;
+	/** The source's own select is a name list its caller compares, so the key only marks that it has one. */
+	listedSelect: boolean;
 	parts: string[];
 	length: number;
 	seen?: Set<object>;
@@ -1240,13 +1273,14 @@ interface AdmissionKeyBuilder {
  */
 export function admissionKey(
 	source: any,
-	search: string | null | undefined = source instanceof URLSearchParams ? source.toString() : undefined
+	search: string | null | undefined = source instanceof URLSearchParams ? source.toString() : undefined,
+	listedSelect = false
 ): string | undefined {
 	// someRelationshipPath replaces an iterable non-array `conditions` with an array, which a frozen snapshot refuses
 	if (typeof source?.conditions === 'string') return undefined;
 	// a resumed subscription's position is its own, so its target is never admitted again
 	if (source?.startTime != null || source?.resume != null) return undefined;
-	const builder: AdmissionKeyBuilder = { source, parts: [], length: 0 };
+	const builder: AdmissionKeyBuilder = { source, listedSelect, parts: [], length: 0 };
 	if (search != null && !(appendKeyPart(builder, '?') && appendKeyString(builder, search))) return undefined;
 	// a key built by concatenation is retained as its whole chain of pieces; join makes it one flat string
 	return appendKeyProperties(builder, source) ? builder.parts.join('') : undefined;
@@ -1271,7 +1305,9 @@ function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean 
 	for (const name of Object.keys(value ?? {})) {
 		if (name === 'checkPermission') continue;
 		if (name === '__proto__') return false;
-		if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
+		if (builder.listedSelect && name === 'select' && value === builder.source) {
+			if (!appendKeyPart(builder, '"select":L')) return false;
+		} else if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
 			return false;
 		if (!appendKeyPart(builder, ',')) return false;
 	}
