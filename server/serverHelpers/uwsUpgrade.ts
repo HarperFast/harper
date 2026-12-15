@@ -15,6 +15,7 @@ import type { UwsHandshake, UwsUpgrade } from './uwsServer.ts';
 export const UWS_HANDSHAKE = Symbol('uwsHandshake');
 
 const EMPTY_HEAD = Buffer.alloc(0);
+const SWITCHING_PROTOCOLS = /^HTTP\/1\.[01] 101 /;
 let warnedTakeover = false;
 
 /** The net.Socket surface upgrade middleware uses to answer a handshake or drop it. */
@@ -42,6 +43,8 @@ class UpgradeSocket extends EventEmitter {
 		}
 		if (!this.#handshake.settled) {
 			this.#written.push(Buffer.isBuffer(data) ? data : Buffer.from(data, encoding ?? 'utf8'));
+			// a server taking the connection over answers 101 and keeps the socket, so this is the only sign
+			if (SWITCHING_PROTOCOLS.test(Buffer.concat(this.#written).toString('latin1', 0, 13))) this.#takenOver();
 		}
 		if (callback) process.nextTick(callback);
 		return true;
@@ -95,19 +98,21 @@ class UpgradeSocket extends EventEmitter {
 		if (handshake.settled) handshake.close();
 		else {
 			const response = parseResponse(Buffer.concat(this.#written));
-			if (!response) handshake.close();
-			else if (response.status === 101) {
-				// the middleware took the connection over for another WebSocket server
-				if (!warnedTakeover) {
-					warnedTakeover = true;
-					warn(
-						'server.upgrade() middleware tried to take over a WebSocket connection on a uWS-served listener, which cannot hand its connection to another server; the connection was closed. Serve this listener with Node.js instead.'
-					);
-				}
-				handshake.close();
-			} else handshake.reject(response.statusLine, response.headers, response.body);
+			if (response) handshake.reject(response.statusLine, response.headers, response.body);
+			else handshake.close();
 		}
 		this.emit('close', false);
+	}
+	#takenOver(): void {
+		if (!warnedTakeover) {
+			warnedTakeover = true;
+			warn(
+				'server.upgrade() middleware tried to take over a WebSocket connection on a uWS-served listener, which cannot hand its connection to another server; the connection was closed. Serve this listener with Node.js instead.'
+			);
+		}
+		// nothing it wrote is sent: the connection just closes
+		this.#written = [];
+		this.#finish();
 	}
 }
 
