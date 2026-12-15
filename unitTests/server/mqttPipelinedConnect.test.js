@@ -145,7 +145,6 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		);
 		await waitFor(() => attempts.length === 1);
 		await delay(20);
-		// a non-event: the connection waits for its CONNECT, and nothing behind it has taken effect
 		assert.ok(client.open(), 'the connection was closed while its password was being checked');
 		assert.deepStrictEqual(client.commands(), []);
 		assert.ok(!(await T.get('a')), 'a publish behind a refused or pending CONNECT took effect');
@@ -160,7 +159,6 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		await waitFor(() => delivered(watcher).length === 1);
 		assert.deepStrictEqual(delivered(watcher), [[`${name}/a`, 'first']]);
 
-		// the subscription made behind the CONNECT is live
 		watcher.send(publishPacket(`${name}/b`, 'second'));
 		await waitFor(() => delivered(client).some(([topic, value]) => topic === `${name}/b` && value === 'second'));
 		client.socket.emit('close');
@@ -380,6 +378,27 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		await delay(50);
 		assert.ok(!client.commands().includes('puback'), 'a publish behind a CONNECT with no CONNACK was acknowledged');
 		assert.ok(!(await T.get('a')), 'a publish behind a CONNECT with no CONNACK took effect');
+	});
+
+	it('drops what waited when a connected listener closes the connection', async () => {
+		const { T, name } = topicTable();
+		const attempts = holdLogins();
+		const client = open();
+		const closeIt = () => client.socket.close();
+		open.events.once('connected', closeIt);
+		try {
+			client.send(
+				connectPacket('pipelined-listener-closes', { username: 'someone', password: Buffer.from('secret') }),
+				publishPacket(`${name}/a`, 'never', 12)
+			);
+			await waitFor(() => attempts.length === 1);
+			attempts[0].accept();
+			await delay(50);
+		} finally {
+			open.events.removeListener('connected', closeIt);
+		}
+		assert.ok(!client.commands().includes('puback'), 'a publish behind a closed connection was acknowledged');
+		assert.ok(!(await T.get('a')), 'a publish behind a closed connection took effect');
 	});
 
 	it('makes no session for a connection whose next read was malformed, even if the check returns before its close', async () => {
