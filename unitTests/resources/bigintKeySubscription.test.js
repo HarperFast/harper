@@ -66,6 +66,7 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 		setMainIsWorker(true);
 		setOriginCaptureIntervalForTests(100);
 	});
+	after(() => setOriginCaptureIntervalForTests());
 
 	for (const reportProgress of [false, true]) {
 		it(`delivers live events to a single-record subscription${reportProgress ? ' that reports progress' : ''}`, async () => {
