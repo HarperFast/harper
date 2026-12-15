@@ -18,7 +18,7 @@ import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { routeByIdPattern } from '../resources/transactionBroadcast.ts';
-import { isTableSubscribe } from '../resources/Table.ts';
+import { isTableSubscribe, storedIdForm } from '../resources/Table.ts';
 import { Resource, RESOLVED_SUBSCRIBER } from '../resources/Resource.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
 import { exportIdMapping, getNodeNameForId, getThisNodeId } from '../resources/nodeIdMapping.ts';
@@ -1482,7 +1482,9 @@ type DurableEntry = {
 	 */
 	foreignGeneration?: string;
 };
-function deliveryId(id: unknown) {
+export function deliveryId(id: unknown) {
+	// one identity per stored record: a session saved the id as the log decoded it before events carried a bigint
+	if (typeof id === 'bigint') return storedIdForm(id as any);
 	if (Array.isArray(id)) return keyArrayToString(id);
 	if (id instanceof Uint8Array) return Buffer.from(id).toString('base64');
 	return id ?? null;
