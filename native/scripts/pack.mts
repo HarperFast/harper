@@ -41,7 +41,9 @@ try {
 	if (npm.status !== 0) {
 		throw new Error(`npm pack in ${directory} failed: ${npm.stderr}`);
 	}
-	console.log(join(out, JSON.parse(npm.stdout)[0].filename));
+	// npm 10 and 11 print an array; npm 12 keys the result by package name.
+	const packed = JSON.parse(npm.stdout);
+	console.log(join(out, (Array.isArray(packed) ? packed[0] : Object.values<{ filename: string }>(packed)[0]).filename));
 } finally {
 	rmSync(directory, { recursive: true });
 }

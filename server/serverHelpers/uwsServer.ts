@@ -18,12 +18,13 @@
  */
 import { STATUS_CODES, validateHeaderName, validateHeaderValue } from 'node:http';
 import { EventEmitter } from 'node:events';
+import { workerData } from 'node:worker_threads';
 import { UwsRequest, UwsRequestBody } from './Request.ts';
 import { Headers } from './Headers.ts';
 import { formatPeerAddress } from './peerAddress.ts';
 import { when } from '../../utility/when.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
-import { errorToString, errorForLog, warn, error as logError } from '../../utility/logging/harper_logger.ts';
+import { errorToString, errorForLog, trace, warn, error as logError } from '../../utility/logging/harper_logger.ts';
 import { loadAddon } from '../../native/lib/addon.ts';
 
 type UwsApp = any;
@@ -212,11 +213,20 @@ const DRAIN_BACKSTOP_MS = 2_500;
 
 const usable = new Map<() => unknown, boolean>();
 
+function loadUws(): unknown {
+	const { uws } = loadAddon();
+	if (typeof (uws as { appCreate?: unknown })?.appCreate !== 'function') {
+		throw new Error("Harper's native addon has no uWS part");
+	}
+	return uws;
+}
+
 /**
- * Whether this thread can serve HTTP through uWS: whether Harper's native addon loads. The first
- * caller on a thread that cannot logs why; its listeners stay on Node's server.
+ * Whether this thread can serve HTTP through uWS: whether the uWS part of Harper's native addon loads.
+ * Where it does not, listeners stay on Node's server; every worker decides for itself, and the first
+ * worker says why.
  */
-export function uwsUsable(load: () => unknown = loadAddon): boolean {
+export function uwsUsable(load: () => unknown = loadUws): boolean {
 	let result = usable.get(load);
 	if (result === undefined) {
 		try {
@@ -224,7 +234,7 @@ export function uwsUsable(load: () => unknown = loadAddon): boolean {
 			result = true;
 		} catch (error) {
 			result = false;
-			warn(
+			((workerData?.workerIndex ?? 0) === 0 ? warn : trace)(
 				`HARPER_UWS_HTTP or HARPER_UWS_UDS is set, but Harper's native addon did not load, so Node's HTTP server serves instead: ${(error as Error).message}`
 			);
 		}

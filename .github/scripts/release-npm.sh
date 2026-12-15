@@ -16,6 +16,8 @@
 # registry would otherwise look like an empty one.
 set -euo pipefail
 
+beforePublish=false
+
 fail() {
 	echo "::error::$*" >&2
 	exit 1
@@ -29,10 +31,17 @@ output() {
 # a release has not created yet reads E404, which leaves viewed empty. Any other package, any other command
 # and any other failure return non-zero: reading an existing package as empty would let a moving tag go backwards.
 viewPackage() {
-	if viewed=$(npm view "$@" --json 2> /dev/null); then return 0; fi
-	[[ "${beforePublish:-}" == true && "$1" =~ ^@harperfast/harper-(darwin|linux|win32)- ]] || return 1
-	[[ "$(jq -r '.error.code? // empty' <<< "$viewed" 2> /dev/null)" == E404 ]] || return 1
-	viewed=
+	local errors status=0
+	errors=$(mktemp)
+	viewed=$(npm view "$@" --json 2> "$errors") || status=$?
+	if [[ $status -ne 0 ]] && ! [[ "$beforePublish" == true && "$1" =~ ^@harperfast/harper-(darwin|linux|win32)- &&
+		"$(jq -r '.error.code? // empty' <<< "$viewed" 2> /dev/null)" == E404 ]]; then
+		cat "$errors" >&2
+		rm -f "$errors"
+		return 1
+	fi
+	rm -f "$errors"
+	if [[ $status -ne 0 ]]; then viewed=; fi
 }
 
 # Sets distTags. The whole map in one call: a per-tag lookup reports E404 both for an absent tag and for a
