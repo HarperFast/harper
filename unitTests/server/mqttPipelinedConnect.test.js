@@ -333,6 +333,20 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		assert.deepStrictEqual(client.commands(), []);
 	});
 
+	it('leaves a connection that was closing when its password check failed to close on its own', async () => {
+		const { name } = topicTable();
+		const attempts = holdLogins();
+		const client = open();
+		client.send(connectPacket('pipelined-closing-refused', { username: 'someone', password: Buffer.from('secret') }));
+		await waitFor(() => attempts.length === 1);
+		client.socket.close();
+		attempts[0].reject(new ClientError('Invalid password', 401));
+		await delay(20);
+		client.send(publishPacket(`${name}/a`, 'never', 14));
+		await delay(20);
+		assert.strictEqual(client.socket.readyState, 2, 'a closing connection was terminated for a later read');
+	});
+
 	it('drops what waited when the CONNECT fails after its session was made', async () => {
 		const { T, name } = topicTable();
 		const attempts = holdLogins();
