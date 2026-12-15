@@ -56,7 +56,10 @@ suite('SQL null and negation predicates on indexed columns holding arrays and ob
 		await new Promise<void>((listening) => origin.listen(0, '127.0.0.1', listening));
 		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
 			config: { threads: { count: 1 } },
-			env: { SCALAR_CACHE_ORIGIN_PORT: String((origin.address() as AddressInfo).port) },
+			env: {
+				SCALAR_CACHE_ORIGIN_PORT: String((origin.address() as AddressInfo).port),
+				HARPER_SQL_ENGINE: 'auto',
+			},
 		});
 		const { admin, httpURL, operationsAPIURL } = ctx.harper;
 		const headers = {
