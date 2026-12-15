@@ -485,7 +485,6 @@ export async function cloneNode(): Promise<void> {
 	log(`Clone from leader node ${leaderURL} complete`);
 }
 
-/** The status record for this attempt; a resumed one keeps what it had recorded for each database. */
 async function openCloneStatus(startedAt: number, resumed: boolean): Promise<CloneStatus> {
 	const statusTable: any = await import('../../server/status/index.js');
 	let prior: any;
@@ -1542,7 +1541,7 @@ async function cloneSnapshots(
 			const attemptStarted = Date.now();
 			cloneStatus?.database(dbName, {
 				method: 'snapshot',
-				state: 'downloading',
+				state: 'restoring',
 				reason: undefined,
 				bytesReceived: 0,
 				startedAt: started,
@@ -1584,7 +1583,12 @@ async function cloneSnapshots(
 				if (err instanceof SnapshotJoinBlocked) throw err;
 				if (!snapshotRestoreRetries(err)) {
 					log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
-					cloneStatus?.database(dbName, { method: 'copy', state: 'copying', reason: String(err) });
+					cloneStatus?.database(dbName, {
+						method: 'copy',
+						state: 'copying',
+						reason: String(err),
+						bytesReceived: undefined,
+					});
 					break;
 				}
 				const delay = backoff.nextDelay();

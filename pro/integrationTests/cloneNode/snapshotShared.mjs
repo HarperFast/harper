@@ -262,7 +262,6 @@ export async function waitForLogLine(node, text, description, timeoutMs = 120_00
 	});
 }
 
-/** The node's clone status record, once `isReady` accepts it. */
 export async function waitForCloneStatus(node, isReady, description, timeoutMs = 120_000) {
 	let last;
 	try {

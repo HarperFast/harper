@@ -32,7 +32,7 @@ describe('cloneStatus', () => {
 		});
 		status.update({ step: 'snapshots' });
 		await settle();
-		status.database('data', { method: 'snapshot', state: 'downloading' });
+		status.database('data', { method: 'snapshot', state: 'restoring' });
 		await settle();
 		status.database('data', { state: 'restored' });
 		await status.flush();
@@ -40,7 +40,7 @@ describe('cloneStatus', () => {
 			written.map((record) => [record.step, record.databases.data?.state]),
 			[
 				['snapshots', undefined],
-				['snapshots', 'downloading'],
+				['snapshots', 'restoring'],
 				['snapshots', 'restored'],
 			]
 		);
@@ -75,7 +75,7 @@ describe('cloneStatus', () => {
 	it('does not write byte progress at once, and a transition carries it', async () => {
 		const written = [];
 		const status = createCloneStatus({ write: (record) => written.push(record), startedAt: 1 });
-		status.database('data', { method: 'snapshot', state: 'downloading' });
+		status.database('data', { method: 'snapshot', state: 'restoring' });
 		await settle();
 		status.progress('data', 100);
 		status.progress('data', 200);
@@ -103,7 +103,36 @@ describe('cloneStatus', () => {
 		assert.equal(warnings.length, 2);
 	});
 
-	it('a resumed attempt keeps its databases only from a Cloning record for the same leader', () => {
+	it('writes again after a writer that threw at once', async () => {
+		const written = [];
+		let fail = true;
+		const status = createCloneStatus({
+			write: (record) => {
+				if (fail) throw new Error('once');
+				written.push(record);
+			},
+			startedAt: 1,
+		});
+		status.update({ step: 'snapshots' });
+		await status.flush();
+		fail = false;
+		status.update({ status: 'Complete' });
+		await status.flush();
+		assert.deepEqual(
+			written.map((record) => record.status),
+			['Complete']
+		);
+	});
+
+	it('removes the configured leader URL from text whatever its userinfo holds', () => {
+		const leader = 'https://admin:two words@pre@leader.example:9925';
+		const status = createCloneStatus({ write() {}, leader, startedAt: 1 });
+		status.update({ status: 'Failed', message: `Clone from leader node ${leader} failed` });
+		assert.equal(status.record.message, 'Clone from leader node https://leader.example:9925 failed');
+		assert.equal(safeStatusText('from https://admin:pre@suffix@leader:9925 x'), 'from https://leader:9925 x');
+	});
+
+	it('a resumed attempt keeps its databases from an unfinished record for the same leader', () => {
 		const prior = {
 			status: 'Cloning',
 			leader: 'http://l:9925',
@@ -112,7 +141,8 @@ describe('cloneStatus', () => {
 		const resume = (overrides, leader = 'http://l:9925') =>
 			createCloneStatus({ write() {}, leader, startedAt: 1, prior: { ...prior, ...overrides } }).record.databases;
 		assert.deepEqual(resume({}), prior.databases);
-		assert.deepEqual(resume({ status: 'Failed' }), {});
+		assert.deepEqual(resume({ status: 'Failed' }), prior.databases);
+		assert.deepEqual(resume({ status: 'Complete' }), {});
 		assert.deepEqual(resume({}, 'http://other:9925'), {});
 	});
 
@@ -123,6 +153,7 @@ describe('cloneStatus', () => {
 		status.database('data', { reason: 'refused by http://u:p@l:9925/?k=v' });
 		assert.equal(status.record.databases.data.reason, 'refused by http://l:9925/');
 		for (let index = 0; index < 250; index++) status.database(`db${index}`, { state: 'copying' });
+		status.database('db249', { state: 'copied' });
 		assert.equal(Object.keys(status.record.databases).length, 200);
 		assert.equal(status.record.databasesOmitted, 51);
 		await status.flush();

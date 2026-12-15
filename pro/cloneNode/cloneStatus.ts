@@ -10,10 +10,10 @@ export type CloneStep = 'config' | 'snapshots' | 'applications' | 'joining' | 'k
 
 export interface CloneDatabaseStatus {
 	method: 'snapshot' | 'copy';
-	state: 'waiting' | 'downloading' | 'restored' | 'copying' | 'copied';
+	state: 'waiting' | 'restoring' | 'restored' | 'copying' | 'copied';
 	/** Why this database is copied, or what a snapshot is waiting on. */
 	reason?: string;
-	/** Compressed archive bytes read so far in the current download. */
+	/** Compressed archive bytes read so far in the current restore. */
 	bytesReceived?: number;
 	startedAt?: number;
 	finishedAt?: number;
@@ -50,7 +50,7 @@ export function leaderOrigin(url: string | undefined): string | undefined {
 export function safeStatusText(text: unknown): string | undefined {
 	if (text === undefined || text === null) return undefined;
 	const line = String(text)
-		.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1')
+		.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/]*@/gi, '$1')
 		.replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#]\S*/gi, '$1')
 		.replace(/\s+/g, ' ')
 		.trim();
@@ -75,7 +75,7 @@ export function createCloneStatus(options: {
 	write: (record: CloneStatusRecord) => unknown;
 	leader?: string;
 	startedAt: number;
-	/** The record a resumed attempt left, whose per-database entries it keeps. */
+	/** The record an unfinished attempt left, whose per-database entries a resumed one keeps. */
 	prior?: Partial<CloneStatusRecord> | null;
 	warn?: (message: string) => void;
 	now?: () => number;
@@ -83,7 +83,8 @@ export function createCloneStatus(options: {
 	const now = options.now ?? Date.now;
 	const leader = leaderOrigin(options.leader);
 	const prior = options.prior;
-	const resumed = prior?.status === 'Cloning' && prior.leader === leader && prior.databases;
+	// a Failed attempt can be resumed too, and its setup, already done, will not report these again
+	const resumed = prior?.status !== 'Complete' && prior?.leader === leader && prior?.databases;
 	const record: CloneStatusRecord = {
 		status: 'Cloning',
 		step: 'config',
@@ -92,6 +93,14 @@ export function createCloneStatus(options: {
 		updatedAt: now(),
 		databases: resumed ? structuredClone(prior.databases!) : {},
 	};
+	// the URL as configured can hold userinfo no pattern would recognize, such as a password with a space
+	const scrub = (text: unknown) =>
+		safeStatusText(
+			text === undefined || text === null || !options.leader
+				? text
+				: String(text).replaceAll(options.leader, leader ?? 'the leader')
+		);
+	const omitted = new Set<string>();
 	let dirty = false;
 	let writing: Promise<void> | undefined;
 	let timer: NodeJS.Timeout | undefined;
@@ -101,6 +110,8 @@ export function createCloneStatus(options: {
 		if (timer) clearTimeout(timer);
 		timer = undefined;
 		writing ??= (async () => {
+			// a writer that throws at once must not finish this before it is assigned
+			await undefined;
 			while (dirty) {
 				dirty = false;
 				try {
@@ -127,21 +138,21 @@ export function createCloneStatus(options: {
 		record,
 		update(fields) {
 			Object.assign(record, fields);
-			if ('message' in fields) record.message = safeStatusText(fields.message);
-			if ('snapshotsSkipped' in fields) record.snapshotsSkipped = safeStatusText(fields.snapshotsSkipped);
+			if ('message' in fields) record.message = scrub(fields.message);
+			if ('snapshotsSkipped' in fields) record.snapshotsSkipped = scrub(fields.snapshotsSkipped);
 			changed(true);
 		},
 		database(name, fields) {
 			let entry = record.databases[name];
 			if (!entry) {
 				if (Object.keys(record.databases).length >= MAX_DATABASES) {
-					record.databasesOmitted = (record.databasesOmitted ?? 0) + 1;
+					record.databasesOmitted = omitted.add(name).size;
 					return changed(true);
 				}
 				entry = record.databases[name] = { method: 'copy', state: 'copying' };
 			}
 			Object.assign(entry, fields);
-			if ('reason' in fields) entry.reason = safeStatusText(fields.reason);
+			if ('reason' in fields) entry.reason = scrub(fields.reason);
 			changed(true);
 		},
 		progress(name, bytesReceived) {
