@@ -585,6 +585,81 @@ describe('replication sequence-cursor write (harper-pro#603)', () => {
 		}
 	});
 
+	it('starts a route that holds nothing of the origin from its log answer, before any floor names the generation', async function () {
+		let release;
+		const held = new Promise((resolve) => (release = resolve));
+		const now = Date.now();
+		const txnStream = {};
+		let localTime = now;
+		const update = (routeId, fields) => ({
+			type: 'end_txn',
+			localTime: ++localTime,
+			timestamp: localTime,
+			remoteNodeIds: [routeId],
+			txnStream,
+			onFailure: () => false,
+			...fields,
+		});
+		const floors = (routeId, list) => {
+			const event = update(routeId, {});
+			event.onCommit = () => {
+				event.originFloors = list;
+			};
+			return event;
+		};
+		const answer = (routeId, originId, generation) =>
+			update(routeId, { originRouteStates: [[originId, 0, undefined, undefined, generation, undefined, true]] });
+		const ReplicatedTable = makeReplicatedTable(
+			'SeqCursorLogAnswerTable',
+			[
+				{ type: 'put', id: 1, value: { id: 1, name: 'first' }, timestamp: now },
+				answer(71, 71, 'gen-a'),
+				floors(71, [[71, now - 10, true, 'gen-a', true]]),
+				// a later floor under another generation voids the start
+				answer(72, 72, 'gen-a'),
+				floors(72, [[72, now - 10, true, 'gen-b', true]]),
+				// a route that already holds the origin keeps what it holds
+				floors(73, [[73, now - 20, true]]),
+				answer(73, 73, 'gen-a'),
+				// only the route's own origin answers for itself, and only from the first entry
+				answer(74, 21, 'gen-a'),
+				update(75, { originRouteStates: [[75, 5, undefined, undefined, 'gen-a', undefined, true]] }),
+				update(76, { originRouteStates: [[76, 0, undefined, undefined, 'gen-a']] }),
+				{ type: 'put', id: 2, value: { id: 2, name: 'second' }, timestamp: now + 1 },
+				update(77, { localTime: now + 1000, timestamp: now + 1000 }),
+			],
+			held
+		);
+		try {
+			await waitFor(() => readCursor(ReplicatedTable, 77)?.seqId === now + 1000, {
+				timeout: 5000,
+				message: 'the frame after the log answers recorded its sequence id',
+			});
+			const node = (routeId, originId) => readCursor(ReplicatedTable, routeId)?.nodes?.find((n) => n.id === originId);
+			assert.deepEqual(
+				{ ...node(71, 71) },
+				{
+					id: 71,
+					originGeneration: 'gen-a',
+					certifiedFrom: 0,
+					closedFloor: now - 10,
+					relayable: true,
+					fullCoverage: true,
+				}
+			);
+			assert.equal(node(72, 72).originGeneration, 'gen-b');
+			assert.equal(node(72, 72).certifiedFrom, undefined);
+			assert.equal(node(73, 73).originGeneration, undefined);
+			assert.equal(node(73, 73).certifiedFrom, undefined);
+			assert.equal(node(73, 73).closedFloor, now - 20);
+			assert.equal(node(74, 21), undefined);
+			assert.equal(node(75, 75), undefined);
+			assert.equal(node(76, 76), undefined);
+		} finally {
+			release();
+		}
+	});
+
 	it('repairs a scalar whose write failed, on a repeat frame whose origin cursors did not change', async function () {
 		let release;
 		const held = new Promise((resolve) => (release = resolve));

@@ -111,7 +111,8 @@ import { isValidFloor, originFloorsDurable } from '../../resources/originClosedF
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
-	heldOriginGeneration,
+	copyPassLockKey,
+	requesterHoldsOwnWrites,
 	originsHeldWhole,
 	positionBefore,
 	readCopyBounds,
@@ -885,7 +886,11 @@ export function logAnswerRefusal(state: {
 	if (!state.excluded) return 'the request excludes no origin';
 	for (const name of state.heldOrigins) {
 		if (name === 'local' || name === state.thisNodeName) continue;
-		if (name === state.requesterName && state.requesterHistoryIntact) continue;
+		// a requester always excludes itself, so its own writes are left out only when it still holds them
+		if (name === state.requesterName) {
+			if (state.requesterHistoryIntact) continue;
+			return 'the requester may have lost writes of its own that this node holds';
+		}
 		if (state.excluded.includes(name)) continue;
 		const start = state.originCursors?.get(name);
 		if (start === undefined) return `the requester has no other route to ${name}`;
@@ -895,6 +900,26 @@ export function logAnswerRefusal(state: {
 		if (start > through) return `the requester's cursor for ${name} is past the history it holds whole`;
 	}
 	return undefined;
+}
+
+interface CopyPassHold {
+	pass: string;
+	lockKey: unknown[];
+	rootStore: any;
+	/** Frames of the pass sent to the apply loop that have neither committed nor been aborted. */
+	inFlight: number;
+	ended: boolean;
+	released: boolean;
+}
+
+function releaseIdleCopyPassHold(hold: CopyPassHold): void {
+	if (!hold.ended || hold.inFlight > 0 || hold.released) return;
+	hold.released = true;
+	try {
+		hold.rootStore.unlock(hold.lockKey);
+	} catch (error) {
+		logger.debug?.('could not release a copy pass lock', error);
+	}
 }
 
 /** An unreadable copy bound proves nothing whole, so the request claims no origin. */
@@ -3429,7 +3454,7 @@ export function collectLastTxnTimes(seqEntries: Iterable<{ value: any }>): Map<a
  */
 export const ORIGIN_CURSOR_OVERLAP_MS = 60_000;
 /** How long a node still cloning holds a peer's request for the proof that follows its restore. */
-const OWN_LOG_PROOF_WAIT_MS = 60_000;
+const OWN_LOG_PROOF_WAIT_MS = Number(process.env.HARPER_TEST_OWN_LOG_PROOF_WAIT_MS) || 60_000;
 
 /**
  * How often a sender certifies floors to one peer: the idle wake of its subscription loop and the minimum interval
@@ -3667,7 +3692,12 @@ type OriginRouteState = [
 	hole: boolean | undefined,
 	generation?: string,
 	fullCoverage?: boolean,
+	// the origin answered with its whole log of `generation`, so a route that holds nothing of it starts there
+	answeredWhole?: boolean,
 ];
+function dropAnsweredWhole(mark: OriginRouteState): void {
+	if (mark.length > 6) mark.length = 6;
+}
 type PendingRouteMarkEntry = {
 	mark: OriginRouteState;
 	clearCertifiedFirst: boolean;
@@ -3716,6 +3746,7 @@ export class PendingRouteState {
 			for (const [, entry] of batch.marks ?? []) {
 				entry.mark[1] = undefined;
 				entry.mark[5] = undefined;
+				dropAnsweredWhole(entry.mark);
 			}
 		}
 		if (!this.marks) return;
@@ -3728,6 +3759,7 @@ export class PendingRouteState {
 			} else {
 				entry.mark[1] = undefined;
 				entry.mark[5] = undefined;
+				dropAnsweredWhole(entry.mark);
 				if (!isPartialTrue) entry.mark[2] = isClear ? false : undefined;
 			}
 		}
@@ -3741,11 +3773,15 @@ export class PendingRouteState {
 	hasPendingRevocation(originId: number): boolean {
 		return this.revocations?.has(originId) === true;
 	}
-	certifiedFrom(originId: number, start: number, generation?: string): void {
+	certifiedFrom(originId: number, start: number, generation?: string, answeredWhole?: boolean): void {
 		const entry = this.entry(originId, generation);
 		if (entry.mark[2] === true) return;
 		if (!(entry.mark[1] <= start)) {
 			entry.mark[1] = start;
+			entry.version = ++this.nextVersion;
+		}
+		if (answeredWhole && start === 0 && entry.mark[6] !== true) {
+			entry.mark[6] = true;
 			entry.version = ++this.nextVersion;
 		}
 	}
@@ -3754,6 +3790,7 @@ export class PendingRouteState {
 		const version = ++this.nextVersion;
 		if (partial) {
 			entry.mark[1] = undefined;
+			dropAnsweredWhole(entry.mark);
 			entry.clearCertifiedFirst = true;
 			entry.clearVersion = version;
 		}
@@ -4009,6 +4046,7 @@ export class PendingRouteState {
 						if (sent.mark[2] === true) {
 							current.mark[2] = true;
 							current.mark[1] = undefined;
+							dropAnsweredWhole(current.mark);
 						} else {
 							current.mark[2] = false;
 						}
@@ -4019,6 +4057,7 @@ export class PendingRouteState {
 				if (sent.mark[3] === true) current.mark[3] = true;
 				if (typeof sent.mark[1] === 'number' && current.mark[2] !== true && sent.mark[2] !== true) {
 					if (!(current.mark[1] <= sent.mark[1])) current.mark[1] = sent.mark[1];
+					if (sent.mark[6] === true && current.mark[1] === 0) current.mark[6] = true;
 				}
 			}
 		}
@@ -6897,6 +6936,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const txnStream = {};
 	// true while a frame's records are queued without its end_txn; an end_txn queued meanwhile would close it
 	let frameOpen = false;
+	let frameHold: CopyPassHold | undefined;
 	let drainEndTxnDeferred = false;
 	let sendPingInterval, lastPingTime;
 	let receiveWatchdog: { reset: () => void; stop: () => void } | undefined;
@@ -8088,6 +8128,25 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	let copyPassToken = '';
 	let committedPass: string | undefined;
 	let settledPass: string | undefined;
+	/**
+	 * The lock a node taking a snapshot for a joining node reads to tell this pass from a dead one, released once no
+	 * row of the pass can still commit. It finds the pass by its reservation row, so the pass writes one before any
+	 * row of it commits.
+	 */
+	let copyPassHold: CopyPassHold | undefined;
+	let passOwnReservationWritten = true;
+	function takeCopyPassHold(pass: string): CopyPassHold | undefined {
+		const rootStore = (auditStore ?? getDatabaseStores().auditStore)?.rootStore;
+		const lockKey = copyPassLockKey(pass);
+		if (typeof rootStore?.tryLock !== 'function' || !rootStore.tryLock(lockKey)) return undefined;
+		return { pass, lockKey, rootStore, inFlight: 0, ended: false, released: false };
+	}
+	function endCopyPassHold(hold: CopyPassHold | undefined): void {
+		if (!hold || hold.ended) return;
+		hold.ended = true;
+		releaseIdleCopyPassHold(hold);
+	}
+	ws.once('close', () => endCopyPassHold(copyPassHold));
 	let lastCopyBoundLoadEpoch = -1;
 	let copyBoundPersist: Promise<boolean> | undefined;
 	let lastCopyBoundWarnAt = 0;
@@ -8127,6 +8186,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		return copyFromNodeId ?? (remoteNodeName && store ? getIdOfRemoteNode(remoteNodeName, store) : undefined) ?? 0;
 	}
 	const copyBoundsCommitted = () => {
+		if (!passOwnReservationWritten) return false;
 		for (const [originId, bound] of passReservedBounds) {
 			if (!(committedCopyBounds.get(originId)! >= bound)) return false;
 		}
@@ -8178,6 +8238,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					);
 					if (advanced) logger.debug?.(connectionId, 'committed copy bounds for', databaseName, reserved);
 					if (pass !== copyPassToken) continue;
+					passOwnReservationWritten = true;
 					loadPersistedCopyBounds();
 					for (const [originId, bound] of reserved) {
 						if (!(committedCopyBounds.get(originId)! >= bound)) committedCopyBounds.set(originId, bound);
@@ -8229,6 +8290,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			const rootStore = store?.rootStore ?? (dbisDB as any)?.rootStore;
 			await settleCopyBounds(dbisDB, copiedVersionByOrigin, peerId, rootStore, pass);
 			settledPass = pass;
+			if (copyPassHold?.pass === pass) endCopyPassHold(copyPassHold);
 			if (copyPassToken === pass) {
 				committedCopyBounds.clear();
 				lastCopyBoundLoadEpoch = -1;
@@ -9255,6 +9317,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyModeStartTime = data; // copyStartTime anchor chosen by the leader
 						copyPassToken = `${data}:${randomUUID()}`;
 						passReservedBounds.clear();
+						endCopyPassHold(copyPassHold);
+						copyPassHold =
+							copyApplyActive() && supportsCheckpointFloors() ? takeCopyPassHold(copyPassToken) : undefined;
+						passOwnReservationWritten = !copyPassHold;
 						const copyMarkOrigins = new Map<number, string | undefined>();
 						// only an engine that can certify a checkpoint has a route history to mark partial; a sharding
 						// projection publishes no route state (its end_txn carries no remote ids), so there is nothing to mark
@@ -9398,8 +9464,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const generation = typeof message[2] === 'string' ? message[2] : undefined;
 						logAnswerAskedOf = undefined;
 						if (partialMarked.has(peerId) || pendingRouteState.hasPendingPartialHistory(peerId)) break;
-						pendingRouteState.certifiedFrom(peerId, 0, generation);
+						pendingRouteState.certifiedFrom(peerId, 0, generation, true);
 						optimisticCertifiedOrigins.set(peerId, { start: 0, generation });
+						// held only in memory until written, and the joiner's first restart drops this connection
+						flushRouteState();
 						break;
 					}
 					case OWN_ORIGIN_SENT: {
@@ -10823,6 +10891,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									const ownId = getThisNodeId(auditStore);
 									// a peer can ask while this process is still between the restore and its proof
 									if (cloneHoldsNewDatabases() && readSnapshotJoin(auditStore)?.node === getThisNodeName()) {
+										if (!ownLogProvenWhole(auditStore.rootStore))
+											logger.debug?.(
+												connectionId,
+												`Waiting for this node's own-log proof of ${databaseName} before answering ${remoteNodeName}`
+											);
 										await awaitOwnLogProof(
 											auditStore.rootStore,
 											OWN_LOG_PROOF_WAIT_MS,
@@ -10833,19 +10906,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									try {
 										joined = readSnapshotJoin(auditStore);
 										const held = (auditStore.loadLogs?.() ?? []).map((log: any) => log?.name).filter(Boolean);
-										const recordedGeneration = heldOriginGeneration(
-											auditStore,
-											getDatabaseStores().dbisDB,
-											remoteNodeName,
-											held.includes(remoteNodeName)
-										);
 										refusal = logAnswerRefusal({
 											thisNodeName: getThisNodeName(),
 											requesterName: remoteNodeName,
-											requesterHistoryIntact:
-												recordedGeneration === undefined ||
-												(typeof ownSubscription.generation === 'string' &&
-													recordedGeneration === ownSubscription.generation),
+											requesterHistoryIntact: requesterHoldsOwnWrites(
+												auditStore,
+												getDatabaseStores().dbisDB,
+												remoteNodeName,
+												ownSubscription.generation,
+												joined
+											),
 											joined,
 											ownLogWhole: ownLogProvenWhole(auditStore.rootStore),
 											recordsCopyBounds: supportsCheckpointFloors(),
@@ -10871,7 +10941,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										refusal = `its join record could not be read (${(error as Error).message})`;
 									}
 									if (refusal) {
-										logger.debug?.(connectionId, `copying ${databaseName} to ${remoteNodeName}: ${refusal}`);
+										const message = `copying ${databaseName} to ${remoteNodeName}: ${refusal}`;
+										// a snapshot-born node normally answers from its log, so why it copies instead is worth seeing
+										if (joined?.node === getThisNodeName()) logger.info?.(connectionId, message);
+										else logger.debug?.(connectionId, message);
 									} else {
 										const start = positionBefore(joined!.floor);
 										ownSubscription.startTime = start;
@@ -12870,7 +12943,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const version = auditRecord.version;
 						if (!(copiedVersionByOrigin.get(event.nodeId)! >= version))
 							copiedVersionByOrigin.set(event.nodeId, version);
-						const committed = committedCopyBounds.get(event.nodeId)! >= version;
+						const committed = passOwnReservationWritten && committedCopyBounds.get(event.nodeId)! >= version;
 						if (!committed && !(passReservedBounds.get(event.nodeId)! >= version)) {
 							const reserved = copyBoundReservation(version, copyModeStartTime);
 							passReservedBounds.set(event.nodeId, reserved);
@@ -12892,6 +12965,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 					if (messageIsCopyFrame && event.table) lastCopyFrameKey = { table: event.table, id: event.id };
 					maybeFailApplyForTest(event);
+					if (!frameOpen && copyPassHold && !copyPassHold.ended) {
+						frameHold = copyPassHold;
+						frameHold.inFlight++;
+					}
 					tableSubscriptionToReplicator.send(event);
 					frameOpen = true;
 					// Per-record backpressure: a single large WS message can synchronously decode
@@ -12945,6 +13022,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Capture the end_txn in a const so onCommit can clamp its `localTime` before the apply loop reads
 			// it: core Table.ts awaits onCommit and only THEN reads `event.localTime` to persist the resume
 			// cursor (same object — onCommit being callable proves the event isn't cloned across send()).
+			let committingHold: CopyPassHold | undefined;
+			let holdSettled = false;
+			const settleCommittingHold = () => {
+				if (holdSettled || !committingHold) return;
+				holdSettled = true;
+				committingHold.inFlight--;
+				releaseIdleCopyPassHold(committingHold);
+			};
 			const endTxnEvent: any = {
 				type: 'end_txn',
 				localTime:
@@ -12957,6 +13042,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
 					if (!afterCommit) {
+						settleCommittingHold();
 						outstandingCommits--;
 						if (commitBacklogPaused) {
 							commitBacklogPaused = false;
@@ -12966,6 +13052,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					return onFrameFailure(error, position);
 				},
 				async onCommit() {
+					settleCommittingHold();
 					// Test-only: hold this copy commit (and so the commit-backlog pause) open — see the hook.
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
@@ -13084,7 +13171,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				},
 			};
 			pendingRouteState.attachTo(endTxnEvent);
-			tableSubscriptionToReplicator.send(endTxnEvent);
+			committingHold = frameHold;
+			frameHold = undefined;
+			if (tableSubscriptionToReplicator.send(endTxnEvent) === false) settleCommittingHold();
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;
@@ -13125,6 +13214,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			if (frameOpen) {
 				frameOpen = false;
 				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream });
+			}
+			if (frameHold) {
+				frameHold.inFlight--;
+				releaseIdleCopyPassHold(frameHold);
+				frameHold = undefined;
 			}
 			if (postSeqWriteCheckDeferred) {
 				enqueuePostSeqWriteBarrier();

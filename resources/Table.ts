@@ -3765,9 +3765,10 @@ export function makeTable(options): TableResourceClass {
 							const originFloorRevocations: (number | [number, string?])[] | undefined = certifyingStream
 								? event.originFloorRevocations
 								: undefined;
-							// `[id, certifiedFrom, partialHistory, hole, generation?, fullCoverage?]`: a mark derived under one origin
-							// generation says nothing about another, so a generation it names must be the row's
-							const originRouteStates: [number, number | undefined, boolean, boolean, string?, boolean?][] | undefined =
+							// `[id, certifiedFrom, partialHistory, hole, generation?, fullCoverage?, answeredWhole?]`: a mark derived
+							// under one origin generation says nothing about another, so a generation it names must be the row's
+							const originRouteStates:
+								[number, number | undefined, boolean, boolean, string?, boolean?, boolean?][] | undefined =
 								certifyingStream ? event.originRouteStates : undefined;
 							let qualifiersChanged = false;
 							// the key for tracking the sequence ids and txn times received from this node
@@ -3914,12 +3915,26 @@ export function makeTable(options): TableResourceClass {
 									hole,
 									generation,
 									fullCoverage,
+									answeredWhole,
 								] of originRouteStates) {
 									// a mark for a generation the route has not certified is ignored, so it must not add the origin
-									const nodeState =
+									let nodeState =
 										generation === undefined
 											? nodeStateIn(nodeStates, nodeId)
 											: nodeStates.find((existingNode) => existingNode.id === nodeId);
+									// the origin itself replays its whole log of this generation to a route that holds nothing of it,
+									// before any floor names the generation
+									if (
+										answeredWhole === true &&
+										certifiedFrom === 0 &&
+										typeof generation === 'string' &&
+										nodeId === event.remoteNodeIds[0] &&
+										holdsNothingOfOrigin(nodeState)
+									) {
+										nodeState ??= nodeStateIn(nodeStates, nodeId);
+										nodeState.originGeneration = generation;
+										qualifiersChanged = true;
+									}
 									if (
 										generation !== undefined &&
 										(nodeState?.originGeneration ?? nodeState?.lastGeneration) !== generation
@@ -18080,6 +18095,20 @@ function rejectNaN(value: number) {
 }
 
 /** The seq row's state for `nodeId`, added to `nodeStates` when the row has none. */
+function holdsNothingOfOrigin(nodeState: any): boolean {
+	return (
+		!nodeState ||
+		(nodeState.originGeneration === undefined &&
+			nodeState.lastGeneration === undefined &&
+			nodeState.replacedGenerations === undefined &&
+			nodeState.closedFloor === undefined &&
+			nodeState.certifiedFrom === undefined &&
+			nodeState.floorRevoked === undefined &&
+			nodeState.partialHistory === undefined &&
+			nodeState.hole === undefined)
+	);
+}
+
 function nodeStateIn(nodeStates: any[], nodeId: number): any {
 	let nodeState = nodeStates.find((existingNode) => existingNode.id === nodeId);
 	if (!nodeState) nodeStates.push((nodeState = { id: nodeId }));

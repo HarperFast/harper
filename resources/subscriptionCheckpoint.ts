@@ -136,6 +136,29 @@ function mergeCopyBoundRow(bounds: Map<number, number>, row: any): void {
 	}
 }
 
+/**
+ * The lock a thread holds on a database's root store for a base copy pass it receives, from before the pass's
+ * reservation is written until no row of the pass can still commit. Locks live in the process, so after a
+ * restart every reservation is a dead pass's.
+ */
+export function copyPassLockKey(pass: string | number): unknown[] {
+	return ['copy-pass', pass];
+}
+
+/** Each base copy pass reservation (`[copyBound, peerId, 'reserved', pass]`) and whether its pass is still live. */
+export function copyReservations(rootStore: any): { peerId: number; pass: string | number; live: boolean }[] {
+	const reservations: { peerId: number; pass: string | number; live: boolean }[] = [];
+	for (const { key } of rootStore.dbisDb.getRange({
+		start: COPY_BOUND_KEY,
+		end: [COPY_BOUND_KEY, Buffer.from([0xff])],
+	})) {
+		if (!Array.isArray(key) || key[2] !== 'reserved') continue;
+		const [, peerId, , pass] = key;
+		reservations.push({ peerId, pass, live: rootStore.hasLock(copyPassLockKey(pass)) });
+	}
+	return reservations;
+}
+
 export interface CopyBoundChange {
 	/** Max-merged into the row `[copyBound, peerId, ...at]`. */
 	raise?: ReadonlyMap<number, number>;
@@ -324,21 +347,40 @@ export function originsHeldWhole(auditStore: any, dbisDb: any): Record<string, n
 }
 
 /**
- * The database generation this node recorded for an origin: undefined when it holds nothing of that origin (no
- * log, no route entry, no copied rows), null when it holds some with no generation recorded.
+ * Whether a requester asking under database `generation` still holds the writes of its own that this node holds.
+ * False only on evidence that they came from another of its generations: a recorded generation that differs, or a
+ * route that saw it change. The source of a snapshot join is named by the generation that wrote the log it handed over.
  */
-export function heldOriginGeneration(
+export function requesterHoldsOwnWrites(
 	auditStore: any,
 	dbisDb: any,
 	name: string,
-	hasLog: boolean
-): string | null | undefined {
-	for (const state of readOriginStates(auditStore, dbisDb).values()) {
-		if (state.name === name) return state.generation ?? null;
-	}
+	generation: unknown,
+	joined?: { source: string; sourceGeneration?: string }
+): boolean {
 	const mapping = exportIdMapping(auditStore);
-	const id = Object.hasOwn(mapping, name) ? mapping[name] : undefined;
-	return hasLog || (typeof id === 'number' && readCopyBounds(dbisDb).has(id)) ? null : undefined;
+	const named =
+		Object.hasOwn(mapping, name) && typeof mapping[name] === 'number'
+			? generationsNamed(dbisDb, mapping[name])
+			: new Set<string>();
+	if (joined?.source === name && typeof joined.sourceGeneration === 'string') named.add(joined.sourceGeneration);
+	if (named.size === 0) return true;
+	return named.size === 1 && typeof generation === 'string' && named.has(generation);
+}
+
+/** Every generation of an origin that a route row names, the ones a route saw it leave included. */
+function generationsNamed(dbisDb: any, nodeId: number): Set<string> {
+	const generations = new Set<string>();
+	for (const { value } of dbisDb.getRange({ start: SEQ_KEY, end: [SEQ_KEY, Buffer.from([0xff])] })) {
+		if (!Array.isArray(value?.nodes)) continue;
+		for (const node of value.nodes) {
+			if (node?.id !== nodeId) continue;
+			const replaced = Array.isArray(node.replacedGenerations) ? node.replacedGenerations : [];
+			for (const generation of [node.originGeneration, node.lastGeneration, ...replaced])
+				if (typeof generation === 'string') generations.add(generation);
+		}
+	}
+	return generations;
 }
 
 /**

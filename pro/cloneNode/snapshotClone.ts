@@ -96,7 +96,11 @@ export function leaderSnapshotJoins(leaderVersion: string | undefined, ownVersio
 }
 
 export async function requestLeaderSnapshot(target: LeaderHTTPTarget, database: string): Promise<Readable> {
-	const response: IncomingMessage = await postToLeader(target, { operation: OPERATIONS_ENUM.GET_BACKUP, database });
+	const response: IncomingMessage = await postToLeader(target, {
+		operation: OPERATIONS_ENUM.GET_BACKUP,
+		database,
+		snapshot_join: true,
+	});
 	const statusCode = response.statusCode ?? 0;
 	if (statusCode >= 200 && statusCode < 300 && /\b(gzip|x-tar)\b/.test(response.headers['content-type'] ?? '')) {
 		return response;
@@ -104,8 +108,24 @@ export async function requestLeaderSnapshot(target: LeaderHTTPTarget, database: 
 	if (statusCode >= 200 && statusCode < 300) {
 		// an engine or release that answers with something else may be streaming a whole database
 		response.destroy();
-		throw new Error(`The leader did not answer get_backup with an archive (${response.headers['content-type']})`);
+		throw Object.assign(
+			new Error(`The leader did not answer get_backup with an archive (${response.headers['content-type']})`),
+			{ statusCode: 415 }
+		);
 	}
-	await readLeaderResponse(response);
-	throw new Error(`The leader refused get_backup with status ${statusCode}`);
+	try {
+		await readLeaderResponse(response);
+	} catch (error) {
+		throw Object.assign(error as Error, { statusCode });
+	}
+	throw Object.assign(new Error(`The leader refused get_backup with status ${statusCode}`), { statusCode });
+}
+
+/**
+ * Whether a failed snapshot restore is worth another snapshot later: a refusal under 500 says this database's
+ * snapshot cannot join, while a busy source, a server fault or a lost connection may clear.
+ */
+export function snapshotRestoreRetries(error: unknown): boolean {
+	const statusCode = (error as { statusCode?: unknown } | undefined)?.statusCode;
+	return !(typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500);
 }

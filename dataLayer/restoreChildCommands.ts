@@ -4,7 +4,7 @@ import { chmod, readdir, stat } from 'node:fs/promises';
 import { RocksDatabase, backups, getRegistryStatus, validateTransactionLogStore } from '@harperfast/rocksdb-js';
 import { initSync, setProperty } from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
-import { ClientError } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { isUnsupportedSyncError } from '../utility/fsync.ts';
 import {
 	getDatabaseGeneration,
@@ -503,9 +503,14 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
 	let joined: SnapshotJoin | undefined;
 	if (args.join) {
 		try {
-			joined = await stampSnapshotJoin(databasePath, args.join);
+			const dead = record.manifest?.dead_copy_reservations;
+			joined = await stampSnapshotJoin(databasePath, {
+				...args.join,
+				deadCopyReservations: Array.isArray(dead) ? dead : undefined,
+			});
 		} catch (error) {
-			if (error instanceof SnapshotJoinRefused) throw new ClientError(error.message, 409);
+			if (error instanceof SnapshotJoinRefused)
+				throw error.retryable ? new ServerError(error.message, 503) : new ClientError(error.message, 409);
 			throw error;
 		}
 	}

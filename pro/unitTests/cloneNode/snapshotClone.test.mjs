@@ -7,6 +7,7 @@ import {
 	routesRestrictReplication,
 	snapshotCloneRefusal,
 	snapshotJoinIdentity,
+	snapshotRestoreRetries,
 } from '#src/pro/cloneNode/snapshotClone';
 
 describe('snapshotCloneRefusal', () => {
@@ -124,7 +125,7 @@ describe('requestLeaderSnapshot', () => {
 			const chunks = [];
 			for await (const chunk of stream) chunks.push(chunk);
 			assert.strictEqual(Buffer.concat(chunks).toString(), 'archive-bytes');
-			assert.deepStrictEqual(received, { operation: 'get_backup', database: 'data' });
+			assert.deepStrictEqual(received, { operation: 'get_backup', database: 'data', snapshot_join: true });
 		});
 	}
 
@@ -133,7 +134,24 @@ describe('requestLeaderSnapshot', () => {
 			response.writeHead(400, { 'Content-Type': 'application/cbor' });
 			response.end(encode({ error: 'get_backup needs a RocksDB database' }));
 		};
-		await assert.rejects(requestLeaderSnapshot(target(), 'data'), /400.*get_backup needs a RocksDB database/);
+		await assert.rejects(requestLeaderSnapshot(target(), 'data'), (error) => {
+			assert.match(error.message, /400.*get_backup needs a RocksDB database/);
+			assert.strictEqual(error.statusCode, 400);
+			assert.strictEqual(snapshotRestoreRetries(error), false);
+			return true;
+		});
+	});
+
+	it('rejects with a status that asks for a later snapshot when the leader is still receiving a base copy', async () => {
+		answer = (response) => {
+			response.writeHead(503, { 'Content-Type': 'application/cbor' });
+			response.end(encode({ error: "Database 'data' is receiving a base copy" }));
+		};
+		await assert.rejects(requestLeaderSnapshot(target(), 'data'), (error) => {
+			assert.strictEqual(error.statusCode, 503);
+			assert.strictEqual(snapshotRestoreRetries(error), true);
+			return true;
+		});
 	});
 
 	it('rejects an answer that is not an archive without reading it', async () => {
@@ -144,7 +162,28 @@ describe('requestLeaderSnapshot', () => {
 			response.write(Buffer.alloc(1024));
 			response.on('close', closed);
 		};
-		await assert.rejects(requestLeaderSnapshot(target(), 'data'), /did not answer get_backup with an archive/);
+		await assert.rejects(requestLeaderSnapshot(target(), 'data'), (error) => {
+			assert.match(error.message, /did not answer get_backup with an archive/);
+			assert.strictEqual(snapshotRestoreRetries(error), false);
+			return true;
+		});
 		await closedEarly;
+	});
+});
+
+describe('snapshotRestoreRetries', () => {
+	it('tries a later snapshot after a busy source, a server fault or a lost connection', () => {
+		for (const error of [
+			Object.assign(new Error('busy'), { statusCode: 503 }),
+			Object.assign(new Error('fault'), { statusCode: 500 }),
+			Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+			new Error('the restore child exited'),
+			undefined,
+		])
+			assert.strictEqual(snapshotRestoreRetries(error), true, String(error));
+	});
+	it('copies after a refusal that a later snapshot would meet again', () => {
+		for (const statusCode of [400, 409, 415])
+			assert.strictEqual(snapshotRestoreRetries(Object.assign(new Error('refused'), { statusCode })), false);
 	});
 });

@@ -2,7 +2,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
-const { heldOriginGeneration, originsHeldWhole } = require('#src/resources/subscriptionCheckpoint');
+const { requesterHoldsOwnWrites, originsHeldWhole } = require('#src/resources/subscriptionCheckpoint');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
 const isRocksDB = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
@@ -50,7 +50,7 @@ describe('The origins a node holds the whole history of', function () {
 		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { whole: 1_000 });
 	});
 
-	it('reports the generation recorded for an origin, and whether anything of it is held', async () => {
+	it('holds a requester to the generation recorded for it, and to nothing when none is recorded', async () => {
 		const T = table({
 			table: 'Generations',
 			database: 'origins_held_whole',
@@ -60,12 +60,65 @@ describe('The origins a node holds the whole history of', function () {
 		const dbis = T.auditStore.rootStore.dbisDb;
 		const id = getIdOfRemoteNode('routed', T.auditStore);
 		await dbis.put([SEQ, id], { seqId: 2_000, nodes: [{ id, originLogKey: 2_000, originGeneration: 'g1' }] });
+		// every known id is reserved by a copy, rows of it or not, so a copy bound is no evidence of a generation
 		const copiedId = getIdOfRemoteNode('copied-only', T.auditStore);
 		await dbis.put([COPY_BOUND, copiedId], { [copiedId]: 900 });
 		getIdOfRemoteNode('named-only', T.auditStore);
-		assert.strictEqual(heldOriginGeneration(T.auditStore, dbis, 'routed', false), 'g1');
-		assert.strictEqual(heldOriginGeneration(T.auditStore, dbis, 'copied-only', false), null);
-		assert.strictEqual(heldOriginGeneration(T.auditStore, dbis, 'named-only', true), null);
-		assert.strictEqual(heldOriginGeneration(T.auditStore, dbis, 'named-only', false), undefined);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'routed', 'g1'), true);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'routed', 'g2'), false);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'routed', undefined), false);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'copied-only', 'g9'), true);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'named-only', 'g9'), true);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'unknown', 'g9'), true);
+	});
+
+	it('holds the source of a snapshot join to the generation that wrote the log it handed over', async () => {
+		const T = table({
+			table: 'SourceGeneration',
+			database: 'origins_held_whole',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const dbis = T.auditStore.rootStore.dbisDb;
+		getIdOfRemoteNode('source', T.auditStore);
+		const joined = { source: 'source', sourceGeneration: 's1' };
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'source', 's1', joined), true);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'source', 's2', joined), false);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'other', 's2', joined), true);
+		// a join record from before the generation was recorded names none
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'source', 's2', { source: 'source' }), true);
+	});
+
+	it('holds no requester whole that a route saw under more than one generation, since it may have lost the older writes', async () => {
+		const T = table({
+			table: 'LeftGenerations',
+			database: 'origins_held_whole',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const dbis = T.auditStore.rootStore.dbisDb;
+		// its direct route saw it start over, as a recreated or restored database does
+		const recreated = getIdOfRemoteNode('recreated', T.auditStore);
+		await dbis.put([SEQ, recreated], {
+			seqId: 2_000,
+			nodes: [{ id: recreated, originLogKey: 2_000, originGeneration: 'g2', replacedGenerations: ['g1'] }],
+		});
+		// a relay carries the new generation while the direct route still names the old one
+		const relayed = getIdOfRemoteNode('relayed', T.auditStore);
+		const relay = getIdOfRemoteNode('relay', T.auditStore);
+		await dbis.put([SEQ, relayed], {
+			seqId: 2_000,
+			nodes: [{ id: relayed, originLogKey: 2_000, originGeneration: 'g1' }],
+		});
+		await dbis.put([SEQ, relay], {
+			seqId: 2_000,
+			nodes: [
+				{ id: relay, originLogKey: 2_000, originGeneration: 'r1' },
+				{ id: relayed, originLogKey: 2_100, originGeneration: 'g2' },
+			],
+		});
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'recreated', 'g2'), false);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'relayed', 'g2'), false);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'relay', 'r1'), true);
 	});
 });

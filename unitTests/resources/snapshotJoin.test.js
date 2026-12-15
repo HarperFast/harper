@@ -123,11 +123,12 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		nodeLocalKeys: ['joinTestNodeLocal'],
 		...extra,
 	});
-	async function refused(copy, options, pattern) {
+	async function refused(copy, options, pattern, retryable = false) {
 		const before = logsAt(copy.path);
 		await assert.rejects(stampSnapshotJoin(copy.path, identity(options)), (error) => {
 			assert.ok(error instanceof SnapshotJoinRefused, String(error));
 			assert.match(error.message, pattern);
+			assert.strictEqual(error.retryable, retryable);
 			return true;
 		});
 		assert.deepStrictEqual(logsAt(copy.path), before);
@@ -147,6 +148,7 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			sourceId: 0,
 			ownNodeId: copy.peerId + 1,
 			floor: copy.floor,
+			sourceGeneration: copy.generation,
 		});
 		assert.deepStrictEqual(logNames(copy.name), [PEER, SOURCE]);
 		await stampDatabaseDirectory(copy.path, { carriesLog: true });
@@ -357,6 +359,29 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		assert.strictEqual(await awaitOwnLogProof(rootStore, 30_000), true);
 	});
 
+	it('stops waiting at its deadline, when the proof is revoked, or when told to stop', async () => {
+		const copy = await sourceCopy();
+		await stampSnapshotJoin(copy.path, identity());
+		await stampDatabaseDirectory(copy.path, { carriesLog: true });
+		useNodeName(JOINER);
+		const { rootStore } = openTable(copy.name).auditStore;
+		let started = Date.now();
+		assert.strictEqual(await awaitOwnLogProof(rootStore, 300), false);
+		assert.ok(Date.now() - started >= 250);
+		let stopped = false;
+		const waiting = awaitOwnLogProof(rootStore, 30_000, () => stopped);
+		setTimeout(() => (stopped = true), 50);
+		started = Date.now();
+		assert.strictEqual(await waiting, false);
+		assert.ok(Date.now() - started < 10_000);
+		const revoked = awaitOwnLogProof(rootStore, 30_000);
+		setTimeout(() => proveOwnLogWhole(rootStore, false), 50);
+		started = Date.now();
+		assert.strictEqual(await revoked, false);
+		assert.ok(Date.now() - started < 10_000);
+		assert.strictEqual(ownLogProvenWhole(rootStore), false);
+	});
+
 	it('proves nothing for a database with an unaudited table', async () => {
 		const copy = await sourceCopy();
 		useNodeName(SOURCE);
@@ -365,9 +390,36 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		assert.strictEqual(proveOwnLogWhole(rootStore, true), false);
 	});
 
+	it('keeps a base copy reservation the source found dead as it took the snapshot', async () => {
+		const reservation = [Symbol.for('copyBound'), 1, 'reserved', 'dead-pass'];
+		const copy = await sourceCopy({ prepare: (Node, dbis) => dbis.put(reservation, { 1: 5 }) });
+		await stampSnapshotJoin(copy.path, identity({ deadCopyReservations: [[1, 'dead-pass']] }));
+		await stampDatabaseDirectory(copy.path, { carriesLog: true });
+		useNodeName(JOINER);
+		const Node = openTable(copy.name);
+		// the reservation still voids certification below its bound on the joining node
+		assert.deepStrictEqual({ ...Node.auditStore.rootStore.dbisDb.getSync(reservation) }, { 1: 5 });
+	});
+
+	it('keeps the cursor of a base copy the source found dead, so this node resumes that copy as the source would', async () => {
+		const cursorKey = [Symbol.for('copyCursor'), 1];
+		const cursor = { copyStartTime: 1, currentTable: 'Item', afterKey: 'k-9' };
+		const copy = await sourceCopy({
+			prepare: async (Node, dbis) => {
+				await dbis.put([Symbol.for('copyBound'), 1, 'reserved', 'dead-pass'], { 1: 5 });
+				await dbis.put(cursorKey, cursor);
+			},
+		});
+		await stampSnapshotJoin(copy.path, identity({ deadCopyReservations: [[1, 'dead-pass']] }));
+		await stampDatabaseDirectory(copy.path, { carriesLog: true });
+		useNodeName(JOINER);
+		const Node = openTable(copy.name);
+		assert.deepStrictEqual({ ...Node.auditStore.rootStore.dbisDb.getSync(cursorKey) }, cursor);
+	});
+
 	describe('refuses, leaving the copy as it was', () => {
 		it('a copy with no origin-closed floor', async () => {
-			await refused(await sourceCopy({ floor: false }), {}, /no origin-closed floor/);
+			await refused(await sourceCopy({ floor: false }), {}, /no origin-closed floor/, true);
 		});
 		it('a source name the copy does not hold its own id under', async () => {
 			await refused(await sourceCopy(), { sourceName: 'someone-else' }, /not mapped to someone-else/);
@@ -446,13 +498,20 @@ describe('Joining a cluster from a copy of another node’s database', function 
 				rmSync(join(copy.path, 'transaction_logs', SOURCE), { recursive: true, force: true });
 			}
 		});
-		it('a base copy pass the source reserved and never settled', async () => {
+		it('a base copy pass the source reserved and never settled, from a source that did not say it was dead', async () => {
 			const copy = await sourceCopy({
 				prepare: (Node, dbis) => dbis.put([Symbol.for('copyBound'), 1, 'reserved', 'pass'], { 1: 5 }),
 			});
 			await refused(copy, {}, /base copy that was never settled/);
 		});
-		it('a base copy the source had in flight', async () => {
+		it('a base copy pass the source did not list as dead, for a later snapshot', async () => {
+			const copy = await sourceCopy({
+				prepare: (Node, dbis) => dbis.put([Symbol.for('copyBound'), 1, 'reserved', 'pass'], { 1: 5 }),
+			});
+			await refused(copy, { deadCopyReservations: [[1, 'other-pass']] }, /began a base copy/, true);
+			await refused(copy, { deadCopyReservations: [] }, /began a base copy/, true);
+		});
+		it('a base copy cursor from a source that did not say which copies were dead', async () => {
 			const copy = await sourceCopy({
 				prepare: (Node, dbis) => dbis.put([Symbol.for('copyCursor'), 1], { copyStartTime: 1 }),
 			});

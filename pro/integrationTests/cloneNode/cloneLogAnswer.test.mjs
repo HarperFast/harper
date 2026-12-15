@@ -1,0 +1,492 @@
+import { suite, test, before, after } from 'node:test';
+import { ok } from 'node:assert';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { killHarper, startHarper } from '@harperfast/integration-testing';
+import {
+	readLog,
+	readLogSince,
+	logMark,
+	restartNode,
+	sendOperation,
+	stopAndTeardownNodes,
+} from '../cluster/clusterShared.mjs';
+import {
+	ATTRIBUTES,
+	DATABASE,
+	TABLE,
+	assertReplayedTo,
+	assertRestoredFromSnapshot,
+	cloneOptions,
+	copyReasonLine,
+	copySentLine,
+	nameToMembers,
+	put,
+	remove,
+	startClone,
+	startCloneContext,
+	startSeededLeader,
+	waitForAvailable,
+	waitForCloneMarker,
+	waitForFloorOf,
+	waitForLogLine,
+	waitForSameRows,
+	whileWriting,
+} from './snapshotShared.mjs';
+
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
+
+// a database records its first origin-closed floor on a 5s tick, and one without a floor is copied
+const FIRST_FLOOR_MS = 12_000;
+
+const RESTORED = `Restored database '${DATABASE}' from the leader's snapshot`;
+
+function recorder(expected) {
+	return (id, value) => {
+		expected.set(id, value);
+		return { id, value };
+	};
+}
+
+async function startClusterWithMember(ctx, expected) {
+	const leader = await startSeededLeader(ctx, expected);
+	await sleep(FIRST_FLOOR_MS);
+	const member = await startClone(ctx, leader);
+	await waitForAvailable(member);
+	await assertRestoredFromSnapshot(member, leader);
+	return { leader, member };
+}
+
+suite(
+	'Clone Node - nodes that joined by snapshot replay their log as the cluster changes (harper#5119)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			Object.assign(ctx, await startClusterWithMember(ctx, expected));
+			started.push(ctx.leader, ctx.member);
+		});
+
+		// a restarted node is a new object on its context, so a context is torn down through its latest node
+		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+
+		test('a node joining a writing cluster replays its log to every member instead of being copied from', async () => {
+			ctx.firstCtx = await whileWriting([ctx.leader, ctx.member], expected, async () => {
+				const cloneCtx = await startCloneContext(ctx, ctx.leader, { namedTo: [ctx.leader, ctx.member] });
+				started.push(cloneCtx);
+				await waitForAvailable(cloneCtx.harper);
+				return cloneCtx;
+			});
+			const first = ctx.firstCtx.harper;
+			await assertRestoredFromSnapshot(first, ctx.leader);
+			await put(first, [record('from-first', 'first'), record('seed-10', 'first-overwrote')]);
+			await remove(first, ['seed-11']);
+			expected.delete('seed-11');
+			await waitForSameRows([ctx.leader, ctx.member, first], expected, 'the first joiner and the members to agree');
+			await assertReplayedTo(first, [ctx.leader, ctx.member]);
+		});
+
+		test('after a drained removal, the next joiner replays to members that hold the removed node whole', async () => {
+			const first = ctx.firstCtx.harper;
+			await sendOperation(ctx.leader, { operation: 'remove_node', hostname: first.hostname });
+			await killHarper(ctx.firstCtx);
+			ctx.secondCtx = await startCloneContext(ctx, ctx.leader, { namedTo: [ctx.leader, ctx.member] });
+			const second = ctx.secondCtx.harper;
+			started.push(ctx.secondCtx);
+			await waitForAvailable(second);
+			await assertRestoredFromSnapshot(second, ctx.leader);
+			await put(second, [record('from-second', 'second')]);
+			await remove(second, ['seed-12']);
+			expected.delete('seed-12');
+			await waitForSameRows([ctx.leader, ctx.member, second], expected, 'the second joiner and the members to agree');
+			await assertReplayedTo(second, [ctx.leader, ctx.member]);
+		});
+
+		test('after a forced removal of a stopped node, the next joiner still replays to every member', async () => {
+			const second = ctx.secondCtx.harper;
+			// the members can show they hold its whole history only from a floor it sent them
+			await waitForFloorOf([ctx.leader, ctx.member], second);
+			await killHarper(ctx.secondCtx);
+			await sendOperation(ctx.leader, { operation: 'remove_node', hostname: second.hostname, force: true });
+			const third = await startClone(ctx, ctx.leader, { namedTo: [ctx.leader, ctx.member] });
+			started.push(third);
+			await waitForAvailable(third);
+			await assertRestoredFromSnapshot(third, ctx.leader);
+			await put(third, [record('from-third', 'third')]);
+			await remove(third, ['seed-13']);
+			expected.delete('seed-13');
+			await waitForSameRows([ctx.leader, ctx.member, third], expected, 'the third joiner and the members to agree');
+			await assertReplayedTo(third, [ctx.leader, ctx.member]);
+		});
+	}
+);
+
+suite(
+	'Clone Node - a base copy after a log answer leaves no claim of the whole history (harper#5119)',
+	{ timeout: 600_000 },
+	(ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			Object.assign(ctx, await startClusterWithMember(ctx, expected));
+			started.push(ctx.leader, ctx.member);
+		});
+
+		// a restarted node is a new object on its context, so a context is torn down through its latest node
+		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+
+		test('a joiner forced to copy after its log answer is copied from again once it is removed', async () => {
+			// stands in for a log purged below the join floor: the answer is announced, then the copy follows
+			const cloneCtx = await startCloneContext(ctx, ctx.leader, {
+				namedTo: [ctx.leader, ctx.member],
+				env: { HARPER_TEST_FORCE_RETENTION_COPY_DATABASES: DATABASE },
+			});
+			const copied = cloneCtx.harper;
+			started.push(cloneCtx);
+			await waitForAvailable(copied);
+			await assertRestoredFromSnapshot(copied, ctx.leader);
+			// puts only: a base copy carries no deletion (harper#4860)
+			await put(copied, [record('from-copied', 'copied')]);
+			await waitForSameRows(
+				[ctx.leader, ctx.member, copied],
+				expected,
+				'the forced-copy joiner and the members to agree'
+			);
+			for (const peer of [ctx.leader, ctx.member]) {
+				await waitForLogLine(
+					copied,
+					copySentLine(peer),
+					`${copied.hostname} to follow its answer to ${peer.hostname} with a copy`
+				);
+				ok(
+					(await readLog(copied)).includes(
+						`Replaying this node's log of ${DATABASE} to ${peer.hostname} from its snapshot join, with no base copy`
+					),
+					`${copied.hostname} did not announce a log answer to ${peer.hostname}`
+				);
+			}
+
+			await sendOperation(ctx.leader, { operation: 'remove_node', hostname: copied.hostname });
+			await killHarper(cloneCtx);
+			const next = await startClone(ctx, ctx.leader, { namedTo: [ctx.leader, ctx.member], logLevel: 'debug' });
+			started.push(next);
+			await waitForAvailable(next);
+			await assertRestoredFromSnapshot(next, ctx.leader);
+			await waitForSameRows([ctx.leader, ctx.member, next], expected, 'the next joiner and the members to agree');
+			for (const peer of [ctx.leader, ctx.member]) {
+				await waitForLogLine(
+					next,
+					copyReasonLine(peer, `the requester does not hold the whole history of ${copied.hostname}`),
+					`${next.hostname} to refuse ${peer.hostname}'s copied history of ${copied.hostname}`
+				);
+			}
+		});
+	}
+);
+
+suite('Clone Node - a member whose database was recreated is copied to (harper#5119)', { timeout: 600_000 }, (ctx) => {
+	const expected = new Map();
+	const record = recorder(expected);
+	const started = [];
+
+	before(async () => {
+		Object.assign(ctx, await startClusterWithMember(ctx, expected));
+		started.push(ctx.leader, ctx.member);
+	});
+
+	// a restarted node is a new object on its context, so a context is torn down through its latest node
+	after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+
+	test('a joiner does not leave out the writes of a member that lost them', async () => {
+		await put(ctx.member, [record('member-own-1', 'member'), record('member-own-2', 'member')]);
+		const joiner = await startClone(ctx, ctx.leader, { namedTo: [ctx.leader, ctx.member], logLevel: 'debug' });
+		started.push(joiner);
+		await waitForAvailable(joiner);
+		await assertRestoredFromSnapshot(joiner, ctx.leader);
+		await waitForSameRows([ctx.leader, ctx.member, joiner], expected, 'the joiner and the members to agree');
+		await assertReplayedTo(joiner, [ctx.member]);
+
+		// drop_database goes to every node unless told otherwise
+		await sendOperation(ctx.member, { operation: 'drop_database', database: DATABASE, replicated: false });
+		const unlessCreated = (error) => {
+			if (!/already exists/.test(error.message)) throw error;
+		};
+		await sendOperation(ctx.member, { operation: 'create_database', database: DATABASE }).catch(unlessCreated);
+		await sendOperation(ctx.member, {
+			operation: 'create_table',
+			database: DATABASE,
+			table: TABLE,
+			primary_key: 'id',
+			attributes: ATTRIBUTES,
+		}).catch(unlessCreated);
+		// the running replication workers keep the dropped database closed; a restart opens the new one
+		await restartNode(ctx.member);
+		await waitForSameRows([ctx.leader, ctx.member, joiner], expected, 'the recreated member to get every row back');
+		await waitForLogLine(
+			joiner,
+			copyReasonLine(ctx.member, 'the requester may have lost writes of its own that this node holds'),
+			`${joiner.hostname} to copy the recreated member's own writes back to it`
+		);
+	});
+});
+
+suite(
+	'Clone Node - a peer that asks before the restore is proven waits for the proof (harper#5119)',
+	{ timeout: 600_000 },
+	(ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			Object.assign(ctx, await startClusterWithMember(ctx, expected));
+			started.push(ctx.leader, ctx.member);
+		});
+
+		// a restarted node is a new object on its context, so a context is torn down through its latest node
+		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+
+		async function joinAskedEarly(env) {
+			const cloneCtx = await startCloneContext(ctx, ctx.leader, {
+				logLevel: 'debug',
+				env: { CLONE_SIMULATE_OWN_LOG_PROOF_DELAY_MS: 15_000, ...env },
+			});
+			const node = cloneCtx.harper;
+			started.push(cloneCtx);
+			await waitForLogLine(node, RESTORED);
+			await nameToMembers(node.hostname, [ctx.member], { untilTried: false });
+			await waitForAvailable(node);
+			await assertRestoredFromSnapshot(node, ctx.leader);
+			return node;
+		}
+
+		test('a request that arrives before the proof is answered from the log once the proof lands', async () => {
+			const joiner = await joinAskedEarly({});
+			const log = await readLog(joiner);
+			ok(
+				log.includes(`Waiting for this node's own-log proof of ${DATABASE} before answering ${ctx.member.hostname}`),
+				`${ctx.member.hostname} did not ask ${joiner.hostname} before its proof`
+			);
+			await assertReplayedTo(joiner, [ctx.member]);
+			await put(joiner, [record('from-waited', 'waited')]);
+			await waitForSameRows([ctx.leader, ctx.member, joiner], expected, 'the joiner and the members to agree');
+			ctx.waited = joiner;
+		});
+
+		test('a proof that does not land in time leaves the requester a copy', async () => {
+			const joiner = await joinAskedEarly({ HARPER_TEST_OWN_LOG_PROOF_WAIT_MS: 2_000 });
+			await waitForLogLine(
+				joiner,
+				copyReasonLine(ctx.member, 'its log is not proven to hold every write it made'),
+				`${joiner.hostname} to refuse ${ctx.member.hostname} an answer from an unproven log`
+			);
+			await waitForLogLine(joiner, copySentLine(ctx.member), `${joiner.hostname} to copy to ${ctx.member.hostname}`);
+			await put(joiner, [record('from-timed-out', 'timed-out')]);
+			await waitForSameRows(
+				[ctx.leader, ctx.member, ctx.waited, joiner],
+				expected,
+				'every node to agree after the timed-out wait'
+			);
+		});
+	}
+);
+
+suite(
+	'Clone Node - a clone stopped mid-setup restarts and still answers from its log (harper#5119)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			Object.assign(ctx, await startClusterWithMember(ctx, expected));
+			started.push(ctx.leader, ctx.member);
+		});
+
+		// a restarted node is a new object on its context, so a context is torn down through its latest node
+		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+
+		// a restarted node logs to a new file where the run keeps logs, so only what it logged since is checked
+		const copyRequestTo = (peer) => `Requesting full copy of database ${DATABASE} from ws://${peer.hostname}:`;
+
+		/** Starts a clone with `env`, stops it once `stage()` passes, and restarts it without the test hooks. */
+		async function stopAndResume(env, stage) {
+			const cloneCtx = await startCloneContext(ctx, ctx.leader, { env });
+			started.push(cloneCtx);
+			await stage(cloneCtx.harper);
+			await killHarper(cloneCtx);
+			const mark = await logMark(cloneCtx.harper);
+			await startHarper(cloneCtx, await cloneOptions(ctx.leader, cloneCtx.harper.hostname));
+			await waitForAvailable(cloneCtx.harper);
+			return { node: cloneCtx.harper, resumed: await readLogSince(cloneCtx.harper, mark) };
+		}
+
+		async function joinsTheMember(node, id) {
+			await nameToMembers(node.hostname, [ctx.member], { untilTried: false });
+			await put(node, [record(id, node.hostname)]);
+			await waitForSameRows([ctx.leader, ctx.member, node], expected, `${node.hostname} and the members to agree`);
+			await assertReplayedTo(node, [ctx.member]);
+		}
+
+		test('stopped while downloading the snapshot, it restores it on the next start', async () => {
+			const { node, resumed } = await stopAndResume({ CLONE_SIMULATE_SNAPSHOT_DOWNLOAD_DELAY_MS: 60_000 }, (node) =>
+				waitForLogLine(node, `Holding the snapshot download of '${DATABASE}'`)
+			);
+			ok(resumed.includes(RESTORED), resumed);
+			await assertRestoredFromSnapshot(node, ctx.leader);
+			await joinsTheMember(node, 'from-download-resumed');
+		});
+
+		test('stopped after the restore, before joining the leader, it keeps the restored database', async () => {
+			const { node, resumed } = await stopAndResume({ CLONE_SIMULATE_AFTER_SNAPSHOT_DELAY_MS: 60_000 }, (node) =>
+				waitForLogLine(node, RESTORED)
+			);
+			ok(resumed.includes(`Database '${DATABASE}' was already restored from the leader's snapshot`), resumed);
+			ok(!resumed.includes(copyRequestTo(ctx.leader)), resumed);
+			await assertReplayedTo(node, [ctx.leader]);
+			await joinsTheMember(node, 'from-restore-resumed');
+		});
+
+		test('stopped after joining the leader, before setup finished, it resumes and proves the restore', async () => {
+			const { node, resumed } = await stopAndResume({ CLONE_SIMULATE_SETUP_DELAY_MS: 60_000 }, (node) =>
+				waitForCloneMarker(
+					node.dataRootDir,
+					(marker) => marker.replicationEstablished && !marker.setupComplete,
+					'replication established with setup pending'
+				)
+			);
+			ok(resumed.includes('Clone sync already in progress'), resumed);
+			ok(!resumed.includes(copyRequestTo(ctx.leader)), resumed);
+			await joinsTheMember(node, 'from-setup-resumed');
+		});
+	}
+);
+
+suite(
+	'Clone Node - a joiner waits out a source still receiving a base copy, then restores (harper#5119)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const started = [];
+		const WAITING = `Database '${DATABASE}' cannot be restored from the leader's snapshot yet`;
+
+		before(async () => {
+			// holds the leader's first base-copy commit open, so its copy pass stays live that long
+			ctx.leader = await startSeededLeader(ctx, expected, {
+				env: { HARPER_TEST_COPY_COMMIT_DELAY_ONCE_DB: DATABASE, HARPER_TEST_COPY_COMMIT_DELAY_MS: 90_000 },
+			});
+			started.push(ctx.leader);
+			await sleep(FIRST_FLOOR_MS);
+			// a forced copy stands in for a log the member cannot answer from, so the leader receives a base copy
+			const memberCtx = await startCloneContext(ctx, ctx.leader, {
+				env: { HARPER_TEST_FORCE_RETENTION_COPY_DATABASES: DATABASE },
+			});
+			started.push(memberCtx);
+			ctx.member = memberCtx.harper;
+			await waitForAvailable(ctx.member);
+			await waitForLogLine(ctx.leader, `[test] delaying first base-copy commit by 90000ms for db "${DATABASE}"`);
+		});
+
+		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+
+		test('a joiner whose wait runs out stops setup without copying', async () => {
+			const cloneCtx = await startCloneContext(ctx, ctx.leader, {
+				env: { CLONE_SIMULATE_SNAPSHOT_WAIT_LIMIT_MS: 5_000 },
+			});
+			started.push(cloneCtx);
+			ctx.gaveUp = cloneCtx;
+			const node = cloneCtx.harper;
+			await waitForLogLine(node, `Could not restore database '${DATABASE}' from the leader's snapshot in`);
+			const log = await readLog(node);
+			ok(log.includes(WAITING) && log.includes('receiving a base copy'), log);
+			ok(!log.includes('copying instead'), log);
+			ok(!log.includes(`Requesting full copy of database ${DATABASE} `), log);
+			const status = await sendOperation(node, { operation: 'get_status', id: 'availability' });
+			ok(status?.status !== 'Available', JSON.stringify(status));
+			await killHarper(cloneCtx);
+		});
+
+		test('a joiner waits for the source to finish its copy and restores from its snapshot', async () => {
+			const joiner = await startClone(ctx, ctx.leader);
+			started.push(joiner);
+			await waitForLogLine(joiner, WAITING);
+			ok((await readLog(joiner)).includes('receiving a base copy'));
+			await waitForAvailable(joiner, 300_000);
+			await assertRestoredFromSnapshot(joiner, ctx.leader);
+			await waitForSameRows([ctx.leader, ctx.member, joiner], expected, 'the waiting joiner and the members to agree');
+		});
+
+		test('the joiner that gave up restores from the snapshot on its next start', async () => {
+			const mark = await logMark(ctx.gaveUp.harper);
+			await startHarper(ctx.gaveUp, await cloneOptions(ctx.leader, ctx.gaveUp.harper.hostname));
+			// a start replaces the node object on its context
+			const node = ctx.gaveUp.harper;
+			await waitForAvailable(node);
+			ok((await readLogSince(node, mark)).includes(RESTORED));
+			await waitForSameRows([ctx.leader, ctx.member, node], expected, 'the resumed joiner and the members to agree');
+		});
+	}
+);
+
+suite(
+	'Clone Node - a source left with a base copy its sender never finished still serves snapshots (harper#5119)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const started = [];
+		const DELAY_MS = 15_000;
+
+		before(async () => {
+			ctx.leader = await startSeededLeader(ctx, expected, {
+				env: { HARPER_TEST_COPY_COMMIT_DELAY_ONCE_DB: DATABASE, HARPER_TEST_COPY_COMMIT_DELAY_MS: DELAY_MS },
+			});
+			started.push(ctx.leader);
+			await sleep(FIRST_FLOOR_MS);
+			const senderCtx = await startCloneContext(ctx, ctx.leader, {
+				env: { HARPER_TEST_FORCE_RETENTION_COPY_DATABASES: DATABASE },
+			});
+			started.push(senderCtx);
+			await waitForLogLine(ctx.leader, `[test] delaying first base-copy commit by ${DELAY_MS}ms for db "${DATABASE}"`);
+			// the sender goes for good while the leader holds its copy's first commit: that pass never settles
+			const sender = senderCtx.harper;
+			await killHarper(senderCtx);
+			await sendOperation(ctx.leader, { operation: 'remove_node', hostname: sender.hostname, force: true });
+			await sleep(DELAY_MS + 5_000);
+		});
+
+		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+
+		test('a joiner restores from the snapshot without waiting', async () => {
+			const mark = await logMark(ctx.leader);
+			const joiner = await startClone(ctx, ctx.leader);
+			started.push(joiner);
+			await waitForAvailable(joiner);
+			await assertRestoredFromSnapshot(joiner, ctx.leader);
+			const joinerLog = await readLog(joiner);
+			ok(!joinerLog.includes('cannot be restored from the leader'), joinerLog);
+			const leaderLog = await readLogSince(ctx.leader, mark);
+			const found = leaderLog.match(
+				new RegExp(
+					`Snapshot of '${DATABASE}' for a joining node holds (\\d+) base copies that stopped before finishing \\((\\d+) with a resume cursor\\)`
+				)
+			);
+			ok(found && Number(found[1]) >= 1, `the leader held no dead copy: ${leaderLog.slice(-4000)}`);
+			await waitForSameRows([ctx.leader, joiner], expected, 'the joiner and the leader to agree');
+		});
+	}
+);

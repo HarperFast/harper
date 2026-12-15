@@ -31,7 +31,8 @@ import { getHdbBasePath } from '../utility/environment/environmentManager.ts';
 import { getConfigPath } from '../config/configUtils.ts';
 import { getBackupDirPath } from '../config/configHelpers.ts';
 import { CONFIG_PARAMS, OPERATIONS_ENUM, PROCESS_NAME_ENV_PROP } from '../utility/hdbTerms.ts';
-import { ClientError } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
+import { copyReservations } from '../resources/subscriptionCheckpoint.ts';
 import * as signalling from '../utility/signalling.ts';
 import { SchemaEventMsg } from '../server/threads/itc.ts';
 import {
@@ -1097,8 +1098,33 @@ export function createBackupStream(
 	rootStore: RocksDatabase,
 	databaseName: string,
 	gzip: boolean,
-	excludeBlobs = false
+	excludeBlobs = false,
+	forJoin = false
 ): PassThrough {
+	// Read on the tick that starts the snapshot, before it: a pass that is dead now stays dead, its rows all
+	// committed, and one that reserves after this read is in the archive unlisted, which the join refuses.
+	let deadCopyReservations: [number, string | number][] | undefined;
+	if (forJoin) {
+		const reservations = copyReservations(rootStore);
+		if (reservations.some(({ live }) => live)) {
+			throw new ServerError(
+				`Database '${databaseName}' is receiving a base copy; a snapshot taken now would miss the rows still to come`,
+				503
+			);
+		}
+		deadCopyReservations = reservations.map(({ peerId, pass }) => [peerId, pass]);
+		if (reservations.length > 0) {
+			let cursors = 0;
+			for (const _row of (rootStore as any).dbisDb.getRange({
+				start: Symbol.for('copyCursor'),
+				end: [Symbol.for('copyCursor'), Buffer.from([0xff])],
+			}))
+				cursors++;
+			logger.info?.(
+				`Snapshot of '${databaseName}' for a joining node holds ${reservations.length} base copies that stopped before finishing (${cursors} with a resume cursor)`
+			);
+		}
+	}
 	const stream: any = new PassThrough();
 	// database names may legally contain `"` and `\` (schemaRegex) — sanitize so the quoted
 	// content-disposition filename stays parseable
@@ -1110,7 +1136,7 @@ export function createBackupStream(
 	stream.noCompression = true;
 	// One assembly for both variants: only a plain tar can have the manifest entry placed ahead of
 	// it, so the binding's own complete-archive (and native gzip) path is unusable here.
-	streamBackupArchive(rootStore, databaseName, gzip, excludeBlobs, stream).catch((error) => {
+	streamBackupArchive(rootStore, databaseName, gzip, excludeBlobs, stream, deadCopyReservations).catch((error) => {
 		// the consumer aborting (destroying the response) is the common case, not an error to re-raise
 		if (!stream.destroyed) stream.destroy(error);
 	});
@@ -1132,7 +1158,8 @@ async function streamBackupArchive(
 	databaseName: string,
 	gzip: boolean,
 	excludeBlobs: boolean,
-	out: PassThrough
+	out: PassThrough,
+	deadCopyReservations?: [number, string | number][]
 ): Promise<void> {
 	const blobRoots = excludeBlobs ? [] : getBlobPathsForDatabaseName(databaseName);
 	const plain = new PassThrough(); // the combined, uncompressed tar
@@ -1158,6 +1185,7 @@ async function streamBackupArchive(
 			blobs: !excludeBlobs,
 			blobRootCount: blobRoots.length,
 			roles: await collectDatabaseRoleNames(databaseName),
+			deadCopyReservations,
 		});
 		await writeWithBackpressure(
 			plain,

@@ -2008,6 +2008,11 @@ export interface SnapshotJoinIdentity {
 	refusedKeys?: string[];
 	/** Refused when the copy maps a node name starting with one of these. */
 	refusedNamePrefixes?: string[];
+	/**
+	 * The base copy pass reservations, as `[peerId, pass]`, the source found dead as it took the snapshot. Absent
+	 * means the source did not say, and every reservation is refused.
+	 */
+	deadCopyReservations?: [number, string | number][];
 }
 
 export interface SnapshotJoin {
@@ -2016,10 +2021,21 @@ export interface SnapshotJoin {
 	sourceId: number;
 	ownNodeId: number;
 	floor: number;
+	/** The source's database generation in the copy: the one that wrote its log. */
+	sourceGeneration?: string;
 }
 
-/** The copy is intact and unchanged, and cannot become a joining node's database. */
-export class SnapshotJoinRefused extends Error {}
+/**
+ * The copy is intact and unchanged, and cannot become a joining node's database. `retryable`: a snapshot taken later
+ * can, once work the source had in flight has finished.
+ */
+export class SnapshotJoinRefused extends Error {
+	retryable: boolean;
+	constructor(message: string, retryable = false) {
+		super(message);
+		this.retryable = retryable;
+	}
+}
 
 export function readSnapshotJoin(store: any): SnapshotJoin | undefined {
 	const stored = store.getBinarySync ? store.getBinarySync(SNAPSHOT_JOIN_KEY) : store.getBinary(SNAPSHOT_JOIN_KEY);
@@ -2101,13 +2117,22 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				const nodeLocalTables = nonReplicatingCatalogTables(catalogue);
 				if (nodeLocalTables.length > 0)
 					throw new SnapshotJoinRefused(`The copy holds tables that do not replicate: ${nodeLocalTables.join(', ')}`);
-				for (const name of [...(identity.refusedKeys ?? []), 'copyCursor']) {
+				for (const name of identity.refusedKeys ?? []) {
 					for (const _row of catalogue.getRange(catalogueRange(Symbol.for(name))))
 						throw new SnapshotJoinRefused(`The source had ${name} work in flight`);
 				}
+				const dead = identity.deadCopyReservations;
+				// A pass commits its reservation before its rows and its cursor after them, so with the source's list of
+				// dead passes a cursor is one this node resumes exactly as the source would. Without it the copy may be live.
+				if (!dead)
+					for (const _row of catalogue.getRange(catalogueRange(Symbol.for('copyCursor'))))
+						throw new SnapshotJoinRefused('The source had copyCursor work in flight');
 				for (const { key, value } of catalogue.getRange(catalogueRange(COPY_BOUND_KEY))) {
-					if (Array.isArray(key) && key[2] === 'reserved')
-						throw new SnapshotJoinRefused('The source holds a base copy that was never settled');
+					if (Array.isArray(key) && key[2] === 'reserved') {
+						if (!dead) throw new SnapshotJoinRefused('The source holds a base copy that was never settled');
+						if (!dead.some(([peerId, pass]) => peerId === key[1] && pass === key[3]))
+							throw new SnapshotJoinRefused('The source began a base copy as the snapshot was taken', true);
+					}
 					if (Array.isArray(key)) unnamed(key[1]);
 					for (const originId of Object.keys(value ?? {})) unnamed(Number(originId));
 					// rows of that name that arrived by copy leave no log and no seq row
@@ -2118,7 +2143,8 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 					root,
 					(read) => {
 						const floor = decodeAuditFloor(read(ORIGIN_CLOSED_FLOOR_KEY));
-						if (!isValidFloor(floor)) throw new SnapshotJoinRefused('The copy records no origin-closed floor');
+						// a database certifies its first floor seconds after it opens
+						if (!isValidFloor(floor)) throw new SnapshotJoinRefused('The copy records no origin-closed floor', true);
 						let assigned: ReturnType<typeof mappingForJoiningNode>;
 						try {
 							assigned = mappingForJoiningNode(read(REMOTE_NODE_IDS_KEY), sourceName, nodeName);
@@ -2131,6 +2157,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 							sourceId: assigned.sourceId,
 							ownNodeId: assigned.ownNodeId,
 							floor,
+							sourceGeneration: decodeGeneration(read(DATABASE_GENERATION_KEY))?.id,
 						};
 						const writes: Array<[symbol, Uint8Array]> = [
 							[REMOTE_NODE_IDS_KEY, assigned.mapping],

@@ -46,6 +46,7 @@ import {
 	routesRestrictReplication,
 	snapshotCloneRefusal,
 	snapshotJoinIdentity,
+	snapshotRestoreRetries,
 } from './snapshotClone.ts';
 import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader } from './leaderRequest.ts';
 import { assertResumedShard, chooseCloneShard, CloneShardRefusedError, requireLeaderMaps } from './cloneShard.ts';
@@ -130,6 +131,10 @@ const DEFAULT_SYNC_TIMEOUT_MS = 300000;
 const DEFAULT_SYNC_CHECK_INTERVAL_MS = 3000;
 const VERSION_PROBE_RETRY_DELAY_MS = 1000;
 const VERSION_PROBE_MAX_DELAY_MS = 4000;
+// Under Central Manager's 30-minute stall rule: a clone waiting on a busy source does not grow on disk.
+const SNAPSHOT_WAIT_LIMIT_MS = 20 * 60 * 1000;
+const SNAPSHOT_RETRY_MIN_DELAY_MS = 1000;
+const SNAPSHOT_RETRY_MAX_DELAY_MS = 30 * 1000;
 // Floor for the size-derived sync-wait ceiling, which guarantees the wait terminates even when data
 // keeps arriving without ever converging (arrivals slide the stall deadline).
 const MIN_MAX_CLONE_DURATION_MS = 3600000;
@@ -352,6 +357,7 @@ export async function cloneNode(): Promise<void> {
 			// refined against a TLS-only (e.g. v4) leader.
 			leaderReplicationURL = resumeMarker.leaderReplicationURL ?? leaderReplicationURL;
 			log(`Clone sync already in progress; replication already established with ${leaderReplicationURL}`);
+			if (!resumeMarker.setupComplete) await proveJoinedDatabases();
 		} else {
 			// A marker recording only the intent is indeterminate — the crash may have landed either side
 			// of setNode(). Replay rather than infer: a local hdb_nodes row is not evidence the leader
@@ -537,6 +543,9 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 			Array.from(getHDBNodeTable().search([])),
 		].some(routesRestrictReplication);
 	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases, restrictedRoutes);
+	// Test hook: holds the window between the snapshots and accepting this node onto the leader
+	const snapshotDelayMs = parseInt(process.env.CLONE_SIMULATE_AFTER_SNAPSHOT_DELAY_MS, 10);
+	if (snapshotDelayMs > 0) await sleep(snapshotDelayMs);
 
 	// After the snapshots: an application's schema would create its database first, and a retried attempt
 	// would then find it existing and copy it.
@@ -1397,16 +1406,7 @@ async function cloneSnapshots(
 		throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
 	};
 	const { databases } = await import('../../resources/databases.ts');
-	const { readSnapshotJoin, proveOwnLogWhole } = await import('../../resources/auditStore.ts');
-	// also on a retried attempt: its database was restored, and since written, by this clone setup only
-	const proveRestored = (dbName: string) => {
-		const tables: any[] = Object.values(databases[dbName] ?? {});
-		if (tables.length > 0)
-			proveOwnLogWhole(
-				tables[0].primaryStore.rootStore,
-				tables.every((table) => table.audit === true)
-			);
-	};
+	const { readSnapshotJoin } = await import('../../resources/auditStore.ts');
 	// before anything below can skip it: nothing else finishes a restore an earlier attempt left reserving a database
 	for (const dbName of databasesReservedByRestore()) {
 		if (typeof leaderName !== 'string' || !leaderName)
@@ -1417,7 +1417,7 @@ async function cloneSnapshots(
 			snapshotJoinIdentity(leaderName, getThisNodeName())
 		);
 		log(`Finished the interrupted restore of database '${dbName}' from the leader's snapshot`);
-		if (!restart) proveRestored(dbName);
+		if (!restart) await proveRestored(dbName);
 		finish(dbName, restart);
 	}
 	if (skipSnapshot || typeof leaderName !== 'string' || !leaderName) return;
@@ -1449,7 +1449,7 @@ async function cloneSnapshots(
 		const joined = loaded?.auditStore && readSnapshotJoin(loaded.auditStore);
 		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) {
 			log(`Database '${dbName}' was already restored from the leader's snapshot`);
-			proveRestored(dbName);
+			await proveRestored(dbName);
 			continue;
 		}
 		if (refusal) {
@@ -1458,20 +1458,82 @@ async function cloneSnapshots(
 		}
 		const started = Date.now();
 		let restart: (() => void) | undefined;
-		try {
-			const restored = await restoreJoinSnapshot(
-				dbName,
-				() => requestLeaderSnapshot(leaderHTTPTarget(), dbName),
-				identity
-			);
-			log(`Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`);
-			restart = restored.restart;
-			if (!restart) proveRestored(dbName);
-		} catch (err) {
-			if (err instanceof SnapshotJoinBlocked) throw err;
-			log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
+		// Test hook: shortens the wait for a source that is still receiving a base copy
+		const waitLimitMs = parseInt(process.env.CLONE_SIMULATE_SNAPSHOT_WAIT_LIMIT_MS, 10) || SNAPSHOT_WAIT_LIMIT_MS;
+		const backoff = createBackoff({
+			initialMs: SNAPSHOT_RETRY_MIN_DELAY_MS,
+			minMs: SNAPSHOT_RETRY_MIN_DELAY_MS,
+			maxMs: SNAPSHOT_RETRY_MAX_DELAY_MS,
+			budgetMs: waitLimitMs,
+		});
+		for (;;) {
+			try {
+				const restored = await restoreJoinSnapshot(
+					dbName,
+					async () => {
+						// Test hook: holds the download open so a test can stop the clone mid-restore
+						const downloadDelayMs = parseInt(process.env.CLONE_SIMULATE_SNAPSHOT_DOWNLOAD_DELAY_MS, 10);
+						if (downloadDelayMs > 0) {
+							log(`Holding the snapshot download of '${dbName}' for ${downloadDelayMs}ms`);
+							await sleep(downloadDelayMs);
+						}
+						return requestLeaderSnapshot(leaderHTTPTarget(), dbName);
+					},
+					identity
+				);
+				log(`Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`);
+				restart = restored.restart;
+				if (!restart) await proveRestored(dbName);
+				break;
+			} catch (err) {
+				if (err instanceof SnapshotJoinBlocked) throw err;
+				if (!snapshotRestoreRetries(err)) {
+					log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
+					break;
+				}
+				const delay = backoff.nextDelay();
+				if (delay === undefined)
+					throw new Error(
+						`Could not restore database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms: ${err}`,
+						{ cause: err }
+					);
+				log(
+					`Database '${dbName}' cannot be restored from the leader's snapshot yet (${err}); trying again in ${delay}ms`
+				);
+				await sleep(delay);
+			}
 		}
 		finish(dbName, restart);
+	}
+}
+
+/**
+ * Records the own-log proof for a database this clone setup restored, a retried attempt included: since the
+ * restore only this setup has written to it.
+ */
+async function proveRestored(dbName: string): Promise<void> {
+	const { databases } = await import('../../resources/databases.ts');
+	const { proveOwnLogWhole } = await import('../../resources/auditStore.ts');
+	// Test hook: holds the window in which a peer asks before the proof exists
+	const simulatedDelayMs = parseInt(process.env.CLONE_SIMULATE_OWN_LOG_PROOF_DELAY_MS, 10);
+	if (simulatedDelayMs > 0) await sleep(simulatedDelayMs);
+	const tables: any[] = Object.values(databases[dbName] ?? {});
+	if (tables.length > 0)
+		proveOwnLogWhole(
+			tables[0].primaryStore.rootStore,
+			tables.every((table) => table.audit === true)
+		);
+}
+
+/** A resumed attempt skips the snapshot step, so it proves the databases this setup restored here. */
+async function proveJoinedDatabases(): Promise<void> {
+	const { databases } = await import('../../resources/databases.ts');
+	const { readSnapshotJoin } = await import('../../resources/auditStore.ts');
+	const { getThisNodeName } = await import('../../server/nodeName.ts');
+	for (const [dbName, tables] of Object.entries(databases)) {
+		const table: any = Object.values(tables ?? {})[0];
+		if (table?.auditStore && readSnapshotJoin(table.auditStore)?.node === getThisNodeName())
+			await proveRestored(dbName);
 	}
 }
 

@@ -743,6 +743,8 @@ export class ResourceBridge extends BridgeMethods {
 		include_audit?: boolean;
 		gzip?: boolean;
 		exclude_blobs?: boolean;
+		/** Set by a node joining the cluster from this snapshot: refused while a base copy is still arriving. */
+		snapshot_join?: boolean;
 	}): Promise<Readable> {
 		const databaseName = getBackupObj.database || getBackupObj.schema || 'data';
 		const database = getDatabases()[databaseName];
@@ -772,6 +774,9 @@ export class ResourceBridge extends BridgeMethods {
 			if (getBackupObj.exclude_blobs !== undefined && typeof getBackupObj.exclude_blobs !== 'boolean') {
 				throw new ClientError(`'exclude_blobs' must be a boolean`);
 			}
+			if (getBackupObj.snapshot_join !== undefined && typeof getBackupObj.snapshot_join !== 'boolean') {
+				throw new ClientError(`'snapshot_join' must be a boolean`);
+			}
 			const rootStore = resolveSingleRootStore(databaseName);
 			// gzip defaults on (it compresses the snapshot substantially); gzip=false opts out.
 			// blobs are included by default; exclude_blobs=true streams an engine-only tar.
@@ -779,7 +784,8 @@ export class ResourceBridge extends BridgeMethods {
 				rootStore,
 				databaseName,
 				getBackupObj.gzip !== false,
-				getBackupObj.exclude_blobs === true
+				getBackupObj.exclude_blobs === true,
+				getBackupObj.snapshot_join === true
 			);
 		}
 		if (getBackupObj.gzip !== undefined) {

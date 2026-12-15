@@ -86,9 +86,20 @@ replicates, the database is not sharded and does not exist here, and no route or
 replicates (`routesRestrictReplication`). The restored database keeps the leader's
 node ids and takes a new one for this node (`stampSnapshotJoin`), so this node resumes from the leader below
 the leader's origin-closed floor instead of copying. The stamp writes a plain position and no certification
-mark; a route earns those by receiving. A refusal or failure leaves the database to the base copy, except one
-that leaves the destination reserved (`SnapshotJoinBlocked`): setup then stops before `setNode`, so the next
-start runs it again and finishes that restore.
+mark; a route earns those by receiving. A refusal under 500 leaves the database to the base copy; anything else
+(a source still receiving a base copy, a fault, a lost connection) takes a later snapshot until
+`SNAPSHOT_WAIT_LIMIT_MS`, then stops setup (`snapshotRestoreRetries`). A failure that leaves the destination
+reserved (`SnapshotJoinBlocked`) also stops setup before `setNode`, so the next start finishes that restore.
+
+The source takes a joining node's snapshot only while no base copy it receives is live, since the rows such a
+copy applies afterwards carry no log entry and would never reach the clone. Each pass holds
+`copyPassLockKey` from `COPY_START` until none of its rows can still commit, and commits its own reservation row
+before any of its rows, so a pass the source cannot find by its row has nothing in the snapshot. `createBackupStream`
+reads the reservations on the tick that starts the snapshot: a live one refuses with 503, and the dead ones go in
+the manifest (`dead_copy_reservations`). The join keeps a listed one, which still voids certification below its
+bound, and refuses one not listed as a pass that began during the snapshot (retryable). A pass writes its cursor
+only after its rows commit, so with the list a cursor belongs to a dead pass: the join keeps it, and this node
+resumes that copy as the source would. Without the list a reservation or cursor refuses, as the copy may be live.
 
 A node that joined this way owes no base copy to a requester holding no position for it
 (`logAnswerRefusal` in `replication/replicationConnection.ts`): it resumes that requester from just below the
@@ -98,7 +109,9 @@ whose rows or retained history carry this node's id or an id with no name (`join
 `proveOwnLogWhole` records, in process memory only, that every table was audited at the join; building an
 unaudited table class revokes it (`revokeOwnLogWhole`), and a restart loses it, since an older build could have
 written in between; only a retried clone setup, which restored the database itself, records it again. Every other origin the node holds must reach the requester directly (the request's
-exclusion list) or by replay from the requester's own cursor for it, which a removed node has. That cursor counts
+exclusion list) or by replay from the requester's own cursor for it, which a removed node has. The requester's own
+writes are left out only when no route row names another of its database generations (`requesterHoldsOwnWrites`):
+a requester whose database was recreated may have lost writes this node holds. That cursor counts
 only for an origin the requester says it holds whole (`originsHeldWhole`: a route certified from the origin's first
 entry, nothing copied in), since a cursor alone says nothing about rows below it; otherwise the copy runs as before.
 Only a log answer certifies a route from that first entry: the sender announces it (`LOG_ANSWER`) before replaying,
@@ -120,7 +133,7 @@ it under open sessions.
 
 **Where.** `snapshotClone.ts` (`snapshotCloneRefusal`, `snapshotJoinIdentity`), `cloneNode.ts`
 `cloneSnapshots`, `cloneAttempt.ts` (`cloneHoldsNewDatabases`); core `restoreJoinSnapshot` and
-`stampSnapshotJoin`, which no operation reaches. Tests: `unitTests/cloneNode/snapshotClone.test.mjs`,
+`stampSnapshotJoin`, which no operation reaches, and `copyReservations`. Tests: `unitTests/cloneNode/snapshotClone.test.mjs`,
 `integrationTests/cloneNode/cloneSnapshot.test.mjs`; core
 `unitTests/resources/snapshotJoin.test.js`, `unitTests/dataLayer/restoreJoinSnapshot.test.js`;
 `unitTests/replication/logAnswer.test.mjs`.

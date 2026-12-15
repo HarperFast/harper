@@ -451,6 +451,22 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		]);
 	});
 
+	it('PendingRouteState marks a log answer as answered whole, and drops the mark with the certification', () => {
+		const state = new PendingRouteState();
+		state.certifiedFrom(1, 0, 'g1', true);
+		state.certifiedFrom(2, T - 5, 'g1', true);
+		const ev1 = {};
+		state.attachTo(ev1);
+		assert.deepStrictEqual(ev1.originRouteStates, [
+			[1, 0, undefined, undefined, 'g1', undefined, true],
+			[2, T - 5, undefined, undefined, 'g1'],
+		]);
+		state.partialHistory(1, true);
+		const ev2 = {};
+		state.attachTo(ev2);
+		assert.deepStrictEqual(ev2.originRouteStates[0], [1, undefined, true, undefined, 'g1', undefined]);
+	});
+
 	it('PendingRouteState tracks pending revocations and checkpointGradeRow rejects holes, partialHistory, and revocations', () => {
 		const state = new PendingRouteState();
 		assert.strictEqual(state.hasPendingRevocation(3), false);

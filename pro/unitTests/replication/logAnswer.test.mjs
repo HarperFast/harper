@@ -22,6 +22,10 @@ describe('Answering a request with no position from the log of a snapshot-born n
 	it('owes no copy when every other origin reaches the requester directly', () => {
 		assert.strictEqual(logAnswerRefusal(answerable()), undefined);
 	});
+	it('leaves out the requester’s own writes when its database is the one this node recorded', () => {
+		const state = answerable({ heldOrigins: ['local', 'leader', 'requester'], excluded: ['requester', 'leader'] });
+		assert.strictEqual(logAnswerRefusal(state), undefined);
+	});
 	it('owes no copy for an origin the requester holds whole and sent its own cursor for', () => {
 		const state = answerable({
 			heldOrigins: ['local', 'leader', 'member', 'removed'],
@@ -70,9 +74,13 @@ describe('Answering a request with no position from the log of a snapshot-born n
 			/cursor for removed is past/,
 		],
 		[
-			'the requester’s own writes when its database is not the one this node recorded',
-			{ heldOrigins: ['local', 'leader', 'requester'], requesterHistoryIntact: false },
-			/no other route to requester/,
+			'the requester’s own writes when its database is not the one this node recorded, though it excludes itself',
+			{
+				heldOrigins: ['local', 'leader', 'requester'],
+				excluded: ['requester', 'leader', 'member'],
+				requesterHistoryIntact: false,
+			},
+			/lost writes of its own/,
 		],
 		['a request for more than the own log', { plainRequest: false }, /more than this node's own log/],
 		['a peer that cannot take a position', { peerRecordsPosition: false }, /cannot record a position/],

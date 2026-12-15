@@ -15,7 +15,8 @@ const { transaction } = require('#src/resources/transaction');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { clearThisNodeName } = require('#src/server/nodeName');
-const { getThisNodeId, exportIdMapping } = require('#src/resources/nodeIdMapping');
+const { getThisNodeId, exportIdMapping, getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { copyPassLockKey } = require('#src/resources/subscriptionCheckpoint');
 const { persistOriginClosedFloor, readSnapshotJoin } = require('#src/resources/auditStore');
 const { certifyOriginFloor } = require('#src/resources/originClosedFloor');
 const { backupDirForDatabase, createBackupStream, restoreStagedOnline } = require('#src/dataLayer/rocksdbBackup');
@@ -99,9 +100,10 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		}
 		return archiveOf(Items, name);
 	}
-	async function archiveOf(Items, name) {
+	async function archiveOf(Items, name, forJoin = false) {
 		const chunks = [];
-		for await (const chunk of createBackupStream(Items.primaryStore.rootStore, name, true, false)) chunks.push(chunk);
+		for await (const chunk of createBackupStream(Items.primaryStore.rootStore, name, true, false, forJoin))
+			chunks.push(chunk);
 		assert.strictEqual(await closeDatabase(name, { requireClosed: true }), true);
 		return Buffer.concat(chunks);
 	}
@@ -130,6 +132,71 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		assert.strictEqual(getThisNodeId(Items.auditStore), mapping[JOINER]);
 		assert.ok(mapping[JOINER] > 0);
 		assert.strictEqual(readSnapshotJoin(Items.auditStore).source, SOURCE);
+		assert.deepStrictEqual(stagingLeft(name), []);
+	});
+
+	it('takes no snapshot for a joining node while a base copy still arrives, and names the dead passes it took', async function () {
+		let peerId;
+		const passes = { live: 'live-pass', dead: 'dead-pass' };
+		const reservation = (pass) => [Symbol.for('copyBound'), peerId, 'reserved', pass];
+		let rootStore;
+		useNodeName(SOURCE);
+		const sourceName = `join_source_${process.pid}_${++sequence}`;
+		created.push(sourceName);
+		const Items = table(definition(sourceName));
+		await Items.put({ id: 'a', label: 'from-source' });
+		rootStore = Items.auditStore.rootStore;
+		let certified = certifyOriginFloor(rootStore);
+		for (let retry = 0; certified === null && retry < 100; retry++) certified = certifyOriginFloor(rootStore);
+		persistOriginClosedFloor(Items.auditStore, certified);
+		peerId = getIdOfRemoteNode('copying-peer', Items.auditStore);
+		await rootStore.dbisDb.put(reservation(passes.live), { [peerId]: 5 });
+		await rootStore.dbisDb.put(reservation(passes.dead), { [peerId]: 4 });
+		const cursorKey = [Symbol.for('copyCursor'), peerId];
+		const cursor = { copyStartTime: 1, currentTable: 'Items', afterKey: 'a' };
+		await rootStore.dbisDb.put(cursorKey, cursor);
+		assert.ok(rootStore.tryLock(copyPassLockKey(passes.live)));
+		try {
+			assert.throws(
+				() => createBackupStream(rootStore, sourceName, true, false, true),
+				(error) => error.statusCode === 503 && /receiving a base copy/.test(error.message)
+			);
+			// an operator's backup is not held up by it
+			const ordinary = createBackupStream(rootStore, sourceName, true, false);
+			for await (const _chunk of ordinary);
+		} finally {
+			rootStore.unlock(copyPassLockKey(passes.live));
+		}
+		const archive = await archiveOf(Items, sourceName, true);
+		const name = target();
+		useNodeName(JOINER);
+		await restoreJoinSnapshot(name, () => Readable.from([archive]), identity);
+		const Joined = getDatabases()[name].Items;
+		assert.strictEqual((await Joined.get('a')).label, 'from-source');
+		assert.deepStrictEqual(
+			{ ...Joined.auditStore.rootStore.dbisDb.getSync(reservation(passes.dead)) },
+			{ [peerId]: 4 }
+		);
+		// the dead copy's cursor comes too, so this node resumes that copy as the source would
+		assert.deepStrictEqual({ ...Joined.auditStore.rootStore.dbisDb.getSync(cursorKey) }, cursor);
+	});
+
+	it('refuses a reservation in a snapshot taken without the dead-pass list, and leaves nothing behind', async function () {
+		const archive = await sourceArchive({
+			prepare: async (Items) => {
+				const peerId = getIdOfRemoteNode('copying-peer', Items.auditStore);
+				await Items.auditStore.rootStore.dbisDb.put([Symbol.for('copyBound'), peerId, 'reserved', 'pass'], {
+					[peerId]: 5,
+				});
+			},
+		});
+		const name = target();
+		useNodeName(JOINER);
+		await assert.rejects(
+			restoreJoinSnapshot(name, () => Readable.from([archive]), identity),
+			(error) => error.statusCode === 409 && /never settled/.test(error.message)
+		);
+		assert.strictEqual(getDatabases()[name], undefined);
 		assert.deepStrictEqual(stagingLeft(name), []);
 	});
 
