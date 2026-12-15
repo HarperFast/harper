@@ -8,7 +8,8 @@
 set -eu
 harper=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 if command -v apk > /dev/null; then
-	apk add --no-cache python3 make g++ linux-headers > /dev/null
+	# gcompat: @harperfast/rocksdb-js's musl binary still needs the glibc loader.
+	apk add --no-cache python3 make g++ linux-headers gcompat > /dev/null
 fi
 npm ci --ignore-scripts --no-audit --no-fund
 npm run build:native

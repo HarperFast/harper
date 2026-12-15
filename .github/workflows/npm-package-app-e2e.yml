@@ -157,7 +157,7 @@ jobs:
           set -euo pipefail
           consumer="$RUNNER_TEMP/harper-consumer"
           mkdir -p "$consumer"
-          printf '%s\n' '{"name":"harper-consumer","private":true}' > "$consumer/package.json"
+          node native/scripts/stubPlatformPackages.mts "$consumer" "$(jq -r .version package.json)"
           npm install --prefix "$consumer" "$GITHUB_WORKSPACE/package/harper.tgz" --ignore-scripts --no-audit --no-fund
           rm -rf "$consumer/node_modules"
           npm ci --prefix "$consumer" --ignore-scripts --no-audit --no-fund

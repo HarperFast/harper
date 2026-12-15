@@ -128,6 +128,7 @@ jobs:
           consumer="$RUNNER_TEMP/consumer"
           mkdir -p "$consumer"
           printf '%s\n' '{"name":"harper-pro-consumer","private":true,"allowScripts":{"re2":true}}' > "$consumer/package.json"
+          node native/scripts/stubPlatformPackages.mts "$consumer" "$(jq -r .version package.json)"
           npm install --prefix "$consumer" "$PACKAGE" --no-audit --no-fund
           node "$BUNDLE_CHECK" installed "$consumer/node_modules/@harperfast/harper-pro" "$LOCK"
           rm -rf "$consumer/node_modules"

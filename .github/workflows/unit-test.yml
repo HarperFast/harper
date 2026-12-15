@@ -108,14 +108,14 @@ jobs:
         timeout-minutes: 3
         run: npm run build
 
-      # The uWS tests in this shard load the checkout's own native addon; without it they would skip.
+      # The uWS tests in these shards load the checkout's own native addon; without it they would skip.
       - name: Build the native addon
-        if: matrix.shard == 'server'
+        if: matrix.shard == 'server' || matrix.shard == 'components'
         timeout-minutes: 5
         run: npm run build:native
 
       - name: Verify the native addon loads
-        if: matrix.shard == 'server'
+        if: matrix.shard == 'server' || matrix.shard == 'components'
         run: node -e "require('./dist/native/lib/uws.js').App().close()"
 
       - name: Type contract tests
