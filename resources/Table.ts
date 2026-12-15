@@ -1766,7 +1766,7 @@ interface TableResourceClass {
 	/**
 	 * Coerce the id as a string to the correct type for the primary key
 	 */
-	coerceId(id: string): number | string;
+	coerceId(id: string): number | string | bigint;
 	/**
 	 * A branch's Table classes deliberately carry the BASE's logical database name so an
 	 * application's schema and code resolve unchanged (harper#643). That makes every schema
@@ -2404,18 +2404,16 @@ type SharedLiveEvent = {
 	event: any;
 	next: SharedLiveEvent | undefined;
 };
-// Field by field: spreading a stored entry or an audit record would deliver storage metadata and the audit user.
-function storedBigInt(value: bigint): number | bigint {
-	const number = Number(value);
-	return Number.isFinite(number) && BigInt(number) === value ? number : value;
-}
-/** The id as the key codec decodes it: a bigint a double holds exactly is stored as that double. */
+/**
+ * The id as the key codec decodes it: a bigint a double holds exactly is stored as that double. A composite id is
+ * left alone: its parts are joined into a routing path, where a converted part could spell another id's.
+ */
 export function storedIdForm(id: Id): Id {
-	if (typeof id === 'bigint') return storedBigInt(id) as Id;
-	if (Array.isArray(id) && id.some((part) => typeof part === 'bigint'))
-		return id.map((part) => (typeof part === 'bigint' ? storedBigInt(part) : part)) as Id;
-	return id;
+	if (typeof id !== 'bigint') return id;
+	const number = Number(id);
+	return Number.isFinite(number) && BigInt(number) === id ? number : id;
 }
+// Field by field: spreading a stored entry or an audit record would deliver storage metadata and the audit user.
 function currentRecordEvent(id: Id, entry: any) {
 	return {
 		id,
@@ -2773,7 +2771,6 @@ export function makeTable(options): TableResourceClass {
 		} else record[createdTimeProperty.name] = timestampValue(createdTimeProperty, version);
 	}
 	let bigintPrimaryKey = primaryKeyAttribute?.type === 'BigInt';
-	/** An id read back from the store or the log, in the primary key's declared type. */
 	const eventId = (id: any): any => (bigintPrimaryKey && Number.isInteger(id) ? BigInt(id) : id);
 	const tableGeneration = options.storageGeneration ?? (primaryKeyAttribute as any)?.generation;
 	const createdTime: number | undefined = options.createdTime ?? (primaryKeyAttribute as any)?.createdTime;
@@ -5230,7 +5227,7 @@ export function makeTable(options): TableResourceClass {
 		 * @param id
 		 * @returns
 		 */
-		static coerceId(id: string): number | string {
+		static coerceId(id: string): number | string | bigint {
 			if (id === '') return null;
 			return coerceType(id, primaryKeyAttribute);
 		}
@@ -11440,7 +11437,6 @@ export function makeTable(options): TableResourceClass {
 					? selectedNames(request.select)
 					: permissionSelect && permittedScalarAttributes(permissionSelect);
 			const requestedId = requestTargetToId(request) ?? null; // treat undefined and null as the root
-			// audit ids are compared in the form the log decodes them to; store reads keep the caller's id
 			const thisId = storedIdForm(requestedId);
 			// the principal's @rowAccess read scope filters every delivery, and keys the checkpoint so a position is only
 			// resumed under the same bound rules; hashed, since a bound claim can be longer than a checkpoint may carry
@@ -14477,7 +14473,7 @@ export function makeTable(options): TableResourceClass {
 			!(type === 'put' || type === 'patch' || type === 'delete' || type === 'invalidate' || type === 'relocate')
 		)
 			return event;
-		const entry = primaryStore.getEntry(storedIdForm(event.id));
+		const entry = primaryStore.getEntry(bigintPrimaryKey ? storedIdForm(event.id) : event.id);
 		if (!entry || entry.version <= event.version) return event;
 		if (!getFullRecord) return;
 		// a live event is shared with the record's other subscribers (sharedLiveEvent), so it is copied, not rewritten
