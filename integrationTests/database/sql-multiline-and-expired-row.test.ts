@@ -1,10 +1,3 @@
-/**
- * End-to-end regressions for two SQL 500s:
- * 1. Multi-line and tab-separated SELECT/INSERT/UPDATE/DELETE across auto, new, and legacy sql.engine modes.
- * 2. Legacy and auto-fallback reads over expired-but-unswept rows returning 200 with those rows, as search returns
- *    them, on RocksDB and LMDB.
- */
-
 import { suite, test, before, after } from 'node:test';
 import { strictEqual, deepStrictEqual } from 'node:assert';
 import { resolve } from 'node:path';
