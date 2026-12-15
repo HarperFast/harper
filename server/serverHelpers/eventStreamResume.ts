@@ -44,7 +44,7 @@ function logKeyScope(tableClass: any, portable: boolean): string | undefined {
 	return portable ? `@${table.slice(0, 16)}` : `@${generation}.${table.slice(0, 16)}`;
 }
 
-/** No other node issues it, and no other state of the table here. */
+/** Distinct for each state of the table on this node as well. */
 function unplacedIncarnation(tableClass: any): string {
 	return `?${getThisNodeName()}\0${tableClass.storageGeneration ?? ''}\0${tableClass.createdTime ?? ''}`;
 }

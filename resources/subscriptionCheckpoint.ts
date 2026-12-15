@@ -114,7 +114,6 @@ export function readCopyBounds(dbisDb: any): Map<number, number> {
 	return scanCopyBounds(dbisDb);
 }
 
-/** Merges every bound row, adding to `peers` each peer a row other than a projection hole's names. */
 function scanCopyBounds(dbisDb: any, peers?: Set<number>): Map<number, number> {
 	const bounds = new Map<number, number>();
 	for (const { key, value } of dbisDb.getRange({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {

@@ -12781,7 +12781,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const version = auditRecord.version;
 						if (!(copiedVersionByOrigin.get(event.nodeId)! >= version))
 							copiedVersionByOrigin.set(event.nodeId, version);
-						// every row waits for the pass's fence, even one an earlier pass's bound already covers
 						const committed = committedCopyBounds.get(event.nodeId)! >= version && committedFence >= passFence;
 						if (!committed && !(passReservedBounds.get(event.nodeId)! >= version)) {
 							const reserved = copyBoundReservation(version, copyModeStartTime);
