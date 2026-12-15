@@ -7,8 +7,8 @@
 #   docker run --rm -v "$PWD:/src" -w /src node:24-bookworm bash native/scripts/asanTest.sh
 set -euo pipefail
 work=$(mktemp -d)
-# The tests find a checkout's native/ beside its package.json, and Harper's loader in utility/.
-tar --exclude=./native/build --exclude=./node_modules -cf - package.json utility native | tar -C "$work" -xf -
+# The tests find a checkout's native/ beside its package.json, Harper's loader in utility/, and the PROXY decoder in server/.
+tar --exclude=./native/build --exclude=./node_modules -cf - package.json utility native server/serverHelpers/proxyProtocol.ts server/serverHelpers/peerAddress.ts | tar -C "$work" -xf -
 cd "$work/native/deps/uWebSockets/src"
 perl -0pi -e 's|(httpResponseData->~HttpResponseData<SSL>\(\);)|$1 ASAN_POISON_MEMORY_REGION(httpResponseData, sizeof(HttpResponseData<SSL>));|' HttpContext.h
 perl -0pi -e 's|(webSocketData->~WebSocketData\(\);)|$1 ASAN_POISON_MEMORY_REGION(webSocketData, sizeof(WebSocketData));|' WebSocketContext.h

@@ -134,7 +134,10 @@ jobs:
           rm -rf "$consumer/node_modules"
           npm ci --prefix "$consumer" --no-audit --no-fund
           node "$BUNDLE_CHECK" installed "$consumer/node_modules/@harperfast/harper-pro" "$LOCK"
-          npm ls --prefix "$consumer" --all > /dev/null
+          # npm 10 reports a file: override as invalid against the exact pin it replaces.
+          listing=$(npm ls --prefix "$consumer" --all --json 2> /dev/null || true)
+          problems=$(printf '%s' "$listing" | jq -rn 'input | .problems // [] | .[] | select(test("^invalid: @harperfast/harper-(darwin|linux|win32)-") | not)')
+          if [ -n "$problems" ]; then echo "$problems"; exit 1; fi
 
       - name: Bundled files are byte-identical to the archive
         run: |

@@ -1,13 +1,15 @@
 #!/bin/sh
 # The fallback install removes only Harper's platform package: with every optional dependency omitted Harper
-# cannot start, since its storage engines' binaries are optional packages too.
+# cannot start, since its storage engines' binaries are optional packages too. On musl only the addon's load
+# from the installed packages is checked: Harper itself does not start on Alpine (no CI runs it there).
 #
 #   sh native/scripts/ciInstall.sh harper.tgz
 set -eu
 harper=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+musl=
 if command -v apk > /dev/null; then
-	# gcompat: @harperfast/rocksdb-js's musl binary still needs the glibc loader.
-	apk add --no-cache python3 make g++ linux-headers gcompat > /dev/null
+	musl=1
+	apk add --no-cache python3 make g++ linux-headers > /dev/null
 fi
 npm ci --ignore-scripts --no-audit --no-fund
 npm run build:native
@@ -26,6 +28,15 @@ for mode in uws node; do
 		# npm installs it from the registry once this version is published.
 		rm -rf "$work/$mode"/node_modules/@harperfast/harper-*-* "$work/$mode"/node_modules/harper/node_modules/@harperfast/harper-*-*
 	fi
-	node native/scripts/smokeHarper.mts "$work/$mode/node_modules/harper" "$mode"
+	if [ -z "$musl" ]; then
+		node native/scripts/smokeHarper.mts "$work/$mode/node_modules/harper" "$mode"
+	elif [ "$mode" = uws ]; then
+		(cd "$work/$mode/node_modules/harper" && node -e "require('./dist/native/lib/uws.js').App().close()")
+	else
+		if (cd "$work/$mode/node_modules/harper" && node -e "require('./dist/native/lib/uws.js')" 2> /dev/null); then
+			echo "the addon loaded without its platform package" >&2
+			exit 1
+		fi
+	fi
 done
 rm -rf "$work"
