@@ -12,7 +12,7 @@ const { execFile } = require('node:child_process');
 const { startWorker, forceWorkerExit, workers } = require('#src/server/threads/manageThreads');
 
 const FIXTURE = path.join(__dirname, 'forceWorkerExit-fixture.cjs');
-const NO_UWS = { HARPER_UWS_UDS: '', HARPER_UWS_HTTP: '' };
+const NO_UWS = { HARPER_UWS_HTTP: '' };
 
 let uwsAvailable = false;
 try {
@@ -49,7 +49,7 @@ describe('forceWorkerExit', function () {
 	});
 
 	it('terminates a worker at once, even with the uWS backend in its env', async function () {
-		const worker = await startFixture({ HARPER_UWS_UDS: '1', FORCE_EXIT_FIXTURE_HONORS: '1' });
+		const worker = await startFixture({ HARPER_UWS_HTTP: '1', FORCE_EXIT_FIXTURE_HONORS: '1' });
 		const exited = once(worker, 'exit');
 		const started = Date.now();
 		await forceWorkerExit(worker);
@@ -58,7 +58,7 @@ describe('forceWorkerExit', function () {
 	});
 
 	it('settles at once for a worker that has already exited', async function () {
-		const worker = await startFixture({ HARPER_UWS_UDS: '1' });
+		const worker = await startFixture({ HARPER_UWS_HTTP: '1' });
 		worker.wasShutdown = true;
 		await worker.terminate();
 		const started = Date.now();

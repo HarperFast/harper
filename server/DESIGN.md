@@ -320,7 +320,7 @@ Any layer that establishes Harper owns the route then settles the deferred state
 - `static.ts` — after a static file entry matches
 - `mqtt.ts` WebSocket handler — once the pending HTTP chain settles, before the first packet
 - `components/mcp/adapters/harperHttp.ts` — after the WebSocket hand-off, before the body is read
-- `security/fastifyAuth.ts → authorize()` — when a legacy Fastify route runs `hdbCore.preValidation` (not under uWS or Bun: `injectToFastify()` carries no base request)
+- `security/fastifyAuth.ts → authorize()` — when a legacy Fastify route runs `hdbCore.preValidation` (not under Bun: `injectToFastify()` carries no base request; uWS carries it, see `fastifyInjectContext.ts`)
 
 **Every Harper-owned handler registered `after: 'authentication'` owes this settlement**, because
 declining to call `nextHandler` is precisely the moment ownership is settled. A handler that skips
@@ -589,7 +589,7 @@ With `tls.unixDomainSockets: true`, every secure port gets a per-worker cleartex
 worker. The mirror is a **separate** `http.Server` instance registered in `SERVERS[udsPath]` — it is
 _not_ `httpServers[port]` — so anything wired by port key (upgrade listeners, uWS `wsHandler`,
 mTLS flags, socket options) must be explicitly propagated to it. `getHTTPServer()` exposes the
-mirror as `server.udsMirror` (Node) / `server.udsMirrorUwsConfig` (HARPER_UWS_UDS) for exactly this;
+mirror as `server.udsMirror` (Node) / `server.udsMirrorUwsConfig` (uWS, `http.domainSocketServer`) for exactly this;
 `onWebSocket()` uses those to attach the `'upgrade'` dispatch and uWS `wsHandler`. Two lessons paid
 for in production (WS handshakes died with a zero-byte close on the mirrors while SSE worked):
 
@@ -609,12 +609,16 @@ for in production (WS handshakes died with a zero-byte close on the mirrors whil
 The h2c mirror (`HARPER_H2C_UDS`) is exempt: HTTP/1.1 `Upgrade` doesn't exist in h2, and the
 fronting proxy routes WS to the h1 mirror by ALPN.
 
-Known limitation on uWS-served transports (`HARPER_UWS_HTTP` ports, `HARPER_UWS_UDS` mirrors):
-uWS accepts WebSocket handshakes natively in `app.ws()`, so `server.upgrade()` middleware never
-runs pre-handshake there (auth is unaffected — it runs in the WS connection chain on both paths,
-matching Node's upgrade-then-authorize order). No core component registers custom upgrade
-middleware; `onUpgrade()`/`installUwsWsHandler()` warn when one is registered for a uWS-served
-port so the gap is visible instead of silent.
+The Node mirror is built for every mirror, uWS or not, and `onWebSocket()` wires both: a uWS mirror is
+bound as Node whenever uWS cannot serve it (`listenOnUwsServer`: the binding does not load, the bind
+fails, or the port has `server.upgrade()` middleware), so neither transport may be wired alone. The
+last is the contract boundary: upgrade middleware receives Node's `(request, socket, head)`, and a
+middleware may hand that socket to another server (the documented Next.js HMR example), which uWS
+cannot do. On a uWS-served listener the chain still runs before the handshake (`uwsUpgrade.ts`):
+bytes it writes before ending the socket become the refusal, a `101` it writes is a takeover and
+closes the connection, and the handshake completes at Harper's default upgrade handler or the
+chain's end (`acceptUwsHandshake`). It settles once (`UwsHandshake`), since uWS throws on a
+retired response and a throw at that native boundary ends the process.
 
 While an isolated application's mirror is down the proxy falls back to the pool, so a shared worker answers that
 application's root-config host with 503 rather than another application's routes (`server/isolatedHostGuard.ts`).

@@ -8,7 +8,7 @@
  *   npm run test:integration -- "integrationTests/server/uds-mirror-default-uws.test.ts"
  */
 import { suite, test, before, after } from 'node:test';
-import { ok, strictEqual } from 'node:assert';
+import { strictEqual } from 'node:assert';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { readdir, readFile } from 'node:fs/promises';

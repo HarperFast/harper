@@ -1326,8 +1326,8 @@ describe('test MQTT connections and commands', function () {
 		}
 	});
 
-	it('installs the ws handler on a uWS-served UDS mirror config (HARPER_UWS_UDS)', async function () {
-		// The HARPER_UWS_UDS mirror is served by uWS from uwsServeConfigs, not a Node http.Server;
+	it('installs the ws handler on a uWS-served UDS mirror config', async function () {
+		// The uWS mirror (http.domainSocketServer's default) is served from uwsServeConfigs, not a Node http.Server;
 		// server.ws() must install its wsHandler (and maxPayload) on that mirror config too.
 		const { uwsUsable } = await import('#src/server/serverHelpers/uwsServer');
 		if (!uwsUsable()) this.skip(); // without Harper's native addon the mirror stays on Node
@@ -1336,7 +1336,8 @@ describe('test MQTT connections and commands', function () {
 		const preexistingPortServer = new Map([...portServer.entries()].map(([key, servers]) => [key, [...servers]]));
 		const preexistingUds = env_get('tls_unixDomainSockets');
 		setProperty('tls_unixDomainSockets', true);
-		process.env.HARPER_UWS_UDS = '1';
+		const preexistingDomainSocketServer = env_get('http_domainSocketServer');
+		setProperty('http_domainSocketServer', 'uws');
 		const preexistingCfgs = new Set(Object.keys(uwsServeConfigs));
 		try {
 			global.server.ws(() => {}, { securePort: 28887, maxPayload: 12345 });
@@ -1351,7 +1352,7 @@ describe('test MQTT connections and commands', function () {
 			);
 			assert.strictEqual(uwsServeConfigs[mirrorCfgKey].wsMaxPayload, 12345, 'mirror config must carry maxPayload');
 		} finally {
-			delete process.env.HARPER_UWS_UDS;
+			setProperty('http_domainSocketServer', preexistingDomainSocketServer);
 			setProperty('tls_unixDomainSockets', preexistingUds);
 			for (const key of Object.keys(uwsServeConfigs)) if (!preexistingCfgs.has(key)) delete uwsServeConfigs[key];
 			for (const key of Object.keys(SERVERS)) delete SERVERS[key];

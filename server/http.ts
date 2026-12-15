@@ -898,7 +898,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 		// uWS plaintext-HTTP path (#914, HARPER_UWS_HTTP): back a non-secure TCP HTTP port with
 		// uWS directly instead of a Node http server. This is the flag used to run the
 		// integration suite through uWS (no symphony/UDS needed). WebSocket upgrades are wired on this
-		// path via onWebSocket's uWS branch; it's opt-in and separate from HARPER_UWS_UDS.
+		// path via onWebSocket's uWS branch; it's opt-in and separate from the UDS mirrors (http.domainSocketServer).
 		const lastColon = String(port).lastIndexOf(':');
 		const uwsPort = lastColon > 0 ? +String(port).slice(lastColon + 1) : +port;
 		if (
@@ -2163,7 +2163,7 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 				}
 			};
 		};
-		// A uWS-served UDS mirror (HARPER_UWS_UDS) needs the wsHandler regardless of whether the
+		// A uWS-served UDS mirror needs the wsHandler regardless of whether the
 		// port itself is uWS- or Node-backed.
 		installUwsWsHandler((server as any)?.udsMirrorUwsConfig);
 		if ((server as any)?.uws) {

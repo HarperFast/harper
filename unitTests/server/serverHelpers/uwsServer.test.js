@@ -1797,7 +1797,7 @@ function afterCompleteResponse(raw) {
 		await waitFor(() => source && source.listenerCount('error') > 0, 5000);
 		source.emit('error', new Error('source failed'));
 		await waitFor(() => client.closed, 5000);
-		assert.ok(!/\r\n0\r\n\r\n$/.test(client.text), 'not ended as a complete response');
+		assert.ok(!client.text.endsWith('\r\n0\r\n\r\n'), 'not ended as a complete response');
 	});
 
 	it('answers a handler that throws synchronously with a 500 and serves the next request', async function () {
@@ -1847,7 +1847,7 @@ function afterCompleteResponse(raw) {
 		await waitFor(() => stream.destroyed, 5000);
 		client.socket.resume();
 		await waitFor(() => client.closed, 5000);
-		assert.ok(!/\r\n0\r\n\r\n$/.test(client.text), 'not ended as a complete response');
+		assert.ok(!client.text.endsWith('\r\n0\r\n\r\n'), 'not ended as a complete response');
 	});
 
 	it('closes the connection when writing a handler response throws', async function () {

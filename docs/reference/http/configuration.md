@@ -66,6 +66,37 @@ http:
   securePort: 9927
 ```
 
+## Unix Domain Sockets
+
+### `http.domainSocketServer`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `string` (`uws` or `node`)
+
+Default: `uws`
+
+Which server answers on the Unix domain socket that [`tls.unixDomainSockets`](../configuration/options.md#tls) gives each worker thread for each secure HTTP port. A proxy on the same host, such as one that terminates TLS, forwards HTTP/1.1 to these sockets.
+
+- `uws` serves them with uWebSockets, which uses less CPU per request than the Node.js HTTP server.
+- `node` serves them with the Node.js HTTP server, as before v5.5.0.
+
+The Node.js HTTP server serves a socket whatever this is set to when:
+
+- the socket belongs to the operations API;
+- it is the HTTP/2 socket;
+- its port has [`server.upgrade()`](./api.md#serverupgradelistener-options) middleware, which can hand a connection to another server, as an external WebSocket server does;
+- uWebSockets cannot load on the platform or cannot listen on the socket. Harper logs a warning or an error and keeps serving.
+
+To go back to the Node.js HTTP server, set `node` and restart:
+
+```yaml
+http:
+  domainSocketServer: node
+```
+
+The environment variable `HTTP_DOMAINSOCKETSERVER=node` does the same.
+
 ## Timeouts and Limits
 
 ### `http.headersTimeout`
