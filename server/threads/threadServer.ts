@@ -676,9 +676,9 @@ function listenOnUwsServer(key: string, cfg: any) {
 			);
 			return listenOnNodeMirror(key, cfg);
 		}
-		if (httpComponent.hasCascadedNodeServer(cfg.chainPort)) {
+		if (httpComponent.hasCascadedServer(cfg.chainPort)) {
 			harperLogger.info(
-				`Serving ${key} with the Node.js HTTP server: port ${cfg.chainPort} has a Node server registered with server.http()`
+				`Serving ${key} with the Node.js HTTP server: port ${cfg.chainPort} has a server registered with server.http()`
 			);
 			return listenOnNodeMirror(key, cfg);
 		}

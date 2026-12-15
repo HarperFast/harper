@@ -87,8 +87,6 @@ export const bunServeConfigs: Record<string | number, any> = {};
 // uWS backend (#914): serve configs keyed by UDS path (the per-worker mirrors, see servesDomainSocketWithUws)
 // or by port (HARPER_UWS_HTTP); threadServer.ts consumes these and calls createUwsServer().
 export const uwsServeConfigs: Record<string, any> = {};
-// The servers registerServer() cascaded behind each port's own server, by port
-const cascadedServers = new Map<string, Set<any>>();
 
 /**
  * Whether a secure port's per-worker HTTP/1.1 mirror is served by uWS (`http.domainSocketServer`, default
@@ -572,9 +570,11 @@ export function registerServer(server, port, checkPort = true) {
 		if (lastServer === server) throw new Error(`Can not register the same server twice for the same port ${port}`);
 		if (checkPort && Boolean(lastServer.sessionIdContext) !== Boolean(server.sessionIdContext) && +port)
 			throw new Error(`Can not mix secure HTTPS and insecure HTTP on the same port ${port}`);
-		let cascaded = cascadedServers.get(String(port));
-		if (!cascaded) cascadedServers.set(String(port), (cascaded = new Set()));
-		cascaded.add(server);
+		if (httpServers[port]?.udsMirrorUwsConfig?.servedBy === 'uws') {
+			harperLogger.warn(
+				`A server registered on port ${port} ('${getComponentName()}') is not reached through its uWS-served Unix domain sockets. Restart to serve them with Node.`
+			);
+		}
 		lastServer.off('unhandled', defaultNotFound);
 		lastServer.on('unhandled', (request, response) => {
 			// fastify can't clean up properly, and as soon as we have received a fastify request, must mark our mode
@@ -1848,14 +1848,12 @@ function getBunHTTPServer(port: number, secure: boolean, options: ServerOptions)
  */
 let fastifyInstances: Record<string | number, any> = {};
 /**
- * Whether a request the port's chain leaves unhandled cascades to a Node server registered with
- * server.http(nodeServer) that the uWS mirror cannot reach: it reaches only a registered Fastify instance,
- * through inject().
+ * Whether a request the port's chain leaves unhandled cascades to a server registered with
+ * server.http(server) (a legacy Fastify app's included). The Node mirror cascades through 'unhandled'; the
+ * uWS one has no counterpart, and its Fastify inject() buffers finite replies whole.
  */
-export function hasCascadedNodeServer(port: number | string): boolean {
-	const fastifyServer = fastifyInstances[port]?.server;
-	for (const listener of cascadedServers.get(String(port)) ?? []) if (listener !== fastifyServer) return true;
-	return false;
+export function hasCascadedServer(port: number | string): boolean {
+	return Boolean(SERVERS[port]?.lastServer);
 }
 
 export function registerFastifyInstance(port: string | number, instance: any) {
