@@ -63,7 +63,6 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 		const response = await fetch(`${base}/BigKey/${id}`, { method: 'DELETE', headers: { Authorization: auth } });
 		ok(response.status < 300, await response.text());
 	};
-	/** The frame for a value, matched on the text of the event so that the id's digits are compared exactly. */
 	const carrying = (texts: string[], id: string, value: string) =>
 		texts.find((text) => text.includes(`"id":${id},`) && text.includes(`"value":"${value}"`));
 
@@ -127,9 +126,10 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 	});
 
 	test('the collection over SSE gives every event its exact id', async () => {
+		for (const key of KEYS) await put(key, `current${key}`);
 		const stream = await sse('/BigKey/');
 		strictEqual(stream.status, 200, stream.failure);
-		for (const key of KEYS) await until(() => carrying(stream.texts(), key, `missed${key}`), `the record ${key}`);
+		for (const key of KEYS) await until(() => carrying(stream.texts(), key, `current${key}`), `the record ${key}`);
 		for (const key of KEYS) await put(key, `collection${key}`);
 		for (const key of KEYS) await until(() => carrying(stream.texts(), key, `collection${key}`), `a put of ${key}`);
 		const removed = String(2n ** 70n + 2n ** 20n);
@@ -152,8 +152,9 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 			return texts;
 		};
 		for (const key of KEYS) {
+			await put(key, `held${key}`);
 			const record = listen(`/BigKey/${key}`);
-			await until(() => carrying(record, key, `collection${key}`), `the current record of ${key}`);
+			await until(() => carrying(record, key, `held${key}`), `the current record of ${key}`);
 			await put(key, `socket${key}`);
 			await until(() => carrying(record, key, `socket${key}`), `a live event for ${key}`);
 		}
@@ -176,12 +177,22 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 		closers.add(() => client.end(true));
 		const messages: string[] = [];
 		client.on('message', (topic, payload) => messages.push(`${topic} ${payload.toString()}`));
+		await new Promise<void>((connected, refused) => {
+			const due = setTimeout(() => refused(new Error('no CONNACK within 15 s')), 15_000);
+			client.once('connect', () => (clearTimeout(due), connected()));
+			client.once('error', (error) => (clearTimeout(due), refused(error)));
+			client.once('close', () => (clearTimeout(due), refused(new Error('closed before CONNACK'))));
+		});
 		client.on('error', () => {});
-		await new Promise((connected) => client.once('connect', connected));
 		const topics = [...KEYS.map((key) => `BigKey/${key}`), 'BigKey/#'];
-		const granted: any[] = await new Promise((subscribed, refused) =>
-			client.subscribe(topics, { qos: 1 }, (error, grants) => (error ? refused(error) : subscribed(grants!)))
-		);
+		const granted: any[] = await new Promise((subscribed, refused) => {
+			const due = setTimeout(() => refused(new Error('no SUBACK within 15 s')), 15_000);
+			client.subscribe(topics, { qos: 1 }, (error, grants) => {
+				clearTimeout(due);
+				if (error) refused(error);
+				else subscribed(grants!);
+			});
+		});
 		deepStrictEqual(
 			granted.map((grant) => grant.qos),
 			topics.map(() => 1)

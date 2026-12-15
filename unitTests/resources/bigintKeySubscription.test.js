@@ -5,7 +5,7 @@ const { checkpointScope } = require('#src/resources/subscriptionCheckpoint');
 const { persistOriginClosedFloor } = require('#src/resources/auditStore');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
 const { storedIdForm } = require('#src/resources/Table');
-const { deliveryId } = require('#src/server/DurableSubscriptionsSession');
+const { sameDeliveryId } = require('#src/server/DurableSubscriptionsSession');
 const { toBufferKey, fromBufferKey } = require('ordered-binary');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -31,7 +31,7 @@ function bigintTable() {
 	});
 }
 
-/** One certification round, as the maintenance tick runs it. */
+/** Seeds a certified floor so a checkpoint can be issued; the maintenance tick's WAL sync is not modelled. */
 function certify(T) {
 	const rootStore = T.primaryStore.rootStore;
 	if (typeof rootStore.syncWal !== 'function') rootStore.syncWal = () => Promise.resolve();
@@ -44,7 +44,6 @@ function certify(T) {
 	return getOriginClosedFloor(rootStore)?.floor ?? 0;
 }
 async function certifiedCheckpoint(T, subscription) {
-	await new Promise((resolve) => setTimeout(resolve, 2));
 	const floor = certify(T);
 	let checkpoint;
 	await waitFor(() => {
@@ -312,24 +311,25 @@ describe('Identities derived from a bigint id', () => {
 	it('spells an id as the key codec decodes it', () => {
 		const keys = [...KEYS, 0n, -1n, 2n ** 64n, 2n ** 1023n, -(2n ** 53n) - 1n, 3n ** 200n, 'a', 7, 1.5, null];
 		for (const key of keys) assert.strictEqual(storedIdForm(key), fromBufferKey(toBufferKey(key)));
-		assert.deepStrictEqual(
-			storedIdForm([100n, 'a', 2n ** 53n + 1n]),
-			fromBufferKey(toBufferKey([100n, 'a', 2n ** 53n + 1n]))
-		);
-		const untouched = ['a', 1, null];
-		assert.strictEqual(storedIdForm(untouched), untouched);
+		const composite = [2n ** 70n, 'a'];
+		assert.strictEqual(storedIdForm(composite), composite, 'a composite id is not converted');
 	});
 
-	it('keeps the QoS 2 delivery identity a session saved before events carried a bigint id', () => {
-		assert.strictEqual(deliveryId(100n), 100);
-		assert.strictEqual(deliveryId(2n ** 70n), deliveryId(Number(2n ** 70n)));
-		assert.strictEqual(deliveryId(2n ** 53n + 1n), 2n ** 53n + 1n);
-		assert.strictEqual(deliveryId('a'), 'a');
+	it('matches the QoS 2 delivery identity a session saved before events carried a bigint id', () => {
+		assert.ok(sameDeliveryId(100, 100n));
+		assert.ok(sameDeliveryId(Number(2n ** 70n), 2n ** 70n));
+		assert.ok(sameDeliveryId(100n, 100n), 'a resource that emitted a bigint itself saved the bigint');
+		assert.ok(sameDeliveryId('a', 'a'));
+		assert.ok(!sameDeliveryId(100, 101n));
+		assert.ok(!sameDeliveryId(Number(2n ** 53n), 2n ** 53n + 1n));
+		assert.ok(!sameDeliveryId('100', 100n));
+		assert.ok(!sameDeliveryId(100n, 100), 'a number id never matched a saved bigint');
 	});
 
 	it('gives a bigint target a scope of its own', () => {
 		assert.strictEqual(scope(100n), '["d","t",null,{"$bigint":"100"},false,false,false,false,null]');
 		assert.strictEqual(scope([1n, 'a']), '["d","t",null,[{"$bigint":"1"},"a"],false,false,false,false,null]');
+		assert.strictEqual(scope([['a', 1n]]), '["d","t",null,[["a",{"$bigint":"1"}]],false,false,false,false,null]');
 		assert.notStrictEqual(scope(100n), scope(100));
 		assert.notStrictEqual(scope(100n), scope('100'));
 		assert.notStrictEqual(scope(2n ** 70n), scope(2n ** 70n + 1n));
