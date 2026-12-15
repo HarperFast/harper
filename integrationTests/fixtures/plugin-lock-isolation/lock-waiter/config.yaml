@@ -1,0 +1,4 @@
+rest: true
+sharedLoadProbe:
+  # Its lock wait is this plus the loader's 5 s grace, shorter than the hog's 10 s hold.
+  timeout: 2000

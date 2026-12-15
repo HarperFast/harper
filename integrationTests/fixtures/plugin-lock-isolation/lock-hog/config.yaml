@@ -1,0 +1,5 @@
+rest: true
+sharedLoadProbe:
+  # Holds its lock this long: longer than the waiter's whole budget, short enough that both workers' loads (which take
+  # turns on this application's lock) finish inside the test harness's 60 s startup watchdog.
+  timeout: 10000
