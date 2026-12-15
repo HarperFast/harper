@@ -45,9 +45,9 @@ toolchain() {
 	git show "$1:package-lock.json" | jq -c '[.packages["node_modules/node-gyp"].version, .packages["node_modules/typescript"].version]'
 }
 scripts() {
-	git show "$1:package.json" | jq -c '.scripts | with_entries(select(.key | endswith(":native")))'
+	git show "$1:package.json" | jq -cS '.scripts | with_entries(select(.key | endswith(":native")))'
 }
-if grep -qE '^(native/|utility/packageUtils\.js$|\.github/workflows/native-build\.yml$)' <<< "$changed"; then
+if grep -qE '^(native/|utility/packageUtils\.js$|\.github/workflows/native-build\.yml$|\.github/scripts/native-changes\.sh$)' <<< "$changed"; then
 	output build=true
 elif grep -qx package-lock.json <<< "$changed" && [[ "$(toolchain "$base")" != "$(toolchain HEAD)" ]]; then
 	output build=true
