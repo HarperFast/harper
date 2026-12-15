@@ -2,6 +2,11 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { checkpointScope } = require('#src/resources/subscriptionCheckpoint');
+const { persistOriginClosedFloor } = require('#src/resources/auditStore');
+const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
+const { storedIdForm } = require('#src/resources/Table');
+const { toBufferKey, fromBufferKey } = require('ordered-binary');
+const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
 require('#src/server/serverHelpers/serverUtilities');
@@ -25,6 +30,29 @@ function bigintTable() {
 	});
 }
 
+/** One certification round, as the maintenance tick runs it. */
+function certify(T) {
+	const rootStore = T.primaryStore.rootStore;
+	if (typeof rootStore.syncWal !== 'function') rootStore.syncWal = () => Promise.resolve();
+	let floor = certifyOriginFloor(rootStore);
+	for (let retry = 0; floor === null && retry < 100; retry++) floor = certifyOriginFloor(rootStore);
+	if (floor) {
+		persistOriginClosedFloor(T.auditStore, floor);
+		publishOriginFloor(rootStore, floor);
+	}
+	return getOriginClosedFloor(rootStore)?.floor ?? 0;
+}
+async function certifiedCheckpoint(T, subscription) {
+	await new Promise((resolve) => setTimeout(resolve, 2));
+	const floor = certify(T);
+	let checkpoint;
+	await waitFor(() => {
+		checkpoint = subscription.checkpoint();
+		return checkpoint !== undefined && checkpoint.time >= floor;
+	}, 10_000);
+	return checkpoint;
+}
+
 function collect(request) {
 	const events = [];
 	return { events, request: { ...request, listener: (event) => events.push(event) } };
@@ -36,6 +64,7 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 	before(() => {
 		setupTestDBPath();
 		setMainIsWorker(true);
+		setOriginCaptureIntervalForTests(100);
 	});
 
 	for (const reportProgress of [false, true]) {
@@ -49,13 +78,55 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 					await waitFor(() => puts(events).length === 1);
 					assert.strictEqual(puts(events)[0].id, key);
 					assert.strictEqual(puts(events)[0].value.value, 'live');
-					if (reportProgress && isRocksDB) assert.ok(subscription.checkpoint());
+					await T.delete(key);
+					await waitFor(() => events.some((event) => event.type === 'delete'));
+					assert.strictEqual(events.find((event) => event.type === 'delete').id, key);
+					if (reportProgress && isRocksDB) assert.ok(await certifiedCheckpoint(T, subscription));
 				} finally {
 					subscription.end();
 				}
 			}
 		});
 	}
+
+	it('gives a subscriber that names the record by a number the same events, with bigint ids', async () => {
+		const T = bigintTable();
+		await T.put(100n, { value: 'current' });
+		const { events, request } = collect({ id: 100 });
+		const subscription = await T.subscribe(request);
+		try {
+			await waitFor(() => puts(events).length === 1);
+			await T.put(100n, { value: 'live' });
+			await waitFor(() => puts(events).length === 2);
+			assert.deepStrictEqual(
+				puts(events).map((event) => [event.id, event.value.value]),
+				[
+					[100n, 'current'],
+					[100n, 'live'],
+				]
+			);
+		} finally {
+			subscription.end();
+		}
+	});
+
+	it('routes a bigint id on a table with an untyped primary key, leaving ids as stored', async () => {
+		const T = table({
+			table: 'Untyped',
+			database: 'bigkey_Untyped',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+		});
+		const { events, request } = collect({ id: 100n, omitCurrent: true });
+		const subscription = await T.subscribe(request);
+		try {
+			await T.put(100n, { value: 'live' });
+			await waitFor(() => puts(events).length === 1);
+			assert.strictEqual(puts(events)[0].id, 100);
+		} finally {
+			subscription.end();
+		}
+	});
 
 	it('sends the current record and then live events to a single-record subscription', async () => {
 		const T = bigintTable();
@@ -82,7 +153,7 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 			await T.put(key, { value: 'second' });
 		}
 		for (const key of KEYS) {
-			const { events, request } = collect({ id: key, startTime });
+			const { events, request } = collect({ id: key, startTime, includeSuperseded: true });
 			const subscription = await T.subscribe(request);
 			try {
 				await waitFor(() => puts(events).length === 2);
@@ -106,7 +177,7 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 			await T.put(key, { value: 'second' });
 		}
 		for (const key of KEYS) {
-			const { events, request } = collect({ id: key, previousCount: 2 });
+			const { events, request } = collect({ id: key, previousCount: 2, includeSuperseded: true });
 			const subscription = await T.subscribe(request);
 			try {
 				await waitFor(() => puts(events).length === 2);
@@ -161,7 +232,8 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 		const T = bigintTable();
 		const startTime = Date.now() - 1;
 		for (const key of KEYS) await T.put(key, { value: 'first' });
-		for (const request of [{ startTime }, { previousCount: KEYS.length }]) {
+		// RocksDB has no collection previousCount replay
+		for (const request of isRocksDB ? [{ startTime }] : [{ startTime }, { previousCount: KEYS.length }]) {
 			const { events, request: listening } = collect(request);
 			const subscription = await T.subscribe(listening);
 			try {
@@ -184,15 +256,22 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 			const subscription = await T.subscribe(first.request);
 			await T.put(key, { value: 'seen' });
 			await waitFor(() => puts(first.events).length === 1);
-			let resume;
-			await waitFor(() => (resume = subscription.checkpoint()) !== undefined);
+			const resume = await certifiedCheckpoint(T, subscription);
 			subscription.end();
 			await T.put(key, { value: 'missed' });
-			const second = collect({ id: key, omitCurrent: true, reportProgress: true, resume });
+			const second = collect({ id: key, omitCurrent: true, resume });
 			const resumed = await T.subscribe(second.request);
 			try {
-				await waitFor(() => puts(second.events).some((event) => event.value.value === 'missed'));
-				for (const event of puts(second.events)) assert.strictEqual(event.id, key);
+				assert.strictEqual(await resumed.resumeVerified, true);
+				await T.put(key, { value: 'live' });
+				await waitFor(() => puts(second.events).length === 2);
+				assert.deepStrictEqual(
+					puts(second.events).map((event) => [event.id, event.value.value]),
+					[
+						[key, 'missed'],
+						[key, 'live'],
+					]
+				);
 			} finally {
 				resumed.end();
 			}
@@ -222,6 +301,17 @@ describe('checkpointScope with bigint targets', () => {
 			}),
 			'["d","t",3,null,true,true,true,true,"f"]'
 		);
+	});
+
+	it('spells an id as the key codec decodes it', () => {
+		const keys = [...KEYS, 0n, -1n, 2n ** 64n, 2n ** 1023n, -(2n ** 53n) - 1n, 3n ** 200n, 'a', 7, 1.5, null];
+		for (const key of keys) assert.strictEqual(storedIdForm(key), fromBufferKey(toBufferKey(key)));
+		assert.deepStrictEqual(
+			storedIdForm([100n, 'a', 2n ** 53n + 1n]),
+			fromBufferKey(toBufferKey([100n, 'a', 2n ** 53n + 1n]))
+		);
+		const untouched = ['a', 1, null];
+		assert.strictEqual(storedIdForm(untouched), untouched);
 	});
 
 	it('gives a bigint target a scope of its own', () => {

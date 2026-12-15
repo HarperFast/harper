@@ -2397,6 +2397,17 @@ type SharedLiveEvent = {
 	next: SharedLiveEvent | undefined;
 };
 // Field by field: spreading a stored entry or an audit record would deliver storage metadata and the audit user.
+function storedBigInt(value: bigint): number | bigint {
+	const number = Number(value);
+	return Number.isFinite(number) && BigInt(number) === value ? number : value;
+}
+/** The id as the key codec decodes it: a bigint a double holds exactly is stored as that double. */
+export function storedIdForm(id: Id): Id {
+	if (typeof id === 'bigint') return storedBigInt(id) as Id;
+	if (Array.isArray(id) && id.some((part) => typeof part === 'bigint'))
+		return id.map((part) => (typeof part === 'bigint' ? storedBigInt(part) : part)) as Id;
+	return id;
+}
 function currentRecordEvent(id: Id, entry: any) {
 	return {
 		id,
@@ -2427,6 +2438,7 @@ function currentEntryForAudit(store: any, id: Id, auditRecord: any): Entry | und
 type SubscriberState = {
 	subscription: any;
 	thisId: Id;
+	requestedId: Id;
 	isCollection: boolean;
 	rawEvents: boolean;
 	getFullRecord: boolean;
@@ -2751,6 +2763,9 @@ export function makeTable(options): TableResourceClass {
 				record[createdTimeProperty.name] = base.value[createdTimeProperty.name];
 		} else record[createdTimeProperty.name] = timestampValue(createdTimeProperty, version);
 	}
+	let bigintPrimaryKey = primaryKeyAttribute?.type === 'BigInt';
+	/** An id read back from the store or the log, in the primary key's declared type. */
+	const eventId = (id: any): any => (bigintPrimaryKey && Number.isInteger(id) ? BigInt(id) : id);
 	const tableGeneration = options.storageGeneration ?? (primaryKeyAttribute as any)?.generation;
 	const createdTime: number | undefined = options.createdTime ?? (primaryKeyAttribute as any)?.createdTime;
 	let deleteCallbackHandle: { remove: () => void };
@@ -11304,7 +11319,9 @@ export function makeTable(options): TableResourceClass {
 				permissionSelect === true
 					? selectedNames(request.select)
 					: permissionSelect && permittedScalarAttributes(permissionSelect);
-			const thisId = requestTargetToId(request) ?? null; // treat undefined and null as the root
+			const requestedId = requestTargetToId(request) ?? null; // treat undefined and null as the root
+			// audit ids are compared in the form the log decodes them to; store reads keep the caller's id
+			const thisId = storedIdForm(requestedId);
 			// the principal's @rowAccess read scope filters every delivery, and keys the checkpoint so a position is only
 			// resumed under the same bound rules; hashed, since a bound claim can be longer than a checkpoint may carry
 			const { scope: readScope, predicate: inReadScope } = TableResource.rowAccess
@@ -11451,6 +11468,7 @@ export function makeTable(options): TableResourceClass {
 			const state: SubscriberState = {
 				subscription: undefined,
 				thisId,
+				requestedId,
 				isCollection,
 				rawEvents: Boolean(request.rawEvents),
 				getFullRecord: !request.rawEvents,
@@ -11937,7 +11955,7 @@ export function makeTable(options): TableResourceClass {
 							if (t > cursorMaxTime) cursorMaxTime = t;
 							if (!value) continue;
 							if (isHiddenExpiry(expiresAt, now)) continue;
-							if (!send({ id, localTime, value, version, type: 'put', size, fromScan: true })) return;
+							if (!send({ id: eventId(id), localTime, value, version, type: 'put', size, fromScan: true })) return;
 							if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
 								// if we have too many messages, we need to pause and let the client catch up
 								if ((await subscription.waitForDrain()) === false) return;
@@ -11967,13 +11985,13 @@ export function makeTable(options): TableResourceClass {
 					let entry = this.#entry;
 					let localTime = entry?.localTime;
 					if (!entry) {
-						entry = primaryStore.getEntry(thisId);
+						entry = primaryStore.getEntry(requestedId);
 						localTime = entry?.localTime;
 					} else if (localTime === PENDING_LOCAL_TIME) {
 						// we can't use the pending commit because it doesn't have the local audit time yet,
 						// so try to retrieve the previous/committed record
-						primaryStore.cache?.delete(thisId);
-						entry = primaryStore.getEntry(thisId);
+						primaryStore.cache?.delete(requestedId);
+						entry = primaryStore.getEntry(requestedId);
 						logger.trace?.('re-retrieved record', localTime, this.#entry?.localTime);
 						localTime = entry?.localTime;
 					}
@@ -12202,7 +12220,7 @@ export function makeTable(options): TableResourceClass {
 					} else if (checkResume && !entry && !checkResume()) return;
 					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry?.expiresAt)) {
 						// if retain and it exists, send the current value first
-						if (!send(currentRecordEvent(thisId, entry))) return;
+						if (!send(currentRecordEvent(eventId(thisId), entry))) return;
 					}
 				}
 				// a record's walk reads no copy bound, and a copy can land after a collection's last check
@@ -13426,6 +13444,7 @@ export function makeTable(options): TableResourceClass {
 			if (!isBranch && computedResolvers.size > 0) requestComputedIndexRepair(TableResource);
 			propertyResolvers = this.propertyResolvers = nextPropertyResolvers;
 			primaryKeyAttribute = nextPrimaryKeyAttribute;
+			bigintPrimaryKey = primaryKeyAttribute?.type === 'BigInt';
 			const gainedExpiresAt = nextExpiresAtProperty && !expiresAtProperty;
 			// the rows it stamped keep their expiry, so the scan stays
 			if (expiresAtProperty && !nextExpiresAtProperty) retainExpiryScan = true;
@@ -13711,6 +13730,8 @@ export function makeTable(options): TableResourceClass {
 		static async getHistoryOfRecord(id) {
 			const history = [];
 			if (id == undefined) throw new Error('An id is required');
+			const requestedId = id;
+			id = storedIdForm(id);
 			const historyEntry = historyEntryReader(id, true);
 			try {
 				const isEntryOfRecord = (auditRecord) => {
@@ -13744,7 +13765,7 @@ export function makeTable(options): TableResourceClass {
 					historyEntry.memo.finishRange(range);
 					return entries;
 				};
-				const entry = primaryStore.getEntry(id);
+				const entry = primaryStore.getEntry(requestedId);
 				if (!entry) return await historyEntry.settle(await unlinkedEntries(Infinity));
 				let nextVersion = isRocksDB
 					? resolveAuditHead(id, entry.version, entry.nodeId, entry.additionalAuditRefs).txnLogKey
@@ -14404,7 +14425,7 @@ export function makeTable(options): TableResourceClass {
 					: auditRecord.getValue?.(primaryStore, getFullRecord, localTime, history);
 			if (getFullRecord && type === 'patch') type = 'put';
 		}
-		return { id, localTime, value, version, type, beginTxn, size: auditRecord.size };
+		return { id: eventId(id), localTime, value, version, type, beginTxn, size: auditRecord.size };
 	}
 	function sendSubscriptionEvent(state: SubscriberState, event: any, alreadyFiltered = false) {
 		const { subscription, allowsEvent } = state;
@@ -14434,7 +14455,7 @@ export function makeTable(options): TableResourceClass {
 	// Yields the latest committed value (snapshot:false) and skips tombstones, mirroring the
 	// omitCurrent initial-snapshot scan.
 	async function* currentScopeRecords(state: SubscriberState) {
-		const { thisId, subscription } = state;
+		const { thisId, requestedId, subscription } = state;
 		if (!isSubscriptionActive(subscription)) return;
 		if (state.isCollection) {
 			let sinceYield = 0;
@@ -14453,7 +14474,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				if (!value) continue; // skip tombstones
 				if (isHiddenExpiry(expiresAt, now)) continue;
-				yield { id, localTime, value, version, type: 'put', size, fromScan: true };
+				yield { id: eventId(id), localTime, value, version, type: 'put', size, fromScan: true };
 				if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
 					// the queue can drain and then close before this resumes
 					if ((await subscription.waitForDrain()) === false || !isSubscriptionActive(subscription)) return;
@@ -14461,8 +14482,8 @@ export function makeTable(options): TableResourceClass {
 				}
 			}
 		} else {
-			const entry = primaryStore.getEntry(thisId);
-			if (entry?.value && !isHiddenExpiry(entry?.expiresAt)) yield currentRecordEvent(thisId, entry);
+			const entry = primaryStore.getEntry(requestedId);
+			if (entry?.value && !isHiddenExpiry(entry?.expiresAt)) yield currentRecordEvent(eventId(thisId), entry);
 		}
 	}
 	// Drain the current scope into the subscription with the same back-pressure as the live path.
@@ -15501,7 +15522,7 @@ export function makeTable(options): TableResourceClass {
 				report(auditRecord.txnLogKey, error);
 			}
 			const item = {
-				id: auditRecord.recordId,
+				id: eventId(auditRecord.recordId),
 				localTime: isRocksDB ? auditRecord.txnLogKey : auditRecord.version,
 				version: auditRecord.version,
 				type: auditRecord.type,
