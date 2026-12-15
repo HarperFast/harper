@@ -50,11 +50,10 @@ without a response. HttpResponse::getProxyHeader returns the raw bytes; decoding
                  us_socket_shutdown(SSL, s);
 --- a/src/HttpContextData.h
 +++ b/src/HttpContextData.h
-@@ -51,6 +51,9 @@ private:
+@@ -51,6 +51,8 @@ private:
      /* The socket being parsed: an upgrade of any other leaves its parse alone */
      void *parsingSocket = nullptr;
  
-+    /* Whether each connection may begin with a PROXY protocol header */
 +    bool proxyProtocol = false;
 +
      /* If we are main acceptor, distribute to these apps */
@@ -220,7 +219,7 @@ without a response. HttpResponse::getProxyHeader returns the raw bytes; decoding
 +    static constexpr char V2_SIGNATURE[12] = {'\r', '\n', '\r', '\n', '\0', '\r', '\n', 'Q', 'U', 'I', 'T', '\n'};
 +    static constexpr char V1_PREFIX[6] = {'P', 'R', 'O', 'X', 'Y', ' '};
 +    static constexpr size_t V2_FIXED_LENGTH = 16;
-+    /* The spec's 107 bytes, as Node's PROXY v1 decoder allows */
++    /* CRLF included; the spec's limit is 107, and Harper's Node decoder accepts 108 */
 +    static constexpr size_t V1_MAX_LENGTH = 108;
 +
 +    /* Allocated once the connection's first bytes could still be a header: the bytes held so far, then

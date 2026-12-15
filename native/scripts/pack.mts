@@ -30,7 +30,7 @@ try {
 	cpSync(join(native, 'NOTICE'), join(directory, 'NOTICE'));
 	writeFileSync(
 		join(directory, 'package.json'),
-		`${JSON.stringify(platformManifest(target, version, process.env.GITHUB_SHA), null, '\t')}\n`
+		`${JSON.stringify(platformManifest(target, version, process.env.HARPER_GIT_HEAD || process.env.GITHUB_SHA), null, '\t')}\n`
 	);
 	const npm = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', out], {
 		cwd: directory,

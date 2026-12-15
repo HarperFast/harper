@@ -25,12 +25,12 @@ output() {
 	if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
 }
 
-# Sets viewed to `npm view <name> <field> --json`. A platform package a release has not created yet reads
-# E404, which leaves viewed empty; for any other package, as for any other failure, it returns non-zero, since
-# reading an existing package as empty would let a moving tag go backwards.
+# Sets viewed to `npm view <name> <field> --json`. Before publishing (preflight, publish), a platform package
+# a release has not created yet reads E404, which leaves viewed empty. Any other package, any other command
+# and any other failure return non-zero: reading an existing package as empty would let a moving tag go backwards.
 viewPackage() {
 	if viewed=$(npm view "$@" --json 2> /dev/null); then return 0; fi
-	[[ "$1" =~ ^@harperfast/harper-(darwin|linux|win32)- ]] || return 1
+	[[ "${beforePublish:-}" == true && "$1" =~ ^@harperfast/harper-(darwin|linux|win32)- ]] || return 1
 	[[ "$(jq -r '.error.code? // empty' <<< "$viewed" 2> /dev/null)" == E404 ]] || return 1
 	viewed=
 }
@@ -140,6 +140,7 @@ case "$command" in
 
 	preflight)
 		[[ $# -eq 4 ]] || fail 'usage: release-npm.sh preflight <name> <version> <archive>'
+		beforePublish=true
 		readState "$2" "$3" "$4"
 		selectTag "$2" "$3"
 		echo "$2@$3: $registryState; a publish now takes dist-tag $selectedTag"
@@ -151,6 +152,7 @@ case "$command" in
 
 	publish)
 		[[ $# -eq 4 ]] || fail 'usage: release-npm.sh publish <name> <version> <archive>'
+		beforePublish=true
 		name=$2 version=$3 archive=$4
 		readState "$name" "$version" "$archive"
 		if [[ "$registryState" == conflict ]]; then

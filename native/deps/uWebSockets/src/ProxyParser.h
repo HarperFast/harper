@@ -37,7 +37,7 @@ private:
     static constexpr char V2_SIGNATURE[12] = {'\r', '\n', '\r', '\n', '\0', '\r', '\n', 'Q', 'U', 'I', 'T', '\n'};
     static constexpr char V1_PREFIX[6] = {'P', 'R', 'O', 'X', 'Y', ' '};
     static constexpr size_t V2_FIXED_LENGTH = 16;
-    /* The spec's 107 bytes, as Node's PROXY v1 decoder allows */
+    /* CRLF included; the spec's limit is 107, and Harper's Node decoder accepts 108 */
     static constexpr size_t V1_MAX_LENGTH = 108;
 
     /* Allocated once the connection's first bytes could still be a header: the bytes held so far, then

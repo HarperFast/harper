@@ -9,6 +9,7 @@
 #   release-packages.sh manifest <dir> <version> <commit> <has-pro>   write <dir>/release-manifest.json
 #   release-packages.sh check-manifest <dir> <version> <commit> <has-pro>
 #                                                                     the files are exactly the manifest's, byte for byte
+#   release-packages.sh targets                                       the native targets, one per line
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -17,8 +18,13 @@ fail() {
 	exit 1
 }
 
+# Read once, here: a failing command inside a `for ... in $(...)` list would leave the loop empty and silent.
+nativeTargets=$(node --no-warnings "$root/native/scripts/targets.mts") || fail 'could not read the native targets'
+[[ -n "$nativeTargets" && "$(sort -u <<< "$nativeTargets")" == "$(sort <<< "$nativeTargets")" ]] &&
+	! grep -qvE '^(darwin|linux|win32)-[a-z0-9]+(-(glibc|musl))?$' <<< "$nativeTargets" ||
+	fail "unexpected native targets: ${nativeTargets//$'\n'/ }"
 targets() {
-	node --no-warnings "$root/native/scripts/targets.mts" || fail 'could not read the native targets'
+	echo "$nativeTargets"
 }
 
 # The platform archives first: npm must serve each before a package that pins it is published.
@@ -54,6 +60,16 @@ checkPlatform() {
 		'{os: [$os], cpu: [$cpu]} + (if $libc == "" then {} else {libc: [$libc]} end)')
 	[[ "$(jq -c '{os, cpu} + (if .libc then {libc} else {} end)' "$extracted/package.json")" == "$expected" ]] ||
 		fail "the $target archive is not limited to $target"
+}
+
+# Each platform package names the commit it was built from, which must be the release's.
+checkPlatformCommits() {
+	local dir=$1 version=$2 commit=$3 target gitHead
+	for target in $(targets); do
+		gitHead=$(tar -xzOf "$dir/harperfast-harper-$target-$version.tgz" package/package.json | jq -r '.gitHead // empty') ||
+			fail "could not read the $target archive's manifest"
+		[[ "$gitHead" == "$commit" ]] || fail "the $target archive was built from ${gitHead:-an unnamed commit}, not $commit"
+	done
 }
 
 checkNativePins() {
@@ -162,6 +178,7 @@ case "$command" in
 			files=$(jq -c --arg archive "$archive" --arg name "$(packageName "$archive")" --arg sha256 "$sha256" \
 				--arg integrity "$integrity" '. + {($archive): {name: $name, sha256: $sha256, integrity: $integrity}}' <<< "$files")
 		done
+		checkPlatformCommits "$dir" "$version" "$commit"
 		jq -n --arg version "$version" --arg commit "$commit" --argjson hasPro "$hasPro" --argjson files "$files" \
 			'{version: $version, commit: $commit, hasPro: $hasPro, files: $files}' > "$dir/release-manifest.json"
 		cat "$dir/release-manifest.json"
@@ -184,8 +201,11 @@ case "$command" in
 			[[ "$sha256" == "$(jq -r --arg archive "$archive" '.files[$archive].sha256' "$manifest")" ]] ||
 				fail "$archive does not match the manifest's sha256"
 		done
+		checkPlatformCommits "$dir" "$version" "$commit"
 		echo "Release archives for $version match release-manifest.json (commit $commit)"
 		;;
 
-	*) fail 'usage: release-packages.sh alias | download | verify | manifest | check-manifest ...' ;;
+	targets) targets ;;
+
+	*) fail 'usage: release-packages.sh alias | download | verify | manifest | check-manifest | targets ...' ;;
 esac

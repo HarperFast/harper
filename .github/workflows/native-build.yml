@@ -15,6 +15,10 @@ on:
         description: Pack the platform archives at this version instead of package.json's
         type: string
         default: ''
+      ref:
+        description: Build this commit, which each archive records as its gitHead, instead of the triggering one
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -52,10 +56,13 @@ jobs:
             runner: windows-2025
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      HARPER_GIT_HEAD: ${{ inputs.ref || github.sha }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       # Docker Hub's token service sometimes times out; pull with retries so that does not fail a build.
@@ -99,7 +106,7 @@ jobs:
           IMAGE: ${{ matrix.image }}
           TARGET: ${{ matrix.target }}
           VERSION: ${{ inputs.version }}
-        run: docker run --rm -e GITHUB_SHA -e VERSION -v "$PWD:/src" -w /src "$IMAGE" sh native/scripts/ciLinux.sh "$TARGET"
+        run: docker run --rm -e HARPER_GIT_HEAD -e VERSION -v "$PWD:/src" -w /src "$IMAGE" sh native/scripts/ciLinux.sh "$TARGET"
 
       - name: Test on the other Node.js majors
         if: ${{ matrix.image }}

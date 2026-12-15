@@ -39,6 +39,7 @@ describe('release-packages.sh', function () {
 	});
 
 	const version = '1.2.0';
+	const commit = 'a'.repeat(40);
 	const nativePins = Object.fromEntries(TARGETS.map((target) => [`@harperfast/harper-${target}`, version]));
 	const platformArchives = TARGETS.map((target) => `harperfast-harper-${target}-${version}.tgz`);
 	function platformFiles(target, extra = {}) {
@@ -50,6 +51,7 @@ describe('release-packages.sh', function () {
 				os: [os],
 				cpu: [cpu],
 				...(libc ? { libc: [libc] } : {}),
+				gitHead: commit,
 			},
 			'harper.node': '',
 			'LICENSE': '',
@@ -214,6 +216,15 @@ describe('release-packages.sh', function () {
 		assert.match(skewed.stderr, /harper-pro-1\.2\.0\/package\.json does not pin exactly the platform packages/);
 	});
 
+	it('refuses a platform package built from another commit than the release', () => {
+		const otherBuild = platformFiles('darwin-x64');
+		otherBuild['package.json'].gitHead = 'c'.repeat(40);
+		const out = packages({ platforms: { 'darwin-x64': otherBuild } });
+		const result = run(['manifest', out, version, commit, 'true']);
+		assert.strictEqual(result.status, 1);
+		assert.match(result.stderr, /the darwin-x64 archive was built from c{40}, not a{40}/);
+	});
+
 	it('refuses a platform package with other files or for another platform', () => {
 		const extra = run([
 			'verify',
@@ -267,7 +278,6 @@ describe('release-packages.sh', function () {
 
 	it('binds the archives to their commit and bytes through the manifest', () => {
 		const out = packages();
-		const commit = 'a'.repeat(40);
 		assert.strictEqual(run(['manifest', out, version, commit, 'true']).status, 0);
 		const manifest = JSON.parse(readFileSync(join(out, 'release-manifest.json'), 'utf8'));
 		const harper = readFileSync(join(out, `harper-${version}.tgz`));

@@ -51,7 +51,6 @@ private:
     /* The socket being parsed: an upgrade of any other leaves its parse alone */
     void *parsingSocket = nullptr;
 
-    /* Whether each connection may begin with a PROXY protocol header */
     bool proxyProtocol = false;
 
     /* If we are main acceptor, distribute to these apps */
