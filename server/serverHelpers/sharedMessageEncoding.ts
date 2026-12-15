@@ -126,6 +126,18 @@ function charge(encoding: SharedMessageEncoding, bytes: number) {
 	}
 }
 
+/** A topic's UTF-8 length, kept once a fan-out exists and charged, as its frames are. */
+export function topicByteLength(encoding: SharedMessageEncoding, topic: string): number {
+	if (encoding.topic === topic) return encoding.topicBytes;
+	const bytes = Buffer.byteLength(topic);
+	if (encoding.hits > 0) {
+		encoding.topic = topic;
+		encoding.topicBytes = bytes;
+		charge(encoding, bytes);
+	}
+	return bytes;
+}
+
 /** Give back everything a chain holds, for an entry that is being discarded rather than refilled. */
 function release(encoding: SharedMessageEncoding) {
 	for (let node = encoding; node !== undefined; node = node.next) {
@@ -158,6 +170,7 @@ function fill(encoding: SharedMessageEncoding, message: any, request: any) {
 	encoding.bytes = 0;
 	encoding.frames = undefined;
 	encoding.payloadBytes = undefined;
+	encoding.topic = undefined;
 	// Pessimistic: an entry is only valid once a payload is actually in hand. Set optimistically,
 	// a synchronous throw here would leave an already-retained entry claiming success with no
 	// payload, and every later subscriber would send an empty PUBLISH instead of erroring.

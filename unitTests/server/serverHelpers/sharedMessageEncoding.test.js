@@ -17,6 +17,7 @@ const {
 	isRotationScheduled,
 	getRetainedBytes,
 	resolveSharedPayload,
+	topicByteLength,
 	MAX_RETAINED_BYTES,
 } = require('#src/server/serverHelpers/sharedMessageEncoding');
 
@@ -725,6 +726,29 @@ describe('sharedMessageEncoding – frame sharing', function () {
 
 		assert.strictEqual(countedFrame.toString(), 'counted-frame');
 		assert.strictEqual(altFrame.toString(), 'alt-frame');
+	});
+
+	it('keeps a topic length only for a fan-out, and charges what it keeps', function () {
+		const message = { id: 11 };
+		const request = subscriberRequest(COUNTED_TYPE);
+		const first = share(message, request);
+		let retained = getRetainedBytes();
+
+		assert.strictEqual(topicByteLength(first, 'Widget/é'), 9);
+		assert.strictEqual(first.topic, undefined, 'a fan-out of one keeps nothing');
+		assert.strictEqual(getRetainedBytes(), retained);
+
+		const second = share(message, request);
+		assert.strictEqual(second, first);
+		assert.strictEqual(topicByteLength(second, 'Widget/é'), 9);
+		assert.strictEqual(getRetainedBytes(), retained + 9);
+		assert.strictEqual(topicByteLength(second, 'Widget/é'), 9);
+		assert.strictEqual(getRetainedBytes(), retained + 9, 'a kept length is not charged again');
+
+		retained = getRetainedBytes();
+		assert.strictEqual(topicByteLength(second, 'Gadget/r2'), 9);
+		assert.strictEqual(second.topic, 'Gadget/r2');
+		assert.strictEqual(getRetainedBytes(), retained + 9);
 	});
 });
 

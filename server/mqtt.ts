@@ -16,6 +16,7 @@ import {
 	getSharedFrame,
 	setSharedFrame,
 	resolveSharedPayload,
+	topicByteLength,
 	type SharedMessageEncoding,
 } from './serverHelpers/sharedMessageEncoding.ts';
 import { recordAction, addAnalyticsListener, recordActionBinary } from '../resources/analytics/write.ts';
@@ -118,13 +119,6 @@ function payloadLength(encoding: SharedMessageEncoding, payload: unknown): numbe
 		encoding.payloadBytes = length;
 	}
 	return length;
-}
-function topicLength(encoding: SharedMessageEncoding, topic: string): number {
-	if (encoding.topic !== topic) {
-		encoding.topic = topic;
-		encoding.topicBytes = Buffer.byteLength(topic);
-	}
-	return encoding.topicBytes;
 }
 function typedFits(
 	typed: EventTypeProperty,
@@ -1070,7 +1064,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				// a UTF-16 code unit is at most 3 UTF-8 bytes, so the topic is measured only for a frame near a limit
 				if (!typedFits(typed, 3 * topic.length, payloadBytes, qos, maximumPacketSize)) {
 					// a frame the property would not fit in goes without it, as a SUBACK drops its reason
-					if (!typedFits(typed, topicLength(encoding, topic), payloadBytes, qos, maximumPacketSize)) typed = undefined;
+					if (!typedFits(typed, topicByteLength(encoding, topic), payloadBytes, qos, maximumPacketSize))
+						typed = undefined;
 				}
 			}
 			if (qos > 0 && messageId && !dup) {
