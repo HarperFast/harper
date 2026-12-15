@@ -127,9 +127,18 @@ function flattenLoadFailure(key: string, error: unknown): BootLoadFailure {
 
 // A plugin may report its own warning/unknown/error while loading; only the loader's own `loading` is
 // replaced by the automatic success status.
-function markLoadedUnlessReported(componentStatusName: string, message: string): void {
+function markLoadedUnlessReported(componentStatusName: string, message: string, keepLoadFailed = false): void {
 	const current = statusForComponent(componentStatusName).get()?.status;
-	if (current === undefined || current === STATUS.LOADING) componentLifecycle.loaded(componentStatusName, message);
+	if (current === undefined || current === STATUS.LOADING)
+		componentLifecycle.loaded(componentStatusName, message, keepLoadFailed);
+}
+
+// Only a plugin's own load succeeding ends a load failure; an application-only entry shares its key with a
+// nested package load whose failure must stand.
+function markPluginLoaded(application: string | undefined, componentStatusName: string, message: string): void {
+	const foreign = failureRecordedByAnother(application, componentStatusName);
+	markLoadedUnlessReported(componentStatusName, message, foreign);
+	if (!foreign) componentLifecycle.completed(componentStatusName);
 }
 
 // Failures the loader itself recorded, by the application whose load recorded them, unlike health a component reports
@@ -148,6 +157,19 @@ function recordLoadFailure(
 	let failures = loaderFailures.get(application);
 	if (!failures) loaderFailures.set(application, (failures = new Map()));
 	failures.set(componentStatusName, statusForComponent(componentStatusName).get()!.lastChecked);
+}
+
+// A nested package's key can equal another application's (`shop`'s `eu` and an application named `shop.eu`), so a
+// load ends only the failures its own application recorded. A dedicated worker's failure is never this thread's: main
+// does not load an isolated application.
+function failureRecordedByAnother(application: string | undefined, statusName: string): boolean {
+	if (statusForComponent(statusName).get()?.loadFailedOnWorker) return true;
+	for (const [owner, failures] of loaderFailures) if (owner !== application && failures.has(statusName)) return true;
+	return false;
+}
+
+function markApplicationLoaded(application: string | undefined, statusName: string): void {
+	if (!failureRecordedByAnother(application, statusName)) componentLifecycle.completed(statusName);
 }
 
 function clearLoaderFailures(appName: string): boolean {
@@ -1050,7 +1072,10 @@ export async function loadComponent(
 		}
 
 		// Empty non-root configurations declare no plugins to load.
-		if (!config) return undefined;
+		if (!config) {
+			if (ownsApplicationStatus) markApplicationLoaded(loadingApplication, statusName);
+			return undefined;
+		}
 
 		// #629 (Phase 2 of #510): populate the model-backend registry from the root
 		// config's `models:` block before any user `handleApplication(scope)` runs,
@@ -1148,7 +1173,11 @@ export async function loadComponent(
 			try {
 				if (pkg) {
 					if (loadComponentOption === 'dev-only' && !process.env.DEV_MODE) {
-						componentLifecycle.loaded(componentStatusName, `Component '${componentStatusName}' skipped (dev-only)`);
+						componentLifecycle.loaded(
+							componentStatusName,
+							`Component '${componentStatusName}' skipped (dev-only)`,
+							failureRecordedByAnother(entryApplication, componentStatusName)
+						);
 						noteBootSkipped(entryApplication);
 						continue;
 					}
@@ -1189,7 +1218,8 @@ export async function loadComponent(
 					} else if (loadComponentOption === 'if-installed') {
 						componentLifecycle.loaded(
 							componentStatusName,
-							`Component '${componentStatusName}' skipped (not installed)`
+							`Component '${componentStatusName}' skipped (not installed)`,
+							failureRecordedByAnother(entryApplication, componentStatusName)
 						);
 						noteBootSkipped(entryApplication);
 						continue;
@@ -1203,7 +1233,11 @@ export async function loadComponent(
 				if (!extensionModule) {
 					// This is an application-only component (no extension module)
 					// Mark it as loaded since it exists in the config, unless loading its tree reported otherwise
-					markLoadedUnlessReported(componentStatusName, `Application component '${componentStatusName}' processed`);
+					markLoadedUnlessReported(
+						componentStatusName,
+						`Application component '${componentStatusName}' processed`,
+						failureRecordedByAnother(entryApplication, componentStatusName)
+					);
 					continue;
 				}
 				if (isRoot && subApplicationScope.branches?.size) {
@@ -1340,7 +1374,11 @@ export async function loadComponent(
 					}
 
 					// Mark component as loaded after successful handleApplication call
-					markLoadedUnlessReported(componentStatusName, `Component '${componentStatusName}' loaded successfully`);
+					markPluginLoaded(
+						loadingApplication,
+						componentStatusName,
+						`Component '${componentStatusName}' loaded successfully`
+					);
 					noteBootExecuted(entryApplication);
 
 					continue;
@@ -1441,7 +1479,11 @@ export async function loadComponent(
 				}
 
 				// Mark component as healthy after successful loading
-				markLoadedUnlessReported(componentStatusName, `Component '${componentStatusName}' loaded successfully`);
+				markPluginLoaded(
+					loadingApplication,
+					componentStatusName,
+					`Component '${componentStatusName}' loaded successfully`
+				);
 				noteBootExecuted(entryApplication);
 			} catch (thrown) {
 				const error = loadFailure(
@@ -1510,6 +1552,7 @@ export async function loadComponent(
 				applicationScope
 			);
 			loadedPaths.set(resolvedFolder, extensionModule);
+			if (ownsApplicationStatus) markApplicationLoaded(loadingApplication, statusName);
 			return extensionModule;
 		}
 		const componentFunctionalityValues = Object.values(componentFunctionality);
@@ -1522,6 +1565,8 @@ export async function loadComponent(
 			(getWorkerIndex() === 0 ? console : harperLogger).error(errorMessage);
 			recordLoadFailure(loadingApplication, statusName, errorMessage);
 			noteBootFailure(loadingApplication, statusName, errorMessage);
+		} else if (ownsApplicationStatus) {
+			markApplicationLoaded(loadingApplication, statusName);
 		}
 
 		for (const [componentName, functionality] of Object.entries(componentFunctionality)) {
@@ -1539,6 +1584,11 @@ export async function loadComponent(
 			noteBootFailure(loadingApplication, statusName, error);
 		}
 	} finally {
-		if (ownsApplicationStatus) markLoadedUnlessReported(statusName, `Application '${statusName}' loaded`);
+		if (ownsApplicationStatus)
+			markLoadedUnlessReported(
+				statusName,
+				`Application '${statusName}' loaded`,
+				failureRecordedByAnother(loadingApplication, statusName)
+			);
 	}
 }
