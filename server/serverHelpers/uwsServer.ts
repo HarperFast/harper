@@ -237,13 +237,15 @@ export function uwsUsable(load: () => unknown = loadUws): boolean {
 		} catch (error) {
 			result = false;
 			((workerData?.workerIndex ?? 0) === 0 ? warn : trace)(
-				`The uWS HTTP server cannot load, so Node's HTTP server serves instead: ${(error as Error).message}`
+				`The uWS HTTP server cannot load, so Node's HTTP server serves instead: ${(error as Error).message}. To stop trying uWS, unset HARPER_UWS_HTTP, or set http.domainSocketServer to node for Unix domain sockets.`
 			);
 		}
 		usable.set(load, result);
 	}
 	return result;
 }
+
+type Release = (uploadOnly?: boolean) => void;
 
 export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
 	const uWS = await import('../../native/lib/uws.ts');
@@ -332,7 +334,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		// uWS retires the response handle once the response completes or aborts, and pause/resume
 		// throw on a retired handle, so the upload is released while it is still live.
 		let responseLive = true;
-		let release = settle;
+		// `uploadOnly` releases the upload but keeps the response in the drain list until its last byte
+		// is taken (a sized response's final tryEnd retires the handle, which can take more than one write).
+		let release: Release = (uploadOnly) => {
+			if (!uploadOnly) settle();
+		};
 		res.onAborted(() => {
 			settle();
 			responseLive = false;
@@ -377,12 +383,12 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			// After the response, nothing can pause the socket, so a body no one has started reading is
 			// dropped, as Node dumps one; a consumer already reading keeps receiving it unless the reply
 			// closes the connection.
-			release = () => {
+			release = (uploadOnly) => {
 				resumeUpload();
 				// even a body that has all arrived, which a teardown leaves to the reader it may have
 				if (body.readableFlowing === null && !body.readableDidRead) discardBody();
 				responseLive = false;
-				settle();
+				if (!uploadOnly) settle();
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
@@ -577,7 +583,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 function respondWithError(
 	res: UwsResponse,
 	method: string,
-	release: () => void,
+	release: Release,
 	error: any,
 	closeConnection = false
 ): void {
@@ -688,7 +694,7 @@ function writeResponse(
 	response: HarperResponse | undefined,
 	request: UwsRequest,
 	method: string,
-	release: () => void,
+	release: Release,
 	closing: boolean,
 	isClosing: () => boolean
 ): void {
@@ -809,7 +815,7 @@ function streamResponse(
 		readableEnded?: boolean;
 	},
 	signal: AbortSignal | undefined,
-	release: () => void,
+	release: Release,
 	totalSize?: number
 ): void {
 	const sized = totalSize !== undefined && totalSize > 0;
@@ -850,7 +856,8 @@ function streamResponse(
 	res.cork(() => {
 		res.writeStatus(head);
 		if (closeConnection) res.writeHeader('Connection', 'close');
-		if (isSse) res.write(':\n\n'); // SSE comment: flushes headers immediately, ignored by clients
+		// SSE comment: flushes headers immediately, ignored by clients (a sized body has no room for it)
+		if (isSse && !sized) res.write(':\n\n');
 	});
 	if (sized) streamSized(res, source, totalSize, release, () => finished, finish, fail);
 	else {
@@ -893,7 +900,7 @@ function streamSized(
 	res: UwsResponse,
 	source: { on: Function; once: Function; pause: Function; resume: Function; readableEnded?: boolean },
 	totalSize: number,
-	release: () => void,
+	release: Release,
 	isFinished: () => boolean,
 	finish: (cleanly: boolean) => void,
 	fail: (error?: Error | null) => void
@@ -906,7 +913,7 @@ function streamSized(
 		let taken = false;
 		let complete = false;
 		// pause/resume throw once the last byte retires the handle, so the upload is released first
-		if (offset + chunk.length === totalSize) release();
+		if (offset + chunk.length === totalSize) release(true);
 		res.cork(() => {
 			[taken, complete] = res.tryEnd(chunk, totalSize);
 		});

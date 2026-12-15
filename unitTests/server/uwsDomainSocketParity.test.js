@@ -16,6 +16,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
 const WebSocket = require('ws');
 const send = require('send');
@@ -44,6 +45,18 @@ try {
 const PORT = 19760;
 const SECURE_PORT = 19761;
 const FILE_SIZE = 8 * 1024 * 1024;
+// past the 64 KiB PassThrough a static response's head and body go through
+const BODY_WITHOUT_FILE = Buffer.alloc(200 * 1024, 'r');
+
+/** A Blob that can only be streamed: reading it whole is what the uWS mirror must not do. */
+class StreamOnlyBlob extends Blob {
+	arrayBuffer() {
+		return Promise.reject(new Error('read whole'));
+	}
+	bytes() {
+		return Promise.reject(new Error('read whole'));
+	}
+}
 
 function socketPathFor(name) {
 	const socketPath = path.join(os.tmpdir(), `harper-uws-parity-${process.pid}-${name}.sock`);
@@ -110,6 +123,19 @@ function rawHead(socketPath, pathName) {
 					stream.on('stream', (fileStream) => fileStreams.push(fileStream));
 					return { handlesHeaders: true, body: stream };
 				}
+				if (request.pathname === '/sent-without-file') {
+					// what send does for a redirect: the whole body in one end(), and no file stream
+					const sendStream = new EventEmitter();
+					sendStream.pipe = (response) => {
+						response.statusCode = 301;
+						response.setHeader('Location', '/elsewhere/');
+						response.setHeader('Content-Length', String(BODY_WITHOUT_FILE.length));
+						response.end(BODY_WITHOUT_FILE);
+						return response;
+					};
+					return { handlesHeaders: true, body: sendStream };
+				}
+				if (request.pathname === '/blob') return { status: 200, body: new StreamOnlyBlob([fileContent]) };
 				if (request.pathname.startsWith('/as-user/')) request.user = { username: 'chain-user' };
 				return next(request);
 			},
@@ -236,6 +262,30 @@ function rawHead(socketPath, pathName) {
 				headers: { range: `bytes=${FILE_SIZE + 10}-` },
 			});
 			assert.strictEqual(unsatisfiable.status, 416);
+			assert.strictEqual(unsatisfiable.headers['content-range'], `bytes */${FILE_SIZE}`);
+		});
+
+		it('answer a missing file as the Node mirror does, without naming its path', async () => {
+			const missing = await request(socketPath, '/static/missing.bin');
+			assert.strictEqual(missing.status, 404);
+			assert.strictEqual(missing.headers['cache-control'], 'no-store');
+			assert.ok(!missing.body.toString().includes(directory), missing.body.toString());
+		});
+
+		it('deliver a body send ends without a file, past the stream highWaterMark', async () => {
+			const response = await request(socketPath, '/sent-without-file');
+			assert.strictEqual(response.status, 301);
+			assert.strictEqual(response.headers.location, '/elsewhere/');
+			assert.ok(response.body.equals(BODY_WITHOUT_FILE), `received ${response.body.length} bytes`);
+		});
+	});
+
+	describe('Blob bodies', () => {
+		it('stream with their size as Content-Length, never read whole', async () => {
+			const response = await request(socketPath, '/blob');
+			assert.strictEqual(response.status, 200);
+			assert.strictEqual(response.headers['content-length'], String(FILE_SIZE));
+			assert.ok(response.body.equals(fileContent));
 		});
 	});
 

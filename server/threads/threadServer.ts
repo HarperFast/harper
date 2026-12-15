@@ -688,46 +688,45 @@ function listenOnUwsServer(key: string, cfg: any) {
 	const { createUwsServer } = uwsServerRuntimeModule;
 	return createUwsServer(bindPath === socketPath ? cfg : { ...cfg, socketPath: bindPath })
 		.then((uws) => {
-			if (bindPath === socketPath) return uws;
-			// published by rename, as listenOnDomainSocket does, so the path never stops naming a listener
+			// One continuation from the shutdown check to SERVERS, so closeServers() either finds this
+			// listener or it is never published: a shutdown that began during the bind must not displace
+			// the mirror still serving this path.
 			try {
-				// a shutdown that began during the bind must not displace the mirror still serving this path
 				if (serversClosing || isProcessShuttingDown()) throw new Error(`Not publishing ${key}: shutting down`);
-				renameSync(bindPath, socketPath);
+				// published by rename, as listenOnDomainSocket does, so the path never stops naming a listener
+				if (bindPath !== socketPath) renameSync(bindPath, socketPath);
 			} catch (error) {
 				uws.close();
-				try {
-					unlinkSync(bindPath);
-				} catch {}
+				if (bindPath !== socketPath) {
+					try {
+						unlinkSync(bindPath);
+					} catch {}
+				}
 				throw error;
 			}
-			return uws;
+			const { drain } = uws;
+			// no closeIdleConnections: closeServers() waits on drain() instead of its Node keep-alive loop
+			SERVERS[key] = {
+				// Requests drain first; like a Node server, the listener is closed once its WebSockets are too.
+				close(callback, requestsDrained) {
+					drain(() => {
+						requestsDrained?.();
+						httpComponent.whenUwsWebSocketsClosed(cfg).then(() => callback?.());
+					});
+				},
+			};
+			if (fallbackServer) cfg.servedBy = 'uws';
+			// createUwsServer() only resolves once uWS's own listen_unix() confirms the bind, so
+			// ownership is confirmed now (see http.ts's ownership-aware cleanupUdsFiles()).
+			if (socketPath) httpComponent.recordUdsBindSuccess(socketPath);
+			harperLogger.info('uWS listening on ' + (socketPath ?? cfg.port));
+			return { port: key };
 		})
-		.then(
-			({ drain }) => {
-				// no closeIdleConnections: closeServers() waits on drain() instead of its Node keep-alive loop
-				SERVERS[key] = {
-					// Requests drain first; like a Node server, the listener is closed once its WebSockets are too.
-					close(callback, requestsDrained) {
-						drain(() => {
-							requestsDrained?.();
-							httpComponent.whenUwsWebSocketsClosed(cfg).then(() => callback?.());
-						});
-					},
-				};
-				if (fallbackServer) cfg.servedBy = 'uws';
-				// createUwsServer() only resolves once uWS's own listen_unix() confirms the bind, so
-				// ownership is confirmed now (see http.ts's ownership-aware cleanupUdsFiles()).
-				if (socketPath) httpComponent.recordUdsBindSuccess(socketPath);
-				harperLogger.info('uWS listening on ' + (socketPath ?? cfg.port));
-				return { port: key };
-			},
-			(error) => {
-				if (!fallbackServer || serversClosing || isProcessShuttingDown()) throw error;
-				harperLogger.error(`Serving ${key} with the Node.js HTTP server: the uWS server could not bind it`, error);
-				return listenOnNodeMirror(key, cfg);
-			}
-		);
+		.catch((error) => {
+			if (!fallbackServer || serversClosing || isProcessShuttingDown()) throw error;
+			harperLogger.error(`Serving ${key} with the Node.js HTTP server: the uWS server could not bind it`, error);
+			return listenOnNodeMirror(key, cfg);
+		});
 }
 
 function listenOnNodeMirror(key: string, cfg: any) {
