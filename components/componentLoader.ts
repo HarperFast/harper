@@ -236,6 +236,7 @@ function recordLoadFailure(
 	if (application !== undefined) {
 		applicationsToReload.add(application);
 		loadFailureOwners.set(componentStatusName, (standing ?? new Set<string>()).add(application));
+		ownedThroughRetry.get(application)?.delete(componentStatusName);
 	}
 	// the failure is recorded, but under the worker's report
 	if (application !== componentStatusName && heldByDedicatedWorker(componentStatusName)) return;
@@ -246,47 +247,57 @@ function recordLoadFailure(
 // Released only after the retried application's reload, so a parent that keeps failing does not reload the other each scan.
 const coveredByRetry = new Map<string, Map<string, { owner: string; recorded: Date }>>();
 const coveredToReload = new Set<string>();
+// A retried application keeps owning its failures until its reload ends, so no other load takes the keys meanwhile;
+// then it gives up those the reload did not record again (with whether it had reported them).
+const ownedThroughRetry = new Map<string, Map<string, boolean>>();
 
 function clearLoaderReports(appName: string, retrying = false): void {
 	applicationsToReload.delete(appName);
 	coveredToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
-	// A failure recorded under a dedicated worker's report has no report here, yet it blocked the key's own
-	// application's load on this thread; once no owner is left, that application loads again.
-	const unreported: string[] = [];
-	for (const [key, owners] of loadFailureOwners) {
-		if (!owners.delete(appName) || owners.size > 0) continue;
-		loadFailureOwners.delete(key);
-		if (!reports?.has(key)) unreported.push(key);
-	}
-	const otherApplications = applicationsExtending(appName);
-	const ownerOf = (key: string) =>
-		otherApplications
-			.filter((other) => key === other || key.startsWith(other + '.'))
-			.sort((a, b) => b.length - a.length)[0];
+	const owned = new Map<string, boolean>();
+	for (const [key, owners] of loadFailureOwners) if (owners.has(appName)) owned.set(key, reports?.has(key) ?? false);
 	const covered = new Map<string, { owner: string; recorded: Date }>();
-	const release = (key: string, owner: string, recorded: Date) => {
-		if (retrying) covered.set(key, { owner, recorded });
-		else releaseCoveredKey(key, owner);
-	};
 	for (const [key, recorded] of reports ?? []) {
 		const current = statusForComponent(key).get();
-		if (current?.lastChecked !== recorded || current.loadFailedOnWorker || failureStandsForAnother(key)) continue;
-		const owner = ownerOf(key);
+		if (current?.lastChecked !== recorded || current.loadFailedOnWorker || failureOwnedByAnother(appName, key))
+			continue;
+		const owner = ownerOf(appName, key);
 		if (owner === undefined) componentLifecycle.cleared(key);
-		else release(key, owner, recorded);
-	}
-	for (const key of unreported) {
-		const current = statusForComponent(key).get();
-		const owner = ownerOf(key);
-		if (current?.loadFailed && owner !== undefined && pathsLoadedByApplication.has(owner))
-			release(key, owner, current.lastChecked);
+		else if (retrying) covered.set(key, { owner, recorded });
+		else releaseCoveredKey(key, owner);
 	}
 	if (covered.size > 0) {
 		const parked = coveredByRetry.get(appName);
 		if (parked) for (const [key, entry] of covered) parked.set(key, entry);
 		else coveredByRetry.set(appName, covered);
+	}
+	if (retrying) ownedThroughRetry.set(appName, owned);
+	else giveUpFailures(appName, owned);
+}
+
+function ownerOf(appName: string, key: string): string | undefined {
+	return applicationsExtending(appName)
+		.filter((other) => key === other || key.startsWith(other + '.'))
+		.sort((a, b) => b.length - a.length)[0];
+}
+
+// A failure recorded under a dedicated worker's report has no report here, yet it blocked the key's own
+// application's load on this thread; once no owner is left, that application loads again.
+function giveUpFailures(appName: string, owned: Map<string, boolean>): void {
+	for (const [key, reported] of owned) {
+		const owners = loadFailureOwners.get(key);
+		if (!owners?.delete(appName) || owners.size > 0) continue;
+		loadFailureOwners.delete(key);
+		const owner = ownerOf(appName, key);
+		if (
+			!reported &&
+			statusForComponent(key).get()?.loadFailed &&
+			owner !== undefined &&
+			pathsLoadedByApplication.has(owner)
+		)
+			releaseCoveredKey(key, owner);
 	}
 }
 
@@ -305,6 +316,9 @@ function releaseCoveredKey(key: string, owner: string): void {
 }
 
 function settleCovered(appName: string): void {
+	const owned = ownedThroughRetry.get(appName);
+	ownedThroughRetry.delete(appName);
+	if (owned) giveUpFailures(appName, owned);
 	const covered = coveredByRetry.get(appName);
 	coveredByRetry.delete(appName);
 	for (const [key, { owner, recorded }] of covered ?? []) {

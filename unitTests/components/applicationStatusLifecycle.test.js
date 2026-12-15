@@ -613,6 +613,22 @@ describe('application status across directory scans', function () {
 		assert.equal(registry.getStatus('status-unheld.eu')?.loadFailed, true);
 	});
 
+	it("keeps a dedicated worker's failure while a deferred reload of the application failing over it runs", async () => {
+		lifecycle.dedicatedWorkerFailed('status-window.eu', new Error('dedicated worker did not start'), 'failed to load');
+		const shop = await application('status-window', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await scan();
+		await application('status-window.eu', 'statusLoadsProbe: {}\n');
+
+		// its preparation is still settling, so its reload runs after this scan's loads
+		await scan(new Map([['status-window', new ComponentPreparationLockTimeoutError('preparation in progress')]]));
+		await waitFor(() => registry.getStatus('status-window.eu')?.message !== undefined, 5000);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+
+		assert.equal(registry.getStatus('status-window.eu')?.loadFailedOnWorker, true);
+		assert.equal(registry.getStatus('status-window.eu')?.message, 'failed to load');
+	});
+
 	it('keeps the failure over an application no longer isolated while the application failing over it keeps failing', async () => {
 		lifecycle.dedicatedWorkerFailed('status-still.eu', new Error('dedicated worker did not start'), 'failed to load');
 		const shop = await application('status-still', 'eu:\n  package: eu\n');
