@@ -32,6 +32,7 @@ const TABLE_NAME = 'ReauthBench';
 const UNIQUE_TOPICS = Boolean(process.env.REAUTH_BENCH_UNIQUE_TOPICS);
 // with REAUTH_BENCH_ATTRIBUTES, the role reads all but one of that many attributes, so allowRead writes a select
 const ATTRIBUTES = Array.from({ length: Number(process.env.REAUTH_BENCH_ATTRIBUTES) || 0 }, (_, i) => `attribute_${i}`);
+const ROLE_SELECTS = Boolean(process.env.REAUTH_BENCH_ROLE_SELECTS);
 const topic = (userIndex, n) => (UNIQUE_TOPICS ? `topic-${userIndex}-${n}` : `topic-${n}`);
 
 const roleId = (index) => `reauth_bench_role_${index}`;
@@ -52,7 +53,8 @@ function benchRole(index) {
 						delete: false,
 						attribute_permissions: ATTRIBUTES.map((name, i) => ({
 							attribute_name: name,
-							read: i > 0,
+							// with REAUTH_BENCH_ROLE_SELECTS each role reads a different set, giving each its own select
+							read: ROLE_SELECTS ? i !== index % ATTRIBUTES.length : i > 0,
 							insert: false,
 							update: false,
 						})),

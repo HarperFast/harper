@@ -1235,7 +1235,8 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 		sharedSnapshots.set(key, shared);
 	}
 	newestSnapshotKey = key;
-	for (let index = 0; index < shared.length; index++) {
+	// newest last, so a burst from one role matches at once
+	for (let index = shared.length - 1; index >= 0; index--) {
 		const admission = shared[index];
 		if (!sameNames(admission.names, names)) continue;
 		for (let next = index + 1; next < shared.length; next++) shared[next - 1] = shared[next];
