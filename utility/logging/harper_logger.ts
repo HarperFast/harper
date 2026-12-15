@@ -1412,7 +1412,7 @@ function getDefaultConfig() {
 export function errorToString(error: any) {
 	if (error == null) return String(error);
 	try {
-		return typeof error.message === 'string' ? `${error.constructor.name}: ${error.message}` : String(error.toString());
+		return typeof error.message === 'string' ? `${error.constructor.name}: ${error.message}` : error.toString();
 	} catch {
 		// error is hostile (e.g. a revoked Proxy, or a getter that throws) - this must never throw,
 		// since it's called directly for response bodies (REST.ts/http.ts/JSONStream) as well as here.
