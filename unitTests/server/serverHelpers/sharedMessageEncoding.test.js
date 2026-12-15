@@ -748,7 +748,11 @@ describe('sharedMessageEncoding – frame sharing', function () {
 		retained = getRetainedBytes();
 		assert.strictEqual(topicByteLength(second, 'Gadget/r2'), 9);
 		assert.strictEqual(second.topic, 'Gadget/r2');
-		assert.strictEqual(getRetainedBytes(), retained + 9);
+		assert.strictEqual(getRetainedBytes(), retained, 'a replacement of equal length is charged nothing');
+		assert.strictEqual(topicByteLength(second, 'Gadget/r22'), 10);
+		assert.strictEqual(getRetainedBytes(), retained + 1);
+		assert.strictEqual(topicByteLength(second, 'Widget/é'), 9);
+		assert.strictEqual(getRetainedBytes(), retained);
 	});
 });
 

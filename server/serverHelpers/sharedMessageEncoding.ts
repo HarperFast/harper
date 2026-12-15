@@ -131,9 +131,10 @@ export function topicByteLength(encoding: SharedMessageEncoding, topic: string):
 	if (encoding.topic === topic) return encoding.topicBytes;
 	const bytes = Buffer.byteLength(topic);
 	if (encoding.hits > 0) {
+		// one topic is kept at a time, so a replacement charges only the difference
+		charge(encoding, encoding.topic === undefined ? bytes : bytes - encoding.topicBytes);
 		encoding.topic = topic;
 		encoding.topicBytes = bytes;
-		charge(encoding, bytes);
 	}
 	return bytes;
 }

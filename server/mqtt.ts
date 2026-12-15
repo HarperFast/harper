@@ -107,7 +107,7 @@ const MAX_REMAINING_LENGTH = 268_435_455;
 function variableByteIntegerLength(value: number): number {
 	return value < 0x80 ? 1 : value < 0x4000 ? 2 : value < 0x200000 ? 3 : 4;
 }
-/** Measured once per shared encoding, as is the topic, so a fan-out does not scan either per subscriber. */
+/** Measured once per shared encoding, so a fan-out does not scan a text payload per subscriber. */
 function payloadLength(encoding: SharedMessageEncoding, payload: unknown): number {
 	let length = encoding.payloadBytes;
 	if (length === undefined) {
