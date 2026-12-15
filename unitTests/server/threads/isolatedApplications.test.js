@@ -70,7 +70,7 @@ describe('isolated applications (harper#642 tier 2)', () => {
 
 		it("starts a dedicated worker's own uWS mirror but never a global port listener", () => {
 			// The regression this guards: skipping every uWS entry on a dedicated worker (not just the
-			// global-port ones) leaves the isolated application with no ingress at all under HARPER_UWS_UDS.
+			// global-port ones) leaves the isolated application with no ingress at all on a uWS-served mirror.
 			assert.strictEqual(
 				iso().shouldStartUwsListenerHere({ socketPath: '/tmp/app-iso%2Done-9926.sock' }, 'iso-one'),
 				true

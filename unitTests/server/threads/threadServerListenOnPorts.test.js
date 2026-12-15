@@ -371,6 +371,8 @@ describe('threadServer listenOnUwsServer — a UDS mirror falls back to the Node
 	it('serves an eligible mirror with uWS, published by rename so no temp name is left behind', async function () {
 		if (!uwsAvailable) this.skip();
 		const cfg = mirror();
+		// middleware another file registered for every port (port: 'all') rightly keeps every mirror on Node
+		if (require('#src/server/http').hasUpgradeMiddleware(cfg.chainPort)) this.skip();
 		await listenOnUwsServer(cfg.socketPath, cfg);
 		assert.strictEqual(cfg.servedBy, 'uws');
 		assert.strictEqual(await get(cfg.socketPath), 'uws');

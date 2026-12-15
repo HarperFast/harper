@@ -1,5 +1,5 @@
 /**
- * uWebSockets HTTP server adapter (#914, github.com/HarperFast/harper, default-off backend).
+ * uWebSockets HTTP server adapter (#914).
  *
  * Creates a non-SSL uWS App — on a Unix domain socket (`socketPath`) or a TCP port (`port`) —
  * and bridges each request through Harper's existing pipeline: it builds a {@link UwsRequest}
@@ -8,9 +8,9 @@
  * Streaming/SSE bodies are written incrementally with backpressure; a WebSocket `wsHandler`
  * (when supplied) accepts upgrades via native app.ws() bridged through {@link UwsWebSocket}.
  *
- * Two topologies, both gated default-off in http.ts:
- *  - HARPER_UWS_UDS: the plaintext-UDS-behind-symphony mirror — TLS/mTLS/HTTP-2 terminated by
- *    symphony upstream, real client IP via X-Forwarded-For, so this server never touches certs.
+ * Two topologies, chosen in http.ts:
+ *  - the per-worker UDS mirror (http.domainSocketServer, default uws) — TLS/mTLS/HTTP-2 terminated by
+ *    symphony upstream, so this server never touches certs.
  *  - HARPER_UWS_HTTP: a direct plaintext TCP HTTP port (real peer IP from the socket).
  *
  * uWS is part of Harper's native addon (native/), which npm installs from an optional platform package;

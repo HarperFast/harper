@@ -4,7 +4,7 @@ section: 'Configuration'
 
 ### The uWS HTTP Server Uses Less Memory for Uploads and Checks Headers as Node Does
 
-With `HARPER_UWS_HTTP` or `HARPER_UWS_UDS` set:
+On the uWS HTTP server (`HARPER_UWS_HTTP`, and the [Unix domain sockets](/reference/v5/http/configuration#httpdomainsocketserver) it now serves by default):
 
 - An upload into a handler that reads it slowly no longer piles up in memory: the server stops reading from the client until the handler catches up, as the Node HTTP server does. An upload held this way for longer than `http.timeout` closes the connection. A request body the handler never started reading is discarded once the response is sent.
 - A streamed response, such as an event stream, that goes quiet after a burst is no longer closed 8 to 12 seconds later, and a client that stops reading a response is now disconnected after 8 to 12 seconds instead of holding the connection open.
