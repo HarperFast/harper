@@ -2,8 +2,9 @@
 
 // What server/http.ts gives a request that reaches it through a uWS-served Unix domain socket (the default
 // for the per-worker mirror), compared with the Node server: the legacy Fastify delegation (harper#1752 2,
-// #4326, #3886), static files (harper#1752 3) and server.upgrade() middleware (harper#1752 1). Each case
-// runs the real handler http.ts builds, on a real uWS server bound to a temporary socket.
+// #4326, #3886) and static files (harper#1752 3), each through the real handler http.ts builds on a real uWS
+// server bound to a temporary socket; and server.upgrade() middleware (harper#1752 1), which keeps its port's
+// mirror on the Node server, where it runs before the handshake.
 
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
@@ -24,6 +25,7 @@ const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { server } = require('#src/server/Server');
 const { makeUwsHandler, registerFastifyInstance } = require('#src/server/http');
+const { listenOnUwsServer } = require('#src/server/threads/threadServer');
 const { SERVERS, portServer } = require('#src/server/serverRegistry');
 const { adoptInjectedBaseRequest } = require('#src/server/serverHelpers/fastifyInjectContext');
 const { authorize } = require('#src/security/fastifyAuth');
@@ -238,7 +240,7 @@ function rawHead(socketPath, pathName) {
 	});
 
 	describe('server.upgrade() middleware (harper#1752)', () => {
-		let wsSocketPath, wsServer, connected;
+		let wsSocketPath, mirror, connected;
 
 		before(async () => {
 			const unixDomainSockets = env.get(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS);
@@ -249,12 +251,6 @@ function rawHead(socketPath, pathName) {
 			try {
 				server.upgrade(
 					(request, socket, head, next) => {
-						if (request.headers['x-mode'] === 'throw') throw new Error('middleware failed');
-						if (request.headers['x-mode'] === 'takeover') {
-							// what an external WebSocket server (ws's handleUpgrade) writes, keeping the socket
-							socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
-							return;
-						}
 						if (request.headers['x-app-token'] !== 'letmein') {
 							socket.write('HTTP/1.1 401 Unauthorized\r\nX-Refused-By: middleware\r\n\r\nno token');
 							socket.destroy();
@@ -267,7 +263,7 @@ function rawHead(socketPath, pathName) {
 				);
 				[httpServer] = server.ws(
 					(ws, request) => {
-						connected = request.nodeRequest?.appToken;
+						connected = request._nodeRequest?.appToken;
 						ws.send('welcome');
 					},
 					{ securePort: SECURE_PORT }
@@ -277,10 +273,17 @@ function rawHead(socketPath, pathName) {
 				env.setProperty(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER, domainSocketServer);
 			}
 			wsSocketPath = socketPathFor('ws');
-			wsServer = await createUwsServer({ ...httpServer.udsMirrorUwsConfig, socketPath: wsSocketPath });
+			// the published path under the test root can be longer than a domain socket allows
+			mirror = { ...httpServer.udsMirrorUwsConfig, socketPath: wsSocketPath };
+			await listenOnUwsServer(wsSocketPath, mirror);
 		});
 
-		after(() => wsServer?.close());
+		after(() => mirror?.fallbackServer.close());
+
+		it("serves the port's mirror with the Node server, which runs the middleware", () => {
+			assert.strictEqual(mirror.servedBy, 'node');
+			assert.strictEqual(SERVERS[wsSocketPath], mirror.fallbackServer);
+		});
 
 		function handshake(headers) {
 			return new Promise((resolve) => {
@@ -303,15 +306,6 @@ function rawHead(socketPath, pathName) {
 		it('refuses the handshake with the response the middleware wrote, before the WebSocket opens', async () => {
 			connected = undefined;
 			assert.deepStrictEqual(await handshake({}), { status: 401, refusedBy: 'middleware', body: 'no token' });
-			assert.strictEqual(connected, undefined);
-		});
-
-		it('drops the connection, and opens no WebSocket, when the middleware throws or takes the connection over', async () => {
-			connected = undefined;
-			for (const mode of ['throw', 'takeover']) {
-				const outcome = await handshake({ 'x-mode': mode, 'x-app-token': 'letmein' });
-				assert.ok(outcome.error, `${mode}: ${JSON.stringify(outcome)}`);
-			}
 			assert.strictEqual(connected, undefined);
 		});
 

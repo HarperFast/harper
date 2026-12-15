@@ -257,7 +257,7 @@ server.upgrade(
 
 When `server.ws()` is registered, Harper adds a default upgrade handler. The default handler sets `request.__harperRequestUpgraded = true` after upgrading, and checks for this flag before upgrading again (so external upgrade handlers can detect whether Harper has already handled the upgrade).
 
-<VersionBadge type="changed" version="v5.5.0" /> On a listener served by uWebSockets (the [Unix domain sockets](./configuration.md#httpdomainsocketserver), or `HARPER_UWS_HTTP`), the middleware also runs before the handshake completes, with a `request` and `socket` shaped like Node's. What it writes to the socket before ending it is the response that refuses the handshake, and what it sets on `request` reaches the `server.ws()` listener as `request.nodeRequest`. uWebSockets cannot hand a connection to another server, so middleware like the example above closes the connection there; a port with upgrade middleware has its Unix domain sockets served by the Node.js HTTP server for this reason.
+<VersionBadge type="changed" version="v5.5.0" /> uWebSockets completes a WebSocket handshake itself, before upgrade middleware could run, so the [Unix domain sockets](./configuration.md#httpdomainsocketserver) of a port with upgrade middleware are served by the Node.js HTTP server, where it runs as described here. Middleware registered after the sockets started listening does not move them; restart to apply it there.
 
 ### `UpgradeListener`
 
