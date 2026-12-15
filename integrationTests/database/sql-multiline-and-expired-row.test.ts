@@ -1,8 +1,8 @@
 /**
  * End-to-end regressions for two SQL 500s:
  * 1. Multi-line and tab-separated SELECT/INSERT/UPDATE/DELETE across auto, new, and legacy sql.engine modes.
- * 2. Legacy and auto-fallback reads fetching non-filter columns over expired-but-unswept rows returning 200 without
- *    those rows (including LIMIT/OFFSET paging) on RocksDB and LMDB.
+ * 2. Legacy and auto-fallback reads over expired-but-unswept rows returning 200 with those rows, as search returns
+ *    them, on RocksDB and LMDB.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -147,48 +147,65 @@ for (const { storageEngine, sqlEngine, runCrud, runExpired } of ARMS) {
 
 			if (runExpired) {
 				if (sqlEngine === 'legacy') {
-					test('legacy multi-pass SELECT returns 200 without the expired row', async () => {
+					test('legacy SELECT returns an expired-but-unswept row whatever the select list', async () => {
 						await seedExpiredFixture(client);
-						const rows = await runSql(client, `SELECT id, tag, secret FROM data.Expiring WHERE tag = 'shared'`);
-						deepStrictEqual(rows, [{ id: 'live1', tag: 'shared', secret: 'live-secret' }]);
+						const fetched = await runSql(
+							client,
+							`SELECT id, tag, secret FROM data.Expiring WHERE tag = 'shared' ORDER BY id ASC`
+						);
+						deepStrictEqual(fetched, [
+							{ id: 'exp1', tag: 'shared', secret: 'expired-secret' },
+							{ id: 'live1', tag: 'shared', secret: 'live-secret' },
+						]);
+						const covered = await runSql(
+							client,
+							`SELECT id, tag FROM data.Expiring WHERE tag = 'shared' ORDER BY id ASC`
+						);
+						deepStrictEqual(
+							covered.map((row: { id: string }) => row.id),
+							['exp1', 'live1']
+						);
+						const byKey = await runSql(client, `SELECT id, secret FROM data.Expiring WHERE id = 'exp1'`);
+						deepStrictEqual(byKey, [{ id: 'exp1', secret: 'expired-secret' }]);
 					});
 
-					test('legacy LIMIT and OFFSET do not count an expired-but-unswept row toward the page window', async () => {
+					test('legacy LIMIT and OFFSET page over an expired-but-unswept row like any other row', async () => {
 						await seedExpiredFixture(client, true);
 						const firstPage = await runSql(
 							client,
 							`SELECT id, secret FROM data.Expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1`
 						);
-						deepStrictEqual(firstPage, [{ id: 'live1', secret: 'live-secret' }]);
-
-						await seedExpiredFixture(client, true);
+						deepStrictEqual(firstPage, [{ id: 'exp1', secret: 'expired-secret' }]);
 						const secondPage = await runSql(
 							client,
 							`SELECT id, secret FROM data.Expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1 OFFSET 1`
 						);
-						deepStrictEqual(secondPage, [{ id: 'live2', secret: 'live-secret-2' }]);
+						deepStrictEqual(secondPage, [{ id: 'live1', secret: 'live-secret' }]);
 					});
 				}
 
-				test('RIGHT JOIN with expired row on left treats left side as absent', async () => {
+				test('RIGHT JOIN matches an expired-but-unswept row on the left', async () => {
 					await seedExpiredFixture(client);
 					const rows = await runSql(
 						client,
 						`SELECT a.id AS aid, a.secret, b.id AS bid, b.label FROM data.Expiring AS a RIGHT JOIN data.Partner AS b ON a.id = b.id ORDER BY b.id ASC`
 					);
 					deepStrictEqual(rows, [
-						{ aid: null, secret: null, bid: 'exp1', label: 'partner-exp' },
+						{ aid: 'exp1', secret: 'expired-secret', bid: 'exp1', label: 'partner-exp' },
 						{ aid: 'live1', secret: 'live-secret', bid: 'live1', label: 'partner-live' },
 					]);
 				});
 
-				test('RIGHT JOIN with expired row on right omits the expired row', async () => {
+				test('RIGHT JOIN keeps an expired-but-unswept row on the right', async () => {
 					await seedExpiredFixture(client);
 					const rows = await runSql(
 						client,
 						`SELECT b.id AS bid, b.label, a.id AS aid, a.secret FROM data.Partner AS b RIGHT JOIN data.Expiring AS a ON b.id = a.id ORDER BY a.id ASC`
 					);
-					deepStrictEqual(rows, [{ bid: 'live1', label: 'partner-live', aid: 'live1', secret: 'live-secret' }]);
+					deepStrictEqual(rows, [
+						{ bid: 'exp1', label: 'partner-exp', aid: 'exp1', secret: 'expired-secret' },
+						{ bid: 'live1', label: 'partner-live', aid: 'live1', secret: 'live-secret' },
+					]);
 				});
 			}
 		}

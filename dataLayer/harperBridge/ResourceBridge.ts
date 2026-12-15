@@ -858,7 +858,12 @@ function getRecords(searchObject, returnKeyValue?) {
 						const id = ids[i++];
 						let record;
 						try {
-							record = await table.get({ id, lazy, select } as any, context);
+							record = await table.get(
+								(searchObject.includeExpired
+									? { id, lazy, select, includeExpired: true }
+									: { id, lazy, select }) as any,
+								context
+							);
 							if (closed) return { done: true };
 							record = record && collapseData(record);
 						} catch (error) {

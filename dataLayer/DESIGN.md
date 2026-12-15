@@ -360,6 +360,8 @@ narrowing, since the maps are keyed by physical table. Under the default `auto` 
 `sqlEngine` v2 rejects fall back here. Enforced by `unitTests/dataLayer/SQLSearch.test.js`,
 `unitTests/sqlEngine/unsupportedConstructs.test.js` and `integrationTests/database/sql-not-predicate.test.ts`.
 
+The by-id reads (`getDataByHash`) set `includeExpired` on the `get` target, so a row past its TTL but not yet swept comes back as the first-pass search returned it ([search returns expired rows](../resources/DESIGN.md)); without it the second pass saw null, and visibility depended on the select list. A row deleted between passes is dropped. Enforced by `unitTests/dataLayer/SQLSearch.test.js`.
+
 ## SQL preserves sharding recovery refusals (`dataLayer/SQLSearch.ts`)
 
 An incomplete owner must refuse owned misses and collection reads until its baseline is certified. SQL
