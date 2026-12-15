@@ -708,33 +708,34 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			assert.deepStrictEqual(escaped, []);
 		});
 
-		it('closes with 1011, keeping the worker up, when a data listener throws', async () => {
-			const { listener } = restListener({
-				respond: (connection, incomingMessages) => {
-					incomingMessages.on('data', () => {
-						throw new Error('data listener failed');
+		for (const [what, thrown] of [
+			['an error', new Error('data listener failed')],
+			['an object whose toString() is not a string', { toString: () => 42 }],
+		]) {
+			it(`closes with 1011, keeping the worker up, when a data listener throws ${what}`, async () => {
+				const escaped = [];
+				const onUncaught = (error) => escaped.push(error);
+				const mochaListeners = process.listeners('uncaughtException');
+				process.removeAllListeners('uncaughtException');
+				process.on('uncaughtException', onUncaught);
+				let closed;
+				try {
+					const { client } = await admittedClient((connection, incomingMessages) => {
+						incomingMessages.on('data', () => {
+							throw thrown;
+						});
+						return countingResponse();
 					});
-					return countingResponse();
-				},
+					client.send(JSON.stringify({ sequence: 0 }));
+					closed = await client.closed;
+				} finally {
+					process.off('uncaughtException', onUncaught);
+					for (const mochaListener of mochaListeners) process.on('uncaughtException', mochaListener);
+				}
+				assert.deepStrictEqual(escaped, []);
+				assert.strictEqual(closed.code, 1011);
 			});
-			accept = (ws, request) => listener(ws, request, Promise.resolve());
-			const escaped = [];
-			const onUncaught = (error) => escaped.push(error);
-			const mochaListeners = process.listeners('uncaughtException');
-			process.removeAllListeners('uncaughtException');
-			process.on('uncaughtException', onUncaught);
-			let closed;
-			try {
-				const client = await connectClient();
-				client.send(JSON.stringify({ sequence: 0 }));
-				closed = await client.closed;
-			} finally {
-				process.off('uncaughtException', onUncaught);
-				for (const mochaListener of mochaListeners) process.on('uncaughtException', mochaListener);
-			}
-			assert.deepStrictEqual(escaped, []);
-			assert.strictEqual(closed.code, 1011);
-		});
+		}
 
 		it('returns the response once when the server refuses a connection that then closes', async () => {
 			const response = countingResponse();

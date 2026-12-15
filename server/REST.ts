@@ -1086,7 +1086,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				try {
 					incomingMessages.deliver(data, body.length);
 				} catch (error) {
-					// a resource's 'data' listener threw, inside the transport's callback: close as a failed resource does
+					// a resource's 'data' listener threw, inside the transport's callback
 					harperLogger.error(errorForLog(error));
 					refuse(1011, toCloseReason(errorToString(error)));
 					return false;
