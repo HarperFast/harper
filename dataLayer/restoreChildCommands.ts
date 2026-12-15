@@ -22,7 +22,7 @@ import {
 	raiseBlobFileIdFloor,
 	type BlobReferenceAssessment,
 } from '../resources/blob.ts';
-import { fsyncTree, restoreBlobSnapshot } from './blobBackup.ts';
+import { assertBlobSnapshotRestorable, fsyncTree, restoreBlobSnapshot } from './blobBackup.ts';
 import type { StagedRecord } from './archiveStaging.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import { readRestoreReceipt } from './restoreReceipt.ts';
@@ -132,16 +132,24 @@ function announceDestruction(): Promise<void> {
 
 async function applyAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> {
 	if (args.sourceKind === 'staged_tree') return applyStagedAndProve(args);
-	await inPhase('verify', () =>
-		assertBackupReadable(
+	await inPhase('verify', async () => {
+		// the proof resolves blob references through the configuration this process read, which a config
+		// file edited since the server started can leave with fewer blob paths than admission counted
+		await assertBlobSnapshotRestorable(
+			args.backupDir,
+			args.backupId!,
+			getBlobPathsForDatabaseName(args.databaseName),
+			args.manifest
+		);
+		await assertBackupReadable(
 			args.backupDir,
 			args.backupId,
 			args.manifest,
 			args.sourceDatabase,
 			args.databaseName,
 			() => args.interrupted
-		)
-	);
+		);
+	});
 	if (args.probe) await inPhase('probe', () => probeEngineLock(args.databaseName, args.databasePath));
 	await inPhase('apply', async () => {
 		await announceDestruction();
@@ -160,7 +168,7 @@ async function applyAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> 
 		for (const root of roots) await makeOwnerWritable(root);
 		await stampDatabaseDirectory(args.databasePath, { carriesLog: true });
 	});
-	return inPhase('prove', () => prove(args, { engineOnly: args.manifest!.blobs === false }));
+	return inPhase('prove', () => prove(args, { engineOnly: !args.manifest!.blobs }));
 }
 
 async function makeOwnerWritable(root: string): Promise<void> {

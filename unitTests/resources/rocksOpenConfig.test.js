@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { totalmem } = require('node:os');
 const { setupTestDBPath, stubMethod } = require('../testUtils');
 const { PID_DIR_PATH } = require('../perPidRoot.js');
 const env = require('#src/utility/environment/environmentManager');
@@ -42,6 +43,8 @@ describe('openRocksDatabase storage.rocks config', function () {
 		for (const key of [
 			CONFIG_PARAMS.STORAGE_ROCKS_ARENABLOCKSIZE,
 			CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERFLUSHPOLICY,
+			CONFIG_PARAMS.STORAGE_ROCKS_BLOCKCACHESIZE,
+			CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERSIZE,
 		]) {
 			priorValues.set(key, env.get(key));
 		}
@@ -124,5 +127,32 @@ describe('openRocksDatabase storage.rocks config', function () {
 		assert.strictEqual(configCalls[0].writeBufferManagerFlushPolicy, 'largestAcrossDBs');
 		assert.ok(!('writeBufferManagerFlushPolicy' in configCalls[1]));
 		assert.ok(!('writeBufferManagerFlushPolicy' in configCalls[2]));
+	});
+
+	it('sizes the block cache and write buffer manager from total memory when no memory limit applies', function () {
+		env.setProperty(CONFIG_PARAMS.STORAGE_ROCKS_BLOCKCACHESIZE, undefined);
+		env.setProperty(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERSIZE, undefined);
+		const configCalls = [];
+		const originalConfig = RocksDatabase.config;
+		// Recorded, and applied without the sizes the stubbed constraint produced.
+		const restoreConfig = stubMethod(RocksDatabase, 'config', (config) => {
+			configCalls.push(config);
+			const rest = Object.fromEntries(
+				Object.entries(config).filter(([key]) => key !== 'blockCacheSize' && !key.startsWith('writeBufferManager'))
+			);
+			originalConfig.call(RocksDatabase, rest);
+		});
+		// Node 22+ reports no cgroup limit as 0 (always, on macOS)
+		const restoreConstrained = stubMethod(process, 'constrainedMemory', () => 0);
+		try {
+			open({});
+		} finally {
+			restoreConstrained();
+			restoreConfig();
+		}
+		const memoryConfig = configCalls.find((config) => 'blockCacheSize' in config);
+		assert.ok(memoryConfig, 'no RocksDatabase.config call carried blockCacheSize');
+		assert.strictEqual(memoryConfig.blockCacheSize, Math.floor(totalmem() * 0.25));
+		assert.strictEqual(memoryConfig.writeBufferManagerSize, Math.floor(memoryConfig.blockCacheSize / 3));
 	});
 });

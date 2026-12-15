@@ -1,0 +1,6 @@
+type Tagged @table @export {
+	id: ID @primaryKey
+	tag: String
+	label: String
+	score: Int
+}

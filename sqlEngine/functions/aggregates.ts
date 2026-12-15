@@ -11,6 +11,7 @@
  */
 
 import { functionRegistry } from './registry.ts';
+import { compareBigintToText, compareNumeric, readText, textOf, valueKey } from '../expressions/values.ts';
 
 let registered = false;
 
@@ -198,7 +199,7 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const key = JSON.stringify(v);
+						const key = valueKey(v);
 						const entry = counts.get(key);
 						if (entry) entry.count++;
 						else counts.set(key, { val: v, count: 1 });
@@ -260,7 +261,7 @@ export function registerAggregateFunctions(): void {
 			if (!Array.isArray(arr)) return arr;
 			const seen = new Set<string>();
 			return arr.filter((item) => {
-				const key = JSON.stringify(item);
+				const key = valueKey(item);
 				if (seen.has(key)) return false;
 				seen.add(key);
 				return true;
@@ -272,10 +273,23 @@ export function registerAggregateFunctions(): void {
 function compareValues(a: unknown, b: unknown): number {
 	if (typeof a === 'number' && typeof b === 'number') return a - b;
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
-	const an = Number(a);
-	const bn = Number(b);
-	if (!Number.isNaN(an) && !Number.isNaN(bn)) return an - bn;
-	const as = String(a);
-	const bs = String(b);
+	if (typeof a === 'bigint' || typeof b === 'bigint') {
+		// as for two numbers, NaN leaves the incumbent in place
+		if (typeof a === 'number' || typeof b === 'number') return compareNumeric(a as number, b as number);
+		const order = compareWithBigint(a, b);
+		if (order === order) return order;
+	} else {
+		const an = Number(a);
+		const bn = Number(b);
+		if (!Number.isNaN(an) && !Number.isNaN(bn)) return an - bn;
+	}
+	const as = textOf(a);
+	const bs = textOf(b);
 	return as < bs ? -1 : as > bs ? 1 : 0;
+}
+
+function compareWithBigint(a: unknown, b: unknown): number {
+	if (typeof a === 'string') return -compareBigintToText(b as bigint, readText(a));
+	if (typeof b === 'string') return compareBigintToText(a as bigint, readText(b));
+	return compareNumeric(typeof a === 'bigint' ? a : Number(a), typeof b === 'bigint' ? b : Number(b));
 }

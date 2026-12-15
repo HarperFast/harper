@@ -37,8 +37,21 @@ import {
 	settleDeferredCredentialRejection,
 } from '../security/deferredAuthentication.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
+import {
+	PRE_VERDICT_LIMIT_REASON,
+	UNDECODABLE_MESSAGE_REASON,
+	WEBSOCKET_INVALID_PAYLOAD,
+	WEBSOCKET_MESSAGE_TOO_BIG,
+	WEBSOCKET_OPEN,
+	preVerdictBudget,
+	closeAndStopReading,
+} from './serverHelpers/webSocketAdmission.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
-import { resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
+import {
+	EVENT_STREAM_RESUME_MODES,
+	resumeTableEventStream,
+	type EventStreamResume,
+} from './serverHelpers/eventStreamResume.ts';
 
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
@@ -236,6 +249,27 @@ function conditionRecordId(resource, target: RequestTarget, request) {
 	}
 }
 
+// The content type a `.cbor`/`.msgpack`/`.json` path asks for, parsed as Resource parses a target. `connect()` makes
+// this parse itself, but only after the WebSocket handler has decoded the messages that arrived early, and the first
+// decoded message fixes the connection's deserializer.
+function pathExtensionContentType(resource, target: RequestTarget, request): string | undefined {
+	if (resource.directURLMapping || typeof target.id !== 'string') return;
+	const { requestedContentType } = request;
+	try {
+		request.requestedContentType = undefined;
+		resource.parsePath(target.id, request);
+		return request.requestedContentType;
+	} catch {
+		return;
+	} finally {
+		request.requestedContentType = requestedContentType;
+	}
+}
+
+function logIteratorReturnFailure(error) {
+	harperLogger.warn('Ending the response of a refused WebSocket connection failed:', errorForLog(error));
+}
+
 function unapplied(writeCondition): boolean {
 	return Boolean(writeCondition && !writeCondition.consumed && !writeCondition.optional);
 }
@@ -378,7 +412,7 @@ function applyReadPreconditions(response, request, method: string, lastModified?
 	return response;
 }
 
-async function http(request: Request, nextHandler, resources: Resources, httpOptions: any) {
+async function http(request: Request, nextHandler, resources: Resources, httpOptions: any, mountKey: string) {
 	const headersObject = request.headers.asObject;
 	const isSse = headersObject.accept === 'text/event-stream';
 	const method = isSse ? 'CONNECT' : request.method;
@@ -611,7 +645,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					return completeMultipartBody(request.data, undefined);
 				case 'CONNECT':
 					// websockets? and event-stream
-					if (isSse) resumeTableEventStream(resource, target, request);
+					if (isSse) resumeTableEventStream(resource, target, request, mountResumeModes.get(mountKey)?.mode);
 					return completeMultipartBody(
 						request.data,
 						resource.connect ? resource.connect(target, null, request) : missingMethod(resource, 'connect')
@@ -898,6 +932,9 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 // enable `rest` under different root-config mounts each need their own chain — a single global
 // `started` flag registered only the first, silently 404ing the other application's REST API.
 const startedMounts = new Set<string>();
+// The route's handler serves every application's tables, but registers with the first one's options, so the
+// resume mode is the route's: whichever application sets it, read when a stream opens.
+const mountResumeModes = new Map<string, { mode: EventStreamResume; application: string }>();
 let addedMetrics;
 let connectionCount = 0;
 function reportConnections(metrics) {
@@ -911,6 +948,12 @@ function reportConnections(metrics) {
 
 export function handleApplication(scope: import('../components/Scope.ts').Scope) {
 	const httpOptions = scope.options.getAll();
+	const eventStreamResume = (httpOptions as any).eventStreamResume;
+	if (eventStreamResume !== undefined && !EVENT_STREAM_RESUME_MODES.includes(eventStreamResume)) {
+		throw new Error(
+			`rest.eventStreamResume must be one of ${EVENT_STREAM_RESUME_MODES.join(', ')}, not ${JSON.stringify(eventStreamResume)}`
+		);
+	}
 	if ((httpOptions as any).includeExpensiveRecordCountEstimates) {
 		// If they really want to enable expensive record count estimates
 		(Request.prototype as any).includeExpensiveRecordCountEstimates = true;
@@ -925,13 +968,25 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 	// plugin's raw urlPath did collide (mount '/a' + 'bc' and mount '/ab' + 'c' both gave '/abc').
 	const route = scope.routeFor(httpOptions as any);
 	const mountKey = `${route.host ?? ''}|${route.urlPath ?? ''}`;
-	if (startedMounts.has(mountKey)) return;
-	startedMounts.add(mountKey);
+	const routeMode = mountResumeModes.get(mountKey);
+	if (eventStreamResume !== undefined && routeMode !== undefined && routeMode.mode !== eventStreamResume) {
+		throw new Error(
+			`rest.eventStreamResume is ${eventStreamResume} in ${scope.appName} but ${routeMode.mode} in ${routeMode.application}, which serves the same route; it applies to every table the route serves, so set it once`
+		);
+	}
+	const declareResumeMode = () => {
+		if (eventStreamResume !== undefined && !routeMode)
+			mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
+	};
+	if (startedMounts.has(mountKey)) return declareResumeMode();
 	scope.server.http(
 		(request: any, nextHandler) =>
-			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions),
+			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
+	// after a failed registration, the next application on the route registers it
+	startedMounts.add(mountKey);
+	declareResumeMode();
 	if ((httpOptions as any).webSocket === false) return;
 	scope.server.ws(
 		async (ws, request: any, chainCompletion) => {
@@ -948,16 +1003,48 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
-			(ws as any).on('message', function message(body) {
-				if (!deserializer)
-					deserializer = getDeserializer(
-						request.requestedContentType ?? request.headers.asObject['content-type'],
-						false
-					);
-				const data = deserializer(body);
+			// the path extension's type once the route is known, which is before any message is decoded
+			let extensionContentType: string | undefined;
+			// undecoded until the verdict: a peer whose upgrade is refused reaches no deserializer
+			let heldFrames: Buffer[] | undefined = [];
+			const withinPreVerdictBudget = preVerdictBudget();
+			let refused = false;
+			const holdFrame = (body) => {
+				if (withinPreVerdictBudget(body.length)) heldFrames?.push(body);
+				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
+			};
+			const deliver = (body) => {
+				let data;
+				try {
+					if (!deserializer)
+						deserializer = getDeserializer(
+							request.requestedContentType ?? extensionContentType ?? request.headers.asObject['content-type'],
+							false
+						);
+					data = deserializer(body);
+				} catch {
+					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);
+					// the error stays out of the log: a parser's message quotes the payload
+					harperLogger.info('Closing WebSocket connection, a message could not be decoded');
+					return false;
+				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
 				incomingMessages.push(data);
-			});
+				return true;
+			};
+			let messageListener = holdFrame;
+			const refuse = (code?: number, reason?: string) => {
+				refused = true;
+				heldFrames = undefined;
+				onDrain();
+				closeAndStopReading(ws, code, reason, messageListener);
+				try {
+					Promise.resolve(iterator?.return?.()).catch(logIteratorReturnFailure);
+				} catch (error) {
+					logIteratorReturnFailure(error);
+				}
+			};
+			(ws as any).on('message', holdFrame);
 			let iterator;
 			const socket = (ws as any)._socket;
 			let closed = false;
@@ -970,6 +1057,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			};
 			(ws as any).on('close', () => {
 				closed = true;
+				heldFrames = undefined;
 				onDrain();
 				connectionCount--;
 				recordActionBinary(!hasError, 'connection', 'ws', 'disconnect');
@@ -979,7 +1067,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			});
 			try {
 				await chainCompletion;
-				if (closed) return;
+				// a shutdown can start the close before the verdict
+				if (closed || refused || (ws as any).readyState > WEBSOCKET_OPEN) return;
 				// before the route lookup: the same credential is a 401 over HTTP, so a rejected client
 				// must not learn from the close code whether the resource exists
 				assertNoDeferredCredentialRejection(request);
@@ -988,7 +1077,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				recordActionBinary(Boolean(entry), 'connection', 'ws', 'connect');
 				if (!entry) {
 					// TODO: Ideally we would like to have a 404 response before upgrading to WebSocket protocol, probably
-					return ws.close(1011, toCloseReason(`No resource was found to handle ${request.pathname}`));
+					return refuse(1011, toCloseReason(`No resource was found to handle ${request.pathname}`));
 				} else {
 					request.handlerPath = entry.path;
 					recordAction(
@@ -1006,22 +1095,30 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (entry.params) Object.assign(resourceRequest, entry.params); // bind parameterised path segments
 					resourceRequest.checkPermission = request.user?.role?.permission ?? {};
 					const resource = entry.Resource;
+					extensionContentType = pathExtensionContentType(resource, resourceRequest, request);
+					const admittedFrames = heldFrames;
+					heldFrames = undefined;
+					messageListener = deliver;
+					(ws as any).removeListener('message', holdFrame);
+					(ws as any).on('message', deliver);
+					for (const body of admittedFrames) if (!deliver(body)) return;
 					const responseStream = await transaction(request, () => {
 						return resource.connect(resourceRequest, incomingMessages, request);
 					});
 					iterator = responseStream[Symbol.asyncIterator]();
-					if (closed) {
+					if (closed || refused) {
 						await iterator.return?.();
 						return;
 					}
 
-					let result;
-					while (!closed && !(result = await iterator.next()).done) {
+					while (!closed && !refused) {
+						const result = await iterator.next();
+						if (result.done || closed || refused) break;
 						const messageBinary = await serializeMessage(result.value, request);
-						if (closed) break;
+						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
-						if (socket?.writableNeedDrain && !closed) {
+						if (socket?.writableNeedDrain && !closed && !refused) {
 							await new Promise<void>((resolve) => {
 								resolveDrain = resolve;
 								socket.once('drain', onDrain);
@@ -1034,13 +1131,14 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
-				ws.close(
-					HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
-						1011, // otherwise generic internal error
-					toCloseReason(errorToString(error))
-				);
+				if (!refused && !closed)
+					refuse(
+						HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
+							1011, // otherwise generic internal error
+						toCloseReason(errorToString(error))
+					);
 			}
-			ws.close();
+			if (!refused && !closed) refuse();
 		},
 		{ after: 'authentication', ...(httpOptions as any) }
 	);

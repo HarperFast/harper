@@ -2,10 +2,12 @@ name: YCSB Nightly Load Test
 
 # Runs the YCSB-style CRUD load test against a single local Harper instance,
 # records throughput/latency trends via github-action-benchmark (pushed to the
-# gh-pages branch; enable GitHub Pages on gh-pages to view the dashboard), alerts
-# on regressions, and uploads the raw JSON as an artifact. Default-runner perf is
-# modest and variable, so treat absolute numbers as a trend signal on a fixed
-# runner, not a hardware-representative benchmark.
+# gh-pages branch; enable GitHub Pages on gh-pages to view the dashboard), and
+# uploads the raw JSON as an artifact.
+#
+# Regression alerting is off: ubuntu-latest lands on hardware that differs by up to
+# ~2.7x in this test, and the same commit has measured that far apart on consecutive
+# nights, so comparing one run against one stored run alerts on runner changes.
 
 on:
   schedule:
@@ -32,9 +34,14 @@ permissions:
 
 jobs:
   ycsb:
-    name: YCSB single-node (Node.js v24)
+    name: YCSB single-node (Node.js v26)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Dispatch inputs via env, not direct ${{ }} interpolation into the shell,
+    # so a free-form input value can't inject shell commands on the runner.
+    env:
+      SCALE: ${{ github.event.inputs.scale || 'standard' }}
+      WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
 
     steps:
       - name: Checkout code
@@ -63,21 +70,21 @@ jobs:
         run: git checkout -- package-lock.json
 
       - name: Run YCSB load test
-        # Pass dispatch inputs via env, not direct ${{ }} interpolation into the shell,
-        # so a free-form input value can't inject shell commands on the runner.
-        env:
-          SCALE: ${{ github.event.inputs.scale || 'standard' }}
-          WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
         run: |
           node benchmarks/ycsb/run-single-node.mts --scale="$SCALE" --workloads="$WORKLOADS"
 
       - name: Convert results to benchmark format
         run: node benchmarks/ycsb/to-benchmark-json.mts benchmarks/ycsb/results/ycsb-single-node-latest.json benchmarks/ycsb/bench-out
 
-      # Two suites: opposite "better" directions. auto-push only on main so manual
-      # dispatches from a branch don't pollute the trend history. Thresholds are
-      # generous to absorb shared-runner variance — tune once a stable runner is in use.
+      - name: Write the run configuration and runner CPU to the job summary
+        if: always()
+        run: |
+          echo "Scale \`$SCALE\`, workloads \`$WORKLOADS\`. Runner CPU: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) vCPUs" >> "$GITHUB_STEP_SUMMARY"
+
+      # Two suites: opposite "better" directions. Only the nightly configuration compares or
+      # publishes: other scales and partial or reordered workload lists measure something else.
       - name: Track throughput trend
+        if: env.SCALE == 'standard' && env.WORKLOADS == 'C,B,A,F,D,E'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: YCSB Throughput (single-node)
@@ -85,10 +92,9 @@ jobs:
           output-file-path: benchmarks/ycsb/bench-out/throughput.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: ${{ github.ref == 'refs/heads/main' }}
-          comment-on-alert: true
+          summary-always: true
+          comment-on-alert: false
           fail-on-alert: false
-          alert-threshold: '130%'
-          alert-comment-cc-users: '@kriszyp'
 
       - name: Reset local gh-pages ref before second benchmark step
         run: |
@@ -96,6 +102,7 @@ jobs:
           git branch -D gh-pages 2>/dev/null || true
 
       - name: Track latency (p99) trend
+        if: env.SCALE == 'standard' && env.WORKLOADS == 'C,B,A,F,D,E'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: YCSB Latency p99 (single-node)
@@ -103,10 +110,9 @@ jobs:
           output-file-path: benchmarks/ycsb/bench-out/latency.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: ${{ github.ref == 'refs/heads/main' }}
-          comment-on-alert: true
+          summary-always: true
+          comment-on-alert: false
           fail-on-alert: false
-          alert-threshold: '160%'
-          alert-comment-cc-users: '@kriszyp'
 
       - name: Upload results
         if: always()
