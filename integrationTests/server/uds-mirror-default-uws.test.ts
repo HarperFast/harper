@@ -13,14 +13,14 @@ import { request } from 'node:http';
 import { connect } from 'node:net';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
+import { loadAddon } from '../../native/lib/addon.ts';
 
 import { startHarper, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
 import { waitFor } from '../../unitTests/waitFor.js';
 
 function uwsInstalled() {
 	try {
-		createRequire(import.meta.url)('@harperfast/uws');
+		loadAddon();
 		return true;
 	} catch {
 		return false;
@@ -33,7 +33,7 @@ const skipSuite =
 			? 'Bun serves its mirrors with Bun.serve'
 			: uwsInstalled()
 				? false
-				: '@harperfast/uws is not installed for this platform';
+				: "Harper's native addon is not installed for this platform";
 
 type Mirror = { socketPath: string; port: string };
 

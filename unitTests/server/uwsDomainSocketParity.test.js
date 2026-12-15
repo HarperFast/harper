@@ -36,7 +36,7 @@ const { waitFor } = require('../waitFor.js');
 let createUwsServer;
 let uwsAvailable = true;
 try {
-	require('@harperfast/uws');
+	require('#src/native/lib/addon').loadAddon();
 	({ createUwsServer } = require('#src/server/serverHelpers/uwsServer'));
 } catch {
 	uwsAvailable = false;
