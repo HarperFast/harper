@@ -12220,7 +12220,7 @@ export function makeTable(options): TableResourceClass {
 					} else if (checkResume && !entry && !checkResume()) return;
 					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry?.expiresAt)) {
 						// if retain and it exists, send the current value first
-						if (!send(currentRecordEvent(eventId(thisId), entry))) return;
+						if (!send(currentRecordEvent(eventId(requestedId), entry))) return;
 					}
 				}
 				// a record's walk reads no copy bound, and a copy can land after a collection's last check
@@ -14344,7 +14344,7 @@ export function makeTable(options): TableResourceClass {
 			!(type === 'put' || type === 'patch' || type === 'delete' || type === 'invalidate' || type === 'relocate')
 		)
 			return event;
-		const entry = primaryStore.getEntry(event.id);
+		const entry = primaryStore.getEntry(storedIdForm(event.id));
 		if (!entry || entry.version <= event.version) return event;
 		if (!getFullRecord) return;
 		// a live event is shared with the record's other subscribers (sharedLiveEvent), so it is copied, not rewritten
@@ -14483,7 +14483,7 @@ export function makeTable(options): TableResourceClass {
 			}
 		} else {
 			const entry = primaryStore.getEntry(requestedId);
-			if (entry?.value && !isHiddenExpiry(entry?.expiresAt)) yield currentRecordEvent(eventId(thisId), entry);
+			if (entry?.value && !isHiddenExpiry(entry?.expiresAt)) yield currentRecordEvent(eventId(requestedId), entry);
 		}
 	}
 	// Drain the current scope into the subscription with the same back-pressure as the live path.

@@ -111,19 +111,24 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 		}
 	});
 
-	it('routes a bigint id on a table with an untyped primary key, leaving ids as stored', async () => {
+	it('routes a bigint id on a table with an untyped primary key, leaving ids as they were', async () => {
 		const T = table({
 			table: 'Untyped',
 			database: 'bigkey_Untyped',
 			audit: true,
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
 		});
-		const { events, request } = collect({ id: 100n, omitCurrent: true });
+		await T.put(100n, { value: 'current' });
+		const { events, request } = collect({ id: 100n });
 		const subscription = await T.subscribe(request);
 		try {
-			await T.put(100n, { value: 'live' });
 			await waitFor(() => puts(events).length === 1);
-			assert.strictEqual(puts(events)[0].id, 100);
+			await T.put(100n, { value: 'live' });
+			await waitFor(() => puts(events).length === 2);
+			assert.deepStrictEqual(
+				puts(events).map((event) => event.id),
+				[100n, 100]
+			);
 		} finally {
 			subscription.end();
 		}
