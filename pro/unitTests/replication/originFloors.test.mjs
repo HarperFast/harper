@@ -35,24 +35,30 @@ const nameToId = { peer: 1, relayed: 2, other: 3 };
 const isMember = () => true;
 
 describe('copyFenceFor', () => {
+	const NOW = T + 1000;
 	it('fences a copy at its start, or at a relayed origin anchor above it', () => {
-		assert.strictEqual(copyFenceFor(T), T);
-		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T - 50]])), T);
+		assert.strictEqual(copyFenceFor(T, undefined, 0, NOW), T);
+		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T - 50]]), 0, NOW), T);
 		assert.strictEqual(
 			copyFenceFor(
 				T,
 				new Map([
 					['relayed', T + 50],
 					['other', T + 20],
-				])
+				]),
+				0,
+				NOW
 			),
 			T + 50
 		);
 	});
-	it("takes a leader's own fence above both, and ignores one that is not a position", () => {
-		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), T + 80), T + 80);
-		assert.strictEqual(copyFenceFor(T, undefined, T - 80), T);
-		for (const invalid of [Infinity, NaN, '9', undefined]) assert.strictEqual(copyFenceFor(T, undefined, invalid), T);
+	it("takes a leader's advertised fence above both, and ignores one that is not a position", () => {
+		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), T + 80, NOW), T + 80);
+		assert.strictEqual(copyFenceFor(T, undefined, T - 80, NOW), T);
+		for (const invalid of [Infinity, NaN, '9', 0]) assert.strictEqual(copyFenceFor(T, undefined, invalid, NOW), T);
+	});
+	it('fences at now a copy from a leader that advertises no fence', () => {
+		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), undefined, NOW), NOW);
 	});
 });
 

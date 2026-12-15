@@ -4376,16 +4376,20 @@ export function persistMergedCopyBounds(
 
 /**
  * Where a copy's skipped log ends: the copy start, a relayed origin's anchor above it, from which this node resumes
- * that origin's log (`drainCopyOriginAnchors`), or the leader's own fence when a copy filled it too.
+ * that origin's log (`drainCopyOriginAnchors`), or the fence the leader advertised (`advertisedCopyFence`). A leader
+ * from before copy fences advertises none and may have pruned history above its copy start, so that copy is fenced
+ * at `now`.
  */
 export function copyFenceFor(
 	copyStart: number,
-	originAnchors?: ReadonlyMap<string, number>,
-	leaderFence?: unknown
+	originAnchors: ReadonlyMap<string, number> | undefined,
+	leaderFence: unknown,
+	now: number
 ): number {
 	let fence = copyStart;
 	for (const anchor of originAnchors?.values() ?? []) if (anchor > fence) fence = anchor;
-	if (isValidFrameTxnLogKey(leaderFence) && (leaderFence as number) > fence) fence = leaderFence as number;
+	const advertised = leaderFence === undefined ? now : leaderFence;
+	if (isValidFrameTxnLogKey(advertised) && (advertised as number) > fence) fence = advertised as number;
 	return fence;
 }
 
@@ -9290,7 +9294,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (copyApplyActive() && supportsCheckpointFloors()) {
 							reserveCopyStartBounds(
 								copyModeStartTime,
-								copyFenceFor(copyModeStartTime, copyOriginAnchors, message[4]?.copyFence)
+								copyFenceFor(copyModeStartTime, copyOriginAnchors, message[4]?.copyFence, Date.now())
 							);
 							// a copy that applies no row still skipped the log below its start
 							if (!(await persistCopyBounds()) || wsClosed || connectionSuperseded()) {
