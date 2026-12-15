@@ -1275,9 +1275,7 @@ class SQLSearch {
 					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
-					// The by-id read includes expired-but-unswept rows, as the first pass's search does, so a row is absent
-					// here only if it was deleted between passes. It can be dropped only while the page is not cut yet:
-					// nothing refills a cut page.
+					// A row can be dropped only while the page is not cut yet: nothing refills a cut page.
 					if (theRow == null) {
 						if (limitsFirstPass) throw new ServerError('A row on the first pass page was removed before it was read');
 						delete this.data[schemaTable].__mergedData[theId];

@@ -163,6 +163,19 @@ describe('Test serverUtilities.js module ', () => {
 			);
 		});
 
+		it('rejects an export job whose SQL returns a scalar instead of rows', function () {
+			for (const sql of ['VALUE OF SELECT count(*) FROM data.dog', 'SELECT COLUMN id FROM data.dog']) {
+				assert.throws(
+					() => serverUtilities.chooseOperation(exportJobRequest(undefined, sql)),
+					(error) => {
+						assert.strictEqual(error.statusCode ?? error.http_code, 400, `expected a bad-request status for ${sql}`);
+						assert.strictEqual(error.http_resp_msg, "'search_operation.sql' must be a SELECT statement");
+						return true;
+					}
+				);
+			}
+		});
+
 		it('throws 403 for an export job when the export operation itself is outside the scope', function () {
 			assert.throws(() => serverUtilities.chooseOperation(exportJobRequest(['get_status'], 'SELECT * FROM data.dog')));
 		});

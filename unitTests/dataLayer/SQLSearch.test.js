@@ -2059,5 +2059,22 @@ describe('Test SQL Engine', function () {
 				[{ id: 'exp1', tag: 'shared', secret: 'expired-secret' }]
 			);
 		});
+
+		it('fails rather than returns a short page when a row on the cut LIMIT page is deleted between passes', async function () {
+			await seedExpiredFixture();
+			setupTestInstance(`SELECT id, tag, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1`);
+
+			await test_instance._getFetchAttributeValues();
+			const joinRes = await test_instance._processJoins();
+			const pool = test_instance.data[`${EXP_DB}_expiring`].__mergedData;
+			assert.deepStrictEqual(Object.keys(pool), ['exp1'], 'expected the cut page to hold only exp1');
+
+			await Expiring.delete('exp1');
+			// the specific cause is logged; the caller sees the generic search error
+			await assert.rejects(
+				() => test_instance._getFinalAttributeData(joinRes.existing_attributes, joinRes.joined_length),
+				/problem performing this search/
+			);
+		});
 	});
 });
