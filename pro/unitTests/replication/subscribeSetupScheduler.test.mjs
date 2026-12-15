@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
-import { table } from '#src/resources/databases';
+import { dropDatabase, table } from '#src/resources/databases';
 import { lastTimeInAuditStore } from '#src/resources/nodeIdMapping';
 import {
 	clearWorkerFromEntries,
@@ -460,20 +460,26 @@ describe('self-catchup dispatch', () => {
 	});
 
 	describe('on RocksDB', () => {
+		const database = 'selfCatchupRocks';
 		let Audited;
 		before(async function () {
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
 			setupTestDBPath();
 			Audited = table({
-				database: 'selfCatchupRocks',
+				database,
 				table: 'Audited',
 				audit: true,
 				attributes: [{ name: 'id', isPrimaryKey: true }],
 			});
-			// a transaction-log audit store keeps each origin's log apart; LMDB's does not
-			if (Audited.auditStore.reusableIterable !== true) this.skip();
+			assert.strictEqual(Audited.auditStore.reusableIterable, true, 'a RocksDB transaction-log audit store');
 			await Audited.put('written', { id: 'written' });
 		});
+		after(async () => {
+			if (Audited) await dropDatabase(database);
+		});
 
+		// RocksTransactionLogStore.getKeys returns [], so self catch-up has no start; if it ever reports a last key,
+		// self catch-up starts returning own writes, which need the own-origin message tie (harper#5088 case 3)
 		it('sends no rider, since a transaction-log audit store reports no last key', () => {
 			assert.ok([...Audited.auditStore.getRange({ start: 1 })].length > 0, 'the audit store holds a write');
 			const startTime = lastTimeInAuditStore(Audited.auditStore);
