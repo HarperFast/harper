@@ -398,6 +398,9 @@ describe('sqlEngine value comparison and keys', () => {
 			assert.strictEqual(textOf(TWO_53 + 1n), '9007199254740993');
 			assert.strictEqual(textOf(10n ** 21n + 1n), '1000000000000000000001');
 			assert.strictEqual(textOf('x'), 'x');
+			assert.strictEqual(textOf({ a: 1 }), '[object Object]');
+			assert.strictEqual(textOf({ toString: null }), '[object Object]');
+			assert.strictEqual(textOf(['a', 'b']), 'a,b');
 			assert.strictEqual(textOf(1e21), '1e+21');
 			assert.strictEqual(sign(compareValues(10n ** 21n, {})), sign(compareValues(1e21, {})));
 		});
