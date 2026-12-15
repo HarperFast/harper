@@ -16,6 +16,8 @@ import { startHarper, teardownHarper, sendOperation, type ContextWithHarper } fr
 
 const FIXTURES = resolve(import.meta.dirname, '../fixtures/plugin-lock-isolation');
 const THREADS = 2;
+// Without SO_REUSEPORT, Windows runs a single HTTP worker whatever threads.count says (server/threads/socketRouter.ts).
+const WORKERS = process.platform === 'win32' ? 1 : THREADS;
 
 suite('a hung application load does not hold up another application sharing its plugin', (ctx: ContextWithHarper) => {
 	before(async () => {
@@ -43,7 +45,7 @@ suite('a hung application load does not hold up another application sharing its 
 	test('the other application loads on every worker, and only the hung one fails', async () => {
 		const deadline = Date.now() + 45_000;
 		const settled = (entry?: { status: string; lastChecked?: { workers?: object } }) =>
-			Object.keys(entry?.lastChecked?.workers ?? {}).length >= THREADS && entry.status !== 'loading';
+			Object.keys(entry?.lastChecked?.workers ?? {}).length >= WORKERS && entry.status !== 'loading';
 		let componentStatus, waiter, hog;
 		do {
 			({ componentStatus } = await sendOperation(ctx.harper, { operation: 'get_status' }));
@@ -52,7 +54,7 @@ suite('a hung application load does not hold up another application sharing its 
 			if (settled(waiter) && settled(hog)) break;
 			await delay(250);
 		} while (Date.now() < deadline);
-		strictEqual(Object.keys(waiter?.lastChecked?.workers ?? {}).length, THREADS, JSON.stringify(waiter));
+		strictEqual(Object.keys(waiter?.lastChecked?.workers ?? {}).length, WORKERS, JSON.stringify(waiter));
 		strictEqual(waiter.status, 'healthy', JSON.stringify(waiter));
 		strictEqual(hog?.status, 'error', JSON.stringify(hog));
 
