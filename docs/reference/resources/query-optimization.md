@@ -38,15 +38,15 @@ When a query is executed, conditions are evaluated against the database. Indexed
 
 ### Index Performance Characteristics
 
-| Operator                                                             | Uses index         | Notes                                                                                                                                           |
-| -------------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `equals`                                                             | Yes                | Fast lookup in sorted index                                                                                                                     |
-| `greater_than`, `greater_than_equal`, `less_than`, `less_than_equal` | Yes                | Range scan in sorted index; narrower range = faster                                                                                             |
-| `starts_with`                                                        | Yes                | Prefix search in sorted index                                                                                                                   |
-| `not_equal` with a non-null value                                    | No                 | Full scan required (unless combined with selective indexed condition); a `sort` on the same attribute runs in memory, except on the primary key |
-| `contains`                                                           | No                 | Full scan required                                                                                                                              |
-| `ends_with`                                                          | No                 | Full scan required                                                                                                                              |
-| `!= null`                                                            | Yes (special case) | Can use indexes to find non-null records; only helpful for sparse fields                                                                        |
+| Operator                                                             | Uses index         | Notes                                                                                                                                                            |
+| -------------------------------------------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `equals`                                                             | Yes                | Fast lookup in sorted index                                                                                                                                      |
+| `greater_than`, `greater_than_equal`, `less_than`, `less_than_equal` | Yes                | Range scan in sorted index; narrower range = faster                                                                                                              |
+| `starts_with`                                                        | Yes                | Prefix search in sorted index                                                                                                                                    |
+| `not_equal` with a non-null value                                    | No                 | Full scan required (unless combined with selective indexed condition); a `sort` on the same attribute runs in memory, except on the primary key                  |
+| `contains`                                                           | No                 | Full scan required                                                                                                                                               |
+| `ends_with`                                                          | No                 | Full scan required                                                                                                                                               |
+| `!= null`                                                            | Yes (special case) | Can use indexes to find non-null records; only helpful for sparse fields. Not on an attribute typed `Any`, `ID` or `Bytes` (or a list of those), or with no type |
 
 **Rule of thumb**: Use `equals`, range operators, and `starts_with` on indexed fields. Avoid `contains`, `ends_with`, and `not_equal` as the sole or first condition in large datasets.
 
@@ -88,6 +88,8 @@ When a secondary index is still being built — for example, just after a new `@
 | Message   | `"<attribute>" is not indexed yet, can not search for this attribute` |
 
 This is a transient condition — the index finishes building in the background, after which the same query succeeds. Clients should retry (with backoff) rather than treating it as an empty result or a permanent failure. On the operations API the error body includes `code` and `retryable`, so callers can branch on `error.code === 'INDEX_REBUILDING'` or `error.retryable`.
+
+The table stays writable while an index builds. See [Adding an Index to a Table That Has Records](../database/schema.md#adding-an-index-to-a-table-that-has-records) for what a build guarantees, and [Rebuilding an Index](../database/schema.md#rebuilding-an-index) for repairing one.
 
 ## Full-Text Search Work and Paging
 

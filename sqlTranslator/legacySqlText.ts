@@ -58,13 +58,37 @@ function* statementNodes(statement: any): Generator<any> {
 	}
 }
 
+/**
+ * Whether a value node's `value` is the data it stands for, which INSERT and SET store and the WHERE index
+ * prefetch searches for as it is. A node of any other class, or a JSON literal holding one, has syntax nodes there.
+ */
+export function isLiteralData(node: any): boolean {
+	if (!(node instanceof yy.Json)) {
+		return (
+			node instanceof yy.NumValue ||
+			node instanceof yy.StringValue ||
+			node instanceof yy.LogicValue ||
+			node instanceof yy.NullValue ||
+			node instanceof yy.JavaScript
+		);
+	}
+	const pending = [node.value];
+	while (pending.length > 0) {
+		const value = pending.pop();
+		if (value === null || typeof value !== 'object') continue;
+		if (!isJsonData(value)) return false;
+		for (const key in value) pending.push(value[key]);
+	}
+	return true;
+}
+
 /** Throws a 400 for a statement whose SQL text, as legacy SQL runs it, would not parse back to what it reads. */
 export function assertLegacySqlText(statement: any) {
 	if (statement instanceof yy.Insert) {
 		// INSERT takes literal values as data, and runs each other value as `SELECT <value> AS [...] FROM ?`.
 		for (const row of statement.values ?? []) {
 			for (const value of row) {
-				if ('value' in value) continue;
+				if (isLiteralData(value)) continue;
 				assertWritableNodes(value);
 				const authorized = referenceCounts(value);
 				authorized.set('param=0', (authorized.get('param=0') ?? 0) + 1);

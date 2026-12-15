@@ -20,12 +20,14 @@ import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 import { isBigintSpelling } from '../expressions/values.ts';
 import { autoCast } from '../../utility/common_utils.ts';
+import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
 
 export interface DirectCondition {
 	attribute?: string;
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
+	[WHOLE_NULL]?: boolean;
 }
 
 export interface CompoundCondition {
@@ -81,6 +83,7 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
 		const cond = leafToCondition(e, attributes);
+		if (cond && attributes) markWholeNull(cond, attributes);
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
 		// each condition and throws "…is not indexed" for an unindexed attribute.
@@ -168,7 +171,7 @@ function splitUnpushableNullGuards(
  * can't seek/range a B-tree index (suffix/substring match). These mirror
  * `core/resources/search.ts`'s `needFullScan` set. `ne` against a non-null value
  * is the same (an inequality can't seek); `ne null` (IS NOT NULL) is a range and
- * stays index-servable.
+ * stays index-servable unless it is marked `WHOLE_NULL`.
  */
 const FULL_SCAN_COMPARATORS = new Set(['ends_with', 'contains']);
 
@@ -204,15 +207,22 @@ export function conditionIsPushable(cond: ConditionNode, attributes: IndexedAttr
  * the scan valid without a full-table traversal. Stricter than pushability:
  * excludes full-scan comparators and unseekable inequalities. Shared with the R8
  * validateScannable rule so scannability and pushdown decisions can't drift.
+ *
+ * A `WHOLE_NULL` `ne null` drives too, as the range it replaces did, but Table.search
+ * reads it from the primary store: `rangeOnly` leaves it out.
  */
-export function conditionUsesIndex(cond: ConditionNode, attributes: IndexedAttribute[] | undefined): boolean {
+export function conditionUsesIndex(
+	cond: ConditionNode,
+	attributes: IndexedAttribute[] | undefined,
+	rangeOnly = false
+): boolean {
 	if ('attribute' in cond && cond.attribute) {
 		const a = attributes?.find((x) => x.name === cond.attribute);
 		if (!a?.indexed) return false;
 		// searchByIndex answers a negated condition with a full scan
 		if (cond.negated) return false;
 		if (FULL_SCAN_COMPARATORS.has(cond.comparator ?? '')) return false;
-		if (cond.comparator === 'ne' && cond.value !== null) return false;
+		if (cond.comparator === 'ne' && (cond.value !== null || (rangeOnly && cond[WHOLE_NULL]))) return false;
 		// A null-valued condition can only seek an index that indexes nulls.
 		if (cond.value === null && !a.indexNulls) return false;
 		return true;
@@ -220,8 +230,8 @@ export function conditionUsesIndex(cond: ConditionNode, attributes: IndexedAttri
 	if ('conditions' in cond) {
 		// AND: at least one indexable child suffices.
 		// OR: every child must be indexable; otherwise the union requires a full scan.
-		if (cond.operator === 'and') return cond.conditions.some((c) => conditionUsesIndex(c, attributes));
-		if (cond.operator === 'or') return cond.conditions.every((c) => conditionUsesIndex(c, attributes));
+		if (cond.operator === 'and') return cond.conditions.some((c) => conditionUsesIndex(c, attributes, rangeOnly));
+		if (cond.operator === 'or') return cond.conditions.every((c) => conditionUsesIndex(c, attributes, rangeOnly));
 	}
 	return false;
 }
@@ -334,6 +344,17 @@ function fuseRangeBounds(conditions: ConditionNode[], attributes?: IndexedAttrib
 
 function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
 	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
+}
+
+function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[]): void {
+	if ('conditions' in condition) {
+		for (const child of condition.conditions) markWholeNull(child, attributes);
+	} else if (condition.comparator === 'ne') {
+		const attribute = attributes.find((x) => x.name === condition.attribute);
+		// a list is typed 'array'; search compares a primary key as one value
+		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string))
+			condition[WHOLE_NULL] = true;
+	}
 }
 
 // the indexed BigInt attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan
@@ -493,7 +514,7 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
-			// `IS NOT NULL` is the `ne null` index range, which excludes null and omitted values. An omitted value is
+			// `IS NOT NULL` is `ne null`, which excludes null and omitted values. An omitted value is
 			// NULL too, but no index holds an entry for it, so `IS NULL` goes as the filter-only `NOT (IS NOT NULL)`.
 			const condition: DirectCondition = { attribute: expr.expr.name, comparator: 'ne', value: null };
 			if (!expr.negated) condition.negated = true;
