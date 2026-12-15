@@ -3400,7 +3400,7 @@ describe('Declarative tables keep control and event traffic independent of place
 		return reservations();
 	}
 
-	it("an abandoned copy's reservation carries none of another pass's reservation (harper-pro#1219)", () =>
+	it("an unsettled copy's reservation carries none of another pass's reservation (harper-pro#1219)", () =>
 		atCheckpointLevel(async () => {
 			const peer = 'slot-control-peer';
 			const connection = new EventEmitter();
@@ -3425,7 +3425,8 @@ describe('Declarative tables keep control and event traffic independent of place
 			socket.emit('message', encode([148, anchor, 1]));
 			const [{ value: reserved }] = await waitForOwnReservation(Records, peerId);
 			assert.equal(reserved[peerId], anchor, 'a pass reserves its own copy start, not the other pass’s bound');
-			socket.close();
+			// the pass stays open: a socket that closed with no copied row applied would release its empty reservation
+			// (replicationConnection's close handler), leaving nothing for the other pass's settle to spare
 			await settleCopyBounds(Records.dbisDB, new Map(), other, rootStore, 'other-pass');
 			assert.equal(readCopyBounds(Records.dbisDB).get(peerId), anchor, 'nothing outlives the other pass’s settle');
 		}));

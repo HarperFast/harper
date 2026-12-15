@@ -15,6 +15,7 @@ import {
 	CONFIRMATION_MARKERS_CAPABILITY,
 	peerSupportsConfirmationMarkers,
 	OWN_ORIGIN_RECOVERY_CAPABILITY,
+	REGION_GRID_CAPABILITY,
 	SUBSCRIPTION_SETUP_ACK_CAPABILITY,
 	TABLE_LIFECYCLE_CAPABILITY,
 	buildLocalCapabilities,
@@ -27,6 +28,7 @@ import {
 	peerSupportsResidencyStubCopy,
 	peerSupportsResidencySlots,
 	peerSupportsShardingRecovery,
+	peerSupportsRegionGrid,
 	resolvePeerCapabilities,
 	samePeerCapabilities,
 	subscriptionSetupCapabilityFrom,
@@ -54,6 +56,7 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 				shardingRecovery: 0,
 				confirmationMarkers: 0,
 				ownOriginRecovery: 0,
+				regionGrid: 0,
 			}
 		);
 	});
@@ -79,6 +82,7 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 			'ownOriginRecovery',
 			'protocolVersion',
 			'recordLocks',
+			'regionGrid',
 			'residencyNotResident',
 			'residencySlots',
 			'residencyStubCopy',
@@ -266,6 +270,7 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				shardingRecovery: SHARDING_RECOVERY_CAPABILITY,
 				confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
+				regionGrid: REGION_GRID_CAPABILITY,
 			}
 		);
 		assert.strictEqual(Object.isFrozen(local), true);
@@ -313,6 +318,7 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				shardingRecovery: SHARDING_RECOVERY_CAPABILITY,
 				confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
+				regionGrid: REGION_GRID_CAPABILITY,
 			}
 		);
 	});
@@ -582,5 +588,16 @@ describe('Confirmation markers capability (harper-pro#1351)', () => {
 			samePeerCapabilities(resolvePeerCapabilities({}), resolvePeerCapabilities({ confirmationMarkers: 1 })),
 			false
 		);
+	});
+});
+
+describe('Region topology capability', () => {
+	it('needs the region grid level and origin cursors, and is advertised only with per-origin logs', () => {
+		assert.equal(peerSupportsRegionGrid(resolvePeerCapabilities({})), false);
+		assert.equal(peerSupportsRegionGrid(resolvePeerCapabilities({ regionGrid: 1 })), false);
+		assert.equal(peerSupportsRegionGrid(resolvePeerCapabilities({ regionGrid: 1, originCursors: 1 })), true);
+		assert.equal(samePeerCapabilities(resolvePeerCapabilities({}), resolvePeerCapabilities({ regionGrid: 1 })), false);
+		assert.equal(buildLocalCapabilities(1000, false, true).regionGrid, REGION_GRID_CAPABILITY);
+		assert.equal(buildLocalCapabilities(1000, false, false).regionGrid, 0);
 	});
 });

@@ -82,6 +82,13 @@ export const CONFIRMATION_MARKERS_CAPABILITY = 1;
  */
 export const OWN_ORIGIN_RECOVERY_CAPABILITY = 2;
 
+/**
+ * Region grid (harper-pro#1343): the peer admits a re-included origin through its initial subscription pass, with the
+ * copy-bound gate and relay copy lease, so it may be chosen as the one supplier of origins it relays. A build that
+ * predates it relays as before but is never a named supplier. Advertised only with per-origin logs (RocksDB).
+ */
+export const REGION_GRID_CAPABILITY = 1;
+
 /** Effective values for one socket: versions and levels are already `min(local, peer)`. */
 export interface ResolvedPeerCapabilities {
 	safeCopyAudit: number;
@@ -98,6 +105,7 @@ export interface ResolvedPeerCapabilities {
 	shardingRecovery: number;
 	confirmationMarkers: number;
 	ownOriginRecovery: number;
+	regionGrid: number;
 }
 
 /** Coerces, because the comparison it replaces did: see the kind table in DESIGN.md. */
@@ -153,6 +161,7 @@ export function resolvePeerCapabilities(
 		shardingRecovery: resolveLevel(bag?.shardingRecovery, SHARDING_RECOVERY_CAPABILITY, 0),
 		confirmationMarkers: resolveLevel(bag?.confirmationMarkers, CONFIRMATION_MARKERS_CAPABILITY, 0),
 		ownOriginRecovery: resolveLevel(bag?.ownOriginRecovery, OWN_ORIGIN_RECOVERY_CAPABILITY, 0),
+		regionGrid: resolveLevel(bag?.regionGrid, REGION_GRID_CAPABILITY, 0),
 	});
 }
 
@@ -187,6 +196,10 @@ export function peerSupportsOwnOriginRecovery(resolved: ResolvedPeerCapabilities
 /** The only reader of the `recordLocks` level: the send gate and the participant set both go through here. */
 export function peerSupportsRecordLocks(resolved: ResolvedPeerCapabilities): boolean {
 	return resolved.recordLocks === RECORD_LOCKS_CAPABILITY;
+}
+
+export function peerSupportsRegionGrid(resolved: ResolvedPeerCapabilities): boolean {
+	return resolved.regionGrid >= REGION_GRID_CAPABILITY && resolved.originCursors >= ORIGIN_CURSORS_CAPABILITY;
 }
 
 export function peerSupportsOriginCursors(resolved: ResolvedPeerCapabilities): boolean {
@@ -245,6 +258,7 @@ export function buildLocalCapabilities(
 		shardingRecovery: perOriginLogs ? SHARDING_RECOVERY_CAPABILITY : 0,
 		confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 		ownOriginRecovery: perOriginLogs ? OWN_ORIGIN_RECOVERY_CAPABILITY : 0,
+		regionGrid: perOriginLogs ? REGION_GRID_CAPABILITY : 0,
 	});
 }
 
@@ -265,7 +279,8 @@ export function samePeerCapabilities(a: ResolvedPeerCapabilities | undefined, b:
 		a.residencySlots === b.residencySlots &&
 		a.shardingRecovery === b.shardingRecovery &&
 		a.confirmationMarkers === b.confirmationMarkers &&
-		a.ownOriginRecovery === b.ownOriginRecovery
+		a.ownOriginRecovery === b.ownOriginRecovery &&
+		a.regionGrid === b.regionGrid
 	);
 }
 
