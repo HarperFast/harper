@@ -723,12 +723,14 @@ function emitMqttEvent(mqttSettings, type: string, ...args: any[]) {
 		mqttLog.warn?.(`Error emitting MQTT event '${type}':`, error);
 	}
 }
+// a WebSocket's readyState is numeric (1 is open); a net.Socket's is a string, so it is judged by writableEnded
+function transportClosing(socket) {
+	return (typeof socket.readyState === 'number' && socket.readyState !== 1) || socket.writableEnded || socket.destroyed;
+}
 function refuseDrainingConnect(connection: MqttConnection, protocolVersion: number, disconnected: boolean) {
 	liveConnections.delete(connection);
 	const { socket } = connection;
-	// a WebSocket's readyState is numeric (1 is open); a net.Socket's is a string, so it is judged by writableEnded
-	const webSocketClosing = typeof socket.readyState === 'number' && socket.readyState !== 1;
-	if (disconnected || socket.writableEnded || socket.destroyed || webSocketClosing) return;
+	if (disconnected || transportClosing(socket)) return;
 	refuseConnection(connection, MQTT_REASON.SHUTDOWN);
 	connection.mqttOptions.protocolVersion = protocolVersion;
 	try {
@@ -1085,7 +1087,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				if (++packetsBeforeSession > MAX_PACKETS_BEFORE_SESSION)
 					return refuse('Received too much data before the MQTT CONNECT was accepted', reading);
 				await session;
-				if (!session || disconnected || admission !== SESSION_READY) return;
+				if (!session || disconnected || admission !== SESSION_READY || transportClosing(socket)) return;
 			}
 		} else if (command !== 'connect') {
 			// no CONNECT yet, or one that was refused
@@ -1419,7 +1421,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		// [MQTT-3.2.2-5]: a refused CONNECT ends the connection
 		function refuseWithConnack(refusal, reason: MqttReason) {
-			if (admission === REFUSED || disconnected || connection.refused) return;
+			if (admission === REFUSED || disconnected || connection.refused || transportClosing(socket)) return;
 			refuseConnection(connection, reason);
 			admission = REFUSED;
 			try {
