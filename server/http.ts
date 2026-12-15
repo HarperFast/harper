@@ -1410,7 +1410,19 @@ export function makeUwsHandler(
 		let body = response.body;
 		// framed with its length when the blob knows it, as the Node mirror does
 		const contentLength = body instanceof Blob && body.size > 0 ? body.size : undefined;
-		if (body == null) body = null;
+		if (body instanceof Blob && contentLength === undefined && request.method !== 'HEAD') {
+			try {
+				body = await startBlobStream(body, request);
+			} catch (error) {
+				if (request.isAborted) throw error;
+				// answered as the Node mirror's pipeBeforeHeaders answers it
+				const answer = errorBeforeHeaders(error);
+				for (const name of STAGED_ENTITY_HEADERS) headers.delete(name);
+				headers.set('cache-control', 'no-store');
+				for (const name in answer.headers) headers.set(name, answer.headers[name]);
+				return { status: answer.status, headers, body: answer.body };
+			}
+		} else if (body == null) body = null;
 		else if (!isFinalUwsBody(body)) body = await normalizeUwsBody(body, request);
 		return { status, headers, handlesHeaders: response.handlesHeaders, body, contentLength };
 	};
@@ -1523,7 +1535,7 @@ function startSendStream(
 				for (const name in answer.headers) headers.set(name, answer.headers[name]);
 				resolve({ status: answer.status, body: Buffer.from(answer.body) });
 			} catch {
-				reject(error);
+				reject(new Error('Internal Server Error'));
 			}
 		});
 		sendStream.pipe(dest);
@@ -1546,7 +1558,7 @@ async function normalizeUwsBody(
 ): Promise<string | Buffer | Uint8Array | Readable | null> {
 	if (body == null) return null;
 	if (isFinalUwsBody(body)) return body;
-	if (body instanceof Blob) return body.size > 0 ? Readable.fromWeb(body.stream() as any) : startBlobStream(body);
+	if (body instanceof Blob) return Readable.fromWeb(body.stream() as any);
 	if (typeof body.then === 'function') return normalizeUwsBody(await body, request);
 	// Already a Node stream — stream it as-is (re-wrapping in Readable.from breaks destroy propagation).
 	if (typeof body.pipe === 'function') return body;
@@ -1568,20 +1580,31 @@ async function normalizeUwsBody(
  * A Blob of unknown size (one still being written) can fail before its first byte, which still has a status
  * to answer with, as the Node mirror's pipeBeforeHeaders does; so its first chunk is read before the head.
  */
-async function startBlobStream(blob: Blob): Promise<Readable> {
+async function startBlobStream(blob: Blob, request: { readonly isAborted: boolean }): Promise<Readable> {
 	const reader = blob.stream().getReader();
-	const first = await reader.read();
-	return Readable.from(
-		(async function* () {
+	// cancelling releases the blob's file; it settles at once on a stream that already ended or failed
+	const cancel = (reason?: unknown) => reader.cancel(reason).catch(() => {});
+	let next: Promise<ReadableStreamReadResult<Uint8Array>> | undefined = reader.read();
+	await next;
+	if (request.isAborted) {
+		cancel();
+		throw new Error('client aborted');
+	}
+	return new Readable({
+		async read() {
 			try {
-				for (let chunk = first; !chunk.done; chunk = await reader.read()) yield chunk.value;
-			} finally {
-				// the response stopped reading early: release the blob's file
-				reader.cancel().catch(() => {});
+				const chunk = await (next ?? reader.read());
+				next = undefined;
+				this.push(chunk.done ? null : chunk.value);
+			} catch (error) {
+				this.destroy(error);
 			}
-		})(),
-		{ objectMode: false }
-	);
+		},
+		destroy(error, callback) {
+			cancel(error);
+			callback(error);
+		},
+	});
 }
 
 /**
