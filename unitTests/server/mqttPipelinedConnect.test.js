@@ -348,6 +348,7 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		client.socket.close();
 		attempts[0].reject(new ClientError('Invalid password', 401));
 		await delay(20);
+		assert.deepStrictEqual(client.commands(), []);
 		client.send(publishPacket(`${name}/a`, 'never', 14));
 		await delay(20);
 		assert.strictEqual(client.socket.readyState, 2, 'a closing connection was terminated for a later read');
