@@ -85,12 +85,12 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			.sort();
 	const logNames = (name) => logsAt(resolveDatabasePath(name));
 
-	async function sourceCopy({ floor = true, prepare } = {}) {
+	async function sourceCopy({ floor = true, prepare, ownWrite = true } = {}) {
 		useNodeName(SOURCE);
 		const name = `snapjoin${++sequence}`;
 		created.push(name);
 		const Node = openTable(name);
-		await Node.put('own', { id: 'own', value: 'from-source' });
+		if (ownWrite) await Node.put('own', { id: 'own', value: 'from-source' });
 		const peerId = getIdOfRemoteNode(PEER, Node.auditStore);
 		const peerVersion = nextLogKey();
 		await applyFromOrigin(Node, 'relayed', { id: 'relayed', value: 'from-peer' }, peerId, peerVersion);
@@ -227,6 +227,35 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		const Node = openTable(copy.name);
 		assert.strictEqual(getThisNodeId(Node.auditStore), joinerId);
 		assert.deepStrictEqual(exportIdMapping(Node.auditStore), { [SOURCE]: 0, [PEER]: copy.peerId, [JOINER]: joinerId });
+		await Node.put('mine', { id: 'mine', value: 'from-clone' });
+		const mine = entriesIn(Node, 'local');
+		assert.strictEqual(mine.length, 1);
+		assert.strictEqual(mine[0].nodeId, joinerId);
+	});
+
+	it('joins a copy with no log of the source’s own, which a backup leaves out when the source never wrote', async () => {
+		let joinerId;
+		const copy = await sourceCopy({
+			ownWrite: false,
+			prepare: async (Node) => {
+				joinerId = getIdOfRemoteNode(JOINER, Node.auditStore);
+				Node.auditStore.rootStore.useLog(JOINER);
+			},
+		});
+		rmSync(join(copy.path, 'transaction_logs', 'local'), { recursive: true, force: true });
+		const joined = await stampSnapshotJoin(copy.path, identity());
+		assert.strictEqual(joined.emptySourceLog, true);
+		assert.strictEqual(joined.ownNodeId, joinerId);
+		assert.deepStrictEqual(logNames(copy.name), [PEER, 'local']);
+		// run again, as after a crash: the log adopted for this node stays its own
+		assert.deepStrictEqual(await stampSnapshotJoin(copy.path, identity()), joined);
+		assert.deepStrictEqual(logNames(copy.name), [PEER, 'local']);
+		await stampDatabaseDirectory(copy.path, { carriesLog: true });
+
+		useNodeName(JOINER);
+		const Node = openTable(copy.name);
+		assert.strictEqual(getThisNodeId(Node.auditStore), joinerId);
+		assert.strictEqual((await Node.get('relayed')).value, 'from-peer');
 		await Node.put('mine', { id: 'mine', value: 'from-clone' });
 		const mine = entriesIn(Node, 'local');
 		assert.strictEqual(mine.length, 1);
@@ -468,11 +497,6 @@ describe('Joining a cluster from a copy of another node’s database', function 
 				},
 			});
 			await refused(copy, {}, /origin id 4242, which it has no name for/);
-		});
-		it('a copy with no log of its own', async () => {
-			const copy = await sourceCopy();
-			rmSync(join(copy.path, 'transaction_logs', 'local'), { recursive: true });
-			await assert.rejects(stampSnapshotJoin(copy.path, identity()), /holds no log of its own/);
 		});
 		it('a joining name whose log the source has purged empty', async function () {
 			if (!isRocksDB) return this.skip();

@@ -2030,6 +2030,8 @@ export interface SnapshotJoin {
 	floor: number;
 	/** The source's database generation in the copy: the one that wrote its log. */
 	sourceGeneration?: string;
+	/** The copy held no log of the source's own: a backup leaves out a log never written to. */
+	emptySourceLog?: true;
 }
 
 /**
@@ -2073,7 +2075,7 @@ function logWasWritten(rootStore: any, logDirectory: string, name: string): bool
 
 /**
  * Makes the copy of `sourceName`'s database at `path`, which nothing has opened, the database of `nodeName`
- * joining the source's cluster: the source's ids and rows stay as they are, its `local` log becomes the log of
+ * joining the source's cluster: the source's ids and rows stay as they are, its `local` log, if any, becomes the log of
  * its name, and this node takes an id of its own. The source's sequence row is a plain position below its
  * origin-closed floor, under which its log is complete in the copy; a route's certification is earned by
  * receiving, never written here. A refusal leaves the copy unchanged.
@@ -2097,8 +2099,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 			if (!joined) {
 				if (existsSync(handedOver))
 					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName}`);
-				// with no log of its own a rerun could not tell the adopted log below from the source's
-				if (!existsSync(local)) throw new SnapshotJoinRefused('The copy holds no log of its own');
+				const emptySourceLog = !existsSync(local);
 				if (logWasWritten(root, named, nodeName))
 					throw new SnapshotJoinRefused(`The copy holds a log ${nodeName} wrote to`);
 				const storedMapping = root.getBinarySync(REMOTE_NODE_IDS_KEY);
@@ -2166,6 +2167,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 							floor,
 							sourceGeneration: decodeGeneration(read(DATABASE_GENERATION_KEY))?.id,
 						};
+						if (emptySourceLog) joined.emptySourceLog = true;
 						const writes: Array<[symbol, Uint8Array]> = [
 							[REMOTE_NODE_IDS_KEY, assigned.mapping],
 							// the floor was the source's promise about its own log, which is no longer this node's
@@ -2196,7 +2198,8 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 			}
 			// retired-segment markers sit beside the logs, by log name
 			const boundaries = join(logs, '.append-boundaries');
-			if (existsSync(local) && !existsSync(handedOver)) {
+			// after a rerun, `local` can be the log adopted below; only the marker says the source had none
+			if (!joined!.emptySourceLog && existsSync(local) && !existsSync(handedOver)) {
 				if (existsSync(join(boundaries, 'local'))) renameSync(join(boundaries, 'local'), join(boundaries, sourceName));
 				renameSync(local, handedOver);
 			}

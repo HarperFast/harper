@@ -200,12 +200,12 @@ const replayLine = (peer) =>
 export const copySentLine = (peer) => `Finished copy table ${TABLE} ${peer.hostname}`;
 export const copyReasonLine = (peer, reason = '') => `copying ${DATABASE} to ${peer.hostname}: ${reason}`;
 
-/** The node answered each peer from its log once that peer asked, and sent none of them a base copy. */
 /** Tears down each started node, a context through its latest node: a restart puts a new node object on its context. */
 export function teardownStarted(started) {
 	return stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry));
 }
 
+/** The node answered each peer from its log once that peer asked, and sent none of them a base copy. */
 export async function assertReplayedTo(node, peers, timeoutMs = 60_000) {
 	for (const peer of peers) {
 		const log = await waitForCondition(

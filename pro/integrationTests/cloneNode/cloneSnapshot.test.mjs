@@ -91,7 +91,7 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 	});
 
 	after(async () => {
-		await stopAndTeardownNodes([ctx.leader, ctx.member, ctx.clone, ctx.second].filter(Boolean));
+		await stopAndTeardownNodes([ctx.leader, ctx.member, ctx.clone, ctx.second, ctx.third].filter(Boolean));
 	});
 
 	test('a first member joins from the snapshot and both sides replicate', async () => {
@@ -166,10 +166,23 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 		await waitForAvailable(ctx.second);
 		// the member copied nothing from the first clone, so it holds no unsettled copy to refuse it as a source
 		await assertRestoredFromSnapshot(ctx.second);
-		await put(ctx.second, [record('from-second', 'second')]);
 		await put(ctx.leader, [record('leader-after-second', 'leader')]);
 		const nodes = [ctx.leader, ctx.member, ctx.clone, ctx.second];
 		await waitForSameRows(nodes, expected, 'all four nodes to agree');
 		assertBlobs(ctx.second, ctx.leader);
+	});
+
+	test('a node joins from a member that never wrote to the database, so its snapshot holds no log of its own', async () => {
+		const ownLog = join(ctx.second.dataRootDir, 'database', DATABASE, 'transaction_logs', 'local');
+		const written = existsSync(ownLog) ? readdirSync(ownLog).filter((file) => file !== 'txn.purged') : [];
+		deepEqual(written, [], 'premise: the second clone has written nothing of its own');
+		ctx.third = await startClone(ctx, ctx.second);
+		await waitForAvailable(ctx.third);
+		await assertRestoredFromSnapshot(ctx.third);
+		await put(ctx.third, [record('from-third', 'third')]);
+		await put(ctx.second, [record('from-second', 'second')]);
+		const nodes = [ctx.leader, ctx.member, ctx.clone, ctx.second, ctx.third];
+		await waitForSameRows(nodes, expected, 'all five nodes to agree');
+		assertBlobs(ctx.third, ctx.leader);
 	});
 });
