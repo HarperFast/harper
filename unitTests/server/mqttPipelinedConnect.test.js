@@ -1,4 +1,3 @@
-/** harper#3033: packets a client sends behind a CONNECT with a password, before the password check settles. */
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -361,6 +360,26 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		assert.deepStrictEqual(client.commands(), ['connack']);
 		assert.ok(client.packets()[0].reasonCode !== 0, 'the CONNECT was accepted');
 		assert.ok(!(await T.get('a')), 'a publish behind a CONNECT that failed took effect');
+	});
+
+	it('drops what waited when the CONNACK cannot be sent', async () => {
+		const { T, name } = topicTable();
+		const attempts = holdLogins();
+		const client = open();
+		const send = client.socket.send;
+		client.socket.send = () => {
+			client.socket.send = send;
+			throw new Error('the CONNACK could not be written');
+		};
+		client.send(
+			connectPacket('pipelined-connack-fails', { username: 'someone', password: Buffer.from('secret') }),
+			publishPacket(`${name}/a`, 'never', 11)
+		);
+		await waitFor(() => attempts.length === 1);
+		attempts[0].accept();
+		await delay(50);
+		assert.ok(!client.commands().includes('puback'), 'a publish behind a CONNECT with no CONNACK was acknowledged');
+		assert.ok(!(await T.get('a')), 'a publish behind a CONNECT with no CONNACK took effect');
 	});
 
 	it('makes no session for a connection whose next read was malformed, even if the check returns before its close', async () => {

@@ -1,8 +1,4 @@
 /**
- * harper#3033: a client may send packets right behind its CONNECT without waiting for the CONNACK (MQTT 3.1.1 and
- * 5.0, section 3.1.4). A packet that arrives while Harper checks a CONNECT's password waits for it: it is served once
- * the CONNECT is accepted, and dropped if the CONNECT is refused.
- *
  * The clients here are raw sockets, since mqtt.js sends nothing before it has the CONNACK.
  *
  * PIPELINED_CONNECT_ITERATIONS repeats the accepted case. Run it on RocksDB (the default) and on LMDB:
