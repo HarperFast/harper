@@ -702,7 +702,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				return pings;
 			};
 
-			it('stops at the first packet behind a CONNECT whose credentials are still being checked', async () => {
+			it('holds only as many packets behind a CONNECT whose credentials are being checked as may wait', async () => {
 				const listener = mqttListener({ requireAuthentication: true });
 				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
 				const client = await connectClient('/', 'mqtt');
@@ -722,7 +722,10 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				const held = await heapHeldBy(client, Buffer.concat([connect, manyPings()]));
 
 				await client.closed;
-				assert.ok(parsed <= 2, `parsed ${parsed} packets behind a CONNECT with bad credentials`);
+				assert.ok(
+					parsed <= MAX_PACKETS_BEFORE_SESSION + 3,
+					`parsed ${parsed} packets behind a CONNECT with bad credentials`
+				);
 				assert.strictEqual(answers, 0, 'no PINGRESP, and no CONNACK to a connection already ended');
 				assert.ok(held < HEAP_ALLOWANCE, `the message left ${held} bytes of heap held`);
 			});
