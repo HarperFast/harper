@@ -277,8 +277,11 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 	test('refuses with 410 on a node added by copy an id the copy skipped, and resumes one after it', async () => {
 		const hostnameC = await getNextAvailableLoopbackAddress();
 		const ctxC = { name: ctx.name, harper: { hostname: hostnameC } };
-		await startHarper(ctxC, nodeConfig(hostnameC));
-		ctx.nodeC = ctxC.harper;
+		try {
+			await startHarper(ctxC, nodeConfig(hostnameC));
+		} finally {
+			ctx.nodeC = ctxC.harper;
+		}
 		// C declares its table now, so its creation is not what refuses the id below
 		await deploy(ctx.nodeC);
 		await restReady(ctx.nodeC);
