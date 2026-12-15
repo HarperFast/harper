@@ -4391,7 +4391,8 @@ export function copyFenceFor(
 
 /**
  * The fence a copy from this node advertises: its own copy fence, raised to what its log prunes removed, since the
- * receiver cannot serve history this node no longer holds. A bound it cannot read is taken as `now`.
+ * receiver cannot serve history this node no longer holds. A bound it cannot read is taken as `now`, which covers
+ * every pruned key while clocks agree within the retention period (the clock limit the SSE reference states).
  */
 export function advertisedCopyFence(ownFence: number, purgeBound: number | undefined, now: number): number {
 	return Math.max(ownFence, purgeBound ?? now);
