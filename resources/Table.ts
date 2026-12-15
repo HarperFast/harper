@@ -6043,6 +6043,7 @@ export function makeTable(options): TableResourceClass {
 						'invalidate'
 					);
 					write.stagedEntry = {
+						invalidates: true,
 						value: partialRecord,
 						metadataFlags: INVALIDATED | (options?.localOnly ? LOCAL_ONLY : 0),
 						receivedIdentityRefs,
@@ -15470,11 +15471,9 @@ export function makeTable(options): TableResourceClass {
 		let newer: any[] | undefined;
 		for (let prior = write.priorWrite; prior && update; prior = prior.priorWrite) {
 			const staged = prior.stagedEntry;
-			const invalidated = Boolean(staged?.metadataFlags & INVALIDATED);
-			let removes = staged !== undefined && staged.value === undefined && !invalidated;
-			// A staged invalidate bounds a full update, as its audit entry does in the committed walk. A patch
-			// onto a stub also stages the flag, so only an entry with no changes of its own is the invalidate.
-			if (fullUpdate && invalidated && !prior.pendingChanges) removes = true;
+			let removes = staged !== undefined && staged.value === undefined && !(staged.metadataFlags & INVALIDATED);
+			// A patch or publish onto a stub also stages `INVALIDATED`, so the invalidate marks its own entry.
+			if (fullUpdate && staged?.invalidates) removes = true;
 			if (prior.skipped || !(prior.pendingChanges || removes)) continue;
 			const priorVersion = prior.recordVersion ?? frameVersion ?? Infinity;
 			if (
