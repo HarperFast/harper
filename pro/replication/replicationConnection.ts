@@ -3678,7 +3678,8 @@ function markGeneration(node: any): string | undefined {
 function supersededPartialDropped(
 	entry: PendingRouteMarkEntry,
 	newerVersion: number | undefined,
-	newerValue: boolean | undefined
+	newerValue: boolean | undefined,
+	freshVersion: () => number
 ): PendingRouteMarkEntry | undefined {
 	if (!(newerVersion! > entry.version) || (entry.mark[2] === undefined && !entry.clearCertifiedFirst)) return entry;
 	const mark = [...entry.mark] as OriginRouteState;
@@ -3687,12 +3688,26 @@ function supersededPartialDropped(
 	if (entry.clearNotPersisted && newerValue === false) {
 		mark[1] = undefined;
 		mark[2] = false;
-		return { ...entry, mark, clearCertifiedFirst: true, clearNotPersisted: undefined };
+		// a new version, or the commit callback's filter drops it as already settled under the later value
+		const version = freshVersion();
+		return { ...entry, mark, clearCertifiedFirst: true, clearNotPersisted: undefined, version, clearVersion: version };
 	}
 	mark[2] = undefined;
 	if (entry.clearCertifiedFirst) mark[1] = undefined;
 	if (typeof mark[1] !== 'number' && mark[3] !== true && mark[5] !== true) return undefined;
 	return { ...entry, mark, clearCertifiedFirst: false };
+}
+/** A failed write persisted nothing: every clear it carried must still reach the row. */
+function withClearsNotPersisted(
+	marks: Map<number, PendingRouteMarkEntry> | undefined
+): Map<number, PendingRouteMarkEntry> | undefined {
+	if (!marks) return marks;
+	let flagged: Map<number, PendingRouteMarkEntry> | undefined;
+	for (const [originId, entry] of marks) {
+		if (entry.mark[2] !== true && !entry.clearCertifiedFirst) continue;
+		(flagged ??= new Map(marks)).set(originId, { ...entry, clearNotPersisted: true });
+	}
+	return flagged ?? marks;
 }
 /**
  * A failed batch's marks to retry, less each certification the row can no longer take: its coverage or generation moved
@@ -4037,7 +4052,8 @@ export class PendingRouteState {
 			const sent = supersededPartialDropped(
 				restored,
 				this.settledPartialVersion.get(originId),
-				this.settledPartialValue.get(originId)
+				this.settledPartialValue.get(originId),
+				() => ++this.nextVersion
 			);
 			if (!sent) continue;
 			const current = this.marks?.get(originId);
@@ -4157,26 +4173,31 @@ export class PendingRouteState {
 			let lostClears: Set<number> | undefined;
 			for (const [originId, entry] of batch.marks ?? []) {
 				const [, certifiedFrom, partialHistory, hole, gen] = entry.mark;
+				// a clear this batch carried is unverified once its origin fails any check, so it is re-sent
+				const fail = () => {
+					batchPersisted = false;
+					if (entry.clearCertifiedFirst || partialHistory === true) (lostClears ??= new Set()).add(originId);
+				};
 				const node = Array.isArray(peerNodes) ? peerNodes.find((n: any) => n?.id === originId) : undefined;
 				// core ignores a mark naming a generation the row does not hold, and never creates a node for one
 				if (gen !== undefined && markGeneration(node) !== gen) {
 					continue;
 				}
 				if (!node) {
-					batchPersisted = false;
-					break;
+					fail();
+					continue;
 				}
 				if (hole === true && node.hole !== true) {
-					batchPersisted = false;
-					break;
+					fail();
+					continue;
 				}
 				// a later settled partialHistory is the row's now and its own batch checks it, so this batch no longer
 				// answers for the flag; its certificate-clear check below still runs, since the later value says nothing
 				// about whether this batch's clear reached the row
 				const partialSuperseded = (this.settledPartialVersion.get(originId) ?? 0) > entry.version;
 				if (!partialSuperseded && partialHistory !== undefined && node.partialHistory !== partialHistory) {
-					batchPersisted = false;
-					break;
+					fail();
+					continue;
 				}
 				if (
 					!partialSuperseded &&
@@ -4192,8 +4213,8 @@ export class PendingRouteState {
 					(this.settledRevokeVersion.get(originId) ?? 0) <= entry.version &&
 					!(node.certifiedFrom <= certifiedFrom)
 				) {
-					batchPersisted = false;
-					break;
+					fail();
+					continue;
 				}
 				if (entry.clearCertifiedFirst || partialHistory === true) {
 					const batchClearVer = entry.clearVersion || entry.version;
@@ -4210,8 +4231,7 @@ export class PendingRouteState {
 							typeof node.certifiedFrom === 'number' &&
 							(typeof expectedCertified !== 'number' || node.certifiedFrom !== expectedCertified)
 						) {
-							batchPersisted = false;
-							(lostClears ??= new Set()).add(originId);
+							fail();
 						}
 					}
 				}
@@ -4274,7 +4294,7 @@ export class PendingRouteState {
 		const prevOnFailure = event.onFailure;
 		event.onFailure = (error: unknown, position: number, afterCommit?: boolean) => {
 			this.removeUnverifiedBatch(unverifiedBatch);
-			this.restore(activeMarks, activeRevocations, settled, epoch);
+			this.restore(withClearsNotPersisted(activeMarks), activeRevocations, settled, epoch);
 			return prevOnFailure ? prevOnFailure(error, position, afterCommit) : false;
 		};
 	}
@@ -4289,7 +4309,7 @@ export class PendingRouteState {
 		const prevOnFailure = event.onFailure;
 		event.onFailure = (error: unknown, position: number, afterCommit?: boolean) => {
 			this.removeUnverifiedBatch(unverifiedBatch);
-			this.restore(sent[0], sent[1], settled, epoch);
+			this.restore(withClearsNotPersisted(sent[0]), sent[1], settled, epoch);
 			return prevOnFailure ? prevOnFailure(error, position, afterCommit) : false;
 		};
 	}
@@ -14400,13 +14420,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			withRouteScopeLock(dbisDB, routeId, () => {
 				const recorded = readRouteScope(dbisDB, routeId);
 				// a new revision even on a partial record: a copy that began before this must not promote over it
-				if (recorded)
+				if (recorded) {
 					writeRouteScope(dbisDB, routeId, {
 						...recorded,
 						full: false,
 						rev: recorded.rev + 1,
 						submitted: recorded.submitted && { ...recorded.submitted, full: false },
 					});
+					// this socket wrote the revision, so its next unchanged request is not a change to reconnect for
+					if (socketScopeRev !== undefined) socketScopeRev = recorded.rev + 1;
+				}
 			});
 		} catch (error) {
 			logger.warn?.(connectionId, 'could not record the route scope for', databaseName, error);

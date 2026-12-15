@@ -1166,16 +1166,18 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		assert.strictEqual(routeState.hasPending(), false);
 	});
 
-	it('PendingRouteState verifyPersisted still catches a lost certificate clear after a later plain partialHistory settles', () => {
+	it('PendingRouteState verifyPersisted still catches a lost certificate clear after a later plain partialHistory settles', async () => {
 		const routeState = new PendingRouteState(() => {});
-		// batch 1 clears certifiedFrom (partialHistory: true) but core never persists it
-		routeState.partialHistory(1, true, 'g1');
-		const lostClear = { remoteNodeIds: [1] };
-		routeState.takeInto(lostClear);
-		// batch 2 settles a plain partialHistory: false at a higher version
-		routeState.partialHistory(1, false, 'g1');
-		const laterFalse = { remoteNodeIds: [1] };
-		routeState.takeInto(laterFalse);
+		const commit = async (build) => {
+			build();
+			const event = { remoteNodeIds: [1] };
+			routeState.attachTo(event);
+			await event.onCommit();
+			return event;
+		};
+		// batch 1 clears certifiedFrom (partialHistory: true) but core never persists it; batch 2 settles a plain false
+		const lostClear = await commit(() => routeState.partialHistory(1, true, 'g1'));
+		await commit(() => routeState.partialHistory(1, false, 'g1'));
 
 		// batch 1's row still holds the certifiedFrom the lost mark was meant to void
 		assert.strictEqual(
@@ -1185,10 +1187,11 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			),
 			false
 		);
-		// the retry voids the certification and leaves the flag where the later value put it
+		// the retry goes out through the commit callback's filter: the clear, then the later value
 		assert.strictEqual(routeState.hasPending(), true);
 		const retryEvent = { remoteNodeIds: [1] };
-		routeState.takeInto(retryEvent);
+		routeState.attachTo(retryEvent);
+		await retryEvent.onCommit();
 		assert.deepStrictEqual(retryEvent.originRouteStates, [
 			[1, undefined, true, undefined, 'g1'],
 			[1, undefined, false, undefined, 'g1'],
@@ -1197,6 +1200,58 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			routeState.verifyPersisted(() => [{ id: 1, originGeneration: 'g1', partialHistory: false }], retryEvent),
 			true
 		);
+		assert.strictEqual(routeState.hasPending(), false);
+
+		// every origin of a failed batch is judged: a later origin's lost clear is re-sent past an earlier one's failure
+		const multi = new PendingRouteState(() => {});
+		const multiCommit = async (build) => {
+			build();
+			const event = { remoteNodeIds: [1] };
+			multi.attachTo(event);
+			await event.onCommit();
+			return event;
+		};
+		multi.hole(1, 'g1');
+		multi.partialHistory(2, true, 'g2');
+		const multiLost = await multiCommit(() => {});
+		await multiCommit(() => multi.partialHistory(2, false, 'g2'));
+		assert.strictEqual(
+			multi.verifyPersisted(
+				() => [
+					{ id: 1, originGeneration: 'g1' },
+					{ id: 2, originGeneration: 'g2', partialHistory: false, certifiedFrom: 70 },
+				],
+				multiLost
+			),
+			false
+		);
+		const multiRetry = {};
+		multi.takeInto(multiRetry);
+		assert.deepStrictEqual(
+			multiRetry.originRouteStates.filter((mark) => mark[0] === 2),
+			[
+				[2, undefined, true, undefined, 'g2'],
+				[2, undefined, false, undefined, 'g2'],
+			]
+		);
+
+		// a write that failed outright persisted no clear either
+		const failing = new PendingRouteState(() => {});
+		failing.partialHistory(1, true, 'g1');
+		const failed = { remoteNodeIds: [1] };
+		failing.attachTo(failed);
+		await failed.onCommit();
+		failing.partialHistory(1, false, 'g1');
+		const later = { remoteNodeIds: [1] };
+		failing.attachTo(later);
+		await later.onCommit();
+		failed.onFailure(new Error('failed'), 1);
+		const afterFailure = {};
+		failing.takeInto(afterFailure);
+		assert.deepStrictEqual(afterFailure.originRouteStates, [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1'],
+		]);
 
 		// a later settled clear covers an earlier one, so it is not checked or re-sent under it
 		const laterClearState = new PendingRouteState(() => {});
