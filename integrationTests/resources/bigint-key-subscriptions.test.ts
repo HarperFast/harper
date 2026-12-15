@@ -37,8 +37,8 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 				headers: { Authorization: auth },
 				signal: AbortSignal.timeout(5_000),
 			}).catch(() => undefined);
-			await probe?.text().catch(() => undefined);
-			ready = probe !== undefined && probe.status !== 404;
+			const body = await probe?.text().catch(() => undefined);
+			ready = probe?.ok === true && body !== undefined && Date.now() < deadline;
 			if (!ready) await sleep(250);
 		}
 		ok(ready, 'the BigKey table is served within 30 s');
