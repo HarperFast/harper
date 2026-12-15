@@ -38,6 +38,7 @@ import {
 } from './authn/jwtProviders/providerRegistry.ts';
 import { recheckLiveSubscriptions } from '../server/liveSubscriptionAuth.ts';
 import { table, type Table } from '../resources/databases.ts';
+import { transaction } from '../resources/transaction.ts';
 import { v4 as uuid } from 'uuid';
 import * as env from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS, AUTH_AUDIT_STATUS, AUTH_AUDIT_TYPES } from '../utility/hdbTerms.ts';
@@ -88,7 +89,7 @@ function getSessionTable() {
 }
 // A provider session keeps its principal in a row of its own, keyed by the session id: application session updates,
 // which replace their row (often by spreading `request.session`), can then never write or restore it. Only
-// startProviderSession writes it; a sign-out or a login of another kind deletes it.
+// startProviderSession writes it; a sign-out or a later login deletes it, in the transaction of the write that replaces it.
 const PROVIDER_SESSION_PREFIX = 'idp_';
 const PRINCIPAL_ROW_PREFIX = 'idp:';
 const isProviderSessionId = (sessionId: unknown): sessionId is string =>
@@ -223,6 +224,7 @@ export async function authentication(request, nextHandler) {
 		let sessionId;
 		let session;
 		let principalRow;
+		let principalFault;
 		if (ENABLE_SESSIONS) {
 			// we prefix the cookie name with the origin so that we can partition/separate session/authentications
 			// host, to protect against CSRF
@@ -238,19 +240,15 @@ export async function authentication(request, nextHandler) {
 							sessionId = undefined;
 							break;
 						}
-						// a session of any other kind looks up no principal, nor does a request whose Authorization wins
-						if (isProviderSessionId(sessionId) && !authorization) {
-							[session, principalRow] = await Promise.all([
-								getSessionTable().get(sessionId),
-								getSessionTable().get(PRINCIPAL_ROW_PREFIX + sessionId),
-							]);
-						} else session = await getSessionTable().get(sessionId);
-						// a provider session ends with its session row, whatever its principal row's expiry, and continues
-						// under no id, so no later update recreates the row its principal would be found by
-						if (!session && isProviderSessionId(sessionId)) {
-							sessionId = undefined;
-							principalRow = undefined;
-						}
+						const sessions = getSessionTable();
+						// only a provider session has a principal row, and only a request it could authenticate reads it
+						if (isProviderSessionId(sessionId) && !authorization && !request.isOperationsServer) {
+							const principalRead = (async () => sessions.get(PRINCIPAL_ROW_PREFIX + sessionId))().catch(
+								(error) => void (principalFault = error)
+							);
+							session = await sessions.get(sessionId);
+							principalRow = await principalRead;
+						} else session = await sessions.get(sessionId);
 						break;
 					}
 				}
@@ -509,10 +507,13 @@ export async function authentication(request, nextHandler) {
 			}
 
 			request.user = newUser;
+		} else if (principalFault) {
+			// a storage fault fails authentication with the generic message, never its own text
+			const failureResponse = settleAuthFailure(request, principalFault, 'Session');
+			if (failureResponse) return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
 		} else if (principalRow?.identityPrincipal && !request.isOperationsServer) {
-			// a session an identity-provider token started has its principal stored, since there is no record to
-			// resolve by name; rebuilt with the provider and role as they are now, and anonymous once the token's exp
-			// passes, whatever the row's own expiry
+			// there is no record to resolve a provider principal by name, so it is rebuilt from its row, with the provider
+			// and role as they are now, until the session's end, which the row records
 			const principal = principalFromStored(principalRow.identityPrincipal);
 			if (principal && principal.authExpiresAt * 1000 > Date.now()) request.user = principal;
 		} else if (session?.user) {
@@ -553,7 +554,12 @@ export async function authentication(request, nextHandler) {
 				isProviderPrincipal(request.user) &&
 				headers['x-hdb-session']?.toLowerCase?.() === 'create'
 			) {
-				await startProviderSession.call(sessionState, request.user);
+				try {
+					await startProviderSession.call(sessionState, request.user);
+				} catch (error) {
+					const failureResponse = settleAuthFailure(request, error, 'Session');
+					if (failureResponse) return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
+				}
 			}
 		}
 		const response = await nextHandler(request);
@@ -665,20 +671,28 @@ interface SessionState {
 	// the authentication middleware's pending response headers until it has applied them
 	responseHeaders: any[] | null;
 	response: any;
-	/** When a provider session's token expires (ms): its rows expire with it. */
+	/** When a provider session ends (ms): its token's or its cookie's expiry, whichever is first. */
 	providerExpiresAt?: number;
 	/** The id the next session cookie issues, in place of a random one. */
 	nextSessionId?: string;
+	/** For the next update, from a login: a principal row to store and a session to end, in its transaction. */
+	pendingPrincipal?: any;
+	endingSession?: string;
+	/** For the next update, from a login: its cookie is sent once its write commits. */
+	publishAfterWrite?: boolean;
 }
 
 function updateSession(this: SessionState, updatedSession) {
-	const { request, headers, origin, responseHeaders, response } = this;
+	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite } = this;
+	this.pendingPrincipal = this.endingSession = undefined;
+	this.publishAfterWrite = false;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
 	const useSecure =
 		request.protocol === 'https' ||
 		headers.host?.startsWith('localhost:') ||
 		headers.host?.startsWith('127.0.0.1:') ||
 		headers.host?.startsWith('::1');
+	let cookie: string | undefined;
 	if (!this.sessionId) {
 		this.sessionId = this.nextSessionId ?? uuid();
 		this.nextSessionId = undefined;
@@ -697,7 +711,7 @@ function updateSession(this: SessionState, updatedSession) {
 			});
 		// "Secure" can work with localhost/127.0.0.1 in certain browsers.
 		// https://github.com/httpwg/http-extensions/issues/2605
-		let cookie = `${sessionCookiePrefix(origin)}${this.sessionId}; Path=/; Expires=${expiresString}; HttpOnly`;
+		cookie = `${sessionCookiePrefix(origin)}${this.sessionId}; Path=/; Expires=${expiresString}; HttpOnly`;
 		if (domain) {
 			cookie += `; Domain=${domain}`;
 		}
@@ -705,34 +719,38 @@ function updateSession(this: SessionState, updatedSession) {
 		if (useSecure) {
 			cookie += `; SameSite=None; Secure`;
 		}
-		if (responseHeaders) {
-			responseHeaders.push('Set-Cookie', cookie);
-		} else if (response?.headers?.set) {
-			response.headers.set('Set-Cookie', cookie);
-		}
 	}
-	if (useSecure) {
-		// Indicate that we have successfully updated a session
-		// We make sure this is allowed by CORS so that a client can determine if it has
-		// a valid cookie-authenticated session (studio needs this)
-		if (responseHeaders) {
-			if (origin) responseHeaders.push('Access-Control-Expose-Headers', 'X-Hdb-Session');
-			responseHeaders.push('X-Hdb-Session', 'Secure');
-		} else if (response?.headers?.set) {
-			if (origin) response.headers.set('Access-Control-Expose-Headers', 'X-Hdb-Session');
-			response.headers.set('X-Hdb-Session', 'Secure');
+	const publish = () => {
+		const { responseHeaders, response } = this;
+		if (cookie) {
+			if (responseHeaders) {
+				responseHeaders.push('Set-Cookie', cookie);
+			} else if (response?.headers?.set) {
+				response.headers.set('Set-Cookie', cookie);
+			}
 		}
-	}
+		if (useSecure) {
+			// Indicate that we have successfully updated a session
+			// We make sure this is allowed by CORS so that a client can determine if it has
+			// a valid cookie-authenticated session (studio needs this)
+			if (responseHeaders) {
+				if (origin) responseHeaders.push('Access-Control-Expose-Headers', 'X-Hdb-Session');
+				responseHeaders.push('X-Hdb-Session', 'Secure');
+			} else if (response?.headers?.set) {
+				if (origin) response.headers.set('Access-Control-Expose-Headers', 'X-Hdb-Session');
+				response.headers.set('X-Hdb-Session', 'Secure');
+			}
+		}
+	};
+	// a login sends no cookie for a session that was not stored
+	if (!publishAfterWrite) publish();
 	updatedSession.id = this.sessionId;
 	let expiresAt = expires ? Date.now() + convertToMS(expires) : undefined;
-	let signedOut: Promise<unknown> | undefined;
+	let signsOut = false;
 	if (isProviderSessionId(this.sessionId)) {
 		// setting `user`, to null included, signs in or out, which ends a provider session even through a spread
-		if (Object.hasOwn(updatedSession, 'user')) {
-			signedOut = getSessionTable()
-				.delete(PRINCIPAL_ROW_PREFIX + this.sessionId)
-				.then(() => (this.providerExpiresAt = undefined));
-		} else if (this.providerExpiresAt !== undefined) {
+		if (Object.hasOwn(updatedSession, 'user')) signsOut = true;
+		else if (this.providerExpiresAt !== undefined) {
 			expiresAt = Math.min(expiresAt ?? this.providerExpiresAt, this.providerExpiresAt);
 		}
 	}
@@ -742,37 +760,53 @@ function updateSession(this: SessionState, updatedSession) {
 		(isLocalPrincipal(request.user) && updatedSession.user === request.user.username)
 	)
 		delete updatedSession.user;
-	// the principal goes first, so no crash between the two writes leaves it signed in
-	if (signedOut) return signedOut.then(() => getSessionTable().put(updatedSession, { expiresAt }));
-	return getSessionTable().put(updatedSession, { expiresAt });
+	const sessions = getSessionTable();
+	let written;
+	if (pendingPrincipal || endingSession || signsOut) {
+		// one transaction, so no failure or crash leaves an ended session signed in or a new one half stored
+		const sessionId = this.sessionId;
+		const principalExpiresAt = this.providerExpiresAt;
+		written = transaction({}, async (txn) => {
+			const inTransaction = { transaction: txn };
+			if (signsOut) await sessions.delete(PRINCIPAL_ROW_PREFIX + sessionId, inTransaction);
+			if (endingSession) {
+				if (isProviderSessionId(endingSession))
+					await sessions.delete(PRINCIPAL_ROW_PREFIX + endingSession, inTransaction);
+				await sessions.delete(endingSession, inTransaction);
+			}
+			if (pendingPrincipal) await sessions.put(pendingPrincipal, { expiresAt: principalExpiresAt, transaction: txn });
+			await sessions.put(updatedSession, { expiresAt, transaction: txn });
+		}).then(() => {
+			if (signsOut) this.providerExpiresAt = undefined;
+		});
+	} else written = sessions.put(updatedSession, { expiresAt });
+	return publishAfterWrite ? Promise.resolve(written).then(publish) : written;
 }
 
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
 	const previous = { sessionId: this.sessionId, providerExpiresAt: this.providerExpiresAt };
-	const queuedHeaders = this.responseHeaders?.length;
 	const identityPrincipal = storedProviderPrincipal(user);
+	// it ends with its token or its cookie, whichever is first; its principal row records when, so no write to its
+	// session row extends it
+	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
+	const tokenExpiresAt = identityPrincipal.authExpiresAt * 1000;
+	const endsAt = expires ? Math.min(tokenExpiresAt, Date.now() + convertToMS(expires)) : tokenExpiresAt;
+	identityPrincipal.authExpiresAt = Math.floor(endsAt / 1000);
 	// a fresh id, so a session id planted before authentication never becomes an authenticated one
 	const sessionId = PROVIDER_SESSION_PREFIX + uuid();
-	const providerExpiresAt = identityPrincipal.authExpiresAt * 1000;
-	const sessions = getSessionTable();
-	// the principal first: a cookie is only handed out for a session whose principal is stored
-	const principalRow: any = { id: PRINCIPAL_ROW_PREFIX + sessionId, identityPrincipal };
-	await sessions.put(principalRow, { expiresAt: providerExpiresAt });
 	this.sessionId = undefined;
 	this.nextSessionId = sessionId;
-	this.providerExpiresAt = providerExpiresAt;
+	this.providerExpiresAt = identityPrincipal.authExpiresAt * 1000;
+	this.pendingPrincipal = { id: PRINCIPAL_ROW_PREFIX + sessionId, identityPrincipal };
+	// the session it replaces ends with this one's write, so no copy of its cookie signs anyone in
+	this.endingSession = previous.sessionId;
+	this.publishAfterWrite = true;
 	try {
 		await updateSession.call(this, {});
 	} catch (error) {
 		this.sessionId = previous.sessionId;
 		this.nextSessionId = undefined;
 		this.providerExpiresAt = previous.providerExpiresAt;
-		// the middleware may have applied its headers meanwhile; a cookie that left names no session row
-		if (queuedHeaders !== undefined && this.responseHeaders) this.responseHeaders.length = queuedHeaders;
-		// the row expires with the token in any case
-		sessions
-			.delete(PRINCIPAL_ROW_PREFIX + sessionId)
-			.catch((cleanup) => authEventLog.debug?.('Could not delete the principal of a session not stored', cleanup));
 		throw error;
 	}
 	// a later update in this request spreads request.session, so it must hold nothing from the session it replaced:
@@ -780,20 +814,6 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	const session = this.request.session;
 	for (const key of Object.keys(session)) if (typeof session[key] !== 'function') delete session[key];
 	session.id = this.sessionId;
-	// the session it replaced ends once this one is stored, so no copy of its cookie signs anyone in
-	if (previous.sessionId) await endSession(previous.sessionId);
-}
-
-/** Deletes a replaced session's rows, its principal first. The login that replaced it is stored, so a failure is logged
- * rather than failing that login; a provider session's principal still expires with its token. */
-async function endSession(sessionId: string) {
-	const sessions = getSessionTable();
-	try {
-		if (isProviderSessionId(sessionId)) await sessions.delete(PRINCIPAL_ROW_PREFIX + sessionId);
-		await sessions.delete(sessionId);
-	} catch (error) {
-		authEventLog.warn?.('Could not end the session a login replaced', error);
-	}
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
@@ -814,33 +834,29 @@ async function loginWithSession(this: SessionState, username: string, password?:
 	const user: any = (request.user = token
 		? await validateLoginToken(token)
 		: await server.authenticateUser(username, password, request));
-	// a login of another kind ends the provider session this request held. It continues under a fresh id, so no copy
-	// of the provider session's id names a session again, and the old rows go once the new one is stored, so a write
-	// that fails leaves the old session as it was
-	const replaced = isProviderSessionId(this.sessionId) ? this.sessionId : undefined;
+	// a login of another kind ends the provider session this request held, with the same write that stores this one,
+	// and continues under a fresh id, so no copy of the provider session's id names a session again
+	const previousSessionId = this.sessionId;
 	const previousExpiresAt = this.providerExpiresAt;
-	if (replaced) {
+	if (isProviderSessionId(previousSessionId)) {
 		this.sessionId = undefined;
 		this.providerExpiresAt = undefined;
+		this.endingSession = previousSessionId;
 	}
+	this.publishAfterWrite = true;
 	const stored = { user: user && (user.getId?.() ?? user.username) };
-	const queuedHeaders = this.responseHeaders?.length;
 	try {
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);
 	} catch (error) {
 		request.user = previousUser;
-		if (replaced) {
-			this.sessionId = replaced;
-			this.providerExpiresAt = previousExpiresAt;
-			if (queuedHeaders !== undefined && this.responseHeaders) this.responseHeaders.length = queuedHeaders;
-		}
+		this.sessionId = previousSessionId;
+		this.providerExpiresAt = previousExpiresAt;
 		throw error;
 	}
 	// a later update spreads request.session, so it must carry the user this login stored
 	request.session.user = stored.user;
 	request.session.id = this.sessionId;
-	if (replaced) await endSession(replaced);
 }
 
 let started = false;

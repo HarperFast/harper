@@ -101,7 +101,7 @@ X-Hdb-Session: create
 
 The response sets a new session cookie, and later requests with the cookie are authenticated as the same principal until the token expires. A cross-origin page needs `X-Hdb-Session` among the allowed CORS headers; it is in the default [`http.corsAccessControlAllowHeaders`](../http/configuration.md#httpcorsaccesscontrolallowheaders). Code running in Harper can do the same with `request.login(undefined, undefined, token)`. Sessions must be enabled ([`authentication.enableSessions`](./configuration.md#enablesessions), on by default).
 
-The session ends at the token's expiry or the session cookie's, whichever comes first, or when code running in Harper signs it out: a `request.session.update()` that sets `user`, to `null` included, ends the provider session, even when the update copies the rest of the session (`{ ...request.session, user: null }`). Any later login ends it too, with a password, a Harper token or another provider token, and continues under a new session cookie.
+The session ends at the token's expiry or the session cookie's, whichever comes first, fixed when it starts: updating or deleting the session's data does not change it. Code running in Harper can end it sooner by signing it out: a `request.session.update()` that sets `user`, to `null` included, ends the provider session, even when the update copies the rest of the session (`{ ...request.session, user: null }`). Any later login ends it too, with a password, a Harper token or another provider token, and continues under a new session cookie. Signing out stops the cookie authenticating later requests; a subscription the session already opened runs until the session's expiry, or until its provider, role or `@rowAccess` rules change.
 
 ## MQTT
 
