@@ -38,3 +38,11 @@ export class LoggedMessages extends Resource {
 		return counts;
 	}
 }
+
+export class Publish extends Resource {
+	static loadAsInstance = false;
+	async post(target, data) {
+		await databases.data.Message.publish(data.topic, { n: data.n });
+		return { published: data.n };
+	}
+}
