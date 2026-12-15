@@ -37,6 +37,8 @@ describe('@rowAccess (#5166)', () => {
 			['an unknown attribute', { read: 'nope==x' }, /not an attribute/],
 			['a chained range', { read: 'level=gt=1&=lt=5' }, /chained range/],
 			['a chained $user range', { read: '$user.claims.level=gt=1&=lt=5' }, /chained range/],
+			['a one-value =between=', { read: 'level=between=5' }, /=between= takes two values/],
+			['a three-value $user =between=', { read: '$user.claims.level=between=(1,2,3)' }, /=between= takes two values/],
 			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
 			['select()', { read: 'select(id)&ownerId==$user.id' }, /select\(\) is not a condition/],
 			['an unknown $user reference', { read: 'ownerId==$user.email' }, /\$user.id, \$user.provider or \$user.claims/],

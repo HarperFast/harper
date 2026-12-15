@@ -549,8 +549,10 @@ export async function authentication(request, nextHandler) {
 			request.login = loginWithSession.bind(sessionState);
 			// The exchange for browser transports that cannot send an Authorization header (EventSource, WebSocket):
 			// a request authenticated by a provider's Bearer token that asks for a session gets one holding its principal.
+			// Not on a WebSocket, whose upgrade sends no cookie back: the session it replaced would end with no successor.
 			if (
 				authorization &&
+				!request.isWebSocket &&
 				isProviderPrincipal(request.user) &&
 				headers['x-hdb-session']?.toLowerCase?.() === 'create'
 			) {
@@ -680,11 +682,13 @@ interface SessionState {
 	endingSession?: string;
 	/** For the next update, from a login: its cookie is sent once its write commits. */
 	publishAfterWrite?: boolean;
+	/** For the next update, from a login: the user it signs in, not yet `request.user`. */
+	signingIn?: any;
 }
 
 function updateSession(this: SessionState, updatedSession) {
-	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite } = this;
-	this.pendingPrincipal = this.endingSession = undefined;
+	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
+	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
 	const useSecure =
@@ -755,9 +759,10 @@ function updateSession(this: SessionState, updatedSession) {
 		}
 	}
 	// trust in the transport must not become a cookie that works from anywhere else
+	const actingUser = signingIn ?? request.user;
 	if (
 		isLocalPrincipal(updatedSession.user) ||
-		(isLocalPrincipal(request.user) && updatedSession.user === request.user.username)
+		(isLocalPrincipal(actingUser) && updatedSession.user === actingUser.username)
 	)
 		delete updatedSession.user;
 	const sessions = getSessionTable();
@@ -811,9 +816,13 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	}
 	// a later update in this request spreads request.session, so it must hold nothing from the session it replaced:
 	// neither the user it was logged in as nor a value set before authentication
-	const session = this.request.session;
+	clearSessionValues(this.request.session);
+	this.request.session.id = this.sessionId;
+	return identityPrincipal;
+}
+
+function clearSessionValues(session) {
 	for (const key of Object.keys(session)) if (typeof session[key] !== 'function') delete session[key];
-	session.id = this.sessionId;
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
@@ -825,15 +834,14 @@ async function loginWithSession(this: SessionState, username: string, password?:
 			throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL, HTTP_STATUS_CODES.UNAUTHORIZED);
 		}
 		const providerUser = await authenticateProviderToken(token, providerPayload);
-		// signed in only once its session is stored
-		await startProviderSession.call(this, providerUser);
-		request.user = providerUser;
+		// signed in only once its session is stored, as the principal its cookie will rebuild, with the session's end
+		const stored = await startProviderSession.call(this, providerUser);
+		request.user = principalFromStored(stored) ?? providerUser;
 		return;
 	}
-	const previousUser = request.user;
-	const user: any = (request.user = token
+	const user: any = token
 		? await validateLoginToken(token)
-		: await server.authenticateUser(username, password, request));
+		: await server.authenticateUser(username, password, request);
 	// a login of another kind ends the provider session this request held, with the same write that stores this one,
 	// and continues under a fresh id, so no copy of the provider session's id names a session again
 	const previousSessionId = this.sessionId;
@@ -844,17 +852,20 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		this.endingSession = previousSessionId;
 	}
 	this.publishAfterWrite = true;
+	this.signingIn = user;
 	const stored = { user: user && (user.getId?.() ?? user.username) };
 	try {
 		// a login whose session was not stored has not signed anyone in
 		await request.session.update(stored);
 	} catch (error) {
-		request.user = previousUser;
 		this.sessionId = previousSessionId;
 		this.providerExpiresAt = previousExpiresAt;
 		throw error;
 	}
-	// a later update spreads request.session, so it must carry the user this login stored
+	request.user = user;
+	// a later update spreads request.session, so it must carry the user this login stored, and nothing from a provider
+	// session it ended
+	if (isProviderSessionId(previousSessionId)) clearSessionValues(request.session);
 	request.session.user = stored.user;
 	request.session.id = this.sessionId;
 }

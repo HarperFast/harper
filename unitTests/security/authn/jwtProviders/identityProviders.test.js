@@ -981,6 +981,66 @@ describe('identity providers (#5166)', function () {
 				await dropSession(cookie.slice(cookie.indexOf('=') + 1));
 			});
 
+			it('signs a provider login in as the principal its cookie rebuilds, with the session cookie expiry', async () => {
+				const env = require('#src/utility/environment/environmentManager');
+				const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+				const configured = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
+				env.setProperty(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES, '60s');
+				let signedIn, sessionId;
+				try {
+					const started = Math.floor(Date.now() / 1000);
+					await authentication(request({}), async (authenticated) => {
+						await authenticated.login(undefined, '', sign({}, { expiresIn: 3600 }));
+						signedIn = authenticated.user;
+						sessionId = authenticated.session.id;
+						return { status: 200, headers: new Headers() };
+					});
+					assert.ok(isProviderPrincipal(signedIn));
+					assert.ok(signedIn.authExpiresAt <= started + 61, `${signedIn.authExpiresAt - started}s`);
+					assert.strictEqual(signedIn.authExpiresAt, (await principalRow(sessionId)).identityPrincipal.authExpiresAt);
+				} finally {
+					env.setProperty(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES, configured);
+					if (sessionId) await dropSession(sessionId);
+				}
+			});
+
+			it('carries nothing from a provider session a password login ends into the session that replaces it', async () => {
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+				);
+				const cookie = sessionCookie(response);
+				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+				await authentication(request({ cookie }), async (authenticated) => {
+					await authenticated.session.update({ ...authenticated.session, theme: 'dark' });
+					return { status: 200, headers: new Headers() };
+				});
+				let replacedBy;
+				try {
+					await authentication(request({ cookie }), async (authenticated) => {
+						assert.strictEqual(authenticated.session.theme, 'dark');
+						await authenticated.login('admin', 'password');
+						await authenticated.session.update({ ...authenticated.session, seen: true });
+						replacedBy = authenticated.session.id;
+						return { status: 200, headers: new Headers() };
+					});
+					const row = await databases.system.hdb_session.get(replacedBy);
+					assert.strictEqual(row.seen, true);
+					assert.strictEqual(row.user, 'admin');
+					assert.strictEqual(row.theme, undefined, 'no value from the provider session');
+				} finally {
+					await dropSession(sessionId);
+					if (replacedBy) await dropSession(replacedBy);
+				}
+			});
+
+			it('exchanges no session on a WebSocket, whose upgrade sends no cookie back', async () => {
+				const req = request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' });
+				req.isWebSocket = true;
+				const { user, response } = await authenticate(req);
+				assert.ok(isProviderPrincipal(user), 'the Bearer token still authenticates it');
+				assert.equal(response.headers.get('Set-Cookie'), undefined);
+			});
+
 			it('refuses a provider token login on the operations server', async () => {
 				const req = request({});
 				req.isOperationsServer = true;

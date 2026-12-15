@@ -111,6 +111,7 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 			if (hasRef(value)) throw new ClientError(`@rowAccess rule '${rule}': compare a $user value to a literal`);
 			// `=in=admin` is a list of one, so its negation excludes `admin` rather than matching it
 			const literal = comparator === 'in' && !Array.isArray(condition.value) ? [condition.value] : condition.value;
+			checkBetween(comparator, literal, rule);
 			return { kind: 'user', ref, comparator, negated: isNegated, value: literal };
 		}
 		throw new ClientError(
@@ -129,7 +130,19 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 		// a subscription's routing, and every scoped search, read rule attributes from an index
 		throw new ClientError(`@rowAccess rule '${rule}': '${attribute}' must be @indexed`);
 	}
+	checkBetween(comparator, condition.value, rule);
 	return { kind: 'attribute', attribute, comparator, negated: isNegated, value: ruleValue(condition.value, rule) };
+}
+
+/**
+ * `=between=` takes a low and a high, or one `$user` value that binds to both; anything else fails the load rather than
+ * every scoped request.
+ */
+function checkBetween(comparator: string, value: unknown, rule: string) {
+	const sole = typeof value === 'string' && value.startsWith(USER_PREFIX);
+	if (comparator === 'between' && !sole && !(Array.isArray(value) && value.length === 2)) {
+		throw new ClientError(`@rowAccess rule '${rule}': =between= takes two values, as (low,high)`);
+	}
 }
 
 function compileRule(rule: unknown, attributes: Map<string, AttributeInfo>): RuleNode {
