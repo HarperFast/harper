@@ -1897,12 +1897,12 @@ function openedAtWord(auditStore: any, name: string): BigUint64Array | undefined
 }
 
 /**
- * Folds this thread's open position of `name` into the earliest any thread of the process recorded, and returns
- * that: every thread writes with abort markers on, so a thread that opens later must not distrust an earlier
- * one's entries. Zero is unset, so the sequence is stored plus one.
+ * Every thread writes with abort markers on, so a thread that opens a log later must not distrust what an earlier
+ * one wrote: the earliest open position any thread of the process recorded bounds them all. Zero is unset, so the
+ * sequence is stored plus one.
  */
 function earliestOpenedAt(auditStore: any, name: string, sequence: number, offset: number) {
-	const word = openedAtWord(auditStore, name);
+	const word = sequence < 0xffffffff ? openedAtWord(auditStore, name) : undefined;
 	if (!word) return { sequence, offset };
 	const mine =
 		(BigInt(sequence + 1) << 32n) | (Number.isInteger(offset) && offset < 0xffffffff ? BigInt(offset) : OFFSET_BITS);
@@ -1952,7 +1952,6 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 		const from = new Map<string, { sequence: number; offset: number }>();
 		for (const name of rootStore.listLogs()) {
 			const { fileCount, currentSequenceNumber: sequence, nextLogPosition } = rootStore.useLog(name).getStats();
-			// an empty log holds nothing an earlier process wrote: a thread opening it later trusts all of it
 			const offset = fileCount === 0 ? 0 : nextLogPosition?.sequence === sequence ? nextLogPosition.offset : Infinity;
 			const openedAt = earliestOpenedAt(auditStore, name, sequence, offset);
 			if (fileCount === 0) continue;

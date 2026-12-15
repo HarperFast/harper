@@ -470,7 +470,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 			log = this.logByName.get(options.log);
 			if (!log) {
 				this.loadLogs();
-				log = this.logByName.get(options.log) ?? this.rootStore.useLog(options.log);
+				log = this.logByName.get(options.log);
+				if (!log) {
+					log = this.rootStore.useLog(options.log);
+					recordCreatedLog(this, options.log, log);
+				}
 			}
 		}
 		if (log) {
