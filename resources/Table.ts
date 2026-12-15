@@ -10808,7 +10808,8 @@ export function makeTable(options): TableResourceClass {
 						if (selectionStopped) return SKIP;
 						if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 						getReadTransactionGuard(readTxn)?.();
-						return transform.call(this, loaded);
+						// the source's answer, served as is: checking it again would fetch an already expired answer twice
+						return sourceAnswered.call(this, loaded);
 					});
 				}
 				if (entry != undefined) {
@@ -11084,7 +11085,11 @@ export function makeTable(options): TableResourceClass {
 				(transform as any).prepareForSort = (entry: Entry) => {
 					if (selectionStopped) return SKIP;
 					if (loadUncached && entry.value === null && entry[UNCACHED_KEY])
-						return when(loadUncached(entry), (loaded) => loaded ?? { key: entry.key, value: null });
+						return when(loadUncached(entry), (loaded) => {
+							if (!loaded || loaded === SKIP) return loaded ?? { key: entry.key, value: null };
+							(sortLoaded ??= new WeakSet()).add(loaded);
+							return loaded;
+						});
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;
 					const id = entry.key;
 					if (hasSourceGet && !context?.noCache && !needsResidentLoad(entry, context)) {
