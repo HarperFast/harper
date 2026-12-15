@@ -227,7 +227,8 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(httpServer.listenerCount('upgrade'), 1);
 		});
 
-		it('server.ws(listener, { securePort }) by default: the uWS mirror config gets the WebSocket handler', () => {
+		it('server.ws(listener, { securePort }) by default: the uWS mirror config gets the WebSocket handler', function () {
+			if (process.platform === 'win32') this.skip(); // no uWS mirror there
 			// New with v5.2.0's opt-in uWS backend, the default from v5.5.0. The Node mirror is still built, as its fallback.
 			const securePort = nextPort++;
 			const [httpServer] = withUwsUnixDomainSockets(() => server.ws(() => {}, { securePort }));
@@ -258,7 +259,8 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(mtlsServer.udsMirror.verifiesClientCerts, true);
 		});
 
-		it('server.upgrade(middleware) with the uWS mirror: its wsHandler runs server.ws listeners but not upgrade middleware', async () => {
+		it('server.upgrade(middleware) with the uWS mirror: its wsHandler runs server.ws listeners but not upgrade middleware', async function () {
+			if (process.platform === 'win32') this.skip(); // no uWS mirror there
 			// uWS accepts the handshake natively, so the upgrade chain is never consulted there; a mirror whose port
 			// has such middleware is bound with its Node server instead (threadServerListenOnPorts.test.js).
 			const securePort = nextPort++;
