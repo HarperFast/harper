@@ -753,6 +753,31 @@ describe('application status on a thread that has run plugins', function () {
 		}
 	});
 
+	it("keeps another application's failure on a removed application's key", async () => {
+		const root = configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT);
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedLoadsProbe = {};
+		const shop = path.join(root, 'status-under');
+		const shopEu = path.join(root, 'status-under.eu');
+		await fs.mkdir(path.join(shop, 'node_modules', 'eu'), { recursive: true });
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'eu:\n  package: eu\n');
+		await fs.writeFile(path.join(shop, 'node_modules', 'eu', 'config.yaml'), 'branchedDatabases: [data]\n');
+		try {
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			await fs.mkdir(shopEu, { recursive: true });
+			await fs.writeFile(path.join(shopEu, 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			assert.equal(registry.getStatus('status-under.eu')?.loadFailed, true, 'precondition');
+
+			await fs.rm(shopEu, { recursive: true, force: true });
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+
+			assert.equal(registry.getStatus('status-under.eu')?.loadFailed, true);
+		} finally {
+			await fs.rm(shop, { recursive: true, force: true });
+			await fs.rm(shopEu, { recursive: true, force: true });
+		}
+	});
+
 	it('does not load a failed application again when a later cycle passes non-worker resources', async () => {
 		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedThrowsProbe = {
 			startOnMainThread() {

@@ -167,8 +167,8 @@ export const lifecycle = {
 		componentStatusRegistry.remove(componentName);
 	},
 
-	retired(componentName: string, keepUnder?: string[]): void {
-		componentStatusRegistry.retire(componentName, keepUnder);
+	retired(componentName: string, keepUnder?: string[], keep?: string[]): void {
+		componentStatusRegistry.retire(componentName, keepUnder, keep);
 	},
 
 	/**

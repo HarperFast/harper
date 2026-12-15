@@ -170,13 +170,14 @@ export class ComponentStatusRegistry {
 
 	/**
 	 * Remove a component's status along with its sub-components' (`name.*`), except those under `keepUnder`: a
-	 * component whose name extends this one's (`shop.eu` under `shop`) can be another component altogether.
+	 * component whose name extends this one's (`shop.eu` under `shop`) can be another component altogether. The keys in
+	 * `keep` stay too.
 	 */
-	public retire(componentName: string, keepUnder: string[] = []): void {
-		this.statusMap.delete(componentName);
+	public retire(componentName: string, keepUnder: string[] = [], keep: string[] = []): void {
+		if (!keep.includes(componentName)) this.statusMap.delete(componentName);
 		const prefix = componentName + '.';
 		for (const key of this.statusMap.keys()) {
-			if (!key.startsWith(prefix)) continue;
+			if (!key.startsWith(prefix) || keep.includes(key)) continue;
 			if (keepUnder.some((kept) => key === kept || key.startsWith(kept + '.'))) continue;
 			this.statusMap.delete(key);
 		}

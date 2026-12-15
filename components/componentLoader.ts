@@ -157,6 +157,13 @@ function failureOwnedByAnother(application: string, componentStatusName: string)
 	return false;
 }
 
+// Once the application clearing its reports is no longer among the owners.
+function failureStandsForAnother(componentStatusName: string): boolean {
+	return Boolean(
+		statusForComponent(componentStatusName).get()?.loadFailed && loadFailureOwners.has(componentStatusName)
+	);
+}
+
 function endLoadFailure(componentStatusName: string): void {
 	componentLifecycle.completed(componentStatusName);
 	loadFailureOwners.delete(componentStatusName);
@@ -182,7 +189,7 @@ function loaderMayWrite(application: string | undefined, componentStatusName: st
 	if (reportedByAnother(application, componentStatusName)) return false;
 	const current = statusForComponent(componentStatusName).get();
 	if (!current || application === undefined || current.source === undefined) return true;
-	if (heldByDedicatedWorker(componentStatusName)) return true;
+	if (componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return true;
 	return loaderReports.get(application)?.get(componentStatusName) === current.lastChecked;
 }
 
@@ -250,8 +257,7 @@ function clearLoaderReports(appName: string, retrying = false): void {
 	const covered = new Map<string, { owner: string; recorded: Date }>();
 	for (const [key, recorded] of reports ?? []) {
 		const current = statusForComponent(key).get();
-		// A dedicated worker's failure there stands until it runs or the application is no longer isolated.
-		if (current?.lastChecked !== recorded || current.loadFailedOnWorker) continue;
+		if (current?.lastChecked !== recorded || current.loadFailedOnWorker || failureStandsForAnother(key)) continue;
 		const owner = otherApplications
 			.filter((other) => key === other || key.startsWith(other + '.'))
 			.sort((a, b) => b.length - a.length)[0];
@@ -267,8 +273,8 @@ function clearLoaderReports(appName: string, retrying = false): void {
 }
 
 function releaseCoveredKey(key: string, owner: string): void {
-	// One that cannot load again here keeps what it reported itself, and its own entry unless the cleared application's
-	// failure stands there, rather than losing them until restart.
+	// One that cannot load again here keeps what it reported itself, its own recorded failure, and its own entry unless
+	// only the cleared application's failure stands there, rather than losing them until restart.
 	if (!reloadableHere(owner)) {
 		if (key === owner ? statusForComponent(key).get()?.status !== STATUS.ERROR : loaderReports.get(owner)?.has(key))
 			return;
@@ -325,7 +331,10 @@ function retireApplication(appName: string): void {
 	clearLoaderReports(appName);
 	settleCovered(appName);
 	if (reloadableHere(appName)) forgetLoadedPaths(appName);
-	componentLifecycle.retired(appName, applicationsExtending(appName));
+	const standing = [...loadFailureOwners.keys()].filter(
+		(key) => (key === appName || key.startsWith(appName + '.')) && failureStandsForAnother(key)
+	);
+	componentLifecycle.retired(appName, applicationsExtending(appName), standing);
 }
 
 /**
