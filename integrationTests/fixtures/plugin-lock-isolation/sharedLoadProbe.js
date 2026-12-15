@@ -12,10 +12,8 @@ export async function handleApplication(scope) {
 	}
 	// Inside the waiter's own 2 s timeout, so it fails as this error rather than polling on after its load timed out.
 	const deadline = Date.now() + 1_500;
-	while (!existsSync(HOG_STARTED)) {
-		if (Date.now() > deadline) throw new Error('lock-hog never started its load');
-		await delay(50);
-	}
+	while (!existsSync(HOG_STARTED) && Date.now() <= deadline) await delay(50);
+	if (Date.now() > deadline) throw new Error('lock-hog never started its load');
 	const appName = scope.appName;
 	scope.resources.set(
 		appName,

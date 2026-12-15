@@ -39,19 +39,21 @@ suite('a hung application load does not hold up another application sharing its 
 	});
 
 	// The status aggregate takes the worst level any thread reports, so a worker whose waiter timed out on the lock
-	// shows as error. Startup can return before every worker has reported.
+	// shows as error. Startup can return before every worker has reported, or before the hog's loads time out.
 	test('the other application loads on every worker, and only the hung one fails', async () => {
-		const deadline = Date.now() + 30_000;
-		let componentStatus, waiter;
+		const deadline = Date.now() + 45_000;
+		const settled = (entry?: { status: string; lastChecked?: { workers?: object } }) =>
+			Object.keys(entry?.lastChecked?.workers ?? {}).length >= THREADS && entry.status !== 'loading';
+		let componentStatus, waiter, hog;
 		do {
 			({ componentStatus } = await sendOperation(ctx.harper, { operation: 'get_status' }));
 			waiter = componentStatus.find((status: { name: string }) => status.name === 'lock-waiter.sharedLoadProbe');
-			if (Object.keys(waiter?.lastChecked?.workers ?? {}).length >= THREADS && waiter.status !== 'loading') break;
+			hog = componentStatus.find((status: { name: string }) => status.name === 'lock-hog.sharedLoadProbe');
+			if (settled(waiter) && settled(hog)) break;
 			await delay(250);
 		} while (Date.now() < deadline);
 		strictEqual(Object.keys(waiter?.lastChecked?.workers ?? {}).length, THREADS, JSON.stringify(waiter));
 		strictEqual(waiter.status, 'healthy', JSON.stringify(waiter));
-		const hog = componentStatus.find((status: { name: string }) => status.name === 'lock-hog.sharedLoadProbe');
 		strictEqual(hog?.status, 'error', JSON.stringify(hog));
 
 		const response = await fetch(new URL('/lock-waiter', ctx.harper.httpURL));
