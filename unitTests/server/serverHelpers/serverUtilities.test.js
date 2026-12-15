@@ -163,17 +163,22 @@ describe('Test serverUtilities.js module ', () => {
 			);
 		});
 
-		it('refuses SQL whose block comment does not close with a 400, and installs no parsed statement', function () {
+		it('refuses SQL whose block comment does not close, or that has /*/, with a 400, and installs no parsed statement', function () {
 			const directSql = (sql) => ({ ...testUtils.deepClone(TEST_JSON_SUPER_USER), operation: 'sql', sql });
 			for (const request of [
 				directSql('DELETE FROM data.dog WHERE id = 123/*old'),
 				exportJobRequest(['export_local'], 'SELECT * FROM data.dog WHERE id = 123/*old'),
+				directSql('DELETE FROM data.dog WHERE id = 1 /*/ OR id = 2 /* x */'),
+				exportJobRequest(['export_local'], 'SELECT * FROM data.dog WHERE id = 1 /*/ OR id = 2 /* x */'),
 			]) {
+				const expected = (request.sql ?? request.search_operation.sql).includes('/*/')
+					? 'Ambiguous block comment: write /*/ as /**/ for an empty comment, or /* / to start one'
+					: 'Unterminated block comment: a /* has no closing */';
 				assert.throws(
 					() => serverUtilities.chooseOperation(request),
 					(error) => {
 						assert.strictEqual(error.statusCode, 400);
-						assert.strictEqual(error.http_resp_msg, 'Unterminated block comment: a /* has no closing */');
+						assert.strictEqual(error.http_resp_msg, expected);
 						return true;
 					}
 				);
