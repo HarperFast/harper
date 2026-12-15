@@ -30,7 +30,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 	it('owes no copy for an origin the requester holds whole and sent its own cursor for', () => {
 		const state = answerable({
 			heldOrigins: ['local', 'leader', 'member', 'removed'],
-			originCursors: new Map([['removed', 5]]),
+			originCursors: new Map([['removed', 4]]),
 			wholeOrigins: { removed: 5 },
 		});
 		assert.strictEqual(logAnswerRefusal(state), undefined);
@@ -72,7 +72,16 @@ describe('Answering a request with no position from the log of a snapshot-born n
 				originCursors: new Map([['removed', 9]]),
 				wholeOrigins: { removed: 5 },
 			},
-			/cursor for removed is past/,
+			/cursor for removed is not below/,
+		],
+		[
+			'a requester cursor at the floor of the history it holds whole, which would skip the entry at that key',
+			{
+				heldOrigins: ['local', 'leader', 'member', 'removed'],
+				originCursors: new Map([['removed', 5]]),
+				wholeOrigins: { removed: 5 },
+			},
+			/cursor for removed is not below/,
 		],
 		[
 			'the requester’s own writes when its database is not the one this node recorded, though it excludes itself',

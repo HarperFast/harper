@@ -216,6 +216,61 @@ describe('source transactions keyed by stream', function () {
 		assert.deepEqual(settled, ['committed', 'failed', 'held']);
 	});
 
+	it('tells the source an abort_txn is settled once the aborted frame can no longer commit', async () => {
+		const stream = {};
+		let settledWithRow;
+		let Table;
+		({ Table } = start([
+			put('aborted-row', NOW + 22.1, { beginTxn: true, txnStream: stream }),
+			{
+				type: 'abort_txn',
+				txnStream: stream,
+				onSettled: async () => (settledWithRow = Boolean(await Table.get('aborted-row'))),
+			},
+		]));
+		await waitFor(() => settledWithRow !== undefined);
+		assert.equal(settledWithRow, false);
+	});
+
+	it('aborts a frame its source held open when the source ends mid-frame, then reports it abandoned', async () => {
+		const Table = table({
+			database: DATABASE,
+			table: `TxnStreams${++serial}`,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+			audit: true,
+		});
+		const openStream = {};
+		const endedStream = {};
+		const abandoned = [];
+		let finished;
+		const done = new Promise((resolve) => (finished = resolve));
+		Table.sourcedFrom(
+			{
+				subscribeOnThisThread: () => true,
+				async *subscribe() {
+					yield put('ended-row', NOW + 23.1, {
+						beginTxn: true,
+						txnStream: endedStream,
+						onAbandoned: () => abandoned.push('ended'),
+					});
+					yield { type: 'end_txn', txnStream: endedStream };
+					yield put('open-row-1', NOW + 24.1, {
+						beginTxn: true,
+						txnStream: openStream,
+						onAbandoned: () => abandoned.push('open'),
+					});
+					yield put('open-row-2', NOW + 24.1, { txnStream: openStream });
+					finished();
+				},
+			},
+			{ intermediateSource: true }
+		);
+		await done;
+		await waitFor(() => abandoned.length === 1);
+		assert.deepEqual(abandoned, ['open']);
+		assert.deepEqual(await recordIds(Table, ['ended-row', 'open-row-1', 'open-row-2']), ['ended-row']);
+	});
+
 	for (const hold of [true, false]) {
 		it(`${hold ? 'does not report' : 'reports'} a failed segment to apply-failure listeners when the source ${hold ? 'holds' : 'moves past'} it`, async () => {
 			const reported = [];

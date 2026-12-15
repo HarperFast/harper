@@ -94,7 +94,9 @@ reserved (`SnapshotJoinBlocked`) also stops setup before `setNode`, so the next 
 The source takes a joining node's snapshot only while no base copy it receives is live, since the rows such a
 copy applies afterwards carry no log entry and would never reach the clone. Each pass holds
 `copyPassLockKey` from `COPY_START` until the pass has ended (settled, closed or retired) and core's apply loop has
-settled every frame of it (`onSettled`, called on every `end_txn` exit, a held replay included), and commits its own reservation row
+settled every frame of it: `onSettled` on every `end_txn` or `abort_txn` exit, a held replay included, `onDropped` when the
+queue drops a frame's first row unread, and `onAbandoned` once a frame left open when the queue closed is aborted (a source
+apply is never aborted for its age, so an orphaned frame would commit later). It commits its own reservation row
 before any of its rows, so a pass the source cannot find by its row has nothing in the snapshot. `createBackupStream`
 reads the reservations on the tick that starts the snapshot: a live one refuses with 503, and the dead ones go in
 the manifest (`dead_copy_reservations`). The join keeps a listed one, which still voids certification below its

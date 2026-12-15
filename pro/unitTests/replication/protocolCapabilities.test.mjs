@@ -16,7 +16,7 @@ import {
 	peerSupportsConfirmationMarkers,
 	OWN_ORIGIN_RECOVERY_CAPABILITY,
 	LOG_ANSWER_CAPABILITY,
-	peerAppliesLogAnswer,
+	peerSupportsLogAnswer,
 	SUBSCRIPTION_SETUP_ACK_CAPABILITY,
 	TABLE_LIFECYCLE_CAPABILITY,
 	buildLocalCapabilities,
@@ -288,13 +288,13 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 	it('advertises logAnswer only with per-origin transaction logs, which a release that certifies floors lacks', () => {
 		assert.strictEqual(buildLocalCapabilities(90_000, true, false).logAnswer, 0);
 		assert.strictEqual(
-			peerAppliesLogAnswer(resolvePeerCapabilities(buildLocalCapabilities(1, true, true, true))),
+			peerSupportsLogAnswer(resolvePeerCapabilities(buildLocalCapabilities(1, true, true, true))),
 			true
 		);
 		const { logAnswer: _omitted, ...releasedBag } = buildLocalCapabilities(1, true, true, true);
 		const released = resolvePeerCapabilities(releasedBag);
 		assert.strictEqual(peerCertifiesCheckpointFloors(released), true);
-		assert.strictEqual(peerAppliesLogAnswer(released), false);
+		assert.strictEqual(peerSupportsLogAnswer(released), false);
 	});
 
 	it('round-trips through this node into the pre-registry setup behavior', () => {

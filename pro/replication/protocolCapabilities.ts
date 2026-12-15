@@ -193,7 +193,7 @@ export function peerSupportsOwnOriginRecovery(resolved: ResolvedPeerCapabilities
 	return resolved.ownOriginRecovery >= OWN_ORIGIN_RECOVERY_CAPABILITY;
 }
 
-export function peerAppliesLogAnswer(resolved: ResolvedPeerCapabilities): boolean {
+export function peerSupportsLogAnswer(resolved: ResolvedPeerCapabilities): boolean {
 	return resolved.logAnswer >= LOG_ANSWER_CAPABILITY;
 }
 

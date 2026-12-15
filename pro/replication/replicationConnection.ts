@@ -211,7 +211,7 @@ import {
 	peerSupportsConfirmationMarkers,
 	peerSupportsOriginCursors,
 	peerSupportsOwnOriginRecovery,
-	peerAppliesLogAnswer,
+	peerSupportsLogAnswer,
 	peerSupportsOriginFloors,
 	peerCertifiesCheckpointFloors,
 	peerSupportsRecordLocks,
@@ -901,7 +901,8 @@ export function logAnswerRefusal(state: {
 		const through =
 			state.wholeOrigins && Object.hasOwn(state.wholeOrigins, name) ? state.wholeOrigins[name] : undefined;
 		if (!isValidFloor(through)) return `the requester does not hold the whole history of ${name}`;
-		if (start > through) return `the requester's cursor for ${name} is past the history it holds whole`;
+		// the start is exclusive and the floor's own key can be a transaction still open at the origin
+		if (start >= through) return `the requester's cursor for ${name} is not below the history it holds whole`;
 	}
 	return undefined;
 }
@@ -936,9 +937,15 @@ function releaseIdleCopyPassHold(hold: CopyPassHold, attempt = 0): void {
 	}
 }
 
-function settleCopyPassFrame(hold: CopyPassHold): void {
-	hold.inFlight--;
-	releaseIdleCopyPassHold(hold);
+/** Releases a frame's share of `hold` once, whichever of the frame's exits reports first. */
+function copyPassFrameSettler(hold: CopyPassHold): () => void {
+	let settled = false;
+	return () => {
+		if (settled) return;
+		settled = true;
+		hold.inFlight--;
+		releaseIdleCopyPassHold(hold);
+	};
 }
 
 /** An unreadable copy bound proves nothing whole, so the request claims no origin. */
@@ -6961,7 +6968,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const txnStream = {};
 	// true while a frame's records are queued without its end_txn; an end_txn queued meanwhile would close it
 	let frameOpen = false;
-	let frameHold: CopyPassHold | undefined;
+	let frameSettle: (() => void) | undefined;
 	let drainEndTxnDeferred = false;
 	let sendPingInterval, lastPingTime;
 	let receiveWatchdog: { reset: () => void; stop: () => void } | undefined;
@@ -10967,7 +10974,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													(subscription) => subscription === ownSubscription || subscription === ownOriginRange
 												),
 											peerRecordsPosition: certifiesCheckpointFloors(),
-											peerAppliesLogAnswer: peerCapabilitiesLearned && peerAppliesLogAnswer(peerCapabilities),
+											peerAppliesLogAnswer: peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities),
 										});
 									} catch (error) {
 										refusal = `its join record could not be read (${(error as Error).message})`;
@@ -13001,11 +13008,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					if (!frameOpen && copyPassHold) {
 						// a row of an ended pass could commit after its lock is gone, while a snapshot lists the pass as dead
 						if (!copyPassHold.ended) {
-							frameHold = copyPassHold;
-							frameHold.inFlight++;
+							copyPassHold.inFlight++;
+							// the apply loop settles a frame it took up; one the queue refused or dropped first never commits
+							frameSettle = event.onAbandoned = event.onDropped = copyPassFrameSettler(copyPassHold);
 						} else if (messageIsCopyFrame) return;
 					}
-					tableSubscriptionToReplicator.send(event);
+					if (tableSubscriptionToReplicator.send(event) === false && !frameOpen) frameSettle?.();
 					frameOpen = true;
 					// Per-record backpressure: a single large WS message can synchronously decode
 					// thousands of records, each holding a decoded value object and a closure over
@@ -13197,18 +13205,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				},
 			};
 			pendingRouteState.attachTo(endTxnEvent);
-			if (frameHold) {
-				const hold = frameHold;
-				let settled = false;
-				// a queue that closes before the apply loop reads the frame drops it, so it can never commit
-				endTxnEvent.onSettled = endTxnEvent.onDropped = () => {
-					if (settled) return;
-					settled = true;
-					settleCopyPassFrame(hold);
-				};
-			}
-			if (tableSubscriptionToReplicator.send(endTxnEvent) === false) endTxnEvent.onSettled?.();
-			frameHold = undefined;
+			if (frameSettle) endTxnEvent.onSettled = frameSettle;
+			tableSubscriptionToReplicator.send(endTxnEvent);
+			frameSettle = undefined;
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;
@@ -13248,12 +13247,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		} finally {
 			if (frameOpen) {
 				frameOpen = false;
-				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream });
+				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream, onSettled: frameSettle });
 			}
-			if (frameHold) {
-				settleCopyPassFrame(frameHold);
-				frameHold = undefined;
-			}
+			frameSettle = undefined;
 			if (postSeqWriteCheckDeferred) {
 				enqueuePostSeqWriteBarrier();
 			}
@@ -14803,7 +14799,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// the zero has one cause, a source this node holds no position for: a sender whose log is
 				// its whole history may answer from it; every other zero is owed its copy
 				const asksLogAnswer =
-					cursorless && startTime === 0 && !copyCursor && !shardingProjection && certifiesOriginFloors();
+					cursorless &&
+					startTime === 0 &&
+					!copyCursor &&
+					!shardingProjection &&
+					certifiesOriginFloors() &&
+					peerSupportsLogAnswer(peerCapabilities);
 				if (asksLogAnswer && node.name === remoteNodeName) logAnswerAskedOf = nodeId;
 				return {
 					name: node.name,

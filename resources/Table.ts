@@ -416,6 +416,8 @@ type SourceTxnStream = {
 	lastSequenceId: number | undefined;
 	failure?: { error: unknown; position: number | undefined; event: any };
 	held?: boolean;
+	/** From the first event of a frame its source holds open: told once the frame can no longer commit. */
+	onAbandoned?: () => void;
 };
 type SourceFill = {
 	source: unknown;
@@ -4041,6 +4043,14 @@ export function makeTable(options): TableResourceClass {
 						};
 						const defaultStream: SourceTxnStream = { txn: undefined, lastSequenceId: undefined };
 						let taggedStreams: WeakMap<object, SourceTxnStream> | undefined;
+						let abandonable: Set<SourceTxnStream> | undefined;
+						const abortSourceTxn = async (txn) => {
+							txn.sourceAborted = true;
+							txn.abortSource(new Error('Source connection ended mid-transaction'));
+							try {
+								await txn.committed;
+							} catch {}
+						};
 						// we listen for events by iterating through the async iterator provided by the subscription
 						for await (const event of subscription) {
 							const txnStreamKey = event?.txnStream;
@@ -4052,6 +4062,10 @@ export function makeTable(options): TableResourceClass {
 								}
 								stream = (taggedStreams ??= new WeakMap()).get(txnStreamKey);
 								if (!stream) taggedStreams.set(txnStreamKey, (stream = { txn: undefined, lastSequenceId: undefined }));
+							}
+							if (event.beginTxn && event.onAbandoned) {
+								stream.onAbandoned = event.onAbandoned;
+								(abandonable ??= new Set()).add(stream);
 							}
 							let txnInProgress = stream.txn;
 							let failureEvent = event;
@@ -4086,13 +4100,7 @@ export function makeTable(options): TableResourceClass {
 								if (event.type === 'abort_txn') {
 									taggedStreams?.delete(txnStreamKey);
 									stream.txn = undefined;
-									if (txnInProgress) {
-										txnInProgress.sourceAborted = true;
-										txnInProgress.abortSource(new Error('Source connection ended mid-transaction'));
-										try {
-											await txnInProgress.committed;
-										} catch {}
-									}
+									if (txnInProgress) await abortSourceTxn(txnInProgress);
 									applied = true;
 									continue;
 								}
@@ -4318,7 +4326,14 @@ export function makeTable(options): TableResourceClass {
 									await notifyReplicatedApplyFailure(databaseName, failureEvent, failurePosition, error, tableName);
 							} finally {
 								// every exit tells the source the frame is done with, committed or not
-								if (event?.type === 'end_txn') event.onSettled?.();
+								const type = event?.type;
+								if (type === 'end_txn' || type === 'abort_txn') {
+									event.onSettled?.();
+									if (stream.onAbandoned) {
+										stream.onAbandoned = undefined;
+										abandonable!.delete(stream);
+									}
+								}
 								while (pendingApplyFailures) {
 									const notification = pendingApplyFailures;
 									pendingApplyFailures = undefined;
@@ -4326,6 +4341,15 @@ export function makeTable(options): TableResourceClass {
 								}
 							}
 						}
+						// The queue closed mid-frame: a source apply is never aborted for its age, so without this abort the
+						// frame's rows could commit after its source was told they never would.
+						if (abandonable)
+							for (const stream of abandonable) {
+								const txn = stream.txn;
+								stream.txn = undefined;
+								if (txn) await abortSourceTxn(txn);
+								stream.onAbandoned?.();
+							}
 					}
 				} catch (error) {
 					logger.error?.(error);
