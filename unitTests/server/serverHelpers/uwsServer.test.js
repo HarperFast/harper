@@ -2287,6 +2287,25 @@ try {
 							return { status: 200, body: chunkStream([Buffer.from('abc')]), contentLength: 10 };
 						case '/long':
 							return { status: 200, body: chunkStream([Buffer.from('abc'), Buffer.from('def')]), contentLength: 4 };
+						case '/trailing': {
+							// the declared length is reached exactly, then the source sends more and fails
+							let started = false;
+							return {
+								status: 200,
+								body: new Readable({
+									read() {
+										if (started) return;
+										started = true;
+										this.push(Buffer.from('abcd'));
+										setImmediate(() => {
+											this.push(Buffer.from('ef'));
+											this.destroy(new Error('late failure'));
+										});
+									},
+								}),
+								contentLength: 4,
+							};
+						}
 					}
 				},
 			});
@@ -2331,6 +2350,13 @@ try {
 			const { head, body } = await exchange('/short');
 			assert.match(head, /\r\ncontent-length: 10/i);
 			assert.strictEqual(body.toString(), 'abc');
+		});
+
+		it('completes the response at the declared length, whatever the source does after it', async () => {
+			const { head, body } = await exchange('/trailing');
+			assert.match(head, /\r\ncontent-length: 4/i);
+			assert.strictEqual(body.toString(), 'abcd');
+			assert.match((await exchange('/short')).head, /^HTTP\/1\.1 200/);
 		});
 
 		it('closes the connection rather than send past the declared length', async () => {

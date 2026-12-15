@@ -9,8 +9,6 @@ import { createApiClient } from '../apiTests/utils/client.mjs';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'fixtures/deferred-credential-rejection');
 const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
-// uWS hands a legacy route to Fastify through inject(), which carries no base request, so the
-// deferred decision cannot reach hdbCore.preValidation there and passport decides the credential again.
 const WORDPRESS_BASIC = `Basic ${Buffer.from('wordpress:abcd efgh ijkl mnop qrst uvwx').toString('base64')}`;
 const basic = (username: string, password: string) =>
 	`Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;

@@ -88,14 +88,17 @@ function upgradeStatus(socketPath: string, ctx: ContextWithHarper): Promise<numb
 	});
 }
 
-/** The mirrors that answer HTTP (MQTT's does not), with the `uWebSockets` header each answered with. */
+/** By port, the mirrors that answer HTTP (MQTT's does not), each with the `uWebSockets` header it answered with. */
 async function httpMirrors(socketsDir: string, ctx: ContextWithHarper) {
-	const answered: { socketPath: string; uws: string }[] = [];
-	for (const { socketPath } of await mirrors(socketsDir)) {
+	const byPort = new Map<string, { socketPath: string; uws: string }[]>();
+	for (const { socketPath, port } of await mirrors(socketsDir)) {
 		const uws = await servedBy(socketPath, ctx);
-		if (uws !== undefined) answered.push({ socketPath, uws });
+		if (uws === undefined) continue;
+		const list = byPort.get(port) ?? [];
+		list.push({ socketPath, uws });
+		byPort.set(port, list);
 	}
-	return answered;
+	return byPort;
 }
 
 function suiteFor(name: string, env: Record<string, string>, expectUws: boolean) {
@@ -113,12 +116,16 @@ function suiteFor(name: string, env: Record<string, string>, expectUws: boolean)
 
 		test(`serves each worker's HTTP mirror with ${expectUws ? 'uWS' : 'Node'}, and WebSockets over it`, async () => {
 			const socketsDir = join(ctx.harper.dataRootDir, 'sockets');
-			let answered: Awaited<ReturnType<typeof httpMirrors>> = [];
-			await waitFor(async () => (answered = await httpMirrors(socketsDir, ctx)).length >= 2, 60_000);
-			for (const { socketPath, uws } of answered) {
-				strictEqual(Boolean(uws), expectUws, `${socketPath}: uWebSockets header ${JSON.stringify(uws)}`);
-			}
-			strictEqual(await upgradeStatus(answered[0].socketPath, ctx), 101);
+			// the HTTP port has a mirror per worker; the operations API's, if there is one, is always Node
+			let answered: { socketPath: string; uws: string }[] | undefined;
+			await waitFor(async () => {
+				const byPort = await httpMirrors(socketsDir, ctx);
+				answered = [...byPort.values()].find(
+					(list) => list.length >= 2 && list.every(({ uws }) => Boolean(uws) === expectUws)
+				);
+				return answered !== undefined;
+			}, 60_000);
+			strictEqual(await upgradeStatus(answered![0].socketPath, ctx), 101);
 		});
 	});
 }
