@@ -209,6 +209,9 @@ describe('sqlTranslator statement variant detection', function () {
 			['(SELECT id FROM dev.t)', 'select'],
 			['SELECT VALUE count(*) FROM dev.t', 'select'],
 			['VALUE OF SELECT count(*) FROM dev.t', 'value'],
+			['-- note\nSELECT VALUE count(*) FROM dev.t', 'select'],
+			['(SELECT COLUMN id FROM dev.t)', 'select'],
+			['/* note */ VALUE OF SELECT count(*) FROM dev.t', 'value'],
 			['EXPLAIN SELECT id FROM dev.t', 'explain'],
 			['EXPLAIN\nDELETE FROM dev.t', 'explain'],
 		];

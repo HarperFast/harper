@@ -113,7 +113,10 @@ function statementVariant(statement: unknown, trimmedSql: string): string {
 	if (statement instanceof sqlAst.Select) {
 		// `VALUE OF SELECT` and its siblings return a scalar or object, not rows: keep their first-word variant
 		// (`value`...), which export admission and evaluation refuse, rather than admitting them as a `select`.
-		const firstWord = trimmedSql.split(/\s+/)[0].toLowerCase();
+		const firstWord = trimmedSql
+			.replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/|\()+/, '')
+			.split(/\s+/)[0]
+			.toLowerCase();
 		if ((statement as { modifier?: string }).modifier && firstWord !== terms.VALID_SQL_OPS_ENUM.SELECT)
 			return firstWord;
 		return terms.VALID_SQL_OPS_ENUM.SELECT;

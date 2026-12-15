@@ -360,7 +360,7 @@ narrowing, since the maps are keyed by physical table. Under the default `auto` 
 `sqlEngine` v2 rejects fall back here. Enforced by `unitTests/dataLayer/SQLSearch.test.js`,
 `unitTests/sqlEngine/unsupportedConstructs.test.js` and `integrationTests/database/sql-not-predicate.test.ts`.
 
-The by-id reads (`getDataByHash`) set `includeExpired` on the `get` target, so on a table with no source a row past its TTL but not yet swept comes back as the first-pass search returned it ([search returns expired rows](../resources/DESIGN.md)); without it the second pass saw null, and visibility depended on the select list. A caching table (`sourcedFrom`) is unchanged: its expired rows are revalidated from the source, as search does. A row found deleted when the second pass reads it is dropped, or fails the query when the first pass already cut a LIMIT page. Enforced by `unitTests/dataLayer/SQLSearch.test.js`.
+The by-id reads (`getDataByHash`) set `includeExpired` on the `get` target, so on a table with no source a row past its TTL but not yet swept comes back as the first-pass search returned it ([search returns expired rows](../resources/DESIGN.md)); without it the second pass saw null, and visibility depended on the select list. A caching table (`sourcedFrom`) is unchanged: its expired rows are revalidated from the source, as search does. The same reads serve legacy `UPDATE` and `DELETE` by id, which therefore act on an expired-but-unswept row, as the first-pass search of a `WHERE` clause already did. A row found deleted when the second pass reads it is dropped, or fails the query when the first pass already cut a LIMIT page. Enforced by `unitTests/dataLayer/SQLSearch.test.js`.
 
 ## SQL preserves sharding recovery refusals (`dataLayer/SQLSearch.ts`)
 
