@@ -96,7 +96,9 @@ export const uwsServeConfigs: Record<string, any> = {};
  */
 function servesDomainSocketWithUws(isOperationsServer: boolean, verifiesClientCerts = false): boolean {
 	return (
-		// listenOnPorts() reads a Windows path (no '/') as a TCP address and skips the Node mirror; uWS would bind it
+		// Bun binds its mirrors itself and never reads uwsServeConfigs. listenOnPorts() reads a Windows path (no '/')
+		// as a TCP address and skips the Node mirror, which uWS would bind.
+		!isBun &&
 		process.platform !== 'win32' &&
 		!isOperationsServer &&
 		!verifiesClientCerts &&
