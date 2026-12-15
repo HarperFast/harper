@@ -248,7 +248,8 @@ export function writeUdsMetadata(
 	secureServer: any,
 	protocol?: string,
 	mtlsForwarding = true,
-	route: { application: string; hosts: string[] } | undefined = isolatedApplicationRoute()
+	route: { application: string; hosts: string[] } | undefined = isolatedApplicationRoute(),
+	proxyProtocolV2 = false
 ): boolean {
 	const allowedSources = secureServer.networkAccessScope && allowedSourcesFor(secureServer.networkAccessScope);
 	if (secureServer.networkAccessScope && !allowedSources) return false;
@@ -272,6 +273,9 @@ export function writeUdsMetadata(
 	// and forward the verified chain via PROXY v2 TLVs. Only advertised when the
 	// mirror can actually decode that header (mtlsForwarding=false for the uWS
 	// mirror, which speaks X-Forwarded-For and has no PROXY parsing).
+	// A proxy sends a PROXY v2 header to every socket that declares this (host-manager), so only one
+	// that decodes it may: a wrong declaration breaks every request there.
+	if (proxyProtocolV2) yaml += `proxyProtocolV2: true\n`;
 	if (mtlsForwarding && secureServer.verifiesClientCerts) {
 		yaml += `mtls: true\n`;
 		if (secureServer.mtlsRequired) yaml += `mtlsRequired: true\n`;
@@ -1242,8 +1246,11 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			} else SERVERS[udsPath] = udsServer;
 			registerUdsCleanupPaths(udsPath, yamlPath);
 
-			const writeMetadata = () =>
-				writeUdsMetadata(yamlPath, port, server, undefined, uwsServeConfigs[udsPath]?.servedBy !== 'uws');
+			const writeMetadata = () => {
+				// the Node mirror decodes PROXY v2 (enableProxyProtocol); the uWS one does not yet
+				const decodesProxyV2 = uwsServeConfigs[udsPath]?.servedBy !== 'uws';
+				return writeUdsMetadata(yamlPath, port, server, undefined, decodesProxyV2, undefined, decodesProxyV2);
+			};
 			publishUdsMetadata(udsPath, options.SNICallback.ready, server, writeMetadata);
 
 			// Optional cleartext HTTP/2 mirror (spike: HARPER_H2C_UDS=1). A separate socket

@@ -100,6 +100,14 @@ describe('UDS mirror (writeUdsMetadata, cleanup helpers)', () => {
 			assert.match(content, /^port: 9926$/m);
 		});
 
+		it('declares proxyProtocolV2 only when its caller decodes PROXY v2: never with the defaults, which the Bun mirror uses', () => {
+			const yamlPath = path.join(TEST_SOCKETS_DIR, '0-9926.yaml');
+			writeUdsMetadata(yamlPath, 9926, makeSecureServer());
+			assert.doesNotMatch(fs.readFileSync(yamlPath, 'utf8'), /proxyProtocolV2/);
+			writeUdsMetadata(yamlPath, 9926, makeSecureServer(), undefined, true, undefined, true);
+			assert.match(fs.readFileSync(yamlPath, 'utf8'), /^proxyProtocolV2: true$/m);
+		});
+
 		it('writes certificate name and hostnames', () => {
 			const yamlPath = path.join(TEST_SOCKETS_DIR, '0-9926.yaml');
 			const server = makeSecureServer([
