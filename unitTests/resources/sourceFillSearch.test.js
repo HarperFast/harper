@@ -506,6 +506,52 @@ describe('Source fills from search', function () {
 		}
 	});
 
+	it('a source answer that has already expired is served once, in the order it was sorted', async () => {
+		const Expiring = table({
+			database: 'test',
+			table: 'SourceFillSearchExpiring',
+			attributes: [
+				{ name: 'id', type: 'ID', isPrimaryKey: true },
+				{ name: 'rank', type: 'Int' },
+			],
+		});
+		const expiringCalls = [];
+		let answers = 0;
+		Expiring.sourcedFrom({
+			get(id, context) {
+				expiringCalls.push(id);
+				context.expiresAt = Date.now() - 1000;
+				// every answer ranks differently, so a second fetch would show in the result
+				return { id, rank: 100 - ++answers };
+			},
+		});
+		const results = async (query) => {
+			const rows = [];
+			for await (const row of Expiring.search(query)) rows.push(row);
+			return rows;
+		};
+		const single = await results({ conditions: [{ attribute: 'id', value: 'x1' }] });
+		assert.deepEqual(single, [{ id: 'x1', rank: 99 }]);
+		assert.deepEqual(expiringCalls, ['x1']);
+		expiringCalls.length = 0;
+		const sorted = await results({
+			operator: 'or',
+			conditions: [
+				{ attribute: 'id', value: 'x2' },
+				{ attribute: 'id', value: 'x3' },
+				{ attribute: 'id', value: 'x4' },
+			],
+			sort: { attribute: 'rank' },
+		});
+		assert.deepEqual(expiringCalls.sort(), ['x2', 'x3', 'x4']);
+		const ranks = sorted.map((row) => row.rank);
+		assert.equal(ranks.length, 3);
+		assert.deepEqual(
+			ranks,
+			[...ranks].sort((a, b) => a - b)
+		);
+	});
+
 	it('a forward relationship to a key the source lacks is empty', async () => {
 		await Node.put('c2', { id: 'c2', name: 'orphan', parentId: 'nowhere' });
 		const query = {
