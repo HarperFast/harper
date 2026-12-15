@@ -3,6 +3,7 @@ import {
 	ORIGIN_CURSOR_OVERLAP_MS,
 	PendingOriginFloors,
 	PendingRouteState,
+	advertisedCopyFence,
 	buildOriginCursorVector,
 	checkpointGradeRow,
 	collectRelayableCertificates,
@@ -52,6 +53,14 @@ describe('copyFenceFor', () => {
 		assert.strictEqual(copyFenceFor(T, new Map([['relayed', T + 50]]), T + 80), T + 80);
 		assert.strictEqual(copyFenceFor(T, undefined, T - 80), T);
 		for (const invalid of [Infinity, NaN, '9', undefined]) assert.strictEqual(copyFenceFor(T, undefined, invalid), T);
+	});
+});
+
+describe('advertisedCopyFence', () => {
+	it("raises the sender's fence to what its log prunes removed, and to now when that is unknown", () => {
+		assert.strictEqual(advertisedCopyFence(T, T - 50, T + 100), T);
+		assert.strictEqual(advertisedCopyFence(T, T + 50, T + 100), T + 50);
+		assert.strictEqual(advertisedCopyFence(0, undefined, T + 100), T + 100);
 	});
 });
 

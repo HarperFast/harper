@@ -100,6 +100,7 @@ import {
 	readOriginClosedFloor,
 	getDatabaseGeneration,
 	getAuditFloor,
+	getLogPurgeBound,
 	getLogPurgeBounds,
 	getLogPurgeTrackedFrom,
 } from '../../resources/auditStore.ts';
@@ -4386,6 +4387,14 @@ export function copyFenceFor(
 	for (const anchor of originAnchors?.values() ?? []) if (anchor > fence) fence = anchor;
 	if (isValidFrameTxnLogKey(leaderFence) && (leaderFence as number) > fence) fence = leaderFence as number;
 	return fence;
+}
+
+/**
+ * The fence a copy from this node advertises: its own copy fence, raised to what its log prunes removed, since the
+ * receiver cannot serve history this node no longer holds. A bound it cannot read is taken as `now`.
+ */
+export function advertisedCopyFence(ownFence: number, purgeBound: number | undefined, now: number): number {
+	return Math.max(ownFence, purgeBound ?? now);
 }
 
 /**
@@ -11396,9 +11405,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													anchoredInLogOrder && boundaryLogName === logName && anchorKey !== 0
 														? new Map([...(relayedAnchors ?? []), [getThisNodeName(), copyStartTime]])
 														: relayedAnchors;
-												const copyFence = await leaderCopyFence(
-													getDatabaseStores().dbisDB,
-													(auditStore ?? getDatabaseStores().auditStore)?.rootStore
+												const copyAuditStore = auditStore ?? getDatabaseStores().auditStore;
+												const copyFence = advertisedCopyFence(
+													await leaderCopyFence(getDatabaseStores().dbisDB, copyAuditStore?.rootStore),
+													getLogPurgeBound(copyAuditStore),
+													Date.now()
 												);
 												if (closed || wsClosed) return;
 												const copyStartOptions = {
