@@ -102,10 +102,13 @@ describe('MQTT 5 event type on deliveries', function () {
 	});
 
 	async function connect({ protocolVersion = 5, accept, properties } = {}) {
-		const socket = { sends: [], handlers: {}, closes: [], _socket: { remoteAddress: '127.0.0.1' } };
+		const socket = { sent: [], sends: [], handlers: {}, closes: [], _socket: { remoteAddress: '127.0.0.1' } };
 		socket.close = () => socket.closes.push(true);
 		socket.terminate = () => (socket.terminated = true);
-		socket.send = (data) => socket.sends.push(Buffer.from(data));
+		socket.send = (data) => {
+			socket.sent.push(data);
+			socket.sends.push(Buffer.from(data));
+		};
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
 		socket.removeListener = (event, handler) => {
 			if (socket.handlers[event] === handler) delete socket.handlers[event];
@@ -407,15 +410,31 @@ describe('MQTT 5 event type on deliveries', function () {
 			{ cmd: 'publish', topic, payload: JSON.stringify(large), qos: 0, dup: false, retain: false },
 			{ protocolVersion: 5 }
 		).length;
-		const v5 = await connect({ properties: { maximumPacketSize: untypedLength } });
-		await v5.subscribe(topic);
+		const limited = [];
+		for (let i = 0; i < 3; i++) {
+			const client = await connect({ properties: { maximumPacketSize: untypedLength } });
+			await client.subscribe(topic);
+			limited.push(client);
+		}
+		const unlimited = await connect();
+		await unlimited.subscribe(topic);
 		send({ type: 'put', id: 'r', value: large, version: 1 });
 		send({ type: 'put', id: 'r', value: { s: 'x' }, version: 2 });
-		await waitFor(() => v5.publishes().length === 2);
-		const [withoutRoom, withRoom] = v5.publishes();
-		assert.strictEqual(withoutRoom.raw.length, untypedLength);
-		assert.strictEqual(withoutRoom.packet.properties, undefined);
-		assert.strictEqual(typeOf(withRoom.packet), 'put');
-		assertCanonical(v5);
+		const all = [...limited, unlimited];
+		await waitFor(() => all.every((client) => client.publishes().length === 2));
+		for (const client of limited) {
+			const [withoutRoom, withRoom] = client.publishes();
+			assert.strictEqual(withoutRoom.raw.length, untypedLength);
+			assert.strictEqual(withoutRoom.packet.properties, undefined);
+			assert.strictEqual(typeOf(withRoom.packet), 'put');
+			assertCanonical(client);
+		}
+		assert.deepStrictEqual(
+			unlimited.publishes().map(({ packet }) => typeOf(packet)),
+			['put', 'put']
+		);
+		// the untyped frame is shared like any other: the third subscriber is sent the frame the second cached
+		const [, second, third] = limited.map((client) => client.socket.sent.find((data) => data.length === untypedLength));
+		assert.ok(second !== undefined && second === third);
 	});
 });

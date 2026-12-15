@@ -26,6 +26,8 @@ export interface SharedMessageEncoding {
 	bytes: number;
 	epoch: number;
 	frames: Map<number, Map<string, Buffer>> | undefined;
+	/** The payload's encoded byte length, once a consumer has measured it. */
+	payloadBytes: number | undefined;
 	next: SharedMessageEncoding | undefined;
 }
 
@@ -154,6 +156,7 @@ function fill(encoding: SharedMessageEncoding, message: any, request: any) {
 	if (encoding.epoch === currentEpoch) currentBytes -= encoding.bytes;
 	encoding.bytes = 0;
 	encoding.frames = undefined;
+	encoding.payloadBytes = undefined;
 	// Pessimistic: an entry is only valid once a payload is actually in hand. Set optimistically,
 	// a synchronous throw here would leave an already-retained entry claiming success with no
 	// payload, and every later subscriber would send an empty PUBLISH instead of erroring.
@@ -195,6 +198,7 @@ function encode(message: any, request: any, serializer: Function, version?: numb
 		bytes: 0,
 		epoch: UNRETAINED,
 		frames: undefined,
+		payloadBytes: undefined,
 		next: undefined,
 	};
 	fill(encoding, message, request);

@@ -139,7 +139,7 @@ client.on('message', (topic, payload, packet) => {
 });
 ```
 
-Harper sets `type` itself and does not forward user properties a publisher sends. A message carries no `type` when a custom resource yields an event without one, when the property would take the message over the Maximum Packet Size the client declared in its `CONNECT`, or when the node the client is connected to runs a version before v5.5.0. MQTT v3.1.1 has no user properties, so v3.1.1 subscribers receive the same bytes as before.
+Harper sets `type` itself and does not forward user properties a publisher sends. A message carries no `type` when a custom resource yields an event without one, when the property would take the message over the Maximum Packet Size the client declared in its `CONNECT` or over MQTT's 256 MiB packet limit, or when the node the client is connected to runs a version before v5.5.0. MQTT v3.1.1 has no user properties, so v3.1.1 subscribers receive the same bytes as before.
 
 ## Ordering and Distributed Delivery
 
