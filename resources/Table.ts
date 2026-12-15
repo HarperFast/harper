@@ -2396,6 +2396,10 @@ type SubscriberState = {
 	/** How far live events held during the replay have outrun what the consumer took, as of `pendingTaken`. */
 	pendingLag: number;
 	pendingTaken: number;
+	/** The write a single-record subscriber was started from, for startingWriteListener. */
+	startKey: number;
+	startVersion: number;
+	startNodeId: number;
 };
 
 type ProgressState = {
@@ -11190,6 +11194,9 @@ export function makeTable(options): TableResourceClass {
 				replaySent: 0,
 				pendingLag: 0,
 				pendingTaken: 0,
+				startKey: 0,
+				startVersion: 0,
+				startNodeId: 0,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -11707,6 +11714,19 @@ export function makeTable(options): TableResourceClass {
 						localTime = head.txnLogKey;
 						nodeId = head.nodeId;
 					}
+					// The log key of the write the entry came from, where no further read is needed for it: an unresolved
+					// RocksDB head is its version unless the row carries refs. Left unset where the live entry says more
+					// than the start did: every version (an MQTT session acknowledges each), a transaction's begin, or
+					// that the row is only a stub.
+					const headKey =
+						!entry || includeSuperseded || request.supportsTransactions || entry.metadataFlags & INVALIDATED
+							? undefined
+							: !isRocksDB || startTime !== undefined
+								? localTime
+								: entry.additionalAuditRefs?.length
+									? undefined
+									: entry.version;
+					const headNodeId = nodeId;
 					logger.trace?.('Subscription from', startTime, 'from', thisId, localTime);
 					let newestRefKey = 0;
 					if (isRocksDB)
@@ -11921,11 +11941,22 @@ export function makeTable(options): TableResourceClass {
 						for (let i = history.length; i > 0;) {
 							if (!send(history[--i], true)) return;
 						}
+						if (
+							headKey !== undefined &&
+							history.some(
+								(event) => event.localTime === headKey && event.version === entry.version && event.type !== 'message'
+							)
+						)
+							startedFrom(state, headKey, entry.version, headNodeId);
 						// with no entry, a pruned tombstone may have taken the history with it
 					} else if (checkResume && !entry && !checkResume()) return;
 					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry?.expiresAt)) {
 						// if retain and it exists, send the current value first
-						if (!send(currentRecordEvent(thisId, entry))) return;
+						const current = currentRecordEvent(thisId, entry);
+						if (!allowsEvent || allowsEvent(current)) {
+							if (!send(current, true)) return;
+							if (headKey !== undefined) startedFrom(state, headKey, entry.version, headNodeId);
+						} else if (!isActive()) return;
 					}
 				}
 				// a record's walk reads no copy bound, and a copy can land after a collection's last check
@@ -14019,6 +14050,34 @@ export function makeTable(options): TableResourceClass {
 		let floor = Infinity;
 		for (const { boundary } of boundaries.values()) if (boundary < floor) floor = boundary;
 		return floor;
+	}
+	function startedFrom(state: SubscriberState, key: number, version: number, nodeId: number | undefined) {
+		if (!isSubscriptionActive(state.subscription)) return;
+		state.startKey = key;
+		state.startVersion = version;
+		state.startNodeId = nodeId ?? 0;
+		state.subscription.listener = startingWriteListener;
+	}
+	/**
+	 * A commit on another thread is readable before this thread's broadcast reaches it, so the write a subscriber
+	 * was started from can be dispatched after its result was sent. This drops that one entry, and hands back
+	 * once the broadcast is past it.
+	 */
+	function startingWriteListener(this: any, id: Id, auditRecord: any, txnLogKey?: any, beginTxn?: any) {
+		const state: SubscriberState = this.state;
+		if (txnLogKey > state.startKey) this.listener = subscriptionListener;
+		else if (
+			txnLogKey === state.startKey &&
+			auditRecord.version === state.startVersion &&
+			(auditRecord.nodeId ?? 0) === state.startNodeId
+		) {
+			const type = auditRecord.type;
+			if (type === 'put' || type === 'patch' || type === 'delete' || type === 'invalidate' || type === 'relocate') {
+				this.listener = subscriptionListener;
+				return;
+			}
+		}
+		return subscriptionListener.call(this, id, auditRecord, txnLogKey, beginTxn);
 	}
 	/** The event a buffered live event is kept as once the record has moved on: undefined drops it. */
 	function keepCurrentRecordEvent(event: any, getFullRecord: boolean) {

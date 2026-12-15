@@ -198,6 +198,118 @@ describe('Single-record subscription entry read', () => {
 		}
 	});
 
+	// A subscription registered from inside a listener joins the pass being dispatched, so a write later in that
+	// pass is both in the entry the subscriber starts from and dispatched to it: the same overlap a commit on
+	// another thread produces when it lands as the subscriber registers.
+	async function subscribeInsidePass(prefix, request) {
+		const trigger = `${prefix}-trigger`;
+		const id = `${prefix}-record`;
+		await broadcast(trigger, 'put', (context) => StaleTable.put(trigger, { name: 'v1' }, context));
+		await broadcast(id, 'put', (context) => StaleTable.put(id, { name: 'v1' }, context));
+		const startTime = request.startTime ? await lastEventTime(id) : undefined;
+		const resource = await StaleTable.getResource(id, {}, {});
+		const events = [];
+		let subscribing;
+		let joinedThePass;
+		const subscriptions = [
+			await StaleTable.subscribe({
+				id: trigger,
+				omitCurrent: true,
+				listener: () =>
+					(subscribing ??= resource.subscribe({
+						...request,
+						id,
+						startTime,
+						listener: (event) => events.push(event),
+					})),
+			}),
+			await StaleTable.subscribe({
+				id,
+				omitCurrent: true,
+				listener: () => (joinedThePass ??= subscribing !== undefined),
+			}),
+		];
+		try {
+			const context = {};
+			await transaction(context, async () => {
+				await StaleTable.put(trigger, { name: 'v2' }, context);
+				await StaleTable.put(id, { name: 'v2' }, context);
+			});
+			await waitFor(() => subscribing !== undefined);
+			subscriptions.push(await subscribing);
+			await broadcast(id, 'put', (other) => StaleTable.put(id, { name: 'v3' }, other));
+			await waitFor(() => events.some((event) => event.value?.name === 'v3'));
+			assert.strictEqual(joinedThePass, true, 'the subscriber must register before the write is dispatched');
+			return summary(events);
+		} finally {
+			for (const subscription of subscriptions) subscription.end();
+		}
+	}
+
+	it('sends a fresh subscriber the write it started from once', async () => {
+		assert.deepEqual(await subscribeInsidePass('once-fresh', {}), [
+			['put', 'v2'],
+			['put', 'v3'],
+		]);
+	});
+
+	it('still sends a subscriber of every version the live write after its starting value', async () => {
+		assert.deepEqual(await subscribeInsidePass('twice-superseded', { includeSuperseded: true }), [
+			['put', 'v2'],
+			['put', 'v2'],
+			['put', 'v3'],
+		]);
+	});
+
+	it('sends a resuming subscriber the write it replayed once, after it goes live', async () => {
+		const request = { startTime: true, omitCurrent: true, reportProgress: true };
+		assert.deepEqual(await subscribeInsidePass('once-resume', request), [
+			['put', 'v2'],
+			['put', 'v3'],
+		]);
+	});
+
+	it('sends the live write when a filter rejected the starting value', async () => {
+		const request = { eventFilter: (event) => !event.fromScan };
+		assert.deepEqual(await subscribeInsidePass('once-filtered', request), [
+			['put', 'v2'],
+			['put', 'v3'],
+		]);
+	});
+
+	async function dispatchWritesAheadOfBroadcast(id, request) {
+		const before = Date.now() - 1;
+		await broadcast(id, 'put', (context) => StaleTable.put(id, { name: 'v1' }, context));
+		await broadcast(id, 'put', (context) => StaleTable.put(id, { name: 'v2' }, context));
+		const events = [];
+		const subscription = await StaleTable.subscribe({
+			...request,
+			id,
+			listener: (event) => events.push(event),
+		});
+		try {
+			await waitFor(() => events.some((event) => event.value?.name === 'v2'));
+			const writes = [];
+			for (const auditRecord of StaleTable.auditStore.getRange({ start: before, exclusiveStart: true })) {
+				if (auditRecord.tableId === StaleTable.tableId && auditRecord.recordId === id) writes.push(auditRecord);
+			}
+			assert.strictEqual(writes.length, 2);
+			for (const auditRecord of writes) subscription.listener(id, auditRecord, auditRecord.txnLogKey, false);
+			await broadcast(id, 'put', (context) => StaleTable.put(id, { name: 'v3' }, context));
+			await waitFor(() => events.some((event) => event.value?.name === 'v3'));
+			return summary(events);
+		} finally {
+			subscription.end();
+		}
+	}
+
+	it('sends nothing for the writes a subscriber of the current value started past', async () => {
+		assert.deepEqual(await dispatchWritesAheadOfBroadcast('once-older', {}), [
+			['put', 'v2'],
+			['put', 'v3'],
+		]);
+	});
+
 	it('reads no entry for a live-only subscription', async () => {
 		// broadcast first, so no live delivery of this write reads the entry while reads are counted
 		await broadcast('live-only', 'put', (context) => StaleTable.put('live-only', { name: 'v1' }, context));
