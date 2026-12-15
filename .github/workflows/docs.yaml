@@ -51,3 +51,10 @@ jobs:
           name: docs-site
           path: site/build
           retention-days: 14
+      # After the upload, so a failing check still leaves the built site to inspect.
+      # main only: the live site serves the latest release, so a PR into an older release branch
+      # would fail on pages added since. The documentation deploy checks what it publishes.
+      - name: Check for removed pages
+        if: github.base_ref == 'main'
+        working-directory: site
+        run: npm run check:removed-pages

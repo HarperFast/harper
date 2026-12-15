@@ -351,6 +351,10 @@ storage:
 - `path` — Database files directory; _Default_: `<rootPath>/database`
 - `backupPath` — Directory for managed database backups (created by [`create_backup`](../backups/operations.md#create_backup)), one subdirectory per database; _Default_: `<rootPath>/backup` (Added in: v5.2.0)
 - `blobPaths` — Blob storage directory or directories; _Default_: `<rootPath>/blobs` (Added in: v4.5.0)
+- `restorePull` <VersionBadge version="v5.5.0" /> — How a [restore pulls an archive from a source](../backups/operations.md#from-a-url-s3-or-azure). Sub-options:
+  - `allowPrivateNetworks` — Fetch from private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`); loopback, link-local and metadata addresses stay refused; _Default_: `false`
+  - `timeout` — The whole fetch, from `1s` to `7d`; _Default_: `6h`
+  - `idleTimeout` — How long a fetch may go with no bytes arriving while the restore is reading, from `1s` to `1h`; _Default_: `60s`
 - `pageSize` — Database page size (bytes); _Default_: OS default
 - `reclamation.threshold` — Free-space ratio below which reclamation begins evicting from caching tables and [demoting local replicas](../database/storage-tuning.md#local-replicas-under-storage-pressure); _Default_: `0.4` (Added in: v4.5.0)
 - `reclamation.interval` — Free-space check interval; _Default_: `1h`
@@ -466,6 +470,25 @@ Each check measures against the limit described below, and its `warning` or `err
 | `cpu`    | In a cgroup v2 with a CPU quota or a CPU set smaller than the host, use against the smaller of the two, taking the highest across nested cgroups that have such a limit, each against its own; labelled `CPU (cgroup quota)` when any quota is set and `CPU (cgroup affinity)` otherwise. With neither, or under cgroup v1, host CPU use (`CPU (host)`) |
 
 A status returns to `healthy` at the next check below the warning threshold. A check that cannot read its value, or does not finish within the interval (at most 30 seconds), sets its status to `warning` with the message `Health check unavailable` or `Health check timed out`.
+
+### `status.drainOnLoadFailure`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `boolean`
+
+Default: `false`
+
+```yaml
+status:
+  drainOnLoadFailure: true
+```
+
+When `true`, `get_status` reports the `availability` status as `Unavailable` while a thread that serves requests (an HTTP worker thread, or the main thread with `threads.count: 0`) has a component that failed to load, so a load balancer that routes on `availability` stops sending traffic to a node whose application is answering with its load error. Only failures the component loader records count: a component that throws or times out while loading. Problems reported through `logger.status()`, the disk, memory and CPU health checks, and errors a component reports about itself do not.
+
+An operator's `Unavailable` (`set_status`) always wins. Nothing is written to `hdb_status`: once the component loads successfully the node reads its stored `availability` again. A failure lasts as long as the thread that recorded it, because a thread does not load a component again: it clears once that thread is replaced (for example by `restart_service http_workers`) and the replacement loads the component. A healthy status the component reports in the meantime does not clear it, and a replacement thread that is still loading does not drain the node. An isolated application whose dedicated worker does not start, or that is refused one, counts too. With worker threads, the main thread's own failures do not count, including a failing `startOnMainThread` hook: main runs the same `env:` checks and application loads as the workers but does not serve requests, and it does not reload when the workers restart. With `threads.count: 0` main's failures count, and since Harper does not load a failed application again on such a node, one holds until Harper restarts. An application removed from the components directory stops counting once a deploy or restart reloads components, which retires its status. Each read returns the last result collected from the threads and starts a new collection when that result is more than two seconds old, so a change can take one more read to show. Until the first collection after Harper starts completes, reads of `availability` wait for it, up to five seconds when a thread is slow to answer; `get_status` without an `id` always waits for a collection. A collection that some thread does not answer in time can add failures but clears none, so a thread that is slow to answer does not put the node back into rotation; its failures clear on the next collection every thread answers.
+
+Leave it off, or turn it off, when a fault that fails every node at once (such as a bad deploy) should not take the whole cluster out of rotation.
 
 ---
 

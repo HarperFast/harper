@@ -145,17 +145,26 @@ const REJECTED_IN_PLACE = Symbol('harper.authenticationRejectedInPlace');
  * resolved value, so a returned 401 is invisible to it; without this record such an upgrade would
  * continue with no principal on a fault that failed the equivalent HTTP request closed.
  */
-export function markAuthenticationRejectedInPlace(request: any, status: number, message: string): void {
+export type InPlaceRejectionCause = 'credentials' | 'certificate' | 'internal';
+
+export function markAuthenticationRejectedInPlace(
+	request: any,
+	status: number,
+	message: string,
+	cause: InPlaceRejectionCause = 'credentials'
+): void {
 	if (request?.[REJECTED_IN_PLACE]) return;
 	Object.defineProperty(request, REJECTED_IN_PLACE, {
-		value: Object.freeze({ status, message }),
+		value: Object.freeze({ status, message, cause }),
 		enumerable: false,
 		configurable: false,
 		writable: false,
 	});
 }
 
-export function getAuthenticationRejectedInPlace(request: any): { status: number; message: string } | undefined {
+export function getAuthenticationRejectedInPlace(
+	request: any
+): { status: number; message: string; cause: InPlaceRejectionCause } | undefined {
 	return request?.[REJECTED_IN_PLACE];
 }
 

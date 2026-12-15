@@ -245,7 +245,7 @@ Detailed documentation: [REST Querying Reference](../rest/querying.md)
 
 ### `insert`
 
-Inserts one or more records. If a primary key is not provided, a GUID or auto-increment value is generated.
+Inserts one or more records. If a primary key is not provided, a GUID or auto-increment value is generated. <VersionBadge type="changed" version="v5.5.0" /> The response lists the key of each inserted record in `inserted_hashes`, generated keys included, and the key of each record skipped because it already exists in `skipped_hashes`.
 
 ```json
 {
@@ -271,7 +271,7 @@ Updates one or more records. Primary key must be supplied for each record.
 
 ### `upsert`
 
-Updates existing records and inserts new ones. Matches on primary key if provided.
+Updates existing records and inserts new ones. Matches on primary key if provided. <VersionBadge type="changed" version="v5.5.0" /> The response lists the key of each record written in `upserted_hashes`, including any key generated for a record sent without one.
 
 ```json
 {
@@ -2230,7 +2230,9 @@ Values are **persisted**, stored in the `hdb_status` table in the `system` datab
 
 These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes).
 
-On Harper Fabric, the `status-check` component answers the load balancer from the `availability` record, so that record decides whether a node receives traffic. See [Load Balancing and Node Availability](/fabric/load-balancing).
+On Harper Fabric, the `status-check` component answers the load balancer from `get_status {id: 'availability'}`, so that value decides whether a node receives traffic; a component that reads the `hdb_status` record directly does not see a drain from `status.drainOnLoadFailure`. See [Load Balancing and Node Availability](/fabric/load-balancing).
+
+With [`status.drainOnLoadFailure`](../configuration/options.md#statusdrainonloadfailure) <VersionBadge version="v5.5.0" /> on, `get_status` reports `availability` as `Unavailable`, with a `message` naming the failed components, while a component has failed to load on a thread that serves requests, in both the `id` form and the `systemStatus` of the summary. An operator's `Unavailable` always wins, and the stored record is served again once the component loads.
 
 ```json
 { "operation": "set_status", "id": "primary", "status": "active" }
@@ -2795,7 +2797,7 @@ Detailed documentation: [Analytics Operations](../analytics/operations.md)
 
 ### `get_analytics`
 
-Retrieves analytics data. Supports `start_time`/`end_time` (Unix ms), `get_attributes`, and `conditions` (same format as `search_by_conditions`, including its [null and omitted value rules](../rest/querying.md#null-and-omitted-values)).
+Retrieves analytics data. Supports `start_time`/`end_time` (Unix ms), `get_attributes`, `bucket_ms` (one row per bucket for each node and series; see [Bucketing](../analytics/operations.md#bucketing)), and `conditions` (same format as `search_by_conditions`, including its [null and omitted value rules](../rest/querying.md#null-and-omitted-values)).
 
 ```json
 {

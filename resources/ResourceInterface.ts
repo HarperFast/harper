@@ -320,9 +320,22 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * record only when its history walk finds one of its versions missing. Exposes `resumeVerified`. The retention
 	 * half of `databaseGeneration`, for LMDB, which has no generation: a restored or replaced database is not
 	 * detected. Requires a finite `startTime` and no `previousCount`; refused with a 400 on RocksDB without
-	 * `databaseGeneration`.
+	 * `databaseGeneration`, unless with `portablePositions`.
 	 */
 	checkRetention?: boolean;
+	/**
+	 * The consumer resumes from the log position of the last event it received without `reportProgress` (on RocksDB,
+	 * on this or another node): a reload marker or a failure to build a live event ends the subscription, and no
+	 * position is issued at or below where this node's history began when it opened (`unresumableThrough`; a copy
+	 * bound raised while it is open is not re-read, so a resume from a later id can be refused). On RocksDB,
+	 * `checkRetention` without `databaseGeneration` then checks the position against this node's own history of the
+	 * table rather than a generation, and refuses it with a 410 when it is below the start of this database
+	 * generation, the table's creation here, or a copy bound (rows a copy wrote with no history), or, for a collection,
+	 * below the resume floor. A write that committed or arrived with a key below the position is not replayed. Refused
+	 * with a 400 together with `reportProgress`, `resume`, `databaseGeneration` or `rawEvents`, and on an application
+	 * branch or a table not replicated whole to every node.
+	 */
+	portablePositions?: boolean;
 	/**
 	 * Certify delivery progress (RocksDB): the subscription carries `progress()` and `sentCount`, a reload
 	 * marker or a failure to build a live event ends it, and its snapshot keeps every event buffered during the scan.

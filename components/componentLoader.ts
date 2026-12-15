@@ -138,21 +138,36 @@ function recordLoaderReport(application: string | undefined, componentStatusName
 	reports.set(componentStatusName, statusForComponent(componentStatusName).get()!.lastChecked);
 }
 
-// Not over what a component reported itself, nor over another application's report under a key both can name
-// (`shop.eu` is also `shop`'s nested package `eu`).
-function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
+// A dedicated worker's report belongs to its application: only that application's own load, once it is no longer
+// isolated, may replace it. The failure flag outlives the claim, through main's own later writes on the key.
+function heldByDedicatedWorker(componentStatusName: string): boolean {
+	return (
+		statusForComponent(componentStatusName).get()?.loadFailedOnWorker === true ||
+		componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)
+	);
+}
+
+// Another application's report under a key both can name (`shop.eu` is also `shop`'s nested package `eu`), or a
+// dedicated worker's: this load neither replaces it nor ends its load failure.
+function reportedByAnother(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
-	if (!current) return true;
-	// A dedicated worker's report belongs to its application: only that application's own load, once it is no longer
-	// isolated, may replace it.
-	if (componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return application === componentStatusName;
-	if (application === undefined) return true;
-	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return true;
-	if (current.source !== undefined) return false;
+	if (!current) return false;
+	if (heldByDedicatedWorker(componentStatusName)) return application !== componentStatusName;
+	if (application === undefined) return false;
+	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return false;
 	for (const [owner, reports] of loaderReports) {
-		if (owner !== application && reports.get(componentStatusName) === current.lastChecked) return false;
+		if (owner !== application && reports.get(componentStatusName) === current.lastChecked) return true;
 	}
-	return true;
+	return false;
+}
+
+// Nor over what a component reported itself.
+function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
+	if (reportedByAnother(application, componentStatusName)) return false;
+	const current = statusForComponent(componentStatusName).get();
+	if (!current || application === undefined || current.source === undefined) return true;
+	if (heldByDedicatedWorker(componentStatusName)) return true;
+	return loaderReports.get(application)?.get(componentStatusName) === current.lastChecked;
 }
 
 function loaderLoading(application: string | undefined, componentStatusName: string, message?: string): void {
@@ -174,6 +189,17 @@ function markLoadedUnlessReported(application: string | undefined, componentStat
 	if (current === undefined || current === STATUS.LOADING) loaderLoaded(application, componentStatusName, message);
 }
 
+// A plugin's own load succeeding ends a load failure on its key even where the plugin reported its own status.
+function markPluginLoaded(application: string | undefined, componentStatusName: string, message: string): void {
+	if (reportedByAnother(application, componentStatusName)) return;
+	markLoadedUnlessReported(application, componentStatusName, message);
+	componentLifecycle.completed(componentStatusName);
+}
+
+function markApplicationLoaded(application: string | undefined, statusName: string): void {
+	if (!reportedByAnother(application, statusName)) componentLifecycle.completed(statusName);
+}
+
 function recordLoadFailure(
 	application: string | undefined,
 	componentStatusName: string,
@@ -181,7 +207,7 @@ function recordLoadFailure(
 	message?: string
 ): void {
 	if (application !== undefined) applicationsToReload.add(application);
-	if (application !== componentStatusName && componentLifecycle.isClaimedByDedicatedWorker(componentStatusName)) return;
+	if (application !== componentStatusName && heldByDedicatedWorker(componentStatusName)) return;
 	componentLifecycle.failed(componentStatusName, error, message);
 	recordLoaderReport(application, componentStatusName);
 }
@@ -1176,7 +1202,10 @@ export async function loadComponent(
 		}
 
 		// Empty non-root configurations declare no plugins to load.
-		if (!config) return undefined;
+		if (!config) {
+			if (ownsApplicationStatus) markApplicationLoaded(loadingApplication, statusName);
+			return undefined;
+		}
 
 		// #629 (Phase 2 of #510): populate the model-backend registry from the root
 		// config's `models:` block before any user `handleApplication(scope)` runs,
@@ -1475,7 +1504,7 @@ export async function loadComponent(
 					}
 
 					// Mark component as loaded after successful handleApplication call
-					markLoadedUnlessReported(
+					markPluginLoaded(
 						entryApplication,
 						componentStatusName,
 						`Component '${componentStatusName}' loaded successfully`
@@ -1580,7 +1609,7 @@ export async function loadComponent(
 				}
 
 				// Mark component as healthy after successful loading
-				markLoadedUnlessReported(
+				markPluginLoaded(
 					entryApplication,
 					componentStatusName,
 					`Component '${componentStatusName}' loaded successfully`
@@ -1653,6 +1682,7 @@ export async function loadComponent(
 				applicationScope
 			);
 			loadedPaths.set(resolvedFolder, extensionModule);
+			if (ownsApplicationStatus) markApplicationLoaded(loadingApplication, statusName);
 			return extensionModule;
 		}
 		const componentFunctionalityValues = Object.values(componentFunctionality);
@@ -1665,6 +1695,8 @@ export async function loadComponent(
 			(getWorkerIndex() === 0 ? console : harperLogger).error(errorMessage);
 			recordLoadFailure(loadingApplication, statusName, errorMessage);
 			noteBootFailure(loadingApplication, statusName, errorMessage);
+		} else if (ownsApplicationStatus) {
+			markApplicationLoaded(loadingApplication, statusName);
 		}
 
 		for (const [componentName, functionality] of Object.entries(componentFunctionality)) {

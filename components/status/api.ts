@@ -152,6 +152,10 @@ export const lifecycle = {
 		componentStatusRegistry.markLoaded(componentName, message);
 	},
 
+	completed(componentName: string): void {
+		componentStatusRegistry.markLoadSucceeded(componentName);
+	},
+
 	/**
 	 * Mark component as failed to load
 	 */
@@ -167,9 +171,12 @@ export const lifecycle = {
 		componentStatusRegistry.retire(componentName, keepUnder);
 	},
 
-	/** Claimed: another application's load leaves this report standing */
+	/**
+	 * Mark a component failed on behalf of a dedicated worker that cannot report it, such as one that did not start.
+	 * Claimed: another application's load leaves this report standing.
+	 */
 	dedicatedWorkerFailed(componentName: string, error: Error | string, message?: string): void {
-		componentStatusRegistry.markFailed(componentName, error, message);
+		componentStatusRegistry.markFailed(componentName, error, message, true);
 		claimForDedicatedWorker(componentName);
 	},
 
