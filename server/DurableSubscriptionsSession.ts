@@ -11,6 +11,12 @@ import { RequestTarget } from '../resources/RequestTarget.ts';
 import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
+<<<<<<< HEAD
+=======
+import { routeByIdPattern } from '../resources/transactionBroadcast.ts';
+import { isTableSubscribe, storedIdForm } from '../resources/Table.ts';
+import { Resource, RESOLVED_SUBSCRIBER } from '../resources/Resource.ts';
+>>>>>>> 9d82b31a9 (fix(subscriptions): keep the MQTT delivery identity stable; document BigInt event ids)
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
 import { exportIdMapping, getNodeNameForId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
@@ -1102,7 +1108,9 @@ type DurableEntry = {
 	 */
 	foreignGeneration?: string;
 };
-function deliveryId(id: unknown) {
+export function deliveryId(id: unknown) {
+	// one identity per stored record: a session saved the id as the log decoded it before events carried a bigint
+	if (typeof id === 'bigint') return storedIdForm(id as any);
 	if (Array.isArray(id)) return keyArrayToString(id);
 	if (id instanceof Uint8Array) return Buffer.from(id).toString('base64');
 	return id ?? null;

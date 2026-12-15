@@ -5,6 +5,7 @@ const { checkpointScope } = require('#src/resources/subscriptionCheckpoint');
 const { persistOriginClosedFloor } = require('#src/resources/auditStore');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
 const { storedIdForm } = require('#src/resources/Table');
+const { deliveryId } = require('#src/server/DurableSubscriptionsSession');
 const { toBufferKey, fromBufferKey } = require('ordered-binary');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -279,7 +280,7 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 	});
 });
 
-describe('checkpointScope with bigint targets', () => {
+describe('Identities derived from a bigint id', () => {
 	const scope = (target, collection = false) => checkpointScope({ database: 'd', table: 't', target, collection });
 
 	it('keeps the scope of every other target byte-identical', () => {
@@ -312,6 +313,13 @@ describe('checkpointScope with bigint targets', () => {
 		);
 		const untouched = ['a', 1, null];
 		assert.strictEqual(storedIdForm(untouched), untouched);
+	});
+
+	it('keeps the QoS 2 delivery identity a session saved before events carried a bigint id', () => {
+		assert.strictEqual(deliveryId(100n), 100);
+		assert.strictEqual(deliveryId(2n ** 70n), deliveryId(Number(2n ** 70n)));
+		assert.strictEqual(deliveryId(2n ** 53n + 1n), 2n ** 53n + 1n);
+		assert.strictEqual(deliveryId('a'), 'a');
 	});
 
 	it('gives a bigint target a scope of its own', () => {
