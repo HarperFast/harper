@@ -164,10 +164,11 @@ describe('source transactions keyed by stream', function () {
 		assert.equal(commits, 0);
 	});
 
-	it('records no cursor and runs no onCommit for a held stream after its failure', async () => {
+	it('records no cursor and runs no onCommit for a held stream after its failure, but reports the commit', async () => {
 		const stream = {};
 		const otherStream = {};
 		let laterCommits = 0;
+		const heldSettles = [];
 		const { Table, applied } = start([
 			failingWrite('held-failed', NOW + 11.1, { beginTxn: true, txnStream: stream }),
 			{ type: 'end_txn', txnStream: stream, localTime: NOW + 11.1, remoteNodeIds: [79], onFailure: () => true },
@@ -178,6 +179,7 @@ describe('source transactions keyed by stream', function () {
 				localTime: NOW + 12.1,
 				remoteNodeIds: [79],
 				onCommit: () => laterCommits++,
+				onHeldSettle: (committed) => heldSettles.push(committed),
 			},
 			put('other-stream', NOW + 13.1, { beginTxn: true, txnStream: otherStream }),
 			// closed, so no source-apply transaction outlives this test (txn-tracking.test.js reports the first one held)
@@ -186,6 +188,7 @@ describe('source transactions keyed by stream', function () {
 		await waitFor(() => applied.length === 6);
 		await waitFor(async () => (await recordIds(Table, ['held-later', 'other-stream'])).length === 2);
 		assert.equal(laterCommits, 0);
+		assert.deepEqual(heldSettles, [true]);
 		assert.equal(Table.dbisDB.getSync([Symbol.for('seq'), 79]), undefined);
 	});
 

@@ -4122,11 +4122,15 @@ export function makeTable(options): TableResourceClass {
 									committingTxn?.resolve();
 									if (stream.held) {
 										// The source is replaying from before an earlier failure, which re-delivers this
-										// transaction too: commit it, but record nothing past the failure.
+										// transaction too: commit it, but record nothing past the failure. onCommit and
+										// onFailure are not called; onHeldSettle reports only whether the writes landed.
+										let heldCommitted = false;
 										try {
 											if (committingTxn) await committingTxn.committed;
+											heldCommitted = true;
 										} finally {
 											txnInProgress = stream.txn = undefined;
+											event.onHeldSettle?.(heldCommitted);
 										}
 										applied = true;
 										continue;

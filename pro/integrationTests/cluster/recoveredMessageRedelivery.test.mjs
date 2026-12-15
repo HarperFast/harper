@@ -11,7 +11,7 @@
  * most of them are logged twice.
  */
 import { suite, test, before, after } from 'node:test';
-import assert from 'node:assert/strict';
+import assert from 'node:assert';
 import { cp, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -166,7 +166,7 @@ suite('a message lost from its origin is applied once however many peers return 
 
 		for (let n = 0; n < LOST; n++) await postToFixture(A, 'Publish', { topic: TOPIC, n });
 		const onA = await loggedOn(A, 'local');
-		assert.equal(Object.keys(onA).length, LOST, `A logged ${JSON.stringify(onA)}`);
+		assert.strictEqual(Object.keys(onA).length, LOST, `A logged ${JSON.stringify(onA)}`);
 		const versions = Object.keys(onA)
 			.map(Number)
 			.sort((a, b) => a - b);
@@ -184,12 +184,12 @@ suite('a message lost from its origin is applied once however many peers return 
 		const pid = await readNodePid(A);
 		process.kill(pid, 'SIGKILL');
 		await waitForProcessGone(pid);
-		assert.deepEqual(
+		assert.deepStrictEqual(
 			await tableFiles(A),
 			baselineTables,
 			'no flush or compaction wrote table files after the snapshot'
 		);
-		assert.equal(await flushesStarted(A), baselineFlushes, 'no memtable flush started (and synced the logs)');
+		assert.strictEqual(await flushesStarted(A), baselineFlushes, 'no memtable flush started (and synced the logs)');
 		// peers return the messages as soon as A starts, so the loss is checked on disk
 		const logsAtKill = await fileSizes(ownLogDir(A));
 		const snapshotLogs = await fileSizes(join(snapshotDir, 'local'));
@@ -219,7 +219,7 @@ suite('a message lost from its origin is applied once however many peers return 
 				description: () => `A's own-origin recovery to finish, last ${JSON.stringify(epoch)}`,
 			}
 		);
-		assert.deepEqual(
+		assert.deepStrictEqual(
 			[...epoch.requiredPeers].sort(),
 			[B.hostname, C.hostname].sort(),
 			'both peers had to return the messages'
@@ -236,7 +236,7 @@ suite('a message lost from its origin is applied once however many peers return 
 		t.diagnostic(`A's own log: ${JSON.stringify(onA)}`);
 		for (const peer of [B, C])
 			t.diagnostic(`${peer.hostname}'s log of A: ${JSON.stringify(await loggedOn(peer, A.hostname))}`);
-		assert.deepEqual(
+		assert.deepStrictEqual(
 			lostVersions.filter((version) => onA[version] !== 1).map((version) => [version, onA[version] ?? 0]),
 			[],
 			'lost message versions A logged other than once, with the count'
