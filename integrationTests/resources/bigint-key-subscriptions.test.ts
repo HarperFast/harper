@@ -103,11 +103,13 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 							if (field === 'data' || field === 'id' || field === 'event')
 								frame[field] = line.slice(colon + 1).replace(/^ /, '');
 						}
-						frames.push(frame);
+						// a transport's keep-alive comment parses to no field
+						if (Object.keys(frame).length > 0) frames.push(frame);
 					}
 				}
 			})().catch(() => {});
-		} else failure = await Promise.race([response.text(), sleep(5_000).then(() => 'no error body within 5 s')]);
+		} else
+			failure = await Promise.race([response.text(), sleep(5_000).then(() => (close(), 'no error body within 5 s'))]);
 		const texts = () => frames.map((frame) => frame.data ?? '');
 		return { status: response.status, failure, frames, texts, close };
 	}
@@ -120,7 +122,7 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 			await until(() => carrying(stream.texts(), key, `seed${key}`), `the current record of ${key}`);
 			await put(key, `live${key}`);
 			const live = await until(
-				() => stream.frames.find((frame) => frame.data === carrying(stream.texts(), key, `live${key}`)),
+				() => stream.frames.find((frame) => frame.data && frame.data === carrying(stream.texts(), key, `live${key}`)),
 				`a live event for ${key}`
 			);
 			ok(live.id, 'a live event carries a resume id');
@@ -129,7 +131,8 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 			const resumed = await sse(`/BigKey/${key}`, live.id);
 			strictEqual(resumed.status, 200, resumed.failure);
 			const replayed = await until(
-				() => resumed.frames.find((frame) => frame.data === carrying(resumed.texts(), key, `missed${key}`)),
+				() =>
+					resumed.frames.find((frame) => frame.data && frame.data === carrying(resumed.texts(), key, `missed${key}`)),
 				`the replayed event for ${key}`
 			);
 			ok(replayed.id && !replayed.data!.includes('"fromScan"'), 'the event is replayed from the log, not a snapshot');
