@@ -1888,6 +1888,13 @@ function isEmptyLog(log: any): boolean {
 	return log.getStats().fileCount === 0;
 }
 
+/** Whether this database's log of origin `name` holds an entry, or held one since purged; an unreadable watermark counts. */
+export function logHoldsHistoryOf(auditStore: any, name: string): boolean {
+	const log = (auditStore.loadLogs?.() ?? []).find((listed: any) => listed?.name === name);
+	if (!log) return false;
+	return !isEmptyLog(log) || purgeWatermark(auditStore.rootStore, name) !== 0;
+}
+
 /**
  * Record at open, per transaction log, the file this process started writing in. Every batch in a later
  * file was written with abort markers on, so a committed reader returns it only if it committed; an

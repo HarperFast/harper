@@ -93,7 +93,8 @@ reserved (`SnapshotJoinBlocked`) also stops setup before `setNode`, so the next 
 
 The source takes a joining node's snapshot only while no base copy it receives is live, since the rows such a
 copy applies afterwards carry no log entry and would never reach the clone. Each pass holds
-`copyPassLockKey` from `COPY_START` until none of its rows can still commit, and commits its own reservation row
+`copyPassLockKey` from `COPY_START` until the pass has ended (settled, closed or retired) and core's apply loop has
+settled every frame of it (`onSettled`, called on every `end_txn` exit, a held replay included), and commits its own reservation row
 before any of its rows, so a pass the source cannot find by its row has nothing in the snapshot. `createBackupStream`
 reads the reservations on the tick that starts the snapshot: a live one refuses with 503, and the dead ones go in
 the manifest (`dead_copy_reservations`). The join keeps a listed one, which still voids certification below its
@@ -110,8 +111,9 @@ whose rows or retained history carry this node's id or an id with no name (`join
 unaudited table class revokes it (`revokeOwnLogWhole`), and a restart loses it, since an older build could have
 written in between; only a retried clone setup, which restored the database itself, records it again. Every other origin the node holds must reach the requester directly (the request's
 exclusion list) or by replay from the requester's own cursor for it, which a removed node has. The requester's own
-writes are left out only when no route row names another of its database generations (`requesterHoldsOwnWrites`):
-a requester whose database was recreated may have lost writes this node holds. That cursor counts
+writes are left out only on positive evidence (`requesterHoldsOwnWrites`): the one generation route rows name for
+it is the one it asks under, or none is named and this node holds none of its writes (no history in its log of it,
+no copy bound naming it). A requester whose database was recreated may have lost writes this node holds. That cursor counts
 only for an origin the requester says it holds whole (`originsHeldWhole`: a route certified from the origin's first
 entry, nothing copied in), since a cursor alone says nothing about rows below it; otherwise the copy runs as before.
 Only a log answer certifies a route from that first entry: the sender announces it (`LOG_ANSWER`) before replaying,

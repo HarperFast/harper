@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { RocksDatabase, Transaction as RocksTransaction } from '@harperfast/rocksdb-js';
 import { getThisNodeName } from '../server/nodeName.ts';
 import { ClientError, ResumeHistoryUnavailableError } from '../utility/errors/hdbError.ts';
-import { getAuditResumeFloor, getDatabaseGeneration } from './auditStore.ts';
+import { getAuditResumeFloor, getDatabaseGeneration, logHoldsHistoryOf } from './auditStore.ts';
 import { commitTrackedRocksTransaction } from './DatabaseTransaction.ts';
 import { RecordObject } from './RecordEncoder.ts';
 import { exportIdMapping, getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
@@ -347,9 +347,9 @@ export function originsHeldWhole(auditStore: any, dbisDb: any): Record<string, n
 }
 
 /**
- * Whether a requester asking under database `generation` still holds the writes of its own that this node holds.
- * False only on evidence that they came from another of its generations: a recorded generation that differs, or a
- * route that saw it change. The source of a snapshot join is named by the generation that wrote the log it handed over.
+ * Whether a requester asking under database `generation` still holds the writes of its own that this node holds:
+ * the one generation route rows name for it is that one, or this node holds none of its writes, by its log of it and
+ * the copy bounds. The source of a snapshot join is named by the generation that wrote the log it handed over.
  */
 export function requesterHoldsOwnWrites(
 	auditStore: any,
@@ -364,8 +364,10 @@ export function requesterHoldsOwnWrites(
 			? generationsNamed(dbisDb, mapping[name])
 			: new Set<string>();
 	if (joined?.source === name && typeof joined.sourceGeneration === 'string') named.add(joined.sourceGeneration);
-	if (named.size === 0) return true;
-	return named.size === 1 && typeof generation === 'string' && named.has(generation);
+	if (named.size > 0) return named.size === 1 && typeof generation === 'string' && named.has(generation);
+	// a row under an id with no name is refused at join, so an unmapped requester's writes are not here
+	if (!Object.hasOwn(mapping, name)) return true;
+	return !logHoldsHistoryOf(auditStore, name) && !readCopyBounds(dbisDb).has(mapping[name]);
 }
 
 /** Every generation of an origin that a route row names, the ones a route saw it leave included. */

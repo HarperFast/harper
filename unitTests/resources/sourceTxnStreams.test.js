@@ -189,6 +189,33 @@ describe('source transactions keyed by stream', function () {
 		assert.equal(Table.dbisDB.getSync([Symbol.for('seq'), 79]), undefined);
 	});
 
+	it('tells the source each end_txn is settled, committed, failed or replayed after a hold', async () => {
+		const stream = {};
+		const otherStream = {};
+		const settled = [];
+		const endTxn = (label, extra) => ({
+			type: 'end_txn',
+			txnStream: stream,
+			remoteNodeIds: [80],
+			onSettled: () => settled.push(label),
+			...extra,
+		});
+		const { Table, applied } = start([
+			put('settled-ok', NOW + 18.1, { beginTxn: true, txnStream: stream }),
+			endTxn('committed', { localTime: NOW + 18.1 }),
+			failingWrite('settled-failed', NOW + 19.1, { beginTxn: true, txnStream: stream }),
+			endTxn('failed', { localTime: NOW + 19.1, onFailure: () => true }),
+			put('settled-held', NOW + 20.1, { beginTxn: true, txnStream: stream }),
+			endTxn('held', { localTime: NOW + 20.1 }),
+			put('settled-other', NOW + 21.1, { beginTxn: true, txnStream: otherStream }),
+			{ type: 'end_txn', txnStream: otherStream },
+		]);
+		await waitFor(() => applied.length === 8);
+		await waitFor(async () => (await recordIds(Table, ['settled-held', 'settled-other'])).length === 2);
+		await waitFor(() => settled.length === 3);
+		assert.deepEqual(settled, ['committed', 'failed', 'held']);
+	});
+
 	for (const hold of [true, false]) {
 		it(`${hold ? 'does not report' : 'reports'} a failed segment to apply-failure listeners when the source ${hold ? 'holds' : 'moves past'} it`, async () => {
 			const reported = [];

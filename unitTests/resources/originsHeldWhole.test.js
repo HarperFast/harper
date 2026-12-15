@@ -50,7 +50,7 @@ describe('The origins a node holds the whole history of', function () {
 		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { whole: 1_000 });
 	});
 
-	it('holds a requester to the generation recorded for it, and to nothing when none is recorded', async () => {
+	it('holds a requester to the generation recorded for it, or with none recorded to holding none of its writes', async () => {
 		const T = table({
 			table: 'Generations',
 			database: 'origins_held_whole',
@@ -60,14 +60,24 @@ describe('The origins a node holds the whole history of', function () {
 		const dbis = T.auditStore.rootStore.dbisDb;
 		const id = getIdOfRemoteNode('routed', T.auditStore);
 		await dbis.put([SEQ, id], { seqId: 2_000, nodes: [{ id, originLogKey: 2_000, originGeneration: 'g1' }] });
-		// every known id is reserved by a copy, rows of it or not, so a copy bound is no evidence of a generation
+		// with no generation recorded, only holding none of its writes proves it lost none
 		const copiedId = getIdOfRemoteNode('copied-only', T.auditStore);
 		await dbis.put([COPY_BOUND, copiedId], { [copiedId]: 900 });
 		getIdOfRemoteNode('named-only', T.auditStore);
+		getIdOfRemoteNode('logged', T.auditStore);
+		const rootStore = T.auditStore.rootStore;
+		await rootStore.transaction(async (transaction) => {
+			rootStore.useLog('logged').addEntry(Buffer.alloc(16, 1), transaction.id);
+			rootStore.putSync('logged-entry', 1, { transaction });
+		});
+		rootStore.useLog('opened-only');
+		getIdOfRemoteNode('opened-only', T.auditStore);
 		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'routed', 'g1'), true);
 		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'routed', 'g2'), false);
 		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'routed', undefined), false);
-		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'copied-only', 'g9'), true);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'copied-only', 'g9'), false);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'logged', 'g9'), false);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'opened-only', 'g9'), true);
 		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'named-only', 'g9'), true);
 		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'unknown', 'g9'), true);
 	});

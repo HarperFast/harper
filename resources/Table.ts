@@ -4317,6 +4317,8 @@ export function makeTable(options): TableResourceClass {
 								if (!applied)
 									await notifyReplicatedApplyFailure(databaseName, failureEvent, failurePosition, error, tableName);
 							} finally {
+								// every exit tells the source the frame is done with, committed or not
+								if (event?.type === 'end_txn') event.onSettled?.();
 								while (pendingApplyFailures) {
 									const notification = pendingApplyFailures;
 									pendingApplyFailures = undefined;
@@ -18094,7 +18096,6 @@ function rejectNaN(value: number) {
 	return value;
 }
 
-/** The seq row's state for `nodeId`, added to `nodeStates` when the row has none. */
 function holdsNothingOfOrigin(nodeState: any): boolean {
 	return (
 		!nodeState ||
@@ -18109,6 +18110,7 @@ function holdsNothingOfOrigin(nodeState: any): boolean {
 	);
 }
 
+/** The seq row's state for `nodeId`, added to `nodeStates` when the row has none. */
 function nodeStateIn(nodeStates: any[], nodeId: number): any {
 	let nodeState = nodeStates.find((existingNode) => existingNode.id === nodeId);
 	if (!nodeState) nodeStates.push((nodeState = { id: nodeId }));

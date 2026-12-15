@@ -54,6 +54,7 @@ import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
 import { monitorSyncLoop } from './syncMonitor.ts';
 import {
 	CLONE_COPY_FAILURE_MESSAGE,
+	CLONE_PROOF_PENDING_ENV,
 	CLONE_SNAPSHOT_HOLD_ENV,
 	CLONE_COMPLETION_GRACE_MS,
 	CLONE_COMPLETED_AT_ENV,
@@ -318,6 +319,9 @@ export async function cloneNode(): Promise<void> {
 	// Before any worker exists: one started without it copies a database the snapshot step is still deciding on.
 	if (!usingCertAuth && !skipSnapshot && !(resumeMarker?.replicationEstablished && resumeMarker.shardAware))
 		process.env[CLONE_SNAPSHOT_HOLD_ENV] = '1';
+	// the resumed setup below proves joined databases once workers run, and a peer asking first waits for it
+	else if (resumeMarker?.replicationEstablished && resumeMarker.shardAware && !resumeMarker.setupComplete)
+		process.env[CLONE_PROOF_PENDING_ENV] = '1';
 
 	// Start Harper to prepare for clone operations
 	const { main } = await import('../../bin/run.js');
@@ -1494,7 +1498,7 @@ async function cloneSnapshots(
 				const delay = backoff.nextDelay();
 				if (delay === undefined)
 					throw new Error(
-						`Could not restore database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms: ${err}`,
+						`Could not restore database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms: ${err}. Setup resumes on the next start; set CLONE_SKIP_SNAPSHOT=true to copy every database row by row instead`,
 						{ cause: err }
 					);
 				log(

@@ -3,14 +3,7 @@ import { ok } from 'node:assert';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { killHarper, startHarper } from '@harperfast/integration-testing';
-import {
-	readLog,
-	readLogSince,
-	logMark,
-	restartNode,
-	sendOperation,
-	stopAndTeardownNodes,
-} from '../cluster/clusterShared.mjs';
+import { readLog, readLogSince, logMark, restartNode, sendOperation } from '../cluster/clusterShared.mjs';
 import {
 	ATTRIBUTES,
 	DATABASE,
@@ -26,6 +19,7 @@ import {
 	startClone,
 	startCloneContext,
 	startSeededLeader,
+	teardownStarted,
 	waitForAvailable,
 	waitForCloneMarker,
 	waitForFloorOf,
@@ -79,8 +73,7 @@ suite(
 			started.push(ctx.leader, ctx.member);
 		});
 
-		// a restarted node is a new object on its context, so a context is torn down through its latest node
-		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+		after(() => teardownStarted(started));
 
 		test('a node joining a writing cluster replays its log to every member instead of being copied from', async () => {
 			ctx.firstCtx = await whileWriting([ctx.leader, ctx.member], expected, async () => {
@@ -146,8 +139,7 @@ suite(
 			started.push(ctx.leader, ctx.member);
 		});
 
-		// a restarted node is a new object on its context, so a context is torn down through its latest node
-		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+		after(() => teardownStarted(started));
 
 		test('a joiner forced to copy after its log answer is copied from again once it is removed', async () => {
 			// stands in for a log purged below the join floor: the answer is announced, then the copy follows
@@ -208,8 +200,7 @@ suite('Clone Node - a member whose database was recreated is copied to (harper#5
 		started.push(ctx.leader, ctx.member);
 	});
 
-	// a restarted node is a new object on its context, so a context is torn down through its latest node
-	after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+	after(() => teardownStarted(started));
 
 	test('a joiner does not leave out the writes of a member that lost them', async () => {
 		await put(ctx.member, [record('member-own-1', 'member'), record('member-own-2', 'member')]);
@@ -257,8 +248,7 @@ suite(
 			started.push(ctx.leader, ctx.member);
 		});
 
-		// a restarted node is a new object on its context, so a context is torn down through its latest node
-		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+		after(() => teardownStarted(started));
 
 		async function joinAskedEarly(env) {
 			const cloneCtx = await startCloneContext(ctx, ctx.leader, {
@@ -318,8 +308,7 @@ suite(
 			started.push(ctx.leader, ctx.member);
 		});
 
-		// a restarted node is a new object on its context, so a context is torn down through its latest node
-		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+		after(() => teardownStarted(started));
 
 		// a restarted node logs to a new file where the run keeps logs, so only what it logged since is checked
 		const copyRequestTo = (peer) => `Requesting full copy of database ${DATABASE} from ws://${peer.hostname}:`;
@@ -402,7 +391,7 @@ suite(
 			await waitForLogLine(ctx.leader, `[test] delaying first base-copy commit by 90000ms for db "${DATABASE}"`);
 		});
 
-		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+		after(() => teardownStarted(started));
 
 		test('a joiner whose wait runs out stops setup without copying', async () => {
 			const cloneCtx = await startCloneContext(ctx, ctx.leader, {
@@ -469,7 +458,7 @@ suite(
 			await sleep(DELAY_MS + 5_000);
 		});
 
-		after(() => stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry)));
+		after(() => teardownStarted(started));
 
 		test('a joiner restores from the snapshot without waiting', async () => {
 			const mark = await logMark(ctx.leader);

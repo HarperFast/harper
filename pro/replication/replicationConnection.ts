@@ -295,6 +295,7 @@ import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDat
 import {
 	cloneAttemptSource,
 	cloneHoldsNewDatabases,
+	cloneMayProveJoinedDatabases,
 	liveCloneAttempt,
 	reportCloneCopyFailure as postCloneCopyFailure,
 } from '../cloneNode/cloneAttempt.ts';
@@ -914,12 +915,17 @@ interface CopyPassHold {
 
 function releaseIdleCopyPassHold(hold: CopyPassHold): void {
 	if (!hold.ended || hold.inFlight > 0 || hold.released) return;
-	hold.released = true;
 	try {
 		hold.rootStore.unlock(hold.lockKey);
+		hold.released = true;
 	} catch (error) {
-		logger.debug?.('could not release a copy pass lock', error);
+		logger.warn?.('Could not release a base copy pass lock; snapshots for joining nodes wait until it is', error);
 	}
+}
+
+function settleCopyPassFrame(hold: CopyPassHold): void {
+	hold.inFlight--;
+	releaseIdleCopyPassHold(hold);
 }
 
 /** An unreadable copy bound proves nothing whole, so the request claims no origin. */
@@ -8513,13 +8519,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// already-applied tail and we drop its entry so nothing newer is ever treated as a duplicate.
 	// Keyed by the *local* node id (matching `event.nodeId` = remoteShortIdToLocalId.get(...)).
 	const leadingDupCursorByNode: Map<number, number> = new Map();
-	let ownNodeIdStore: any;
-	let ownNodeId: number | undefined;
+	const ownNodeIds = new WeakMap<object, number>();
 	function ownNodeIdOf(store: any): number {
-		if (ownNodeIdStore !== store || ownNodeId === undefined) {
-			ownNodeIdStore = store;
-			ownNodeId = getThisNodeId(store);
-		}
+		let ownNodeId = ownNodeIds.get(store);
+		if (ownNodeId === undefined) ownNodeIds.set(store, (ownNodeId = getThisNodeId(store)));
 		return ownNodeId;
 	}
 
@@ -10890,7 +10893,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									let joined: SnapshotJoin | undefined;
 									const ownId = getThisNodeId(auditStore);
 									// a peer can ask while this process is still between the restore and its proof
-									if (cloneHoldsNewDatabases() && readSnapshotJoin(auditStore)?.node === getThisNodeName()) {
+									if (cloneMayProveJoinedDatabases() && readSnapshotJoin(auditStore)?.node === getThisNodeName()) {
 										if (!ownLogProvenWhole(auditStore.rootStore))
 											logger.debug?.(
 												connectionId,
@@ -12259,7 +12262,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Read only after proving the header is there: a body shorter than its own 8-byte header is
 			// malformed, and getFloat64 would throw a RangeError past every graceful path below.
 			const frameTxnLogKey = body.byteLength >= 8 ? decoder.getFloat64(0) : NaN;
-			ownNodeIdOf(auditStore);
+			const ownNodeId = ownNodeIdOf(auditStore);
 			if (!isValidFrameTxnLogKey(frameTxnLogKey)) {
 				// Hold rather than skip, as the missing-table-decoder path does: nothing durable or
 				// status-visible has moved yet, so closing leaves the cursor where it was and the peer
@@ -12965,9 +12968,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 					if (messageIsCopyFrame && event.table) lastCopyFrameKey = { table: event.table, id: event.id };
 					maybeFailApplyForTest(event);
-					if (!frameOpen && copyPassHold && !copyPassHold.ended) {
-						frameHold = copyPassHold;
-						frameHold.inFlight++;
+					if (!frameOpen && copyPassHold) {
+						// a row of an ended pass could commit after its lock is gone, while a snapshot lists the pass as dead
+						if (!copyPassHold.ended) {
+							frameHold = copyPassHold;
+							frameHold.inFlight++;
+						} else if (messageIsCopyFrame) return;
 					}
 					tableSubscriptionToReplicator.send(event);
 					frameOpen = true;
@@ -13022,14 +13028,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Capture the end_txn in a const so onCommit can clamp its `localTime` before the apply loop reads
 			// it: core Table.ts awaits onCommit and only THEN reads `event.localTime` to persist the resume
 			// cursor (same object — onCommit being callable proves the event isn't cloned across send()).
-			let committingHold: CopyPassHold | undefined;
-			let holdSettled = false;
-			const settleCommittingHold = () => {
-				if (holdSettled || !committingHold) return;
-				holdSettled = true;
-				committingHold.inFlight--;
-				releaseIdleCopyPassHold(committingHold);
-			};
 			const endTxnEvent: any = {
 				type: 'end_txn',
 				localTime:
@@ -13042,7 +13040,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
 					if (!afterCommit) {
-						settleCommittingHold();
 						outstandingCommits--;
 						if (commitBacklogPaused) {
 							commitBacklogPaused = false;
@@ -13052,7 +13049,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					return onFrameFailure(error, position);
 				},
 				async onCommit() {
-					settleCommittingHold();
 					// Test-only: hold this copy commit (and so the commit-backlog pause) open — see the hook.
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
@@ -13171,9 +13167,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				},
 			};
 			pendingRouteState.attachTo(endTxnEvent);
-			committingHold = frameHold;
-			frameHold = undefined;
-			if (tableSubscriptionToReplicator.send(endTxnEvent) === false) settleCommittingHold();
+			if (frameHold) {
+				const hold = frameHold;
+				endTxnEvent.onSettled = () => settleCopyPassFrame(hold);
+				frameHold = undefined;
+			}
+			if (tableSubscriptionToReplicator.send(endTxnEvent) === false) endTxnEvent.onSettled?.();
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;
@@ -13216,8 +13215,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream });
 			}
 			if (frameHold) {
-				frameHold.inFlight--;
-				releaseIdleCopyPassHold(frameHold);
+				settleCopyPassFrame(frameHold);
 				frameHold = undefined;
 			}
 			if (postSeqWriteCheckDeferred) {
@@ -13325,6 +13323,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (instanceRetired) return;
 		instanceRetired = true;
 		wsClosed = true;
+		endCopyPassHold(copyPassHold);
 		stopShardingConfigurationWatch();
 		unregisterHomesDigestAnnouncer?.();
 		if (residencySender && code === 1011 && reasonBuffer?.toString() === OWNED_SLOTS_COPY_REFUSAL) {

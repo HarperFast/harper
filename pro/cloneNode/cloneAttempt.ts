@@ -23,6 +23,14 @@ export function cloneHoldsNewDatabases(): boolean {
 	return Boolean(process.env[CLONE_SNAPSHOT_HOLD_ENV]);
 }
 
+/** Set before workers start by a resumed setup that proves its joined databases' own logs after they have. */
+export const CLONE_PROOF_PENDING_ENV = 'HARPER_CLONE_PROOF_PENDING';
+
+/** Whether clone setup in this process may still prove or revoke a joined database's own log. */
+export function cloneMayProveJoinedDatabases(): boolean {
+	return cloneHoldsNewDatabases() || Boolean(process.env[CLONE_PROOF_PENDING_ENV]);
+}
+
 type CopyFailure = { database: string; message: string };
 let copyFailureListener: ((failure: CopyFailure) => void) | undefined;
 
