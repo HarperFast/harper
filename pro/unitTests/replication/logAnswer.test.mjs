@@ -16,6 +16,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		wholeOrigins: {},
 		plainRequest: true,
 		peerRecordsPosition: true,
+		peerAppliesLogAnswer: true,
 		...overrides,
 	});
 
@@ -84,6 +85,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		],
 		['a request for more than the own log', { plainRequest: false }, /more than this node's own log/],
 		['a peer that cannot take a position', { peerRecordsPosition: false }, /cannot record a position/],
+		['a peer on a build that ignores a log answer', { peerAppliesLogAnswer: false }, /does not apply a log answer/],
 	]) {
 		it(`owes the copy to ${label}`, () => {
 			assert.match(logAnswerRefusal(answerable(overrides)), pattern);

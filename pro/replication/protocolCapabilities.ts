@@ -82,6 +82,13 @@ export const CONFIRMATION_MARKERS_CAPABILITY = 1;
  */
 export const OWN_ORIGIN_RECOVERY_CAPABILITY = 2;
 
+/**
+ * Level at which a requester that asked for a base copy applies `LOG_ANSWER` in its place, marking the route whole
+ * from the sender's first entry (harper#5119). An older receiver ignores the frame and would hold no such mark, so it
+ * is sent the copy. Advertised only by a build whose transaction logs are per origin (RocksDB).
+ */
+export const LOG_ANSWER_CAPABILITY = 1;
+
 /** Effective values for one socket: versions and levels are already `min(local, peer)`. */
 export interface ResolvedPeerCapabilities {
 	safeCopyAudit: number;
@@ -98,6 +105,7 @@ export interface ResolvedPeerCapabilities {
 	shardingRecovery: number;
 	confirmationMarkers: number;
 	ownOriginRecovery: number;
+	logAnswer: number;
 }
 
 /** Coerces, because the comparison it replaces did: see the kind table in DESIGN.md. */
@@ -153,6 +161,7 @@ export function resolvePeerCapabilities(
 		shardingRecovery: resolveLevel(bag?.shardingRecovery, SHARDING_RECOVERY_CAPABILITY, 0),
 		confirmationMarkers: resolveLevel(bag?.confirmationMarkers, CONFIRMATION_MARKERS_CAPABILITY, 0),
 		ownOriginRecovery: resolveLevel(bag?.ownOriginRecovery, OWN_ORIGIN_RECOVERY_CAPABILITY, 0),
+		logAnswer: resolveLevel(bag?.logAnswer, LOG_ANSWER_CAPABILITY, 0),
 	});
 }
 
@@ -182,6 +191,10 @@ export function peerSupportsConfirmationMarkers(resolved: ResolvedPeerCapabiliti
 
 export function peerSupportsOwnOriginRecovery(resolved: ResolvedPeerCapabilities): boolean {
 	return resolved.ownOriginRecovery >= OWN_ORIGIN_RECOVERY_CAPABILITY;
+}
+
+export function peerAppliesLogAnswer(resolved: ResolvedPeerCapabilities): boolean {
+	return resolved.logAnswer >= LOG_ANSWER_CAPABILITY;
 }
 
 /** The only reader of the `recordLocks` level: the send gate and the participant set both go through here. */
@@ -245,6 +258,7 @@ export function buildLocalCapabilities(
 		shardingRecovery: perOriginLogs ? SHARDING_RECOVERY_CAPABILITY : 0,
 		confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 		ownOriginRecovery: perOriginLogs ? OWN_ORIGIN_RECOVERY_CAPABILITY : 0,
+		logAnswer: perOriginLogs ? LOG_ANSWER_CAPABILITY : 0,
 	});
 }
 
@@ -265,7 +279,8 @@ export function samePeerCapabilities(a: ResolvedPeerCapabilities | undefined, b:
 		a.residencySlots === b.residencySlots &&
 		a.shardingRecovery === b.shardingRecovery &&
 		a.confirmationMarkers === b.confirmationMarkers &&
-		a.ownOriginRecovery === b.ownOriginRecovery
+		a.ownOriginRecovery === b.ownOriginRecovery &&
+		a.logAnswer === b.logAnswer
 	);
 }
 

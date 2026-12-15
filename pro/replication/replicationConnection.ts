@@ -211,6 +211,7 @@ import {
 	peerSupportsConfirmationMarkers,
 	peerSupportsOriginCursors,
 	peerSupportsOwnOriginRecovery,
+	peerAppliesLogAnswer,
 	peerSupportsOriginFloors,
 	peerCertifiesCheckpointFloors,
 	peerSupportsRecordLocks,
@@ -877,6 +878,7 @@ export function logAnswerRefusal(state: {
 	wholeOrigins: Readonly<Record<string, number>> | undefined;
 	plainRequest: boolean;
 	peerRecordsPosition: boolean;
+	peerAppliesLogAnswer: boolean;
 }): string | undefined {
 	if (!state.plainRequest) return "the request asks for more than this node's own log";
 	if (state.joined?.node !== state.thisNodeName || !isValidFloor(state.joined.floor))
@@ -884,6 +886,7 @@ export function logAnswerRefusal(state: {
 	if (!state.ownLogWhole) return 'its log is not proven to hold every write it made';
 	if (!state.recordsCopyBounds || state.ownRowsCopiedIn) return 'rows of its own may have arrived by copy';
 	if (!state.peerRecordsPosition) return 'the requester cannot record a position without a copy';
+	if (!state.peerAppliesLogAnswer) return 'the requester does not apply a log answer';
 	if (!state.excluded) return 'the request excludes no origin';
 	for (const name of state.heldOrigins) {
 		if (name === 'local' || name === state.thisNodeName) continue;
@@ -1298,13 +1301,19 @@ const SUBSCRIPTION_SETUP_TIMEOUT_MS = positiveMsOr(
 );
 const SEND_SUBSCRIPTION_SETUP_BUDGET_MS = SEND_SUBSCRIPTION_RESOLVE_TIMEOUT * 2 + PING_INTERVAL;
 const TEST_FORCE_ORIGIN_FLOORS_LEVEL_1 = process.env.HARPER_TEST_FORCE_ORIGIN_FLOORS_LEVEL_1 === '1';
-const getLocalCapabilities = (store?: any) =>
-	buildLocalCapabilities(
+// Test-only: the bag of a released build that certifies floors but predates `LOG_ANSWER`.
+const TEST_OMIT_LOG_ANSWER = process.env.HARPER_TEST_OMIT_LOG_ANSWER_CAPABILITY === '1';
+const getLocalCapabilities = (store?: any) => {
+	const local = buildLocalCapabilities(
 		SEND_SUBSCRIPTION_SETUP_BUDGET_MS,
 		CLUSTER_RECORD_LOCKS_ENABLED,
 		STORAGE_IS_ROCKSDB,
 		!TEST_FORCE_ORIGIN_FLOORS_LEVEL_1 && originFloorsDurable(store?.rootStore ?? RocksDatabase.prototype)
 	);
+	if (!TEST_OMIT_LOG_ANSWER) return local;
+	const { logAnswer: _omitted, ...released } = local;
+	return released;
+};
 // Shared by every socket in this worker thread, so one peer cannot emit a warn line per socket per
 // window by sending a single unrecognized frame on each. Per-socket counts stay on each connection.
 const unknownCommandWarnThrottle = createThrottleState();
@@ -10958,6 +10967,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													(subscription) => subscription === ownSubscription || subscription === ownOriginRange
 												),
 											peerRecordsPosition: certifiesCheckpointFloors(),
+											peerAppliesLogAnswer: peerCapabilitiesLearned && peerAppliesLogAnswer(peerCapabilities),
 										});
 									} catch (error) {
 										refusal = `its join record could not be read (${(error as Error).message})`;

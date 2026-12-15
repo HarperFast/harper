@@ -2,7 +2,7 @@ import { suite, test, before, after } from 'node:test';
 import { ok } from 'node:assert';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { killHarper, startHarper } from '@harperfast/integration-testing';
+import { getNextAvailableLoopbackAddress, killHarper, startHarper } from '@harperfast/integration-testing';
 import {
 	readLog,
 	readLogSince,
@@ -20,6 +20,7 @@ import {
 	cloneOptions,
 	copyReasonLine,
 	copySentLine,
+	copyStartLine,
 	nameToMembers,
 	put,
 	remove,
@@ -503,3 +504,123 @@ suite(
 		});
 	}
 );
+
+suite(
+	'Clone Node - nodes joining at the same moment replay their logs to the cluster and to each other (harper#5119)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			Object.assign(ctx, await startClusterWithMember(ctx, expected));
+			started.push(ctx.leader, ctx.member);
+		});
+
+		after(() => teardownStarted(started));
+
+		test('three nodes cloning one leader at once each restore its snapshot, and no node copies to another', async () => {
+			const members = [ctx.leader, ctx.member];
+			const hostnames = [];
+			for (let i = 0; i < 3; i++) hostnames.push(await getNextAvailableLoopbackAddress());
+			for (const hostname of hostnames) await nameToMembers(hostname, members);
+			const marks = await Promise.all(members.map((node) => logMark(node)));
+			const joiners = await whileWriting(members, expected, () =>
+				Promise.all(
+					hostnames.map(async (hostname) => {
+						const cloneCtx = { name: ctx.name, harper: { hostname } };
+						await startHarper(cloneCtx, await cloneOptions(ctx.leader, hostname));
+						started.push(cloneCtx);
+						await waitForAvailable(cloneCtx.harper);
+						return cloneCtx.harper;
+					})
+				)
+			);
+			for (const joiner of joiners) await assertRestoredFromSnapshot(joiner, ctx.leader);
+			for (const [index, joiner] of joiners.entries()) {
+				await put(joiner, [record(`from-joiner-${index}`, joiner.hostname)]);
+				await remove(joiner, [`seed-${20 + index}`]);
+				expected.delete(`seed-${20 + index}`);
+			}
+			const everyone = [...members, ...joiners];
+			await waitForSameRows(everyone, expected, 'the joiners and the members to agree');
+			for (const joiner of joiners)
+				await assertReplayedTo(
+					joiner,
+					everyone.filter((node) => node !== joiner)
+				);
+			const logs = [
+				...(await Promise.all(members.map((node, index) => readLogSince(node, marks[index])))),
+				...(await Promise.all(joiners.map((node) => readLog(node)))),
+			];
+			for (const [index, log] of logs.entries())
+				ok(
+					!log.includes(`Starting a base copy of ${DATABASE} to `),
+					`${everyone[index].hostname} began a base copy of ${DATABASE}`
+				);
+		});
+	}
+);
+
+for (const [build, env, reason, copyLine] of [
+	[
+		'a released build that certifies floors but predates log answers',
+		{ HARPER_TEST_OMIT_LOG_ANSWER_CAPABILITY: '1' },
+		'the requester does not apply a log answer',
+		copySentLine,
+	],
+	[
+		'a build that sends no capabilities',
+		{ HARPER_TEST_OMIT_REPLICATION_CAPABILITIES: '1' },
+		'the requester cannot record a position without a copy',
+		// it gets the legacy copy, which the joiner's worker restart during setup can cut short
+		copyStartLine,
+	],
+])
+	suite(`Clone Node - a member on ${build} is copied to (harper#5119)`, { timeout: 900_000 }, (ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			ctx.leader = await startSeededLeader(ctx, expected);
+			started.push(ctx.leader);
+			await sleep(FIRST_FLOOR_MS);
+			// it joined the way such a build does, by copying every row
+			ctx.older = await startClone(ctx, ctx.leader, { env: { ...env, CLONE_SKIP_SNAPSHOT: 'true' } });
+			started.push(ctx.older);
+			await waitForAvailable(ctx.older);
+		});
+
+		after(() => teardownStarted(started));
+
+		test('a node joining by snapshot copies to it, replays to the leader, and every node agrees', async () => {
+			const members = [ctx.leader, ctx.older];
+			const joinerCtx = await whileWriting(members, expected, async () => {
+				const cloneCtx = await startCloneContext(ctx, ctx.leader, { namedTo: members });
+				started.push(cloneCtx);
+				await waitForAvailable(cloneCtx.harper);
+				return cloneCtx;
+			});
+			const joiner = joinerCtx.harper;
+			await assertRestoredFromSnapshot(joiner, ctx.leader);
+			await put(joiner, [record('from-joiner', 'joiner')]);
+			await remove(joiner, ['seed-30']);
+			expected.delete('seed-30');
+			await waitForSameRows([ctx.leader, ctx.older, joiner], expected, 'the joiner and both members to agree');
+			await assertReplayedTo(joiner, [ctx.leader]);
+			await waitForLogLine(joiner, copyReasonLine(ctx.older, reason));
+			await waitForLogLine(joiner, copyLine(ctx.older));
+			ok(
+				!(await readLog(joiner)).includes(replayLine(ctx.older)),
+				`${joiner.hostname} replayed its log to ${ctx.older.hostname}`
+			);
+			await put(joiner, [record('after-copy', 'joiner')]);
+			await waitForSameRows(
+				[ctx.leader, ctx.older, joiner],
+				expected,
+				"the joiner's later write to reach both members"
+			);
+		});
+	});
