@@ -126,6 +126,9 @@ function suiteFor(name: string, env: Record<string, string>, expectUws: boolean)
 				return answered !== undefined;
 			}, 60_000);
 			strictEqual(await upgradeStatus(answered![0].socketPath, ctx), 101);
+			// what a proxy reads to send PROXY v2: only a mirror that decodes it (until uWS does, the Node one) declares it
+			const yaml = await readFile(answered![0].socketPath.replace(/\.sock$/, '.yaml'), 'utf8');
+			strictEqual(/^proxyProtocolV2: true$/m.test(yaml), !expectUws);
 		});
 	});
 }
