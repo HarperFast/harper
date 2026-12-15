@@ -1295,6 +1295,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						if (disconnected || connection.refused) return;
 						// closed while its token was verified
 						if (isProviderPrincipal(user) && (connection.closing || aborted)) return;
+						if (draining) return refuseDrainingConnect(connection, packet.protocolVersion, disconnected);
 						try {
 							// TODO: Do we want to prefix the user name to the client id (to prevent collisions when poor ids are used) or is this sufficient?
 							try {
@@ -1316,7 +1317,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							const clientId = packet.clientId;
 							let releaseClaim: (() => void) | undefined;
 							try {
-								let claimed = !draining;
+								let claimed = true;
 								if (clientId) {
 									// simultaneous CONNECTs for one client id take the session over in turn
 									const previous = connecting.get(clientId);
@@ -1395,32 +1396,31 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									if (stale) refuseWithConnack(CONNACK_REFUSALS.notAuthorized, MQTT_REASON.NOT_AUTHORIZED);
 									return;
 								}
-								admission = SESSION_READY;
-								// armed only once admitted: no DISCONNECT may precede the CONNACK [MQTT-3.2.0-1], so a token that
-								// lapses before this is refused above
-								if (isProviderPrincipal(user)) armAuthExpiry(user.authExpiresAt);
 							} finally {
 								releaseClaim?.();
 							}
 						} catch (error) {
 							return refuseConnect(error);
 						}
+						emitMqttEvent(mqttSettings, 'connected', session, socket);
+						recordActionBinary(true, 'connection', 'mqtt', 'connect');
+						generateAndSendPacket({
+							// Send a connection acknowledgment
+							cmd: 'connack',
+							sessionPresent: session.sessionWasPresent,
+							reasonCode: 0,
+							returnCode: 0, // success
+							properties: { receiveMaximum: RECEIVE_MAXIMUM },
+						});
+						session.setListener(listener);
+						admission = SESSION_READY;
+						// armed only once admitted: no DISCONNECT may precede the CONNACK [MQTT-3.2.0-1], so a token that
+						// lapses before the session is read is refused above
+						if (isProviderPrincipal(user)) armAuthExpiry(user.authExpiresAt);
 					} finally {
 						if ((session as any) === connectPending) session = undefined;
-						if (admission !== SESSION_READY) releaseConnect();
+						releaseConnect();
 					}
-					emitMqttEvent(mqttSettings, 'connected', session, socket);
-					recordActionBinary(true, 'connection', 'mqtt', 'connect');
-					generateAndSendPacket({
-						// Send a connection acknowledgment
-						cmd: 'connack',
-						sessionPresent: session.sessionWasPresent,
-						reasonCode: 0,
-						returnCode: 0, // success
-						properties: { receiveMaximum: RECEIVE_MAXIMUM },
-					});
-					session.setListener(listener);
-					releaseConnect();
 					if (session.sessionWasPresent) {
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
 						for (const messageId of session.awaitingCompletion?.keys() ?? [])
