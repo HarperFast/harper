@@ -7,7 +7,11 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
-const { establishAbortMarkedHistory, endsAfter } = require('#src/resources/auditStore');
+const {
+	establishAbortMarkedHistory,
+	endsAfter,
+	forgetAbortMarkedHistoryForTests,
+} = require('#src/resources/auditStore');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -370,6 +374,7 @@ describe('Re-delivered replicated publishes', function () {
 		const writeHead = () => Topics.auditStore.logById(peer).getStats().nextLogPosition;
 
 		it('skips a re-delivered publish whose record was evicted, by its entry written since the restart', async () => {
+			forgetAbortMarkedHistoryForTests(Topics.auditStore);
 			establishAbortMarkedHistory(Topics.auditStore);
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/1', n: 1 }]);
@@ -431,6 +436,7 @@ describe('Re-delivered replicated publishes', function () {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/3', n: 1 }]);
 			await evict('expiring/3');
+			forgetAbortMarkedHistoryForTests(Topics.auditStore);
 			establishAbortMarkedHistory(Topics.auditStore);
 			await apply(logKey, [{ id: 'expiring/3', n: 1 }]);
 			await drainExpiring();
@@ -564,6 +570,45 @@ describe('Re-delivered replicated publishes', function () {
 			await drainExpiring();
 			assert.equal(probes, 1);
 			assert.equal(deliveries.length, 20);
+		});
+
+		// eviction plus a replayed earlier put moves the record's version back below the publish
+		it('skips a re-sent publish after a replayed earlier put recreated its evicted record', async () => {
+			restartedAt(writeHead());
+			const putKey = originClock();
+			const publishKey = originClock();
+			const put = () => {
+				const context = { source: {}, sourceApply: true, timestamp: putKey };
+				return transaction(context, async () => {
+					const resource = await Expiring.getResource('expiring/9', context);
+					await resource._writeUpdate('expiring/9', { id: 'expiring/9', n: 1 }, true, {
+						isNotification: true,
+						nodeId: peer,
+						version: putKey,
+					});
+				});
+			};
+			await put();
+			await apply(publishKey, [{ id: 'expiring/9', n: 2 }]);
+			await evict('expiring/9');
+			await put();
+			assert.equal(Expiring.primaryStore.getEntry('expiring/9')?.version, putKey, 'the replayed put recreated it');
+			await apply(publishKey, [{ id: 'expiring/9', n: 2 }]);
+			await drainExpiring();
+			assert.deepEqual(deliveries, ['expiring/9:2']);
+		});
+
+		it('lets a thread that opens the log later trust what an earlier thread wrote since the restart', async () => {
+			forgetAbortMarkedHistoryForTests(Topics.auditStore);
+			establishAbortMarkedHistory(Topics.auditStore);
+			const logKey = originClock();
+			await apply(logKey, [{ id: 'expiring/10', n: 1 }]);
+			await evict('expiring/10');
+			// as another worker opening the same database after that write
+			establishAbortMarkedHistory(Topics.auditStore);
+			await apply(logKey, [{ id: 'expiring/10', n: 1 }]);
+			await drainExpiring();
+			assert.deepEqual(deliveries, ['expiring/10:1']);
 		});
 
 		it('reads no log for an evicted topic while which entries to trust is unknown', async () => {

@@ -1885,6 +1885,44 @@ function isEmptyLog(log: any): boolean {
 	return log.getStats().fileCount === 0;
 }
 
+const OPENED_AT_KEY_PREFIX = 'abortMarkedOpenedAt:';
+const UNKNOWN_OFFSET = 0xffffffffn;
+
+/**
+ * The earliest position any thread of this process opened `name` at, after folding in this thread's: every
+ * thread writes with abort markers on, so a thread that opens later must not distrust what an earlier one
+ * wrote. Kept in a buffer that lives as long as the process; a fresh process starts it over.
+ */
+function earliestOpenedAt(rootStore: any, name: string, sequence: number, offset: number) {
+	if (typeof rootStore.getUserSharedBuffer !== 'function') return { sequence, offset };
+	const word = new BigInt64Array(rootStore.getUserSharedBuffer(OPENED_AT_KEY_PREFIX + name, new ArrayBuffer(8)));
+	const mine =
+		(BigInt(sequence) << 32n) | (Number.isInteger(offset) && offset < 0xffffffff ? BigInt(offset) : UNKNOWN_OFFSET);
+	let current = Atomics.load(word, 0);
+	while (current === 0n || mine < current) {
+		const prior = Atomics.compareExchange(word, 0, current, mine);
+		if (prior === current) {
+			current = mine;
+			break;
+		}
+		current = prior;
+	}
+	const low = current & UNKNOWN_OFFSET;
+	return { sequence: Number(current >> 32n), offset: low === UNKNOWN_OFFSET ? Infinity : Number(low) };
+}
+
+/** Clears what `earliestOpenedAt` holds, so a test can model a restart inside one process. */
+export function forgetAbortMarkedHistoryForTests(auditStore: any): void {
+	const rootStore = auditStore?.rootStore;
+	if (typeof rootStore?.getUserSharedBuffer !== 'function') return;
+	for (const name of rootStore.listLogs())
+		Atomics.store(
+			new BigInt64Array(rootStore.getUserSharedBuffer(OPENED_AT_KEY_PREFIX + name, new ArrayBuffer(8))),
+			0,
+			0n
+		);
+}
+
 /**
  * Record at open, per transaction log, the file this process started writing in and where in it. Every
  * batch after that was written with abort markers on, so a committed reader returns it only if it committed;
@@ -1900,9 +1938,12 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 		const from = new Map<string, { sequence: number; offset: number }>();
 		for (const name of rootStore.listLogs()) {
 			const { fileCount, currentSequenceNumber: sequence, nextLogPosition } = rootStore.useLog(name).getStats();
+			// an empty log holds nothing an earlier process wrote: a thread opening it later trusts all of it
+			const offset = fileCount === 0 ? 0 : nextLogPosition?.sequence === sequence ? nextLogPosition.offset : Infinity;
+			const openedAt = earliestOpenedAt(rootStore, name, sequence, offset);
 			if (fileCount === 0) continue;
 			baseline.set(name, sequence);
-			from.set(name, { sequence, offset: nextLogPosition?.sequence === sequence ? nextLogPosition.offset : Infinity });
+			from.set(name, openedAt);
 		}
 		auditStore.abortMarkedHistory = { baseline, from, recheckAt: new Map<string, number>() };
 	} catch (error) {

@@ -11863,24 +11863,25 @@ export function makeTable(options): TableResourceClass {
 					write.superseded = false;
 					const precedes =
 						existingEntry?.version !== undefined ? precedesExistingVersion(txnTime, existingEntry, options?.nodeId) : 1;
-					// The record's version never moves back, so only a message at or below it, or one to a record the table can
-					// drop, can have been logged here, and the logged entry is the proof. A retry recommits the batch its first
-					// attempt staged; an earlier process can have logged an unmarked aborted batch, so without a record to vouch
-					// only an entry this process wrote counts.
+					// A record at or above the message vouches that it was logged here. Below it, the message can still have been
+					// logged where the table can drop records: eviction and a replayed earlier write move the version back. A retry
+					// recommits the batch its first attempt staged; an earlier process can have logged an unmarked aborted batch,
+					// so without a record to vouch only an entry this process wrote counts.
+					const vouched = existingEntry !== undefined && precedes <= 0;
 					if (
 						committedBy?.sourceApply &&
 						!committedBy.isReplay &&
 						isRocksDB &&
 						abortMarkersEnabled() &&
 						!(retry && write.appendedAuditEntry === true) &&
-						(existingEntry === undefined ? evictsRecords() || !audit : precedes <= 0) &&
+						(vouched || evictsRecords() || !audit) &&
 						isMessageLogged(
 							committedBy,
 							(context as any)?.timestamp,
 							id,
 							options?.nodeId,
 							options?.version ?? txnTime,
-							existingEntry === undefined
+							!vouched
 						)
 					) {
 						write.skipped = true;
