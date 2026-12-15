@@ -54,6 +54,7 @@ const SUSTAINED = process.env.MQTT_DELIVERY_BENCH_SUSTAINED === '1';
 const PROTOCOL_VERSION = Number(process.env.MQTT_DELIVERY_BENCH_PROTOCOL ?? 4);
 const MAX_PACKET = Number(process.env.MQTT_DELIVERY_BENCH_MAX_PACKET ?? 0);
 const PAD = 'x'.repeat(Number(process.env.MQTT_DELIVERY_BENCH_PAD ?? 0));
+const PADDING = PAD ? { pad: PAD } : {};
 const FIXTURES = process.env.MQTT_DELIVERY_BENCH_FIXTURE
 	? [process.env.MQTT_DELIVERY_BENCH_FIXTURE]
 	: ['listener', 'socket'];
@@ -192,7 +193,7 @@ describe('MQTT live QoS 0 delivery to one exact topic (bench)', function () {
 			const step = [];
 			for (const end = Math.min(i + BURST, WRITES); i < end; i++)
 				step.push(
-					T.publish('t0', { value: i, sentAt: Date.now(), reading: { a: 1, b: 'two', c: [3, 4, 5] }, pad: PAD })
+					T.publish('t0', { value: i, sentAt: Date.now(), reading: { a: 1, b: 'two', c: [3, 4, 5] }, ...PADDING })
 				);
 			await Promise.all(step);
 			if (!SUSTAINED) await counter.until(startDelivered + i * subscribers);

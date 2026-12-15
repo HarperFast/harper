@@ -104,7 +104,7 @@ const EVENT_TYPE_PROPERTIES = new Map<string, EventTypeProperty>([
 	['delete', eventTypeProperty('delete', 0x30)],
 	['message', eventTypeProperty('message', 0x40)],
 ]);
-/** The largest Remaining Length: the most a four-byte Variable Byte Integer holds. */
+/** The most a four-byte Variable Byte Integer holds. */
 const MAX_REMAINING_LENGTH = 268_435_455;
 function variableByteIntegerLength(value: number): number {
 	return value < 0x80 ? 1 : value < 0x4000 ? 2 : value < 0x200000 ? 3 : 4;
@@ -122,30 +122,19 @@ function payloadLength(encoding: SharedMessageEncoding, payload: unknown): numbe
 	}
 	return length;
 }
-function typedRemainingLength(topic: string, payloadBytes: number, qos: number, typed: EventTypeProperty): number {
-	return 2 + Buffer.byteLength(topic) + (qos > 0 ? 2 : 0) + typed.properties.length + payloadBytes;
-}
-/** A frame the property would not fit in goes without it, as a SUBACK drops its reason. */
-function eventTypeFor(
-	eventType: string | undefined,
-	protocolVersion: number,
-	maximumPacketSize: number | undefined,
-	topic: string,
-	encoding: SharedMessageEncoding,
-	payload: unknown,
-	qos: number
-): EventTypeProperty | undefined {
-	const typed = protocolVersion === 5 ? EVENT_TYPE_PROPERTIES.get(eventType) : undefined;
-	if (typed === undefined) return;
-	const bytes = payloadLength(encoding, payload);
-	// the fixed header and topic length take at most 7 bytes and a UTF-16 code unit at most 3 UTF-8 bytes, so the topic
-	// is measured only for a frame near a limit
-	const atMost = 7 + 3 * topic.length + (qos > 0 ? 2 : 0) + typed.properties.length + bytes;
-	if (atMost <= MAX_REMAINING_LENGTH && (!maximumPacketSize || atMost <= maximumPacketSize)) return typed;
-	const remaining = typedRemainingLength(topic, bytes, qos, typed);
-	if (remaining > MAX_REMAINING_LENGTH) return;
-	if (maximumPacketSize && 1 + variableByteIntegerLength(remaining) + remaining > maximumPacketSize) return;
-	return typed;
+/** Whether a frame with the type property stays within the protocol's limit and the client's, if it declared one. */
+function typedFits(
+	typed: EventTypeProperty,
+	topicBytes: number,
+	payloadBytes: number,
+	qos: number,
+	maximumPacketSize: number | undefined
+): boolean {
+	const remaining = 2 + topicBytes + (qos > 0 ? 2 : 0) + typed.properties.length + payloadBytes;
+	return (
+		remaining <= MAX_REMAINING_LENGTH &&
+		(!maximumPacketSize || 1 + variableByteIntegerLength(remaining) + remaining <= maximumPacketSize)
+	);
 }
 /** A v5 PUBLISH carrying its event's `type`, written in one pass: mqtt-packet's generic property writer costs more than the rest of the frame. */
 function typedPublish(
@@ -157,7 +146,7 @@ function typedPublish(
 	dup: boolean,
 	typed: EventTypeProperty
 ): Buffer {
-	const remaining = typedRemainingLength(topic, payloadBytes, qos, typed);
+	const remaining = 2 + Buffer.byteLength(topic) + (qos > 0 ? 2 : 0) + typed.properties.length + payloadBytes;
 	const frame = Buffer.allocUnsafe(1 + variableByteIntegerLength(remaining) + remaining);
 	frame[0] = 0x30 | (dup ? 0x08 : 0) | (qos << 1);
 	let offset = 1;
@@ -1062,6 +1051,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	// level, so it is sliced out once rather than per message
 	let lastTopic: string;
 	let lastGeneralTopic: string;
+	let lastTopicBytes: number;
 	// returns a promise only on socket back-pressure, so a delivery costs the session no microtask
 	const deliver = (topic, payload, encoding, messageId, subscription, dup, latencySample, eventType) => {
 		try {
@@ -1069,18 +1059,20 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const slashIndex = topic.indexOf('/', 1);
 				lastGeneralTopic = slashIndex > 0 ? topic.slice(0, slashIndex) : topic;
 				lastTopic = topic;
+				lastTopicBytes = -1;
 			}
 			const generalTopic = lastGeneralTopic;
 			const qos = subscription.qos || 0;
-			const typed = eventTypeFor(
-				eventType,
-				mqttOptions.protocolVersion,
-				maximumPacketSize,
-				topic,
-				encoding,
-				payload,
-				qos
-			);
+			let typed = mqttOptions.protocolVersion === 5 ? EVENT_TYPE_PROPERTIES.get(eventType) : undefined;
+			if (typed !== undefined) {
+				const payloadBytes = payloadLength(encoding, payload);
+				// a UTF-16 code unit is at most 3 UTF-8 bytes, so the topic is measured only for a frame near a limit
+				if (!typedFits(typed, 3 * topic.length, payloadBytes, qos, maximumPacketSize)) {
+					if (lastTopicBytes < 0) lastTopicBytes = Buffer.byteLength(topic);
+					// a frame the property would not fit in goes without it, as a SUBACK drops its reason
+					if (!typedFits(typed, lastTopicBytes, payloadBytes, qos, maximumPacketSize)) typed = undefined;
+				}
+			}
 			if (qos > 0 && messageId && !dup) {
 				// A QoS 1/2 PUBLISH differs between its subscribers only in the packet identifier, so
 				// one generated frame serves as the template and each subscriber gets a copy with its

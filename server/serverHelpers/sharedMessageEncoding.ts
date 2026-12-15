@@ -26,7 +26,6 @@ export interface SharedMessageEncoding {
 	bytes: number;
 	epoch: number;
 	frames: Map<number, Map<string, Buffer>> | undefined;
-	/** The payload's encoded byte length, once a consumer has measured it. */
 	payloadBytes: number | undefined;
 	next: SharedMessageEncoding | undefined;
 }
