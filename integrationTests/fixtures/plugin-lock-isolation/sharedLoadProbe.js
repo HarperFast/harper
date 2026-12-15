@@ -10,7 +10,12 @@ export async function handleApplication(scope) {
 		writeFileSync(HOG_STARTED, '');
 		return delay(15_000);
 	}
-	while (!existsSync(HOG_STARTED)) await delay(50);
+	// Just past the waiter's own 2 s timeout, so a load that already timed out stops polling.
+	const deadline = Date.now() + 3_000;
+	while (!existsSync(HOG_STARTED)) {
+		if (Date.now() > deadline) throw new Error('lock-hog never started its load');
+		await delay(50);
+	}
 	const appName = scope.appName;
 	scope.resources.set(
 		appName,
