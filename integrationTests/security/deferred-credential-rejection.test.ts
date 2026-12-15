@@ -11,8 +11,6 @@ const FIXTURE_PATH = resolve(import.meta.dirname, 'fixtures/deferred-credential-
 const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
 // uWS hands a legacy route to Fastify through inject(), which carries no base request, so the
 // deferred decision cannot reach hdbCore.preValidation there and passport decides the credential again.
-const skipOnUws = process.env.HARPER_UWS_HTTP ? 'uWS inject() does not carry the deferred decision' : false;
-
 const WORDPRESS_BASIC = `Basic ${Buffer.from('wordpress:abcd efgh ijkl mnop qrst uvwx').toString('base64')}`;
 const basic = (username: string, password: string) =>
 	`Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
@@ -336,7 +334,7 @@ suite(
 			assertChallengedUnauthorized(response);
 		});
 
-		test('a legacy route answers an unknown scheme exactly as a REST route does', { skip: skipOnUws }, async () => {
+		test('a legacy route answers an unknown scheme exactly as a REST route does', async () => {
 			const rest = await get(PROTECTED_ROUTE, 'Digest abc', { Accept: 'application/json' });
 			const legacy = await postLegacy('Digest abc');
 
@@ -345,43 +343,35 @@ suite(
 			assertChallengedUnauthorized(legacy);
 		});
 
-		test(
-			'a legacy route settles a rejected cookie session with its own message and one getUser call',
-			{ skip: skipOnUws },
-			async () => {
-				const username = `${REJECTED_SESSION_USER}-legacy`;
-				const cookie = await mintSessionCookie(username);
-				const minted = await getUserCalls(username);
+		test('a legacy route settles a rejected cookie session with its own message and one getUser call', async () => {
+			const username = `${REJECTED_SESSION_USER}-legacy`;
+			const cookie = await mintSessionCookie(username);
+			const minted = await getUserCalls(username);
 
-				const response = await postLegacy(undefined, { Cookie: cookie });
+			const response = await postLegacy(undefined, { Cookie: cookie });
 
-				equal(response.status, 401, `expected an unauthorized: ${response.text}`);
-				equal((await getUserCalls(username)) - minted, 1, 'the session must be resolved once, by the middleware');
-				equal(response.body.error, 'SSO session expired');
-				assertChallengedUnauthorized(response);
-			}
-		);
+			equal(response.status, 401, `expected an unauthorized: ${response.text}`);
+			equal((await getUserCalls(username)) - minted, 1, 'the session must be resolved once, by the middleware');
+			equal(response.body.error, 'SSO session expired');
+			assertChallengedUnauthorized(response);
+		});
 
-		test(
-			"a legacy route keeps a component's rejection of a credential core Harper would accept",
-			{ skip: skipOnUws },
-			async () => {
-				const added = await client.req().send({
-					operation: 'add_user',
-					username: BLOCKED_USER,
-					password: BLOCKED_PASSWORD,
-					role: 'super_user',
-					active: true,
-				});
-				equal(added.status, 200, `expected the suite to create the user: ${added.text}`);
+		test("a legacy route keeps a component's rejection of a credential core Harper would accept", async () => {
+			const added = await client.req().send({
+				operation: 'add_user',
+				username: BLOCKED_USER,
+				password: BLOCKED_PASSWORD,
+				role: 'super_user',
+				active: true,
+			});
+			equal(added.status, 200, `expected the suite to create the user: ${added.text}`);
 
-				const response = await postLegacy(basic(BLOCKED_USER, BLOCKED_PASSWORD));
+			const response = await postLegacy(basic(BLOCKED_USER, BLOCKED_PASSWORD));
 
-				equal(response.status, 401, `the legacy route must not run for a rejected credential: ${response.text}`);
-				equal(response.body.error, 'Account blocked');
-				assertChallengedUnauthorized(response);
-			}
-		);
+			equal(response.status, 401, `the legacy route must not run for a rejected credential: ${response.text}`);
+			equal(response.body.error, 'Account blocked');
+			assertChallengedUnauthorized(response);
+		});
 
 		test('a legacy route still accepts a refresh token for refresh_operation_token', async () => {
 			const tokens = await client.req().send({
