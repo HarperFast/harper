@@ -327,6 +327,7 @@ let lmdbGetLastVersion: typeof import('lmdb').getLastVersion;
 // marker bytes (0x20–0x3f) decode as plain integers and the decode aborts with
 // "Data read, but end of buffer not reached".
 const StructonPackr = createStructon(Packr);
+// Match RecordEncoder's useBigIntExtension so any primary key a table stores can cross the wire.
 const replicationWirePackr = new Packr({ useRecords: false, useBigIntExtension: true });
 const encode = replicationWirePackr.pack;
 
