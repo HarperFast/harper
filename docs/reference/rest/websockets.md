@@ -98,13 +98,13 @@ export class Example extends Resource {
 
 Harper closes a WebSocket connection it will not serve, with a close code that says why:
 
-| Code   | Meaning                                                                                                                                                |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `1007` | A message could not be decoded as the connection's content type                                                                                        |
-| `1009` | Too much data was sent before the connection was accepted, or left unread by its resource                                                              |
-| `1011` | No resource handles the path, the resource failed, or the client stopped reading until the send buffer filled (uWebSockets; the client may see `1006`) |
-| `3000` | The credentials were rejected                                                                                                                          |
-| `3003` | The user is not allowed to connect to the resource                                                                                                     |
+| Code   | Meaning                                                                                   |
+| ------ | ----------------------------------------------------------------------------------------- |
+| `1007` | A message could not be decoded as the connection's content type                           |
+| `1009` | Too much data was sent before the connection was accepted, or left unread by its resource |
+| `1011` | No resource handles the path, or the resource failed                                      |
+| `3000` | The credentials were rejected                                                             |
+| `3003` | The user is not allowed to connect to the resource                                        |
 
 A connection's content type comes from the path extension (`.json`, `.cbor`, `.msgpack`) when there is one, otherwise from the `Content-Type` header of the upgrade request. It applies to every message, including those sent before the connection is accepted.
 

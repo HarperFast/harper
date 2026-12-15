@@ -2441,8 +2441,8 @@ try {
 			}
 		});
 
-		it('closes the connection rather than silently drop a send over the backpressure limit', async function () {
-			this.timeout(20000);
+		it('closes the connection rather than skip a send refused past the backpressure limit', async function () {
+			this.timeout(30000);
 			const connections = [];
 			const droppingPort = await getFreeTcpPort();
 			const droppingServer = await createUwsServer({
@@ -2450,14 +2450,16 @@ try {
 				port: droppingPort,
 				handler: () => ({ status: 200, body: 'http' }),
 				wsHandler: (ws) => {
-					const state = { ws, failures: [], closed: false };
+					const state = { ws, failures: [], closed: false, sent: 0 };
 					connections.push(state);
 					ws.once('close', () => (state.closed = true));
 					// a sender that ignores drain, as MQTT's does
 					ws.once('message', () => {
-						for (let id = 0; id < 16; id++) {
+						// until a send is refused: past the 16 MiB a connection may queue, plus what the kernel holds
+						for (let id = 0; id < 512 && state.failures.length === 0; id++) {
 							const message = Buffer.alloc(256 * 1024);
 							message.writeUInt32BE(id);
+							state.sent++;
 							ws.send(message, (error) => error && state.failures.push(error));
 						}
 					});
@@ -2472,18 +2474,19 @@ try {
 				client.pause();
 				client.send('go');
 				await waitFor(() => connections[0]?.failures.length > 0, 5000);
-				assert.ok(connections[0].closed, 'the adapter reports the connection closed');
 				assert.strictEqual(connections[0].ws._socket.closed, true);
 				assert.strictEqual(connections[0].ws._socket.writableNeedDrain, false);
 				client.resume();
 				const [code] = await closed;
-				assert.ok([1011, 1006].includes(code), `closed with ${code}`);
+				// cut off without a close frame, which would reach the client after what it has not read
+				assert.strictEqual(code, 1006);
+				await waitFor(() => connections[0].closed, 5000);
 				assert.deepStrictEqual(
 					received,
 					Array.from({ length: received.length }, (_, id) => id),
 					'what arrived is an unbroken prefix of what was sent'
 				);
-				assert.ok(received.length < 16);
+				assert.ok(received.length < connections[0].sent);
 			} finally {
 				client.terminate();
 				droppingServer.close();
