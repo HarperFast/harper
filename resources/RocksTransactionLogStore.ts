@@ -9,7 +9,14 @@ import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
 import { toBufferKey } from 'ordered-binary';
 import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId } from './nodeIdMapping.ts';
-import { Decoder, readAuditEntry, ENTRY_DATAVIEW, type AuditRecord, createAuditEntry } from './auditStore.ts';
+import {
+	Decoder,
+	readAuditEntry,
+	ENTRY_DATAVIEW,
+	type AuditRecord,
+	createAuditEntry,
+	recordCreatedLog,
+} from './auditStore.ts';
 import { HAS_STRUCTURE_UPDATE } from './RecordEncoder.ts';
 import {
 	createCorruptFrameReporter,
@@ -321,6 +328,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	ensureLogExists(logName: string) {
 		if (this.logByName.has(logName)) return;
 		const log = this.rootStore.useLog(logName);
+		recordCreatedLog(this, logName, log);
 		return this.addLogToMaps(logName, log);
 	}
 

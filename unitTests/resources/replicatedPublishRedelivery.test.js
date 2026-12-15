@@ -338,19 +338,19 @@ describe('Re-delivered replicated publishes', function () {
 			Topics.auditStore.abortMarkedHistory = priorHistory;
 		});
 
-		function apply(logKey, publishes) {
+		function apply(logKey, publishes, nodeId = peer) {
 			const context = { source: {}, sourceApply: true, timestamp: logKey };
 			return transaction(context, async () => {
 				for (const { id, n } of publishes) {
 					const resource = await Expiring.getResource(id, context);
-					resource._writePublish(id, { n }, { isNotification: true, nodeId: peer, version: logKey });
+					resource._writePublish(id, { n }, { isNotification: true, nodeId, version: logKey });
 				}
 			});
 		}
 
-		async function drainExpiring() {
+		async function drainExpiring(nodeId = peer) {
 			const marker = `marker-${++markers}`;
-			await apply(originClock(), [{ id: marker, n: 0 }]);
+			await apply(originClock(), [{ id: marker, n: 0 }], nodeId);
 			await waitFor(() => deliveries.includes(`${marker}:0`), { timeout: 5000, message: `${marker} not delivered` });
 			deliveries = deliveries.filter((delivery) => !delivery.startsWith('marker-'));
 		}
@@ -572,7 +572,6 @@ describe('Re-delivered replicated publishes', function () {
 			assert.equal(deliveries.length, 20);
 		});
 
-		// eviction plus a replayed earlier put moves the record's version back below the publish
 		it('skips a re-sent publish after a replayed earlier put recreated its evicted record', async () => {
 			restartedAt(writeHead());
 			const putKey = originClock();
@@ -604,11 +603,23 @@ describe('Re-delivered replicated publishes', function () {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/10', n: 1 }]);
 			await evict('expiring/10');
-			// as another worker opening the same database after that write
 			establishAbortMarkedHistory(Topics.auditStore);
 			await apply(logKey, [{ id: 'expiring/10', n: 1 }]);
 			await drainExpiring();
 			assert.deepEqual(deliveries, ['expiring/10:1']);
+		});
+
+		it('lets a thread that opens a log this process created trust all of it', async () => {
+			forgetAbortMarkedHistoryForTests(Topics.auditStore);
+			establishAbortMarkedHistory(Topics.auditStore);
+			const created = getIdOfRemoteNode('publish-peer-created', Topics.auditStore);
+			const logKey = originClock();
+			await apply(logKey, [{ id: 'expiring/11', n: 1 }], created);
+			await evict('expiring/11');
+			establishAbortMarkedHistory(Topics.auditStore);
+			await apply(logKey, [{ id: 'expiring/11', n: 1 }], created);
+			await drainExpiring(created);
+			assert.deepEqual(deliveries, ['expiring/11:1']);
 		});
 
 		it('reads no log for an evicted topic while which entries to trust is unknown', async () => {

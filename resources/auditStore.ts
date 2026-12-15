@@ -1886,18 +1886,26 @@ function isEmptyLog(log: any): boolean {
 }
 
 const OPENED_AT_KEY_PREFIX = 'abortMarkedOpenedAt:';
-const UNKNOWN_OFFSET = 0xffffffffn;
+const OFFSET_BITS = 0xffffffffn;
+
+// Per database generation, so a copy that replaces the database within one process starts over
+function openedAtWord(auditStore: any, name: string): BigUint64Array | undefined {
+	const rootStore = auditStore.rootStore;
+	if (typeof rootStore?.getUserSharedBuffer !== 'function') return;
+	const key = `${OPENED_AT_KEY_PREFIX}${auditStore.databaseGeneration?.id ?? ''}:${name}`;
+	return new BigUint64Array(rootStore.getUserSharedBuffer(key, new ArrayBuffer(8)));
+}
 
 /**
- * The earliest position any thread of this process opened `name` at, after folding in this thread's: every
- * thread writes with abort markers on, so a thread that opens later must not distrust what an earlier one
- * wrote. Kept in a buffer that lives as long as the process; a fresh process starts it over.
+ * Folds this thread's open position of `name` into the earliest any thread of the process recorded, and returns
+ * that: every thread writes with abort markers on, so a thread that opens later must not distrust an earlier
+ * one's entries. Zero is unset, so the sequence is stored plus one.
  */
-function earliestOpenedAt(rootStore: any, name: string, sequence: number, offset: number) {
-	if (typeof rootStore.getUserSharedBuffer !== 'function') return { sequence, offset };
-	const word = new BigInt64Array(rootStore.getUserSharedBuffer(OPENED_AT_KEY_PREFIX + name, new ArrayBuffer(8)));
+function earliestOpenedAt(auditStore: any, name: string, sequence: number, offset: number) {
+	const word = openedAtWord(auditStore, name);
+	if (!word) return { sequence, offset };
 	const mine =
-		(BigInt(sequence) << 32n) | (Number.isInteger(offset) && offset < 0xffffffff ? BigInt(offset) : UNKNOWN_OFFSET);
+		(BigInt(sequence + 1) << 32n) | (Number.isInteger(offset) && offset < 0xffffffff ? BigInt(offset) : OFFSET_BITS);
 	let current = Atomics.load(word, 0);
 	while (current === 0n || mine < current) {
 		const prior = Atomics.compareExchange(word, 0, current, mine);
@@ -1907,27 +1915,33 @@ function earliestOpenedAt(rootStore: any, name: string, sequence: number, offset
 		}
 		current = prior;
 	}
-	const low = current & UNKNOWN_OFFSET;
-	return { sequence: Number(current >> 32n), offset: low === UNKNOWN_OFFSET ? Infinity : Number(low) };
+	const low = current & OFFSET_BITS;
+	return { sequence: Number(current >> 32n) - 1, offset: low === OFFSET_BITS ? Infinity : Number(low) };
 }
 
-/** Clears what `earliestOpenedAt` holds, so a test can model a restart inside one process. */
+/** A log this process creates holds nothing an earlier process wrote, so a thread that opens it later trusts it all. */
+export function recordCreatedLog(auditStore: any, name: string, log: any): void {
+	if (!abortMarkersEnabled()) return;
+	try {
+		const { fileCount, currentSequenceNumber } = log.getStats();
+		if (fileCount === 0) earliestOpenedAt(auditStore, name, currentSequenceNumber, 0);
+	} catch (error) {
+		warnContained('Error recording a new transaction log as written with abort markers', error);
+	}
+}
+
 export function forgetAbortMarkedHistoryForTests(auditStore: any): void {
-	const rootStore = auditStore?.rootStore;
-	if (typeof rootStore?.getUserSharedBuffer !== 'function') return;
-	for (const name of rootStore.listLogs())
-		Atomics.store(
-			new BigInt64Array(rootStore.getUserSharedBuffer(OPENED_AT_KEY_PREFIX + name, new ArrayBuffer(8))),
-			0,
-			0n
-		);
+	for (const name of auditStore?.rootStore?.listLogs() ?? []) {
+		const word = openedAtWord(auditStore, name);
+		if (word) Atomics.store(word, 0, 0n);
+	}
 }
 
 /**
- * Record at open, per transaction log, the file this process started writing in and where in it. Every
- * batch after that was written with abort markers on, so a committed reader returns it only if it committed;
- * an earlier one can be an orphan of a logged attempt aborted with markers off, by this build or any other.
- * Nothing is persisted: a record could not tell whether an older build wrote the log since.
+ * Every batch past where this process began writing a log was written with abort markers on, so a committed
+ * reader returns it only if it committed; an earlier one can be an orphan of a logged attempt aborted with
+ * markers off, by this build or any other. Nothing is persisted: a record could not tell whether an older
+ * build wrote the log since.
  */
 export function establishAbortMarkedHistory(auditStore: any): void {
 	auditStore.abortMarkedHistory = undefined;
@@ -1940,9 +1954,9 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 			const { fileCount, currentSequenceNumber: sequence, nextLogPosition } = rootStore.useLog(name).getStats();
 			// an empty log holds nothing an earlier process wrote: a thread opening it later trusts all of it
 			const offset = fileCount === 0 ? 0 : nextLogPosition?.sequence === sequence ? nextLogPosition.offset : Infinity;
-			const openedAt = earliestOpenedAt(rootStore, name, sequence, offset);
+			const openedAt = earliestOpenedAt(auditStore, name, sequence, offset);
 			if (fileCount === 0) continue;
-			baseline.set(name, sequence);
+			baseline.set(name, openedAt.sequence);
 			from.set(name, openedAt);
 		}
 		auditStore.abortMarkedHistory = { baseline, from, recheckAt: new Map<string, number>() };
