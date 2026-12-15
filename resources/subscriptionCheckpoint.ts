@@ -821,12 +821,16 @@ export function admitCheckpoint(
 	return { startByLog, boundaries, retainsZeroStarts };
 }
 
-const scopeBigInt = (value: unknown) => (typeof value === 'bigint' ? { $bigint: value.toString() } : value);
 // JSON.stringify calls BigInt.prototype.toJSON, which JSONStream.ts makes throw, before any replacer
 function scopeTarget(target: unknown): unknown {
-	if (typeof target === 'bigint') return scopeBigInt(target);
-	if (Array.isArray(target) && target.some((part) => typeof part === 'bigint')) return target.map(scopeBigInt);
-	return target;
+	if (typeof target === 'bigint') return { $bigint: target.toString() };
+	if (!Array.isArray(target)) return target;
+	let converted: unknown[] | undefined;
+	for (let index = 0; index < target.length; index++) {
+		const part = scopeTarget(target[index]);
+		if (part !== target[index]) (converted ??= target.slice())[index] = part;
+	}
+	return converted ?? target;
 }
 
 /** Canonical scope identity: what a checkpoint's evaluation guarantee is bound to. */

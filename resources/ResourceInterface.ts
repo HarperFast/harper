@@ -380,7 +380,7 @@ export interface SubscriptionRequest extends RequestTarget {
 export type Query = RequestTarget; // for back-compat
 export type RequestTargetOrId = RequestTarget | Id;
 
-export type Id = number | string | (number | string | null)[] | null;
+export type Id = number | string | bigint | (number | string | bigint | null)[] | null;
 
 export type UpdatableRecord<Record extends object = any> = TypedUpdatableRecord<Record, keyof Record>;
 interface TypedUpdatableRecord<Record extends object, Property extends keyof Record> extends RecordObject {

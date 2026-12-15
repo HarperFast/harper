@@ -1482,12 +1482,14 @@ type DurableEntry = {
 	 */
 	foreignGeneration?: string;
 };
-export function deliveryId(id: unknown) {
-	// one identity per stored record: a session saved the id as the log decoded it before events carried a bigint
-	if (typeof id === 'bigint') return storedIdForm(id as any);
+function deliveryId(id: unknown) {
 	if (Array.isArray(id)) return keyArrayToString(id);
 	if (id instanceof Uint8Array) return Buffer.from(id).toString('base64');
 	return id ?? null;
+}
+/** A session saved before a table's events carried a bigint id holds the number the log decoded it to. */
+export function sameDeliveryId(saved: unknown, id: unknown): boolean {
+	return saved === id || (typeof id === 'bigint' && typeof saved === 'number' && saved === storedIdForm(id));
 }
 const slotOf = (key: number, ordinal: number) => key + '/' + ordinal;
 type TopicState = {
@@ -2011,7 +2013,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		const slot = slotOf(key, state.ordinal);
 		const id = deliveryId(update.id);
 		const resend = state.resend?.get(slot);
-		if (resend?.[2] === id) {
+		if (resend && sameDeliveryId(resend[2], id)) {
 			state.resend.delete(slot);
 			this.reservedIds.delete(resend[3]);
 			return resend[3];
@@ -2019,7 +2021,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		// a live transaction that commits below what was delivered before it is new, not a replay
 		if (key <= state.receivedThrough && !(key < state.highestKey)) return ALREADY_RECEIVED;
 		if (state.ordinal < (state.receivedRuns?.get(key) ?? 0)) return ALREADY_RECEIVED;
-		if (state.received?.get(slot)?.[2] === id) return ALREADY_RECEIVED;
+		const received = state.received?.get(slot);
+		if (received && sameDeliveryId(received[2], id)) return ALREADY_RECEIVED;
 	}
 	/**
 	 * Every key below the deliveries still awaiting PUBREC, and below the last delivered key (whose
