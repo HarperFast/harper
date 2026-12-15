@@ -57,6 +57,15 @@ suite('cluster record locks: three-node full mesh', { timeout: 420_000 }, (ctx) 
 		const failed = started.find((result) => result.status === 'rejected');
 		if (failed) throw failed.reason;
 		nodes = contexts.map((c) => c.harper);
+		// Seed >64-bit BigInt primary keys before meshing so peers receive them via full copy.
+		for (const id of [(2n ** 70n + 1n).toString(), (-(2n ** 64n + 1n)).toString()]) {
+			const res = await fetch(`${nodes[0].httpURL}/BigIntCounter/${encodeURIComponent(id)}`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ n: 0 }),
+			});
+			assert.equal(res.status, 204, `seed BigIntCounter/${id}: ${await res.text()}`);
+		}
 		await connectMesh(nodes);
 		await bootstrapHomeMap(nodes);
 		await waitForRing(nodes, nodes.length);
@@ -185,6 +194,63 @@ suite('cluster record locks: three-node full mesh', { timeout: 420_000 }, (ctx) 
 		await call(nodes[2], 'LockRelease/', { token: after.body.token });
 	});
 
+	test('copies, replicates, and locks >64-bit BigInt primary keys across nodes', async () => {
+		const bigIds = [(2n ** 70n + 1n).toString(), (-(2n ** 64n + 1n)).toString()];
+		const readBigIntCounter = async (node, id, signal) => {
+			const res = await fetch(`${node.httpURL}/BigIntCounter/${encodeURIComponent(id)}`, {
+				headers: { Accept: 'application/json' },
+				signal,
+			});
+			if (res.status === 404) return undefined;
+			assert.equal(res.status, 200, `GET BigIntCounter/${id} on ${node.hostname}: ${res.status}`);
+			return res.json();
+		};
+
+		// Pre-seeded rows arrived via full copy on every peer.
+		for (const id of bigIds) {
+			await waitForCondition(
+				async (signal) => {
+					const rows = await Promise.all(nodes.map((node) => readBigIntCounter(node, id, signal)));
+					return rows.every((row) => row?.n === 0) ? rows : undefined;
+				},
+				{ timeoutMs: CONVERGE_TIMEOUT_MS, description: `BigIntCounter/${id} full copy to reach every node` }
+			);
+		}
+
+		// Live writes after copy finalize also replicate (proving peers left copy mode).
+		const postCopyId = (2n ** 70n + 2n).toString();
+		const putRes = await fetch(`${nodes[0].httpURL}/BigIntCounter/${encodeURIComponent(postCopyId)}`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ n: 7 }),
+		});
+		assert.equal(putRes.status, 204, `PUT post-copy BigIntCounter/${postCopyId}`);
+		await waitForCondition(
+			async (signal) => {
+				const rows = await Promise.all(nodes.map((node) => readBigIntCounter(node, postCopyId, signal)));
+				return rows.every((row) => row?.n === 7) ? rows : undefined;
+			},
+			{ timeoutMs: CONVERGE_TIMEOUT_MS, description: `post-copy BigIntCounter/${postCopyId} to replicate` }
+		);
+
+		// Cross-node lock handoffs exercise record_lock_delegate, record_lock_recall, and lockRelease encoding.
+		const handoffOrder = [nodes[0], nodes[1], nodes[2], nodes[0]];
+		for (const id of bigIds) {
+			for (let step = 0; step < handoffOrder.length; step++) {
+				const result = await call(handoffOrder[step], 'BigIntLockedIncrement/', { id, timeout: 15_000 });
+				assert.equal(result.status, 200, `BigInt lock step ${step} for ${id}: ${JSON.stringify(result.body)}`);
+				assert.equal(result.body.n, step + 1, `expected increment ${step + 1} for ${id}`);
+			}
+			await waitForCondition(
+				async (signal) => {
+					const rows = await Promise.all(nodes.map((node) => readBigIntCounter(node, id, signal)));
+					return rows.every((row) => row?.n === handoffOrder.length) ? rows : undefined;
+				},
+				{ timeoutMs: CONVERGE_TIMEOUT_MS, description: `BigIntCounter/${id} to converge to ${handoffOrder.length}` }
+			);
+		}
+	});
+
 	// A crashed delegate holds its keys for up to DELEGATION_LEASE_MS (six minutes) before its home
 	// re-grants them, which does not fit a test; whether that lease is configurable is an open
 	// question on harper#2498. The property itself — a home never re-grants before the delegate's
@@ -263,6 +329,15 @@ suite('cluster record locks: the §4.3 stage/activate transition', { timeout: 30
 		const failed = started.find((result) => result.status === 'rejected');
 		if (failed) throw failed.reason;
 		nodes = contexts.map((c) => c.harper);
+		// Seed >64-bit BigInt primary keys before meshing so peers receive them via full copy.
+		for (const id of [(2n ** 70n + 1n).toString(), (-(2n ** 64n + 1n)).toString()]) {
+			const res = await fetch(`${nodes[0].httpURL}/BigIntCounter/${encodeURIComponent(id)}`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ n: 0 }),
+			});
+			assert.equal(res.status, 204, `seed BigIntCounter/${id}: ${await res.text()}`);
+		}
 		await connectMesh(nodes);
 	});
 
