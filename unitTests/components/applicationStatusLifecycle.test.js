@@ -613,6 +613,19 @@ describe('application status across directory scans', function () {
 		assert.equal(registry.getStatus('status-unheld.eu')?.loadFailed, true);
 	});
 
+	it('keeps the failure over an application no longer isolated while the application failing over it keeps failing', async () => {
+		lifecycle.dedicatedWorkerFailed('status-still.eu', new Error('dedicated worker did not start'), 'failed to load');
+		const shop = await application('status-still', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await scan();
+		await application('status-still.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+
+		await scan();
+
+		assert.equal(registry.getStatus('status-still.eu')?.loadFailed, true);
+	});
+
 	for (const [ending, endIt] of [
 		['heals', (shop) => fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n')],
 		['is removed', (shop) => fs.rm(shop, { recursive: true, force: true })],

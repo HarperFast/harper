@@ -308,7 +308,9 @@ function settleCovered(appName: string): void {
 	const covered = coveredByRetry.get(appName);
 	coveredByRetry.delete(appName);
 	for (const [key, { owner, recorded }] of covered ?? []) {
-		if (statusForComponent(key).get()?.lastChecked === recorded) releaseCoveredKey(key, owner);
+		// a failure recorded under a dedicated worker's report leaves the revision as it was
+		if (statusForComponent(key).get()?.lastChecked === recorded && !failureStandsForAnother(key))
+			releaseCoveredKey(key, owner);
 	}
 }
 
