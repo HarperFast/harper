@@ -11,3 +11,10 @@ type TaggedProduct @table @export {
 	tags: [String] @indexed
 	label: String
 }
+
+type CachedScalar @table @export {
+	id: ID @primaryKey
+	grp: String @indexed
+	val: String @indexed
+	label: String
+}

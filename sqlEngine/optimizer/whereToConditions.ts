@@ -20,7 +20,7 @@ import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 import { isBigintSpelling } from '../expressions/values.ts';
 import { autoCast } from '../../utility/common_utils.ts';
-import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+import { WHOLE_NULL } from '../../resources/search.ts';
 
 export interface DirectCondition {
 	attribute?: string;
@@ -351,9 +351,8 @@ function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[])
 		for (const child of condition.conditions) markWholeNull(child, attributes);
 	} else if (condition.comparator === 'ne') {
 		const attribute = attributes.find((x) => x.name === condition.attribute);
-		// a list is typed 'array'; search compares a primary key as one value
-		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string))
-			condition[WHOLE_NULL] = true;
+		// search compares a primary key as one value
+		if (attribute && !attribute.isPrimaryKey) condition[WHOLE_NULL] = true;
 	}
 }
 
