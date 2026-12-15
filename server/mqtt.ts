@@ -1572,10 +1572,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			if (admission === REFUSED) return;
 			const alreadyRefused = connection.refused;
 			refuseConnection(connection, reason);
-			if (alreadyRefused || disconnected || transportClosing(socket)) return;
 			admission = REFUSED;
 			// nothing may follow a DISCONNECT, or reach a peer that has left
-			if (disconnected || connection.closing) return;
+			if (alreadyRefused || disconnected || connection.closing || transportClosing(socket)) return;
 			try {
 				generateAndSendPacket({ cmd: 'connack', ...refusal });
 			} finally {
