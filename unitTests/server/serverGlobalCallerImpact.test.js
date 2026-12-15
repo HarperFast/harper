@@ -236,6 +236,19 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(mirrorKeyOf(securePort), undefined);
 		});
 
+		it('the operations API mirror stays on the Node server, and http.domainSocketServer: node keeps every mirror there', () => {
+			const opsPort = nextPort++;
+			const [opsServer] = withUwsUnixDomainSockets(() =>
+				server.http(() => {}, { securePort: opsPort, usageType: 'operations-api' })
+			);
+			assert.strictEqual(opsServer.udsMirrorUwsConfig, undefined);
+			assert.strictEqual(SERVERS[mirrorKeyOf(opsPort)], opsServer.udsMirror);
+			const securePort = nextPort++;
+			const [nodeServer] = withUnixDomainSockets(true, () => server.http(() => {}, { securePort }), 'node');
+			assert.strictEqual(nodeServer.udsMirrorUwsConfig, undefined);
+			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], nodeServer.udsMirror);
+		});
+
 		it('server.upgrade(middleware) on the uWS mirror: the middleware decides the handshake before the server.ws listener runs', async () => {
 			// Before v5.5.0 uWS accepted the handshake natively and the upgrade chain was never consulted.
 			const securePort = nextPort++;

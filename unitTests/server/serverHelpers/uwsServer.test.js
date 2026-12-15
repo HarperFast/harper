@@ -2262,3 +2262,81 @@ try {
 		});
 	}
 );
+
+(uwsAvailable ? describe : describe.skip)(
+	'uWS adapter: a stream body with a known length (contentLength)',
+	function () {
+		let server;
+		const socketPath = path.join(os.tmpdir(), `uws-sized-test-${process.pid}.sock`);
+		const large = Buffer.alloc(4 * 1024 * 1024, 7);
+		const slices = (buffer, size) => {
+			const out = [];
+			for (let offset = 0; offset < buffer.length; offset += size) out.push(buffer.subarray(offset, offset + size));
+			return out;
+		};
+
+		before(async () => {
+			if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
+			server = await createUwsServer({
+				socketPath,
+				handler: (request) => {
+					switch (request.pathname) {
+						case '/whole':
+							return { status: 200, body: chunkStream(slices(large, 64 * 1024)), contentLength: large.length };
+						case '/short':
+							return { status: 200, body: chunkStream([Buffer.from('abc')]), contentLength: 10 };
+						case '/long':
+							return { status: 200, body: chunkStream([Buffer.from('abc'), Buffer.from('def')]), contentLength: 4 };
+					}
+				},
+			});
+		});
+
+		after(() => {
+			server?.close();
+			fs.rmSync(socketPath, { force: true });
+		});
+
+		/** Everything the server sent until it closed the connection, read slowly enough to back it up. */
+		function exchange(pathName, { slow = false } = {}) {
+			return new Promise((resolve, reject) => {
+				const socket = net.connect(socketPath, () =>
+					socket.write(`GET ${pathName} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n`)
+				);
+				const chunks = [];
+				socket.on('data', (chunk) => {
+					chunks.push(chunk);
+					if (slow && chunks.length % 8 === 0) {
+						socket.pause();
+						setTimeout(() => socket.resume(), 5);
+					}
+				});
+				socket.on('close', () => {
+					const reply = Buffer.concat(chunks);
+					const headEnd = reply.indexOf('\r\n\r\n');
+					resolve({ head: reply.toString('latin1', 0, headEnd), body: reply.subarray(headEnd + 4) });
+				});
+				socket.on('error', reject);
+			});
+		}
+
+		it('sends it with that Content-Length, under backpressure, byte for byte', async () => {
+			const { head, body } = await exchange('/whole', { slow: true });
+			assert.match(head, new RegExp(`\\r\\ncontent-length: ${large.length}`, 'i'));
+			assert.doesNotMatch(head, /transfer-encoding/i);
+			assert.ok(body.equals(large), `received ${body.length} of ${large.length} bytes`);
+		});
+
+		it('closes the connection short of the declared length when the source ends early', async () => {
+			const { head, body } = await exchange('/short');
+			assert.match(head, /\r\ncontent-length: 10/i);
+			assert.strictEqual(body.toString(), 'abc');
+		});
+
+		it('closes the connection rather than send past the declared length', async () => {
+			const { head, body } = await exchange('/long');
+			assert.match(head, /\r\ncontent-length: 4/i);
+			assert.ok(body.length < 4, `sent ${body.length} bytes`);
+		});
+	}
+);

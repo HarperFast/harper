@@ -15,9 +15,19 @@ interface InjectedRequest {
 
 const injectedRequests = new AsyncLocalStorage<InjectedRequest>();
 
-/** Runs `inject` (which dispatches into Fastify synchronously) with `baseRequest` as its Harper request. */
-export function injectWithBaseRequest<T>(baseRequest: InjectedRequest['baseRequest'], inject: () => T): T {
-	return injectedRequests.run({ baseRequest, claimed: false }, inject);
+/**
+ * Runs `inject` with `baseRequest` as its Harper request. `fastify.inject()` returns light-my-request's
+ * lazy thenable, which dispatches into Fastify only when its `then()` is called, so that call is made
+ * here, inside the store's scope.
+ */
+export function injectWithBaseRequest<T>(
+	baseRequest: InjectedRequest['baseRequest'],
+	inject: () => PromiseLike<T>
+): Promise<T> {
+	return injectedRequests.run(
+		{ baseRequest, claimed: false },
+		() => new Promise<T>((resolve, reject) => inject().then(resolve, reject))
+	);
 }
 
 /**
