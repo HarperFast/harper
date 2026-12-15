@@ -503,7 +503,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 	get isCollection() {
 		return this.#isCollection;
 	}
-	static coerceId(id: string): number | string {
+	static coerceId(id: string): number | string | bigint {
 		return id;
 	}
 	static parseQuery(search, query) {
