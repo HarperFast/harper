@@ -195,9 +195,10 @@ export async function assertRestoredFromSnapshot(node, leader) {
 	ok(!log.includes(copyRequest), decisions.join('\n'));
 }
 
-const replayLine = (peer) =>
+export const replayLine = (peer) =>
 	`Replaying this node's log of ${DATABASE} to ${peer.hostname} from its snapshot join, with no base copy`;
 export const copySentLine = (peer) => `Finished copy table ${TABLE} ${peer.hostname}`;
+export const copyStartLine = (peer) => `Starting a base copy of ${DATABASE} to ${peer.hostname}`;
 export const copyReasonLine = (peer, reason = '') => `copying ${DATABASE} to ${peer.hostname}: ${reason}`;
 
 /** Tears down each started node, a context through its latest node: a restart puts a new node object on its context. */
@@ -217,11 +218,8 @@ export async function assertReplayedTo(node, peers, timeoutMs = 60_000) {
 		);
 		const reason = log.split('\n').find((line) => line.includes(copyReasonLine(peer)));
 		ok(log.includes(replayLine(peer)), `${node.hostname} did not replay its log to ${peer.hostname}: ${reason}`);
-		ok(!log.includes(copySentLine(peer)), `${node.hostname} sent ${peer.hostname} a base copy: ${reason}`);
-		// a copy begun after the replay and still running has not finished a table yet
-		const afterReplay = log.slice(log.indexOf(replayLine(peer)));
-		const lateCopy = afterReplay.split('\n').find((line) => line.includes(copyReasonLine(peer)));
-		ok(!lateCopy, `${node.hostname} began a base copy to ${peer.hostname} after replaying: ${lateCopy}`);
+		// a copy still running has finished no table yet, and one the retention check forces gives no refusal reason
+		ok(!log.includes(copyStartLine(peer)), `${node.hostname} began a base copy to ${peer.hostname}: ${reason}`);
 	}
 }
 

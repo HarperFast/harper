@@ -3,7 +3,14 @@ import { ok } from 'node:assert';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { killHarper, startHarper } from '@harperfast/integration-testing';
-import { readLog, readLogSince, logMark, restartNode, sendOperation } from '../cluster/clusterShared.mjs';
+import {
+	readLog,
+	readLogSince,
+	logMark,
+	restartNode,
+	sendOperation,
+	waitForCondition,
+} from '../cluster/clusterShared.mjs';
 import {
 	ATTRIBUTES,
 	DATABASE,
@@ -16,6 +23,7 @@ import {
 	nameToMembers,
 	put,
 	remove,
+	replayLine,
 	startClone,
 	startCloneContext,
 	startSeededLeader,
@@ -211,6 +219,7 @@ suite('Clone Node - a member whose database was recreated is copied to (harper#5
 		await waitForSameRows([ctx.leader, ctx.member, joiner], expected, 'the joiner and the members to agree');
 		await assertReplayedTo(joiner, [ctx.member]);
 
+		const mark = await logMark(joiner);
 		// drop_database goes to every node unless told otherwise
 		await sendOperation(ctx.member, { operation: 'drop_database', database: DATABASE, replicated: false });
 		const unlessCreated = (error) => {
@@ -227,10 +236,25 @@ suite('Clone Node - a member whose database was recreated is copied to (harper#5
 		// the running replication workers keep the dropped database closed; a restart opens the new one
 		await restartNode(ctx.member);
 		await waitForSameRows([ctx.leader, ctx.member, joiner], expected, 'the recreated member to get every row back');
-		await waitForLogLine(
-			joiner,
-			copyReasonLine(ctx.member, 'the requester may have lost writes of its own that this node holds'),
-			`${joiner.hostname} to copy the recreated member's own writes back to it`
+		// which gap the refusal names first depends on what the restarted member has reconnected to; a copy is owed either way
+		const since = await waitForCondition(
+			async () => {
+				const text = await readLogSince(joiner, mark);
+				return text.includes(copySentLine(ctx.member)) && text;
+			},
+			{ timeoutMs: 120_000, pollMs: 500, description: `${joiner.hostname} to copy back to the recreated member` }
+		);
+		ok(
+			since.includes(copyReasonLine(ctx.member)),
+			since
+				.split('\n')
+				.filter((line) => line.includes(ctx.member.hostname))
+				.slice(-5)
+				.join('\n')
+		);
+		ok(
+			!since.includes(replayLine(ctx.member)),
+			`${joiner.hostname} replayed to the recreated member instead of copying`
 		);
 	});
 });

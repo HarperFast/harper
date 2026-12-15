@@ -913,13 +913,23 @@ interface CopyPassHold {
 	released: boolean;
 }
 
-function releaseIdleCopyPassHold(hold: CopyPassHold): void {
+const COPY_PASS_UNLOCK_RETRIES = 6;
+
+function releaseIdleCopyPassHold(hold: CopyPassHold, attempt = 0): void {
 	if (!hold.ended || hold.inFlight > 0 || hold.released) return;
 	try {
 		hold.rootStore.unlock(hold.lockKey);
 		hold.released = true;
 	} catch (error) {
-		logger.warn?.('Could not release a base copy pass lock; snapshots for joining nodes wait until it is', error);
+		// nothing settles an ended pass again, so only a retry can still release it
+		if (attempt < COPY_PASS_UNLOCK_RETRIES) {
+			logger.debug?.('Could not release a base copy pass lock; retrying', error);
+			setTimeout(releaseIdleCopyPassHold, 1000 << attempt, hold, attempt + 1).unref();
+		} else
+			logger.warn?.(
+				'Could not release a base copy pass lock; snapshots for joining nodes wait until this node restarts',
+				error
+			);
 	}
 }
 
@@ -8521,6 +8531,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const leadingDupCursorByNode: Map<number, number> = new Map();
 	const ownNodeIds = new WeakMap<object, number>();
 	function ownNodeIdOf(store: any): number {
+		// a legacy root with no audit path leaves a table without a store
+		if (!store) return getThisNodeId(store);
 		let ownNodeId = ownNodeIds.get(store);
 		if (ownNodeId === undefined) ownNodeIds.set(store, (ownNodeId = getThisNodeId(store)));
 		return ownNodeId;
@@ -11581,6 +11593,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													anchoredInLogOrder && boundaryLogName === logName && anchorKey !== 0
 														? new Map([...(relayedAnchors ?? []), [getThisNodeName(), copyStartTime]])
 														: relayedAnchors;
+												logger.info?.(`Starting a base copy of ${databaseName} to ${remoteNodeName}`);
 												// Tell the follower a bulk copy is starting, its anchor, and the copy-cursor version, so it tracks
 												// a resume cursor a later leader can validate before trusting the skip or the anchor.
 												ws.send(
@@ -13169,7 +13182,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			pendingRouteState.attachTo(endTxnEvent);
 			if (frameHold) {
 				const hold = frameHold;
-				endTxnEvent.onSettled = () => settleCopyPassFrame(hold);
+				let settled = false;
+				// a queue that closes before the apply loop reads the frame drops it, so it can never commit
+				endTxnEvent.onSettled = endTxnEvent.onDropped = () => {
+					if (settled) return;
+					settled = true;
+					settleCopyPassFrame(hold);
+				};
 				frameHold = undefined;
 			}
 			if (tableSubscriptionToReplicator.send(endTxnEvent) === false) endTxnEvent.onSettled?.();

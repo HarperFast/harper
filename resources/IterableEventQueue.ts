@@ -62,28 +62,33 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	/**
 	 * Permanently close the queue. A final message is delivered before iteration ends when supplied. The queue
 	 * closes and emits 'close' once even if a listener throws on the final message; that error is then rethrown.
+	 * A buffered event with an `onDropped` callback is told once the queue has closed without delivering it.
 	 */
 	close(finalMessage?: Event) {
 		if (this.closed) return;
 		// Closing is authoritative: buffered events must not leak after revocation or policy failure.
-		if (this.queue) this.queue.length = 0;
-		this.closedWith = finalMessage;
+		const dropped = this.queue?.length ? this.queue.splice(0) : undefined;
 		try {
-			if (finalMessage !== undefined) this.send(finalMessage);
-		} finally {
-			// a listener handling the final message may already have closed the queue
-			if (!this.closed) {
-				this.closed = true;
-				if (this.resolveNext) {
-					this.resolveNext({ value: undefined, done: true });
-					this.resolveNext = null;
-				}
-				try {
-					this.emit('close');
-				} finally {
-					this.consumer?.closed();
+			this.closedWith = finalMessage;
+			try {
+				if (finalMessage !== undefined) this.send(finalMessage);
+			} finally {
+				// a listener handling the final message may already have closed the queue
+				if (!this.closed) {
+					this.closed = true;
+					if (this.resolveNext) {
+						this.resolveNext({ value: undefined, done: true });
+						this.resolveNext = null;
+					}
+					try {
+						this.emit('close');
+					} finally {
+						this.consumer?.closed();
+					}
 				}
 			}
+		} finally {
+			if (dropped) for (const message of dropped) message?.onDropped?.();
 		}
 	}
 	getNextMessage() {

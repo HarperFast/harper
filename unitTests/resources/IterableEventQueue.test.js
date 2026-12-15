@@ -99,6 +99,21 @@ describe('IterableEventQueue', () => {
 		assert.deepEqual(await next, { value: undefined, done: true }, 'a waiting consumer is released');
 	});
 
+	it('tells each event close discards that it was dropped, once the queue is closed, and no delivered one', async () => {
+		const q = new IterableEventQueue();
+		const dropped = [];
+		const event = (n) => ({ n, onDropped: () => dropped.push([n, q.closed, q.send({ late: n })]) });
+		q.send(event(1));
+		q.send(event(2));
+		q.send({ n: 3 });
+		const iterator = q[Symbol.asyncIterator]();
+		assert.equal((await iterator.next()).value.n, 1);
+		q.close();
+		assert.deepEqual(dropped, [[2, true, false]]);
+		q.close();
+		assert.equal(dropped.length, 1, 'a second close drops nothing');
+	});
+
 	it('close can deliver one terminal error before completing iteration', async () => {
 		const q = new IterableEventQueue();
 		const error = new Error('policy failed');
