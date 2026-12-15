@@ -1,7 +1,7 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
-const { estimateCondition, estimatedEntryCount, intersectionEstimate } = require('#src/resources/search');
+const { estimateCondition, estimatedEntryCount, intersectionEstimate, WHOLE_NULL } = require('#src/resources/search');
 
 describe('estimatedEntryCount', () => {
 	const { setupTestDBPath } = require('../testUtils');
@@ -84,6 +84,10 @@ describe('a store estimating zero entries', () => {
 		};
 		const estimated = estimateCondition(table)({ attribute: 'attr', comparator: 'ne', value: null });
 		assert.strictEqual(estimated, 0);
+		assert.strictEqual(
+			estimateCondition(table)({ attribute: 'attr', comparator: 'ne', value: null, [WHOLE_NULL]: true }),
+			Infinity
+		);
 		table.indices.any = table.indices.attr;
 		assert.strictEqual(estimateCondition(table)({ attribute: 'any', comparator: 'ne', value: null }), Infinity);
 		const listed = {

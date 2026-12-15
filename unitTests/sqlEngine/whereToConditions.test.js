@@ -79,7 +79,7 @@ describe('sqlEngine whereToConditions: index-aware residualization', () => {
 			{ name: 'sparse', type: 'Int', indexed: true, indexNulls: false },
 		];
 		const isNull = (name) => ({ kind: 'isNull', expr: col(name), negated: false });
-		const isNullCondition = { attribute: 'b', comparator: 'ne', value: null, negated: true };
+		const isNullCondition = { attribute: 'b', comparator: 'ne', value: null, negated: true, [WHOLE_NULL]: true };
 		const pushed = whereToConditions(
 			{ kind: 'logical', op: 'and', args: [binop('=', 'status', 'x'), isNull('b')] },
 			attrs
@@ -98,7 +98,7 @@ describe('sqlEngine whereToConditions: index-aware residualization', () => {
 		);
 
 		const notNull = whereToConditions({ kind: 'isNull', expr: col('b'), negated: true }, attrs);
-		assert.deepStrictEqual(notNull.conditions, [{ attribute: 'b', comparator: 'ne', value: null }]);
+		assert.deepStrictEqual(notNull.conditions, [{ attribute: 'b', comparator: 'ne', value: null, [WHOLE_NULL]: true }]);
 		assert.strictEqual(conditionUsesIndex(notNull.conditions[0], attrs), true);
 
 		const residual = whereToConditions(isNull('sparse'), attrs);
@@ -172,8 +172,11 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 		assert.strictEqual(conditionUsesIndex(conditions[0], attrs), true);
 		assert.strictEqual(conditionUsesIndex(conditions[0], attrs, true), false);
 		assert.strictEqual(conditionIsPushable(conditions[0], attrs), true);
-		const scalar = { attribute: 'name', comparator: 'ne', value: null };
-		assert.strictEqual(conditionUsesIndex(scalar, attrs, true), true);
+		const pk = { attribute: 'id', comparator: 'ne', value: null };
+		assert.strictEqual(conditionUsesIndex(pk, [{ ...attrs[1], indexNulls: true }], true), true);
+		const scalar = whereToConditions(isNull('name', true), attrs).conditions[0];
+		assert.strictEqual(conditionUsesIndex(scalar, attrs), true);
+		assert.strictEqual(conditionUsesIndex(scalar, attrs, true), false);
 		const excluded = whereToConditions(notIn('val', 'x'), attrs).conditions[0];
 		assert.strictEqual(conditionUsesIndex(excluded, attrs), true);
 		assert.strictEqual(conditionUsesIndex(excluded, attrs, true), false);
@@ -199,21 +202,19 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 		assert.strictEqual(JSON.stringify(condition), '{"attribute":"val","comparator":"ne","value":null}');
 	});
 
-	it('leaves a scalar column unmarked', () => {
+	it('marks scalar columns too, leaving only the primary key unmarked', () => {
 		const { conditions } = whereToConditions(
-			and(driver, isNull('name'), isNull('name', true), binop('!=', 'name', 'x')),
+			and(driver, isNull('name'), isNull('name', true), binop('!=', 'name', 'x'), binop('!=', 'id', 'x')),
 			attrs
 		);
 		assert.deepStrictEqual(conditions.slice(1), [
-			{ attribute: 'name', comparator: 'ne', value: null, negated: true },
-			{ attribute: 'name', comparator: 'ne', value: null },
+			{ ...ne('name', null), negated: true },
+			ne('name', null),
 			{
-				conditions: [
-					{ attribute: 'name', comparator: 'ne', value: 'x' },
-					{ attribute: 'name', comparator: 'ne', value: null },
-				],
+				conditions: [ne('name', 'x'), ne('name', null)],
 				operator: 'and',
 			},
+			{ attribute: 'id', comparator: 'ne', value: 'x' },
 		]);
 	});
 });

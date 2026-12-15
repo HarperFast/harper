@@ -18,7 +18,7 @@
 
 import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
-import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+import { WHOLE_NULL } from '../../resources/search.ts';
 import { stringToNumber } from '../expressions/values.ts';
 import {
 	isAmbiguousKey,
@@ -437,9 +437,8 @@ function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[])
 		for (const child of condition.conditions) markWholeNull(child, attributes);
 	} else if (condition.comparator === 'ne') {
 		const attribute = attributes.find((x) => x.name === condition.attribute);
-		// a list is typed 'array'; search compares a primary key as one value
-		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string))
-			condition[WHOLE_NULL] = true;
+		// search compares a primary key as one value
+		if (attribute && !attribute.isPrimaryKey) condition[WHOLE_NULL] = true;
 	}
 }
 
