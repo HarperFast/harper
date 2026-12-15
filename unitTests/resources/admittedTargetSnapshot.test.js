@@ -56,6 +56,12 @@ describe('admittedTargetSnapshot', () => {
 			admittedTargetSnapshot(related()),
 			admittedTargetSnapshot(target('/names', { select: ['name'] }))
 		);
+		// a select also stored under another property is an alias the copy keeps, so it is not shared
+		const aliasNames = names(3);
+		const aliased = admittedTargetSnapshot(target('/names-alias', { select: aliasNames, extra: aliasNames }));
+		const unaliased = admittedTargetSnapshot(target('/names-alias', { select: names(3), extra: names(3) }));
+		assert.notStrictEqual(unaliased, aliased);
+		assert.ok(!Object.isFrozen(aliased));
 		// still shared with the other roles' selects on the same target
 		assert.strictEqual(admittedTargetSnapshot(target('/names', { select: names(499) })), fewer);
 		assert.strictEqual(admittedTargetSnapshot(target('/names', { select: names(500) })), first);
