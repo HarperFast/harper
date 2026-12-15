@@ -11716,10 +11716,14 @@ export function makeTable(options): TableResourceClass {
 					}
 					// The log key of the write the entry came from, where no further read is needed for it: an unresolved
 					// RocksDB head is its version unless the row carries refs. Left unset where the live entry says more
-					// than the start did: every version (an MQTT session acknowledges each), a transaction's begin, or
-					// that the row is only a stub.
+					// than the start did: every version (an MQTT session acknowledges each), a raw payload, a
+					// transaction's begin, or that the row is only a stub.
 					const headKey =
-						!entry || includeSuperseded || request.supportsTransactions || entry.metadataFlags & INVALIDATED
+						!entry ||
+						includeSuperseded ||
+						state.rawEvents ||
+						request.supportsTransactions ||
+						entry.metadataFlags & INVALIDATED
 							? undefined
 							: !isRocksDB || startTime !== undefined
 								? localTime

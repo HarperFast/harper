@@ -261,6 +261,15 @@ describe('Single-record subscription entry read', () => {
 		]);
 	});
 
+	it('still sends a subscriber of raw events the live write after its starting value', async () => {
+		const request = { rawEvents: true, includeSuperseded: false };
+		assert.deepEqual(await subscribeInsidePass('twice-raw', request), [
+			['put', 'v2'],
+			['put', 'v2'],
+			['put', 'v3'],
+		]);
+	});
+
 	it('sends a resuming subscriber the write it replayed once, after it goes live', async () => {
 		const request = { startTime: true, omitCurrent: true, reportProgress: true };
 		assert.deepEqual(await subscribeInsidePass('once-resume', request), [
