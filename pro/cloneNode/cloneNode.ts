@@ -1396,6 +1396,17 @@ async function cloneSnapshots(
 		restart();
 		throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
 	};
+	const { databases } = await import('../../resources/databases.ts');
+	const { readSnapshotJoin, proveOwnLogWhole } = await import('../../resources/auditStore.ts');
+	// also on a retried attempt: its database was restored, and since written, by this clone setup only
+	const proveRestored = (dbName: string) => {
+		const tables: any[] = Object.values(databases[dbName] ?? {});
+		if (tables.length > 0)
+			proveOwnLogWhole(
+				tables[0].primaryStore.rootStore,
+				tables.every((table) => table.audit === true)
+			);
+	};
 	// before anything below can skip it: nothing else finishes a restore an earlier attempt left reserving a database
 	for (const dbName of databasesReservedByRestore()) {
 		if (typeof leaderName !== 'string' || !leaderName)
@@ -1406,6 +1417,7 @@ async function cloneSnapshots(
 			snapshotJoinIdentity(leaderName, getThisNodeName())
 		);
 		log(`Finished the interrupted restore of database '${dbName}' from the leader's snapshot`);
+		if (!restart) proveRestored(dbName);
 		finish(dbName, restart);
 	}
 	if (skipSnapshot || typeof leaderName !== 'string' || !leaderName) return;
@@ -1422,8 +1434,6 @@ async function cloneSnapshots(
 		log(`Could not describe the leader's databases to clone from a snapshot (${err}); copying instead`);
 		return;
 	}
-	const { databases } = await import('../../resources/databases.ts');
-	const { readSnapshotJoin, proveOwnLogWhole } = await import('../../resources/auditStore.ts');
 	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
 	for (const dbName of Object.keys(allDb ?? {})) {
 		const describe = allDb[dbName];
@@ -1439,6 +1449,7 @@ async function cloneSnapshots(
 		const joined = loaded?.auditStore && readSnapshotJoin(loaded.auditStore);
 		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) {
 			log(`Database '${dbName}' was already restored from the leader's snapshot`);
+			proveRestored(dbName);
 			continue;
 		}
 		if (refusal) {
@@ -1455,12 +1466,7 @@ async function cloneSnapshots(
 			);
 			log(`Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`);
 			restart = restored.restart;
-			const tables: any[] = Object.values(databases[dbName] ?? {});
-			if (!restart && tables.length > 0)
-				proveOwnLogWhole(
-					tables[0].primaryStore.rootStore,
-					tables.every((table) => table.audit === true)
-				);
+			if (!restart) proveRestored(dbName);
 		} catch (err) {
 			if (err instanceof SnapshotJoinBlocked) throw err;
 			log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');

@@ -97,7 +97,7 @@ raises the issuance ceiling to the floor, so it mints nothing at or below it. Th
 whose rows or retained history carry this node's id or an id with no name (`joinedOriginIdCheck`). And
 `proveOwnLogWhole` records, in process memory only, that every table was audited at the join; building an
 unaudited table class revokes it (`revokeOwnLogWhole`), and a restart loses it, since an older build could have
-written in between. Every other origin the node holds must reach the requester directly (the request's
+written in between; only a retried clone setup, which restored the database itself, records it again. Every other origin the node holds must reach the requester directly (the request's
 exclusion list) or by replay from the requester's own cursor for it, which a removed node has. That cursor counts
 only for an origin the requester says it holds whole (`originsHeldWhole`: a route certified from the origin's first
 entry, nothing copied in), since a cursor alone says nothing about rows below it; otherwise the copy runs as before.

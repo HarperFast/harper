@@ -2226,13 +2226,13 @@ export function ownLogProvenWhole(rootStore: any): boolean {
 	const proof = ownLogProof(rootStore);
 	return proof !== undefined && Atomics.load(proof, 0) === OWN_LOG_PROVEN;
 }
-/** Waits, up to `timeoutMs`, for a clone still restoring in this process to prove or revoke the own log. */
-export async function awaitOwnLogProof(rootStore: any, timeoutMs: number): Promise<boolean> {
+/** Waits, up to `timeoutMs` or until `stop()`, for a clone still restoring in this process to prove or revoke the own log. */
+export async function awaitOwnLogProof(rootStore: any, timeoutMs: number, stop?: () => boolean): Promise<boolean> {
 	const proof = ownLogProof(rootStore);
 	if (!proof) return false;
 	// the engine's shared buffer is not a SharedArrayBuffer, so it cannot be waited on
 	const deadline = performance.now() + timeoutMs;
-	while (Atomics.load(proof, 0) === 0 && performance.now() < deadline) await delay(50);
+	while (Atomics.load(proof, 0) === 0 && performance.now() < deadline && !stop?.()) await delay(50);
 	return Atomics.load(proof, 0) === OWN_LOG_PROVEN;
 }
 

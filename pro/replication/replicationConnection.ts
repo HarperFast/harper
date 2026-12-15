@@ -10823,7 +10823,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									const ownId = getThisNodeId(auditStore);
 									// a peer can ask while this process is still between the restore and its proof
 									if (cloneHoldsNewDatabases() && readSnapshotJoin(auditStore)?.node === getThisNodeName()) {
-										await awaitOwnLogProof(auditStore.rootStore, OWN_LOG_PROOF_WAIT_MS);
+										await awaitOwnLogProof(
+											auditStore.rootStore,
+											OWN_LOG_PROOF_WAIT_MS,
+											() => closed || wsClosed || connectionSuperseded()
+										);
 										if (closed || wsClosed || connectionSuperseded()) return;
 									}
 									try {
