@@ -19,6 +19,7 @@ import {
 	DatabaseClosingError,
 	DatabaseShardingHeldError,
 	hdbErrors,
+	ServerError,
 } from '../utility/errors/hdbError.ts';
 import { getDatabases } from '../resources/databases.ts';
 import { relatedRecordData } from '../resources/Table.ts';
@@ -64,6 +65,8 @@ interface SelectAST {
 	group?: any[];
 	limit?: any;
 	offset?: any;
+	distinct?: boolean;
+	distinctOn?: any[];
 	toString(): string;
 }
 
@@ -418,8 +421,14 @@ class SQLSearch {
 				return;
 			}
 
-			if (col.aggregatorid) {
-				this.has_aggregator = true;
+			// An aggregate nested in an expression combines rows as much as a top-level one
+			if (!this.has_aggregator && !(col instanceof sqlAst.Column)) {
+				for (const node of astNodes(col)) {
+					if (node instanceof sqlAst.AggrValue) {
+						this.has_aggregator = true;
+						break;
+					}
+				}
 			}
 
 			if (!col.aggregatorid && !col.funcid) {
@@ -881,6 +890,7 @@ class SQLSearch {
 			//We don't need to do anything with the alias if the orderby is an aggregator
 			if (orderBy.expression.aggregatorid) {
 				orderBy.is_aggregator = true;
+				this._assertOrderByAggregatesSelected(orderBy.expression);
 				return;
 			}
 
@@ -890,6 +900,13 @@ class SQLSearch {
 				return;
 			} else {
 				orderBy.is_ordinal = false;
+			}
+
+			if (!(orderBy.expression instanceof sqlAst.Column)) {
+				orderBy.is_computed = true;
+				this._bindOrderByAliasOperands(orderBy.expression);
+				this._assertOrderByAggregatesSelected(orderBy.expression);
+				return;
 			}
 
 			let foundColumn = this.statement.columns.filter((col) => {
@@ -916,8 +933,9 @@ class SQLSearch {
 			let selectColumn = foundColumn[0];
 
 			//These values are used in later steps to help evaluate how best to treat the order by statement in our logic
-			orderBy.is_func = !!selectColumn.funcid;
 			orderBy.is_aggregator = !!selectColumn.aggregatorid;
+			orderBy.is_computed =
+				!orderBy.is_aggregator && Boolean(selectColumn.as) && !(selectColumn instanceof sqlAst.Column);
 
 			if (!selectColumn.as) {
 				orderBy.initial_select_column = Object.assign(new sqlAst.Column(), orderBy.expression);
@@ -935,29 +953,85 @@ class SQLSearch {
 				aliasExpression.toString = () => selectColumn.as;
 				orderBy.expression = aliasExpression;
 			}
-			if (!orderBy.is_aggregator) {
-				const targetObj = orderBy.is_func ? new sqlAst.FuncValue() : new sqlAst.Column();
-				orderBy.initial_select_column = Object.assign(targetObj, selectColumn);
+			if (!orderBy.is_aggregator && !orderBy.is_computed) {
+				orderBy.initial_select_column = Object.assign(new sqlAst.Column(), selectColumn);
 			}
 		});
 	}
 
 	/**
-	 * This ensures that the non-aggregator columns included in the order by statement are included in the table data for the
-	 * first pass of alasql
+	 * The in-memory engine resolves a select alias only when it is a whole ORDER BY item; an operand inside an
+	 * expression reads the source row. A column of the named table wins over an alias, as in `_findColumn`, and a
+	 * qualified name can be an alias because `SelectValidator` accepts `t.alias` as one.
 	 * @private
 	 */
-	_addNonAggregatorsToFetchColumns() {
-		const nonAggrOrderByCols = this.statement.order.filter((ob) => !ob.is_aggregator && !ob.is_ordinal);
-		const nonAggrColumnids = nonAggrOrderByCols.map((ob) => {
-			if (ob.is_func) {
-				const colIdArg = ob.initial_select_column.args.filter((arg) => !!arg.columnid_orig);
-				return { columnid: colIdArg[0].columnid_orig };
-			} else {
-				return { columnid: ob.expression.columnid_orig };
+	_bindOrderByAliasOperands(expression) {
+		const replacements = [];
+		for (const node of astNodes(expression)) {
+			for (const key in node) {
+				if (!Object.hasOwn(node, key)) continue;
+				const operand = node[key];
+				if (!(operand instanceof sqlAst.Column)) continue;
+				const name = operand.columnid_orig;
+				const tableName = operand.tableid_orig;
+				const namesColumn = this.all_table_attributes.some(
+					(attribute) =>
+						attribute.attribute === name &&
+						(tableName === undefined || attribute.table.as === tableName || attribute.table.tableid === tableName)
+				);
+				if (namesColumn) continue;
+				const selectColumn = this.statement.columns.find((col) => col.as_orig === name);
+				if (selectColumn) replacements.push({ node, key, selectColumn });
 			}
-		});
-		this._addFetchColumns(nonAggrColumnids);
+		}
+		for (const { node, key, selectColumn } of replacements) {
+			node[key] = new sqlAst.UniOp({ right: clone(selectColumn) });
+		}
+	}
+
+	/**
+	 * The in-memory engine evaluates an ORDER BY aggregate only when the select list has the same one (it keeps a
+	 * HAVING-only aggregate under a name ORDER BY does not look up), so any other would sort on nothing.
+	 * @private
+	 */
+	_assertOrderByAggregatesSelected(expression) {
+		const selected = new Set();
+		for (const node of astNodes(this.statement.columns)) {
+			if (node instanceof sqlAst.AggrValue) selected.add(node.toString());
+		}
+		for (const node of astNodes(expression)) {
+			if (node instanceof sqlAst.AggrValue && !selected.has(node.toString())) {
+				throw new ClientError('An aggregate in ORDER BY must also be in the select list');
+			}
+		}
+	}
+
+	_addNonAggregatorsToFetchColumns() {
+		this._addFetchColumns(
+			this.statement.order
+				.filter((ob) => !ob.is_aggregator && !ob.is_ordinal && !ob.is_computed)
+				.map((ob) => ob.initial_select_column)
+		);
+	}
+
+	/**
+	 * The first pass may cut rows with LIMIT and OFFSET only when the final pass turns each row it receives into exactly
+	 * one output row and sorts by the table columns the first pass sorts by; otherwise a row the final result needs is
+	 * gone before the final pass runs.
+	 * @private
+	 */
+	_limitsFirstPass(): boolean {
+		// The in-memory engine treats LIMIT 0 as no limit
+		return Boolean(
+			this.statement.limit?.value &&
+			!this.has_aggregator &&
+			!this.statement.group &&
+			!this.has_ordinal &&
+			!this.statement.joins &&
+			!this.statement.distinct &&
+			!this.statement.distinctOn &&
+			!this.statement.order?.some((ob) => ob.is_aggregator || ob.is_computed)
+		);
 	}
 
 	/**
@@ -1029,36 +1103,21 @@ class SQLSearch {
 		whereClause = whereClause.replace(/NOT\(NULL\)/g, 'NOT NULL');
 
 		let orderClause = '';
-		//the only time we need to include the order by statement in the first pass is when there are no aggregators,
-		// no ordinals in order by, and/or no group by statements AND there is a LIMIT because final sorting will be done on
-		// the data that is returned from the 2nd alasql pass
-		if (
-			this.statement.order &&
-			!this.has_ordinal &&
-			!this.has_aggregator &&
-			!this.statement.group &&
-			this.statement.limit
-		) {
-			orderClause = 'ORDER BY ' + this.statement.order.toString();
-			//because of the alasql bug with orderby (CORE-929), we need to add the ORDER BY column to the select with the
-			// alias to ensure it's available for sorting in the first pass
-			this.statement.order.forEach((ob) => {
-				if (ob.is_func) {
-					select.push(ob.initial_select_column.toString());
-				} else if (ob.initial_select_column.tableid) {
-					select.push(
-						`${ob.initial_select_column.tableid}.${ob.initial_select_column.columnid} AS ${ob.expression.columnid}`
-					);
-				} else {
-					select.push(`${ob.initial_select_column.columnid} AS ${ob.expression.columnid}`);
-				}
-			});
-		}
-
 		let limit = '';
 		let offset = '';
-		if (!this.has_aggregator && !this.statement.group && !this.has_ordinal && !this.statement.joins) {
-			limit = this.statement.limit ? 'LIMIT ' + this.statement.limit : '';
+		if (this._limitsFirstPass()) {
+			if (this.statement.order) {
+				// A user alias could repeat another sort key's name or a primary key's `<table>.<key>` name and overwrite
+				// it, so sort keys are named by position
+				const firstPassOrder = this.statement.order.map((ob, index) => {
+					const sortName = generatedName(`order ${index}`);
+					const column = ob.initial_select_column;
+					select.push(`${column.tableid ? column.tableid + '.' : ''}${column.columnid} AS ${sortName}`);
+					return Object.assign(new sqlAst.Expression(), ob, { expression: { toString: () => sortName } });
+				});
+				orderClause = 'ORDER BY ' + firstPassOrder.join(', ');
+			}
+			limit = 'LIMIT ' + this.statement.limit;
 			offset = this.statement.offset ? 'OFFSET ' + this.statement.offset : '';
 		}
 
@@ -1163,6 +1222,7 @@ class SQLSearch {
 	 */
 	async _getData(allColumns): Promise<void> {
 		try {
+			const limitsFirstPass = this._limitsFirstPass();
 			const tableSearches = allColumns.reduce((acc, column) => {
 				const tableKey = `${column.table.databaseid}_${column.table.as ? column.table.as : column.table.tableid}`;
 				if (!acc[tableKey]) {
@@ -1208,6 +1268,13 @@ class SQLSearch {
 					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
+					// get() hides a row that expired after the first pass's scan read it, and a row can be deleted between
+					// passes. It can be dropped only while the page is not cut yet: nothing refills a cut page.
+					if (theRow == null) {
+						if (limitsFirstPass) throw new ServerError('A row on the first pass page was removed before it was read');
+						delete this.data[schemaTable].__mergedData[theId];
+						continue;
+					}
 					for (let j = 0; j < tableColsLength; j++) {
 						const val = table.columns[j];
 						let attrVal = theRow[val] === undefined ? null : theRow[val];
@@ -1261,7 +1328,7 @@ class SQLSearch {
 
 		if (this.statement.order) {
 			this.statement.order.forEach((ob) => {
-				if (ob.is_ordinal) {
+				if (!ob.initial_select_column) {
 					return;
 				}
 				const found = this.statement.columns.filter((col) => {
@@ -1288,13 +1355,7 @@ class SQLSearch {
 
 		//if we processed the offset in first sql pass it will force it again which will cause no records to be returned
 		// this deletes the offset and also the limit if they were already run in the first pass
-		if (
-			!this.has_aggregator &&
-			!this.statement.group &&
-			!this.has_ordinal &&
-			this.statement.limit &&
-			!this.statement.joins
-		) {
+		if (this._limitsFirstPass()) {
 			delete this.statement.limit;
 			delete this.statement.offset;
 		}
