@@ -589,6 +589,17 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-sourced'), STATUS.HEALTHY);
 	});
 
+	it("keeps a dedicated worker's failure through main's own failure of the application and its retry", async () => {
+		lifecycle.dedicatedWorkerFailed('status-isokeep', new Error('dedicated worker did not start'), 'failed to load');
+		await application('status-isokeep', 'branchedDatabases: [data]\n');
+		await scan();
+		assert.equal(registry.getStatus('status-isokeep')?.loadFailedOnWorker, true, 'precondition');
+
+		await scan();
+
+		assert.equal(registry.getStatus('status-isokeep')?.loadFailedOnWorker, true);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
@@ -710,6 +721,32 @@ describe('application status on a thread that has run plugins', function () {
 
 			assert.notEqual(registry.getStatus('status-pinned.eu')?.status, STATUS.ERROR);
 			assert.equal(registry.getStatus('status-pinned.eu.onlyInShop'), undefined);
+		} finally {
+			await fs.rm(shop, { recursive: true, force: true });
+			await fs.rm(shopEu, { recursive: true, force: true });
+		}
+	});
+
+	it('keeps the failure of one it cannot reload here when a removed application had failed over it', async () => {
+		const root = configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT);
+		const shop = path.join(root, 'status-twice');
+		const shopEu = path.join(root, 'status-twice.eu');
+		await fs.mkdir(shopEu, { recursive: true });
+		await fs.writeFile(path.join(shopEu, 'config.yaml'), 'branchedDatabases: [data]\n');
+		try {
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			assert.equal(registry.getStatus('status-twice.eu')?.loadFailed, true, 'precondition');
+			// added after `status-twice.eu` failed, so its nested `eu` fails over that failure
+			await fs.mkdir(path.join(shop, 'node_modules', 'eu'), { recursive: true });
+			await fs.writeFile(path.join(shop, 'config.yaml'), 'eu:\n  package: eu\n');
+			await fs.writeFile(path.join(shop, 'node_modules', 'eu', 'config.yaml'), 'branchedDatabases: [data]\n');
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+
+			await fs.rm(shop, { recursive: true, force: true });
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+
+			assert.equal(registry.getStatus('status-twice.eu')?.status, STATUS.ERROR);
+			assert.equal(registry.getStatus('status-twice.eu')?.loadFailed, true);
 		} finally {
 			await fs.rm(shop, { recursive: true, force: true });
 			await fs.rm(shopEu, { recursive: true, force: true });

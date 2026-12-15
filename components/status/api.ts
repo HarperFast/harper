@@ -180,7 +180,6 @@ export const lifecycle = {
 		claimForDedicatedWorker(componentName);
 	},
 
-	/** Claimed like `dedicatedWorkerFailed` */
 	dedicatedWorkerRunning(componentName: string, message?: string): void {
 		componentStatusRegistry.markLoaded(componentName, message);
 		claimForDedicatedWorker(componentName);

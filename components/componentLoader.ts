@@ -147,6 +147,21 @@ function heldByDedicatedWorker(componentStatusName: string): boolean {
 	);
 }
 
+// Who recorded a key's standing load failure, kept apart from `loaderReports`: a later write on the key, such as the
+// component reporting itself, replaces the revision but not the failure.
+const loadFailureOwners = new Map<string, Set<string>>();
+
+function failureOwnedByAnother(application: string, componentStatusName: string): boolean {
+	if (!statusForComponent(componentStatusName).get()?.loadFailed) return false;
+	for (const owner of loadFailureOwners.get(componentStatusName) ?? []) if (owner !== application) return true;
+	return false;
+}
+
+function endLoadFailure(componentStatusName: string): void {
+	componentLifecycle.completed(componentStatusName);
+	loadFailureOwners.delete(componentStatusName);
+}
+
 // Another application's report under a key both can name (`shop.eu` is also `shop`'s nested package `eu`), or a
 // dedicated worker's: this load neither replaces it nor ends its load failure.
 function reportedByAnother(application: string | undefined, componentStatusName: string): boolean {
@@ -154,6 +169,7 @@ function reportedByAnother(application: string | undefined, componentStatusName:
 	if (!current) return false;
 	if (heldByDedicatedWorker(componentStatusName)) return application !== componentStatusName;
 	if (application === undefined) return false;
+	if (failureOwnedByAnother(application, componentStatusName)) return true;
 	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return false;
 	for (const [owner, reports] of loaderReports) {
 		if (owner !== application && reports.get(componentStatusName) === current.lastChecked) return true;
@@ -161,7 +177,7 @@ function reportedByAnother(application: string | undefined, componentStatusName:
 	return false;
 }
 
-// Nor over what a component reported itself.
+// Not over another's report, nor over what a component reported itself.
 function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
 	if (reportedByAnother(application, componentStatusName)) return false;
 	const current = statusForComponent(componentStatusName).get();
@@ -193,11 +209,11 @@ function markLoadedUnlessReported(application: string | undefined, componentStat
 function markPluginLoaded(application: string | undefined, componentStatusName: string, message: string): void {
 	if (reportedByAnother(application, componentStatusName)) return;
 	markLoadedUnlessReported(application, componentStatusName, message);
-	componentLifecycle.completed(componentStatusName);
+	endLoadFailure(componentStatusName);
 }
 
 function markApplicationLoaded(application: string | undefined, statusName: string): void {
-	if (!reportedByAnother(application, statusName)) componentLifecycle.completed(statusName);
+	if (!reportedByAnother(application, statusName)) endLoadFailure(statusName);
 }
 
 function recordLoadFailure(
@@ -208,8 +224,15 @@ function recordLoadFailure(
 ): void {
 	if (application !== undefined) applicationsToReload.add(application);
 	if (application !== componentStatusName && heldByDedicatedWorker(componentStatusName)) return;
+	const standing = statusForComponent(componentStatusName).get()?.loadFailed
+		? loadFailureOwners.get(componentStatusName)
+		: undefined;
 	componentLifecycle.failed(componentStatusName, error, message);
 	recordLoaderReport(application, componentStatusName);
+	if (application === undefined) return;
+	const owners = standing ?? new Set<string>();
+	owners.add(application);
+	loadFailureOwners.set(componentStatusName, owners);
 }
 
 // Released only after the retried application's reload, so a parent that keeps failing does not reload the other each scan.
@@ -221,10 +244,14 @@ function clearLoaderReports(appName: string, retrying = false): void {
 	coveredToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
+	for (const [key, owners] of loadFailureOwners)
+		if (owners.delete(appName) && owners.size === 0) loadFailureOwners.delete(key);
 	const otherApplications = applicationsExtending(appName);
 	const covered = new Map<string, { owner: string; recorded: Date }>();
 	for (const [key, recorded] of reports ?? []) {
-		if (statusForComponent(key).get()?.lastChecked !== recorded) continue;
+		const current = statusForComponent(key).get();
+		// A dedicated worker's failure there stands until it runs or the application is no longer isolated.
+		if (current?.lastChecked !== recorded || current.loadFailedOnWorker) continue;
 		const owner = otherApplications
 			.filter((other) => key === other || key.startsWith(other + '.'))
 			.sort((a, b) => b.length - a.length)[0];
@@ -245,6 +272,7 @@ function releaseCoveredKey(key: string, owner: string): void {
 	if (!reloadableHere(owner)) {
 		if (key === owner ? statusForComponent(key).get()?.status !== STATUS.ERROR : loaderReports.get(owner)?.has(key))
 			return;
+		if (statusForComponent(key).get()?.loadFailed && loadFailureOwners.get(key)?.has(owner)) return;
 	}
 	componentLifecycle.cleared(key);
 	if (reloadableHere(owner) && (key === owner || loaderReports.get(owner)?.has(key))) {
