@@ -97,15 +97,17 @@ function eventTypeProperty(type: string, key: number): EventTypeProperty {
 	value.copy(properties, 6 + name.length);
 	return Object.freeze({ key, properties });
 }
-/** Every type SubscriptionsSession delivers; each key keeps clear of the protocol versions and QOS_TEMPLATE_KEY. */
+/** Complete for what SubscriptionsSession delivers; each key keeps clear of the protocol versions and QOS_TEMPLATE_KEY. */
 const EVENT_TYPE_PROPERTIES = new Map<string, EventTypeProperty>([
 	['put', eventTypeProperty('put', 0x10)],
 	['patch', eventTypeProperty('patch', 0x20)],
 	['delete', eventTypeProperty('delete', 0x30)],
 	['message', eventTypeProperty('message', 0x40)],
 ]);
-/** The largest value a four-byte Variable Byte Integer holds, so the largest Remaining Length. */
+/** The largest Remaining Length: the most a four-byte Variable Byte Integer holds. */
 const MAX_REMAINING_LENGTH = 268_435_455;
+/** More than a topic (at most 65,535 bytes), a packet identifier and a type property add to a payload. */
+const TYPED_PUBLISH_OVERHEAD = 0x20000;
 function variableByteIntegerLength(value: number): number {
 	return value < 0x80 ? 1 : value < 0x4000 ? 2 : value < 0x200000 ? 3 : 4;
 }
@@ -126,9 +128,29 @@ function typedRemainingLength(topic: string, payloadBytes: number, qos: number, 
 	return 2 + Buffer.byteLength(topic) + (qos > 0 ? 2 : 0) + typed.properties.length + payloadBytes;
 }
 /**
- * A v5 PUBLISH carrying its event's `type`, written in one pass: mqtt-packet's generic property writer costs more than
- * the rest of the frame. Undefined when the property takes the frame past the protocol's size limit.
+ * The event's type property, unless the client is MQTT 3.1.1, the event has no type, or the property would take the
+ * frame past the protocol's limit or the client's Maximum Packet Size (the frame then goes without it, as a SUBACK
+ * drops its reason).
  */
+function eventTypeFor(
+	eventType: string | undefined,
+	protocolVersion: number,
+	maximumPacketSize: number | undefined,
+	topic: string,
+	encoding: SharedMessageEncoding,
+	payload: unknown,
+	qos: number
+): EventTypeProperty | undefined {
+	const typed = protocolVersion === 5 ? EVENT_TYPE_PROPERTIES.get(eventType) : undefined;
+	if (typed === undefined) return;
+	const bytes = payloadLength(encoding, payload);
+	if (!maximumPacketSize && bytes <= MAX_REMAINING_LENGTH - TYPED_PUBLISH_OVERHEAD) return typed;
+	const remaining = typedRemainingLength(topic, bytes, qos, typed);
+	if (remaining > MAX_REMAINING_LENGTH) return;
+	if (maximumPacketSize && 1 + variableByteIntegerLength(remaining) + remaining > maximumPacketSize) return;
+	return typed;
+}
+/** A v5 PUBLISH carrying its event's `type`, written in one pass: mqtt-packet's generic property writer costs more than the rest of the frame. */
 function typedPublish(
 	topic: string,
 	payload: Buffer | string | undefined,
@@ -137,9 +159,8 @@ function typedPublish(
 	messageId: number,
 	dup: boolean,
 	typed: EventTypeProperty
-): Buffer | undefined {
+): Buffer {
 	const remaining = typedRemainingLength(topic, payloadBytes, qos, typed);
-	if (remaining > MAX_REMAINING_LENGTH) return;
 	const frame = Buffer.allocUnsafe(1 + variableByteIntegerLength(remaining) + remaining);
 	frame[0] = 0x30 | (dup ? 0x08 : 0) | (qos << 1);
 	let offset = 1;
@@ -1054,12 +1075,15 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			}
 			const generalTopic = lastGeneralTopic;
 			const qos = subscription.qos || 0;
-			let typed = mqttOptions.protocolVersion === 5 ? EVENT_TYPE_PROPERTIES.get(eventType) : undefined;
-			if (typed !== undefined && maximumPacketSize) {
-				const remaining = typedRemainingLength(topic, payloadLength(encoding, payload), qos, typed);
-				// a frame the property would take past the client's Maximum Packet Size goes untyped, as a SUBACK drops its reason
-				if (1 + variableByteIntegerLength(remaining) + remaining > maximumPacketSize) typed = undefined;
-			}
+			const typed = eventTypeFor(
+				eventType,
+				mqttOptions.protocolVersion,
+				maximumPacketSize,
+				topic,
+				encoding,
+				payload,
+				qos
+			);
 			if (qos > 0 && messageId && !dup) {
 				// A QoS 1/2 PUBLISH differs between its subscribers only in the packet identifier, so
 				// one generated frame serves as the template and each subscriber gets a copy with its
@@ -1070,9 +1094,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const template = getSharedFrame(encoding, key, topic);
 				let packet: Buffer;
 				if (template === undefined) {
-					packet =
-						(typed && typedPublish(topic, payload, payloadLength(encoding, payload), qos, messageId, false, typed)) ||
-						untypedPublish(topic, payload, qos, messageId, mqttOptions);
+					packet = typed
+						? typedPublish(topic, payload, payloadLength(encoding, payload), qos, messageId, false, typed)
+						: untypedPublish(topic, payload, qos, messageId, mqttOptions);
 					if (encoding.hits > 0) setSharedFrame(encoding, key, topic, packet);
 				} else {
 					packet = Buffer.allocUnsafe(template.length);
@@ -1090,10 +1114,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					qos,
 					dup,
 				};
-				const packet =
-					(typed &&
-						typedPublish(topic, payload, payloadLength(encoding, payload), qos, packetData.messageId, dup, typed)) ||
-					generate(packetData, mqttOptions);
+				const packet = typed
+					? typedPublish(topic, payload, payloadLength(encoding, payload), qos, packetData.messageId, dup, typed)
+					: generate(packetData, mqttOptions);
 				sendPacket(send, packet, packetMethodName(packetData), generalTopic);
 			} else {
 				// A QoS 0 PUBLISH carries no message identifier, so the whole packet depends only on
@@ -1106,9 +1129,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const key = mqttOptions.protocolVersion + (typed?.key ?? 0);
 				let packet = getSharedFrame(encoding, key, topic);
 				if (packet === undefined) {
-					packet =
-						(typed && typedPublish(topic, payload, payloadLength(encoding, payload), 0, 0, false, typed)) ||
-						untypedPublish(topic, payload, 0, undefined, mqttOptions);
+					packet = typed
+						? typedPublish(topic, payload, payloadLength(encoding, payload), 0, 0, false, typed)
+						: untypedPublish(topic, payload, 0, undefined, mqttOptions);
 					// only worth retaining once a second subscriber has shown up; caching a packet
 					// for a fan-out of one just pins a whole buffer nothing will read
 					if (encoding.hits > 0) setSharedFrame(encoding, key, topic, packet);

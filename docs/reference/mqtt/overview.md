@@ -132,10 +132,22 @@ A subscriber can therefore tell a deleted record from a record whose value is `n
 
 ```javascript
 client.on('message', (topic, payload, packet) => {
-	const type = packet.properties?.userProperties?.type;
-	if (type === 'delete') removeLocalCopy(topic);
-	else if (type) applyUpdate(topic, JSON.parse(payload));
-	else refetchRecord(topic); // no type: a null payload may be a delete or a null value
+	switch (packet.properties?.userProperties?.type) {
+		case 'put': // the whole record
+			replaceLocalCopy(topic, JSON.parse(payload));
+			break;
+		case 'patch': // only the changed properties
+			mergeIntoLocalCopy(topic, JSON.parse(payload));
+			break;
+		case 'delete':
+			removeLocalCopy(topic);
+			break;
+		case 'message': // a published message; the record is unchanged
+			handleMessage(topic, JSON.parse(payload));
+			break;
+		default: // no type: a null payload may be a delete or a null value
+			refetchRecord(topic);
+	}
 });
 ```
 

@@ -157,7 +157,6 @@ describe('MQTT 5 event type on deliveries', function () {
 		return client;
 	}
 
-	/** mqtt-packet's encoding is the oracle for every frame's bytes. */
 	function assertCanonical(client) {
 		for (const { raw, packet } of client.publishes()) {
 			const type = typeOf(packet);
