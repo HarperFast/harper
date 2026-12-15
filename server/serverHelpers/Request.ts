@@ -1,7 +1,7 @@
 import type { IncomingMessage as NodeIncomingMessage, ServerResponse as NodeServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
-import { setMaxListeners } from 'node:events';
+import { EventEmitter, setMaxListeners } from 'node:events';
 import { Readable } from 'node:stream';
 import { Headers as ResponseHeaders } from './Headers.ts';
 import { NodeAdapterResponse, type AdaptedResponse } from './NodeAdapterResponse.ts';
@@ -541,15 +541,17 @@ export class UwsRequest {
 		handler: (request: NodeIncomingMessage, response: NodeServerResponse) => void | Promise<void>
 	): Promise<AdaptedResponse> {
 		const body = this.body;
-		// readable and complete as on-finished reads an IncomingMessage: finished once its body has ended
-		const socket = {
+		// readable and complete as on-finished reads an IncomingMessage: finished once its body has ended. It
+		// listens on the socket too, which closes when the client leaves.
+		const socket = Object.assign(new EventEmitter(), {
 			remoteAddress: this.ip || undefined,
 			encrypted: this.#isSecure,
 			writable: true,
-			get readable() {
-				return !body.readableEnded;
-			},
-		};
+		});
+		Object.defineProperty(socket, 'readable', { get: () => !body.readableEnded });
+		const signal = this.signal;
+		if (signal.aborted) queueMicrotask(() => socket.emit('close'));
+		else signal.addEventListener('abort', () => socket.emit('close'), { once: true });
 		return adaptToNode(this, body, undefined, handler, {
 			httpVersion: '1.1',
 			httpVersionMajor: 1,

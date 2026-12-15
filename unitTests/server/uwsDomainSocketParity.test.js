@@ -165,6 +165,10 @@ function rawHead(socketPath, pathName) {
 						const chunks = [];
 						req.on('data', (chunk) => chunks.push(chunk));
 						const finishedBeforeBody = onFinished.isFinished(req);
+						// what Express's finalhandler does: listen for the request to finish while its body is open
+						let finishedCallback = false;
+						onFinished(req, () => (finishedCallback = true));
+						const listenedWhileOpen = !finishedCallback;
 						req.on('end', () => {
 							res.setHeader('Content-Type', 'application/json');
 							res.end(
@@ -177,6 +181,7 @@ function rawHead(socketPath, pathName) {
 									body: Buffer.concat(chunks).toString(),
 									finishedBeforeBody,
 									finishedAfterBody: onFinished.isFinished(req),
+									listenedWhileOpen,
 								})
 							);
 						});
@@ -359,6 +364,7 @@ function rawHead(socketPath, pathName) {
 				body: 'uploaded body',
 				finishedBeforeBody: false,
 				finishedAfterBody: true,
+				listenedWhileOpen: true,
 			});
 		});
 	});
