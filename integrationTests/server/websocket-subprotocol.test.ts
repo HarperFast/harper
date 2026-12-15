@@ -126,7 +126,6 @@ suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => 
 		const ws = await open('/Unread/', []);
 		// accepted: the resource has started, so the burst meets the unread limit, not the one before acceptance
 		await until(() => ws.received.length > 0, 'the resource to start');
-		// past the 16,384 unread messages a connection may hold
 		for (let i = 0; i <= 17000; i++) ws.send(JSON.stringify({ sequence: i }));
 		const { code, reason } = await ws.closed;
 		strictEqual(code, MESSAGE_TOO_BIG);

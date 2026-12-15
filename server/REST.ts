@@ -1104,7 +1104,6 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			(ws as any).on('message', holdFrame);
 			let iterator;
 			let responseReleased = false;
-			// also for an iterator that arrives after the close
 			const releaseResponse = () => {
 				if (responseReleased || !iterator) return;
 				responseReleased = true;

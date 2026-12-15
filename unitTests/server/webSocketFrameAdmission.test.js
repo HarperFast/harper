@@ -1180,7 +1180,6 @@ describe('A REST registration with an invalid subProtocol', () => {
 			routeFor: () => ({ host: undefined, urlPath: route }),
 			server: {
 				http: () => registrations.push('http'),
-				// validates as server.ws does
 				ws: (listener, options) => (registeredProtocolTokens(options?.subProtocol), registrations.push('ws'), []),
 			},
 		});
