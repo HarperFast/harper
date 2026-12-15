@@ -170,8 +170,9 @@ function splitUnpushableNullGuards(
  * Comparators that force a full scan even on an indexed attribute, because they
  * can't seek/range a B-tree index (suffix/substring match). These mirror
  * `core/resources/search.ts`'s `needFullScan` set. `ne` against a non-null value
- * is the same (an inequality can't seek); `ne null` (IS NOT NULL) is a range and
- * stays index-servable unless it is marked `WHOLE_NULL`.
+ * is the same (an inequality can't seek); a non-PK `ne null` carries `WHOLE_NULL`
+ * so it also reads the primary store while still driving its scan when `rangeOnly`
+ * is false.
  */
 const FULL_SCAN_COMPARATORS = new Set(['ends_with', 'contains']);
 

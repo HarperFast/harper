@@ -172,8 +172,9 @@ describe('sqlEngine whereToConditions: a column that can hold an array or object
 		assert.strictEqual(conditionUsesIndex(conditions[0], attrs), true);
 		assert.strictEqual(conditionUsesIndex(conditions[0], attrs, true), false);
 		assert.strictEqual(conditionIsPushable(conditions[0], attrs), true);
-		const pk = { attribute: 'id', comparator: 'ne', value: null };
-		assert.strictEqual(conditionUsesIndex(pk, [{ ...attrs[1], indexNulls: true }], true), true);
+		const pkNotNull = whereToConditions(isNull('id', true), attrs);
+		assert.deepStrictEqual(pkNotNull.conditions, []);
+		assert.deepStrictEqual(pkNotNull.residual, isNull('id', true));
 		const scalar = whereToConditions(isNull('name', true), attrs).conditions[0];
 		assert.strictEqual(conditionUsesIndex(scalar, attrs), true);
 		assert.strictEqual(conditionUsesIndex(scalar, attrs, true), false);
