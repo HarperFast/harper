@@ -65,6 +65,22 @@ class UnsizedFailingBlob extends UnsizedBlob {
 	}
 }
 
+let cancelledReaders = 0;
+/** An unsized Blob that never ends, and counts the readers cancelled on it. */
+class TrackedUnsizedBlob extends UnsizedBlob {
+	stream() {
+		return new ReadableStream({
+			pull(controller) {
+				controller.enqueue(new Uint8Array(64 * 1024));
+				return new Promise((resolve) => setTimeout(resolve, 10));
+			},
+			cancel() {
+				cancelledReaders++;
+			},
+		});
+	}
+}
+
 // past the 64 KiB PassThrough a static response's head and body go through
 const BODY_WITHOUT_FILE = Buffer.alloc(200 * 1024, 'r');
 
@@ -156,6 +172,7 @@ function rawHead(socketPath, pathName) {
 					return { handlesHeaders: true, body: sendStream };
 				}
 				if (request.pathname === '/blob-failing') return { status: 200, body: new UnsizedFailingBlob([]) };
+				if (request.pathname === '/blob-unsized-tracked') return { status: 200, body: new TrackedUnsizedBlob() };
 				if (request.pathname === '/blob-unsized') return { status: 200, body: new UnsizedBlob([fileContent]) };
 				if (request.pathname === '/blob') return { status: 200, body: new StreamOnlyBlob([fileContent]) };
 				if (request.pathname.startsWith('/as-user/')) request.user = { username: 'chain-user' };
@@ -319,6 +336,21 @@ function rawHead(socketPath, pathName) {
 		it('of unknown size that fail before their first byte answer with the error status, as on Node', async () => {
 			const response = await request(socketPath, '/blob-failing');
 			assert.strictEqual(response.status, 503);
+			assert.strictEqual(response.headers['cache-control'], 'no-store');
+			// not a message written for clients, so only its class and status, as pipeBeforeHeaders sends
+			assert.strictEqual(response.body.toString(), 'Error: Service Unavailable');
+		});
+
+		it('of unknown size release their reader when the response does not read them', async () => {
+			cancelledReaders = 0;
+			const { headers } = await request(socketPath, '/blob-unsized-tracked', { method: 'HEAD' });
+			assert.strictEqual(headers['content-length'], undefined);
+			const socket = net.connect(socketPath, () =>
+				socket.write('GET /blob-unsized-tracked HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n')
+			);
+			await new Promise((resolve) => socket.once('data', resolve));
+			socket.destroy();
+			await waitFor(() => cancelledReaders === 2, 5000);
 		});
 	});
 
