@@ -1,10 +1,16 @@
-// A plugin both applications declare, registered through HARPER_BUILTIN_COMPONENTS. Its handleApplication sleeps
-// (asynchronously, so the thread keeps running) for the application named `lock-hog`, past that application's timeout,
-// and otherwise registers a route named after the application.
+import { existsSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Resource } from '../../../dist/resources/Resource.js';
 
-export function handleApplication(scope) {
-	if (scope.appName === 'lock-hog') return new Promise((resolve) => setTimeout(resolve, 15_000));
+// The waiter loads only once the hog has started holding its load, on any thread, so the two loads always overlap.
+const HOG_STARTED = process.env.LOCK_PROBE_HOG_STARTED;
+
+export async function handleApplication(scope) {
+	if (scope.appName === 'lock-hog') {
+		writeFileSync(HOG_STARTED, '');
+		return delay(15_000);
+	}
+	while (!existsSync(HOG_STARTED)) await delay(50);
 	const appName = scope.appName;
 	scope.resources.set(
 		appName,
