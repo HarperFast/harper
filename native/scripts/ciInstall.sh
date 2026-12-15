@@ -33,10 +33,11 @@ for mode in uws node; do
 	elif [ "$mode" = uws ]; then
 		(cd "$work/$mode/node_modules/harper" && node -e "require('./dist/native/lib/uws.js').App().close()")
 	else
-		if (cd "$work/$mode/node_modules/harper" && node -e "require('./dist/native/lib/uws.js')" 2> /dev/null); then
+		if (cd "$work/$mode/node_modules/harper" && node -e "require('./dist/native/lib/uws.js')" 2> "$work/load.err"); then
 			echo "the addon loaded without its platform package" >&2
 			exit 1
 		fi
+		grep -q "harper-linux-[a-z0-9]*-musl is not installed" "$work/load.err"
 	fi
 done
 rm -rf "$work"
