@@ -91,10 +91,15 @@ export const uwsServeConfigs: Record<string, any> = {};
 /**
  * Whether a secure port's per-worker HTTP/1.1 mirror is served by uWS (`http.domainSocketServer`, default
  * `uws`). The operations API's mirror stays on Node: its Fastify instance is reached through the Node
- * server's 'unhandled' event, which uWS has no counterpart of.
+ * server's 'unhandled' event, which uWS has no counterpart of. So does a port that verifies client
+ * certificates, until the uWS mirror decodes the PROXY v2 header that forwards them.
  */
-function servesDomainSocketWithUws(isOperationsServer: boolean): boolean {
-	return !isOperationsServer && (env.get(terms.CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER) ?? 'uws') === 'uws';
+function servesDomainSocketWithUws(isOperationsServer: boolean, verifiesClientCerts = false): boolean {
+	return (
+		!isOperationsServer &&
+		!verifiesClientCerts &&
+		(env.get(terms.CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER) ?? 'uws') === 'uws'
+	);
 }
 
 /**
@@ -1228,7 +1233,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			// HTTP server with no 'upgrade' listener destroys upgrade sockets with no
 			// response and no log.
 			server.udsMirror = udsServer;
-			if (servesDomainSocketWithUws(isOperationsServer)) {
+			if (servesDomainSocketWithUws(isOperationsServer, server.verifiesClientCerts)) {
 				// threadServer.ts binds this with createUwsServer(), or binds udsServer in its place
 				uwsServeConfigs[udsPath] = {
 					socketPath: udsPath,

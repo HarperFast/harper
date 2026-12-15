@@ -249,6 +249,15 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], nodeServer.udsMirror);
 		});
 
+		it('a port that verifies client certificates keeps its mirror on the Node server, which decodes the forwarded certificate', () => {
+			const securePort = nextPort++;
+			const [mtlsServer] = withUwsUnixDomainSockets(() => server.http(() => {}, { securePort, mtls: true }));
+			assert.strictEqual(mtlsServer.verifiesClientCerts, true);
+			assert.strictEqual(mtlsServer.udsMirrorUwsConfig, undefined);
+			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], mtlsServer.udsMirror);
+			assert.strictEqual(mtlsServer.udsMirror.verifiesClientCerts, true);
+		});
+
 		it('server.upgrade(middleware) with the uWS mirror: its wsHandler runs server.ws listeners but not upgrade middleware', async () => {
 			// uWS accepts the handshake natively, so the upgrade chain is never consulted there; a mirror whose port
 			// has such middleware is bound with its Node server instead (threadServerListenOnPorts.test.js).
