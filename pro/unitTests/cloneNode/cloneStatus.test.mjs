@@ -143,6 +143,13 @@ describe('cloneStatus', () => {
 		assert.deepEqual(resume({}), prior.databases);
 		assert.deepEqual(resume({ status: 'Failed' }), prior.databases);
 		assert.deepEqual(resume({ status: 'Complete' }), {});
+		const kept = createCloneStatus({
+			write() {},
+			leader: 'http://l:9925',
+			startedAt: 1,
+			prior: { ...prior, status: 'Failed', snapshotsSkipped: 'this node uses LMDB' },
+		});
+		assert.equal(kept.record.snapshotsSkipped, 'this node uses LMDB');
 		assert.deepEqual(resume({}, 'http://other:9925'), {});
 	});
 

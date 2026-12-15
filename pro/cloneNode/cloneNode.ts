@@ -225,6 +225,7 @@ let localConfig: Record<string, any> = {};
 let freshClone: boolean = false;
 let shardRecord: Pick<SyncStartedMarker, 'shardAware' | 'shard' | 'shardedDatabases'> = {};
 let cloneStatus: CloneStatus | undefined;
+let restartPlanned = false;
 const copyFailures = new Map<string, { count: number; message: string }>();
 
 export async function cloneNode(): Promise<void> {
@@ -731,7 +732,8 @@ async function stopUnfinishedClone(reason: string, { keepAttempt = false } = {})
 	// that copy because it had lost them. Retiring the attempt costs a retry a fresh base copy, which is
 	// why a stop a restart can resume from keeps it.
 	if (!keepAttempt) clearCloneAttempt();
-	cloneStatus?.update({ status: 'Failed', message: reason });
+	// a restart the restore asked for stops setup the same way, and is not a failure to report
+	if (!restartPlanned) cloneStatus?.update({ status: 'Failed', message: reason });
 	await cloneStatus?.flush();
 	log(`${reason}; node is running but Unavailable${unmarked ? ' and not marked as cloned' : ''}`, 'error');
 }
@@ -1465,6 +1467,7 @@ async function cloneSnapshots(
 	const { getThisNodeName } = await import('../../server/nodeName.ts');
 	const finish = (dbName: string, restart: (() => void) | undefined) => {
 		if (!restart) return;
+		restartPlanned = true;
 		restart();
 		throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
 	};
@@ -1484,7 +1487,13 @@ async function cloneSnapshots(
 		if (!restart) await proveRestored(dbName);
 		finish(dbName, restart);
 	}
-	const skipped = (reason: string) => cloneStatus?.update({ snapshotsSkipped: reason });
+	const skipped = (reason: string) => {
+		// an earlier attempt's unfinished snapshots are copied by this one
+		for (const [name, entry] of Object.entries(cloneStatus?.record.databases ?? {}))
+			if (entry.state === 'waiting' || entry.state === 'restoring')
+				cloneStatus!.database(name, { method: 'copy', state: 'copying', reason, bytesReceived: undefined });
+		cloneStatus?.update({ snapshotsSkipped: reason });
+	};
 	if (skipSnapshot) return skipped('CLONE_SKIP_SNAPSHOT is set');
 	if (typeof leaderName !== 'string' || !leaderName)
 		return skipped('the clone authenticates with a certificate, or the leader reported no node name');

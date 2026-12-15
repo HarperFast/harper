@@ -623,10 +623,13 @@ for (const [build, env, reason, copyLine] of [
 			await assertRestoredFromSnapshot(joiner, ctx.leader);
 			await waitForLogLine(joiner, copyReasonLine(ctx.older, reason));
 			await waitForLogLine(joiner, copyLine(ctx.older));
-			// a copy sends no deletions (harper#4860), so the delete follows the copy's start
 			await put(joiner, [record('from-joiner', 'joiner')]);
-			await remove(joiner, ['seed-30']);
-			expected.delete('seed-30');
+			// A copy sends no deletions (harper#4860), so a delete is safe only once the copy has finished; a legacy
+			// copy cut short by the worker restart starts again at a time this test cannot see.
+			if (copyLine === copySentLine) {
+				await remove(joiner, ['seed-30']);
+				expected.delete('seed-30');
+			}
 			await waitForSameRows([ctx.leader, ctx.older, joiner], expected, 'the joiner and both members to agree');
 			await assertReplayedTo(joiner, [ctx.leader]);
 			ok(

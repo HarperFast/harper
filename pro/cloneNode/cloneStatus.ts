@@ -93,6 +93,7 @@ export function createCloneStatus(options: {
 		updatedAt: now(),
 		databases: resumed ? structuredClone(prior.databases!) : {},
 	};
+	if (resumed && prior.snapshotsSkipped) record.snapshotsSkipped = prior.snapshotsSkipped;
 	// the URL as configured can hold userinfo no pattern would recognize, such as a password with a space
 	const scrub = (text: unknown) =>
 		safeStatusText(
