@@ -27,6 +27,8 @@ export interface SharedMessageEncoding {
 	epoch: number;
 	frames: Map<number, Map<string, Buffer>> | undefined;
 	payloadBytes: number | undefined;
+	topic: string | undefined;
+	topicBytes: number;
 	next: SharedMessageEncoding | undefined;
 }
 
@@ -198,6 +200,8 @@ function encode(message: any, request: any, serializer: Function, version?: numb
 		epoch: UNRETAINED,
 		frames: undefined,
 		payloadBytes: undefined,
+		topic: undefined,
+		topicBytes: 0,
 		next: undefined,
 	};
 	fill(encoding, message, request);

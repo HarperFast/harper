@@ -578,7 +578,7 @@ type InboundExchange = {
 const ALREADY_RECEIVED = -1;
 const MESSAGE_IDS_EXHAUSTED = 'MESSAGE_IDS_EXHAUSTED';
 
-/** `type` is the event's own type (put, patch, delete or message), absent for an event a resource yielded untyped. */
+/** `type` is absent for an event a resource yielded untyped. */
 type DeliveryListener = (
 	topic,
 	message,

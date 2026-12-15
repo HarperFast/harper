@@ -69,10 +69,7 @@ const authEventLog = loggerWithTag('auth-event');
 const mqttLog = loggerForComponent('mqtt');
 
 let AUTHORIZE_LOCAL = get(CONFIG_PARAMS.AUTHENTICATION_AUTHORIZELOCAL) ?? process.env.DEV_MODE;
-/**
- * Multiplied by the QoS and added to the protocol version and the event type's key, the frame-cache key of a QoS 1/2
- * PUBLISH template.
- */
+/** Keeps QoS 1/2 PUBLISH template keys apart from the QoS 0 frame keys in the shared frame cache. */
 const QOS_TEMPLATE_KEY = 0x100;
 /** Where a QoS 1/2 PUBLISH's packet identifier sits: after the fixed header and the length-prefixed topic. */
 function packetIdOffset(packet: Buffer): number {
@@ -109,7 +106,7 @@ const MAX_REMAINING_LENGTH = 268_435_455;
 function variableByteIntegerLength(value: number): number {
 	return value < 0x80 ? 1 : value < 0x4000 ? 2 : value < 0x200000 ? 3 : 4;
 }
-/** Measured once per shared encoding, so a fan-out does not scan a text payload per subscriber. */
+/** Measured once per shared encoding, as is the topic, so a fan-out does not scan either per subscriber. */
 function payloadLength(encoding: SharedMessageEncoding, payload: unknown): number {
 	let length = encoding.payloadBytes;
 	if (length === undefined) {
@@ -122,7 +119,13 @@ function payloadLength(encoding: SharedMessageEncoding, payload: unknown): numbe
 	}
 	return length;
 }
-/** Whether a frame with the type property stays within the protocol's limit and the client's, if it declared one. */
+function topicLength(encoding: SharedMessageEncoding, topic: string): number {
+	if (encoding.topic !== topic) {
+		encoding.topic = topic;
+		encoding.topicBytes = Buffer.byteLength(topic);
+	}
+	return encoding.topicBytes;
+}
 function typedFits(
 	typed: EventTypeProperty,
 	topicBytes: number,
@@ -1051,7 +1054,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	// level, so it is sliced out once rather than per message
 	let lastTopic: string;
 	let lastGeneralTopic: string;
-	let lastTopicBytes: number;
 	// returns a promise only on socket back-pressure, so a delivery costs the session no microtask
 	const deliver = (topic, payload, encoding, messageId, subscription, dup, latencySample, eventType) => {
 		try {
@@ -1059,7 +1061,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const slashIndex = topic.indexOf('/', 1);
 				lastGeneralTopic = slashIndex > 0 ? topic.slice(0, slashIndex) : topic;
 				lastTopic = topic;
-				lastTopicBytes = -1;
 			}
 			const generalTopic = lastGeneralTopic;
 			const qos = subscription.qos || 0;
@@ -1068,9 +1069,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const payloadBytes = payloadLength(encoding, payload);
 				// a UTF-16 code unit is at most 3 UTF-8 bytes, so the topic is measured only for a frame near a limit
 				if (!typedFits(typed, 3 * topic.length, payloadBytes, qos, maximumPacketSize)) {
-					if (lastTopicBytes < 0) lastTopicBytes = Buffer.byteLength(topic);
 					// a frame the property would not fit in goes without it, as a SUBACK drops its reason
-					if (!typedFits(typed, lastTopicBytes, payloadBytes, qos, maximumPacketSize)) typed = undefined;
+					if (!typedFits(typed, topicLength(encoding, topic), payloadBytes, qos, maximumPacketSize)) typed = undefined;
 				}
 			}
 			if (qos > 0 && messageId && !dup) {
