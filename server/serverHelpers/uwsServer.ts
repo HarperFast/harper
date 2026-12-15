@@ -806,6 +806,7 @@ function streamResponse(
 		destroy?: Function;
 		destroyed?: boolean;
 		errored?: Error | null;
+		readableEnded?: boolean;
 	},
 	signal: AbortSignal | undefined,
 	release: () => void,
@@ -813,31 +814,19 @@ function streamResponse(
 ): void {
 	const sized = totalSize !== undefined && totalSize > 0;
 	let finished = false;
-	let sourceEnded = false;
-	// the part of a chunk tryEnd has not taken yet, and the body offset it starts at
-	let unsent: Buffer | undefined;
-	let unsentOffset = 0;
-	let complete = false;
 	const finish = (cleanly: boolean) => {
 		if (finished) return;
 		finished = true;
 		signal?.removeEventListener('abort', onAbort);
 		release();
-		// tryEnd has already ended a sized response
-		if (cleanly) {
-			// a stream that began before a worker shutdown still closes its connection once it ends
-			if (!sized) res.cork(() => res.end(undefined, closeConnection || isClosing()));
-		} else {
+		if (!cleanly) {
 			destroyQuietly(source);
-			// runs onAborted, so `finished` has to be set by now
-			res.close();
+			// runs onAborted, so `finished` has to be set by now; tryEnd may have retired the handle already
+			closeIfLive(res);
+		} else if (!sized) {
+			// a stream that began before a worker shutdown still closes its connection once it ends
+			res.cork(() => res.end(undefined, closeConnection || isClosing()));
 		}
-	};
-	/** A sized body is done once it has all been sent and the source has ended. */
-	const settleSized = () => {
-		if (unsent || !sourceEnded) return;
-		if (complete) finish(true);
-		else fail(new Error(`Response body ended short of its Content-Length of ${totalSize}`));
 	};
 	const fail = (error?: Error | null) => {
 		if (finished) return;
@@ -863,13 +852,70 @@ function streamResponse(
 		if (closeConnection) res.writeHeader('Connection', 'close');
 		if (isSse) res.write(':\n\n'); // SSE comment: flushes headers immediately, ignored by clients
 	});
-	/** Offers `chunk` (starting at body offset `offset`) to tryEnd; returns whether it all went. */
-	const sendSized = (chunk: Buffer, offset: number): boolean => {
+	if (sized) streamSized(res, source, totalSize, release, () => finished, finish, fail);
+	else {
+		// uWS calls this once the socket takes queued output again; the source pauses below until it does
+		res.onWritable(() => {
+			if (finished) return true;
+			try {
+				source.resume();
+			} catch (error) {
+				fail(error);
+			}
+			return true;
+		});
+		source.on('data', (chunk: Buffer) => {
+			if (finished) return;
+			try {
+				let ok = true;
+				res.cork(() => {
+					ok = res.write(chunk);
+				});
+				if (!ok) source.pause();
+			} catch (error) {
+				fail(error);
+			}
+		});
+		source.once('end', () => finish(true));
+	}
+	// a paused source can end, and then close, while its last chunk still waits for the socket
+	source.once('close', () => {
+		if (!source.readableEnded) fail();
+	});
+}
+
+/**
+ * The body of a response whose head declared `totalSize` (tryEnd frames it with that Content-Length).
+ * tryEnd retires the response once it has taken the last byte, so that is where the response is done;
+ * a source that ends short of the total, or runs past it, fails it.
+ */
+function streamSized(
+	res: UwsResponse,
+	source: { on: Function; once: Function; pause: Function; resume: Function; readableEnded?: boolean },
+	totalSize: number,
+	release: () => void,
+	isFinished: () => boolean,
+	finish: (cleanly: boolean) => void,
+	fail: (error?: Error | null) => void
+): void {
+	// the part of a chunk tryEnd has not taken yet, and the body offset it starts at
+	let unsent: Buffer | undefined;
+	let unsentOffset = 0;
+	/** Offers `chunk`, starting at body offset `offset`, to tryEnd; returns whether it all went. */
+	const send = (chunk: Buffer, offset: number): boolean => {
 		let taken = false;
+		let complete = false;
+		// pause/resume throw once the last byte retires the handle, so the upload is released first
+		if (offset + chunk.length === totalSize) release();
 		res.cork(() => {
 			[taken, complete] = res.tryEnd(chunk, totalSize);
 		});
-		if (complete || taken) {
+		if (complete) {
+			unsent = undefined;
+			finish(true);
+			return true;
+		}
+		if (taken) {
 			unsent = undefined;
 			return true;
 		}
@@ -877,53 +923,35 @@ function streamResponse(
 		unsentOffset = offset;
 		return false;
 	};
-	// uWS calls this once the socket takes queued output again; the source pauses below until it does
 	res.onWritable((offset: number) => {
-		if (finished) return true;
+		if (isFinished()) return true;
 		try {
-			if (unsent) {
-				if (!sendSized(unsent.subarray(offset - unsentOffset), offset)) return true;
-				if (sourceEnded) {
-					settleSized();
-					return true;
-				}
-			}
-			source.resume();
+			if (unsent && !send(unsent.subarray(offset - unsentOffset), offset)) return true;
+			if (isFinished()) return true;
+			if (source.readableEnded) fail(new Error(`Response body ended short of its Content-Length of ${totalSize}`));
+			else source.resume();
 		} catch (error) {
 			fail(error);
 		}
 		return true;
 	});
-
 	source.on('data', (chunk: Buffer) => {
-		if (finished) return;
+		if (isFinished()) return;
 		try {
-			if (sized) {
-				const offset = res.getWriteOffset();
-				// tryEnd refuses a chunk past the total, as the client would a body past its Content-Length
-				if (offset + chunk.length > totalSize) {
-					return fail(new Error(`Response body is longer than its Content-Length of ${totalSize}`));
-				}
-				if (!sendSized(chunk, offset)) source.pause();
-				return;
+			const offset = res.getWriteOffset();
+			// tryEnd refuses a chunk past the total, as the client would a body past its Content-Length
+			if (offset + chunk.length > totalSize) {
+				return fail(new Error(`Response body is longer than its Content-Length of ${totalSize}`));
 			}
-			let ok = true;
-			res.cork(() => {
-				ok = res.write(chunk);
-			});
-			if (!ok) source.pause();
+			if (!send(chunk, offset)) source.pause();
 		} catch (error) {
 			fail(error);
 		}
 	});
 	source.once('end', () => {
-		sourceEnded = true;
-		if (sized) settleSized();
-		else finish(true);
-	});
-	// a paused source can end, and then close, while its last chunk still waits for the socket
-	source.once('close', () => {
-		if (!sourceEnded) fail();
+		// still waiting for the socket to take the last chunk, which onWritable then settles
+		if (unsent || isFinished()) return;
+		fail(new Error(`Response body ended short of its Content-Length of ${totalSize}`));
 	});
 }
 

@@ -94,7 +94,7 @@ export const uwsServeConfigs: Record<string, any> = {};
  * server's 'unhandled' event, which uWS has no counterpart of.
  */
 function servesDomainSocketWithUws(isOperationsServer: boolean): boolean {
-	return !isOperationsServer && env.get(terms.CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER) !== 'node';
+	return !isOperationsServer && (env.get(terms.CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER) ?? 'uws') === 'uws';
 }
 
 /**
@@ -1231,6 +1231,9 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 						env.get(terms.CONFIG_PARAMS.HTTP_READREQUESTQUEUELIMIT)
 					),
 					uploadStallTimeout: requestTimeout,
+					// the Node mirror sets no ceiling of its own; the per-request limit is http.maxRequestBodySize
+					maxBodyBytes: Number.MAX_SAFE_INTEGER,
+					wsMaxPayload: 100 * 1024 * 1024,
 					chainPort: port,
 					fallbackServer: udsServer,
 				};
@@ -1447,6 +1450,8 @@ function startSendStream(
 			// the read stream before data flows; keep it false so it waits for the 'finish' event.
 			finished: false,
 		});
+		// streamResponse() takes over its errors, but one can come first
+		dest.on('error', () => {});
 		let settled = false;
 		const onAbort = () => {
 			settled = true;
@@ -1469,8 +1474,10 @@ function startSendStream(
 		}
 		sendStream.once('stream', (fileStream: Readable) => {
 			// the response stopped reading (the client left, or the transfer failed): close the file
+			if (dest.destroyed) return fileStream.destroy();
 			dest.once('close', () => fileStream.destroy());
-			settle(true);
+			// settled once the file is open, so failing to open it is still an error response
+			fileStream.once('ready', () => settle(true));
 		});
 		dest.once('finish', () => settle(false));
 		sendStream.on('error', (error: Error) => {
@@ -2030,11 +2037,13 @@ export function hasUpgradeMiddleware(port: number | string): boolean {
  * with uWS before the middleware arrived) never runs; say so instead of skipping it silently.
  */
 function warnIfUpgradeMiddlewareUnreachable(name: string, port: number | string) {
-	const server: any = httpServers[port];
-	if (server?.uws || server?.udsMirrorUwsConfig?.servedBy === 'uws') {
-		harperLogger.warn(
-			`Upgrade middleware ('${name}') is not applied on uWS-served listeners for port ${port}; uWS accepts WebSocket handshakes natively, so pre-handshake upgrade middleware only runs on Node-served listeners. Restart to serve this port's Unix domain sockets with Node.`
-		);
+	for (const serverPort of port === 'all' ? Object.keys(httpServers) : [port]) {
+		const server: any = httpServers[serverPort];
+		if (server?.uws || server?.udsMirrorUwsConfig?.servedBy === 'uws') {
+			harperLogger.warn(
+				`Upgrade middleware ('${name}') is not applied on uWS-served listeners for port ${serverPort}; uWS accepts WebSocket handshakes natively, so pre-handshake upgrade middleware only runs on Node-served listeners. Restart to serve this port's Unix domain sockets with Node.`
+			);
+		}
 	}
 }
 

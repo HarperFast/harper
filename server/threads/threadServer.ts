@@ -691,6 +691,8 @@ function listenOnUwsServer(key: string, cfg: any) {
 			if (bindPath === socketPath) return uws;
 			// published by rename, as listenOnDomainSocket does, so the path never stops naming a listener
 			try {
+				// a shutdown that began during the bind must not displace the mirror still serving this path
+				if (serversClosing || isProcessShuttingDown()) throw new Error(`Not publishing ${key}: shutting down`);
 				renameSync(bindPath, socketPath);
 			} catch (error) {
 				uws.close();
