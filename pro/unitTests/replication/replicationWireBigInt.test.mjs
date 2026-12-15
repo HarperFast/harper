@@ -1,13 +1,11 @@
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
-import sinon from 'sinon';
 import { decode as bareDecode, encode as bareEncode, Packr } from 'msgpackr';
 import { createStructon } from 'structon';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
 import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
 import { server } from '#src/server/Server';
-import harperLogger from '#src/utility/logging/harper_logger';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import { CopyStallTracker } from '#src/pro/replication/copyStall';
 import { databaseSubscriptions, replicateOverWS } from '#src/pro/replication/replicationConnection';
@@ -105,7 +103,6 @@ describe('replication wire BigInt extension', function () {
 	});
 
 	afterEach(() => {
-		sinon.restore();
 		while (sockets.length) sockets.pop().close(1000);
 	});
 
@@ -146,7 +143,6 @@ describe('replication wire BigInt extension', function () {
 				);
 				assert.deepStrictEqual(socket.closes, [], `socket closed on SUBSCRIPTION_REQUEST for ${key}`);
 				const subIdx = socket.sent.findIndex((frame) => frame[0] === SUBSCRIPTION_REQUEST);
-				// Raw bytes decode via bare msgpackr decode (mixed-version proof).
 				const decoded = bareDecode(socket.rawSent[subIdx]);
 				assert.strictEqual(decoded[1][0].copyResume.afterKey, key);
 
@@ -193,91 +189,94 @@ describe('replication wire BigInt extension', function () {
 			'copy database subscriptions'
 		);
 
-		const flushWarnings = [];
-		const replicationLog = harperLogger.forComponent('replication');
-		const origWarn = replicationLog.warn;
-		sinon.stub(replicationLog, 'warn').callsFake(function (...args) {
-			if (args.some((arg) => typeof arg === 'string' && arg.includes('copy cursor flush failed'))) {
-				flushWarnings.push(args);
-			}
-			return origWarn?.apply(this, args);
-		});
-
 		const copyStall = new CopyStallTracker(5);
-		const leaderSocket = track(new FakeSocket());
-		const followerSocket = track(new FakeSocket());
-		const wirePackr = new Packr({ useRecords: false, useBigIntExtension: true });
-		const rewriteFrame = (raw, fromDb, toDb, fromSubName, toSubName) => {
-			if (raw[0] <= 127) return raw;
-			const frame = bareDecode(raw);
-			if (frame[0] === NODE_NAME && frame[2] === fromDb) {
-				frame[2] = toDb;
-				if (fromSubName && frame[1] === fromSubName) frame[1] = toSubName;
-				return wirePackr.pack(frame);
-			}
-			if (frame[0] === DB_SCHEMA && frame[2] === fromDb) {
-				frame[2] = toDb;
-				return wirePackr.pack(frame);
-			}
-			if (fromSubName && frame[0] === SUBSCRIPTION_REQUEST && Array.isArray(frame[1])) {
-				for (const sub of frame[1]) {
-					if (sub.name === fromSubName) sub.name = toSubName;
+		let cursorPersistedCalls = 0;
+		const origNoteCursorPersisted = copyStall.noteCursorPersisted.bind(copyStall);
+		copyStall.noteCursorPersisted = (cursorKey) => {
+			cursorPersistedCalls++;
+			return origNoteCursorPersisted(cursorKey);
+		};
+		const unhandledRejections = [];
+		const onUnhandledRejection = (reason) => unhandledRejections.push(reason);
+		process.on('unhandledRejection', onUnhandledRejection);
+		try {
+			const leaderSocket = track(new FakeSocket());
+			const followerSocket = track(new FakeSocket());
+			const wirePackr = new Packr({ useRecords: false, useBigIntExtension: true });
+			const rewriteFrame = (raw, fromDb, toDb, fromSubName, toSubName) => {
+				if (raw[0] <= 127) return raw;
+				const frame = bareDecode(raw);
+				if (frame[0] === NODE_NAME && frame[2] === fromDb) {
+					frame[2] = toDb;
+					if (fromSubName && frame[1] === fromSubName) frame[1] = toSubName;
+					return wirePackr.pack(frame);
 				}
-				return wirePackr.pack(frame);
-			}
-			return raw;
-		};
-		const origLeaderSend = leaderSocket.send.bind(leaderSocket);
-		leaderSocket.send = (data) => {
-			origLeaderSend(data);
-			const forwarded = rewriteFrame(Buffer.from(data), SRC_DB, DST_DB, server.hostname, SRC_PEER);
-			setImmediate(() => {
-				if (followerSocket.readyState === 1) followerSocket.emit('message', forwarded);
-			});
-		};
-		const origFollowerSend = followerSocket.send.bind(followerSocket);
-		followerSocket.send = (data) => {
-			origFollowerSend(data);
-			const raw = Buffer.from(data);
-			let forwarded = rewriteFrame(raw, DST_DB, SRC_DB, SRC_PEER, server.hostname);
-			if (forwarded[0] > 127) {
-				const frame = bareDecode(forwarded);
-				if (frame[0] === NODE_NAME && frame[1] === server.hostname) {
-					frame[1] = 'bigint-copy-follower';
-					forwarded = wirePackr.pack(frame);
+				if (frame[0] === DB_SCHEMA && frame[2] === fromDb) {
+					frame[2] = toDb;
+					return wirePackr.pack(frame);
 				}
-			}
-			setImmediate(() => {
-				if (leaderSocket.readyState === 1) leaderSocket.emit('message', forwarded);
-			});
-		};
+				if (fromSubName && frame[0] === SUBSCRIPTION_REQUEST && Array.isArray(frame[1])) {
+					for (const sub of frame[1]) {
+						if (sub.name === fromSubName) sub.name = toSubName;
+					}
+					return wirePackr.pack(frame);
+				}
+				return raw;
+			};
+			const origLeaderSend = leaderSocket.send.bind(leaderSocket);
+			leaderSocket.send = (data) => {
+				origLeaderSend(data);
+				const forwarded = rewriteFrame(Buffer.from(data), SRC_DB, DST_DB, server.hostname, SRC_PEER);
+				setImmediate(() => {
+					if (followerSocket.readyState === 1) followerSocket.emit('message', forwarded);
+				});
+			};
+			const origFollowerSend = followerSocket.send.bind(followerSocket);
+			followerSocket.send = (data) => {
+				origFollowerSend(data);
+				const raw = Buffer.from(data);
+				let forwarded = rewriteFrame(raw, DST_DB, SRC_DB, SRC_PEER, server.hostname);
+				if (forwarded[0] > 127) {
+					const frame = bareDecode(forwarded);
+					if (frame[0] === NODE_NAME && frame[1] === server.hostname) {
+						frame[1] = 'bigint-copy-follower';
+						forwarded = wirePackr.pack(frame);
+					}
+				}
+				setImmediate(() => {
+					if (leaderSocket.readyState === 1) leaderSocket.emit('message', forwarded);
+				});
+			};
 
-		replicateOverWS(leaderSocket, {}, { name: 'bigint-copy-follower', replicates: true });
-		const connection = makeConnection(
-			followerSocket,
-			[{ name: SRC_PEER, url: 'ws://leader:9933', isLeader: true, replicateByDefault: true }],
-			copyStall
-		);
-		replicateOverWS(followerSocket, { database: DST_DB, connection }, { name: SRC_PEER, replicates: true });
+			replicateOverWS(leaderSocket, {}, { name: 'bigint-copy-follower', replicates: true });
+			const connection = makeConnection(
+				followerSocket,
+				[{ name: SRC_PEER, url: 'ws://leader:9933', isLeader: true, replicateByDefault: true }],
+				copyStall
+			);
+			replicateOverWS(followerSocket, { database: DST_DB, connection }, { name: SRC_PEER, replicates: true });
 
-		// Kick off handshake from follower -> leader (leader responds with its own NODE_NAME).
-		leaderSocket.emit(
-			'message',
-			bareEncode([NODE_NAME, 'bigint-copy-follower', SRC_DB, [], buildLocalCapabilities(90_000, false, true)])
-		);
+			leaderSocket.emit(
+				'message',
+				bareEncode([NODE_NAME, 'bigint-copy-follower', SRC_DB, [], buildLocalCapabilities(90_000, false, true)])
+			);
 
-		const leaderNodeId = getIdOfRemoteNode(SRC_PEER, DstTable.auditStore);
-		await until(
-			() =>
-				leaderSocket.sent.some((frame) => frame[0] === COPY_COMPLETE) &&
-				OVERFLOW_BIGINTS.every((key) => DstTable.primaryStore.getSync(key)?.label === `copied:${key}`) &&
-				DstTable.dbisDB.getSync([Symbol.for('copyCursor'), leaderNodeId]) === undefined &&
-				copyStall.startKey === undefined,
-			'full copy of >64-bit BigInt rows to finalize and clear its cursor'
-		);
-		assert.deepStrictEqual(flushWarnings, [], 'copy cursor flush must not fail on >64-bit BigInt keys');
-		assert.deepStrictEqual(followerSocket.closes, [], 'follower socket must not close during BigInt copy');
-		assert.deepStrictEqual(leaderSocket.closes, [], 'leader socket must not close during BigInt copy');
+			const leaderNodeId = getIdOfRemoteNode(SRC_PEER, DstTable.auditStore);
+			await until(
+				() =>
+					leaderSocket.sent.some((frame) => frame[0] === COPY_COMPLETE) &&
+					OVERFLOW_BIGINTS.every((key) => DstTable.primaryStore.getSync(key)?.label === `copied:${key}`) &&
+					DstTable.dbisDB.getSync([Symbol.for('copyCursor'), leaderNodeId]) === undefined &&
+					copyStall.startKey === undefined,
+				'full copy of >64-bit BigInt rows to finalize and clear its cursor'
+			);
+			assert.ok(cursorPersistedCalls > 0, 'copyStartKey must encode the BigInt copy cursor and credit stall tracking');
+			assert.deepStrictEqual(unhandledRejections, [], 'no unhandled rejection during BigInt copy cursor persistence');
+			assert.deepStrictEqual(followerSocket.closes, [], 'follower socket must not close during BigInt copy');
+			assert.deepStrictEqual(leaderSocket.closes, [], 'leader socket must not close during BigInt copy');
+		} finally {
+			process.off('unhandledRejection', onUnhandledRejection);
+		}
 	});
 
 	it('encodes and round-trips GET_RECORD for >64-bit and boundary BigInt keys', async () => {
@@ -413,7 +412,6 @@ describe('replication wire BigInt extension', function () {
 			assert.strictEqual(Buffer.compare(rawOp, expectedOp), 0, `OPERATION_REQUEST bytes drifted for ${String(key)}`);
 		}
 
-		// Also verify SUBSCRIPTION_REQUEST with an in-range BigInt copyResume.afterKey.
 		const peerNodeId = getIdOfRemoteNode(PEER, BigIntRecords.auditStore);
 		const dbisDB = BigIntRecords.dbisDB;
 		try {

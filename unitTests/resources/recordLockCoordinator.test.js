@@ -3290,7 +3290,7 @@ describe('record lock delegations', () => {
 					};
 					const encoded = encodeLockControlPayload(entry);
 					assert.deepStrictEqual(decodeLockControlPayload('lockRelease', encoded), entry);
-					// Older peers without useBigIntExtension still unpack ext 0x42 via bare msgpackr unpack.
+					// Bare msgpackr unpack decodes ext 0x42 without setting useBigIntExtension.
 					assert.deepStrictEqual(decodeLockControlPayload('lockRelease', unpack(encoded)), entry);
 				}
 			}

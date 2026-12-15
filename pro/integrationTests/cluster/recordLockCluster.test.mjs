@@ -206,18 +206,16 @@ suite('cluster record locks: three-node full mesh', { timeout: 420_000 }, (ctx) 
 			return res.json();
 		};
 
-		// Pre-seeded rows arrived via full copy on every peer.
 		for (const id of bigIds) {
 			await waitForCondition(
 				async (signal) => {
 					const rows = await Promise.all(nodes.map((node) => readBigIntCounter(node, id, signal)));
 					return rows.every((row) => row?.n === 0) ? rows : undefined;
 				},
-				{ timeoutMs: CONVERGE_TIMEOUT_MS, description: `BigIntCounter/${id} full copy to reach every node` }
+				{ timeoutMs: CONVERGE_TIMEOUT_MS, description: `BigIntCounter/${id} to reach every node` }
 			);
 		}
 
-		// Live writes after copy finalize also replicate (proving peers left copy mode).
 		const postCopyId = (2n ** 70n + 2n).toString();
 		const putRes = await fetch(`${nodes[0].httpURL}/BigIntCounter/${encodeURIComponent(postCopyId)}`, {
 			method: 'PUT',
@@ -230,10 +228,9 @@ suite('cluster record locks: three-node full mesh', { timeout: 420_000 }, (ctx) 
 				const rows = await Promise.all(nodes.map((node) => readBigIntCounter(node, postCopyId, signal)));
 				return rows.every((row) => row?.n === 7) ? rows : undefined;
 			},
-			{ timeoutMs: CONVERGE_TIMEOUT_MS, description: `post-copy BigIntCounter/${postCopyId} to replicate` }
+			{ timeoutMs: CONVERGE_TIMEOUT_MS, description: `subsequent BigIntCounter/${postCopyId} write to replicate` }
 		);
 
-		// Cross-node lock handoffs exercise record_lock_delegate, record_lock_recall, and lockRelease encoding.
 		const handoffOrder = [nodes[0], nodes[1], nodes[2], nodes[0]];
 		for (const id of bigIds) {
 			for (let step = 0; step < handoffOrder.length; step++) {
@@ -329,15 +326,6 @@ suite('cluster record locks: the §4.3 stage/activate transition', { timeout: 30
 		const failed = started.find((result) => result.status === 'rejected');
 		if (failed) throw failed.reason;
 		nodes = contexts.map((c) => c.harper);
-		// Seed >64-bit BigInt primary keys before meshing so peers receive them via full copy.
-		for (const id of [(2n ** 70n + 1n).toString(), (-(2n ** 64n + 1n)).toString()]) {
-			const res = await fetch(`${nodes[0].httpURL}/BigIntCounter/${encodeURIComponent(id)}`, {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ n: 0 }),
-			});
-			assert.equal(res.status, 204, `seed BigIntCounter/${id}: ${await res.text()}`);
-		}
 		await connectMesh(nodes);
 	});
 

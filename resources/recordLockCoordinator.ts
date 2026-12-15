@@ -501,8 +501,8 @@ export interface ClusterLockTransport {
 // Record mode stays ON deliberately: the reader is the receiving table's decoder (via
 // `auditRecord.getValue`), which repurposes a range of positive fixints as structure ids. A payload
 // packed without record mode writes an integer record key of 64..127 as a bare fixint, which that
-// decoder then reads as a structure header and the whole entry fails to decode. `useBigIntExtension`
-// matches `RecordEncoder` so record keys beyond 64-bit range encode identically to stored keys.
+// decoder then reads as a structure header and the whole entry fails to decode. `useBigIntExtension`,
+// as in `RecordEncoder`: any key the table stores must also pack here.
 let controlStructures: unknown[] = [];
 let controlPackr = new Packr({ structures: controlStructures, useBigIntExtension: true });
 
