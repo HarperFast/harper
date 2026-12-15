@@ -207,6 +207,8 @@ describe('sqlTranslator statement variant detection', function () {
 			['-- comment\nSELECT id FROM dev.t', 'select'],
 			['/* block comment */ UPDATE dev.t SET a = 1', 'update'],
 			['(SELECT id FROM dev.t)', 'select'],
+			['SELECT VALUE count(*) FROM dev.t', 'select'],
+			['VALUE OF SELECT count(*) FROM dev.t', 'value'],
 			['EXPLAIN SELECT id FROM dev.t', 'explain'],
 			['EXPLAIN\nDELETE FROM dev.t', 'explain'],
 		];

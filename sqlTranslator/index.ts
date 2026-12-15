@@ -110,7 +110,14 @@ function statementVariant(statement: unknown, trimmedSql: string): string {
 	// EXPLAIN wraps a Select/Insert/Update/Delete AST node; keep it out of the executable variants so
 	// legacy/auto cannot execute an EXPLAIN DELETE/UPDATE/INSERT as a real statement.
 	if (statement && (statement as { explain?: boolean }).explain) return 'explain';
-	if (statement instanceof sqlAst.Select) return terms.VALID_SQL_OPS_ENUM.SELECT;
+	if (statement instanceof sqlAst.Select) {
+		// `VALUE OF SELECT` and its siblings return a scalar or object, not rows: keep their first-word variant
+		// (`value`...), which export admission and evaluation refuse, rather than admitting them as a `select`.
+		const firstWord = trimmedSql.split(/\s+/)[0].toLowerCase();
+		if ((statement as { modifier?: string }).modifier && firstWord !== terms.VALID_SQL_OPS_ENUM.SELECT)
+			return firstWord;
+		return terms.VALID_SQL_OPS_ENUM.SELECT;
+	}
 	if (statement instanceof sqlAst.Insert) return terms.VALID_SQL_OPS_ENUM.INSERT;
 	if (statement instanceof sqlAst.Update) return terms.VALID_SQL_OPS_ENUM.UPDATE;
 	if (statement instanceof sqlAst.Delete) return terms.VALID_SQL_OPS_ENUM.DELETE;
