@@ -63,8 +63,7 @@ import { isolatedApplicationUnavailable } from './isolatedHostGuard.ts';
 import { corsAccessListAllows } from '../utility/corsAccessList.ts';
 import { WebSocketServer } from 'ws';
 import { loadNativePackage } from '../utility/packageUtils.js';
-import { uwsUsable, type UwsHandshake, type UwsUpgrade } from './serverHelpers/uwsServer.ts';
-import { acceptUwsHandshake, runUpgradeChain } from './serverHelpers/uwsUpgrade.ts';
+import { uwsUsable } from './serverHelpers/uwsServer.ts';
 import { injectWithBaseRequest } from './serverHelpers/fastifyInjectContext.ts';
 
 const { errorToString, errorForLog } = harperLogger;
@@ -1984,8 +1983,6 @@ export function describeMiddlewareChains() {
 	};
 }
 function unhandled(request) {
-	// the end of an upgrade chain run for a uWS handshake: no middleware refused it
-	if (acceptUwsHandshake(request)) return;
 	if (request.user && request._nodeRequest) {
 		// pass on authentication information to the next server (Node fallback delegation via the
 		// 'unhandled' event chain). The Bun/uWS adapters have no _nodeRequest; they forward the
@@ -2018,8 +2015,9 @@ const upgradeListeners = [],
 	upgradeChains = {};
 
 /**
- * Whether `port` has upgrade middleware besides Harper's own WebSocket upgrade: middleware that may
- * hand the connection's socket to another server, which a uWS-served listener cannot do.
+ * Whether `port` has upgrade middleware besides Harper's own WebSocket upgrade. uWS completes a
+ * handshake natively, before any such middleware could run or take the socket over, so a mirror of
+ * such a port is served by Node (threadServer.ts's listenOnUwsServer).
  */
 export function hasUpgradeMiddleware(port: number | string): boolean {
 	return upgradeListeners.some(
@@ -2027,8 +2025,22 @@ export function hasUpgradeMiddleware(port: number | string): boolean {
 	);
 }
 
+/**
+ * Middleware registered for a listener uWS already serves (a HARPER_UWS_HTTP port, or a mirror bound
+ * with uWS before the middleware arrived) never runs; say so instead of skipping it silently.
+ */
+function warnIfUpgradeMiddlewareUnreachable(name: string, port: number | string) {
+	const server: any = httpServers[port];
+	if (server?.uws || server?.udsMirrorUwsConfig?.servedBy === 'uws') {
+		harperLogger.warn(
+			`Upgrade middleware ('${name}') is not applied on uWS-served listeners for port ${port}; uWS accepts WebSocket handshakes natively, so pre-handshake upgrade middleware only runs on Node-served listeners. Restart to serve this port's Unix domain sockets with Node.`
+		);
+	}
+}
+
 function onUpgrade(listener: UpgradeListener, options: UpgradeOptions) {
 	for (const { port } of getPorts(options)) {
+		if (!(listener as any).isDefaultWsUpgrade) warnIfUpgradeMiddlewareUnreachable(getComponentName(), port);
 		const entry = {
 			listener,
 			port: options?.port || port,
@@ -2110,11 +2122,15 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 
 		const installUwsWsHandler = (cfg: any) => {
 			if (!cfg || cfg.wsHandler) return;
-			cfg.wsUpgradeHandler = (upgrade: UwsUpgrade, handshake: UwsHandshake) => {
-				const chain = upgradeChains[port];
-				if (chain && hasUpgradeMiddleware(port)) runUpgradeChain(chain, upgrade, handshake);
-				else handshake.accept();
-			};
+			// middleware registered before this HARPER_UWS_HTTP port existed is equally unreachable (a mirror
+			// of a port with middleware is served by Node instead)
+			if (!cfg.fallbackServer) {
+				for (const entry of upgradeListeners) {
+					if (entry.port == port && !(entry.listener as any).isDefaultWsUpgrade) {
+						warnIfUpgradeMiddlewareUnreachable(entry.name, port);
+					}
+				}
+			}
 			// Honor a configured WebSocket maxPayload on the uWS transport too (else it defaults to 100 MiB).
 			if (options.maxPayload != null) cfg.wsMaxPayload = options.maxPayload;
 			cfg.wsHandler = (ws: any, upgrade: any) => {
@@ -2147,7 +2163,6 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 						secure,
 						ip: upgrade.ip,
 						signal: ac.signal,
-						nodeRequest: upgrade.nodeRequest,
 					});
 					request.isWebSocket = true;
 					if (isolatedApplicationUnavailable(request, options.usageType === 'operations-api')) {
@@ -2200,12 +2215,6 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 			const defaultUpgradeHandler = (request, socket, head, next) => {
 				// If the request has already been upgraded, continue without upgrading
 				if (request.__harperdbRequestUpgraded || request.__harperRequestUpgraded) {
-					return next(request, socket, head);
-				}
-				// a handshake on this port's uWS-served mirror, which uWS completes itself
-				if (acceptUwsHandshake(request)) {
-					request.__harperdbRequestUpgraded = true;
-					request.__harperRequestUpgraded = true;
 					return next(request, socket, head);
 				}
 

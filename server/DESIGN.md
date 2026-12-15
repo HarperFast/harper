@@ -611,14 +611,12 @@ fronting proxy routes WS to the h1 mirror by ALPN.
 
 The Node mirror is built for every mirror, uWS or not, and `onWebSocket()` wires both: a uWS mirror is
 bound as Node whenever uWS cannot serve it (`listenOnUwsServer`: the binding does not load, the bind
-fails, or the port has `server.upgrade()` middleware), so neither transport may be wired alone. The
-last is the contract boundary: upgrade middleware receives Node's `(request, socket, head)`, and a
-middleware may hand that socket to another server (the documented Next.js HMR example), which uWS
-cannot do. On a uWS-served listener the chain still runs before the handshake (`uwsUpgrade.ts`):
-bytes it writes before ending the socket become the refusal, a `101` it writes is a takeover and
-closes the connection, and the handshake completes at Harper's default upgrade handler or the
-chain's end (`acceptUwsHandshake`). It settles once (`UwsHandshake`), since uWS throws on a
-retired response and a throw at that native boundary ends the process.
+fails, or `hasUpgradeMiddleware()`), so neither may be wired alone. The last is the contract boundary:
+uWS completes a handshake natively, and `server.upgrade()` middleware receives Node's
+`(request, socket, head)` and may hand the socket to another server (the documented Next.js HMR
+example). The choice is made at bind time, after components register; middleware registered later
+(or on a `HARPER_UWS_HTTP` port, which has no Node server) only gets
+`warnIfUpgradeMiddlewareUnreachable()`'s warning.
 
 While an isolated application's mirror is down the proxy falls back to the pool, so a shared worker answers that
 application's root-config host with 503 rather than another application's routes (`server/isolatedHostGuard.ts`).

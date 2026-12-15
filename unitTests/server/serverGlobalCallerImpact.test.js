@@ -249,45 +249,32 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], nodeServer.udsMirror);
 		});
 
-		it('server.upgrade(middleware) on the uWS mirror: the middleware decides the handshake before the server.ws listener runs', async () => {
-			// Before v5.5.0 uWS accepted the handshake natively and the upgrade chain was never consulted.
+		it('server.upgrade(middleware) with the uWS mirror: its wsHandler runs server.ws listeners but not upgrade middleware', async () => {
+			// uWS accepts the handshake natively, so the upgrade chain is never consulted there; a mirror whose port
+			// has such middleware is bound with its Node server instead (threadServerListenOnPorts.test.js).
 			const securePort = nextPort++;
-			const middlewareSaw = [];
+			let middlewareCalls = 0;
 			let reached;
 			const listenerReached = new Promise((resolve) => (reached = resolve));
 			const [httpServer] = withUwsUnixDomainSockets(() => {
 				server.upgrade(
 					(request, socket, head, next) => {
-						middlewareSaw.push(request.url);
-						request.annotation = 'from-middleware';
+						middlewareCalls++;
 						return next(request, socket, head);
 					},
 					{ securePort, name: 'callerImpactUwsUpgradeMiddleware' }
 				);
-				return server.ws((ws, request) => reached(request.nodeRequest?.annotation), { securePort });
+				return server.ws((ws, request) => reached(request.url), { securePort });
 			});
-			const config = httpServer.udsMirrorUwsConfig;
-			const upgrade = { url: '/impact-uws', headers: { host: 'localhost' }, ip: '127.0.0.1' };
-			let accepted = 0;
-			config.wsUpgradeHandler(upgrade, {
-				settled: false,
-				accept() {
-					accepted++;
-					this.settled = true;
-				},
-				reject() {
-					throw new Error('the handshake was refused');
-				},
-				close() {
-					throw new Error('the handshake was dropped');
-				},
-			});
-			assert.deepStrictEqual(middlewareSaw, ['/impact-uws']);
-			assert.strictEqual(accepted, 1);
 			const ws = new EventEmitter();
 			ws.close = () => {};
-			config.wsHandler(ws, upgrade);
-			assert.strictEqual(await withDeadline(listenerReached, 'the server.ws listener'), 'from-middleware');
+			httpServer.udsMirrorUwsConfig.wsHandler(ws, {
+				url: '/impact-uws',
+				headers: { host: 'localhost' },
+				ip: '127.0.0.1',
+			});
+			assert.strictEqual(await withDeadline(listenerReached, 'the server.ws listener'), '/impact-uws');
+			assert.strictEqual(middlewareCalls, 0);
 		});
 	});
 
