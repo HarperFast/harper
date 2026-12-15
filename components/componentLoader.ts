@@ -252,19 +252,36 @@ function clearLoaderReports(appName: string, retrying = false): void {
 	coveredToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
-	for (const [key, owners] of loadFailureOwners)
-		if (owners.delete(appName) && owners.size === 0) loadFailureOwners.delete(key);
+	// A failure recorded under a dedicated worker's report has no report here, yet it blocked the key's own
+	// application's load on this thread; once no owner is left, that application loads again.
+	const unreported: string[] = [];
+	for (const [key, owners] of loadFailureOwners) {
+		if (!owners.delete(appName) || owners.size > 0) continue;
+		loadFailureOwners.delete(key);
+		if (!reports?.has(key)) unreported.push(key);
+	}
 	const otherApplications = applicationsExtending(appName);
+	const ownerOf = (key: string) =>
+		otherApplications
+			.filter((other) => key === other || key.startsWith(other + '.'))
+			.sort((a, b) => b.length - a.length)[0];
 	const covered = new Map<string, { owner: string; recorded: Date }>();
+	const release = (key: string, owner: string, recorded: Date) => {
+		if (retrying) covered.set(key, { owner, recorded });
+		else releaseCoveredKey(key, owner);
+	};
 	for (const [key, recorded] of reports ?? []) {
 		const current = statusForComponent(key).get();
 		if (current?.lastChecked !== recorded || current.loadFailedOnWorker || failureStandsForAnother(key)) continue;
-		const owner = otherApplications
-			.filter((other) => key === other || key.startsWith(other + '.'))
-			.sort((a, b) => b.length - a.length)[0];
+		const owner = ownerOf(key);
 		if (owner === undefined) componentLifecycle.cleared(key);
-		else if (retrying) covered.set(key, { owner, recorded });
-		else releaseCoveredKey(key, owner);
+		else release(key, owner, recorded);
+	}
+	for (const key of unreported) {
+		const current = statusForComponent(key).get();
+		const owner = ownerOf(key);
+		if (current?.loadFailed && owner !== undefined && pathsLoadedByApplication.has(owner))
+			release(key, owner, current.lastChecked);
 	}
 	if (covered.size > 0) {
 		const parked = coveredByRetry.get(appName);

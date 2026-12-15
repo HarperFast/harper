@@ -613,6 +613,28 @@ describe('application status across directory scans', function () {
 		assert.equal(registry.getStatus('status-unheld.eu')?.loadFailed, true);
 	});
 
+	for (const [ending, endIt] of [
+		['heals', (shop) => fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n')],
+		['is removed', (shop) => fs.rm(shop, { recursive: true, force: true })],
+	]) {
+		it(`loads an application no longer isolated again once the application failing over it ${ending}`, async () => {
+			const name = `status-blocked-${ending.split(' ').pop()}`;
+			lifecycle.dedicatedWorkerFailed(`${name}.eu`, new Error('dedicated worker did not start'), 'failed to load');
+			const shop = await application(name, 'eu:\n  package: eu\n');
+			await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+			await scan();
+			await application(`${name}.eu`, 'statusLoadsProbe: {}\n');
+			await scan();
+			assert.equal(registry.getStatus(`${name}.eu`)?.loadFailed, true, 'precondition');
+
+			await endIt(shop);
+			await scan();
+
+			assert.equal(statusOf(`${name}.eu`), STATUS.HEALTHY);
+			assert.notEqual(registry.getStatus(`${name}.eu`)?.loadFailed, true);
+		});
+	}
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
