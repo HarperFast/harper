@@ -628,7 +628,11 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 					}
 				})()
 			);
-			for (let i = 0; i <= UNREAD_MAX_FRAMES * 2; i++) client.send(JSON.stringify({ sequence: i }));
+			// what follows the refusal stays under REFUSED_MAX_DISCARDED_BYTES: past it the server resets the
+			// socket, and on Windows the reset drops the close frame the client has not read yet
+			for (let i = 0; i <= UNREAD_MAX_FRAMES + 2 * PRE_VERDICT_MAX_FRAMES; i++) {
+				client.send(JSON.stringify({ sequence: i }));
+			}
 
 			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});
