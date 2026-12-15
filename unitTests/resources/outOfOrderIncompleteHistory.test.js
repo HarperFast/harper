@@ -237,6 +237,8 @@ for (const loadAsInstance of [true, false]) {
 				for (const [type, version, update] of writes) {
 					const resource = await Rows.getResource(id, context);
 					if (type === 'delete') await resource._writeDelete(id, { nodeId, version });
+					else if (type === 'invalidate')
+						await resource._writeInvalidate(id, update, { isNotification: true, nodeId, version });
 					else await resource._writeUpdate(id, update, type === 'put', { isNotification: true, nodeId, version });
 				}
 			});
@@ -253,6 +255,20 @@ for (const loadAsInstance of [true, false]) {
 			const { id: _id, ...fields } = { ...Rows.primaryStore.getEntry(id).value };
 			assert.deepStrictEqual(fields, { tag: 'put', extra: 'newer', other: 'added' });
 			assert.ok(!(await idsTagged('base')).includes(id));
+		});
+
+		itOnRocksDB('an older full put staged after a newer invalidate and patch of its frame adds nothing', async () => {
+			const id = `frame-${nextId++}`;
+			const version = (nextTimestamp += 10_000);
+			await Rows.put(id, { tag: 'base', extra: 'base' }, { timestamp: version });
+			await applyFrame(id, version + 200, [
+				['invalidate', version + 100, { id, tag: 'stub' }],
+				['patch', version + 150, { extra: 'newer' }],
+				['put', version + 50, { id, tag: 'put', extra: 'put', other: 'added' }],
+			]);
+			const entry = Rows.primaryStore.getEntry(id);
+			assert.deepStrictEqual({ ...entry.value }, { id, tag: 'stub' });
+			assert.ok(!(await idsTagged('put')).includes(id));
 		});
 
 		itOnRocksDB('an older patch staged after a newer delete and recreation of its frame adds nothing', async () => {
