@@ -1570,8 +1570,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		// [MQTT-3.2.2-5]: a refused CONNECT ends the connection
 		function refuseWithConnack(refusal, reason: MqttReason) {
-			if (admission === REFUSED || disconnected || connection.refused || transportClosing(socket)) return;
+			if (admission === REFUSED) return;
+			const alreadyRefused = connection.refused;
 			refuseConnection(connection, reason);
+			if (alreadyRefused || disconnected || transportClosing(socket)) return;
 			admission = REFUSED;
 			// nothing may follow a DISCONNECT, or reach a peer that has left
 			if (disconnected || connection.closing) return;
