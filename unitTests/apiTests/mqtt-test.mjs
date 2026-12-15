@@ -1376,6 +1376,9 @@ describe('test MQTT connections and commands', function () {
 		const preexistingPortServer = new Map([...portServer.entries()].map(([key, servers]) => [key, [...servers]]));
 		const preexistingUds = env_get('tls_unixDomainSockets');
 		setProperty('tls_unixDomainSockets', true);
+		// this test inspects the Node mirror, which the default (uws) does not create
+		const preexistingDomainSocketServer = env_get('http_domainSocketServer');
+		setProperty('http_domainSocketServer', 'node');
 		// Short path — sun_path is limited to ~104 bytes on macOS
 		const sockPath = join(tmpdir(), `hdb-ws-mirror-${process.pid}.sock`);
 		let mirror;
@@ -1436,6 +1439,7 @@ describe('test MQTT connections and commands', function () {
 			assert.strictEqual(await echoed, 'echo:hi');
 		} finally {
 			client?.destroy();
+			setProperty('http_domainSocketServer', preexistingDomainSocketServer);
 			setProperty('tls_unixDomainSockets', preexistingUds);
 			if (mirror?.listening) await new Promise((resolve) => mirror.close(resolve));
 			try {
