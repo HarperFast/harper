@@ -694,6 +694,37 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 					fallbackRows.map((r) => r.id),
 					['a']
 				);
+				// On a polluted scalar table, auto fallback on maxSortRows returns legacy's NOT IN rows (including single-element arrays)
+				const Polluted = table({
+					table: 'SqlScalarMaxSortRowsPolluted',
+					database: SCALAR_DB,
+					schemaDefined: true,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true, type: 'String' },
+						{ name: 'val', type: 'Any', indexed: true },
+					],
+				});
+				await waitFor(() => !Polluted.indices.val?.isIndexing, 10000);
+				for (const [id, val] of Object.entries({ a: 'y', b: [], c: ['x'], d: 'z' })) await Polluted.put({ id, val });
+				const PollutedString = table({
+					table: 'SqlScalarMaxSortRowsPolluted',
+					database: SCALAR_DB,
+					schemaDefined: true,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true, type: 'String' },
+						{ name: 'val', type: 'String', indexed: true },
+					],
+				});
+				await waitFor(() => !PollutedString.indices.val?.isIndexing, 10000);
+				await assert.rejects(
+					sql(`SELECT id FROM ${SCALAR_DB}.${PollutedString.tableName} WHERE val NOT IN ('x') ORDER BY val`, 'new'),
+					/exceeded maxSortRows/
+				);
+				const fallbackNotIn = await sql(
+					`SELECT id FROM ${SCALAR_DB}.${PollutedString.tableName} WHERE val NOT IN ('x') ORDER BY val`,
+					'auto'
+				);
+				assert.deepStrictEqual(sorted(fallbackNotIn.map((r) => r.id)), ['a', 'b', 'c', 'd']);
 			} finally {
 				configUtils.updateConfigObject(CONFIG_PARAMS.SQL_MAXSORTROWS, originalMaxSortRows);
 			}
