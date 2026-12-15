@@ -244,7 +244,6 @@ export function uwsUsable(load: () => unknown = loadUws): boolean {
 }
 
 export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
-	// Loaded on first use: the facade loads the addon when it is imported.
 	const uWS = await import('../../native/lib/uws.ts');
 	const {
 		socketPath,

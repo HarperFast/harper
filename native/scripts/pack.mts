@@ -23,15 +23,13 @@ const version: string = versionArgument || JSON.parse(readFileSync(join(native, 
 const out = resolve(destination);
 mkdirSync(out, { recursive: true });
 
+const manifest = platformManifest(target, version, process.env.HARPER_GIT_HEAD || process.env.GITHUB_SHA);
 const directory = mkdtempSync(join(tmpdir(), 'harper-native-pack-'));
 try {
 	cpSync(join(native, 'build', 'Release', ADDON_FILENAME), join(directory, ADDON_FILENAME));
 	cpSync(join(native, 'LICENSE'), join(directory, 'LICENSE'));
 	cpSync(join(native, 'NOTICE'), join(directory, 'NOTICE'));
-	writeFileSync(
-		join(directory, 'package.json'),
-		`${JSON.stringify(platformManifest(target, version, process.env.HARPER_GIT_HEAD || process.env.GITHUB_SHA), null, '\t')}\n`
-	);
+	writeFileSync(join(directory, 'package.json'), `${JSON.stringify(manifest, null, '\t')}\n`);
 	const npm = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', out], {
 		cwd: directory,
 		encoding: 'utf8',
@@ -43,7 +41,11 @@ try {
 	}
 	// npm 10 and 11 print an array; npm 12 keys the result by package name.
 	const packed = JSON.parse(npm.stdout);
-	console.log(join(out, (Array.isArray(packed) ? packed[0] : Object.values<{ filename: string }>(packed)[0]).filename));
+	const entry = Array.isArray(packed) ? packed[0] : packed[manifest.name];
+	if (typeof entry?.filename !== 'string') {
+		throw new Error(`npm pack named no archive for ${manifest.name}: ${npm.stdout}`);
+	}
+	console.log(join(out, entry.filename));
 } finally {
 	rmSync(directory, { recursive: true });
 }

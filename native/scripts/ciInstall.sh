@@ -1,8 +1,6 @@
 #!/bin/sh
-# A packed harper installed beside this machine's platform package serves through uWS; without the package, as
-# on a platform the release has none for, it serves with Node's server and one warning. Only Harper's platform
-# package is removed: with every optional dependency omitted Harper cannot start, since its storage engines'
-# binaries are optional packages too.
+# The fallback install removes only Harper's platform package: with every optional dependency omitted Harper
+# cannot start, since its storage engines' binaries are optional packages too.
 #
 #   sh native/scripts/ciInstall.sh harper.tgz
 set -eu
