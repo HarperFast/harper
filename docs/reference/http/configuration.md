@@ -81,6 +81,8 @@ Which server answers on the Unix domain socket that [`tls.unixDomainSockets`](..
 - `uws` serves them with uWebSockets.
 - `node` serves them with the Node.js HTTP server, as before v5.5.0.
 
+uWebSockets accepts only about 100 header fields in a request and answers `400` to one with more, where the Node.js HTTP server accepts up to 2000.
+
 The Node.js HTTP server serves a socket whatever this is set to when:
 
 - the socket belongs to the operations API;

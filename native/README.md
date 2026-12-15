@@ -3,7 +3,7 @@
 `native/` builds `harper.node`, the Node-API addon that carries Harper's native code. Each part is one
 property of the addon's exports; today the only part is `uws`, a binding for the
 [uWebSockets](https://github.com/uNetworking/uWebSockets) C++ HTTP and WebSocket server that serves
-Harper's optional uWS backend (`HARPER_UWS_HTTP`, `HARPER_UWS_UDS`).
+Harper's optional uWS backend (`http.domainSocketServer`, `HARPER_UWS_HTTP`).
 
 The addon is not a package of its own. Each Harper release publishes one platform package per target,
 `@harperfast/harper-<target>`, holding only `harper.node`, its LICENSE and NOTICE, at Harper's version;

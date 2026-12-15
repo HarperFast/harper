@@ -279,11 +279,11 @@ describe('uncaught exception reporters', () => {
 
 describe('threadServer listenOnUwsServer — a UDS mirror falls back to the Node server', () => {
 	const http = require('node:http');
-	const { setUwsLoadErrorForTests } = require('#src/server/serverHelpers/uwsServer');
+	const { setUwsUsableForTests } = require('#src/server/serverHelpers/uwsServer');
 	const { server } = require('#src/server/Server');
 	let uwsAvailable = true;
 	try {
-		require('@harperfast/uws');
+		require('#src/native/lib/addon').loadAddon();
 	} catch {
 		uwsAvailable = false;
 	}
@@ -320,7 +320,7 @@ describe('threadServer listenOnUwsServer — a UDS mirror falls back to the Node
 		});
 	}
 
-	afterEach(() => setUwsLoadErrorForTests());
+	afterEach(() => setUwsUsableForTests());
 	after(async () => {
 		for (const cfg of started) {
 			const listener = SERVERS[cfg.socketPath];
@@ -333,7 +333,7 @@ describe('threadServer listenOnUwsServer — a UDS mirror falls back to the Node
 	});
 
 	it('binds the Node server when the uWS binding cannot load', async () => {
-		setUwsLoadErrorForTests(new Error('no binding for this platform'));
+		setUwsUsableForTests(false);
 		const cfg = mirror();
 		await listenOnUwsServer(cfg.socketPath, cfg);
 		assert.strictEqual(cfg.servedBy, 'node');

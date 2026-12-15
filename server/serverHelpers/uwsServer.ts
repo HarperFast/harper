@@ -245,6 +245,12 @@ export function uwsUsable(load: () => unknown = loadUws): boolean {
 	return result;
 }
 
+/** Makes {@link uwsUsable} answer `result` for the addon, or, with no argument, check again on next use. */
+export function setUwsUsableForTests(result?: boolean): void {
+	if (result === undefined) usable.delete(loadUws);
+	else usable.set(loadUws, result);
+}
+
 type Release = (uploadOnly?: boolean) => void;
 
 export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
