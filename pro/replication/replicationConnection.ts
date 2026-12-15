@@ -3618,6 +3618,8 @@ type PendingRouteMarkEntry = {
 	clearCertifiedFirst: boolean;
 	version: number;
 	clearVersion: number;
+	/** Set by a failed read-back: the row still holds the `certifiedFrom` this entry's clear was meant to void. */
+	clearNotPersisted?: boolean;
 };
 type PendingRouteRevocationEntry = {
 	revocation: [id: number, generation?: string];
@@ -3630,6 +3632,7 @@ type SettledRouteStateVersions = {
 	marks: Map<number, SettledChange<number>>;
 	clears: Map<number, SettledChange<number>>;
 	partials: Map<number, SettledChange<number>>;
+	partialValues: Map<number, SettledChange<boolean>>;
 	revocations: Map<number, SettledChange<number>>;
 	certifiedSinceClear: Map<number, SettledChange<CertifiedSinceClear>>;
 };
@@ -3674,10 +3677,18 @@ function markGeneration(node: any): string | undefined {
 }
 function supersededPartialDropped(
 	entry: PendingRouteMarkEntry,
-	newerVersion: number | undefined
+	newerVersion: number | undefined,
+	newerValue: boolean | undefined
 ): PendingRouteMarkEntry | undefined {
 	if (!(newerVersion! > entry.version) || (entry.mark[2] === undefined && !entry.clearCertifiedFirst)) return entry;
 	const mark = [...entry.mark] as OriginRouteState;
+	// the row's flag is the later value's; a clear the row never took must still void its certification, and a clear
+	// followed by that value leaves the flag where the later value put it
+	if (entry.clearNotPersisted && newerValue === false) {
+		mark[1] = undefined;
+		mark[2] = false;
+		return { ...entry, mark, clearCertifiedFirst: true, clearNotPersisted: undefined };
+	}
 	mark[2] = undefined;
 	if (entry.clearCertifiedFirst) mark[1] = undefined;
 	if (typeof mark[1] !== 'number' && mark[3] !== true && mark[5] !== true) return undefined;
@@ -3745,6 +3756,8 @@ export class PendingRouteState {
 	private settledCertifiedSinceClear = new Map<number, CertifiedSinceClear>();
 	/** Version of the newest settled mark that set `partialHistory`: an older batch's value is no longer the row's. */
 	private settledPartialVersion = new Map<number, number>();
+	/** The `partialHistory` value the latest settled partial mark leaves on the row, by origin. */
+	private settledPartialValue = new Map<number, boolean>();
 	/**
 	 * Bumped whenever positive certification is stripped (a new request or owning socket): marks captured under an
 	 * older epoch restore only their safety fields, so certification never outlives the request that earned it.
@@ -3935,12 +3948,16 @@ export class PendingRouteState {
 			marks: new Map(),
 			clears: new Map(),
 			partials: new Map(),
+			partialValues: new Map(),
 			revocations: new Map(),
 			certifiedSinceClear: new Map(),
 		};
 		for (const [originId, sent] of marks ?? []) {
 			raiseSettled(this.settledMarkVersion, settled.marks, originId, sent.version);
 			if (sent.mark[2] !== undefined || sent.clearCertifiedFirst) {
+				if (sent.version > (this.settledPartialVersion.get(originId) ?? 0)) {
+					setSettled(this.settledPartialValue, settled.partialValues, originId, sent.mark[2] ?? false);
+				}
 				raiseSettled(this.settledPartialVersion, settled.partials, originId, sent.version);
 			}
 			if (sent.mark[2] === true || sent.clearCertifiedFirst) {
@@ -4010,13 +4027,18 @@ export class PendingRouteState {
 		if (epoch !== this.ownerEpoch) marks = safetyMarksOf(marks);
 		if (settled) {
 			rollBackSettled(this.settledPartialVersion, settled.partials);
+			rollBackSettled(this.settledPartialValue, settled.partialValues);
 			rollBackSettled(this.settledMarkVersion, settled.marks);
 			rollBackSettled(this.settledClearVersion, settled.clears);
 			rollBackSettled(this.settledRevokeVersion, settled.revocations);
 			rollBackSettled(this.settledCertifiedSinceClear, settled.certifiedSinceClear);
 		}
 		for (const [originId, restored] of marks ?? []) {
-			const sent = supersededPartialDropped(restored, this.settledPartialVersion.get(originId));
+			const sent = supersededPartialDropped(
+				restored,
+				this.settledPartialVersion.get(originId),
+				this.settledPartialValue.get(originId)
+			);
 			if (!sent) continue;
 			const current = this.marks?.get(originId);
 			const certifiedVoided = (this.settledClearVersion.get(originId) ?? 0) > sent.version;
@@ -4132,6 +4154,7 @@ export class PendingRouteState {
 		for (const [index, batch] of matching.entries()) {
 			const peerNodes = rows[index];
 			let batchPersisted = true;
+			let lostClears: Set<number> | undefined;
 			for (const [originId, entry] of batch.marks ?? []) {
 				const [, certifiedFrom, partialHistory, hole, gen] = entry.mark;
 				const node = Array.isArray(peerNodes) ? peerNodes.find((n: any) => n?.id === originId) : undefined;
@@ -4147,14 +4170,16 @@ export class PendingRouteState {
 					batchPersisted = false;
 					break;
 				}
-				// a later settled partialHistory is the row's now and its own batch checks it; an older clear re-asserted
-				// over it could void a certification earned after it
-				if ((this.settledPartialVersion.get(originId) ?? 0) > entry.version) continue;
-				if (partialHistory !== undefined && node.partialHistory !== partialHistory) {
+				// a later settled partialHistory is the row's now and its own batch checks it, so this batch no longer
+				// answers for the flag; its certificate-clear check below still runs, since the later value says nothing
+				// about whether this batch's clear reached the row
+				const partialSuperseded = (this.settledPartialVersion.get(originId) ?? 0) > entry.version;
+				if (!partialSuperseded && partialHistory !== undefined && node.partialHistory !== partialHistory) {
 					batchPersisted = false;
 					break;
 				}
 				if (
+					!partialSuperseded &&
 					!entry.clearCertifiedFirst &&
 					partialHistory === undefined &&
 					typeof certifiedFrom === 'number' &&
@@ -4186,7 +4211,7 @@ export class PendingRouteState {
 							(typeof expectedCertified !== 'number' || node.certifiedFrom !== expectedCertified)
 						) {
 							batchPersisted = false;
-							break;
+							(lostClears ??= new Set()).add(originId);
 						}
 					}
 				}
@@ -4207,12 +4232,15 @@ export class PendingRouteState {
 				}
 			}
 			if (!batchPersisted) {
-				this.restore(
-					withoutRefusedCertifications(batch.marks, peerNodes),
-					batch.revocations,
-					batch.settled,
-					batch.epoch
-				);
+				let retry = withoutRefusedCertifications(batch.marks, peerNodes);
+				if (lostClears && retry) {
+					retry = new Map(retry);
+					for (const originId of lostClears) {
+						const entry = retry.get(originId);
+						if (entry) retry.set(originId, { ...entry, clearNotPersisted: true });
+					}
+				}
+				this.restore(retry, batch.revocations, batch.settled, batch.epoch);
 				allPersisted = false;
 			}
 		}
@@ -14356,10 +14384,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * narrowing.
 	 */
 	function recordLiveCoverage(origins: string[], failedOpen: boolean) {
-		if (failedOpen || coverageNarrowedOnSocket || options.connection?.routeFullCoverage !== true) return;
+		if (coverageNarrowedOnSocket || options.connection?.routeFullCoverage !== true) return;
 		const routeNode = options.connection.nodeSubscriptions?.[0]?.name;
 		const routeId = socketScopeRouteId ?? routeRowId();
-		if (!routeNode || origins.includes(routeNode) || routeId === undefined) return;
+		if (routeId === undefined) return;
+		// a sharding restriction narrows coverage whatever the set says; a recompute that failed open names nothing else
+		if (!restrictedOrigins && (failedOpen || !routeNode || origins.includes(routeNode))) return;
 		coverageNarrowedOnSocket = true;
 		// a coverage restoration or certification queued under the wider coverage must not land after it
 		pendingRouteState.retainOnlySafetyMarks();
@@ -14402,8 +14432,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				options.connection.on('exclusion-origins-updated', (origins: string[], failedOpen?: boolean) => {
 					if (socketEnding()) return;
 					refreshShardingAdmission();
-					if (restrictedOrigins) return;
 					recordLiveCoverage(origins, failedOpen === true);
+					if (restrictedOrigins) return;
 					if (wsClosed) return;
 					// Only a request records and asks for full coverage, and a socket carries one request scope. Where a
 					// disconnect itself removes the route node from the set, a reconnect could not keep it full.

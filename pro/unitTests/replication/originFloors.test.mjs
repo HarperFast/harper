@@ -1166,6 +1166,66 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		assert.strictEqual(routeState.hasPending(), false);
 	});
 
+	it('PendingRouteState verifyPersisted still catches a lost certificate clear after a later plain partialHistory settles', () => {
+		const routeState = new PendingRouteState(() => {});
+		// batch 1 clears certifiedFrom (partialHistory: true) but core never persists it
+		routeState.partialHistory(1, true, 'g1');
+		const lostClear = { remoteNodeIds: [1] };
+		routeState.takeInto(lostClear);
+		// batch 2 settles a plain partialHistory: false at a higher version
+		routeState.partialHistory(1, false, 'g1');
+		const laterFalse = { remoteNodeIds: [1] };
+		routeState.takeInto(laterFalse);
+
+		// batch 1's row still holds the certifiedFrom the lost mark was meant to void
+		assert.strictEqual(
+			routeState.verifyPersisted(
+				() => [{ id: 1, originGeneration: 'g1', partialHistory: false, certifiedFrom: 50 }],
+				lostClear
+			),
+			false
+		);
+		// the retry voids the certification and leaves the flag where the later value put it
+		assert.strictEqual(routeState.hasPending(), true);
+		const retryEvent = { remoteNodeIds: [1] };
+		routeState.takeInto(retryEvent);
+		assert.deepStrictEqual(retryEvent.originRouteStates, [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1'],
+		]);
+		assert.strictEqual(
+			routeState.verifyPersisted(() => [{ id: 1, originGeneration: 'g1', partialHistory: false }], retryEvent),
+			true
+		);
+
+		// a later settled clear covers an earlier one, so it is not checked or re-sent under it
+		const laterClearState = new PendingRouteState(() => {});
+		laterClearState.partialHistory(1, true, 'g1');
+		const earlierClear = { remoteNodeIds: [1] };
+		laterClearState.takeInto(earlierClear);
+		laterClearState.partialHistory(1, true, 'g1');
+		laterClearState.takeInto({ remoteNodeIds: [1] });
+		assert.strictEqual(
+			laterClearState.verifyPersisted(
+				() => [{ id: 1, originGeneration: 'g1', partialHistory: true, certifiedFrom: 50 }],
+				earlierClear
+			),
+			true
+		);
+
+		// a clear that did land verifies, and a later plain value does not make it fail
+		const persistedState = new PendingRouteState(() => {});
+		persistedState.partialHistory(1, true, 'g1');
+		const landedClear = { remoteNodeIds: [1] };
+		persistedState.takeInto(landedClear);
+		persistedState.partialHistory(1, false, 'g1');
+		persistedState.takeInto({ remoteNodeIds: [1] });
+		assert.strictEqual(
+			persistedState.verifyPersisted(() => [{ id: 1, originGeneration: 'g1', partialHistory: false }], landedClear),
+			true
+		);
+	});
+
 	it('buildOriginCursorVector never uses floor-only resume for removed origins seeded from another row or unnamed node ids', () => {
 		const seqRows = new Map([
 			[
