@@ -1332,6 +1332,25 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			[1, undefined, false, undefined, 'g1'],
 		]);
 
+		// an older failed batch leaves the newest settled value alone: false, true, false, then the first two fail
+		const chain = new PendingRouteState(() => {});
+		const chainEvents = [];
+		for (const value of [false, true, false]) {
+			chain.partialHistory(1, value, 'g1');
+			const event = { remoteNodeIds: [1] };
+			chain.attachTo(event);
+			await event.onCommit();
+			chainEvents.push(event);
+		}
+		chainEvents[0].onFailure(new Error('failed'), 1);
+		chainEvents[1].onFailure(new Error('failed'), 1);
+		const chainRetry = {};
+		chain.takeInto(chainRetry);
+		assert.deepStrictEqual(
+			chainRetry.originRouteStates.map((mark) => mark[2]),
+			[true, false]
+		);
+
 		// a later settled clear covers an earlier one, so it is not checked or re-sent under it
 		const laterClearState = new PendingRouteState(() => {});
 		laterClearState.partialHistory(1, true, 'g1');
