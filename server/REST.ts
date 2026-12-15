@@ -1083,7 +1083,14 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					return false;
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
-				incomingMessages.deliver(data, body.length);
+				try {
+					incomingMessages.deliver(data, body.length);
+				} catch (error) {
+					// a resource's 'data' listener threw, inside the transport's callback: close as a failed resource does
+					harperLogger.error(errorForLog(error));
+					refuse(1011, toCloseReason(errorToString(error)));
+					return false;
+				}
 				return true;
 			};
 			let messageListener = holdFrame;

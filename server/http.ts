@@ -2274,7 +2274,6 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 
 		const server = getHTTPServer(port, secure, options);
 		const protocols = webSocketProtocols(port);
-		registerWebSocketProtocols(port, subProtocols);
 
 		const installUwsWsHandler = (cfg: any) => {
 			if (!cfg || cfg.wsHandler) return;
@@ -2420,6 +2419,8 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 		};
 		websocketListeners[options?.runFirst ? 'unshift' : 'push'](wsEntry);
 		buildChains(websocketChains, websocketListeners, port, 1, 'websocket');
+		// once the handler is in the chain, so a registration that failed never answers its tokens
+		registerWebSocketProtocols(port, subProtocols);
 
 		// mqtt doesn't invoke the http handler so this needs to be here to load up the http chains.
 		buildChains(httpChain, httpResponders, port);
