@@ -616,6 +616,7 @@ export function configValidator(configJson, skipFsValidation = false) {
 			port: portConstraints,
 			securePort: portConstraints,
 			maxHeaderSize: number.optional(),
+			domainSocketServer: string.valid('uws', 'node').optional(),
 			mtls: Joi.alternatives([
 				boolean.optional(),
 				Joi.object({

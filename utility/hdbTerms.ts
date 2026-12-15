@@ -645,6 +645,7 @@ export const CONFIG_PARAMS = {
 	HTTP_READREQUESTQUEUELIMIT: 'http_readRequestQueueLimit',
 	HTTP_MAXREQUESTBODYSIZE: 'http_maxRequestBodySize',
 	HTTP_HTTP2: 'http_http2',
+	HTTP_DOMAINSOCKETSERVER: 'http_domainSocketServer',
 	HTTP_LOGGING_LEVEL: 'http_logging_level',
 	HTTP_LOGGING_PATH: 'http_logging_path',
 	HTTP_LOGGING_ROOT: 'http_logging_root',
