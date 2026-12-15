@@ -11588,7 +11588,9 @@ export function makeTable(options): TableResourceClass {
 			let resumeCheckedThrough = request.startTime;
 			const checkResume = resuming
 				? (refusal?: Error): boolean => {
-						refusal ??= resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
+						refusal ??= portableRefusal
+							? portableRefusal(resumeCheckedThrough)
+							: resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
 						return refusal ? refuseReplay(subscription, tableName, refusal) : true;
 					}
 				: undefined;
