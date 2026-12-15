@@ -3414,6 +3414,54 @@ describe('Declarative tables keep control and event traffic independent of place
 				assert.equal(recordedFull(), false, 'only the next socket’s request records the wider coverage');
 			}));
 
+	// Admission can restrict a route's origins on an open socket; the record must stop claiming full coverage then.
+	it('a sharding restriction that begins on an open level-2 socket is recorded as a narrowing', () =>
+		atCheckpointLevel(async () => {
+			const peer = 'slot-control-peer';
+			const priorShard = env.get('replication_shard');
+			const priorNodes = server.nodes;
+			const Nodes = getHDBNodeTable();
+			const previous = Nodes.primaryStore.getSync(peer);
+			const connection = new EventEmitter();
+			connection.nodeSubscriptions = [{ name: peer, replicateByDefault: true }];
+			connection.exclusionOrigins = [peer];
+			connection.forceReconnect = () => {};
+			try {
+				await Nodes.primaryStore.put(peer, { name: peer, shard: 1, replicates: true });
+				// the peer is in shard 1 (see beforeEach), so this node starts in the same shard and admits it
+				env.setProperty('replication_shard', 1);
+				const { Records, socket } = await connect(
+					false,
+					'live_restricted',
+					false,
+					checkpointCapabilities(),
+					undefined,
+					connection,
+					[
+						{ start: 0, end: 1, shard: 0 },
+						{ start: 1, end: 2, shard: 1 },
+					],
+					false,
+					(database) => ({ shard: 1, shardingCertificate: shardingSourceAgreement(database, 1) })
+				);
+				const peerId = getIdOfRemoteNode(peer, Records.auditStore);
+				const recorded = () => Records.dbisDB.getSync([Symbol.for('routeScope'), peerId]);
+				await until(() => socket.sent.some((frame) => frame[0] === 129) || socket.closes.length);
+				assert.deepEqual(socket.closes, []);
+				assert.equal(recorded()?.full, true);
+				// this node now sits in a shard the peer's certificate does not cover
+				env.setProperty('replication_shard', 0);
+				server.nodes = [...(server.nodes ?? [])];
+				connection.emit('exclusion-origins-updated', [peer]);
+				assert.equal(recorded()?.full, false, 'a restricted socket no longer holds full coverage');
+			} finally {
+				env.setProperty('replication_shard', priorShard);
+				server.nodes = priorNodes;
+				if (previous) await Nodes.primaryStore.put(peer, previous);
+				else await Nodes.primaryStore.remove(peer);
+			}
+		}));
+
 	it('a scope record that could not be written leaves the connection’s coverage as last recorded', () =>
 		atCheckpointLevel(async () => {
 			const peer = 'slot-control-peer';
