@@ -1,7 +1,6 @@
 /**
- * Subscriptions to a table whose primary key is declared `BigInt`, through a running server: one record and the
- * collection over SSE, WebSocket and MQTT. The key codec stores a BigInt a double holds exactly (100, 2^53, -2^63,
- * 2^70) as that double, so the ids are read as text: a parsed number would hide a lost digit.
+ * The key codec stores a BigInt a double holds exactly (100, 2^53, -2^63, 2^70) as that double. The ids are read as
+ * text: a parsed number would hide a lost digit.
  */
 import { suite, test, before, after } from 'node:test';
 import { strictEqual, ok, deepStrictEqual } from 'node:assert';
@@ -32,12 +31,17 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 		base = ctx.harper.httpURL;
 		auth = createApiClient(ctx.harper).headers.Authorization;
 		const deadline = Date.now() + 30_000;
-		while (Date.now() < deadline) {
-			const probe = await fetch(`${base}/BigKey/`, { headers: { Authorization: auth } }).catch(() => undefined);
-			await probe?.text();
-			if (probe && probe.status !== 404) break;
-			await sleep(250);
+		let ready = false;
+		while (!ready && Date.now() < deadline) {
+			const probe = await fetch(`${base}/BigKey/`, {
+				headers: { Authorization: auth },
+				signal: AbortSignal.timeout(5_000),
+			}).catch(() => undefined);
+			await probe?.text().catch(() => undefined);
+			ready = probe !== undefined && probe.status !== 404;
+			if (!ready) await sleep(250);
 		}
+		ok(ready, 'the BigKey table is served within 30 s');
 	});
 	after(async () => {
 		for (const close of closers) close();
