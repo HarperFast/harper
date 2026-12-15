@@ -164,7 +164,11 @@ describe('Test serverUtilities.js module ', () => {
 		});
 
 		it('rejects an export job whose SQL returns a scalar, but not one whose SQL returns a list', function () {
-			for (const sql of ['VALUE OF SELECT count(*) FROM data.dog', 'SELECT VALUE count(*) FROM data.dog']) {
+			for (const sql of [
+				'VALUE OF SELECT count(*) FROM data.dog',
+				'SELECT VALUE count(*) FROM data.dog',
+				'INDEX OF SELECT id FROM data.dog',
+			]) {
 				assert.throws(
 					() => serverUtilities.chooseOperation(exportJobRequest(undefined, sql)),
 					(error) => {

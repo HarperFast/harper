@@ -88,6 +88,8 @@ import { OperationFunctionObject } from './OperationFunctionObject.ts';
 import { fenceMembershipChange } from '../replicationMembership.ts';
 
 type ValueOf<T> = T[keyof T];
+const EXPORTABLE_SELECT_MODIFIERS = new Set([undefined, 'COLUMN', 'MATRIX', 'ROW']);
+
 export type OperationFunctionName = ValueOf<typeof terms.OPERATIONS_ENUM>;
 
 /**
@@ -347,11 +349,12 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 			// Before this dispatch's own parse is assigned, so a body-supplied object cannot survive it.
 			stripSuppliedParsedSqlObject(json);
 			const parsedSqlObject = sql.convertSQLToAST(sqlStatement);
-			// `VALUE OF SELECT` / `SELECT VALUE` return one scalar, which the export worker cannot iterate as rows.
+			// The export writers iterate rows or lists; other modifiers (`VALUE`, `INDEX`, `RECORDSET`...) return a
+			// scalar or an object they cannot iterate.
 			if (
 				hasNestedSqlSearch &&
 				(parsedSqlObject.variant !== terms.VALID_SQL_OPS_ENUM.SELECT ||
-					(parsedSqlObject.ast?.statements?.[0] as { modifier?: string } | undefined)?.modifier === 'VALUE')
+					!EXPORTABLE_SELECT_MODIFIERS.has((parsedSqlObject.ast?.statements?.[0] as { modifier?: string })?.modifier))
 			) {
 				throw handleHDBError(
 					new Error(),
