@@ -11598,7 +11598,7 @@ export function makeTable(options): TableResourceClass {
 					} else if (checkResume && !entry && !checkResume()) return;
 					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry.expiresAt)) {
 						// if retain and it exists, send the current value first
-						if (!send(currentRecordEvent(eventId(thisId), entry))) return;
+						if (!send(currentRecordEvent(eventId(requestedId), entry))) return;
 					}
 				}
 				// now send any queued messages
@@ -13628,7 +13628,7 @@ export function makeTable(options): TableResourceClass {
 			!(type === 'put' || type === 'patch' || type === 'delete' || type === 'invalidate' || type === 'relocate')
 		)
 			return event;
-		const entry = primaryStore.getEntry(event.id);
+		const entry = primaryStore.getEntry(storedIdForm(event.id));
 		if (!entry || entry.version <= event.version) return event;
 		if (!getFullRecord) return;
 		// a live event is shared with the record's other subscribers (sharedLiveEvent), so it is copied, not rewritten
@@ -13768,8 +13768,12 @@ export function makeTable(options): TableResourceClass {
 			if (entry?.value && !isHiddenExpiry(entry.expiresAt)) yield currentRecordEvent(thisId, entry);
 =======
 			const entry = primaryStore.getEntry(requestedId);
+<<<<<<< HEAD
 			if (entry?.value && !isHiddenExpiry(entry?.expiresAt)) yield currentRecordEvent(eventId(thisId), entry);
 >>>>>>> 9088689a3 (fix(subscriptions): deliver events for a BigInt primary key)
+=======
+			if (entry?.value && !isHiddenExpiry(entry?.expiresAt)) yield currentRecordEvent(eventId(requestedId), entry);
+>>>>>>> f5c2aedfd (fix(subscriptions): keep an untyped key's current-record id and the store read key as they were)
 		}
 	}
 	// Drain the current scope into the subscription with the same back-pressure as the live path.
