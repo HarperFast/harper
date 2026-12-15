@@ -1254,7 +1254,8 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 	for (let index = 0; index < shared.length; index++) {
 		const admission = shared[index];
 		if (!sameNames(admission.names, names)) continue;
-		if (index < shared.length - 1) shared.push(...shared.splice(index, 1));
+		for (let next = index + 1; next < shared.length; next++) shared[next - 1] = shared[next];
+		shared[shared.length - 1] = admission;
 		return admission.snapshot;
 	}
 	userRuntimeModule.deepFreeze(copy);
@@ -1281,6 +1282,8 @@ interface AdmissionKeyBuilder {
 	source: any;
 	/** The source's own select is a name list its caller compares, so the key only marks that it has one. */
 	listedSelect: boolean;
+	/** That select, once marked: an object the copy keeps, so another property naming it is an alias. */
+	listed?: unknown;
 	parts: string[];
 	length: number;
 	seen?: Set<object>;
@@ -1329,9 +1332,8 @@ function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean 
 		if (name === 'checkPermission') continue;
 		if (name === '__proto__') return false;
 		if (builder.listedSelect && name === 'select' && value === builder.source) {
-			// compared apart, but still an object the copy keeps one of: another property naming it is an alias
 			if (builder.seen?.has(value.select)) return false;
-			(builder.seen ??= new Set()).add(value.select);
+			builder.listed = value.select;
 			if (!appendKeyPart(builder, '"select":L')) return false;
 		} else if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
 			return false;
@@ -1359,7 +1361,7 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	}
 	if (value === null) return appendKeyPart(builder, 'z');
 	// the copy keeps an alias (or cycle) as one object, which a key of values cannot express
-	if (value === builder.source || builder.seen?.has(value)) return false;
+	if (value === builder.source || value === builder.listed || builder.seen?.has(value)) return false;
 	(builder.seen ??= new Set()).add(value);
 	let opening: string;
 	if (Array.isArray(value)) {
