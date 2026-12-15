@@ -88,7 +88,18 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 				}
 			}
 		} finally {
-			if (dropped) for (const message of dropped) message?.onDropped?.();
+			if (dropped) {
+				let failure: unknown;
+				for (const message of dropped) {
+					if (typeof message?.onDropped !== 'function') continue;
+					try {
+						message.onDropped();
+					} catch (error) {
+						failure ??= error;
+					}
+				}
+				if (failure !== undefined) throw failure;
+			}
 		}
 	}
 	getNextMessage() {

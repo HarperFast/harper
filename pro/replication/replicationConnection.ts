@@ -922,12 +922,12 @@ function releaseIdleCopyPassHold(hold: CopyPassHold, attempt = 0): void {
 		hold.released = true;
 	} catch (error) {
 		// nothing settles an ended pass again, so only a retry can still release it
-		if (attempt < COPY_PASS_UNLOCK_RETRIES) {
+		if (attempt < COPY_PASS_UNLOCK_RETRIES && hold.rootStore.isOpen?.() !== false) {
 			logger.debug?.('Could not release a base copy pass lock; retrying', error);
 			setTimeout(releaseIdleCopyPassHold, 1000 << attempt, hold, attempt + 1).unref();
 		} else
 			logger.warn?.(
-				'Could not release a base copy pass lock; snapshots for joining nodes wait until this node restarts',
+				'Could not release a base copy pass lock; snapshots of this database for joining nodes are refused until it is released or this node restarts',
 				error
 			);
 	}
@@ -8150,9 +8150,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * row of it commits.
 	 */
 	let copyPassHold: CopyPassHold | undefined;
+	let copyPassHoldRequired = false;
 	let passOwnReservationWritten = true;
 	function takeCopyPassHold(pass: string): CopyPassHold | undefined {
-		const rootStore = (auditStore ?? getDatabaseStores().auditStore)?.rootStore;
+		const stores = getDatabaseStores();
+		const rootStore = (auditStore ?? stores.auditStore)?.rootStore ?? (stores.dbisDB as any)?.rootStore;
 		const lockKey = copyPassLockKey(pass);
 		if (typeof rootStore?.tryLock !== 'function' || !rootStore.tryLock(lockKey)) return undefined;
 		return { pass, lockKey, rootStore, inFlight: 0, ended: false, released: false };
@@ -8245,6 +8247,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					const reserved = new Map(passReservedBounds);
 					const pass = copyPassToken;
 					if (!dbisDB) return false;
+					// a reservation with no lock reads as a dead pass, so the pass writes none until it holds its lock
+					if (copyPassHoldRequired && copyPassHold?.pass !== pass) {
+						copyPassHold = takeCopyPassHold(pass);
+						if (!copyPassHold) return false;
+					}
 					const advanced = await persistMergedCopyBounds(
 						dbisDB,
 						reserved,
@@ -9333,9 +9340,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyPassToken = `${data}:${randomUUID()}`;
 						passReservedBounds.clear();
 						endCopyPassHold(copyPassHold);
-						copyPassHold =
-							copyApplyActive() && supportsCheckpointFloors() ? takeCopyPassHold(copyPassToken) : undefined;
-						passOwnReservationWritten = !copyPassHold;
+						copyPassHoldRequired = copyApplyActive() && supportsCheckpointFloors();
+						copyPassHold = copyPassHoldRequired ? takeCopyPassHold(copyPassToken) : undefined;
+						passOwnReservationWritten = !copyPassHoldRequired;
 						const copyMarkOrigins = new Map<number, string | undefined>();
 						// only an engine that can certify a checkpoint has a route history to mark partial; a sharding
 						// projection publishes no route state (its end_txn carries no remote ids), so there is nothing to mark
@@ -13189,9 +13196,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					settled = true;
 					settleCopyPassFrame(hold);
 				};
-				frameHold = undefined;
 			}
 			if (tableSubscriptionToReplicator.send(endTxnEvent) === false) endTxnEvent.onSettled?.();
+			frameHold = undefined;
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;

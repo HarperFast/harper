@@ -218,8 +218,22 @@ export async function assertReplayedTo(node, peers, timeoutMs = 60_000) {
 		);
 		const reason = log.split('\n').find((line) => line.includes(copyReasonLine(peer)));
 		ok(log.includes(replayLine(peer)), `${node.hostname} did not replay its log to ${peer.hostname}: ${reason}`);
-		// a copy still running has finished no table yet, and one the retention check forces gives no refusal reason
-		ok(!log.includes(copyStartLine(peer)), `${node.hostname} began a base copy to ${peer.hostname}: ${reason}`);
+		// a write of the node reaches the peer only past the retention check, which can force a copy with no refusal reason
+		const probe = `replay-probe-${peer.hostname}-${Date.now()}`;
+		await put(node, [{ id: probe, value: 'probe' }]);
+		await waitForCondition(async () => (await rows(peer)).has(probe), {
+			timeoutMs,
+			pollMs: 250,
+			description: `${node.hostname}'s write to reach ${peer.hostname}`,
+		});
+		await remove(node, [probe]);
+		await waitForCondition(async () => !(await rows(peer)).has(probe), {
+			timeoutMs,
+			pollMs: 250,
+			description: `${node.hostname}'s delete to reach ${peer.hostname}`,
+		});
+		const after = await readLog(node);
+		ok(!after.includes(copyStartLine(peer)), `${node.hostname} began a base copy to ${peer.hostname}: ${reason}`);
 	}
 }
 
