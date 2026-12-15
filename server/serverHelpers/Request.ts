@@ -223,59 +223,70 @@ export class Request<Body = any> {
 	withNodeAdapter(
 		handler: (request: NodeIncomingMessage, response: NodeServerResponse) => void | Promise<void>
 	): Promise<AdaptedResponse> {
-		const reqHeaders: Record<string, string | string[]> = {};
-		for (const [key, value] of this.headers) {
-			const lowerKey = key.toLowerCase();
-			if (lowerKey === '__proto__')
-				Object.defineProperty(reqHeaders, lowerKey, { value, configurable: true, enumerable: true, writable: true });
-			else reqHeaders[lowerKey] = value;
-		}
-
-		// Proxy the underlying IncomingMessage so body streaming works, but expose
-		// the current Request's (possibly middleware-mutated) method/url/headers.
-		const self = this;
-		const nodeReq = new Proxy(this._nodeRequest, {
-			get(target, prop, receiver) {
-				if (prop === 'method') return self.method;
-				if (prop === 'url') return self.url;
-				if (prop === 'headers') return reqHeaders;
-				return Reflect.get(target, prop, receiver);
-			},
-		}) as NodeIncomingMessage;
-
-		let nodeRes!: NodeAdapterResponse;
-		const response = new Promise<AdaptedResponse>((resolve, reject) => {
-			nodeRes = new NodeAdapterResponse(nodeReq, this._nodeResponse, resolve, reject);
-		});
-
-		const signal = this.signal;
-		const onAbort = () => nodeRes.destroy(nodeRes.headersSent ? undefined : signal.reason);
-		if (signal.aborted) onAbort();
-		else {
-			signal.addEventListener('abort', onAbort, { once: true });
-			nodeRes.once('close', () => signal.removeEventListener('abort', onAbort));
-		}
-
-		const onHandlerFailure = (error: Error) => {
-			if (!nodeRes.writableEnded) nodeRes.destroy(error);
-			else harperLogger.warn('withNodeAdapter handler failed after ending its response', error);
-		};
-		let handlerResult: void | Promise<void>;
-		try {
-			handlerResult = handler(nodeReq, nodeRes);
-		} catch (error) {
-			onHandlerFailure(error as Error);
-			return response;
-		}
-		if (typeof (handlerResult as Promise<void>)?.then === 'function') {
-			Promise.resolve(handlerResult).catch(onHandlerFailure);
-		}
-		return response;
+		return adaptToNode(this, this._nodeRequest, this._nodeResponse, handler);
 	}
 	sendEarlyHints(link: string, headers: Record<string, any> = {}) {
 		headers.link = link;
 		this._nodeResponse.writeEarlyHints(headers);
 	}
+}
+
+/** Request.withNodeAdapter() and UwsRequest.withNodeAdapter(), for a request whose IncomingMessage is `target`. */
+function adaptToNode(
+	request: { method: string; url: string; headers: Iterable<[string, any]>; signal: AbortSignal },
+	target: object,
+	nodeResponse: NodeServerResponse | undefined,
+	handler: (request: NodeIncomingMessage, response: NodeServerResponse) => void | Promise<void>,
+	overrides?: Record<string, unknown>
+): Promise<AdaptedResponse> {
+	const reqHeaders: Record<string, string | string[]> = {};
+	for (const [key, value] of request.headers) {
+		const lowerKey = key.toLowerCase();
+		if (lowerKey === '__proto__')
+			Object.defineProperty(reqHeaders, lowerKey, { value, configurable: true, enumerable: true, writable: true });
+		else reqHeaders[lowerKey] = value;
+	}
+
+	// Proxy the underlying IncomingMessage (or the body stream standing in for it) so body streaming works,
+	// but expose the current Request's (possibly middleware-mutated) method/url/headers.
+	const nodeReq = new Proxy(target, {
+		get(target, prop, receiver) {
+			if (prop === 'method') return request.method;
+			if (prop === 'url') return request.url;
+			if (prop === 'headers') return reqHeaders;
+			if (overrides && typeof prop === 'string' && Object.hasOwn(overrides, prop)) return overrides[prop];
+			return Reflect.get(target, prop, receiver);
+		},
+	}) as NodeIncomingMessage;
+
+	let nodeRes!: NodeAdapterResponse;
+	const response = new Promise<AdaptedResponse>((resolve, reject) => {
+		nodeRes = new NodeAdapterResponse(nodeReq, nodeResponse, resolve, reject);
+	});
+
+	const signal = request.signal;
+	const onAbort = () => nodeRes.destroy(nodeRes.headersSent ? undefined : signal.reason);
+	if (signal.aborted) onAbort();
+	else {
+		signal.addEventListener('abort', onAbort, { once: true });
+		nodeRes.once('close', () => signal.removeEventListener('abort', onAbort));
+	}
+
+	const onHandlerFailure = (error: Error) => {
+		if (!nodeRes.writableEnded) nodeRes.destroy(error);
+		else harperLogger.warn('withNodeAdapter handler failed after ending its response', error);
+	};
+	let handlerResult: void | Promise<void>;
+	try {
+		handlerResult = handler(nodeReq, nodeRes);
+	} catch (error) {
+		onHandlerFailure(error as Error);
+		return response;
+	}
+	if (typeof (handlerResult as Promise<void>)?.then === 'function') {
+		Promise.resolve(handlerResult).catch(onHandlerFailure);
+	}
+	return response;
 }
 
 /**
@@ -521,6 +532,22 @@ export class UwsRequest {
 	}
 	get nodeRequest() {
 		return null;
+	}
+	/**
+	 * As Request.withNodeAdapter(). uWS has no IncomingMessage, so the body stream stands in for one, with
+	 * the request line and a socket that carries the client's address.
+	 */
+	withNodeAdapter(
+		handler: (request: NodeIncomingMessage, response: NodeServerResponse) => void | Promise<void>
+	): Promise<AdaptedResponse> {
+		const socket = { remoteAddress: this.ip || undefined, encrypted: this.#isSecure };
+		return adaptToNode(this, this.body, undefined, handler, {
+			httpVersion: '1.1',
+			httpVersionMajor: 1,
+			httpVersionMinor: 1,
+			socket,
+			connection: socket,
+		});
 	}
 	sendEarlyHints(_link: string, _headers: Record<string, any> = {}) {
 		// Early hints not wired for the uWS path

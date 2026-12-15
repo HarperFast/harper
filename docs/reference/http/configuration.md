@@ -85,6 +85,7 @@ The Node.js HTTP server serves a socket whatever this is set to when:
 
 - the socket belongs to the operations API;
 - it is the HTTP/2 socket;
+- its port verifies client certificates ([`http.mtls`](#httpmtls)), so the certificate the proxy forwards is checked;
 - its port has [`server.upgrade()`](./api.md#serverupgradelistener-options) middleware, which can hand a connection to another server, as an external WebSocket server does;
 - uWebSockets cannot load on the platform or cannot listen on the socket. Harper logs a warning or an error and keeps serving.
 

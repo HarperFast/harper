@@ -100,7 +100,7 @@ function socketPathFor(name) {
 	return socketPath;
 }
 
-function request(socketPath, pathName, { method = 'GET', headers = {} } = {}) {
+function request(socketPath, pathName, { method = 'GET', headers = {}, body } = {}) {
 	return new Promise((resolve, reject) => {
 		const req = http.request({ socketPath, method, path: pathName, headers, agent: false }, (response) => {
 			const chunks = [];
@@ -111,7 +111,7 @@ function request(socketPath, pathName, { method = 'GET', headers = {} } = {}) {
 			response.on('error', reject);
 		});
 		req.on('error', reject);
-		req.end();
+		req.end(body);
 	});
 }
 
@@ -158,6 +158,25 @@ function rawHead(socketPath, pathName) {
 					);
 					stream.on('stream', (fileStream) => fileStreams.push(fileStream));
 					return { handlesHeaders: true, body: stream };
+				}
+				if (request.pathname === '/node-adapter') {
+					return request.withNodeAdapter((req, res) => {
+						const chunks = [];
+						req.on('data', (chunk) => chunks.push(chunk));
+						req.on('end', () => {
+							res.setHeader('Content-Type', 'application/json');
+							res.end(
+								JSON.stringify({
+									method: req.method,
+									url: req.url,
+									probe: req.headers['x-probe'],
+									httpVersion: req.httpVersion,
+									remoteAddress: req.socket.remoteAddress,
+									body: Buffer.concat(chunks).toString(),
+								})
+							);
+						});
+					});
 				}
 				if (request.pathname === '/sent-without-file') {
 					// what send does for a redirect: the whole body in one end(), and no file stream
@@ -316,6 +335,25 @@ function rawHead(socketPath, pathName) {
 			assert.strictEqual(response.status, 301);
 			assert.strictEqual(response.headers.location, '/elsewhere/');
 			assert.ok(response.body.equals(BODY_WITHOUT_FILE), `received ${response.body.length} bytes`);
+		});
+	});
+
+	describe('request.withNodeAdapter()', () => {
+		it("gives Node middleware the request line, headers, body and the client's address", async () => {
+			const response = await request(socketPath, '/node-adapter?q=1', {
+				method: 'POST',
+				headers: { 'x-probe': 'probed', 'x-forwarded-for': '203.0.113.9', 'content-type': 'text/plain' },
+				body: 'uploaded body',
+			});
+			assert.strictEqual(response.status, 200);
+			assert.deepStrictEqual(JSON.parse(response.body), {
+				method: 'POST',
+				url: '/node-adapter?q=1',
+				probe: 'probed',
+				httpVersion: '1.1',
+				remoteAddress: '203.0.113.9',
+				body: 'uploaded body',
+			});
 		});
 	});
 
