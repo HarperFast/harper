@@ -248,16 +248,20 @@ function recordLoadFailure(
 const coveredByRetry = new Map<string, Map<string, { owner: string; recorded: Date }>>();
 const coveredToReload = new Set<string>();
 // A retried application keeps owning its failures until its reload ends, so no other load takes the keys meanwhile;
-// then it gives up those the reload did not record again (with whether it had reported them).
-const ownedThroughRetry = new Map<string, Map<string, boolean>>();
+// then it gives up those the reload did not record again.
+const ownedThroughRetry = new Map<string, Map<string, OwnedFailure>>();
+type OwnedFailure = { reported: boolean; revision: Date | undefined };
 
 function clearLoaderReports(appName: string, retrying = false): void {
 	applicationsToReload.delete(appName);
 	coveredToReload.delete(appName);
 	const reports = loaderReports.get(appName);
 	loaderReports.delete(appName);
-	const owned = new Map<string, boolean>();
-	for (const [key, owners] of loadFailureOwners) if (owners.has(appName)) owned.set(key, reports?.has(key) ?? false);
+	const owned = new Map<string, OwnedFailure>();
+	for (const [key, owners] of loadFailureOwners) {
+		if (owners.has(appName))
+			owned.set(key, { reported: reports?.has(key) ?? false, revision: statusForComponent(key).get()?.lastChecked });
+	}
 	const covered = new Map<string, { owner: string; recorded: Date }>();
 	for (const [key, recorded] of reports ?? []) {
 		const current = statusForComponent(key).get();
@@ -285,8 +289,8 @@ function ownerOf(appName: string, key: string): string | undefined {
 
 // A failure recorded under a dedicated worker's report has no report here, yet it blocked the key's own
 // application's load on this thread; once no owner is left, that application loads again.
-function giveUpFailures(appName: string, owned: Map<string, boolean>): void {
-	for (const [key, reported] of owned) {
+function giveUpFailures(appName: string, owned: Map<string, OwnedFailure>): void {
+	for (const [key, { reported, revision }] of owned) {
 		const owners = loadFailureOwners.get(key);
 		if (!owners?.delete(appName) || owners.size > 0) continue;
 		loadFailureOwners.delete(key);
@@ -294,6 +298,7 @@ function giveUpFailures(appName: string, owned: Map<string, boolean>): void {
 		if (
 			!reported &&
 			statusForComponent(key).get()?.loadFailed &&
+			statusForComponent(key).get()?.lastChecked === revision &&
 			owner !== undefined &&
 			pathsLoadedByApplication.has(owner)
 		)
@@ -822,7 +827,8 @@ export async function loadComponentDirectories(
 	try {
 		await Promise.all(cfsLoaded);
 	} finally {
-		for (const appName of [...coveredByRetry.keys()]) if (!loadInFlight(appName)) settleCovered(appName);
+		for (const appName of new Set([...coveredByRetry.keys(), ...ownedThroughRetry.keys()]))
+			if (!loadInFlight(appName)) settleCovered(appName);
 	}
 	await loadReleased();
 	watchesSetup = true;
