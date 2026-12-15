@@ -2,7 +2,7 @@
  * #2798's reproduction: two applications share a plugin, one's handleApplication outlasts its timeout, and the other
  * must still load on every worker rather than fail with "Timeout waiting for lock on <plugin>".
  *
- * The timeouts (10 s and 2 s, under the 30 s default) keep the hog's two per-worker loads, which take turns on its
+ * The timeouts (10 s and 2 s, under the 30 s default) keep the hog's per-worker loads (up to two), which take turns on its
  * lock, inside the harness's 60 s startup watchdog. The shared plugin is a fixture rather than jsResource because a
  * resource module cannot use top-level await, so it could only hold its load by blocking the thread.
  */
@@ -16,7 +16,7 @@ import { startHarper, teardownHarper, sendOperation, type ContextWithHarper } fr
 
 const FIXTURES = resolve(import.meta.dirname, '../fixtures/plugin-lock-isolation');
 const THREADS = 2;
-// Without SO_REUSEPORT, Windows runs a single HTTP worker whatever threads.count says (server/threads/socketRouter.ts).
+// Without SO_REUSEPORT, Windows runs a single HTTP worker whatever threads.count says (effectiveHttpThreadCount).
 const WORKERS = process.platform === 'win32' ? 1 : THREADS;
 
 suite('a hung application load does not hold up another application sharing its plugin', (ctx: ContextWithHarper) => {
