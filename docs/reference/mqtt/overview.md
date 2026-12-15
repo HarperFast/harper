@@ -229,7 +229,7 @@ Available events:
 | MQTT V5 Will properties                       | Will Delay Interval during graceful shutdown                 |
 | MQTT V5 Connection properties                 | Not supported                                                |
 | MQTT V5 Connection acknowledgement properties | Not supported                                                |
-| MQTT V5 Publish properties                    | Not supported                                                |
+| MQTT V5 Publish properties                    | Only the `type` user property on delivered messages          |
 | MQTT V5 Subscribe properties (general)        | Not supported                                                |
 | MQTT V5 Ack properties                        | Not supported                                                |
 | MQTT V5 AUTH command                          | Not supported                                                |

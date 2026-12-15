@@ -106,8 +106,6 @@ const EVENT_TYPE_PROPERTIES = new Map<string, EventTypeProperty>([
 ]);
 /** The largest Remaining Length: the most a four-byte Variable Byte Integer holds. */
 const MAX_REMAINING_LENGTH = 268_435_455;
-/** More than a topic (at most 65,535 bytes), a packet identifier and a type property add to a payload. */
-const TYPED_PUBLISH_OVERHEAD = 0x20000;
 function variableByteIntegerLength(value: number): number {
 	return value < 0x80 ? 1 : value < 0x4000 ? 2 : value < 0x200000 ? 3 : 4;
 }
@@ -127,11 +125,7 @@ function payloadLength(encoding: SharedMessageEncoding, payload: unknown): numbe
 function typedRemainingLength(topic: string, payloadBytes: number, qos: number, typed: EventTypeProperty): number {
 	return 2 + Buffer.byteLength(topic) + (qos > 0 ? 2 : 0) + typed.properties.length + payloadBytes;
 }
-/**
- * The event's type property, unless the client is MQTT 3.1.1, the event has no type, or the property would take the
- * frame past the protocol's limit or the client's Maximum Packet Size (the frame then goes without it, as a SUBACK
- * drops its reason).
- */
+/** A frame the property would not fit in goes without it, as a SUBACK drops its reason. */
 function eventTypeFor(
 	eventType: string | undefined,
 	protocolVersion: number,
@@ -144,7 +138,10 @@ function eventTypeFor(
 	const typed = protocolVersion === 5 ? EVENT_TYPE_PROPERTIES.get(eventType) : undefined;
 	if (typed === undefined) return;
 	const bytes = payloadLength(encoding, payload);
-	if (!maximumPacketSize && bytes <= MAX_REMAINING_LENGTH - TYPED_PUBLISH_OVERHEAD) return typed;
+	// the fixed header and topic length take at most 7 bytes and a UTF-16 code unit at most 3 UTF-8 bytes, so the topic
+	// is measured only for a frame near a limit
+	const atMost = 7 + 3 * topic.length + (qos > 0 ? 2 : 0) + typed.properties.length + bytes;
+	if (atMost <= MAX_REMAINING_LENGTH && (!maximumPacketSize || atMost <= maximumPacketSize)) return typed;
 	const remaining = typedRemainingLength(topic, bytes, qos, typed);
 	if (remaining > MAX_REMAINING_LENGTH) return;
 	if (maximumPacketSize && 1 + variableByteIntegerLength(remaining) + remaining > maximumPacketSize) return;
