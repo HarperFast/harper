@@ -10,8 +10,8 @@ export async function handleApplication(scope) {
 		writeFileSync(HOG_STARTED, '');
 		return delay(15_000);
 	}
-	// Just past the waiter's own 2 s timeout, so a load that already timed out stops polling.
-	const deadline = Date.now() + 3_000;
+	// Inside the waiter's own 2 s timeout, so it fails as this error rather than polling on after its load timed out.
+	const deadline = Date.now() + 1_500;
 	while (!existsSync(HOG_STARTED)) {
 		if (Date.now() > deadline) throw new Error('lock-hog never started its load');
 		await delay(50);
