@@ -463,6 +463,11 @@ const MAX_CONCURRENT_LMDB_HISTORY_REMOVALS = 1000;
 const MAX_CONCURRENT_QUERY_DELETES = 16;
 // principals whose bound @rowAccess rules each table keeps; the least recently used goes first
 const ROW_ACCESS_CACHE_SIZE = 1000;
+/** A principal no row scope applies to: its scope and predicate, as `_rowAccessFor` returns them. */
+const UNSCOPED: { scope: BoundRowAccess; predicate?: (record: any) => boolean } = Object.freeze({
+	scope: true,
+	predicate: undefined,
+});
 // moves whenever a table's @rowAccess rules or relationships change, so what was derived from them is recomputed
 let rowAccessGeneration = 0;
 // tables with @rowAccess rules; while there are none, a record's serialization skips the relationship guard
@@ -1626,6 +1631,7 @@ interface TableResourceClass {
 	setRowAccess(definition: RowAccessDefinition | null | undefined): void;
 	_rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess;
 	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
+	_rowAccessFor(context: any, kind: 'read' | 'write'): { scope: BoundRowAccess; predicate?: (record: any) => boolean };
 	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
 	_refuseScopedRelationships(select: any, context: any): void;
 	_refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void;
@@ -2509,10 +2515,9 @@ function wasMergedInto(entry: any, txnLogKey: number, nodeId: number | undefined
 	);
 }
 
-// a rule change ends a provider principal's subscription at the first row it would send, before the recheck does, so a
-// narrowed rule sends nothing it no longer admits. The old rule still filters first: a row only a widened rule admits is
-// skipped until the recheck ends the subscription, and a resume that restarts from a time rather than a checkpoint
-// (whose key includes the bound scope) can pass it
+// a rule change ends a provider principal's subscription at its next event, before the recheck does and before the old
+// rule filters it, so a narrowed rule sends nothing it no longer admits and a widened one skips no row. A resume that
+// restarts from a time rather than a checkpoint (whose key includes the bound scope) can still pass a row
 function rulesMoved(state: SubscriberState, event: any): boolean {
 	return (
 		state.rulesAtBind !== undefined &&
@@ -3589,22 +3594,19 @@ export function makeTable(options): TableResourceClass {
 			if (!rowAccess || !isRowScopedUser(user)) return undefined;
 			const cached = rowAccessCacheFor(user, rowAccess);
 			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
-			if (scope === true) return undefined;
-			const key = kind + 'Predicate';
-			if (cached[key]) return cached[key];
-			if (scope === false) return (cached[key] = () => false);
-			// a rule names only the table's own scalar attributes, so the compiled filter depends on nothing else in context;
-			// the cache outlives the request, so it must not hold the request's context
-			const bindingContext = { user };
-			const prepared = TableResource._prepareQueryConditions(
-				cloneConditions([scope]),
-				'and',
-				{},
-				bindingContext
-			).conditions;
-			const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
-			return (cached[key] = (record) =>
-				record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
+			return scope === true ? undefined : rowPredicateFor(cached, kind, scope, user);
+		}
+		/** The row scope and its predicate from one cache lookup, for a search or subscription that needs both. */
+		static _rowAccessFor(
+			context: any,
+			kind: 'read' | 'write'
+		): { scope: BoundRowAccess; predicate?: (record: any) => boolean } {
+			const rowAccess = this.rowAccess;
+			const user = context?.user;
+			if (!rowAccess || !isRowScopedUser(user)) return UNSCOPED;
+			const cached = rowAccessCacheFor(user, rowAccess);
+			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
+			return scope === true ? UNSCOPED : { scope, predicate: rowPredicateFor(cached, kind, scope, user) };
 		}
 		/**
 		 * Whether a default serialization of this table's records leaves a relationship out anywhere below it, through
@@ -9543,6 +9545,9 @@ export function makeTable(options): TableResourceClass {
 			if (context) context.lastModified = UNCACHEABLE_TIMESTAMP;
 			const sort = typeof target.sort === 'object' && target.sort;
 			if (sort && (sort.text !== undefined || sort.next)) {
+				// a read scope that admits no row has nothing to order, so it bills no model call for a sort text
+				if (TableResource.rowAccess && TableResource._rowScope(context, 'read') === false)
+					return this.#searchSorted(target, undefined, context, txn, rowFilter);
 				const embedding = embedSortTexts(sort, context, target, target.id ?? this.getId());
 				if (embedding) return this.#searchAfterEmbedding(target, embedding, context, rowFilter);
 			}
@@ -9669,7 +9674,9 @@ export function makeTable(options): TableResourceClass {
 			let operator: any = target.operator;
 			// @rowAccess: the principal's read scope is ANDed into the query, so the scan itself is scoped, and
 			// checked again as a row filter, as an application rowFilter is, after cache or source materialization
-			const readScope = TableResource.rowAccess ? TableResource._rowScope(context, 'read') : true;
+			const { scope: readScope, predicate: inScope } = TableResource.rowAccess
+				? TableResource._rowAccessFor(context, 'read')
+				: UNSCOPED;
 			if (readScope !== true) {
 				if (operator === 'or' && conditions.length > 1) conditions = [{ operator: 'or', conditions }];
 				// a scope that binds to nothing leads the query, an enforced order included, as one primary-key lookup
@@ -9677,7 +9684,6 @@ export function makeTable(options): TableResourceClass {
 				if (readScope === false) conditions.unshift({ attribute: primaryKey, comparator: 'equals', value: '0' });
 				else conditions.push(cloneConditions([readScope])[0]);
 				operator = 'and';
-				const inScope = TableResource._rowPredicate(context, 'read');
 				const applicationFilter = rowFilter;
 				rowFilter = applicationFilter
 					? (record: any, context: any) => inScope(record) && applicationFilter(record, context)
@@ -11226,8 +11232,9 @@ export function makeTable(options): TableResourceClass {
 			const thisId = requestTargetToId(request) ?? null; // treat undefined and null as the root
 			// the principal's @rowAccess read scope filters every delivery, and keys the checkpoint so a position is only
 			// resumed under the same bound rules; hashed, since a bound claim can be longer than a checkpoint may carry
-			const readScope = TableResource.rowAccess ? TableResource._rowScope(this.getContext(), 'read') : true;
-			const inReadScope = readScope === true ? undefined : TableResource._rowPredicate(this.getContext(), 'read');
+			const { scope: readScope, predicate: inReadScope } = TableResource.rowAccess
+				? TableResource._rowAccessFor(this.getContext(), 'read')
+				: UNSCOPED;
 			const rowScopeKey =
 				readScope === true
 					? undefined
@@ -13980,11 +13987,11 @@ export function makeTable(options): TableResourceClass {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
 			} else {
-				if (state.allowsEvent && !state.allowsEvent(event)) return;
 				if (rulesMoved(state, event)) {
 					if (!this.closed) this.close();
 					return;
 				}
+				if (state.allowsEvent && !state.allowsEvent(event)) return;
 				if (databaseName !== 'system') {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
@@ -14304,13 +14311,13 @@ export function makeTable(options): TableResourceClass {
 	function sendSubscriptionEvent(state: SubscriberState, event: any, alreadyFiltered = false) {
 		const { subscription, allowsEvent } = state;
 		if (!isSubscriptionActive(subscription)) return false;
-		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.
-		if (!alreadyFiltered && allowsEvent && !allowsEvent(event)) return isSubscriptionActive(subscription);
-		if (!isSubscriptionActive(subscription)) return false;
 		if (rulesMoved(state, event)) {
 			if (!subscription.closed) subscription.close();
 			return false;
 		}
+		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.
+		if (!alreadyFiltered && allowsEvent && !allowsEvent(event)) return isSubscriptionActive(subscription);
+		if (!isSubscriptionActive(subscription)) return false;
 		if (databaseName !== 'system') {
 			recordAction(event.size ?? 1, 'db-message', tableName, null);
 		}
@@ -15078,6 +15085,24 @@ export function makeTable(options): TableResourceClass {
 			if (!table) return;
 			if (rowScoped(table, context.user)) throw new AccessViolation(context.user);
 		}
+	}
+	/** `scope` (bound, not `true`) as a cached record predicate. */
+	function rowPredicateFor(cached: any, kind: 'read' | 'write', scope: any, user: object): (record: any) => boolean {
+		const key = kind + 'Predicate';
+		if (cached[key]) return cached[key];
+		if (scope === false) return (cached[key] = () => false);
+		// a rule names only the table's own scalar attributes, so the compiled filter depends on nothing else in context;
+		// the cache outlives the request, so it must not hold the request's context
+		const bindingContext = { user };
+		const prepared = TableResource._prepareQueryConditions(
+			cloneConditions([scope]),
+			'and',
+			{},
+			bindingContext
+		).conditions;
+		const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
+		return (cached[key] = (record) =>
+			record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
 	}
 	function rowAccessCacheFor(user: object, rowAccess: any) {
 		const key = rowAccessPrincipalKey(user);

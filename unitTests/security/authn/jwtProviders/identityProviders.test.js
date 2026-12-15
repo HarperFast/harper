@@ -574,6 +574,10 @@ describe('identity providers (#5166)', function () {
 				assert.ok(isProviderPrincipal(user));
 				assert.strictEqual(user.username, 'acme:user-1');
 				assert.deepStrictEqual({ ...user.claims }, { tenant: 'org-9', email: 'a@example.com' });
+				// rebuilt on every request, around one frozen copy of the stored claims, so @rowAccess reuses its binding
+				const again = (await authenticate(request({ cookie }))).user;
+				assert.ok(again !== user && Object.isFrozen(user.claims));
+				assert.strictEqual(again.claims, user.claims);
 				// a cookie cannot name the principal row itself
 				const named = await authentication(
 					request({ cookie: `example_com-hdb-session=idp:${sessionId}` }),
@@ -604,6 +608,7 @@ describe('identity providers (#5166)', function () {
 				});
 				const cookie = `example_com-hdb-session=${sessionId}`;
 				const now = Math.floor(Date.now() / 1000);
+				await databases.system.hdb_session.put({ id: sessionId });
 				await databases.system.hdb_session.put({ id: 'idp:' + sessionId, identityPrincipal: stored(now + 600) });
 				assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user), 'the session is read');
 				await databases.system.hdb_session.put({ id: 'idp:' + sessionId, identityPrincipal: stored(now - 1) });
@@ -719,6 +724,86 @@ describe('identity providers (#5166)', function () {
 				await dropSession(sessionId);
 			});
 
+			it('ends a provider session with its session row, and never revives it under the same id', async () => {
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+				);
+				const cookie = sessionCookie(response);
+				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+				// the session row expires, or is deleted, before the token and its principal row do
+				await databases.system.hdb_session.delete(sessionId);
+				const renewing = await authentication(request({ cookie }), async (authenticated) => {
+					assert.strictEqual(authenticated.user, undefined);
+					await authenticated.session.update({ theme: 'dark' });
+					return { status: 200, headers: new Headers() };
+				});
+				const renewed = sessionCookie(renewing);
+				const renewedId = renewed.slice(renewed.indexOf('=') + 1);
+				try {
+					assert.ok(renewedId !== sessionId && !renewedId.startsWith('idp_'), renewedId);
+					assert.strictEqual((await databases.system.hdb_session.get(sessionId)) ?? undefined, undefined);
+					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
+				} finally {
+					await dropSession(sessionId);
+					await dropSession(renewedId);
+				}
+			});
+
+			it('ends the provider session a provider login replaces', async () => {
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+				);
+				const cookie = sessionCookie(response);
+				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+				let replacedBy;
+				await authentication(request({ cookie }), async (authenticated) => {
+					await authenticated.login(undefined, '', sign({ sub: 'user-2' }));
+					replacedBy = authenticated.session.id;
+					assert.strictEqual(authenticated.user.username, 'acme:user-2');
+					return { status: 200, headers: new Headers() };
+				});
+				try {
+					assert.ok(replacedBy.startsWith('idp_') && replacedBy !== sessionId, replacedBy);
+					assert.strictEqual(await principalRow(sessionId), undefined);
+					assert.strictEqual((await databases.system.hdb_session.get(sessionId)) ?? undefined, undefined);
+					assert.strictEqual((await authenticate(request({ cookie }))).user, undefined);
+				} finally {
+					await dropSession(sessionId);
+					await dropSession(replacedBy);
+				}
+			});
+
+			it('leaves the session and user a login replaces as they were when its session cannot be stored', async () => {
+				const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
+				const { response } = await authenticate(
+					request({ 'authorization': `Bearer ${sign()}`, 'x-hdb-session': 'create' })
+				);
+				const cookie = sessionCookie(response);
+				const sessionId = cookie.slice(cookie.indexOf('=') + 1);
+				let failure;
+				try {
+					await authentication(request({ cookie }), async (authenticated) => {
+						const before = authenticated.user;
+						assert.ok(isProviderPrincipal(before));
+						__setReadOnlyModeForTest(true);
+						try {
+							await authenticated.login('admin', 'password');
+						} catch (error) {
+							failure = error;
+						} finally {
+							__setReadOnlyModeForTest(undefined);
+						}
+						assert.strictEqual(authenticated.user, before, 'not signed in as the login it failed to store');
+						return { status: 200, headers: new Headers() };
+					});
+					assert.ok(failure, 'the session write fails');
+					assert.ok(await principalRow(sessionId), 'the provider session is as it was');
+					assert.ok(isProviderPrincipal((await authenticate(request({ cookie }))).user));
+				} finally {
+					await dropSession(sessionId);
+				}
+			});
+
 			it('keeps the principal through a later session update in the same request', async () => {
 				let sessionId;
 				await authentication(
@@ -822,7 +907,7 @@ describe('identity providers (#5166)', function () {
 
 			it('sends no session cookie when the session cannot be stored', async () => {
 				const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
-				let failure;
+				let failure, signedIn;
 				const response = await authentication(request({}), async (authenticated) => {
 					__setReadOnlyModeForTest(true);
 					try {
@@ -832,9 +917,11 @@ describe('identity providers (#5166)', function () {
 					} finally {
 						__setReadOnlyModeForTest(undefined);
 					}
+					signedIn = authenticated.user;
 					return { status: 200, headers: new Headers() };
 				});
 				assert.ok(failure, 'the session write fails');
+				assert.strictEqual(signedIn, undefined, 'not signed in as the principal it failed to store');
 				assert.equal(response.headers.get('Set-Cookie'), undefined);
 				assert.equal(response.headers.get('X-Hdb-Session'), undefined);
 			});

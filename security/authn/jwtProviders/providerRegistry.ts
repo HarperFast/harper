@@ -218,13 +218,13 @@ function reconcile(): void {
 				current.reading = false;
 				if (watch !== current) return;
 				try {
+					// a change during the scan may be missing from it, so a dirty scan is not published; it reconciles again
 					if (getDatabases().system?.[PROVIDER_TABLE] !== table) current.dirty = true;
-					else {
+					else if (!current.dirty) {
 						tableProviders = parseRows(rows);
 						rebuild();
-						// a missing table is one the system database has not loaded yet, and a change during the scan
-						// may be missing from it; either reconciles again
-						if (table && !current.dirty) markLoaded();
+						// a missing table is one the system database has not loaded yet, and reconciles again
+						if (table) markLoaded();
 					}
 				} catch (error) {
 					// the interval reconciles again

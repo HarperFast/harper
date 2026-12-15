@@ -57,13 +57,15 @@ describe('@rowAccess cost benchmark', function () {
 		// main has no @rowAccess: its run measures only the arms both builds share
 		const canScope = typeof BenchOwned.setRowAccess === 'function';
 		const setScoped = (on) => canScope && BenchOwned.setRowAccess(on ? RULES : null);
-		for (let i = 0; i < ROWS; i++) BenchOwned.put('r' + i, { ownerId: 'u' + i, notes: 'note ' + i });
+		// every seed write lands before an arm is timed
+		const seeded = [];
+		for (let i = 0; i < ROWS; i++) seeded.push(BenchOwned.put('r' + i, { ownerId: 'u' + i, notes: 'note ' + i }));
 		for (let i = 0; i < LISTED; i++) {
-			BenchChild.put('c' + i, { name: 'child ' + i });
-			BenchParent.put('p' + i, { childId: 'c' + i, name: 'parent ' + i });
-			BenchShelf.put('s' + i, { featuredId: 'r' + i });
+			seeded.push(BenchChild.put('c' + i, { name: 'child ' + i }));
+			seeded.push(BenchParent.put('p' + i, { childId: 'c' + i, name: 'parent ' + i }));
+			seeded.push(BenchShelf.put('s' + i, { featuredId: 'r' + i }));
 		}
-		await BenchShelf.put('s0', { featuredId: 'r0' });
+		await Promise.all(seeded);
 
 		const role = {
 			permission: {
@@ -80,13 +82,22 @@ describe('@rowAccess cost benchmark', function () {
 		const reader = { username: 'bench-reader', role };
 		const admin = { username: 'bench-admin', role: { permission: { super_user: true } } };
 		const principals = new Map();
+		// a principal as a provider token verifies to, claims and all
+		const newClaims = (n) => Object.freeze({ tenant: 'org-9', email: 'u' + n + '@example.com' });
+		const newPrincipal = (n, claims = newClaims(n)) => ({
+			username: 'acme:u' + n,
+			id: 'u' + n,
+			provider: 'acme',
+			claims,
+			_identityProvider: true,
+			role,
+		});
+		// a session row the record cache serves keeps its claims object, which principals rebuilt from it share
+		const sessionClaims = Array.from({ length: 64 }, (_, n) => newClaims(n));
+		// one object per principal, as the auth cache's copies share their claims
 		const principal = (n) => {
 			let user = principals.get(n);
-			if (!user)
-				principals.set(
-					n,
-					(user = { username: 'acme:u' + n, id: 'u' + n, provider: 'acme', claims: {}, _identityProvider: true, role })
-				);
+			if (!user) principals.set(n, (user = newPrincipal(n)));
 			return user;
 		};
 		const getTarget = (id) => {
@@ -122,6 +133,18 @@ describe('@rowAccess cost benchmark', function () {
 						name: 'scoped by @rowAccess, provider principal (4096 principals, past the cache)',
 						scoped: true,
 						run: (i) => searchOwned(principal(i % 4096), []),
+					},
+					canScope && {
+						// a session cookie rebuilds its principal on every request, from a row the record cache serves
+						name: 'scoped by @rowAccess, provider principal rebuilt per request from a cached session row (64 principals)',
+						scoped: true,
+						run: (i) => searchOwned(newPrincipal(i % 64, sessionClaims[i % 64]), []),
+					},
+					canScope && {
+						// or from a row decoded again, with claims of its own
+						name: 'scoped by @rowAccess, provider principal rebuilt per request with new claims (64 principals)',
+						scoped: true,
+						run: (i) => searchOwned(newPrincipal(i % 64), []),
 					},
 				],
 			},

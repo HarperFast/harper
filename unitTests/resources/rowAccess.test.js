@@ -825,13 +825,21 @@ describe('@rowAccess (#5166)', () => {
 
 		it('delivers nothing under rules that changed after the subscription bound them', async () => {
 			const events = [];
-			const subscription = await Notes.subscribe(
-				{ isCollection: true, omitCurrent: true, listener: (event) => events.push(event) },
-				undefined,
-				{ user: bob }
-			);
+			// opened on the resource itself, past the static entry point, so no live-subscription recheck ends it
+			const target = new RequestTarget('/');
+			target.isCollection = true;
+			const resource = await Notes.getResource(target, { user: bob }, { isCollection: true });
+			const subscription = await resource.subscribe({
+				isCollection: true,
+				omitCurrent: true,
+				listener: (event) => events.push(event),
+			});
 			try {
 				Notes.setRowAccess({ read: 'ownerId==$user.id', write: 'ownerId==$user.id' });
+				// a row the old rules never admitted ends it too, rather than being filtered by them first: a direct
+				// subscription has no recheck to end it
+				await Notes.put('a6', { ownerId: 'alice', shared: false, notes: 'never bob' });
+				await waitFor(() => subscription.closed, { message: 'the subscription outlived its rules' });
 				await Notes.put('a5', { ownerId: 'alice', shared: true, notes: 'no longer shared with bob' });
 				await new Promise((resolve) => setTimeout(resolve, 100));
 				assert.deepStrictEqual(
@@ -841,6 +849,7 @@ describe('@rowAccess (#5166)', () => {
 			} finally {
 				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
 				subscription.end?.();
+				await Notes.delete('a6');
 			}
 		});
 

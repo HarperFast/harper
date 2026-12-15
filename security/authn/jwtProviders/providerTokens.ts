@@ -187,7 +187,21 @@ export function principalFromStored(stored: any): ProviderPrincipal | undefined 
 	if (stored?._identityProvider !== true || typeof stored.roleId !== 'string' || typeof stored.id !== 'string') return;
 	const provider = getIdentityProvider(stored.provider);
 	if (!provider?.enabled || provider.revision !== stored.providerRevision) return undefined;
-	return buildProviderPrincipal(provider, stored.id, stored.roleId, { ...stored.claims }, stored.authExpiresAt);
+	return buildProviderPrincipal(provider, stored.id, stored.roleId, storedClaims(stored.claims), stored.authExpiresAt);
+}
+
+const claimsCopies = new WeakMap<object, Record<string, unknown>>();
+
+/**
+ * A frozen copy of a stored principal's claims, made once per stored object: a session row read from the record cache
+ * is the same object on every request, so the principals rebuilt from it share their claims, as the auth cache's
+ * copies do, and @rowAccess finds their binding without serializing the claims again.
+ */
+function storedClaims(claims: unknown): Record<string, unknown> {
+	if (claims === null || typeof claims !== 'object') return {};
+	let copy = claimsCopies.get(claims);
+	if (copy === undefined) claimsCopies.set(claims, (copy = deepFreeze({ ...claims })));
+	return copy;
 }
 
 /**

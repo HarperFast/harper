@@ -238,10 +238,19 @@ export async function authentication(request, nextHandler) {
 							sessionId = undefined;
 							break;
 						}
-						session = await getSessionTable().get(sessionId);
-						// a session of any other kind looks up no principal
-						if (isProviderSessionId(sessionId))
-							principalRow = await getSessionTable().get(PRINCIPAL_ROW_PREFIX + sessionId);
+						// a session of any other kind looks up no principal, nor does a request whose Authorization wins
+						if (isProviderSessionId(sessionId) && !authorization) {
+							[session, principalRow] = await Promise.all([
+								getSessionTable().get(sessionId),
+								getSessionTable().get(PRINCIPAL_ROW_PREFIX + sessionId),
+							]);
+						} else session = await getSessionTable().get(sessionId);
+						// a provider session ends with its session row, whatever its principal row's expiry, and continues
+						// under no id, so no later update recreates the row its principal would be found by
+						if (!session && isProviderSessionId(sessionId)) {
+							sessionId = undefined;
+							principalRow = undefined;
+						}
 						break;
 					}
 				}
@@ -720,8 +729,9 @@ function updateSession(this: SessionState, updatedSession) {
 	if (isProviderSessionId(this.sessionId)) {
 		// setting `user`, to null included, signs in or out, which ends a provider session even through a spread
 		if (Object.hasOwn(updatedSession, 'user')) {
-			this.providerExpiresAt = undefined;
-			signedOut = getSessionTable().delete(PRINCIPAL_ROW_PREFIX + this.sessionId);
+			signedOut = getSessionTable()
+				.delete(PRINCIPAL_ROW_PREFIX + this.sessionId)
+				.then(() => (this.providerExpiresAt = undefined));
 		} else if (this.providerExpiresAt !== undefined) {
 			expiresAt = Math.min(expiresAt ?? this.providerExpiresAt, this.providerExpiresAt);
 		}
@@ -757,7 +767,8 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 		this.sessionId = previous.sessionId;
 		this.nextSessionId = undefined;
 		this.providerExpiresAt = previous.providerExpiresAt;
-		if (queuedHeaders !== undefined) this.responseHeaders.length = queuedHeaders;
+		// the middleware may have applied its headers meanwhile; a cookie that left names no session row
+		if (queuedHeaders !== undefined && this.responseHeaders) this.responseHeaders.length = queuedHeaders;
 		// the row expires with the token in any case
 		sessions
 			.delete(PRINCIPAL_ROW_PREFIX + sessionId)
@@ -769,6 +780,20 @@ async function startProviderSession(this: SessionState, user: ProviderPrincipal)
 	const session = this.request.session;
 	for (const key of Object.keys(session)) if (typeof session[key] !== 'function') delete session[key];
 	session.id = this.sessionId;
+	// the session it replaced ends once this one is stored, so no copy of its cookie signs anyone in
+	if (previous.sessionId) await endSession(previous.sessionId);
+}
+
+/** Deletes a replaced session's rows, its principal first. The login that replaced it is stored, so a failure is logged
+ * rather than failing that login; a provider session's principal still expires with its token. */
+async function endSession(sessionId: string) {
+	const sessions = getSessionTable();
+	try {
+		if (isProviderSessionId(sessionId)) await sessions.delete(PRINCIPAL_ROW_PREFIX + sessionId);
+		await sessions.delete(sessionId);
+	} catch (error) {
+		authEventLog.warn?.('Could not end the session a login replaced', error);
+	}
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
@@ -780,27 +805,42 @@ async function loginWithSession(this: SessionState, username: string, password?:
 			throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL, HTTP_STATUS_CODES.UNAUTHORIZED);
 		}
 		const providerUser = await authenticateProviderToken(token, providerPayload);
+		// signed in only once its session is stored
+		await startProviderSession.call(this, providerUser);
 		request.user = providerUser;
-		return startProviderSession.call(this, providerUser);
+		return;
 	}
+	const previousUser = request.user;
 	const user: any = (request.user = token
 		? await validateLoginToken(token)
 		: await server.authenticateUser(username, password, request));
-	// a login of another kind ends the provider session this request held: its principal goes first, and the login
-	// continues under a fresh id, so no copy of the provider session's id names a session again
-	if (isProviderSessionId(this.sessionId)) {
-		const sessions = getSessionTable();
-		await sessions.delete(PRINCIPAL_ROW_PREFIX + this.sessionId);
-		await sessions.delete(this.sessionId);
+	// a login of another kind ends the provider session this request held. It continues under a fresh id, so no copy
+	// of the provider session's id names a session again, and the old rows go once the new one is stored, so a write
+	// that fails leaves the old session as it was
+	const replaced = isProviderSessionId(this.sessionId) ? this.sessionId : undefined;
+	const previousExpiresAt = this.providerExpiresAt;
+	if (replaced) {
 		this.sessionId = undefined;
 		this.providerExpiresAt = undefined;
 	}
 	const stored = { user: user && (user.getId?.() ?? user.username) };
-	// a login whose session was not stored has not signed anyone in
-	await request.session.update(stored);
+	const queuedHeaders = this.responseHeaders?.length;
+	try {
+		// a login whose session was not stored has not signed anyone in
+		await request.session.update(stored);
+	} catch (error) {
+		request.user = previousUser;
+		if (replaced) {
+			this.sessionId = replaced;
+			this.providerExpiresAt = previousExpiresAt;
+			if (queuedHeaders !== undefined && this.responseHeaders) this.responseHeaders.length = queuedHeaders;
+		}
+		throw error;
+	}
 	// a later update spreads request.session, so it must carry the user this login stored
 	request.session.user = stored.user;
 	request.session.id = this.sessionId;
+	if (replaced) await endSession(replaced);
 }
 
 let started = false;

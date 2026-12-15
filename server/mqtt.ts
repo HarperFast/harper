@@ -1526,12 +1526,14 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				closeSocket(socket);
 			}
 		}
-		// a reply to a packet still being handled when the server sent its DISCONNECT is dropped
+		// a reply to a packet still being handled when the server sent its DISCONNECT, the peer left or a delivery
+		// aborted the socket is dropped
 		function generateAndSendPacket(packetData, path?) {
-			if (!closing) sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);
+			if (!(closing || disconnected || aborted))
+				sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);
 		}
 		function sendReply(packet: Buffer, methodName: string) {
-			if (!closing) sendPacket(send, packet, methodName);
+			if (!(closing || disconnected || aborted)) sendPacket(send, packet, methodName);
 		}
 		async function publish(packet) {
 			const responseCmd = packet.qos === 2 ? 'pubrec' : 'puback';

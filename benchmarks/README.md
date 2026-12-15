@@ -496,7 +496,7 @@ node node_modules/mocha/bin/mocha.js benchmarks/row-access.cjs
 
 It measures REST-shaped requests (`checkPermission`, response serialized) through real Tables in one process, in groups whose arms must send the same response:
 
-- a one-row search as a provider principal scoped by `@rowAccess`, against the same row found by an explicit `ownerId` condition, with principals cached and past the 1,000-principal cache;
+- a one-row search as a provider principal scoped by `@rowAccess`, against the same row found by an explicit `ownerId` condition, with principals cached, past the 1,000-principal cache, and rebuilt per request as a session cookie's are (from a session row the record cache serves, and from one decoded again);
 - a point get of a principal's own row;
 - `toJSON` on records with an `@enumerable` relationship, with and without some other table declaring rules;
 - a super-user get and search through an `@enumerable` relationship into a table with and without rules.
