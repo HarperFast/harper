@@ -115,6 +115,30 @@ Existing will rows without a process identifier, including older rows keyed only
 
 Harper handles structured data natively. Messages can be published and received in any supported structured format — JSON, CBOR, or MessagePack — and Harper stores and delivers them as structured objects. Different clients can independently choose their preferred format: one client may publish in JSON while another subscribes and receives in CBOR.
 
+## Event Type
+
+<VersionBadge version="v5.5.0" />
+
+Every message Harper delivers to an MQTT v5 subscriber carries a `type` [user property](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901116) naming the event that produced it. The values are the same as the `type` field of [server-sent events](../rest/server-sent-events.md) and [WebSocket](../rest/websockets.md) messages:
+
+| `type`    | Delivered for                                                                                 |
+| --------- | --------------------------------------------------------------------------------------------- |
+| `put`     | The record's value, on subscribe and after each write (a PATCH included) that leaves a record |
+| `delete`  | A deleted record; the payload is `null`                                                       |
+| `message` | A publish without the `retain` flag                                                           |
+| `patch`   | A partial update, from a custom resource that yields `patch` events                           |
+
+A subscriber can therefore tell a deleted record from a record whose value is `null`, and a record write from a published message, though the payloads are the same as before. With the `mqtt` npm package, read it from the packet:
+
+```javascript
+client.on('message', (topic, payload, packet) => {
+	if (packet.properties?.userProperties?.type === 'delete') removeLocalCopy(topic);
+	else applyUpdate(topic, JSON.parse(payload));
+});
+```
+
+Harper sets `type` itself and does not forward user properties a publisher sends. A message carries no `type` when a custom resource yields an event without one, when the property would take the message over the Maximum Packet Size the client declared in its `CONNECT`, or when the node the client is connected to runs a version before v5.5.0. MQTT v3.1.1 has no user properties, so v3.1.1 subscribers receive the same bytes as before.
+
 ## Ordering and Distributed Delivery
 
 Harper is designed for distributed, low-latency message delivery. Messages are delivered to subscribers immediately on arrival — Harper does not delay delivery to coordinate consensus across nodes.
@@ -187,7 +211,7 @@ Available events:
 | Distributed durable session                   | Not supported                                                |
 | Last Will                                     | ✅                                                           |
 | MQTT V5 Subscribe retain handling             | ✅ (added v4.3.0)                                            |
-| MQTT V5 User properties                       | Not supported                                                |
+| MQTT V5 User properties                       | `type` on delivered messages (added v5.5.0); not forwarded   |
 | MQTT V5 Will properties                       | Will Delay Interval during graceful shutdown                 |
 | MQTT V5 Connection properties                 | Not supported                                                |
 | MQTT V5 Connection acknowledgement properties | Not supported                                                |

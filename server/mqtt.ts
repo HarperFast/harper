@@ -68,13 +68,96 @@ const authEventLog = loggerWithTag('auth-event');
 const mqttLog = loggerForComponent('mqtt');
 
 let AUTHORIZE_LOCAL = get(CONFIG_PARAMS.AUTHENTICATION_AUTHORIZELOCAL) ?? process.env.DEV_MODE;
-/** Multiplied by the QoS and added to the protocol version, the frame-cache key of a QoS 1/2 PUBLISH template. */
+/**
+ * Multiplied by the QoS and added to the protocol version and the event type's key, the frame-cache key of a QoS 1/2
+ * PUBLISH template.
+ */
 const QOS_TEMPLATE_KEY = 0x100;
 /** Where a QoS 1/2 PUBLISH's packet identifier sits: after the fixed header and the length-prefixed topic. */
 function packetIdOffset(packet: Buffer): number {
 	let offset = 1;
 	while (packet[offset++] & 0x80); // the remaining-length varint
 	return offset + 2 + packet.readUInt16BE(offset);
+}
+/** An event type's MQTT 5 property section (its length, then the `type` User Property), and its frame-cache key. */
+interface EventTypeProperty {
+	key: number;
+	properties: Buffer;
+}
+function eventTypeProperty(type: string, key: number): EventTypeProperty {
+	const name = Buffer.from('type');
+	const value = Buffer.from(type);
+	const properties = Buffer.alloc(1 + 1 + 2 + name.length + 2 + value.length);
+	properties[0] = properties.length - 1;
+	properties[1] = 0x26; // User Property
+	properties.writeUInt16BE(name.length, 2);
+	name.copy(properties, 4);
+	properties.writeUInt16BE(value.length, 4 + name.length);
+	value.copy(properties, 6 + name.length);
+	return Object.freeze({ key, properties });
+}
+/** Every type SubscriptionsSession delivers; each key keeps clear of the protocol versions and QOS_TEMPLATE_KEY. */
+const EVENT_TYPE_PROPERTIES = new Map<string, EventTypeProperty>([
+	['put', eventTypeProperty('put', 0x10)],
+	['patch', eventTypeProperty('patch', 0x20)],
+	['delete', eventTypeProperty('delete', 0x30)],
+	['message', eventTypeProperty('message', 0x40)],
+]);
+/** The largest value a four-byte Variable Byte Integer holds, so the largest Remaining Length. */
+const MAX_REMAINING_LENGTH = 268_435_455;
+function typedPublishRemainingLength(
+	topic: string,
+	payload: Buffer | string | undefined,
+	qos: number,
+	typed: EventTypeProperty
+): number {
+	const payloadLength = typeof payload === 'string' ? Buffer.byteLength(payload) : (payload?.length ?? 0);
+	return 2 + Buffer.byteLength(topic) + (qos > 0 ? 2 : 0) + typed.properties.length + payloadLength;
+}
+function variableByteIntegerLength(value: number): number {
+	return value < 0x80 ? 1 : value < 0x4000 ? 2 : value < 0x200000 ? 3 : 4;
+}
+function typedPublishLength(
+	topic: string,
+	payload: Buffer | string | undefined,
+	qos: number,
+	typed: EventTypeProperty
+): number {
+	const remaining = typedPublishRemainingLength(topic, payload, qos, typed);
+	return 1 + variableByteIntegerLength(remaining) + remaining;
+}
+/**
+ * A v5 PUBLISH carrying its event's `type`, written in one pass. mqtt-packet's generic property writer costs more
+ * than the rest of the frame does, and inserting the property into a frame it generated would copy the payload twice.
+ */
+function typedPublish(
+	topic: string,
+	payload: Buffer | string | undefined,
+	qos: number,
+	messageId: number,
+	dup: boolean,
+	typed: EventTypeProperty
+): Buffer {
+	const remaining = typedPublishRemainingLength(topic, payload, qos, typed);
+	if (remaining > MAX_REMAINING_LENGTH)
+		throw new Error(`An MQTT PUBLISH of ${remaining} bytes is over the protocol's limit`);
+	const frame = Buffer.allocUnsafe(1 + variableByteIntegerLength(remaining) + remaining);
+	frame[0] = 0x30 | (dup ? 0x08 : 0) | (qos << 1);
+	let offset = 1;
+	let rest = remaining;
+	do {
+		const digit = rest & 0x7f;
+		rest >>>= 7;
+		frame[offset++] = rest > 0 ? digit | 0x80 : digit;
+	} while (rest > 0);
+	const topicLength = frame.write(topic, offset + 2);
+	frame.writeUInt16BE(topicLength, offset);
+	offset += 2 + topicLength;
+	if (qos > 0) offset = frame.writeUInt16BE(messageId, offset);
+	offset += typed.properties.copy(frame, offset);
+	if (typeof payload === 'string') frame.write(payload, offset);
+	else if (payload) frame.set(payload, offset);
+	return frame;
 }
 /** The first byte of each acknowledgement packet (PUBREL's carries its required flags), by its name. */
 const ACKNOWLEDGEMENT_COMMANDS = { 0x40: 'puback', 0x50: 'pubrec', 0x62: 'pubrel', 0x70: 'pubcomp' };
@@ -960,7 +1043,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let lastTopic: string;
 	let lastGeneralTopic: string;
 	// returns a promise only on socket back-pressure, so a delivery costs the session no microtask
-	const deliver = (topic, payload, encoding, messageId, subscription, dup, latencySample) => {
+	const deliver = (topic, payload, encoding, messageId, subscription, dup, latencySample, eventType) => {
 		try {
 			if (topic !== lastTopic) {
 				const slashIndex = topic.indexOf('/', 1);
@@ -969,17 +1052,27 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			}
 			const generalTopic = lastGeneralTopic;
 			const qos = subscription.qos || 0;
+			let typed = mqttOptions.protocolVersion === 5 ? EVENT_TYPE_PROPERTIES.get(eventType) : undefined;
+			// a frame the property would take past the client's Maximum Packet Size goes without it, as a SUBACK's reason does
+			if (
+				typed !== undefined &&
+				maximumPacketSize &&
+				typedPublishLength(topic, payload, qos, typed) > maximumPacketSize
+			)
+				typed = undefined;
 			if (qos > 0 && messageId && !dup) {
 				// A QoS 1/2 PUBLISH differs between its subscribers only in the packet identifier, so
 				// one generated frame serves as the template and each subscriber gets a copy with its
 				// own identifier written in, rather than re-encoding the payload into a new packet.
 				// Templates share the frame cache under a key apart from the protocol versions QoS 0
 				// frames use. A resend (dup) is generated on its own.
-				const key = QOS_TEMPLATE_KEY * qos + mqttOptions.protocolVersion;
+				const key = QOS_TEMPLATE_KEY * qos + mqttOptions.protocolVersion + (typed?.key ?? 0);
 				const template = getSharedFrame(encoding, key, topic);
 				let packet: Buffer;
 				if (template === undefined) {
-					packet = generate({ cmd: 'publish', topic, payload, messageId, qos, dup: false, retain: false }, mqttOptions);
+					packet = typed
+						? typedPublish(topic, payload, qos, messageId, false, typed)
+						: generate({ cmd: 'publish', topic, payload, messageId, qos, dup: false, retain: false }, mqttOptions);
 					if (encoding.hits > 0) setSharedFrame(encoding, key, topic, packet);
 				} else {
 					packet = Buffer.allocUnsafe(template.length);
@@ -988,30 +1081,36 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				}
 				sendPacket(send, packet, qos === 1 ? 'publish,qos=1' : 'publish,qos=' + qos, generalTopic);
 			} else if (qos > 0) {
-				// mqtt-packet requires a numeric message identifier once qos is non-zero
+				// a numeric identifier is required once qos is non-zero, and it is 16 bits
 				const packetData: any = {
 					cmd: 'publish',
 					topic,
 					payload,
-					messageId: messageId || Math.floor(Math.random() * 100000000),
+					messageId: messageId || 1 + Math.floor(Math.random() * 0xffff),
 					qos,
 					dup,
 				};
-				sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), generalTopic);
+				const packet = typed
+					? typedPublish(topic, payload, qos, packetData.messageId, dup, typed)
+					: generate(packetData, mqttOptions);
+				sendPacket(send, packet, packetMethodName(packetData), generalTopic);
 			} else {
 				// A QoS 0 PUBLISH carries no message identifier, so the whole packet depends only on
-				// the payload, the topic, and the protocol version (v5 emits a properties field that
-				// v3.1.1 omits) — share it across every QoS 0 subscriber that matches on those.
+				// the payload, the topic, the protocol version (v5 emits a properties field that
+				// v3.1.1 omits) and, in v5, the event type — share it across every QoS 0 subscriber
+				// that matches on those.
 				// The frame also varies on dup/retain/properties, which are fixed below; anything
 				// that starts varying them per subscriber (RETAIN propagation, v5 subscription
 				// identifiers) has to join the key or subscribers will be served the wrong flags.
-				const protocolVersion = mqttOptions.protocolVersion;
-				let packet = getSharedFrame(encoding, protocolVersion, topic);
+				const key = mqttOptions.protocolVersion + (typed?.key ?? 0);
+				let packet = getSharedFrame(encoding, key, topic);
 				if (packet === undefined) {
-					packet = generate({ cmd: 'publish', topic, payload, qos: 0, dup: false, retain: false }, mqttOptions);
+					packet = typed
+						? typedPublish(topic, payload, 0, 0, false, typed)
+						: generate({ cmd: 'publish', topic, payload, qos: 0, dup: false, retain: false }, mqttOptions);
 					// only worth retaining once a second subscriber has shown up; caching a packet
 					// for a fan-out of one just pins a whole buffer nothing will read
-					if (encoding.hits > 0) setSharedFrame(encoding, protocolVersion, topic, packet);
+					if (encoding.hits > 0) setSharedFrame(encoding, key, topic, packet);
 				}
 				sendPacket(send, packet, 'publish', generalTopic);
 			}
@@ -1027,7 +1126,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			return failDelivery(error);
 		}
 	};
-	const listener = (topic, message, messageId, subscription, version, dup, latencySample) => {
+	const listener = (topic, message, messageId, subscription, version, dup, latencySample, eventType) => {
 		try {
 			if (disconnected || aborted) {
 				// a delivery already past the subscription when the client left or a failed delivery aborted
@@ -1047,13 +1146,22 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					(payload) =>
 						disconnected || aborted
 							? false
-							: deliver(topic, payload, encoding, messageId, subscription, dup, latencySample),
+							: deliver(topic, payload, encoding, messageId, subscription, dup, latencySample, eventType),
 					failDelivery
 				);
 				serialized[SERIALIZING] = true;
 				return serialized;
 			}
-			return deliver(topic, encoded as Buffer | string, encoding, messageId, subscription, dup, latencySample);
+			return deliver(
+				topic,
+				encoded as Buffer | string,
+				encoding,
+				messageId,
+				subscription,
+				dup,
+				latencySample,
+				eventType
+			);
 		} catch (error) {
 			return failDelivery(error);
 		}

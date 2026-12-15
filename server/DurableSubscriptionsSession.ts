@@ -578,8 +578,20 @@ type InboundExchange = {
 const ALREADY_RECEIVED = -1;
 const MESSAGE_IDS_EXHAUSTED = 'MESSAGE_IDS_EXHAUSTED';
 
+/** `type` is the event's own type (put, patch, delete or message), absent for an event a resource yielded untyped. */
+type DeliveryListener = (
+	topic,
+	message,
+	messageId,
+	subscription,
+	version?,
+	dup?: boolean,
+	latencySample?,
+	type?: string
+) => any;
+
 class SubscriptionsSession {
-	listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any;
+	listener: DeliveryListener;
 	sessionId: any;
 	user: any;
 	/** What this connection's CONNECT recorded for `user` (`getTrackedUser`). */
@@ -942,7 +954,16 @@ class SubscriptionsSession {
 			latencyCountdown = LATENCY_SAMPLE_STRIDE - (++latencyWraps & 1);
 			latencySample = update;
 		}
-		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup, latencySample);
+		return this.listener(
+			delivery.recordTopic,
+			update.value,
+			messageId,
+			delivery,
+			update.version,
+			dup,
+			latencySample,
+			update.type
+		);
 	}
 	/** Iterates a subscription the session can not pull from, with a loop of its own. */
 	async deliverMessages(delivery: Delivery) {
@@ -1140,7 +1161,7 @@ class SubscriptionsSession {
 		return context;
 	}
 	/** `latencySample`, on one delivery in LATENCY_SAMPLE_STRIDE, is the event to pass to sampleDeliveryLatency once written. */
-	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any) {
+	setListener(listener: DeliveryListener) {
 		this.listener = listener;
 	}
 	disconnect(clientTerminated, drainOwnsWill = false) {

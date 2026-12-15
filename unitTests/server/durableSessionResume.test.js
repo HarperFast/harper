@@ -1829,11 +1829,13 @@ describe('MQTT QoS 2 exactly-once exchanges', function () {
 		await T.put('a', { value: 'a' });
 		const sent = await waitFor(() => published(first, 'a'));
 		assert.strictEqual(sent.dup, false);
+		assert.strictEqual(sent.properties?.userProperties?.type, 'put');
 		first.handlers.close();
 		const second = await openConnected(open, clientId);
 		const resent = await waitFor(() => published(second, 'a'));
 		assert.strictEqual(resent.messageId, sent.messageId);
 		assert.strictEqual(resent.dup, true);
+		assert.strictEqual(resent.properties?.userProperties?.type, 'put');
 		second.handlers.close();
 	});
 
