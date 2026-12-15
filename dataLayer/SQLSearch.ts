@@ -1275,7 +1275,7 @@ class SQLSearch {
 					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
-					// A row can be dropped only while the page is not cut yet: nothing refills a cut page.
+					// nothing refills a cut page
 					if (theRow == null) {
 						if (limitsFirstPass) throw new ServerError('A row on the first pass page was removed before it was read');
 						delete this.data[schemaTable].__mergedData[theId];

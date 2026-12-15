@@ -163,8 +163,8 @@ describe('Test serverUtilities.js module ', () => {
 			);
 		});
 
-		it('rejects an export job whose SQL returns a scalar instead of rows', function () {
-			for (const sql of ['VALUE OF SELECT count(*) FROM data.dog', 'SELECT COLUMN id FROM data.dog']) {
+		it('rejects an export job whose SQL returns a scalar, but not one whose SQL returns a list', function () {
+			for (const sql of ['VALUE OF SELECT count(*) FROM data.dog', 'SELECT VALUE count(*) FROM data.dog']) {
 				assert.throws(
 					() => serverUtilities.chooseOperation(exportJobRequest(undefined, sql)),
 					(error) => {
@@ -174,6 +174,9 @@ describe('Test serverUtilities.js module ', () => {
 					}
 				);
 			}
+			assert.doesNotThrow(() =>
+				serverUtilities.chooseOperation(exportJobRequest(undefined, 'SELECT COLUMN id FROM data.dog'))
+			);
 		});
 
 		it('throws 403 for an export job when the export operation itself is outside the scope', function () {

@@ -347,12 +347,11 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 			// Before this dispatch's own parse is assigned, so a body-supplied object cannot survive it.
 			stripSuppliedParsedSqlObject(json);
 			const parsedSqlObject = sql.convertSQLToAST(sqlStatement);
-			// A modifier (`VALUE OF SELECT`, `SELECT COLUMN`...) makes the result a scalar or a list of values, not the rows the
-			// export worker iterates.
+			// `VALUE OF SELECT` / `SELECT VALUE` return one scalar, which the export worker cannot iterate as rows.
 			if (
 				hasNestedSqlSearch &&
 				(parsedSqlObject.variant !== terms.VALID_SQL_OPS_ENUM.SELECT ||
-					(parsedSqlObject.ast?.statements?.[0] as { modifier?: string } | undefined)?.modifier)
+					(parsedSqlObject.ast?.statements?.[0] as { modifier?: string } | undefined)?.modifier === 'VALUE')
 			) {
 				throw handleHDBError(
 					new Error(),
