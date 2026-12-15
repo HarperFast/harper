@@ -756,24 +756,29 @@ const STAGED_ENTITY_HEADERS = [
 	'accept-ranges',
 ];
 
+/** The status, headers and body that answer an error raised before any header was sent. */
+function errorBeforeHeaders(error: any): { status: number; headers: Record<string, any>; body: string } {
+	const status = errorStatus(error) ?? 500;
+	// the body is ours, so a length the error declared for another one would leave the client waiting
+	const declared = toWriteHeadHeaders(error?.headers);
+	const headers = {};
+	for (const name in declared) if (name.toLowerCase() !== 'content-length') headers[name] = declared[name];
+	// Only a message written for clients is sent; others (a blob or filesystem error) can name a path.
+	// The class name stays: it is the public error code.
+	const body =
+		(error?.expose ?? error instanceof ClientError)
+			? errorToString(error)
+			: `${error?.constructor?.name ?? 'Error'}: ${STATUS_CODES[status]}`;
+	return { status, headers, body };
+}
+
 function answerBeforeHeaders(nodeResponse: any, error: any): boolean {
-	const declaredStatus = errorStatus(error);
-	const status = declaredStatus ?? 500;
 	try {
+		const { status, headers, body } = errorBeforeHeaders(error);
 		for (const name of STAGED_ENTITY_HEADERS) nodeResponse.removeHeader(name);
 		nodeResponse.setHeader('Cache-Control', 'no-store');
-		// the body is ours, so a length the error declared for another one would leave the client waiting
-		const declared = toWriteHeadHeaders(error?.headers);
-		const headers = {};
-		for (const name in declared) if (name.toLowerCase() !== 'content-length') headers[name] = declared[name];
 		nodeResponse.writeHead(status, headers);
-		// Only a message written for clients is sent; others (a blob or filesystem error) can name a path.
-		// The class name stays: it is the public error code.
-		nodeResponse.end(
-			(error?.expose ?? error instanceof ClientError)
-				? errorToString(error)
-				: `${error?.constructor?.name ?? 'Error'}: ${STATUS_CODES[status]}`
-		);
+		nodeResponse.end(body);
 		return true;
 	} catch {
 		return false;
@@ -1403,9 +1408,11 @@ export function makeUwsHandler(
 			};
 		}
 		let body = response.body;
+		// framed with its length when the blob knows it, as the Node mirror does
+		const contentLength = body instanceof Blob && body.size > 0 ? body.size : undefined;
 		if (body == null) body = null;
 		else if (!isFinalUwsBody(body)) body = await normalizeUwsBody(body, request);
-		return { status, headers, handlesHeaders: response.handlesHeaders, body };
+		return { status, headers, handlesHeaders: response.handlesHeaders, body, contentLength };
 	};
 	const rejectionHeaders = readRejectionHeaders(isOperationsServer);
 	return throttleRequests(
@@ -1431,7 +1438,8 @@ export function makeUwsHandler(
  * head: the status (send's 304, 206 and 416 included) and the headers it set, which it writes onto
  * `headers`. The file then streams through the returned body with backpressure, with its
  * Content-Length; a response send ends without streaming a file (304, HEAD, a redirect) resolves
- * with what it wrote. A failure before then (send's 404 and 416 among them) rejects.
+ * with what it wrote. A failure before then (send's 404 and 416 among them) resolves with the error
+ * response the Node mirror writes for it.
  */
 function startSendStream(
 	sendStream: any,
@@ -1440,7 +1448,8 @@ function startSendStream(
 	signal?: AbortSignal
 ): Promise<{ status: number; body: Readable | Buffer | null; contentLength?: number }> {
 	return new Promise((resolve, reject) => {
-		const dest: any = new PassThrough();
+		// a file stream's chunks are 64 KiB; a smaller highWaterMark would stall the pipe once per chunk
+		const dest: any = new PassThrough({ highWaterMark: 64 * 1024 });
 		Object.assign(dest, {
 			setHeader: (n: string, v: any) => headers.set(n, v),
 			getHeader: (n: string) => headers.get(n),
@@ -1459,6 +1468,19 @@ function startSendStream(
 		});
 		// streamResponse() takes over its errors, but one can come first
 		dest.on('error', () => {});
+		// What send ends without a file (a redirect page; nothing for 304 or HEAD) is the whole body. It is
+		// taken here: through the PassThrough, a body past its highWaterMark would hold 'finish' for a reader.
+		let fileStarted = false;
+		let bodyWithoutFile: Buffer | null = null;
+		const endDest = dest.end;
+		dest.end = function (chunk?: any, encoding?: any, callback?: any) {
+			if (fileStarted || chunk == null || typeof chunk === 'function')
+				return endDest.call(this, chunk, encoding, callback);
+			bodyWithoutFile = Buffer.isBuffer(chunk)
+				? chunk
+				: Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8');
+			return endDest.call(this, typeof encoding === 'function' ? encoding : callback);
+		};
 		let settled = false;
 		const onAbort = () => {
 			settled = true;
@@ -1471,7 +1493,7 @@ function startSendStream(
 			settled = true;
 			signal?.removeEventListener('abort', onAbort);
 			const status = dest.statusCode || defaultStatus;
-			if (!streaming) return resolve({ status, body: dest.read() });
+			if (!streaming) return resolve({ status, body: bodyWithoutFile ?? dest.read() });
 			const length = Number(headers.get('content-length'));
 			resolve({ status, body: dest, contentLength: Number.isSafeInteger(length) && length >= 0 ? length : undefined });
 		};
@@ -1480,6 +1502,7 @@ function startSendStream(
 			signal.addEventListener('abort', onAbort, { once: true });
 		}
 		sendStream.once('stream', (fileStream: Readable) => {
+			fileStarted = true;
 			// the response stopped reading (the client left, or the transfer failed): close the file
 			if (dest.destroyed) return fileStream.destroy();
 			dest.once('close', () => fileStream.destroy());
@@ -1488,12 +1511,16 @@ function startSendStream(
 		});
 		dest.once('finish', () => settle(false));
 		sendStream.on('error', (error: Error) => {
-			if (settled) dest.destroy(error);
-			else {
-				settled = true;
-				signal?.removeEventListener('abort', onAbort);
-				reject(error);
-			}
+			if (settled) return dest.destroy(error);
+			settled = true;
+			signal?.removeEventListener('abort', onAbort);
+			// answered as the Node mirror answers it (answerBeforeHeaders): send's 404 and 416 with no path
+			// in the message, and the 416's Content-Range
+			const answer = errorBeforeHeaders(error);
+			for (const name of STAGED_ENTITY_HEADERS) headers.delete(name);
+			headers.set('cache-control', 'no-store');
+			for (const name in answer.headers) headers.set(name, answer.headers[name]);
+			resolve({ status: answer.status, body: Buffer.from(answer.body) });
 		});
 		sendStream.pipe(dest);
 	});
@@ -1505,7 +1532,7 @@ function isFinalUwsBody(body: unknown): body is string | Uint8Array {
 
 /**
  * uWS: normalize a Harper response body into what the adapter can serialize. Finite bodies collapse
- * to a string/Buffer; a Node stream or async-iterable is returned as a Readable so writeResponse can
+ * to a string/Buffer; a Blob, Node stream or async-iterable is returned as a Readable so writeResponse can
  * stream it incrementally (buffering an SSE/event-stream body here would never return). A client
  * disconnect stops the collapse of a sync iterable.
  */
@@ -1515,7 +1542,7 @@ async function normalizeUwsBody(
 ): Promise<string | Buffer | Uint8Array | Readable | null> {
 	if (body == null) return null;
 	if (isFinalUwsBody(body)) return body;
-	if (body instanceof Blob) return Buffer.from(await body.arrayBuffer());
+	if (body instanceof Blob) return Readable.fromWeb(body.stream() as any);
 	if (typeof body.then === 'function') return normalizeUwsBody(await body, request);
 	// Already a Node stream — stream it as-is (re-wrapping in Readable.from breaks destroy propagation).
 	if (typeof body.pipe === 'function') return body;

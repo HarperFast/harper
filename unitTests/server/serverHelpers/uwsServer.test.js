@@ -2364,5 +2364,49 @@ try {
 			assert.match(head, /\r\ncontent-length: 4/i);
 			assert.ok(body.length < 4, `sent ${body.length} bytes`);
 		});
+
+		it('stays in flight for a drain until the socket takes the last byte of a final chunk it could not take at once', async () => {
+			const drainPath = path.join(os.tmpdir(), `uws-sized-drain-${process.pid}.sock`);
+			fs.rmSync(drainPath, { force: true });
+			// one chunk that is the whole body, so its first tryEnd is the final one and comes up short
+			const drainServer = await createUwsServer({
+				socketPath: drainPath,
+				handler: () => ({ status: 200, body: chunkStream([large]), contentLength: large.length }),
+			});
+			const socket = net.connect(drainPath, () => socket.write('GET / HTTP/1.1\r\nHost: h\r\n\r\n'));
+			const chunks = [];
+			let received = 0;
+			try {
+				await new Promise((resolve, reject) => {
+					socket.once('data', (chunk) => {
+						chunks.push(chunk);
+						received += chunk.length;
+						socket.pause();
+						resolve();
+					});
+					socket.on('error', reject);
+				});
+				let drained = false;
+				drainServer.drain(() => (drained = true));
+				// a non-event: the client is not reading, so the response cannot have finished
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				assert.strictEqual(drained, false, 'drained with the response still unsent');
+				socket.on('data', (chunk) => {
+					chunks.push(chunk);
+					received += chunk.length;
+				});
+				socket.resume();
+				const body = () => {
+					const reply = Buffer.concat(chunks);
+					return reply.subarray(reply.indexOf('\r\n\r\n') + 4);
+				};
+				await waitFor(() => drained && body().length >= large.length, 10000);
+				assert.ok(body().equals(large), `received ${received} bytes`);
+			} finally {
+				socket.destroy();
+				drainServer.close();
+				fs.rmSync(drainPath, { force: true });
+			}
+		});
 	}
 );
