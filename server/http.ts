@@ -1516,11 +1516,15 @@ function startSendStream(
 			signal?.removeEventListener('abort', onAbort);
 			// answered as the Node mirror answers it (answerBeforeHeaders): send's 404 and 416 with no path
 			// in the message, and the 416's Content-Range
-			const answer = errorBeforeHeaders(error);
-			for (const name of STAGED_ENTITY_HEADERS) headers.delete(name);
-			headers.set('cache-control', 'no-store');
-			for (const name in answer.headers) headers.set(name, answer.headers[name]);
-			resolve({ status: answer.status, body: Buffer.from(answer.body) });
+			try {
+				const answer = errorBeforeHeaders(error);
+				for (const name of STAGED_ENTITY_HEADERS) headers.delete(name);
+				headers.set('cache-control', 'no-store');
+				for (const name in answer.headers) headers.set(name, answer.headers[name]);
+				resolve({ status: answer.status, body: Buffer.from(answer.body) });
+			} catch {
+				reject(error);
+			}
 		});
 		sendStream.pipe(dest);
 	});
@@ -1542,7 +1546,7 @@ async function normalizeUwsBody(
 ): Promise<string | Buffer | Uint8Array | Readable | null> {
 	if (body == null) return null;
 	if (isFinalUwsBody(body)) return body;
-	if (body instanceof Blob) return Readable.fromWeb(body.stream() as any);
+	if (body instanceof Blob) return body.size > 0 ? Readable.fromWeb(body.stream() as any) : startBlobStream(body);
 	if (typeof body.then === 'function') return normalizeUwsBody(await body, request);
 	// Already a Node stream — stream it as-is (re-wrapping in Readable.from breaks destroy propagation).
 	if (typeof body.pipe === 'function') return body;
@@ -1558,6 +1562,26 @@ async function normalizeUwsBody(
 		return Buffer.concat(chunks);
 	}
 	return String(body);
+}
+
+/**
+ * A Blob of unknown size (one still being written) can fail before its first byte, which still has a status
+ * to answer with, as the Node mirror's pipeBeforeHeaders does; so its first chunk is read before the head.
+ */
+async function startBlobStream(blob: Blob): Promise<Readable> {
+	const reader = blob.stream().getReader();
+	const first = await reader.read();
+	return Readable.from(
+		(async function* () {
+			try {
+				for (let chunk = first; !chunk.done; chunk = await reader.read()) yield chunk.value;
+			} finally {
+				// the response stopped reading early: release the blob's file
+				reader.cancel().catch(() => {});
+			}
+		})(),
+		{ objectMode: false }
+	);
 }
 
 /**
