@@ -420,7 +420,7 @@ describe(`An out-of-order write keeps the newer head's expiry (${ENGINE})`, func
 		});
 
 		it('evicts on the stored deadline when the field is a date string', async function () {
-			// no scan may evict the expired row before its header is read
+			// the grace holds the expired row until its header is read; only then may the 20ms scan evict it
 			const Table = sweptTable({ eviction: 3600 });
 			const pastMs = Date.now() - 6_000;
 			await Table.put('iso', { id: 'iso', deadline: new Date(pastMs).toISOString(), tag: 'iso' });

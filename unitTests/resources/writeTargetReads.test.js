@@ -159,7 +159,7 @@ describe('Reads of a write target', () => {
 		// LMDB diffs this write's index against the entry the eviction mutated (harper#2937)
 		if (isLMDB) this.skip();
 		const Target = freshTable();
-		// no eviction write, and the eviction grace keeps any cleanup scan from removing the row: only
+		// a cleanup scan can run at any time; the eviction grace keeps it from removing the row, so only
 		// ensureLoaded() sees it as expired
 		Target.setTTLExpiration({ expiration: 0.005, eviction: 3600 });
 		Target.evict = () => Promise.resolve();
