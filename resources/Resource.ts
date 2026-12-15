@@ -1211,7 +1211,8 @@ export function cloneRequestTarget(
 // shared; that select is most of a snapshot. A shared snapshot is frozen: a recheck clones it (readEvaluator), and
 // _referencesRelationship reads it without writing as long as string conditions, which it would rewrite in place,
 // stay unshared (admissionKey). The cache is bounded rather than weak (MAX_SHARED_SNAPSHOTS keys, each holding up
-// to MAX_SELECTS_PER_TARGET snapshots), so a workload of distinct targets keeps one snapshot per subscription.
+// to MAX_SELECTS_PER_TARGET snapshots, the least recently admitted dropped first): it may keep that many snapshots
+// after their subscriptions end, but never grows with the number of subscriptions.
 const sharedSnapshots = new Map<string, SharedAdmission[]>();
 let newestSnapshotKey: string | undefined;
 // beyond this many targets subscribed in a cycle, a least-recently-used cache would never hit
@@ -1250,7 +1251,12 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 		sharedSnapshots.set(key, shared);
 	}
 	newestSnapshotKey = key;
-	for (const admission of shared) if (sameNames(admission.names, names)) return admission.snapshot;
+	for (let index = 0; index < shared.length; index++) {
+		const admission = shared[index];
+		if (!sameNames(admission.names, names)) continue;
+		if (index < shared.length - 1) shared.push(...shared.splice(index, 1));
+		return admission.snapshot;
+	}
 	userRuntimeModule.deepFreeze(copy);
 	if (shared.length >= MAX_SELECTS_PER_TARGET) shared.shift();
 	shared.push({ names, snapshot: copy });
@@ -1284,7 +1290,8 @@ interface AdmissionKeyBuilder {
  * A string equal for two sources exactly when `cloneRequestTarget` makes the same copy of each: the same
  * search, and the same keys in the same order with equal primitives or plain objects and arrays. Undefined
  * for a source the copy would share a value of by reference (a `rowFilter`, a class instance), that aliases
- * an object, or whose key is too long.
+ * an object, or whose key is too long. With `listedSelect`, the source's own select is left out of the key and only
+ * marked, for the caller to compare by its names.
  * @internal
  */
 export function admissionKey(
@@ -1322,6 +1329,9 @@ function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean 
 		if (name === 'checkPermission') continue;
 		if (name === '__proto__') return false;
 		if (builder.listedSelect && name === 'select' && value === builder.source) {
+			// compared apart, but still an object the copy keeps one of: another property naming it is an alias
+			if (builder.seen?.has(value.select)) return false;
+			(builder.seen ??= new Set()).add(value.select);
 			if (!appendKeyPart(builder, '"select":L')) return false;
 		} else if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
 			return false;
