@@ -1091,14 +1091,18 @@ function registerWsBehavior(
 			const url = req.getUrl() + (query ? '?' + query : '');
 			const headers: Record<string, string | string[]> = {};
 			req.forEach((name: string, value: string) => addHeader(headers, headerName(name), value));
-			const offered = offeredProtocols(headers['sec-websocket-protocol']);
-			if (offered === undefined) {
-				res.writeStatus('400 Bad Request').end('Invalid Sec-WebSocket-Protocol header');
-				return;
+			const offer = headers['sec-websocket-protocol'];
+			let answeredProtocol = '';
+			if (offer !== undefined) {
+				const offered = offeredProtocols(offer);
+				if (offered === undefined) {
+					res.writeStatus('400 Bad Request').end('Invalid Sec-WebSocket-Protocol header');
+					return;
+				}
+				// uWS answers what it is given up to its first comma, so the selection is made here
+				answeredProtocol = selectProtocol(offered, protocols) ?? '';
 			}
 			const ip = socket ? socket.remoteAddress : peerAddressText(res.getRemoteAddress());
-			// uWS answers what it is given up to its first comma, so the selection is made here
-			const answeredProtocol = selectProtocol(offered, protocols) ?? '';
 			const upgradeData: UwsUpgrade = {
 				url,
 				headers,

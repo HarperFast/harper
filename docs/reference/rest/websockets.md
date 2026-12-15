@@ -130,7 +130,7 @@ Harper also supports MQTT over WebSockets. The sub-protocol must be set to `mqtt
 Sec-WebSocket-Protocol: mqtt
 ```
 
-<VersionBadge type="changed" version="v5.5.0" /> A client that offers `mqtt` among other subprotocols is answered with `mqtt` and connected to MQTT, unless it offers, before `mqtt`, a token another handler on the port registered.
+<VersionBadge type="changed" version="v5.5.0" /> With [`mqtt.webSocket`](../mqtt/configuration.md#mqttwebsocket) enabled, a client that offers `mqtt` among other subprotocols is answered with `mqtt` and connected to MQTT, whatever the path, unless it offers, before `mqtt`, a token another handler on the port registered.
 
 See [MQTT Overview](../mqtt/overview.md) for full MQTT documentation.
 

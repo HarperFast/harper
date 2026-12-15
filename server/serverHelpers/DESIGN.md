@@ -161,9 +161,9 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   16,000 entries copies the array per call. The queue closes before `refuse()`, whose uWS close
   runs the socket's close listeners synchronously, and a throw from a resource's close listener is
   caught so the refusal runs.
-- A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
-  a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
-  (`parseFailed`).
+- A REST frame that fails to decode closes its connection with 1007 and a fixed reason, and a throw
+  from the resource's `data` listener with 1011: `deliver` catches it, since it runs inside the
+  transport's callback. MQTT parse failures terminate (`parseFailed`).
 
 On uWS, `close()` ends the server's side at once and delivers no further message, so the helper
 arms nothing there; uWS itself drops a peer that keeps writing, after its shutdown timeout (about

@@ -354,7 +354,6 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		try {
 			if (!message && queue.length === 0 && this.drainWaiters > 0) this.emit('drained');
 		} finally {
-			// also when a 'drained' listener throws, so a reader still ends
 			if (this.#endsWhenRead && !(queue.length > 0)) {
 				this.#endsWhenRead = false;
 				// without a second 'close': its listeners were told when the sender went away
