@@ -27,7 +27,8 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = resolve(
 const FIXTURE = resolve(import.meta.dirname, 'fixture-replicated-messages');
 const DB = 'data';
 const TOPIC = 'lost';
-const LOST = 6;
+// one transaction publishes twice to the topic, so its two messages share a version
+const PUBLISHES = [[0], [1], [2], [3], [4, 5], [6]];
 const WAIT_MS = 120_000;
 const SYNC_FAILURE_MARKER = 'own-origin-recovery-log-sync-failed';
 
@@ -111,7 +112,7 @@ suite('a message lost from its origin is applied once however many peers return 
 	let B;
 	let C;
 	let snapshotDir;
-	let lostVersions;
+	let lost;
 
 	before(async () => {
 		if ((process.env.HARPER_STORAGE_ENGINE ?? 'rocksdb') !== 'rocksdb') return;
@@ -156,18 +157,20 @@ suite('a message lost from its origin is applied once however many peers return 
 		const baselineTables = await tableFiles(A);
 		const baselineFlushes = await flushesStarted(A);
 
-		for (let n = 0; n < LOST; n++) await postToFixture(A, 'Publish', { topic: TOPIC, n });
+		for (const ns of PUBLISHES) await postToFixture(A, 'Publish', { topic: TOPIC, ns });
 		const onA = await loggedOn(A, 'local');
-		assert.strictEqual(Object.keys(onA).length, LOST, `A logged ${JSON.stringify(onA)}`);
-		const versions = Object.keys(onA)
-			.map(Number)
-			.sort((a, b) => a - b);
+		assert.deepStrictEqual(
+			Object.values(onA).sort(),
+			PUBLISHES.map((ns) => ns.length).sort(),
+			`A logged ${JSON.stringify(onA)}`
+		);
+		const versions = Object.keys(onA);
 		for (const peer of [B, C]) {
 			let held;
 			await waitForCondition(
 				async (signal) => {
 					held = await loggedOn(peer, A.hostname, signal);
-					return versions.every((version) => held[version] === 1);
+					return versions.every((version) => held[version] === onA[version]);
 				},
 				{ timeoutMs: WAIT_MS, description: () => `${peer.hostname} to hold A's messages, has ${JSON.stringify(held)}` }
 			);
@@ -216,20 +219,16 @@ suite('a message lost from its origin is applied once however many peers return 
 			[B.hostname, C.hostname].sort(),
 			'both peers had to return the messages'
 		);
-		lostVersions = versions;
+		lost = onA;
 	});
 
 	test("A's own log holds each lost message once after both peers returned it", async (t) => {
 		if (!A) return t.skip('RocksDB only');
-		assert.ok(lostVersions, 'runs only after the loss was simulated');
+		assert.ok(lost, 'runs only after the loss was simulated');
 		const onA = await loggedOn(A, 'local');
 		t.diagnostic(`A's own log: ${JSON.stringify(onA)}`);
 		for (const peer of [B, C])
 			t.diagnostic(`${peer.hostname}'s log of A: ${JSON.stringify(await loggedOn(peer, A.hostname))}`);
-		assert.deepStrictEqual(
-			lostVersions.filter((version) => onA[version] !== 1).map((version) => [version, onA[version] ?? 0]),
-			[],
-			'lost message versions A logged other than once, with the count'
-		);
+		assert.deepStrictEqual(onA, lost, 'A logs each lost message once, as before the loss (version: count)');
 	});
 });
