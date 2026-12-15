@@ -38,7 +38,7 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 				signal: AbortSignal.timeout(5_000),
 			}).catch(() => undefined);
 			const body = await probe?.text().catch(() => undefined);
-			ready = probe?.ok === true && body !== undefined && Date.now() < deadline;
+			ready = probe?.ok === true && body?.startsWith('[') === true && Date.now() < deadline;
 			if (!ready) await sleep(250);
 		}
 		ok(ready, 'the BigKey table is served within 30 s');
@@ -60,11 +60,16 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 			method: 'PUT',
 			headers: { 'Authorization': auth, 'Content-Type': 'application/json' },
 			body: JSON.stringify({ value }),
+			signal: AbortSignal.timeout(15_000),
 		});
 		strictEqual(response.status, 204, await response.text());
 	};
 	const remove = async (id: string) => {
-		const response = await fetch(`${base}/BigKey/${id}`, { method: 'DELETE', headers: { Authorization: auth } });
+		const response = await fetch(`${base}/BigKey/${id}`, {
+			method: 'DELETE',
+			headers: { Authorization: auth },
+			signal: AbortSignal.timeout(15_000),
+		});
 		ok(response.status < 300, await response.text());
 	};
 	const carrying = (texts: string[], id: string, value: string) =>
@@ -102,7 +107,7 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 					}
 				}
 			})().catch(() => {});
-		} else failure = await response.text();
+		} else failure = await Promise.race([response.text(), sleep(5_000).then(() => 'no error body within 5 s')]);
 		const texts = () => frames.map((frame) => frame.data ?? '');
 		return { status: response.status, failure, frames, texts, close };
 	}
@@ -123,8 +128,11 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 			await put(key, `missed${key}`);
 			const resumed = await sse(`/BigKey/${key}`, live.id);
 			strictEqual(resumed.status, 200, resumed.failure);
-			await until(() => carrying(resumed.texts(), key, `missed${key}`), `the replayed event for ${key}`);
-			ok(!carrying(resumed.texts(), key, `seed${key}`), 'the replay starts after the last event id');
+			const replayed = await until(
+				() => resumed.frames.find((frame) => frame.data === carrying(resumed.texts(), key, `missed${key}`)),
+				`the replayed event for ${key}`
+			);
+			ok(replayed.id && !replayed.data!.includes('"fromScan"'), 'the event is replayed from the log, not a snapshot');
 			resumed.close();
 		}
 	});

@@ -1108,7 +1108,7 @@ Despite the name, `Long` is bounded by the JavaScript safe-integer range — val
 
 For true 64-bit integers — IDs, counters, or timestamps that can exceed 2^53 — use `BigInt`, and send the value as an actual bigint (for example, via CBOR or MessagePack) rather than a JSON number. A JSON number above 2^53 has already lost precision before Harper receives it, so the larger value cannot be recovered. `BigInt` attributes, including `@indexed` range queries, store and order distinct values above 2^53 correctly.
 
-On a table whose primary key is declared `BigInt`, a subscription event's `id` is a BigInt, whatever its size, as are the ids in `getHistory()` and `getHistoryOfRecord()`. Before v5.4.6 a collection subscription gave it as a number, and a subscription to one such record delivered no live events for most keys.
+On a table whose primary key is declared `BigInt`, a subscription event's `id` is a BigInt, whatever its size, as are the ids in `getHistory()` and `getHistoryOfRecord()`. Before v5.4.6 a collection subscription gave a key that a 64-bit float holds exactly as a number, and a subscription to one such record delivered no live events.
 
 Arrays of a type are expressed with `[Type]` syntax (e.g., `[Float]` for a vector).
 
