@@ -5558,9 +5558,10 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	armAcceptance(socket: ReplicationWebSocket) {
 		clearTimeout(this.acceptanceTimer);
 		this.acceptanceTimer = setTimeout(() => {
-			// an empty subscription gives the peer nothing to accept, and its own deliberate close is due
-			if (this.nodeSubscriptions?.length === 0) return;
-			if (this.socket === socket && socket.readyState === WebSocket.OPEN) this.clearAuthRejection('open');
+			if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+			// an empty subscription gives the peer nothing to accept yet; check again in case it is restored
+			if (this.nodeSubscriptions?.length === 0) this.armAcceptance(socket);
+			else this.clearAuthRejection('open');
 		}, this.acceptanceDelayMs);
 		this.acceptanceTimer.unref?.();
 	}

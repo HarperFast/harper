@@ -557,6 +557,21 @@ describe('NodeReplicationConnection against a real peer', () => {
 		connection.intentionallyUnsubscribed = true;
 	});
 
+	it('an empty subscription defers the timed acceptance until a restored subscription is served', async () => {
+		closeWith = undefined;
+		const { connection } = dial();
+		connection.acceptanceDelayMs = 30;
+		connection.noteAuthRejection(1008, 'Unauthorized');
+		connection.authRejection.reported = true;
+		await connection.connect();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.ok(connection.authRejection, 'nothing was accepted while the subscription was empty');
+		connection.nodeSubscriptions = [{ name: 'peer.example.com', url }];
+		await until(() => connection.authRejection === undefined, 'acceptance after the subscription returned');
+		connection.intentionallyUnsubscribed = true;
+		connection.socket.terminate();
+	});
+
 	it('a session the peer keeps open past the rejection window counts as accepted', async () => {
 		closeWith = undefined;
 		const { connection } = dial();
