@@ -737,6 +737,97 @@ describe('application status across directory scans', function () {
 		});
 	}
 
+	describe('with drainOnLoadFailure (#5456)', () => {
+		const env = require('#src/utility/environment/environmentManager');
+		const status = require('#src/server/status/index');
+		const originalThreadCount = env.get(CONFIG_PARAMS.THREADS_COUNT);
+		const availability = async () => {
+			status.resetLoadFailuresCache();
+			return (await status.get({ id: 'availability' }))?.status;
+		};
+
+		before(async () => {
+			env.setProperty(CONFIG_PARAMS.STATUS_DRAINONLOADFAILURE, true);
+			// main's own failures count only when it is the one thread
+			env.setProperty(CONFIG_PARAMS.THREADS_COUNT, 0);
+			await status.set({ id: 'availability', status: 'Available' });
+		});
+
+		after(async () => {
+			env.setProperty(CONFIG_PARAMS.STATUS_DRAINONLOADFAILURE, undefined);
+			env.setProperty(CONFIG_PARAMS.THREADS_COUNT, originalThreadCount);
+			status.resetLoadFailuresCache();
+			await status.clear({ id: 'availability' });
+		});
+
+		const failing = 'branchedDatabases: [data]\n';
+		async function bothFailing(name, applicationFailsLast) {
+			const failApplication = () => application(`${name}.eu`, failing);
+			if (!applicationFailsLast) {
+				await failApplication();
+				await scan();
+			}
+			const shop = await application(name, 'eu:\n  package: eu\n');
+			await nestedPackage(shop, 'eu', failing);
+			await scan();
+			if (applicationFailsLast) {
+				await failApplication();
+				await scan();
+			}
+			assert.equal(registry.getStatus(`${name}.eu`)?.loadFailed, true, 'precondition');
+			return shop;
+		}
+
+		for (const [order, applicationFailsLast] of [
+			['the application failing last', true],
+			['the nested package failing last', false],
+		]) {
+			it(`stays drained when the application sharing a failing nested package's key is fixed, ${order}`, async () => {
+				const name = `status-open-${applicationFailsLast ? 'app' : 'pkg'}`;
+				const shop = await bothFailing(name, applicationFailsLast);
+				let reloading;
+				let release;
+				const gate = new Promise((resolve) => (release = resolve));
+				plugin(`${name}Gate`, {
+					startOnMainThread() {
+						reloading = true;
+						return gate;
+					},
+				});
+				// `shop` still fails `eu`, but its reload is held before reaching it
+				await fs.writeFile(path.join(shop, 'config.yaml'), `${name}Gate: {}\neu:\n  package: eu\n`);
+				await application(`${name}.eu`, 'statusLoadsProbe: {}\n');
+
+				const scanning = scan(new Map([[name, new ComponentPreparationLockTimeoutError('preparation in progress')]]));
+				await waitFor(() => reloading && statusOf(`${name}.eu.statusLoadsProbe`) === STATUS.HEALTHY, 5000);
+				const whileReloading = registry.getStatus(`${name}.eu`)?.loadFailed;
+				const availableWhileReloading = await availability();
+				release();
+				await scanning;
+
+				assert.equal(whileReloading, true, 'the fixed application does not end the nested package failure');
+				assert.equal(availableWhileReloading, 'Unavailable');
+				assert.equal(registry.getStatus(`${name}.eu`)?.loadFailed, true);
+				assert.equal(await availability(), 'Unavailable');
+			});
+
+			it(`returns once the nested package sharing a fixed application's key is dropped, ${order}`, async () => {
+				const name = `status-stuck-${applicationFailsLast ? 'app' : 'pkg'}`;
+				const shop = await bothFailing(name, applicationFailsLast);
+				await application(`${name}.eu`, 'statusLoadsProbe: {}\n');
+				await scan();
+
+				await fs.writeFile(path.join(shop, 'config.yaml'), '# nothing to load\n');
+				await scan();
+				await scan();
+
+				assert.notEqual(registry.getStatus(`${name}.eu`)?.loadFailed, true);
+				assert.equal(statusOf(`${name}.eu`), STATUS.HEALTHY);
+				assert.equal(await availability(), 'Available');
+			});
+		}
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
