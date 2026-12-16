@@ -96,6 +96,32 @@ describe('Source fills from search', function () {
 		]);
 	});
 
+	it('a primary key longer than the storage key limit fills and is found on a plain table', async () => {
+		// 600 characters is past LMDB's 511-byte key limit, where the exact lookup must still answer
+		const id = 'https://example.com/' + 'c'.repeat(600);
+		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: id }] }), [originRecord(id)]);
+		assert.deepEqual(calls, [id]);
+		const Plain = table({
+			database: 'test',
+			table: 'SourceFillSearchPlainLong',
+			attributes: [
+				{ name: 'id', type: 'ID', isPrimaryKey: true },
+				{ name: 'name', type: 'String' },
+			],
+		});
+		await Plain.put(id, { id, name: 'plain' });
+		const found = [];
+		for await (const record of Plain.search({ conditions: [{ attribute: 'id', value: id }] })) found.push(record.name);
+		assert.deepEqual(found, ['plain']);
+	});
+
+	it('a query with no conditions reads only cached records', async () => {
+		await Node.put('nc1', { id: 'nc1', name: 'no conditions' });
+		const records = await search({ limit: 2 });
+		assert.ok(records.length > 0);
+		assert.deepEqual(calls, []);
+	});
+
 	it('a primary key longer than the index key limit is found by a query on a plain table', async () => {
 		const Plain = table({
 			database: 'test',
@@ -452,6 +478,34 @@ describe('Source fills from search', function () {
 		for await (const child of first.children) children.push(child);
 		assert.deepEqual(children, [{ id: 'cr1-child', owner: { label: 'owner w-cr1' } }]);
 		assert.deepEqual(ownerCalls, ['w-cr1']);
+	});
+
+	it('a counted query with a row filter or an opt-out leaves nested targets of a paged relationship uncached', async () => {
+		for (const root of ['co1', 'co2']) {
+			await Node.put(root, { id: root, name: 'counted opt-out' });
+			await Node.put(`${root}-child`, {
+				id: `${root}-child`,
+				name: 'counted child',
+				parentId: root,
+				ownerId: `w-${root}`,
+			});
+		}
+		const select = ['id', { name: 'children', limit: 5, select: ['id', { name: 'owner', select: ['label'] }] }];
+		for (const optOut of [{ rowFilter: () => true }, { fillsUncachedKeys: false }]) {
+			const page = await Node.search({
+				conditions: [{ attribute: 'name', value: 'counted opt-out' }],
+				select,
+				limit: 1,
+				count: 'exact',
+				...optOut,
+			});
+			const [first] = Array.from(page);
+			const children = [];
+			for await (const child of first.children) children.push(child);
+			assert.equal(children.length, 1);
+			assert.equal(children[0].owner, undefined);
+		}
+		assert.deepEqual(ownerCalls, []);
 	});
 
 	it('a primary key another node owns loads from that node, as get() does, before the source is asked', async () => {
