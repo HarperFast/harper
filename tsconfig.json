@@ -7,6 +7,7 @@
 		"dataLayer/**/*",
 		"json/**/*",
 		"launchServiceScripts/**/*",
+		"native/lib/**/*",
 		"resources/**/*",
 		"security/**/*",
 		"server/**/*",

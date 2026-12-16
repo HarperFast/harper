@@ -378,6 +378,38 @@ If the field value is an array, each element in the array is individually indexe
 
 Null values are indexed by default (Added in: v4.3.0), enabling queries like `GET /Product/?category=null`. That query matches records that store `null`, not records that omit the attribute; see [Null and Omitted Values](../rest/querying.md#null-and-omitted-values).
 
+#### Adding an Index to a Table That Has Records
+
+<VersionBadge type="changed" version="v5.4.4" />
+
+Adding `@indexed` to an attribute of a table that already has records starts a build of the index in the background. The table stays readable and writable while it builds.
+
+Until the build finishes, a query that needs the index is refused with a retryable `503` whose code is `INDEX_REBUILDING`, instead of returning some of the matching records. See [Querying an Attribute Whose Index Is Still Building](../resources/query-optimization.md#querying-an-attribute-whose-index-is-still-building). The index is ready when such a query succeeds. Harper also logs `Indexing <table> attributes` when a build starts and `Finished indexing <table> attributes` when it completes, at the `info` level.
+
+A build that is interrupted, for example by a restart, continues from its last checkpoint the next time the table loads. A build that fails is retried the same way. In both cases the index stays unavailable until a build completes.
+
+From v5.4.4, a build of a plain `@indexed` index indexes every record as it was last written, including records written while the build runs. In earlier releases, a record written during a build could keep an index entry for a value it no longer had, so a query for the old value returned it, or lack the entry for its new value. [Rebuild](#rebuilding-an-index) an index that an earlier release built while its table was taking writes. On LMDB, a build now takes about twice as long.
+
+Two cases are outside that guarantee:
+
+- An index with a `type`, such as `HNSW`, is built by its own mechanism.
+- A write can miss the index when the worker handling it has not loaded the schema change yet. This is most likely for an operation that was already running when the index was added, such as an import job. Let such operations finish before adding or rebuilding an index, or rebuild it once they have.
+
+#### Rebuilding an Index
+
+Removing `@indexed` from an attribute and adding it back builds the index again from the table's records. Use this to repair an index whose entries do not match its records:
+
+- An index built before v5.4.4 while its table was taking writes.
+- An index with `null` entries left wrong by a release before v5.4.0. A record that stores `null` can be missing from `attribute=null` queries, or a record with a value can be returned by them. Writing the record again with the same value does not repair either.
+
+To rebuild:
+
+1. Remove `@indexed` from the attribute and deploy the schema. Until step 2, a query that filters on the attribute scans the table, or is refused where a full scan is not allowed.
+2. Add `@indexed` back and deploy the schema again. Harper clears the index and starts the build.
+3. Wait until a query on the attribute succeeds rather than returning `503` `INDEX_REBUILDING`, then check a query whose result you know, including `attribute=null` if the attribute holds nulls.
+
+From v5.4.4 the table can keep taking writes during these steps, with the limit of any build: a write can miss the index when the worker handling it has not loaded the schema change yet. To rule that out, stop writes to the table from step 2 until the build completes. On an earlier release, stop all writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
+
 ### `@embed`
 
 <VersionBadge version="v5.1.0" />
@@ -563,6 +595,30 @@ type Customer @table {
 ```
 
 `@hidden` is a metadata-visibility directive, not access control: `attribute_permissions` on roles remains the field-level data-access enforcement mechanism. To prevent a role from reading a field value, configure `attribute_permissions` as a whitelist: list every permitted field and omit the restricted field (or list it with `read: false`). Also account for the [filter side-channel on exported Resources](../users-and-roles/overview.md#filter-side-channel-for-read-restricted-attributes).
+
+### `@deprecated`
+
+<VersionBadge version="v5.5.0" />
+
+Marks a field as deprecated, so API consumers and generated clients can move off it before it is removed. This is the GraphQL specification's `@deprecated` directive, with an optional `sunset` argument added by Harper.
+
+```graphql
+type Product @table @export {
+	sku: String! @primaryKey
+	title: String
+	name: String @deprecated(reason: "renamed to title", sunset: "2027-06-01")
+	legacyCode: String @deprecated
+}
+```
+
+- `reason` - Optional. Why the field is deprecated and what to use instead.
+- `sunset` - Optional. The date after which the field may be removed, as an ISO 8601 date such as `2027-06-01`.
+
+An argument given as `null` is the same as leaving it out, and a `@deprecated` with no `reason` stores none: Harper does not fill in the specification's default text. Harper's `schema.graphql` declares the `sunset` argument, so editors that validate against it accept it.
+
+The field reads, writes, and indexes as before. The declaration is kept on the attribute as `deprecated: { reason, sunset }` in `Table.attributes`, and survives restarts. A node that has the table only from a cluster peer's definition keeps the deprecation it first received; a later change reaches it when that node loads the schema itself, as with a field's description. A table's own fields also carry it in [`Table.properties`](../resources/resource-api.md#static-properties-recordstring-jsonschemafragment), as `deprecated: true` with `deprecationReason` and `sunset`. The [OpenAPI document](#openapi-specification) and MCP tool schemas mark the property `deprecated: true` and append the reason and sunset to its description; the OpenAPI document also marks the field's query parameter `deprecated`.
+
+A `sunset` that is not a valid date fails the schema load. Other mistakes are logged as warnings with the field and its location, and the rest of the declaration applies: an argument other than `reason` and `sunset` is ignored, as is a `reason` that is not a string, and a repeated argument or directive keeps the first. On the primary key, which clients must keep sending, `@deprecated` is ignored with a warning.
 
 ## Relationships
 
