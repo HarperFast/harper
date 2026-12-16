@@ -403,11 +403,15 @@ describe('write preconditions resolve the record id as parsePath does for the ve
 			resources.set('FalseFloatVerb', FalseFloatVerb, { rest: true });
 
 			await FloatTable.put(0, { n: 10 });
-			await request('PUT', '/FalseFloat/declined', { n: 99 });
-			await request('PUT', '/FalseFloatVerb/declined', { n: 98 });
+			const statuses = [
+				(await request('PUT', '/FalseFloat/declined', { n: 99 })).status,
+				(await request('PUT', '/FalseFloatVerb/declined', { n: 98 })).status,
+			];
 			const etag = versionToEtag(FloatTable.primaryStore.getEntry(0).version);
-			await request('PUT', '/FalseFloatVerb/declined', { n: 97 }, { 'if-match': etag });
+			statuses.push((await request('PUT', '/FalseFloatVerb/declined', { n: 97 }, { 'if-match': etag })).status);
+			assert.deepStrictEqual(statuses, [204, 204, 204]);
 			assert.strictEqual((await FloatTable.get(0)).n, 10);
+			assert.strictEqual((await FloatTable.get('declined')).n, 97);
 		});
 	});
 
