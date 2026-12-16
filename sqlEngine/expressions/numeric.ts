@@ -20,7 +20,7 @@ const EXACT_LIMIT = 1n << BigInt(MAX_EXACT_BITS);
 const NEGATIVE_EXACT_LIMIT = -EXACT_LIMIT;
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
-export interface Ratio {
+interface Ratio {
 	numerator: bigint;
 	denominator: bigint;
 }
@@ -145,7 +145,7 @@ function sqrtOfRatio(numerator: bigint, denominator: bigint): number {
 	const integer = scaled / denominator;
 	let root = integerSquareRoot(integer);
 	if (root * root !== integer || integer * denominator !== scaled) root |= 1n;
-	return scaleByPowerOfTwo(Number(root), -half);
+	return ratioToNumber(root, 1n << BigInt(half));
 }
 
 /**
@@ -462,7 +462,7 @@ function bitsOf(value: number): number {
  * `SumParts` for a product: whole values in `whole` while it is a safe integer, fractions in `fraction` while it is
  * a normal double, until `exact` takes over.
  */
-export interface ProductParts {
+interface ProductParts {
 	whole: number;
 	fraction: number;
 	bigint: boolean;
