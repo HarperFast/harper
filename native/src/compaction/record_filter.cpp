@@ -40,11 +40,16 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (value[0] != VERSION_LEADING_BYTE || value[8] != ACTION_32_BIT) return NEVER;
 	const uint32_t flags = (uint32_t(value[9]) << 16) | (uint32_t(value[10]) << 8) | value[11];
 	if (flags & ~REMOVABLE_FLAGS) return NEVER;
-	// each read once: a rule may change during the call
-	const double graceMs = rules->expirationStopped.load() ? -1 : rules->expirationGraceMs.load();
-	const double retentionMs = rules->tombstoneRetentionMs.load();
-	const bool mayExpire = graceMs >= 0 && (flags & HAS_EXPIRATION);
-	const bool mayBeDeleted = retentionMs >= 0 && valueLength <= MAX_REMOVABLE_HEADER_SIZE + 1;
+	// Most rows are neither: they leave before any rule is read. Each rule is read once, since it may
+	// change during the call.
+	const bool couldExpire = flags & HAS_EXPIRATION;
+	const bool couldBeDeleted = valueLength <= MAX_REMOVABLE_HEADER_SIZE + 1;
+	if (!couldExpire && !couldBeDeleted) return NEVER;
+	const double graceMs =
+		couldExpire && !rules->expirationStopped.load() ? rules->expirationGraceMs.load() : -1;
+	const double retentionMs = couldBeDeleted ? rules->tombstoneRetentionMs.load() : -1;
+	const bool mayExpire = graceMs >= 0;
+	const bool mayBeDeleted = retentionMs >= 0;
 	if (!mayExpire && !mayBeDeleted) return NEVER;
 
 	size_t position = 12;

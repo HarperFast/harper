@@ -1,5 +1,5 @@
 require('../testUtils');
-const assert = require('assert');
+const assert = require('node:assert');
 const { setTimeout: delay } = require('timers/promises');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
@@ -35,8 +35,7 @@ describe('record filter rules of a table (RocksDB)', () => {
 		const Plain = table({ table: 'Plain', database: DATABASE, attributes: attributes() });
 		assert.deepStrictEqual(stateOf(Plain), {
 			expirationStopped: false,
-			lowestGraceMs: 0,
-			expiration: { graceMs: 0 },
+			lowestGraceMs: Infinity,
 			tombstone: { retentionMs: auditRetention },
 		});
 		Plain.setTTLExpiration({ expiration: 60, eviction: 30 });
@@ -49,7 +48,10 @@ describe('record filter rules of a table (RocksDB)', () => {
 
 		Plain.setTTLExpiration({ expiration: 60, eviction: 90 });
 		assert.strictEqual(deadlineOf(Plain, 'expiring'), expiring.expiresAt + 90_000);
-		assert.strictEqual(stateOf(Plain).lowestGraceMs, 0);
+		// a shorter eviction time applies from the next start
+		Plain.setTTLExpiration({ expiration: 60, eviction: 10 });
+		assert.strictEqual(deadlineOf(Plain, 'expiring'), expiring.expiresAt + 90_000);
+		assert.strictEqual(stateOf(Plain).lowestGraceMs, 10_000);
 
 		await Plain.delete('expiring');
 		const deleted = Plain.primaryStore.getEntry('expiring');
@@ -64,7 +66,7 @@ describe('record filter rules of a table (RocksDB)', () => {
 		assert.strictEqual(Again.primaryStore.recordFilter, First.primaryStore.recordFilter);
 		Other.setTTLExpiration({ expiration: 60, eviction: 5 });
 		assert.deepStrictEqual(stateOf(Other).expiration, { graceMs: 5000 });
-		assert.deepStrictEqual(stateOf(First).expiration, { graceMs: 0 });
+		assert.strictEqual(stateOf(First).expiration, undefined);
 	});
 
 	it('leaves expired records of an indexed table to the cleanup scan', async () => {
@@ -87,7 +89,7 @@ describe('record filter rules of a table (RocksDB)', () => {
 	});
 
 	it('stops removing expired records once the table has a source', () => {
-		const Cache = table({ table: 'Cache', database: DATABASE, attributes: attributes() });
+		const Cache = table({ table: 'Cache', database: DATABASE, attributes: attributes(), expiration: 60 });
 		assert.deepStrictEqual(stateOf(Cache).expiration, { graceMs: 0 });
 		Cache.sourcedFrom(
 			class extends Resource {
@@ -104,8 +106,14 @@ describe('record filter rules of a table (RocksDB)', () => {
 	});
 
 	it('stops removing expired records once a derived index registers for the table', () => {
-		const Derived = table({ table: 'Derived', database: DATABASE, attributes: attributes(), audit: true });
-		assert.strictEqual(stateOf(Derived).expirationStopped, false);
+		const Derived = table({
+			table: 'Derived',
+			database: DATABASE,
+			attributes: attributes(),
+			audit: true,
+			expiration: 60,
+		});
+		assert.deepStrictEqual(stateOf(Derived).expiration, { graceMs: 0 });
 		const release = registerDerivedIndexTables(Derived.auditStore, [Derived.tableId]);
 		try {
 			assert.strictEqual(stateOf(Derived).expirationStopped, true);
