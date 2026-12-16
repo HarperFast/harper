@@ -460,6 +460,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					resumeUpload();
 					if (!request.isAborted && !responseCompleted) {
 						responseCompleted = true;
+						request.endEarlyHints();
 						res.cork(() => {
 							res.writeStatus('413 Payload Too Large');
 							if (!isLast && listsClose(headers.connection)) {
@@ -527,6 +528,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		const onError = (error: unknown) => {
 			if (request.isAborted || responseCompleted) return;
 			responseCompleted = true;
+			request.endEarlyHints();
 			respondWithError(res, method, release, error, draining);
 		};
 		let handled: ReturnType<typeof handler>;
@@ -545,6 +547,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					return;
 				}
 				responseCompleted = true;
+				request.endEarlyHints();
 				try {
 					writeResponse(res, response, request, method, release, draining, isDraining);
 				} catch (error) {

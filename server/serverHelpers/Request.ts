@@ -416,7 +416,8 @@ export class UwsRequest {
 	#socket: ProxiedConnection | undefined;
 	#mtlsConfig: any;
 	#peerCertificate: any;
-	#response: { cork(callback: () => void): unknown; writeEarlyHints(headerLines: string): boolean } | undefined;
+	#response:
+		{ cork(callback: () => void): unknown; writeEarlyHints(headerLines: string | Uint8Array): boolean } | undefined;
 	#signal: AbortSignal | undefined;
 	#abortController: AbortController | undefined;
 	#transportAborted = false;
@@ -444,7 +445,7 @@ export class UwsRequest {
 		socket?: ProxiedConnection;
 		mtlsConfig?: any;
 		/** The uWS response, for early hints */
-		response?: { cork(callback: () => void): unknown; writeEarlyHints(headerLines: string): boolean };
+		response?: { cork(callback: () => void): unknown; writeEarlyHints(headerLines: string | Uint8Array): boolean };
 	}) {
 		this.method = source.method;
 		this.url = source.url;
@@ -591,10 +592,16 @@ export class UwsRequest {
 			validateHeaderValue(name, text);
 			lines += `${name}: ${text}\r\n`;
 		}
+		// a header getter above can abort the request or select its final response
+		if (this.#response !== response || this.isAborted) return;
 		try {
-			// uWS refuses once the status is written; a response that has ended throws
-			response.cork(() => response.writeEarlyHints(lines));
+			// latin1, as Node writes header bytes; a response that has ended throws
+			response.cork(() => response.writeEarlyHints(Buffer.from(lines, 'latin1')));
 		} catch {}
+	}
+	/** The final response has been selected, so no more early hints */
+	endEarlyHints() {
+		this.#response = undefined;
 	}
 }
 

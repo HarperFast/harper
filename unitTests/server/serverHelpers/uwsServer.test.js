@@ -223,6 +223,7 @@ function afterCompleteResponse(raw) {
 	let server;
 	let socketPath;
 	let onDispatch; // set per-test to observe when the handler is dispatched
+	let lateHints;
 	let failing;
 
 	// Not async: the sink then receives the source in the tick that destroyed it, while the 'error'
@@ -242,8 +243,22 @@ function afterCompleteResponse(raw) {
 			case '/echo':
 				return { status: 200, body: await readBody(request) };
 			case '/early-hints':
-				request.sendEarlyHints('</style.css>; rel=preload', { 'x-hint': ['a', 'b'] });
+				request.sendEarlyHints('</style.css>; rel=preload', { 'x-hint': ['a', 'b'], 'x-latin': 'caf\u00e9' });
 				return { status: 200, body: 'after hints' };
+			case '/late-hints':
+				setImmediate(() => {
+					try {
+						request.sendEarlyHints('</late.css>', {
+							get 'x-late'() {
+								throw new Error('hint headers read after the final response');
+							},
+						});
+						lateHints.resolve('skipped');
+					} catch (error) {
+						lateHints.resolve(error.message);
+					}
+				});
+				return { status: 200, body: 'final' };
 			case '/early':
 				// Signal dispatch synchronously (before draining the body) so a test can prove the handler
 				// runs while the request body is still arriving — i.e. the body streams, not fully buffered.
@@ -474,11 +489,18 @@ function afterCompleteResponse(raw) {
 		const { raw } = await rawExchange(socketPath, '/early-hints');
 		assert.ok(
 			raw.startsWith(
-				'HTTP/1.1 103 Early Hints\r\nlink: </style.css>; rel=preload\r\nx-hint: a, b\r\n\r\nHTTP/1.1 200 OK\r\n'
+				'HTTP/1.1 103 Early Hints\r\nlink: </style.css>; rel=preload\r\nx-hint: a, b\r\nx-latin: caf\u00e9\r\n\r\nHTTP/1.1 200 OK\r\n'
 			),
 			raw
 		);
 		assert.ok(raw.endsWith('after hints'), raw);
+	});
+
+	it('ignores early hints once the final response is selected, without reading their headers', async function () {
+		lateHints = Promise.withResolvers();
+		const { raw } = await rawExchange(socketPath, '/late-hints');
+		assert.strictEqual(await lateHints.promise, 'skipped');
+		assert.ok(raw.startsWith('HTTP/1.1 200 OK\r\n'), raw);
 	});
 
 	it('routes a body-bearing QUERY request through the body path', async function () {
