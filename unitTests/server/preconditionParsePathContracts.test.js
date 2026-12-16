@@ -43,7 +43,7 @@ async function bodyOf(response) {
 }
 
 describe('write preconditions resolve the record id as parsePath does for the verb', () => {
-	let BaseTable, IntTable, FloatTable, resources, request;
+	let BaseTable, IntTable, FloatTable, BigIntTable, resources, request;
 
 	before(() => {
 		setupTestDBPath();
@@ -62,6 +62,11 @@ describe('write preconditions resolve the record id as parsePath does for the ve
 			table: 'PPFloat',
 			database: 'test',
 			attributes: [{ name: 'id', isPrimaryKey: true, type: 'Float' }, { name: 'n' }],
+		});
+		BigIntTable = table({
+			table: 'PPBigInt',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true, type: 'BigInt' }, { name: 'n' }],
 		});
 		resources = new Resources();
 		resources.set('BaseTable', BaseTable, { rest: true });
@@ -386,6 +391,22 @@ describe('write preconditions resolve the record id as parsePath does for the ve
 					recStr0: null,
 				}
 			);
+		});
+
+		it('enforces preconditions on BigInt key 0n from parsePath', async () => {
+			class ZeroBigInt extends BigIntTable {
+				static parsePath(path) {
+					return BigInt(path);
+				}
+				static put(target, data, context) {
+					return super.put(target, data, context);
+				}
+			}
+			resources.set('ZeroBigInt', ZeroBigInt, { rest: true });
+
+			await BigIntTable.put(0n, { n: 10 });
+			assert.strictEqual((await request('PUT', '/ZeroBigInt/0', { n: 99 }, { 'if-match': '"999"' })).status, 412);
+			assert.strictEqual((await BigIntTable.get(0n)).n, 10);
 		});
 
 		it('keeps the raw path when parsePath returns false, instead of coercing it to key 0', async () => {
