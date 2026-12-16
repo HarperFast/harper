@@ -11,12 +11,6 @@
 #include <new>
 #include <utility>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-
 using namespace harper::compaction;
 
 namespace {
@@ -29,40 +23,21 @@ struct RecordFilter {
 	RecordFilterRules rules;
 };
 
-// Node closes its handle on an addon when the thread that loaded it exits, and a library may unload
-// with its last handle. A compaction can outlive every such thread, so the library takes a handle on
-// itself that nothing closes.
-bool pinLibrary() noexcept {
-	static const bool pinned = [] {
-#ifdef _WIN32
-		HMODULE library;
-		return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-			reinterpret_cast<LPCWSTR>(&decideRecord), &library) != 0;
-#else
-		Dl_info info;
-		if (!dladdr(reinterpret_cast<void*>(&decideRecord), &info) || !info.dli_fname) return false;
-		// RTLD_NOLOAD: only the image already running, never a file that has replaced it on disk
-		return dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE) != nullptr;
-#endif
-	}();
-	return pinned;
-}
-
 uint64_t bitsOf(double value) noexcept {
 	uint64_t bits;
 	std::memcpy(&bits, &value, sizeof bits);
 	return bits;
 }
 
-// One filter per distinct rule values for the whole process, never freed: rocksdb-js compares the
-// address every thread passes for a column family, and a compaction may call it at any time.
+// One filter per distinct rule values for the whole process, immutable and never freed: rocksdb-js
+// compares the address every thread passes for a column family, and a compaction may call it at any time.
 RecordFilter* internFilter(RecordFilterRules rules) {
 	static std::mutex& mutex = *new std::mutex;
 	static auto& filters = *new std::map<std::pair<uint64_t, uint64_t>, RecordFilter*>;
 	const std::lock_guard<std::mutex> lock(mutex);
 	RecordFilter*& filter = filters[{bitsOf(rules.expirationGraceMs), bitsOf(rules.tombstoneRetentionMs)}];
 	if (!filter) {
-		filter = new RecordFilter{{ROCKSDB_JS_RECORD_FILTER_ABI_VERSION, 0, nullptr, &decideRecord}, rules};
+		filter = new RecordFilter{{ROCKSDB_JS_RECORD_FILTER_ABI_VERSION, 0, nullptr, &removableAfter}, rules};
 		filter->abi.ctx = &filter->rules;
 	}
 	return filter;
@@ -101,10 +76,6 @@ napi_value createRecordFilter(napi_env env, napi_callback_info info) {
 		napi_throw_type_error(env, nullptr, "A record filter needs at least one rule");
 		return nullptr;
 	}
-	if (!pinLibrary()) {
-		napi_throw_error(env, nullptr, "harper.node could not keep itself loaded for RocksDB compactions");
-		return nullptr;
-	}
 	RecordFilter* filter;
 	try {
 		filter = internFilter(rules);
@@ -132,7 +103,7 @@ const rocksdb_js_record_filter_v1* filterOf(napi_env env, napi_value value) {
 		return nullptr;
 	}
 	const auto* filter = static_cast<const rocksdb_js_record_filter_v1*>(data);
-	if (filter->abi_version != ROCKSDB_JS_RECORD_FILTER_ABI_VERSION || !filter->decide) {
+	if (filter->abi_version != ROCKSDB_JS_RECORD_FILTER_ABI_VERSION || !filter->removable_after) {
 		napi_throw_error(env, nullptr, "Unsupported record filter ABI version");
 		return nullptr;
 	}
@@ -170,11 +141,11 @@ bool readBytes(napi_env env, napi_value value, const char* message, const uint8_
 	return true;
 }
 
-napi_value evaluateRecordFilter(napi_env env, napi_callback_info info) {
-	size_t argc = 4;
-	napi_value argv[4];
-	if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 4) {
-		napi_throw_type_error(env, nullptr, "evaluateRecordFilter takes a filter, a key, a value and a cutoff");
+napi_value recordRemovableAfter(napi_env env, napi_callback_info info) {
+	size_t argc = 3;
+	napi_value argv[3];
+	if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 3) {
+		napi_throw_type_error(env, nullptr, "recordRemovableAfter takes a filter, a key and a value");
 		return nullptr;
 	}
 	const auto* filter = filterOf(env, argv[0]);
@@ -186,18 +157,11 @@ napi_value evaluateRecordFilter(napi_env env, napi_callback_info info) {
 	if (!readBytes(env, argv[1], "The key must be a Uint8Array that is not shared", &key, &keyLength)) return nullptr;
 	if (!readBytes(env, argv[2], "The value must be a Uint8Array that is not shared", &value, &valueLength))
 		return nullptr;
-	napi_valuetype type;
-	double cutoffMs;
-	if (napi_typeof(env, argv[3], &type) != napi_ok || type != napi_number ||
-		napi_get_value_double(env, argv[3], &cutoffMs) != napi_ok) {
-		napi_throw_type_error(env, nullptr, "The cutoff must be a number");
+	napi_value deadline;
+	if (napi_create_double(env, filter->removable_after(filter->ctx, key, keyLength, value, valueLength), &deadline) !=
+		napi_ok)
 		return nullptr;
-	}
-	napi_value remove;
-	if (napi_get_boolean(env, filter->decide(filter->ctx, key, keyLength, value, valueLength, cutoffMs) == 1,
-			&remove) != napi_ok)
-		return nullptr;
-	return remove;
+	return deadline;
 }
 
 bool setConstant(napi_env env, napi_value object, const char* name, uint32_t constant) {
@@ -246,7 +210,7 @@ napi_value InitCompaction(napi_env env, napi_value exports) {
 	if (napi_set_named_property(env, exports, "recordHeader", header) != napi_ok ||
 		!setFunction(env, exports, "createRecordFilter", createRecordFilter) ||
 		!setFunction(env, exports, "recordFilterAddress", recordFilterAddress) ||
-		!setFunction(env, exports, "evaluateRecordFilter", evaluateRecordFilter))
+		!setFunction(env, exports, "recordRemovableAfter", recordRemovableAfter))
 		return nullptr;
 	return exports;
 }

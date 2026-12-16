@@ -21,7 +21,7 @@ interface NativeBinding {
 	recordHeader: Readonly<Record<string, number>>;
 	createRecordFilter(graceMs: number | undefined, retentionMs: number | undefined): RecordFilter;
 	recordFilterAddress(filter: RecordFilter): bigint;
-	evaluateRecordFilter(filter: RecordFilter, key: Uint8Array, value: Uint8Array, cutoffMs: number): boolean;
+	recordRemovableAfter(filter: RecordFilter, key: Uint8Array, value: Uint8Array): number;
 }
 
 let native: NativeBinding | undefined;
@@ -38,7 +38,7 @@ function binding(): NativeBinding {
 	return native;
 }
 
-/** The primary-record header constants the native decision is compiled with. */
+/** The primary-record header constants the native function is compiled with. */
 export function recordHeader(): Readonly<Record<string, number>> {
 	return binding().recordHeader;
 }
@@ -98,9 +98,9 @@ export function recordFilterAddress(filter: RecordFilter): bigint {
 }
 
 /**
- * Whether a compaction whose cutoff is `cutoffMs` would remove `value`, decided by the same call
- * rocksdb-js makes. For tests and diagnostics; nothing is removed.
+ * The time, in milliseconds since the epoch, after which a compaction may remove `value`, or `Infinity`
+ * for a value it keeps: the answer of the same call rocksdb-js makes. For tests and diagnostics.
  */
-export function wouldRemoveRecord(filter: RecordFilter, key: Uint8Array, value: Uint8Array, cutoffMs: number): boolean {
-	return binding().evaluateRecordFilter(filter, key, value, cutoffMs);
+export function removableAfter(filter: RecordFilter, key: Uint8Array, value: Uint8Array): number {
+	return binding().recordRemovableAfter(filter, key, value);
 }
