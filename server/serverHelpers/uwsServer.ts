@@ -246,10 +246,6 @@ const usable = new Map<() => unknown, boolean>();
 function loadUws(): unknown {
 	const { uws } = loadAddon() as { uws?: Record<string, unknown> };
 	if (typeof uws?.appCreate !== 'function') throw new Error("Harper's native addon has no uWS part");
-	// a checkout's own build older than this code
-	if (typeof uws.appReceiveDeadlines !== 'function' || typeof uws.resSetConnectionData !== 'function') {
-		throw new Error("Harper's native addon predates this version of Harper; rebuild it with npm run build:native");
-	}
 	return uws;
 }
 

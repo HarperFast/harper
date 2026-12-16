@@ -373,6 +373,8 @@ export class HttpResponse {
 	 * caller has validated. Returns false, sending nothing, once the status has been written.
 	 */
 	writeEarlyHints(headerLines: RecognizedString): boolean {
+		// an addon built before this existed sends no hints, which a client may always go without
+		if (typeof native.resWriteEarlyHints !== 'function') return false;
 		return native.resWriteEarlyHints(this.#handle, headerLines);
 	}
 	writeHeader(key: RecognizedString, value: RecognizedString): HttpResponse {
@@ -756,6 +758,13 @@ export function App(options?: AppOptions): TemplatedApp {
 		throw new Error("Harper's uWS binding is built without TLS; terminate TLS in front of it");
 	}
 	const deadlines = receiveDeadlines(options);
+	// an addon built before these options existed (a checkout's stale build) would ignore them
+	if (
+		(deadlines && typeof native.appReceiveDeadlines !== 'function') ||
+		(options?.proxyProtocol && typeof native.resSetConnectionData !== 'function')
+	) {
+		throw new Error("Harper's native addon predates these App options; rebuild it with npm run build:native");
+	}
 	const lease: AppLease = {
 		id: native.appCreate(options?.proxyProtocol === true),
 		serving: false,
