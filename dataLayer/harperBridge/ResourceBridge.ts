@@ -336,6 +336,7 @@ export class ResourceBridge extends BridgeMethods {
 
 			const keys = [];
 			const skipped = [];
+			let evaluateSet;
 			for (const record of upsertObj.records) {
 				const id = record[Table.primaryKey];
 				let existingRecord = id != undefined && (await Table.get(id, context));
@@ -343,21 +344,22 @@ export class ResourceBridge extends BridgeMethods {
 					skipped.push(record[Table.primaryKey]);
 					continue;
 				}
-				let setSource;
 				for (const key in record) {
 					if (Object.prototype.hasOwnProperty.call(record, key)) {
 						let value = record[key];
 						if (typeof value === 'function') {
 							try {
 								const valueResults = existingRecord
-									? (setSource ??= setExpressionSource(existingRecord, Table, context.user))(value, key)
+									? (evaluateSet ??= setExpressionEvaluator(Table, context.user))(existingRecord, value, key)
 									: value([[existingRecord]]);
 								if (Array.isArray(valueResults)) {
 									value = valueResults[0].func_val;
 									record[key] = value;
 								}
 							} catch (error) {
-								error.message += 'Trying to set key ' + key + ' on object' + JSON.stringify(record);
+								// a refusal already says what it could not read; the patch may hold what cannot be stringified
+								if (!(error instanceof ServerError))
+									error.message += 'Trying to set key ' + key + ' on object' + JSON.stringify(record);
 								throw error;
 							}
 						}
@@ -791,82 +793,106 @@ export class ResourceBridge extends BridgeMethods {
 }
 
 /**
- * Evaluates legacy SQL SET expressions over the row being updated. The row reads as its stored fields plus, by
- * name, each attribute the table resolves, resolved on the stored record as on any other read.
- *
- * A caller other than a super_user reads no relationship, and holds whatever else a resolver returns as stored
- * data: legacy SQL walks what it reads (`->`, SEARCH_JSON), and a live record's getters would read tables the
- * caller was never authorized for. A super_user reads live records, each through a view, so that every read at
- * every depth is seen here. Legacy SQL evaluates synchronously and would store an operand it cannot have yet as
- * null, so a read that yields a promise, or a @computed attribute with no resolver, fails the statement.
+ * Evaluates a statement's legacy SQL SET expressions, each over the row it updates: the stored fields plus, by
+ * name, each attribute the table resolves. `sqlTranslator/DESIGN.md` (SQL column attribution) has what each
+ * caller may read and why a value the evaluator cannot have yet fails the statement.
  */
-function setExpressionSource(existing: any, Table: any, user: any) {
-	// a `getReturnMutable` table answers `get` with a resource instance
-	const record = existing instanceof Table ? existing.getRecord() : existing;
-	const stored = storedFields(record);
+function setExpressionEvaluator(Table: any, user: any) {
+	type Expression = (rows: any[][]) => any;
+	let existing: any, record: any, stored: any;
+	const rowOf = (updating: any) => {
+		if (updating === existing) return;
+		existing = updating;
+		// a `getReturnMutable` table answers `get` with a resource instance
+		record = updating instanceof Table ? updating.getRecord() : updating;
+		stored = storedFields(record);
+	};
 	const resolved: Set<string> | undefined = Table.primaryStore.encoder.resolvedAttributeNames;
-	if (resolved === undefined) return (expression: (rows: any[][]) => any) => expression([[stored]]);
-	const resolvers = Table.propertyResolvers;
+	if (resolved === undefined)
+		return (updating: any, expression: Expression) => {
+			rowOf(updating);
+			return expression([[stored]]);
+		};
 	const superUser = user?.role?.permission?.super_user === true;
 	const viewed = new WeakMap<object, object>();
-	let refusal: ServerError | undefined;
-	const refuse = (reason: string): never => {
-		throw (refusal = new ServerError(`A legacy SQL SET cannot use ${reason}. Nothing was written.`));
+	let row: any, failed: boolean, failure: unknown;
+	const refuse = (reason: string, statusCode?: number): never => {
+		throw new ServerError(`A legacy SQL SET cannot use ${reason}. Nothing was written.`, statusCode);
 	};
-	// copies arrays and plain objects, refuses a promise, and hands a record or table instance to `live`
-	const walk = (value: any, source: string, live: (record: any) => any): any => {
+	const walk = (value: any, source: string, live: (record: any) => any, loading?: boolean): any => {
 		if (value === null || typeof value !== 'object') return value;
 		if (typeof value.then === 'function') {
 			value.then(undefined, () => {});
+			// only a relationship that is still loading can be had by running the statement again
 			return refuse(
-				`${source}: a value it holds is not available synchronously (it is still loading, or comes from an asynchronous @computed resolver)`
+				`${source}: a value it holds is not available synchronously (it is still loading, or comes from an asynchronous @computed resolver)`,
+				loading ? 503 : 500
 			);
 		}
 		const held = viewed.get(value) ?? value;
 		if (held instanceof Resource) return live(collapseData(held));
 		if (held instanceof RecordObject) return live(held);
-		if (Array.isArray(value)) return value.map((element) => walk(element, source, live));
+		if (Array.isArray(value)) return value.map((element) => walk(element, source, live, loading));
 		const prototype = Object.getPrototypeOf(value);
 		if (prototype !== Object.prototype && prototype !== null) return value;
 		const copy = {};
 		for (const key of Object.keys(value))
 			Object.defineProperty(copy, key, {
-				value: walk(value[key], source, live),
+				value: walk(value[key], source, live, loading),
 				enumerable: true,
 				writable: true,
 				configurable: true,
 			});
 		return copy;
 	};
-	// a super_user's record as it serializes; anyone else's as its stored fields, which reach no other table
+	// anyone but a super_user gets a record's stored fields, which reach no other table
 	const asData = (value: any, source: string): any =>
 		walk(value, source, (live) => asData(superUser ? relatedRecordData(live) : storedFields(live), source));
-	const hold = (value: any, source: string): any =>
-		superUser
-			? walk(value, source, (live) => {
+	// `Owner` is the table of `owner` when a relationship led to it, and so the one whose resolvers apply
+	const read = (owner: any, name: string, Owner: any, source: string): any => {
+		try {
+			const value = owner[name];
+			if (value === undefined && Owner?.userResolvers[name]?.unresolved)
+				refuse(`${source}: the @computed attribute "${name}" has no resolver on the thread running the statement`);
+			if (!superUser) return asData(value, source);
+			const Related = Owner?.propertyResolvers[name]?.definition?.tableClass;
+			return walk(
+				value,
+				source,
+				(live) => {
 					const view = new Proxy(live, {
-						get: (related, name) =>
-							typeof name !== 'string' || Object.hasOwn(related, name) ? related[name] : hold(related[name], source),
+						get: (related, member) =>
+							typeof member !== 'string' || Object.hasOwn(related, member)
+								? related[member]
+								: read(related, member, Related, source),
 					});
 					viewed.set(view, live);
 					return view;
-				})
-			: asData(value, source);
-	const row = new Proxy(stored, {
-		get(fields, name) {
-			if (typeof name !== 'string' || Object.hasOwn(fields, name) || !resolved.has(name)) return fields[name];
-			if (!superUser && resolvers[name]?.definition?.tableClass) return undefined;
-			const value = record[name];
-			if (value === undefined && Table.userResolvers[name]?.unresolved)
-				refuse(`"${name}": this @computed attribute has no resolver on the thread running the statement`);
-			return hold(value, `"${name}"`);
+				},
+				Related !== undefined
+			);
+		} catch (error) {
+			// a SQL function that catches, as the geo functions do, would evaluate this read as an absent operand
+			failed = true;
+			failure = error;
+			throw error;
+		}
+	};
+	const fields = {
+		get(target: any, name: string | symbol) {
+			if (typeof name !== 'string' || Object.hasOwn(target, name) || !resolved.has(name)) return target[name];
+			if (!superUser && Table.propertyResolvers[name]?.definition?.tableClass) return undefined;
+			return read(record, name, Table, `"${name}"`);
 		},
-	});
-	return (expression: (rows: any[][]) => any, target: string): any => {
-		refusal = undefined;
+	};
+	return (updating: any, expression: Expression, target: string): any => {
+		if (updating !== existing) {
+			rowOf(updating);
+			row = new Proxy(stored, fields);
+		}
+		failed = false;
 		const results = expression([[row]]);
-		// a SQL function that catches, as the geo functions do, would turn the refused read into an absent operand
-		if (refusal) throw refusal;
+		if (failed) throw failure;
 		// the write takes data only, so every read a view makes happens here and not while the write serializes it
 		if (Array.isArray(results)) results[0].func_val = asData(results[0].func_val, `the value of "${target}"`);
 		return results;

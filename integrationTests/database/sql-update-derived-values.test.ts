@@ -158,26 +158,42 @@ for (const storageEngine of ['rocksdb', 'lmdb'] as const) {
 				}
 			}
 
+			async function assertRefusedAndUnchanged(statement: string, id: string, attribute: string) {
+				const response = await sql('super', statement);
+				strictEqual(response.status, 500, `${statement}: ${JSON.stringify(response.body)}`);
+				ok(
+					String(response.body.error).includes(`the @computed attribute "${attribute}" has no resolver`),
+					`${statement}: ${JSON.stringify(response.body)}`
+				);
+				deepStrictEqual(await stored(id), { label: INVOICE.label, note: INVOICE.note }, statement);
+			}
+
+			// no thread has a resolver for `orphanTag`, so the statement is refused wherever it runs
+			async function assertUnresolvedIsRefused(where: 'byId' | 'byCode') {
+				const row = await invoice();
+				await assertRefusedAndUnchanged(
+					`UPDATE billing.Invoice SET label = orphanTag WHERE ${row[where]}`,
+					row.id,
+					'orphanTag'
+				);
+			}
+
 			// `resolvedTag` has a resolver only where the application is loaded, which REST is and the thread running a
-			// `sql` operation need not be. Without one the statement is refused; it never writes the null it read.
-			async function assertUnresolvedIsNeverWritten(where: 'byId' | 'byCode') {
+			// `sql` operation need not be: the statement writes the value or is refused, and never writes the null it read
+			async function assertApplicationResolverIsNeverWrittenAsNull(where: 'byId' | 'byCode') {
 				const row = await invoice();
 				const read = await client.reqRest(`/Invoice/${row.id}`).expect(200);
 				strictEqual(read.body.resolvedTag, 'open/5');
 				const statement = `UPDATE billing.Invoice SET label = resolvedTag WHERE ${row[where]}`;
 				const response = await sql('super', statement);
-				if (response.status === 200) {
-					deepStrictEqual(await stored(row.id), { label: 'open/5', note: INVOICE.note }, statement);
-					return;
-				}
-				strictEqual(response.status, 500, `${statement}: ${JSON.stringify(response.body)}`);
-				ok(String(response.body.error).includes('"resolvedTag": this @computed attribute has no resolver'), statement);
-				deepStrictEqual(await stored(row.id), { label: INVOICE.label, note: INVOICE.note }, statement);
+				if (response.status !== 200) return assertRefusedAndUnchanged(statement, row.id, 'resolvedTag');
+				deepStrictEqual(await stored(row.id), { label: 'open/5', note: INVOICE.note }, statement);
 			}
 
 			test('sql.engine auto: the statements the v2 engine hands back to legacy', async () => {
 				await assertDerivedValuesAreWritten(['byCode']);
-				await assertUnresolvedIsNeverWritten('byCode');
+				await assertUnresolvedIsRefused('byCode');
+				await assertApplicationResolverIsNeverWrittenAsNull('byCode');
 			});
 
 			test('sql.engine auto: a statement the v2 engine runs writes the same @computed value', async () => {
@@ -197,8 +213,10 @@ for (const storageEngine of ['rocksdb', 'lmdb'] as const) {
 
 				deepStrictEqual(await stored(row.id), { label: 'TAG:OPEN', note: INVOICE.note });
 				await assertDerivedValuesAreWritten(['byId', 'byCode']);
-				await assertUnresolvedIsNeverWritten('byId');
-				await assertUnresolvedIsNeverWritten('byCode');
+				for (const where of ['byId', 'byCode'] as const) {
+					await assertUnresolvedIsRefused(where);
+					await assertApplicationResolverIsNeverWrittenAsNull(where);
+				}
 			});
 		}
 	);

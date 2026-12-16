@@ -71,11 +71,11 @@ Every `SET` expression reads the row as it was before the `UPDATE`, so `SET a = 
 
 <VersionBadge type="changed" version="v5.4.6" /> On the legacy engine, a `SET` expression reads a `@computed` attribute, and a super user's `SET` reads a `@relationship` attribute and can follow it (`SET label = account->name`). Before v5.4.6 the legacy engine read both as absent and stored `NULL`, or text with the value missing, with a 200 response. Under `auto` that covered every `UPDATE` the new engine hands to the legacy one: no index-driving condition, `CONCAT`, `CASE` or `->`. For any other role a relationship stays unset in a legacy `SET`; see [Relationship Columns](#relationship-columns).
 
-The legacy engine evaluates a `SET` expression synchronously. When a value the expression reads is not available at that moment, the statement fails with a 500 error and writes nothing, where it stored `NULL` before v5.4.6:
+The legacy engine evaluates a `SET` expression synchronously. When a value the expression reads is not available at that moment, the statement fails and writes nothing, where it stored `NULL` before v5.4.6:
 
-- a to-many relationship whose related records are still loading; run the statement again;
-- a `@computed` attribute whose resolver returns a promise;
-- a `@computed` attribute resolved by a `setComputedAttribute` function, when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread.
+- a relationship whose related records are still loading fails with a 503 error; run the statement again;
+- a `@computed` attribute whose resolver returns a promise fails with a 500 error;
+- a `@computed` attribute resolved by a `setComputedAttribute` function fails with a 500 error when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread.
 
 ### Delete
 

@@ -1,0 +1,132 @@
+/**
+ * Thread CPU cost of a bulk legacy SQL UPDATE whose SET expression is evaluated for every row.
+ *
+ *   npm run build && npx mocha unitTests/resources/sqlUpdateSet.bench.js
+ *
+ * Elapsed time on a shared host moves with its load, so each round reports rows per second of this thread's CPU
+ * time. To compare two builds, run them as alternating processes and pool the rounds: SQL_UPDATE_SET_OUT names a
+ * file that gets one JSON line per round, SQL_UPDATE_SET_LABEL the build it came from.
+ */
+const fs = require('node:fs');
+const { setupTestDBPath } = require('../testUtils.js');
+const { table } = require('#src/resources/databases');
+const { evaluateSQL } = require('#src/sqlTranslator/index');
+const { getWorkerIndex, setMainIsWorker } = require('#js/server/threads/manageThreads');
+require('#src/server/serverHelpers/serverUtilities');
+
+const DATABASE = 'sql_update_set_bench';
+const ROWS = Number(process.env.SQL_UPDATE_SET_ROWS ?? 2000);
+const ROUNDS = Number(process.env.SQL_UPDATE_SET_ROUNDS ?? 12);
+const ALL = { read: true, insert: true, update: true, delete: false, attribute_permissions: [] };
+
+describe('legacy SQL UPDATE SET throughput', function () {
+	this.timeout(0);
+	let priorSchema, priorMainIsWorker, priorEngine;
+	const tables = [];
+	const superUser = { username: 'bench-super', role: { role: 'super_user', permission: { super_user: true } } };
+	const otherRole = {
+		username: 'bench-editor',
+		role: {
+			id: 'bench-editor',
+			role: 'bench-editor',
+			__updatedtime__: 1,
+			permission: { super_user: false, [DATABASE]: { tables: { Related: ALL, Account: ALL } } },
+		},
+	};
+
+	before(async () => {
+		priorSchema = global.hdb_schema;
+		priorMainIsWorker = getWorkerIndex() === 0;
+		priorEngine = process.env.HARPER_SQL_ENGINE;
+		process.env.HARPER_SQL_ENGINE = 'legacy';
+		setupTestDBPath();
+		setMainIsWorker(true);
+		const stored = [
+			{ name: 'id', isPrimaryKey: true },
+			{ name: 'status', indexed: true },
+			{ name: 'accountId' },
+			{ name: 'amount', type: 'Int' },
+		];
+		const computed = { name: 'tag', computed: {}, computedFromExpression: 'status ? status.toUpperCase() : null' };
+		const Account = table({ database: DATABASE, table: 'Account', attributes: [{ name: 'id', isPrimaryKey: true }] });
+		tables.push(
+			Account,
+			table({ database: DATABASE, table: 'Plain', attributes: stored }),
+			table({ database: DATABASE, table: 'Computed', attributes: [...stored, computed] }),
+			table({
+				database: DATABASE,
+				table: 'Related',
+				attributes: [
+					...stored,
+					computed,
+					{ name: 'account', relationship: { from: 'accountId' }, definition: { tableClass: Account } },
+				],
+			})
+		);
+		global.hdb_schema = {
+			[DATABASE]: Object.fromEntries(
+				tables.map((Table) => [
+					Table.tableName,
+					{
+						name: Table.tableName,
+						schema: DATABASE,
+						hash_attribute: 'id',
+						attributes: Table.attributes.map((attribute) => ({ attribute: attribute.name })),
+					},
+				])
+			),
+		};
+		await Account.put({ id: 'a1' });
+		for (const Table of tables.slice(1))
+			for (let id = 0; id < ROWS; id++) await Table.put({ id, status: 'open', accountId: 'a1', amount: 0 });
+	});
+
+	after(async () => {
+		global.hdb_schema = priorSchema;
+		if (priorMainIsWorker !== undefined) setMainIsWorker(priorMainIsWorker);
+		if (priorEngine === undefined) delete process.env.HARPER_SQL_ENGINE;
+		else process.env.HARPER_SQL_ENGINE = priorEngine;
+		for (const Table of tables) await Table.dropTable();
+	});
+
+	function update(tableName, user) {
+		return new Promise((resolve, reject) =>
+			evaluateSQL(
+				{
+					operation: 'sql',
+					sql: `UPDATE ${DATABASE}.${tableName} SET amount = amount + 1 WHERE status = 'open'`,
+					hdb_user: user,
+				},
+				(error, data) => (error ? reject(typeof error === 'string' ? new Error(error) : error) : resolve(data))
+			)
+		);
+	}
+
+	for (const [scenario, tableName, user] of [
+		['a table that resolves nothing', 'Plain', superUser],
+		['a table with a @computed attribute, super_user', 'Computed', superUser],
+		['a table with a @computed attribute and a relationship, another role', 'Related', otherRole],
+	]) {
+		it(scenario, async () => {
+			const rates = [];
+			for (let round = 0; round <= ROUNDS; round++) {
+				const before = process.threadCpuUsage();
+				const result = await update(tableName, user);
+				const used = process.threadCpuUsage(before);
+				if (result.update_hashes.length !== ROWS)
+					throw new Error(`updated ${result.update_hashes.length} of ${ROWS} rows`);
+				// the first round also compiles the statement and warms the caches
+				if (round === 0) continue;
+				const rowsPerCpuSecond = Math.round(ROWS / ((used.user + used.system) / 1e6));
+				rates.push(rowsPerCpuSecond);
+				if (process.env.SQL_UPDATE_SET_OUT)
+					fs.appendFileSync(
+						process.env.SQL_UPDATE_SET_OUT,
+						JSON.stringify({ label: process.env.SQL_UPDATE_SET_LABEL, scenario, round, rowsPerCpuSecond }) + '\n'
+					);
+			}
+			rates.sort((a, b) => a - b);
+			console.log(`      median ${rates[rates.length >> 1]} rows per CPU second over ${ROUNDS} rounds of ${ROWS} rows`);
+		});
+	}
+});

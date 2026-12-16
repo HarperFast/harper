@@ -65,7 +65,7 @@ function answeringSlowly(Related, isSlow) {
 
 describe('legacy SQL UPDATE SET reads @computed and @relationship values', function () {
 	this.timeout(15000);
-	let Invoice, MutableInvoice, StructInvoice, Plain, Account, Owner, Region, Line, Shape;
+	let Invoice, MutableInvoice, StructInvoice, Plain, Account, Owner, Region, Line, Shape, BrokenShape;
 	let priorSchema, priorMainIsWorker, priorEngine, priorAllowFullScan;
 	const slowKeys = new Set();
 	let heldInvoice;
@@ -107,6 +107,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				{ name: 'name' },
 				{ name: 'regionId' },
 				{ name: 'region', relationship: { from: 'regionId' }, enumerable: true, definition: { tableClass: Region } },
+				{ name: 'orphanTag', computed: true },
 			],
 		});
 		let SlowInvoice;
@@ -153,6 +154,14 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				},
 			],
 		});
+		BrokenShape = table({
+			database: DATABASE,
+			table: 'BrokenShape',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'type' }, { name: 'features', computed: true }],
+		});
+		BrokenShape.setComputedAttribute('features', () => {
+			throw new Error('features are unavailable');
+		});
 		Invoice = table({
 			database: DATABASE,
 			table: 'Invoice',
@@ -161,6 +170,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				{ name: 'lines', relationship: { to: 'invoiceId' }, elements: { definition: { tableClass: Line } } },
 				{ name: 'slowLines', relationship: { to: 'invoiceId' }, elements: { definition: { tableClass: SlowLine } } },
 				{ name: 'shape', relationship: { from: 'accountId' }, definition: { tableClass: Shape } },
+				{ name: 'brokenShape', relationship: { from: 'accountId' }, definition: { tableClass: BrokenShape } },
 				{ name: 'resolvedTag', computed: true },
 				{ name: 'liveAccount', computed: true },
 				{ name: 'asyncTag', computed: true },
@@ -168,8 +178,10 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				{ name: 'liveOwner', computed: true },
 				{ name: 'bundle', computed: true },
 				{ name: 'orphanTag', computed: true },
+				{ name: 'bigTag', computed: true },
 			],
 		});
+		Invoice.setComputedAttribute('bigTag', () => 10n);
 		Invoice.setComputedAttribute('resolvedTag', (record) => `${record.status}/${record.amount}`);
 		Invoice.setComputedAttribute('liveAccount', (record) => record.account);
 		Invoice.setComputedAttribute('asyncTag', (record) => Promise.resolve(record.status));
@@ -192,19 +204,22 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 		});
 		global.hdb_schema = {
 			[DATABASE]: Object.fromEntries(
-				[Invoice, MutableInvoice, StructInvoice, Plain, Account, Owner, Region, Line, Shape].map((Table) => [
-					Table.tableName,
-					{
-						name: Table.tableName,
-						schema: DATABASE,
-						hash_attribute: 'id',
-						attributes: Table.attributes.map((attribute) => ({ attribute: attribute.name })),
-					},
-				])
+				[Invoice, MutableInvoice, StructInvoice, Plain, Account, Owner, Region, Line, Shape, BrokenShape].map(
+					(Table) => [
+						Table.tableName,
+						{
+							name: Table.tableName,
+							schema: DATABASE,
+							hash_attribute: 'id',
+							attributes: Table.attributes.map((attribute) => ({ attribute: attribute.name })),
+						},
+					]
+				)
 			),
 		};
 		await Region.put(REGION);
 		await Shape.put({ id: ACCOUNT.id, type: 'FeatureCollection' });
+		await BrokenShape.put({ id: ACCOUNT.id, type: 'FeatureCollection' });
 		await Owner.put(OWNER);
 		await Account.put(ACCOUNT);
 		for (const line of LINES) await Line.put(line);
@@ -219,7 +234,18 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 		else process.env.HARPER_SQL_ENGINE = priorEngine;
 		configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, priorAllowFullScan);
 		if (MutableInvoice) MutableInvoice.getReturnMutable = false;
-		for (const Table of [Invoice, MutableInvoice, StructInvoice, Plain, Account, Owner, Region, Line, Shape])
+		for (const Table of [
+			Invoice,
+			MutableInvoice,
+			StructInvoice,
+			Plain,
+			Account,
+			Owner,
+			Region,
+			Line,
+			Shape,
+			BrokenShape,
+		])
 			await Table?.dropTable();
 	});
 
@@ -312,7 +338,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				assert.deepStrictEqual(await stored(), { label: 'OPEN', note: null });
 			});
 
-			// holds before and after the @computed fix: the related record never reaches a non-super SET
+			// a control: the related record never reaches a SET from any other caller
 			it('editor: member access through a relationship reads nothing in SET', async () => {
 				await sql(update("label = CONCAT('x', account->name)", BY_CODE), users.editor());
 				assert.deepStrictEqual(await stored(), { label: 'x', note: INVOICE.note });
@@ -345,6 +371,16 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			assert.deepStrictEqual(await stored(), { label: LINES[1].sku, note: LINES });
 		});
 
+		it('evaluates each row of a statement against its own record', async () => {
+			const result = await sql(
+				update("label = CONCAT(code, '/', chainedTag, '/', account->name)", "status = 'open'"),
+				users.super()
+			);
+			assert.deepStrictEqual([...result.update_hashes].sort(), [INVOICE.id, 'i2']);
+			assert.strictEqual((await stored()).label, `CODE-1/TAG:OPEN/${ACCOUNT.name}`);
+			assert.strictEqual((await stored(Invoice, 'i2')).label, `CODE-2/TAG:OPEN/${ACCOUNT.name}`);
+		});
+
 		it('evaluates every assignment against the row as it was stored', async () => {
 			await sql(update('label = note, note = label', BY_ID), users.super());
 			assert.deepStrictEqual(await stored(), { label: INVOICE.note, note: INVOICE.label });
@@ -356,13 +392,17 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			process.env.HARPER_SQL_ENGINE = 'legacy';
 		});
 		const refused =
-			(source, reason = 'is not available synchronously') =>
+			(source, statusCode, reason = 'is not available synchronously') =>
 			(error) => {
-				assert.strictEqual(error.statusCode, 500, error.message);
+				assert.strictEqual(error.statusCode, statusCode, error.message);
 				assert.ok(error.message.includes(`cannot use ${source}: `), error.message);
 				assert.ok(error.message.includes(reason), error.message);
+				assert.ok(error.message.endsWith('Nothing was written.'), error.message);
 				return true;
 			};
+		// a relationship that is still loading can be had by running the statement again; nothing else can
+		const LOADING = 503;
+		const UNAVAILABLE = 500;
 
 		it('is what the relationship getter answers with while its search is loading', async () => {
 			slowKeys.add(INVOICE.id);
@@ -374,7 +414,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 		for (const set of ['note = slowLines', 'label = slowLines->0->sku', "label = CONCAT('x', slowLines)"]) {
 			it(`refuses SET ${set} while the related search is loading, and serves it once loaded`, async () => {
 				slowKeys.add(INVOICE.id);
-				await assert.rejects(sql(update(set, BY_ID), users.super()), refused('"slowLines"'));
+				await assert.rejects(sql(update(set, BY_ID), users.super()), refused('"slowLines"', LOADING));
 				assert.deepStrictEqual(await stored(), UNCHANGED);
 				slowKeys.clear();
 				await sql(update(set, BY_ID), users.super());
@@ -385,7 +425,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 		it('refuses a loading value read through a related record', async () => {
 			slowKeys.add(ACCOUNT.id);
 			const statement = update('label = account->slowInvoices->0->code', BY_ID);
-			await assert.rejects(sql(statement, users.super()), refused('"account"'));
+			await assert.rejects(sql(statement, users.super()), refused('"account"', LOADING));
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 			slowKeys.clear();
 			await sql(statement, users.super());
@@ -399,14 +439,14 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			assert.deepStrictEqual(await stored(), { label: 0, note: INVOICE.note });
 			await Invoice.put(INVOICE);
 			slowKeys.add(ACCOUNT.id);
-			await assert.rejects(sql(statement, users.super()), refused('"shape"'));
+			await assert.rejects(sql(statement, users.super()), refused('"shape"', LOADING));
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});
 
 		it('refuses a loading value read through an element of a to-many relationship', async () => {
 			slowKeys.add(INVOICE.id);
 			const statement = update('label = account->slowInvoices->0->slowLines->0->sku', BY_ID);
-			await assert.rejects(sql(statement, users.super()), refused('"account"'));
+			await assert.rejects(sql(statement, users.super()), refused('"account"', LOADING));
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 			slowKeys.clear();
 			await sql(statement, users.super());
@@ -419,14 +459,39 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			assert.deepStrictEqual((await stored()).note, { id: ACCOUNT.id, type: 'FeatureCollection', features: [] });
 			await Invoice.put(INVOICE);
 			slowKeys.add(ACCOUNT.id);
-			await assert.rejects(sql(statement, users.super()), refused('the value of "note"'));
+			await assert.rejects(sql(statement, users.super()), refused('the value of "note"', UNAVAILABLE));
+			assert.deepStrictEqual(await stored(), UNCHANGED);
+		});
+
+		it('refuses a @computed attribute with no resolver read through relationships', async () => {
+			await assert.rejects(
+				sql(update('label = account->owner->orphanTag', BY_ID), users.super()),
+				refused('"account"', UNAVAILABLE, 'the @computed attribute "orphanTag" has no resolver')
+			);
+			assert.deepStrictEqual(await stored(), UNCHANGED);
+		});
+
+		// geoArea catches whatever reading its argument throws and answers NaN
+		it('fails with what a resolver threw inside a SQL function that catches', async () => {
+			await assert.rejects(
+				sql(update('label = geoArea(brokenShape)', BY_ID), users.super()),
+				/features are unavailable/
+			);
+			assert.deepStrictEqual(await stored(), UNCHANGED);
+		});
+
+		it('reports the refusal itself when an earlier assignment holds a value JSON cannot write', async () => {
+			await assert.rejects(
+				sql(update('note = bigTag, label = asyncTag', BY_ID), users.super()),
+				refused('"asyncTag"', UNAVAILABLE)
+			);
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});
 
 		it('does not take the ELSE branch of a CASE whose condition is loading', async () => {
 			slowKeys.add(INVOICE.id);
 			const statement = update("label = CASE WHEN slowLines->0->sku = 'bolt' THEN 'first' ELSE 'other' END", BY_ID);
-			await assert.rejects(sql(statement, users.super()), refused('"slowLines"'));
+			await assert.rejects(sql(statement, users.super()), refused('"slowLines"', LOADING));
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});
 
@@ -436,7 +501,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				slowKeys.add(loading);
 				await assert.rejects(
 					sql(update('label = slowLines->0->sku', "status = 'open'"), users.super()),
-					refused('"slowLines"')
+					refused('"slowLines"', LOADING)
 				);
 				assert.deepStrictEqual(await stored(), UNCHANGED);
 				assert.deepStrictEqual(await stored(Invoice, 'i2'), UNCHANGED);
@@ -445,19 +510,22 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 
 		for (const as of ['super', 'editor']) {
 			it(`${as}: refuses a @computed whose resolver answers with a promise`, async () => {
-				await assert.rejects(sql(update('label = asyncTag', BY_ID), users[as]()), refused('"asyncTag"'));
+				await assert.rejects(sql(update('label = asyncTag', BY_ID), users[as]()), refused('"asyncTag"', UNAVAILABLE));
 				assert.deepStrictEqual(await stored(), UNCHANGED);
 			});
 
 			it(`${as}: refuses a @computed value that holds a promise, whichever part is read`, async () => {
-				await assert.rejects(sql(update('label = bundle->ready', BY_ID), users[as]()), refused('"bundle"'));
+				await assert.rejects(
+					sql(update('label = bundle->ready', BY_ID), users[as]()),
+					refused('"bundle"', UNAVAILABLE)
+				);
 				assert.deepStrictEqual(await stored(), UNCHANGED);
 			});
 
 			it(`${as}: refuses a @computed attribute that has no resolver`, async () => {
 				await assert.rejects(
 					sql(update("label = CONCAT('x', orphanTag)", BY_ID), users[as]()),
-					refused('"orphanTag"', 'has no resolver')
+					refused('"orphanTag"', UNAVAILABLE, 'the @computed attribute "orphanTag" has no resolver')
 				);
 				assert.deepStrictEqual(await stored(), UNCHANGED);
 			});
@@ -504,7 +572,6 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			process.env.HARPER_SQL_ENGINE = 'legacy';
 		});
 
-		// holds before and after the fix
 		it('a table that resolves no attribute', async () => {
 			assert.strictEqual(Line.primaryStore.encoder.resolvedAttributeNames, undefined);
 			try {
@@ -518,7 +585,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			}
 		});
 
-		// holds before and after the fix: an instance's record kept its prototype, and with it the role mask
+		// a control: an instance's record keeps its prototype, and the role mask applies to it as to any record
 		for (const [as, expected] of [
 			['super', { label: 'OPEN/Acme Corp', note: ACCOUNT }],
 			['editor', { label: 'OPEN/', note: null }],
