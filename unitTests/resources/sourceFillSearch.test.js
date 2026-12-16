@@ -322,6 +322,19 @@ describe('Source fills from search', function () {
 		assert.deepEqual(calls, []);
 	});
 
+	it('a read with a row filter does not fill an uncached primary key', async () => {
+		const rowFilter = () => true;
+		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: 'rf-uncached' }], rowFilter }), []);
+		const either = {
+			conditions: [{ attribute: 'id', value: 'rf-uncached' }, { attribute: 'id', value: 'rf-uncached2' }],
+			operator: 'or',
+			sort: { attribute: 'id' },
+			rowFilter,
+		};
+		assert.deepEqual(await search(either), []);
+		assert.deepEqual(calls, []);
+	});
+
 	it('a read with a row filter leaves its forward targets uncached', async () => {
 		await Node.put('rf1', { id: 'rf1', name: 'filtered', parentId: 'rf0' });
 		const query = {
