@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797405368580,
+  "lastUpdate": 1797405372833,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -26316,6 +26316,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 107.31,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "2fb811afd0683770b3c552e199cd57d4d9fc8017",
+          "message": "MQTT unsubscribe and disconnect no longer fail for a subscribe() stream without end() (#5306)\n\n* Release MQTT subscriptions whose stream has no end()\n\nThe MQTT session admits any async iterable as a subscription but called\nend() unconditionally when letting one go, so a resource whose subscribe()\nreturns an async generator, or the default IterableEventQueue (close() but\nno end()), threw on UNSUBSCRIBE, re-SUBSCRIBE, session reset and\nDISCONNECT. In disconnect() the throw also stopped the loop, skipping the\nremaining subscriptions, the durable seal and mqtt.ts's session cleanup.\n\nEvery release site now goes through releaseSubscription(): end() if the\nstream has one, else return() on the iterator the session reads (or on the\nstream when it was never read), else close(). It is never awaited and a\nfailure is only logged, so one release cannot stop the others or the\nteardown. The iterated delivery is retired first, so a value a generator\nyields after its release is not sent. A clean session's disconnect() now\nmarks it terminated, so a subscribe() resolving afterwards is released.\n\nRefs #3260\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* Test the release of a fresh iterator whose return() ends its pending read\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* Test the transport's late-send debug line through an aborted connection\n\nA value a released subscription yields after its client left is now dropped by\nthe session, so it no longer reaches the transport's \"disconnected while trying\nto send\" branch. That case keeps its other checks, and the debug-not-error branch\nis reached the way it still can be: a sibling delivery after a failed delivery\naborted the connection, before onClose ends the session.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* Add the release note for MQTT releasing subscriptions without end()\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* Stop a pulled delivery whose end() fails, and isolate every release step\n\n- After a release hook, close a pulled queue this session still consumes, so\n  a stream whose end() throws stops sending once UNSUBSCRIBE answers success.\n- Run each hook, and its thenable check, through settleRelease.\n- A retired delivery's close listener no longer fails the session, and is\n  removed when the loop ends; a send error after retirement is not a failure.\n- Register the iterated delivery before making its iterator, so a release\n  while it is made is honored.\n- endSubscription releases only a subscription still listed; one already\n  removed was released by what removed it.\n- Remove a subscription from the list before releasing it.\n- Fall back to the stream's own return() when the captured iterator has none.\n- Correct the docs on detaching a source and liveSubscriptionAuth's comment.\n- Move the release note to 5.4, the line this fix targets.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* Return a released subscription's iterator once, from release or the loop\n\nThe delivery loop over a stream the session cannot pull from is a plain\nnext() loop rather than for await: leaving a for await returns the iterator,\nwhich a release may already have returned, and a custom return() that is not\nidempotent (one sharing a source) would run twice when a read pending at the\nrelease later yields. The loop returns the iterator only when it stops before\nthe stream ends and the release has not returned it, and checks retirement\nbefore each read. This also drops the adapter object per subscription.\n\nAlso guard the failure reporter's topic read and the close-listener removal,\nand document the subscription's own return() and a stream per call.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* Release through module-level hooks, and keep application error text out of warn\n\nEach release step is a module function settleRelease calls with the\nsubscription and its delivery, so a release allocates no closures. A release\nalso detaches the delivery's close listener, so a stream whose read stays\npending keeps no listener holding the session. The release warning names the\ntopic path and the error's class; the error itself goes to trace, since an\napplication's error text can carry the topic query's lookup values.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* Never return a stream the session's own read already returned or ended\n\n- An iterated delivery stays registered after its loop stops, with its\n  iterator set to null once returned or ended, so a later release does not\n  fall back to the stream's own return() and call it a second time.\n- A read that fails, or a result that is not an object, ends the iterator as\n  it does for for await: it is not returned afterwards, and a non-object result\n  fails the subscription instead of spinning.\n- Retirement is checked before pacing a send that settled after a release.\n- The pulled-queue close runs only after an end() hook, and checks the queue's\n  consumer after that hook, inside the guard.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* Close a stream the session's read stopped without returning, and harden release\n\n- Record whether return() was actually called on the session's iterator, so\n  a release after a read that ended, failed, or had no return() still falls\n  through to the stream's close().\n- Close a pulled queue the session still consumes after any release hook, so\n  a queue with a return() of its own stops sending too.\n- Read a result's value inside the read guard, accept a callable result, and\n  drop the dead guard on the iterator assignment.\n- Format the release warning inside its guard, without the client id.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n* State the release contract: best effort for a well-behaved stream, and isolated\n\nA stream whose own methods misbehave can at worst leak itself; it cannot stop\nthe session from releasing its other subscriptions or from ending. The docs\nand releaseSubscription now say so. Two one-line changes: closePulled returns\nclose()'s result, so an async rejection is reported like any other release\nfailure, and a read that resolves after retirement is dropped before its\nvalue is read.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: harper-3260-mqtt-subscription-without-end\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T05:28:00Z",
+          "url": "https://github.com/HarperFast/harper/commit/2fb811afd0683770b3c552e199cd57d4d9fc8017"
+        },
+        "date": 1797405371890,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 11.6,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 11.17,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 14.57,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 15.98,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 19.01,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 15.2,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 29.8,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 12.37,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 14.63,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 124.35,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 100.21,
             "unit": "ms"
           }
         ]
