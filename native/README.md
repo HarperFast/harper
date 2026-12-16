@@ -145,8 +145,11 @@ example with `buffer.slice(0)`.
 
 RocksDB can drop a record while it compacts the file that holds it, if something tells it which
 records are dead. `lib/compaction.ts` provides that decision for Harper's primary records, as a C
-function [rocksdb-js](https://github.com/HarperFast/rocksdb-js) calls on its compaction threads. Harper
-does not open any database with a filter yet; this part only provides the decision.
+function [rocksdb-js](https://github.com/HarperFast/rocksdb-js) calls on its compaction threads.
+
+This part only provides the decision. Harper does not open any database with a filter, and the
+rocksdb-js it pins (2.16.1) has no option to take one: the `compactionFilter: { native }` open option
+comes with a later rocksdb-js release ([rocksdb-js#312](https://github.com/HarperFast/rocksdb-js/issues/312)).
 
 ```ts
 import { createRecordFilter } from './lib/compaction.ts';
@@ -155,18 +158,19 @@ const filter = createRecordFilter({
 	expiration: { graceMs: 60_000 },
 	tombstone: { retentionMs: 3 * 24 * 60 * 60 * 1000 },
 });
-// RocksDatabase.open(path, { name, compactionFilter: { native: filter } })
+// With that rocksdb-js release: RocksDatabase.open(path, { name, compactionFilter: { native: filter } })
 ```
 
 - `createRecordFilter(rules)` returns the filter for `rules`. Each rule is optional, but a filter needs
   at least one, and each duration must be a finite number of milliseconds, 0 or more. An unknown rule
-  or option throws.
+  or option throws. So does the first call when `harper.node` does not load, or was built before this
+  part existed: importing the module loads nothing.
 - `recordFilterAddress(filter)` returns the address rocksdb-js receives. Equal rules give every thread
   the same address, because rocksdb-js treats a different address for an open column family as
   different rules. A filter is never freed.
 - `wouldRemoveRecord(filter, key, value, cutoffMs)` makes the call rocksdb-js makes and returns its
   answer. It is for tests and diagnostics and removes nothing.
-- `recordHeader` holds the header constants the decision was compiled with.
+- `recordHeader()` returns the header constants the decision was compiled with.
 
 ### What a filter removes
 
@@ -188,9 +192,10 @@ Every other value is kept:
 - A value that does not start with a version and the header's tag byte, a header cut short or with no
   body after it, a header longer than the encoder can write, or a `NULL_RECORD` flag on a row whose
   body is not null.
-- A row with an expiry that is not a finite time after the epoch, and every row when `cutoff` is not
-  finite.
-- A row that carries any flag outside `recordHeader.REMOVABLE_FLAGS`. Removing a key is all a
+- A row that is not a deleted record and whose expiry is not finite or is before the epoch, and every
+  row when `cutoff` is not finite.
+- A row whose key is a symbol: Harper keeps rows of its own under such keys in a table's store.
+- A row that carries any flag outside `recordHeader().REMOVABLE_FLAGS`. Removing a key is all a
   compaction does, so rows Harper has to clean up itself stay for its cleanup scan: a row with blobs
   (`HAS_BLOBS`) owns files, a `REPLICA` is turned back into a stub, and `INVALIDATED` and `EVICTED`
   rows direct a read to the record's source. A flag a later Harper adds is kept as well, until it is
@@ -210,6 +215,8 @@ Node-API type tag on the value that carries it. rocksdb-js has its own copy of t
 neither addon links against the other. Only raw bytes cross the call. The struct, its rules and the
 addon's code stay in memory for the life of the process: the addon keeps itself loaded once it has
 created a filter, since a compaction can run after every thread that loaded the addon has exited.
+rocksdb-js applies a removal as a RocksDB delete at the record's own sequence number, so an older
+version of the key in a lower level stays hidden.
 
 `src/compaction/record_filter.h` repeats the header constants of `resources/RecordEncoder.ts`.
 `test/compaction.test.mts` fails when the two differ, and checks the decision against rows that

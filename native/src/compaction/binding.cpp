@@ -41,7 +41,8 @@ bool pinLibrary() noexcept {
 #else
 		Dl_info info;
 		if (!dladdr(reinterpret_cast<void*>(&decideRecord), &info) || !info.dli_fname) return false;
-		return dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE) != nullptr;
+		// RTLD_NOLOAD: only the image already running, never a file that has replaced it on disk
+		return dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE) != nullptr;
 #endif
 	}();
 	return pinned;
@@ -67,7 +68,6 @@ RecordFilter* internFilter(RecordFilterRules rules) {
 	return filter;
 }
 
-// A rule's duration: undefined is the rule left off, anything but a finite number >= 0 is refused.
 bool readDuration(napi_env env, napi_value value, const char* name, double* duration) {
 	napi_valuetype type;
 	if (napi_typeof(env, value, &type) != napi_ok) return false;
@@ -121,7 +121,6 @@ napi_value createRecordFilter(napi_env env, napi_callback_info info) {
 	return external;
 }
 
-// The filter behind a value createRecordFilter returned; throws for anything else.
 const rocksdb_js_record_filter_v1* filterOf(napi_env env, napi_value value) {
 	napi_valuetype type;
 	bool tagged = false;
@@ -168,7 +167,6 @@ bool readBytes(napi_env env, napi_value value, const char* message, const uint8_
 	return true;
 }
 
-// Calls the filter exactly as rocksdb-js does, through the struct in the external.
 napi_value evaluateRecordFilter(napi_env env, napi_callback_info info) {
 	size_t argc = 4;
 	napi_value argv[4];
@@ -217,6 +215,7 @@ napi_value InitCompaction(napi_env env, napi_value exports) {
 	if (napi_create_object(env, &header) != napi_ok) return nullptr;
 	const std::pair<const char*, uint32_t> constants[] = {
 		{"VERSION_LEADING_BYTE", VERSION_LEADING_BYTE},
+		{"SYMBOL_KEY_LEADING_BYTE", SYMBOL_KEY_LEADING_BYTE},
 		{"ACTION_32_BIT", ACTION_32_BIT},
 		{"MSGPACK_NIL", MSGPACK_NIL},
 		{"MAX_HEADER_SIZE", MAX_HEADER_SIZE},

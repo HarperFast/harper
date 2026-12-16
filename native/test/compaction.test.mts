@@ -2,7 +2,7 @@ import { currentTarget } from '../lib/addon.ts';
 import {
 	createRecordFilter,
 	recordFilterAddress,
-	recordHeader,
+	recordHeader as recordHeaderConstants,
 	wouldRemoveRecord,
 	type RecordFilter,
 } from '../lib/compaction.ts';
@@ -12,6 +12,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
+const recordHeader = recordHeaderConstants();
 const KEY = Buffer.from('key');
 const VERSION = 1_795_000_000_000.5;
 const EXPIRES_AT = VERSION + 60_000;
@@ -141,6 +142,17 @@ describe('record filter rules', () => {
 			assert.throws(() => createRecordFilter({ expiration: rule } as object), /expiration rule must be an object/);
 		}
 		assert.throws(() => createRecordFilter({}), /needs an expiration or a tombstone rule/);
+		assert.throws(
+			() => createRecordFilter({ expiration: undefined, tombstone: undefined }),
+			/needs an expiration or a tombstone rule/
+		);
+	});
+
+	it('reads a rule given as undefined as a rule left out', () => {
+		assert.strictEqual(
+			recordFilterAddress(createRecordFilter({ expiration: undefined, tombstone: { retentionMs: RETENTION } })),
+			recordFilterAddress(tombstoneOnly)
+		);
 	});
 
 	it('refuses a value that is not a record filter', () => {
@@ -199,6 +211,27 @@ describe('record filter decision', () => {
 		assert.strictEqual(removes(both, marked, Number.MAX_VALUE), false);
 		const trailing = tombstone({ body: Buffer.from([recordHeader.MSGPACK_NIL, 0]) });
 		assert.strictEqual(removes(both, trailing, Number.MAX_VALUE), false);
+	});
+
+	it('keeps a row whose body is a null with more after it, marked or not', () => {
+		const unmarked = expired({ body: Buffer.from([recordHeader.MSGPACK_NIL, 0]) });
+		assert.strictEqual(removes(both, unmarked, Number.MAX_VALUE), false);
+		assert.strictEqual(removes(expirationOnly, unmarked, Number.MAX_VALUE), false);
+	});
+
+	it("keeps Harper's own rows in a table's store, whose keys are symbols", () => {
+		for (const key of [Buffer.from([recordHeader.SYMBOL_KEY_LEADING_BYTE, 0x69, 0x64]), Buffer.alloc(0)]) {
+			assert.strictEqual(wouldRemoveRecord(both, key, expired(), Number.MAX_VALUE), false);
+			assert.strictEqual(wouldRemoveRecord(both, key, tombstone(), Number.MAX_VALUE), false);
+		}
+		assert.strictEqual(wouldRemoveRecord(both, Buffer.from([0x1b, 2, 0x61]), expired(), Number.MAX_VALUE), true);
+	});
+
+	it('walks no further than a deleted record can reach when only those are removable', () => {
+		const refs = { refs: 19, expiresAt: EXPIRES_AT };
+		assert.strictEqual(removes(tombstoneOnly, tombstone(refs), AFTER_RETENTION), true);
+		assert.strictEqual(removes(tombstoneOnly, expired({ body: Buffer.alloc(300, 0x81) }), Number.MAX_VALUE), false);
+		assert.strictEqual(removes(both, row({ body: Buffer.alloc(300, 0x81) }), Number.MAX_VALUE), false);
 	});
 
 	it('removes a row carrying only flags whose removal leaves nothing behind', () => {
@@ -263,9 +296,14 @@ describe('record filter decision', () => {
 		assert.strictEqual(removes(tombstoneOnly, structured, AFTER_RETENTION), true);
 	});
 
-	it('keeps a row whose expiry is not a time after the epoch', () => {
-		for (const expiresAt of [0, -0, -1, NaN, Infinity, -Infinity]) {
+	it('keeps a row whose expiry is not a time, and takes the epoch itself as one', () => {
+		for (const expiresAt of [-1, -Number.MIN_VALUE, NaN, Infinity, -Infinity]) {
 			assert.strictEqual(removes(both, expired({ expiresAt }), Number.MAX_VALUE), false, String(expiresAt));
+		}
+		const immediately = createRecordFilter({ expiration: { graceMs: 0 } });
+		for (const expiresAt of [0, -0]) {
+			assert.strictEqual(removes(immediately, expired({ expiresAt }), 1), true, String(expiresAt));
+			assert.strictEqual(removes(immediately, expired({ expiresAt }), 0), false, String(expiresAt));
 		}
 	});
 
@@ -368,7 +406,7 @@ describe('record filter decision on rows RecordEncoder writes', { skip: cannotLo
 
 	it('is compiled with the header constants Harper writes', async () => {
 		const sources = [await load('RecordEncoder.ts'), await load('Table.ts'), await load('auditStore.ts')];
-		const local = new Set(['VERSION_LEADING_BYTE', 'MAX_HEADER_SIZE', 'REMOVABLE_FLAGS']);
+		const local = new Set(['VERSION_LEADING_BYTE', 'SYMBOL_KEY_LEADING_BYTE', 'MAX_HEADER_SIZE', 'REMOVABLE_FLAGS']);
 		for (const [name, value] of Object.entries(recordHeader)) {
 			if (local.has(name)) continue;
 			const source = sources.find((module) => typeof module[name] === 'number');
@@ -379,6 +417,16 @@ describe('record filter decision on rows RecordEncoder writes', { skip: cannotLo
 		const version = Buffer.alloc(8);
 		version.writeDoubleBE(Date.now());
 		assert.strictEqual(version[0], recordHeader.VERSION_LEADING_BYTE);
+		const { writeKey } = await import('ordered-binary');
+		const key = Buffer.alloc(32);
+		for (const symbolKey of [Symbol.for('id_allocation'), [Symbol.for('structures'), 'name']]) {
+			writeKey(symbolKey, key, 0);
+			assert.strictEqual(key[0], recordHeader.SYMBOL_KEY_LEADING_BYTE);
+		}
+		for (const recordKey of ['\u0002', '', 'id', 0, -1, 2, true, null, ['\u0002', 1]]) {
+			writeKey(recordKey, key, 0);
+			assert.notStrictEqual(key[0], recordHeader.SYMBOL_KEY_LEADING_BYTE, JSON.stringify(recordKey));
+		}
 	});
 
 	it('matches the expiry and the deletion the encoder wrote, whatever else the header carries', async () => {
@@ -439,7 +487,11 @@ describe('record filter interning', () => {
 			let addresses: bigint[] | undefined;
 			worker.once('message', (message) => (addresses = message));
 			worker.once('error', reject);
-			worker.once('exit', () => (addresses ? resolve(addresses) : reject(new Error('The worker sent no addresses'))));
+			worker.once('exit', (code) => {
+				if (code !== 0) reject(new Error(`The worker exited with code ${code}`));
+				else if (!addresses) reject(new Error('The worker sent no addresses'));
+				else resolve(addresses);
+			});
 		});
 	}
 
