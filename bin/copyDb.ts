@@ -1182,7 +1182,6 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 								typeof key === 'number' ? key : recordsCopied,
 								sourceRootStore
 							);
-							// the exact check below is best made on a version the source supplied
 							if (version) firstVersioned ??= { key, version };
 							else firstCopied ??= { key, version: copyTime };
 							// Feed only the record's SHAPE to the observer so it accumulates the canonical
