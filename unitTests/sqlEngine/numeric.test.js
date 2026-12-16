@@ -1,0 +1,221 @@
+'use strict';
+
+const assert = require('node:assert');
+const {
+	bigintArithmetic,
+	wholeOperand,
+	roundBigint,
+	sqrtBigint,
+	powerOf,
+	ratioToNumber,
+	ExactSum,
+	ExactProduct,
+	ExactVariance,
+	exactMedian,
+	exactMad,
+	modeValues,
+	MAX_EXACT_BITS,
+} = require('#src/sqlEngine/expressions/numeric');
+
+const B = 2n ** 53n;
+const rejects400 = (fn, pattern) =>
+	assert.throws(fn, (error) => {
+		assert.strictEqual(error.statusCode, 400);
+		if (pattern) assert.match(error.message, pattern);
+		return true;
+	});
+
+describe('BigInt arithmetic kernel', () => {
+	describe('operators', () => {
+		const operate = (op, a, b) => bigintArithmetic(op, wholeOperand(a, Number), wholeOperand(b, Number));
+
+		it('adds, subtracts, multiplies and takes remainders exactly beyond 2^53', () => {
+			assert.strictEqual(operate('+', B, 1), B + 1n);
+			assert.strictEqual(operate('-', 1, B + 1n), -B);
+			assert.strictEqual(operate('*', B + 1n, 3), 27021597764222979n);
+			assert.strictEqual(operate('%', B + 1n, 3), 0n);
+			assert.strictEqual(operate('%', -7n, 2), -1n);
+		});
+
+		it('divides as integers, truncating toward zero', () => {
+			assert.strictEqual(operate('/', 7n, 2), 3n);
+			assert.strictEqual(operate('/', -7n, 2), -3n);
+			assert.strictEqual(operate('/', 7, -2n), -3n);
+			assert.strictEqual(operate('/', 18014398509481987n, 2), 9007199254740993n);
+		});
+
+		it('reads a whole number, a boolean, a Date and an integer string in any form as the integer it is', () => {
+			assert.strictEqual(operate('+', 10n, 1e20), 100000000000000000010n);
+			assert.strictEqual(operate('+', 10n, true), 11n);
+			assert.strictEqual(operate('+', 10n, new Date(5)), 15n);
+			assert.strictEqual(operate('+', 10n, '9007199254740993'), 9007199254741003n);
+			assert.strictEqual(operate('+', 10n, ' 9007199254740993.0 '), 9007199254741003n);
+			assert.strictEqual(operate('+', 10n, '9.007199254740993e15'), 9007199254741003n);
+			assert.strictEqual(operate('+', 10n, '1e2'), 110n);
+			assert.strictEqual(operate('+', 10n, '0x10'), 26n);
+		});
+
+		it('refuses a partner that is no whole number, and a zero divisor, with a 400', () => {
+			for (const partner of [0.5, Number.NaN, Infinity, '1.5', '', '  ', 'abc', {}, '9007199254740993.5']) {
+				rejects400(() => operate('+', 10n, partner), /whole-number operands/);
+			}
+			rejects400(() => operate('/', 10n, 0), /Division by zero/);
+			rejects400(() => operate('%', 10n, '0'), /Division by zero/);
+		});
+
+		it('applies the bitwise operators to the integers', () => {
+			assert.strictEqual(operate('^', 10n, 1), 11n);
+			assert.strictEqual(operate('&', B + 3n, 2), 2n);
+			assert.strictEqual(operate('|', B, 1), B + 1n);
+			assert.strictEqual(operate('<<', 1n, 60), 2n ** 60n);
+			assert.strictEqual(operate('>>', B, 53), 1n);
+			assert.strictEqual(operate('<<', 5n, -1), 2n);
+			assert.strictEqual(operate('>>', 5n, 2n ** 64n), 0n);
+		});
+
+		it(`refuses a result larger than ${MAX_EXACT_BITS} bits before building it`, () => {
+			const large = 1n << BigInt(MAX_EXACT_BITS - 1);
+			assert.strictEqual(operate('+', large, 1), large + 1n);
+			rejects400(() => operate('*', large, large), /larger than/);
+			rejects400(() => operate('<<', 1n, 2n ** 40n), /larger than/);
+			rejects400(() => operate('>>', 1n, -(2n ** 40n)), /larger than/);
+			rejects400(() => operate('+', 1n, '9'.repeat(400000)), /larger than/);
+			rejects400(() => operate('+', 1n, '1e400000'), /larger than/);
+		});
+	});
+
+	describe('functions', () => {
+		it('rounds to negative places exactly, ties toward +Infinity as Math.round does', () => {
+			assert.strictEqual(roundBigint(B + 1n, 0), B + 1n);
+			assert.strictEqual(roundBigint(B + 1n, 2), B + 1n);
+			assert.strictEqual(roundBigint(25n, -1), 30n);
+			assert.strictEqual(roundBigint(-25n, -1), -20n);
+			assert.strictEqual(roundBigint(-26n, -1), -30n);
+			assert.strictEqual(roundBigint(9007199254740995n, -1), 9007199254741000n);
+			assert.strictEqual(roundBigint(5n, -1), 10n);
+			assert.strictEqual(roundBigint(5n, -2), 0n);
+			assert.strictEqual(roundBigint(5n, -1000000000), 0n);
+			rejects400(() => roundBigint(5n, -1.5), /whole-number/);
+			rejects400(() => roundBigint(5n, Number.NaN), /decimal places/);
+		});
+
+		it('takes the exact root of a perfect square and the nearest double of any other', () => {
+			assert.strictEqual(sqrtBigint(16n), 4n);
+			assert.strictEqual(sqrtBigint((B + 1n) ** 2n), B + 1n);
+			assert.strictEqual(sqrtBigint(2n), Math.SQRT2);
+			// the root lies just above the midpoint 4503599627370497.5, which Math.sqrt(Number(n)) rounds down
+			assert.strictEqual(sqrtBigint(20282409603651683934746133397507n), 4503599627370498);
+			assert.strictEqual(sqrtBigint(2n ** 1025n), 2 ** 512 * Math.SQRT2);
+			assert.ok(Number.isNaN(sqrtBigint(-4n)));
+		});
+
+		it('raises a whole base to a whole power exactly, and to a negative one as the nearest double', () => {
+			assert.strictEqual(powerOf(2n, 3), 8n);
+			assert.strictEqual(powerOf(3, 40n), 12157665459056928801n);
+			assert.strictEqual(powerOf(-1n, 2n ** 70n), 1n);
+			assert.strictEqual(powerOf(0n, 0), 1n);
+			assert.strictEqual(powerOf(2n ** 1024n, -1), 2 ** -1024);
+			assert.strictEqual(powerOf(2n, -1075), 0);
+			assert.strictEqual(powerOf(-2n, -1), -0.5);
+			assert.strictEqual(powerOf(0n, -1), Infinity);
+			assert.strictEqual(powerOf(2n, 0.5), Math.SQRT2);
+			rejects400(() => powerOf(3n, 10000000), /larger than/);
+		});
+	});
+
+	describe('ratioToNumber', () => {
+		it('rounds a ratio once, ties to even', () => {
+			assert.strictEqual(ratioToNumber(7n, 2n), 3.5);
+			assert.strictEqual(ratioToNumber(1n, 3n), 1 / 3);
+			assert.strictEqual(ratioToNumber(-10n, 4n), -2.5);
+			assert.strictEqual(ratioToNumber(10n, -4n), -2.5);
+			// 2^52 + 0.5 lies halfway between two doubles
+			assert.strictEqual(ratioToNumber(B + 1n, 2n), 4503599627370496);
+			assert.strictEqual(ratioToNumber(B + 3n, 2n), 4503599627370498);
+			// just above a midpoint, which rounding the numerator first would lose
+			assert.strictEqual(ratioToNumber(2n * (B + 1n) + 1n, 4n), 4503599627370497);
+			assert.strictEqual(ratioToNumber(0n, 5n), 0);
+		});
+
+		it('handles subnormal and overflowing results', () => {
+			assert.strictEqual(ratioToNumber(1n, 2n ** 1074n), 5e-324);
+			assert.strictEqual(ratioToNumber(1n, 2n ** 1075n), 0);
+			assert.strictEqual(ratioToNumber(3n, 2n ** 1075n), 1e-323);
+			assert.strictEqual(ratioToNumber(3n, 2n ** 1076n), 5e-324);
+			assert.strictEqual(ratioToNumber(1n, 3n * 2n ** 1000n), 2 ** -1000 / 3);
+			assert.strictEqual(ratioToNumber(2n ** 1024n, 1n), Infinity);
+			assert.strictEqual(ratioToNumber(-(2n ** 1024n), 3n), -((4 / 3) * 2 ** 1022));
+		});
+	});
+
+	describe('aggregates', () => {
+		const sumOf = (values, count = 1) => {
+			const sum = new ExactSum();
+			for (const value of values) sum.add(value);
+			return [sum.sawBigint, sum.quotient(count)];
+		};
+
+		it('sums exactly, including whole numbers that came before the first BigInt', () => {
+			assert.deepStrictEqual(sumOf([2 ** 53, 1, -B]), [true, 1n]);
+			assert.deepStrictEqual(sumOf([B, 0.5, -B]), [true, 0.5]);
+			assert.deepStrictEqual(sumOf([B + 1n, 0.5, 0.5]), [true, B + 2n]);
+			assert.deepStrictEqual(sumOf([0n]), [true, 0n]);
+			assert.deepStrictEqual(sumOf([1n, Infinity]), [true, Infinity]);
+		});
+
+		it('averages exactly: a BigInt when whole, else the nearest double', () => {
+			assert.deepStrictEqual(sumOf([B + 1n, B + 1n], 2), [true, B + 1n]);
+			assert.deepStrictEqual(sumOf([1n, 2n], 2), [true, 1.5]);
+			assert.deepStrictEqual(sumOf([B + 1n, B + 2n], 2), [true, 9007199254740994]);
+		});
+
+		it('multiplies exactly, and refuses a product past the bound', () => {
+			const productOf = (values) => {
+				const product = new ExactProduct();
+				for (const value of values) product.multiply(value);
+				return product.product();
+			};
+			assert.strictEqual(productOf([B + 1n, 1n]), B + 1n);
+			assert.strictEqual(productOf([2 ** 30, 2 ** 30, 3n]), 3n * 2n ** 60n);
+			assert.strictEqual(productOf([0.5, 3n]), 1.5);
+			assert.strictEqual(productOf([0.5, 4n]), 2n);
+			const large = 1n << BigInt(MAX_EXACT_BITS / 2 + 1);
+			assert.throws(() => productOf([large, large]), /larger than/);
+			const wide = Array.from({ length: 40 }, () => 2 ** 30);
+			assert.throws(() => productOf([...wide, 1n]), /larger than/);
+		});
+
+		it('takes the variance from n·Σx² − (Σx)² exactly', () => {
+			const variance = (values, population, root) => {
+				const accumulator = new ExactVariance();
+				for (const value of values) accumulator.add(value);
+				return accumulator.variance(population, root);
+			};
+			assert.strictEqual(variance([B, B + 1n], false, false), 0.5);
+			assert.strictEqual(variance([B, B + 1n], true, false), 0.25);
+			assert.strictEqual(variance([B, B + 1n], true, true), 0.5);
+			assert.strictEqual(variance([100000001, 100000001n], false, false), 0n);
+			assert.strictEqual(variance([B, B + 2n], false, false), 2n);
+			assert.strictEqual(variance([B, B + 2n, B + 4n], false, true), 2n);
+			assert.strictEqual(variance([B, B + 2n, B + 4n], true, false), 8 / 3);
+			assert.strictEqual(variance([B], false, false), 0);
+		});
+
+		it('takes the median and MAD exactly', () => {
+			assert.strictEqual(exactMedian([B + 1n, B + 3n, 100n]), B + 1n);
+			assert.strictEqual(exactMedian([1n, 2n]), 1.5);
+			assert.strictEqual(exactMedian([1n, 3]), 2n);
+			assert.strictEqual(exactMedian([10n, B + 1n]), 4503599627370502);
+			assert.ok(Number.isNaN(exactMedian([1n, Number.NaN])));
+			assert.strictEqual(exactMad([B - 10n, B, B + 1n, B + 1n]), 0.5);
+			const C = 2n ** 60n;
+			assert.strictEqual(exactMad([C, C + 1n, C + 2n, C + 3n]), 1n);
+		});
+
+		it("returns MODE's every most frequent value, a BigInt and a number of one value as one", () => {
+			assert.deepStrictEqual(modeValues([1n, 1, 2n, 3]), [1]);
+			assert.deepStrictEqual(modeValues([1n, 2n]), [1n, 2n]);
+			assert.throws(() => modeValues([1n, Number.NaN]), /NaN/);
+		});
+	});
+});

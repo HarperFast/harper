@@ -10,6 +10,15 @@ import { randomUUID } from 'node:crypto';
 import * as alasqlExtension from '../../utility/functions/sql/alaSQLExtension.ts';
 import dateFunctions from '../../utility/functions/date/dateFunctions.js';
 import * as geo from '../../utility/functions/geo.ts';
+import {
+	absBigint,
+	ExactVariance,
+	numericValue,
+	powerOf,
+	roundBigint,
+	sqrtBigint,
+	type Numeric,
+} from '../../sqlEngine/expressions/numeric.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -417,12 +426,18 @@ function stringMethod(apply: (y: any) => any): InlineBuilder {
 	};
 }
 
-function mathFunction(fn: (...values: number[]) => number): InlineBuilder {
+/** `onBigint` computes the function of a BigInt exactly, where Math would throw. */
+function mathFunction(fn: (...values: number[]) => number, onBigint: (value: bigint) => Numeric): InlineBuilder {
 	return (args) => {
 		const a = argument(args, 0);
-		return (ctx) => fn(a(ctx));
+		return (ctx) => {
+			const value = a(ctx);
+			return typeof value === 'bigint' ? onBigint(value) : fn(value);
+		};
 	};
 }
+
+const unchanged = (value: bigint) => value;
 
 function greatest(args: Evaluator[]): Evaluator {
 	return (ctx) => evaluateAll(args, ctx).reduce((a, b) => (a > b ? a : b));
@@ -458,14 +473,17 @@ function returnOne(): Evaluator {
 }
 
 const INLINE: Record<string, InlineBuilder> = nullPrototype<InlineBuilder>({
-	ABS: mathFunction(Math.abs),
+	ABS: mathFunction(Math.abs, absBigint),
 	CLONEDEEP: (args) => {
 		const a = argument(args, 0);
 		return (ctx) => cloneDeep(a(ctx));
 	},
 	EXP: (args) => {
 		const a = argument(args, 0);
-		return (ctx) => Math.pow(Math.E, a(ctx));
+		return (ctx) => {
+			const value = a(ctx);
+			return Math.pow(Math.E, typeof value === 'bigint' ? Number(value) : value);
+		};
 	},
 	IIF: (args) => {
 		if (args.length !== 3) throw new Error('Number of arguments of IFF is not equals to 3');
@@ -506,21 +524,32 @@ const INLINE: Record<string, InlineBuilder> = nullPrototype<InlineBuilder>({
 	POWER: (args) => {
 		const a = argument(args, 0);
 		const b = argument(args, 1);
-		return (ctx) => Math.pow(a(ctx), b(ctx));
+		return (ctx) => {
+			const base = a(ctx);
+			const exponent = b(ctx);
+			if (typeof base !== 'bigint' && typeof exponent !== 'bigint') return Math.pow(base, exponent);
+			return powerOf(
+				typeof base === 'bigint' ? base : Number(base),
+				typeof exponent === 'bigint' ? exponent : Number(exponent)
+			);
+		};
 	},
 	RANDOM: (args) => {
 		if (args.length === 0) return () => Math.random();
 		const r = args[0];
-		return (ctx) => (Math.random() * r(ctx)) | 0;
+		return (ctx) => {
+			const range = r(ctx);
+			return (Math.random() * (typeof range === 'bigint' ? Number(range) : range)) | 0;
+		};
 	},
-	CEIL: mathFunction(Math.ceil),
-	CEILING: mathFunction(Math.ceil),
-	FLOOR: mathFunction(Math.floor),
+	CEIL: mathFunction(Math.ceil, unchanged),
+	CEILING: mathFunction(Math.ceil, unchanged),
+	FLOOR: mathFunction(Math.floor, unchanged),
 	// The SELECT compiler numbers these columns afterwards; as expressions they are 1.
 	ROWNUM: returnOne,
 	ROW_NUMBER: returnOne,
 	GROUP_ROW_NUMBER: returnOne,
-	SQRT: mathFunction(Math.sqrt),
+	SQRT: mathFunction(Math.sqrt, sqrtBigint),
 	TRIM: stringMethod((y) => y.trim()),
 	UPPER: stringMethod((y) => String(y).toUpperCase()),
 	UCASE: stringMethod((y) => String(y).toUpperCase()),
@@ -589,10 +618,12 @@ const CALLED: Record<string, (...args: any[]) => any> = nullPrototype<(...args: 
 	ROUND: function ROUND(...args: any[]) {
 		let s = args[0];
 		if (s == null || (typeof s === 'string' && s.trim() === '')) return undefined;
+		const places = typeof args[1] === 'bigint' ? Number(args[1]) : args[1];
+		if (typeof s === 'bigint') return roundBigint(s, args.length < 2 || places == null ? 0 : places);
 		s = Number(s);
 		if (isNaN(s)) return undefined;
 		if (args.length < 2) return Math.round(s);
-		const scale = Math.pow(10, args[1]);
+		const scale = Math.pow(10, places);
 		return Math.round(s * scale) / scale;
 	},
 	// The separator is taken after NULLs are dropped, so a NULL separator makes the first value the separator.
@@ -869,34 +900,53 @@ function quart(v: any, s: any, stage: any, nth?: any): any {
 }
 
 /** VAR: sample variance; skips NULL but not `undefined`. 0 for fewer than two values. */
+// A Symbol, since an accumulator AlaSQL never finished is returned as the aggregate's value
+const EXACT_VARIANCE = Symbol('exact variance');
+
 function variance(v: any, s: any, stage: any): any {
-	if (stage === 1) return v === null ? { sum: 0, sumSq: 0, count: 0 } : { sum: v, sumSq: v * v, count: 1 };
-	if (stage === 2) {
-		if (v !== null) {
+	if (stage === 1) {
+		s = v === null || typeof v === 'bigint' ? { sum: 0, sumSq: 0, count: 0 } : { sum: v, sumSq: v * v, count: 1 };
+		s[EXACT_VARIANCE] = new ExactVariance();
+		if (v === null) return s;
+		if (typeof v === 'bigint') s.count = 1;
+	} else if (stage === 2) {
+		if (v === null) return s;
+		if (typeof v !== 'bigint') {
 			s.sum += v;
 			s.sumSq += v * v;
-			s.count++;
 		}
-		return s;
+		s.count++;
+	} else {
+		if (s[EXACT_VARIANCE].sawBigint) return s[EXACT_VARIANCE].variance(false, false);
+		if (s.count > 1) return (s.sumSq - (s.sum * s.sum) / s.count) / (s.count - 1);
+		return 0;
 	}
-	if (s.count > 1) return (s.sumSq - (s.sum * s.sum) / s.count) / (s.count - 1);
-	return 0;
+	s[EXACT_VARIANCE].add(numericValue(v));
+	return s;
 }
 
 /** VARP: population variance; counts every value, NULL included. */
 function populationVariance(value: any, accumulator: any, stage: any): any {
-	if (stage === 1) return { count: 1, sum: value, sumSq: value * value };
-	if (stage === 2) {
+	if (stage === 1) {
+		accumulator =
+			typeof value === 'bigint' ? { count: 1, sum: 0, sumSq: 0 } : { count: 1, sum: value, sumSq: value * value };
+		accumulator[EXACT_VARIANCE] = new ExactVariance();
+	} else if (stage === 2) {
 		accumulator.count++;
-		accumulator.sum += value;
-		accumulator.sumSq += value * value;
-		return accumulator;
+		if (typeof value !== 'bigint') {
+			accumulator.sum += value;
+			accumulator.sumSq += value * value;
+		}
+	} else {
+		if (accumulator[EXACT_VARIANCE].sawBigint) return accumulator[EXACT_VARIANCE].variance(true, false);
+		if (accumulator.count > 0) {
+			const mean = accumulator.sum / accumulator.count;
+			return accumulator.sumSq / accumulator.count - mean * mean;
+		}
+		return 0;
 	}
-	if (accumulator.count > 0) {
-		const mean = accumulator.sum / accumulator.count;
-		return accumulator.sumSq / accumulator.count - mean * mean;
-	}
-	return 0;
+	accumulator[EXACT_VARIANCE].add(numericValue(value));
+	return accumulator;
 }
 
 const quartWrapped = wrapBuiltin(quart);
@@ -905,13 +955,15 @@ const varpWrapped = wrapBuiltin(populationVariance);
 const groupConcatWrapped = wrapBuiltin(groupConcat);
 
 // The derived aggregates call the wrapped base, as AlaSQL's looked theirs up in `alasql.aggr` at call time.
-const standardDeviation = wrapBuiltin((v: any, s: any, stage: any) =>
-	stage === 1 || stage === 2 ? varWrapped(v, s, stage) : Math.sqrt(varWrapped(v, s, stage))
-);
-const populationStandardDeviation = wrapBuiltin((v: any, s: any, stage: any) =>
+const standardDeviation = wrapBuiltin((v: any, s: any, stage: any) => {
+	if (stage === 1 || stage === 2) return varWrapped(v, s, stage);
+	return s[EXACT_VARIANCE].sawBigint ? s[EXACT_VARIANCE].variance(false, true) : Math.sqrt(varWrapped(v, s, stage));
+});
+const populationStandardDeviation = wrapBuiltin((v: any, s: any, stage: any) => {
 	// eslint-disable-next-line eqeqeq
-	stage == 1 || stage == 2 ? varpWrapped(v, s, stage) : Math.sqrt(varpWrapped(v, s, stage))
-);
+	if (stage == 1 || stage == 2) return varpWrapped(v, s, stage);
+	return s[EXACT_VARIANCE].sawBigint ? s[EXACT_VARIANCE].variance(true, true) : Math.sqrt(varpWrapped(v, s, stage));
+});
 
 /** Named aggregates by exact, case-sensitive name: AlaSQL's built-ins plus Harper's MAD, MEAN, MODE, PROD and MEDIAN. */
 export const AGGREGATES: Record<string, AggregateFunction> = Object.freeze(

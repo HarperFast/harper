@@ -68,6 +68,22 @@ export function compareBigintToText(big: bigint, reading: TextReading): number {
 	return order === 0 && !spelled.whole ? -1 : order;
 }
 
+/**
+ * The integer `text` spells, read as exactly as `compareBigintToText` reads it: undefined when it spells no
+ * integer, null when the integer has more than `maxDigits` digits.
+ */
+export function integerOfText(text: string, maxDigits: number): bigint | undefined | null {
+	const trimmed = text.trim();
+	// room for a sign, a point and an exponent, so no longer string is parsed at all
+	if (trimmed.length > maxDigits + 16) return null;
+	const spelled = spell(trimmed);
+	if (spelled === null) return undefined;
+	if (!('scale' in spelled)) return spelled.whole ? spelled.floor : undefined;
+	if (spelled.digits.length + spelled.scale > maxDigits) return null;
+	const magnitude = BigInt(spelled.digits) * 10n ** BigInt(spelled.scale);
+	return spelled.negative ? -magnitude : magnitude;
+}
+
 // null for a string with no digits: ±Infinity, or the blank one Number() reads as 0
 function spell(text: string): Spelled | Scaled | null {
 	if (BIGINT_SPELLING.test(text)) return { floor: BigInt(text), whole: true };

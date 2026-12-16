@@ -23,6 +23,8 @@ import {
 	valueMap,
 } from './expression.ts';
 import { AGGREGATES, cloneDeep, deepEqual, isInlineFunction, Recordset, setOwn } from './functions.ts';
+import { ExactSum, numericValue } from '../../sqlEngine/expressions/numeric.ts';
+import { compareNumeric } from '../../sqlEngine/expressions/values.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -920,30 +922,35 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 		a && b ? (g, env) => (a(g, env), b(g, env)) : a || b;
 
 	switch (col.aggregatorid) {
-		case 'SUM':
+		case 'SUM': {
+			const sum = runningSum(colas);
 			return {
 				init: (g, env) => {
 					const y = value(env);
-					g[colas] = y instanceof Date ? undefined : y || typeof y == 'number' ? y : undefined;
+					sum.set(g, y instanceof Date ? undefined : y || isNumeric(y) ? y : undefined);
 				},
-				update: wrap(hasFuncid ? sumUpdateFunc(colas, value, first()) : sumUpdate(colas, value)),
+				update: wrap(hasFuncid ? sumUpdateFunc(sum, value, first()) : sumUpdate(sum, value)),
 				after: afterInit,
 			};
+		}
 		case 'TOTAL': {
 			const operand = hasFuncid ? first() : value;
+			const total = runningSum(colas);
 			return {
 				init: (g, env) => {
 					const v = operand(env);
-					g[colas] =
-						v || typeof v == 'number'
+					total.set(
+						g,
+						v || isNumeric(v)
 							? v
 							: v == 'string' && typeof Number(v) == 'number'
 								? Number(v)
 								: typeof v == 'boolean'
 									? Number(v)
-									: 0;
+									: 0
+					);
 				},
-				update: wrap(totalUpdate(colas, operand)),
+				update: wrap(totalUpdate(total, operand)),
 				after: afterInit,
 			};
 		}
@@ -1007,28 +1014,25 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 		case 'AVG': {
 			const sumKey = '_SUM_' + colas;
 			const countKey = '_COUNT_' + colas;
+			const sum = runningSum(sumKey);
 			query.removeKeys.push(`_SUM_${col.nick}`);
 			query.removeKeys.push(`_COUNT_${col.nick}`);
 			return {
 				init: (g, env) => {
 					const t = value(env);
 					g[colas] = t instanceof Date ? undefined : t;
-					g[sumKey] = t instanceof Date ? undefined : t || 0;
+					sum.set(g, t instanceof Date ? undefined : t || 0);
 					g[countKey] = typeof t == 'undefined' || t === null ? 0 : 1;
 				},
 				update: wrap((g, env) => {
 					const y = value(env);
 					g[countKey] += typeof y == 'undefined' || y === null ? 0 : 1;
 					if (y instanceof Date || (g[sumKey] && g[sumKey] instanceof Date)) {
-						g[sumKey] = undefined;
+						sum.set(g, undefined);
 						g[colas] = undefined;
-					} else if (typeof g[sumKey] === 'bigint' || typeof y === 'bigint') {
-						g[sumKey] = BigInt(g[sumKey]);
-						g[sumKey] += BigInt(y || 0);
-						g[colas] = BigInt(g[sumKey]) / BigInt(g[countKey]);
 					} else {
-						g[sumKey] += y || 0;
-						g[colas] = g[sumKey] / g[countKey];
+						const exact = sum.add(g, y || 0);
+						g[colas] = exact ? exact.quotient(g[countKey]) : g[sumKey] / g[countKey];
 					}
 				}),
 				after: afterInit,
@@ -1067,52 +1071,95 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 	return { init: () => {}, update: wrap(() => {}), after: afterInit };
 }
 
-function sumUpdate(colas: string, value: Evaluator): Update {
+const isNumeric = (value: any) => typeof value === 'number' || typeof value === 'bigint';
+
+interface RunningSum {
+	key: string;
+	/** Replaces the group's sum. */
+	set(g: any, value: any): void;
+	/** Adds `addend` to a sum AlaSQL would add it to; returns the exact sum once it holds a BigInt. */
+	add(g: any, addend: any): ExactSum | undefined;
+}
+
+/**
+ * The sum under `key`, as AlaSQL's `+=` built it, with an exact shadow beside it (`ExactSum`) that takes over once
+ * the group holds a BigInt, where `+=` would throw or round.
+ */
+function runningSum(key: string): RunningSum {
+	const exactKey = Symbol(key);
+	return {
+		key,
+		set(g, value) {
+			g[key] = value;
+			const exact = new ExactSum();
+			if (isNumeric(value)) exact.add(value);
+			g[exactKey] = exact;
+		},
+		add(g, addend) {
+			const current = g[key];
+			const exact: ExactSum = g[exactKey];
+			if (isNumeric(current) && (isNumeric(addend) || typeof addend === 'boolean')) {
+				exact.add(numericValue(addend));
+				if (exact.sawBigint) {
+					g[key] = exact.quotient();
+					return exact;
+				}
+				g[key] = (current as any) + addend;
+				return undefined;
+			}
+			// `+=` of something that is not a number, which concatenates
+			g[key] =
+				typeof current === 'bigint' || typeof addend === 'bigint' ? String(current) + String(addend) : current + addend;
+			g[exactKey] = new ExactSum();
+			return undefined;
+		},
+	};
+}
+
+// AlaSQL's rules, a BigInt counting as a number
+function sumUpdate(sum: RunningSum, value: Evaluator): Update {
 	return (g, env) => {
-		const gv = g[colas];
+		const gv = g[sum.key];
 		const v = value(env);
 		const tv = typeof v;
-		if (gv == null && v == null) g[colas] = undefined;
-		else if (typeof gv === 'bigint' || typeof v === 'bigint') g[colas] = BigInt(gv) + BigInt(v);
+		const numericV = tv === 'number' || tv === 'bigint';
+		if (gv == null && v == null) sum.set(g, undefined);
 		else if (
-			(typeof gv !== 'object' && typeof gv !== 'number' && tv !== 'object' && tv !== 'number') ||
-			((gv == null || (typeof gv !== 'number' && typeof gv !== 'object')) &&
-				(v == null || (tv !== 'number' && tv !== 'object')))
+			(typeof gv !== 'object' && !isNumeric(gv) && tv !== 'object' && !numericV) ||
+			((gv == null || (!isNumeric(gv) && typeof gv !== 'object')) && (v == null || (!numericV && tv !== 'object')))
 		)
-			g[colas] = undefined;
-		else if (typeof gv !== 'object' && typeof gv !== 'number' && tv == 'number') g[colas] = v;
-		else if (typeof gv == 'number' && v == null) g[colas] = gv;
-		else if (gv == null && tv == 'number') g[colas] = v;
-		else if (gv instanceof Date || v instanceof Date) g[colas] = undefined;
-		else g[colas] += v || 0;
+			sum.set(g, undefined);
+		else if (typeof gv !== 'object' && !isNumeric(gv) && numericV) sum.set(g, v);
+		else if (isNumeric(gv) && v == null) return;
+		else if (gv == null && numericV) sum.set(g, v);
+		else if (gv instanceof Date || v instanceof Date) sum.set(g, undefined);
+		else sum.add(g, v || 0);
 	};
 }
 
-/** SUM over a function call: its type checks read the call's first argument; a bigint there throws. */
-function sumUpdateFunc(colas: string, value: Evaluator, first: Evaluator): Update {
+/** SUM over a function call: its type checks read the call's first argument. */
+function sumUpdateFunc(sum: RunningSum, value: Evaluator, first: Evaluator): Update {
 	return (g, env) => {
-		const gv = g[colas];
+		const gv = g[sum.key];
 		const v1 = first(env);
 		const t1 = typeof v1;
-		if (gv == null && v1 == null) g[colas] = undefined;
-		else if (typeof gv === 'bigint' || t1 === 'bigint') throw new ReferenceError('__colexp is not defined');
+		const numeric1 = t1 === 'number' || t1 === 'bigint';
+		if (gv == null && v1 == null) sum.set(g, undefined);
 		else if (
-			(typeof gv !== 'object' && typeof gv !== 'number' && t1 !== 'object' && t1 !== 'number') ||
-			((gv == null || (typeof gv !== 'number' && typeof gv !== 'object')) &&
-				(v1 == null || (t1 !== 'number' && t1 !== 'object')))
+			(typeof gv !== 'object' && !isNumeric(gv) && t1 !== 'object' && !numeric1) ||
+			((gv == null || (!isNumeric(gv) && typeof gv !== 'object')) && (v1 == null || (!numeric1 && t1 !== 'object')))
 		)
-			g[colas] = undefined;
-		else if ((typeof gv !== 'object' && typeof gv !== 'number' && t1 == 'number') || (gv == null && t1 == 'number'))
-			g[colas] = value(env);
-		else if (typeof gv == 'number' && v1 == null) g[colas] = gv;
-		else if (gv instanceof Date || v1 instanceof Date) g[colas] = undefined;
-		else g[colas] += value(env) || 0;
+			sum.set(g, undefined);
+		else if ((typeof gv !== 'object' && !isNumeric(gv) && numeric1) || (gv == null && numeric1)) sum.set(g, value(env));
+		else if (isNumeric(gv) && v1 == null) return;
+		else if (gv instanceof Date || v1 instanceof Date) sum.set(g, undefined);
+		else sum.add(g, value(env) || 0);
 	};
 }
 
-function totalUpdate(colas: string, value: Evaluator): Update {
+function totalUpdate(total: RunningSum, value: Evaluator): Update {
 	return (g, env) => {
-		const gv = g[colas];
+		const gv = g[total.key];
 		const v = value(env);
 		const tg = typeof gv;
 		const tv = typeof v;
@@ -1124,12 +1171,11 @@ function totalUpdate(colas: string, value: Evaluator): Update {
 			!isNaN(v as any) &&
 			typeof Number(v) === 'number'
 		)
-			g[colas] = Number(gv) + Number(v);
-		else if (tg === 'bigint' || tv === 'bigint') g[colas] = BigInt(gv || 0) + BigInt(v || 0);
-		else if (tg === 'string' && tv === 'string') g[colas] = 0;
-		else if (tg === 'string' && tv === 'number') g[colas] = v;
-		else if (tv === 'string' && tg === 'number') g[colas] = gv;
-		else g[colas] += v || 0;
+			total.set(g, Number(gv) + Number(v));
+		else if (tg === 'string' && tv === 'string') total.set(g, 0);
+		else if (tg === 'string' && (tv === 'number' || tv === 'bigint')) total.set(g, v);
+		else if (tv === 'string' && isNumeric(gv)) return;
+		else total.add(g, v || 0);
 	};
 }
 
@@ -1803,6 +1849,11 @@ function applyWindowAggregates(query: any, res: any[]) {
 				}
 			}
 			let aggregateValue;
+			if (values.some((value) => typeof value === 'bigint')) {
+				aggregateValue = bigintWindowAggregate(config.aggregatorid, values, rowIndices.length, colId);
+				for (const k of rowIndices) res[k][config.as] = aggregateValue;
+				continue;
+			}
 			switch (config.aggregatorid) {
 				case 'COUNT':
 					aggregateValue = colId && colId !== '*' ? values.length : rowIndices.length;
@@ -1823,6 +1874,28 @@ function applyWindowAggregates(query: any, res: any[]) {
 			for (const k of rowIndices) res[k][config.as] = aggregateValue;
 		}
 	}
+}
+
+/** A window aggregate over values holding a BigInt, which `+` and `Math.max` cannot take: exact, as SUM and AVG are. */
+function bigintWindowAggregate(aggregatorid: string, values: any[], rowCount: number, colId: any): any {
+	switch (aggregatorid) {
+		case 'COUNT':
+			return colId && colId !== '*' ? values.length : rowCount;
+		case 'SUM':
+		case 'AVG': {
+			const sum = new ExactSum();
+			for (const value of values) sum.add(numericValue(value));
+			return sum.quotient(aggregatorid === 'AVG' ? values.length : 1);
+		}
+		case 'MAX':
+		case 'MIN': {
+			const numbers = values.map(numericValue);
+			if (numbers.some((value) => value !== value)) return Number.NaN;
+			const sign = aggregatorid === 'MAX' ? 1 : -1;
+			return numbers.reduce((best, value) => (sign * compareNumeric(value, best) > 0 ? value : best));
+		}
+	}
+	return undefined;
 }
 
 function doLimit(query: any) {

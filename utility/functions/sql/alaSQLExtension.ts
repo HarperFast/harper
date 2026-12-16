@@ -8,6 +8,15 @@ import uniqWith from 'lodash/uniqWith.js';
 import * as statistics from './statistics.ts';
 import jsonata from 'jsonata';
 import * as hdbUtils from '../../common_utils.ts';
+import {
+	ExactProduct,
+	ExactSum,
+	exactMad,
+	exactMedian,
+	modeValues,
+	numericValue,
+	type Numeric,
+} from '../../../sqlEngine/expressions/numeric.ts';
 export const distinct_array = (array) => {
 	if (Array.isArray(array) && array.length > 1) {
 		return uniqWith(array, isEqual);
@@ -15,11 +24,34 @@ export const distinct_array = (array) => {
 
 	return array;
 };
-export const mad = aggregateFunction.bind(null, statistics.mad);
-export const mean = aggregateFunction.bind(null, statistics.mean);
-export const mode = aggregateFunction.bind(null, statistics.mode);
-export const prod = aggregateFunction.bind(null, statistics.prod);
-export const median = aggregateFunction.bind(null, statistics.median);
+// statistics.ts computes in doubles, so values holding a BigInt are computed exactly here
+function withBigints(numbers: (values: any[]) => any, bigints: (values: any[]) => any) {
+	return (values: any[]) => (values.some((value) => typeof value === 'bigint') ? bigints(values) : numbers(values));
+}
+
+function exactMean(values: any[]): Numeric {
+	const sum = new ExactSum();
+	for (const value of values) sum.add(numericValue(value));
+	return sum.quotient(values.length);
+}
+
+function exactProduct(values: any[]): Numeric {
+	const product = new ExactProduct();
+	for (const value of values) product.multiply(numericValue(value));
+	return product.product();
+}
+
+export const mad = aggregateFunction.bind(
+	null,
+	withBigints(statistics.mad, (values) => exactMad(values.map(numericValue)))
+);
+export const mean = aggregateFunction.bind(null, withBigints(statistics.mean, exactMean));
+export const mode = aggregateFunction.bind(null, withBigints(statistics.mode, modeValues));
+export const prod = aggregateFunction.bind(null, withBigints(statistics.prod, exactProduct));
+export const median = aggregateFunction.bind(
+	null,
+	withBigints(statistics.median, (values) => exactMedian(values.map(numericValue)))
+);
 export { searchJSON };
 export default { distinct_array, searchJSON, mad, mean, mode, prod, median };
 

@@ -8,6 +8,8 @@
  * - `=` is strict (`===`) but `<>` and `!=` are loose (`!=`); AND and OR return an operand, not a boolean.
  * - A column resolves against the scope object the way the generated `p['alias']['column']` did, including the
  *   lookup of an unqualified column in the first source whose row has it.
+ * - An arithmetic or bitwise operator with a BigInt operand, which AlaSQL threw on, is integer arithmetic
+ *   (`sqlEngine/expressions/numeric.ts`), as in the new engine; `+` concatenates a string only beside no BigInt.
  * No expression is ever evaluated as JavaScript text.
  */
 import { ClientError } from '../../utility/errors/hdbError.ts';
@@ -22,6 +24,7 @@ import {
 	regexpLike,
 } from './functions.ts';
 import { legacyLike } from '../legacyLike.ts';
+import { bigintArithmetic, wholeOperand } from '../../sqlEngine/expressions/numeric.ts';
 import * as functions from './functions.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -228,6 +231,13 @@ function aggregateKey(node: any): string {
 	return unescapeq(colas === undefined ? escapeq(node.toString()) : colas);
 }
 
+/** An arithmetic or bitwise operator with a BigInt operand: integer arithmetic, as JavaScript applies to two. */
+function bigintOperation(op: string, a: any, b: any): bigint {
+	return bigintArithmetic(op, wholeOperand(a, Number), wholeOperand(b, Number));
+}
+
+const isBigint = (a: any, b: any) => typeof a === 'bigint' || typeof b === 'bigint';
+
 const COMPARISON: Record<string, (a: any, b: any) => any> = {
 	'===': (a, b) => a === b,
 	'!=': (a, b) => a != b, // eslint-disable-line eqeqeq
@@ -235,16 +245,16 @@ const COMPARISON: Record<string, (a: any, b: any) => any> = {
 	'>=': (a, b) => a >= b,
 	'<': (a, b) => a < b,
 	'<=': (a, b) => a <= b,
-	'+': (a, b) => a + b,
-	'-': (a, b) => a - b,
-	'*': (a, b) => a * b,
-	'/': (a, b) => a / b,
-	'%': (a, b) => a % b,
-	'^': (a, b) => a ^ b,
-	'&': (a, b) => a & b,
-	'|': (a, b) => a | b,
-	'<<': (a, b) => a << b,
-	'>>': (a, b) => a >> b,
+	'+': (a, b) => (isBigint(a, b) ? bigintOperation('+', a, b) : a + b),
+	'-': (a, b) => (isBigint(a, b) ? bigintOperation('-', a, b) : a - b),
+	'*': (a, b) => (isBigint(a, b) ? bigintOperation('*', a, b) : a * b),
+	'/': (a, b) => (isBigint(a, b) ? bigintOperation('/', a, b) : a / b),
+	'%': (a, b) => (isBigint(a, b) ? bigintOperation('%', a, b) : a % b),
+	'^': (a, b) => (isBigint(a, b) ? bigintOperation('^', a, b) : a ^ b),
+	'&': (a, b) => (isBigint(a, b) ? bigintOperation('&', a, b) : a & b),
+	'|': (a, b) => (isBigint(a, b) ? bigintOperation('|', a, b) : a | b),
+	'<<': (a, b) => (isBigint(a, b) ? bigintOperation('<<', a, b) : a << b),
+	'>>': (a, b) => (isBigint(a, b) ? bigintOperation('>>', a, b) : a >> b),
 	'&&': (a, b) => a && b,
 	'||': (a, b) => a || b,
 };
@@ -493,13 +503,15 @@ function plainBinary(op: string, left: Evaluator, right: Evaluator): Evaluator {
 			return (env) => {
 				const a = left(env);
 				const b = right(env);
-				return isNullish(a) || isNullish(b) ? undefined : a + b;
+				if (isNullish(a) || isNullish(b)) return undefined;
+				return typeof a === 'bigint' || typeof b === 'bigint' ? bigintOperation('+', a, b) : a + b;
 			};
 		case '*':
 			return (env) => {
 				const a = left(env);
 				const b = right(env);
-				return isNullish(a) || isNullish(b) ? undefined : a * b;
+				if (isNullish(a) || isNullish(b)) return undefined;
+				return typeof a === 'bigint' || typeof b === 'bigint' ? bigintOperation('*', a, b) : a * b;
 			};
 		default:
 			return both(COMPARISON[op]);
@@ -518,7 +530,10 @@ function compileUniOp(node: any, cc: CompileContext): Evaluator {
 		case '-':
 			return (env) => -right(env);
 		case '+':
-			return (env) => +right(env);
+			return (env) => {
+				const value = right(env);
+				return typeof value === 'bigint' ? value : +value;
+			};
 		case '~':
 			return (env) => ~right(env);
 		case undefined:

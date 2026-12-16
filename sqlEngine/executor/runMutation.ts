@@ -104,14 +104,12 @@ function operandAccepted(delta: number, type: string | undefined): boolean {
  * so concurrent `SET qty = qty + 1` statements cannot lose each other's increments (F-146). Used
  * only when adding N to the value read gives exactly the evaluated result: CRDT addition treats a
  * null or non-numeric prior as absent (`addValues`), and a summed N can round differently from
- * applying each step. SQL expressions have no bigint arithmetic, so a bigint keeps the add, exact when
- * every literal is an integer.
+ * applying each step.
  */
 function additionFor(assignments: ColumnAssignments, read: unknown, evaluated: unknown): Addition | undefined {
 	const { delta, bigintDelta } = assignments;
 	if (typeof read === 'bigint') {
-		const operand = bigintDelta ?? delta;
-		return operand === undefined ? undefined : new Addition(operand);
+		return bigintDelta !== undefined && read + bigintDelta === evaluated ? new Addition(bigintDelta) : undefined;
 	}
 	if (delta === undefined || (typeof read === 'object' && read !== null && !(read instanceof Date))) return undefined;
 	return addValues(read, delta) === evaluated ? new Addition(delta) : undefined;

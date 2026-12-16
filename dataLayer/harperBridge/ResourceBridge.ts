@@ -358,7 +358,7 @@ export class ResourceBridge extends BridgeMethods {
 									record[key] = value;
 								}
 							} catch (error) {
-								error.message += 'Trying to set key ' + key + ' on object' + JSON.stringify(record);
+								if (error instanceof Error) error.message += ` (setting ${key})`;
 								throw error;
 							}
 						}

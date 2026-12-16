@@ -9,6 +9,7 @@
 
 import { functionRegistry } from './registry.ts';
 import { strictEquals } from '../expressions/values.ts';
+import { absBigint, roundBigint } from '../expressions/numeric.ts';
 
 let registered = false;
 
@@ -49,7 +50,11 @@ export function registerStandardFunctions(): void {
 		aliases: ['ABS'],
 		kind: 'scalar',
 		returnType: 'number',
-		impl: (args: unknown[]) => (args[0] == null ? null : Math.abs(Number(args[0]))),
+		impl: (args: unknown[]) => {
+			const value = args[0];
+			if (value == null) return null;
+			return typeof value === 'bigint' ? absBigint(value) : Math.abs(Number(value));
+		},
 	});
 	functionRegistry.register({
 		name: 'round',
@@ -59,6 +64,7 @@ export function registerStandardFunctions(): void {
 		impl: (args: unknown[]) => {
 			if (args[0] == null) return null;
 			const digits = args[1] == null ? 0 : Number(args[1]);
+			if (typeof args[0] === 'bigint') return roundBigint(args[0], digits);
 			const factor = 10 ** digits;
 			return Math.round(Number(args[0]) * factor) / factor;
 		},
