@@ -123,8 +123,10 @@ export function createRecordFilter(databasePath: string, storeName: string): Rec
 }
 
 /**
- * Replaces both rules of `filter` for every thread, at once for compactions already running. An
- * expiration rule is ignored once `stopRecordFilterExpiration` was called.
+ * Sets the rules of `filter` for every thread, at once for compactions already running. The tombstone
+ * rule is replaced, and turned off when left out. The expiration rule's grace is only ever raised: a
+ * shorter one, or leaving the rule out, changes nothing, so a thread that still holds an older eviction
+ * time cannot shorten what another published. Only `stopRecordFilterExpiration` turns the rule off.
  */
 export function setRecordFilterRules(filter: RecordFilter, rules: RecordFilterRules): void {
 	if (!isPlainObject(rules)) {

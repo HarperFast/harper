@@ -125,11 +125,14 @@ async function waitForFenceLease(
 
 const registrationWatchers = new WeakMap<object, Map<number, () => void>>();
 
-/** Calls `watcher` each time a derived index registers for the table; one watcher per table. */
-export function watchDerivedIndexRegistration(auditStore: object, tableId: number, watcher: () => void): void {
+/** Calls `watcher` each time a derived index registers for the table, until the returned function is called. */
+export function watchDerivedIndexRegistration(auditStore: object, tableId: number, watcher: () => void): () => void {
 	let watchers = registrationWatchers.get(auditStore);
 	if (!watchers) registrationWatchers.set(auditStore, (watchers = new Map()));
 	watchers.set(tableId, watcher);
+	return () => {
+		if (watchers.get(tableId) === watcher) watchers.delete(tableId);
+	};
 }
 
 /** `admission` returns a reason while writes to these tables must be rejected. */

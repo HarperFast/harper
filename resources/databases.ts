@@ -84,7 +84,6 @@ import {
 	HAS_BLOBS,
 	type AuditRecord,
 } from './auditStore.ts';
-import { asBinary } from './asBinary.ts';
 import { assertStoredOwnNodeId } from './nodeIdMapping.ts';
 import { handleLocalTimeForGets } from './RecordEncoder.ts';
 import { primaryStoreRecordFilter, type RecordFilter } from './recordFilter.ts';
@@ -6829,8 +6828,8 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			let restarted = false;
 			const primaryStore = Table.primaryStore;
 			const isRocks = primaryStore.rootStore instanceof RocksDatabase;
-			// before any row is read: every row a compaction can still remove is then recognisable below
-			const compactionGraceMs: number = Table._stopCompactionExpiry();
+			// before any entry is written: a compaction must not remove a row an entry was indexed from
+			await Table._rewriteRowsCompactionMayRemove();
 			// a custom index (e.g. HNSW) maintains its own storage, outside the transactions below
 			const plainIndexes: number[] = [];
 			const customIndexes: number[] = [];
@@ -6878,33 +6877,6 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				if (findsRow(written, record, version, transaction)) return written;
 				if (written !== key && findsRow(key, record, version, transaction)) return key;
 			};
-			// A compaction that began before the stop above can still remove a row it was told had expired,
-			// as a delete at the row's own sequence number. Written again unchanged, the row sits above that
-			// delete, so no entry indexed from it is left without its row.
-			const outlivesCompaction = (key, record, version, transaction?: RocksTransaction) => {
-				const own = transaction ? undefined : new RocksTransaction(primaryStore.store);
-				const options = { transaction: transaction ?? own };
-				try {
-					for (const candidate of new Set([writtenKeyOf(key, record), key])) {
-						const bytes: Uint8Array | undefined = primaryStore.getBinarySync(candidate, options);
-						if (
-							bytes?.length >= 8 &&
-							new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat64(0) === version
-						) {
-							primaryStore.putSync(candidate, asBinary(bytes), options);
-							own?.commitSync();
-							return true;
-						}
-					}
-				} catch (error) {
-					if (transaction || !isRefusal(error)) throw error;
-				}
-				try {
-					own?.abort();
-				} catch {}
-				// a writer replaced the row, and writes its entries itself while the index is building
-				return false;
-			};
 			const RESOLVER_ARRIVED = { resolverArrived: true };
 			const indexRows = (from, exclusiveStart: boolean, limit: number, transaction?: RocksTransaction) => {
 				// a resolver registers only between event turns, and the rows below are computed within one
@@ -6934,7 +6906,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				let lastKey;
 				let lastRecord;
 				let lastVersion;
-				for (const { key, value: record, version, expiresAt } of primaryStore.getRange({
+				for (const { key, value: record, version } of primaryStore.getRange({
 					start: from,
 					exclusiveStart,
 					lazy: attributesLength < 4,
@@ -6947,13 +6919,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					lastKey = key;
 					lastRecord = record;
 					lastVersion = version;
-					let indexable = Boolean(record);
-					if (indexable && expiresAt + compactionGraceMs < Date.now()) {
-						indexable = outlivesCompaction(key, record, version, transaction);
-						// the chunk commits only with entries to write
-						if (indexable) chunk.entries++;
-					}
-					if (indexable) {
+					if (record) {
 						for (const i of plainIndexes) {
 							const index = attributes[i].dbi;
 							let values;

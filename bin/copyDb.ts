@@ -1109,8 +1109,6 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 		let skippedRecord = 0;
 		let failedRecords = 0;
 		let firstVersioned;
-		// keys (normalized for compound keys) of source records with no version, deliberately
-		// encoded plain — the verification sweep exempts them by key, never by byte sniffing
 		const copyTime = Date.now();
 		const MAX_RETRIES = 1000;
 		let retries = MAX_RETRIES;
