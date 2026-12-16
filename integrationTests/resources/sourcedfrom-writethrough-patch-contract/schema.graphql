@@ -1,0 +1,54 @@
+type OfferObjPutOnly @table(expiration: 2, eviction: 60, scanInterval: 86400) @export {
+	id: BigInt @primaryKey
+	sku: String @indexed
+	tier: String @indexed
+	price: Float @indexed
+	title: String
+	versionTag: String
+	bannerSha256: String
+	bannerBlob: Blob
+}
+
+type OfferClassFull @table(expiration: 2, eviction: 60, scanInterval: 86400) @export {
+	id: BigInt @primaryKey
+	sku: String @indexed
+	tier: String @indexed
+	price: Float @indexed
+	title: String
+	versionTag: String
+	bannerSha256: String
+	bannerBlob: Blob
+}
+
+type OfferClassPutOnly @table(expiration: 2, eviction: 60, scanInterval: 86400) @export {
+	id: BigInt @primaryKey
+	sku: String @indexed
+	tier: String @indexed
+	price: Float @indexed
+	title: String
+	versionTag: String
+	bannerSha256: String
+	bannerBlob: Blob
+}
+
+type OfferReadOnly @table(expiration: 2, eviction: 60, scanInterval: 86400) @export {
+	id: BigInt @primaryKey
+	sku: String @indexed
+	tier: String @indexed
+	price: Float @indexed
+	title: String
+	versionTag: String
+	bannerSha256: String
+	bannerBlob: Blob
+}
+
+type OfferStaticPutOnly @table(expiration: 2, eviction: 60, scanInterval: 86400) @export {
+	id: BigInt @primaryKey
+	sku: String @indexed
+	tier: String @indexed
+	price: Float @indexed
+	title: String
+	versionTag: String
+	bannerSha256: String
+	bannerBlob: Blob
+}

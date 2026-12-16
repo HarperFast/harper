@@ -49,7 +49,7 @@ Read [DESIGN.md](DESIGN.md) before changing code it names. List symbols with `np
 - selects answered from index entries alone → `coveredSelectAttribute` in Table.ts; `coverIndexEntries` in search.ts
 - sorting → `transformToOrderedSelect` in Table.ts; whether the lead already supplies the order → `scansInAttributeOrder` in search.ts
 - record TTL and eviction → `setTTLExpiration`, `_adoptCatalogExpiration`, `evict`, `scheduleCleanup` in Table.ts; `armTableCleanupScans` in databases.ts
-- cache miss to source → `getFromSource` in Table.ts
+- cache miss to source → `getFromSource`, `sourceWriteBase` in Table.ts
 - subscriptions and replay → `subscribe`, `eventFromAudit` in Table.ts; `addSubscription` in transactionBroadcast.ts; `ReplayReader` in historyReader.ts
 - history listings and full audit replay → `getHistory`, `getHistoryOfRecord`, `eventFromAudit` in Table.ts; `HistoryReader`, `HistoryMemo` in historyReader.ts; `getRecordAtTime` in crdt.ts
 - replication apply loop → `sourcedFrom` in Table.ts
