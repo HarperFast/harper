@@ -127,8 +127,15 @@ describe('record filter rules', () => {
 			() => createRecordFilter({ [Symbol('expiration')]: { graceMs: 0 }, tombstone: { retentionMs: 0 } } as object),
 			/Unknown record filter rule Symbol\(expiration\)/
 		);
-		const inherited = Object.assign(Object.create({ expiration: { graceMs: 0 } }), { tombstone: { retentionMs: 0 } });
-		assert.throws(() => createRecordFilter(inherited), /expiration must be an own property/);
+		const inherited = Object.assign(Object.create({ expiraton: { graceMs: 0 } }), { tombstone: { retentionMs: 0 } });
+		assert.throws(() => createRecordFilter(inherited), /Record filter rules must be a plain object/);
+		const polluted = Object.prototype as { expiration?: object };
+		polluted.expiration = { graceMs: 0 };
+		try {
+			assert.throws(() => createRecordFilter({ tombstone: { retentionMs: 0 } }), /expiration must be an own property/);
+		} finally {
+			delete polluted.expiration;
+		}
 		let read = false;
 		const inheritedOption = {
 			expiration: Object.create({
@@ -138,16 +145,16 @@ describe('record filter rules', () => {
 				},
 			}),
 		};
-		assert.throws(() => createRecordFilter(inheritedOption), /graceMs must be an own property/);
+		assert.throws(() => createRecordFilter(inheritedOption), /expiration rule must be a plain object/);
 		assert.strictEqual(read, false);
 	});
 
 	it('refuses rules that are not objects, and a filter with no rule', () => {
 		for (const rules of [null, undefined, 5, 'rules', []]) {
-			assert.throws(() => createRecordFilter(rules as object), /Record filter rules must be an object/);
+			assert.throws(() => createRecordFilter(rules as object), /Record filter rules must be a plain object/);
 		}
 		for (const rule of [null, 5, [], 'x']) {
-			assert.throws(() => createRecordFilter({ expiration: rule } as object), /expiration rule must be an object/);
+			assert.throws(() => createRecordFilter({ expiration: rule } as object), /expiration rule must be a plain object/);
 		}
 		assert.throws(() => createRecordFilter({}), /needs an expiration or a tombstone rule/);
 		assert.throws(
@@ -230,14 +237,17 @@ describe('record filter deadline', () => {
 	});
 
 	it('is never for a row too long to be a deleted record when only those are removable', () => {
-		assert.strictEqual(deadline(tombstoneOnly, tombstone({ refs: 19, expiresAt: EXPIRES_AT })), RETENTION_DEADLINE);
+		const longest = { expiresAt: EXPIRES_AT, residencyId: 7, residencySlot: 2, nodeId: 3 };
+		assert.strictEqual(tombstone(longest).length, 31);
+		assert.strictEqual(deadline(tombstoneOnly, tombstone(longest)), RETENTION_DEADLINE);
+		assert.strictEqual(deadline(tombstoneOnly, expired({ ...longest, body: NIL.subarray(0, 0) })), Infinity);
 		assert.strictEqual(deadline(tombstoneOnly, expired({ body: Buffer.alloc(300, 0x81) })), Infinity);
 		assert.strictEqual(deadline(both, row({ body: Buffer.alloc(300, 0x81) })), Infinity);
 		assert.strictEqual(deadline(both, expired({ body: Buffer.alloc(300, 0x81) })), EXPIRY_DEADLINE);
 	});
 
 	it('is unchanged by flags whose row leaves nothing behind when removed', () => {
-		const payloads: Row = { residencyId: 7, residencySlot: 0, nodeId: 3, refs: 3 };
+		const payloads: Row = { residencyId: 7, residencySlot: 0, nodeId: 3 };
 		const informational = recordHeader.LOCAL_ONLY | recordHeader.VERSION_REUSED | recordHeader.FULL_WRITE_HEAD;
 		assert.strictEqual(deadline(both, expired({ ...payloads, flags: informational })), EXPIRY_DEADLINE);
 		assert.strictEqual(
@@ -250,8 +260,7 @@ describe('record filter deadline', () => {
 			recordHeader.HAS_EXPIRATION |
 			recordHeader.HAS_RESIDENCY_ID |
 			recordHeader.HAS_RESIDENCY_SLOT |
-			recordHeader.HAS_NODE_ID |
-			recordHeader.HAS_ADDITIONAL_AUDIT_REFS;
+			recordHeader.HAS_NODE_ID;
 		assert.strictEqual(seen, recordHeader.REMOVABLE_FLAGS);
 	});
 
@@ -260,9 +269,10 @@ describe('record filter deadline', () => {
 		for (const name of ['INVALIDATED', 'REPLICA', 'EVICTED', 'HAS_STRUCTURE_UPDATE', 'HAS_BLOBS']) {
 			assert.ok(kept.includes(recordHeader[name]), name);
 		}
-		assert.strictEqual(kept.length, 24 - 9);
+		assert.strictEqual(kept.length, 24 - 8);
+		const withPayload = [recordHeader.HAS_REPLICA_DEADLINE, recordHeader.HAS_ADDITIONAL_AUDIT_REFS];
 		for (const flag of kept) {
-			if (flag === recordHeader.HAS_REPLICA_DEADLINE) continue;
+			if (withPayload.includes(flag)) continue;
 			assert.strictEqual(deadline(both, expired({ flags: flag })), Infinity, `0x${flag.toString(16)}`);
 			assert.strictEqual(
 				deadline(both, tombstone({ flags: flag | recordHeader.NULL_RECORD })),
@@ -272,6 +282,14 @@ describe('record filter deadline', () => {
 		}
 		assert.strictEqual(deadline(both, expired({ flags: recordHeader.REPLICA, replicaDeadline: VERSION })), Infinity);
 		assert.strictEqual(deadline(both, expired({ replicaDeadline: VERSION })), Infinity);
+	});
+
+	it('is never for a row that carries audit references', () => {
+		for (const refs of [1, 3, 21]) {
+			assert.strictEqual(deadline(both, expired({ refs })), Infinity);
+			assert.strictEqual(deadline(both, tombstone({ refs })), Infinity);
+			assert.strictEqual(deadline(both, row({ refs, body: NIL })), Infinity);
+		}
 	});
 
 	it('is never for a value that does not begin with a current version and the tag', () => {
@@ -285,7 +303,6 @@ describe('record filter deadline', () => {
 			assert.strictEqual(deadline(both, expired(fields)), Infinity);
 			assert.strictEqual(deadline(both, tombstone(fields)), Infinity);
 		}
-		// what a store with no header writes: a MessagePack map, a structured record, plain text
 		for (const value of [BODY, Buffer.from([0x25, ...Buffer.alloc(40, 0x0e)]), Buffer.from('B'.repeat(40))]) {
 			assert.strictEqual(deadline(both, value), Infinity);
 		}
@@ -312,26 +329,12 @@ describe('record filter deadline', () => {
 		for (let length = 0; length <= bare.length; length++) {
 			assert.strictEqual(deadline(both, bare.subarray(0, length)), Infinity, `expired, ${length} bytes`);
 		}
-		const full = tombstone({ expiresAt: VERSION, residencyId: 7, residencySlot: 2, nodeId: 3, refs: 2 });
+		const full = tombstone({ expiresAt: VERSION, residencyId: 7, residencySlot: 2, nodeId: 3 });
 		assert.strictEqual(deadline(both, full), RETENTION_DEADLINE);
 		for (let length = 0; length < full.length; length++) {
 			assert.strictEqual(deadline(both, full.subarray(0, length)), Infinity, `deleted, ${length} bytes`);
 		}
 		assert.strictEqual(deadline(both, new Uint8Array(0)), Infinity);
-	});
-
-	it('is never for a reference list that is empty or claims more than the value holds', () => {
-		assert.strictEqual(deadline(both, expired({ refs: 0 })), Infinity);
-		assert.strictEqual(deadline(both, tombstone({ refs: 0 })), Infinity);
-		assert.strictEqual(deadline(both, expired({ refs: 1, refCount: 2 })), Infinity);
-		assert.strictEqual(deadline(both, expired({ refs: 2, refCount: 255 })), Infinity);
-	});
-
-	it('is never for a header longer than the encoder can reserve', () => {
-		const longest = expired({ refs: 19 });
-		assert.strictEqual(longest.length - BODY.length, 249);
-		assert.strictEqual(deadline(both, longest), EXPIRY_DEADLINE);
-		assert.strictEqual(deadline(both, expired({ refs: 20 })), Infinity);
 	});
 
 	it('reads a view into a larger buffer', () => {
@@ -396,14 +399,16 @@ describe('record filter deadline for rows RecordEncoder writes', { skip: cannotL
 
 	it('is compiled with the header constants Harper writes', async () => {
 		const sources = [await load('RecordEncoder.ts'), await load('Table.ts'), await load('auditStore.ts')];
-		const local = new Set(['VERSION_LEADING_BYTE', 'SYMBOL_KEY_LEADING_BYTE', 'MAX_HEADER_SIZE', 'REMOVABLE_FLAGS']);
+		const local = new Set(['VERSION_LEADING_BYTE', 'SYMBOL_KEY_LEADING_BYTE', 'REMOVABLE_FLAGS']);
 		for (const [name, value] of Object.entries(recordHeader)) {
 			if (local.has(name)) continue;
 			const source = sources.find((module) => typeof module[name] === 'number');
 			assert.ok(source, `${name} is no longer exported`);
 			assert.strictEqual(value, source[name], name);
 		}
-		assert.strictEqual(recordHeader.MAX_HEADER_SIZE, sources[0].MAX_RESERVED_START_SPACE);
+		assert.throws(() => {
+			(recordHeader as Record<string, number>).REMOVABLE_FLAGS = 0xffffff;
+		}, TypeError);
 		const version = Buffer.alloc(8);
 		version.writeDoubleBE(Date.now());
 		assert.strictEqual(version[0], recordHeader.VERSION_LEADING_BYTE);
@@ -426,14 +431,16 @@ describe('record filter deadline for rows RecordEncoder writes', { skip: cannotL
 			const label = JSON.stringify(fields);
 			const deleted = fields.record === null;
 			assert.strictEqual(Boolean(row.readUInt32BE(8) & recordHeader.NULL_RECORD), deleted, label);
-			const expiry = fields.expiresAt === undefined ? Infinity : EXPIRY_DEADLINE;
-			assert.strictEqual(deadline(both, row), deleted ? RETENTION_DEADLINE : expiry, label);
-			assert.strictEqual(deadline(tombstoneOnly, row), deleted ? RETENTION_DEADLINE : Infinity, label);
+			const kept = fields.refs !== undefined;
+			const expiry = kept || fields.expiresAt === undefined ? Infinity : EXPIRY_DEADLINE;
+			const retention = kept ? Infinity : RETENTION_DEADLINE;
+			assert.strictEqual(deadline(both, row), deleted ? retention : expiry, label);
+			assert.strictEqual(deadline(tombstoneOnly, row), deleted ? retention : Infinity, label);
 			assert.strictEqual(deadline(expirationOnly, row), deleted ? Infinity : expiry, label);
 			if (deleted) {
 				const unmarked = Buffer.from(row);
 				unmarked.writeUInt32BE(row.readUInt32BE(8) & ~recordHeader.NULL_RECORD, 8);
-				assert.strictEqual(deadline(tombstoneOnly, unmarked), RETENTION_DEADLINE, label);
+				assert.strictEqual(deadline(tombstoneOnly, unmarked), retention, label);
 				assert.strictEqual(deadline(expirationOnly, unmarked), Infinity, label);
 			}
 		}

@@ -31,7 +31,7 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (flags & ~REMOVABLE_FLAGS) return NEVER;
 	const bool mayExpire = rules->expirationGraceMs >= 0 && (flags & HAS_EXPIRATION);
 	// a deleted record's row is a header and one byte
-	const bool mayBeDeleted = rules->tombstoneRetentionMs >= 0 && valueLength <= MAX_HEADER_SIZE + 1;
+	const bool mayBeDeleted = rules->tombstoneRetentionMs >= 0 && valueLength <= MAX_REMOVABLE_HEADER_SIZE + 1;
 	if (!mayExpire && !mayBeDeleted) return NEVER;
 
 	size_t position = 12;
@@ -44,15 +44,8 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (flags & HAS_RESIDENCY_ID) position += 4;
 	if (flags & HAS_RESIDENCY_SLOT) position += 2;
 	if (flags & HAS_NODE_ID) position += 4;
-	if (flags & HAS_ADDITIONAL_AUDIT_REFS) {
-		if (position >= valueLength) return NEVER;
-		const size_t count = value[position];
-		// the encoder sets the flag only with a reference to write
-		if (count == 0) return NEVER;
-		position += 1 + count * 12;
-	}
-	// A row always has a body, and a header the encoder could not have reserved is not a header.
-	if (position > MAX_HEADER_SIZE || position >= valueLength) return NEVER;
+	// a row always has a body
+	if (position >= valueLength) return NEVER;
 
 	// The body, not NULL_RECORD, says whether the row is a deleted record's: rows written before the
 	// flag existed have none, and an expiry they carry must not end their retention early. No record's

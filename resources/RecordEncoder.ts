@@ -217,7 +217,7 @@ export class RecordObject {
 // msgpackr's RESERVE_START_SPACE option carries the reserved byte count in the LOW BYTE of the same
 // word as its flags (`encodeOptions & 0xff`, msgpackr `pack`), so the metadata prefix this encoder
 // reserves cannot exceed it.
-export const MAX_RESERVED_START_SPACE = 255;
+const MAX_RESERVED_START_SPACE = 255;
 export let lastValueEncoding: Buffer | undefined;
 let timestampNextEncoding = 0,
 	metadataInNextEncoding = -1,

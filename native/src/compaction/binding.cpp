@@ -186,7 +186,6 @@ napi_value InitCompaction(napi_env env, napi_value exports) {
 		{"SYMBOL_KEY_LEADING_BYTE", SYMBOL_KEY_LEADING_BYTE},
 		{"ACTION_32_BIT", ACTION_32_BIT},
 		{"MSGPACK_NIL", MSGPACK_NIL},
-		{"MAX_HEADER_SIZE", MAX_HEADER_SIZE},
 		{"INVALIDATED", INVALIDATED},
 		{"REPLICA", REPLICA},
 		{"EVICTED", EVICTED},
@@ -207,7 +206,8 @@ napi_value InitCompaction(napi_env env, napi_value exports) {
 	for (const auto& [name, constant] : constants) {
 		if (!setConstant(env, header, name, constant)) return nullptr;
 	}
-	if (napi_set_named_property(env, exports, "recordHeader", header) != napi_ok ||
+	if (napi_object_freeze(env, header) != napi_ok ||
+		napi_set_named_property(env, exports, "recordHeader", header) != napi_ok ||
 		!setFunction(env, exports, "createRecordFilter", createRecordFilter) ||
 		!setFunction(env, exports, "recordFilterAddress", recordFilterAddress) ||
 		!setFunction(env, exports, "recordRemovableAfter", recordRemovableAfter))

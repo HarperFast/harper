@@ -11,13 +11,11 @@ namespace harper::compaction {
 
 // A version that begins with this byte is a time between April 1970 and the year 19809.
 inline constexpr uint8_t VERSION_LEADING_BYTE = 0x42;
-// ordered-binary begins a symbol key with this byte, and no other key Harper encodes: Harper's own rows
-// in a table's store
+// ordered-binary begins a symbol key with this byte: Harper's own rows in a table's store. A binary key
+// can begin with it too, and is kept with them.
 inline constexpr uint8_t SYMBOL_KEY_LEADING_BYTE = 2;
 inline constexpr uint8_t ACTION_32_BIT = 14;
 inline constexpr uint8_t MSGPACK_NIL = 0xc0;
-// msgpackr reserves the header in one byte of its encode options (MAX_RESERVED_START_SPACE)
-inline constexpr size_t MAX_HEADER_SIZE = 255;
 
 inline constexpr uint32_t INVALIDATED = 0x1;
 inline constexpr uint32_t REPLICA = 0x4;
@@ -39,10 +37,15 @@ inline constexpr uint32_t HAS_REPLICA_DEADLINE = 0x200000;
 // nothing behind. The rest, and any bit a later Harper assigns, keep the row for Harper's own cleanup:
 // INVALIDATED and EVICTED rows steer a read to the record's source or owner, a REPLICA is demoted to a
 // stub rather than removed (its deadline comes with HAS_REPLICA_DEADLINE), HAS_BLOBS owns files outside
-// the database, and HAS_STRUCTURE_UPDATE belongs to audit entries.
-inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_NODE_ID |
-	HAS_ADDITIONAL_AUDIT_REFS | HAS_RESIDENCY_SLOT | LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
-static_assert(!(REMOVABLE_FLAGS & HAS_REPLICA_DEADLINE), "removableAfter does not step over a replica deadline");
+// the database, HAS_ADDITIONAL_AUDIT_REFS can hold a copied delete's boundary or the receipt of a
+// replicated write, which replication checks later writes against, and HAS_STRUCTURE_UPDATE belongs to
+// audit entries.
+inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_NODE_ID | HAS_RESIDENCY_SLOT |
+	LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
+static_assert(!(REMOVABLE_FLAGS & (HAS_REPLICA_DEADLINE | HAS_ADDITIONAL_AUDIT_REFS)),
+	"removableAfter steps over neither a replica deadline nor audit references");
+// the flag word and every payload a removable row can carry
+inline constexpr size_t MAX_REMOVABLE_HEADER_SIZE = 12 + 8 + 4 + 2 + 4;
 
 // A negative duration turns its rule off.
 struct RecordFilterRules {
