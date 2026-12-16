@@ -13117,11 +13117,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 				},
 			};
-			// a stream held after an earlier failure commits this frame without calling onCommit or onFailure
 			if (frameOwnMessageClaims)
 				endTxnEvent.onHeldSettle = (committed: boolean) => settleOwnMessageClaims(frameOwnMessageClaims, committed);
 			pendingRouteState.attachTo(endTxnEvent);
-			// a closed queue refuses the event, so neither onCommit nor onFailure runs
 			if (tableSubscriptionToReplicator.send(endTxnEvent) === false && frameOwnMessageClaims)
 				settleOwnMessageClaims(frameOwnMessageClaims, false);
 			decodingOwnMessageClaims = undefined;

@@ -194,7 +194,6 @@ suite('a message lost from its origin is applied once however many peers return 
 		);
 		await rm(ownLogDir(A), { recursive: true, force: true });
 		await cp(join(snapshotDir, 'local'), ownLogDir(A), { recursive: true });
-		// forces a recovery on the next start
 		await writeFile(join(A.dataRootDir, SYNC_FAILURE_MARKER), 'recoveredMessageRedelivery');
 		const since = Date.now();
 		await startNode(ctx.name, { hostname: A.hostname, dataRootDir: A.dataRootDir }).then((restarted) => {

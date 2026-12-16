@@ -42,7 +42,6 @@ export class LoggedMessages extends Resource {
 export class Publish extends Resource {
 	static loadAsInstance = false;
 	async post(target, data) {
-		// one request is one transaction
 		for (const n of data.ns) await databases.data.Message.publish(data.topic, { n });
 		return { published: data.ns };
 	}
