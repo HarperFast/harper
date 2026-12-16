@@ -251,7 +251,8 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], nodeServer.udsMirror);
 		});
 
-		it('a port that verifies client certificates is mirrored by uWS, which decodes the forwarded certificate', () => {
+		it('a port that verifies client certificates is mirrored by uWS, which decodes the forwarded certificate', function () {
+			if (process.platform === 'win32' || isBun) this.skip(); // no uWS mirror there
 			const securePort = nextPort++;
 			const [mtlsServer] = withUwsUnixDomainSockets(() => server.http(() => {}, { securePort, mtls: true }));
 			assert.strictEqual(mtlsServer.verifiesClientCerts, true);

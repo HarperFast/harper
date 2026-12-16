@@ -6,7 +6,7 @@
  * Harper and the load generators run on disjoint CPU sets, so Harper's CPU per request is Harper alone.
  * Reports requests/s, Harper CPU µs per request, and p50/p99 latency for each server and operation.
  *
- * Usage (after `npm run build`, through ~/dev/scripts/bench-run on Kris's machine):
+ * Usage (after `npm run build`):
  *   node benchmarks/uds-rest/run.mts --threads=2 --conns=64 --seconds=20 --rounds=3
  */
 import { parseArgs } from 'node:util';
@@ -202,7 +202,7 @@ async function main() {
 					.on('error', reject)
 			);
 			if (servedBy !== serverName) throw new Error(`expected ${serverName}, the mirror is served by ${servedBy}`);
-			// records for GET, then a warmup of each operation
+			// PUT creates the records GET reads; these runs are also the warmup
 			const savedSeconds = args.seconds;
 			args.seconds = '5';
 			await measure(harperPid, socketPaths, 'put', auth, clientCpus);

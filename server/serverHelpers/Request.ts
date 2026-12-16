@@ -555,7 +555,7 @@ export class UwsRequest {
 			connectionInfo: proxied?.connectionInfo,
 			writable: true,
 		});
-		Object.defineProperty(socket, 'readable', { get: () => !body.readableEnded });
+		Object.defineProperty(socket, 'readable', { get: () => !body.readableEnded && !body.destroyed });
 		const signal = this.signal;
 		if (signal.aborted) queueMicrotask(() => socket.emit('close'));
 		else signal.addEventListener('abort', () => socket.emit('close'), { once: true });

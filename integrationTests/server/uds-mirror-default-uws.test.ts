@@ -8,7 +8,7 @@
  *   npm run test:integration -- "integrationTests/server/uds-mirror-default-uws.test.ts"
  */
 import { suite, test, before, after } from 'node:test';
-import { strictEqual } from 'node:assert';
+import { deepStrictEqual, strictEqual } from 'node:assert';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { readdir, readFile } from 'node:fs/promises';
@@ -60,10 +60,14 @@ const PROXY_V2 = Buffer.concat([
 ]);
 
 /**
- * The response's `uWebSockets` header, '' when it has none, or undefined when nothing answered HTTP; with
- * `proxyHeader`, over a connection that begins with one.
+ * The response's status and `uWebSockets` header ('' when it has none), or undefined when nothing answered
+ * HTTP; with `proxyHeader`, over a connection that begins with one.
  */
-function servedBy(socketPath: string, ctx: ContextWithHarper, proxyHeader?: Buffer): Promise<string | undefined> {
+function answer(
+	socketPath: string,
+	ctx: ContextWithHarper,
+	proxyHeader?: Buffer
+): Promise<{ status: number; uws: string } | undefined> {
 	return new Promise((resolve) => {
 		const createConnection = proxyHeader
 			? () => {
@@ -76,7 +80,7 @@ function servedBy(socketPath: string, ctx: ContextWithHarper, proxyHeader?: Buff
 			{ socketPath, path: '/', headers: { authorization: authorization(ctx) }, timeout: 3000, createConnection },
 			(res) => {
 				res.resume();
-				res.on('end', () => resolve(String(res.headers['uwebsockets'] ?? '')));
+				res.on('end', () => resolve({ status: res.statusCode!, uws: String(res.headers['uwebsockets'] ?? '') }));
 			}
 		);
 		req.on('timeout', () => req.destroy());
@@ -101,6 +105,8 @@ function upgradeStatus(socketPath: string, ctx: ContextWithHarper): Promise<numb
 			resolve(Number(/^HTTP\/1\.1 (\d{3})/.exec(chunk)?.[1] ?? 0));
 		});
 		socket.once('error', reject);
+		socket.once('close', () => resolve(0));
+		socket.setTimeout(5000, () => socket.destroy());
 	});
 }
 
@@ -108,10 +114,10 @@ function upgradeStatus(socketPath: string, ctx: ContextWithHarper): Promise<numb
 async function httpMirrors(socketsDir: string, ctx: ContextWithHarper) {
 	const byPort = new Map<string, { socketPath: string; uws: string }[]>();
 	for (const { socketPath, port } of await mirrors(socketsDir)) {
-		const uws = await servedBy(socketPath, ctx);
-		if (uws === undefined) continue;
+		const answered = await answer(socketPath, ctx);
+		if (answered === undefined) continue;
 		const list = byPort.get(port) ?? [];
-		list.push({ socketPath, uws });
+		list.push({ socketPath, uws: answered.uws });
 		byPort.set(port, list);
 	}
 	return byPort;
@@ -145,7 +151,9 @@ function suiteFor(name: string, env: Record<string, string>, expectUws: boolean)
 			// what a proxy reads to send PROXY v2, which both servers decode
 			const yaml = await readFile(answered![0].socketPath.replace(/\.sock$/, '.yaml'), 'utf8');
 			strictEqual(/^proxyProtocolV2: true$/m.test(yaml), true);
-			strictEqual(await servedBy(answered![0].socketPath, ctx, PROXY_V2), answered![0].uws);
+			// a header the mirror did not read would make the request line unparseable
+			const plain = await answer(answered![0].socketPath, ctx);
+			deepStrictEqual(await answer(answered![0].socketPath, ctx, PROXY_V2), plain);
 		});
 	});
 }

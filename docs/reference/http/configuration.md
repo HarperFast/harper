@@ -87,7 +87,7 @@ Both servers read the [PROXY protocol](https://www.haproxy.org/download/2.9/doc/
 
 Both apply [`http.headersTimeout`](#httpheaderstimeout), [`http.timeout`](#httptimeout) and [`http.keepAliveTimeout`](#httpkeepalivetimeout) the same way, except that uWebSockets closes a connection that runs out of time, up to 4 seconds after the deadline, where the Node.js HTTP server answers `408`.
 
-Windows and Bun keep their own mirrors whatever this is set to. The Node.js HTTP server serves a socket whatever this is set to when:
+This setting does not apply on Windows, where no worker serves these sockets, or under Bun, whose own server serves them. The Node.js HTTP server serves a socket whatever this is set to when:
 
 - the socket belongs to the operations API or to replication;
 - it is the HTTP/2 socket;
