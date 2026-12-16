@@ -251,13 +251,22 @@ describe('server global caller impact: UDS mirror upgrade dispatch (v5.1.26) and
 			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], nodeServer.udsMirror);
 		});
 
-		it('a port that verifies client certificates keeps its mirror on the Node server, which decodes the forwarded certificate', () => {
+		it('a port that verifies client certificates is mirrored by uWS, which decodes the forwarded certificate', () => {
 			const securePort = nextPort++;
 			const [mtlsServer] = withUwsUnixDomainSockets(() => server.http(() => {}, { securePort, mtls: true }));
 			assert.strictEqual(mtlsServer.verifiesClientCerts, true);
-			assert.strictEqual(mtlsServer.udsMirrorUwsConfig, undefined);
-			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], mtlsServer.udsMirror);
-			assert.strictEqual(mtlsServer.udsMirror.verifiesClientCerts, true);
+			assert.strictEqual(mtlsServer.udsMirrorUwsConfig?.proxyProtocol, true);
+			assert.strictEqual(mtlsServer.udsMirrorUwsConfig.fallbackServer.verifiesClientCerts, true);
+			assert.strictEqual(mirrorKeyOf(securePort), undefined);
+		});
+
+		it('a replication listener keeps its mirror on the Node server', () => {
+			const securePort = nextPort++;
+			const [replicationServer] = withUwsUnixDomainSockets(() =>
+				server.ws(() => {}, { securePort, usageType: 'replication', mtls: true })
+			);
+			assert.strictEqual(replicationServer.udsMirrorUwsConfig, undefined);
+			assert.strictEqual(SERVERS[mirrorKeyOf(securePort)], replicationServer.udsMirror);
 		});
 
 		it('server.upgrade(middleware) with the uWS mirror: its wsHandler runs server.ws listeners but not upgrade middleware', async function () {

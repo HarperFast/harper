@@ -5,7 +5,7 @@ import { EventEmitter, setMaxListeners } from 'node:events';
 import { Readable } from 'node:stream';
 import { Headers as ResponseHeaders } from './Headers.ts';
 import { NodeAdapterResponse, type AdaptedResponse } from './NodeAdapterResponse.ts';
-import type { ConnectionInfo } from './proxyProtocol.ts';
+import type { ConnectionInfo, ProxiedConnection } from './proxyProtocol.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import type { ResourceBody } from '../../resources/ResourceInterface.ts';
 
@@ -403,16 +403,18 @@ export class BunRequest {
 }
 
 /**
- * uWS Request adapter. Wraps the data extracted from a uWS HttpRequest/HttpResponse
- * (which is only valid synchronously inside the route handler) into Harper's request interface,
- * matching BunRequest. Intended for the plaintext-UDS-behind-symphony path: TLS/mTLS are
- * terminated upstream, so peerCertificate/authorized are not available here and the real client
- * IP arrives via the X-Forwarded-For header.
+ * uWS Request adapter. Wraps the data extracted from a uWS HttpRequest/HttpResponse (which is only valid
+ * synchronously inside the route handler) into Harper's request interface. On a per-worker mirror the client,
+ * its TLS facts and its certificate come from the connection's PROXY header (`socket`), read as Request reads
+ * the Node mirror's socket; on a TCP listener, from the peer address.
  */
 export class UwsRequest {
 	#body: UwsRequestBody | undefined;
 	#isSecure: boolean;
 	#ip: string | undefined;
+	#socket: ProxiedConnection | undefined;
+	#mtlsConfig: any;
+	#peerCertificate: any;
 	#signal: AbortSignal | undefined;
 	#abortController: AbortController | undefined;
 	#transportAborted = false;
@@ -437,12 +439,16 @@ export class UwsRequest {
 		secure?: boolean;
 		body?: UwsRequestBody;
 		signal?: AbortSignal;
+		socket?: ProxiedConnection;
+		mtlsConfig?: any;
 	}) {
 		this.method = source.method;
 		this.url = source.url;
 		this.headers = new RequestHeaders(source.headers);
 		this.#isSecure = !!source.secure;
 		this.#ip = source.ip;
+		this.#socket = source.socket;
+		this.#mtlsConfig = source.mtlsConfig;
 		this.#body = source.body;
 		this.#signal = source.signal;
 		if (this.#signal) setMaxListeners(0, this.#signal);
@@ -462,35 +468,30 @@ export class UwsRequest {
 		else this.url = pathname;
 	}
 	get protocol() {
-		// Behind symphony the on-the-wire hop is plaintext; the original scheme is conveyed
-		// by the proxy (X-Forwarded-Proto) or assumed from the listener's secure flag.
+		if (this.#socket) return this.#socket.connectionInfo?.tls ? 'https' : 'http';
 		const xfp = this.headers.get('x-forwarded-proto');
 		if (xfp) return Array.isArray(xfp) ? xfp[0] : xfp;
 		return this.#isSecure ? 'https' : 'http';
 	}
 	get ip() {
-		// A real peer address (direct-TCP path) is authoritative and unspoofable, so it wins. Only the
-		// symphony-UDS path — where the socket has no client address (#ip is left unset) and symphony is
-		// the trusted setter/stripper of X-Forwarded-For — falls back to XFF. This prevents a direct
-		// client from spoofing `X-Forwarded-For: 127.0.0.1` to satisfy local auth (security/auth.ts).
-		if (this.#ip) return this.#ip;
-		const xff = this.headers.get('x-forwarded-for');
-		if (xff) return (Array.isArray(xff) ? xff[0] : xff).split(',')[0].trim();
-		return '';
+		// a mirror connection without a PROXY header has no client address, as the Node mirror's has none
+		if (this.#socket) return this.#socket.remoteAddress;
+		return this.#ip ?? '';
 	}
 	get authorized() {
-		// TLS terminated upstream — client authorization not available at this hop.
-		return undefined;
+		return this.#socket?.authorized;
 	}
 	get peerCertificate() {
-		return null;
+		if (!this.#socket) return null;
+		// parsed once per connection: the socket's getPeerCertificate caches it
+		if (this.#peerCertificate === undefined) this.#peerCertificate = this.#socket.getPeerCertificate(true) || null;
+		return this.#peerCertificate;
 	}
 	get mtlsConfig() {
-		return undefined;
+		return this.#mtlsConfig;
 	}
-	get connectionInfo() {
-		// TLS terminated upstream — no PROXY v2 decoding at this hop.
-		return undefined;
+	get connectionInfo(): ConnectionInfo | undefined {
+		return this.#socket?.connectionInfo;
 	}
 	get body() {
 		// Bodyless requests get an already-ended empty stream so consumers can still read it uniformly.
@@ -543,9 +544,15 @@ export class UwsRequest {
 		const body = this.body;
 		// readable and complete as on-finished reads an IncomingMessage: finished once its body has ended. It
 		// listens on the socket too, which closes when the client leaves.
+		const proxied = this.#socket;
 		const socket = Object.assign(new EventEmitter(), {
 			remoteAddress: this.ip || undefined,
-			encrypted: this.#isSecure,
+			// a mirror's socket is plain, as the Node mirror's is; the PROXY header's facts come with it
+			encrypted: proxied ? undefined : this.#isSecure,
+			remotePort: proxied?.remotePort,
+			authorized: proxied?.authorized,
+			getPeerCertificate: proxied?.getPeerCertificate,
+			connectionInfo: proxied?.connectionInfo,
 			writable: true,
 		});
 		Object.defineProperty(socket, 'readable', { get: () => !body.readableEnded });

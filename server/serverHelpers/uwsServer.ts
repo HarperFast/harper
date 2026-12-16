@@ -22,6 +22,7 @@ import { workerData } from 'node:worker_threads';
 import { UwsRequest, UwsRequestBody } from './Request.ts';
 import { Headers } from './Headers.ts';
 import { formatPeerAddress } from './peerAddress.ts';
+import { connectionFromProxyHeader, type ProxiedConnection } from './proxyProtocol.ts';
 import { when } from '../../utility/when.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { errorToString, errorForLog, trace, warn, error as logError } from '../../utility/logging/harper_logger.ts';
@@ -56,6 +57,20 @@ export interface UwsServerOptions {
 	/** Max WebSocket frame payload; falls back to maxBodyBytes when unset. */
 	wsMaxPayload?: number;
 	/**
+	 * Read a PROXY protocol header at each connection's start, and take the client's address, TLS facts and
+	 * certificate from it as the Node mirror does. Only for a listener no one but the fronting proxy reaches.
+	 */
+	proxyProtocol?: boolean;
+	/** The port's mTLS configuration, which `request.mtlsConfig` reports as on the Node mirror. */
+	mtlsConfig?: any;
+	/**
+	 * Node's http.Server timeouts in ms, which uWS then applies as Node does (native/lib/uws.ts AppOptions);
+	 * unset, uWS keeps its own deadlines.
+	 */
+	keepAliveTimeout?: number;
+	headersTimeout?: number;
+	requestTimeout?: number;
+	/**
 	 * Optional WebSocket handler. When provided, uWS accepts upgrades on this app/port and calls this
 	 * with a ws-library-shaped {@link UwsWebSocket} adapter plus the captured upgrade request, so
 	 * Harper's existing websocket chain (auth + listeners) runs unchanged.
@@ -66,7 +81,10 @@ export interface UwsServerOptions {
 export interface UwsUpgrade {
 	url: string;
 	headers: Record<string, string | string[]>;
-	ip: string;
+	/** The client's address: undefined on a mirror connection that sent no PROXY header */
+	ip: string | undefined;
+	/** The client a PROXY header declared, with `proxyProtocol` */
+	socket?: ProxiedConnection;
 	adapter?: UwsWebSocket;
 }
 
@@ -216,9 +234,11 @@ const DRAIN_BACKSTOP_MS = 2_500;
 const usable = new Map<() => unknown, boolean>();
 
 function loadUws(): unknown {
-	const { uws } = loadAddon();
-	if (typeof (uws as { appCreate?: unknown })?.appCreate !== 'function') {
-		throw new Error("Harper's native addon has no uWS part");
+	const { uws } = loadAddon() as { uws?: Record<string, unknown> };
+	if (typeof uws?.appCreate !== 'function') throw new Error("Harper's native addon has no uWS part");
+	// a checkout's own build older than this code
+	if (typeof uws.appReceiveDeadlines !== 'function' || typeof uws.resSetConnectionData !== 'function') {
+		throw new Error("Harper's native addon predates this version of Harper; rebuild it with npm run build:native");
 	}
 	return uws;
 }
@@ -265,6 +285,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		wsHandler,
 		wsMaxPayload,
 		maxBodyBytes = 100 * 1024 * 1024,
+		proxyProtocol = false,
+		mtlsConfig,
+		keepAliveTimeout,
+		headersTimeout,
+		requestTimeout,
 	} = options;
 	// `??`, not a destructuring default: a YAML key with no value arrives as null; a delay past the
 	// timer ceiling would fire after 1 ms
@@ -275,7 +300,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		);
 	}
 	const uploadStallTimeout = Math.min(stallOption, MAX_TIMER_DELAY);
-	const app: UwsApp = uWS.App();
+	const app: UwsApp = uWS.App({ proxyProtocol, keepAliveTimeout, headersTimeout, requestTimeout });
 	let listenSocket: object | undefined;
 	// Worker shutdown: responses in flight finish and close their connections, as closeServers lets a
 	// Node server's do. Connections left idle close with the worker.
@@ -298,7 +323,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
 	// HTTP route so uWS routes upgrade requests here; other requests reach the route below.
-	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes, isDraining);
+	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes, isDraining, proxyProtocol);
 
 	// Unlike uWS's HttpRequest, the route's arguments stay valid after this call returns.
 	const onRequest = (
@@ -324,16 +349,18 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			entry.prev = entry.next = null;
 			if (--inFlightCount === 0 && onDrained) setImmediate(finishDrain);
 		};
+		let socket: ProxiedConnection | undefined;
+		if (proxyProtocol) {
+			socket = connectionOf(res);
+			if (!socket) return;
+		}
 		const url = query ? path + '?' + query : path;
 		const headers = parseHeaderBlock(headerBlock);
 		const method = methodName(rawMethod);
-		// The route asks for the peer address only on the direct-TCP path, where it is authoritative;
-		// behind symphony on a UDS it is left unset so the real client IP comes from X-Forwarded-For
-		// (UwsRequest.ip falls back to XFF only when no socket address is set). request.ip feeds
-		// local-auth (security/auth.ts AUTHORIZE_LOCAL), rate limiting, and logging.
+		// the peer address, asked for on a TCP listener, where it is the client's
 		const ip = remoteAddress === undefined ? undefined : peerAddressText(remoteAddress);
 		const body = isBodyless(rawMethod) ? undefined : new UwsRequestBody();
-		const request = new UwsRequest({ method, url, headers, secure, body, ip });
+		const request = new UwsRequest({ method, url, headers, secure, body, ip, socket, mtlsConfig });
 
 		let bodyDrainTimeout: ReturnType<typeof setTimeout> | undefined;
 		let finishRejectedResponse: (() => void) | undefined;
@@ -994,11 +1021,33 @@ function isLastPeer(bytes: Uint8Array): boolean {
 const WS_MAX_BACKPRESSURE = 16 * 1024 * 1024;
 const WS_SEND_DROPPED = 2;
 
+/**
+ * The client the connection's PROXY header declared, decoded on its first request and kept with the
+ * connection. A header that does not decode closes the connection, and gives undefined.
+ */
+function connectionOf(res: UwsResponse): ProxiedConnection | undefined {
+	let socket = res.getConnectionData() as ProxiedConnection | undefined;
+	if (socket) return socket;
+	try {
+		const header = res.getProxyHeader();
+		socket = connectionFromProxyHeader(header && Buffer.from(header));
+	} catch (error) {
+		warn('Closing a connection whose PROXY header failed to decode:', errorForLog(error));
+	}
+	if (!socket) {
+		res.close();
+		return undefined;
+	}
+	res.setConnectionData(socket);
+	return socket;
+}
+
 function registerWsBehavior(
 	app: UwsApp,
 	wsHandler: (ws: UwsWebSocket, upgrade: UwsUpgrade) => void,
 	maxPayload: number,
-	isDraining: () => boolean
+	isDraining: () => boolean,
+	proxyProtocol: boolean
 ): void {
 	app.ws('/*', {
 		// uWS's option key — a plain `maxPayload` is silently ignored (default 16 KiB cap)
@@ -1009,12 +1058,18 @@ function registerWsBehavior(
 		upgrade: (res: UwsResponse, req: UwsRequestRaw, context: unknown) => {
 			// as a plain request on a connection that was idle when the drain started
 			if (isDraining()) return respondWithoutBody(res, '408 Request Timeout', true);
+			let socket: ProxiedConnection | undefined;
+			if (proxyProtocol) {
+				// read before the upgrade, which ends the connection's HTTP state and its value with it
+				socket = connectionOf(res);
+				if (!socket) return;
+			}
 			const query = req.getQuery();
 			const url = req.getUrl() + (query ? '?' + query : '');
 			const headers: Record<string, string | string[]> = {};
 			req.forEach((name: string, value: string) => addHeader(headers, headerName(name), value));
-			const ip = peerAddressText(res.getRemoteAddress());
-			const upgradeData: UwsUpgrade = { url, headers, ip };
+			const ip = socket ? socket.remoteAddress : peerAddressText(res.getRemoteAddress());
+			const upgradeData: UwsUpgrade = { url, headers, ip, socket };
 			res.upgrade(
 				upgradeData,
 				req.getHeader('sec-websocket-key'),

@@ -83,11 +83,14 @@ Which server answers on the Unix domain socket that [`tls.unixDomainSockets`](..
 
 uWebSockets accepts at most 98 header fields in a request, counting `Host`, and answers `400` to one with more, where the Node.js HTTP server accepts up to 2000.
 
+Both servers read the [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) v1 or v2 header the proxy may begin a connection with: `request.ip` is the client address it gives (none without one; `X-Forwarded-For` is not read), and a v2 header's TLS facts and verified client certificate become `request.connectionInfo`, `request.peerCertificate` and `request.authorized`, so [`http.mtls`](#httpmtls) authenticates a forwarded certificate as one Harper received itself. Each socket's metadata file declares `proxyProtocolV2: true`, and `mtls`/`mtlsRequired` for a port that verifies client certificates; the proxy enforces `mtlsRequired` when it accepts the TLS connection.
+
+Both apply [`http.headersTimeout`](#httpheaderstimeout), [`http.timeout`](#httptimeout) and [`http.keepAliveTimeout`](#httpkeepalivetimeout) the same way, except that uWebSockets closes a connection that runs out of time, up to 4 seconds after the deadline, where the Node.js HTTP server answers `408`.
+
 Windows and Bun keep their own mirrors whatever this is set to. The Node.js HTTP server serves a socket whatever this is set to when:
 
-- the socket belongs to the operations API;
+- the socket belongs to the operations API or to replication;
 - it is the HTTP/2 socket;
-- its port verifies client certificates ([`http.mtls`](#httpmtls)), so the certificate the proxy forwards is checked;
 - its port has [`server.upgrade()`](./api.md#serverupgradelistener-options) middleware, which can hand a connection to another server, as an external WebSocket server does;
 - its port has a server registered with [`server.http(server)`](./api.md#serverhttplistener-options), such as a legacy Fastify application, which a request the port's handlers do not answer is passed to;
 - uWebSockets cannot load on the platform or cannot listen on the socket. Harper logs a warning or an error and keeps serving.
@@ -111,7 +114,7 @@ Type: `integer`
 
 Default: `60000` (ms)
 
-Maximum time in milliseconds the server waits to receive the complete HTTP headers for a request.
+Maximum time in milliseconds the server waits to receive the complete HTTP headers for a request, from the request's first byte (or, for a connection's first request, from when it connected).
 
 ### `http.keepAliveTimeout`
 
@@ -127,7 +130,7 @@ Type: `integer`
 
 Default: `120000` (ms)
 
-Maximum time in milliseconds before a request times out.
+Maximum time in milliseconds the server waits to receive a whole request, headers and body, from its start, including time a handler spends not reading the body. A slow upload is not cut off before then.
 
 ### `http.maxHeaderSize`
 

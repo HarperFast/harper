@@ -729,15 +729,13 @@ function afterCompleteResponse(raw) {
 		assert.deepStrictEqual(JSON.parse(res.body.toString()), ['a', 'b']);
 	});
 
-	it('falls back to X-Forwarded-For for request.ip on the UDS path (no socket peer address)', async function () {
-		// On the symphony-fronted UDS path the socket carries no client address, so the trusted proxy's
-		// X-Forwarded-For is the authoritative source of request.ip.
+	it('takes no client address from X-Forwarded-For on a Unix domain socket', async function () {
 		const res = await udsRequest(socketPath, {
 			pathName: '/ip',
-			headers: { 'x-forwarded-for': '203.0.113.7' },
+			headers: { 'x-forwarded-for': '127.0.0.1' },
 		});
 		assert.strictEqual(res.status, 200);
-		assert.strictEqual(res.body.toString(), '203.0.113.7');
+		assert.strictEqual(res.body.toString(), '');
 	});
 
 	function appHeaders(rawHeaders) {

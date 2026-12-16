@@ -618,6 +618,14 @@ example). The choice is made at bind time, after components register; middleware
 (or on a `HARPER_UWS_HTTP` port, which has no Node server) only gets
 `warnIfUpgradeMiddlewareUnreachable()`'s warning.
 
+A uWS mirror reads PROXY headers as the Node one does: `connectionFromProxyHeader` runs the same
+`applyDefaultPeerCertificate`/`applyProxyHeader` on a socket-shaped object, once per connection. The
+binding keeps that object with the connection (`setConnectionData`) and releases it at close or upgrade,
+so the upgrade handler reads it before `res.upgrade`. Replication listeners stay on Node by `usageType`:
+replication reads the Node socket. The mirror hands the Node mirror's resolved keep-alive, headers and
+request timeouts to the binding, which times them as Node does; the request budget runs through pauses,
+so the adapter's own upload-stall timer is off there.
+
 While an isolated application's mirror is down the proxy falls back to the pool, so a shared worker answers that
 application's root-config host with 503 rather than another application's routes (`server/isolatedHostGuard.ts`).
 

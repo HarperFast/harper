@@ -32,6 +32,7 @@ const { SERVERS, portServer } = require('#src/server/serverRegistry');
 const { adoptInjectedBaseRequest } = require('#src/server/serverHelpers/fastifyInjectContext');
 const { authorize } = require('#src/security/fastifyAuth');
 const { waitFor } = require('../waitFor.js');
+const { CA_DER, CLIENT_DER, buildV2Header, tlv } = require('./serverHelpers/fixtures/proxyHeaders.js');
 
 let createUwsServer;
 let uwsAvailable = true;
@@ -45,6 +46,9 @@ try {
 // Ports server.http registers but nothing binds; not ones another unit test file registers.
 const PORT = 19760;
 const SECURE_PORT = 19761;
+const MTLS_PORT = 19762;
+const SLOW_UPLOAD_PORT = 19763;
+const PROXY_V1 = Buffer.from('PROXY TCP4 203.0.113.9 10.0.0.1 40000 443\r\n');
 const FILE_SIZE = 8 * 1024 * 1024;
 /** A Blob still being written: its size is not known yet. */
 class UnsizedBlob extends Blob {
@@ -101,16 +105,28 @@ function socketPathFor(name) {
 	return socketPath;
 }
 
-function request(socketPath, pathName, { method = 'GET', headers = {}, body } = {}) {
+/** `proxy`: a PROXY protocol header to begin the connection with, as a fronting proxy does */
+function request(socketPath, pathName, { method = 'GET', headers = {}, body, proxy } = {}) {
 	return new Promise((resolve, reject) => {
-		const req = http.request({ socketPath, method, path: pathName, headers, agent: false }, (response) => {
-			const chunks = [];
-			response.on('data', (chunk) => chunks.push(chunk));
-			response.on('end', () =>
-				resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) })
-			);
-			response.on('error', reject);
-		});
+		const createConnection = proxy
+			? () => {
+					const socket = net.connect(socketPath);
+					socket.write(proxy);
+					return socket;
+				}
+			: undefined;
+		const req = http.request(
+			// an agent ignores createConnection
+			{ socketPath, method, path: pathName, headers, agent: proxy ? undefined : false, createConnection },
+			(response) => {
+				const chunks = [];
+				response.on('data', (chunk) => chunks.push(chunk));
+				response.on('end', () =>
+					resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) })
+				);
+				response.on('error', reject);
+			}
+		);
 		req.on('error', reject);
 		req.end(body);
 	});
@@ -231,7 +247,12 @@ function rawHead(socketPath, pathName) {
 		registerFastifyInstance(PORT, app);
 
 		socketPath = socketPathFor('http');
-		uws = await createUwsServer({ socketPath, secure: true, handler: makeUwsHandler(PORT, false) });
+		uws = await createUwsServer({
+			socketPath,
+			secure: true,
+			proxyProtocol: true,
+			handler: makeUwsHandler(PORT, false),
+		});
 	});
 
 	after(() => {
@@ -246,11 +267,11 @@ function rawHead(socketPath, pathName) {
 	});
 
 	describe('legacy Fastify routes', () => {
-		it('see the client address the socket reported, not light-my-request 127.0.0.1 (harper#1752)', async () => {
-			const forwarded = await request(socketPath, '/legacy/ip', { headers: { 'x-forwarded-for': '203.0.113.9' } });
+		it('see the client address the PROXY header declared, not light-my-request 127.0.0.1 (harper#1752)', async () => {
+			const forwarded = await request(socketPath, '/legacy/ip', { proxy: PROXY_V1 });
 			assert.deepStrictEqual(JSON.parse(forwarded.body), { ip: '203.0.113.9' });
 			// no address at all is no address, never loopback, which local authorization trusts
-			const unknown = await request(socketPath, '/legacy/ip');
+			const unknown = await request(socketPath, '/legacy/ip', { headers: { 'x-forwarded-for': '127.0.0.1' } });
 			assert.deepStrictEqual(JSON.parse(unknown.body), { ip: null });
 		});
 
@@ -351,8 +372,9 @@ function rawHead(socketPath, pathName) {
 		it("gives Node middleware the request line, headers, body and the client's address", async () => {
 			const response = await request(socketPath, '/node-adapter?q=1', {
 				method: 'POST',
-				headers: { 'x-probe': 'probed', 'x-forwarded-for': '203.0.113.9', 'content-type': 'text/plain' },
+				headers: { 'x-probe': 'probed', 'content-type': 'text/plain' },
 				body: 'uploaded body',
+				proxy: PROXY_V1,
 			});
 			assert.strictEqual(response.status, 200);
 			assert.deepStrictEqual(JSON.parse(response.body), {
@@ -479,6 +501,280 @@ function rawHead(socketPath, pathName) {
 		it('completes it once the middleware passes it on, with what the middleware set on the request', async () => {
 			assert.deepStrictEqual(await handshake({ 'x-app-token': 'letmein' }), { message: 'welcome' });
 			assert.strictEqual(connected, 'letmein');
+		});
+	});
+	describe('PROXY protocol: the client a fronting proxy declares, on both mirrors', () => {
+		const nodePath = socketPathFor('proxy-node');
+		const uwsPath = socketPathFor('proxy-uws');
+		let mirror, uwsMirror;
+		const V1 = Buffer.from('PROXY TCP4 198.51.100.4 10.0.0.1 40000 443\r\n');
+		const sslWithVersion = (verify) =>
+			tlv(0x20, Buffer.concat([Buffer.from([0x03, 0, 0, 0, verify]), tlv(0x21, Buffer.from('TLSv1.3'))]));
+		const v2 = (verify) =>
+			buildV2Header({
+				srcIp: [203, 0, 113, 7],
+				srcPort: 51000,
+				tlvs: [sslWithVersion(verify), tlv(0xe2, CLIENT_DER), tlv(0xe2, CA_DER)],
+			});
+		const identity = (request) => ({
+			ip: request.ip ?? null,
+			protocol: request.protocol,
+			authorized: request.authorized,
+			commonName: request.peerCertificate?.subject?.CN ?? null,
+			tlsVersion: request.connectionInfo?.tls?.version ?? null,
+			mtlsConfig: request.mtlsConfig ?? null,
+		});
+
+		before(async () => {
+			const unixDomainSockets = env.get(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS);
+			const domainSocketServer = env.get(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER);
+			const mtls = env.get(CONFIG_PARAMS.HTTP_MTLS);
+			env.setProperty(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS, true);
+			env.setProperty(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER, 'uws');
+			env.setProperty(CONFIG_PARAMS.HTTP_MTLS, { user: 'CN' });
+			let httpServer;
+			try {
+				[httpServer] = server.http(
+					(request, next) =>
+						request.pathname === '/identity'
+							? {
+									status: 200,
+									headers: { 'content-type': 'application/json' },
+									body: JSON.stringify(identity(request)),
+								}
+							: next(request),
+					{ securePort: MTLS_PORT }
+				);
+				server.ws((ws, request) => ws.send(JSON.stringify(identity(request))), { securePort: MTLS_PORT });
+			} finally {
+				env.setProperty(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS, unixDomainSockets);
+				env.setProperty(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER, domainSocketServer);
+				env.setProperty(CONFIG_PARAMS.HTTP_MTLS, mtls);
+			}
+			assert.strictEqual(httpServer.verifiesClientCerts, true);
+			// bound directly: which server listenOnUwsServer picks is threadServerListenOnPorts.test.js's subject
+			mirror = { ...httpServer.udsMirrorUwsConfig, socketPath: uwsPath };
+			uwsMirror = await createUwsServer(mirror);
+			await new Promise((resolve, reject) => {
+				mirror.fallbackServer.once('error', reject);
+				mirror.fallbackServer.listen(nodePath, resolve);
+			});
+		});
+
+		after(() => {
+			uwsMirror?.close();
+			mirror?.fallbackServer.close();
+			for (const socketPath of [nodePath, uwsPath]) fs.rmSync(socketPath, { force: true });
+		});
+
+		/** Sends `header`, then each request on the same connection, each after the last reply; the replies' bodies. */
+		function overOneConnection(socketPath, header, requests) {
+			return new Promise((resolve, reject) => {
+				const socket = net.connect(socketPath);
+				const bodies = [];
+				let received = Buffer.alloc(0);
+				const next = () => {
+					if (bodies.length === requests.length) {
+						socket.destroy();
+						return resolve(bodies);
+					}
+					socket.write(requests[bodies.length]);
+				};
+				socket.on('data', (chunk) => {
+					received = Buffer.concat([received, chunk]);
+					const headEnd = received.indexOf('\r\n\r\n');
+					if (headEnd === -1) return;
+					const head = received.toString('latin1', 0, headEnd);
+					const length = /content-length: (\d+)/i.exec(head);
+					if (!length) return reject(new Error(`no Content-Length in ${head}`));
+					const end = headEnd + 4 + +length[1];
+					if (received.length < end) return;
+					bodies.push(JSON.parse(received.toString('utf8', headEnd + 4, end)));
+					received = received.subarray(end);
+					next();
+				});
+				socket.on('error', reject);
+				socket.on('close', () => bodies.length < requests.length && reject(new Error('closed early')));
+				socket.on('connect', () => {
+					if (header) socket.write(header);
+					next();
+				});
+			});
+		}
+		const get = (headers = '') => `GET /identity HTTP/1.1\r\nHost: h\r\n${headers}\r\n`;
+
+		/** The same exchange on each mirror: both must see the same client. */
+		async function onBoth(header, requests) {
+			const [node, uws] = await Promise.all([
+				overOneConnection(nodePath, header, requests),
+				overOneConnection(uwsPath, header, requests),
+			]);
+			assert.deepStrictEqual(uws, node);
+			return uws;
+		}
+
+		it('mirrors the mTLS port with a uWS server that reads PROXY headers', () => {
+			assert.strictEqual(mirror.proxyProtocol, true);
+			assert.deepStrictEqual(mirror.mtlsConfig, { user: 'CN' });
+		});
+
+		it('takes the client address from a v1 header', async () => {
+			const [seen] = await onBoth(V1, [get()]);
+			assert.deepStrictEqual(seen, {
+				ip: '198.51.100.4',
+				protocol: 'http',
+				authorized: false,
+				commonName: null,
+				tlsVersion: null,
+				mtlsConfig: { user: 'CN' },
+			});
+		});
+
+		it('authorizes a client certificate the proxy verified, with its TLS facts, on every request of the connection', async () => {
+			const seen = await onBoth(v2(0), [get(), get()]);
+			const expected = {
+				ip: '203.0.113.7',
+				protocol: 'https',
+				authorized: true,
+				commonName: 'test-client',
+				tlsVersion: 'TLSv1.3',
+				mtlsConfig: { user: 'CN' },
+			};
+			assert.deepStrictEqual(seen, [expected, expected]);
+		});
+
+		it('does not authorize a certificate the proxy did not verify', async () => {
+			const [seen] = await onBoth(v2(1), [get()]);
+			assert.strictEqual(seen.authorized, false);
+			assert.strictEqual(seen.ip, '203.0.113.7');
+		});
+
+		it('has no client address without a header, whatever X-Forwarded-For says', async () => {
+			const [seen] = await onBoth(undefined, [get('X-Forwarded-For: 127.0.0.1\r\n')]);
+			assert.deepStrictEqual(seen, {
+				ip: null,
+				protocol: 'http',
+				authorized: false,
+				commonName: null,
+				tlsVersion: null,
+				mtlsConfig: { user: 'CN' },
+			});
+		});
+
+		it('gives a WebSocket the client and certificate its connection declared', async () => {
+			const upgrade =
+				'GET /socket HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+				'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n';
+			/** The first message the server sends after the handshake. */
+			const firstMessage = (socketPath) =>
+				new Promise((resolve, reject) => {
+					const socket = net.connect(socketPath, () => socket.write(Buffer.concat([v2(0), Buffer.from(upgrade)])));
+					let received = Buffer.alloc(0);
+					socket.on('data', (chunk) => {
+						received = Buffer.concat([received, chunk]);
+						const headEnd = received.indexOf('\r\n\r\n');
+						if (headEnd === -1) return;
+						const frame = received.subarray(headEnd + 4);
+						if (frame.length < 2) return;
+						let length = frame[1] & 0x7f;
+						let offset = 2;
+						if (length === 126) {
+							if (frame.length < 4) return;
+							length = frame.readUInt16BE(2);
+							offset = 4;
+						}
+						if (frame.length < offset + length) return;
+						socket.destroy();
+						resolve(JSON.parse(frame.toString('utf8', offset, offset + length)));
+					});
+					socket.on('error', reject);
+				});
+			const [node, uws] = await Promise.all([firstMessage(nodePath), firstMessage(uwsPath)]);
+			assert.deepStrictEqual(uws, node);
+			assert.strictEqual(uws.ip, '203.0.113.7');
+			assert.strictEqual(uws.authorized, true);
+			assert.strictEqual(uws.commonName, 'test-client');
+		});
+	});
+	describe('slow uploads (harper#2454)', function () {
+		this.timeout(60000);
+		const uploadPath = socketPathFor('slow-upload');
+		let mirror, uwsMirror;
+		let slow, endless;
+
+		/** Uploads `size` bytes at 1 KiB a second; the reply, and when the connection closed. */
+		function upload(size) {
+			return new Promise((resolve) => {
+				const started = Date.now();
+				const socket = net.connect(uploadPath);
+				let reply = '';
+				let sent = 0;
+				let timer;
+				socket.on('connect', () => {
+					socket.write(`PUT /upload HTTP/1.1\r\nHost: h\r\nContent-Length: ${size}\r\n\r\n`);
+					timer = setInterval(() => {
+						const piece = Math.min(1024, size - sent);
+						if (piece <= 0) return clearInterval(timer);
+						socket.write(Buffer.alloc(piece, 'u'));
+						sent += piece;
+					}, 1000);
+				});
+				socket.on('data', (chunk) => {
+					reply += chunk;
+					if (/\r\n\r\n\d+$/.test(reply)) socket.destroy();
+				});
+				socket.on('error', () => {});
+				socket.on('close', () => {
+					clearInterval(timer);
+					resolve({ reply, closedAfter: Date.now() - started });
+				});
+			});
+		}
+
+		before(async () => {
+			const saved = [
+				CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS,
+				CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER,
+				CONFIG_PARAMS.HTTP_TIMEOUT,
+			].map((name) => [name, env.get(name)]);
+			env.setProperty(CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS, true);
+			env.setProperty(CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER, 'uws');
+			env.setProperty(CONFIG_PARAMS.HTTP_TIMEOUT, 16000);
+			let httpServer;
+			try {
+				[httpServer] = server.http(
+					async (request, next) => {
+						if (request.pathname !== '/upload') return next(request);
+						let received = 0;
+						for await (const chunk of request.body) received += chunk.length;
+						return { status: 200, body: String(received) };
+					},
+					{ securePort: SLOW_UPLOAD_PORT }
+				);
+			} finally {
+				for (const [name, value] of saved) env.setProperty(name, value);
+			}
+			mirror = { ...httpServer.udsMirrorUwsConfig, socketPath: uploadPath };
+			uwsMirror = await createUwsServer(mirror);
+			[slow, endless] = await Promise.all([upload(13 * 1024), upload(60 * 1024)]);
+		});
+
+		after(() => {
+			uwsMirror?.close();
+			fs.rmSync(uploadPath, { force: true });
+		});
+
+		it('takes the deadline the Node mirror takes from http.timeout', () => {
+			assert.strictEqual(mirror.requestTimeout, 16000);
+		});
+
+		it('serves an upload slower than 16 KiB/s that ends within http.timeout', () => {
+			assert.match(slow.reply, /^HTTP\/1\.1 200 OK[^]*\r\n\r\n13312$/);
+		});
+
+		it('closes an upload still arriving when http.timeout passes, and not before', () => {
+			assert.strictEqual(endless.reply, '');
+			assert.ok(endless.closedAfter >= 15500 && endless.closedAfter <= 22000, `closed after ${endless.closedAfter} ms`);
 		});
 	});
 });

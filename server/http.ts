@@ -91,17 +91,17 @@ export const uwsServeConfigs: Record<string, any> = {};
 /**
  * Whether a secure port's per-worker HTTP/1.1 mirror is served by uWS (`http.domainSocketServer`, default
  * `uws`). The operations API's mirror stays on Node: its Fastify instance is reached through the Node
- * server's 'unhandled' event, which uWS has no counterpart of. So does a port that verifies client
- * certificates, until the uWS mirror decodes the PROXY v2 header that forwards them.
+ * server's 'unhandled' event, which uWS has no counterpart of. So do replication listeners: replication
+ * reads its connection's Node socket (its certificate's authorizationError, unref()).
  */
-function servesDomainSocketWithUws(isOperationsServer: boolean, verifiesClientCerts = false): boolean {
+function servesDomainSocketWithUws(usageType?: string): boolean {
 	return (
 		// Bun binds its mirrors itself and never reads uwsServeConfigs. listenOnPorts() reads a Windows path (no '/')
 		// as a TCP address and skips the Node mirror, which uWS would bind.
 		!isBun &&
 		process.platform !== 'win32' &&
-		!isOperationsServer &&
-		!verifiesClientCerts &&
+		usageType !== 'operations-api' &&
+		usageType !== 'replication' &&
 		(env.get(terms.CONFIG_PARAMS.HTTP_DOMAINSOCKETSERVER) ?? 'uws') === 'uws'
 	);
 }
@@ -112,7 +112,7 @@ function servesDomainSocketWithUws(isOperationsServer: boolean, verifiesClientCe
  * limit the Node server applies; workers inherit it.
  */
 export function prepareUwsDomainSockets(): void {
-	if (isBun || !env.get(terms.CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS) || !servesDomainSocketWithUws(false)) return;
+	if (isBun || !env.get(terms.CONFIG_PARAMS.TLS_UNIXDOMAINSOCKETS) || !servesDomainSocketWithUws()) return;
 	process.env.UWS_HTTP_MAX_HEADERS_SIZE ??= String(env.get(terms.CONFIG_PARAMS.HTTP_MAXHEADERSIZE) || maxHeaderSize);
 }
 // Stores non-function listeners (e.g. Fastify servers) per port for fallback delegation on the
@@ -256,7 +256,6 @@ export function writeUdsMetadata(
 	port: number | string,
 	secureServer: any,
 	protocol?: string,
-	mtlsForwarding = true,
 	route: { application: string; hosts: string[] } | undefined = isolatedApplicationRoute(),
 	proxyProtocolV2 = false
 ): boolean {
@@ -277,15 +276,13 @@ export function writeUdsMetadata(
 	// Which application protocol this socket speaks (absent = http/1.1, the historical
 	// default) — lets a fronting proxy route by negotiated ALPN.
 	if (protocol) yaml += `protocol: ${protocol}\n`;
-	// Whether the mirrored port verifies client certificates: a fronting proxy that
-	// terminates TLS should request client certs (mtlsRequired: reject when absent)
-	// and forward the verified chain via PROXY v2 TLVs. Only advertised when the
-	// mirror can actually decode that header (mtlsForwarding=false for the uWS
-	// mirror, which speaks X-Forwarded-For and has no PROXY parsing).
 	// A proxy sends a PROXY v2 header to every socket that declares this (host-manager), so only one
 	// that decodes it may: a wrong declaration breaks every request there.
 	if (proxyProtocolV2) yaml += `proxyProtocolV2: true\n`;
-	if (mtlsForwarding && secureServer.verifiesClientCerts) {
+	// Whether the mirrored port verifies client certificates: a fronting proxy that
+	// terminates TLS should request client certs (mtlsRequired: reject when absent)
+	// and forward the verified chain via PROXY v2 TLVs.
+	if (secureServer.verifiesClientCerts) {
 		yaml += `mtls: true\n`;
 		if (secureServer.mtlsRequired) yaml += `mtlsRequired: true\n`;
 	}
@@ -1242,7 +1239,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			// HTTP server with no 'upgrade' listener destroys upgrade sockets with no
 			// response and no log.
 			server.udsMirror = udsServer;
-			if (servesDomainSocketWithUws(isOperationsServer, server.verifiesClientCerts)) {
+			if (servesDomainSocketWithUws(usageType)) {
 				// threadServer.ts binds this with createUwsServer(), or binds udsServer in its place
 				uwsServeConfigs[udsPath] = {
 					socketPath: udsPath,
@@ -1253,7 +1250,15 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 						env.get(serverPrefix + '_requestQueueLimit'),
 						env.get(terms.CONFIG_PARAMS.HTTP_READREQUESTQUEUELIMIT)
 					),
-					uploadStallTimeout: requestTimeout,
+					// the client, its TLS facts and certificate come in the PROXY header, as on the Node mirror
+					proxyProtocol: true,
+					mtlsConfig: udsServer.mtlsConfig,
+					// as the Node mirror applies them (Node resolved their defaults); uWS then bounds a paused
+					// upload by requestTimeout, so the adapter's own stall timer stays off
+					keepAliveTimeout: udsServer.keepAliveTimeout,
+					headersTimeout: udsServer.headersTimeout,
+					requestTimeout: udsServer.requestTimeout,
+					uploadStallTimeout: 0,
 					// the Node mirror sets no ceiling of its own; the per-request limit is http.maxRequestBodySize
 					maxBodyBytes: Number.MAX_SAFE_INTEGER,
 					wsMaxPayload: 100 * 1024 * 1024,
@@ -1265,11 +1270,8 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			} else SERVERS[udsPath] = udsServer;
 			registerUdsCleanupPaths(udsPath, yamlPath);
 
-			const writeMetadata = () => {
-				// the Node mirror decodes PROXY v2 (enableProxyProtocol); the uWS one does not yet
-				const decodesProxyV2 = uwsServeConfigs[udsPath]?.servedBy !== 'uws';
-				return writeUdsMetadata(yamlPath, port, server, undefined, decodesProxyV2, undefined, decodesProxyV2);
-			};
+			// both servers decode PROXY v2 there, client certificates included
+			const writeMetadata = () => writeUdsMetadata(yamlPath, port, server, undefined, undefined, true);
 			publishUdsMetadata(udsPath, options.SNICallback.ready, server, writeMetadata);
 
 			// Optional cleartext HTTP/2 mirror (spike: HARPER_H2C_UDS=1). A separate socket
@@ -2277,6 +2279,8 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 						secure,
 						ip: upgrade.ip,
 						signal: ac.signal,
+						socket: upgrade.socket,
+						mtlsConfig: cfg.mtlsConfig,
 					});
 					request.isWebSocket = true;
 					if (isolatedApplicationUnavailable(request, options.usageType === 'operations-api')) {

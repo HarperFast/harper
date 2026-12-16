@@ -53,11 +53,27 @@ function authorization(ctx: ContextWithHarper) {
 	return `Basic ${Buffer.from(`${ctx.harper.admin.username}:${ctx.harper.admin.password}`).toString('base64')}`;
 }
 
-/** The response's `uWebSockets` header, '' when it has none, or undefined when nothing answered HTTP. */
-function servedBy(socketPath: string, ctx: ContextWithHarper): Promise<string | undefined> {
+/** A PROXY v2 header from 203.0.113.7:51000, as a fronting proxy begins each connection to a mirror. */
+const PROXY_V2 = Buffer.concat([
+	Buffer.from([0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21, 0x11, 0x00, 0x0c]),
+	Buffer.from([203, 0, 113, 7, 10, 0, 0, 1, 0xc7, 0x38, 0x01, 0xbb]),
+]);
+
+/**
+ * The response's `uWebSockets` header, '' when it has none, or undefined when nothing answered HTTP; with
+ * `proxyHeader`, over a connection that begins with one.
+ */
+function servedBy(socketPath: string, ctx: ContextWithHarper, proxyHeader?: Buffer): Promise<string | undefined> {
 	return new Promise((resolve) => {
+		const createConnection = proxyHeader
+			? () => {
+					const socket = connect(socketPath);
+					socket.write(proxyHeader);
+					return socket;
+				}
+			: undefined;
 		const req = request(
-			{ socketPath, path: '/', headers: { authorization: authorization(ctx) }, timeout: 3000 },
+			{ socketPath, path: '/', headers: { authorization: authorization(ctx) }, timeout: 3000, createConnection },
 			(res) => {
 				res.resume();
 				res.on('end', () => resolve(String(res.headers['uwebsockets'] ?? '')));
@@ -126,9 +142,10 @@ function suiteFor(name: string, env: Record<string, string>, expectUws: boolean)
 				return answered !== undefined;
 			}, 60_000);
 			strictEqual(await upgradeStatus(answered![0].socketPath, ctx), 101);
-			// what a proxy reads to send PROXY v2: only a mirror that decodes it (until uWS does, the Node one) declares it
+			// what a proxy reads to send PROXY v2, which both servers decode
 			const yaml = await readFile(answered![0].socketPath.replace(/\.sock$/, '.yaml'), 'utf8');
-			strictEqual(/^proxyProtocolV2: true$/m.test(yaml), !expectUws);
+			strictEqual(/^proxyProtocolV2: true$/m.test(yaml), true);
+			strictEqual(await servedBy(answered![0].socketPath, ctx, PROXY_V2), answered![0].uws);
 		});
 	});
 }
