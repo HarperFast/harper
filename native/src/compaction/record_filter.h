@@ -17,7 +17,6 @@ inline constexpr uint8_t VERSION_LEADING_BYTE = 0x42;
 inline constexpr uint8_t SYMBOL_KEY_LEADING_BYTE = 2;
 inline constexpr uint8_t ACTION_32_BIT = 14;
 inline constexpr uint8_t MSGPACK_NIL = 0xc0;
-// version, flag word and one body byte
 inline constexpr size_t MIN_ROW_SIZE = 13;
 
 inline constexpr uint32_t INVALIDATED = 0x1;
@@ -47,7 +46,6 @@ inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | 
 	LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
 static_assert(!(REMOVABLE_FLAGS & (HAS_REPLICA_DEADLINE | HAS_ADDITIONAL_AUDIT_REFS)),
 	"removableAfter steps over neither a replica deadline nor audit references");
-// a deleted record's row is one byte longer
 inline constexpr size_t MAX_REMOVABLE_HEADER_SIZE = 12 + 8 + 4 + 2 + 4;
 
 // A negative duration turns its rule off.

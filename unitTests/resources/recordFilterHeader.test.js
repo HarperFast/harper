@@ -21,8 +21,13 @@ describe("harper.node's copy of the primary-record header constants", function (
 	const constants = new Map();
 	for (const [, name, value] of source.matchAll(/^inline constexpr \w+ (\w+) = ([^;]+);/gm)) constants.set(name, value);
 
+	it('declares every constant in the form this test reads', function () {
+		const declared = source.match(/\bconstexpr\b/g) ?? [];
+		assert.ok(constants.size > LOCAL.size);
+		assert.strictEqual(constants.size, declared.length, 'a constexpr in record_filter.h is not on one inline line');
+	});
+
 	it('repeats each constant with the value Harper writes', function () {
-		assert.ok(constants.size > LOCAL.size + 10, 'record_filter.h no longer declares its constants as expected');
 		const sources = [recordEncoder, table, auditStore];
 		for (const [name, value] of constants) {
 			if (LOCAL.has(name)) continue;
