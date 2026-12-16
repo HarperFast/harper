@@ -296,7 +296,7 @@ function arithmeticType(op: string): SqlType {
 		case '*':
 		case '/':
 		case '%':
-			return 'number';
+			return 'unknown';
 		default:
 			return 'boolean';
 	}

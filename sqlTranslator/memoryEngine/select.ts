@@ -1077,11 +1077,9 @@ const isNumeric = (value: any) => typeof value === 'number' || typeof value === 
 
 interface RunningSum {
 	key: string;
-	/** Replaces the group's sum. */
 	set(g: any, value: any): void;
-	/** Adds `addend` to a sum AlaSQL would add it to; returns the exact sum once it holds a BigInt. */
+	/** Adds `addend` where AlaSQL's `+=` would; returns the exact sum once it holds a BigInt. */
 	add(g: any, addend: any): ExactSum | undefined;
-	/** Whether the group's sum takes `v` as a BigInt sum does: it or `v` is a BigInt. */
 	holdsBigint(g: any, v: any): boolean;
 	/** A sum holding a BigInt skips NULL and reads anything else as a number, where AlaSQL's type rules threw. */
 	addBesideBigint(g: any, v: any): ExactSum | undefined;
