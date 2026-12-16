@@ -1031,6 +1031,8 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 						sum.set(g, undefined);
 						g[colas] = undefined;
 					} else if (sum.holdsBigint(g, y)) {
+						// a value with no numeric reading is skipped beside a BigInt, so it is not counted either
+						if (y != null && numericValue(y) !== numericValue(y)) g[countKey]--;
 						g[colas] = sum.addBesideBigint(g, y)?.quotient(g[countKey]) ?? g[colas];
 					} else {
 						const exact = sum.add(g, y || 0);
@@ -1104,8 +1106,7 @@ function runningSum(key: string): RunningSum {
 		key,
 		set(g, value) {
 			g[key] = value;
-			const parts = (g[partsKey] = newSumParts());
-			if (isNumeric(value)) addToParts(parts, value);
+			g[partsKey] = undefined;
 		},
 		add(g, addend) {
 			const current = g[key];
@@ -1119,7 +1120,7 @@ function runningSum(key: string): RunningSum {
 				return undefined;
 			}
 			g[key] = current + addend;
-			g[partsKey] = newSumParts();
+			g[partsKey] = undefined;
 			return undefined;
 		},
 		holdsBigint(g, v) {
@@ -1164,22 +1165,18 @@ function sumUpdate(sum: RunningSum, value: Evaluator): Update {
 	};
 }
 
-/** SUM over a function call: its type checks read the call's first argument. */
+/** SUM over a function call: its type checks read the call's first argument, and a row where it is NULL adds nothing. */
 function sumUpdateFunc(sum: RunningSum, value: Evaluator, first: Evaluator): Update {
 	return (g, env) => {
 		const gv = g[sum.key];
+		const v1 = first(env);
 		if (sum.holdsBigint(g, undefined)) {
-			sum.addBesideBigint(g, value(env));
+			if (v1 != null) sum.addBesideBigint(g, value(env));
 			return;
 		}
-		const v1 = first(env);
 		const t1 = typeof v1;
-		if (gv == null && v1 == null) {
-			// the first argument skips the row, but a function such as COALESCE can still return a BigInt
-			const v = value(env);
-			if (typeof v === 'bigint') sum.set(g, v);
-			else sum.set(g, undefined);
-		} else if (
+		if (gv == null && v1 == null) sum.set(g, undefined);
+		else if (
 			(typeof gv !== 'object' && typeof gv !== 'number' && t1 !== 'object' && t1 !== 'number' && t1 !== 'bigint') ||
 			((gv == null || (typeof gv !== 'number' && typeof gv !== 'object')) &&
 				(v1 == null || (t1 !== 'number' && t1 !== 'bigint' && t1 !== 'object')))
@@ -1190,10 +1187,8 @@ function sumUpdateFunc(sum: RunningSum, value: Evaluator, first: Evaluator): Upd
 			(gv == null && (t1 == 'number' || t1 == 'bigint'))
 		)
 			sum.set(g, value(env));
-		else if (typeof gv == 'number' && v1 == null) {
-			const v = value(env);
-			if (typeof v === 'bigint') sum.addBesideBigint(g, v);
-		} else if (gv instanceof Date || v1 instanceof Date) sum.set(g, undefined);
+		else if (typeof gv == 'number' && v1 == null) return;
+		else if (gv instanceof Date || v1 instanceof Date) sum.set(g, undefined);
 		else {
 			const v = value(env);
 			if (typeof v === 'bigint') sum.addBesideBigint(g, v);

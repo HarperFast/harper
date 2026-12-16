@@ -39,7 +39,7 @@ const GROUPS = {
 	'huge': { s: HUGE, a: HUGE, med: HUGE, p: HUGE, c: HUGE },
 };
 
-for (const engine of ['auto', 'legacy'] as const) {
+for (const engine of ['auto', 'legacy', 'new'] as const) {
 	suite(
 		`BigInt SQL arithmetic and aggregates [sql=${engine}, storage=${process.env.HARPER_STORAGE_ENGINE ?? 'rocksdb'}]`,
 		(ctx: ContextWithHarper) => {
@@ -94,7 +94,9 @@ for (const engine of ['auto', 'legacy'] as const) {
 				['indexed', "grp IN ('pure', 'neg') AND id IN (1, 10)"],
 				['unindexed', 'qty IN (10, 4)'],
 			]) {
-				test(`arithmetic, ABS and ROUND on a BigInt are exact (${route})`, async () => {
+				// `new` refuses a statement no index drives
+				const onlyIndexed = { skip: engine === 'new' && route === 'unindexed' };
+				test(`arithmetic, ABS and ROUND on a BigInt are exact (${route})`, onlyIndexed, async () => {
 					const rows = await sql(
 						`SELECT id, amount + 1 AS p, amount * 3 AS t, amount / 2 AS d, amount % 3 AS r, ABS(amount) AS a, ROUND(amount, 0 - 1) AS rn, anyAmount - 1 AS m FROM data.Ledger WHERE ${where}`
 					);
@@ -106,7 +108,7 @@ for (const engine of ['auto', 'legacy'] as const) {
 					deepStrictEqual([byId[10].d, byId[10].a, byId[10].m], [-4503599627370496n, BIG_A, -BIG_A - 1n]);
 				});
 
-				test(`a fraction beside a BigInt is a 400, not a 500 (${route})`, async () => {
+				test(`a fraction beside a BigInt is a 400, not a 500 (${route})`, onlyIndexed, async () => {
 					const response = await raw(
 						{ operation: 'sql', sql: `SELECT amount + 0.5 AS v FROM data.Ledger WHERE ${where}` },
 						'application/json'
@@ -116,14 +118,18 @@ for (const engine of ['auto', 'legacy'] as const) {
 				});
 			}
 
-			test('the math functions legacy runs are exact (CEIL, FLOOR, SQRT, POWER, ROUND of 2^1024)', async () => {
-				const [row] = await sql(
-					'SELECT CEIL(amount) AS c, FLOOR(amount) AS f, SQRT(amount * amount) AS s, POWER(amount, 2) AS p, +amount AS u FROM data.Ledger WHERE id = 1'
-				);
-				deepStrictEqual([row.c, row.f, row.s, row.p, row.u], [BIG_A, BIG_A, BIG_A, BIG_A * BIG_A, BIG_A]);
-				const [huge] = await sql('SELECT ROUND(amount) AS r FROM data.Ledger WHERE id = 9');
-				strictEqual(huge.r, HUGE);
-			});
+			test(
+				'the math functions legacy runs are exact (CEIL, FLOOR, SQRT, POWER, ROUND of 2^1024)',
+				{ skip: engine === 'new' },
+				async () => {
+					const [row] = await sql(
+						'SELECT CEIL(amount) AS c, FLOOR(amount) AS f, SQRT(amount * amount) AS s, POWER(amount, 2) AS p, +amount AS u FROM data.Ledger WHERE id = 1'
+					);
+					deepStrictEqual([row.c, row.f, row.s, row.p, row.u], [BIG_A, BIG_A, BIG_A, BIG_A * BIG_A, BIG_A]);
+					const [huge] = await sql('SELECT ROUND(amount) AS r FROM data.Ledger WHERE id = 9');
+					strictEqual(huge.r, HUGE);
+				}
+			);
 
 			for (const [route, where] of [
 				[
@@ -134,17 +140,21 @@ for (const engine of ['auto', 'legacy'] as const) {
 				],
 				['unindexed', 'qty < 99'],
 			]) {
-				test(`SUM, AVG, MEDIAN and PROD over BigInt values are exact (${route})`, async () => {
-					const rows = await sql(
-						`SELECT grp, SUM(amount) AS s, AVG(amount) AS a, MEDIAN(amount) AS med, PROD(amount) AS p, SUM(COALESCE(amount, 0)) AS c FROM data.Ledger WHERE ${where} GROUP BY grp`
-					);
-					const groups = Object.fromEntries(rows.map((row: { grp: string }) => [row.grp, row]));
-					for (const [grp, fields] of Object.entries(GROUPS)) {
-						for (const [field, value] of Object.entries(fields)) {
-							strictEqual(groups[grp][field], value, `${grp}.${field}`);
+				test(
+					`SUM, AVG, MEDIAN and PROD over BigInt values are exact (${route})`,
+					{ skip: engine === 'new' && route === 'unindexed' },
+					async () => {
+						const rows = await sql(
+							`SELECT grp, SUM(amount) AS s, AVG(amount) AS a, MEDIAN(amount) AS med, PROD(amount) AS p, SUM(COALESCE(amount, 0)) AS c FROM data.Ledger WHERE ${where} GROUP BY grp`
+						);
+						const groups = Object.fromEntries(rows.map((row: { grp: string }) => [row.grp, row]));
+						for (const [grp, fields] of Object.entries(GROUPS)) {
+							for (const [field, value] of Object.entries(fields)) {
+								strictEqual(groups[grp][field], value, `${grp}.${field}`);
+							}
 						}
 					}
-				});
+				);
 			}
 
 			test('SUM over 2^1024 reaches a JSON client as its digits', async () => {
@@ -160,23 +170,27 @@ for (const engine of ['auto', 'legacy'] as const) {
 				['indexed', 'id = 20'],
 				['unindexed', 'qty = 99'],
 			]) {
-				test(`UPDATE SET adds to a BigInt and an Any column exactly (${route})`, async () => {
-					await exact({
-						operation: 'upsert',
-						schema: 'data',
-						table: 'Ledger',
-						records: [{ id: 20, grp: 'update', amount: TWO_53, anyAmount: -TWO_53, qty: 99 }],
-					});
-					await sql(`UPDATE data.Ledger SET amount = amount + 1, anyAmount = anyAmount - 1 WHERE ${where}`);
-					const updated = await ledger(20);
-					deepStrictEqual([updated.amount, updated.anyAmount], [TWO_53 + 1n, -TWO_53 - 1n]);
-					const response = await raw(
-						{ operation: 'sql', sql: `UPDATE data.Ledger SET amount = amount + 0.5 WHERE ${where}` },
-						'application/json'
-					);
-					strictEqual(response.status, 400, response.body?.toString());
-					strictEqual((await ledger(20)).amount, TWO_53 + 1n);
-				});
+				test(
+					`UPDATE SET adds to a BigInt and an Any column exactly (${route})`,
+					{ skip: engine === 'new' && route === 'unindexed' },
+					async () => {
+						await exact({
+							operation: 'upsert',
+							schema: 'data',
+							table: 'Ledger',
+							records: [{ id: 20, grp: 'update', amount: TWO_53, anyAmount: -TWO_53, qty: 99 }],
+						});
+						await sql(`UPDATE data.Ledger SET amount = amount + 1, anyAmount = anyAmount - 1 WHERE ${where}`);
+						const updated = await ledger(20);
+						deepStrictEqual([updated.amount, updated.anyAmount], [TWO_53 + 1n, -TWO_53 - 1n]);
+						const response = await raw(
+							{ operation: 'sql', sql: `UPDATE data.Ledger SET amount = amount + 0.5 WHERE ${where}` },
+							'application/json'
+						);
+						strictEqual(response.status, 400, response.body?.toString());
+						strictEqual((await ledger(20)).amount, TWO_53 + 1n);
+					}
+				);
 			}
 		}
 	);
