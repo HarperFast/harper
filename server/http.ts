@@ -1312,7 +1312,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 				SERVERS[udsPathH2] = h2Front;
 				registerUdsCleanupPaths(udsPathH2, yamlPathH2);
 
-				const writeMetadataH2 = () => writeUdsMetadata(yamlPathH2, port, server, 'h2');
+				const writeMetadataH2 = () => writeUdsMetadata(yamlPathH2, port, server, 'h2', undefined, true);
 				publishUdsMetadata(udsPathH2, options.SNICallback.ready, server, writeMetadataH2);
 			}
 		}

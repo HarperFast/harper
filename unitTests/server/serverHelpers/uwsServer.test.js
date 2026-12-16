@@ -499,8 +499,11 @@ function afterCompleteResponse(raw) {
 	it('ignores early hints once the final response is selected, without reading their headers', async function () {
 		lateHints = Promise.withResolvers();
 		const { raw } = await rawExchange(socketPath, '/late-hints');
-		assert.strictEqual(await lateHints.promise, 'skipped');
 		assert.ok(raw.startsWith('HTTP/1.1 200 OK\r\n'), raw);
+		let timer;
+		const timeout = new Promise((resolve) => (timer = setTimeout(resolve, 5000, 'the late hint never ran')));
+		assert.strictEqual(await Promise.race([lateHints.promise, timeout]), 'skipped');
+		clearTimeout(timer);
 	});
 
 	it('routes a body-bearing QUERY request through the body path', async function () {

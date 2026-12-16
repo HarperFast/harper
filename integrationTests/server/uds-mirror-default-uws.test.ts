@@ -148,11 +148,17 @@ function suiteFor(name: string, env: Record<string, string>, expectUws: boolean)
 				return answered !== undefined;
 			}, 60_000);
 			strictEqual(await upgradeStatus(answered![0].socketPath, ctx), 101);
-			// what a proxy reads to send PROXY v2, which both servers decode
-			const yaml = await readFile(answered![0].socketPath.replace(/\.sock$/, '.yaml'), 'utf8');
-			strictEqual(/^proxyProtocolV2: true$/m.test(yaml), true);
+			// what a proxy reads to send PROXY v2, which every mirror decodes; it sends v2 to a route only when
+			// all of the route's sockets declare it
+			for (const name of await readdir(socketsDir)) {
+				if (!name.endsWith('.yaml')) continue;
+				const yaml = await readFile(join(socketsDir, name), 'utf8');
+				strictEqual(/^proxyProtocolV2: true$/m.test(yaml), true, name);
+			}
 			// a header the mirror did not read would make the request line unparseable
 			const plain = await answer(answered![0].socketPath, ctx);
+			// a fresh install serves nothing at /, so an answer that is not a 400 shows the request was parsed
+			strictEqual(plain?.status, 404);
 			deepStrictEqual(await answer(answered![0].socketPath, ctx, PROXY_V2), plain);
 		});
 	});

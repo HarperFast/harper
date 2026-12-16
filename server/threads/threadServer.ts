@@ -1074,7 +1074,8 @@ function onSocket(listener?: any, options?: any) {
 			SERVERS[udsPath] = udsServer;
 			httpComponent.registerUdsCleanupPaths(udsPath, yamlPath);
 
-			const writeMetadata = () => httpComponent.writeUdsMetadata(yamlPath, options.securePort, secureSocketServer);
+			const writeMetadata = () =>
+				httpComponent.writeUdsMetadata(yamlPath, options.securePort, secureSocketServer, undefined, undefined, true);
 			httpComponent.publishUdsMetadata(udsPath, SNICallback.ready, secureSocketServer, writeMetadata);
 		}
 	}
