@@ -523,6 +523,22 @@ class MySource extends Resource {
 
 Harper waits for the source to confirm the write before committing to the local cache (two-phase write).
 
+An incremental write (an HTTP `PATCH`, `Table.patch()`, a saved `update()`, or a SQL `UPDATE`) goes to the source's `patch` when the source defines one. When it defines `put` and no `patch`, Harper merges the change into the whole record and calls `put` with the result. A source class that defines neither refuses the write with `405`.
+
+<VersionBadge type="changed" version="v5.4.6" />
+
+For a source with `put` and no `patch`, the record the change is merged into is the one the cache holds, if a read would return it without asking the source. Otherwise Harper first reads the record with the source's `get`, and waits for it even where [`allowStaleWhileRevalidate`](#allowstalewhilerevalidateentry-id-boolean) would serve the cached record to a read:
+
+- If `get` returns nothing, or throws an error with status `404` or `410`, the write creates the record from the change alone.
+- If `get` fails in any other way, the write fails and `put` is not called. A request with `Cache-Control: only-if-cached` fails with `504`, and one with `Cache-Control: no-cache` reads the source even when the cache holds the record.
+- What `get` returned is not stored in the cache.
+
+When an incremental write goes to the source and the cache does not hold a record a read would return (it was never read, was invalidated, or has expired), the cache entry is left invalidated, so the next read loads the record from the source. Subscribers receive an `invalidate` event for that write instead of a `patch` event. A patch replicated from another node onto such an entry is stored the same way.
+
+Before v5.4.6, the merge used whatever the cache held, so a `PATCH` of a record that was not cached, was invalidated, or had expired put a partial or out-of-date record to the source, removing fields and Blobs the change did not name. A source with `patch` left the change alone, or merged into the expired record, as a live cache entry. A source class with `put` and no `patch` refused an incremental write with `405`.
+
+Reading from the source and writing back to it are two separate calls, so a write another client makes to the source between them is overwritten. A source that needs this to be atomic should define `patch`.
+
 <VersionBadge type="changed" version="v5.4.0" />
 
 On RocksDB, a source method that writes the record being written must do so after its first `await`, by when the cached write has been applied; that write then follows it. One made before that is refused with `409`, since the cached write would overwrite it. When the cached write goes through a `lock()` holder, the source method can not save that record through the holder (`409`, the lock stays usable), and before its first `await` it can not change the holder either. Outside `transaction()` an `update()` through the holder is refused too; inside `transaction()` one left unsaved is committed after the cached write. Await (or catch) every write a source method makes: a refused one is otherwise an unhandled rejection, and the cached write still commits.

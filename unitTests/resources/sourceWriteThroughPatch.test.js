@@ -1,0 +1,511 @@
+'use strict';
+
+require('../testUtils');
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor.js');
+const { table } = require('#src/resources/databases');
+const { Resource } = require('#src/resources/Resource');
+const { INVALIDATED } = require('#src/resources/Table');
+const { createBlob } = require('#src/resources/blob');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { transaction } = require('#src/resources/transaction');
+const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { REPLICATION_APPLY } = require('#src/resources/databaseLiveGuard');
+
+describe('Incremental writes through a caching table to its source', function () {
+	const BANNER = Buffer.alloc(24 * 1024, 'banner-bytes');
+	const ATTRIBUTES = [
+		{ name: 'id', isPrimaryKey: true },
+		{ name: 'sku', indexed: true },
+		{ name: 'price' },
+		{ name: 'title' },
+		{ name: 'revision' },
+		{ name: 'banner', type: 'Blob' },
+	];
+	let tableCount = 0;
+
+	/** The system of record: what the source reads and writes, and a log of the calls it received. */
+	function makeOrigin() {
+		return {
+			records: new Map(),
+			gets: 0,
+			puts: [],
+			patches: [],
+			ttl: undefined,
+			stale: false,
+			failure: undefined,
+			unavailable: false,
+		};
+	}
+	function seed(origin, id, revision = 'v1') {
+		origin.records.set(id, { id, sku: 'sku-' + id, price: 10, title: 'original', revision, banner: BANNER });
+	}
+	function read(origin, id, context) {
+		origin.gets++;
+		if (origin.failure) throw origin.failure;
+		if (origin.ttl !== undefined) context.expiresAt = Date.now() + origin.ttl;
+		const record = origin.records.get(id);
+		return record && { ...record, banner: record.banner && createBlob(record.banner) };
+	}
+	async function stored(record) {
+		const plain = {};
+		for (const name of Object.keys(record)) plain[name] = record[name];
+		if (plain.banner) plain.banner = Buffer.from(await plain.banner.bytes());
+		return plain;
+	}
+	async function replace(origin, id, record) {
+		const plain = await stored(record);
+		origin.puts.push(plain);
+		origin.records.set(id, plain);
+	}
+	async function merge(origin, id, update) {
+		const plain = await stored(update);
+		origin.patches.push(plain);
+		origin.records.set(id, { ...origin.records.get(id), ...plain });
+	}
+	function plainSource(origin, withPatch) {
+		const source = {
+			get: (id, context) => read(origin, id, context),
+			put: (id, record) => replace(origin, id, record),
+			delete: (id) => origin.records.delete(id),
+			allowStaleWhileRevalidate: () => origin.stale,
+			available: () => !origin.unavailable,
+		};
+		if (withPatch) source.patch = (id, update) => merge(origin, id, update);
+		return source;
+	}
+	function classSource(origin, methods) {
+		const Source = class extends Resource {
+			static available() {
+				return !origin.unavailable;
+			}
+			get() {
+				return read(origin, this.getId(), this.getContext());
+			}
+		};
+		if (methods.includes('put'))
+			Source.prototype.put = function (record) {
+				return replace(origin, this.getId(), record);
+			};
+		if (methods.includes('patch'))
+			Source.prototype.patch = function (update) {
+				return merge(origin, this.getId(), update);
+			};
+		if (methods.includes('delete'))
+			Source.prototype.delete = function () {
+				origin.records.delete(this.getId());
+			};
+		return Source;
+	}
+	function cachingTable(source, attributes = ATTRIBUTES) {
+		const Table = table({
+			database: 'source_write_through_patch',
+			table: 'Cache' + ++tableCount,
+			attributes,
+			audit: true,
+		});
+		Table.sourcedFrom(source);
+		return Table;
+	}
+
+	// the fill holds the record lock until its background commit settles
+	function filled(Table, id) {
+		return waitFor(() => {
+			const entry = Table.primaryStore.getEntry(id);
+			return !Table.primaryStore.hasLock(id) && entry?.value && !(entry.metadataFlags & INVALIDATED);
+		});
+	}
+	async function expired(Table, origin, id) {
+		origin.ttl = 20;
+		await Table.get(id);
+		origin.ttl = undefined;
+		await filled(Table, id);
+		// models elapsed time: the entry has to pass its own deadline
+		await waitFor(() => Table.primaryStore.getEntry(id).expiresAt < Date.now());
+	}
+	async function assertOrigin(origin, id, expected) {
+		const record = origin.records.get(id);
+		assert.ok(record, 'the origin lost the record');
+		const { banner, ...fields } = record;
+		assert.deepStrictEqual(fields, { id, sku: 'sku-' + id, price: 10, title: 'original', revision: 'v1', ...expected });
+		assert.ok(banner && BANNER.equals(banner), 'the origin lost the blob');
+	}
+	async function assertCached(Table, id, expected) {
+		const record = await Table.get(id);
+		for (const name of Object.keys(expected)) assert.strictEqual(record[name], expected[name], name);
+		assert.strictEqual(record.sku, 'sku-' + id);
+		assert.ok(BANNER.equals(Buffer.from(await record.banner.bytes())), 'the cache lost the blob');
+	}
+	function isStub(Table, id) {
+		return Boolean(Table.primaryStore.getEntry(id).metadataFlags & INVALIDATED);
+	}
+	async function lastLogged(Table, id) {
+		const history = await Table.getHistoryOfRecord(id);
+		return history[history.length - 1].type;
+	}
+	function applyFromPeer(Table, id, delta) {
+		const version = Date.now();
+		const nodeId = getIdOfRemoteNode('source-write-through-peer', Table.auditStore);
+		const context = { source: {}, sourceApply: true, timestamp: version, [REPLICATION_APPLY]: true };
+		return transaction(context, async () => {
+			const resource = await Table.getResource(id, context);
+			return resource._writeUpdate(id, delta, false, { isNotification: true, nodeId, version });
+		});
+	}
+
+	before(function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+	});
+
+	for (const shape of ['plain object', 'Resource subclass']) {
+		describe(`a ${shape} source with put and no patch`, function () {
+			let Table, origin;
+			before(function () {
+				origin = makeOrigin();
+				Table = cachingTable(
+					shape === 'plain object' ? plainSource(origin, false) : classSource(origin, ['put', 'delete'])
+				);
+			});
+			beforeEach(function () {
+				origin.gets = 0;
+				origin.puts.length = 0;
+				origin.stale = false;
+				origin.failure = undefined;
+				origin.unavailable = false;
+			});
+
+			it('patches a record it has cached without asking the source for it again', async function () {
+				seed(origin, 'warm');
+				await Table.get('warm');
+				await filled(Table, 'warm');
+				await Table.patch('warm', { title: 'patched' });
+				assert.strictEqual(origin.gets, 1);
+				await assertOrigin(origin, 'warm', { title: 'patched' });
+				await assertCached(Table, 'warm', { title: 'patched', revision: 'v1' });
+			});
+
+			it('patches a record it has never read', async function () {
+				seed(origin, 'cold');
+				await Table.patch('cold', { title: 'patched' });
+				assert.strictEqual(origin.gets, 1);
+				assert.strictEqual(origin.puts.length, 1);
+				await assertOrigin(origin, 'cold', { title: 'patched' });
+				// what the write read from the source is not cached: this write supersedes it
+				assert.ok(isStub(Table, 'cold'), 'the write left a live cache entry');
+				assert.strictEqual(await lastLogged(Table, 'cold'), 'invalidate');
+				await assertCached(Table, 'cold', { title: 'patched', revision: 'v1' });
+				assert.strictEqual(origin.gets, 2);
+			});
+
+			it('logs a patch of a record it has cached as a patch', async function () {
+				seed(origin, 'warm-log');
+				await Table.get('warm-log');
+				await filled(Table, 'warm-log');
+				await Table.patch('warm-log', { title: 'patched' });
+				assert.ok(!isStub(Table, 'warm-log'));
+				assert.strictEqual(await lastLogged(Table, 'warm-log'), 'patch');
+			});
+
+			it('does not write a record the source failed to supply', async function () {
+				seed(origin, 'unreadable');
+				await expired(Table, origin, 'unreadable');
+				seed(origin, 'unreadable', 'v3');
+				// a read is served the expired record on this failure; a write has no use for it
+				origin.failure = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+				await assert.rejects(async () => Table.patch('unreadable', { title: 'patched' }), /socket hang up/);
+				origin.failure = Object.assign(new Error('forbidden'), { statusCode: 403 });
+				await assert.rejects(async () => Table.patch('unreadable', { title: 'patched' }), /forbidden/);
+				assert.strictEqual(origin.puts.length, 0);
+				await assertOrigin(origin, 'unreadable', { revision: 'v3' });
+			});
+
+			it('does not write a record the source declined to supply', async function () {
+				seed(origin, 'declined');
+				origin.unavailable = true;
+				await assert.rejects(
+					async () => Table.patch('declined', { title: 'patched' }),
+					(error) => error.statusCode === 503
+				);
+				assert.strictEqual(origin.gets, 0);
+				assert.strictEqual(origin.puts.length, 0);
+				await assertOrigin(origin, 'declined', {});
+			});
+
+			it('creates the record when the source reports it missing', async function () {
+				origin.failure = Object.assign(new Error('no such record'), { statusCode: 404 });
+				await Table.patch('reported-missing', { title: 'created' });
+				assert.deepStrictEqual(origin.puts, [{ id: 'reported-missing', title: 'created' }]);
+			});
+
+			it('does not write a record it must not ask the source for', async function () {
+				seed(origin, 'only-if-cached');
+				await assert.rejects(
+					async () => Table.patch('only-if-cached', { title: 'patched' }, { onlyIfCached: true }),
+					(error) => error.statusCode === 504
+				);
+				assert.strictEqual(origin.gets, 0);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('asks the source for a cached record when the request refuses the cache', async function () {
+				seed(origin, 'no-cache');
+				await Table.get('no-cache');
+				await filled(Table, 'no-cache');
+				seed(origin, 'no-cache', 'v2');
+				await Table.patch('no-cache', { title: 'patched' }, { noCache: true });
+				await assertOrigin(origin, 'no-cache', { title: 'patched', revision: 'v2' });
+			});
+
+			it('merges onto the record the cache holds now, not the one an instance loaded', async function () {
+				seed(origin, 'retained');
+				await Table.get('retained');
+				await filled(Table, 'retained');
+				const context = {};
+				await transaction(context, async () => {
+					const record = await Table.update('retained', context);
+					// another request refreshes the cached record while this one holds its instance
+					seed(origin, 'retained', 'v2');
+					await Table.invalidate('retained', {});
+					await Table.get('retained', {});
+					await filled(Table, 'retained');
+					record.title = 'patched';
+				});
+				await assertOrigin(origin, 'retained', { title: 'patched', revision: 'v2' });
+			});
+
+			it('stores a patch replicated from a peer onto a record it does not hold as a stub', async function () {
+				seed(origin, 'from-peer');
+				await applyFromPeer(Table, 'from-peer', { title: 'patched by peer' });
+				assert.ok(isStub(Table, 'from-peer'), 'the replicated patch became a live cache entry');
+				seed(origin, 'from-peer-warm');
+				await Table.get('from-peer-warm');
+				await filled(Table, 'from-peer-warm');
+				await applyFromPeer(Table, 'from-peer-warm', { title: 'patched by peer' });
+				assert.ok(!isStub(Table, 'from-peer-warm'));
+				assert.strictEqual(Table.primaryStore.getEntry('from-peer-warm').value.title, 'patched by peer');
+			});
+
+			it('patches a record whose cache fill has not committed yet', async function () {
+				seed(origin, 'just-read');
+				await Table.get('just-read');
+				await Table.patch('just-read', { title: 'patched' });
+				await assertOrigin(origin, 'just-read', { title: 'patched' });
+				await assertCached(Table, 'just-read', { title: 'patched', revision: 'v1' });
+			});
+
+			it('patches the current origin version of an invalidated record', async function () {
+				seed(origin, 'invalidated');
+				await Table.get('invalidated');
+				await filled(Table, 'invalidated');
+				seed(origin, 'invalidated', 'v2');
+				await Table.invalidate('invalidated');
+				await Table.patch('invalidated', { title: 'patched' });
+				await assertOrigin(origin, 'invalidated', { title: 'patched', revision: 'v2' });
+				await assertCached(Table, 'invalidated', { title: 'patched', revision: 'v2' });
+			});
+
+			it('patches the current origin version of an expired record', async function () {
+				seed(origin, 'expired');
+				await expired(Table, origin, 'expired');
+				seed(origin, 'expired', 'v3');
+				await Table.patch('expired', { title: 'patched' });
+				await assertOrigin(origin, 'expired', { title: 'patched', revision: 'v3' });
+				await assertCached(Table, 'expired', { title: 'patched', revision: 'v3' });
+			});
+
+			it('waits for the source even where a read would be served the expired record', async function () {
+				seed(origin, 'stale');
+				await expired(Table, origin, 'stale');
+				seed(origin, 'stale', 'v3');
+				origin.stale = true;
+				await Table.patch('stale', { title: 'patched' });
+				origin.stale = false;
+				await assertOrigin(origin, 'stale', { title: 'patched', revision: 'v3' });
+				await assertCached(Table, 'stale', { title: 'patched', revision: 'v3' });
+			});
+
+			it('writes a record the origin does not have, asking for it once', async function () {
+				await Table.patch('absent', { title: 'created' });
+				assert.strictEqual(origin.gets, 1);
+				assert.strictEqual(origin.puts.length, 1);
+				assert.strictEqual(origin.records.get('absent').title, 'created');
+				assert.strictEqual((await Table.get('absent')).title, 'created');
+			});
+
+			it('saves changes made to an update() instance of a record it has never read', async function () {
+				seed(origin, 'instance');
+				const context = {};
+				await transaction(context, async () => {
+					const record = await Table.update('instance', context);
+					record.title = 'patched';
+				});
+				await assertOrigin(origin, 'instance', { title: 'patched' });
+				await assertCached(Table, 'instance', { title: 'patched', revision: 'v1' });
+			});
+
+			it('saves update() data for a record it has never read', async function () {
+				seed(origin, 'instance-data');
+				await Table.update('instance-data', { title: 'patched' });
+				await assertOrigin(origin, 'instance-data', { title: 'patched' });
+			});
+
+			it('applies an operation to the current origin value', async function () {
+				seed(origin, 'counter');
+				await Table.patch('counter', { price: { __op__: 'add', value: 5 } });
+				await assertOrigin(origin, 'counter', { price: 15 });
+			});
+
+			it('patches through a subclass that does not load instances', async function () {
+				const Endpoint = class extends Table {
+					static loadAsInstance = false;
+				};
+				seed(origin, 'static-cold');
+				await Endpoint.patch('static-cold', { title: 'patched' });
+				await assertOrigin(origin, 'static-cold', { title: 'patched' });
+				seed(origin, 'static-stale');
+				await expired(Table, origin, 'static-stale');
+				seed(origin, 'static-stale', 'v3');
+				origin.stale = true;
+				await Endpoint.patch('static-stale', { title: 'patched' });
+				origin.stale = false;
+				await assertOrigin(origin, 'static-stale', { title: 'patched', revision: 'v3' });
+			});
+
+			it('still replaces the record on a put', async function () {
+				seed(origin, 'replaced');
+				await Table.put('replaced', { title: 'replacement' });
+				assert.strictEqual(origin.gets, 0);
+				assert.deepStrictEqual(origin.records.get('replaced'), { id: 'replaced', title: 'replacement' });
+				assert.strictEqual(await lastLogged(Table, 'replaced'), 'put');
+			});
+		});
+	}
+
+	for (const shape of ['plain object', 'Resource subclass']) {
+		describe(`a ${shape} source with patch`, function () {
+			let Table, origin;
+			before(function () {
+				origin = makeOrigin();
+				Table = cachingTable(
+					shape === 'plain object' ? plainSource(origin, true) : classSource(origin, ['put', 'patch', 'delete'])
+				);
+			});
+			beforeEach(function () {
+				origin.gets = 0;
+				origin.puts.length = 0;
+				origin.patches.length = 0;
+			});
+
+			async function assertReloads(id, expected, logged = 'invalidate') {
+				assert.deepStrictEqual(origin.patches, [{ title: 'patched' }]);
+				assert.strictEqual(origin.puts.length, 0);
+				assert.ok(isStub(Table, id), 'the patch became a live cache entry');
+				assert.strictEqual(await lastLogged(Table, id), logged);
+				const gets = origin.gets;
+				await assertCached(Table, id, expected);
+				assert.strictEqual(origin.gets, gets + 1);
+			}
+
+			it('merges a patch into a record it has cached', async function () {
+				seed(origin, 'warm');
+				await Table.get('warm');
+				await filled(Table, 'warm');
+				await Table.patch('warm', { title: 'patched' });
+				assert.deepStrictEqual(origin.patches, [{ title: 'patched' }]);
+				assert.ok(!isStub(Table, 'warm'));
+				await assertCached(Table, 'warm', { title: 'patched', revision: 'v1' });
+				assert.strictEqual(origin.gets, 1);
+			});
+
+			it('leaves a record it has never read to be loaded from the source', async function () {
+				seed(origin, 'cold');
+				await Table.patch('cold', { title: 'patched' });
+				assert.strictEqual(origin.gets, 0);
+				await assertReloads('cold', { title: 'patched', revision: 'v1' });
+			});
+
+			it('leaves an expired record to be loaded from the source', async function () {
+				seed(origin, 'expired');
+				await expired(Table, origin, 'expired');
+				seed(origin, 'expired', 'v3');
+				origin.gets = 0;
+				await Table.patch('expired', { title: 'patched' });
+				assert.strictEqual(origin.gets, 0);
+				await assertReloads('expired', { title: 'patched', revision: 'v3' });
+			});
+
+			it('leaves an invalidated record to be loaded from the source', async function () {
+				seed(origin, 'invalidated');
+				await Table.get('invalidated');
+				await filled(Table, 'invalidated');
+				seed(origin, 'invalidated', 'v2');
+				await Table.invalidate('invalidated');
+				await Table.patch('invalidated', { title: 'patched' });
+				// its base carries the flag, which replay and peers hold too
+				await assertReloads('invalidated', { title: 'patched', revision: 'v2' }, 'patch');
+			});
+		});
+	}
+
+	describe('a Resource subclass source with only get', function () {
+		let Table, origin;
+		before(function () {
+			origin = makeOrigin();
+			Table = cachingTable(classSource(origin, []));
+		});
+
+		for (const [method, write] of [
+			['put', () => Table.put('read-only', { title: 'replacement' })],
+			['patch', () => Table.patch('read-only', { title: 'patched' })],
+			['delete', () => Table.delete('read-only')],
+		]) {
+			it(`refuses a ${method}`, async function () {
+				seed(origin, 'read-only');
+				await assert.rejects(
+					async () => write(),
+					(error) => error.statusCode === 405
+				);
+				await assertOrigin(origin, 'read-only', {});
+			});
+		}
+	});
+
+	describe('a plain object source with only get', function () {
+		let Table, origin;
+		before(function () {
+			origin = makeOrigin();
+			Table = cachingTable({ get: (id, context) => read(origin, id, context) });
+		});
+
+		it('keeps a patch that creates a local record', async function () {
+			await Table.patch('local', { title: 'local only' });
+			assert.ok(!isStub(Table, 'local'));
+			assert.strictEqual(await lastLogged(Table, 'local'), 'patch');
+			assert.strictEqual((await Table.get('local')).title, 'local only');
+		});
+
+		it('keeps a local record a peer created with a patch', async function () {
+			await applyFromPeer(Table, 'local-on-peer', { title: 'local only' });
+			assert.ok(!isStub(Table, 'local-on-peer'));
+			assert.strictEqual((await Table.get('local-on-peer')).title, 'local only');
+		});
+	});
+
+	describe('a table that assigns a created time', function () {
+		it('keeps the created time of the record the source holds', async function () {
+			const origin = makeOrigin();
+			const Table = cachingTable(plainSource(origin, false), [
+				...ATTRIBUTES,
+				{ name: 'created', type: 'Float', assignCreatedTime: true },
+			]);
+			seed(origin, 'aged');
+			origin.records.get('aged').created = 1000;
+			await Table.patch('aged', { title: 'patched' });
+			assert.strictEqual(origin.records.get('aged').created, 1000);
+			await Table.patch('new', { title: 'created' });
+			assert.ok(origin.records.get('new').created > 1000);
+		});
+	});
+});
