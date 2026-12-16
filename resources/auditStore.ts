@@ -2004,6 +2004,7 @@ const SNAPSHOT_JOIN_KEY = Symbol.for('snapshot-join');
 const SEQ_KEY = Symbol.for('seq');
 const REMOTE_NODE_IDS_KEY = Symbol.for('remote-ids');
 const COPY_BOUND_KEY = Symbol.for('copyBound');
+const COPY_FENCE_KEY = Symbol.for('copyFence');
 
 export interface SnapshotJoinIdentity {
 	/** The node the copy was taken from, as that node reported its own name. */
@@ -2145,6 +2146,12 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 					for (const originId of Object.keys(value ?? {})) unnamed(Number(originId));
 					// rows of that name that arrived by copy leave no log and no seq row
 					if (mintedId !== undefined && value && Object.hasOwn(value, mintedId))
+						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
+				}
+				for (const { key } of catalogue.getRange(catalogueRange(COPY_FENCE_KEY))) {
+					if (!Array.isArray(key)) continue;
+					unnamed(key[1]);
+					if (mintedId !== undefined && key[1] === mintedId)
 						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
 				}
 				commitAuditMetadata(

@@ -498,6 +498,17 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			});
 			await refused(copy, {}, /origin id 4242, which it has no name for/);
 		});
+		it('a copy fence from a peer the copy has no name for, or from the joining name', async () => {
+			const unnamedFence = await sourceCopy({
+				prepare: (Node, dbis) => dbis.put([Symbol.for('copyFence'), 4243], { fence: 900 }),
+			});
+			await refused(unnamedFence, {}, /origin id 4243, which it has no name for/);
+			const joinerFence = await sourceCopy({
+				prepare: (Node, dbis) =>
+					dbis.put([Symbol.for('copyFence'), getIdOfRemoteNode(JOINER, Node.auditStore)], { fence: 900 }),
+			});
+			await refused(joinerFence, {}, /holds what the source received from join-/);
+		});
 		it('a joining name whose log the source has purged empty', async function () {
 			if (!isRocksDB) return this.skip();
 			const copy = await sourceCopy();
