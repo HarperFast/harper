@@ -950,7 +950,7 @@ const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
 type ReplayLogScan = Map<string, any[]> | null;
 // a struct record (randomAccessFields) keeps its stored fields on accessors; any other record's toJSON may be the
 // table's response serializer, which runs resolvers
-function storedFields(record: any) {
+export function storedFields(record: any) {
 	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
 }
 // one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
