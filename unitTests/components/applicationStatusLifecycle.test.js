@@ -613,20 +613,93 @@ describe('application status across directory scans', function () {
 		assert.equal(registry.getStatus('status-unheld.eu')?.loadFailed, true);
 	});
 
-	it("keeps a dedicated worker's failure while a deferred reload of the application failing over it runs", async () => {
-		lifecycle.dedicatedWorkerFailed('status-window.eu', new Error('dedicated worker did not start'), 'failed to load');
-		const shop = await application('status-window', 'eu:\n  package: eu\n');
+	for (const [outcome, reloadedConfig, endsHealthy] of [
+		['fails again', 'eu:\n  package: eu\n', false],
+		['heals', '{}\n', true],
+	]) {
+		it(`holds a dedicated worker's failure through a deferred reload that ${outcome}, then settles it`, async () => {
+			const name = `status-window-${outcome.split(' ')[0]}`;
+			let reloading;
+			let release;
+			const gate = new Promise((resolve) => (release = resolve));
+			plugin(`${name}Gate`, {
+				startOnMainThread() {
+					reloading = true;
+					return gate;
+				},
+			});
+			lifecycle.dedicatedWorkerFailed(`${name}.eu`, new Error('dedicated worker did not start'), 'failed to load');
+			const shop = await application(name, 'eu:\n  package: eu\n');
+			await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+			await scan();
+			await application(`${name}.eu`, 'statusLoadsProbe: {}\n');
+			// the gate holds the reload before it reaches `eu`
+			await fs.writeFile(path.join(shop, 'config.yaml'), `${name}Gate: {}\n${reloadedConfig}`);
+
+			// its preparation is still settling, so its reload runs after this scan's loads
+			const scanning = scan(new Map([[name, new ComponentPreparationLockTimeoutError('preparation in progress')]]));
+			await waitFor(() => reloading && statusOf(`${name}.eu.statusLoadsProbe`) === STATUS.HEALTHY, 5000);
+			const pending = registry.getStatus(`${name}.eu`);
+			assert.equal(pending?.loadFailedOnWorker, true, 'the colliding load leaves it while the reload is pending');
+			assert.equal(pending?.message, 'failed to load');
+
+			release();
+			await scanning;
+			await waitFor(() => registry.getStatus(name)?.status === STATUS.HEALTHY, 5000);
+			// the released application reloads on the next scan
+			await scan();
+
+			if (endsHealthy) {
+				assert.equal(statusOf(`${name}.eu`), STATUS.HEALTHY, 'released once the reload records it no longer');
+				assert.notEqual(registry.getStatus(`${name}.eu`)?.loadFailed, true);
+			} else {
+				assert.equal(registry.getStatus(`${name}.eu`)?.loadFailedOnWorker, true, 'kept: the reload recorded it again');
+				assert.equal(registry.getStatus(`${name}.eu`)?.message, 'failed to load');
+			}
+		});
+	}
+
+	it('gives up the failures of a retried application that does not load in the scan', async () => {
+		lifecycle.dedicatedWorkerFailed('status-refused.eu', new Error('dedicated worker did not start'), 'failed to load');
+		const shop = await application('status-refused', 'eu:\n  package: eu\n');
 		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
 		await scan();
-		await application('status-window.eu', 'statusLoadsProbe: {}\n');
+		await application('status-refused.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(registry.getStatus('status-refused.eu')?.loadFailed, true, 'precondition');
 
-		// its preparation is still settling, so its reload runs after this scan's loads
-		await scan(new Map([['status-window', new ComponentPreparationLockTimeoutError('preparation in progress')]]));
-		await waitFor(() => registry.getStatus('status-window.eu')?.message !== undefined, 5000);
-		await new Promise((resolve) => setTimeout(resolve, 200));
+		// retried before the scan's loads, then refused rather than loaded
+		await componentLoader.loadComponentDirectories(
+			new Map(),
+			{ isWorker: false, set() {} },
+			new WeakMap(),
+			undefined,
+			new Map([['status-refused', new Error('release of status-refused was rejected')]])
+		);
 
-		assert.equal(registry.getStatus('status-window.eu')?.loadFailedOnWorker, true);
-		assert.equal(registry.getStatus('status-window.eu')?.message, 'failed to load');
+		assert.equal(statusOf('status-refused.eu'), STATUS.HEALTHY);
+		assert.notEqual(registry.getStatus('status-refused.eu')?.loadFailed, true);
+	});
+
+	it('does not release a failure whose key took a newer report during the retry', async () => {
+		plugin('statusReportsOverProbe', {
+			startOnMainThread() {
+				statusForComponent('status-newer.eu').warning('reported during the retry');
+			},
+		});
+		lifecycle.dedicatedWorkerFailed('status-newer.eu', new Error('dedicated worker did not start'), 'failed to load');
+		const shop = await application('status-newer', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await scan();
+		await application('status-newer.eu', 'statusLoadsProbe: {}\n');
+		await scan();
+		assert.equal(registry.getStatus('status-newer.eu')?.loadFailed, true, 'precondition');
+
+		// healed, and its reload reports on the key it had failed
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusReportsOverProbe: {}\n');
+		await scan();
+
+		assert.equal(registry.getStatus('status-newer.eu')?.message, 'reported during the retry');
 	});
 
 	it('keeps the failure over an application no longer isolated while the application failing over it keeps failing', async () => {
