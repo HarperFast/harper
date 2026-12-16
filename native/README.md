@@ -147,27 +147,39 @@ records are dead. `lib/compaction.ts` provides that for Harper's primary records
 [rocksdb-js](https://github.com/HarperFast/rocksdb-js) calls on its compaction threads, and that
 returns the time after which a record may be removed.
 
-This part only provides that function. Harper does not open any database with a filter, and the
-rocksdb-js it pins (2.16.1) has no option to take one: the `compactionFilter: { native }` open option
-comes with a later rocksdb-js release ([rocksdb-js#312](https://github.com/HarperFast/rocksdb-js/issues/312)).
+Harper opens every table's primary store with its own filter (`openPrimaryRocksStore` in
+`resources/databases.ts`) and sets the filter's rules from the table (`applyRecordFilterRules` in
+`resources/Table.ts`). The `compactionFilter: { native }` open option belongs to a rocksdb-js release
+later than the one Harper pins (2.16.1), which ignores it: until the pin moves, no compaction calls the
+function ([rocksdb-js#312](https://github.com/HarperFast/rocksdb-js/issues/312)).
 
 ```ts
-import { createRecordFilter } from './lib/compaction.ts';
+import { createRecordFilter, setRecordFilterRules, stopRecordFilterExpiration } from './lib/compaction.ts';
 
-const filter = createRecordFilter({
+const filter = createRecordFilter(databasePath, storeName);
+RocksDatabase.open(databasePath, { name: storeName, compactionFilter: { native: filter } });
+setRecordFilterRules(filter, {
 	expiration: { graceMs: 60_000 },
 	tombstone: { retentionMs: 3 * 24 * 60 * 60 * 1000 },
 });
-// With that rocksdb-js release: RocksDatabase.open(path, { name, compactionFilter: { native: filter } })
+// later, before the table gets its first index
+stopRecordFilterExpiration(filter);
 ```
 
-- `createRecordFilter(rules)` returns the filter for `rules`. Each rule is optional, but a filter needs
-  at least one, and each duration must be a finite number of milliseconds, 0 or more. An unknown rule
-  or option throws. So does the first call when `harper.node` does not load, or was built before this
-  part existed: importing the module loads nothing.
-- `recordFilterAddress(filter)` returns the address rocksdb-js receives. Equal rules give every thread
-  the same address, because rocksdb-js treats a different address for an open column family as
-  different rules. A filter is never freed.
+- `createRecordFilter(databasePath, storeName)` returns the filter of that store. Every thread gets the
+  same filter for the same path and name, because rocksdb-js refuses a column family two different
+  ones. It starts with no rule, so it removes nothing, and it is never freed. The first call throws
+  when `harper.node` does not load or was built before this part existed: importing the module loads
+  nothing.
+- `setRecordFilterRules(filter, rules)` replaces both rules, for every thread and for compactions that
+  are already running. A rule left out is turned off. Each duration must be a finite number of
+  milliseconds, 0 or more, and an unknown rule or option throws.
+- `stopRecordFilterExpiration(filter)` turns the expiration rule off for the rest of the process.
+  `setRecordFilterRules` cannot turn it back on, so a thread that has not yet seen the table's new
+  index cannot undo it.
+- `recordFilterState(filter)` returns the rules in effect, whether expiration was stopped, and
+  `lowestGraceMs`: the shortest grace the expiration rule ever had in this process.
+- `recordFilterAddress(filter)` returns the address rocksdb-js receives.
 - `removableAfter(filter, key, value)` makes the call rocksdb-js makes and returns its answer: a time
   in milliseconds since the epoch, or `Infinity` for a value that is kept. It is for tests and
   diagnostics.
@@ -206,27 +218,30 @@ Every other value is kept (the function returns infinity):
 
 ### What the caller must guarantee
 
-- Every value in the column family was written with the header. A value written without one that
-  happens to begin with the same bytes cannot be told apart from a row. A store that `copyDb` migrated
-  can hold such values, since it writes a source record that had no version without a header.
-- Removing the key is the whole cleanup. A record with entries in an index must not be in a column
-  family that has an `expiration` rule, and neither must a caching table's: its cleanup leaves a row
-  alone while a fetch from the source holds the record's lock, which a compaction cannot see.
-- `graceMs` is at least the table's eviction time in milliseconds (a table's `eviction` is in
-  seconds). Harper keeps an expired record until its eviction
-  time has passed too, and a shorter grace removes it sooner.
-- `retentionMs` is at least as long as anything still needs the deletion: the audit retention, and
-  the longest time a replication peer can take to catch up. Once the row is gone, an older write from
-  such a peer recreates the record.
-- The rules do not need to change while the column family is open. A filter's rules are fixed, and
-  rocksdb-js refuses a different filter for a column family that any thread has open.
+- Every value in the store was written with the header. A value written without one that happens to
+  begin with the same bytes cannot be told apart from a row. `copyDb` writes the header on every record
+  it migrates, with the time of the copy for a source record that had no version; a store migrated by
+  an earlier Harper can still hold such a record without one.
+- Removing the key is the whole cleanup while the `expiration` rule is on. Harper turns it on only for
+  a table with no index of any kind and no source: an index entry would be left without its row, and a
+  caching table's cleanup leaves a row alone while a fetch from the source holds the record's lock,
+  which a compaction cannot see.
+- `graceMs` is the table's eviction time in milliseconds (a table's `eviction` is in seconds), and
+  `retentionMs` the audit retention: the two horizons Harper's own cleanup scan uses. Once a deleted
+  record's row is gone, an older write from a peer that never saw the deletion recreates the record.
+- Stopping the expiration rule does not reach a compaction that is already running: it can still
+  remove a row it was told had expired, one whose expiry plus `lowestGraceMs` is in the past. Harper
+  stops the rule before the backfill of a new index reads its first row, and the backfill writes each
+  such row again, unchanged, before indexing it. rocksdb-js applies a removal as a delete at the row's
+  own sequence number, which the newer write is above, so the row stays for the cleanup scan to evict
+  together with its index entries.
 
 ### The contract with rocksdb-js
 
 `src/compaction/rocksdb_js_record_filter.h` declares the struct the filter's address points to, and the
 Node-API type tag on the value that carries it. A rocksdb-js release that takes a filter has its own copy of those declarations;
-neither addon links against the other. Only raw bytes cross the call. The struct and its rules never
-change and are never freed.
+neither addon links against the other. Only raw bytes cross the call. The struct never changes and
+neither it nor the rules behind it are freed; the rules are atomics the function reads on every call.
 
 The contract puts these on the rocksdb-js release that takes a filter. None is in the rocksdb-js
 Harper pins, so check each against that release's copy of the header before Harper opens a database

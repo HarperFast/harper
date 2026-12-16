@@ -5,10 +5,10 @@
 #include "rocksdb_js_record_filter.h"
 
 #include <cmath>
-#include <cstring>
 #include <map>
 #include <mutex>
 #include <new>
+#include <string>
 #include <utility>
 
 using namespace harper::compaction;
@@ -23,24 +23,34 @@ struct RecordFilter {
 	RecordFilterRules rules;
 };
 
-uint64_t bitsOf(double value) noexcept {
-	uint64_t bits;
-	std::memcpy(&bits, &value, sizeof bits);
-	return bits;
+std::mutex& filtersMutex() {
+	static std::mutex& mutex = *new std::mutex;
+	return mutex;
 }
 
-// One filter per distinct rule values for the whole process, immutable and never freed: rocksdb-js
-// compares the address every thread passes for a column family, and a compaction may call it at any time.
-RecordFilter* internFilter(RecordFilterRules rules) {
-	static std::mutex& mutex = *new std::mutex;
-	static auto& filters = *new std::map<std::pair<uint64_t, uint64_t>, RecordFilter*>;
-	const std::lock_guard<std::mutex> lock(mutex);
-	RecordFilter*& filter = filters[{bitsOf(rules.expirationGraceMs), bitsOf(rules.tombstoneRetentionMs)}];
+// One filter per database path and store name for the whole process, never freed: rocksdb-js compares
+// the address every thread passes for a column family, and a compaction may call it at any time. The
+// struct rocksdb-js reads never changes; only the rules behind its ctx do.
+RecordFilter* internFilter(std::string database, std::string store) {
+	static auto& filters = *new std::map<std::pair<std::string, std::string>, RecordFilter*>;
+	const std::lock_guard<std::mutex> lock(filtersMutex());
+	RecordFilter*& filter = filters[{std::move(database), std::move(store)}];
 	if (!filter) {
-		filter = new RecordFilter{{ROCKSDB_JS_RECORD_FILTER_ABI_VERSION, 0, nullptr, &removableAfter}, rules};
-		filter->abi.ctx = &filter->rules;
+		auto* created = new RecordFilter;
+		created->abi = {ROCKSDB_JS_RECORD_FILTER_ABI_VERSION, 0, &created->rules, &removableAfter};
+		filter = created;
 	}
 	return filter;
+}
+
+bool readString(napi_env env, napi_value value, const char* message, std::string* string) {
+	size_t length;
+	if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok) {
+		napi_throw_type_error(env, nullptr, message);
+		return false;
+	}
+	string->resize(length);
+	return napi_get_value_string_utf8(env, value, string->data(), length + 1, &length) == napi_ok;
 }
 
 bool readDuration(napi_env env, napi_value value, const char* name, double* duration) {
@@ -56,8 +66,7 @@ bool readDuration(napi_env env, napi_value value, const char* name, double* dura
 		napi_throw_type_error(env, nullptr, name);
 		return false;
 	}
-	// -0 would intern apart from 0
-	*duration = number + 0.0;
+	*duration = number;
 	return true;
 }
 
@@ -65,20 +74,17 @@ napi_value createRecordFilter(napi_env env, napi_callback_info info) {
 	size_t argc = 2;
 	napi_value argv[2];
 	if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 2) {
-		napi_throw_type_error(env, nullptr, "createRecordFilter takes graceMs and retentionMs");
+		napi_throw_type_error(env, nullptr, "createRecordFilter takes a database path and a store name");
 		return nullptr;
 	}
-	RecordFilterRules rules;
-	if (!readDuration(env, argv[0], "graceMs must be a finite number >= 0", &rules.expirationGraceMs)) return nullptr;
-	if (!readDuration(env, argv[1], "retentionMs must be a finite number >= 0", &rules.tombstoneRetentionMs))
+	std::string database;
+	std::string store;
+	if (!readString(env, argv[0], "The database path must be a string", &database) ||
+		!readString(env, argv[1], "The store name must be a string", &store))
 		return nullptr;
-	if (rules.expirationGraceMs < 0 && rules.tombstoneRetentionMs < 0) {
-		napi_throw_type_error(env, nullptr, "A record filter needs at least one rule");
-		return nullptr;
-	}
 	RecordFilter* filter;
 	try {
-		filter = internFilter(rules);
+		filter = internFilter(std::move(database), std::move(store));
 	} catch (const std::bad_alloc&) {
 		napi_throw_error(env, nullptr, "Out of memory creating a record filter");
 		return nullptr;
@@ -122,6 +128,81 @@ napi_value recordFilterAddress(napi_env env, napi_callback_info info) {
 	napi_value address;
 	if (napi_create_bigint_uint64(env, reinterpret_cast<uintptr_t>(filter), &address) != napi_ok) return nullptr;
 	return address;
+}
+
+// Only filters this addon created have RecordFilterRules behind ctx.
+RecordFilterRules* rulesOf(napi_env env, napi_value value) {
+	const auto* filter = filterOf(env, value);
+	if (!filter) return nullptr;
+	if (filter->removable_after != &removableAfter) {
+		napi_throw_type_error(env, nullptr, "Expected a record filter from createRecordFilter");
+		return nullptr;
+	}
+	return static_cast<RecordFilterRules*>(filter->ctx);
+}
+
+napi_value setRecordFilterRules(napi_env env, napi_callback_info info) {
+	size_t argc = 3;
+	napi_value argv[3];
+	if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 3) {
+		napi_throw_type_error(env, nullptr, "setRecordFilterRules takes a filter, graceMs and retentionMs");
+		return nullptr;
+	}
+	RecordFilterRules* rules = rulesOf(env, argv[0]);
+	if (!rules) return nullptr;
+	double graceMs;
+	double retentionMs;
+	if (!readDuration(env, argv[1], "graceMs must be a finite number >= 0", &graceMs) ||
+		!readDuration(env, argv[2], "retentionMs must be a finite number >= 0", &retentionMs))
+		return nullptr;
+	// serialized, so that lowestGraceMs cannot miss a grace another thread set at the same time
+	const std::lock_guard<std::mutex> lock(filtersMutex());
+	if (graceMs >= 0 && !rules->expirationStopped.load() && graceMs < rules->lowestGraceMs.load())
+		rules->lowestGraceMs.store(graceMs);
+	rules->expirationGraceMs.store(graceMs);
+	rules->tombstoneRetentionMs.store(retentionMs);
+	return nullptr;
+}
+
+napi_value stopRecordFilterExpiration(napi_env env, napi_callback_info info) {
+	size_t argc = 1;
+	napi_value argv[1];
+	if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 1) {
+		napi_throw_type_error(env, nullptr, "Expected a record filter from createRecordFilter");
+		return nullptr;
+	}
+	RecordFilterRules* rules = rulesOf(env, argv[0]);
+	if (!rules) return nullptr;
+	const std::lock_guard<std::mutex> lock(filtersMutex());
+	rules->expirationStopped.store(true);
+	return nullptr;
+}
+
+bool setDouble(napi_env env, napi_value object, const char* name, double number) {
+	napi_value value;
+	return napi_create_double(env, number, &value) == napi_ok &&
+		napi_set_named_property(env, object, name, value) == napi_ok;
+}
+
+napi_value recordFilterRules(napi_env env, napi_callback_info info) {
+	size_t argc = 1;
+	napi_value argv[1];
+	if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 1) {
+		napi_throw_type_error(env, nullptr, "Expected a record filter from createRecordFilter");
+		return nullptr;
+	}
+	RecordFilterRules* rules = rulesOf(env, argv[0]);
+	if (!rules) return nullptr;
+	napi_value result;
+	napi_value stopped;
+	if (napi_create_object(env, &result) != napi_ok ||
+		napi_get_boolean(env, rules->expirationStopped.load(), &stopped) != napi_ok ||
+		napi_set_named_property(env, result, "expirationStopped", stopped) != napi_ok ||
+		!setDouble(env, result, "graceMs", rules->expirationGraceMs.load()) ||
+		!setDouble(env, result, "retentionMs", rules->tombstoneRetentionMs.load()) ||
+		!setDouble(env, result, "lowestGraceMs", rules->lowestGraceMs.load()))
+		return nullptr;
+	return result;
 }
 
 bool readBytes(napi_env env, napi_value value, const char* message, const uint8_t** bytes, size_t* length) {
@@ -209,6 +290,9 @@ napi_value InitCompaction(napi_env env, napi_value exports) {
 	if (napi_object_freeze(env, header) != napi_ok ||
 		napi_set_named_property(env, exports, "recordHeader", header) != napi_ok ||
 		!setFunction(env, exports, "createRecordFilter", createRecordFilter) ||
+		!setFunction(env, exports, "setRecordFilterRules", setRecordFilterRules) ||
+		!setFunction(env, exports, "stopRecordFilterExpiration", stopRecordFilterExpiration) ||
+		!setFunction(env, exports, "recordFilterRules", recordFilterRules) ||
 		!setFunction(env, exports, "recordFilterAddress", recordFilterAddress) ||
 		!setFunction(env, exports, "recordRemovableAfter", recordRemovableAfter))
 		return nullptr;

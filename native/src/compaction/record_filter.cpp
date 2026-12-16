@@ -40,8 +40,11 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (value[0] != VERSION_LEADING_BYTE || value[8] != ACTION_32_BIT) return NEVER;
 	const uint32_t flags = (uint32_t(value[9]) << 16) | (uint32_t(value[10]) << 8) | value[11];
 	if (flags & ~REMOVABLE_FLAGS) return NEVER;
-	const bool mayExpire = rules->expirationGraceMs >= 0 && (flags & HAS_EXPIRATION);
-	const bool mayBeDeleted = rules->tombstoneRetentionMs >= 0 && valueLength <= MAX_REMOVABLE_HEADER_SIZE + 1;
+	// each read once: a rule may change during the call
+	const double graceMs = rules->expirationStopped.load() ? -1 : rules->expirationGraceMs.load();
+	const double retentionMs = rules->tombstoneRetentionMs.load();
+	const bool mayExpire = graceMs >= 0 && (flags & HAS_EXPIRATION);
+	const bool mayBeDeleted = retentionMs >= 0 && valueLength <= MAX_REMOVABLE_HEADER_SIZE + 1;
 	if (!mayExpire && !mayBeDeleted) return NEVER;
 
 	size_t position = 12;
@@ -56,12 +59,12 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	// body begins with a nil, so one with more after it is not a row the encoder wrote.
 	if (value[position] == MSGPACK_NIL) {
 		if (valueLength - position != 1 || !mayBeDeleted) return NEVER;
-		return loadFloat64(value) + rules->tombstoneRetentionMs;
+		return loadFloat64(value) + retentionMs;
 	}
 	if (!mayExpire || (flags & NULL_RECORD)) return NEVER;
 	const double expiresAt = loadFloat64(value + 12);
 	if (!std::isfinite(expiresAt) || expiresAt < 0) return NEVER;
-	return expiresAt + rules->expirationGraceMs;
+	return expiresAt + graceMs;
 }
 
 } // namespace harper::compaction
