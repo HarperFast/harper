@@ -14,6 +14,7 @@ export const whenComponentsLoaded: any = new Promise<any>((resolve) => {
 });
 
 import harperLogger from '../../utility/logging/harper_logger.ts';
+import { tablesAreSettled } from '../../resources/recordFilter.ts';
 import { recordTlsRefusal } from '../mqttMetrics.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import * as terms from '../../utility/hdbTerms.ts';
@@ -424,6 +425,7 @@ function startServers() {
 		listening = listenOnPorts();
 	});
 	componentsLoadedResolve(ready);
+	loaded.then(tablesAreSettled, () => {});
 	const started = ready
 		.then(() => listening)
 		.then(() => {
