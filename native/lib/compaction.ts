@@ -45,8 +45,14 @@ export function recordHeader(): Readonly<Record<string, number>> {
 
 const RULES: Record<string, string> = { expiration: 'graceMs', tombstone: 'retentionMs' };
 
-// Own properties only, hidden ones included: a rule decides what a compaction deletes, so neither an
-// inherited property nor a misspelled one may pass unnoticed.
+// Own properties of plain objects only, hidden ones included: a rule decides what a compaction deletes,
+// so neither an inherited property nor a misspelled one may pass unnoticed.
+function isPlainObject(value: unknown): value is object {
+	if (value === null || typeof value !== 'object') return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
 function ownOrAbsent(object: object, name: string): unknown {
 	if (Object.hasOwn(object, name)) return (object as Record<string, unknown>)[name];
 	if (name in object) throw new TypeError(`${name} must be an own property`);
@@ -57,8 +63,8 @@ function ruleDuration(rules: object, rule: string): number | undefined {
 	const option = RULES[rule];
 	const settings = ownOrAbsent(rules, rule);
 	if (settings === undefined) return undefined;
-	if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
-		throw new TypeError(`The ${rule} rule must be an object with ${option}`);
+	if (!isPlainObject(settings)) {
+		throw new TypeError(`The ${rule} rule must be a plain object with ${option}`);
 	}
 	for (const key of Reflect.ownKeys(settings)) {
 		if (key !== option) throw new TypeError(`Unknown ${rule} rule option ${String(key)}`);
@@ -76,8 +82,8 @@ function ruleDuration(rules: object, rule: string): number | undefined {
  * with `compactionFilter: {}` instead.
  */
 export function createRecordFilter(rules: RecordFilterRules): RecordFilter {
-	if (rules === null || typeof rules !== 'object' || Array.isArray(rules)) {
-		throw new TypeError('Record filter rules must be an object');
+	if (!isPlainObject(rules)) {
+		throw new TypeError('Record filter rules must be a plain object');
 	}
 	for (const key of Reflect.ownKeys(rules)) {
 		if (typeof key !== 'string' || !Object.hasOwn(RULES, key)) {

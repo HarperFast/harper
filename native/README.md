@@ -192,16 +192,17 @@ flag existed.
 Every other value is kept (the function returns infinity):
 
 - A value that does not start with a version and the header's tag byte, a header cut short or with no
-  body after it, a header longer than the encoder can write, or a `NULL_RECORD` flag on a row whose
-  body is not null.
+  body after it, or a `NULL_RECORD` flag on a row whose body is not null.
 - A row that is not a deleted record and whose expiry is not finite or is before the epoch.
 - A row whose key is a symbol: Harper keeps rows of its own under such keys in a table's store. A
   binary key that begins with the same byte (`0x02`) is kept too.
 - A row that carries any flag outside `recordHeader().REMOVABLE_FLAGS`. Removing a key is all a
   compaction does, so rows Harper has to clean up itself stay for its cleanup scan: a row with blobs
-  (`HAS_BLOBS`) owns files, a `REPLICA` is turned back into a stub, and `INVALIDATED` and `EVICTED`
-  rows direct a read to the record's source. A flag a later Harper adds is kept as well, until it is
-  added to that list.
+  (`HAS_BLOBS`) owns files, a `REPLICA` is turned back into a stub, `INVALIDATED` and `EVICTED` rows
+  direct a read to the record's source, and a row with audit references
+  (`HAS_ADDITIONAL_AUDIT_REFS`) can hold the boundary of a copied delete or the receipt of a
+  replicated write, which replication checks later writes against. A flag a later Harper adds is
+  kept as well, until it is added to that list.
 
 ### What the caller must guarantee
 
@@ -224,9 +225,18 @@ Every other value is kept (the function returns infinity):
 `src/compaction/rocksdb_js_record_filter.h` declares the struct the filter's address points to, and the
 Node-API type tag on the value that carries it. rocksdb-js has its own copy of those declarations;
 neither addon links against the other. Only raw bytes cross the call. The struct and its rules never
-change and are never freed. rocksdb-js keeps `harper.node` loaded, since a compaction can run after
-every thread that loaded the addon has exited, and it applies a removal as a RocksDB delete at the
-record's own sequence number, so an older version of the key in a lower level stays hidden.
+change and are never freed.
+
+The contract puts these on the rocksdb-js release that takes a filter. None is in the rocksdb-js
+Harper pins, so check each against that release's copy of the header before Harper opens a database
+with a filter:
+
+- It keeps `harper.node` loaded, since a compaction can run after every thread that loaded the addon
+  has exited.
+- It applies a removal as a RocksDB delete at the record's own sequence number, so an older version of
+  the key in a lower level stays hidden.
+- It stops a removed record from being served from a cache: Harper opens its primary stores with
+  rocksdb-js's record cache on, which trusts the verification table.
 
 `src/compaction/record_filter.h` repeats the header constants of `resources/RecordEncoder.ts`.
 `test/compaction.test.mts` fails when the two differ, and checks the function's answers for rows that
