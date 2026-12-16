@@ -366,6 +366,14 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			assert.deepStrictEqual(await stored(), { label: REGION.name, note: { ...OWNER, region: REGION } });
 		});
 
+		it('reads a table instance a @computed resolver returns as its record', async () => {
+			await sql(update('note = heldInvoice, label = heldInvoice->account->name', BY_ID), users.super());
+			assert.deepStrictEqual(await stored(), {
+				label: ACCOUNT.name,
+				note: { ...INVOICE, computedTag: 'OPEN', chainedTag: 'TAG:OPEN' },
+			});
+		});
+
 		it('reads a to-many relationship whole and by member', async () => {
 			await sql(update('note = lines, label = lines->1->sku', BY_ID), users.super());
 			assert.deepStrictEqual(await stored(), { label: LINES[1].sku, note: LINES });
@@ -480,10 +488,14 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});
 
-		it('reports the refusal itself when an earlier assignment holds a value JSON cannot write', async () => {
+		it('reports the failure itself when an earlier assignment holds a value JSON cannot write', async () => {
 			await assert.rejects(
 				sql(update('note = bigTag, label = asyncTag', BY_ID), users.super()),
 				refused('"asyncTag"', UNAVAILABLE)
+			);
+			await assert.rejects(
+				sql(update('note = bigTag, label = geoArea(brokenShape)', BY_ID), users.super()),
+				/features are unavailable/
 			);
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});

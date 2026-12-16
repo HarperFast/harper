@@ -360,9 +360,16 @@ export class ResourceBridge extends BridgeMethods {
 									record[key] = value;
 								}
 							} catch (error) {
-								// a refusal already says what it could not read; the patch may hold what cannot be stringified
-								if (!(error instanceof ServerError))
-									error.message += 'Trying to set key ' + key + ' on object' + JSON.stringify(record);
+								// a refusal already says what it could not read
+								if (!(error instanceof ServerError)) {
+									let patch = '';
+									try {
+										patch = JSON.stringify(record);
+									} catch {
+										// the patch can hold what JSON cannot write, which must not replace the error
+									}
+									error.message += 'Trying to set key ' + key + ' on object' + patch;
+								}
 								throw error;
 							}
 						}
@@ -816,7 +823,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 		};
 	const superUser = user?.role?.permission?.super_user === true;
 	const viewed = new WeakMap<object, object>();
-	let row: any, failed: boolean, failure: unknown;
+	let row: any, failed: boolean, failure: unknown, viewing: boolean;
 	const refuse = (reason: string, statusCode?: number): never => {
 		throw new ServerError(`A legacy SQL SET cannot use ${reason}. Nothing was written.`, statusCode);
 	};
@@ -830,8 +837,9 @@ function setExpressionEvaluator(Table: any, user: any) {
 				loading ? 503 : 500
 			);
 		}
-		const held = viewed.get(value) ?? value;
-		if (held instanceof Resource) return live(collapseData(held));
+		let held: any = viewed.get(value) ?? value;
+		// a table instance is read as its stored record
+		if (held instanceof Resource) held = (held as any).getRecord?.();
 		if (held instanceof RecordObject) return live(held);
 		if (Array.isArray(value)) return value.map((element) => walk(element, source, live, loading));
 		const prototype = Object.getPrototypeOf(value);
@@ -861,6 +869,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 				value,
 				source,
 				(live) => {
+					viewing = true;
 					const view = new Proxy(live, {
 						get: (related, member) =>
 							typeof member !== 'string' || Object.hasOwn(related, member)
@@ -891,11 +900,12 @@ function setExpressionEvaluator(Table: any, user: any) {
 			rowOf(updating);
 			row = new Proxy(stored, fields);
 		}
-		failed = false;
+		failed = viewing = false;
 		const results = expression([[row]]);
 		if (failed) throw failure;
 		// the write takes data only, so every read a view makes happens here and not while the write serializes it
-		if (Array.isArray(results)) results[0].func_val = asData(results[0].func_val, `the value of "${target}"`);
+		if (viewing && Array.isArray(results))
+			results[0].func_val = asData(results[0].func_val, `the value of "${target}"`);
 		return results;
 	};
 }
