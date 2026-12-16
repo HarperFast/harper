@@ -6,7 +6,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { Resource } = require('#src/resources/Resource');
-const { INVALIDATED } = require('#src/resources/Table');
+const { INVALIDATED, setSourceFillLockTimeoutForTesting } = require('#src/resources/Table');
 const { createBlob } = require('#src/resources/blob');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
@@ -239,6 +239,22 @@ describe('Incremental writes through a caching table to its source', function ()
 				await assertOrigin(origin, 'unreadable', { revision: 'v3' });
 			});
 
+			it('does not write when its read of the source outlived the fill lock', async function () {
+				setSourceFillLockTimeoutForTesting(20);
+				try {
+					seed(origin, 'slow');
+					const answer = gate(origin);
+					const patching = Table.patch('slow', { title: 'patched' });
+					patching.catch(() => {});
+					await waitFor(() => origin.gets === 1 && !Table.primaryStore.hasLock('slow'));
+					answer();
+					await assert.rejects(patching, (error) => error.statusCode === 503);
+					assert.strictEqual(origin.puts.length, 0);
+				} finally {
+					setSourceFillLockTimeoutForTesting(undefined);
+				}
+			});
+
 			it('does not write a record the source declined to supply', async function () {
 				seed(origin, 'declined');
 				origin.unavailable = true;
@@ -351,6 +367,9 @@ describe('Incremental writes through a caching table to its source', function ()
 					])
 				);
 				await assertOrigin(origin, 'twice-warm', { title: 'patched', price: 20 });
+				// the second merged onto what the source held, which the cache cannot vouch for
+				assert.ok(isStub(Table, 'twice-warm'));
+				assert.strictEqual(await lastLogged(Table, 'twice-warm'), 'invalidate');
 				assert.deepStrictEqual(origin.records.get('replaced-then-patched'), {
 					id: 'replaced-then-patched',
 					title: 'replacement',
