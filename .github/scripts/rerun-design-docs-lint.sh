@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Re-runs the Lint run of each open pull request into $BRANCH that changes a design-doc file. Needs GH_TOKEN, GH_REPO and
-# BRANCH; exits 1 if any pull request could not be handled. See .github/DESIGN.md for what it skips and why.
+# Needs GH_TOKEN, GH_REPO and BRANCH; exits 1 if any pull request could not be handled. See .github/DESIGN.md.
 set -euo pipefail
 
 pattern='(^|/)(DESIGN|MAP)\.md$|^build-tools/design-docs-ceilings\.json$'
@@ -19,7 +18,7 @@ while read -r number sha repo ref; do
 	fi
 	grep -Eq "$pattern" <<<"$files" || continue
 	# A fork's runs list no pull request, so they are matched by branch and repository.
-	if ! runs=$(gh api "repos/$GH_REPO/actions/workflows/lint-code.yaml/runs?event=pull_request&head_sha=$sha&per_page=20" |
+	if ! runs=$(gh api "repos/$GH_REPO/actions/workflows/lint-code.yaml/runs?event=pull_request&head_sha=$sha&per_page=100" |
 		jq -r --argjson number "$number" --arg repo "$repo" --arg ref "$ref" '
 			(now - 30 * 86400) as $oldest
 			| .workflow_runs
@@ -40,7 +39,7 @@ while read -r number sha repo ref; do
 		if gh api -X POST "repos/$GH_REPO/actions/runs/$run/rerun" --silent; then
 			echo "#$number: re-ran Lint run $run"
 		else
-			echo "::warning::#$number: GitHub refused to re-run Lint run $run; run this workflow again"
+			echo "::warning::#$number: GitHub refused to re-run Lint run $run; run this workflow again, or push a commit if it keeps refusing"
 			failed=1
 		fi
 	done

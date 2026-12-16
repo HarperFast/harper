@@ -45,7 +45,6 @@ const FILES = {
 	11: ['f.ts', 'DESIGN.md'],
 	12: ['g.ts', 'DESIGN.md'],
 	13: ['h.ts', 'DESIGN.md'],
-	// A rename away from a design-doc name is reported under its new name, with the old one beside it.
 	14: [{ filename: 'resources/INDEX.txt', previous_filename: 'resources/MAP.md' }],
 };
 const daysAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -190,7 +189,10 @@ if [ -n "$jq_filter" ]; then printf '%s' "$body" | jq -r "$jq_filter"; else prin
 	it('warns, carries on and exits 1 when a run cannot be re-run', function () {
 		const result = recheck({ FAIL_RERUN: 'repos/o/r/actions/runs/101/rerun' });
 		assert.strictEqual(result.status, 1, result.stderr);
-		assert.match(result.stdout, /^::warning::#1: GitHub refused to re-run Lint run 101; run this workflow again$/m);
+		assert.match(
+			result.stdout,
+			/^::warning::#1: GitHub refused to re-run Lint run 101; run this workflow again, or push a commit if it keeps refusing$/m
+		);
 		assert.deepStrictEqual(reruns(), ['101', '105', '106', '107', '108', '209', '109', '212', '114']);
 	});
 
