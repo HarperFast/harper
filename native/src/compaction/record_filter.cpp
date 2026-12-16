@@ -35,12 +35,7 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (!mayExpire && !mayBeDeleted) return NEVER;
 
 	size_t position = 12;
-	double expiresAt = 0;
-	if (flags & HAS_EXPIRATION) {
-		if (valueLength - position < 8) return NEVER;
-		expiresAt = loadFloat64(value + position);
-		position += 8;
-	}
+	if (flags & HAS_EXPIRATION) position += 8;
 	if (flags & HAS_RESIDENCY_ID) position += 4;
 	if (flags & HAS_RESIDENCY_SLOT) position += 2;
 	if (flags & HAS_NODE_ID) position += 4;
@@ -54,7 +49,9 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 		if (valueLength - position != 1 || !mayBeDeleted) return NEVER;
 		return loadFloat64(value) + rules->tombstoneRetentionMs;
 	}
-	if (!mayExpire || (flags & NULL_RECORD) || !std::isfinite(expiresAt) || expiresAt < 0) return NEVER;
+	if (!mayExpire || (flags & NULL_RECORD)) return NEVER;
+	const double expiresAt = loadFloat64(value + 12);
+	if (!std::isfinite(expiresAt) || expiresAt < 0) return NEVER;
 	return expiresAt + rules->expirationGraceMs;
 }
 
