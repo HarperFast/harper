@@ -44,7 +44,7 @@ the function TemplatedApp::onConnectionDataRelease set.
      bool timedReceive = false;
 --- a/src/HttpResponse.h
 +++ b/src/HttpResponse.h
-@@ -428,6 +428,22 @@ private:
+@@ -435,6 +435,22 @@ private:
      }
  
  public:
@@ -67,7 +67,7 @@ the function TemplatedApp::onConnectionDataRelease set.
  #ifdef UWS_WITH_PROXY
      /* The PROXY protocol header this connection began with, empty if it sent none */
      std::string_view getProxyHeader() {
-@@ -523,6 +539,9 @@ public:
+@@ -530,6 +546,9 @@ public:
          /* Move any backpressure out of HttpResponse */
          BackPressure backpressure(std::move(((AsyncSocketData<SSL> *) getHttpResponseData())->buffer));
  

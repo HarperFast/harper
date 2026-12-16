@@ -106,7 +106,7 @@ private:
             due = now + PROXY_HEADER_TIMEOUT_MS;
         }
         if (due) {
-            Super::setReceiveDue(due);
+            Super::setReceiveDue(due, now);
         } else {
             Super::setReceiveDeadline(false);
         }
@@ -128,9 +128,15 @@ private:
             Super::setReceiveDeadline(false);
             return;
         }
-        /* Dispatch marks the response pending, which ends the headers; the body's end ends the request */
-        if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_HEADERS && (state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING)) {
-            httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_BODY;
+        /* Dispatch marks the response pending, which ends the headers; the body's end ends the request. A
+         * request dispatched from the read that ended the previous exchange began in that read */
+        if (state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) {
+            if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_IDLE) {
+                httpResponseData->requestStart = Super::steadyMilliseconds();
+                httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_BODY;
+            } else if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_HEADERS) {
+                httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_BODY;
+            }
         }
         if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_BODY && (state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
             httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_EXCHANGE;
@@ -160,7 +166,8 @@ private:
             httpResponseData->requestStart = 0;
             httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_IDLE;
             if (httpContextData->keepAliveTimeout) {
-                Super::setReceiveDue(Super::steadyMilliseconds() + httpContextData->keepAliveTimeout);
+                uint64_t now = Super::steadyMilliseconds();
+                Super::setReceiveDue(now + httpContextData->keepAliveTimeout, now);
             } else {
                 Super::setReceiveDeadline(false);
             }

@@ -272,13 +272,14 @@ describe('deadlines', () => {
 });
 
 describe('receive deadlines an app sets', () => {
-	// each deadline falls 20 s after its start, past the 8 to 12 s of the default rule
-	const app = uws.App({ keepAliveTimeout: 20000, headersTimeout: 20000, requestTimeout: 20000 });
+	// each deadline falls past the 8 to 12 s of the default rule, and each differs, so a phase that kept
+	// another's deadline shows
+	const app = uws.App({ keepAliveTimeout: 16000, headersTimeout: 20000, requestTimeout: 22000 });
 	const none = uws.App({ keepAliveTimeout: 0, headersTimeout: 0, requestTimeout: 0 });
 	let port: number;
 	let nonePort: number;
 	const sockets: Socket[] = [];
-	const started = Date.now();
+	let started = 0;
 	const closedAt: Record<string, number> = {};
 	const replies: Record<string, string> = {};
 	const openAt14s: Record<string, boolean> = {};
@@ -297,7 +298,7 @@ describe('receive deadlines an app sets', () => {
 		res.onAborted(() => (gone = true));
 		res.onData(() => {});
 		res.pause();
-		setTimeout(() => gone || res.resume(), 18000);
+		setTimeout(() => gone || res.resume(), 20000);
 	});
 	app.get('/small', (res) => res.end('small'));
 	none.get('/small', (res) => res.end('small'));
@@ -324,6 +325,7 @@ describe('receive deadlines an app sets', () => {
 	before(async () => {
 		({ port } = await listen(app));
 		({ port: nonePort } = await listen(none));
+		started = Date.now();
 		const kib = 'k'.repeat(1024);
 		// 14 KiB at 1 KiB a second, taking longer than the default rule allows a body
 		const slowUpload = open('slowUpload', port);
@@ -347,10 +349,13 @@ describe('receive deadlines an app sets', () => {
 		const slowHeaders = open('slowHeaders', port);
 		trickle(slowHeaders, ['GET /small HTTP/1.1\r\n', ...Array(13).fill('X-Slow: 1\r\n'), 'Host: x\r\n\r\n']);
 		open('keepAlive', port).write(get('/small'));
+		// the second request is dispatched from the read that ends the first exchange
+		open('pipelined', port).write(get('/small') + get('/small'));
 		open('noDeadlines', nonePort).write(get('/small'));
 		await delay(14000);
-		for (const name of ['keepAlive', 'noDeadlines', 'pauseResume']) openAt14s[name] = closedAt[name] === undefined;
-		await delay(13000);
+		for (const name of ['keepAlive', 'pipelined', 'noDeadlines', 'pauseResume'])
+			openAt14s[name] = closedAt[name] === undefined;
+		await delay(16000);
 	});
 	after(() => {
 		for (const socket of sockets) socket.destroy();
@@ -363,13 +368,13 @@ describe('receive deadlines an app sets', () => {
 	});
 
 	it('closes a request whose body is still arriving when requestTimeout passes, not before', () => {
-		assert.ok(closedAt.endless >= 19500 && closedAt.endless <= 26000, `closed at ${closedAt.endless} ms`);
+		assert.ok(closedAt.endless >= 21500 && closedAt.endless <= 28000, `closed at ${closedAt.endless} ms`);
 		assert.strictEqual(replies.endless, '');
 	});
 
 	it('counts the time the app held the read, and does not restart at a resume', () => {
 		assert.ok(openAt14s.pauseResume);
-		assert.ok(closedAt.pauseResume >= 19500 && closedAt.pauseResume <= 26000, `closed at ${closedAt.pauseResume} ms`);
+		assert.ok(closedAt.pauseResume >= 21500 && closedAt.pauseResume <= 28000, `closed at ${closedAt.pauseResume} ms`);
 	});
 
 	it('serves headers that arrive within headersTimeout', () => {
@@ -378,7 +383,13 @@ describe('receive deadlines an app sets', () => {
 
 	it('keeps an idle connection until keepAliveTimeout, then closes it', () => {
 		assert.ok(openAt14s.keepAlive);
-		assert.ok(closedAt.keepAlive >= 19500 && closedAt.keepAlive <= 26000, `closed at ${closedAt.keepAlive} ms`);
+		assert.ok(closedAt.keepAlive >= 15500 && closedAt.keepAlive <= 22000, `closed at ${closedAt.keepAlive} ms`);
+	});
+
+	it('times a request dispatched from the read that ended the previous exchange, and the idle time after it', () => {
+		assert.strictEqual(replies.pipelined.match(/small/g)?.length, 2);
+		assert.ok(openAt14s.pipelined);
+		assert.ok(closedAt.pipelined >= 15500 && closedAt.pipelined <= 22000, `closed at ${closedAt.pipelined} ms`);
 	});
 
 	it('sets no deadline for one given as 0', () => {

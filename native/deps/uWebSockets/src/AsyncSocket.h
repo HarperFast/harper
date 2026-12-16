@@ -134,9 +134,8 @@ protected:
 
     /* Arms the receive deadline to fall at steady-clock millisecond `due`, waking at most
      * RECEIVE_WAKE_TICKS ahead; a wake before `due` re-arms it (HttpContext's timeout handler) */
-    void setReceiveDue(uint64_t due) {
+    void setReceiveDue(uint64_t due, uint64_t now = steadyMilliseconds()) {
         AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
-        uint64_t now = steadyMilliseconds();
         uint64_t remaining = due > now ? due - now : 0;
         unsigned int ticks = (unsigned int) std::min<uint64_t>(std::max<uint64_t>((remaining + 3999) / 4000, 1), RECEIVE_WAKE_TICKS);
         unsigned int timestamp = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
