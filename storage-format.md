@@ -18,6 +18,8 @@ The primary `0x200` flag and audit `0x200` flag have different meanings. A copy 
 
 Attribute slots require a decoder that understands the added fields. Downgrade requires a preactivation backup and can lose subsequent writes. Key-derived conversion needs no record rewrite and supports previous-binary rollback with equivalent legacy schema and placement function. Wire fallback strips the new audit fields and sends connection-only residency references; it does not make the old local decoder compatible.
 
+`harper.node`'s compaction part reads this header from C++ (`native/src/compaction/record_filter.h`, described in [native/README.md](native/README.md#the-compaction-part)). `native/test/compaction.test.mts` compares its constants with the ones here and checks it against rows `RecordEncoder` writes, so a change to the header's layout changes both.
+
 ## Primary-record null marker
 
 `NULL_RECORD` (`0x80000` in the primary metadata word) is set on a row whose encoded value is null: a delete's tombstone, a message published to an id that holds no record, an invalidation that keeps no fields. On RocksDB a versioned row starts with its version, whose leading byte is `0x42`, and the word is the big-endian uint32 at value offset 8, so the marker is `length >= 13 && byte[0] == 0x42 && byte[8] == 0x0E && (byte[9] & 0x08)` whatever optional fields follow the word (13 bytes is the shortest such row: version, word, one body byte). It exists for a reader that sees only fixed offsets of the value, such as a compaction filter.
