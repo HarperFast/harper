@@ -529,7 +529,6 @@ function retryFailedReplacement(worker: any, error: unknown, attempt: number): v
 
 // Recycled or half-started workers that outlived threadTerminationTimeout; threads.recycle-stuck stands until none is left.
 const stuckRecycledWorkers = new Set<any>();
-/** Raise threads.recycle-stuck if a worker being stopped outlives threadTerminationTimeout. Returns a cancel. */
 function watchForExit(worker: any, stuckMessage: string): () => void {
 	const notExited = setTimeout(() => {
 		stuckRecycledWorkers.add(worker);
@@ -570,7 +569,7 @@ function recycleWorker(worker: any, reason: string): boolean {
 			cancelWatch();
 		});
 	} catch (error) {
-		// The terminate never began, so the worker is as it was: not recycled, and free to be picked again.
+		// The terminate never began, so the worker may be picked again.
 		harperLogger.warn(`Terminating recycled worker thread ${threadId} failed`, error);
 		worker.recycled = false;
 		cancelWatch();
