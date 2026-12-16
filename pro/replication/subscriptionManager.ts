@@ -2425,7 +2425,7 @@ export async function startOnMainThread(options) {
 						`Suppressed ${suppressedSilentNoTarget} wedge re-drive(s) for ${url} to a non-yielding owner with no ` +
 							`responsive worker to relocate to (sole replication worker, or every worker silent) — a dedicated ` +
 							`replication worker is recycled after ${WORKER_RECYCLE_SILENCE_MS / 1000}s of silence unless that is refused ` +
-							`(restart budget, uWebSockets.js or Bun), or it does not exit; ` +
+							`(restart budget or Bun), or it does not exit; ` +
 							`otherwise only a restart recovers it`
 					);
 			}

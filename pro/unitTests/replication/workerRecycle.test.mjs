@@ -99,7 +99,7 @@ describe('recycleOnReconcileTick', () => {
 	});
 	it('raises one replication.recycle-refused for a lasting refusal, not again on later ticks', () => {
 		const state = { lastRecycleAt: undefined, refusedReported: new Set() };
-		const refused = { canRecycle: () => false, lastingRefusal: () => 'it serves uWebSockets.js sockets', state };
+		const refused = { canRecycle: () => false, lastingRefusal: () => 'it has used up its restart budget', state };
 		const first = tick(refused);
 		assert.deepStrictEqual(first.calls.statuses, [{ problem: 'replication.recycle-refused' }]);
 		assert.deepStrictEqual(first.calls.recycled, []);
@@ -149,17 +149,17 @@ describe('recycleOnReconcileTick', () => {
 		}
 	});
 	it('with the real refusal checks, reports a lasting refusal once and nothing for a worker already stopping', () => {
-		const uws = { threadId: 7, usesUwsBackend: true, unexpectedRestarts: 0 };
+		const spent = { threadId: 7, unexpectedRestarts: 50 };
 		const stopping = { threadId: 8, wasShutdown: true, unexpectedRestarts: 0 };
-		workers.push(uws, stopping);
+		workers.push(spent, stopping);
 		try {
 			const real = { canRecycle: canRecycleWorker, lastingRefusal: lastingRecycleRefusal };
-			const refused = tick({ ...real, confirmedSilent: [uws], pool: [uws] });
+			const refused = tick({ ...real, confirmedSilent: [spent], pool: [spent] });
 			assert.deepStrictEqual(refused.calls.statuses, [{ problem: 'replication.recycle-refused' }]);
 			const temporary = tick({ ...real, confirmedSilent: [stopping], pool: [stopping] });
 			assert.deepStrictEqual(temporary.calls.statuses, []);
 		} finally {
-			for (const worker of [uws, stopping]) workers.splice(workers.indexOf(worker), 1);
+			for (const worker of [spent, stopping]) workers.splice(workers.indexOf(worker), 1);
 		}
 	});
 	it('reports nothing for a temporary state or for replication on HTTP workers', () => {

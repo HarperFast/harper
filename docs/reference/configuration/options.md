@@ -137,21 +137,21 @@ When the Harper process receives SIGTERM, SIGINT (Ctrl+C) or SIGQUIT, it shuts d
 
 1. Harper stops accepting new connections.
 2. Requests already in flight get a few seconds to finish (see the first note below).
-3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun or the uWS HTTP server, they are not closed this way. MQTT clients are disconnected earlier, when shutdown starts.
+3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun, they are not closed this way, and a client that is behind in reading from the uWS HTTP server may see the connection drop instead. MQTT clients are disconnected earlier, when shutdown starts.
 4. Component scopes close. Their [`'close'` listeners](../components/plugin-api.md#cleanup-on-shutdown) run once requests in flight have had a few seconds to finish.
 5. The process exits with code `0`.
 
-`threads.shutdownTimeout` bounds this sequence. If it has not finished in time, Harper logs `Shutdown did not finish within <n> ms (threads.shutdownTimeout)` and exits anyway. A second signal during the shutdown makes Harper exit at once; running `harper stop` again sends one. Under the uWS HTTP server, every exit first lets each worker close its uWS sockets, which adds up to 10 seconds (30 in dev mode) for a busy worker on top of `threads.shutdownTimeout`; a worker still busy after that is stopped anyway, and the process crashes. Otherwise Harper exits with code `0` in all three cases, so a `0` exit status does not mean every `'close'` listener finished.
+`threads.shutdownTimeout` bounds this sequence. If it has not finished in time, Harper logs `Shutdown did not finish within <n> ms (threads.shutdownTimeout)` and exits anyway. A second signal during the shutdown makes Harper exit at once; running `harper stop` again sends one. Harper exits with code `0` in all three cases, so a `0` exit status does not mean every `'close'` listener finished. In v5.4, under the uWS HTTP server, every exit first let each worker close its uWS sockets, which added up to 10 seconds (30 in dev mode) for a busy worker on top of `threads.shutdownTimeout`; a worker still busy after that was stopped anyway, and the process crashed.
 
 ```yaml
 threads:
   shutdownTimeout: 25000 # Kubernetes' default 30-second grace period, no preStop hook
 ```
 
-The environment variable is `THREADS_SHUTDOWNTIMEOUT`. Like other settings, a changed value takes effect when Harper restarts; `harper stop` reads the configuration file, so its wait uses the new value right away. `0` restores the behavior from before v5.4.0: Harper exits when the signal arrives (under the uWS HTTP server, once its workers have closed their uWS sockets), without draining requests or closing scopes.
+The environment variable is `THREADS_SHUTDOWNTIMEOUT`. Like other settings, a changed value takes effect when Harper restarts; `harper stop` reads the configuration file, so its wait uses the new value right away. `0` restores the behavior from before v5.4.0: Harper exits when the signal arrives (in v5.4 under the uWS HTTP server, once its workers have closed their uWS sockets), without draining requests or closing scopes.
 
-- **Requests get a few seconds, not the whole timeout.** After it stops accepting connections, Harper waits a few seconds for requests in flight (about 2.5 seconds on Node.js, 5 on Bun), however high `threads.shutdownTimeout` is set. A request still running then may not finish: on Node.js its connection is closed, and its handler can still be running when `'close'` listeners start. The rest of the timeout is for component cleanup.
-- **Fit it inside your orchestrator's grace period.** A container platform or service manager sends SIGTERM, waits for its grace period, then kills the process. After the shutdown above, Harper closes its databases as the process exits, and `threads.shutdownTimeout` does not limit that step. Set `threads.shutdownTimeout` a few seconds below the grace period to leave time for it. The default of 8 seconds fits Docker's default, except under the uWS HTTP server when a worker is busy, because of the wait above. On Kubernetes, the grace period also covers a `preStop` hook, which runs before SIGTERM, so subtract its time too.
+- **Requests get a few seconds, not the whole timeout.** After it stops accepting connections, Harper waits a few seconds for requests in flight (about 2.5 seconds on Node.js, the uWS HTTP server included, 5 on Bun), however high `threads.shutdownTimeout` is set. A request still running then may not finish: on Node.js its connection is closed, and its handler can still be running when `'close'` listeners start. On the uWS HTTP server, a finished response a slow client is still receiving when the worker exits is cut off. The rest of the timeout is for component cleanup.
+- **Fit it inside your orchestrator's grace period.** A container platform or service manager sends SIGTERM, waits for its grace period, then kills the process. After the shutdown above, Harper closes its databases as the process exits, and `threads.shutdownTimeout` does not limit that step. Set `threads.shutdownTimeout` a few seconds below the grace period to leave time for it. The default of 8 seconds fits Docker's default, except in v5.4 under the uWS HTTP server when a worker is busy, because of the wait above. On Kubernetes, the grace period also covers a `preStop` hook, which runs before SIGTERM, so subtract its time too.
 
 | Platform               | Grace period setting            | Default    |
 | ---------------------- | ------------------------------- | ---------- |
@@ -470,6 +470,25 @@ Each check measures against the limit described below, and its `warning` or `err
 | `cpu`    | In a cgroup v2 with a CPU quota or a CPU set smaller than the host, use against the smaller of the two, taking the highest across nested cgroups that have such a limit, each against its own; labelled `CPU (cgroup quota)` when any quota is set and `CPU (cgroup affinity)` otherwise. With neither, or under cgroup v1, host CPU use (`CPU (host)`) |
 
 A status returns to `healthy` at the next check below the warning threshold. A check that cannot read its value, or does not finish within the interval (at most 30 seconds), sets its status to `warning` with the message `Health check unavailable` or `Health check timed out`.
+
+### `status.drainOnLoadFailure`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `boolean`
+
+Default: `false`
+
+```yaml
+status:
+  drainOnLoadFailure: true
+```
+
+When `true`, `get_status` reports the `availability` status as `Unavailable` while a thread that serves requests (an HTTP worker thread, or the main thread with `threads.count: 0`) has a component that failed to load, so a load balancer that routes on `availability` stops sending traffic to a node whose application is answering with its load error. Only failures the component loader records count: a component that throws or times out while loading. Problems reported through `logger.status()`, the disk, memory and CPU health checks, and errors a component reports about itself do not.
+
+An operator's `Unavailable` (`set_status`) always wins. Nothing is written to `hdb_status`: once the component loads successfully the node reads its stored `availability` again. A failure lasts as long as the thread that recorded it, because a thread does not load a component again: it clears once that thread is replaced (for example by `restart_service http_workers`) and the replacement loads the component. A healthy status the component reports in the meantime does not clear it, and a replacement thread that is still loading does not drain the node. An isolated application whose dedicated worker does not start, or that is refused one, counts too. With worker threads, the main thread's own failures do not count, including a failing `startOnMainThread` hook: main runs the same `env:` checks and application loads as the workers but does not serve requests, and it does not reload when the workers restart. With `threads.count: 0` main's failures count, and since Harper does not load a failed application again on such a node, one holds until Harper restarts. An application removed from the components directory stops counting once a deploy or restart reloads components, which retires its status. Each read returns the last result collected from the threads and starts a new collection when that result is more than two seconds old, so a change can take one more read to show. Until the first collection after Harper starts completes, reads of `availability` wait for it, up to five seconds when a thread is slow to answer; `get_status` without an `id` always waits for a collection. A collection that some thread does not answer in time can add failures but clears none, so a thread that is slow to answer does not put the node back into rotation; its failures clear on the next collection every thread answers.
+
+Leave it off, or turn it off, when a fault that fails every node at once (such as a bad deploy) should not take the whole cluster out of rotation.
 
 ---
 

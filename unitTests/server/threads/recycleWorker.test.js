@@ -110,14 +110,13 @@ describe('recycleWorker', () => {
 		assert.strictEqual(recycleRefusal(track(stalledWorker())), undefined);
 		assert.match(recycleRefusal(stalledWorker()), /not a worker this thread manages/);
 		assert.match(recycleRefusal(track(stalledWorker({ wasShutdown: true }))), /already stopping/);
-		assert.match(recycleRefusal(track(stalledWorker({ usesUwsBackend: true }))), /uWebSockets/);
 		assert.match(recycleRefusal(track(stalledWorker({ unexpectedRestarts: 50 }))), /restart budget/);
 		assert.match(recycleRefusal(track(stalledWorker({ autoRestartRefused: () => true }))), /does not restart workers/);
-		assert.strictEqual(canRecycleWorker(track(stalledWorker({ usesUwsBackend: true }))), false);
+		assert.strictEqual(canRecycleWorker(track(stalledWorker({ unexpectedRestarts: 50 }))), false);
 	});
 
 	it('refuses without terminating', () => {
-		const worker = track(stalledWorker({ usesUwsBackend: true }));
+		const worker = track(stalledWorker({ unexpectedRestarts: 50 }));
 		assert.strictEqual(recycleWorker(worker, 'test'), false);
 		assert.strictEqual(worker.terminated, 0);
 	});

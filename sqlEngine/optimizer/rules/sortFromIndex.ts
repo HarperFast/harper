@@ -4,7 +4,8 @@
  * If a Sort's keys all reference indexed attributes on a leaf Scan and the
  * Sort sits directly above the Scan (with no Filter that would change row
  * order), push the sort into Scan.pushedSort so Table.search returns rows in
- * the requested order. The Resource API only supports a single primary sort
+ * the requested order. A sort on a secondary index cannot drive a scan alone:
+ * Table.search refuses it when full scans are off. The Resource API only supports a single primary sort
  * with an optional `next` chain; phase 1 only handles the single-key case.
  *
  * If pushdown is not possible the Sort stays in place and the executor sorts
@@ -12,6 +13,7 @@
  */
 
 import type { LogicalPlan } from '../../logical/op.ts';
+import { whereToConditions, conditionUsesIndex } from '../whereToConditions.ts';
 
 export function sortFromIndex(plan: LogicalPlan): LogicalPlan | null {
 	return rewrite(plan);
@@ -26,8 +28,16 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const key = plan.keys[0];
 				if (key.expr.kind !== 'column') return { ...plan, input: child };
 				const attribute = key.expr.name;
-				const indexed = child.boundTable?.attributes.some((a) => a.name === attribute && a.indexed);
-				if (!indexed) return { ...plan, input: child };
+				const attributes = child.boundTable?.attributes;
+				const column = attributes?.find((a) => a.name === attribute);
+				if (!column?.indexed) return { ...plan, input: child };
+				if (
+					!column.isPrimaryKey &&
+					!whereToConditions(child.pushedFilter, attributes).conditions.some((c) =>
+						conditionUsesIndex(c, attributes, true)
+					)
+				)
+					return { ...plan, input: child };
 				return { ...child, pushedSort: [key] };
 			}
 			return { ...plan, input: child };

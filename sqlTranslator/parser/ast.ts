@@ -226,7 +226,7 @@ export class DomainValueValue extends Node {
 
 export class ArrayValue extends Node {
 	toString() {
-		return 'ARRAY[]';
+		return 'ARRAY[' + this.value.map((item: any) => item.toString()).join(',') + ']';
 	}
 }
 
@@ -325,8 +325,9 @@ export class CaseValue extends Node {
 		let s = 'CASE ';
 		if (this.expression) s += this.expression.toString();
 		if (this.whens) {
-			s += this.whens.map((w: any) => ' WHEN ' + w.when.toString() + ' THEN ' + w.then.toString()).join();
+			s += this.whens.map((w: any) => ' WHEN ' + w.when.toString() + ' THEN ' + w.then.toString()).join('');
 		}
+		if (this.elses) s += ' ELSE ' + this.elses.toString();
 		return s + ' END';
 	}
 }
