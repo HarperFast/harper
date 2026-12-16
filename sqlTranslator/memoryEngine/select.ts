@@ -28,15 +28,16 @@ import {
 	cloneDeep,
 	deepEqual,
 	isInlineFunction,
+	queryRandom,
 	Recordset,
 	RERUN_EXACT,
 	setOwn,
 } from './functions.ts';
 import {
 	addToParts,
+	aggregateReading,
 	ExactSum,
 	newSumParts,
-	numericValue,
 	quotientOfParts,
 	type SumParts,
 } from '../../sqlEngine/expressions/numeric.ts';
@@ -947,7 +948,7 @@ function compileAggregate(
 			const parts = groupParts();
 			return {
 				init: (g, env) => {
-					const y = value(env);
+					const y = hasFuncid && first()(env) == null ? valueOrUndefined(value, env) : value(env);
 					if (startExact(parts, g, y)) g[colas] = undefined;
 					else g[colas] = y instanceof Date ? undefined : y || typeof y == 'number' ? y : undefined;
 				},
@@ -1170,7 +1171,8 @@ function sumUpdate(colas: string, value: Evaluator, parts: GroupParts): Update {
 /**
  * SUM over a function call: its type checks read the call's first argument, and a row where that is NULL adds
  * nothing to the number result. The exact state takes every row's value, as the new engine does, so the function
- * is called on such a row too, and one that fails there adds nothing.
+ * is called on such a row too: a 400 it raises there stands, and any other failure reads as NULL, as AlaSQL never
+ * called it.
  */
 function sumUpdateFunc(colas: string, value: Evaluator, first: Evaluator, parts: GroupParts): Update {
 	return (g, env) => {
@@ -1199,7 +1201,7 @@ function valueOrUndefined(value: Evaluator, env: Env): any {
 	try {
 		return value(env);
 	} catch (error) {
-		if (error === RERUN_EXACT) throw error;
+		if (error === RERUN_EXACT || error instanceof ClientError) throw error;
 		return undefined;
 	}
 }
@@ -1361,6 +1363,12 @@ function compileOrder(select: any): (a: any, b: any) => number {
  */
 function runQuery(query: any, oldscope: any): any[] {
 	const outerMode = aggregateMode.exact;
+	const outermost = queryRandom.draws === undefined;
+	if (outermost) {
+		queryRandom.draws = [];
+		queryRandom.next = 0;
+	}
+	const firstDraw = queryRandom.next;
 	try {
 		aggregateMode.exact = false;
 		try {
@@ -1368,10 +1376,12 @@ function runQuery(query: any, oldscope: any): any[] {
 		} catch (error) {
 			if (error !== RERUN_EXACT) throw error;
 			aggregateMode.exact = true;
+			queryRandom.next = firstDraw;
 			return runQueryOnce(query, oldscope);
 		}
 	} finally {
 		aggregateMode.exact = outerMode;
+		if (outermost) queryRandom.draws = undefined;
 	}
 }
 
@@ -1945,6 +1955,11 @@ function applyWindowAggregates(query: any, res: any[]) {
 	}
 }
 
+// as in a grouped aggregate, a value with no numeric reading is skipped
+function readingsOf(values: any[]): any[] {
+	return values.map(aggregateReading).filter((reading) => reading === reading);
+}
+
 /** A window aggregate over values holding a BigInt, which `+` and `Math.max` cannot take: exact, as SUM and AVG are. */
 function bigintWindowAggregate(aggregatorid: string, values: any[], rowCount: number, colId: any): any {
 	switch (aggregatorid) {
@@ -1953,13 +1968,13 @@ function bigintWindowAggregate(aggregatorid: string, values: any[], rowCount: nu
 		case 'SUM':
 		case 'AVG': {
 			const sum = new ExactSum();
-			for (const value of values) sum.add(numericValue(value));
-			return sum.quotient(aggregatorid === 'AVG' ? values.length : 1);
+			const numbers = readingsOf(values);
+			for (const value of numbers) sum.add(value);
+			return sum.quotient(aggregatorid === 'AVG' ? numbers.length : 1);
 		}
 		case 'MAX':
 		case 'MIN': {
-			const numbers = values.map(numericValue);
-			if (numbers.some((value) => value !== value)) return Number.NaN;
+			const numbers = readingsOf(values);
 			const sign = aggregatorid === 'MAX' ? 1 : -1;
 			return numbers.reduce((best, value) => (sign * compareNumeric(value, best) > 0 ? value : best));
 		}

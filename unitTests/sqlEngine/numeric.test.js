@@ -225,6 +225,26 @@ describe('BigInt arithmetic kernel', () => {
 			rejects400(() => partsProduct([1n, large, large]), /larger than/);
 			both([large, large, 0n], 0n);
 			both([large, 2 ** 600, large, 0], 0n);
+			// the bound is on the whole values' product, before a fraction scales it
+			const nearBound = 1n << BigInt(MAX_EXACT_BITS - 52);
+			rejects400(() => partsProduct([nearBound, 2 ** 52, 2, 0.25]), /larger than/);
+			rejects400(() => partsProduct([2, 2 ** 52, nearBound, 0.25]), /larger than/);
+		});
+
+		it('multiplies fractions as numbers, without underflow, and calls a rounded product no exact value', () => {
+			const productOf = (values) => {
+				const product = new ExactProduct();
+				for (const value of values) product.multiply(value);
+				return product.product();
+			};
+			assert.strictEqual(productOf([3n, 1.5, 5e-324]), 2 ** -1072);
+			assert.strictEqual(productOf([4n, 0.5, 0.25]), 0.5);
+			assert.strictEqual(productOf([4n, 0.5, 0.5]), 1n);
+			const rounded = productOf([1n, ...Array.from({ length: 100 }, () => 1.5)]);
+			assert.strictEqual(typeof rounded, 'number');
+			assert.strictEqual(rounded, 1.5 ** 100);
+			assert.strictEqual(productOf([3n, ...Array.from({ length: 1_200_000 }, () => 0.5)]), 0);
+			assert.strictEqual(productOf([-3n, ...Array.from({ length: 2_000 }, () => 1.5)]), -Infinity);
 		});
 
 		it('multiplies a long product as a tree, not a growing BigInt per row', () => {
