@@ -388,44 +388,48 @@ export class ExactProduct {
 /** `SumParts` for a product: whole values in `whole` while it is a safe integer, fractions in `fraction`. */
 export interface ProductParts {
 	whole: number;
+	wholeBeyondSafe: boolean;
 	fraction: number;
 	exact: ExactProduct | undefined;
 }
 
 export function newProductParts(): ProductParts {
-	const parts: ProductParts = { whole: 0.5, fraction: 0.5, exact: undefined };
+	const parts: ProductParts = { whole: 0.5, wholeBeyondSafe: false, fraction: 0.5, exact: undefined };
 	parts.whole = 1;
 	parts.fraction = 1;
 	return parts;
 }
 
+/**
+ * Multiplies `value` into `parts`. Whole values past the safe range before any BigInt are not carried as a BigInt,
+ * which would grow on every row of a number-only group: a BigInt arriving after them is a 400.
+ */
 export function multiplyParts(parts: ProductParts, value: Numeric): void {
 	if (parts.exact === undefined) {
 		if (typeof value === 'number') {
-			if (!Number.isInteger(value)) {
-				parts.fraction *= value;
-				return;
-			}
-			const next = parts.whole * value;
-			if (Number.isSafeInteger(next)) {
-				parts.whole = next;
-				return;
-			}
+			if (Number.isInteger(value)) {
+				parts.whole *= value;
+				if (!Number.isSafeInteger(parts.whole)) parts.wholeBeyondSafe = true;
+			} else parts.fraction *= value;
+			return;
 		}
+		if (parts.wholeBeyondSafe && parts.whole !== 0) throw tooLarge();
 		parts.exact = ExactProduct.startingAt(parts.whole, parts.fraction);
 	}
 	parts.exact.multiply(value);
 }
 
 /**
- * VAR, STDEV, VARP and STDEVP of a group, exact for its BigInt and whole number values: n·Σx² − (Σx)² is taken
- * exactly and divided once. A fraction adds as a double, as in `ExactSum`, so a rounding below zero is read as 0.
+ * VAR, STDEV, VARP and STDEVP of a group holding a BigInt: n·Σx² − (Σx)² is taken exactly and divided once. Only
+ * the fractions summed before the shadow started are doubles, and a rounding of theirs below zero reads as 0.
  */
 export class ExactVariance {
 	sawBigint = false;
 	#count = 0;
 	#sum = new ExactSum();
 	#squares = new ExactSum();
+	#fractions: Ratio = { numerator: 0n, denominator: 1n };
+	#fractionSquares: Ratio = { numerator: 0n, denominator: 1n };
 
 	/** The variance of `count` values whose whole values sum to safe integers, and whose fractions to doubles. */
 	static startingAt(count: number, sum: number, squares: number, fractionSum = 0, fractionSquares = 0): ExactVariance {
@@ -438,14 +442,26 @@ export class ExactVariance {
 
 	add(value: Numeric): void {
 		this.#count++;
-		this.#sum.add(value);
 		if (typeof value === 'bigint') {
 			this.sawBigint = true;
+			this.#sum.add(value);
 			this.#squares.add(bounded(value * value));
 		} else if (Number.isInteger(value)) {
+			this.#sum.add(value);
 			const square = value * value;
 			this.#squares.add(Number.isSafeInteger(square) ? square : BigInt(value) * BigInt(value));
-		} else this.#squares.add(value * value);
+		} else if (Number.isFinite(value)) {
+			// exact from here on; only fractions before the shadow started were summed as doubles
+			const ratio = ratioOf(value);
+			this.#fractions = addRatios(this.#fractions, ratio);
+			this.#fractionSquares = addRatios(this.#fractionSquares, {
+				numerator: ratio.numerator * ratio.numerator,
+				denominator: ratio.denominator * ratio.denominator,
+			});
+		} else {
+			this.#sum.add(value);
+			this.#squares.add(value);
+		}
 	}
 
 	/** The sample variance (`population` false) or the population variance; `root` takes its square root. */
@@ -453,9 +469,11 @@ export class ExactVariance {
 		const count = BigInt(this.#count);
 		const divisor = population ? count * count : count * (count - 1n);
 		if (divisor === 0n) return 0;
-		const sum = this.#sum.ratio();
-		const squares = this.#squares.ratio();
-		if (sum === undefined || squares === undefined) return Number.NaN;
+		const sums = this.#sum.ratio();
+		const squareSums = this.#squares.ratio();
+		if (sums === undefined || squareSums === undefined) return Number.NaN;
+		const sum = addRatios(sums, this.#fractions);
+		const squares = addRatios(squareSums, this.#fractionSquares);
 		const numerator =
 			count * squares.numerator * sum.denominator * sum.denominator -
 			sum.numerator * sum.numerator * squares.denominator;
