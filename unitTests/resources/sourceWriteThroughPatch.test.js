@@ -738,6 +738,32 @@ describe('Incremental writes through a caching table to its source', function ()
 		});
 	});
 
+	describe('a source that cannot be read', function () {
+		it("is put the table's own record with the patch, when it is a plain object", async function () {
+			const origin = makeOrigin();
+			const Table = cachingTable({ put: (id, record) => replace(origin, id, record) });
+			await Table.put('own', { title: 'first', price: 1 });
+			await Table.patch('own', { price: 2 });
+			assert.deepStrictEqual(origin.records.get('own'), { id: 'own', title: 'first', price: 2 });
+		});
+
+		it('refuses a patch when it is a Resource subclass with only put', async function () {
+			const origin = makeOrigin();
+			const Source = class extends Resource {
+				put(record) {
+					return replace(origin, this.getId(), record);
+				}
+			};
+			const Table = cachingTable(Source);
+			await Table.put('own', { title: 'first', price: 1 });
+			await assert.rejects(
+				async () => Table.patch('own', { price: 2 }),
+				(error) => error.statusCode === 405
+			);
+			assert.deepStrictEqual(origin.records.get('own'), { id: 'own', title: 'first', price: 1 });
+		});
+	});
+
 	describe('a table that assigns a created time', function () {
 		it('keeps the created time of the record the source holds', async function () {
 			const origin = makeOrigin();
