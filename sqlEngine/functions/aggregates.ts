@@ -4,7 +4,7 @@
  * Standard aggregates: COUNT, SUM, AVG, MIN, MAX.
  * Custom aggregates (ported from alaSQLExtension.js): MEAN, PROD, MEDIAN, MODE, MAD.
  *   MEAN is an alias for AVG.
- *   PROD, MEDIAN, MODE, MAD buffer all values (same as mathjs-backed originals).
+ *   MEDIAN, MODE and MAD buffer all values (same as mathjs-backed originals); PROD streams.
  *
  * DISTINCT_ARRAY scalar is also registered here since it shares the extensions file.
  * SEARCH_JSON is intentionally omitted in phase 2 (depends on AlaSQL context).

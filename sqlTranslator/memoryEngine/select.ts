@@ -945,10 +945,11 @@ function compileAggregate(
 
 	switch (col.aggregatorid) {
 		case 'SUM': {
+			query.exactAggregates = true;
 			const parts = groupParts();
 			return {
 				init: (g, env) => {
-					const y = hasFuncid && first()(env) == null ? valueOrUndefined(value, env) : value(env);
+					const y = hasFuncid && aggregateMode.exact ? firstValueInExactMode(value, first(), env) : value(env);
 					if (startExact(parts, g, y)) g[colas] = undefined;
 					else g[colas] = y instanceof Date ? undefined : y || typeof y == 'number' ? y : undefined;
 				},
@@ -961,6 +962,7 @@ function compileAggregate(
 			};
 		}
 		case 'TOTAL': {
+			query.exactAggregates = true;
 			const operand = hasFuncid ? first() : value;
 			const parts = groupParts();
 			return {
@@ -1043,6 +1045,7 @@ function compileAggregate(
 			};
 		}
 		case 'AVG': {
+			query.exactAggregates = true;
 			const sumKey = '_SUM_' + colas;
 			const countKey = '_COUNT_' + colas;
 			const parts = groupParts();
@@ -1082,6 +1085,7 @@ function compileAggregate(
 		}
 		case 'REDUCE': {
 			query.aggrKeys.push(col);
+			if (EXACT_REDUCERS.has(col.funcid)) query.exactAggregates = true;
 			const aggregate = AGGREGATES[col.funcid];
 			const groupConcat = col.funcid && col.funcid.toUpperCase() === 'GROUP_CONCAT';
 			const extra: any[] = groupConcat
@@ -1196,6 +1200,19 @@ function sumUpdateFunc(colas: string, value: Evaluator, first: Evaluator, parts:
 		else g[colas] += v || 0;
 	};
 }
+
+// the first row's value of SUM over a function, read as a later row's is (`sumUpdateFunc`)
+function firstValueInExactMode(value: Evaluator, first: Evaluator, env: Env): any {
+	try {
+		return value(env);
+	} catch (error) {
+		if (error === RERUN_EXACT || error instanceof ClientError || first(env) != null) throw error;
+		return undefined;
+	}
+}
+
+// the named aggregates that keep exact state and can rerun a query
+const EXACT_REDUCERS = new Set(['VAR', 'VARP', 'STDEV', 'STDEVP', 'STDDEV', 'STD']);
 
 function valueOrUndefined(value: Evaluator, env: Env): any {
 	try {
@@ -1363,8 +1380,8 @@ function compileOrder(select: any): (a: any, b: any) => number {
  */
 function runQuery(query: any, oldscope: any): any[] {
 	const outerMode = aggregateMode.exact;
-	// only a query that groups can rerun, so only it records
-	const records = volatileValues.values === undefined && query.groupfn !== undefined;
+	// only a query with an aggregate that can rerun it records
+	const records = volatileValues.values === undefined && query.exactAggregates === true;
 	if (records) {
 		volatileValues.values = [];
 		volatileValues.next = 0;
@@ -1956,7 +1973,6 @@ function applyWindowAggregates(query: any, res: any[]) {
 	}
 }
 
-// as in a grouped aggregate, a value with no numeric reading is skipped
 function readingsOf(values: any[]): any[] {
 	return values.map(aggregateReading).filter((reading) => reading === reading);
 }
