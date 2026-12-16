@@ -1,0 +1,26 @@
+type Owner @table(database: "billing") @export {
+	id: ID @primaryKey
+	name: String
+}
+
+type Account @table(database: "billing") @export {
+	id: ID @primaryKey
+	name: String @indexed
+	tier: String
+	ownerId: ID
+	owner: Owner @relationship(from: ownerId)
+}
+
+type Invoice @table(database: "billing") @export {
+	id: ID @primaryKey
+	accountId: ID @indexed
+	account: Account @relationship(from: accountId)
+	status: String @indexed
+	amount: Int
+	code: String
+	label: String
+	note: Any
+	computedTag: String @computed(from: "status ? status.toUpperCase() : null")
+	chainedTag: String @computed(from: "computedTag ? 'TAG:' + computedTag : null")
+	resolvedTag: String @computed
+}
