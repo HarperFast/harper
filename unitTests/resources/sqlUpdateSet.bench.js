@@ -46,6 +46,7 @@ describe('legacy SQL UPDATE SET throughput', function () {
 			{ name: 'status', indexed: true },
 			{ name: 'accountId' },
 			{ name: 'amount', type: 'Int' },
+			{ name: 'meta' },
 		];
 		const computed = { name: 'tag', computed: {}, computedFromExpression: 'status ? status.toUpperCase() : null' };
 		const Account = table({ database: DATABASE, table: 'Account', attributes: [{ name: 'id', isPrimaryKey: true }] });
@@ -78,7 +79,14 @@ describe('legacy SQL UPDATE SET throughput', function () {
 		};
 		await Account.put({ id: 'a1' });
 		for (const Table of tables.slice(1))
-			for (let id = 0; id < ROWS; id++) await Table.put({ id, status: 'open', accountId: 'a1', amount: 0 });
+			for (let id = 0; id < ROWS; id++)
+				await Table.put({
+					id,
+					status: 'open',
+					accountId: 'a1',
+					amount: 0,
+					meta: { tags: ['a', 'b'], size: { w: 1, h: 2 } },
+				});
 	});
 
 	after(async () => {
@@ -89,12 +97,12 @@ describe('legacy SQL UPDATE SET throughput', function () {
 		for (const Table of tables) await Table.dropTable();
 	});
 
-	function update(tableName, user) {
+	function update(tableName, set, user) {
 		return new Promise((resolve, reject) =>
 			evaluateSQL(
 				{
 					operation: 'sql',
-					sql: `UPDATE ${DATABASE}.${tableName} SET amount = amount + 1 WHERE status = 'open'`,
+					sql: `UPDATE ${DATABASE}.${tableName} SET ${set} WHERE status = 'open'`,
 					hdb_user: user,
 				},
 				(error, data) => (error ? reject(typeof error === 'string' ? new Error(error) : error) : resolve(data))
@@ -102,16 +110,25 @@ describe('legacy SQL UPDATE SET throughput', function () {
 		);
 	}
 
-	for (const [scenario, tableName, user] of [
-		['a table that resolves nothing', 'Plain', superUser],
-		['a table with a @computed attribute, super_user', 'Computed', superUser],
-		['a table with a @computed attribute and a relationship, another role', 'Related', otherRole],
+	const NUMBER = 'amount = amount + 1';
+	const OBJECT = 'meta = meta';
+	for (const [scenario, tableName, set, user] of [
+		['a table that resolves nothing', 'Plain', NUMBER, superUser],
+		['a table with a @computed attribute, super_user', 'Computed', NUMBER, superUser],
+		['a table with a @computed attribute and a relationship, another role', 'Related', NUMBER, otherRole],
+		['an object value, a table with a @computed attribute, super_user', 'Computed', OBJECT, superUser],
+		[
+			'an object value, a table with a @computed attribute and a relationship, another role',
+			'Related',
+			OBJECT,
+			otherRole,
+		],
 	]) {
 		it(scenario, async () => {
 			const rates = [];
 			for (let round = 0; round <= ROUNDS; round++) {
 				const before = process.threadCpuUsage();
-				const result = await update(tableName, user);
+				const result = await update(tableName, set, user);
 				const used = process.threadCpuUsage(before);
 				if (result.update_hashes.length !== ROWS)
 					throw new Error(`updated ${result.update_hashes.length} of ${ROWS} rows`);

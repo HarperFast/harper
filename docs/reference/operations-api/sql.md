@@ -73,8 +73,8 @@ Every `SET` expression reads the row as it was before the `UPDATE`, so `SET a = 
 
 The legacy engine evaluates a `SET` expression synchronously. When a value the expression reads is not available at that moment, the statement fails and writes nothing, where it stored `NULL` before v5.4.6:
 
-- a relationship whose related records are still loading fails with a 503 error; run the statement again;
-- a `@computed` attribute whose resolver returns a promise fails with a 500 error;
+- a relationship the expression reads whose related records are still loading fails with a 503 error; run the statement again;
+- any other value that is still loading fails with a 500 error, such as a `@computed` attribute whose resolver returns a promise, or a related record assigned whole while one of its own `@enumerable` relationships is loading;
 - a `@computed` attribute resolved by a `setComputedAttribute` function fails with a 500 error when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread.
 
 ### Delete

@@ -158,8 +158,12 @@ for (const storageEngine of ['rocksdb', 'lmdb'] as const) {
 				}
 			}
 
-			async function assertRefusedAndUnchanged(statement: string, id: string, attribute: string) {
-				const response = await sql('super', statement);
+			async function assertRefusedAndUnchanged(
+				response: { status: number; body: any },
+				statement: string,
+				id: string,
+				attribute: string
+			) {
 				strictEqual(response.status, 500, `${statement}: ${JSON.stringify(response.body)}`);
 				ok(
 					String(response.body.error).includes(`the @computed attribute "${attribute}" has no resolver`),
@@ -171,11 +175,8 @@ for (const storageEngine of ['rocksdb', 'lmdb'] as const) {
 			// no thread has a resolver for `orphanTag`, so the statement is refused wherever it runs
 			async function assertUnresolvedIsRefused(where: 'byId' | 'byCode') {
 				const row = await invoice();
-				await assertRefusedAndUnchanged(
-					`UPDATE billing.Invoice SET label = orphanTag WHERE ${row[where]}`,
-					row.id,
-					'orphanTag'
-				);
+				const statement = `UPDATE billing.Invoice SET label = orphanTag WHERE ${row[where]}`;
+				await assertRefusedAndUnchanged(await sql('super', statement), statement, row.id, 'orphanTag');
 			}
 
 			// `resolvedTag` has a resolver only where the application is loaded, which REST is and the thread running a
@@ -186,7 +187,7 @@ for (const storageEngine of ['rocksdb', 'lmdb'] as const) {
 				strictEqual(read.body.resolvedTag, 'open/5');
 				const statement = `UPDATE billing.Invoice SET label = resolvedTag WHERE ${row[where]}`;
 				const response = await sql('super', statement);
-				if (response.status !== 200) return assertRefusedAndUnchanged(statement, row.id, 'resolvedTag');
+				if (response.status !== 200) return assertRefusedAndUnchanged(response, statement, row.id, 'resolvedTag');
 				deepStrictEqual(await stored(row.id), { label: 'open/5', note: INVOICE.note }, statement);
 			}
 
