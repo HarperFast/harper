@@ -230,6 +230,7 @@ describe('application status across directory scans', function () {
 
 		const reported = registry.getStatus('status-report-probe.statusThrowsProbe');
 		assert.equal(reported?.status, STATUS.ERROR);
+		assert.notEqual(reported.loadFailed, true, 'its load failure ended with the plugin dropped');
 		assert.equal(reported.message, 'reported by the component');
 	});
 
@@ -615,7 +616,7 @@ describe('application status across directory scans', function () {
 
 	for (const [outcome, reloadedConfig, endsHealthy] of [
 		['fails again', 'eu:\n  package: eu\n', false],
-		['heals', '{}\n', true],
+		['heals', '', true],
 	]) {
 		it(`holds a dedicated worker's failure through a deferred reload that ${outcome}, then settles it`, async () => {
 			const name = `status-window-${outcome.split(' ')[0]}`;
@@ -637,15 +638,20 @@ describe('application status across directory scans', function () {
 			await fs.writeFile(path.join(shop, 'config.yaml'), `${name}Gate: {}\n${reloadedConfig}`);
 
 			// its preparation is still settling, so its reload runs after this scan's loads
-			const scanning = scan(new Map([[name, new ComponentPreparationLockTimeoutError('preparation in progress')]]));
-			await waitFor(() => reloading && statusOf(`${name}.eu.statusLoadsProbe`) === STATUS.HEALTHY, 5000);
-			const pending = registry.getStatus(`${name}.eu`);
+			componentLoader.trackBootOutcomes([name]);
+			let pending;
+			try {
+				const scanning = scan(new Map([[name, new ComponentPreparationLockTimeoutError('preparation in progress')]]));
+				await waitFor(() => reloading && statusOf(`${name}.eu.statusLoadsProbe`) === STATUS.HEALTHY, 5000);
+				pending = registry.getStatus(`${name}.eu`);
+				release();
+				await scanning;
+			} finally {
+				release();
+			}
+			await waitFor(() => componentLoader.bootVerdictOf(name).outcome !== 'pending', 5000);
 			assert.equal(pending?.loadFailedOnWorker, true, 'the colliding load leaves it while the reload is pending');
 			assert.equal(pending?.message, 'failed to load');
-
-			release();
-			await scanning;
-			await waitFor(() => registry.getStatus(name)?.status === STATUS.HEALTHY, 5000);
 			// the released application reloads on the next scan
 			await scan();
 
@@ -798,12 +804,20 @@ describe('application status across directory scans', function () {
 				await fs.writeFile(path.join(shop, 'config.yaml'), `${name}Gate: {}\neu:\n  package: eu\n`);
 				await application(`${name}.eu`, 'statusLoadsProbe: {}\n');
 
-				const scanning = scan(new Map([[name, new ComponentPreparationLockTimeoutError('preparation in progress')]]));
-				await waitFor(() => reloading && statusOf(`${name}.eu.statusLoadsProbe`) === STATUS.HEALTHY, 5000);
-				const whileReloading = registry.getStatus(`${name}.eu`)?.loadFailed;
-				const availableWhileReloading = await availability();
-				release();
-				await scanning;
+				componentLoader.trackBootOutcomes([name]);
+				let whileReloading;
+				let availableWhileReloading;
+				try {
+					const scanning = scan(new Map([[name, new ComponentPreparationLockTimeoutError('preparation in progress')]]));
+					await waitFor(() => reloading && statusOf(`${name}.eu.statusLoadsProbe`) === STATUS.HEALTHY, 5000);
+					whileReloading = registry.getStatus(`${name}.eu`)?.loadFailed;
+					availableWhileReloading = await availability();
+					release();
+					await scanning;
+				} finally {
+					release();
+				}
+				await waitFor(() => componentLoader.bootVerdictOf(name).outcome !== 'pending', 5000);
 
 				assert.equal(whileReloading, true, 'the fixed application does not end the nested package failure');
 				assert.equal(availableWhileReloading, 'Unavailable');

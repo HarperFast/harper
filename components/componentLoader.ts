@@ -288,21 +288,28 @@ function ownerOf(appName: string, key: string): string | undefined {
 }
 
 // A failure recorded under a dedicated worker's report has no report here, yet it blocked the key's own
-// application's load on this thread; once no owner is left, that application loads again.
+// application's load on this thread; once no owner is left, that application loads again. A failure no release or
+// parked key will end (its report since replaced) ends here, short of a dedicated worker's.
 function giveUpFailures(appName: string, owned: Map<string, OwnedFailure>): void {
+	const parked = coveredByRetry.get(appName);
 	for (const [key, { reported, revision }] of owned) {
 		const owners = loadFailureOwners.get(key);
 		if (!owners?.delete(appName) || owners.size > 0) continue;
 		loadFailureOwners.delete(key);
+		const current = statusForComponent(key).get();
+		if (!current?.loadFailed) continue;
 		const owner = ownerOf(appName, key);
-		if (
-			!reported &&
-			statusForComponent(key).get()?.loadFailed &&
-			statusForComponent(key).get()?.lastChecked === revision &&
-			owner !== undefined &&
-			pathsLoadedByApplication.has(owner)
-		)
+		const blocked = owner !== undefined && pathsLoadedByApplication.has(owner);
+		if (!reported && current.lastChecked === revision && blocked) {
 			releaseCoveredKey(key, owner);
+			continue;
+		}
+		if (parked?.has(key) || current.loadFailedOnWorker) continue;
+		componentLifecycle.completed(key);
+		if (blocked && reloadableHere(owner)) {
+			applicationsToReload.add(owner);
+			coveredToReload.add(owner);
+		}
 	}
 }
 
