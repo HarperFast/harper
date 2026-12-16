@@ -6,7 +6,8 @@ import { decode, encode } from 'msgpackr';
 import { NodeReplicationConnection, replicateOverWS } from '#src/pro/replication/replicationConnection';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import { componentStatusRegistry } from '#src/components/status/registry';
-import { initLogBridge } from '#src/components/status/logBridge';
+import { initLogBridge, handleStatusLog } from '#src/components/status/logBridge';
+import { setStatusHandler } from '#src/utility/logging/harper_logger';
 import { COMPONENT_STATUS_LEVELS } from '#src/components/status/types';
 
 const subscriptionManager = createRequire(import.meta.url)('#src/pro/replication/subscriptionManager');
@@ -45,10 +46,15 @@ async function turns(count) {
 
 describe('the deliberate empty-subscription close of a refused link', () => {
 	let originalDisconnectedFromNode;
+	let statusLines;
 	let originalConnectedToNode;
 	beforeEach(() => {
 		componentStatusRegistry.reset();
-		initLogBridge();
+		statusLines = [];
+		setStatusHandler((options, level, tag, args) => {
+			statusLines.push(args.map(String).join(' '));
+			handleStatusLog(options, level, tag, args);
+		});
 		originalDisconnectedFromNode = subscriptionManager.disconnectedFromNode;
 		originalConnectedToNode = subscriptionManager.connectedToNode;
 		subscriptionManager.disconnectedFromNode = () => {};
@@ -57,6 +63,7 @@ describe('the deliberate empty-subscription close of a refused link', () => {
 	});
 	afterEach(() => {
 		mock.timers.reset();
+		initLogBridge();
 		subscriptionManager.disconnectedFromNode = originalDisconnectedFromNode;
 		subscriptionManager.connectedToNode = originalConnectedToNode;
 		componentStatusRegistry.reset();
@@ -71,6 +78,8 @@ describe('the deliberate empty-subscription close of a refused link', () => {
 		componentStatusRegistry.setStatus(KEY, COMPONENT_STATUS_LEVELS.ERROR, 'refused');
 		const socket = new Socket();
 		connection.socket = socket;
+		// as the open handler does in production: this timer is due at the same 60 s as the close
+		connection.armAcceptance(socket);
 
 		replicateOverWS(socket, { connection }, { name: PEER, replicates: true });
 		socket.emit('message', encode([NODE_NAME, PEER, DATABASE, [], buildLocalCapabilities(90_000, false, true)]));
@@ -90,5 +99,10 @@ describe('the deliberate empty-subscription close of a refused link', () => {
 		assert.strictEqual(connection.authRejection, undefined);
 		await turns(3);
 		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
+		assert.deepStrictEqual(
+			statusLines.filter((line) => line.includes('accepted again')),
+			[],
+			'a link that served no subscription is not reported as accepted'
+		);
 	});
 });

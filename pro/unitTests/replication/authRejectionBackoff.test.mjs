@@ -561,6 +561,7 @@ describe('NodeReplicationConnection against a real peer', () => {
 		closeWith = undefined;
 		const { connection } = dial();
 		connection.acceptanceDelayMs = 30;
+		connection.nodeSubscriptions = [{ name: 'peer.example.com', url }];
 		connection.noteAuthRejection(1008, 'Unauthorized');
 		connection.authRejection.reported = true;
 		componentStatusRegistry.setStatus(KEY, COMPONENT_STATUS_LEVELS.ERROR, 'rejected');
