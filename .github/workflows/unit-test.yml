@@ -181,8 +181,8 @@ jobs:
   unit-test-source:
     name: Native Unit Test (${{ matrix.shard }}, Node.js v${{ matrix.node-version }})
     runs-on: ubuntu-latest
-    # Above the `core` shard's step-cap sum (40), so a stall fails a step rather than cancelling the job.
-    timeout-minutes: 41
+    # Above the `core` shard's step-cap sum (52), so a stall fails a step rather than cancelling the job.
+    timeout-minutes: 53
     strategy:
       fail-fast: false
       matrix:
@@ -218,6 +218,32 @@ jobs:
       - name: Install dependencies
         timeout-minutes: 6
         run: npm ci --ignore-scripts
+      # The uWS cases in `core` load the checkout's own addon. node-gyp needs a newer Node than the
+      # 22.18.0 and 24.0.0 floors, so the addon (Node-API, one binary for every major) builds on Node 24.
+      - name: Setup Node.js 24 for the native build
+        if: matrix.shard == 'core'
+        timeout-minutes: 3
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          check-latest: true
+          package-manager-cache: false
+      - name: Build the native addon
+        if: matrix.shard == 'core'
+        timeout-minutes: 5
+        run: npm run build:native
+      - name: Setup Node.js ${{ matrix.node-version }} again
+        if: matrix.shard == 'core'
+        timeout-minutes: 3
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+          check-latest: ${{ matrix.node-version == 26 }}
+      - name: Verify the native addon loads
+        if: matrix.shard == 'core'
+        timeout-minutes: 1
+        run: node --input-type=module -e "(await import('./native/lib/uws.ts')).App().close()"
       - name: Verify no compiled distribution
         timeout-minutes: 1
         run: test ! -d dist
@@ -251,17 +277,33 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The uWS cases the gate runs load the checkout's own addon, built on Node 24 as the release
+      # builds win32-x64; the binary is Node-API, so Node 26 loads it.
+      - name: Setup Node.js 24 for the native build
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          check-latest: true
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm install --ignore-scripts
+
+      - name: Build the native addon
+        timeout-minutes: 10
+        run: npm run build:native
+
       - name: Setup Node.js 26
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
           package-manager-cache: false
 
-      - name: Install dependencies
-        run: npm install --ignore-scripts
-
       - name: Build
         run: npm run build
+
+      - name: Verify the native addon loads
+        run: node -e "require('./dist/native/lib/uws.js').App().close()"
 
       # Bounded below the job so a hung group fails the step rather than cancelling
       # the job, which keeps the gate's own group table in the log. The gate caps each
