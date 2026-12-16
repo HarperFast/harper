@@ -18,6 +18,8 @@ const REGION = { id: 'r1', name: 'North' };
 const OWNER = { id: 'o1', name: 'Olive', regionId: 'r1' };
 const ACCOUNT = { id: 'a1', name: 'Acme Corp', tier: 'enterprise', ownerId: 'o1' };
 const INVOICE = { id: 'i1', accountId: 'a1', status: 'open', amount: 5, code: 'CODE-1', label: 'keep', note: 'n' };
+// one error object for every caller, as a resolver that rethrows a constant would throw
+const brokenShapeError = new Error('features are unavailable');
 const LINES = [
 	{ id: 'l1', invoiceId: 'i1', sku: 'bolt' },
 	{ id: 'l2', invoiceId: 'i1', sku: 'nut' },
@@ -69,7 +71,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 	let Invoice, MutableInvoice, StructInvoice, Plain, Account, Owner, Region, Line, Shape, BrokenShape;
 	let priorSchema, priorMainIsWorker, priorEngine, priorAllowFullScan;
 	const slowKeys = new Set();
-	let heldInvoice, editedInvoice, holder;
+	let heldInvoice, editedInvoice, holder, heldStruct;
 
 	function invoiceAttributes(typed) {
 		const type = (name) => (typed ? { type: name } : {});
@@ -161,7 +163,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'type' }, { name: 'features', computed: true }],
 		});
 		BrokenShape.setComputedAttribute('features', () => {
-			throw new Error('features are unavailable');
+			throw brokenShapeError;
 		});
 		Invoice = table({
 			database: DATABASE,
@@ -178,6 +180,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				{ name: 'heldInvoice', computed: true },
 				{ name: 'editedInvoice', computed: true },
 				{ name: 'holder', computed: true },
+				{ name: 'heldStruct', computed: true },
 				{ name: 'liveOwner', computed: true },
 				{ name: 'bundle', computed: true },
 				{ name: 'orphanTag', computed: true },
@@ -191,6 +194,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 		Invoice.setComputedAttribute('heldInvoice', () => heldInvoice);
 		Invoice.setComputedAttribute('editedInvoice', () => editedInvoice);
 		Invoice.setComputedAttribute('holder', () => holder);
+		Invoice.setComputedAttribute('heldStruct', () => heldStruct);
 		Invoice.setComputedAttribute('liveOwner', (record) => record.account.owner);
 		Invoice.setComputedAttribute('bundle', (record) => ({ ready: record.status, later: [Promise.resolve(1)] }));
 		SlowInvoice = answeringSlowly(Invoice, (accountId) => slowKeys.has(accountId));
@@ -239,6 +243,8 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			}
 		}
 		holder = new Holder('h1');
+		await StructInvoice.put(INVOICE);
+		heldStruct = await StructInvoice.get(INVOICE.id);
 	});
 
 	after(async () => {
@@ -493,11 +499,35 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});
 
-		it('fails with what a resolver threw inside a SQL function that catches', async () => {
+		it('refuses a @computed attribute with no resolver on a record another @computed returned', async () => {
 			await assert.rejects(
-				sql(update('label = geoArea(brokenShape)', BY_ID), users.super()),
-				/features are unavailable/
+				sql(update('label = liveOwner->orphanTag', BY_ID), users.super()),
+				refused('"liveOwner"', UNAVAILABLE, 'the @computed attribute "orphanTag" has no resolver')
 			);
+			assert.deepStrictEqual(await stored(), UNCHANGED);
+		});
+
+		for (const [held, path] of [
+			['liveAccount', 'liveAccount->slowInvoices->0->code'],
+			['heldStruct', 'heldStruct->account->slowInvoices->0->code'],
+		]) {
+			it(`refuses a loading relationship of the record ${held} returns as it does one of the updated record`, async () => {
+				slowKeys.add(ACCOUNT.id);
+				const statement = update(`label = ${path}`, BY_ID);
+				await assert.rejects(sql(statement, users.super()), refused(`"${held}"`, LOADING));
+				assert.deepStrictEqual(await stored(), UNCHANGED);
+				slowKeys.clear();
+				await sql(statement, users.super());
+				assert.strictEqual((await stored()).label, INVOICE.code);
+			});
+		}
+
+		it('fails with what a resolver threw, as thrown, inside a SQL function that catches', async () => {
+			await assert.rejects(sql(update('label = geoArea(brokenShape)', BY_ID), users.super()), (error) => {
+				assert.strictEqual(error, brokenShapeError);
+				assert.strictEqual(error.message, 'features are unavailable');
+				return true;
+			});
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});
 

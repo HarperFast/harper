@@ -113,7 +113,6 @@ describe('legacy SQL UPDATE SET throughput', function () {
 
 	const NUMBER = 'amount = amount + 1';
 	const OBJECT = 'meta = meta';
-	// a build before this fix read both of these as absent and wrote null
 	const COMPUTED = 'label = tag';
 	const RELATED = 'label = account->id';
 	for (const [scenario, tableName, set, user] of [
