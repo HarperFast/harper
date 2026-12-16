@@ -299,6 +299,26 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.strictEqual(origin.puts.length, 0);
 			});
 
+			it('refuses a later write of a transaction that must not ask the source', async function () {
+				seed(origin, 'cached-then-chained');
+				await Table.get('cached-then-chained');
+				await filled(Table, 'cached-then-chained');
+				const context = { onlyIfCached: true };
+				await assert.rejects(
+					async () =>
+						transaction(context, () =>
+							Promise.all([
+								Table.patch('cached-then-chained', { title: 'patched' }, context),
+								Table.patch('cached-then-chained', { price: 20 }, context),
+							])
+						),
+					(error) => error.statusCode === 504
+				);
+				assert.strictEqual(origin.gets, 1);
+				assert.strictEqual(origin.puts.length, 1);
+				assert.strictEqual(origin.records.get('cached-then-chained').price, 10);
+			});
+
 			it('asks the source for a cached record when the request refuses the cache', async function () {
 				seed(origin, 'no-cache');
 				await Table.get('no-cache');
