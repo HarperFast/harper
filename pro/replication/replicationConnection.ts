@@ -14772,7 +14772,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					aliasBorrowed = true;
 					return tiedAlias.blob;
 				}
-				// another record gets its own file, saved from the stored one, never the tied record's file
 				aliasCopySource = tiedAlias.blob;
 				logger.trace?.(connectionId, 'copy tail alias copied', 'id', id, 'from file', getFileId(aliasCopySource));
 			} else tiedLogBlobAliases.delete(streamKey);
@@ -14782,9 +14781,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			const source = Readable.fromWeb(aliasCopySource.stream());
 			stream = createBlobReceiveStream(blobTimeout);
 			stream.fileId = blobId;
-			// balances the unregister every finished save makes; after the open, which can throw
+			// after the open, which can throw
 			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
-			// either side failing ends both, so a failed save never leaves the stored file held open
 			pipeline(source, stream, (error) => {
 				if (error) logger.debug?.(connectionId, 'copy tail alias copy ended early', 'id', id, error);
 			});
@@ -15019,7 +15017,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyBlobGapped = true;
 						blobGapReconnectTimer?.arm();
 						await reportUnreplayableBlobSave(blobId, id, originId, tableName, logKey).catch((reportError) => {
-							// the gap above still holds the cursor; only the marker hold is left to keep
 							markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
 							logger.error?.(`Could not report the failed blob ${blobId} for record ${id}`, reportError);
 						});

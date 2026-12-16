@@ -52,7 +52,6 @@ export class HeldLocationWrite extends Resource {
 	}
 }
 
-// POST { table, id }: writes record `id` (a composite key is an array) with its deterministic image.
 export class LocationWrite extends Resource {
 	static loadAsInstance = false;
 	async post(target, { table, id }) {
