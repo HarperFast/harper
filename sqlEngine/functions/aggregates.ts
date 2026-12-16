@@ -321,7 +321,6 @@ function numbersOf(values: unknown[]): number[] {
 	return values.map(Number).filter((n) => !Number.isNaN(n));
 }
 
-// MEDIAN and MAD keep a group's values, so they read them exactly, or as numbers, once they have them all
 function exactOf(values: unknown[], aggregate: (readings: Numeric[]) => Numeric): Numeric {
 	return aggregate(values.map(aggregateReading).filter((n) => n === n));
 }
