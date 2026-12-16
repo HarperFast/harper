@@ -23,6 +23,7 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 	let rootPath, targetPath, Tbl;
 	const sourceVersions = new Map();
 	let steppedBack;
+	let copyStarted;
 
 	before(async function () {
 		// this.skip() (not a bare return in the describe body) so the gate is visible as pending
@@ -47,6 +48,8 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 		await Tbl.patch('d', merge, { timestamp: now - 50 });
 		steppedBack = Tbl.primaryStore.getEntry('d');
 
+		await Tbl.primaryStore.put('e', { id: 'e', name: 'epsilon', rank: 5 });
+		copyStarted = Date.now();
 		targetPath = path.join(rootPath, 'rocks-migrated-prefix', 'pgtest');
 		await fs.remove(targetPath);
 		await copyDB.copyDbToRocks(Tbl.primaryStore.rootStore, 'pgtest', targetPath);
@@ -86,6 +89,37 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 				assert(entry.value instanceof RecordObject, `record ${id} decoded without the record prototype`);
 				assert.strictEqual(entry.version, sourceVersions.get(id), `record ${id} lost its source version`);
 			}
+		} finally {
+			cf.close();
+			root.close();
+		}
+	});
+
+	it('gives a record the source had no version for the header, with the time of the copy', function () {
+		assert.ok(!Tbl.primaryStore.getEntry('e').version, 'the source row has no version');
+		const raw = RocksDatabase.open(targetPath, { name: 'PrefixGuard/', encoding: false });
+		try {
+			const bytes = raw.getBinarySync('e');
+			const version = bytes.readDoubleBE(0);
+			assert.ok(version >= copyStarted && version <= Date.now(), `version ${version}`);
+			// the tag byte and no flags
+			assert.strictEqual(bytes.readUInt32BE(8), 0x0e000000);
+		} finally {
+			raw.close();
+		}
+		const root = RocksDatabase.open(targetPath, {});
+		const cf = new PrimaryRocksDatabase(targetPath, {
+			name: 'PrefixGuard/',
+			encoder: { Encoder: RecordEncoder },
+			sharedStructuresKey: Symbol.for('structures'),
+		}).open();
+		cf.initStore(root);
+		try {
+			const entry = cf.getEntry('e');
+			assert.strictEqual(entry.value.name, 'epsilon');
+			assert(entry.value instanceof RecordObject);
+			assert.ok(entry.version >= copyStarted);
+			assert.strictEqual(entry.metadataFlags & 0xffffff, 0);
 		} finally {
 			cf.close();
 			root.close();

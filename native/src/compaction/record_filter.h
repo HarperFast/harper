@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 // The header of a RocksDB primary record as resources/RecordEncoder.ts writes it, big-endian:
 // version (float64) at 0, the tag byte at 8, 24 flag bits at 9-11, then one payload per payload flag
@@ -48,10 +50,17 @@ static_assert(!(REMOVABLE_FLAGS & (HAS_REPLICA_DEADLINE | HAS_ADDITIONAL_AUDIT_R
 	"removableAfter steps over neither a replica deadline nor audit references");
 inline constexpr size_t MAX_REMOVABLE_HEADER_SIZE = 12 + 8 + 4 + 2 + 4;
 
-// A negative duration turns its rule off.
+// What one table's primary store lets a compaction remove. Compaction threads read it while Harper's
+// threads change it, so every field is atomic and a compaction never takes a lock.
 struct RecordFilterRules {
-	double expirationGraceMs;
-	double tombstoneRetentionMs;
+	// A negative duration turns its rule off.
+	std::atomic<double> expirationGraceMs{-1};
+	std::atomic<double> tombstoneRetentionMs{-1};
+	// One-way: once a thread has seen an index or a source on the table, no thread whose view of the
+	// table is older can turn the expiration rule back on.
+	std::atomic<bool> expirationStopped{false};
+	// The shortest grace any compaction of this process may have used.
+	std::atomic<double> lowestGraceMs{std::numeric_limits<double>::infinity()};
 };
 
 double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t* value,

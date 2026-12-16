@@ -989,7 +989,7 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 			if (copied?.failedRecords > 0)
 				throw new Error(`Migration of ${sourceDatabase}/${key} failed to write ${copied.failedRecords} record(s)`);
 			if (copied?.firstVersioned !== undefined) {
-				const { firstVersioned, versionlessKeys } = copied;
+				const { firstVersioned } = copied;
 				// Invariant tripwire (#2012): a versioned record must round-trip with its 8-byte
 				// version prefix. The full big-endian float64 is compared to the source version —
 				// a first-byte check alone is ambiguous, since a prefix-less classic record can
@@ -1006,25 +1006,21 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 							`records would lose versions and prototypes`
 					);
 				}
-				// Full verification sweep (harper#2012 ask #3): every migrated record that had a source
-				// version must carry the prefix. Version-less source records are exempted by KEY, not
-				// by byte inspection — a plain classic body can also lead with 0x42 (structure ref
-				// id 2), so byte sniffing could misclassify them and throw spuriously. For versioned
-				// records the first-byte check suffices: a systemic prefix regression trips on the
-				// very first record (and the exact-header tripwire above already validated one).
+				// Full verification sweep (harper#2012 ask #3): every migrated record must carry the prefix,
+				// one the source had no version for included. The first-byte check suffices here: a systemic
+				// prefix regression trips on the very first record, which the tripwire above read in full.
 				const rawDbi = openRocksDb(targetPath, { name: key, encoding: false });
 				targetHandles.push(rawDbi);
 				let unprefixed = 0;
 				let scanned = 0;
 				for (const { key: recordKey, value } of rawDbi.getRange({})) {
 					if (typeof recordKey === 'symbol') continue;
-					if (versionlessKeys.has(typeof recordKey === 'object' ? JSON.stringify(recordKey) : recordKey)) continue;
 					scanned++;
 					if (!value || value.length < 8 || value[0] !== 0x42) unprefixed++;
 				}
 				if (unprefixed > 0) {
 					throw new Error(
-						`Migration of ${sourceDatabase}/${key} left ${unprefixed} of ${scanned} versioned record(s) without ` +
+						`Migration of ${sourceDatabase}/${key} left ${unprefixed} of ${scanned} record(s) without ` +
 							`the version/metadata prefix — records would lose versions and prototypes`
 					);
 				}
@@ -1115,7 +1111,7 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 		let firstVersioned;
 		// keys (normalized for compound keys) of source records with no version, deliberately
 		// encoded plain — the verification sweep exempts them by key, never by byte sniffing
-		const versionlessKeys = new Set();
+		const copyTime = Date.now();
 		const MAX_RETRIES = 1000;
 		let retries = MAX_RETRIES;
 		let start = null;
@@ -1176,20 +1172,18 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 										: undefined
 								);
 							} else {
-								// A flags-word-only prefix (no leading timestamp) is misparsed by the RocksDB
-								// decode heuristic (8 bytes consumed as a timestamp), so a version-less source
-								// record must be encoded plain; the read path repairs its prototype (#2012).
-								// Cleared even though the plain-encode hook would not consume stale globals:
-								// they may have leaked from a prior record whose encode was skipped or threw.
-								clearNextEncoding();
-								versionlessKeys.add(typeof key === 'object' ? JSON.stringify(key) : key);
+								// A source record with no version takes the time of the copy and no flags, so every
+								// value in a primary store begins with the header: a RocksDB compaction decides what
+								// it may remove from those bytes, and a plain body can spell a header by accident.
+								setNextEncoding(copyTime, 0);
 							}
+							const writtenVersion = version || copyTime;
 							written = encodeBlobsWithFilePath(
-								() => targetDbi.putSync(key, value, version),
+								() => targetDbi.putSync(key, value, writtenVersion),
 								typeof key === 'number' ? key : recordsCopied,
 								sourceRootStore
 							);
-							if (version) firstVersioned ??= { key, version };
+							firstVersioned ??= { key, version: writtenVersion };
 							// Feed only the record's SHAPE to the observer so it accumulates the canonical
 							// classic structure (key list) for this shape; the encoded output is discarded.
 							// A classic/named structure depends only on the keys, so we stub every leaf value
@@ -1251,7 +1245,7 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 					}
 				}
 				console.log('finish migrating, copied', recordsCopied, 'entries, skipped', skippedRecord, 'delete records');
-				return { firstVersioned, versionlessKeys, failedRecords };
+				return { firstVersioned, failedRecords };
 			} catch (err) {
 				// resuming from the last key read, never past it, skips no unread entry
 				resumed = hasStart;
