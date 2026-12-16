@@ -22,6 +22,7 @@ const { basename, dirname, join, relative } = require('node:path');
 const { Readable } = require('node:stream');
 const { gunzipSync, gzipSync } = require('node:zlib');
 const { Packr, unpack } = require('msgpackr');
+const { fileLockRelease, tryFileLock } = require('@harperfast/rocksdb-js');
 const tarStream = require('tar-stream');
 const { JOB_STATUS_ENUM, SYSTEM_TABLE_NAMES } = require('#src/utility/hdbTerms');
 const {
@@ -68,6 +69,7 @@ const {
 const { resumeRestartRestore } = require('#src/dataLayer/restoreIntent');
 const { pinBackup, readBackupPins } = require('#src/dataLayer/backupRepository');
 const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const {
 	RESTORE_META_DIR,
 	acquireRestoreLock,
@@ -89,7 +91,7 @@ const { reconcileInterruptedJobs, settleAbandonedJob } = require('#src/server/jo
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
 const archiveStagingModule = require('#js/dataLayer/archiveStaging');
 const { waitFor } = require('../waitFor.js');
-const { runRestoreChild } = restoreChildRunnerModule;
+const { restoreChildSlotLockPath, runRestoreChild } = restoreChildRunnerModule;
 
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
 
@@ -534,8 +536,9 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					restoredFrom: 'upload',
 				});
 
+			const bounded = { timeoutMs: 60000 };
 			const whole = await stage();
-			await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name });
+			await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name }, bounded);
 			const proven = readStagedRecord(whole.stagingDir);
 			assert.strictEqual(proven.state, 'proven');
 			assert.ok(proven.evidence.stores_read.includes('leftover_family'), JSON.stringify(proven.evidence.stores_read));
@@ -552,10 +555,13 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			contents[8] ^= 0xff;
 			writeFileSync(familyTables[0], contents);
 			await assert.rejects(
-				runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }),
+				runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }, bounded),
 				// RocksDB itself may meet the damaged block first, when the proof's stamp flushes on close
 				/could not read its store 'leftover_family'|block checksum mismatch/
 			);
+			const slot = tryFileLock(restoreChildSlotLockPath());
+			if (slot) fileLockRelease(slot);
+			assert.ok(slot, 'the failed proof left no child holding the instance slot');
 			for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 		});
 
@@ -1001,6 +1007,35 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await refusedUploadRemoved(fixture.name);
 			assert.deepStrictEqual(await snapshot(getDatabases()[fixture.name].Items), fixture.live);
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+		});
+
+		it('from a database with more blob paths than this instance is refused at its manifest, and changes nothing', async function () {
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			const fixture = await engineOnlyDatabase();
+			const Items = getDatabases()[fixture.name].Items;
+			let archive;
+			// only the manifest reads configuration here: the open database keeps the blob roots it resolved
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [
+				join(fixture.dir, 'blob-path-0'),
+				join(fixture.dir, 'blob-path-1'),
+			]);
+			try {
+				archive = await archiveOf(Items, fixture.name, { excludeBlobs: true });
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+			}
+			const blobsBefore = blobFilesOf(fixture.name);
+			await assert.rejects(
+				uploadAndRun(fixture.name, archive, { allow_engine_only: true }),
+				(error) =>
+					error.statusCode === 400 &&
+					/was made from a database with 2 blob root\(s\), but this instance has 1 blob path/.test(error.message)
+			);
+			await refusedUploadRemoved(fixture.name);
+			assert.deepStrictEqual(await snapshot(getDatabases()[fixture.name].Items), fixture.live);
+			assert.deepStrictEqual(blobFilesOf(fixture.name), blobsBefore);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
 		});
 
 		it('with allow_engine_only, installs the engine files alone and keeps the blob files already here', async function () {
@@ -1614,7 +1649,6 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const { jobId } = await requestRestoreOnRestart(fixture, { retain_previous: false });
 			const staged = stagingLeft(fixture.name);
 			const moved = join(scratch, `${fixture.name}-moved-root`);
-			const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 			const configured = env.get(CONFIG_PARAMS.DATABASES);
 			env.setProperty(CONFIG_PARAMS.DATABASES, { ...configured, [fixture.name]: { path: moved } });
 			try {

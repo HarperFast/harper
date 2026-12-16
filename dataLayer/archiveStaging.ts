@@ -549,7 +549,7 @@ export function assertUploadFits(plan: StagingPlan, budgets: StagingBudgets, con
 	}
 	if (contentLength! > total) {
 		throw new ClientError(
-			`The upload is ${contentLength} bytes, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots`,
+			`The archive is ${contentLength} bytes, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots`,
 			HTTP_STATUS_CODES.INSUFFICIENT_STORAGE
 		);
 	}
@@ -600,9 +600,9 @@ export function archiveRouter(
 						"The archive was made with exclude_blobs=true and carries no blob files. To restore its records over the blob files already in this database's blob paths, pass allow_engine_only=true; a record whose blob file is missing fails the restore unless accept_unverified_blobs=true is passed too"
 					);
 				}
-				if (!engineOnly && manifest.blob_root_count > blobParts.length) {
+				if (manifest.blob_root_count > blobParts.length) {
 					throw new ClientError(
-						`The archive has ${manifest.blob_root_count} blob root(s), but this instance has ${blobParts.length} blob path(s); configure matching storage.blobPaths before restoring`
+						`The archive ${engineOnly ? 'was made from a database with' : 'has'} ${manifest.blob_root_count} blob root(s), but this instance has ${blobParts.length} blob path(s); configure matching storage.blobPaths before restoring`
 					);
 				}
 			} else if (options.allowEngineOnly) {
@@ -774,6 +774,19 @@ function assertRenamable(part: StagedPart, action: PartAction): void {
 }
 
 /**
+ * An engine-only archive was admitted against the blob paths of its upload; a restart restore is
+ * applied under those of a later start, so it is held to its recorded count again.
+ */
+export function assertStagedRootCount(record: StagedRecord, blobRoots: string[]): void {
+	if (isEngineOnly(record) && record.manifest && record.manifest.blob_root_count > blobRoots.length) {
+		throw new ClientError(
+			`The archive was made from a database with ${record.manifest.blob_root_count} blob root(s), but this instance now has ${blobRoots.length} blob path(s) (storage.blobPaths changed); configure matching storage.blobPaths, then resume the restore if it is still pending, or restore the archive again`,
+			409
+		);
+	}
+}
+
+/**
  * Before anything is destroyed: the record is proven, every destination is where current configuration
  * puts it and is not LMDB, and every part is either already installed or still staged and renamable.
  */
@@ -790,6 +803,7 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 			409
 		);
 	}
+	assertStagedRootCount(record, blobRoots);
 	assertDestinationsApart([databaseDir, ...blobRoots]);
 	assertRocksDestination(record.database, databaseDir);
 	for (const part of record.parts) assertRenamable(part, partAction(part));
@@ -817,8 +831,9 @@ export function applyStagedSwap(record: StagedRecord): void {
 }
 
 function configuredBlobPaths(): string[] {
-	const blobPaths: string[] | undefined = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
-	return blobPaths?.length ? blobPaths : [join(getHdbBasePath(), 'blobs')];
+	const blobPaths: string | string[] | undefined = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+	if (typeof blobPaths === 'string' && blobPaths) return [blobPaths];
+	return blobPaths?.length ? (blobPaths as string[]) : [join(getHdbBasePath(), 'blobs')];
 }
 
 /** Unread, it may hold space the report has not counted, and admitting against a guess could pass the quota. */

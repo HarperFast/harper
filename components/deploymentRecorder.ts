@@ -1084,8 +1084,16 @@ function normalizePeerResult(raw: unknown): Record<string, unknown> {
 			: null,
 		started_at: r.started_at ?? null,
 		completed_at: r.completed_at ?? null,
+		...peerAnswerStatusField(r),
 		...installComparisonFields(r),
 	};
+}
+
+/** A local failure can carry an HTTP status too; only the replicator's failed entry holds one the peer answered with. */
+function peerAnswerStatusField(r: Record<string, unknown>): Record<string, unknown> {
+	const statusCode = r.statusCode;
+	if (r.status !== 'failed' || !Number.isInteger(statusCode)) return {};
+	return (statusCode as number) >= 400 && (statusCode as number) <= 599 ? { statusCode } : {};
 }
 
 /** Present only once the origin compared this peer's install fingerprint with its own. */

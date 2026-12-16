@@ -1071,6 +1071,33 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			await restoreBackup({ ...SU, database: fixture.name, cancel: true });
 		});
 
+		it('goes terminal, taking no rollback copy, when the backup needs more blob paths than this start has', async function () {
+			const fixture = await seededDatabase();
+			const [backupId] = fixture.backupIds;
+			await requestRestore(fixture.name, { on_restart: true, backup_id: backupId });
+			const manifest = await readBackupManifest(fixture.backupDir, backupId);
+			// as though storage.blobPaths lost two entries between the request and the restart
+			const roots = (manifest.producer?.blob_root_count ?? 1) + 2;
+			await writeBackupManifest(fixture.backupDir, backupId, false, {
+				...manifest.producer,
+				blobs: false,
+				blob_root_count: roots,
+			});
+
+			await boot(fixture.name);
+
+			const terminal = receiptOf(fixture.dir);
+			assert.strictEqual(terminal.state, 'terminal', 'another boot under the same configuration would refuse it again');
+			assert.strictEqual(terminal.attempts, 1);
+			assert.match(terminal.last_error, new RegExp(`its database had ${roots} blob root\\(s\\).*resume=true`));
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), false, 'nothing was replaced');
+			assert.deepStrictEqual(
+				(await listBackupsInDir(fixture.backupDir)).map((backup) => backup.backupId),
+				fixture.backupIds,
+				'no rollback copy was taken'
+			);
+		});
+
 		it('goes terminal when the live database cannot be backed up, and replaces it once told to keep no copy', async function () {
 			const fixture = await seededDatabase();
 			const [backupId] = fixture.backupIds;

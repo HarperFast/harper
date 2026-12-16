@@ -426,6 +426,18 @@ export async function assertBackupStillPresent(
 }
 
 /**
+ * How many blob roots an engine-only backup's records can address, as configuration lists them now.
+ * A `storage.blobPaths` no blob can be stored under (`true`, say) records the unknown count.
+ */
+function engineOnlyRootCount(databaseName: string): number {
+	try {
+		return getBlobPathsForDatabaseName(databaseName).length;
+	} catch {
+		return 0;
+	}
+}
+
+/**
  * Publish a backup's completion manifest after the engine backup and (when included) blob snapshot
  * are durable. On failure, best-effort roll back the just-created engine backup, its partial blob
  * snapshot, and any manifest so an incomplete backup never lingers as usable.
@@ -438,7 +450,7 @@ async function finalizeBackup(
 	preRestoreFor?: string
 ): Promise<void> {
 	try {
-		const blobRoots = getBlobPathsForDatabaseName(databaseName);
+		const blobRoots = blobs ? getBlobPathsForDatabaseName(databaseName) : [];
 		// Before the snapshot so gigabytes are not copied for a backup already gone, and after it
 		// because that copy is the longest stretch an outside writer could remove it in.
 		await assertBackupStillPresent(backupDir, backupId, databaseName);
@@ -455,7 +467,7 @@ async function finalizeBackup(
 			buildArchiveManifest({
 				databaseName,
 				blobs,
-				blobRootCount: blobs ? blobRoots.length : 0,
+				blobRootCount: blobs ? blobRoots.length : engineOnlyRootCount(databaseName),
 				roles: await collectDatabaseRoleNames(databaseName),
 			}),
 			preRestoreFor
@@ -637,10 +649,15 @@ export async function verifyBackup(request: any) {
 
 export async function validateRestoreBackup(request: any) {
 	requireSuperUser(request, OPERATIONS_ENUM.RESTORE_BACKUP);
-	// only restoreBackupRequest sets `staging_id`, after refusing any a client sent; it names staging, not a repository
+	// only the archive routes set `staging_id` or `archive_source`, after refusing any a client sent; neither names a repository
 	const { databaseName, targetDatabase, acceptIncompatible, resume, cancel } = readRestoreRequest(request, {
-		archive: request.staging_id !== undefined,
+		archive: isArchiveRestore(request),
 	});
+	if (request.archive_source !== undefined) {
+		const { assertArchiveSourceQueued } = await import('./restorePull.ts');
+		assertArchiveSourceQueued(request.archive_source);
+		return;
+	}
 	if (request.staging_id !== undefined) {
 		const { assertStagedArchiveQueued } = await import('./restoreArchive.ts');
 		assertStagedArchiveQueued(databaseName, restoreTargetDir(databaseName, databaseName), request.staging_id);
@@ -672,6 +689,13 @@ export async function validateRestoreBackup(request: any) {
 	if (targetDatabase === databaseName && loaded != null && Object.keys(loaded).length > 0) {
 		requireRocksRootStore(databaseName, OPERATIONS_ENUM.RESTORE_BACKUP);
 	}
+}
+
+function isArchiveRestore(request: any): boolean {
+	if (request.staging_id !== undefined && request.archive_source !== undefined) {
+		throw new ClientError(`A restore names either 'staging_id' or 'archive_source', not both`);
+	}
+	return request.staging_id !== undefined || request.archive_source !== undefined;
 }
 
 /** A pin that checks nothing would read as a verified restore. */
@@ -774,7 +798,7 @@ export async function restoreBackup(request: any) {
 		resume,
 		cancel,
 		retainPrevious,
-	} = readRestoreRequest(request, { archive: request.staging_id !== undefined });
+	} = readRestoreRequest(request, { archive: isArchiveRestore(request) });
 	const inPlace = targetDatabase === databaseName;
 	const requestedBackupId = request.backup_id === undefined ? undefined : requireBackupId(request.backup_id);
 	const databaseDir = restoreTargetDir(databaseName, targetDatabase);
@@ -790,27 +814,29 @@ export async function restoreBackup(request: any) {
 		acceptUnverifiedBlobs,
 		immutableSource,
 	};
-	if (request.staging_id !== undefined) {
+	let stagingId = request.staging_id;
+	if (request.archive_source !== undefined) {
+		const { stagePulledArchive } = await import('./restorePull.ts');
+		stagingId = await stagePulledArchive(request);
+	}
+	if (stagingId !== undefined) {
 		const { restoreStagedArchive } = await import('./restoreArchive.ts');
-		return restoreStagedArchive(
-			{ databaseName, databaseDir, stagingId: request.staging_id, acceptUnverifiedBlobs },
-			async (staged) => {
-				if (!onRestart) return restoreOnline(request, { ...onlineOptions, staged });
-				const intent = await import('./restoreIntent.ts');
-				return intent.requestRestartRestore({
-					databaseName,
-					databaseDir,
-					backupDir: backupDirForDatabase(databaseName),
-					allowEngineOnly: staged.engineOnly === true,
-					acceptIncompatible,
-					acceptUnverifiedBlobs,
-					retainPrevious,
-					jobId: currentJobId(),
-					requestedBy: request.hdb_user?.username,
-					staged,
-				});
-			}
-		);
+		return restoreStagedArchive({ databaseName, databaseDir, stagingId, acceptUnverifiedBlobs }, async (staged) => {
+			if (!onRestart) return restoreOnline(request, { ...onlineOptions, staged });
+			const intent = await import('./restoreIntent.ts');
+			return intent.requestRestartRestore({
+				databaseName,
+				databaseDir,
+				backupDir: backupDirForDatabase(databaseName),
+				allowEngineOnly: staged.engineOnly === true,
+				acceptIncompatible,
+				acceptUnverifiedBlobs,
+				retainPrevious,
+				jobId: currentJobId(),
+				requestedBy: request.hdb_user?.username,
+				staged,
+			});
+		});
 	}
 	if (cancel || resume || onRestart) {
 		const intent = await import('./restoreIntent.ts');
@@ -1135,7 +1161,7 @@ async function streamBackupArchive(
 		const manifest = buildArchiveManifest({
 			databaseName,
 			blobs: !excludeBlobs,
-			blobRootCount: blobRoots.length,
+			blobRootCount: excludeBlobs ? engineOnlyRootCount(databaseName) : blobRoots.length,
 			roles: await collectDatabaseRoleNames(databaseName),
 		});
 		await writeWithBackpressure(

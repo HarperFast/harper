@@ -245,7 +245,7 @@ Detailed documentation: [REST Querying Reference](../rest/querying.md)
 
 ### `insert`
 
-Inserts one or more records. If a primary key is not provided, a GUID or auto-increment value is generated.
+Inserts one or more records. If a primary key is not provided, a GUID or auto-increment value is generated. <VersionBadge type="changed" version="v5.5.0" /> The response lists the key of each inserted record in `inserted_hashes`, generated keys included, and the key of each record skipped because it already exists in `skipped_hashes`.
 
 ```json
 {
@@ -271,7 +271,7 @@ Updates one or more records. Primary key must be supplied for each record.
 
 ### `upsert`
 
-Updates existing records and inserts new ones. Matches on primary key if provided.
+Updates existing records and inserts new ones. Matches on primary key if provided. <VersionBadge type="changed" version="v5.5.0" /> The response lists the key of each record written in `upserted_hashes`, including any key generated for a record sent without one.
 
 ```json
 {
@@ -1022,7 +1022,7 @@ Additional parameters:
 - `install_allow_scripts` — set to `true` to allow npm pre/post install scripts (disabled by default)
 - `credentials` — credentials for installing a component from a private npm registry or private git repository (see below)
 - `deployment_timeout` <VersionBadge version="v5.1.4" /> — how long, in milliseconds, a peer waits to receive the replicated deployment payload before failing (default: `120000`)
-- `ignore_replication_errors` <VersionBadge version="v5.1.4" /> — set to `true` to treat a peer that fails to receive the deploy as non-fatal instead of failing the whole operation. By default a failed peer causes `deploy_component` to return a non-2xx status; the component is still deployed (and, if requested, restarted) on the origin node.
+- `ignore_replication_errors` <VersionBadge version="v5.1.4" /> — set to `true` to treat a peer that fails to receive the deploy as non-fatal instead of failing the whole operation. By default a failed peer causes `deploy_component` to return a non-2xx status; the component is still deployed (and, if requested, restarted) on the origin node. The error lists each failed peer in `failed_peers`, as its entry in the deployment's `peer_results`. <VersionBadge type="changed" version="v5.5.0" /> A peer that answered with an error that has an HTTP status also has `statusCode`, the status that peer decided; a peer that was not reached or did not answer has none. A peer older than v5.4.2 sends only its error's text, so its entry has `statusCode` only for a `ClientError`, which reads as `400`.
 - `activate` <VersionBadge version="v5.3.0" /> — set to `false` to build and install the component without making it live. See [Staging a build and activating it later](#staging-a-build-and-activating-it-later).
 - `deployment_id` <VersionBadge version="v5.3.0" /> — make a staged build live, or return to a release a later deploy replaced. Takes no build inputs of its own. See [Going back to a previous release](#going-back-to-a-previous-release).
 
@@ -1397,7 +1397,7 @@ Three operations edit a component's `.env` file without ever returning a value. 
 
 All three take a `project` (the component directory name) and an optional `file`, which defaults to `.env`. `file` must name an env file — `.env` or `.env.<suffix>` such as `.env.local` — and is rejected otherwise. Key names must match `[A-Za-z0-9_.-]+`, the character set the `.env` parser accepts.
 
-`set_env_value` and `delete_env_value` replicate. The node that receives the request edits its own file, then sends the edit once to each peer. The response's `replicated` array has one entry per peer, naming it in `node`. A peer that could not be reached, or that answered with an error, is listed with `"status": "failed"` and a `reason`. Harper does not retry it, so that node's file may not have the edit. The request still succeeds, so check `replicated` for a `failed` entry. Once that peer is back, send the affected keys' current state again: their current values, or a delete for keys that should still be absent. A resend reaches every node, so resending the original request is safe only if no later edit changed those keys. Deleting a key that is not present is not an error.
+`set_env_value` and `delete_env_value` replicate. The node that receives the request edits its own file, then sends the edit once to each peer. The response's `replicated` array has one entry per peer, naming it in `node`. A peer that could not be reached, or that answered with an error, is listed with `"status": "failed"` and a `reason`. Harper does not retry it, so that node's file may not have the edit. The request still succeeds, so check `replicated` for a `failed` entry. <VersionBadge type="changed" version="v5.5.0" /> When the peer answered with an error that has an HTTP status, the entry also has `statusCode`, the status the peer decided; a peer that was not reached or did not answer has none. A peer older than v5.4.2 sends only its error's text, so its entry has `statusCode` only for a `ClientError`, which reads as `400`. Once that peer is back, send the affected keys' current state again: their current values, or a delete for keys that should still be absent. A resend reaches every node, so resending the original request is safe only if no later edit changed those keys. Deleting a key that is not present is not an error.
 
 An edit changes the file, not the running components. [`loadEnv`](../environment-variables/overview.md) reads a `.env` file into `process.env` when the component loads, and reads only the files its `files` option names. When a file it has already loaded changes, it does not reload the values. It flags the node as needing a restart instead, so `get_status` reports `restartRequired: true`. Until the node's worker threads restart, running code still sees the old value of a changed key, and still sees a deleted key. To apply an edit, restart the workers on every node, for example with [`restart_service`](#restart_service) using `"service": "http_workers"` and `"replicated": true`, which restarts the nodes one at a time. When `harper dev` runs an application directory, it restarts the workers on its own when the flag is set.
 
@@ -2230,7 +2230,9 @@ Values are **persisted**, stored in the `hdb_status` table in the `system` datab
 
 These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes).
 
-On Harper Fabric, the `status-check` component answers the load balancer from the `availability` record, so that record decides whether a node receives traffic. See [Load Balancing and Node Availability](/fabric/load-balancing).
+On Harper Fabric, the `status-check` component answers the load balancer from `get_status {id: 'availability'}`, so that value decides whether a node receives traffic; a component that reads the `hdb_status` record directly does not see a drain from `status.drainOnLoadFailure`. See [Load Balancing and Node Availability](/fabric/load-balancing).
+
+With [`status.drainOnLoadFailure`](../configuration/options.md#statusdrainonloadfailure) <VersionBadge version="v5.5.0" /> on, `get_status` reports `availability` as `Unavailable`, with a `message` naming the failed components, while a component has failed to load on a thread that serves requests, in both the `id` form and the `systemStatus` of the summary. An operator's `Unavailable` always wins, and the stored record is served again once the component loads.
 
 ```json
 { "operation": "set_status", "id": "primary", "status": "active" }
@@ -2253,11 +2255,87 @@ With an `id`, it returns that one status record:
 | Field              | Description                                                                                                                                                                                                                                                                                                                                         |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `systemStatus`     | Every status record set with `set_status`                                                                                                                                                                                                                                                                                                           |
-| `componentStatus`  | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`                                                                                                                                                                                                                   |
+| `componentStatus`  | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                         |
 | `restartRequired`  | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart |
 | `middlewareChains` | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                        |
+| `components`       | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                           |
 
 `restartRequired` is per node: it reports the node that served the request, not the cluster.
+
+#### Component status
+
+Each `componentStatus` entry is one status key: a component, or a key set with [`logger.status()`](../logging/api.md#status) or by Harper itself. Each thread holds its own status for a key, and the entry combines them. `get_status` asks every worker thread (job workers excepted) and waits up to 5 seconds by default; a worker that has not answered by then is left out, so its status is missing from the entry. If the request to the workers fails, only the statuses of the thread that served the request are returned.
+
+`componentStatus` holds the statuses already recorded on the node that served the request: `get_status` runs no checks of its own, and it does not ask other cluster nodes. A key appears only once something has reported it, so an all-`healthy` list does not show that every check your application expects has run, or that the rest of the cluster is healthy.
+
+| Field             | Description                                                                                                                                                                                                                                                                                                                                                           |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`            | The status key. An application's own entries are named `<application>.<plugin>`, such as `my-app.rest`; a plugin configured in Harper's root configuration uses its plugin name alone                                                                                                                                                                                 |
+| `status`          | The worst status on any thread that answered, in the order `error`, `warning`, `loading`, `unknown`, `healthy`                                                                                                                                                                                                                                                        |
+| `latestMessage`   | The message of the most severe report that has a message or error, the most recent among equals. It can come from a less severe report than `status` when the worst one had no message. Never from a `healthy` report                                                                                                                                                 |
+| `error`           | The error recorded with that same report: its message, prefixed with its class name unless that is `Error`                                                                                                                                                                                                                                                            |
+| `lastChecked`     | When each thread last reported, in milliseconds since the epoch: `main`, and `workers` keyed by worker index                                                                                                                                                                                                                                                          |
+| `abnormalities`   | Present only when threads disagree: the threads whose status differs from `status`, one entry per thread label (the worst, when a restarted thread reuses a label), keyed `<name>@<thread>` (`main` or `worker-<n>`), with its `workerIndex` (`-1` for the main thread), `status`, `message` and `error`                                                              |
+| `source`          | How the last collected report that records a source was set, which need not be the report behind `latestMessage`: `log` (a logger `status()` call), `health-check`, or `explicit` (Harper's internal status calls). A load result records none, so a component's own load status has no source unless an earlier report on that key, at the same status, recorded one |
+| `occurrenceCount` | Reports each thread has made at its current status, summed across threads. A thread's count restarts when its status changes, so this is not a lifetime count                                                                                                                                                                                                         |
+| `loadedAt`        | For a component, the most recent time a thread recorded a load result for it, including a failed or skipped load. It can be absent, or left from an earlier load, when the component reported its own status while loading                                                                                                                                            |
+
+`lastChecked` is the time of the last report, not of the last check. Code that reports only when its state changes leaves it old while nothing changes, and an [expiry](../logging/api.md#expiry) updates it too. An application that needs to show how recent its checks are tracks that itself. While a restarted worker and its replacement share a worker index, that index holds the newer of their two times, which need not belong to the thread behind `status`.
+
+Harper reports some keys itself. With [health checks](../configuration/options.md#status) on, the main thread sets `system.disk`, `system.memory` and `system.cpu`. The keys below record a problem in Harper's own operation. These names are what the current release reports; read `componentStatus` for the full set on a running node.
+
+| Key                                                    | Reported when                                                                          | Clears               |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------- | -------------------- |
+| `threads.worker-error`, `threads.uncaught-exception`   | A worker thread has an error or an uncaught exception                                  | after 120 s          |
+| `threads.cwd`                                          | A worker could not restore its working directory                                       | after 120 s          |
+| `threads.restart-limit`                                | A worker thread stopped restarting after repeated failures                             | on restart           |
+| `server.port-bind`                                     | A Bun server could not bind its port                                                   | on restart           |
+| `database.write-queue-overloaded`                      | A new write arrived while an earlier commit was taking too long                        | after 60 s           |
+| `database.txn-open-too-long`                           | A write transaction stayed open too long and was aborted                               | after 120 s          |
+| `database.read-txn-long`, `database.read-txn-critical` | A read transaction stayed open too long; at `critical` it was ended. LMDB storage only | after 60 s and 120 s |
+| `database.record-decode`                               | A stored record could not be decoded                                                   | after 120 s          |
+| `database.attribute-update`, `database.primary-key`    | A table's attributes or primary key could not be updated                               | on restart           |
+| `custom-functions.routes`                              | A legacy custom-functions route failed to load                                         | on restart           |
+| `system.time-reversal`                                 | The system clock is earlier than the newest audit log entry                            | on restart           |
+
+For worker errors, uncaught exceptions, aborted write transactions and records that fail to decode, the status carries only the key, and the details, which can hold application data, stay in the log. The other keys can carry an error message.
+
+#### Component tree
+
+<VersionBadge version="v5.4.0" />
+
+With `components: true` and no `id`, `get_status` also returns `components`, the same statuses arranged as a tree. A key is split at each dot, so `system.disk` is the `disk` child of `system`. A parent's `status` is the worst status of itself and its children, so a monitor can read the top level alone and follow the parent that is not `healthy` down to the cause.
+
+```json
+{ "operation": "get_status", "components": true }
+```
+
+```json
+{
+	"components": {
+		"system": {
+			"status": "warning",
+			"children": {
+				"disk": {
+					"status": "warning",
+					"message": "Disk (quota) at 84.2% utilization",
+					"source": "health-check",
+					"lastChecked": { "main": 1764864000000, "workers": {} },
+					"occurrenceCount": 3
+				},
+				"memory": {
+					"status": "healthy",
+					"source": "health-check",
+					"lastChecked": { "main": 1764864000000, "workers": {} },
+					"occurrenceCount": 1
+				}
+			}
+		}
+	}
+}
+```
+
+A node where a key ends has `status`, `message` (the entry's `latestMessage`), `error`, `source`, `lastChecked` and `occurrenceCount`; it has no `abnormalities` or `loadedAt`. A node with keys below it has `children`. The flat `componentStatus` list is returned either way.
 
 ---
 
@@ -2719,7 +2797,7 @@ Detailed documentation: [Analytics Operations](../analytics/operations.md)
 
 ### `get_analytics`
 
-Retrieves analytics data. Supports `start_time`/`end_time` (Unix ms), `get_attributes`, and `conditions` (same format as `search_by_conditions`, including its [null and omitted value rules](../rest/querying.md#null-and-omitted-values)).
+Retrieves analytics data. Supports `start_time`/`end_time` (Unix ms), `get_attributes`, `bucket_ms` (one row per bucket for each node and series; see [Bucketing](../analytics/operations.md#bucketing)), and `conditions` (same format as `search_by_conditions`, including its [null and omitted value rules](../rest/querying.md#null-and-omitted-values)).
 
 ```json
 {

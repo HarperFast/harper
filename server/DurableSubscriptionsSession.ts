@@ -16,6 +16,9 @@ import { RequestTarget } from '../resources/RequestTarget.ts';
 import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
+import { routeByIdPattern } from '../resources/transactionBroadcast.ts';
+import { isTableSubscribe } from '../resources/Table.ts';
+import { Resource, RESOLVED_SUBSCRIBER } from '../resources/Resource.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
 import { exportIdMapping, getNodeNameForId, getThisNodeId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
@@ -28,6 +31,7 @@ import {
 	validateCheckpoint,
 	type SubscriptionCheckpoint,
 } from '../resources/subscriptionCheckpoint.ts';
+import { LATENCY_SAMPLE_STRIDE, MQTT_REASON, markClose, type BacklogTotals } from './mqttMetrics.ts';
 
 const SETTLED: Promise<void> = Promise.resolve();
 const AWAITING_ACKS_HIGH_WATER_MARK = 100;
@@ -351,6 +355,8 @@ const DELIVERIES_PER_TURN = 1000;
  * messages come back as one burst of PUBRECs whose saves queue behind each other.
  */
 const QOS_2_DELIVERY_WEIGHT = Math.ceil(DELIVERIES_PER_TURN / 16);
+let latencyCountdown = LATENCY_SAMPLE_STRIDE;
+let latencyWraps = 0;
 let deliveriesSinceYield = 0;
 let budgetResetScheduled = false;
 /** Counts a delivery at `qos` against this turn's budget: true once it is spent. */
@@ -408,7 +414,9 @@ function topicLevelFilter(matchingPath: string[], mustMatchLength: boolean) {
 				return false;
 			}
 		}
-		if (mustMatchLength && updatePath.length !== matchingPath.length) return false;
+		// accepts exactly the ids IdPatternGroup.collect matches
+		if (mustMatchLength ? updatePath.length !== matchingPath.length : updatePath.length < matchingPath.length)
+			return false;
 		for (let i = 0; i < matchingPath.length; i++) {
 			if (matchingPath[i] !== '+' && matchingPath[i] !== updatePath[i]) return false;
 		}
@@ -441,6 +449,15 @@ class Delivery {
 	topicId: any;
 	recordTopic: string | undefined;
 	scope: AsyncResource | undefined;
+	/**
+	 * The iterator this session reads, one of the many an iterable can make, so only its return() releases this read;
+	 * null once the read ends or it is returned, and `returned` once return() is called, so it is called at most once.
+	 */
+	declare iterator: AsyncIterator<any> | null | undefined;
+	declare returned: boolean | undefined;
+	/** Set when the session releases an iterated subscription: what a read still pending then (a generator's) returns is not sent. */
+	declare retired: boolean | undefined;
+	declare onClose: (() => void) | undefined;
 	constructor(session, subscription, request, topic: string, resourcePath: string, needsAck: boolean, filter) {
 		this.session = session;
 		this.subscription = subscription;
@@ -571,7 +588,7 @@ const ALREADY_RECEIVED = -1;
 const MESSAGE_IDS_EXHAUSTED = 'MESSAGE_IDS_EXHAUSTED';
 
 class SubscriptionsSession {
-	listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any;
+	listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any;
 	sessionId: any;
 	user: any;
 	/** What this connection's CONNECT recorded for `user` (`getTrackedUser`). */
@@ -599,6 +616,10 @@ class SubscriptionsSession {
 	releaseSends?: () => void;
 	/** While a send waits on the socket or on acknowledgements, the session's ready deliveries wait here. */
 	parked: Delivery[] | null = null;
+	/** Per topic, this connection's last publish that has not settled. */
+	publishing: Map<string, Promise<any>> | undefined;
+	/** Per session, not on the stream: a resource may return one stream to many sessions, each iterating its own iterator. */
+	declare iterated: Map<any, Delivery> | undefined;
 	constructor(sessionId, user) {
 		this.sessionId = sessionId;
 		this.user = user;
@@ -626,8 +647,8 @@ class SubscriptionsSession {
 		let omitCurrent = subscriptionRequest.omitCurrent === true;
 		if (existingSubscription) {
 			omitCurrent ||= retainHandling > 0;
-			existingSubscription.end();
 			this.subscriptions.splice(this.subscriptions.indexOf(existingSubscription), 1);
+			this.releaseSubscription(existingSubscription);
 		} else {
 			omitCurrent ||= retainHandling === 2;
 		}
@@ -643,6 +664,7 @@ class SubscriptionsSession {
 		let url = entry.relativeURL;
 		let isCollection;
 		let onlyChildren;
+		let idPattern: string | undefined;
 		let hashIndex: number;
 		if (url.indexOf('+') > -1 || (hashIndex = url.indexOf('#')) > -1) {
 			const path = url.slice(1); // remove leading slash
@@ -674,7 +696,10 @@ class SubscriptionsSession {
 					matchingPath.length--;
 					mustMatchLength = false;
 				}
-				if (needsFilter) filter = topicLevelFilter(matchingPath, mustMatchLength);
+				if (needsFilter) {
+					idPattern = path;
+					filter = topicLevelFilter(matchingPath, mustMatchLength);
+				}
 				const firstWildcard = matchingPath.indexOf('+');
 				url = '/' + (firstWildcard > -1 ? matchingPath.slice(0, firstWildcard) : matchingPath).concat('').join('/');
 			}
@@ -701,17 +726,38 @@ class SubscriptionsSession {
 		context.topic = topic;
 		context.retainHandling = retainHandling;
 		context.isCollection = request.isCollection;
+		// the subscribe the default static subscribe runs for this request; only its first, as an override's own call to
+		// a table's static subscribe runs another
+		let subscribeMethod: unknown;
+		if (idPattern !== undefined)
+			context[RESOLVED_SUBSCRIBER] = (resolved: any, target: unknown, method: unknown) => {
+				// another dispatch on this context, such as one an allowRead makes, has another target or class
+				if (target !== request || resolved?.constructor !== ((request.isCollection && resource.Collection) || resource))
+					return;
+				context[RESOLVED_SUBSCRIBER] = undefined;
+				subscribeMethod = method;
+			};
 		const subscription = await transaction(context, async () => {
 			const subscription = await resource.subscribe(request, context);
+			// only where it was set: a new key on the context, which the subscription keeps, costs every subscription
+			if (idPattern !== undefined) context[RESOLVED_SUBSCRIBER] = undefined;
 			if (!subscription) {
 				return; // if no subscription, nothing to return
 			}
 			if (!subscription[Symbol.asyncIterator])
 				throw new Error(`Subscription is not (async) iterable for topic ${topic}`);
 			if (this.terminated) {
-				subscription.end?.();
+				this.releaseSubscription(subscription);
 				return;
 			}
+			// an override can narrow, filter or rewrite what it hands on, which the pattern would bypass, so only a
+			// subscription the dispatch got from a table's own subscribe() moves
+			if (
+				subscribeMethod !== undefined &&
+				resource.subscribe === Resource.subscribe &&
+				isTableSubscribe(subscribeMethod)
+			)
+				routeByIdPattern(subscription, idPattern);
 			subscription.topic = topic;
 			subscription.qos = subscriptionRequest.qos;
 			// The session reads an event only in sendUpdate, and its one write there (topic, for the acknowledgement)
@@ -901,34 +947,82 @@ class SubscriptionsSession {
 		// the version is forwarded so the delivery side can tell a store-sourced event (whose
 		// value is a fresh object per version) from an app-yielded one that may be a reused
 		// mutable envelope — only the former is safe to encode once and share
-		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup);
+		let latencySample;
+		if (--latencyCountdown === 0) {
+			// alternating strides of 31 and 30 move the phase; their sum, 61, is prime, so small fan-outs are all sampled
+			latencyCountdown = LATENCY_SAMPLE_STRIDE - (++latencyWraps & 1);
+			latencySample = update;
+		}
+		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup, latencySample);
 	}
 	/** Iterates a subscription the session can not pull from, with a loop of its own. */
 	async deliverMessages(delivery: Delivery) {
 		const subscription = delivery.subscription;
 		// a consumer blocked on socket back-pressure would not reach a final error for a long time
-		subscription.on?.('close', () => {
-			if (subscription.closedWith instanceof Error) this.subscriptionFailed(subscription, subscription.closedWith);
-		});
+		const onClose = () => {
+			if (!delivery.retired && subscription.closedWith instanceof Error)
+				this.subscriptionFailed(subscription, subscription.closedWith);
+		};
+		subscription.on?.('close', onClose);
+		delivery.onClose = onClose;
+		let ended = false;
 		try {
-			for await (const update of subscription) {
+			(this.iterated ??= new Map()).set(subscription, delivery);
+			const iterator = (delivery.iterator = subscription[Symbol.asyncIterator]());
+			// not `for await`: leaving one returns the iterator, which a release may already have returned
+			while (!delivery.retired) {
+				let update;
+				try {
+					const step = await iterator.next();
+					if ((typeof step !== 'object' && typeof step !== 'function') || step === null)
+						throw new TypeError('An MQTT subscription iterator returned a result that is not an object');
+					if (step.done) {
+						ended = true;
+						break;
+					}
+					if (delivery.retired) break;
+					update = step.value;
+				} catch (error) {
+					ended = true;
+					throw error;
+				}
 				try {
 					let result = this.sendUpdate(delivery, update);
 					if (typeof result?.then === 'function') result = await result;
-					if (result === false) break;
+					if (result === false || delivery.retired) break;
 					if (result !== SKIPPED) {
 						const pause = this.pace(delivery.qos);
 						if (pause) await pause;
 					}
 				} catch (error) {
-					if (this.sendFailed(delivery, error) === false) break;
+					if (delivery.retired || this.sendFailed(delivery, error) === false) break;
 				} finally {
 					this.consumed(subscription);
 				}
 			}
 		} catch (error) {
-			this.subscriptionFailed(subscription, error);
+			if (delivery.retired) trace('A released MQTT subscription ended with an error', error);
+			else this.subscriptionFailed(subscription, error);
+		} finally {
+			settleRelease(subscription, stopListening, delivery);
+			if (ended || !delivery.iterator) delivery.iterator = null;
+			else settleRelease(subscription, returnIterator, delivery);
 		}
+	}
+	/**
+	 * Best effort for a well-behaved stream, and isolated: a stream whose own methods misbehave can at worst leak itself,
+	 * never keep the session from releasing the rest or from ending. Never awaited, since a generator's return() waits
+	 * for the read it is suspended at.
+	 */
+	releaseSubscription(subscription) {
+		const iterated = this.iterated?.get(subscription);
+		if (iterated) {
+			iterated.retired = true;
+			this.iterated.delete(subscription);
+			settleRelease(subscription, stopListening, iterated);
+		}
+		settleRelease(subscription, releaseStream, iterated);
+		settleRelease(subscription, closePulled, this);
 	}
 	resume() {
 		// nothing to do in a clean session
@@ -947,6 +1041,19 @@ class SubscriptionsSession {
 	}
 	pendingDeliveries(): number {
 		return (this.awaitingAcks?.size ?? 0) + (this.awaitingCompletion?.size ?? 0);
+	}
+	addBacklogTo(totals: BacklogTotals) {
+		totals.subscriptions += this.subscriptions.length;
+		const unacknowledged = this.pendingDeliveries();
+		totals.unacknowledged += unacknowledged;
+		if (unacknowledged > totals.maxUnacknowledged) totals.maxUnacknowledged = unacknowledged;
+		let queued = 0;
+		for (const subscription of this.subscriptions) {
+			const length = subscription.queue?.length;
+			if (length > 0) queued += length;
+		}
+		totals.queued += queued;
+		if (queued > totals.maxQueued) totals.maxQueued = queued;
 	}
 	priorDelivery(_update, _topic?: string): number | undefined {
 		return undefined;
@@ -1045,16 +1152,29 @@ class SubscriptionsSession {
 		// might be faster to somehow modify existing subscription and re-get the retained record, but this should work for now
 		const existingSubscription = this.subscriptions.find((subscription) => subscription.topic === topic);
 		if (existingSubscription) {
-			// end the subscription, cleanup
-			existingSubscription.end();
-			// remove from our list of subscriptions
 			this.subscriptions.splice(this.subscriptions.indexOf(existingSubscription), 1);
+			this.releaseSubscription(existingSubscription);
 			return true;
 		}
 	}
+	/** One connection's publishes to a topic commit, and so are delivered, in the order received [MQTT-4.6.0-5]. */
 	async publish(message, data) {
-		// each publish gets it own context so that each publish gets it own transaction
-		return publishMessage(message, data, this.createContext());
+		const topic = message.topic;
+		const context = this.createContext();
+		const previous = this.publishing?.get(topic);
+		const published = previous
+			? this.publishQueued(previous, message, data, context)
+			: publishMessage(message, data, context);
+		(this.publishing ??= new Map()).set(topic, published);
+		try {
+			return await published;
+		} finally {
+			if (this.publishing.get(topic) === published) this.publishing.delete(topic);
+		}
+	}
+	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
+		const publishNext = () => publishMessage(message, data, context);
+		return previous.then(publishNext, publishNext);
 	}
 	createContext(): any {
 		const context: any = {
@@ -1070,10 +1190,13 @@ class SubscriptionsSession {
 		}
 		return context;
 	}
-	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any) {
+	/** `latencySample`, on one delivery in LATENCY_SAMPLE_STRIDE, is the event to pass to sampleDeliveryLatency once written. */
+	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any) {
 		this.listener = listener;
 	}
 	disconnect(clientTerminated, drainOwnsWill = false) {
+		// a SUBSCRIBE whose resource resolves after this is released rather than started
+		this.terminated = true;
 		if (this.keepaliveTimer) {
 			clearTimeout(this.keepaliveTimer);
 			// a packet after this starts a timer of its own, rather than reviving this one
@@ -1087,10 +1210,9 @@ class SubscriptionsSession {
 			});
 		}
 
-		for (const subscription of this.subscriptions) {
-			subscription.end();
-		}
+		const subscriptions = this.subscriptions;
 		this.subscriptions = [];
+		for (const subscription of subscriptions) this.releaseSubscription(subscription);
 	}
 	/** The will row is session bookkeeping on contexts of its own; only the publish runs as the session (server/DESIGN.md). */
 	async settleWill(willId: [string, string], publish: boolean) {
@@ -1129,6 +1251,7 @@ class SubscriptionsSession {
 				clearTimeout(this.keepaliveTimer);
 				this.keepaliveTimerFor = this.keepalive;
 				this.keepaliveTimer = setTimeout(() => {
+					markClose(this.socket, MQTT_REASON.KEEPALIVE_TIMEOUT);
 					if (this.socket?.destroy) this.socket.destroy(new Error('Keepalive timeout'));
 					else this.socket?.terminate();
 				}, this.keepalive * 1500);
@@ -1136,6 +1259,60 @@ class SubscriptionsSession {
 		}
 	}
 }
+/** The stream's own release, in the order MCP releases a custom one (harper#3257). */
+function releaseStream(subscription: any, delivery: Delivery | undefined) {
+	if (typeof subscription.end === 'function') return subscription.end();
+	if (delivery) {
+		const iterator = delivery.iterator;
+		if (iterator) {
+			if (typeof iterator.return === 'function') return returnIterator(subscription, delivery);
+		} else if (iterator === undefined || delivery.returned) return;
+	} else if (typeof subscription.return === 'function') return subscription.return();
+	if (typeof subscription.close === 'function') return subscription.close();
+}
+
+function returnIterator(_subscription: any, delivery: Delivery) {
+	const iterator = delivery.iterator;
+	delivery.iterator = null;
+	if (typeof iterator?.return !== 'function') return;
+	delivery.returned = true;
+	return iterator.return();
+}
+
+function stopListening(subscription: any, delivery: Delivery) {
+	const onClose = delivery.onClose;
+	if (!onClose) return;
+	delivery.onClose = undefined;
+	subscription.removeListener?.('close', onClose);
+}
+
+/** A pulled delivery stops only when its queue closes, whatever the stream's own release did. */
+function closePulled(subscription: any, session: SubscriptionsSession) {
+	const consumer = subscription.consumer;
+	if (consumer instanceof Delivery && consumer.session === session && !subscription.closed) return subscription.close();
+}
+
+function settleRelease(subscription: any, release: (subscription: any, argument?: any) => any, argument?: any) {
+	try {
+		const releasing = release(subscription, argument);
+		if (typeof releasing?.then === 'function') releasing.then(undefined, (error) => releaseFailed(subscription, error));
+	} catch (error) {
+		releaseFailed(subscription, error);
+	}
+}
+
+function releaseFailed(subscription: any, error: unknown) {
+	try {
+		// a topic's query string, and so an application's error text, can carry a client's lookup values
+		const topic = String(subscription.topic ?? 'a topic').split('?')[0];
+		const kind = String(error instanceof Error ? error.name : typeof error);
+		warn(`Failed to release the MQTT subscription to ${topic}: ${kind}`);
+		trace('MQTT subscription release failure', error);
+	} catch {
+		warn('Failed to release an MQTT subscription');
+	}
+}
+
 async function publishStoredWill(message: any, data: any, context: any) {
 	try {
 		await publishMessage(message, data, context);
@@ -1537,6 +1714,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	receiptsReclaimedAt?: number;
 	/** Set while the final save waits for inbound publishes; `sealed` follows once it is taken. */
 	sealing = false;
+	fencedTopics: Set<string> | undefined;
+	/** Packet ids of inbound QoS 2 publishes still waiting behind another publish to their topic. */
+	unstarted: Set<number> | undefined;
 	savesStarted = 0;
 	saveWaiters: { needed: number; resolve: () => void; reject: (error: Error) => void }[] = [];
 	constructor(sessionId, user, record?) {
@@ -1971,6 +2151,42 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (this.terminated) return Promise.reject(this.endedError());
 		return super.receiveExactlyOnce(messageId, publish);
 	}
+	/**
+	 * A QoS 2 publish still waiting its turn when the session ends is not started: another thread may already have
+	 * resumed the session, where the client's retransmission publishes it. The rest of its topic's queue is refused
+	 * with it, so nothing commits ahead of the retransmission.
+	 */
+	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
+		const exactlyOnce = message.qos === 2;
+		if (exactlyOnce) (this.unstarted ??= new Set()).add(message.messageId);
+		let readRecord = exactlyOnce;
+		const publishNext = () => {
+			// A session resumed on another thread while this socket stayed open is found only by reading its record.
+			// A save in flight does that, so only an idle session reads it here.
+			if (readRecord && !this.saving && !this.hasEnded()) {
+				readRecord = false;
+				return this.endIfClaimed().then(publishNext, publishNext);
+			}
+			if (exactlyOnce) this.unstarted.delete(message.messageId);
+			if (this.hasEnded()) {
+				if (exactlyOnce) (this.fencedTopics ??= new Set()).add(message.topic);
+				if (this.fencedTopics?.has(message.topic)) throw this.endedError();
+			}
+			return publishMessage(message, data, context);
+		};
+		return previous.then(publishNext, publishNext);
+	}
+	async endIfClaimed() {
+		let stored;
+		try {
+			stored = await getDurableSession().get(this.sessionId);
+		} catch (error) {
+			// the publish goes ahead unverified, as it would with a save in flight
+			warn(`Could not read MQTT session ${this.sessionId} before a queued publish`, error);
+			return;
+		}
+		if (stored ? stored.incarnation !== this.incarnation : !this.mayCreate) this.supersede();
+	}
 	/** Settles once a save that read the session after this call has landed: later saves are not waited for. */
 	saveExchanges(): Promise<void> {
 		// an ended session's last save has been taken, so nothing it would acknowledge can be kept
@@ -1985,9 +2201,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	seal(save: boolean) {
 		if (this.sealing || this.sealed) return;
 		const publishing = [];
-		for (const exchange of this.awaitingRelease?.values() ?? []) {
+		for (const [messageId, exchange] of this.awaitingRelease ?? []) {
 			// bounded within the takeover deadline: one that misses it is saved as not published, so a retransmission publishes
-			if (!exchange.published && !exchange.release)
+			if (!exchange.published && !exchange.release && !this.unstarted?.has(messageId))
 				publishing.push(Promise.race([exchange.reply.catch(() => {}), sealWait()]));
 		}
 		if (publishing.length === 0) {
@@ -2080,10 +2296,10 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	}
 	endSubscription(subscription) {
 		const index = subscription ? this.subscriptions.indexOf(subscription) : -1;
-		if (index > -1) {
-			subscription.end();
-			this.subscriptions.splice(index, 1);
-		} else subscription?.end?.();
+		// one no longer listed was released by what removed it
+		if (index === -1) return;
+		this.subscriptions.splice(index, 1);
+		this.releaseSubscription(subscription);
 	}
 	/** Replacing ends the old subscription before the new one can fail, so a failed SUBSCRIBE leaves its topic unsubscribed. */
 	dropFailedSubscription(topic, started, replaced, keepTopic = false) {
@@ -2435,6 +2651,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (!this.terminated) {
 			const changed = this.advancePositions();
 			this.terminated = true;
+			markClose(this.socket, MQTT_REASON.TAKEOVER);
 			this.stopCheckpoints();
 			this.seal(changed || this.dirty || this.hasInFlight() || this.receivedCount > 0);
 			this.closeConnection?.();
@@ -2442,6 +2659,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	}
 	supersede() {
 		if (this.terminated) return;
+		markClose(this.socket, MQTT_REASON.TAKEOVER);
 		this.terminated = true;
 		// the record is another connection's now, or a clean start deleted it
 		this.discarded = true;
@@ -2468,8 +2686,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		this.discarded = true;
 		this.terminated = true;
 		warn(`Resetting MQTT session ${this.sessionId}: ${error.message}`);
-		for (const other of this.subscriptions) other.end();
+		const subscriptions = this.subscriptions;
 		this.subscriptions = [];
+		for (const other of subscriptions) this.releaseSubscription(other);
 		try {
 			this.closeConnection?.(error);
 		} catch (closeError) {
@@ -2496,7 +2715,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	}
 }
 
-class SessionEndedError extends ClientError {
+export class SessionEndedError extends ClientError {
 	constructor(sessionId: string) {
 		super(`MQTT session ${sessionId} has ended`, 409);
 		this.name = 'SessionEndedError';

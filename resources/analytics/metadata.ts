@@ -18,3 +18,6 @@ export const METRIC = {
 } as const;
 
 export type BuiltInMetricName = (typeof METRIC)[keyof typeof METRIC];
+
+// A mean of per-sample peaks is not a peak, so peak-named measures fold with max.
+export const MAX_MEASURE_NAME = /^max[A-Z]/;

@@ -369,12 +369,14 @@ export class ResourceBridge extends BridgeMethods {
 				// write one branch over: `insertUpdateValidate` requires a hash attribute only for
 				// `update`, so such a record takes the `id == undefined → Table.create` path and stored an
 				// auto-keyed record with the named attributes stripped, returning 200.
-				await (id == undefined
-					? Table.create(record, context)
-					: existingRecord && !fullRecord
-						? Table.patch(record, context)
-						: Table.put(record, context));
-				keys.push(record[Table.primaryKey]);
+				if (id == undefined) {
+					// Typed `Promise<Id>`, `create` resolves to the resource, or the record on a `loadAsInstance = false` table.
+					const created: any = await Table.create(record, context);
+					keys.push(Table.loadAsInstance === false ? created?.[Table.primaryKey] : created.getId());
+				} else {
+					await (existingRecord && !fullRecord ? Table.patch(record, context) : Table.put(record, context));
+					keys.push(record[Table.primaryKey]);
+				}
 			}
 			return {
 				txn_time: (transaction as any).timestamp,

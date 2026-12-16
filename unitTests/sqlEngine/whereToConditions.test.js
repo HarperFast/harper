@@ -16,6 +16,7 @@ const {
 	conditionUsesIndex,
 	conditionIsPushable,
 } = require('#src/sqlEngine/optimizer/whereToConditions');
+const { WHOLE_NULL } = require('#src/resources/search');
 
 const col = (name) => ({ kind: 'column', name });
 const lit = (value) => ({ kind: 'literal', value });
@@ -73,9 +74,9 @@ describe('sqlEngine whereToConditions: index-aware residualization', () => {
 
 	it('pushes IS NULL as a filter-only condition, since no index holds an omitted attribute', () => {
 		const attrs = [
-			{ name: 'status', indexed: true },
-			{ name: 'b', indexed: true, indexNulls: true },
-			{ name: 'sparse', indexed: true, indexNulls: false },
+			{ name: 'status', type: 'String', indexed: true },
+			{ name: 'b', type: 'Int', indexed: true, indexNulls: true },
+			{ name: 'sparse', type: 'Int', indexed: true, indexNulls: false },
 		];
 		const isNull = (name) => ({ kind: 'isNull', expr: col(name), negated: false });
 		const isNullCondition = { attribute: 'b', comparator: 'ne', value: null, negated: true };
@@ -114,6 +115,106 @@ describe('sqlEngine whereToConditions: index-aware residualization', () => {
 	it('conditionIsPushable (search-safe): indexed yes regardless of comparator; unindexed no', () => {
 		assert.strictEqual(conditionIsPushable({ attribute: 'status', comparator: 'contains', value: 'x' }, ATTRS), true);
 		assert.strictEqual(conditionIsPushable({ attribute: 'createdAt', comparator: 'lt', value: 1 }, ATTRS), false);
+	});
+});
+
+describe('sqlEngine whereToConditions: a column that can hold an array or object', () => {
+	const attrs = [
+		{ name: 'grp', type: 'String', indexed: true },
+		{ name: 'id', type: 'ID', indexed: true, isPrimaryKey: true },
+		{ name: 'val', indexed: true, indexNulls: true },
+		{ name: 'tags', type: 'array', indexed: true, indexNulls: true },
+		{ name: 'sparse', type: 'Any', indexed: true, indexNulls: false },
+		{ name: 'name', type: 'String', indexed: true, indexNulls: true },
+	];
+	const driver = binop('=', 'grp', 'g');
+	const and = (...args) => ({ kind: 'logical', op: 'and', args });
+	const or = (...args) => ({ kind: 'logical', op: 'or', args });
+	const isNull = (name, negated = false) => ({ kind: 'isNull', expr: col(name), negated });
+	const notIn = (name, ...values) => ({ kind: 'in', expr: col(name), list: values.map(lit), negated: true });
+	const ne = (attribute, value) => ({ attribute, comparator: 'ne', value, [WHOLE_NULL]: true });
+	const pushedDriver = { attribute: 'grp', comparator: 'equals', value: 'g' };
+
+	it('marks every ne condition it pushes on the column', () => {
+		const { conditions, residual } = whereToConditions(
+			and(driver, isNull('val'), isNull('val', true), binop('!=', 'val', 'true'), notIn('val', 'x', 5)),
+			attrs
+		);
+		assert.strictEqual(residual, undefined);
+		assert.deepStrictEqual(conditions, [
+			pushedDriver,
+			{ ...ne('val', null), negated: true },
+			ne('val', null),
+			{ conditions: [ne('val', 'true'), ne('val', true), ne('val', null)], operator: 'and' },
+			{ conditions: [ne('val', 'x'), ne('val', 5), ne('val', '5'), ne('val', null)], operator: 'and' },
+		]);
+	});
+
+	it('marks the ne leaves of an OR and leaves its other leaves as they were', () => {
+		const { conditions, residual } = whereToConditions(
+			and(driver, or(isNull('val'), binop('=', 'val', 'x'), binop('=', 'name', 'n'))),
+			attrs
+		);
+		assert.strictEqual(residual, undefined);
+		assert.deepStrictEqual(conditions[1], {
+			conditions: [
+				{ ...ne('val', null), negated: true },
+				{ attribute: 'val', comparator: 'equals', value: 'x' },
+				{ attribute: 'name', comparator: 'equals', value: 'n' },
+			],
+			operator: 'or',
+		});
+	});
+
+	it('drives a statement with IS NOT NULL on the column, but not from an index range', () => {
+		const { conditions } = whereToConditions(isNull('val', true), attrs);
+		assert.deepStrictEqual(conditions, [ne('val', null)]);
+		assert.strictEqual(conditionUsesIndex(conditions[0], attrs), true);
+		assert.strictEqual(conditionUsesIndex(conditions[0], attrs, true), false);
+		assert.strictEqual(conditionIsPushable(conditions[0], attrs), true);
+		const scalar = { attribute: 'name', comparator: 'ne', value: null };
+		assert.strictEqual(conditionUsesIndex(scalar, attrs, true), true);
+		const excluded = whereToConditions(notIn('val', 'x'), attrs).conditions[0];
+		assert.strictEqual(conditionUsesIndex(excluded, attrs), true);
+		assert.strictEqual(conditionUsesIndex(excluded, attrs, true), false);
+		const isNullCondition = whereToConditions(isNull('val'), attrs).conditions[0];
+		assert.strictEqual(conditionUsesIndex(isNullCondition, attrs), false);
+	});
+
+	it('keeps the null guard of an index without null entries in the row filter', () => {
+		const { conditions, residual } = whereToConditions(and(driver, binop('!=', 'sparse', 'x')), attrs);
+		assert.deepStrictEqual(conditions, [pushedDriver, ne('sparse', 'x')]);
+		assert.deepStrictEqual(residual, isNull('sparse', true));
+	});
+
+	it('marks a list and leaves the primary key unmarked', () => {
+		const { conditions } = whereToConditions(and(isNull('tags', true), binop('!=', 'id', 'x')), attrs);
+		assert.deepStrictEqual(conditions[0], ne('tags', null));
+		assert.deepStrictEqual(conditions[1], { attribute: 'id', comparator: 'ne', value: 'x' });
+	});
+
+	it('marks with a symbol, which no request body can carry', () => {
+		const [condition] = whereToConditions(isNull('val', true), attrs).conditions;
+		assert.strictEqual(condition[WHOLE_NULL], true);
+		assert.strictEqual(JSON.stringify(condition), '{"attribute":"val","comparator":"ne","value":null}');
+	});
+
+	it('leaves a scalar column unmarked', () => {
+		const { conditions } = whereToConditions(
+			and(driver, isNull('name'), isNull('name', true), binop('!=', 'name', 'x')),
+			attrs
+		);
+		assert.deepStrictEqual(conditions.slice(1), [
+			{ attribute: 'name', comparator: 'ne', value: null, negated: true },
+			{ attribute: 'name', comparator: 'ne', value: null },
+			{
+				conditions: [
+					{ attribute: 'name', comparator: 'ne', value: 'x' },
+					{ attribute: 'name', comparator: 'ne', value: null },
+				],
+				operator: 'and',
+			},
+		]);
 	});
 });
 
