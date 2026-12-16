@@ -67,7 +67,7 @@ Response:
 
 Every `SET` expression reads the row as it was before the `UPDATE`, so `SET a = b, b = a` swaps two columns and `SET qty = qty + 5, total = qty * 2` computes `total` from the old `qty`. <VersionBadge type="changed" version="v5.4.0" /> A column assigned more than once takes every assignment in order, each reading the value the one before it produced: `SET qty = qty + 2, qty = qty + 3` adds 5, and `SET qty = 20, qty = qty + 5` sets 25. On the legacy engine only the last assignment counts.
 
-`SET col = col + N` (or `col - N`) on a column that holds a number or a `BigInt` is applied as an atomic increment, so concurrent updates of the same row do not lose increments. On a value that is neither, the column gets the expression's result, as any other `SET` would: `NULL + 5` is `NULL`.
+`SET col = col + N` (or `col - N`) on a column that holds a number or a `BigInt` is applied as an atomic increment, so concurrent updates of the same row do not lose increments. On a value that is neither, the column gets the expression's result, as any other `SET` would: `NULL + 5` is `NULL`. <VersionBadge type="changed" version="v5.5.0" /> On a `BigInt`, `N` must be a whole number, as for any [BigInt arithmetic](#bigint-arithmetic): `SET big = big + 0.5` is rejected with a 400 error and changes no row. Before v5.5.0 it failed with a 500 error, and the legacy engine (and `auto` when the statement fell back to it) failed `SET big = big + 1` with a 500 error.
 
 ### Delete
 
@@ -170,7 +170,20 @@ An index on a `BigInt` column answers a condition whose bound is an integer, wri
 
 A join matches a `BigInt` with a number of the same value (`100n` joins `100`), whether or not the joined column is indexed. One case differs: on an indexed column with no declared type, a join that also filters the joined table by another indexed condition can miss a row that stores the value as the other of the two types. Before v5.4.4, a `BigInt` joined to an indexed `Int`, `Long` or `Float` column, and a number with a fraction joined to an indexed `BigInt` column, were rejected with a 400 error, and a string or boolean joined to an indexed `BigInt` column was read as a number.
 
-Arithmetic on a `BigInt` is `NaN`, except the `SET col = col + N` increment described under [UPDATE](#update), and `SUM`, `AVG` and the other numeric aggregates read a `BigInt` as a double.
+#### BigInt Arithmetic
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+Arithmetic, math functions and numeric aggregates compute a `BigInt` exactly, on both engines:
+
+- `+`, `-`, `*`, `/` and `%` with a `BigInt` operand are integer arithmetic, as in JavaScript: the result is a `BigInt`, and `/` truncates toward zero, so `7n / 2` is `3n`. The other operand must be a whole number: a number, a `BigInt`, or a string that spells an integer in any form a comparison reads exactly (`'9007199254740993'`, `'1e2'`). A fraction, a string that is not an integer and a zero divisor are rejected with a 400 error. The legacy engine's bitwise operators (`^`, `&`, `|`, `<<`, `>>`) follow the same rules, and its `+` joins a string as text only when neither operand is a `BigInt`.
+- `ABS`, `CEIL`, `FLOOR` and `ROUND` return the exact `BigInt`; `ROUND` to negative places rounds a tie up, as it does a number. `SQRT` returns the `BigInt` root of a perfect square, and otherwise the nearest number. `POWER` of a whole base to a whole exponent returns the exact `BigInt`, or the nearest number for a negative exponent. `EXP`, `RANDOM`, and `POWER` with a fractional base or exponent, read a `BigInt` as a number.
+- `SUM`, `TOTAL`, `AVG`, `MEAN`, `PROD`, `MEDIAN` and `MAD`, and on the legacy engine `VAR`, `VARP`, `STDEV`, `STDEVP` and window `SUM` and `AVG`, keep the `BigInt` values of a group, and the whole numbers beside them, exact until the end, and round once: a whole result is a `BigInt`, and any other is the nearest number. `AVG` of `1n` and `2n` is `1.5`. A `NULL` is skipped, and a group of only `0n` sums to `0n`. A group with no `BigInt` gives the same number as before.
+- A `BigInt` result longer than 2^20 bits (about 315,000 digits) is rejected with a 400 error.
+
+A `BigInt` result is written to JSON as its digits, which a JSON client may round beyond 2^53; CBOR and MessagePack keep it exact.
+
+Before v5.5.0, the new engine returned `NaN` for arithmetic on a `BigInt`, except the `SET col = col + N` increment, and `ABS`, `ROUND` and the numeric aggregates read a `BigInt` as a double: they rounded a value beyond 2^53 and returned `null` from 2^1024. The legacy engine failed with a 500 error on a `BigInt` beside a number in arithmetic, in `ABS`, `CEIL`, `FLOOR`, `SQRT`, `POWER`, `EXP` and `RANDOM`, and in `SUM` over `0n` and another value, over a `NULL` beside a `BigInt`, and over `COALESCE(big, 0)`. Its `ROUND` rounded a `BigInt` as a double, its `AVG` of `BigInt` values truncated, and `MEDIAN`, `PROD`, `MODE`, `MAD`, `MEAN` and `VAR` failed with an error for every value, `BigInt` or not.
 
 ### Relationship Columns
 
