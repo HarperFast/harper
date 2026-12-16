@@ -12,6 +12,7 @@
 
 import { functionRegistry } from './registry.ts';
 import { compareBigintToText, compareNumeric, readText, textOf, valueKey } from '../expressions/values.ts';
+import { ExactProduct, ExactSum, exactMad, exactMedian, type Numeric } from '../expressions/numeric.ts';
 
 let registered = false;
 
@@ -51,14 +52,21 @@ export function registerAggregateFunctions(): void {
 		impl: {
 			factory: () => {
 				let total: number | null = null;
+				let exact: ExactSum | undefined;
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
+						exact ??= new ExactSum();
+						if (typeof v === 'bigint') {
+							exact.add(v);
+							return;
+						}
 						const n = Number(v);
 						if (Number.isNaN(n)) return;
 						total = (total ?? 0) + n;
+						exact.add(n);
 					},
-					finalize: () => total,
+					finalize: () => (exact?.sawBigint ? exact.quotient() : total),
 				};
 			},
 		},
@@ -70,15 +78,17 @@ export function registerAggregateFunctions(): void {
 	const avgFactory = () => {
 		let sum = 0;
 		let count = 0;
+		const exact = new ExactSum();
 		return {
 			step: (v: unknown) => {
 				if (v == null) return;
-				const n = Number(v);
-				if (Number.isNaN(n)) return;
-				sum += n;
+				const n = typeof v === 'bigint' ? v : Number(v);
+				if (n !== n) return;
+				if (typeof n === 'number') sum += n;
+				exact.add(n);
 				count++;
 			},
-			finalize: () => (count === 0 ? null : sum / count),
+			finalize: () => (count === 0 ? null : exact.sawBigint ? exact.quotient(count) : sum / count),
 		};
 	};
 	functionRegistry.register({
@@ -144,14 +154,21 @@ export function registerAggregateFunctions(): void {
 		impl: {
 			factory: () => {
 				let product: number | null = null;
+				let exact: ExactProduct | undefined;
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
+						exact ??= new ExactProduct();
+						if (typeof v === 'bigint') {
+							exact.multiply(v);
+							return;
+						}
 						const n = Number(v);
 						if (Number.isNaN(n)) return;
 						product = (product ?? 1) * n;
+						exact.multiply(n);
 					},
-					finalize: () => product,
+					finalize: () => (exact?.sawBigint ? exact.product() : product),
 				};
 			},
 		},
@@ -167,16 +184,23 @@ export function registerAggregateFunctions(): void {
 		returnType: 'number',
 		impl: {
 			factory: () => {
-				const vals: number[] = [];
+				const vals: Numeric[] = [];
+				let sawBigint = false;
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
+						if (typeof v === 'bigint') {
+							sawBigint = true;
+							vals.push(v);
+							return;
+						}
 						const n = Number(v);
 						if (!Number.isNaN(n)) vals.push(n);
 					},
 					finalize: () => {
 						if (vals.length === 0) return null;
-						const s = [...vals].sort((a, b) => a - b);
+						if (sawBigint) return exactMedian(vals);
+						const s = ([...vals] as number[]).sort((a, b) => a - b);
 						const m = Math.floor(s.length / 2);
 						return s.length % 2 === 0 ? (s[m - 1] + s[m]) / 2 : s[m];
 					},
@@ -227,16 +251,23 @@ export function registerAggregateFunctions(): void {
 		returnType: 'number',
 		impl: {
 			factory: () => {
-				const vals: number[] = [];
+				const vals: Numeric[] = [];
+				let sawBigint = false;
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
+						if (typeof v === 'bigint') {
+							sawBigint = true;
+							vals.push(v);
+							return;
+						}
 						const n = Number(v);
 						if (!Number.isNaN(n)) vals.push(n);
 					},
 					finalize: () => {
 						if (vals.length === 0) return null;
-						const sorted = [...vals].sort((a, b) => a - b);
+						if (sawBigint) return exactMad(vals);
+						const sorted = ([...vals] as number[]).sort((a, b) => a - b);
 						const m = Math.floor(sorted.length / 2);
 						const med = sorted.length % 2 === 0 ? (sorted[m - 1] + sorted[m]) / 2 : sorted[m];
 						const devs = sorted.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
