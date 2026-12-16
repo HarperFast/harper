@@ -521,13 +521,8 @@ class SubscriptionsSession {
 	releaseSends?: () => void;
 	/** While a send waits on the socket or on acknowledgements, the session's ready deliveries wait here. */
 	parked: Delivery[] | null = null;
-<<<<<<< HEAD
-=======
-	/** Per topic, this connection's last publish that has not settled. */
-	publishing: Map<string, Promise<any>> | undefined;
 	/** Per session, not on the stream: a resource may return one stream to many sessions, each iterating its own iterator. */
 	declare iterated: Map<any, Delivery> | undefined;
->>>>>>> 3665202a1 (Release MQTT subscriptions whose stream has no end())
 	constructor(sessionId, user) {
 		this.sessionId = sessionId;
 		this.user = user;
@@ -1042,13 +1037,9 @@ class SubscriptionsSession {
 	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any) {
 		this.listener = listener;
 	}
-<<<<<<< HEAD
 	disconnect(clientTerminated) {
-=======
-	disconnect(clientTerminated, drainOwnsWill = false) {
 		// a SUBSCRIBE whose resource resolves after this is released rather than started
 		this.terminated = true;
->>>>>>> 3665202a1 (Release MQTT subscriptions whose stream has no end())
 		if (this.keepaliveTimer) {
 			clearTimeout(this.keepaliveTimer);
 			// a packet after this starts a timer of its own, rather than reviving this one
@@ -1098,13 +1089,6 @@ class SubscriptionsSession {
 		}
 	}
 }
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-=======
-function settleRelease(sessionId: string, subscription: any, release: () => any) {
-=======
 /** The stream's own release, in the order MCP releases a custom one (harper#3257). */
 function releaseStream(subscription: any, delivery: Delivery | undefined) {
 	if (typeof subscription.end === 'function') return subscription.end();
@@ -1138,17 +1122,7 @@ function closePulled(subscription: any, session: SubscriptionsSession) {
 	if (consumer instanceof Delivery && consumer.session === session && !subscription.closed) return subscription.close();
 }
 
-<<<<<<< HEAD
-function settleRelease(
-	sessionId: string,
-	subscription: any,
-	release: (subscription: any, argument?: any) => any,
-	argument?: any
-) {
->>>>>>> ecf3e1521 (Release through module-level hooks, and keep application error text out of warn)
-=======
 function settleRelease(subscription: any, release: (subscription: any, argument?: any) => any, argument?: any) {
->>>>>>> 3aeb9acdd (Close a stream the session's read stopped without returning, and harden release)
 	try {
 		const releasing = release(subscription, argument);
 		if (typeof releasing?.then === 'function') releasing.then(undefined, (error) => releaseFailed(subscription, error));
@@ -1157,14 +1131,7 @@ function settleRelease(subscription: any, release: (subscription: any, argument?
 	}
 }
 
-<<<<<<< HEAD
->>>>>>> cacb1b7d3 (Stop a pulled delivery whose end() fails, and isolate every release step)
-function releaseFailed(sessionId: string, subscription: any, error: unknown) {
-	let topic: string;
-	let kind: string;
-=======
 function releaseFailed(subscription: any, error: unknown) {
->>>>>>> 3aeb9acdd (Close a stream the session's read stopped without returning, and harden release)
 	try {
 		// a topic's query string, and so an application's error text, can carry a client's lookup values
 		const topic = String(subscription.topic ?? 'a topic').split('?')[0];
@@ -1176,34 +1143,6 @@ function releaseFailed(subscription: any, error: unknown) {
 	}
 }
 
-async function publishStoredWill(message: any, data: any, context: any) {
-	try {
-		await publishMessage(message, data, context);
-	} catch (error) {
-		if (![401, 403, 404].includes(error?.statusCode)) throw error;
-		warn('Dropping MQTT will rejected by its target', error.statusCode);
-	}
-}
-
-async function publishShutdownWill(
-	will: any,
-	contextFor: (confirmations: number) => any,
-	confirmations: number,
-	signal?: AbortSignal
-) {
-	for (let count = confirmations; ; count--) {
-		try {
-			return await publishStoredWill(will, will.data, contextFor(count));
-		} catch (error) {
-			// Only the peers' acknowledgement failed: the will is already published here.
-			if (error?.replicationUnconfirmed) return warn('MQTT will published without replication confirmation');
-			// Replication refuses, before committing, a count above the peers that hold this topic's records.
-			if (count === 0 || error?.statusCode !== 400 || signal?.aborted) throw error;
-		}
-	}
-}
-
->>>>>>> 3665202a1 (Release MQTT subscriptions whose stream has no end())
 async function publishMessage(message: any, data: any, context: any) {
 	const { topic, retain } = message;
 	message = { ...message, data, async: true };
