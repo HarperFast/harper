@@ -213,6 +213,16 @@ public:
         return fallback.length() != 0;
     }
 
+    /* Set while a dispatched request's response is pending: the next request is not parsed until it
+     * completes, and the bytes from its start are kept in deferred, to be parsed then. Bytes arriving while
+     * some are deferred follow them there */
+    bool deferring = false;
+    std::string deferred;
+
+    bool defersRequests() {
+        return deferring || deferred.length();
+    }
+
 private:
     std::string fallback;
     /* This guy really has only 30 bits since we reserve two highest bits to chunked encoding parsing state */
@@ -502,7 +512,7 @@ private:
         data[length] = '\r';
         data[length + 1] = 'a'; /* Anything that is not \n, to trigger "invalid request" */
 
-        for (unsigned int consumed; length && (consumed = getHeaders(data, data + length, req->headers, reserved, err)); ) {
+        for (unsigned int consumed; length && !defersRequests() && (consumed = getHeaders(data, data + length, req->headers, reserved, err)); ) {
             data += consumed;
             length -= consumed;
             consumedTotal += consumed;
@@ -843,7 +853,9 @@ public:
         data += consumed.first;
         length -= consumed.first;
 
-        if (length) {
+        if (length && defersRequests()) {
+            deferred.append(data, length);
+        } else if (length) {
             if (length < MAX_FALLBACK_SIZE) {
                 fallback.append(data, length);
             } else {

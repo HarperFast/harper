@@ -216,7 +216,10 @@ private:
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_DISCARDING;
             httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_READ_HELD;
         }
-        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_READ_HELD)) {
+        if (httpResponseData->deferred.length() && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING)) {
+            /* A request was deferred behind this response: it is parsed next, and reading resumes after it */
+            HttpContext<SSL>::replayDeferred((us_socket_t *) this);
+        } else if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_READ_HELD)) {
             Super::resume();
         }
         settleReceiveDeadline(!Super::isPaused());

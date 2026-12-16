@@ -41,6 +41,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
 
         /* We are done with this request */
         state &= ~HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+        deferring = false;
     }
 
     /* Caller of onWritable. It is possible onWritable calls markDone so we need to borrow it.
@@ -130,6 +131,9 @@ private:
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;
 #endif
+
+    /* Whether the connection waits in HttpContext's queue to parse its deferred bytes */
+    bool replayQueued = false;
 
     /* The application's value for this connection (HttpResponse::setConnectionData), released through its
      * context's releaseConnectionData when the connection closes or upgrades */

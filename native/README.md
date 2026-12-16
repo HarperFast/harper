@@ -95,7 +95,8 @@ example with `buffer.slice(0)`.
   parse as headers do; a malformed one gets a 400 before that call. In uWebSockets.js the last call
   comes first.
 - **Pause and timeouts.** `pause()` stops only reading, so a response goes on sending while its
-  upload is paused. A connection closes 8 to 12 seconds after its client stops sending request bytes
+  upload is paused. An upload paused when its response completes stays paused: that response's
+  `pause()`, `resume()` and `close()` keep working until the body ends, and nothing else on it does. A connection closes 8 to 12 seconds after its client stops sending request bytes
   the server is reading, stops taking queued output, or leaves the connection idle between requests.
   A pending response whose output has all been sent stays open however long it waits, and so does an
   upload the app paused. An app given `keepAliveTimeout`, `headersTimeout` or `requestTimeout` (in
@@ -107,6 +108,9 @@ example with `buffer.slice(0)`.
   connection closes within 4 seconds after a deadline falls, never before. Waiting on queued output
   keeps the rule above. A finished response still being sent outlives an upload that stopped, or a
   client that half-closed: the client gets all of it, and the connection then closes.
+- **Pipelining.** A request that arrives while the one before it awaits its response is handled once
+  that response completes, so responses go out in order, as Node's do; uWebSockets.js closes the
+  connection instead. The server reads up to 64 KiB ahead of it, so it notices a client leaving.
 - **`Connection: close`.** A request that lists `close` in any `Connection` field, in any case, or a
   response that writes `Connection: close` as a header, ends the connection after that response:
   whatever the client sent after the request is neither handled nor answered. Text given to
@@ -148,7 +152,7 @@ compiler. Harper run from a checkout, and its tests, load the checkout's build
 
 `deps/VERSION` records the uWebSockets commit vendored and the patches in `deps/patches` applied to
 it, which fix closing or upgrading a socket from inside its own callbacks or another socket's, pause and resume,
-timeouts, `Connection: close`, `App.close`, libuv refusing a socket, Unix socket paths too long for the platform, parts of
+timeouts, pipelining, `Connection: close`, `App.close`, libuv refusing a socket, Unix socket paths too long for the platform, parts of
 request framing, and frame the PROXY protocol at a connection's start. `sh scripts/updateUWebSockets.sh <tag or commit>` replaces `deps/` and
 reapplies the patches; remove a patch once upstream carries its fix. CI also runs the tests under
 AddressSanitizer with `scripts/asanTest.sh`, where reading a closed socket's state fails.

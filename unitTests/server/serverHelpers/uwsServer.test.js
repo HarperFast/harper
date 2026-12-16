@@ -242,6 +242,9 @@ function afterCompleteResponse(raw) {
 		switch (request.pathname) {
 			case '/echo':
 				return { status: 200, body: await readBody(request) };
+			case '/delayed':
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				return { status: 200, body: `delayed ${request.url}` };
 			case '/early-hints':
 				request.sendEarlyHints('</style.css>; rel=preload', { 'x-hint': ['a', 'b'], 'x-latin': 'caf\u00e9' });
 				return { status: 200, body: 'after hints' };
@@ -504,6 +507,20 @@ function afterCompleteResponse(raw) {
 		const timeout = new Promise((resolve) => (timer = setTimeout(resolve, 5000, 'the late hint never ran')));
 		assert.strictEqual(await Promise.race([lateHints.promise, timeout]), 'skipped');
 		clearTimeout(timer);
+	});
+
+	it('answers requests pipelined behind an asynchronous handler, in order', async function () {
+		const { raw } = await rawExchange(socketPath, '/delayed', {
+			request:
+				'GET /delayed?n=1 HTTP/1.1\r\nHost: localhost\r\n\r\n' +
+				'PUT /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello' +
+				'GET /delayed?n=3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+		});
+		const bodies = raw
+			.split('HTTP/1.1 ')
+			.slice(1)
+			.map((response) => response.split('\r\n\r\n')[1]);
+		assert.deepStrictEqual(bodies, ['delayed /delayed?n=1', 'hello', 'delayed /delayed?n=3'], raw);
 	});
 
 	it('routes a body-bearing QUERY request through the body path', async function () {
@@ -1383,8 +1400,7 @@ function afterCompleteResponse(raw) {
 	it('resumes when the last chunk arrives while the upload is paused', async function () {
 		// Over loopback TCP the one write below usually reaches the server as one read, so the chunk that
 		// pauses the upload and the terminator that ends it arrive together. The handler outlasts the
-		// stall deadline, which must not close an upload that has finished arriving. uWS closes a
-		// connection that pipelines behind a pending response, so the next request waits for the first.
+		// stall deadline, which must not close an upload that has finished arriving.
 		const port = await getFreeTcpPort();
 		let arrivedTogether;
 		server = await createUwsServer({
