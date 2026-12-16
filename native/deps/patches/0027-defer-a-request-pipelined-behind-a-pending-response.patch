@@ -3,11 +3,21 @@ losing that response: uWebSockets refused asynchronous pipelining. The parser no
 boundary while a dispatched request awaits its response, and keeps what follows in HttpParser::deferred.
 The connection reads on, so that a client leaving is noticed, until 64 KiB is deferred, and then reads no
 more. Once the response completes, the deferred bytes are parsed on the loop's next iteration, outside the
-call that completed it, and reading resumes. Requests are answered in order, as Node queues them.
+call that completed it, and reading resumes. Requests are answered in order, as Node queues them. A
+replayed request's headers and request deadlines start at its replay, and a replayed WebSocket upgrade
+leaves the connection to its WebSocket context.
 
 --- a/src/HttpContext.h
 +++ b/src/HttpContext.h
-@@ -46,6 +46,9 @@ private:
+@@ -27,6 +27,7 @@
+ #include "WebSocketData.h"
+ 
+ #include <string_view>
++#include <algorithm>
+ #include <iostream>
+ #include "MoveOnlyFunction.h"
+ 
+@@ -46,6 +47,9 @@ private:
      /* Minimum allowed receive throughput per second (clients uploading less than 16kB/sec get dropped) */
      static const int HTTP_RECEIVE_THROUGHPUT_BYTES = 16 * 1024;
  
@@ -17,12 +27,12 @@ call that completed it, and reading resumes. Requests are answered in order, as 
      us_loop_t *getLoop() {
          return us_socket_context_loop(SSL, getSocketContext());
      }
-@@ -66,6 +69,48 @@ private:
+@@ -66,6 +70,58 @@ private:
          return (HttpContextData<SSL> *) us_socket_context_ext(SSL, getSocketContext(s));
      }
  
 +    /* The data handler, which also parses the bytes of a request deferred behind a response */
-+    static inline us_socket_t *(*httpDataHandler)(us_socket_t *, char *, int) = nullptr;
++    static inline thread_local us_socket_t *(*httpDataHandler)(us_socket_t *, char *, int) = nullptr;
 +
 +    /* Connections whose response completed with a request deferred behind it: they parse it on the loop's next
 +     * iteration, outside the call that completed the response */
@@ -42,18 +52,27 @@ call that completed it, and reading resumes. Requests are answered in order, as 
 +        }
 +    }
 +
++    /* A connection that closes while queued leaves a null entry */
 +    static void replayQueued() {
 +        replayScheduled = false;
-+        while (replayQueue.size()) {
-+            us_socket_t *s = replayQueue.front();
-+            replayQueue.erase(replayQueue.begin());
++        for (size_t i = 0; i < replayQueue.size(); i++) {
++            us_socket_t *s = replayQueue[i];
++            if (!s) {
++                continue;
++            }
 +            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
 +            httpResponseData->replayQueued = false;
 +            std::string data = std::move(httpResponseData->deferred);
 +            httpResponseData->deferred.clear();
++            size_t length = data.length();
 +            /* The parser fences past the end of what it is given, as a read buffer's padding allows */
-+            data.reserve(data.length() + MINIMUM_HTTP_POST_PADDING);
-+            if (httpDataHandler(s, data.data(), (int) data.length()) != s || us_socket_is_closed(SSL, s)) {
++            data.resize(length + MINIMUM_HTTP_POST_PADDING);
++            /* The deferred request begins now, for its headers and request deadlines */
++            httpResponseData->nextStart = 0;
++            us_socket_context_t *context = us_socket_context(SSL, s);
++            /* An upgrade adopts the socket into another context, possibly at the same address, and destroys
++             * this extension */
++            if (httpDataHandler(s, data.data(), (int) length) != s || us_socket_is_closed(SSL, s) || us_socket_context(SSL, s) != context) {
 +                continue;
 +            }
 +            /* Read on, unless another request was deferred or the application paused a body */
@@ -61,23 +80,24 @@ call that completed it, and reading resumes. Requests are answered in order, as 
 +                ((HttpResponse<SSL> *) s)->resume();
 +            }
 +        }
++        replayQueue.clear();
 +    }
 +
      /* Init the HttpContext by registering libusockets event handlers */
      HttpContext<SSL> *init() {
          /* Handle socket connections */
-@@ -126,6 +171,10 @@ private:
+@@ -126,6 +182,10 @@ private:
  
              ((HttpResponse<SSL> *) s)->setConnectionData(nullptr);
  
 +            if (httpResponseData->replayQueued) {
-+                std::erase(replayQueue, s);
++                std::replace(replayQueue.begin(), replayQueue.end(), s, (us_socket_t *) nullptr);
 +            }
 +
              /* Destruct socket ext */
              httpResponseData->~HttpResponseData<SSL>();
  
-@@ -133,7 +182,7 @@ private:
+@@ -133,7 +193,7 @@ private:
          });
  
          /* Handle HTTP data streams */
@@ -86,7 +106,7 @@ call that completed it, and reading resumes. Requests are answered in order, as 
  
              // total overhead is about 210k down to 180k
              // ~210k req/sec is the original perf with write in data
-@@ -187,16 +236,16 @@ private:
+@@ -187,16 +247,16 @@ private:
  
                  httpResponseData->offset = 0;
  
@@ -107,7 +127,7 @@ call that completed it, and reading resumes. Requests are answered in order, as 
  
                  bool asksToClose = httpRequest->isAncient();
                  if (!asksToClose && httpRequest->getHeader("connection").data()) {
-@@ -355,6 +404,11 @@ private:
+@@ -355,6 +415,11 @@ private:
  
              /* We need to uncork in all cases, except for nullptr (closed socket, or upgraded socket) */
              if (returnedSocket != nullptr) {
@@ -119,7 +139,7 @@ call that completed it, and reading resumes. Requests are answered in order, as 
                  if (httpContextData->timedReceive) {
                      ((HttpResponse<SSL> *) s)->timedParsed();
                  }
-@@ -405,7 +459,8 @@ private:
+@@ -405,7 +470,8 @@ private:
  
              /* We cannot return nullptr to the underlying stack in any case */
              return s;

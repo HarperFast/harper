@@ -61,15 +61,16 @@ arriving, so the completed response's handle can keep pausing and resuming it.
      }
  
      /* Closing at once with input unread would reset the connection and could cost the peer the end of
-@@ -617,12 +621,22 @@ public:
+@@ -617,12 +621,23 @@ public:
      using Super::getRemotePort;
      using Super::getNativeHandle;
  
-+    /* Whether the request's body is still arriving, which the application may go on pausing and resuming
-+     * after the response completes */
++    /* Whether the request's body is still arriving to a data handler, which the application may go on pausing
++     * and resuming after the response completes */
 +    bool isReceivingBody() {
-+        int state = getHttpResponseData()->state;
-+        return state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED);
++        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
++        int state = httpResponseData->state;
++        return state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED) && httpResponseData->inStream;
 +    }
 +
      /* Throttle reads; queued output keeps draining */
@@ -84,7 +85,7 @@ arriving, so the completed response's handle can keep pausing and resuming it.
          /* Nothing is owed while we do not read; a send deadline keeps running */
          settleReceiveDeadline(!Super::isPaused());
          return this;
-@@ -632,6 +646,7 @@ public:
+@@ -632,6 +647,7 @@ public:
          if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
              return this;
          }

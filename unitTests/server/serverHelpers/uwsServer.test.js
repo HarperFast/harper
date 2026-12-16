@@ -1368,7 +1368,12 @@ function afterCompleteResponse(raw) {
 					body.pause();
 				});
 				body.on('error', (error) => (bodyError = error));
-				return { status: 202, body: 'accepted' };
+				// a sized stream, which the final tryEnd completes
+				return {
+					status: 202,
+					contentLength: 8,
+					body: Readable.from([Buffer.from('acc'), Buffer.from('epted')]),
+				};
 			},
 		});
 		const socket = net.connect(socketPath, () => {

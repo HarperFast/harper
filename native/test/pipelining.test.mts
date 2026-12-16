@@ -44,16 +44,22 @@ describe('a request pipelined behind a pending response', () => {
 	app.get('/fast/:name', (res, req) => {
 		res.end(`fast ${req.getParameter(0)}`);
 	});
+	let opened = 0;
+	app.ws('/ws', {
+		open: () => opened++,
+		message: (ws, message) => ws.send(message),
+	});
 	app.get('/held', (res) => {
 		held = res;
 		res.onAborted(() => (held = undefined));
 	});
 	app.post('/echo', (res) => {
 		let body = '';
-		res.onAborted(() => {});
+		let gone = false;
+		res.onAborted(() => (gone = true));
 		res.onData((chunk, last) => {
 			body += Buffer.from(chunk).toString();
-			if (last) setTimeout(() => res.cork(() => res.end(`echo ${body}`)), 20);
+			if (last) setTimeout(() => gone || res.cork(() => res.end(`echo ${body}`)), 20);
 		});
 	});
 
@@ -91,6 +97,22 @@ describe('a request pipelined behind a pending response', () => {
 		held!.end('held');
 		await waitFor(() => bodies(client.received()).length === 2);
 		assert.deepStrictEqual(bodies(client.received()), ['held', 'fast after']);
+		client.socket.destroy();
+	});
+
+	it('upgrades a WebSocket request pipelined behind it', async () => {
+		const client = open(port);
+		client.socket.write(
+			get('/slow/a') +
+				'GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+				'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+		);
+		await waitFor(() => client.received().includes('101 Switching Protocols'), 5000, client.received);
+		assert.ok(client.received().indexOf('slow a') < client.received().indexOf('101 Switching Protocols'));
+		assert.strictEqual(opened, 1);
+		// a masked text frame "hi" echoes back
+		client.socket.write(Buffer.from([0x81, 0x82, 1, 2, 3, 4, 'h'.charCodeAt(0) ^ 1, 'i'.charCodeAt(0) ^ 2]));
+		await waitFor(() => client.received().endsWith('hi'));
 		client.socket.destroy();
 	});
 

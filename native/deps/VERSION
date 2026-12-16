@@ -27,3 +27,4 @@ patch 0024-keep-a-value-per-connection.patch
 patch 0025-write-an-early-hints-response.patch
 patch 0026-keep-a-paused-upload-paused-after-its-response.patch
 patch 0027-defer-a-request-pipelined-behind-a-pending-response.patch
+patch 0028-bound-the-wait-for-a-proxy-header-by-itself.patch

@@ -276,8 +276,8 @@ export function writeUdsMetadata(
 	// Which application protocol this socket speaks (absent = http/1.1, the historical
 	// default) — lets a fronting proxy route by negotiated ALPN.
 	if (protocol) yaml += `protocol: ${protocol}\n`;
-	// host-manager sends a route PROXY v2 only when every socket on it declares this, and then to all of
-	// them, so only a socket that decodes v2 may declare it.
+	// host-manager sends a route without mTLS PROXY v2 only when every socket on it declares this, and then
+	// to all of them, so only a socket that decodes v2 may declare it.
 	if (proxyProtocolV2) yaml += `proxyProtocolV2: true\n`;
 	// Whether the mirrored port verifies client certificates: a fronting proxy that
 	// terminates TLS should request client certs (mtlsRequired: reject when absent)

@@ -97,9 +97,8 @@ private:
         HttpContextData<SSL> *httpContextData = getHttpContextData();
         uint64_t now = Super::steadyMilliseconds();
         httpResponseData->nextStart = now;
-        /* With neither header nor request deadline, a PROXY app still bounds the wait for the PROXY header, as
-         * Harper's Node server does */
-        if (httpContextData->proxyProtocol && !httpContextData->headersTimeout && !httpContextData->requestTimeout) {
+        /* A PROXY app bounds the wait for the PROXY header by itself, as Harper's Node server does */
+        if (httpContextData->proxyProtocol) {
             httpResponseData->proxyDue = now + PROXY_HEADER_TIMEOUT_MS;
         }
         settleTimedReceiveDeadline();
@@ -624,11 +623,12 @@ public:
     using Super::getRemotePort;
     using Super::getNativeHandle;
 
-    /* Whether the request's body is still arriving, which the application may go on pausing and resuming
-     * after the response completes */
+    /* Whether the request's body is still arriving to a data handler, which the application may go on pausing
+     * and resuming after the response completes */
     bool isReceivingBody() {
-        int state = getHttpResponseData()->state;
-        return state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED);
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        int state = httpResponseData->state;
+        return state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED) && httpResponseData->inStream;
     }
 
     /* Throttle reads; queued output keeps draining */

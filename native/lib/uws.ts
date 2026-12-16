@@ -414,7 +414,7 @@ export class HttpResponse {
 		return this;
 	}
 	close(): HttpResponse {
-		native.resClose(this.#handle);
+		if (readOutlivesResponse || liveResponses[this.#handle % SLOT] === this) native.resClose(this.#handle);
 		this.#release();
 		return this;
 	}

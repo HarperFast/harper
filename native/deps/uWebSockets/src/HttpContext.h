@@ -27,6 +27,7 @@
 #include "WebSocketData.h"
 
 #include <string_view>
+#include <algorithm>
 #include <iostream>
 #include "MoveOnlyFunction.h"
 
@@ -70,7 +71,7 @@ private:
     }
 
     /* The data handler, which also parses the bytes of a request deferred behind a response */
-    static inline us_socket_t *(*httpDataHandler)(us_socket_t *, char *, int) = nullptr;
+    static inline thread_local us_socket_t *(*httpDataHandler)(us_socket_t *, char *, int) = nullptr;
 
     /* Connections whose response completed with a request deferred behind it: they parse it on the loop's next
      * iteration, outside the call that completed the response */
@@ -90,18 +91,27 @@ private:
         }
     }
 
+    /* A connection that closes while queued leaves a null entry */
     static void replayQueued() {
         replayScheduled = false;
-        while (replayQueue.size()) {
-            us_socket_t *s = replayQueue.front();
-            replayQueue.erase(replayQueue.begin());
+        for (size_t i = 0; i < replayQueue.size(); i++) {
+            us_socket_t *s = replayQueue[i];
+            if (!s) {
+                continue;
+            }
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
             httpResponseData->replayQueued = false;
             std::string data = std::move(httpResponseData->deferred);
             httpResponseData->deferred.clear();
+            size_t length = data.length();
             /* The parser fences past the end of what it is given, as a read buffer's padding allows */
-            data.reserve(data.length() + MINIMUM_HTTP_POST_PADDING);
-            if (httpDataHandler(s, data.data(), (int) data.length()) != s || us_socket_is_closed(SSL, s)) {
+            data.resize(length + MINIMUM_HTTP_POST_PADDING);
+            /* The deferred request begins now, for its headers and request deadlines */
+            httpResponseData->nextStart = 0;
+            us_socket_context_t *context = us_socket_context(SSL, s);
+            /* An upgrade adopts the socket into another context, possibly at the same address, and destroys
+             * this extension */
+            if (httpDataHandler(s, data.data(), (int) length) != s || us_socket_is_closed(SSL, s) || us_socket_context(SSL, s) != context) {
                 continue;
             }
             /* Read on, unless another request was deferred or the application paused a body */
@@ -109,6 +119,7 @@ private:
                 ((HttpResponse<SSL> *) s)->resume();
             }
         }
+        replayQueue.clear();
     }
 
     /* Init the HttpContext by registering libusockets event handlers */
@@ -172,7 +183,7 @@ private:
             ((HttpResponse<SSL> *) s)->setConnectionData(nullptr);
 
             if (httpResponseData->replayQueued) {
-                std::erase(replayQueue, s);
+                std::replace(replayQueue.begin(), replayQueue.end(), s, (us_socket_t *) nullptr);
             }
 
             /* Destruct socket ext */
