@@ -219,6 +219,10 @@ describe('SQL UPDATE SET evaluation on the v2 engine', function () {
 				9007199254740993n
 			);
 			assert.strictEqual(await concurrently(Untyped, { id: 1, qty: 10n }, 'qty = qty + 1'), 10n + BigInt(CONCURRENT));
+			assert.strictEqual(
+				await concurrently(Untyped, { id: 1, qty: 10n }, "qty = qty + '9007199254740993'"),
+				10n + 9007199254740993n * BigInt(CONCURRENT)
+			);
 		});
 
 		it('writes a bigint quotient, truncated, without an add operation', async () => {

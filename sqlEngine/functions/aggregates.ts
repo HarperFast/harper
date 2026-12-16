@@ -12,7 +12,7 @@
 
 import { functionRegistry } from './registry.ts';
 import { compareBigintToText, compareNumeric, readText, textOf, valueKey } from '../expressions/values.ts';
-import { ExactProduct, ExactSum, exactMad, exactMedian, type Numeric } from '../expressions/numeric.ts';
+import { ExactProduct, ExactSum, exactMad, exactMedian, staysExact, type Numeric } from '../expressions/numeric.ts';
 
 let registered = false;
 
@@ -48,7 +48,7 @@ export function registerAggregateFunctions(): void {
 		name: 'sum',
 		aliases: ['SUM'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: {
 			factory: () => {
 				let total: number | null = null;
@@ -56,15 +56,15 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						exact ??= new ExactSum();
 						if (typeof v === 'bigint') {
-							exact.add(v);
+							(exact ??= ExactSum.startingAt(total ?? 0)).add(v);
 							return;
 						}
 						const n = Number(v);
 						if (Number.isNaN(n)) return;
+						if (exact === undefined && !staysExact(total ?? 0, n)) exact = ExactSum.startingAt(total ?? 0);
+						exact?.add(n);
 						total = (total ?? 0) + n;
-						exact.add(n);
 					},
 					finalize: () => (exact?.sawBigint ? exact.quotient() : total),
 				};
@@ -78,24 +78,32 @@ export function registerAggregateFunctions(): void {
 	const avgFactory = () => {
 		let sum = 0;
 		let count = 0;
-		const exact = new ExactSum();
+		let exact: ExactSum | undefined;
 		return {
 			step: (v: unknown) => {
 				if (v == null) return;
-				const n = typeof v === 'bigint' ? v : Number(v);
-				if (n !== n) return;
-				if (typeof n === 'number') sum += n;
-				exact.add(n);
 				count++;
+				if (typeof v === 'bigint') {
+					(exact ??= ExactSum.startingAt(sum)).add(v);
+					return;
+				}
+				const n = Number(v);
+				if (Number.isNaN(n)) {
+					count--;
+					return;
+				}
+				if (exact === undefined && !staysExact(sum, n)) exact = ExactSum.startingAt(sum);
+				exact?.add(n);
+				sum += n;
 			},
-			finalize: () => (count === 0 ? null : exact.sawBigint ? exact.quotient(count) : sum / count),
+			finalize: () => (count === 0 ? null : exact?.sawBigint ? exact.quotient(count) : sum / count),
 		};
 	};
 	functionRegistry.register({
 		name: 'avg',
 		aliases: ['AVG', 'mean', 'MEAN'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: { factory: avgFactory },
 	});
 
@@ -150,7 +158,7 @@ export function registerAggregateFunctions(): void {
 		name: 'prod',
 		aliases: ['PROD'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: {
 			factory: () => {
 				let product: number | null = null;
@@ -158,15 +166,18 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						exact ??= new ExactProduct();
 						if (typeof v === 'bigint') {
-							exact.multiply(v);
+							(exact ??= ExactProduct.startingAt(product ?? 1)).multiply(v);
 							return;
 						}
 						const n = Number(v);
 						if (Number.isNaN(n)) return;
-						product = (product ?? 1) * n;
-						exact.multiply(n);
+						const next = (product ?? 1) * n;
+						if (exact === undefined && !(Number.isInteger(n) && Number.isSafeInteger(next))) {
+							exact = ExactProduct.startingAt(product ?? 1);
+						}
+						exact?.multiply(n);
+						product = next;
 					},
 					finalize: () => (exact?.sawBigint ? exact.product() : product),
 				};
@@ -181,7 +192,7 @@ export function registerAggregateFunctions(): void {
 		name: 'median',
 		aliases: ['MEDIAN'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: {
 			factory: () => {
 				const vals: Numeric[] = [];
@@ -248,7 +259,7 @@ export function registerAggregateFunctions(): void {
 		name: 'mad',
 		aliases: ['MAD'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: {
 			factory: () => {
 				const vals: Numeric[] = [];

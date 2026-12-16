@@ -31,6 +31,8 @@ import { compileToPhysical } from '../physical/plan.ts';
 import type { PhysicalOp } from '../physical/op.ts';
 import { runSelect } from './runSelect.ts';
 import { compileExpr } from '../expressions/compile.ts';
+import { integerOfString } from '../expressions/numeric.ts';
+import { stringToNumber } from '../expressions/values.ts';
 import { EngineRuntimeError } from '../errors.ts';
 import { Addition } from '../../resources/tracked.ts';
 import { addValues, OPERATION_TYPES } from '../../resources/crdt.ts';
@@ -41,15 +43,21 @@ function collectTerms(
 	sign: number,
 	column: string,
 	qualifiers: ReadonlySet<string>,
-	terms: number[]
+	terms: Array<number | bigint>
 ): number | undefined {
 	switch (expr.kind) {
 		case 'column':
 			return expr.name === column && (expr.table == null || qualifiers.has(expr.table)) ? sign : undefined;
-		case 'literal':
-			if (typeof expr.value !== 'number') return undefined;
-			terms.push(sign * expr.value);
+		case 'literal': {
+			const { value } = expr;
+			if (typeof value === 'number') terms.push(sign * value);
+			else if (typeof value === 'string') {
+				// a quoted integer is how a value beyond 2^53 is written exactly
+				const integer = integerOfString(value);
+				terms.push(integer === undefined ? sign * stringToNumber(value) : sign < 0 ? -integer : integer);
+			} else return undefined;
 			return 0;
+		}
 		case 'binop': {
 			if (expr.op !== '+' && expr.op !== '-') return undefined;
 			const left = collectTerms(expr.left, sign, column, qualifiers, terms);
@@ -65,7 +73,7 @@ function collectTerms(
 interface ColumnAssignments {
 	column: string;
 	steps: Array<(row: Row) => unknown>;
-	terms?: number[];
+	terms?: Array<number | bigint>;
 	delta?: number;
 	bigintDelta?: bigint;
 }
@@ -344,9 +352,11 @@ export async function runUpdate(bound: BoundUpdate, ctx: SqlEngineContext): Prom
 		if (!terms?.length) continue;
 		const type = table.attributes?.find((attribute) => attribute.name === assignments.column)?.type;
 		if (type && !OPERATION_TYPES.has(type)) continue;
-		const delta = terms.reduce((sum, term) => sum + term, 0);
+		const delta = terms.reduce<number>((sum, term) => sum + Number(term), 0);
 		if (operandAccepted(delta, type)) assignments.delta = delta;
-		if (terms.every(Number.isInteger)) assignments.bigintDelta = terms.reduce((sum, term) => sum + BigInt(term), 0n);
+		if (terms.every((term) => typeof term === 'bigint' || Number.isInteger(term))) {
+			assignments.bigintDelta = terms.reduce<bigint>((sum, term) => sum + BigInt(term), 0n);
+		}
 	}
 	const projection: SelectNode['projections'] = [...neededColumns].map((name) => ({
 		expr: { kind: 'column', name },

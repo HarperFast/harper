@@ -648,6 +648,11 @@ describe('BigInt values on the v2 SQL engine', function () {
 				[13, 'mixed', null, -TWO_53, 42],
 				[14, 'halves', 1n, null, 50],
 				[15, 'halves', 2n, null, 51],
+				[16, 'zero-last', null, 2 ** 53, 60],
+				[17, 'zero-last', null, 1, 61],
+				[18, 'zero-last', null, 0n, 62],
+				[19, 'text', null, 10n, 63],
+				[21, 'text', null, '2', 64],
 			];
 			for (const [id, grp, big, anyv, n] of rows) await Ledger.put({ id, grp, big, anyv, n });
 		});
@@ -755,6 +760,8 @@ describe('BigInt values on the v2 SQL engine', function () {
 				'huge': { s: HUGE, a: HUGE, med: HUGE, p: HUGE, c: HUGE },
 				'halves': { s: 3n, a: 1.5, med: 1.5, p: 2n, c: 3n },
 				'mixed': { x: 1n },
+				'zero-last': { x: TWO_53 + 1n },
+				'text': { x: 12n },
 			};
 			await onEveryRoute(
 				'SELECT grp, SUM(big) AS s, AVG(big) AS a, MEDIAN(big) AS med, PROD(big) AS p, SUM(COALESCE(big, 0)) AS c, SUM(anyv) AS x FROM test.SqlBigintLedger',

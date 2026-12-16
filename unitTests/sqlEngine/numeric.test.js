@@ -18,6 +18,7 @@ const {
 } = require('#src/sqlEngine/expressions/numeric');
 
 const B = 2n ** 53n;
+const TWO_53_N = B;
 const rejects400 = (fn, pattern) =>
 	assert.throws(fn, (error) => {
 		assert.strictEqual(error.statusCode, 400);
@@ -182,7 +183,9 @@ describe('BigInt arithmetic kernel', () => {
 			const large = 1n << BigInt(MAX_EXACT_BITS / 2 + 1);
 			assert.throws(() => productOf([large, large]), /larger than/);
 			const wide = Array.from({ length: 40 }, () => 2 ** 30);
-			assert.throws(() => productOf([...wide, 1n]), /larger than/);
+			assert.strictEqual(productOf([...wide, 1n]), 2n ** 1200n);
+			assert.strictEqual(productOf([...wide, large, 0, 1n]), 0n);
+			assert.strictEqual(productOf([2 ** 53, 3, 1n]), 3n * TWO_53_N);
 		});
 
 		it('takes the variance from n·Σx² − (Σx)² exactly', () => {
@@ -199,12 +202,17 @@ describe('BigInt arithmetic kernel', () => {
 			assert.strictEqual(variance([B, B + 2n, B + 4n], false, true), 2n);
 			assert.strictEqual(variance([B, B + 2n, B + 4n], true, false), 8 / 3);
 			assert.strictEqual(variance([B], false, false), 0);
+			// Σx² of a fraction taken as a double would put n·Σx² − (Σx)² below zero
+			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, false), 2 ** -106);
+			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, true), 2 ** -53);
 		});
 
 		it('takes the median and MAD exactly', () => {
 			assert.strictEqual(exactMedian([B + 1n, B + 3n, 100n]), B + 1n);
 			assert.strictEqual(exactMedian([1n, 2n]), 1.5);
 			assert.strictEqual(exactMedian([1n, 3]), 2n);
+			assert.strictEqual(exactMedian([1n, 3, 4]), 3n);
+			assert.strictEqual(exactMedian([1n, 2.5, 4]), 2.5);
 			assert.strictEqual(exactMedian([10n, B + 1n]), 4503599627370502);
 			assert.ok(Number.isNaN(exactMedian([1n, Number.NaN])));
 			assert.strictEqual(exactMad([B - 10n, B, B + 1n, B + 1n]), 0.5);
