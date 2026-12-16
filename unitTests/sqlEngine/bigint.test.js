@@ -847,6 +847,46 @@ describe('BigInt values on the v2 SQL engine', function () {
 			}
 		});
 
+		it('reruns a legacy query exact with the same RANDOM() draws, and skips text in exact aggregates', () => {
+			const random = Math.random;
+			const draws = [0.25, 0.75, 0.75, 0.75];
+			Math.random = () => draws.shift();
+			try {
+				// the first run meets 10n on a row RANDOM() selected; the rerun must select it again
+				const [row] = query('SELECT SUM(x) AS s FROM ? WHERE RANDOM() < 0.5', [[{ x: 10n }]]);
+				assert.strictEqual(row.s, 10n);
+			} finally {
+				Math.random = random;
+			}
+			const values = [
+				{ g: 'p', v: 10n },
+				{ g: 'p', v: 14n },
+				{ g: 'p', v: 'N/A' },
+			];
+			for (const rows of [values, values.slice().reverse()]) {
+				const [row] = query('SELECT VARP(v) AS vp, AVG(v) AS a FROM ?', [rows]);
+				assert.deepStrictEqual([row.vp, row.a], [4n, 12n]);
+				const windowed = query(
+					'SELECT g, v, SUM(v) OVER (PARTITION BY g) AS w, AVG(v) OVER (PARTITION BY g) AS wa FROM ?',
+					[rows]
+				);
+				assert.deepStrictEqual([windowed[0].w, windowed[0].wa], [24n, 12n]);
+			}
+		});
+
+		it('lets a 400 from SUM over a function stand in either row order', () => {
+			const rows = [
+				{ n: 1, b: 1n },
+				{ n: null, b: 0n },
+			];
+			for (const ordered of [rows, rows.slice().reverse()]) {
+				assert.throws(
+					() => query('SELECT SUM(COALESCE(n, 10 / b)) AS s FROM ?', [ordered]),
+					(error) => error.statusCode === 400
+				);
+			}
+		});
+
 		it('takes VAR, VARP, STDEV and TOTAL of BigInt values exactly on legacy', async () => {
 			for (const engine of ['auto', 'legacy']) {
 				const [row] = await sql(
