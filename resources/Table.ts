@@ -709,8 +709,7 @@ function isServableToWaiter(entry: Partial<Entry> | undefined): boolean {
 		!(entry.expiresAt != undefined && entry.expiresAt < Date.now())
 	);
 }
-// A source write follows the last one its transaction made to the key: a put that first reads the source would
-// otherwise land after a later write's. A queued call checks that its write is still wanted.
+// A put that first reads the source would otherwise land after a later write of its transaction to the key.
 function afterPriorSourceWrite(write: any, writeToSource: () => any, stillWanted: () => void) {
 	let prior = write.priorWrite;
 	while (prior && prior.sourceWritten === undefined) prior = prior.priorWrite;
@@ -7206,16 +7205,11 @@ export function makeTable(options): TableResourceClass {
 			const entry = entryBeforeWrite(this.#entry, id, transaction, reloadsCommitBase);
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const source = (this.constructor as any).source;
-			const stillWanted = () => {
-				if (transaction.timedOut) throw transactionOpenTooLongError();
-				if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
-				if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
-			};
 			const writeToSource = () => {
 				if (!source || (context as any)?.source) return;
 				if (fullUpdate) {
 					// full update is a put
-					if (source.put) return () => source.put(id, recordUpdate, context);
+					if (source.put) return () => source.put(id, (write.sentToSource = recordUpdate), context);
 					return;
 				}
 				// incremental update
@@ -7225,12 +7219,11 @@ export function makeTable(options): TableResourceClass {
 						return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
 					return () =>
 						when(sourceWriteBase(source, id, context, write), (base: any) => {
-							// a base read from the source keeps the record's fill lock, so no read caches what the
-							// source held before this put
+							// held since the read of the source, so no read caches what it held before this put
 							const release: (() => void) | undefined = base?.releaseWriteBase;
 							let written: any;
 							try {
-								stillWanted();
+								assertSourceWriteWanted(transaction, context);
 								const baseRecord = base?.value ?? null;
 								// RocksDB has run this write's commit by the time a source read resolves, so the
 								// instance's record is put back once the merge has read the base through it
@@ -7248,7 +7241,7 @@ export function makeTable(options): TableResourceClass {
 									merged = Object.freeze({ ...merged, [created]: baseRecord[created] });
 								else if (!baseRecord && primaryKey && merged[primaryKey] === undefined)
 									merged = Object.freeze({ [primaryKey]: id, ...merged });
-								written = source.put(id, merged, context);
+								written = source.put(id, (write.sentToSource = merged), context);
 							} catch (error) {
 								release?.();
 								throw error;
@@ -7380,7 +7373,9 @@ export function makeTable(options): TableResourceClass {
 						return false;
 					}
 				},
-				before: sourceWrite && (() => afterPriorSourceWrite(write, sourceWrite, stillWanted)),
+				before:
+					sourceWrite &&
+					(() => afterPriorSourceWrite(write, sourceWrite, () => assertSourceWriteWanted(transaction, context))),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -8443,7 +8438,7 @@ export function makeTable(options): TableResourceClass {
 						!residencyPolicy &&
 						!baseEntry?.residencyId &&
 						originHoldsDelta &&
-						((context as any)?.noCache || !isServableToWaiter(baseEntry));
+						((context as any)?.noCache || write.baseFromSource || !isServableToWaiter(baseEntry));
 					const patchesStub =
 						!fullUpdate &&
 						(residencyPolicy || !TableResource.getResidencyById) &&
@@ -8998,10 +8993,7 @@ export function makeTable(options): TableResourceClass {
 								afterPriorSourceWrite(
 									write,
 									() => (this.constructor as any).source.delete(id, undefined, context),
-									() => {
-										if (transaction.timedOut) throw transactionOpenTooLongError();
-										if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
-									}
+									() => assertSourceWriteWanted(transaction, context)
 								)
 						: undefined,
 				commit: (txnTime, existingEntry, retry, transaction: any) => {
@@ -14766,6 +14758,7 @@ export function makeTable(options): TableResourceClass {
 	}
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 	function ensureLoadedFromSource(source: TableResourceClass, id, entry, context, resource?, target?) {
 =======
 	/**
@@ -14774,6 +14767,16 @@ export function makeTable(options): TableResourceClass {
 	 * what the source holds now.
 	 */
 =======
+=======
+	// as the engines check after the hooks: a commit poisoned once a store has submitted rides its cascade
+	function assertSourceWriteWanted(transaction: any, context: Context) {
+		if (!transaction.poisonedMidCommit) {
+			if (transaction.timedOut) throw transactionOpenTooLongError();
+			if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
+		}
+		if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
+	}
+>>>>>>> 734660037 (Store a stub when the put fallback merged onto a record the commit does not hold, and merge later writes onto what was sent)
 	/** The entry a put to a source without `patch` is merged onto; see resources/DESIGN.md, source versions. */
 >>>>>>> ac79c358a (Order source writes per key, keep the write-base read strict, and log every origin-held stub as an invalidation)
 	function sourceWriteBase(
@@ -14782,13 +14785,20 @@ export function makeTable(options): TableResourceClass {
 		context: Context,
 		write: any
 	): MaybePromise<Partial<Entry> | undefined> {
+		let prior = write.priorWrite;
+		while (prior && prior.sourceWritten === undefined) prior = prior.priorWrite;
+		if (prior?.sentToSource) {
+			// its local entry can be staged from an older read (RocksDB) or not staged yet (LMDB)
+			write.baseFromSource = true;
+			return { value: prior.sentToSource };
+		}
 		if (!context?.noCache) {
-			// Not the instance's record: one held across other writes, or loaded stale, can be older. LMDB stages
-			// a transaction's writes after their hooks, so an earlier one to the key is then only at the source.
+			// not the instance's record: one held across other writes, or loaded stale, can be older
 			const local = priorStagedWrite(write)?.stagedEntry ?? (write.priorWrite ? undefined : primaryStore.getEntry(id));
 			if (isServableToWaiter(local)) return local;
 		}
 		if (context?.onlyIfCached) throw new ServerError('Entry is not cached', 504);
+		write.baseFromSource = true;
 		return getFromSource(source, id, undefined, context, undefined, false, true).catch((error) => {
 			if (isNotFoundFailure(error)) return undefined;
 			throw error;
@@ -15936,7 +15946,11 @@ export function makeTable(options): TableResourceClass {
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
 					if (writeBase) {
+						// the caller's put gets a tenure of its own
 						heldForWrite = true;
+						clearTimeout(tenure);
+						tenure = setTimeout(releaseFill, sourceFillLockTimeout);
+						tenure.unref?.();
 						(resolvedEntry as any).releaseWriteBase = releaseFill;
 					}
 					resolve(resolvedEntry);

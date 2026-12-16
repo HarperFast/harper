@@ -45,7 +45,7 @@ import {
 	writeFile,
 	type FSWatcher,
 } from 'node:fs';
-import type { ReadStream, StatsFs } from 'node:fs';
+import type { Dirent, ReadStream, StatsFs } from 'node:fs';
 import { createDeflate, createInflate, inflate } from 'node:zlib';
 import { Readable, Transform, pipeline } from 'node:stream';
 import _typestrip_fs_extra from 'fs-extra';
@@ -2840,14 +2840,21 @@ export async function deleteBlobPaths(paths: Iterable<string>): Promise<void> {
 async function rimrafSteadily(path: string): Promise<unknown[]> {
 	if (!existsSync(path)) return [];
 	const failures: unknown[] = [];
-	for (const entry of await readdir(path, { withFileTypes: true })) {
+	let entries: Dirent[];
+	try {
+		entries = await readdir(path, { withFileTypes: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return failures;
+		throw error;
+	}
+	for (const entry of entries) {
 		if (entry.isDirectory()) {
 			failures.push(...(await rimrafSteadily(join(path, entry.name))));
 		} else {
 			try {
 				await unlinkPromised(join(path, entry.name));
 			} catch (error) {
-				// a deferred reclamation or an eviction removed it first
+				// a deferred reclamation or an eviction can remove it first
 				if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
 				logger.warn?.('Error deleting file', error);
 				failures.push(error);
