@@ -19,7 +19,6 @@ const REGION = { id: 'r1', name: 'North' };
 const OWNER = { id: 'o1', name: 'Olive', regionId: 'r1' };
 const ACCOUNT = { id: 'a1', name: 'Acme Corp', tier: 'enterprise', ownerId: 'o1' };
 const INVOICE = { id: 'i1', accountId: 'a1', status: 'open', amount: 5, code: 'CODE-1', label: 'keep', note: 'n' };
-// one error object for every caller, as a resolver that rethrows a constant would throw
 const brokenShapeError = new Error('features are unavailable');
 const LINES = [
 	{ id: 'l1', invoiceId: 'i1', sku: 'bolt' },
