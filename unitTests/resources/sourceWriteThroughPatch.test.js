@@ -341,6 +341,41 @@ describe('Incremental writes through a caching table to its source', function ()
 				});
 			});
 
+			it('merges a later write onto what an instance held across a refresh sent to the source', async function () {
+				seed(origin, 'retained-twice');
+				await Table.get('retained-twice');
+				await filled(Table, 'retained-twice');
+				const context = {};
+				await transaction(context, async () => {
+					const record = await Table.update('retained-twice', context);
+					seed(origin, 'retained-twice', 'v2');
+					await Table.invalidate('retained-twice', {});
+					await Table.get('retained-twice', {});
+					await filled(Table, 'retained-twice');
+					record.title = 'patched';
+					await Table.patch('retained-twice', { price: 20 }, context);
+				});
+				await assertOrigin(origin, 'retained-twice', { title: 'patched', price: 20, revision: 'v2' });
+			});
+
+			it('leaves the cache agreeing with the source after a write that follows a publish', async function () {
+				// a Resource subclass source without publish refuses the message
+				if (shape !== 'plain object') this.skip();
+				seed(origin, 'published');
+				await Table.get('published');
+				await filled(Table, 'published');
+				seed(origin, 'published', 'v2');
+				const context = {};
+				await transaction(context, async () => {
+					await Table.publish('published', { note: 'noted' }, context);
+					await Table.patch('published', { title: 'patched' }, context);
+				});
+				// the engines differ in which record the write merged onto: the cached one, or the source's
+				const written = origin.records.get('published');
+				assert.strictEqual(written.title, 'patched');
+				await assertCached(Table, 'published', { title: 'patched', revision: written.revision });
+			});
+
 			it('makes a read wait for the put, so it does not cache what the source held before', async function () {
 				seed(origin, 'raced');
 				const land = gate(origin, origin.putGates);
