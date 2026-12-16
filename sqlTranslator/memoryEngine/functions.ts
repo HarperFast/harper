@@ -611,7 +611,8 @@ function UUID() {
  * run drew, so it selects and computes what that run did.
  */
 function volatile(fn: () => any): () => any {
-	return () => {
+	// a function expression, not an arrow, so `NEW UUID()` still constructs it as AlaSQL did
+	return function () {
 		const values = volatileValues.values;
 		if (values === undefined) return fn();
 		if (volatileValues.next === values.length) values.push(fn());
