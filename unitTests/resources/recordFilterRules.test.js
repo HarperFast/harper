@@ -30,7 +30,6 @@ describe('record filter rules of a table (RocksDB)', () => {
 	before(function () {
 		setupTestDBPath();
 		setMainIsWorker(true);
-		// what a thread does once its components are loaded; until then no scan turns the expiration rule on
 		tablesAreSettled();
 		const Probe = table({ table: 'Probe', database: DATABASE, attributes: attributes() });
 		// a checkout that has not run `npm run build:native` has no filter, and compactions remove nothing
