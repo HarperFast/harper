@@ -251,7 +251,8 @@ export function setUwsUsableForTests(result?: boolean): void {
 	else usable.set(loadUws, result);
 }
 
-type Release = (uploadOnly?: boolean) => void;
+/** Ends the request's hold on the upload and the drain list; `retired` when a completed tryEnd already retired the handle. */
+type Release = (retired?: boolean) => void;
 
 export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
 	const uWS = await import('../../native/lib/uws.ts');
@@ -340,11 +341,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		// uWS retires the response handle once the response completes or aborts, and pause/resume
 		// throw on a retired handle, so the upload is released while it is still live.
 		let responseLive = true;
-		// `uploadOnly` releases the upload but keeps the response in the drain list until its last byte
-		// is taken (a sized response's final tryEnd retires the handle, which can take more than one write).
-		let release: Release = (uploadOnly) => {
-			if (!uploadOnly) settle();
-		};
+		let release: Release = () => settle();
 		res.onAborted(() => {
 			settle();
 			responseLive = false;
@@ -389,12 +386,14 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			// After the response, nothing can pause the socket, so a body no one has started reading is
 			// dropped, as Node dumps one; a consumer already reading keeps receiving it unless the reply
 			// closes the connection.
-			release = (uploadOnly) => {
+			release = (retired) => {
+				// uWS resumes reading itself when a response completes, and resume() throws on a retired handle
+				if (retired) responseLive = false;
 				resumeUpload();
 				// even a body that has all arrived, which a teardown leaves to the reader it may have
 				if (body.readableFlowing === null && !body.readableDidRead) discardBody();
 				responseLive = false;
-				if (!uploadOnly) settle();
+				settle();
 			};
 			// Only surface a teardown as a stream 'error' when a consumer is listening; destroying with an
 			// error and no 'error' listener would throw. An unconsumed body just gets its chunks released.
@@ -830,7 +829,8 @@ function streamResponse(
 		if (finished) return;
 		finished = true;
 		signal?.removeEventListener('abort', onAbort);
-		release();
+		// a sized response finishes cleanly only from the tryEnd that completed it
+		release(sized && cleanly);
 		if (!cleanly) {
 			destroyQuietly(source);
 			// runs onAborted, so `finished` has to be set by now; tryEnd may have retired the handle already
@@ -918,8 +918,6 @@ function streamSized(
 	const send = (chunk: Buffer, offset: number): boolean => {
 		let taken = false;
 		let complete = false;
-		// pause/resume throw once the last byte retires the handle, so the upload is released first
-		if (offset + chunk.length === totalSize) release(true);
 		res.cork(() => {
 			[taken, complete] = res.tryEnd(chunk, totalSize);
 		});

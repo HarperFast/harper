@@ -2408,5 +2408,66 @@ try {
 				fs.rmSync(drainPath, { force: true });
 			}
 		});
+
+		it('keeps holding an upload whose reader stalls while the final chunk waits for the socket', async () => {
+			const duplexPath = path.join(os.tmpdir(), `uws-sized-duplex-${process.pid}.sock`);
+			fs.rmSync(duplexPath, { force: true });
+			let requestBody;
+			let consumed = 0;
+			let releaseReader;
+			const readerReleased = new Promise((resolve) => (releaseReader = resolve));
+			// the whole response is one chunk, so its first tryEnd is the final one; the client does not read it
+			const duplexServer = await createUwsServer({
+				socketPath: duplexPath,
+				handler: (request) => {
+					requestBody = request.body;
+					requestBody.once('data', async (chunk) => {
+						consumed += chunk.length;
+						requestBody.pause();
+						await readerReleased;
+						requestBody.on('data', (more) => (consumed += more.length));
+						requestBody.resume();
+					});
+					return { status: 200, body: chunkStream([large]), contentLength: large.length };
+				},
+			});
+			const uploadSize = 32 * 1024 * 1024;
+			const piece = Buffer.alloc(64 * 1024, 3);
+			let sent = 0;
+			const socket = net.connect(duplexPath);
+			const writeUpload = () => {
+				while (sent < uploadSize) {
+					sent += piece.length;
+					if (!socket.write(piece)) return socket.once('drain', writeUpload);
+				}
+			};
+			try {
+				await once(socket, 'connect', { signal: AbortSignal.timeout(5000) });
+				socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: ${uploadSize}\r\n\r\n`);
+				writeUpload();
+				await waitFor(() => requestBody?.readableDidRead, 5000);
+				// a non-event: with the reader stalled, the server must stop reading instead of buffering the upload
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				assert.ok(sent < uploadSize, 'the client sent the whole upload with the reader stalled');
+				assert.ok(
+					requestBody.readableLength <= 2 * 1024 * 1024,
+					`buffered ${requestBody.readableLength} bytes ahead of a stalled reader`
+				);
+				const chunks = [];
+				socket.on('data', (chunk) => chunks.push(chunk));
+				releaseReader();
+				const responseBody = () => {
+					const reply = Buffer.concat(chunks);
+					const headEnd = reply.indexOf('\r\n\r\n');
+					return headEnd === -1 ? Buffer.alloc(0) : reply.subarray(headEnd + 4);
+				};
+				await waitFor(() => responseBody().length >= large.length && consumed === uploadSize, 20000);
+				assert.ok(responseBody().equals(large));
+			} finally {
+				socket.destroy();
+				duplexServer.close();
+				fs.rmSync(duplexPath, { force: true });
+			}
+		});
 	}
 );
