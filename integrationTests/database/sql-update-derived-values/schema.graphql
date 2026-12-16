@@ -23,4 +23,5 @@ type Invoice @table(database: "billing") @export {
 	computedTag: String @computed(from: "status ? status.toUpperCase() : null")
 	chainedTag: String @computed(from: "computedTag ? 'TAG:' + computedTag : null")
 	resolvedTag: String @computed
+	orphanTag: String @computed
 }
