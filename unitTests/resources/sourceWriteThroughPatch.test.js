@@ -25,7 +25,6 @@ describe('Incremental writes through a caching table to its source', function ()
 	];
 	let tableCount = 0;
 
-	/** The system of record: what the source reads and writes, and a log of the calls it received. */
 	function makeOrigin() {
 		return {
 			records: new Map(),
@@ -36,17 +35,25 @@ describe('Incremental writes through a caching table to its source', function ()
 			stale: false,
 			failure: undefined,
 			unavailable: false,
+			gates: [],
 		};
 	}
 	function seed(origin, id, revision = 'v1') {
 		origin.records.set(id, { id, sku: 'sku-' + id, price: 10, title: 'original', revision, banner: BANNER });
 	}
-	function read(origin, id, context) {
+	async function read(origin, id, context) {
 		origin.gets++;
-		if (origin.failure) throw origin.failure;
 		if (origin.ttl !== undefined) context.expiresAt = Date.now() + origin.ttl;
 		const record = origin.records.get(id);
+		// a gated read answers with what the origin held when it was asked
+		await origin.gates.shift();
+		if (origin.failure) throw origin.failure;
 		return record && { ...record, banner: record.banner && createBlob(record.banner) };
+	}
+	function gate(origin) {
+		let open;
+		origin.gates.push(new Promise((resolve) => (open = resolve)));
+		return open;
 	}
 	async function stored(record) {
 		const plain = {};
@@ -174,6 +181,7 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.stale = false;
 				origin.failure = undefined;
 				origin.unavailable = false;
+				origin.gates.length = 0;
 			});
 
 			it('patches a record it has cached without asking the source for it again', async function () {
@@ -192,7 +200,6 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.strictEqual(origin.gets, 1);
 				assert.strictEqual(origin.puts.length, 1);
 				await assertOrigin(origin, 'cold', { title: 'patched' });
-				// what the write read from the source is not cached: this write supersedes it
 				assert.ok(isStub(Table, 'cold'), 'the write left a live cache entry');
 				assert.strictEqual(await lastLogged(Table, 'cold'), 'invalidate');
 				await assertCached(Table, 'cold', { title: 'patched', revision: 'v1' });
@@ -212,7 +219,7 @@ describe('Incremental writes through a caching table to its source', function ()
 				seed(origin, 'unreadable');
 				await expired(Table, origin, 'unreadable');
 				seed(origin, 'unreadable', 'v3');
-				// a read is served the expired record on this failure; a write has no use for it
+				// a read is served the expired record on this failure
 				origin.failure = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
 				await assert.rejects(async () => Table.patch('unreadable', { title: 'patched' }), /socket hang up/);
 				origin.failure = Object.assign(new Error('forbidden'), { statusCode: 403 });
@@ -256,6 +263,97 @@ describe('Incremental writes through a caching table to its source', function ()
 				seed(origin, 'no-cache', 'v2');
 				await Table.patch('no-cache', { title: 'patched' }, { noCache: true });
 				await assertOrigin(origin, 'no-cache', { title: 'patched', revision: 'v2' });
+				assert.ok(isStub(Table, 'no-cache'), 'the record the request refused stayed in the cache');
+				await assertCached(Table, 'no-cache', { title: 'patched', revision: 'v2' });
+			});
+
+			it("asks the source itself after waiting on another request's fill", async function () {
+				seed(origin, 'contended');
+				const answer = gate(origin);
+				const reading = Table.get('contended', {});
+				await waitFor(() => origin.gets === 1);
+				const patching = Table.patch('contended', { title: 'patched' }, { noCache: true });
+				seed(origin, 'contended', 'v2');
+				answer();
+				await Promise.all([reading, patching]);
+				await assertOrigin(origin, 'contended', { title: 'patched', revision: 'v2' });
+			});
+
+			it('writes a patch and a later put of one record to the source in that order', async function () {
+				seed(origin, 'ordered');
+				const answer = gate(origin);
+				const context = {};
+				const committing = transaction(context, () =>
+					Promise.all([
+						Table.patch('ordered', { title: 'patched' }, context),
+						Table.put('ordered', { title: 'replacement' }, context),
+					])
+				);
+				await waitFor(() => origin.gets === 1);
+				answer();
+				await committing;
+				assert.deepStrictEqual(origin.records.get('ordered'), { id: 'ordered', title: 'replacement' });
+			});
+
+			it('writes a patch and a later delete of one record to the source in that order', async function () {
+				seed(origin, 'removed');
+				const answer = gate(origin);
+				const context = {};
+				const committing = transaction(context, () =>
+					Promise.all([Table.patch('removed', { title: 'patched' }, context), Table.delete('removed', context)])
+				);
+				await waitFor(() => origin.gets === 1);
+				answer();
+				await committing;
+				assert.ok(!origin.records.has('removed'), 'the patch was put after the delete');
+			});
+
+			it('keeps both of two patches to one record in a transaction', async function () {
+				seed(origin, 'twice');
+				const context = {};
+				await transaction(context, async () => {
+					await Promise.all([
+						Table.patch('twice', { title: 'patched' }, context),
+						Table.patch('twice', { price: 20 }, context),
+					]);
+				});
+				await assertOrigin(origin, 'twice', { title: 'patched', price: 20 });
+			});
+
+			it('stores a patch the source applied to a record it does not hold as a stub', async function () {
+				seed(origin, 'from-source');
+				await Table.patch('from-source', { title: 'patched by source' }, { source: Table.source });
+				assert.strictEqual(origin.puts.length, 0);
+				assert.ok(isStub(Table, 'from-source'));
+				assert.strictEqual(await lastLogged(Table, 'from-source'), 'invalidate');
+			});
+
+			it('reports a failed read of the source when another write of the transaction is refused', async function () {
+				const Refusing = cachingTable(classSource(makeOrigin(), []));
+				seed(origin, 'abandoned');
+				const answer = gate(origin);
+				origin.failure = new Error('origin unreachable');
+				const unhandled = [];
+				const record = (reason) => unhandled.push(reason);
+				process.on('unhandledRejection', record);
+				try {
+					const context = {};
+					await assert.rejects(async () =>
+						transaction(context, async () => {
+							const patching = Table.patch('abandoned', { title: 'patched' }, context);
+							patching.catch?.(() => {});
+							await Refusing.put('refused', { title: 'replacement' }, context);
+							await patching;
+						})
+					);
+					answer();
+					// asserts a non-event: an unobserved rejection surfaces within a few turns
+					for (let turn = 0; turn < 5; turn++) await new Promise(setImmediate);
+					assert.deepStrictEqual(unhandled, []);
+				} finally {
+					process.off('unhandledRejection', record);
+				}
+				assert.strictEqual(origin.puts.length, 0);
 			});
 
 			it('merges onto the record the cache holds now, not the one an instance loaded', async function () {
@@ -279,6 +377,7 @@ describe('Incremental writes through a caching table to its source', function ()
 				seed(origin, 'from-peer');
 				await applyFromPeer(Table, 'from-peer', { title: 'patched by peer' });
 				assert.ok(isStub(Table, 'from-peer'), 'the replicated patch became a live cache entry');
+				assert.strictEqual(await lastLogged(Table, 'from-peer'), 'invalidate');
 				seed(origin, 'from-peer-warm');
 				await Table.get('from-peer-warm');
 				await filled(Table, 'from-peer-warm');

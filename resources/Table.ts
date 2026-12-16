@@ -721,6 +721,15 @@ function isServableToWaiter(entry: Partial<Entry> | undefined): boolean {
 		!(entry.expiresAt != undefined && entry.expiresAt < Date.now())
 	);
 }
+// A source write follows the last one its transaction made to the key: a put that first reads the source would
+// otherwise land after a later write's.
+function afterPriorSourceWrite(write: any, writeToSource: () => any) {
+	let prior = write.priorWrite;
+	while (prior && !prior.sourceWritten) prior = prior.priorWrite;
+	const written = prior ? prior.sourceWritten.then(writeToSource) : writeToSource();
+	if (written?.then) write.sourceWritten = written;
+	return written;
+}
 // An inherited static verb only dispatches to an instance method, so a class that defines none does not answer it.
 function sourceImplements(source: any, verb: string): boolean {
 	const handler = source?.[verb];
@@ -7354,13 +7363,13 @@ export function makeTable(options): TableResourceClass {
 				// incremental update
 				if (sourceImplements(source, 'patch')) return () => source.patch(id, recordUpdate, context);
 				if (sourceImplements(source, 'put')) {
-					// only put: the source takes the whole record, so the patch is merged onto one first
 					if (!sourceImplements(source, 'get'))
 						return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
 					return () =>
 						when(sourceWriteBase(source, id, context, write), (base: Partial<Entry> | undefined) => {
 							if (transaction.timedOut) throw transactionOpenTooLongError();
 							if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
+							if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
 							const baseRecord = base?.value ?? null;
 							// RocksDB has run this write's commit by the time a source read resolves, so the instance's
 							// record is put back once the merge has read the base through it
@@ -7385,13 +7394,14 @@ export function makeTable(options): TableResourceClass {
 				if (source.patch) return () => source.patch(id, recordUpdate, context);
 			};
 			const sourceWrite = writeToSource();
-			// forwarded by this node, applied from the source, or forwarded by the peer it replicated from
 			const originHoldsDelta =
-				Boolean(sourceWrite) ||
-				(source !== undefined &&
-					((context as any)?.source === source ||
-						(isReplicationApply(transaction) &&
-							(sourceImplements(source, 'patch') || sourceImplements(source, 'put')))));
+				!fullUpdate &&
+				(Boolean(sourceWrite) ||
+					(source !== undefined &&
+						((context as any)?.source === source ||
+							// the peer it replicated from forwarded it, as this node would
+							(isReplicationApply(transaction) &&
+								(sourceImplements(source, 'patch') || sourceImplements(source, 'put'))))));
 
 			const receiverId = this.getId();
 			const closesReceiver =
@@ -7500,7 +7510,7 @@ export function makeTable(options): TableResourceClass {
 						return false;
 					}
 				},
-				before: sourceWrite,
+				before: sourceWrite && (() => afterPriorSourceWrite(write, sourceWrite)),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -8583,7 +8593,7 @@ export function makeTable(options): TableResourceClass {
 						!residencyPolicy &&
 						!baseEntry?.residencyId &&
 						originHoldsDelta &&
-						!isServableToWaiter(baseEntry);
+						((context as any)?.noCache || !isServableToWaiter(baseEntry));
 					const patchesStub =
 						!fullUpdate &&
 						(residencyPolicy || !TableResource.getResidencyById) &&
@@ -8722,11 +8732,13 @@ export function makeTable(options): TableResourceClass {
 						// we use our own data as the basis for the audit record, which will include information about the incremental updates, even if it was overwritten by CRDT resolution
 						auditRecordToStore = recordUpdate;
 					}
-					if (unservedCacheBase && patchesStub && sourceWrite) {
+					if (unservedCacheBase && patchesStub) {
 						// Replay and peers apply a logged patch without this table's source, onto whatever base
-						// they hold; an invalidation leaves the stub on each of them.
+						// they hold; an invalidation leaves the stub on each of them. Its entry holds no delta,
+						// so the files the delta saved are no longer referenced.
 						type = 'invalidate';
 						auditRecordToStore = undefined;
+						write.superseded = true;
 					}
 					logger.trace?.(
 						`Saving record with id: ${id}, timestamp: ${new Date(txnTime).toISOString()}${
@@ -8881,7 +8893,7 @@ export function makeTable(options): TableResourceClass {
 						if (storeRecord) {
 							// blobs this write saved are referenced by its audit entry (if it wrote one), which
 							// then owns their lifetime
-							write.blobsAuditReferenced = Boolean(isCopyApply ? false : audit);
+							write.blobsAuditReferenced = Boolean(isCopyApply ? false : audit) && type !== 'invalidate';
 							// an id-based omission stores no row, so the stored or earlier staged one stays the basis
 							if (recordToStore !== undefined) {
 								const staged: Partial<Entry> = { value: recordToStore };
@@ -9128,7 +9140,7 @@ export function makeTable(options): TableResourceClass {
 				lockHandle: undefined,
 				before:
 					(this.constructor as any).source?.delete && !(context as any)?.source
-						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
+						? () => afterPriorSourceWrite(write, () => (this.constructor as any).source.delete(id, undefined, context))
 						: undefined,
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
@@ -15165,11 +15177,7 @@ export function makeTable(options): TableResourceClass {
 		};
 		return read;
 	}
-	/**
-	 * The entry an incremental write is merged onto before the whole record is put to a source without `patch`: an
-	 * earlier write of the transaction to the key, else the committed entry, if a read would serve it, and otherwise
-	 * what the source holds now.
-	 */
+	/** The entry a put to a source without `patch` is merged onto; see resources/DESIGN.md, source versions. */
 	function sourceWriteBase(
 		source: TableResourceClass,
 		id: Id,
@@ -15177,12 +15185,13 @@ export function makeTable(options): TableResourceClass {
 		write: any
 	): MaybePromise<Partial<Entry> | undefined> {
 		if (!context?.noCache) {
+			// not the instance's record: one held across other writes, or loaded stale, can be older
 			const local = priorStagedWrite(write)?.stagedEntry ?? primaryStore.getEntry(id);
 			if (isServableToWaiter(local)) return local;
 		}
 		if (context?.onlyIfCached) throw new ServerError('Entry is not cached', 504);
 		return getFromSource(source, id, undefined, context, undefined, false, true).catch((error) => {
-			// the source has no such record: the write creates it, as when its get() returns nothing
+			// a missing record is created, as when get() returns nothing
 			if (isNotFoundFailure(error)) return undefined;
 			throw error;
 		});
@@ -16409,6 +16418,8 @@ export function makeTable(options): TableResourceClass {
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
+			// a write's base is the source's answer to this request, not another request's fill
+			if (writeBase) return getFromSource(source, id, undefined, context, target, false, true);
 			const entry = primaryStore.getEntry(id);
 			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
@@ -16423,15 +16434,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				if (heldFill?.source === source && heldFill.failure) throw heldFill.failure;
 				// try again — entry still not valid, need to actually fetch from source
-				return getFromSource(
-					source,
-					id,
-					writeBase ? undefined : primaryStore.getEntry(id),
-					context,
-					target,
-					false,
-					writeBase
-				);
+				return getFromSource(source, id, primaryStore.getEntry(id), context, target);
 			} else {
 				// served from cache after waiting for another request to resolve
 				setLoadedFromSource(target, false);
