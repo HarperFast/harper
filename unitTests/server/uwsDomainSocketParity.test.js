@@ -35,12 +35,14 @@ const { waitFor } = require('../waitFor.js');
 const { CA_DER, CLIENT_DER, buildV2Header, tlv } = require('./serverHelpers/fixtures/proxyHeaders.js');
 
 let createUwsServer;
-let uwsAvailable = true;
-try {
-	require('#src/native/lib/addon').loadAddon();
-	({ createUwsServer } = require('#src/server/serverHelpers/uwsServer'));
-} catch {
-	uwsAvailable = false;
+let uwsAvailable = false;
+// Windows mirrors stay on Node whether or not the addon loads.
+if (process.platform !== 'win32') {
+	try {
+		require('#src/native/lib/addon').loadAddon();
+		({ createUwsServer } = require('#src/server/serverHelpers/uwsServer'));
+		uwsAvailable = true;
+	} catch {}
 }
 
 // Ports server.http registers but nothing binds; not ones another unit test file registers.
