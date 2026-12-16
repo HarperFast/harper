@@ -358,22 +358,62 @@ describe('Incremental writes through a caching table to its source', function ()
 				await assertOrigin(origin, 'retained-twice', { title: 'patched', price: 20, revision: 'v2' });
 			});
 
-			it('leaves the cache agreeing with the source after a write that follows a publish', async function () {
+			it('merges a write that follows a publish onto the cached record', async function () {
 				// a Resource subclass source without publish refuses the message
 				if (shape !== 'plain object') this.skip();
 				seed(origin, 'published');
 				await Table.get('published');
 				await filled(Table, 'published');
-				seed(origin, 'published', 'v2');
 				const context = {};
 				await transaction(context, async () => {
 					await Table.publish('published', { note: 'noted' }, context);
 					await Table.patch('published', { title: 'patched' }, context);
 				});
-				// the engines differ in which record the write merged onto: the cached one, or the source's
-				const written = origin.records.get('published');
-				assert.strictEqual(written.title, 'patched');
-				await assertCached(Table, 'published', { title: 'patched', revision: written.revision });
+				assert.strictEqual(origin.gets, 1);
+				await assertOrigin(origin, 'published', { title: 'patched' });
+				assert.ok(!isStub(Table, 'published'));
+			});
+
+			it('reads the source for a write that follows an invalidation in its transaction', async function () {
+				for (const id of ['invalidated-then-patched', 'put-invalidated-patched']) {
+					seed(origin, id);
+					await Table.get(id);
+					await filled(Table, id);
+				}
+				seed(origin, 'invalidated-then-patched', 'v2');
+				const context = {};
+				await transaction(context, async () => {
+					await Table.invalidate('invalidated-then-patched', context);
+					await Table.patch('invalidated-then-patched', { title: 'patched' }, context);
+					await Table.put('put-invalidated-patched', { title: 'replacement' }, context);
+					await Table.invalidate('put-invalidated-patched', context);
+					await Table.patch('put-invalidated-patched', { price: 20 }, context);
+				});
+				await assertOrigin(origin, 'invalidated-then-patched', { title: 'patched', revision: 'v2' });
+				assert.deepStrictEqual(origin.records.get('put-invalidated-patched'), {
+					id: 'put-invalidated-patched',
+					title: 'replacement',
+					price: 20,
+				});
+				assert.strictEqual(origin.gets, 4);
+			});
+
+			it('sends nothing more to the source once another write failed its transaction', async function () {
+				const Refusing = cachingTable(classSource(makeOrigin(), []));
+				seed(origin, 'kept');
+				const context = {};
+				const committing = transaction(context, async () => {
+					const patching = Table.patch('kept', { title: 'patched' }, context);
+					const deleting = Table.delete('kept', context);
+					patching.catch?.(() => {});
+					deleting.catch?.(() => {});
+					await Refusing.put('refused', { title: 'replacement' }, context);
+				});
+				await assert.rejects(committing, (error) => error.statusCode === 405);
+				// asserts a non-event: the put and the queued delete would follow the read within a few turns
+				for (let turn = 0; turn < 5; turn++) await new Promise(setImmediate);
+				assert.strictEqual(origin.puts.length, 0);
+				await assertOrigin(origin, 'kept', {});
 			});
 
 			it('makes a read wait for the put, so it does not cache what the source held before', async function () {

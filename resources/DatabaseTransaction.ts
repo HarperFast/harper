@@ -864,6 +864,8 @@ export type TransactionWrite = {
 	sentToSource?: any;
 	// The hook merged onto a record other than the entry the commit merges onto, so the commit stores a stub.
 	baseFromSource?: boolean;
+	// A message, or an update that changed nothing: the record of its key is as the write before it left it.
+	keepsRecord?: boolean;
 	// The record lock covering this write's key, whichever instance staged it; DatabaseTransaction.save()
 	// applies the lock's stamps, floor and liveness checks through it.
 	lockHandle?: RecordLockHandle;
