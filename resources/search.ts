@@ -176,10 +176,12 @@ export function executeConditions(
 			disableSnapshot: request.snapshot === false,
 			leaseHost: filtered,
 			covered,
-			// not a join's related table: a stand-in must not reach its join map
+			// not a join's related table: a stand-in must not reach its join map. The gate matches the
+			// transform's meetsStandIns, so a stand-in is only made for a read that will fill it
 			readsUncachedKey:
 				request.ensureLoaded !== false &&
 				request.fillsUncachedKeys !== false &&
+				typeof request.rowFilter !== 'function' &&
 				context?.replicateFrom !== false &&
 				!context?.onlyIfCached &&
 				table.isCaching,
