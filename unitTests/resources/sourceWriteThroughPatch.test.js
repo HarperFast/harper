@@ -51,6 +51,7 @@ describe('Incremental writes through a caching table to its source', function ()
 		// a gated read answers with what the origin held when it was asked
 		await origin.gates.shift();
 		if (origin.failure) throw origin.failure;
+		if (origin.notModified) return { status: 304, headers: {} };
 		// the documented conditional read: a source that finds nothing newer answers with the cached record
 		if (origin.conditional && context.replacingVersion) return context.replacingRecord;
 		return record && (record.banner ? { ...record, banner: createBlob(record.banner) } : { ...record });
@@ -252,8 +253,24 @@ describe('Incremental writes through a caching table to its source', function ()
 
 			it('creates the record when the source reports it missing', async function () {
 				origin.failure = Object.assign(new Error('no such record'), { statusCode: 404 });
-				await Table.patch('reported-missing', { title: 'created' });
+				const land = gate(origin, origin.putGates);
+				const patching = Table.patch('reported-missing', { title: 'created' });
+				await waitFor(() => origin.putsStarted === 1);
+				assert.ok(Table.primaryStore.hasLock('reported-missing'), 'the put runs without the fill lock');
+				land();
+				await patching;
 				assert.deepStrictEqual(origin.puts, [{ id: 'reported-missing', title: 'created' }]);
+			});
+
+			it('does not write a record the source answers 304 for without having been given one', async function () {
+				seed(origin, 'not-modified');
+				origin.notModified = true;
+				await assert.rejects(
+					async () => Table.patch('not-modified', { title: 'patched' }),
+					(error) => error.statusCode === 502
+				);
+				origin.notModified = false;
+				assert.strictEqual(origin.puts.length, 0);
 			});
 
 			it('does not write a record it must not ask the source for', async function () {
@@ -372,6 +389,7 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.strictEqual(origin.gets, 1);
 				await assertOrigin(origin, 'published', { title: 'patched' });
 				assert.ok(!isStub(Table, 'published'));
+				assert.strictEqual(Table.primaryStore.getEntry('published').value.title, 'patched');
 			});
 
 			it('reads the source for a write that follows an invalidation in its transaction', async function () {
@@ -745,6 +763,22 @@ describe('Incremental writes through a caching table to its source', function ()
 			await Table.put('own', { title: 'first', price: 1 });
 			await Table.patch('own', { price: 2 });
 			assert.deepStrictEqual(origin.records.get('own'), { id: 'own', title: 'first', price: 2 });
+		});
+
+		it('refuses a patch when it is a Resource subclass with only a static put', async function () {
+			const origin = makeOrigin();
+			const Source = class extends Resource {
+				static put(id, record) {
+					return replace(origin, id, record);
+				}
+			};
+			const Table = cachingTable(Source);
+			await Table.put('own', { title: 'first', price: 1 });
+			await assert.rejects(
+				async () => Table.patch('own', { price: 2 }),
+				(error) => error.statusCode === 405
+			);
+			assert.deepStrictEqual(origin.records.get('own'), { id: 'own', title: 'first', price: 1 });
 		});
 
 		it('refuses a patch when it is a Resource subclass with only put', async function () {
