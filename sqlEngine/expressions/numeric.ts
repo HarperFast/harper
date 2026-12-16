@@ -345,13 +345,16 @@ export class ExactProduct {
 	#whole = 1;
 	#wholeCarry: bigint | undefined;
 	#wholeTooLarge = false;
+	#wholeUncarried = false;
 	#bigintsTooLarge = false;
 	#fraction = 1;
 
-	/** A product whose whole values so far multiply to `whole`, a safe integer, and whose fractions to `fraction`. */
-	static startingAt(whole: number, fraction = 1): ExactProduct {
+	/** A product whose whole values so far multiply to `whole`, or passed the carry (`uncarried`), and fractions to `fraction`. */
+	static startingAt(whole: number | bigint, fraction: number, uncarried: boolean): ExactProduct {
 		const exact = new ExactProduct();
-		exact.multiply(whole);
+		if (typeof whole === 'bigint') exact.#wholeCarry = whole;
+		else exact.multiply(whole);
+		exact.#wholeTooLarge = exact.#wholeUncarried = uncarried;
 		exact.#fraction = fraction;
 		return exact;
 	}
@@ -382,6 +385,9 @@ export class ExactProduct {
 	product(): Numeric {
 		if (!Number.isFinite(this.#fraction)) return this.#zero ? Number.NaN : this.#fraction * this.#sign();
 		if (this.#zero) return 0n;
+		if (this.#wholeUncarried) {
+			throw new ClientError('PROD cannot keep exact a product of numbers past 2^1024 that comes before a BigInt');
+		}
 		if (this.#wholeTooLarge || this.#bigintsTooLarge) throw tooLarge();
 		const whole = bounded(this.#bigints * (this.#wholeCarry ?? BigInt(this.#whole)));
 		const fraction = ratioOf(this.#fraction);
@@ -393,36 +399,60 @@ export class ExactProduct {
 	}
 }
 
-/** `SumParts` for a product: whole values in `whole` while it is a safe integer, fractions in `fraction`. */
+/**
+ * `SumParts` for a product: whole values in `whole` while it is a safe integer, then in `carry` up to the double
+ * range, past which a number-only product is ±Infinity and is not carried (`beyondCarry`); fractions in `fraction`.
+ */
 export interface ProductParts {
 	whole: number;
-	wholeBeyondSafe: boolean;
+	carry: bigint | undefined;
+	beyondCarry: boolean;
 	fraction: number;
 	exact: ExactProduct | undefined;
 }
 
+// a whole product this large has no finite double, so carrying it further would only feed a later BigInt
+const CARRY_LIMIT = 1n << 1024n;
+const NEGATIVE_CARRY_LIMIT = -CARRY_LIMIT;
+
 export function newProductParts(): ProductParts {
-	const parts: ProductParts = { whole: 0.5, wholeBeyondSafe: false, fraction: 0.5, exact: undefined };
+	const parts: ProductParts = { whole: 0.5, carry: undefined, beyondCarry: false, fraction: 0.5, exact: undefined };
 	parts.whole = 1;
 	parts.fraction = 1;
 	return parts;
 }
 
-/**
- * Multiplies `value` into `parts`. Whole values past the safe range before any BigInt are not carried as a BigInt,
- * which would grow on every row of a number-only group: a BigInt arriving after them is a 400.
- */
+/** Multiplies `value` into `parts`. A BigInt after whole values past the double range is a 400, unless one is zero. */
 export function multiplyParts(parts: ProductParts, value: Numeric): void {
 	if (parts.exact === undefined) {
 		if (typeof value === 'number') {
-			if (Number.isInteger(value)) {
-				parts.whole *= value;
-				if (!Number.isSafeInteger(parts.whole)) parts.wholeBeyondSafe = true;
-			} else parts.fraction *= value;
+			if (!Number.isInteger(value)) parts.fraction *= value;
+			else if (value === 0) {
+				parts.whole = 0;
+				parts.carry = undefined;
+				parts.beyondCarry = false;
+			} else if (!parts.beyondCarry) {
+				if (parts.carry === undefined) {
+					const next = parts.whole * value;
+					if (Number.isSafeInteger(next)) {
+						parts.whole = next;
+						return;
+					}
+					parts.carry = BigInt(parts.whole);
+				}
+				parts.carry *= BigInt(value);
+				if (parts.carry >= CARRY_LIMIT || parts.carry <= NEGATIVE_CARRY_LIMIT) {
+					parts.carry = undefined;
+					parts.beyondCarry = true;
+				}
+			}
 			return;
 		}
-		if (parts.wholeBeyondSafe && parts.whole !== 0) throw tooLarge();
-		parts.exact = ExactProduct.startingAt(parts.whole, parts.fraction);
+		parts.exact = ExactProduct.startingAt(
+			parts.beyondCarry ? 1 : (parts.carry ?? parts.whole),
+			parts.fraction,
+			parts.beyondCarry
+		);
 	}
 	parts.exact.multiply(value);
 }
