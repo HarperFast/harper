@@ -1026,20 +1026,20 @@ const WS_SEND_DROPPED = 2;
  * connection. A header that does not decode closes the connection, and gives undefined.
  */
 function connectionOf(res: UwsResponse): ProxiedConnection | undefined {
-	let socket = res.getConnectionData() as ProxiedConnection | undefined;
-	if (socket) return socket;
 	try {
+		let socket = res.getConnectionData() as ProxiedConnection | undefined;
+		if (socket) return socket;
 		const header = res.getProxyHeader();
 		socket = connectionFromProxyHeader(header && Buffer.from(header));
+		if (socket) {
+			res.setConnectionData(socket);
+			return socket;
+		}
 	} catch (error) {
 		warn('Closing a connection whose PROXY header failed to decode:', errorForLog(error));
 	}
-	if (!socket) {
-		res.close();
-		return undefined;
-	}
-	res.setConnectionData(socket);
-	return socket;
+	res.close();
+	return undefined;
 }
 
 function registerWsBehavior(

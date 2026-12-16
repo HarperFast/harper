@@ -154,7 +154,7 @@
 				"domainSocketServer": {
 					"type": "string",
 					"enum": ["uws", "node"],
-					"description": "Server for the per-worker Unix domain socket that `tls.unixDomainSockets` adds to each secure HTTP port: `uws` (uWebSockets) or `node` (the Node.js HTTP server). The operations API's socket and the HTTP/2 socket always use Node.js, and so does a port whose upgrade chain holds `server.upgrade()` middleware. Falls back to `node`, with a warning, when the uWebSockets addon cannot load or bind. Takes effect on restart. Default: uws"
+					"description": "Server for the per-worker Unix domain socket that `tls.unixDomainSockets` adds to each secure HTTP port: `uws` (uWebSockets) or `node` (the Node.js HTTP server). The operations API's socket, replication's sockets and the HTTP/2 socket always use Node.js, and so does a port with `server.upgrade()` middleware or a server registered with `server.http(server)`. Falls back to `node`, with a warning, when the uWebSockets addon cannot load or bind. Takes effect on restart. Default: uws"
 				},
 				"timeout": { "type": "integer", "description": "Request timeout (ms). Default: 120000" },
 				"mtls": {

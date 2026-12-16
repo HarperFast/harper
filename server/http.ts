@@ -2151,7 +2151,9 @@ const upgradeListeners = [],
  */
 export function hasUpgradeMiddleware(port: number | string): boolean {
 	return upgradeListeners.some(
-		(entry) => (entry.port === port || entry.port === 'all') && !(entry.listener as any).isDefaultWsUpgrade
+		// chains are kept by object key, so a registration under '9443' runs on port 9443 too
+		(entry) =>
+			(String(entry.port) === String(port) || entry.port === 'all') && !(entry.listener as any).isDefaultWsUpgrade
 	);
 }
 

@@ -156,6 +156,10 @@ private:
         } else if (state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
             /* A dispatched request's body is owed, read or not */
             due = httpResponseData->bodyDue;
+        } else if ((state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) ||
+                   httpResponseData->buffer.length()) {
+            /* A reply is owed or still leaving: a next request that has begun is timed once it has left */
+            due = 0;
         } else if (httpResponseData->nextStart) {
             /* The next request has begun: its headers are owed */
             uint64_t start = httpResponseData->nextStart;
@@ -167,8 +171,7 @@ private:
             if (httpResponseData->proxyDue && (!due || httpResponseData->proxyDue < due)) {
                 due = httpResponseData->proxyDue;
             }
-        } else if (!(state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) &&
-                   !httpResponseData->buffer.length()) {
+        } else {
             /* The exchange is over and its output has left: the connection is idle */
             if (!httpResponseData->idleDue) {
                 httpResponseData->idleDue = httpContextData->keepAliveTimeout ? Super::steadyMilliseconds() + httpContextData->keepAliveTimeout : UINT64_MAX;

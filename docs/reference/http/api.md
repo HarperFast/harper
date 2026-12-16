@@ -169,7 +169,7 @@ These properties expose the raw Node.js request/response objects and should be u
 | `_nodeRequest`  | Underlying [`http.IncomingMessage`](https://nodejs.org/api/http.html#http_class_http_incomingmessage) |
 | `_nodeResponse` | Underlying [`http.ServerResponse`](https://nodejs.org/api/http.html#http_class_http_serverresponse)   |
 
-Both are `null` on a request that reached Harper through a [Unix domain socket served by uWebSockets](./configuration.md#httpdomainsocketserver), and under Bun. Read the client from `request.ip`, `request.peerCertificate`, `request.authorized` and `request.connectionInfo`; on such a socket, Node.js middleware runs through `request.withNodeAdapter()`.
+Both are `null` on a request that reached Harper through a [Unix domain socket served by uWebSockets](./configuration.md#httpdomainsocketserver), or through Bun's own server. Read the client from `request.ip`, `request.peerCertificate`, `request.authorized` and `request.connectionInfo`; on such a socket, Node.js middleware runs through `request.withNodeAdapter()`.
 
 ---
 
