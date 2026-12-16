@@ -228,6 +228,15 @@ function ratioOf(value: Numeric): Ratio {
 	return { numerator: value < 0 ? -significand : significand, denominator };
 }
 
+// both denominators are powers of two, so the larger is a common one and the sum's never grows past it
+function addDyadic(a: Ratio, b: Ratio): Ratio {
+	if (a.denominator === b.denominator) return { numerator: a.numerator + b.numerator, denominator: a.denominator };
+	if (a.denominator > b.denominator) {
+		return { numerator: a.numerator + b.numerator * (a.denominator / b.denominator), denominator: a.denominator };
+	}
+	return { numerator: a.numerator * (b.denominator / a.denominator) + b.numerator, denominator: b.denominator };
+}
+
 function addRatios(a: Ratio, b: Ratio): Ratio {
 	if (a.denominator === b.denominator) return { numerator: a.numerator + b.numerator, denominator: a.denominator };
 	return {
@@ -452,8 +461,8 @@ export class ExactVariance {
 		} else if (Number.isFinite(value)) {
 			// exact from here on; only fractions before the shadow started were summed as doubles
 			const ratio = ratioOf(value);
-			this.#fractions = addRatios(this.#fractions, ratio);
-			this.#fractionSquares = addRatios(this.#fractionSquares, {
+			this.#fractions = addDyadic(this.#fractions, ratio);
+			this.#fractionSquares = addDyadic(this.#fractionSquares, {
 				numerator: ratio.numerator * ratio.numerator,
 				denominator: ratio.denominator * ratio.denominator,
 			});

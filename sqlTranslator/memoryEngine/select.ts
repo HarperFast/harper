@@ -1091,13 +1091,14 @@ interface RunningSum {
  * holds a BigInt, where `+=` would throw or round. The shadow starts only when the number sum stops being exact.
  */
 function runningSum(key: string): RunningSum {
-	// beside the group, not on it: a group object can become a result row
-	const partsByGroup = new WeakMap<object, SumParts>();
+	// not enumerable: a group object can become a result row
+	const partsKey = Symbol(key);
 	const partsOf = (g: any): SumParts => {
-		let parts = partsByGroup.get(g);
+		let parts: SumParts | undefined = g[partsKey];
 		if (parts === undefined) {
 			parts = newSumParts();
-			partsByGroup.set(g, parts);
+			if (Object.hasOwn(g, partsKey)) g[partsKey] = parts;
+			else Object.defineProperty(g, partsKey, { value: parts, writable: true });
 			const current = g[key] == null ? Number.NaN : numericValue(g[key]);
 			if (current === current) addToParts(parts, current);
 		}
@@ -1107,11 +1108,22 @@ function runningSum(key: string): RunningSum {
 		key,
 		set(g, value) {
 			g[key] = value;
-			partsByGroup.delete(g);
+			if (g[partsKey] !== undefined) g[partsKey] = undefined;
 		},
 		add(g, addend) {
 			const current = g[key];
 			if (isNumeric(current) && (isNumeric(addend) || typeof addend === 'boolean')) {
+				// with no parts yet, `current` is exact, and a safe integer sum of safe integers stays so
+				if (
+					g[partsKey] === undefined &&
+					typeof addend === 'number' &&
+					Number.isSafeInteger((current as any) + addend)
+				) {
+					if (Number.isSafeInteger(current) && Number.isInteger(addend)) {
+						g[key] = (current as number) + addend;
+						return undefined;
+					}
+				}
 				const parts = partsOf(g);
 				if (addToParts(parts, numericValue(addend))) {
 					g[key] = parts.exact!.quotient();
@@ -1121,11 +1133,11 @@ function runningSum(key: string): RunningSum {
 				return undefined;
 			}
 			g[key] = current + addend;
-			partsByGroup.delete(g);
+			if (g[partsKey] !== undefined) g[partsKey] = undefined;
 			return undefined;
 		},
 		holdsBigint(g, v) {
-			return typeof v === 'bigint' || typeof g[key] === 'bigint' || partsByGroup.get(g)?.exact?.sawBigint === true;
+			return typeof v === 'bigint' || typeof g[key] === 'bigint' || g[partsKey]?.exact?.sawBigint === true;
 		},
 		addBesideBigint(g, v) {
 			const value = v == null ? Number.NaN : numericValue(v);
