@@ -360,28 +360,13 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			socket = connectionOf(res);
 			if (!socket) return;
 		}
-		// as Node's writeEarlyHints, while the response has not started
-		const earlyHints = (hints: Record<string, unknown>) => {
-			if (responseCompleted || request.isAborted) return;
-			let lines = '';
-			// Link first, as Node writes it
-			for (const name of ['link', ...Object.keys(hints).filter((key) => key !== 'link')]) {
-				const value = hints[name];
-				if (value === undefined) continue;
-				const text = Array.isArray(value) ? value.join(', ') : String(value);
-				validateHeaderName(name);
-				validateHeaderValue(name, text);
-				lines += `${name}: ${text}\r\n`;
-			}
-			res.cork(() => res.writeEarlyHints(lines));
-		};
 		const url = query ? path + '?' + query : path;
 		const headers = parseHeaderBlock(headerBlock);
 		const method = methodName(rawMethod);
 		// the peer address, asked for on a TCP listener, where it is the client's
 		const ip = remoteAddress === undefined ? undefined : peerAddressText(remoteAddress);
 		const body = isBodyless(rawMethod, headers) ? undefined : new UwsRequestBody();
-		const request = new UwsRequest({ method, url, headers, secure, body, ip, socket, mtlsConfig, earlyHints });
+		const request = new UwsRequest({ method, url, headers, secure, body, ip, socket, mtlsConfig, response: res });
 
 		let bodyDrainTimeout: ReturnType<typeof setTimeout> | undefined;
 		let finishRejectedResponse: (() => void) | undefined;

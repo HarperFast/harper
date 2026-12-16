@@ -1,4 +1,5 @@
 import type { IncomingMessage as NodeIncomingMessage, ServerResponse as NodeServerResponse } from 'node:http';
+import { validateHeaderName, validateHeaderValue } from 'node:http';
 import type { Socket } from 'node:net';
 import { TLSSocket } from 'node:tls';
 import { EventEmitter, setMaxListeners } from 'node:events';
@@ -415,7 +416,7 @@ export class UwsRequest {
 	#socket: ProxiedConnection | undefined;
 	#mtlsConfig: any;
 	#peerCertificate: any;
-	#earlyHints: ((hints: Record<string, any>) => void) | undefined;
+	#response: { cork(callback: () => void): unknown; writeEarlyHints(headerLines: string): boolean } | undefined;
 	#signal: AbortSignal | undefined;
 	#abortController: AbortController | undefined;
 	#transportAborted = false;
@@ -442,7 +443,8 @@ export class UwsRequest {
 		signal?: AbortSignal;
 		socket?: ProxiedConnection;
 		mtlsConfig?: any;
-		earlyHints?: (hints: Record<string, any>) => void;
+		/** The uWS response, for early hints */
+		response?: { cork(callback: () => void): unknown; writeEarlyHints(headerLines: string): boolean };
 	}) {
 		this.method = source.method;
 		this.url = source.url;
@@ -451,7 +453,7 @@ export class UwsRequest {
 		this.#ip = source.ip;
 		this.#socket = source.socket;
 		this.#mtlsConfig = source.mtlsConfig;
-		this.#earlyHints = source.earlyHints;
+		this.#response = source.response;
 		this.#body = source.body;
 		this.#signal = source.signal;
 		if (this.#signal) setMaxListeners(0, this.#signal);
@@ -576,8 +578,23 @@ export class UwsRequest {
 		});
 	}
 	sendEarlyHints(link: string, headers: Record<string, any> = {}) {
+		const response = this.#response;
+		if (!response || this.isAborted) return;
 		headers.link = link;
-		this.#earlyHints?.(headers);
+		let lines = '';
+		// Link first, as Node's writeEarlyHints writes it
+		for (const name of ['link', ...Object.keys(headers).filter((key) => key !== 'link')]) {
+			const value = headers[name];
+			if (value === undefined) continue;
+			const text = Array.isArray(value) ? value.join(', ') : String(value);
+			validateHeaderName(name);
+			validateHeaderValue(name, text);
+			lines += `${name}: ${text}\r\n`;
+		}
+		try {
+			// uWS refuses once the status is written; a response that has ended throws
+			response.cork(() => response.writeEarlyHints(lines));
+		} catch {}
 	}
 }
 
