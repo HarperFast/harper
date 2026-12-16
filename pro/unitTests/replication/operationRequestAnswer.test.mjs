@@ -3,10 +3,11 @@
  * the body is not an operation, and the connection stays open. A request body that is not an object used to
  * throw again from its own error answer, which closed the connection (1011).
  */
+import assert from 'node:assert';
 import { expect } from 'chai';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
-import { replicateOverWS } from '#src/pro/replication/replicationConnection';
+import { peerAnswerStatus, replicateOverWS } from '#src/pro/replication/replicationConnection';
 // Registers server.operation, which the receive path dispatches through.
 import '#src/server/serverHelpers/serverUtilities';
 import { server } from '#src/server/Server';
@@ -422,6 +423,16 @@ describe("an operation error's status across the connection", function () {
 					'statusCode'
 				);
 			}
+		});
+
+		it("marks only a status decoded from the peer's answer as the peer's", async () => {
+			assert.strictEqual(
+				peerAnswerStatus(await rejectionFor({ error: 'HdbError: not permitted', statusCode: 403 })),
+				403
+			);
+			assert.strictEqual(peerAnswerStatus(await rejectionFor({ error: 'ClientError: refused' })), 400);
+			assert.strictEqual(peerAnswerStatus(await rejectionFor({ error: 'ServerError: busy' })), undefined);
+			assert.strictEqual(peerAnswerStatus(new ServerError('Certificates are not available yet', 503)), undefined);
 		});
 
 		it('rejects an error that is not text without reading a class from it, and keeps the connection', async () => {
