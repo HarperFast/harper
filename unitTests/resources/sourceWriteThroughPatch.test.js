@@ -36,6 +36,9 @@ describe('Incremental writes through a caching table to its source', function ()
 			failure: undefined,
 			unavailable: false,
 			gates: [],
+			putGates: [],
+			putsStarted: 0,
+			conditional: false,
 		};
 	}
 	function seed(origin, id, revision = 'v1') {
@@ -48,11 +51,13 @@ describe('Incremental writes through a caching table to its source', function ()
 		// a gated read answers with what the origin held when it was asked
 		await origin.gates.shift();
 		if (origin.failure) throw origin.failure;
-		return record && { ...record, banner: record.banner && createBlob(record.banner) };
+		// the documented conditional read: a source that finds nothing newer answers with the cached record
+		if (origin.conditional && context.replacingVersion) return context.replacingRecord;
+		return record && (record.banner ? { ...record, banner: createBlob(record.banner) } : { ...record });
 	}
-	function gate(origin) {
+	function gate(origin, gates = origin.gates) {
 		let open;
-		origin.gates.push(new Promise((resolve) => (open = resolve)));
+		gates.push(new Promise((resolve) => (open = resolve)));
 		return open;
 	}
 	async function stored(record) {
@@ -63,6 +68,8 @@ describe('Incremental writes through a caching table to its source', function ()
 	}
 	async function replace(origin, id, record) {
 		const plain = await stored(record);
+		origin.putsStarted++;
+		await origin.putGates.shift();
 		origin.puts.push(plain);
 		origin.records.set(id, plain);
 	}
@@ -182,6 +189,9 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.failure = undefined;
 				origin.unavailable = false;
 				origin.gates.length = 0;
+				origin.putGates.length = 0;
+				origin.putsStarted = 0;
+				origin.conditional = false;
 			});
 
 			it('patches a record it has cached without asking the source for it again', async function () {
@@ -308,6 +318,68 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.ok(!origin.records.has('removed'), 'the patch was put after the delete');
 			});
 
+			it('merges a later write of a transaction onto its earlier write to a cached record', async function () {
+				for (const id of ['twice-warm', 'replaced-then-patched']) {
+					seed(origin, id);
+					await Table.get(id);
+					await filled(Table, id);
+				}
+				const context = {};
+				await transaction(context, () =>
+					Promise.all([
+						Table.patch('twice-warm', { title: 'patched' }, context),
+						Table.patch('twice-warm', { price: 20 }, context),
+						Table.put('replaced-then-patched', { title: 'replacement' }, context),
+						Table.patch('replaced-then-patched', { price: 20 }, context),
+					])
+				);
+				await assertOrigin(origin, 'twice-warm', { title: 'patched', price: 20 });
+				assert.deepStrictEqual(origin.records.get('replaced-then-patched'), {
+					id: 'replaced-then-patched',
+					title: 'replacement',
+					price: 20,
+				});
+			});
+
+			it('makes a read wait for the put, so it does not cache what the source held before', async function () {
+				seed(origin, 'raced');
+				const land = gate(origin, origin.putGates);
+				const patching = Table.patch('raced', { title: 'patched' });
+				await waitFor(() => origin.putsStarted === 1);
+				const reading = Table.get('raced', {});
+				land();
+				await patching;
+				assert.strictEqual((await reading).title, 'patched');
+				await assertCached(Table, 'raced', { title: 'patched', revision: 'v1' });
+			});
+
+			it('does not send a queued write to the source once its request is aborted', async function () {
+				seed(origin, 'aborted');
+				const land = gate(origin, origin.putGates);
+				const controller = new AbortController();
+				const context = { signal: controller.signal };
+				const committing = transaction(context, () =>
+					Promise.all([
+						Table.patch('aborted', { title: 'patched' }, context),
+						Table.put('aborted', { title: 'replacement' }, context),
+					])
+				);
+				committing.catch(() => {});
+				await waitFor(() => origin.putsStarted === 1);
+				controller.abort();
+				land();
+				await assert.rejects(committing);
+				assert.strictEqual(origin.putsStarted, 1);
+			});
+
+			it('loads the whole record after its write where the source answers a conditional read', async function () {
+				seed(origin, 'conditional');
+				origin.conditional = true;
+				await Table.patch('conditional', { title: 'patched' });
+				assert.ok(isStub(Table, 'conditional'));
+				await assertCached(Table, 'conditional', { title: 'patched', revision: 'v1' });
+			});
+
 			it('keeps both of two patches to one record in a transaction', async function () {
 				seed(origin, 'twice');
 				const context = {};
@@ -363,7 +435,6 @@ describe('Incremental writes through a caching table to its source', function ()
 				const context = {};
 				await transaction(context, async () => {
 					const record = await Table.update('retained', context);
-					// another request refreshes the cached record while this one holds its instance
 					seed(origin, 'retained', 'v2');
 					await Table.invalidate('retained', {});
 					await Table.get('retained', {});
