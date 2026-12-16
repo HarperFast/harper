@@ -22,7 +22,7 @@ describe("harper.node's copy of the primary-record header constants", function (
 	for (const [, name, value] of source.matchAll(/^inline constexpr \w+ (\w+) = ([^;]+);/gm)) constants.set(name, value);
 
 	it('declares every constant in the form this test reads', function () {
-		const declared = source.match(/\bconstexpr\b/g) ?? [];
+		const declared = source.match(/^[^/\n]*\bconstexpr\b/gm) ?? [];
 		assert.ok(constants.size > LOCAL.size);
 		assert.strictEqual(constants.size, declared.length, 'a constexpr in record_filter.h is not on one inline line');
 	});
