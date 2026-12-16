@@ -1080,7 +1080,6 @@ const isNumeric = (value: any) => typeof value === 'number' || typeof value === 
 interface RunningSum {
 	key: string;
 	set(g: any, value: any): void;
-	/** Adds `addend` where AlaSQL's `+=` would; returns the exact sum once it holds a BigInt. */
 	add(g: any, addend: any): ExactSum | undefined;
 	holdsBigint(g: any, v: any): boolean;
 	/** A sum holding a BigInt skips NULL and reads anything else as a number, where AlaSQL's type rules threw. */
@@ -1092,11 +1091,13 @@ interface RunningSum {
  * holds a BigInt, where `+=` would throw or round. The shadow starts only when the number sum stops being exact.
  */
 function runningSum(key: string): RunningSum {
-	const partsKey = Symbol(key);
+	// beside the group, not on it: a group object can become a result row
+	const partsByGroup = new WeakMap<object, SumParts>();
 	const partsOf = (g: any): SumParts => {
-		let parts: SumParts | undefined = g[partsKey];
+		let parts = partsByGroup.get(g);
 		if (parts === undefined) {
-			parts = g[partsKey] = newSumParts();
+			parts = newSumParts();
+			partsByGroup.set(g, parts);
 			const current = g[key] == null ? Number.NaN : numericValue(g[key]);
 			if (current === current) addToParts(parts, current);
 		}
@@ -1106,7 +1107,7 @@ function runningSum(key: string): RunningSum {
 		key,
 		set(g, value) {
 			g[key] = value;
-			g[partsKey] = undefined;
+			partsByGroup.delete(g);
 		},
 		add(g, addend) {
 			const current = g[key];
@@ -1120,11 +1121,11 @@ function runningSum(key: string): RunningSum {
 				return undefined;
 			}
 			g[key] = current + addend;
-			g[partsKey] = undefined;
+			partsByGroup.delete(g);
 			return undefined;
 		},
 		holdsBigint(g, v) {
-			return typeof v === 'bigint' || typeof g[key] === 'bigint' || g[partsKey]?.exact?.sawBigint === true;
+			return typeof v === 'bigint' || typeof g[key] === 'bigint' || partsByGroup.get(g)?.exact?.sawBigint === true;
 		},
 		addBesideBigint(g, v) {
 			const value = v == null ? Number.NaN : numericValue(v);
@@ -1140,7 +1141,6 @@ function runningSum(key: string): RunningSum {
 // AlaSQL's `v || 0`, which would turn 0n into 0
 const orZero = (value: any) => (typeof value === 'bigint' ? value : value || 0);
 
-// AlaSQL's rules, a BigInt counting as a number
 function sumUpdate(sum: RunningSum, value: Evaluator): Update {
 	return (g, env) => {
 		const gv = g[sum.key];
