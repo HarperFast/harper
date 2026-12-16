@@ -286,7 +286,6 @@ export function aggregateReading(value: unknown): Numeric {
 	return value == null ? Number.NaN : numericValue(value);
 }
 
-/** Adds `value`, as `aggregateReading` reads it, to `parts`. */
 export function addToParts(parts: SumParts, value: unknown): void {
 	const reading = aggregateReading(value);
 	if (reading !== reading) return;
@@ -506,7 +505,6 @@ export function newProductParts(): ProductParts {
 	return parts;
 }
 
-/** Multiplies `value`, as `aggregateReading` reads it, into `parts`. */
 export function multiplyParts(parts: ProductParts, value: unknown): void {
 	const reading = aggregateReading(value);
 	if (reading !== reading) return;
