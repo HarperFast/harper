@@ -52,10 +52,9 @@ if (args.client) {
 		let errors = 0;
 		let stop = false;
 		const deadline = Date.now() + job.seconds * 1000;
-		let connection = job.offset;
 		const loop = async (i: number) => {
 			const socketPath = job.socketPaths[i % job.socketPaths.length];
-			const header = proxyHeader(connection++);
+			const header = proxyHeader(i);
 			const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
 			(agent as any).createConnection = () => {
 				const socket = net.connect(socketPath);
@@ -93,7 +92,7 @@ if (args.client) {
 			}
 			agent.destroy();
 		};
-		await Promise.all(Array.from({ length: job.conns }, (_, i) => loop(i)));
+		await Promise.all(Array.from({ length: job.conns }, (_, i) => loop(job.start + i)));
 		process.send!({ latencies, errors }, () => process.exit(0));
 	});
 } else {
@@ -132,17 +131,13 @@ async function measure(harperPid: number, socketPaths: string[], op: string, aut
 	}
 	const ticks0 = cpuTicks(harperPid);
 	const started = Date.now();
-	children.forEach((child, c) =>
-		child.send({
-			socketPaths,
-			conns: Math.ceil(conns / clientCount),
-			op,
-			records: Number(args.records),
-			seconds,
-			auth,
-			offset: c * 1000,
-		})
-	);
+	// every connection gets its own index, which picks its worker's socket and its client address
+	let start = 0;
+	children.forEach((child, c) => {
+		const share = Math.floor(conns / clientCount) + (c < conns % clientCount ? 1 : 0);
+		child.send({ socketPaths, conns: share, start, op, records: Number(args.records), seconds, auth });
+		start += share;
+	});
 	const all = await Promise.all(results);
 	const elapsed = (Date.now() - started) / 1000;
 	const cpuSeconds = (cpuTicks(harperPid) - ticks0) / CLK_TCK;

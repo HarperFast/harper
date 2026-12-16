@@ -1330,7 +1330,9 @@ describe('test MQTT connections and commands', function () {
 		// The uWS mirror (http.domainSocketServer's default) is served from uwsServeConfigs, not a Node http.Server;
 		// server.ws() must install its wsHandler (and maxPayload) on that mirror config too.
 		const { uwsUsable } = await import('#src/server/serverHelpers/uwsServer');
-		if (!uwsUsable()) this.skip(); // without Harper's native addon the mirror stays on Node
+		const { isBun } = await import('#src/server/serverHelpers/Request');
+		// without Harper's native addon, on Windows and under Bun the mirror is not uWS
+		if (!uwsUsable() || isBun || process.platform === 'win32') this.skip();
 		const { uwsServeConfigs } = await import('#src/server/http');
 		const preexistingServers = { ...SERVERS };
 		const preexistingPortServer = new Map([...portServer.entries()].map(([key, servers]) => [key, [...servers]]));

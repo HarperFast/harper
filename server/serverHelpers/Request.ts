@@ -553,10 +553,12 @@ export class UwsRequest {
 			authorized: proxied?.authorized,
 			getPeerCertificate: proxied?.getPeerCertificate,
 			connectionInfo: proxied?.connectionInfo,
-			writable: true,
 		});
-		Object.defineProperty(socket, 'readable', { get: () => !body.readableEnded && !body.destroyed });
 		const signal = this.signal;
+		Object.defineProperty(socket, 'readable', {
+			get: () => !body.readableEnded && !body.destroyed && !signal.aborted,
+		});
+		Object.defineProperty(socket, 'writable', { get: () => !signal.aborted });
 		if (signal.aborted) queueMicrotask(() => socket.emit('close'));
 		else signal.addEventListener('abort', () => socket.emit('close'), { once: true });
 		return adaptToNode(this, body, undefined, handler, {
