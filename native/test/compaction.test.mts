@@ -180,7 +180,9 @@ describe('record filter rules', () => {
 
 	it('leaves the rules as they were when it refuses new ones', () => {
 		const filter = filterWith({ expiration: { graceMs: GRACE } });
-		assert.throws(() => setRecordFilterRules(filter, { expiration: { graceMs: 1 }, tombstone: { retentionMs: -1 } }));
+		assert.throws(() =>
+			setRecordFilterRules(filter, { expiration: { graceMs: GRACE * 3 }, tombstone: { retentionMs: -1 } })
+		);
 		assert.deepStrictEqual(recordFilterState(filter).expiration, { graceMs: GRACE });
 	});
 
@@ -523,7 +525,7 @@ describe('record filter identity and rule changes', () => {
 		assert.strictEqual(new Set(addresses).size, addresses.length);
 	});
 
-	it('removes nothing until a rule is set, and nothing again once the rules are cleared', () => {
+	it('removes nothing until a rule is set, and replaces the tombstone rule each time', () => {
 		const filter = createRecordFilter(DATABASE, 'unset');
 		assert.deepStrictEqual(recordFilterState(filter), { expirationStopped: false, lowestGraceMs: Infinity });
 		assert.strictEqual(deadline(filter, expired()), Infinity);
@@ -531,28 +533,25 @@ describe('record filter identity and rule changes', () => {
 		setRecordFilterRules(filter, { expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
 		assert.strictEqual(deadline(filter, expired()), EXPIRY_DEADLINE);
 		assert.strictEqual(deadline(filter, tombstone()), RETENTION_DEADLINE);
-		setRecordFilterRules(filter, { expiration: undefined, tombstone: { retentionMs: RETENTION } });
-		assert.strictEqual(deadline(filter, expired()), Infinity);
-		assert.strictEqual(deadline(filter, tombstone()), RETENTION_DEADLINE);
-		setRecordFilterRules(filter, {});
+		setRecordFilterRules(filter, { tombstone: { retentionMs: RETENTION + 1 } });
+		assert.strictEqual(deadline(filter, tombstone()), VERSION + RETENTION + 1);
+		setRecordFilterRules(filter, { expiration: undefined });
 		assert.strictEqual(deadline(filter, tombstone()), Infinity);
 	});
 
-	it('applies a changed grace or retention to the next call', () => {
-		const filter = filterWith({ expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
-		setRecordFilterRules(filter, { expiration: { graceMs: GRACE * 2 }, tombstone: { retentionMs: RETENTION + 1 } });
+	it('only ever raises the grace, so a thread with an older eviction time cannot shorten it', () => {
+		const filter = filterWith({ expiration: { graceMs: GRACE } });
+		setRecordFilterRules(filter, { expiration: { graceMs: GRACE * 2 } });
 		assert.strictEqual(deadline(filter, expired()), EXPIRES_AT + GRACE * 2);
-		assert.strictEqual(deadline(filter, tombstone()), VERSION + RETENTION + 1);
+		setRecordFilterRules(filter, { expiration: { graceMs: 1 } });
+		assert.strictEqual(deadline(filter, expired()), EXPIRES_AT + GRACE * 2);
+		setRecordFilterRules(filter, {});
+		assert.strictEqual(deadline(filter, expired()), EXPIRES_AT + GRACE * 2);
 		assert.deepStrictEqual(recordFilterState(filter), {
 			expirationStopped: false,
-			lowestGraceMs: GRACE,
+			lowestGraceMs: 1,
 			expiration: { graceMs: GRACE * 2 },
-			tombstone: { retentionMs: RETENTION + 1 },
 		});
-		setRecordFilterRules(filter, { expiration: { graceMs: 1 } });
-		assert.strictEqual(recordFilterState(filter).lowestGraceMs, 1);
-		setRecordFilterRules(filter, {});
-		assert.strictEqual(recordFilterState(filter).lowestGraceMs, 1);
 	});
 
 	it('keeps the expiration rule off once stopped, whatever is set afterwards', () => {

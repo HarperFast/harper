@@ -77,13 +77,13 @@ napi_value createRecordFilter(napi_env env, napi_callback_info info) {
 		napi_throw_type_error(env, nullptr, "createRecordFilter takes a database path and a store name");
 		return nullptr;
 	}
-	std::string database;
-	std::string store;
-	if (!readString(env, argv[0], "The database path must be a string", &database) ||
-		!readString(env, argv[1], "The store name must be a string", &store))
-		return nullptr;
 	RecordFilter* filter;
 	try {
+		std::string database;
+		std::string store;
+		if (!readString(env, argv[0], "The database path must be a string", &database) ||
+			!readString(env, argv[1], "The store name must be a string", &store))
+			return nullptr;
 		filter = internFilter(std::move(database), std::move(store));
 	} catch (const std::bad_alloc&) {
 		napi_throw_error(env, nullptr, "Out of memory creating a record filter");
@@ -155,11 +155,14 @@ napi_value setRecordFilterRules(napi_env env, napi_callback_info info) {
 	if (!readDuration(env, argv[1], "graceMs must be a finite number >= 0", &graceMs) ||
 		!readDuration(env, argv[2], "retentionMs must be a finite number >= 0", &retentionMs))
 		return nullptr;
-	// serialized, so that lowestGraceMs cannot miss a grace another thread set at the same time
+	// serialized with the stop, so that lowestGraceMs covers every grace a compaction can have read
 	const std::lock_guard<std::mutex> lock(filtersMutex());
-	if (graceMs >= 0 && !rules->expirationStopped.load() && graceMs < rules->lowestGraceMs.load())
-		rules->lowestGraceMs.store(graceMs);
-	rules->expirationGraceMs.store(graceMs);
+	if (graceMs >= 0 && !rules->expirationStopped.load()) {
+		if (graceMs < rules->lowestGraceMs.load()) rules->lowestGraceMs.store(graceMs);
+		// Only ever longer: a thread still holding an older, shorter eviction time must not shorten what
+		// another thread has published. A shorter one applies from the next start.
+		if (graceMs > rules->expirationGraceMs.load()) rules->expirationGraceMs.store(graceMs);
+	}
 	rules->tombstoneRetentionMs.store(retentionMs);
 	return nullptr;
 }

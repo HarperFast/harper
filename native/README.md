@@ -171,9 +171,12 @@ stopRecordFilterExpiration(filter);
   ones. It starts with no rule, so it removes nothing, and it is never freed. The first call throws
   when `harper.node` does not load or was built before this part existed: importing the module loads
   nothing.
-- `setRecordFilterRules(filter, rules)` replaces both rules, for every thread and for compactions that
-  are already running. A rule left out is turned off. Each duration must be a finite number of
-  milliseconds, 0 or more, and an unknown rule or option throws.
+- `setRecordFilterRules(filter, rules)` sets the rules for every thread, and for compactions that are
+  already running. The tombstone rule is replaced, and is off when left out. The expiration rule's
+  grace is only ever raised: every thread sets it from its own copy of the table's definition, and one
+  that still holds an older, shorter eviction time must not shorten it. A shorter grace applies from
+  the next start. Each duration must be a finite number of milliseconds, 0 or more, and an unknown
+  rule or option throws.
 - `stopRecordFilterExpiration(filter)` turns the expiration rule off for the rest of the process.
   `setRecordFilterRules` cannot turn it back on, so a thread that has not yet seen the table's new
   index cannot undo it.
@@ -223,18 +226,20 @@ Every other value is kept (the function returns infinity):
   it migrates, with the time of the copy for a source record that had no version; a store migrated by
   an earlier Harper can still hold such a record without one.
 - Removing the key is the whole cleanup while the `expiration` rule is on. Harper turns it on only for
-  a table with no index of any kind and no source: an index entry would be left without its row, and a
+  a table that is set up to expire records (a TTL or an `@expiresAt` field) and has no index of any
+  kind and no source: an index entry would be left without its row, and a
   caching table's cleanup leaves a row alone while a fetch from the source holds the record's lock,
   which a compaction cannot see.
 - `graceMs` is the table's eviction time in milliseconds (a table's `eviction` is in seconds), and
   `retentionMs` the audit retention: the two horizons Harper's own cleanup scan uses. Once a deleted
   record's row is gone, an older write from a peer that never saw the deletion recreates the record.
 - Stopping the expiration rule does not reach a compaction that is already running: it can still
-  remove a row it was told had expired, one whose expiry plus `lowestGraceMs` is in the past. Harper
-  stops the rule before the backfill of a new index reads its first row, and the backfill writes each
-  such row again, unchanged, before indexing it. rocksdb-js applies a removal as a delete at the row's
-  own sequence number, which the newer write is above, so the row stays for the cleanup scan to evict
-  together with its index entries.
+  remove a row it was told had expired, one whose expiry plus `lowestGraceMs` was before the stop.
+  Before the backfill of a new index writes its first entry, Harper stops the rule, writes each such
+  row again unchanged, and flushes (`_rewriteRowsCompactionMayRemove` in `resources/Table.ts`).
+  rocksdb-js applies a removal as a delete at the row's own sequence number, which the newer write is
+  above, so the row stays for the cleanup scan to evict together with its index entries. The scan
+  that builds a full-text index rewrites the rows it reads the same way, without the flush.
 
 ### The contract with rocksdb-js
 

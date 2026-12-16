@@ -4,12 +4,10 @@ import {
 	setRecordFilterRules,
 	stopRecordFilterExpiration,
 	type RecordFilter,
-	type RecordFilterRules,
-	type RecordFilterState,
 } from '../native/lib/compaction.ts';
 import harperLogger from '../utility/logging/harper_logger.ts';
 
-export type { RecordFilter, RecordFilterRules, RecordFilterState };
+export type { RecordFilter };
 export { recordFilterState, setRecordFilterRules, stopRecordFilterExpiration };
 
 let unavailable = false;
