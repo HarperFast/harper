@@ -62,6 +62,17 @@ export class LocationWrite extends Resource {
 	}
 }
 
+// POST { from, to }: writes record `to` with record `from`'s stored blob, so both reference one file and the
+// replication frame for `to` carries `from`'s file id.
+export class ShareLocationImage extends Resource {
+	static loadAsInstance = false;
+	async post(target, { from, to }) {
+		const source = await tables.LargeLocation.get(from);
+		await tables.LargeLocation.put({ id: to, name: 'large location ' + to, image: source.image });
+		return { id: to };
+	}
+}
+
 export class LargeLocationLogOrder extends Resource {
 	static loadAsInstance = false;
 	get(target) {

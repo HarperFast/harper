@@ -47,6 +47,8 @@ const BLOB_RECORDS = 24; // /LargeLocation/{n} on A — each a deterministic ~50
 const BLOB_BYTES = 50 * 1024;
 // Walked near the end, so its walk save is still in flight when the tail re-delivers it.
 const HELD_ID = BLOB_RECORDS - 2;
+// written after the copy with HELD_ID's stored blob, so its frame carries the tied record's file id
+const SHARED_ID = 1000;
 const BLOB_SLOW_MS = 400;
 const FINALIZE_SETTLE_MS = 10000;
 
@@ -286,6 +288,41 @@ suite('Copy tail re-delivery keeps the blob the walk copied (#936)', { timeout: 
 		await delay(FINALIZE_SETTLE_MS);
 		missing = await missingReferencedPayloadIds(B, aCount);
 		ok(missing.length === 0, `records stopped serving their payload after the copy finalized: [${missing}]`);
+	});
+
+	test("a later record sharing the tied record's file gets its own copy on B", async () => {
+		const [A, B] = ctx.nodes;
+		// the injector keys saves by payload, and this copy carries HELD_ID's bytes
+		await rm(join(ctx.faultDir, 'armed'), { force: true });
+		const response = await fetch(A.httpURL + '/ShareLocationImage', {
+			signal: AbortSignal.timeout(60000),
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				'Authorization': 'Basic ' + Buffer.from(`${A.admin.username}:${A.admin.password}`).toString('base64'),
+			},
+			body: JSON.stringify({ from: HELD_ID, to: SHARED_ID }),
+		});
+		ok(response.ok, `ShareLocationImage on A failed: HTTP ${response.status} ${await response.text()}`);
+		let served = '';
+		await waitForCondition(
+			async (signal) => {
+				const image = await fetch(`${B.httpURL}/LargeLocationImage/${SHARED_ID}`, { signal }).catch(() => null);
+				if (!image?.ok) return false;
+				const bytes = Buffer.from(await image.arrayBuffer());
+				served = `${bytes.length} bytes`;
+				return createHash('sha1').update(bytes).digest('hex') === expectedPayloadHash(HELD_ID);
+			},
+			{
+				timeoutMs: 60000,
+				pollMs: 1000,
+				description: () => `B to serve record ${HELD_ID}'s bytes for ${SHARED_ID} (${served})`,
+			}
+		);
+		ok(
+			new RegExp(`copy tail alias copied id ${SHARED_ID} `).test(await readLog(B)),
+			`B gave record ${SHARED_ID} record ${HELD_ID}'s file instead of its own copy`
+		);
 	});
 });
 
