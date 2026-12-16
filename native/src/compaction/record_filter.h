@@ -9,7 +9,10 @@
 // fails when a value here differs from the TypeScript export of the same name.
 namespace harper::compaction {
 
+// A version that begins with this byte is a time between April 1970 and the year 19809.
 inline constexpr uint8_t VERSION_LEADING_BYTE = 0x42;
+// ordered-binary begins a symbol key, and no other, with this byte: Harper's own rows in a table's store
+inline constexpr uint8_t SYMBOL_KEY_LEADING_BYTE = 2;
 inline constexpr uint8_t ACTION_32_BIT = 14;
 inline constexpr uint8_t MSGPACK_NIL = 0xc0;
 // msgpackr reserves the header in one byte of its encode options (MAX_RESERVED_START_SPACE)
@@ -38,6 +41,7 @@ inline constexpr uint32_t HAS_REPLICA_DEADLINE = 0x200000;
 // the database, and HAS_STRUCTURE_UPDATE belongs to audit entries.
 inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_NODE_ID |
 	HAS_ADDITIONAL_AUDIT_REFS | HAS_RESIDENCY_SLOT | LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
+static_assert(!(REMOVABLE_FLAGS & HAS_REPLICA_DEADLINE), "decideRecord does not step over a replica deadline");
 
 // A negative duration turns its rule off.
 struct RecordFilterRules {
@@ -45,7 +49,7 @@ struct RecordFilterRules {
 	double tombstoneRetentionMs;
 };
 
-// rocksdb_js_record_filter_v1::decide, with a RecordFilterRules as ctx.
+// ctx is a RecordFilterRules
 int decideRecord(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t* value, size_t valueLength,
 	double cutoffMs) noexcept;
 
