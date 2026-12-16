@@ -8,13 +8,7 @@ const auditStore = require('#src/resources/auditStore');
 
 const HEADER = join(__dirname, '../../native/src/compaction/record_filter.h');
 // what the header defines for itself; native/test/compaction.test.mts checks these against encoded rows
-const LOCAL = new Set([
-	'VERSION_LEADING_BYTE',
-	'SYMBOL_KEY_LEADING_BYTE',
-	'MIN_ROW_SIZE',
-	'MAX_REMOVABLE_HEADER_SIZE',
-	'REMOVABLE_FLAGS',
-]);
+const LOCAL = new Set(['VERSION_LEADING_BYTE', 'SYMBOL_KEY_LEADING_BYTE', 'MIN_ROW_SIZE', 'REMOVABLE_FLAGS']);
 
 describe("harper.node's copy of the primary-record header constants", function () {
 	const source = readFileSync(HEADER, 'utf8');

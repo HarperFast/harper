@@ -1701,7 +1701,7 @@ interface TableResourceClass {
 	_setResidencyPolicy(policy: ResidencyPolicy): void;
 	_adoptCatalogExpiration(expiration?: number, eviction?: number, expiryScan?: boolean): void;
 	_stopCompactionExpiry(): { graceMs: number; at: number };
-	_rewriteIfCompactionMayRemove(key: Id, record: any, version: number, expiresAt?: number): void;
+	_rewriteIfCompactionMayRemove(key: Id, record: any, version: number, expiresAt?: number): boolean;
 	_rewriteRowsCompactionMayRemove(): Promise<void>;
 	_armCleanupScan(): void;
 	getResidencySlot(id: Id, record?: object): number;
@@ -5061,10 +5061,11 @@ export function makeTable(options): TableResourceClass {
 		 * Writes a row again, unchanged, if a compaction that began before `_stopCompactionExpiry` may
 		 * still remove it. The compaction's removal is a delete at the row's own sequence number, which
 		 * the new write is above, so the row stays for the cleanup scan to evict with its index entries.
+		 * Returns false when the row is no longer the one that was read.
 		 */
-		static _rewriteIfCompactionMayRemove(key: Id, record: any, version: number, expiresAt?: number): void {
+		static _rewriteIfCompactionMayRemove(key: Id, record: any, version: number, expiresAt?: number): boolean {
 			const stop = TableResource._stopCompactionExpiry();
-			if (typeof expiresAt !== 'number' || !(expiresAt >= 0) || !(expiresAt + stop.graceMs < stop.at)) return;
+			if (typeof expiresAt !== 'number' || !(expiresAt >= 0) || !(expiresAt + stop.graceMs < stop.at)) return true;
 			for (let refusals = 0; ;) {
 				const transaction = new RocksTransaction(primaryStore.store);
 				let committed = false;
@@ -5081,14 +5082,14 @@ export function makeTable(options): TableResourceClass {
 							primaryStore.putSync(candidate, asBinary(bytes), options);
 							transaction.commitSync();
 							committed = true;
-							return;
+							return true;
 						}
 					}
-					// replaced or removed since it was read, and that compaction holds nothing written after the stop
-					return;
+					return false;
 				} catch (error) {
-					const refused = error?.code === 'ERR_BUSY' || error?.code === 'ERR_TRY_AGAIN';
-					if (!refused || ++refusals === 10) throw error;
+					// another write to the key committed first, and it is above that compaction's delete too
+					if (error?.code === 'ERR_BUSY') return false;
+					if (error?.code !== 'ERR_TRY_AGAIN' || ++refusals === 10) throw error;
 				} finally {
 					if (!committed) {
 						try {
@@ -5100,9 +5101,9 @@ export function makeTable(options): TableResourceClass {
 		}
 
 		/**
-		 * Rewrites every row `_rewriteIfCompactionMayRemove` applies to and flushes them, once per process:
-		 * afterwards no compaction can remove a row of this table's by its expiry. The rewrites are in no
-		 * transaction log, so they are flushed before the caller writes an index entry that could outlast them.
+		 * Rewrites every row `_rewriteIfCompactionMayRemove` applies to and flushes them: afterwards no
+		 * compaction can remove a row of this table's by its expiry. The rewrites are in no transaction
+		 * log, so they are flushed before the caller writes an index entry that could outlast them.
 		 */
 		static _rewriteRowsCompactionMayRemove(): Promise<void> {
 			return (compactionRewrite ??= (async () => {
@@ -5110,7 +5111,10 @@ export function makeTable(options): TableResourceClass {
 				let rows = 0;
 				for (const { key, value, version, expiresAt } of primaryStore.getRange({ versions: true, snapshot: false })) {
 					TableResource._rewriteIfCompactionMayRemove(key, value, version, expiresAt);
-					if (++rows % 1000 === 0) await rest();
+					if (++rows % 1000 === 0) {
+						await rest();
+						if (disposed || maintenanceClosed) throw new Error(`${tableName} closed while its rows were rewritten`);
+					}
 				}
 				await (primaryStore as RocksDatabase).flush();
 			})().catch((error) => {
@@ -14122,6 +14126,10 @@ export function makeTable(options): TableResourceClass {
 			unwatchDerivedIndexes = watchDerivedIndexRegistration(auditStore, tableId, () => {
 				try {
 					applyRecordFilterRules();
+					// the rebuild's scan rewrites the rows it reads; this makes the rewrites durable
+					TableResource._rewriteRowsCompactionMayRemove().catch((error) =>
+						logger.warn?.(`Could not rewrite the expired rows of ${tableName}`, error)
+					);
 				} catch (error) {
 					logger.warn?.(`Could not update the compaction rules of ${tableName}`, error);
 				}
@@ -17626,6 +17634,7 @@ export function makeTable(options): TableResourceClass {
 		logger.debug?.(
 			`Starting cleanup scan for ${tableName}, evict threshold ${evictThreshold}, adjusted eviction ${adjustedEviction}ms`
 		);
+		if (cleanupForExpiry) applyRecordFilterRules(true);
 		function shouldEvict(expiresAt: number, version: number, metadataFlags: number, record: any) {
 			const evictWhen = expiresAt + adjustedEviction - Date.now();
 			if (evictWhen < 0) return true;
@@ -18051,9 +18060,11 @@ export function makeTable(options): TableResourceClass {
 	 * the one key and reads no lock, so the expiration rule is on only while nothing else would have to
 	 * follow a removal: no index entry to remove with the row, and no source whose fetch the row's lock
 	 * guards. Either one stops the rule for the rest of the process, because another thread may still be
-	 * setting rules from a definition that predates it.
+	 * setting rules from a definition that predates it. Only the cleanup scan turns the rule on
+	 * (`fromCleanupScan`), with the eviction time it is about to evict by: a table is given its source,
+	 * its derived indexes and its validated TTL after it is made, and the scan runs after all of them.
 	 */
-	function applyRecordFilterRules() {
+	function applyRecordFilterRules(fromCleanupScan = false) {
 		if (!recordFilter) return;
 		const removalIsWholeCleanup =
 			!hasSourceGet &&
@@ -18064,15 +18075,11 @@ export function makeTable(options): TableResourceClass {
 			TableResource.fullTextIndexes.length === 0 &&
 			!hasDerivedIndexRegistration(auditStore, tableId);
 		if (!removalIsWholeCleanup) stopRecordFilterExpiration(recordFilter);
-		// A table with no expiry of its own leaves the odd record that carries one to the cleanup scan, so
-		// that its first index build has no rows to protect (_rewriteRowsCompactionMayRemove).
-		const mayExpire = removalIsWholeCleanup && expiryScanArmed();
-		// this runs before a definition's TTL is validated
-		const valid = (milliseconds: number) => Number.isFinite(milliseconds) && milliseconds >= 0;
 		setRecordFilterRules(recordFilter, {
 			// runCleanup's own horizons
-			expiration: mayExpire && valid(evictionMs) ? { graceMs: evictionMs } : undefined,
-			tombstone: valid(auditRetention) ? { retentionMs: auditRetention } : undefined,
+			expiration: fromCleanupScan && removalIsWholeCleanup ? { graceMs: evictionMs } : undefined,
+			// negative only in tests
+			tombstone: auditRetention >= 0 ? { retentionMs: auditRetention } : undefined,
 		});
 	}
 	function hasSecondaryIndices(): boolean {

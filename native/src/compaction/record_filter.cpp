@@ -40,18 +40,6 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (value[0] != VERSION_LEADING_BYTE || value[8] != ACTION_32_BIT) return NEVER;
 	const uint32_t flags = (uint32_t(value[9]) << 16) | (uint32_t(value[10]) << 8) | value[11];
 	if (flags & ~REMOVABLE_FLAGS) return NEVER;
-	// Most rows are neither: they leave before any rule is read. Each rule is read once, since it may
-	// change during the call.
-	const bool couldExpire = flags & HAS_EXPIRATION;
-	const bool couldBeDeleted = valueLength <= MAX_REMOVABLE_HEADER_SIZE + 1;
-	if (!couldExpire && !couldBeDeleted) return NEVER;
-	const double graceMs =
-		couldExpire && !rules->expirationStopped.load() ? rules->expirationGraceMs.load() : -1;
-	const double retentionMs = couldBeDeleted ? rules->tombstoneRetentionMs.load() : -1;
-	const bool mayExpire = graceMs >= 0;
-	const bool mayBeDeleted = retentionMs >= 0;
-	if (!mayExpire && !mayBeDeleted) return NEVER;
-
 	size_t position = 12;
 	if (flags & HAS_EXPIRATION) position += 8;
 	if (flags & HAS_RESIDENCY_ID) position += 4;
@@ -59,17 +47,20 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (flags & HAS_NODE_ID) position += 4;
 	if (position >= valueLength) return NEVER;
 
+	// A rule is read only for a row it could apply to, and once, since it may change during the call.
 	// The body, not NULL_RECORD, says whether the row is a deleted record's: rows written before the
 	// flag existed have none, and an expiry they carry must not end their retention early. No record's
 	// body begins with a nil, so one with more after it is not a row the encoder wrote.
 	if (value[position] == MSGPACK_NIL) {
-		if (valueLength - position != 1 || !mayBeDeleted) return NEVER;
-		return loadFloat64(value) + retentionMs;
+		if (valueLength - position != 1) return NEVER;
+		const double retentionMs = rules->tombstoneRetentionMs.load();
+		return retentionMs >= 0 ? loadFloat64(value) + retentionMs : NEVER;
 	}
-	if (!mayExpire || (flags & NULL_RECORD)) return NEVER;
+	if (!(flags & HAS_EXPIRATION) || (flags & NULL_RECORD)) return NEVER;
 	const double expiresAt = loadFloat64(value + 12);
-	if (!std::isfinite(expiresAt) || expiresAt < 0) return NEVER;
-	return expiresAt + graceMs;
+	if (!std::isfinite(expiresAt) || expiresAt < 0 || rules->expirationStopped.load()) return NEVER;
+	const double graceMs = rules->expirationGraceMs.load();
+	return graceMs >= 0 ? expiresAt + graceMs : NEVER;
 }
 
 } // namespace harper::compaction

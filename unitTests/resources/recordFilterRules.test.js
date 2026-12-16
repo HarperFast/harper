@@ -9,6 +9,7 @@ const { auditRetention } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { recordFilterState } = require('#src/resources/recordFilter');
 const { removableAfter } = require('#src/native/lib/compaction');
+const { waitFor } = require('../waitFor');
 
 // What each table tells RocksDB compactions they may remove, read back from the filter its primary store
 // was opened with, and asked of that filter for the bytes Harper stored. Whether rocksdb-js then removes
@@ -18,6 +19,9 @@ describe('record filter rules of a table (RocksDB)', () => {
 	const DATABASE = 'recordFilterRules';
 	const attributes = () => [{ name: 'id', isPrimaryKey: true }, { name: 'tag' }];
 	const stateOf = (Table) => recordFilterState(Table.primaryStore.recordFilter);
+	// seconds: the cleanup scan is what turns the expiration rule on, with the eviction time it evicts by
+	const SCAN = 0.02;
+	const expirationRule = (Table, graceMs) => waitFor(() => stateOf(Table).expiration?.graceMs === graceMs);
 	const deadlineOf = (Table, id) => {
 		const store = Table.primaryStore;
 		return removableAfter(store.recordFilter, Buffer.from(String(id)), store.getBinarySync(id));
@@ -38,20 +42,22 @@ describe('record filter rules of a table (RocksDB)', () => {
 			lowestGraceMs: Infinity,
 			tombstone: { retentionMs: auditRetention },
 		});
-		Plain.setTTLExpiration({ expiration: 60, eviction: 30 });
-		assert.deepStrictEqual(stateOf(Plain).expiration, { graceMs: 30_000 });
+		Plain.setTTLExpiration({ expiration: 60, eviction: 30, scanInterval: SCAN });
+		await expirationRule(Plain, 30_000);
 
 		await Plain.put({ id: 'expiring', tag: 'a' });
 		const expiring = Plain.primaryStore.getEntry('expiring');
 		assert.ok(expiring.expiresAt > Date.now());
 		assert.strictEqual(deadlineOf(Plain, 'expiring'), expiring.expiresAt + 30_000);
 
-		Plain.setTTLExpiration({ expiration: 60, eviction: 90 });
+		Plain.setTTLExpiration({ expiration: 60, eviction: 90, scanInterval: SCAN });
+		await expirationRule(Plain, 90_000);
 		assert.strictEqual(deadlineOf(Plain, 'expiring'), expiring.expiresAt + 90_000);
 		// a shorter eviction time applies from the next start
-		Plain.setTTLExpiration({ expiration: 60, eviction: 10 });
+		Plain.setTTLExpiration({ expiration: 60, eviction: 10, scanInterval: SCAN });
+		await delay(100);
 		assert.strictEqual(deadlineOf(Plain, 'expiring'), expiring.expiresAt + 90_000);
-		assert.strictEqual(stateOf(Plain).lowestGraceMs, 10_000);
+		assert.strictEqual(stateOf(Plain).lowestGraceMs, 30_000);
 
 		await Plain.delete('expiring');
 		const deleted = Plain.primaryStore.getEntry('expiring');
@@ -59,13 +65,13 @@ describe('record filter rules of a table (RocksDB)', () => {
 		assert.strictEqual(deadlineOf(Plain, 'expiring'), deleted.version + auditRetention);
 	});
 
-	it('uses the same filter for every open of a store, and another for each store', () => {
+	it('uses the same filter for every open of a store, and another for each store', async () => {
 		const First = table({ table: 'Identity', database: DATABASE, attributes: attributes() });
 		const Again = table({ table: 'Identity', database: DATABASE, attributes: attributes() });
 		const Other = table({ table: 'IdentityOther', database: DATABASE, attributes: attributes() });
 		assert.strictEqual(Again.primaryStore.recordFilter, First.primaryStore.recordFilter);
-		Other.setTTLExpiration({ expiration: 60, eviction: 5 });
-		assert.deepStrictEqual(stateOf(Other).expiration, { graceMs: 5000 });
+		Other.setTTLExpiration({ expiration: 60, eviction: 5, scanInterval: SCAN });
+		await expirationRule(Other, 5000);
 		assert.strictEqual(stateOf(First).expiration, undefined);
 	});
 
@@ -80,7 +86,8 @@ describe('record filter rules of a table (RocksDB)', () => {
 			lowestGraceMs: Infinity,
 			tombstone: { retentionMs: auditRetention },
 		});
-		Indexed.setTTLExpiration({ expiration: 60, eviction: 30 });
+		Indexed.setTTLExpiration({ expiration: 60, eviction: 30, scanInterval: SCAN });
+		await delay(100);
 		assert.strictEqual(stateOf(Indexed).expiration, undefined);
 		await Indexed.put({ id: 'expiring', group: 'g' });
 		assert.strictEqual(deadlineOf(Indexed, 'expiring'), Infinity);
@@ -88,9 +95,19 @@ describe('record filter rules of a table (RocksDB)', () => {
 		assert.ok(Number.isFinite(deadlineOf(Indexed, 'expiring')));
 	});
 
-	it('stops removing expired records once the table has a source', () => {
-		const Cache = table({ table: 'Cache', database: DATABASE, attributes: attributes(), expiration: 60 });
-		assert.deepStrictEqual(stateOf(Cache).expiration, { graceMs: 0 });
+	it('leaves the expiration rule off until the cleanup scan runs', () => {
+		const Fresh = table({ table: 'Fresh', database: DATABASE, attributes: attributes(), expiration: 60, eviction: 30 });
+		assert.deepStrictEqual(stateOf(Fresh), {
+			expirationStopped: false,
+			lowestGraceMs: Infinity,
+			tombstone: { retentionMs: auditRetention },
+		});
+	});
+
+	it('stops removing expired records once the table has a source', async () => {
+		const Cache = table({ table: 'Cache', database: DATABASE, attributes: attributes() });
+		Cache.setTTLExpiration({ expiration: 60, scanInterval: SCAN });
+		await expirationRule(Cache, 0);
 		Cache.sourcedFrom(
 			class extends Resource {
 				get() {
@@ -105,22 +122,18 @@ describe('record filter rules of a table (RocksDB)', () => {
 		assert.deepStrictEqual(state.tombstone, { retentionMs: auditRetention });
 	});
 
-	it('stops removing expired records once a derived index registers for the table', () => {
-		const Derived = table({
-			table: 'Derived',
-			database: DATABASE,
-			attributes: attributes(),
-			audit: true,
-			expiration: 60,
-		});
-		assert.deepStrictEqual(stateOf(Derived).expiration, { graceMs: 0 });
+	it('stops removing expired records once a derived index registers for the table', async () => {
+		const Derived = table({ table: 'Derived', database: DATABASE, attributes: attributes(), audit: true });
+		Derived.setTTLExpiration({ expiration: 60, scanInterval: SCAN });
+		await expirationRule(Derived, 0);
 		const release = registerDerivedIndexTables(Derived.auditStore, [Derived.tableId]);
 		try {
 			assert.strictEqual(stateOf(Derived).expirationStopped, true);
 		} finally {
 			release();
 		}
-		Derived.setTTLExpiration({ expiration: 60, eviction: 30 });
+		Derived.setTTLExpiration({ expiration: 60, eviction: 30, scanInterval: SCAN });
+		await delay(100);
 		assert.strictEqual(stateOf(Derived).expiration, undefined);
 	});
 
@@ -143,14 +156,11 @@ describe('record filter rules of a table (RocksDB)', () => {
 		// a compaction may already have been told to remove them depends on the eviction the table had first.
 		async function addIndex(name, firstEviction) {
 			const eviction = 3600;
-			let Table = table({
-				table: name,
-				database: DATABASE,
-				attributes: attributes(),
-				expiration: 0.02,
-				eviction: firstEviction,
-			});
-			Table.setTTLExpiration({ expiration: 0.02, eviction });
+			let Table = table({ table: name, database: DATABASE, attributes: attributes() });
+			Table.setTTLExpiration({ expiration: 0.02, eviction: firstEviction, scanInterval: SCAN });
+			await expirationRule(Table, firstEviction * 1000);
+			Table.setTTLExpiration({ expiration: 0.02, eviction, scanInterval: SCAN });
+			await expirationRule(Table, eviction * 1000);
 			await Table.put({ id: 'expired-1', tag: 'x' });
 			await Table.put({ id: 'expired-2', tag: 'y' });
 			await delay(40);
