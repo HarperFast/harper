@@ -49,7 +49,6 @@ async function recordToPayload(id, record) {
 	return payload;
 }
 
-// the documented write-through shape: a plain object with get, put and delete
 function plainPutOnlySource(bucket) {
 	return {
 		async get(id) {

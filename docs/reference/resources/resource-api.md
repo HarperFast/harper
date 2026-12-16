@@ -533,9 +533,10 @@ For a source with `put` and no `patch`, the record the change is merged into is 
 
 - If `get` returns nothing, or throws an error with status `404` or `410`, the write creates the record from the change alone.
 - If `get` fails in any other way, the write fails and `put` is not called. A request with `Cache-Control: only-if-cached` fails with `504`, and one with `Cache-Control: no-cache` reads the source even when the cache holds the record.
-- What `get` returned is not stored in the cache.
+- Writes a transaction makes to one record reach the source in the order they were made.
+- What `get` returned is not stored in the cache, and the record passed to `put` has the fields the cache stores.
 
-When an incremental write goes to the source and the cache does not hold a record a read would return (it was never read, was invalidated, or has expired), the cache entry is left invalidated, so the next read loads the record from the source. Subscribers receive an `invalidate` event for that write instead of a `patch` event. A patch replicated from another node onto such an entry is stored the same way.
+When an incremental write goes to the source and the cache does not hold a record a read would return (it was never read, was invalidated, or has expired), the cache entry is left invalidated, so the next read loads the record from the source. The same applies to a write made with `Cache-Control: no-cache`, and to a patch applied from the source or replicated from another node onto such an entry. For a record that was never read or has expired, and for a `no-cache` write, the write is recorded as an invalidation: subscribers receive an `invalidate` event instead of a `patch` event. A write to a record that was already invalidated is still a `patch` event. As after `invalidate()`, the invalidated entry holds only the primary key and indexed attributes, and a read for which [`allowStaleWhileRevalidate`](#allowstalewhilerevalidateentry-id-boolean) returns `true` is served that entry while the record loads; return `false` for an entry without the attributes the read needs.
 
 Before v5.4.6, the merge used whatever the cache held, so a `PATCH` of a record that was not cached, was invalidated, or had expired put a partial or out-of-date record to the source, removing fields and Blobs the change did not name. A source with `patch` left the change alone, or merged into the expired record, as a live cache entry. A source class with `put` and no `patch` refused an incremental write with `405`.
 
