@@ -71,11 +71,13 @@ Every `SET` expression reads the row as it was before the `UPDATE`, so `SET a = 
 
 <VersionBadge type="changed" version="v5.4.6" /> On the legacy engine, a `SET` expression reads a `@computed` attribute, and a super user's `SET` reads a `@relationship` attribute and can follow it (`SET label = account->name`). Before v5.4.6 the legacy engine read both as absent and stored `NULL`, or text with the value missing, with a 200 response. Under `auto` that covered every `UPDATE` the new engine hands to the legacy one: no index-driving condition, `CONCAT`, `CASE` or `->`. For any other role a relationship stays unset in a legacy `SET`, and a record that a `@computed` attribute returns holds its stored attributes only; see [Relationship Columns](#relationship-columns). A resource instance that a `@computed` attribute returns holds its stored attributes, with its unsaved changes, for every role.
 
-The legacy engine evaluates a `SET` expression synchronously. When a value the expression reads is not available at that moment, the statement fails and writes nothing, where it stored `NULL` before v5.4.6:
+The legacy engine evaluates a `SET` expression synchronously. When a value the expression reads is not available at that moment, the statement fails and writes no row, where it stored `NULL` before v5.4.6:
 
 - a relationship the expression reads whose related records are still loading fails with a 503 error; run the statement again;
 - any other value that is still loading fails with a 500 error, such as a `@computed` attribute whose resolver returns a promise (a loading relationship it hands back included), or a related record assigned whole while one of its own `@enumerable` relationships is loading;
 - an expression that reads a `@computed` attribute resolved by a `setComputedAttribute` function, directly or through another `@computed` attribute, fails with a 500 error when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread. A related record assigned whole (`SET payload = account`) is stored as it serializes on that thread, without an attribute the thread cannot resolve.
+
+These failures are the legacy engine's. Under `auto`, a statement the new engine runs still stores `NULL` for a `@computed` attribute whose resolver the thread has not loaded.
 
 ### Delete
 

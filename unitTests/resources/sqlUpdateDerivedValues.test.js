@@ -188,11 +188,17 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				{ name: 'dependentTag', computed: {}, computedFromExpression: 'orphanTag ?? null' },
 				{ name: 'nullTag', computed: true },
 				{ name: 'guardedTag', computed: true },
+				{ name: 'wrapped', computed: true },
 				{ name: 'bigTag', computed: true },
 			],
 		});
 		Invoice.setComputedAttribute('bigTag', () => 10n);
 		Invoice.setComputedAttribute('nullTag', () => null);
+		Invoice.setComputedAttribute('wrapped', (record) => ({
+			kind: 'pair',
+			account: record.account,
+			list: [record.account],
+		}));
 		Invoice.setComputedAttribute('guardedTag', (record) => {
 			try {
 				return record.orphanTag ?? 'none';
@@ -432,7 +438,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				assert.strictEqual(error.statusCode, statusCode, error.message);
 				assert.ok(error.message.includes(`cannot use ${source}: `), error.message);
 				assert.ok(error.message.includes(reason), error.message);
-				assert.ok(error.message.endsWith('Nothing was written.'), error.message);
+				assert.ok(error.message.endsWith('No row was written.'), error.message);
 				return true;
 			};
 		// a relationship that is still loading can be had by running the statement again; nothing else can
@@ -674,6 +680,20 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				}
 			});
 		}
+
+		it('holds a record inside an object or array a @computed resolver returns as data too', async () => {
+			for (const path of ['wrapped->account', 'wrapped->list->0']) {
+				await sql(update(`note = wrapped, label = CONCAT('x', ${path}->owner->name)`, BY_ID), users.editor());
+				assert.deepStrictEqual(await stored(), {
+					label: 'x',
+					note: { kind: 'pair', account: ACCOUNT, list: [ACCOUNT] },
+				});
+				await Invoice.put(INVOICE);
+				await sql(update(`label = CONCAT('x', ${path}->owner->name)`, BY_ID), users.super());
+				assert.strictEqual((await stored()).label, `x${OWNER.name}`);
+				await Invoice.put(INVOICE);
+			}
+		});
 
 		it('holds only the stored fields of such a record, where a super_user holds what it serializes to', async () => {
 			const set = "note = liveOwner, label = CONCAT('x', liveOwner->region->name)";
