@@ -12769,7 +12769,9 @@ export function makeTable(options): TableResourceClass {
 					} else {
 						switch (attribute.type) {
 							case 'Int':
-								if (typeof value === 'bigint' && BigInt.asIntN(32, value) === value) return Number(value);
+								if (typeof value === 'bigint' && !attribute.isPrimaryKey && BigInt.asIntN(32, value) === value) {
+									return Number(value);
+								}
 								if (typeof value !== 'number' || value >> 0 !== value)
 									addError(
 										name,
@@ -12778,7 +12780,12 @@ export function makeTable(options): TableResourceClass {
 									);
 								break;
 							case 'Long':
-								if (typeof value === 'bigint' && value <= 9007199254740992n && value >= -9007199254740992n) {
+								if (
+									typeof value === 'bigint' &&
+									!attribute.isPrimaryKey &&
+									value <= 9007199254740992n &&
+									value >= -9007199254740992n
+								) {
 									return Number(value);
 								}
 								if (typeof value !== 'number' || !(Math.floor(value) === value && Math.abs(value) <= 9007199254740992))
@@ -12791,7 +12798,12 @@ export function makeTable(options): TableResourceClass {
 									);
 								break;
 							case 'Float':
-								if (typeof value === 'bigint' && Number.isFinite(Number(value)) && BigInt(Number(value)) === value) {
+								if (
+									typeof value === 'bigint' &&
+									!attribute.isPrimaryKey &&
+									Number.isFinite(Number(value)) &&
+									BigInt(Number(value)) === value
+								) {
 									return Number(value);
 								}
 								if (typeof value !== 'number')
