@@ -864,12 +864,9 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 					assert.ok(!Object.hasOwn(sourceChanges, 'secret'));
 				}
 				if (shape === 'class-put') {
-					const before = { ...calls };
-					await assert.rejects(
-						async () => Cached.patch(id, { title: 'ordinary patch' }),
-						(error) => error.statusCode === 405
-					);
-					assert.deepEqual(calls, before);
+					await Cached.patch(id, { title: 'ordinary patch' });
+					assert.deepEqual(calls, { get: 1, put: 3, patch: 0 });
+					assert.deepEqual(JSON.parse(JSON.stringify(stored)), { id, title: 'ordinary patch', secret: 'protected' });
 				}
 			});
 		}
