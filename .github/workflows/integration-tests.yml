@@ -96,6 +96,11 @@ jobs:
       - name: Build
         run: npm run build
 
+      # For the uWS leg, which serves through the checkout's own addon.
+      - name: Build the native addon
+        timeout-minutes: 5
+        run: npm run build:native
+
       - name: Remove local development link before upload
         timeout-minutes: 1
         run: |
@@ -108,6 +113,7 @@ jobs:
           path: |
             dist/
             static/
+            native/build/Release/harper.node
             node_modules/
             !node_modules/harper
             package.json
@@ -446,7 +452,11 @@ jobs:
         timeout-minutes: 3
         run: npm run test:fulltext:install-previous -- "${{ runner.temp }}/fulltext-upgrade" 0.5.0
 
-      # Serve the plaintext app HTTP port(s) through uWebSockets.js instead of the Node http server
+      # Without the addon Harper would serve these ports with Node and the leg would pass untested.
+      - name: Verify the native addon loads
+        run: node -e "require('./dist/native/lib/uws.js').App().close()"
+
+      # Serve the plaintext app HTTP port(s) through uWS (Harper's native addon) instead of the Node http server
       # (#914). Only non-secure, non-operations TCP ports are affected; secure/replication/ops paths
       # keep running on Node, so this exercises the uWS request/streaming/WS/GraphQL/Fastify-fallback
       # path against the full integration suite.

@@ -266,7 +266,9 @@ const registry = JSON.parse(fs.readFileSync(file, 'utf8'));
 const args = process.argv.slice(2);
 fs.appendFileSync(file + '.log', args.join(' ') + '\\n');
 const save = () => fs.writeFileSync(file, JSON.stringify(registry));
-const pkg = (name) => registry.packages[name] ?? process.exit((console.error('npm error code E404'), 1));
+const pkg = (name) =>
+	registry.packages[name] ??
+	process.exit((console.log(JSON.stringify({ error: { code: 'E404' } })), console.error('npm error code E404'), 1));
 if (registry.fail === args[0] + ' ' + args.at(-1) || registry.fail === args[0]) {
 	console.error('npm error code E500');
 	process.exit(1);
@@ -291,6 +293,8 @@ if (args[0] === 'view') {
 	const { name, version } = registry.archives[archive];
 	if (registry.publishFails === 'before') process.exit(1);
 	const integrity = 'sha512-' + createHash('sha512').update(fs.readFileSync(archive)).digest('base64');
+	// The registry gives a new package's first version latest, whatever tag the publish names.
+	registry.packages[name] ??= { versions: {}, tags: { latest: version } };
 	registry.packages[name].versions[version] = integrity;
 	registry.packages[name].tags[tag] = version;
 	save();
@@ -355,6 +359,35 @@ if (args[0] === 'view') {
 			const promote = run('release-npm.sh', ['promote', 'harper', '5.4.9']);
 			assert.notStrictEqual(promote.status, 0);
 			assert.doesNotMatch(calls(), /^(publish|dist-tag)/m);
+		});
+
+		it('creates a package npm has never had, such as a new platform package', () => {
+			const archive = join(dir, 'harperfast-harper-linux-x64-musl-5.5.0.tgz');
+			writeFileSync(archive, 'the checked archive');
+			const name = '@harperfast/harper-linux-x64-musl';
+			registry({}, { archives: { [archive]: { name, version: '5.5.0' } } });
+			const preflight = run('release-npm.sh', ['preflight', name, '5.5.0', archive]);
+			assert.strictEqual(preflight.status, 0, preflight.stderr);
+			assert.match(preflight.stdout, /: absent; a publish now takes dist-tag latest/);
+			const publish = run('release-npm.sh', ['publish', name, '5.5.0', archive]);
+			assert.strictEqual(publish.status, 0, publish.stderr);
+			const promote = run('release-npm.sh', ['promote', name, '5.5.0']);
+			assert.strictEqual(promote.status, 0, promote.stderr);
+			assert.deepStrictEqual(current()[name].tags, { latest: '5.5.0' });
+		});
+
+		it('fails to promote a platform package whose registry reads 404, writing no tag', () => {
+			registry({});
+			const result = run('release-npm.sh', ['promote', '@harperfast/harper-linux-x64-musl', '5.5.0']);
+			assert.notStrictEqual(result.status, 0);
+			assert.doesNotMatch(calls(), /^dist-tag add/m);
+		});
+
+		it('fails rather than read a 404 for harper, which always exists, as a package never published', () => {
+			registry({});
+			const result = run('release-npm.sh', ['dist-tag', 'harper', '5.5.0']);
+			assert.notStrictEqual(result.status, 0);
+			assert.match(result.stderr, /could not read the dist-tags of harper/);
 		});
 
 		describe('publish and promote', function () {
@@ -688,7 +721,7 @@ fi
 
 	describe('release.yaml', function () {
 		const jobs = release.jobs;
-		const usesSecret = (value) => JSON.stringify(value).includes('secrets.');
+		const usesSecret = (value) => JSON.stringify(value ?? {}).includes('secrets.');
 
 		it('writes nothing in a dry run: every step with a credential is gated on a live run', () => {
 			for (const [name, job] of Object.entries(jobs)) {

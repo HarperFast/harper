@@ -54,13 +54,16 @@ jobs:
           tar -tzf "${packages[0]}" > package-contents.txt
           grep -qx 'package/node_modules/fastify/package.json' package-contents.txt
           for unexpected in npm-shrinkwrap.json node_modules/re2/package.json node_modules/@datadog/pprof/package.json \
-            node_modules/argon2/package.json node_modules/@harperfast/rocksdb-js/package.json node_modules/lmdb/package.json \
-            node_modules/uWebSockets.js/package.json; do
+            node_modules/argon2/package.json node_modules/@harperfast/rocksdb-js/package.json node_modules/lmdb/package.json; do
             if grep -qx "package/$unexpected" package-contents.txt; then
               echo "The release must not contain $unexpected" >&2
               exit 1
             fi
           done
+          if grep -E '\.node$' package-contents.txt | grep -v '/node_modules/'; then
+            echo 'The release must not contain a native addon of its own; harper.node ships in the platform packages' >&2
+            exit 1
+          fi
           mkdir package-artifact
           cp "${packages[0]}" package-artifact/harper-pro.tgz
 
@@ -125,12 +128,17 @@ jobs:
           consumer="$RUNNER_TEMP/consumer"
           mkdir -p "$consumer"
           printf '%s\n' '{"name":"harper-pro-consumer","private":true,"allowScripts":{"re2":true}}' > "$consumer/package.json"
+          node native/scripts/stubPlatformPackages.mts "$consumer" "$(jq -r .version package.json)"
           npm install --prefix "$consumer" "$PACKAGE" --no-audit --no-fund
           node "$BUNDLE_CHECK" installed "$consumer/node_modules/@harperfast/harper-pro" "$LOCK"
           rm -rf "$consumer/node_modules"
           npm ci --prefix "$consumer" --no-audit --no-fund
           node "$BUNDLE_CHECK" installed "$consumer/node_modules/@harperfast/harper-pro" "$LOCK"
-          npm ls --prefix "$consumer" --all > /dev/null
+          # npm 10 reports a file: override as invalid against the exact pin it replaces.
+          if ! listing=$(npm ls --prefix "$consumer" --all --json 2> /dev/null); then
+            printf '%s' "$listing" | jq -en 'input | .error.code == "ELSPROBLEMS" and (.problems | length > 0) and all(.problems[]; test("^invalid: @harperfast/harper-(darwin|linux|win32)-"))' > /dev/null ||
+              { printf '%s\n' "$listing"; exit 1; }
+          fi
 
       - name: Bundled files are byte-identical to the archive
         run: |
