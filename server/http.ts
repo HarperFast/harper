@@ -91,8 +91,8 @@ export const uwsServeConfigs: Record<string, any> = {};
 /**
  * Whether a secure port's per-worker HTTP/1.1 mirror is served by uWS (`http.domainSocketServer`, default
  * `uws`). The operations API's mirror stays on Node: its Fastify instance is reached through the Node
- * server's 'unhandled' event, which uWS has no counterpart of. So do replication listeners: replication
- * reads its connection's Node socket (its certificate's authorizationError, unref()).
+ * server's 'unhandled' event, which uWS has no counterpart of. So do a replication port's (also when
+ * replication registers on a port another registration built: see hasReplicationListener).
  */
 function servesDomainSocketWithUws(usageType?: string): boolean {
 	return (
@@ -909,6 +909,14 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 	claimPortForThreadType(port, options);
 	const threadType = options?.threadType;
 	const { mtls: isMtls, usageType } = options || {};
+	if (usageType === 'replication') {
+		replicationPorts.add(String(port));
+		if (httpServers[port]?.udsMirrorUwsConfig?.servedBy === 'uws') {
+			harperLogger.warn(
+				`A replication listener registered on port ${port} is not reached through its uWS-served Unix domain sockets. Restart to serve them with Node.`
+			);
+		}
+	}
 	const isOperationsServer = usageType === 'operations-api';
 	setPortServerMap(port, { protocol_name: secure ? 'HTTPS' : 'HTTP', name: getComponentName() });
 	if (!httpServers[port]) {
@@ -1860,6 +1868,14 @@ let fastifyInstances: Record<string | number, any> = {};
  */
 export function hasCascadedServer(port: number | string): boolean {
 	return Boolean(SERVERS[port]?.lastServer);
+}
+
+// Ports a replication listener registered on, whichever registration built the port's server
+const replicationPorts = new Set<string>();
+
+/** Replication reads its connection's Node socket (its certificate's authorizationError, unref()). */
+export function hasReplicationListener(port: number | string): boolean {
+	return replicationPorts.has(String(port));
 }
 
 export function registerFastifyInstance(port: string | number, instance: any) {

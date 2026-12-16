@@ -732,16 +732,23 @@ function listenOnUwsServer(key: string, cfg: any) {
 
 class NodeServesPort extends Error {
 	constructor(port: number | string) {
-		super(`port ${port} has server.upgrade() middleware or a server registered with server.http()`);
+		super(
+			`port ${port} has server.upgrade() middleware, a server registered with server.http(), or a replication listener`
+		);
 	}
 }
 
 /**
- * Upgrade middleware may hand the connection's socket to another server, and a server registered with
- * server.http(server) is reached through the Node server's 'unhandled' cascade: uWS can do neither.
+ * Upgrade middleware may hand the connection's socket to another server, a server registered with
+ * server.http(server) is reached through the Node server's 'unhandled' cascade, and replication reads the
+ * Node socket: uWS can do none of these.
  */
 function nodeServesPort(port: number | string): boolean {
-	return httpComponent.hasUpgradeMiddleware(port) || httpComponent.hasCascadedServer(port);
+	return (
+		httpComponent.hasUpgradeMiddleware(port) ||
+		httpComponent.hasCascadedServer(port) ||
+		httpComponent.hasReplicationListener(port)
+	);
 }
 
 function listenOnNodeMirror(key: string, cfg: any) {

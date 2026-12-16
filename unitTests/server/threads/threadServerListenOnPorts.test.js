@@ -383,6 +383,16 @@ describe('threadServer listenOnUwsServer — a UDS mirror falls back to the Node
 		}
 	});
 
+	it('binds the Node server when a replication listener registered on the port after another built its server', async function () {
+		if (!uwsAvailable) this.skip();
+		const cfg = mirror();
+		server.http(() => {}, { port: cfg.chainPort });
+		server.ws(() => {}, { port: cfg.chainPort, usageType: 'replication' });
+		await listenOnUwsServer(cfg.socketPath, cfg);
+		assert.strictEqual(cfg.servedBy, 'node');
+		assert.strictEqual(await get(cfg.socketPath), 'node');
+	});
+
 	it('binds the Node server instead when such a server registers while uWS is binding', async function () {
 		if (!uwsAvailable) this.skip();
 		const cfg = mirror();
