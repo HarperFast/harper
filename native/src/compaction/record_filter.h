@@ -44,7 +44,6 @@ inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | 
 	LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
 static_assert(!(REMOVABLE_FLAGS & (HAS_REPLICA_DEADLINE | HAS_ADDITIONAL_AUDIT_REFS)),
 	"removableAfter steps over neither a replica deadline nor audit references");
-// the flag word and every payload a removable row can carry
 inline constexpr size_t MAX_REMOVABLE_HEADER_SIZE = 12 + 8 + 4 + 2 + 4;
 
 // A negative duration turns its rule off.

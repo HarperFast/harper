@@ -19,8 +19,9 @@ typedef struct rocksdb_js_record_filter_v1 {
 	   +infinity for a value to keep. rocksdb-js removes the value if and only if the result is finite
 	   and less than its snapshot-bounded cutoff for the compaction (min(now, oldest snapshot time)),
 	   as a deletion at the value's own sequence number, so that an older version of the key in a lower
-	   level stays hidden. Called on RocksDB compaction threads, concurrently: it must be pure and
-	   thread-safe, and must not call Node-API, V8 or any JS. */
+	   level stays hidden, and stops serving the removed value from any cache it keeps. Called on RocksDB
+	   compaction threads, concurrently: it must be pure and thread-safe, and must not call Node-API, V8
+	   or any JS. */
 	double (*removable_after)(void* ctx, const uint8_t* key, size_t key_len, const uint8_t* value,
 	                          size_t value_len);
 } rocksdb_js_record_filter_v1;
