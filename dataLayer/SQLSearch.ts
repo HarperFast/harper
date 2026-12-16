@@ -204,7 +204,7 @@ class SQLSearch {
 	 * @private
 	 */
 	_getColumns() {
-		let iterator = new RecursiveIterator(this.statement);
+		let iterator = new RecursiveIterator(this.statement, 0, true);
 		for (let { node, path } of iterator) {
 			if (node && node.columnid) {
 				if (!this.columns[path[0]]) {
@@ -263,7 +263,7 @@ class SQLSearch {
 
 		//check for OR statement (see not above) and update numeric hash values set as strings in the statement to evaluate the table data
 		// correctly as numbers in alasql which evaluates based on data types
-		for (let { node } of new RecursiveIterator(this.statement.where)) {
+		for (let { node } of new RecursiveIterator(this.statement.where, 0, true)) {
 			if (node && node.op && node.op === 'OR') {
 				totalIgnore = true;
 			}
@@ -1190,7 +1190,7 @@ class SQLSearch {
 		}
 
 		let allColumns = [];
-		let iterator = new RecursiveIterator(this.columns);
+		let iterator = new RecursiveIterator(this.columns, 0, true);
 		for (let { node } of iterator) {
 			if (node && node.columnid) {
 				let found = this._findColumn(node);
