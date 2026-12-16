@@ -42,7 +42,7 @@ inline constexpr uint32_t HAS_REPLICA_DEADLINE = 0x200000;
 // the database, and HAS_STRUCTURE_UPDATE belongs to audit entries.
 inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_NODE_ID |
 	HAS_ADDITIONAL_AUDIT_REFS | HAS_RESIDENCY_SLOT | LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
-static_assert(!(REMOVABLE_FLAGS & HAS_REPLICA_DEADLINE), "decideRecord does not step over a replica deadline");
+static_assert(!(REMOVABLE_FLAGS & HAS_REPLICA_DEADLINE), "removableAfter does not step over a replica deadline");
 
 // A negative duration turns its rule off.
 struct RecordFilterRules {
@@ -50,7 +50,7 @@ struct RecordFilterRules {
 	double tombstoneRetentionMs;
 };
 
-int decideRecord(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t* value, size_t valueLength,
-	double cutoffMs) noexcept;
+double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t* value,
+	size_t valueLength) noexcept;
 
 } // namespace harper::compaction

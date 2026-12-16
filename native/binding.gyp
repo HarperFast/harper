@@ -75,8 +75,6 @@
 							'-Wl,--version-script=<(module_root_dir)/src/exports.map',
 							'-s',
 						],
-						# glibc before 2.34 keeps dladdr and dlopen, which the compaction part pins itself with, in libdl
-						'libraries': ['-ldl'],
 					},
 				],
 				[

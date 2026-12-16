@@ -3,7 +3,7 @@ import {
 	createRecordFilter,
 	recordFilterAddress,
 	recordHeader as recordHeaderConstants,
-	wouldRemoveRecord,
+	removableAfter,
 	type RecordFilter,
 } from '../lib/compaction.ts';
 import assert from 'node:assert';
@@ -25,8 +25,8 @@ const FLAG_BITS = Array.from({ length: 24 }, (_, bit) => 2 ** bit);
 const expirationOnly = createRecordFilter({ expiration: { graceMs: GRACE } });
 const tombstoneOnly = createRecordFilter({ tombstone: { retentionMs: RETENTION } });
 const both = createRecordFilter({ expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
-const AFTER_GRACE = EXPIRES_AT + GRACE + 1;
-const AFTER_RETENTION = VERSION + RETENTION + 1;
+const EXPIRY_DEADLINE = EXPIRES_AT + GRACE;
+const RETENTION_DEADLINE = VERSION + RETENTION;
 
 interface Row {
 	version?: number;
@@ -94,8 +94,7 @@ function row(fields: Row = {}): Buffer {
 
 const expired = (fields: Row = {}) => row({ expiresAt: EXPIRES_AT, ...fields });
 const tombstone = (fields: Row = {}) => row({ flags: recordHeader.NULL_RECORD, body: NIL, ...fields });
-const removes = (filter: RecordFilter, value: Uint8Array, cutoffMs: number) =>
-	wouldRemoveRecord(filter, KEY, value, cutoffMs);
+const deadline = (filter: RecordFilter, value: Uint8Array) => removableAfter(filter, KEY, value);
 
 describe('record filter rules', () => {
 	it('refuses anything but finite durations of 0 or more', () => {
@@ -167,94 +166,83 @@ describe('record filter rules', () => {
 	it('refuses a value that is not a record filter', () => {
 		for (const value of [{}, null, undefined, 5, 'filter', Buffer.alloc(32)]) {
 			assert.throws(() => recordFilterAddress(value as unknown as RecordFilter), /Expected a record filter/);
-			assert.throws(
-				() => removes(value as unknown as RecordFilter, expired(), AFTER_GRACE),
-				/Expected a record filter/
-			);
+			assert.throws(() => deadline(value as unknown as RecordFilter, expired()), /Expected a record filter/);
 		}
-		assert.throws(() => wouldRemoveRecord(both, 'key' as unknown as Uint8Array, expired(), AFTER_GRACE), /key must be/);
-		assert.throws(() => wouldRemoveRecord(both, KEY, new Uint16Array(16) as unknown as Uint8Array, 1), /value must be/);
-		assert.throws(() => wouldRemoveRecord(both, KEY, expired(), '1' as unknown as number), /cutoff must be/);
+		assert.throws(() => removableAfter(both, 'key' as unknown as Uint8Array, expired()), /key must be/);
+		assert.throws(() => removableAfter(both, KEY, new Uint16Array(16) as unknown as Uint8Array), /value must be/);
 		const shared = new Uint8Array(new SharedArrayBuffer(32));
-		assert.throws(() => wouldRemoveRecord(both, shared, expired(), AFTER_GRACE), /key must be .* not shared/);
-		assert.throws(() => wouldRemoveRecord(both, KEY, shared, AFTER_GRACE), /value must be .* not shared/);
+		assert.throws(() => removableAfter(both, shared, expired()), /key must be .* not shared/);
+		assert.throws(() => removableAfter(both, KEY, shared), /value must be .* not shared/);
 	});
 });
 
-describe('record filter decision', () => {
-	it('removes an expired record only once its grace has passed', () => {
-		assert.strictEqual(removes(expirationOnly, expired(), EXPIRES_AT - 1), false);
-		assert.strictEqual(removes(expirationOnly, expired(), EXPIRES_AT + GRACE), false);
-		assert.strictEqual(removes(expirationOnly, expired(), AFTER_GRACE), true);
-		assert.strictEqual(removes(both, expired(), AFTER_GRACE), true);
-		assert.strictEqual(removes(createRecordFilter({ expiration: { graceMs: 0 } }), expired(), EXPIRES_AT + 1), true);
+describe('record filter deadline', () => {
+	it('is the expiry plus the grace for a record that expires', () => {
+		assert.strictEqual(deadline(expirationOnly, expired()), EXPIRY_DEADLINE);
+		assert.strictEqual(deadline(both, expired()), EXPIRY_DEADLINE);
+		assert.strictEqual(deadline(createRecordFilter({ expiration: { graceMs: 0 } }), expired()), EXPIRES_AT);
 	});
 
-	it('keeps a record with no expiry, and every record when the expiration rule is off', () => {
-		assert.strictEqual(removes(both, row(), Number.MAX_VALUE), false);
-		assert.strictEqual(removes(tombstoneOnly, expired(), Number.MAX_VALUE), false);
+	it('is never for a record with no expiry, and for every record when the expiration rule is off', () => {
+		assert.strictEqual(deadline(both, row()), Infinity);
+		assert.strictEqual(deadline(tombstoneOnly, expired()), Infinity);
 	});
 
-	it('removes a deleted record only once its retention has passed', () => {
-		assert.strictEqual(removes(tombstoneOnly, tombstone(), VERSION + RETENTION), false);
-		assert.strictEqual(removes(tombstoneOnly, tombstone(), AFTER_RETENTION), true);
-		assert.strictEqual(removes(both, tombstone(), AFTER_RETENTION), true);
-		assert.strictEqual(removes(expirationOnly, tombstone(), Number.MAX_VALUE), false);
+	it('is the version plus the retention for a deleted record', () => {
+		assert.strictEqual(deadline(tombstoneOnly, tombstone()), RETENTION_DEADLINE);
+		assert.strictEqual(deadline(both, tombstone()), RETENTION_DEADLINE);
+		assert.strictEqual(deadline(createRecordFilter({ tombstone: { retentionMs: 0 } }), tombstone()), VERSION);
+		assert.strictEqual(deadline(expirationOnly, tombstone()), Infinity);
 	});
 
 	it('never lets an expiry end a deleted record before its retention', () => {
 		const expiredTombstone = tombstone({ expiresAt: VERSION + 1 });
-		assert.strictEqual(removes(both, expiredTombstone, VERSION + RETENTION), false);
-		assert.strictEqual(removes(expirationOnly, expiredTombstone, Number.MAX_VALUE), false);
-		assert.strictEqual(removes(both, expiredTombstone, AFTER_RETENTION), true);
+		assert.strictEqual(deadline(both, expiredTombstone), RETENTION_DEADLINE);
+		assert.strictEqual(deadline(expirationOnly, expiredTombstone), Infinity);
 	});
 
 	it('reads a deleted record written before NULL_RECORD existed by its body', () => {
-		const unmarked = row({ body: NIL, nodeId: 3 });
-		assert.strictEqual(removes(tombstoneOnly, unmarked, AFTER_RETENTION), true);
-		assert.strictEqual(removes(tombstoneOnly, unmarked, VERSION + RETENTION), false);
+		assert.strictEqual(deadline(tombstoneOnly, row({ body: NIL, nodeId: 3 })), RETENTION_DEADLINE);
 		const unmarkedExpired = row({ body: NIL, expiresAt: VERSION + 1 });
-		assert.strictEqual(removes(expirationOnly, unmarkedExpired, Number.MAX_VALUE), false);
-		assert.strictEqual(removes(both, unmarkedExpired, VERSION + RETENTION), false);
+		assert.strictEqual(deadline(expirationOnly, unmarkedExpired), Infinity);
+		assert.strictEqual(deadline(both, unmarkedExpired), RETENTION_DEADLINE);
 	});
 
-	it('keeps a row whose NULL_RECORD flag and body disagree', () => {
-		const marked = expired({ flags: recordHeader.NULL_RECORD });
-		assert.strictEqual(removes(both, marked, Number.MAX_VALUE), false);
-		const trailing = tombstone({ body: Buffer.from([recordHeader.MSGPACK_NIL, 0]) });
-		assert.strictEqual(removes(both, trailing, Number.MAX_VALUE), false);
+	it('is never for a row whose NULL_RECORD flag and body disagree', () => {
+		assert.strictEqual(deadline(both, expired({ flags: recordHeader.NULL_RECORD })), Infinity);
+		assert.strictEqual(deadline(both, tombstone({ body: Buffer.from([recordHeader.MSGPACK_NIL, 0]) })), Infinity);
 	});
 
-	it('keeps a row whose body is a null with more after it, marked or not', () => {
+	it('is never for a row whose body is a null with more after it, marked or not', () => {
 		const unmarked = expired({ body: Buffer.from([recordHeader.MSGPACK_NIL, 0]) });
-		assert.strictEqual(removes(both, unmarked, Number.MAX_VALUE), false);
-		assert.strictEqual(removes(expirationOnly, unmarked, Number.MAX_VALUE), false);
+		assert.strictEqual(deadline(both, unmarked), Infinity);
+		assert.strictEqual(deadline(expirationOnly, unmarked), Infinity);
 	});
 
-	it("keeps Harper's own rows in a table's store, whose keys are symbols", () => {
+	it("is never for Harper's own rows in a table's store, whose keys are symbols", () => {
 		const symbolKey = Buffer.from([recordHeader.SYMBOL_KEY_LEADING_BYTE, 0x69, 0x64]);
 		const binaryKey = Buffer.from([recordHeader.SYMBOL_KEY_LEADING_BYTE, 0xff]);
 		for (const key of [symbolKey, binaryKey, Buffer.alloc(0)]) {
-			assert.strictEqual(wouldRemoveRecord(both, key, expired(), Number.MAX_VALUE), false);
-			assert.strictEqual(wouldRemoveRecord(both, key, tombstone(), Number.MAX_VALUE), false);
+			assert.strictEqual(removableAfter(both, key, expired()), Infinity);
+			assert.strictEqual(removableAfter(both, key, tombstone()), Infinity);
 		}
-		assert.strictEqual(wouldRemoveRecord(both, Buffer.from([0x1b, 2, 0x61]), expired(), Number.MAX_VALUE), true);
+		assert.strictEqual(removableAfter(both, Buffer.from([0x1b, 2, 0x61]), expired()), EXPIRY_DEADLINE);
 	});
 
-	it('walks no further than a deleted record can reach when only those are removable', () => {
-		const refs = { refs: 19, expiresAt: EXPIRES_AT };
-		assert.strictEqual(removes(tombstoneOnly, tombstone(refs), AFTER_RETENTION), true);
-		assert.strictEqual(removes(tombstoneOnly, expired({ body: Buffer.alloc(300, 0x81) }), Number.MAX_VALUE), false);
-		assert.strictEqual(removes(both, row({ body: Buffer.alloc(300, 0x81) }), Number.MAX_VALUE), false);
+	it('is never for a row too long to be a deleted record when only those are removable', () => {
+		assert.strictEqual(deadline(tombstoneOnly, tombstone({ refs: 19, expiresAt: EXPIRES_AT })), RETENTION_DEADLINE);
+		assert.strictEqual(deadline(tombstoneOnly, expired({ body: Buffer.alloc(300, 0x81) })), Infinity);
+		assert.strictEqual(deadline(both, row({ body: Buffer.alloc(300, 0x81) })), Infinity);
+		assert.strictEqual(deadline(both, expired({ body: Buffer.alloc(300, 0x81) })), EXPIRY_DEADLINE);
 	});
 
-	it('removes a row carrying only flags whose removal leaves nothing behind', () => {
+	it('is unchanged by flags whose row leaves nothing behind when removed', () => {
 		const payloads: Row = { residencyId: 7, residencySlot: 0, nodeId: 3, refs: 3 };
 		const informational = recordHeader.LOCAL_ONLY | recordHeader.VERSION_REUSED | recordHeader.FULL_WRITE_HEAD;
-		assert.strictEqual(removes(both, expired({ ...payloads, flags: informational }), AFTER_GRACE), true);
+		assert.strictEqual(deadline(both, expired({ ...payloads, flags: informational })), EXPIRY_DEADLINE);
 		assert.strictEqual(
-			removes(both, tombstone({ ...payloads, flags: informational | recordHeader.NULL_RECORD }), AFTER_RETENTION),
-			true
+			deadline(both, tombstone({ ...payloads, flags: informational | recordHeader.NULL_RECORD })),
+			RETENTION_DEADLINE
 		);
 		const seen =
 			informational |
@@ -267,7 +255,7 @@ describe('record filter decision', () => {
 		assert.strictEqual(seen, recordHeader.REMOVABLE_FLAGS);
 	});
 
-	it('keeps a row carrying any other flag, assigned or not', () => {
+	it('is never for a row carrying any other flag, assigned or not', () => {
 		const kept = FLAG_BITS.filter((flag) => !(flag & recordHeader.REMOVABLE_FLAGS));
 		for (const name of ['INVALIDATED', 'REPLICA', 'EVICTED', 'HAS_STRUCTURE_UPDATE', 'HAS_BLOBS']) {
 			assert.ok(kept.includes(recordHeader[name]), name);
@@ -275,19 +263,18 @@ describe('record filter decision', () => {
 		assert.strictEqual(kept.length, 24 - 9);
 		for (const flag of kept) {
 			if (flag === recordHeader.HAS_REPLICA_DEADLINE) continue;
-			assert.strictEqual(removes(both, expired({ flags: flag }), Number.MAX_VALUE), false, `0x${flag.toString(16)}`);
+			assert.strictEqual(deadline(both, expired({ flags: flag })), Infinity, `0x${flag.toString(16)}`);
 			assert.strictEqual(
-				removes(both, tombstone({ flags: flag | recordHeader.NULL_RECORD }), Number.MAX_VALUE),
-				false,
+				deadline(both, tombstone({ flags: flag | recordHeader.NULL_RECORD })),
+				Infinity,
 				`0x${flag.toString(16)}`
 			);
 		}
-		const replica = { flags: recordHeader.REPLICA, replicaDeadline: VERSION };
-		assert.strictEqual(removes(both, expired(replica), Number.MAX_VALUE), false);
-		assert.strictEqual(removes(both, expired({ replicaDeadline: VERSION }), Number.MAX_VALUE), false);
+		assert.strictEqual(deadline(both, expired({ flags: recordHeader.REPLICA, replicaDeadline: VERSION })), Infinity);
+		assert.strictEqual(deadline(both, expired({ replicaDeadline: VERSION })), Infinity);
 	});
 
-	it('keeps a value that does not begin with a current version and the tag', () => {
+	it('is never for a value that does not begin with a current version and the tag', () => {
 		for (const fields of [
 			{ leadingByte: 0x41 },
 			{ leadingByte: 0x02 },
@@ -295,72 +282,62 @@ describe('record filter decision', () => {
 			{ tag: 0x0f },
 			{ tag: 0 },
 		]) {
-			assert.strictEqual(removes(both, expired(fields), Number.MAX_VALUE), false);
-			assert.strictEqual(removes(both, tombstone(fields), Number.MAX_VALUE), false);
+			assert.strictEqual(deadline(both, expired(fields)), Infinity);
+			assert.strictEqual(deadline(both, tombstone(fields)), Infinity);
 		}
 		// what a store with no header writes: a MessagePack map, a structured record, plain text
 		for (const value of [BODY, Buffer.from([0x25, ...Buffer.alloc(40, 0x0e)]), Buffer.from('B'.repeat(40))]) {
-			assert.strictEqual(removes(both, value, Number.MAX_VALUE), false);
+			assert.strictEqual(deadline(both, value), Infinity);
 		}
 	});
 
 	it('cannot tell a headerless value that spells a header from a row', () => {
 		const structured = Buffer.from([0x42, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0x08, 0, 0, 0xc0]);
-		assert.strictEqual(removes(tombstoneOnly, structured, AFTER_RETENTION), true);
+		assert.strictEqual(deadline(tombstoneOnly, structured), 2 ** 33 + RETENTION);
 	});
 
-	it('keeps a row whose expiry is not a time, and takes the epoch itself as one', () => {
+	it('is never for an expiry that is not a time, and takes the epoch itself as one', () => {
 		for (const expiresAt of [-1, -Number.MIN_VALUE, NaN, Infinity, -Infinity]) {
-			assert.strictEqual(removes(both, expired({ expiresAt }), Number.MAX_VALUE), false, String(expiresAt));
+			assert.strictEqual(deadline(both, expired({ expiresAt })), Infinity, String(expiresAt));
 		}
-		const immediately = createRecordFilter({ expiration: { graceMs: 0 } });
 		for (const expiresAt of [0, -0]) {
-			assert.strictEqual(removes(immediately, expired({ expiresAt }), 1), true, String(expiresAt));
-			assert.strictEqual(removes(immediately, expired({ expiresAt }), 0), false, String(expiresAt));
+			assert.strictEqual(deadline(both, expired({ expiresAt })), GRACE, String(expiresAt));
 		}
+		assert.strictEqual(deadline(both, expired({ expiresAt: Number.MAX_VALUE })), Number.MAX_VALUE);
 	});
 
-	it('keeps every row when the cutoff is not finite', () => {
-		for (const cutoffMs of [NaN, Infinity, -Infinity]) {
-			assert.strictEqual(removes(both, expired(), cutoffMs), false);
-			assert.strictEqual(removes(both, tombstone(), cutoffMs), false);
-		}
-		assert.strictEqual(removes(both, expired(), 0), false);
-		assert.strictEqual(removes(both, tombstone(), -1), false);
-	});
-
-	it('keeps a header that is cut short, has no body, or runs past its value', () => {
+	it('is never for a header that is cut short, has no body, or runs past its value', () => {
 		const bare = expired({ body: Buffer.alloc(0) });
 		assert.strictEqual(bare.length, 20);
 		for (let length = 0; length <= bare.length; length++) {
-			assert.strictEqual(removes(both, bare.subarray(0, length), Number.MAX_VALUE), false, `expired, ${length} bytes`);
+			assert.strictEqual(deadline(both, bare.subarray(0, length)), Infinity, `expired, ${length} bytes`);
 		}
 		const full = tombstone({ expiresAt: VERSION, residencyId: 7, residencySlot: 2, nodeId: 3, refs: 2 });
-		assert.strictEqual(removes(both, full, Number.MAX_VALUE), true);
+		assert.strictEqual(deadline(both, full), RETENTION_DEADLINE);
 		for (let length = 0; length < full.length; length++) {
-			assert.strictEqual(removes(both, full.subarray(0, length), Number.MAX_VALUE), false, `deleted, ${length} bytes`);
+			assert.strictEqual(deadline(both, full.subarray(0, length)), Infinity, `deleted, ${length} bytes`);
 		}
-		assert.strictEqual(removes(both, new Uint8Array(0), Number.MAX_VALUE), false);
+		assert.strictEqual(deadline(both, new Uint8Array(0)), Infinity);
 	});
 
-	it('keeps a reference list that is empty or claims more than the value holds', () => {
-		assert.strictEqual(removes(both, expired({ refs: 0 }), Number.MAX_VALUE), false);
-		assert.strictEqual(removes(both, tombstone({ refs: 0 }), Number.MAX_VALUE), false);
-		assert.strictEqual(removes(both, expired({ refs: 1, refCount: 2 }), Number.MAX_VALUE), false);
-		assert.strictEqual(removes(both, expired({ refs: 2, refCount: 255 }), Number.MAX_VALUE), false);
+	it('is never for a reference list that is empty or claims more than the value holds', () => {
+		assert.strictEqual(deadline(both, expired({ refs: 0 })), Infinity);
+		assert.strictEqual(deadline(both, tombstone({ refs: 0 })), Infinity);
+		assert.strictEqual(deadline(both, expired({ refs: 1, refCount: 2 })), Infinity);
+		assert.strictEqual(deadline(both, expired({ refs: 2, refCount: 255 })), Infinity);
 	});
 
-	it('keeps a header longer than the encoder can reserve', () => {
+	it('is never for a header longer than the encoder can reserve', () => {
 		const longest = expired({ refs: 19 });
 		assert.strictEqual(longest.length - BODY.length, 249);
-		assert.strictEqual(removes(both, longest, Number.MAX_VALUE), true);
-		assert.strictEqual(removes(both, expired({ refs: 20 }), Number.MAX_VALUE), false);
+		assert.strictEqual(deadline(both, longest), EXPIRY_DEADLINE);
+		assert.strictEqual(deadline(both, expired({ refs: 20 })), Infinity);
 	});
 
-	it('decides on a view into a larger buffer', () => {
+	it('reads a view into a larger buffer', () => {
 		const padded = Buffer.concat([Buffer.alloc(7, 0xff), tombstone(), Buffer.alloc(9, 0xff)]);
-		assert.strictEqual(removes(both, padded.subarray(7, 7 + 13), AFTER_RETENTION), true);
-		assert.strictEqual(removes(both, new Uint8Array(padded.buffer, padded.byteOffset + 7, 14), AFTER_RETENTION), false);
+		assert.strictEqual(deadline(both, padded.subarray(7, 7 + 13)), RETENTION_DEADLINE);
+		assert.strictEqual(deadline(both, new Uint8Array(padded.buffer, padded.byteOffset + 7, 14)), Infinity);
 	});
 });
 
@@ -373,7 +350,7 @@ const cannotLoadHarper = !existsSync(fileURLToPath(RECORD_ENCODER))
 		? 'Harper does not run on musl'
 		: false;
 
-describe('record filter decision on rows RecordEncoder writes', { skip: cannotLoadHarper }, () => {
+describe('record filter deadline for rows RecordEncoder writes', { skip: cannotLoadHarper }, () => {
 	const load = (file: string) => import(new URL(file, RECORD_ENCODER).href);
 	type Encoded = { row: Buffer; fields: Record<string, unknown> };
 
@@ -449,16 +426,15 @@ describe('record filter decision on rows RecordEncoder writes', { skip: cannotLo
 			const label = JSON.stringify(fields);
 			const deleted = fields.record === null;
 			assert.strictEqual(Boolean(row.readUInt32BE(8) & recordHeader.NULL_RECORD), deleted, label);
-			assert.strictEqual(removes(both, row, AFTER_RETENTION), deleted || fields.expiresAt !== undefined, label);
-			assert.strictEqual(removes(tombstoneOnly, row, AFTER_RETENTION), deleted, label);
-			assert.strictEqual(removes(tombstoneOnly, row, VERSION + RETENTION), false, label);
-			assert.strictEqual(removes(expirationOnly, row, AFTER_GRACE), !deleted && fields.expiresAt !== undefined, label);
-			assert.strictEqual(removes(expirationOnly, row, EXPIRES_AT + GRACE), false, label);
+			const expiry = fields.expiresAt === undefined ? Infinity : EXPIRY_DEADLINE;
+			assert.strictEqual(deadline(both, row), deleted ? RETENTION_DEADLINE : expiry, label);
+			assert.strictEqual(deadline(tombstoneOnly, row), deleted ? RETENTION_DEADLINE : Infinity, label);
+			assert.strictEqual(deadline(expirationOnly, row), deleted ? Infinity : expiry, label);
 			if (deleted) {
 				const unmarked = Buffer.from(row);
 				unmarked.writeUInt32BE(row.readUInt32BE(8) & ~recordHeader.NULL_RECORD, 8);
-				assert.strictEqual(removes(tombstoneOnly, unmarked, AFTER_RETENTION), true, label);
-				assert.strictEqual(removes(expirationOnly, unmarked, Number.MAX_VALUE), false, label);
+				assert.strictEqual(deadline(tombstoneOnly, unmarked), RETENTION_DEADLINE, label);
+				assert.strictEqual(deadline(expirationOnly, unmarked), Infinity, label);
 			}
 		}
 	});
@@ -481,12 +457,12 @@ describe('record filter decision on rows RecordEncoder writes', { skip: cannotLo
 			);
 			return Buffer.from(encoder.encode(record));
 		};
-		assert.strictEqual(removes(both, encode(0, { id: 1 }), AFTER_GRACE), true);
-		assert.strictEqual(removes(both, encode(0, null), AFTER_RETENTION), true);
+		assert.strictEqual(deadline(both, encode(0, { id: 1 })), EXPIRY_DEADLINE);
+		assert.strictEqual(deadline(both, encode(0, null)), RETENTION_DEADLINE);
 		for (const flags of [INVALIDATED, REPLICA, EVICTED, HAS_BLOBS, REPLICA | recordEncoder.HAS_REPLICA_DEADLINE]) {
-			const deadline = flags & recordEncoder.HAS_REPLICA_DEADLINE ? VERSION : undefined;
-			assert.strictEqual(removes(both, encode(flags, { id: 1 }, deadline), Number.MAX_VALUE), false, String(flags));
-			assert.strictEqual(removes(both, encode(flags, null, deadline), Number.MAX_VALUE), false, String(flags));
+			const replicaDeadline = flags & recordEncoder.HAS_REPLICA_DEADLINE ? VERSION : undefined;
+			assert.strictEqual(deadline(both, encode(flags, { id: 1 }, replicaDeadline)), Infinity, String(flags));
+			assert.strictEqual(deadline(both, encode(flags, null, replicaDeadline)), Infinity, String(flags));
 		}
 	});
 });
@@ -543,6 +519,6 @@ describe('record filter interning', () => {
 		assert.strictEqual(afterExit, first[1]);
 		const here = createRecordFilter(firstSeenInWorker);
 		assert.strictEqual(recordFilterAddress(here), first[1]);
-		assert.strictEqual(removes(here, tombstone(), VERSION + 123_457), true);
+		assert.strictEqual(deadline(here, tombstone()), VERSION + 123_456);
 	});
 });
