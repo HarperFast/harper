@@ -16,8 +16,9 @@ export type Numeric = number | bigint;
 export const MAX_EXACT_BITS = 1 << 20;
 const MAX_EXACT_DIGITS = Math.ceil(MAX_EXACT_BITS * Math.log10(2));
 const EXACT_LIMIT = 1n << BigInt(MAX_EXACT_BITS);
-// a whole-number product past this is ±Infinity as a double, so PROD stops tracking it exactly
-const PRODUCT_SHADOW_LIMIT = 1n << 1100n;
+// computed once: `-EXACT_LIMIT` in a comparison would build a 2^20-bit BigInt on every call
+const NEGATIVE_EXACT_LIMIT = -EXACT_LIMIT;
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
 export interface Ratio {
 	numerator: bigint;
@@ -33,7 +34,7 @@ function tooLarge(): ClientError {
 }
 
 function bounded(value: bigint): bigint {
-	if (value >= EXACT_LIMIT || value <= -EXACT_LIMIT) throw tooLarge();
+	if (value >= EXACT_LIMIT || value <= NEGATIVE_EXACT_LIMIT) throw tooLarge();
 	return value;
 }
 
@@ -49,11 +50,16 @@ export function wholeOperand(value: unknown, toNumber: (value: unknown) => numbe
 		const integer = integerOfText(value, MAX_EXACT_DIGITS);
 		if (integer === null) throw tooLarge();
 		if (integer === undefined) throw notWhole();
-		return integer;
+		return bounded(integer);
 	}
 	const number = toNumber(value);
 	if (!Number.isInteger(number)) throw notWhole();
 	return BigInt(number);
+}
+
+/** The integer a string spells, read as `wholeOperand` reads it; undefined for any other string. */
+export function integerOfString(text: string): bigint | undefined {
+	return integerOfText(text, MAX_EXACT_DIGITS) ?? undefined;
 }
 
 /** `a operator b` for an arithmetic or bitwise operator, both operands BigInts. */
@@ -155,7 +161,7 @@ export function powerOf(base: Numeric, exponent: Numeric): Numeric {
 	const bits = BigInt(bitLength(magnitude) - 1) * absExponent;
 	if (e >= 0n) {
 		if (bits >= BigInt(MAX_EXACT_BITS)) throw tooLarge();
-		return b ** e;
+		return bounded(b ** e);
 	}
 	// past 2^1075 the reciprocal rounds to zero
 	if (bits > 1075n) return b < 0n && absExponent % 2n === 1n ? -0 : 0;
@@ -203,15 +209,19 @@ function scaleByPowerOfTwo(value: number, exponent: number): number {
 	return value * 2 ** exponent;
 }
 
+const FLOAT = new Float64Array(1);
+const FLOAT_BITS = new BigUint64Array(FLOAT.buffer);
+
 function ratioOf(value: Numeric): Ratio {
 	if (typeof value === 'bigint') return { numerator: value, denominator: 1n };
-	let exponent = 0;
-	// doubling a double is exact, and a finite one is a whole number after at most 1074 doublings
-	while (!Number.isInteger(value)) {
-		value *= 2;
-		exponent++;
-	}
-	return { numerator: BigInt(value), denominator: 1n << BigInt(exponent) };
+	if (Number.isInteger(value)) return { numerator: BigInt(value), denominator: 1n };
+	// a finite double is its 53-bit significand × 2^(exponent - 1075), read from its bits
+	FLOAT[0] = value;
+	const bits = FLOAT_BITS[0];
+	const exponent = Number((bits >> 52n) & 0x7ffn);
+	const significand = exponent === 0 ? bits & 0xfffffffffffffn : (bits & 0xfffffffffffffn) | 0x10000000000000n;
+	const denominator = 1n << BigInt(1075 - Math.max(exponent, 1));
+	return { numerator: value < 0 ? -significand : significand, denominator };
 }
 
 function addRatios(a: Ratio, b: Ratio): Ratio {
@@ -232,8 +242,24 @@ function finish({ numerator, denominator }: Ratio): Numeric {
 }
 
 /**
- * The sum of a group, exact for its BigInt and whole number values: whole numbers add as doubles while the total
- * is a safe integer and carry into a BigInt beyond, and the other numbers add as doubles.
+ * Whether a number aggregate that has been exact so far stays exact with `value`: an accumulator starts its exact
+ * shadow only when this fails or a BigInt arrives, so a group of small whole numbers never allocates one.
+ */
+export function staysExact(total: number, value: number): boolean {
+	return Number.isInteger(value) && Number.isSafeInteger(total + value);
+}
+
+function addDyadic(a: Ratio, b: Ratio): Ratio {
+	if (a.denominator === b.denominator) return { numerator: a.numerator + b.numerator, denominator: a.denominator };
+	if (a.denominator > b.denominator) {
+		return { numerator: a.numerator + b.numerator * (a.denominator / b.denominator), denominator: a.denominator };
+	}
+	return { numerator: a.numerator * (b.denominator / a.denominator) + b.numerator, denominator: b.denominator };
+}
+
+/**
+ * The sum of a group, exact for its BigInt and whole number values (whole numbers add as doubles while the total
+ * is a safe integer and carry into a BigInt beyond); a fraction adds as a double.
  */
 export class ExactSum {
 	sawBigint = false;
@@ -241,6 +267,13 @@ export class ExactSum {
 	#whole = 0;
 	#wholeCarry = 0n;
 	#fraction = 0;
+
+	/** The shadow of a number sum that was exact so far: `total` is a safe integer. */
+	static startingAt(total: number): ExactSum {
+		const sum = new ExactSum();
+		sum.#whole = total;
+		return sum;
+	}
 
 	add(value: Numeric): void {
 		if (typeof value === 'bigint') {
@@ -256,36 +289,42 @@ export class ExactSum {
 		} else this.#fraction += value;
 	}
 
-	/** The exact total; undefined when a number value was NaN or infinite. */
-	ratio(): Ratio | undefined {
-		if (!Number.isFinite(this.#fraction)) return undefined;
-		const whole = this.#bigints + this.#wholeCarry + BigInt(this.#whole);
-		return addRatios({ numerator: whole, denominator: 1n }, ratioOf(this.#fraction));
-	}
-
 	/** The total divided by `count`, rounded once. */
 	quotient(count = 1): Numeric {
-		const total = this.ratio();
-		if (total === undefined) return this.#fraction;
+		if (!Number.isFinite(this.#fraction)) return this.#fraction;
+		const whole = bounded(this.#bigints + this.#wholeCarry + BigInt(this.#whole));
+		const total = addRatios({ numerator: whole, denominator: 1n }, ratioOf(this.#fraction));
 		return finish({ numerator: total.numerator, denominator: total.denominator * BigInt(count) });
 	}
 }
 
-/** The product of a group, exact for its BigInt and whole number values (PROD). */
+/** The product of a group, exact for its BigInt and whole number values; a fraction multiplies as a double. */
 export class ExactProduct {
 	sawBigint = false;
+	#zero = false;
 	#bigints = 1n;
 	#whole = 1;
 	#wholeCarry: bigint | undefined;
 	#wholeTooLarge = false;
 	#fraction = 1;
 
+	/** The shadow of a number product that was exact so far: `product` is a safe integer. */
+	static startingAt(product: number): ExactProduct {
+		const exact = new ExactProduct();
+		exact.multiply(product);
+		return exact;
+	}
+
 	multiply(value: Numeric): void {
 		if (typeof value === 'bigint') {
+			this.sawBigint = true;
+			if (value === 0n) this.#zero = true;
+			if (this.#zero) return;
 			bounded(value);
 			this.#bigints = bounded(this.#bigints * value);
-			this.sawBigint = true;
 		} else if (Number.isInteger(value)) {
+			if (value === 0) this.#zero = true;
+			if (this.#zero || this.#wholeTooLarge) return;
 			if (this.#wholeCarry === undefined) {
 				const next = this.#whole * value;
 				if (Number.isSafeInteger(next)) {
@@ -294,47 +333,58 @@ export class ExactProduct {
 				}
 				this.#wholeCarry = BigInt(this.#whole);
 			}
-			if (this.#wholeTooLarge) return;
 			this.#wholeCarry *= BigInt(value);
-			if (this.#wholeCarry >= PRODUCT_SHADOW_LIMIT || this.#wholeCarry <= -PRODUCT_SHADOW_LIMIT) {
-				this.#wholeTooLarge = true;
-			}
+			if (this.#wholeCarry >= EXACT_LIMIT || this.#wholeCarry <= NEGATIVE_EXACT_LIMIT) this.#wholeTooLarge = true;
 		} else this.#fraction *= value;
 	}
 
 	product(): Numeric {
+		if (!Number.isFinite(this.#fraction)) return this.#zero ? Number.NaN : this.#fraction * this.#sign();
+		if (this.#zero) return 0n;
 		if (this.#wholeTooLarge) throw tooLarge();
 		const whole = bounded(this.#bigints * (this.#wholeCarry ?? BigInt(this.#whole)));
-		if (!Number.isFinite(this.#fraction)) return whole === 0n ? Number.NaN : this.#fraction * (whole < 0n ? -1 : 1);
 		const fraction = ratioOf(this.#fraction);
-		return finish({ numerator: bounded(whole * fraction.numerator), denominator: fraction.denominator });
+		return finish({ numerator: whole * fraction.numerator, denominator: fraction.denominator });
+	}
+
+	#sign(): number {
+		return this.#bigints < 0n !== (this.#wholeCarry ?? BigInt(this.#whole)) < 0n ? -1 : 1;
 	}
 }
 
 /**
- * VAR, STDEV, VARP and STDEVP of a group, exact for its BigInt and whole number values: n·Σx² − (Σx)² is taken
- * exactly and divided once.
+ * VAR, STDEV, VARP and STDEVP of a group: n·Σx² − (Σx)² over every value, a fraction included, is taken exactly
+ * and divided once, since a rounded Σx² can put it below zero.
  */
 export class ExactVariance {
 	sawBigint = false;
 	#count = 0;
-	#sum = new ExactSum();
-	#squares = new ExactSum();
+	#finite = true;
+	#sum: Ratio = { numerator: 0n, denominator: 1n };
+	#squares: Ratio = { numerator: 0n, denominator: 1n };
+
+	/** The shadow of number sums that were exact so far: `sum` and `squares` are safe integers. */
+	static startingAt(count: number, sum: number, squares: number): ExactVariance {
+		const variance = new ExactVariance();
+		variance.#count = count;
+		variance.#sum = { numerator: BigInt(sum), denominator: 1n };
+		variance.#squares = { numerator: BigInt(squares), denominator: 1n };
+		return variance;
+	}
 
 	add(value: Numeric): void {
 		this.#count++;
-		if (typeof value === 'bigint') {
-			this.sawBigint = true;
-			this.#sum.add(value);
-			this.#squares.add(bounded(value * value));
-		} else if (Number.isInteger(value)) {
-			this.#sum.add(value);
-			const square = value * value;
-			this.#squares.add(Number.isSafeInteger(square) ? square : BigInt(value) * BigInt(value));
-		} else {
-			this.#sum.add(value);
-			this.#squares.add(value * value);
+		if (typeof value === 'bigint') this.sawBigint = true;
+		else if (!Number.isFinite(value)) {
+			this.#finite = false;
+			return;
 		}
+		const ratio = ratioOf(value);
+		this.#sum = addDyadic(this.#sum, ratio);
+		this.#squares = addDyadic(this.#squares, {
+			numerator: bounded(ratio.numerator * ratio.numerator),
+			denominator: ratio.denominator * ratio.denominator,
+		});
 	}
 
 	/** The sample variance (`population` false) or the population variance; `root` takes its square root. */
@@ -342,9 +392,9 @@ export class ExactVariance {
 		const count = BigInt(this.#count);
 		const divisor = population ? count * count : count * (count - 1n);
 		if (divisor === 0n) return 0;
-		const sum = this.#sum.ratio();
-		const squares = this.#squares.ratio();
-		if (sum === undefined || squares === undefined) return Number.NaN;
+		if (!this.#finite) return Number.NaN;
+		const sum = this.#sum;
+		const squares = this.#squares;
 		const spread = {
 			numerator:
 				count * squares.numerator * sum.denominator * sum.denominator -
@@ -352,15 +402,22 @@ export class ExactVariance {
 			denominator: squares.denominator * sum.denominator * sum.denominator * divisor,
 		};
 		if (!root) return finish(spread);
-		if (spread.numerator < 0n) return Number.NaN;
 		if (spread.numerator % spread.denominator === 0n) return sqrtBigint(spread.numerator / spread.denominator);
 		return sqrtOfRatio(spread.numerator, spread.denominator);
 	}
 }
 
-/** A value beside a BigInt in an aggregate: a number as it is, anything else read as `+value` reads it. */
+/**
+ * A value beside a BigInt in an aggregate: a number as it is, a string that spells an integer beyond 2^53 as that
+ * BigInt, anything else as `+value` reads it.
+ */
 export function numericValue(value: unknown): Numeric {
-	return typeof value === 'bigint' || typeof value === 'number' ? value : Number(value);
+	if (typeof value === 'bigint' || typeof value === 'number') return value;
+	if (typeof value === 'string') {
+		const integer = integerOfText(value, MAX_EXACT_DIGITS);
+		if (typeof integer === 'bigint') return integer > MAX_SAFE || integer < -MAX_SAFE ? integer : Number(integer);
+	}
+	return Number(value);
 }
 
 /** MEDIAN of values holding a BigInt: exact order, and the mean of the middle two exact. */
@@ -368,8 +425,12 @@ export function exactMedian(values: Numeric[]): Numeric {
 	if (values.some((value) => value !== value)) return Number.NaN;
 	const sorted = values.slice().sort(compareNumeric);
 	const middle = Math.floor(sorted.length / 2);
-	if (sorted.length % 2 === 1) return sorted[middle];
+	if (sorted.length % 2 === 1) return wholeAsBigint(sorted[middle]);
 	return meanOfTwo(sorted[middle - 1], sorted[middle]);
+}
+
+function wholeAsBigint(value: Numeric): Numeric {
+	return typeof value === 'number' && Number.isInteger(value) ? BigInt(value) : value;
 }
 
 function meanOfTwo(a: Numeric, b: Numeric): Numeric {

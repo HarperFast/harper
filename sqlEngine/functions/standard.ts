@@ -49,7 +49,7 @@ export function registerStandardFunctions(): void {
 		name: 'abs',
 		aliases: ['ABS'],
 		kind: 'scalar',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: (args: unknown[]) => {
 			const value = args[0];
 			if (value == null) return null;
@@ -60,7 +60,7 @@ export function registerStandardFunctions(): void {
 		name: 'round',
 		aliases: ['ROUND'],
 		kind: 'scalar',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: (args: unknown[]) => {
 			if (args[0] == null) return null;
 			const digits = args[1] == null ? 0 : Number(args[1]);
