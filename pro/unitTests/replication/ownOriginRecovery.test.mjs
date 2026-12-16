@@ -265,6 +265,27 @@ describe('a returned own message', () => {
 		assert.strictEqual(isHeldOwnMessage(atKey, Topics.tableId, 'stored', first.version), false, 'a record write');
 	});
 
+	it('is held at its key when it carries a blob, like any other message', async () => {
+		const Media = table({
+			database,
+			table: 'Media',
+			audit: true,
+			attributes: [...attributes, { name: 'payload', type: 'Blob' }],
+		});
+		await Media.publish('clip', { payload: await createBlob(Buffer.alloc(64 * 1024, 7)) });
+		const entry = logged().findLast(
+			(logEntry) => logEntry.type === 'message' && logEntry.tableId === Media.tableId && logEntry.recordId === 'clip'
+		);
+		assert.ok(entry, 'the blob message is in the own log');
+		const atKey = ownMessagesLoggedAt(auditStore, entry.txnLogKey);
+		assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'clip', entry.version), true);
+		assert.strictEqual(
+			isHeldOwnMessage(ownMessagesLoggedAt(auditStore, entry.txnLogKey + 0.25), Media.tableId, 'clip', entry.version),
+			false,
+			'not at a key the own log lacks'
+		);
+	});
+
 	it('is not held at a key the own log lacks, so a lost message is applied', async () => {
 		await Topics.publish('lost', { n: 0 });
 		const { txnLogKey, version } = messageAt(logged(), 'lost');

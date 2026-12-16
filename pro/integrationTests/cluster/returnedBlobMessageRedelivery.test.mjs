@@ -1,7 +1,4 @@
-/**
- * harper#5088 case 2: own-origin recovery returns this node's messages that it still holds, and a message that
- * carries a blob must be tied by the own log like any other, rather than applied again under a fresh key.
- */
+// harper#5088 case 2
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { cp, mkdtemp, writeFile } from 'node:fs/promises';
