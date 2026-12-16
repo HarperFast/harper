@@ -57,8 +57,7 @@ const lintRun = (id, status, pulls = [], from = {}, conclusion = 'success', age 
 	head_branch: from.ref,
 	head_repository: { full_name: from.repo },
 });
-// Newest first, as the API lists them. Pull request 60, into a release branch, shares #6's head commit and has the newer
-// run; a fork's run lists no pull request.
+// Newest first, as the API lists them.
 const RUNS = {
 	[sha('a')]: [lintRun(101, 'completed', [1])],
 	[sha('b')]: [lintRun(102, 'completed', [2])],
