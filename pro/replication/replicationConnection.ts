@@ -14749,9 +14749,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (aliasCopySource) {
 			stream = createBlobReceiveStream(blobTimeout);
 			stream.fileId = blobId;
-			const source = Readable.fromWeb(aliasCopySource.stream());
-			source.on('error', (error) => stream.destroy(error));
-			source.pipe(stream);
+			// either side failing ends both, so a failed save never leaves the stored file held open
+			pipeline(Readable.fromWeb(aliasCopySource.stream()), stream, (error) => {
+				if (error) logger.debug?.(connectionId, 'copy tail alias copy ended early', 'id', id, error);
+			});
 		} else {
 			// A record that IS being applied always outranks a tombstone for the same transfer. A matching
 			// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
