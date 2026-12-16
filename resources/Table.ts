@@ -17981,11 +17981,14 @@ export function makeTable(options): TableResourceClass {
 			TableResource.fullTextIndexes.length === 0 &&
 			!hasDerivedIndexRegistration(auditStore, tableId);
 		if (!mayExpire) stopRecordFilterExpiration(recordFilter);
+		// A time the cleanup scan would not take either leaves its rule off: this runs before a
+		// definition's TTL is validated.
+		const valid = (milliseconds: number) => Number.isFinite(milliseconds) && milliseconds >= 0;
 		setRecordFilterRules(recordFilter, {
 			// the cleanup scan's own horizons: runCleanup evicts at expiresAt + evictionMs and removes a
 			// deleted record's row at version + auditRetention
-			expiration: mayExpire ? { graceMs: evictionMs } : undefined,
-			tombstone: { retentionMs: auditRetention },
+			expiration: mayExpire && valid(evictionMs) ? { graceMs: evictionMs } : undefined,
+			tombstone: valid(auditRetention) ? { retentionMs: auditRetention } : undefined,
 		});
 	}
 	function hasSecondaryIndices(): boolean {
