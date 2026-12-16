@@ -12396,11 +12396,12 @@ export function makeTable(options): TableResourceClass {
 									);
 								break;
 							case 'Float':
+								// the bound the tracked setter applies (tracked.ts exactNumber)
 								if (
 									typeof value === 'bigint' &&
 									!attribute.isPrimaryKey &&
-									Number.isFinite(Number(value)) &&
-									BigInt(Number(value)) === value
+									value <= 9007199254740992n &&
+									value >= -9007199254740992n
 								) {
 									return Number(value);
 								}
@@ -12466,11 +12467,17 @@ export function makeTable(options): TableResourceClass {
 							case 'array':
 								if (Array.isArray(value)) {
 									if (attribute.elements) {
+										let elements = value;
 										for (let i = 0, l = value.length; i < l; i++) {
 											const element = value[i];
 											const updated = validateValue(element, attribute.elements, name + '[*]');
-											if (updated !== undefined) value[i] = updated;
+											if (updated !== undefined) {
+												// a stored record's array is frozen, so a converted element goes into a copy
+												if (Object.isFrozen(elements)) elements = elements.slice();
+												elements[i] = updated;
+											}
 										}
+										if (elements !== value) return elements;
 									}
 								} else addError(name, 'type', `Value ${stringify(value)} in property ${name} must be an Array`);
 
