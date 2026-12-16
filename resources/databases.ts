@@ -6804,8 +6804,9 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			let restarted = false;
 			const primaryStore = Table.primaryStore;
 			const isRocks = primaryStore.rootStore instanceof RocksDatabase;
-			// before any entry is written: a compaction must not remove a row an entry was indexed from
+			// a compaction must not remove a row an entry was indexed from
 			await Table._rewriteRowsCompactionMayRemove();
+			if (ownsNoRow()) return;
 			// a custom index (e.g. HNSW) maintains its own storage, outside the transactions below
 			const plainIndexes: number[] = [];
 			const customIndexes: number[] = [];

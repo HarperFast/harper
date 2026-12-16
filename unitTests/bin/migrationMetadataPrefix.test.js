@@ -102,7 +102,6 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 			const bytes = raw.getBinarySync('e');
 			const version = bytes.readDoubleBE(0);
 			assert.ok(version >= copyStarted && version <= Date.now(), `version ${version}`);
-			// the tag byte and no flags
 			assert.strictEqual(bytes.readUInt32BE(8), 0x0e000000);
 		} finally {
 			raw.close();
