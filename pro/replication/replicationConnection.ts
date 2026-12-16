@@ -7613,11 +7613,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	const blobSavesInFlight = new Map<string, number>();
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
-	const aliasFileUsable = (blob: any) => {
-		if (blobSaveInFlight(blob)) return true;
-		const path = getFilePathForBlob(blob);
-		return !!path && existsSync(path);
-	};
 	// Log-frame transfers of a tied record, by stream key, to the row's stored blob. The sender streams a file once
 	// for every record of its send, so a later record sharing a dropped transfer takes the same file instead.
 	const tiedLogBlobAliases = new Map<string, { blob: any; at: number; table: string; keyId: unknown }>();
@@ -10305,11 +10300,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								if (blobsInFlight.delete(streamKey)) unregisterBlobReceiveInFlight(fileId, auditStore?.rootStore);
 							}
 							break;
-						}
-						// while the alias's file is usable, a record sharing this transfer reads that file, not these chunks
-						if (!stream && tiedLogBlobAliases.size !== 0) {
-							const alias = tiedLogBlobAliases.get(streamKey);
-							if (alias && aliasFileUsable(alias.blob)) break;
 						}
 						if (!stream) {
 							stream = createBlobReceiveStream(blobTimeout);
@@ -14765,7 +14755,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const tiedAlias = repairTarget || tiedLogBlobAliases.size === 0 ? undefined : tiedLogBlobAliases.get(streamKey);
 		let aliasCopySource: any;
 		if (tiedAlias) {
-			if (aliasFileUsable(tiedAlias.blob)) {
+			let aliasPath: string | undefined;
+			if (
+				blobSaveInFlight(tiedAlias.blob) ||
+				((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath))
+			) {
 				discardIncomingBlobStream(remoteBlob, true);
 				if (tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id)) {
 					borrowedAliasBlobs.add(tiedAlias.blob);
