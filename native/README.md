@@ -240,8 +240,10 @@ with a filter:
   rocksdb-js's record cache on, which trusts the verification table.
 
 `src/compaction/record_filter.h` repeats the header constants of `resources/RecordEncoder.ts`.
-`test/compaction.test.mts` fails when the two differ, and checks the function's answers for rows that
-`RecordEncoder` encodes.
+`unitTests/resources/recordFilterHeader.test.js` reads that file and fails when a constant differs,
+without needing the addon built. `test/compaction.test.mts` compares the constants the addon was
+compiled with, and checks the function's answers for rows that `RecordEncoder` encodes; it runs when
+`native/` changes.
 
 ## Building from source
 
