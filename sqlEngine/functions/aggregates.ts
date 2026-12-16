@@ -65,7 +65,7 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = readValue(v);
+						const n = readValue(v, parts.exact?.sawBigint);
 						if (n !== n) return;
 						if (typeof n === 'number') total = (total ?? 0) + n;
 						addToParts(parts, n);
@@ -86,7 +86,7 @@ export function registerAggregateFunctions(): void {
 		return {
 			step: (v: unknown) => {
 				if (v == null) return;
-				const n = readValue(v);
+				const n = readValue(v, parts.exact?.sawBigint);
 				if (n !== n) return;
 				count++;
 				if (typeof n === 'number') sum += n;
@@ -162,7 +162,7 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = readValue(v);
+						const n = readValue(v, parts.exact?.sawBigint);
 						if (n !== n) return;
 						if (typeof n === 'number') product = (product ?? 1) * n;
 						multiplyParts(parts, n);
@@ -188,7 +188,7 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = readValue(v);
+						const n = readValue(v, sawBigint);
 						if (typeof n === 'bigint') {
 							sawBigint = true;
 							vals.push(n);
@@ -253,7 +253,7 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = readValue(v);
+						const n = readValue(v, sawBigint);
 						if (typeof n === 'bigint') {
 							sawBigint = true;
 							vals.push(n);
@@ -320,7 +320,7 @@ function compareWithBigint(a: unknown, b: unknown): number {
 	return compareNumeric(typeof a === 'bigint' ? a : Number(a), typeof b === 'bigint' ? b : Number(b));
 }
 
-// a string that spells an integer beyond 2^53 is read exactly, as the operators read it beside a BigInt
-function readValue(v: unknown): Numeric {
-	return typeof v === 'bigint' ? v : typeof v === 'string' ? numericValue(v) : Number(v);
+// beside a BigInt, a string that spells an integer beyond 2^53 is read exactly, as the operators read it
+function readValue(v: unknown, besideBigint = false): Numeric {
+	return typeof v === 'bigint' ? v : besideBigint && typeof v === 'string' ? numericValue(v) : Number(v);
 }

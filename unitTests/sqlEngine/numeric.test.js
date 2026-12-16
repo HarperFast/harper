@@ -14,6 +14,8 @@ const {
 	exactMedian,
 	exactMad,
 	modeValues,
+	multiplyParts,
+	newProductParts,
 	MAX_EXACT_BITS,
 } = require('#src/sqlEngine/expressions/numeric');
 
@@ -170,6 +172,19 @@ describe('BigInt arithmetic kernel', () => {
 			assert.deepStrictEqual(sumOf([B + 1n, B + 2n], 2), [true, 9007199254740994]);
 		});
 
+		it('carries no number-only product past 2^53 as a BigInt', () => {
+			const partsProduct = (values) => {
+				const parts = newProductParts();
+				for (const value of values) multiplyParts(parts, value);
+				return parts.exact?.product();
+			};
+			assert.strictEqual(partsProduct([2 ** 30, 2 ** 20, 3n]), 3n * 2n ** 50n);
+			assert.strictEqual(partsProduct([0.5, 4n]), 2n);
+			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30]), undefined);
+			assert.throws(() => partsProduct([2 ** 30, 2 ** 30, 3n]), /larger than/);
+			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30, 0, 3n]), 0n);
+		});
+
 		it('multiplies exactly, and refuses a product past the bound', () => {
 			const productOf = (values) => {
 				const product = new ExactProduct();
@@ -204,9 +219,9 @@ describe('BigInt arithmetic kernel', () => {
 			assert.strictEqual(variance([B, B + 2n, B + 4n], false, true), 2n);
 			assert.strictEqual(variance([B, B + 2n, B + 4n], true, false), 8 / 3);
 			assert.strictEqual(variance([B], false, false), 0);
-			// a fraction adds as a double, and the rounding of its square would put n·Σx² − (Σx)² below zero
-			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, false), 0n);
-			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, true), 0n);
+			// a fraction after the first value of the shadow is squared exactly
+			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, false), 2 ** -106);
+			assert.strictEqual(variance([2n ** 51n, 2 ** 51 + 0.5], true, false), 0.0625);
 			assert.strictEqual(variance([1n, 2.5], true, false), 0.5625);
 		});
 

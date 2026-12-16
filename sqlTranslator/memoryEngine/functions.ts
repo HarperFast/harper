@@ -15,6 +15,7 @@ import {
 	addToVarianceParts,
 	newVarianceParts,
 	numericValue,
+	type VarianceParts,
 	powerOf,
 	roundBigint,
 	sqrtBigint,
@@ -960,7 +961,9 @@ function populationVariance(value: any, accumulator: any, stage: any): any {
 
 /** Feeds `v`, as the number sums take it (NULL as 0), to the parts a BigInt in the group is combined with. */
 function trackVariance(s: any, v: any): void {
-	addToVarianceParts((s[EXACT_VARIANCE] ??= newVarianceParts()), numericValue(v === null ? 0 : v));
+	const parts: VarianceParts = (s[EXACT_VARIANCE] ??= newVarianceParts());
+	const value = v === null ? 0 : typeof v === 'string' && !parts.exact?.sawBigint ? Number(v) : numericValue(v);
+	addToVarianceParts(parts, value);
 }
 
 const quartWrapped = wrapBuiltin(quart);
