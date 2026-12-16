@@ -324,15 +324,30 @@ describe('Source fills from search', function () {
 
 	it('a read with a row filter does not fill an uncached primary key', async () => {
 		const rowFilter = () => true;
-		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: 'rf-uncached' }], rowFilter }), []);
-		const either = {
-			conditions: [{ attribute: 'id', value: 'rf-uncached' }, { attribute: 'id', value: 'rf-uncached2' }],
-			operator: 'or',
-			sort: { attribute: 'id' },
-			rowFilter,
+		// a stand-in is made only on the exact lookup, so a read that cannot fill one scans the range instead
+		const getEntry = Node.primaryStore.getEntry;
+		const exactLookups = [];
+		Node.primaryStore.getEntry = function (id, options) {
+			if (typeof id === 'string' && id.startsWith('rf-uncached')) exactLookups.push(id);
+			return getEntry.call(this, id, options);
 		};
-		assert.deepEqual(await search(either), []);
+		try {
+			assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: 'rf-uncached' }], rowFilter }), []);
+			const either = {
+				conditions: [
+					{ attribute: 'id', value: 'rf-uncached' },
+					{ attribute: 'id', value: 'rf-uncached2' },
+				],
+				operator: 'or',
+				sort: { attribute: 'id' },
+				rowFilter,
+			};
+			assert.deepEqual(await search(either), []);
+		} finally {
+			Node.primaryStore.getEntry = getEntry;
+		}
 		assert.deepEqual(calls, []);
+		assert.deepEqual(exactLookups, []);
 	});
 
 	it('a read with a row filter leaves its forward targets uncached', async () => {
