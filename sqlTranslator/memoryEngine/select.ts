@@ -23,7 +23,7 @@ import {
 	valueMap,
 } from './expression.ts';
 import { AGGREGATES, cloneDeep, deepEqual, isInlineFunction, Recordset, setOwn } from './functions.ts';
-import { ExactSum, numericValue } from '../../sqlEngine/expressions/numeric.ts';
+import { ExactSum, numericValue, staysExact, wholeOperand } from '../../sqlEngine/expressions/numeric.ts';
 import { compareNumeric } from '../../sqlEngine/expressions/values.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -1021,7 +1021,7 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 				init: (g, env) => {
 					const t = value(env);
 					g[colas] = t instanceof Date ? undefined : t;
-					sum.set(g, t instanceof Date ? undefined : t || 0);
+					sum.set(g, t instanceof Date ? undefined : orZero(t));
 					g[countKey] = typeof t == 'undefined' || t === null ? 0 : 1;
 				},
 				update: wrap((g, env) => {
@@ -1031,7 +1031,7 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 						sum.set(g, undefined);
 						g[colas] = undefined;
 					} else {
-						const exact = sum.add(g, y || 0);
+						const exact = sum.add(g, orZero(y));
 						g[colas] = exact ? exact.quotient(g[countKey]) : g[sumKey] / g[countKey];
 					}
 				}),
@@ -1082,8 +1082,8 @@ interface RunningSum {
 }
 
 /**
- * The sum under `key`, as AlaSQL's `+=` built it, with an exact shadow beside it (`ExactSum`) that takes over once
- * the group holds a BigInt, where `+=` would throw or round.
+ * The sum under `key`, as AlaSQL's `+=` built it, with an exact shadow (`ExactSum`) that takes over once the group
+ * holds a BigInt, where `+=` would throw or round. The shadow starts only when the number sum stops being exact.
  */
 function runningSum(key: string): RunningSum {
 	const exactKey = Symbol(key);
@@ -1091,30 +1091,52 @@ function runningSum(key: string): RunningSum {
 		key,
 		set(g, value) {
 			g[key] = value;
-			const exact = new ExactSum();
-			if (isNumeric(value)) exact.add(value);
-			g[exactKey] = exact;
+			g[exactKey] = isNumeric(value) && !Number.isSafeInteger(value) ? startExact(value) : undefined;
 		},
 		add(g, addend) {
-			const current = g[key];
-			const exact: ExactSum = g[exactKey];
+			let current = g[key];
+			let exact: ExactSum | undefined = g[exactKey];
+			if (typeof current === 'bigint' || typeof addend === 'bigint') {
+				if (typeof current === 'string') {
+					current = wholeOperand(current, Number);
+					exact = undefined;
+				}
+				if (typeof addend === 'string') addend = wholeOperand(addend, Number);
+			}
 			if (isNumeric(current) && (isNumeric(addend) || typeof addend === 'boolean')) {
-				exact.add(numericValue(addend));
-				if (exact.sawBigint) {
-					g[key] = exact.quotient();
-					return exact;
+				const value = numericValue(addend);
+				if (
+					exact === undefined &&
+					(typeof value === 'bigint' || typeof current === 'bigint' || !staysExact(current as number, value))
+				) {
+					exact = g[exactKey] = startExact(current);
+				}
+				if (exact) {
+					exact.add(value);
+					if (exact.sawBigint) {
+						g[key] = exact.quotient();
+						return exact;
+					}
 				}
 				g[key] = (current as any) + addend;
 				return undefined;
 			}
-			// `+=` of something that is not a number, which concatenates
 			g[key] =
 				typeof current === 'bigint' || typeof addend === 'bigint' ? String(current) + String(addend) : current + addend;
-			g[exactKey] = new ExactSum();
+			g[exactKey] = undefined;
 			return undefined;
 		},
 	};
 }
+
+function startExact(value: number | bigint): ExactSum {
+	const exact = new ExactSum();
+	exact.add(value);
+	return exact;
+}
+
+// AlaSQL's `v || 0`, which would turn 0n into 0
+const orZero = (value: any) => (typeof value === 'bigint' ? value : value || 0);
 
 // AlaSQL's rules, a BigInt counting as a number
 function sumUpdate(sum: RunningSum, value: Evaluator): Update {
@@ -1133,7 +1155,7 @@ function sumUpdate(sum: RunningSum, value: Evaluator): Update {
 		else if (isNumeric(gv) && v == null) return;
 		else if (gv == null && numericV) sum.set(g, v);
 		else if (gv instanceof Date || v instanceof Date) sum.set(g, undefined);
-		else sum.add(g, v || 0);
+		else sum.add(g, orZero(v));
 	};
 }
 
@@ -1153,7 +1175,7 @@ function sumUpdateFunc(sum: RunningSum, value: Evaluator, first: Evaluator): Upd
 		else if ((typeof gv !== 'object' && !isNumeric(gv) && numeric1) || (gv == null && numeric1)) sum.set(g, value(env));
 		else if (isNumeric(gv) && v1 == null) return;
 		else if (gv instanceof Date || v1 instanceof Date) sum.set(g, undefined);
-		else sum.add(g, value(env) || 0);
+		else sum.add(g, orZero(value(env)));
 	};
 }
 
@@ -1175,7 +1197,7 @@ function totalUpdate(total: RunningSum, value: Evaluator): Update {
 		else if (tg === 'string' && tv === 'string') total.set(g, 0);
 		else if (tg === 'string' && (tv === 'number' || tv === 'bigint')) total.set(g, v);
 		else if (tv === 'string' && isNumeric(gv)) return;
-		else total.add(g, v || 0);
+		else total.add(g, orZero(v));
 	};
 }
 
