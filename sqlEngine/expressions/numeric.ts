@@ -20,7 +20,7 @@ const EXACT_LIMIT = 1n << BigInt(MAX_EXACT_BITS);
 const NEGATIVE_EXACT_LIMIT = -EXACT_LIMIT;
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
-export interface Ratio {
+interface Ratio {
 	numerator: bigint;
 	denominator: bigint;
 }
@@ -62,7 +62,6 @@ export function integerOfString(text: string): bigint | undefined {
 	return integerOfText(text, MAX_EXACT_DIGITS) ?? undefined;
 }
 
-/** `a operator b` for an arithmetic or bitwise operator, both operands BigInts. */
 export function bigintArithmetic(operator: string, a: bigint, b: bigint): bigint {
 	switch (operator) {
 		case '+':
