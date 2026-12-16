@@ -3288,6 +3288,12 @@ export function resolveDatabasePath(databaseName: string): string {
 	return join(resolveDatabaseStorageRoot(databaseName), databaseName);
 }
 
+/** Whether a database has storage on disk, loaded on this thread or not (RocksDB directory or LMDB file). */
+export function databaseStorageExists(databaseName: string): boolean {
+	const databasePath = resolveDatabasePath(databaseName);
+	return existsSync(databasePath) || existsSync(databasePath + '.mdb');
+}
+
 /**
  * Get root store for a database
  * @param options

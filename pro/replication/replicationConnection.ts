@@ -78,6 +78,7 @@ import {
 	tableDropEpoch,
 	stampTableCreatedTime,
 	tableLifecycleTime,
+	databaseStorageExists,
 } from '../../resources/databases.ts';
 import { TableGenerationDroppedError, DatabaseShardingHeldError } from '../../utility/errors/hdbError.ts';
 import { validateDropMarkers, mergeDropMarkers, rowsAround, MAX_DROP_MARKERS_PER_FRAME } from './tableLifecycle.ts';
@@ -11712,6 +11713,26 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													anchoredInLogOrder && boundaryLogName === logName && anchorKey !== 0
 														? new Map([...(relayedAnchors ?? []), [getThisNodeName(), copyStartTime]])
 														: relayedAnchors;
+												// A copy is complete by construction, so a thread whose catalog holds none of the database's
+												// tables must not send one: a worker started before a clone restored it (it exits at the
+												// restart), or a connection that bound no tables before the database loaded here. The peer
+												// reconnects to a thread that holds them.
+												// the copy below iterates `tables`, so that is the catalog to check
+												const catalogHasTables = Object.values(tables ?? {}).some((table: any) => table?.attributes);
+												const notHeldHere =
+													databaseName === 'system' || catalogHasTables
+														? undefined
+														: cloneHoldsNewDatabases()
+															? 'this worker has not loaded the tables the clone restored'
+															: !tables && databaseStorageExists(databaseName)
+																? 'this connection opened before the database loaded here'
+																: undefined;
+												if (notHeldHere) {
+													logger.info?.(`Not copying ${databaseName} to ${remoteNodeName}: ${notHeldHere}`);
+													wsClosed = true;
+													close(1013, 'Database not held whole on this thread');
+													return;
+												}
 												logger.info?.(`Starting a base copy of ${databaseName} to ${remoteNodeName}`);
 												const copyAuditStore = auditStore ?? getDatabaseStores().auditStore;
 												const copyFence = advertisedCopyFence(

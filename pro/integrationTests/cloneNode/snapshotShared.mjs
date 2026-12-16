@@ -197,8 +197,9 @@ export async function assertRestoredFromSnapshot(node, leader) {
 
 export const replayLine = (peer) =>
 	`Replaying this node's log of ${DATABASE} to ${peer.hostname} from its snapshot join, with no base copy`;
-export const copySentLine = (peer) => `Finished copy table ${TABLE} ${peer.hostname}`;
-export const copyStartLine = (peer) => `Starting a base copy of ${DATABASE} to ${peer.hostname}`;
+// the trailing newline keeps 127.0.0.2 from matching a line about 127.0.0.28
+export const copySentLine = (peer) => `Finished copy table ${TABLE} ${peer.hostname}\n`;
+export const copyStartLine = (peer) => `Starting a base copy of ${DATABASE} to ${peer.hostname}\n`;
 export const copyReasonLine = (peer, reason = '') => `copying ${DATABASE} to ${peer.hostname}: ${reason}`;
 
 /** Tears down each started node, a context through its latest node: a restart puts a new node object on its context. */
