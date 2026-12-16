@@ -2,11 +2,19 @@ import { loadAddon } from './addon.ts';
 
 /**
  * What a RocksDB compaction may remove from a table's primary records. A rule left out removes nothing.
+ * A compaction removes one key and nothing else, and reads no lock: native/README.md lists what a column
+ * family has to guarantee before it may be opened with either rule.
  */
 export interface RecordFilterRules {
-	/** Remove a record once the expiry in its header, plus `graceMs`, has passed. */
+	/**
+	 * Remove a record once the expiry in its header, plus `graceMs`, has passed. Not for a table with
+	 * indexes or a source, and `graceMs` must be at least the table's eviction time in milliseconds.
+	 */
 	expiration?: { graceMs: number };
-	/** Remove a deleted record's row once its version is `retentionMs` old. */
+	/**
+	 * Remove a deleted record's row once its version is `retentionMs` old, which must be at least as
+	 * long as anything still needs the deletion.
+	 */
 	tombstone?: { retentionMs: number };
 }
 
@@ -53,6 +61,14 @@ function isPlainObject(value: unknown): value is object {
 	return prototype === Object.prototype || prototype === null;
 }
 
+function allKeys(object: object): (string | symbol)[] {
+	const keys = Reflect.ownKeys(object);
+	for (const key in object) {
+		if (!Object.hasOwn(object, key)) keys.push(key);
+	}
+	return keys;
+}
+
 function ownOrAbsent(object: object, name: string): unknown {
 	if (Object.hasOwn(object, name)) return (object as Record<string, unknown>)[name];
 	if (name in object) throw new TypeError(`${name} must be an own property`);
@@ -66,7 +82,7 @@ function ruleDuration(rules: object, rule: string): number | undefined {
 	if (!isPlainObject(settings)) {
 		throw new TypeError(`The ${rule} rule must be a plain object with ${option}`);
 	}
-	for (const key of Reflect.ownKeys(settings)) {
+	for (const key of allKeys(settings)) {
 		if (key !== option) throw new TypeError(`Unknown ${rule} rule option ${String(key)}`);
 	}
 	const duration = ownOrAbsent(settings, option);
@@ -85,7 +101,7 @@ export function createRecordFilter(rules: RecordFilterRules): RecordFilter {
 	if (!isPlainObject(rules)) {
 		throw new TypeError('Record filter rules must be a plain object');
 	}
-	for (const key of Reflect.ownKeys(rules)) {
+	for (const key of allKeys(rules)) {
 		if (typeof key !== 'string' || !Object.hasOwn(RULES, key)) {
 			throw new TypeError(`Unknown record filter rule ${String(key)}`);
 		}

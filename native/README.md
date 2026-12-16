@@ -212,7 +212,8 @@ Every other value is kept (the function returns infinity):
 - Removing the key is the whole cleanup. A record with entries in an index must not be in a column
   family that has an `expiration` rule, and neither must a caching table's: its cleanup leaves a row
   alone while a fetch from the source holds the record's lock, which a compaction cannot see.
-- `graceMs` is at least the table's eviction time. Harper keeps an expired record until its eviction
+- `graceMs` is at least the table's eviction time in milliseconds (a table's `eviction` is in
+  seconds). Harper keeps an expired record until its eviction
   time has passed too, and a shorter grace removes it sooner.
 - `retentionMs` is at least as long as anything still needs the deletion: the audit retention, and
   the longest time a replication peer can take to catch up. Once the row is gone, an older write from
@@ -223,7 +224,7 @@ Every other value is kept (the function returns infinity):
 ### The contract with rocksdb-js
 
 `src/compaction/rocksdb_js_record_filter.h` declares the struct the filter's address points to, and the
-Node-API type tag on the value that carries it. rocksdb-js has its own copy of those declarations;
+Node-API type tag on the value that carries it. A rocksdb-js release that takes a filter has its own copy of those declarations;
 neither addon links against the other. Only raw bytes cross the call. The struct and its rules never
 change and are never freed.
 

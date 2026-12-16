@@ -129,12 +129,19 @@ describe('record filter rules', () => {
 		);
 		const inherited = Object.assign(Object.create({ expiraton: { graceMs: 0 } }), { tombstone: { retentionMs: 0 } });
 		assert.throws(() => createRecordFilter(inherited), /Record filter rules must be a plain object/);
-		const polluted = Object.prototype as { expiration?: object };
+		const polluted = Object.prototype as { expiration?: object; expiraton?: object };
 		polluted.expiration = { graceMs: 0 };
+		polluted.expiraton = { graceMs: 0 };
 		try {
+			assert.throws(
+				() => createRecordFilter({ tombstone: { retentionMs: 0 } }),
+				/Unknown record filter rule expiraton/
+			);
+			delete polluted.expiraton;
 			assert.throws(() => createRecordFilter({ tombstone: { retentionMs: 0 } }), /expiration must be an own property/);
 		} finally {
 			delete polluted.expiration;
+			delete polluted.expiraton;
 		}
 		let read = false;
 		const inheritedOption = {
