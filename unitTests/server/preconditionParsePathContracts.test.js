@@ -43,7 +43,7 @@ async function bodyOf(response) {
 }
 
 describe('write preconditions resolve the record id as parsePath does for the verb', () => {
-	let BaseTable, IntTable, resources, request;
+	let BaseTable, IntTable, FloatTable, resources, request;
 
 	before(() => {
 		setupTestDBPath();
@@ -57,6 +57,11 @@ describe('write preconditions resolve the record id as parsePath does for the ve
 			table: 'PPInt',
 			database: 'test',
 			attributes: [{ name: 'id', isPrimaryKey: true, type: 'Int' }, { name: 'n' }],
+		});
+		FloatTable = table({
+			table: 'PPFloat',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true, type: 'Float' }, { name: 'n' }],
 		});
 		resources = new Resources();
 		resources.set('BaseTable', BaseTable, { rest: true });
@@ -382,6 +387,28 @@ describe('write preconditions resolve the record id as parsePath does for the ve
 				}
 			);
 		});
+
+		it('keeps the raw path when parsePath returns false, instead of coercing it to key 0', async () => {
+			class FalseFloat extends FloatTable {
+				static parsePath(path) {
+					return path === 'declined' ? false : path;
+				}
+			}
+			class FalseFloatVerb extends FalseFloat {
+				static put(target, data, context) {
+					return super.put(target, data, context);
+				}
+			}
+			resources.set('FalseFloat', FalseFloat, { rest: true });
+			resources.set('FalseFloatVerb', FalseFloatVerb, { rest: true });
+
+			await FloatTable.put(0, { n: 10 });
+			await request('PUT', '/FalseFloat/declined', { n: 99 });
+			await request('PUT', '/FalseFloatVerb/declined', { n: 98 });
+			const etag = versionToEtag(FloatTable.primaryStore.getEntry(0).version);
+			await request('PUT', '/FalseFloatVerb/declined', { n: 97 }, { 'if-match': etag });
+			assert.strictEqual((await FloatTable.get(0)).n, 10);
+		});
 	});
 
 	describe('what the record id parse may do to the request', () => {
@@ -571,6 +598,24 @@ describe('write preconditions resolve the record id as parsePath does for the ve
 
 			await BaseTable.put('routed', { n: 1 });
 			assert.strictEqual((await request('PUT', '/PropertyRoute/routed/n', { n: 2 }, stale)).status, 204);
+		});
+
+		it('binds a whole-record condition when parsePath sets an empty property', async () => {
+			class EmptyProperty extends BaseTable {
+				static parsePath(path, _context, query) {
+					const [id, property] = path.split('.');
+					if (query) query.property = property || '';
+					return id;
+				}
+				static put(target, data, context) {
+					return super.put(target, data, context);
+				}
+			}
+			resources.set('EmptyProperty', EmptyProperty, { rest: true });
+
+			await BaseTable.put('emptyProperty', { n: 1 });
+			assert.strictEqual((await request('PUT', '/EmptyProperty/emptyProperty', { n: 2 }, stale)).status, 412);
+			assert.strictEqual((await BaseTable.get('emptyProperty')).n, 1);
 		});
 	});
 
