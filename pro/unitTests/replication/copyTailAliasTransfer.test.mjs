@@ -1,4 +1,4 @@
-import assert from 'node:assert/strict';
+import assert from 'node:assert';
 import { blobSaveBelowResume, discardIncomingTransfer } from '#src/pro/replication/replicationConnection';
 
 function fakeStream({ ended = false, connected = false } = {}) {
@@ -23,7 +23,7 @@ describe('discardIncomingTransfer', () => {
 	it('leaves no tombstone for a finished transfer an alias reuses, so a later send of the file key is kept', () => {
 		const skipped = new Map();
 		discardIncomingTransfer('f1/1', new Map(), skipped, () => {}, true);
-		assert.equal(skipped.size, 0);
+		assert.strictEqual(skipped.size, 0);
 	});
 
 	it('still tombstones and ends a transfer that is mid-stream when an alias reuses it', () => {
@@ -32,7 +32,7 @@ describe('discardIncomingTransfer', () => {
 		const inFlight = new Map([['f1/1', stream]]);
 		discardIncomingTransfer('f1/1', inFlight, skipped, () => {}, true);
 		assert.ok(skipped.has('f1/1'));
-		assert.equal(stream.destroyed, 1);
+		assert.strictEqual(stream.destroyed, 1);
 	});
 
 	it('releases an ended transfer without a tombstone', () => {
@@ -40,38 +40,38 @@ describe('discardIncomingTransfer', () => {
 		const inFlight = new Map([['f1/1', fakeStream({ ended: true })]]);
 		const released = [];
 		discardIncomingTransfer('f1/1', inFlight, skipped, (fileId) => released.push(fileId), true);
-		assert.equal(inFlight.size, 0);
-		assert.equal(skipped.size, 0);
-		assert.deepEqual(released, ['f1']);
+		assert.strictEqual(inFlight.size, 0);
+		assert.strictEqual(skipped.size, 0);
+		assert.deepStrictEqual(released, ['f1']);
 	});
 
 	it('leaves a transfer a record is consuming alone', () => {
 		const skipped = new Map();
 		const stream = fakeStream({ connected: true });
 		discardIncomingTransfer('f1/1', new Map([['f1/1', stream]]), skipped, () => {});
-		assert.equal(skipped.size, 0);
-		assert.equal(stream.destroyed, 0);
+		assert.strictEqual(skipped.size, 0);
+		assert.strictEqual(stream.destroyed, 0);
 	});
 });
 
 describe('blobSaveBelowResume', () => {
 	it('counts a key at or below the resume start as unreplayable', () => {
-		assert.equal(
+		assert.strictEqual(
 			blobSaveBelowResume(() => 10, 10),
 			true
 		);
-		assert.equal(
+		assert.strictEqual(
 			blobSaveBelowResume(() => 10, 9),
 			true
 		);
 	});
 
 	it('leaves a key above the resume start, or any key re-sent in append order, to the reconnect', () => {
-		assert.equal(
+		assert.strictEqual(
 			blobSaveBelowResume(() => 10, 11),
 			false
 		);
-		assert.equal(
+		assert.strictEqual(
 			blobSaveBelowResume(() => undefined, 1),
 			false
 		);
@@ -86,7 +86,7 @@ describe('blobSaveBelowResume', () => {
 			5,
 			{ warn: (...args) => warnings.push(args) }
 		);
-		assert.equal(below, true);
-		assert.equal(warnings.length, 1);
+		assert.strictEqual(below, true);
+		assert.strictEqual(warnings.length, 1);
 	});
 });
