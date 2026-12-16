@@ -943,6 +943,22 @@ type ReplayLogScan = Map<string, any[]> | null;
 export function storedFields(record: any) {
 	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
 }
+let refuseUnresolvedComputed: ((name: string) => void) | undefined;
+// A @computed with no resolver on this thread reads as undefined, which a caller that stores what it read would
+// write as null. `read` runs synchronously, so `refuse` is called for no read but its own, at any depth.
+export function withUnresolvedComputedRefused<A, T>(
+	refuse: (name: string) => void,
+	read: (argument: A) => T,
+	argument: A
+): T {
+	const outer = refuseUnresolvedComputed;
+	refuseUnresolvedComputed = refuse;
+	try {
+		return read(argument);
+	} finally {
+		refuseUnresolvedComputed = outer;
+	}
+}
 const RECORD_TABLE = Symbol('recordTable');
 // legacy SQL SET holds records that no relationship led it to, and their @computed and relationship rules are the table's
 export function tableOfRecord(record: any) {
@@ -12740,6 +12756,7 @@ export function makeTable(options): TableResourceClass {
 							throw new PoolWorkerResolverRefusal(
 								`Computed index "${attribute.name}" of table "${tableName}" is resolved by application code, which this replication worker does not run`
 							);
+						refuseUnresolvedComputed?.(attribute.name);
 						if (warnedUnresolvedComputed.has(attribute.name)) return;
 						logger.warn?.(
 							`Computed attribute "${attribute.name}" does not have a function assigned to it. Please use setComputedAttribute('${attribute.name}', resolver) to assign a resolver function.`
@@ -12747,7 +12764,10 @@ export function makeTable(options): TableResourceClass {
 						// silence future warnings but just returning undefined; a pool worker caches nothing, so that the
 						// throw above still applies if the attribute is indexed later
 						if (isDedicatedPoolWorker()) warnedUnresolvedComputed.add(attribute.name);
-						else this.userResolvers[attribute.name] = Object.assign(() => {}, { unresolved: true });
+						else
+							this.userResolvers[attribute.name] = Object.assign(() => refuseUnresolvedComputed?.(attribute.name), {
+								unresolved: true,
+							});
 					};
 					attribute.resolve.directReturn = true;
 				} else if (indices[attribute.name]?.customIndex?.propertyResolver) {

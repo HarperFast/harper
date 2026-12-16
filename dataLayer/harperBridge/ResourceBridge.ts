@@ -55,11 +55,20 @@ import type {
 import { collapseData } from '../../resources/tracked.ts';
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 import { relatedRecordData, storedFields } from '../../resources/Table.ts';
 =======
 import { relatedRecordData, storedFields, tableOfRecord } from '../../resources/Table.ts';
 >>>>>>> 342e35bdf (Name a record's table on its prototype for a legacy SET, and say an instance is data for every role)
+=======
+import {
+	relatedRecordData,
+	storedFields,
+	tableOfRecord,
+	withUnresolvedComputedRefused,
+} from '../../resources/Table.ts';
+>>>>>>> fc1b65da5 (Refuse a missing @computed resolver where the table finds it, so a legacy SET sees one read inside another)
 import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 >>>>>>> 4042b9977 (Legacy SQL UPDATE SET reads @computed and @relationship values instead of writing null)
 import { errorToString } from '../../utility/logging/harper_logger.ts';
@@ -814,7 +823,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 		};
 	const superUser = user?.role?.permission?.super_user === true;
 	const viewed = new WeakMap<object, object>();
-	let row: any, failed: boolean, failure: unknown, viewing: boolean, assigning: boolean;
+	let row: any, reading: string, failed: boolean, failure: unknown, viewing: boolean, assigning: boolean;
 	// `source` is the attribute the expression read, or while `assigning` the one it assigns
 	const refuse = (source: string, reason: string, statusCode?: number): never => {
 		const used = assigning ? `the value of "${source}"` : `"${source}"`;
@@ -858,9 +867,8 @@ function setExpressionEvaluator(Table: any, user: any) {
 	const asData = (value: any, source: string): any => walk(value, source, recordData);
 	const read = (owner: any, name: string, Owner: any, source: string): any => {
 		try {
+			reading = source;
 			const value = owner[name];
-			if (value === undefined && Owner?.userResolvers[name]?.unresolved)
-				refuse(source, `the @computed attribute "${name}" has no resolver on the thread running the statement`);
 			if (value === null || typeof value !== 'object') return value;
 			if (!superUser) return asData(value, source);
 			const Related = Owner?.propertyResolvers[name]?.definition?.tableClass;
@@ -888,6 +896,16 @@ function setExpressionEvaluator(Table: any, user: any) {
 			throw error;
 		}
 	};
+	// a @computed that reads another one evaluates it inside the table, where only the table can see it has no resolver
+	const refuseUnresolved = (name: string) => {
+		try {
+			refuse(reading, `the @computed attribute "${name}" has no resolver on the thread running the statement`);
+		} catch (error) {
+			failed = true;
+			failure = error;
+			throw error;
+		}
+	};
 	const fields = {
 		get(target: any, name: string | symbol) {
 			if (typeof name !== 'string' || Object.hasOwn(target, name) || !resolved.has(name)) return target[name];
@@ -901,7 +919,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 			row = new Proxy(stored, fields);
 		}
 		failed = viewing = assigning = false;
-		const results = expression([[row]]);
+		const results = withUnresolvedComputedRefused(refuseUnresolved, expression, [[row]]);
 		if (failed) throw failure;
 		// the write takes data only, so every read a view makes happens here and not while the write serializes it
 		if (viewing && Array.isArray(results)) {

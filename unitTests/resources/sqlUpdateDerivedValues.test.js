@@ -185,10 +185,21 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				{ name: 'liveOwner', computed: true },
 				{ name: 'bundle', computed: true },
 				{ name: 'orphanTag', computed: true },
+				{ name: 'dependentTag', computed: {}, computedFromExpression: 'orphanTag ?? null' },
+				{ name: 'nullTag', computed: true },
+				{ name: 'guardedTag', computed: true },
 				{ name: 'bigTag', computed: true },
 			],
 		});
 		Invoice.setComputedAttribute('bigTag', () => 10n);
+		Invoice.setComputedAttribute('nullTag', () => null);
+		Invoice.setComputedAttribute('guardedTag', (record) => {
+			try {
+				return record.orphanTag ?? 'none';
+			} catch {
+				return 'caught';
+			}
+		});
 		Invoice.setComputedAttribute('resolvedTag', (record) => `${record.status}/${record.amount}`);
 		Invoice.setComputedAttribute('liveAccount', (record) => record.account);
 		Invoice.setComputedAttribute('asyncTag', (record) => Promise.resolve(record.status));
@@ -571,6 +582,29 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 					refused('"bundle"', UNAVAILABLE)
 				);
 				assert.deepStrictEqual(await stored(), UNCHANGED);
+			});
+
+			it(`${as}: refuses a @computed whose expression reads one that has no resolver`, async () => {
+				for (let attempt = 0; attempt < 2; attempt++) {
+					await assert.rejects(
+						sql(update('label = dependentTag', BY_ID), users[as]()),
+						refused('"dependentTag"', UNAVAILABLE, 'the @computed attribute "orphanTag" has no resolver')
+					);
+					assert.deepStrictEqual(await stored(), UNCHANGED);
+				}
+			});
+
+			it(`${as}: refuses a @computed whose resolver catches what reading one with no resolver throws`, async () => {
+				await assert.rejects(
+					sql(update('label = guardedTag', BY_ID), users[as]()),
+					refused('"guardedTag"', UNAVAILABLE, 'the @computed attribute "orphanTag" has no resolver')
+				);
+				assert.deepStrictEqual(await stored(), UNCHANGED);
+			});
+
+			it(`${as}: stores the null a resolver answers with`, async () => {
+				await sql(update('label = nullTag', BY_ID), users[as]());
+				assert.deepStrictEqual(await stored(), { label: null, note: INVOICE.note });
 			});
 
 			it(`${as}: refuses a @computed attribute that has no resolver`, async () => {

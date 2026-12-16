@@ -75,7 +75,7 @@ The legacy engine evaluates a `SET` expression synchronously. When a value the e
 
 - a relationship the expression reads whose related records are still loading fails with a 503 error; run the statement again;
 - any other value that is still loading fails with a 500 error, such as a `@computed` attribute whose resolver returns a promise (a loading relationship it hands back included), or a related record assigned whole while one of its own `@enumerable` relationships is loading;
-- an expression that reads a `@computed` attribute resolved by a `setComputedAttribute` function fails with a 500 error when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread. A related record assigned whole (`SET payload = account`) is stored as it serializes on that thread, without an attribute the thread cannot resolve.
+- an expression that reads a `@computed` attribute resolved by a `setComputedAttribute` function, directly or through another `@computed` attribute, fails with a 500 error when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread. A related record assigned whole (`SET payload = account`) is stored as it serializes on that thread, without an attribute the thread cannot resolve.
 
 ### Delete
 
