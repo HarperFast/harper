@@ -56,6 +56,7 @@ import { isolatedApplicationUnavailable } from './isolatedHostGuard.ts';
 import { corsAccessListAllows } from '../utility/corsAccessList.ts';
 import { WebSocketServer } from 'ws';
 import { loadNativePackage } from '../utility/packageUtils.js';
+import { uwsUsable } from './serverHelpers/uwsServer.ts';
 
 const { errorToString, errorForLog } = harperLogger;
 const websocketServers = {};
@@ -76,7 +77,7 @@ export const universalHeaders: [string, string][] = [];
 // Bun-specific: stores fetch handler configs per port, used by threadServer.js to call Bun.serve()
 export const bunServeConfigs: Record<string | number, any> = {};
 // uWS backend (#914): stores { socketPath, secure, handler } configs keyed by UDS path. When
-// HARPER_UWS_UDS is set, the per-worker UDS mirror is served by uWebSockets.js instead of a Node
+// HARPER_UWS_UDS is set, the per-worker UDS mirror is served by uWS (Harper's native addon) instead of a Node
 // http server; threadServer.js consumes these and calls createUwsServer(). Symphony must forward
 // client identity via X-Forwarded-For (not the PROXY protocol) on these sockets, as the Bun path does.
 export const uwsServeConfigs: Record<string, any> = {};
@@ -601,7 +602,7 @@ export function httpServer(listener, options) {
 			// On Bun, store non-function listeners (e.g. Fastify's http.Server) for fallback delegation
 			registerFallbackServer(port, listener);
 		} else if ((httpServers[port] as any)?.uws) {
-			// uWS HTTP path (#914, HARPER_UWS_HTTP): the port is backed by uWebSockets.js, not a Node
+			// uWS HTTP path (#914, HARPER_UWS_HTTP): the port is backed by uWS, not a Node
 			// http server, so a raw non-function listener (e.g. Fastify's http.Server via
 			// server.http(fastify.server)) must NOT go through registerServer() — that would put it in
 			// SERVERS and threadServer would bind a Node http server competing with uWS on the same TCP
@@ -869,7 +870,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 		// TODO: These should all come from httpOptions or operationsApiOptions
 		const serverPrefix = isOperationsServer ? 'operationsApi_network' : (usageType ?? 'http');
 		// uWS plaintext-HTTP path (#914, HARPER_UWS_HTTP): back a non-secure TCP HTTP port with
-		// uWebSockets.js directly instead of a Node http server. This is the flag used to run the
+		// uWS directly instead of a Node http server. This is the flag used to run the
 		// integration suite through uWS (no symphony/UDS needed). WebSocket upgrades are wired on this
 		// path via onWebSocket's uWS branch; it's opt-in and separate from HARPER_UWS_UDS.
 		const lastColon = String(port).lastIndexOf(':');
@@ -879,7 +880,8 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			!secure &&
 			!isOperationsServer &&
 			!String(port).includes('/') &&
-			!Number.isNaN(uwsPort)
+			!Number.isNaN(uwsPort) &&
+			uwsUsable()
 		) {
 			uwsServeConfigs[port] = {
 				port: uwsPort,
@@ -891,6 +893,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 					env.get(serverPrefix + '_requestQueueLimit'),
 					env.get(terms.CONFIG_PARAMS.HTTP_READREQUESTQUEUELIMIT)
 				),
+				uploadStallTimeout: env.get(serverPrefix + '_timeout'),
 			};
 			// Marker so the httpServers guard is satisfied and the caller has a truthy handle; the
 			// actual listen happens in threadServer.js from uwsServeConfigs. onWebSocket() detects
@@ -1165,8 +1168,9 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			const yamlPath = join(socketsDir, `${socketName}.yaml`);
 			if (threadType) claimListener(udsPath, threadType);
 
-			if (process.env.HARPER_UWS_UDS) {
-				// uWS backend (#914): serve the UDS mirror with uWebSockets.js instead of a Node http
+			const uwsMirror = Boolean(process.env.HARPER_UWS_UDS) && uwsUsable();
+			if (uwsMirror) {
+				// uWS backend (#914): serve the UDS mirror with uWS instead of a Node http
 				// server. threadServer.js consumes uwsServeConfigs and calls createUwsServer(). uWS does
 				// not parse the PROXY protocol, so symphony must use sourceAddressHeader: 'xForwardedFor'
 				// for this socket (the same mode it uses for the Bun path).
@@ -1179,6 +1183,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 						env.get(serverPrefix + '_requestQueueLimit'),
 						env.get(terms.CONFIG_PARAMS.HTTP_READREQUESTQUEUELIMIT)
 					),
+					uploadStallTimeout: requestTimeout,
 				};
 				// Let onWebSocket() install its wsHandler on this mirror too
 				server.udsMirrorUwsConfig = uwsServeConfigs[udsPath];
@@ -1212,7 +1217,7 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			}
 			registerUdsCleanupPaths(udsPath, yamlPath);
 
-			const writeMetadata = () => writeUdsMetadata(yamlPath, port, server, undefined, !process.env.HARPER_UWS_UDS);
+			const writeMetadata = () => writeUdsMetadata(yamlPath, port, server, undefined, !uwsMirror);
 			publishUdsMetadata(udsPath, options.SNICallback.ready, server, writeMetadata);
 
 			// Optional cleartext HTTP/2 mirror (spike: HARPER_H2C_UDS=1). A separate socket
@@ -2010,7 +2015,19 @@ type OnWebSocketOptions = {
 };
 const websocketListeners = [],
 	websocketChains = {};
+// A uWS-served port's WebSockets, which no ws server tracks
+const uwsWebSockets = new Set<any>();
+let uwsWebSocketsClosing = false;
+const uwsListenerWebSockets = new WeakMap<object, { open: Set<any>; closed?: PromiseWithResolvers<void> }>();
+/** Settles once the listener serving `cfg` has no WebSocket open, as a Node server's close() waits for its upgraded sockets. */
+export function whenUwsWebSocketsClosed(cfg: object): Promise<void> {
+	const listener = uwsListenerWebSockets.get(cfg);
+	if (!listener?.open.size) return Promise.resolve();
+	listener.closed ??= Promise.withResolvers<void>();
+	return listener.closed.promise;
+}
 export function hasOpenWebSockets(): boolean {
+	if (uwsWebSockets.size > 0) return true;
 	for (const port in websocketServers) {
 		if (websocketServers[port].clients.size > 0) return true;
 	}
@@ -2021,6 +2038,11 @@ export function closeWebSockets() {
 	for (const port in websocketServers) {
 		closed.push(new Promise<void>((resolve) => websocketServers[port].close(() => resolve()))); // an upgrade still arriving gets a 503
 		for (const ws of websocketServers[port].clients) ws.close(1001, 'Server shutting down');
+	}
+	uwsWebSocketsClosing = true;
+	for (const ws of uwsWebSockets) {
+		closed.push(new Promise<void>((resolve) => ws.once('close', () => resolve())));
+		ws.close(1001, 'Server shutting down');
 	}
 	return Promise.all(closed);
 }
@@ -2056,6 +2078,19 @@ function onWebSocket(listener: (ws: WebSocket) => void, options: OnWebSocketOpti
 			// Honor a configured WebSocket maxPayload on the uWS transport too (else it defaults to 100 MiB).
 			if (options.maxPayload != null) cfg.wsMaxPayload = options.maxPayload;
 			cfg.wsHandler = (ws: any, upgrade: any) => {
+				// after closeWebSockets(), where a ws server answers an upgrade 503, uWS has already sent 101
+				if (uwsWebSocketsClosing) return ws.close(1001, 'Server shutting down');
+				uwsWebSockets.add(ws);
+				let listener = uwsListenerWebSockets.get(cfg);
+				if (!listener) uwsListenerWebSockets.set(cfg, (listener = { open: new Set() }));
+				listener.open.add(ws);
+				ws.once('close', () => {
+					uwsWebSockets.delete(ws);
+					listener.open.delete(ws);
+					if (listener.open.size > 0) return;
+					listener.closed?.resolve();
+					listener.closed = undefined;
+				});
 				try {
 					// UwsRequest.signal falls back to a controller nothing can fire. Wire a real one, the
 					// same way uwsServer.ts's HTTP path wires res.onAborted.

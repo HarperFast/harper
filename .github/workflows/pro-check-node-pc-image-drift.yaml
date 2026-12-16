@@ -73,7 +73,6 @@ jobs:
           ref: ${{ matrix.ref }}
           sparse-checkout: |
             pro/build-tools/pc-image-signature.sh
-            package.json
             package-lock.json
           sparse-checkout-cone-mode: false
       - name: Login to Docker Hub
@@ -89,13 +88,9 @@ jobs:
           # Exact Node patch for the pinned major — what a rebuild would bake in.
           node_exact=$(docker run --rm "node:${MAJOR}" node -p 'process.versions.node')
 
-          # uWebSockets.js source_commit: the archive commit pinned in package.json,
-          # then the source_commit file at the root of that archive.
-          uws_url=$(jq -r '.dependencies["uWebSockets.js"] // .devDependencies["uWebSockets.js"] // .optionalDependencies["uWebSockets.js"] // empty' package.json)
-          uws_archive=$(printf '%s' "$uws_url" | sed -nE 's#.*/archive/([0-9a-f]{40})\.tar\.gz#\1#p')
-          if [ -z "$uws_archive" ]; then
-            echo "::error::could not parse uWebSockets.js archive commit from package.json ('${uws_url}')"; exit 1
-          fi
+          # harper-pro v5.4 builds its pc image FROM :26 and copies this uWebSockets.js build out of it,
+          # so the base keeps building the last archive Harper pinned until v5.4 stops releasing.
+          uws_archive=624987739d4da0acb628aaf2a10fc43e7ce27c5c
           if ! uws_commit=$(curl -fsSL "https://raw.githubusercontent.com/uNetworking/uWebSockets.js/${uws_archive}/source_commit" | tr -d '[:space:]') || [ -z "$uws_commit" ]; then
             echo "::error::could not fetch source_commit for uWebSockets.js archive ${uws_archive}"; exit 1
           fi
