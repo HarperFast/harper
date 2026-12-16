@@ -761,7 +761,8 @@ export function App(options?: AppOptions): TemplatedApp {
 	// an addon built before these options existed (a checkout's stale build) would ignore them
 	if (
 		(deadlines && typeof native.appReceiveDeadlines !== 'function') ||
-		(options?.proxyProtocol && typeof native.resSetConnectionData !== 'function')
+		(options?.proxyProtocol &&
+			(typeof native.resSetConnectionData !== 'function' || typeof native.resGetConnectionData !== 'function'))
 	) {
 		throw new Error("Harper's native addon predates these App options; rebuild it with npm run build:native");
 	}

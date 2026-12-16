@@ -128,7 +128,8 @@ function suiteFor(name: string, env: Record<string, string>, expectUws: boolean)
 		before(async () => {
 			await startHarper(ctx, {
 				config: { threads: { count: 2 }, tls: { unixDomainSockets: true } },
-				env,
+				// with the HTTP/2 mirror, whose metadata must declare PROXY v2 too
+				env: { ...env, HARPER_H2C_UDS: '1' },
 			} as any);
 		});
 
@@ -150,6 +151,7 @@ function suiteFor(name: string, env: Record<string, string>, expectUws: boolean)
 			strictEqual(await upgradeStatus(answered![0].socketPath, ctx), 101);
 			// what a proxy reads to send PROXY v2, which every mirror decodes; it sends v2 to a route only when
 			// all of the route's sockets declare it
+			await waitFor(async () => (await readdir(socketsDir)).some((name) => name.endsWith('-h2.yaml')), 30_000);
 			for (const name of await readdir(socketsDir)) {
 				if (!name.endsWith('.yaml')) continue;
 				const yaml = await readFile(join(socketsDir, name), 'utf8');
