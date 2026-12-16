@@ -533,11 +533,11 @@ const INLINE: Record<string, InlineBuilder> = nullPrototype<InlineBuilder>({
 		};
 	},
 	RANDOM: (args) => {
-		if (args.length === 0) return () => draw();
+		if (args.length === 0) return volatileRandom;
 		const r = args[0];
 		return (ctx) => {
 			const range = r(ctx);
-			return (draw() * (typeof range === 'bigint' ? Number(range) : range)) | 0;
+			return (volatileRandom() * (typeof range === 'bigint' ? Number(range) : range)) | 0;
 		};
 	},
 	CEIL: mathFunction(Math.ceil, unchanged),
@@ -606,6 +606,27 @@ function UUID() {
 	return randomUUID();
 }
 
+/**
+ * A function whose value differs between calls. A query rerun in exact mode (`runQuery`) replays the values its first
+ * run drew, so it selects and computes what that run did.
+ */
+function volatile(fn: () => any): () => any {
+	return () => {
+		const values = volatileValues.values;
+		if (values === undefined) return fn();
+		if (volatileValues.next === values.length) values.push(fn());
+		return values[volatileValues.next++];
+	};
+}
+
+const volatileUUID = volatile(UUID);
+const volatileNOW = volatile(NOW);
+const volatileCURDATE = volatile(CURDATE);
+const volatileCurrentDate = volatile(dateFunctions.current_date);
+const volatileCurrentTime = volatile(dateFunctions.current_time);
+const volatileNow = volatile(dateFunctions.now);
+const volatileServerTime = volatile(dateFunctions.get_server_time);
+
 const CALLED: Record<string, (...args: any[]) => any> = nullPrototype<(...args: any[]) => any>({
 	CONCAT: function CONCAT(...args: any[]) {
 		return args.join('');
@@ -634,9 +655,9 @@ const CALLED: Record<string, (...args: any[]) => any> = nullPrototype<(...args: 
 		if (pattern === '') return text;
 		return text.split(String(pattern ?? '')).join(String(replacement ?? ''));
 	},
-	GEN_RANDOM_UUID: UUID,
-	UUID,
-	NEWID: UUID,
+	GEN_RANDOM_UUID: volatileUUID,
+	UUID: volatileUUID,
+	NEWID: volatileUUID,
 	CONVERT: function CONVERT(value: any, args: any) {
 		return convert(value, args);
 	},
@@ -660,11 +681,11 @@ const CALLED: Record<string, (...args: any[]) => any> = nullPrototype<(...args: 
 		if (!isNaN(d) && d.length === 8) return new Date(+d.substr(0, 4), +d.substr(4, 2) - 1, +d.substr(6, 2));
 		return newDate(d);
 	},
-	NOW,
-	GETDATE: NOW,
-	CURRENT_TIMESTAMP: NOW,
-	CURRENT_DATE: CURDATE,
-	CURDATE,
+	NOW: volatileNOW,
+	GETDATE: volatileNOW,
+	CURRENT_TIMESTAMP: volatileNOW,
+	CURRENT_DATE: volatileCURDATE,
+	CURDATE: volatileCURDATE,
 	SECOND: function SECOND(d: any) {
 		return newDate(d).getSeconds();
 	},
@@ -730,10 +751,10 @@ const REGISTERED: Record<string, (...args: any[]) => any> = nullPrototype<(...ar
 	distinct_array: alasqlExtension.distinct_array,
 	SEARCH_JSON: alasqlExtension.searchJSON,
 	search_json: alasqlExtension.searchJSON,
-	CURRENT_DATE: dateFunctions.current_date,
-	current_date: dateFunctions.current_date,
-	CURRENT_TIME: dateFunctions.current_time,
-	current_time: dateFunctions.current_time,
+	CURRENT_DATE: volatileCurrentDate,
+	current_date: volatileCurrentDate,
+	CURRENT_TIME: volatileCurrentTime,
+	current_time: volatileCurrentTime,
 	EXTRACT: dateFunctions.extract,
 	extract: dateFunctions.extract,
 	DATE: dateFunctions.date,
@@ -748,16 +769,16 @@ const REGISTERED: Record<string, (...args: any[]) => any> = nullPrototype<(...ar
 	date_diff: dateFunctions.date_diff,
 	DATEDIFF: dateFunctions.date_diff,
 	datediff: dateFunctions.date_diff,
-	NOW: dateFunctions.now,
-	now: dateFunctions.now,
+	NOW: volatileNow,
+	now: volatileNow,
 	OFFSET_UTC: dateFunctions.offset_utc,
 	offset_utc: dateFunctions.offset_utc,
-	GET_SERVER_TIME: dateFunctions.get_server_time,
-	get_server_time: dateFunctions.get_server_time,
-	GETDATE: dateFunctions.now,
-	getdate: dateFunctions.now,
-	CURRENT_TIMESTAMP: dateFunctions.now,
-	current_timestamp: dateFunctions.now,
+	GET_SERVER_TIME: volatileServerTime,
+	get_server_time: volatileServerTime,
+	GETDATE: volatileNow,
+	getdate: volatileNow,
+	CURRENT_TIMESTAMP: volatileNow,
+	current_timestamp: volatileNow,
 });
 
 for (const [name, fn] of Object.entries({
@@ -904,15 +925,10 @@ function quart(v: any, s: any, stage: any, nth?: any): any {
 export const aggregateMode = { exact: false };
 export const RERUN_EXACT = new Error('a SQL aggregate met a BigInt; the query runs again with exact aggregates');
 
-/** RANDOM()'s draws in the running query, which a rerun replays, so it selects and computes what the first run did. */
-export const queryRandom: { draws: number[] | undefined; next: number } = { draws: undefined, next: 0 };
+/** The values `volatile` functions drew in the running aggregate query, recorded for its rerun. */
+export const volatileValues: { values: any[] | undefined; next: number } = { values: undefined, next: 0 };
 
-function draw(): number {
-	const draws = queryRandom.draws;
-	if (draws === undefined) return Math.random();
-	if (queryRandom.next === draws.length) draws.push(Math.random());
-	return draws[queryRandom.next++];
-}
+const volatileRandom = volatile(() => Math.random());
 
 // not enumerable: an accumulator AlaSQL never finished is returned as the aggregate's value
 const EXACT_VARIANCE = Symbol('variance parts');

@@ -28,7 +28,7 @@ import {
 	cloneDeep,
 	deepEqual,
 	isInlineFunction,
-	queryRandom,
+	volatileValues,
 	Recordset,
 	RERUN_EXACT,
 	setOwn,
@@ -1363,12 +1363,13 @@ function compileOrder(select: any): (a: any, b: any) => number {
  */
 function runQuery(query: any, oldscope: any): any[] {
 	const outerMode = aggregateMode.exact;
-	const outermost = queryRandom.draws === undefined;
-	if (outermost) {
-		queryRandom.draws = [];
-		queryRandom.next = 0;
+	// only a query that groups can rerun, so only it records
+	const records = volatileValues.values === undefined && query.groupfn !== undefined;
+	if (records) {
+		volatileValues.values = [];
+		volatileValues.next = 0;
 	}
-	const firstDraw = queryRandom.next;
+	const firstValue = volatileValues.next;
 	try {
 		aggregateMode.exact = false;
 		try {
@@ -1376,12 +1377,12 @@ function runQuery(query: any, oldscope: any): any[] {
 		} catch (error) {
 			if (error !== RERUN_EXACT) throw error;
 			aggregateMode.exact = true;
-			queryRandom.next = firstDraw;
+			volatileValues.next = firstValue;
 			return runQueryOnce(query, oldscope);
 		}
 	} finally {
 		aggregateMode.exact = outerMode;
-		if (outermost) queryRandom.draws = undefined;
+		if (records) volatileValues.values = undefined;
 	}
 }
 
