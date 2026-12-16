@@ -15798,6 +15798,9 @@ export function makeTable(options): TableResourceClass {
 		if (transaction.open === TRANSACTION_STATE.CLOSED && transaction.writes?.length === 0)
 			throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
 	}
+	function sourceReadOutlivedLock(id: Id) {
+		return new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
+	}
 	/** The entry a put to a source without `patch` is merged onto; see resources/DESIGN.md, source versions. */
 	function sourceWriteBase(
 		source: TableResourceClass,
@@ -17115,16 +17118,16 @@ export function makeTable(options): TableResourceClass {
 			let heldForWrite = false;
 			// The caller's put runs under the lock this read took: a fill in between would cache the record from
 			// before. A read that outlived its tenure cannot tell what took the key meanwhile.
-			const handToWrite = (entry: any) => {
-				heldForWrite = true;
-				clearTimeout(tenure);
-				tenure = setTimeout(releaseFill, sourceFillLockTimeout);
-				tenure.unref?.();
-				entry.releaseWriteBase = releaseFill;
-				return entry;
-			};
-			const outlivedFillLock = () =>
-				new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
+			const handToWrite =
+				writeBase &&
+				((entry: any) => {
+					heldForWrite = true;
+					clearTimeout(tenure);
+					tenure = setTimeout(releaseFill, sourceFillLockTimeout);
+					tenure.unref?.();
+					entry.releaseWriteBase = releaseFill;
+					return entry;
+				});
 			let stagedWrite: any;
 			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
@@ -17319,7 +17322,7 @@ export function makeTable(options): TableResourceClass {
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
 					if (writeBase) {
-						if (lockReleased) throw outlivedFillLock();
+						if (lockReleased) throw sourceReadOutlivedLock(id);
 						handToWrite(resolvedEntry);
 					}
 					resolve(resolvedEntry);
@@ -17333,7 +17336,7 @@ export function makeTable(options): TableResourceClass {
 						appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
 						if (writeBase && sourceContext.source === source && isNotFoundFailure(error)) {
 							// the source was asked and holds no record: the write creates it
-							if (lockReleased) reject(outlivedFillLock());
+							if (lockReleased) reject(sourceReadOutlivedLock(id));
 							else resolve(handToWrite({ key: id, value: undefined }));
 						} else if (
 							existingRecord &&
