@@ -1,5 +1,5 @@
 ---
-section: Replication
+section: 'Replication'
 ---
 
 ### A Node Joining by Base Copy Keeps the Blobs Its Copy Saved
