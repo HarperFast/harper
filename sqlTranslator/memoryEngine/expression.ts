@@ -231,7 +231,6 @@ function aggregateKey(node: any): string {
 	return unescapeq(colas === undefined ? escapeq(node.toString()) : colas);
 }
 
-/** An arithmetic or bitwise operator with a BigInt operand: integer arithmetic, as JavaScript applies to two. */
 function bigintOperation(op: string, a: any, b: any): bigint {
 	return bigintArithmetic(op, wholeOperand(a, Number), wholeOperand(b, Number));
 }

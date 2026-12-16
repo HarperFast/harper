@@ -229,6 +229,16 @@ describe('SQL UPDATE SET evaluation on the v2 engine', function () {
 			assert.strictEqual((await updated(Typed, { id: 1, big: 7n }, 'big = big / 2')).big, 3n);
 		});
 
+		it('writes an exact BigInt result to a number attribute as that number', async () => {
+			assert.strictEqual((await updated(Typed, { id: 1, big: -3n, ratio: 0 }, 'ratio = ABS(big)')).ratio, 3);
+			assert.strictEqual((await updated(Typed, { id: 1, big: -3n, qty: 0 }, 'qty = ROUND(big)')).qty, -3);
+			await seed(Typed, { id: 1, big: 9007199254740993n, ratio: 0 });
+			await assert.rejects(sql('UPDATE test.SqlSetFoldTyped SET ratio = big WHERE id = 1'), (error) => {
+				assert.strictEqual(error.statusCode, 400);
+				return true;
+			});
+		});
+
 		it('rejects a fractional number written to a BigInt attribute with a 400', async () => {
 			await seed(Typed, { id: 1, big: 7n });
 			await assert.rejects(sql('UPDATE test.SqlSetFoldTyped SET big = 3.5 WHERE id = 1'), (error) => {

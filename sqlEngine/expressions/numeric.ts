@@ -321,7 +321,6 @@ export class ExactSum {
 		return addRatios({ numerator: whole, denominator: 1n }, ratioOf(this.#fraction));
 	}
 
-	/** The total divided by `count`, rounded once. */
 	quotient(count = 1): Numeric {
 		const total = this.ratio();
 		if (total === undefined) return this.#fraction;
