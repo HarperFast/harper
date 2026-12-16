@@ -860,6 +860,10 @@ export type TransactionWrite = {
 	// The call this write's `before` hook made to the table's source: pending, for a later write to the key to wait
 	// on, or null once made synchronously.
 	sourceWritten?: Promise<unknown> | null;
+	// The whole record that call put to the source, which a later incremental write to the key merges onto.
+	sentToSource?: any;
+	// The hook merged onto a record other than the entry the commit merges onto, so the commit stores a stub.
+	baseFromSource?: boolean;
 	// The record lock covering this write's key, whichever instance staged it; DatabaseTransaction.save()
 	// applies the lock's stamps, floor and liveness checks through it.
 	lockHandle?: RecordLockHandle;
