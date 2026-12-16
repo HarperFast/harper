@@ -259,7 +259,7 @@ function conditionRecordId(resource, target: RequestTarget, request) {
 		const id = structured ? parsed.id : parsed;
 		const property = structured ? parsed.property : probe.property;
 		// as the table's isRecordOf reads the dispatched target
-		if (property || probe.select || probe.isCollection || !(id || id === 0)) return;
+		if (property || probe.select || probe.isCollection || !(id || id === 0 || id === 0n)) return;
 		return resource.coerceId(id);
 	} catch {
 		return;
