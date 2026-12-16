@@ -194,7 +194,8 @@ Every other value is kept:
   body is not null.
 - A row that is not a deleted record and whose expiry is not finite or is before the epoch, and every
   row when `cutoff` is not finite.
-- A row whose key is a symbol: Harper keeps rows of its own under such keys in a table's store.
+- A row whose key is a symbol: Harper keeps rows of its own under such keys in a table's store. A
+  binary key that begins with the same byte (`0x02`) is kept too.
 - A row that carries any flag outside `recordHeader().REMOVABLE_FLAGS`. Removing a key is all a
   compaction does, so rows Harper has to clean up itself stay for its cleanup scan: a row with blobs
   (`HAS_BLOBS`) owns files, a `REPLICA` is turned back into a stub, and `INVALIDATED` and `EVICTED`
@@ -204,9 +205,18 @@ Every other value is kept:
 ### What the caller must guarantee
 
 - Every value in the column family was written with the header. A value written without one that
-  happens to begin with the same bytes cannot be told apart from a row.
-- Removing the key is the whole cleanup. A record with entries in an index, for example, must not be in
-  a column family that has an `expiration` rule.
+  happens to begin with the same bytes cannot be told apart from a row. A store that `copyDb` migrated
+  can hold such values, since it writes a source record that had no version without a header.
+- Removing the key is the whole cleanup. A record with entries in an index must not be in a column
+  family that has an `expiration` rule, and neither must a caching table's: its cleanup leaves a row
+  alone while a fetch from the source holds the record's lock, which a compaction cannot see.
+- `graceMs` is at least the table's eviction time. Harper keeps an expired record until its eviction
+  time has passed too, and a shorter grace removes it sooner.
+- `retentionMs` is at least as long as anything still needs the deletion: the audit retention, and
+  the longest time a replication peer can take to catch up. Once the row is gone, an older write from
+  such a peer recreates the record.
+- The rules do not need to change while the column family is open. A filter's rules are fixed, and
+  rocksdb-js refuses a different filter for a column family that any thread has open.
 
 ### The contract with rocksdb-js
 

@@ -155,11 +155,14 @@ napi_value recordFilterAddress(napi_env env, napi_callback_info info) {
 
 bool readBytes(napi_env env, napi_value value, const char* message, const uint8_t** bytes, size_t* length) {
 	bool isTypedArray = false;
+	bool unshared = false;
 	napi_typedarray_type type;
+	napi_value buffer;
 	void* data = nullptr;
+	// not over a SharedArrayBuffer: another thread could change the bytes during the decision
 	if (napi_is_typedarray(env, value, &isTypedArray) != napi_ok || !isTypedArray ||
-		napi_get_typedarray_info(env, value, &type, length, &data, nullptr, nullptr) != napi_ok ||
-		type != napi_uint8_array) {
+		napi_get_typedarray_info(env, value, &type, length, &data, &buffer, nullptr) != napi_ok ||
+		type != napi_uint8_array || napi_is_arraybuffer(env, buffer, &unshared) != napi_ok || !unshared) {
 		napi_throw_type_error(env, nullptr, message);
 		return false;
 	}
@@ -180,8 +183,9 @@ napi_value evaluateRecordFilter(napi_env env, napi_callback_info info) {
 	const uint8_t* value;
 	size_t keyLength;
 	size_t valueLength;
-	if (!readBytes(env, argv[1], "The key must be a Uint8Array", &key, &keyLength)) return nullptr;
-	if (!readBytes(env, argv[2], "The value must be a Uint8Array", &value, &valueLength)) return nullptr;
+	if (!readBytes(env, argv[1], "The key must be a Uint8Array that is not shared", &key, &keyLength)) return nullptr;
+	if (!readBytes(env, argv[2], "The value must be a Uint8Array that is not shared", &value, &valueLength))
+		return nullptr;
 	napi_valuetype type;
 	double cutoffMs;
 	if (napi_typeof(env, argv[3], &type) != napi_ok || type != napi_number ||

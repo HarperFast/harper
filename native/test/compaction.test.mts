@@ -128,10 +128,19 @@ describe('record filter rules', () => {
 			() => createRecordFilter({ [Symbol('expiration')]: { graceMs: 0 }, tombstone: { retentionMs: 0 } } as object),
 			/Unknown record filter rule Symbol\(expiration\)/
 		);
-		const inherited = Object.create({ expiration: { graceMs: 0 } });
-		assert.throws(() => createRecordFilter(inherited), /needs an expiration or a tombstone rule/);
-		const inheritedOption = { expiration: Object.create({ graceMs: 0 }) };
-		assert.throws(() => createRecordFilter(inheritedOption), /expiration\.graceMs must/);
+		const inherited = Object.assign(Object.create({ expiration: { graceMs: 0 } }), { tombstone: { retentionMs: 0 } });
+		assert.throws(() => createRecordFilter(inherited), /expiration must be an own property/);
+		let read = false;
+		const inheritedOption = {
+			expiration: Object.create({
+				get graceMs() {
+					read = true;
+					return 0;
+				},
+			}),
+		};
+		assert.throws(() => createRecordFilter(inheritedOption), /graceMs must be an own property/);
+		assert.strictEqual(read, false);
 	});
 
 	it('refuses rules that are not objects, and a filter with no rule', () => {
@@ -166,6 +175,9 @@ describe('record filter rules', () => {
 		assert.throws(() => wouldRemoveRecord(both, 'key' as unknown as Uint8Array, expired(), AFTER_GRACE), /key must be/);
 		assert.throws(() => wouldRemoveRecord(both, KEY, new Uint16Array(16) as unknown as Uint8Array, 1), /value must be/);
 		assert.throws(() => wouldRemoveRecord(both, KEY, expired(), '1' as unknown as number), /cutoff must be/);
+		const shared = new Uint8Array(new SharedArrayBuffer(32));
+		assert.throws(() => wouldRemoveRecord(both, shared, expired(), AFTER_GRACE), /key must be .* not shared/);
+		assert.throws(() => wouldRemoveRecord(both, KEY, shared, AFTER_GRACE), /value must be .* not shared/);
 	});
 });
 
@@ -220,7 +232,9 @@ describe('record filter decision', () => {
 	});
 
 	it("keeps Harper's own rows in a table's store, whose keys are symbols", () => {
-		for (const key of [Buffer.from([recordHeader.SYMBOL_KEY_LEADING_BYTE, 0x69, 0x64]), Buffer.alloc(0)]) {
+		const symbolKey = Buffer.from([recordHeader.SYMBOL_KEY_LEADING_BYTE, 0x69, 0x64]);
+		const binaryKey = Buffer.from([recordHeader.SYMBOL_KEY_LEADING_BYTE, 0xff]);
+		for (const key of [symbolKey, binaryKey, Buffer.alloc(0)]) {
 			assert.strictEqual(wouldRemoveRecord(both, key, expired(), Number.MAX_VALUE), false);
 			assert.strictEqual(wouldRemoveRecord(both, key, tombstone(), Number.MAX_VALUE), false);
 		}
@@ -291,7 +305,6 @@ describe('record filter decision', () => {
 	});
 
 	it('cannot tell a headerless value that spells a header from a row', () => {
-		// which is why only a column family whose every value Harper wrote with a header may have a filter
 		const structured = Buffer.from([0x42, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0x08, 0, 0, 0xc0]);
 		assert.strictEqual(removes(tombstoneOnly, structured, AFTER_RETENTION), true);
 	});
@@ -526,7 +539,6 @@ describe('record filter interning', () => {
 		]);
 		assert.strictEqual(first[0], recordFilterAddress(both));
 		assert.deepStrictEqual(second, first);
-		// both workers have exited: the filter outlives the threads that created it
 		const [afterExit] = await addressesFromWorker([firstSeenInWorker]);
 		assert.strictEqual(afterExit, first[1]);
 		const here = createRecordFilter(firstSeenInWorker);

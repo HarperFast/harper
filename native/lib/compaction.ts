@@ -47,9 +47,15 @@ const RULES: Record<string, string> = { expiration: 'graceMs', tombstone: 'reten
 
 // Own properties only, hidden ones included: a rule decides what a compaction deletes, so neither an
 // inherited property nor a misspelled one may pass unnoticed.
+function ownOrAbsent(object: object, name: string): unknown {
+	if (Object.hasOwn(object, name)) return (object as Record<string, unknown>)[name];
+	if (name in object) throw new TypeError(`${name} must be an own property`);
+	return undefined;
+}
+
 function ruleDuration(rules: object, rule: string): number | undefined {
 	const option = RULES[rule];
-	const settings = Object.hasOwn(rules, rule) ? (rules as Record<string, unknown>)[rule] : undefined;
+	const settings = ownOrAbsent(rules, rule);
 	if (settings === undefined) return undefined;
 	if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
 		throw new TypeError(`The ${rule} rule must be an object with ${option}`);
@@ -57,8 +63,8 @@ function ruleDuration(rules: object, rule: string): number | undefined {
 	for (const key of Reflect.ownKeys(settings)) {
 		if (key !== option) throw new TypeError(`Unknown ${rule} rule option ${String(key)}`);
 	}
-	const duration = (settings as Record<string, unknown>)[option];
-	if (!Object.hasOwn(settings, option) || typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
+	const duration = ownOrAbsent(settings, option);
+	if (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
 		throw new TypeError(`${rule}.${option} must be a finite number of milliseconds, 0 or more`);
 	}
 	return duration;
