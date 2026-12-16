@@ -16,7 +16,7 @@ import { getStorageSpaceStats } from '../server/storageReclamation.ts';
 import { DeferredJobCompletion, JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { pinBackup, readBackupPins, withBackupRepositoryLock } from './backupRepository.ts';
-import { readAllManifests, readBackupManifest } from './backupManifest.ts';
+import { type BackupManifest, readAllManifests, readBackupManifest } from './backupManifest.ts';
 import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed, nearestExistingAncestor } from './blobBackup.ts';
 import {
 	acquireRestoreLock,
@@ -373,7 +373,7 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 					throw restoreSourceHint(error, databaseName, request.requestedBackupId);
 				}
 				const blobRoots = getBlobPathsForDatabaseName(databaseName);
-				await assertBlobSnapshotRestorable(backupDir, resolved.backupId, blobRoots);
+				await assertBlobSnapshotRestorable(backupDir, resolved.backupId, blobRoots, resolved.manifest);
 				assertEngineOnlyRestoreAllowed(databaseName, {
 					backupHasBlobs: resolved.manifest.blobs,
 					allowEngineOnly: request.allowEngineOnly,
@@ -714,6 +714,26 @@ async function adoptOrTakePreRestoreBackup(lock: RestoreLock, receipt: RestoreRe
 	return writeRestoreReceipt(lock, { ...receipt, pre_restore_backup_id: backupId, pre_restore_pin_id: pinId });
 }
 
+/**
+ * A source this start's blob paths cannot address, or whose recorded count is malformed, is refused
+ * the way a moved database path is: terminally, since another boot would refuse it again.
+ */
+async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, check: () => unknown): Promise<boolean> {
+	try {
+		await check();
+		return false;
+	} catch (error) {
+		if (!(error instanceof ClientError)) throw error;
+		await failAttempt(
+			lock,
+			receipt,
+			`${error.message} This attempt replaced nothing; once that is fixed, finish it with restore_backup resume=true, or withdraw it with restore_backup cancel=true`,
+			true
+		);
+		return true;
+	}
+}
+
 async function failAttempt(lock: RestoreLock, receipt: RestoreReceipt, reason: string, terminal: boolean) {
 	// the caller's copy can predate this attempt's pre-restore checkpoint
 	const current = readRestoreReceipt(lock.dbPath);
@@ -810,6 +830,26 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			);
 			return false;
 		}
+		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
+		const countCheck = (manifest?: BackupManifest) => () =>
+			assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, manifest);
+		let staged: { waived?: string[] } | undefined;
+		// A source this instance cannot address is refused ahead of the rollback copy it would waste. A
+		// managed manifest that cannot be read yet is left to the full resolution after the copy.
+		if (isStagedReceipt(receipt)) {
+			const { assertStagedRootCount, readStagedRecord } = await import('./archiveStaging.ts');
+			const record = readStagedRecord(receipt.staging_dir!, receipt.database);
+			if (await refusedForBlobRoots(lock, receipt, () => assertStagedRootCount(record, blobRoots))) return false;
+			staged = record;
+		} else {
+			const early = await readBackupManifest(receipt.backup_dir, receipt.backup_id!).catch(() => null);
+			// best effort: only a refusal decides here, anything else is the full check's to report
+			const earlyCheck = () =>
+				countCheck(early!)().catch((error) => {
+					if (error instanceof ClientError) throw error;
+				});
+			if (early && (await refusedForBlobRoots(lock, receipt, earlyCheck))) return false;
+		}
 		if (receipt.state === 'pending' && receipt.retain_previous && receipt.pre_restore_backup_id === undefined) {
 			try {
 				receipt = await adoptOrTakePreRestoreBackup(lock, receipt);
@@ -829,11 +869,9 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				return false;
 			}
 		}
-		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
 		let source: Pick<ApplyOptions, 'manifest' | 'waived'>;
-		if (isStagedReceipt(receipt)) {
-			const { readStagedRecord } = await import('./archiveStaging.ts');
-			source = { waived: readStagedRecord(receipt.staging_dir!, receipt.database).waived ?? [] };
+		if (staged) {
+			source = { waived: staged.waived ?? [] };
 			if (source.waived.length > 0) {
 				logger.warn(
 					`Restoring database '${receipt.database}' from ${describeRestoreSource(receipt)} with accept_incompatible_backup; waived: ${source.waived.join('; ')}`
@@ -846,7 +884,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				receipt.source_database,
 				receipt.options.accept_incompatible_backup === true
 			);
-			await assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots);
+			if (await refusedForBlobRoots(lock, receipt, countCheck(source.manifest))) return false;
 		}
 		receipt = writeRestoreReceipt(lock, { ...receipt, state: 'applying' });
 		receipt = await applyProveAndCommit(lock, receipt, {

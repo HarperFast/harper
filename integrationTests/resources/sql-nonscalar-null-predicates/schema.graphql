@@ -1,0 +1,13 @@
+type EntityAttribute @table @export {
+	id: ID @primaryKey
+	entityId: String @indexed
+	attrValue: Any @indexed
+	label: String
+}
+
+type TaggedProduct @table @export {
+	id: ID @primaryKey
+	category: String @indexed
+	tags: [String] @indexed
+	label: String
+}

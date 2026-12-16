@@ -36,6 +36,9 @@ function client(listener, protocolVersion) {
 	const socket = { handlers: {}, sent: [], _socket: rawSocket, close() {}, terminate() {}, destroy() {} };
 	socket.send = (packet) => socket.sent.push(packet);
 	socket.on = (event, handler) => (socket.handlers[event] = handler);
+	socket.removeListener = (event, handler) => {
+		if (socket.handlers[event] === handler) delete socket.handlers[event];
+	};
 	const headers = { 'sec-websocket-protocol': 'mqtt' };
 	const request = { headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user };
 	listener(socket, request, Promise.resolve({ status: 200 }), () => {});
@@ -52,6 +55,9 @@ function client(listener, protocolVersion) {
 		},
 	};
 }
+
+// a frame read before the upgrade's verdict is held, not parsed: these tests watch the parse itself
+const admitted = () => new Promise((resolve) => setImmediate(resolve));
 
 describe('MQTT packet parsing across connections', function () {
 	this.timeout(20_000);
@@ -275,6 +281,7 @@ describe('MQTT packet parsing across connections', function () {
 
 	it('keeps no CONNECT, which carries its password, on a parser left mid-packet by the read it came in', async () => {
 		const connection = client(listener, 4);
+		await admitted();
 		const connect = connection.encode({
 			cmd: 'connect',
 			protocolId: 'MQTT',
@@ -299,6 +306,7 @@ describe('MQTT packet parsing across connections', function () {
 			return v8.queryObjects(Parser, { format: 'count' });
 		};
 		const clients = Array.from({ length: 20 }, () => client(listener, 4));
+		await admitted();
 		const connect = (i) =>
 			clients[i].read(
 				clients[i].encode({

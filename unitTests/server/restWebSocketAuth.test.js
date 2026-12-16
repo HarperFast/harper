@@ -42,6 +42,11 @@ function fakeWebSocket() {
 		close: (code, reason) => closes.push({ code, reason }),
 		send: () => {},
 		on: () => {},
+		removeListener: () => {},
+		// closed as soon as close() is called, as a uWS socket is
+		get readyState() {
+			return closes.length ? 3 : 1;
+		},
 	};
 }
 

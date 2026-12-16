@@ -226,6 +226,17 @@ describe('archive staging', function () {
 			);
 			assert.throws(() => verifyStagedSwap(record, databaseDir, [blobRoots[0]]), /storage.blobPaths changed/);
 			assert.throws(() => verifyStagedSwap(record, join(root, 'elsewhere', 'orders'), blobRoots), /changed/);
+			const engineOnly = {
+				...record,
+				engine_only: true,
+				parts: [record.parts[0]],
+				manifest: { blobs: false, blob_root_count: 2 },
+			};
+			assert.throws(
+				() => verifyStagedSwap(engineOnly, databaseDir, [blobRoots[0]]),
+				(error) => error.statusCode === 409 && /2 blob root\(s\), but this instance now has 1/.test(error.message)
+			);
+			verifyStagedSwap(engineOnly, databaseDir, blobRoots);
 			assert.strictEqual(readFileSync(join(databaseDir, 'content'), 'utf8'), 'live', 'nothing was touched');
 		});
 

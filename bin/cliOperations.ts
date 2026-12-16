@@ -67,6 +67,7 @@ const TRANSPORT_ONLY_FIELDS = new Set([
 	'json',
 	'skip_node_modules',
 	'skip_symlinks',
+	'skip_local_env',
 	// deploy-by-reference opt-in: consumed client-side to build `package` (and derive `credentials`),
 	// never sent to the server. (`credentials`, plural, IS a real operation field and is sent.)
 	'by_ref',
@@ -314,7 +315,15 @@ function resolveTransportCredentials(req: any, urlCredentials: { username: strin
 // file — the command line already exposes it to shell history and process listings; the log
 // shouldn't be a third copy. This list is by field name, not exhaustive — any future secret-bearing
 // arg (a token, a key) needs to be added here explicitly, or it will reach logger.trace unredacted.
-const SECRET_FIELDS = new Set(['auth_password', 'password', 'token']);
+const SECRET_FIELDS = new Set([
+	'auth_password',
+	'password',
+	'token',
+	'sas',
+	'account_key',
+	'secret_access_key',
+	'session_token',
+]);
 
 // `target=https://admin:secret@host` carries a password too, so masking the userinfo is part of
 // making a target printable — the same string is echoed by the "Connecting to ..." line.
@@ -330,11 +339,23 @@ function redactTargetUrl(target: unknown): unknown {
 	}
 }
 
+// A restore source's path or query may itself be the bearer (a presigned URL, a SAS); keep its origin.
+function redactSource(source: unknown): unknown {
+	if (typeof source !== 'string') return source == null ? source : '***';
+	try {
+		const url = new URL(source);
+		return url.protocol === 'https:' ? `${url.origin} (redacted)` : `${url.protocol}//${url.host}/***`;
+	} catch {
+		return '***';
+	}
+}
+
 function redactCredentials(req: any): any {
 	const redacted: any = {};
 	for (const [key, value] of Object.entries(req)) {
 		if (SECRET_FIELDS.has(key) && value) redacted[key] = '***';
 		else if (key === 'target') redacted[key] = redactTargetUrl(value);
+		else if (key === 'source') redacted[key] = redactSource(value);
 		else redacted[key] = value;
 	}
 	return redacted;
@@ -614,6 +635,18 @@ export function prepareDeployByRef(req: any): void {
 
 const PREPARE_OPERATION: any = {
 	restore_backup: async (req) => {
+		if (req.source !== undefined) {
+			const { sourceFromCli } = await import('../dataLayer/archiveSources/index.ts');
+			const source = typeof req.source === 'string' ? sourceFromCli(req.source, req, process.env) : undefined;
+			if (!source) {
+				throw new Error('source= must be an https:// URL, s3://<bucket>/<key> or azure://<account>/<container>/<blob>');
+			}
+			for (const consumed of ['region', 'endpoint', 'endpoint_suffix']) delete req[consumed];
+			req.source = source;
+			// only restore_backup_archive pulls: restore_backup elsewhere would restore the latest managed backup
+			req.operation = terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE;
+			return;
+		}
 		if (req.file === undefined) return;
 		const archivePath = resolvePath(req.file);
 		let stats: fs.Stats;
@@ -670,6 +703,7 @@ const PREPARE_OPERATION: any = {
 		const packageOptions = {
 			skip_node_modules: req.skip_node_modules !== false,
 			skip_symlinks: req.skip_symlinks === true,
+			skip_local_env: req.skip_local_env !== false,
 		};
 		// Store path + options for deferred stream creation after the renderer is set up,
 		// so the pre-gzip onBytes callback can be wired directly to renderer.countUploadBytes.
@@ -687,6 +721,13 @@ const PREPARE_OPERATION: any = {
 			process.stderr.write(
 				`warning: skipping ${scan.danglingSymlinks.length} broken symlink(s) — their linked content will NOT be deployed:\n` +
 					scan.danglingSymlinks.map((p) => `  ${p}\n`).join('')
+			);
+		}
+		if (scan.localEnvFiles.length) {
+			process.stderr.write(
+				`Leaving out ${scan.localEnvFiles.length} local env file(s), which are not meant to be deployed ` +
+					'(skip_local_env=false deploys them):\n' +
+					scan.localEnvFiles.map((p) => `  ${p}\n`).join('')
 			);
 		}
 		req._multipart = true;
