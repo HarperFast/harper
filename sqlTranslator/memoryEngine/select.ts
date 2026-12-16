@@ -1113,16 +1113,15 @@ function runningSum(key: string): RunningSum {
 		add(g, addend) {
 			const current = g[key];
 			if (isNumeric(current) && (isNumeric(addend) || typeof addend === 'boolean')) {
-				// with no parts yet, `current` is exact, and a safe integer sum of safe integers stays so
+				// with no parts yet, `current` is exact, so a safe integer sum of safe integers needs none
 				if (
 					g[partsKey] === undefined &&
-					typeof addend === 'number' &&
-					Number.isSafeInteger((current as any) + addend)
+					Number.isSafeInteger(current) &&
+					Number.isSafeInteger(addend) &&
+					Number.isSafeInteger((current as number) + (addend as number))
 				) {
-					if (Number.isSafeInteger(current) && Number.isInteger(addend)) {
-						g[key] = (current as number) + addend;
-						return undefined;
-					}
+					g[key] = (current as number) + (addend as number);
+					return undefined;
 				}
 				const parts = partsOf(g);
 				if (addToParts(parts, numericValue(addend))) {

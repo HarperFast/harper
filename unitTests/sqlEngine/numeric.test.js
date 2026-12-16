@@ -172,7 +172,7 @@ describe('BigInt arithmetic kernel', () => {
 			assert.deepStrictEqual(sumOf([B + 1n, B + 2n], 2), [true, 9007199254740994]);
 		});
 
-		it('carries no number-only product past 2^53 as a BigInt', () => {
+		it('carries a number-only whole product exactly up to the double range, in any row order', () => {
 			const partsProduct = (values) => {
 				const parts = newProductParts();
 				for (const value of values) multiplyParts(parts, value);
@@ -181,8 +181,16 @@ describe('BigInt arithmetic kernel', () => {
 			assert.strictEqual(partsProduct([2 ** 30, 2 ** 20, 3n]), 3n * 2n ** 50n);
 			assert.strictEqual(partsProduct([0.5, 4n]), 2n);
 			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30]), undefined);
-			assert.throws(() => partsProduct([2 ** 30, 2 ** 30, 3n]), /larger than/);
+			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30, 3n]), 3n * 2n ** 60n);
+			assert.strictEqual(partsProduct([3n, 2 ** 30, 2 ** 30]), 3n * 2n ** 60n);
+			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30, 0n]), 0n);
 			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30, 0, 3n]), 0n);
+			assert.strictEqual(partsProduct([1e300, 3, 3n]), 9n * BigInt(1e300));
+			// past 2^1024 the number product is Infinity and is not carried: a BigInt after it is a 400, unless a zero comes
+			assert.throws(() => partsProduct([2 ** 600, 2 ** 600, 3n]), /past 2\^1024/);
+			assert.strictEqual(partsProduct([2 ** 600, 2 ** 600, 3n, 0n]), 0n);
+			assert.strictEqual(partsProduct([2 ** 600, 2 ** 600, 0, 3n]), 0n);
+			assert.strictEqual(partsProduct([3n, 2 ** 600, 2 ** 600]), 3n * 2n ** 1200n);
 		});
 
 		it('multiplies exactly, and refuses a product past the bound', () => {
