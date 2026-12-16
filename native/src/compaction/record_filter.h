@@ -11,7 +11,8 @@ namespace harper::compaction {
 
 // A version that begins with this byte is a time between April 1970 and the year 19809.
 inline constexpr uint8_t VERSION_LEADING_BYTE = 0x42;
-// ordered-binary begins a symbol key, and no other, with this byte: Harper's own rows in a table's store
+// ordered-binary begins a symbol key with this byte, and no other key Harper encodes: Harper's own rows
+// in a table's store
 inline constexpr uint8_t SYMBOL_KEY_LEADING_BYTE = 2;
 inline constexpr uint8_t ACTION_32_BIT = 14;
 inline constexpr uint8_t MSGPACK_NIL = 0xc0;
@@ -49,7 +50,6 @@ struct RecordFilterRules {
 	double tombstoneRetentionMs;
 };
 
-// ctx is a RecordFilterRules
 int decideRecord(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t* value, size_t valueLength,
 	double cutoffMs) noexcept;
 
