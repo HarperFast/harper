@@ -187,7 +187,7 @@ if (VERSION_REUSED === FULL_WRITE_HEAD)
 	throw new Error(`rocksdb-js VERSION_NOT_UNIQUE_FLAG (${VERSION_REUSED}) collides with FULL_WRITE_HEAD`);
 // storage-format.md, "Primary-record null marker"
 export const NULL_RECORD = 0x80000;
-const MSGPACK_NIL = 0xc0;
+export const MSGPACK_NIL = 0xc0;
 if (VERSION_REUSED === NULL_RECORD)
 	throw new Error(`rocksdb-js VERSION_NOT_UNIQUE_FLAG (${VERSION_REUSED}) collides with NULL_RECORD`);
 function versionIsReused(newVersion: number, existingEntry: { version?: number } | undefined): boolean {
@@ -217,7 +217,7 @@ export class RecordObject {
 // msgpackr's RESERVE_START_SPACE option carries the reserved byte count in the LOW BYTE of the same
 // word as its flags (`encodeOptions & 0xff`, msgpackr `pack`), so the metadata prefix this encoder
 // reserves cannot exceed it.
-const MAX_RESERVED_START_SPACE = 255;
+export const MAX_RESERVED_START_SPACE = 255;
 export let lastValueEncoding: Buffer | undefined;
 let timestampNextEncoding = 0,
 	metadataInNextEncoding = -1,

@@ -1,0 +1,52 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+// The header of a RocksDB primary record as resources/RecordEncoder.ts writes it, big-endian:
+// version (float64) at 0, the tag byte at 8, 24 flag bits at 9-11, then one payload per payload flag
+// in the order of the offsets below, then the MessagePack body. native/test/compaction.test.mts
+// fails when a value here differs from the TypeScript export of the same name.
+namespace harper::compaction {
+
+inline constexpr uint8_t VERSION_LEADING_BYTE = 0x42;
+inline constexpr uint8_t ACTION_32_BIT = 14;
+inline constexpr uint8_t MSGPACK_NIL = 0xc0;
+// msgpackr reserves the header in one byte of its encode options (MAX_RESERVED_START_SPACE)
+inline constexpr size_t MAX_HEADER_SIZE = 255;
+
+inline constexpr uint32_t INVALIDATED = 0x1;
+inline constexpr uint32_t REPLICA = 0x4;
+inline constexpr uint32_t EVICTED = 0x8;
+inline constexpr uint32_t HAS_EXPIRATION = 0x10;
+inline constexpr uint32_t HAS_RESIDENCY_ID = 0x20;
+inline constexpr uint32_t HAS_NODE_ID = 0x40;
+inline constexpr uint32_t HAS_ADDITIONAL_AUDIT_REFS = 0x80;
+inline constexpr uint32_t HAS_STRUCTURE_UPDATE = 0x100;
+inline constexpr uint32_t HAS_RESIDENCY_SLOT = 0x200;
+inline constexpr uint32_t HAS_BLOBS = 0x2000;
+inline constexpr uint32_t LOCAL_ONLY = 0x8000;
+inline constexpr uint32_t VERSION_REUSED = 0x10000;
+inline constexpr uint32_t FULL_WRITE_HEAD = 0x40000;
+inline constexpr uint32_t NULL_RECORD = 0x80000;
+inline constexpr uint32_t HAS_REPLICA_DEADLINE = 0x200000;
+
+// A row is removable only while every flag it carries is one of these: removing its key then leaves
+// nothing behind. The rest, and any bit a later Harper assigns, keep the row for Harper's own cleanup:
+// INVALIDATED and EVICTED rows steer a read to the record's source or owner, a REPLICA is demoted to a
+// stub rather than removed (its deadline comes with HAS_REPLICA_DEADLINE), HAS_BLOBS owns files outside
+// the database, and HAS_STRUCTURE_UPDATE belongs to audit entries.
+inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_NODE_ID |
+	HAS_ADDITIONAL_AUDIT_REFS | HAS_RESIDENCY_SLOT | LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
+
+// A negative duration turns its rule off.
+struct RecordFilterRules {
+	double expirationGraceMs;
+	double tombstoneRetentionMs;
+};
+
+// rocksdb_js_record_filter_v1::decide, with a RecordFilterRules as ctx.
+int decideRecord(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t* value, size_t valueLength,
+	double cutoffMs) noexcept;
+
+} // namespace harper::compaction

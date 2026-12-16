@@ -1,0 +1,86 @@
+import { loadAddon } from './addon.ts';
+
+/**
+ * What a RocksDB compaction may remove from a table's primary records. A rule left out removes nothing.
+ */
+export interface RecordFilterRules {
+	/** Remove a record once the expiry in its header, plus `graceMs`, has passed. */
+	expiration?: { graceMs: number };
+	/** Remove a deleted record's row once its version is `retentionMs` old. */
+	tombstone?: { retentionMs: number };
+}
+
+declare const recordFilterBrand: unique symbol;
+/**
+ * A record filter for rocksdb-js's `compactionFilter: { native }` open option. Equal rules give every
+ * thread a filter at the same address, which is what rocksdb-js compares.
+ */
+export type RecordFilter = { readonly [recordFilterBrand]: true };
+
+interface NativeBinding {
+	recordHeader: Readonly<Record<string, number>>;
+	createRecordFilter(graceMs: number | undefined, retentionMs: number | undefined): RecordFilter;
+	recordFilterAddress(filter: RecordFilter): bigint;
+	evaluateRecordFilter(filter: RecordFilter, key: Uint8Array, value: Uint8Array, cutoffMs: number): boolean;
+}
+
+const native = loadAddon().compaction as NativeBinding;
+
+/** The primary-record header constants the native decision is compiled with. */
+export const recordHeader = native.recordHeader;
+
+const RULES: Record<string, string> = { expiration: 'graceMs', tombstone: 'retentionMs' };
+
+// Own properties only, hidden ones included: a rule decides what a compaction deletes, so neither an
+// inherited property nor a misspelled one may pass unnoticed.
+function ruleDuration(rules: object, rule: string): number | undefined {
+	if (!Object.hasOwn(rules, rule)) return undefined;
+	const option = RULES[rule];
+	const settings = (rules as Record<string, unknown>)[rule];
+	if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
+		throw new TypeError(`The ${rule} rule must be an object with ${option}`);
+	}
+	for (const key of Reflect.ownKeys(settings)) {
+		if (key !== option) throw new TypeError(`Unknown ${rule} rule option ${String(key)}`);
+	}
+	const duration = (settings as Record<string, unknown>)[option];
+	if (!Object.hasOwn(settings, option) || typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
+		throw new TypeError(`${rule}.${option} must be a finite number of milliseconds, 0 or more`);
+	}
+	return duration;
+}
+
+/**
+ * The filter for `rules`. A filter that removes nothing is refused: rocksdb-js cannot tell that from one
+ * that does, so opening a column family with it would stop a later open from turning a rule on. Open
+ * with `compactionFilter: {}` instead.
+ */
+export function createRecordFilter(rules: RecordFilterRules): RecordFilter {
+	if (rules === null || typeof rules !== 'object' || Array.isArray(rules)) {
+		throw new TypeError('Record filter rules must be an object');
+	}
+	for (const key of Reflect.ownKeys(rules)) {
+		if (typeof key !== 'string' || !Object.hasOwn(RULES, key)) {
+			throw new TypeError(`Unknown record filter rule ${String(key)}`);
+		}
+	}
+	const graceMs = ruleDuration(rules, 'expiration');
+	const retentionMs = ruleDuration(rules, 'tombstone');
+	if (graceMs === undefined && retentionMs === undefined) {
+		throw new TypeError('A record filter needs an expiration or a tombstone rule');
+	}
+	return native.createRecordFilter(graceMs, retentionMs);
+}
+
+/** The address rocksdb-js receives for `filter`; equal for equal rules on every thread. */
+export function recordFilterAddress(filter: RecordFilter): bigint {
+	return native.recordFilterAddress(filter);
+}
+
+/**
+ * Whether a compaction whose cutoff is `cutoffMs` would remove `value`, decided by the same call
+ * rocksdb-js makes. For tests and diagnostics; nothing is removed.
+ */
+export function wouldRemoveRecord(filter: RecordFilter, key: Uint8Array, value: Uint8Array, cutoffMs: number): boolean {
+	return native.evaluateRecordFilter(filter, key, value, cutoffMs);
+}

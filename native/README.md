@@ -1,9 +1,13 @@
 # Harper's native code
 
 `native/` builds `harper.node`, the Node-API addon that carries Harper's native code. Each part is one
-property of the addon's exports; today the only part is `uws`, a binding for the
-[uWebSockets](https://github.com/uNetworking/uWebSockets) C++ HTTP and WebSocket server that serves
-Harper's optional uWS backend (`http.domainSocketServer`, `HARPER_UWS_HTTP`).
+property of the addon's exports:
+
+- `uws`, a binding for the [uWebSockets](https://github.com/uNetworking/uWebSockets) C++ HTTP and
+  WebSocket server that serves Harper's optional uWS backend (`http.domainSocketServer`,
+  `HARPER_UWS_HTTP`).
+- `compaction`, the decision a RocksDB compaction asks to learn whether it may remove one of Harper's
+  primary records.
 
 The addon is not a package of its own. Each Harper release publishes one platform package per target,
 `@harperfast/harper-<target>`, holding only `harper.node`, its LICENSE and NOTICE, at Harper's version;
@@ -18,8 +22,9 @@ dependencies, and npm installs the one for the current platform:
 
 The JavaScript ships inside Harper's own package (`lib/`, compiled into `dist/native/lib/`).
 `lib/addon.ts` loads `harper.node`: a checkout's own build when `native/` sits beside `package.json`,
-otherwise the platform package at exactly Harper's version. `lib/uws.ts` wraps the `uws` part. Where
-the addon does not load, Harper serves HTTP with Node's server and logs one warning.
+otherwise the platform package at exactly Harper's version. `lib/uws.ts` wraps the `uws` part and
+`lib/compaction.ts` the `compaction` part. Where the addon does not load, Harper serves HTTP with Node's
+server and logs one warning.
 
 Because it is built on Node-API, one binary per platform loads on every supported Node.js major,
 including pointer-compression builds.
@@ -135,6 +140,80 @@ example with `buffer.slice(0)`.
   promise that rejects, or an `onData` or `onWritable` callback that throws, has a response it left
   pending closed; the error still reaches `uncaughtException` or `unhandledRejection`, even when the
   app handles the rejection elsewhere too, so return the handled promise rather than the original.
+
+## The compaction part
+
+RocksDB can drop a record while it compacts the file that holds it, if something tells it which
+records are dead. `lib/compaction.ts` provides that decision for Harper's primary records, as a C
+function [rocksdb-js](https://github.com/HarperFast/rocksdb-js) calls on its compaction threads. Harper
+does not open any database with a filter yet; this part only provides the decision.
+
+```ts
+import { createRecordFilter } from './lib/compaction.ts';
+
+const filter = createRecordFilter({
+	expiration: { graceMs: 60_000 },
+	tombstone: { retentionMs: 3 * 24 * 60 * 60 * 1000 },
+});
+// RocksDatabase.open(path, { name, compactionFilter: { native: filter } })
+```
+
+- `createRecordFilter(rules)` returns the filter for `rules`. Each rule is optional, but a filter needs
+  at least one, and each duration must be a finite number of milliseconds, 0 or more. An unknown rule
+  or option throws.
+- `recordFilterAddress(filter)` returns the address rocksdb-js receives. Equal rules give every thread
+  the same address, because rocksdb-js treats a different address for an open column family as
+  different rules. A filter is never freed.
+- `wouldRemoveRecord(filter, key, value, cutoffMs)` makes the call rocksdb-js makes and returns its
+  answer. It is for tests and diagnostics and removes nothing.
+- `recordHeader` holds the header constants the decision was compiled with.
+
+### What a filter removes
+
+The decision reads the header `resources/RecordEncoder.ts` writes before each RocksDB primary record
+([storage-format.md](../storage-format.md)). `cutoff` is the time rocksdb-js passes: the current time,
+or the time the oldest open snapshot was taken if that is earlier.
+
+| Row                                         | Rule         | Removed when                     |
+| ------------------------------------------- | ------------ | -------------------------------- |
+| A deleted record: its body is a single null | `tombstone`  | `version + retentionMs < cutoff` |
+| Any other row that carries an expiry        | `expiration` | `expiresAt + graceMs < cutoff`   |
+
+A deleted record is judged by the `tombstone` rule only, so an expiry it carries cannot end its
+retention early. It is recognised by its body, which also covers rows written before the `NULL_RECORD`
+flag existed.
+
+Every other value is kept:
+
+- A value that does not start with a version and the header's tag byte, a header cut short or with no
+  body after it, a header longer than the encoder can write, or a `NULL_RECORD` flag on a row whose
+  body is not null.
+- A row with an expiry that is not a finite time after the epoch, and every row when `cutoff` is not
+  finite.
+- A row that carries any flag outside `recordHeader.REMOVABLE_FLAGS`. Removing a key is all a
+  compaction does, so rows Harper has to clean up itself stay for its cleanup scan: a row with blobs
+  (`HAS_BLOBS`) owns files, a `REPLICA` is turned back into a stub, and `INVALIDATED` and `EVICTED`
+  rows direct a read to the record's source. A flag a later Harper adds is kept as well, until it is
+  added to that list.
+
+### What the caller must guarantee
+
+- Every value in the column family was written with the header. A value written without one that
+  happens to begin with the same bytes cannot be told apart from a row.
+- Removing the key is the whole cleanup. A record with entries in an index, for example, must not be in
+  a column family that has an `expiration` rule.
+
+### The contract with rocksdb-js
+
+`src/compaction/rocksdb_js_record_filter.h` declares the struct the filter's address points to, and the
+Node-API type tag on the value that carries it. rocksdb-js has its own copy of those declarations;
+neither addon links against the other. Only raw bytes cross the call. The struct, its rules and the
+addon's code stay in memory for the life of the process: the addon keeps itself loaded once it has
+created a filter, since a compaction can run after every thread that loaded the addon has exited.
+
+`src/compaction/record_filter.h` repeats the header constants of `resources/RecordEncoder.ts`.
+`test/compaction.test.mts` fails when the two differ, and checks the decision against rows that
+`RecordEncoder` encodes.
 
 ## Building from source
 

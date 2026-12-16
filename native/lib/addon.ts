@@ -24,6 +24,7 @@ export const ADDON_FILENAME = 'harper.node';
 
 /** The parts of Harper's native code, each one property of `harper.node`'s exports. */
 export interface HarperAddon {
+	compaction: unknown;
 	uws: unknown;
 }
 
