@@ -722,12 +722,18 @@ function isServableToWaiter(entry: Partial<Entry> | undefined): boolean {
 	);
 }
 // A source write follows the last one its transaction made to the key: a put that first reads the source would
-// otherwise land after a later write's.
-function afterPriorSourceWrite(write: any, writeToSource: () => any) {
+// otherwise land after a later write's. A queued call checks that its write is still wanted.
+function afterPriorSourceWrite(write: any, writeToSource: () => any, stillWanted: () => void) {
 	let prior = write.priorWrite;
-	while (prior && !prior.sourceWritten) prior = prior.priorWrite;
-	const written = prior ? prior.sourceWritten.then(writeToSource) : writeToSource();
-	if (written?.then) write.sourceWritten = written;
+	while (prior && prior.sourceWritten === undefined) prior = prior.priorWrite;
+	const pending = prior?.sourceWritten;
+	const written = pending
+		? pending.then(() => {
+				stillWanted();
+				return writeToSource();
+			})
+		: writeToSource();
+	write.sourceWritten = written?.then ? written : null;
 	return written;
 }
 // An inherited static verb only dispatches to an instance method, so a class that defines none does not answer it.
@@ -7353,6 +7359,11 @@ export function makeTable(options): TableResourceClass {
 			const entry = entryBeforeWrite(this.#entry, id, transaction, reloadsCommitBase);
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const source = (this.constructor as any).source;
+			const stillWanted = () => {
+				if (transaction.timedOut) throw transactionOpenTooLongError();
+				if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
+				if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
+			};
 			const writeToSource = () => {
 				if (!source || (context as any)?.source) return;
 				if (fullUpdate) {
@@ -7366,28 +7377,40 @@ export function makeTable(options): TableResourceClass {
 					if (!sourceImplements(source, 'get'))
 						return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
 					return () =>
-						when(sourceWriteBase(source, id, context, write), (base: Partial<Entry> | undefined) => {
-							if (transaction.timedOut) throw transactionOpenTooLongError();
-							if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
-							if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
-							const baseRecord = base?.value ?? null;
-							// RocksDB has run this write's commit by the time a source read resolves, so the instance's
-							// record is put back once the merge has read the base through it
-							const held = this.#record;
-							this.#record = baseRecord;
-							let merged: any;
+						when(sourceWriteBase(source, id, context, write), (base: any) => {
+							// a base read from the source keeps the record's fill lock, so no read caches what the
+							// source held before this put
+							const release: (() => void) | undefined = base?.releaseWriteBase;
+							let written: any;
 							try {
-								merged = updateAndFreeze(this, recordUpdate, !tracksInstance);
-							} finally {
-								this.#record = held;
+								stillWanted();
+								const baseRecord = base?.value ?? null;
+								// RocksDB has run this write's commit by the time a source read resolves, so the
+								// instance's record is put back once the merge has read the base through it
+								const held = this.#record;
+								this.#record = baseRecord;
+								let merged: any;
+								try {
+									merged = updateAndFreeze(this, recordUpdate, !tracksInstance);
+								} finally {
+									this.#record = held;
+								}
+								// validation stamped a created time for a key it found no local record for
+								const created = createdTimeProperty?.name;
+								if (created && baseRecord?.[created] != null && merged[created] !== baseRecord[created])
+									merged = Object.freeze({ ...merged, [created]: baseRecord[created] });
+								else if (!baseRecord && primaryKey && merged[primaryKey] === undefined)
+									merged = Object.freeze({ [primaryKey]: id, ...merged });
+								written = source.put(id, merged, context);
+							} catch (error) {
+								release?.();
+								throw error;
 							}
-							// validation stamped a created time for a key it found no local record for
-							const created = createdTimeProperty?.name;
-							if (created && baseRecord?.[created] != null && merged[created] !== baseRecord[created])
-								merged = Object.freeze({ ...merged, [created]: baseRecord[created] });
-							else if (!baseRecord && primaryKey && merged[primaryKey] === undefined)
-								merged = Object.freeze({ [primaryKey]: id, ...merged });
-							return source.put(id, merged, context);
+							if (release) {
+								if (written?.then) written.then(release, release);
+								else release();
+							}
+							return written;
 						});
 				}
 				// a source class that defines neither answers 405
@@ -7510,7 +7533,7 @@ export function makeTable(options): TableResourceClass {
 						return false;
 					}
 				},
-				before: sourceWrite && (() => afterPriorSourceWrite(write, sourceWrite)),
+				before: sourceWrite && (() => afterPriorSourceWrite(write, sourceWrite, stillWanted)),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -9140,7 +9163,15 @@ export function makeTable(options): TableResourceClass {
 				lockHandle: undefined,
 				before:
 					(this.constructor as any).source?.delete && !(context as any)?.source
-						? () => afterPriorSourceWrite(write, () => (this.constructor as any).source.delete(id, undefined, context))
+						? () =>
+								afterPriorSourceWrite(
+									write,
+									() => (this.constructor as any).source.delete(id, undefined, context),
+									() => {
+										if (transaction.timedOut) throw transactionOpenTooLongError();
+										if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
+									}
+								)
 						: undefined,
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
@@ -15185,13 +15216,13 @@ export function makeTable(options): TableResourceClass {
 		write: any
 	): MaybePromise<Partial<Entry> | undefined> {
 		if (!context?.noCache) {
-			// not the instance's record: one held across other writes, or loaded stale, can be older
-			const local = priorStagedWrite(write)?.stagedEntry ?? primaryStore.getEntry(id);
+			// Not the instance's record: one held across other writes, or loaded stale, can be older. LMDB stages
+			// a transaction's writes after their hooks, so an earlier one to the key is then only at the source.
+			const local = priorStagedWrite(write)?.stagedEntry ?? (write.priorWrite ? undefined : primaryStore.getEntry(id));
 			if (isServableToWaiter(local)) return local;
 		}
 		if (context?.onlyIfCached) throw new ServerError('Entry is not cached', 504);
 		return getFromSource(source, id, undefined, context, undefined, false, true).catch((error) => {
-			// a missing record is created, as when get() returns nothing
 			if (isNotFoundFailure(error)) return undefined;
 			throw error;
 		});
@@ -16465,10 +16496,10 @@ export function makeTable(options): TableResourceClass {
 		// attribute this to the current user
 		const sourceContext = {
 			requestContext: context,
-			// provide access to previous data
-			replacingRecord: existingRecord,
+			// provide access to previous data; a stub is no body a 304 could stand for
+			replacingRecord: metadataFlags & INVALIDATED ? undefined : existingRecord,
 			replacingEntry: existingEntry,
-			replacingVersion: existingVersion,
+			replacingVersion: metadataFlags & INVALIDATED ? undefined : existingVersion,
 			// Once dropTable() has started, no new source-fill write may begin; still resolve the
 			// caller's read with fresh source data, just don't cache it into a table that's going away.
 			// No write can commit on a read-only node, so a fill there is served but never staged.
@@ -16485,6 +16516,7 @@ export function makeTable(options): TableResourceClass {
 			// we don't want to wait for the transaction because we want to return as fast as possible
 			// and let the transaction commit in the background
 			let resolved, sharedEntry: Entry;
+			let heldForWrite = false;
 			let stagedWrite: any;
 			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
@@ -16662,6 +16694,10 @@ export function makeTable(options): TableResourceClass {
 					if (!issuanceFailed && !sourceContext.noCacheStore && !writeBase) {
 						sharedEntry = resolvedEntry;
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
+					}
+					if (writeBase) {
+						heldForWrite = true;
+						(resolvedEntry as any).releaseWriteBase = releaseFill;
 					}
 					resolve(resolvedEntry);
 				} catch (error) {
@@ -16902,7 +16938,7 @@ export function makeTable(options): TableResourceClass {
 						fill.outcome = sharedEntry;
 						fill.unstoredRecord = !stagedWrite && (sharedEntry.value != null || existingEntry != null);
 					}
-					releaseFill();
+					if (!heldForWrite) releaseFill();
 					if (removedRecordWithBlobs) {
 						try {
 							// a write committed since the removal may reference the same files again

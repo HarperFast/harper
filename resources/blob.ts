@@ -2848,6 +2848,8 @@ export async function rimrafSteadily(path: string): Promise<unknown[]> {
 			try {
 				await unlinkPromised(join(path, entry.name));
 			} catch (error) {
+				// a deferred reclamation or an eviction removed it first
+				if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
 				logger.warn?.('Error deleting file', error);
 				failures.push(error);
 			}
@@ -2856,6 +2858,7 @@ export async function rimrafSteadily(path: string): Promise<unknown[]> {
 	try {
 		await rmdir(path);
 	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return failures;
 		logger.warn?.('Error deleting directory', error);
 		failures.push(error);
 	}
