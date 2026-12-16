@@ -4728,14 +4728,14 @@ export function nextOwnMessageOccurrence(
  */
 export function heldReturnedOwnEntry(
 	type: string,
-	readRow: () => { version?: number; nodeId?: number } | undefined,
+	row: { version?: number; nodeId?: number } | undefined,
 	version: number,
-	loggedAtKey: () => Set<string>,
+	loggedAtKey: Set<string> | undefined,
 	tableId: number | undefined,
 	id: any
 ): boolean {
-	if (type === 'message') return isHeldOwnMessage(loggedAtKey(), tableId, id, version);
-	return isHeldOwnWrite(readRow(), version);
+	if (type === 'message') return loggedAtKey !== undefined && isHeldOwnMessage(loggedAtKey, tableId, id, version);
+	return isHeldOwnWrite(row, version);
 }
 
 export function settleRecoveredOwnMessage(claim: Int32Array, applied: boolean): void {
@@ -12578,9 +12578,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					if (
 						heldReturnedOwnEntry(
 							auditRecord.type,
-							() => readLocalEntry(tableDecoder, id),
+							auditRecord.type === 'message' ? undefined : readLocalEntry(tableDecoder, id),
 							auditRecord.version,
-							() => (frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey)),
+							auditRecord.type === 'message'
+								? (frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey))
+								: undefined,
 							tableId,
 							id
 						) ||

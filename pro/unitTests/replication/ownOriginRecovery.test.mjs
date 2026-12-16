@@ -400,9 +400,9 @@ describe('a returned own message', () => {
 			const held = (type) =>
 				heldReturnedOwnEntry(
 					type,
-					() => row,
+					row,
 					message.version,
-					() => ownMessagesLoggedAt(auditStore, message.txnLogKey + 0.25),
+					ownMessagesLoggedAt(auditStore, message.txnLogKey + 0.25),
 					Topics.tableId,
 					'shared'
 				);
@@ -411,9 +411,9 @@ describe('a returned own message', () => {
 			assert.strictEqual(
 				heldReturnedOwnEntry(
 					'message',
-					() => assert.fail('a message is never tied by its row'),
+					{ version: message.version },
 					message.version,
-					() => ownMessagesLoggedAt(auditStore, message.txnLogKey),
+					ownMessagesLoggedAt(auditStore, message.txnLogKey),
 					Topics.tableId,
 					'shared'
 				),

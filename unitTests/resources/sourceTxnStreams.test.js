@@ -181,7 +181,6 @@ describe('source transactions keyed by stream', function () {
 				onCommit: () => laterCommits++,
 				onHeldSettle: (committed) => heldSettles.push(committed),
 			},
-			// a held frame whose first segment fails when the next beginTxn closes it
 			failingWrite('held-segment-failed', NOW + 12.2, { beginTxn: true, txnStream: stream }),
 			put('held-segment-ok', NOW + 12.2, { beginTxn: true, txnStream: stream }),
 			{ type: 'end_txn', txnStream: stream, onHeldSettle: (committed) => heldSettles.push(committed) },
