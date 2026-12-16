@@ -102,7 +102,8 @@ private:
         HTTP_RESPONSE_PENDING = 8, // used
         HTTP_CONNECTION_CLOSE = 16, // used
         HTTP_BODY_RECEIVED = 32, // the request's body, if any, has all arrived
-        HTTP_DISCARDING = 64 // committed to close: input is read and dropped, and nothing more dispatched
+        HTTP_DISCARDING = 64, // committed to close: input is read and dropped, and nothing more dispatched
+        HTTP_READ_HELD = 128 // the application paused reading a body still arriving: completing the response keeps it paused
     };
 
     /* Per socket event handlers */

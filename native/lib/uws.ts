@@ -205,9 +205,15 @@ interface NativeBinding {
 	wsPing(h: Handle, message?: RecognizedString): number;
 	wsGetBufferedAmount(h: Handle): number;
 	wsGetRemoteAddress(h: Handle): ArrayBuffer;
+	readOutlivesResponse?: boolean;
 }
 
 const native = loadAddon().uws as NativeBinding;
+
+// A response whose request body is still arriving keeps pause(), resume() and close() after it completes, until
+// the body ends, and completing it leaves a paused read paused. An older addon resumes reading at completion
+// and retires the handle, so there pause and resume do nothing once the response is released.
+const readOutlivesResponse = native.readOutlivesResponse === true;
 
 const SLOT = 0x1000000;
 const RESPONSE_GONE =
@@ -458,12 +464,16 @@ export class HttpResponse {
 	getWriteOffset(): number {
 		return native.resGetWriteOffset(this.#handle);
 	}
+	/**
+	 * Stops reading the request body; queued output keeps draining. After the response completes, it still
+	 * pauses and resumes the body until the body ends, and completing the response leaves a paused read paused.
+	 */
 	pause(): HttpResponse {
-		native.resPause(this.#handle);
+		if (readOutlivesResponse || liveResponses[this.#handle % SLOT] === this) native.resPause(this.#handle);
 		return this;
 	}
 	resume(): HttpResponse {
-		native.resResume(this.#handle);
+		if (readOutlivesResponse || liveResponses[this.#handle % SLOT] === this) native.resResume(this.#handle);
 		return this;
 	}
 	upgrade<UserData>(

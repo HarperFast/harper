@@ -280,6 +280,7 @@ private:
                      * request once the response has left */
                     if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
                         httpResponseData->state |= HttpResponseData<SSL>::HTTP_BODY_RECEIVED;
+                        httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_READ_HELD;
                         httpResponse->setReceiveDeadline(false);
                         httpResponse->settleReceiveDeadline(true);
                     }

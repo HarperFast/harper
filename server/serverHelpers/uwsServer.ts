@@ -277,8 +277,8 @@ export function setUwsUsableForTests(result?: boolean): void {
 	else usable.set(loadUws, result);
 }
 
-/** Ends the request's hold on the upload and the drain list; `retired` when a completed tryEnd already retired the handle. */
-type Release = (retired?: boolean) => void;
+/** Ends the request's hold on the drain list, and drops a body no one has started reading. */
+type Release = () => void;
 
 export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
 	const uWS = await import('../../native/lib/uws.ts');
@@ -371,13 +371,15 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		let bodyDrainTimeout: ReturnType<typeof setTimeout> | undefined;
 		let finishRejectedResponse: (() => void) | undefined;
 		let tearDownBody: ((error?: Error) => void) | undefined;
-		// uWS retires the response handle once the response completes or aborts, and pause/resume
-		// throw on a retired handle, so the upload is released while it is still live.
+		// uWS retires the response handle once the response completes or aborts; a handle whose request
+		// body is still arriving keeps pausing and resuming that read until the body ends (`reading`)
 		let responseLive = true;
+		let reading = true;
 		let release: Release = () => settle();
 		res.onAborted(() => {
 			settle();
 			responseLive = false;
+			reading = false;
 			clearTimeout(bodyDrainTimeout);
 			finishRejectedResponse = undefined;
 			tearDownBody?.(new Error('request aborted'));
@@ -401,30 +403,31 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			let total = 0;
 			let ended = false;
 			let paused = false;
-			// pause() stops only reading, and uWS times nothing while the app holds the read, so a consumer
-			// that stops reading is bounded here
+			// pause() stops only reading, and without receive deadlines (HARPER_UWS_HTTP) uWS times nothing
+			// while the app holds the read, so a consumer that stops reading is bounded here
 			let stallTimer: ReturnType<typeof setTimeout> | undefined;
 			const resumeUpload = () => {
 				if (!paused) return;
 				paused = false;
 				clearTimeout(stallTimer);
-				if (responseLive) res.resume();
+				if (reading) res.resume();
 			};
 			const closeStalledUpload = () => {
-				if (!paused || !responseLive) return;
+				if (!paused || !reading) return;
+				reading = false;
 				res.close();
 				settle();
 			};
 			body.onRead = resumeUpload;
-			// After the response, nothing can pause the socket, so a body no one has started reading is
-			// dropped, as Node dumps one; a consumer already reading keeps receiving it unless the reply
-			// closes the connection.
-			release = (retired) => {
-				// uWS resumes reading itself when a response completes, and resume() throws on a retired handle
-				if (retired) responseLive = false;
-				resumeUpload();
+			// A body no one has started reading is dropped with the response, as Node dumps one; a consumer
+			// already reading keeps receiving it, paused while it is behind, unless the reply closes the
+			// connection.
+			release = () => {
 				// even a body that has all arrived, which a teardown leaves to the reader it may have
-				if (body.readableFlowing === null && !body.readableDidRead) discardBody();
+				if (body.readableFlowing === null && !body.readableDidRead) {
+					resumeUpload();
+					discardBody();
+				}
 				responseLive = false;
 				settle();
 			};
@@ -444,6 +447,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			res.onData((chunk: ArrayBuffer, isLast: boolean, aborted?: boolean) => {
 				// the connection closed before the body ended, after the response (onAborted reports it before)
 				if (aborted) {
+					reading = false;
 					tearDownBody?.(new Error('request aborted'));
 					return;
 				}
@@ -513,8 +517,10 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					return;
 				}
 				// reading again, so the client leaving is seen; uWS times no read once the body has ended
-				if (isLast) resumeUpload();
-				else if (!wantsMore && !paused && responseLive) {
+				if (isLast) {
+					resumeUpload();
+					reading = false;
+				} else if (!wantsMore && !paused) {
 					paused = true;
 					res.pause();
 					if (uploadStallTimeout > 0) {
@@ -865,8 +871,7 @@ function streamResponse(
 		if (finished) return;
 		finished = true;
 		signal?.removeEventListener('abort', onAbort);
-		// a sized response finishes cleanly only from the tryEnd that completed it
-		release(sized && cleanly);
+		release();
 		if (!cleanly) {
 			destroyQuietly(source);
 			// runs onAborted, so `finished` has to be set by now; tryEnd may have retired the handle already

@@ -65,7 +65,7 @@ private:
         }
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         bool owed;
-        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
+        if (!(httpResponseData->state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_READ_HELD)) && Super::isPaused()) {
             /* Only a resume the poll refused leaves a finished exchange unread: the deadline closes it */
             owed = true;
         } else if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
@@ -145,7 +145,7 @@ private:
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         HttpContextData<SSL> *httpContextData = getHttpContextData();
         int state = httpResponseData->state;
-        if (!(state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
+        if (!(state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_READ_HELD)) && Super::isPaused()) {
             /* Only a resume the poll refused leaves a finished exchange unread: the deadline closes it */
             Super::setReceiveDeadline(true);
             return;
@@ -206,16 +206,20 @@ private:
         return true;
     }
 
-    /* Once the response is complete, read on, for the rest of the body or the next request. A
-     * connection committed to close dispatches nothing more: what still arrives is read and dropped, so
-     * that unread input does not turn the close into a reset */
+    /* Once the response is complete, read on, for the rest of the body or the next request, unless the
+     * application paused reading the body, which it resumes as it reads. A connection committed to close
+     * dispatches nothing more: what still arrives is read and dropped, so that unread input does not turn
+     * the close into a reset */
     void responseCompleted() {
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_DISCARDING;
+            httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_READ_HELD;
         }
-        Super::resume();
-        settleReceiveDeadline(true);
+        if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_READ_HELD)) {
+            Super::resume();
+        }
+        settleReceiveDeadline(!Super::isPaused());
     }
 
     /* Closing at once with input unread would reset the connection and could cost the peer the end of
@@ -617,12 +621,22 @@ public:
     using Super::getRemotePort;
     using Super::getNativeHandle;
 
+    /* Whether the request's body is still arriving, which the application may go on pausing and resuming
+     * after the response completes */
+    bool isReceivingBody() {
+        int state = getHttpResponseData()->state;
+        return state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED);
+    }
+
     /* Throttle reads; queued output keeps draining */
     HttpResponse *pause() {
         if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
             return this;
         }
         Super::pause();
+        if (isReceivingBody()) {
+            getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_READ_HELD;
+        }
         /* Nothing is owed while we do not read; a send deadline keeps running */
         settleReceiveDeadline(!Super::isPaused());
         return this;
@@ -632,6 +646,7 @@ public:
         if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
             return this;
         }
+        getHttpResponseData()->state &= ~HttpResponseData<SSL>::HTTP_READ_HELD;
         Super::resume();
         /* The rest of the body is owed now, even if the poll refused to resume */
         settleReceiveDeadline(true);

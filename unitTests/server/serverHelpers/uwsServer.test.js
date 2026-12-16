@@ -1337,6 +1337,49 @@ function afterCompleteResponse(raw) {
 		assert.match(bodyError.message, /aborted/);
 	});
 
+	it('keeps a reader that stalled after a sized response paused, then delivers the whole upload', async function () {
+		const size = 8 * 1024 * 1024;
+		let body;
+		let bodyError;
+		let received = 0;
+		server = await createUwsServer({
+			socketPath,
+			handler: (request) => {
+				body = request.body;
+				body.once('data', (chunk) => {
+					received = chunk.length;
+					body.pause();
+				});
+				body.on('error', (error) => (bodyError = error));
+				return { status: 202, body: 'accepted' };
+			},
+		});
+		const socket = net.connect(socketPath, () => {
+			socket.write(`PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: ${size}\r\n\r\n`);
+			socket.write(Buffer.alloc(size, 0x61));
+		});
+		socket.on('error', () => {});
+		let raw = '';
+		socket.on('data', (data) => (raw += data));
+		await waitFor(() => raw.endsWith('accepted'));
+		// the read stays paused: what waits for the reader stops growing at about one socket read
+		let last = -1;
+		await waitFor(async () => {
+			const length = body.readableLength;
+			if (length === last) return true;
+			last = length;
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			return false;
+		}, 10_000);
+		assert.ok(body.readableLength <= 1024 * 1024, `buffered ${body.readableLength}`);
+		body.on('data', (chunk) => (received += chunk.length));
+		body.resume();
+		await once(body, 'end');
+		assert.strictEqual(received, size);
+		assert.strictEqual(bodyError, undefined);
+		socket.destroy();
+	});
+
 	it('resumes when the last chunk arrives while the upload is paused', async function () {
 		// Over loopback TCP the one write below usually reaches the server as one read, so the chunk that
 		// pauses the upload and the terminator that ends it arrive together. The handler outlasts the
