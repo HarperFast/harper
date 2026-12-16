@@ -1,0 +1,92 @@
+HttpResponse::setConnectionData keeps an application value with the connection's HTTP state, so that every
+request on the connection, and its upgrade request, reads it with getConnectionData. A value it replaces,
+and the last one when the connection closes or upgrades (the two places that state is destroyed), goes to
+the function TemplatedApp::onConnectionDataRelease set.
+
+--- a/src/App.h
++++ b/src/App.h
+@@ -164,6 +164,13 @@ public:
+         return std::move(static_cast<TemplatedApp &&>(*this));
+     }
+ 
++    /* Sets what releases a value HttpResponse::setConnectionData stored */
++    TemplatedApp &&onConnectionDataRelease(void (*release)(void *)) {
++        httpContext->getSocketContextData()->releaseConnectionData = release;
++
++        return std::move(static_cast<TemplatedApp &&>(*this));
++    }
++
+     TemplatedApp &&filter(MoveOnlyFunction<void(HttpResponse<SSL> *, int)> &&filterHandler) {
+         httpContext->filter(std::move(filterHandler));
+ 
+--- a/src/HttpContext.h
++++ b/src/HttpContext.h
+@@ -124,6 +124,8 @@ private:
+                 inStream({}, HttpResponseData<SSL>::BODY_ABORTED);
+             }
+ 
++            ((HttpResponse<SSL> *) s)->setConnectionData(nullptr);
++
+             /* Destruct socket ext */
+             httpResponseData->~HttpResponseData<SSL>();
+ 
+--- a/src/HttpContextData.h
++++ b/src/HttpContextData.h
+@@ -53,6 +53,9 @@ private:
+ 
+     bool proxyProtocol = false;
+ 
++    /* Releases a connection's HttpResponse::setConnectionData value (TemplatedApp::onConnectionDataRelease) */
++    void (*releaseConnectionData)(void *) = nullptr;
++
+     /* Set by TemplatedApp::receiveDeadlines: the receive deadline follows these, in milliseconds (0 is
+      * none), as Node's http.Server follows keepAliveTimeout, headersTimeout and requestTimeout */
+     bool timedReceive = false;
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -428,6 +428,22 @@ private:
+     }
+ 
+ public:
++    /* A value the application keeps for this connection: every request on it, and its upgrade request, sees
++     * it. One it replaces, and the last one when the connection closes or upgrades, goes to the app's
++     * onConnectionDataRelease */
++    void *getConnectionData() {
++        return getHttpResponseData()->connectionData;
++    }
++
++    void setConnectionData(void *connectionData) {
++        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
++        void *previous = httpResponseData->connectionData;
++        httpResponseData->connectionData = connectionData;
++        if (previous && previous != connectionData) {
++            getHttpContextData()->releaseConnectionData(previous);
++        }
++    }
++
+ #ifdef UWS_WITH_PROXY
+     /* The PROXY protocol header this connection began with, empty if it sent none */
+     std::string_view getProxyHeader() {
+@@ -523,6 +539,9 @@ public:
+         /* Move any backpressure out of HttpResponse */
+         BackPressure backpressure(std::move(((AsyncSocketData<SSL> *) getHttpResponseData())->buffer));
+ 
++        /* The connection's value belongs to its HTTP state, which ends here */
++        setConnectionData(nullptr);
++
+         /* Destroy HttpResponseData */
+         getHttpResponseData()->~HttpResponseData();
+ 
+--- a/src/HttpResponseData.h
++++ b/src/HttpResponseData.h
+@@ -133,6 +133,10 @@ private:
+ #ifdef UWS_WITH_PROXY
+     ProxyParser proxyParser;
+ #endif
++
++    /* The application's value for this connection (HttpResponse::setConnectionData), released through its
++     * context's releaseConnectionData when the connection closes or upgrades */
++    void *connectionData = nullptr;
+ };
+ 
+ }

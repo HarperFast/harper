@@ -39,7 +39,7 @@ The uWebSockets.js API, for a plain-HTTP app:
   `getParameter` (by index or name), `forEach`, `getProxyHeader`.
 - `HttpResponse`: `writeStatus`, `writeHeader`, `write`, `end`, `endWithoutBody`, `tryEnd`, `cork`,
   `close`, `onAborted`, `onData`, `onWritable`, `getRemoteAddress`, `getProxyHeader`, `getWriteOffset`,
-  `pause`, `resume`, `upgrade`.
+  `pause`, `resume`, `upgrade`, and `getConnectionData` / `setConnectionData` (below).
 - `WebSocket`: `send`, `end`, `close`, `ping`, `getBufferedAmount`, `getRemoteAddress`,
   `getUserData`.
 - `us_listen_socket_close`, `us_socket_local_port`, `LIBUS_LISTEN_EXCLUSIVE_PORT`.
@@ -97,7 +97,14 @@ example with `buffer.slice(0)`.
   upload is paused. A connection closes 8 to 12 seconds after its client stops sending request bytes
   the server is reading, stops taking queued output, or leaves the connection idle between requests.
   A pending response whose output has all been sent stays open however long it waits, and so does an
-  upload the app paused. A finished response still being sent outlives an upload that stopped, or a
+  upload the app paused. An app given `keepAliveTimeout`, `headersTimeout` or `requestTimeout` (in
+  milliseconds, as Node's `http.Server` takes them; an omitted one takes Node's default) times what it
+  waits for from a client by those instead: a request's headers, and the whole request, must arrive
+  within `headersTimeout` and `requestTimeout` of its start (the connection's open, or its first byte
+  after the previous exchange), however slowly the bytes come and whether the app reads the body or
+  not, and an idle connection closes `keepAliveTimeout` after its last exchange; 0 sets none. The
+  connection closes within 4 seconds after a deadline falls, never before. Waiting on queued output
+  keeps the rule above. A finished response still being sent outlives an upload that stopped, or a
   client that half-closed: the client gets all of it, and the connection then closes.
 - **`Connection: close`.** A request that lists `close` in any `Connection` field, in any case, or a
   response that writes `Connection: close` as a header, ends the connection after that response:
@@ -110,6 +117,10 @@ example with `buffer.slice(0)`.
   `tryEnd` has accepted, including any still queued, not the bytes the client has received: retry a
   `tryEnd` from that offset. `write()` does not advance it, so a chunked producer tracks its own
   progress.
+- **Connection data.** `res.setConnectionData(object)` keeps a value with the connection: every later
+  request on it, and its upgrade request, gets it from `res.getConnectionData()`. It is released when
+  the connection closes or upgrades, so an upgrade handler that needs it passes it on in the
+  WebSocket's user data.
 - **`ping()`** throws a `RangeError` for a message over 125 bytes, which the client would refuse.
 - **A cut-off body after its response.** When the connection closes before a body ends whose response
   has already ended, its `onData` callback is called once more with an empty buffer, `isLast` false and

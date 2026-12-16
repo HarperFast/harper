@@ -74,7 +74,11 @@ private:
             new (us_socket_ext(SSL, s)) HttpResponseData<SSL>;
 
             /* Any connected socket should timeout until it has a request */
-            ((AsyncSocket<SSL> *) s)->setReceiveDeadline(true);
+            if (getSocketContextDataS(s)->timedReceive) {
+                ((HttpResponse<SSL> *) s)->startTimedRequest(true);
+            } else {
+                ((AsyncSocket<SSL> *) s)->setReceiveDeadline(true);
+            }
 
 #ifdef UWS_REMOTE_ADDRESS_USERSPACE
             /* Copy remote address into per-socket cache for later retrieval */
@@ -120,6 +124,8 @@ private:
                 inStream({}, HttpResponseData<SSL>::BODY_ABORTED);
             }
 
+            ((HttpResponse<SSL> *) s)->setConnectionData(nullptr);
+
             /* Destruct socket ext */
             httpResponseData->~HttpResponseData<SSL>();
 
@@ -147,6 +153,11 @@ private:
             /* A connection committed to close reads on only to drop what arrives */
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_DISCARDING) {
                 return s;
+            }
+
+            /* The first byte after an exchange begins the next request's deadlines */
+            if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_IDLE) {
+                ((HttpResponse<SSL> *) s)->startTimedRequest(false);
             }
 
             /* Cork this socket */
@@ -270,7 +281,7 @@ private:
                         httpResponse->setReceiveDeadline(false);
                         httpResponse->settleReceiveDeadline(true);
                     }
-                } else if (httpResponseData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE) {
+                } else if (httpResponseData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE && !httpContextData->timedReceive) {
                     /* Bytes read while the deadline runs move it once enough (16kb/sec) have arrived;
                      * bytes a paused read still delivers do not count */
                     httpResponseData->received_bytes_per_timeout += (unsigned int) data.length();
@@ -495,6 +506,9 @@ private:
              * the reply leaves, bounded by the send deadline, and the connection then closes as after
              * Connection: close */
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+            if (((HttpResponse<SSL> *) s)->rearmEarlyReceiveWake()) {
+                return s;
+            }
             if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length() &&
                 ((HttpResponse<SSL> *) s)->sendDeadlineAhead()) {
                 httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;

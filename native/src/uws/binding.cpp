@@ -651,6 +651,11 @@ void addContext(uint32_t appId, us_socket_context_t *context) {
 	if (std::find(contexts.begin(), contexts.end(), context) == contexts.end()) contexts.push_back(context);
 }
 
+// A connection's setConnectionData value is a reference it holds until it closes or upgrades.
+void releaseConnectionValue(void *value) {
+	if (S) napi_delete_reference(S->env, (napi_ref)value);
+}
+
 napi_value AppCreate(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
 	bool proxyProtocol = getBool(env, a[0]);
@@ -665,7 +670,24 @@ napi_value AppCreate(napi_env env, napi_callback_info info) {
 		S->apps[id] = std::make_unique<uWS::App>();
 	}
 	if (proxyProtocol) S->apps[id]->acceptProxyProtocol();
+	S->apps[id]->onConnectionDataRelease(releaseConnectionValue);
 	return num(env, (double)id);
+}
+
+bool readInteger(napi_env env, napi_value value, const char *name, double min, double max, double &out);
+
+napi_value AppReceiveDeadlines(napi_env env, napi_callback_info info) {
+	Args<4> a(env, info);
+	uint32_t appId;
+	uWS::App *app = appFromId(env, a[0], appId);
+	if (!app) return nullptr;
+	double keepAlive, headers, request;
+	if (!readInteger(env, a[1], "keepAliveTimeout", 0, MAX_SAFE_INTEGER, keepAlive) ||
+		!readInteger(env, a[2], "headersTimeout", 0, MAX_SAFE_INTEGER, headers) ||
+		!readInteger(env, a[3], "requestTimeout", 0, MAX_SAFE_INTEGER, request))
+		return nullptr;
+	app->receiveDeadlines((uint64_t)keepAlive, (uint64_t)headers, (uint64_t)request);
+	return nullptr;
 }
 
 napi_value AppRoute(napi_env env, napi_callback_info info) {
@@ -1336,6 +1358,37 @@ napi_value ResGetProxyHeader(napi_env env, napi_callback_info info) {
 	return res ? proxyHeader(env, res) : nullptr;
 }
 
+napi_value ResGetConnectionData(napi_env env, napi_callback_info info) {
+	Args<1> a(env, info);
+	Res *res = resFromHandle(env, a[0]);
+	if (!res) return nullptr;
+	void *value = res->getConnectionData();
+	if (!value) return undef(env);
+	napi_value out = nullptr;
+	napi_get_reference_value(env, (napi_ref)value, &out);
+	return out;
+}
+
+napi_value ResSetConnectionData(napi_env env, napi_callback_info info) {
+	Args<2> a(env, info);
+	Res *res = resFromHandle(env, a[0]);
+	if (!res) return nullptr;
+	napi_valuetype type = napi_undefined;
+	if (a[1]) napi_typeof(env, a[1], &type);
+	if (type == napi_undefined) {
+		res->setConnectionData(nullptr);
+		return nullptr;
+	}
+	if (type != napi_object && type != napi_function) {
+		napi_throw_type_error(env, nullptr, "setConnectionData takes an object, a function or undefined");
+		return nullptr;
+	}
+	napi_ref ref = nullptr;
+	if (napi_create_reference(env, a[1], 1, &ref) != napi_ok) return nullptr;
+	res->setConnectionData(ref);
+	return nullptr;
+}
+
 napi_value ResGetWriteOffset(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
 	Res *res = resFromHandle(env, a[0]);
@@ -1574,6 +1627,7 @@ napi_value InitUws(napi_env env, napi_value exports) {
 #define FN(name, fn) {name, nullptr, fn, nullptr, nullptr, nullptr, napi_default, nullptr}
 		FN("init", Init),
 		FN("appCreate", AppCreate),
+		FN("appReceiveDeadlines", AppReceiveDeadlines),
 		FN("appRoute", AppRoute),
 		FN("appWs", AppWs),
 		FN("appListen", AppListen),
@@ -1603,6 +1657,8 @@ napi_value InitUws(napi_env env, napi_value exports) {
 		FN("resClose", ResClose),
 		FN("resGetRemoteAddress", ResGetRemoteAddress),
 		FN("resGetProxyHeader", ResGetProxyHeader),
+		FN("resGetConnectionData", ResGetConnectionData),
+		FN("resSetConnectionData", ResSetConnectionData),
 		FN("resGetWriteOffset", ResGetWriteOffset),
 		FN("resPause", ResPause),
 		FN("resResume", ResResume),

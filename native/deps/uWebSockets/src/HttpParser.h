@@ -207,6 +207,12 @@ public:
 
 struct HttpParser {
 
+public:
+    /* Whether the start of a request that has not been dispatched yet is held */
+    bool holdsRequestBytes() {
+        return fallback.length() != 0;
+    }
+
 private:
     std::string fallback;
     /* This guy really has only 30 bits since we reserve two highest bits to chunked encoding parsing state */

@@ -118,9 +118,25 @@ private:
     /* Current state (content-length sent, status sent, write called, etc */
     int state = 0;
 
+    /* With timed receive deadlines: the steady-clock millisecond the request under way began (at the
+     * connection's open, or at its first byte), and which deadline the receive deadline follows */
+    enum : unsigned char {
+        TIMED_NONE,
+        TIMED_HEADERS, // headersTimeout or requestTimeout from requestStart, whichever falls first
+        TIMED_BODY, // requestTimeout from requestStart, whether the app reads the body or not
+        TIMED_EXCHANGE, // none: the response is owed
+        TIMED_IDLE // keepAliveTimeout from the end of the exchange
+    };
+    uint64_t requestStart = 0;
+    unsigned char timedPhase = TIMED_NONE;
+
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;
 #endif
+
+    /* The application's value for this connection (HttpResponse::setConnectionData), released through its
+     * context's releaseConnectionData when the connection closes or upgrades */
+    void *connectionData = nullptr;
 };
 
 }
