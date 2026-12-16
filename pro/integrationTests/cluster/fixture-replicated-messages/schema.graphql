@@ -1,4 +1,5 @@
 type Message @table @export {
 	id: ID @primaryKey
 	n: Int
+	payload: Blob
 }

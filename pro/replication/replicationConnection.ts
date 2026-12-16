@@ -12479,12 +12479,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						continue;
 					}
 				}
+				// a record with blobs is left to core (#1417); a message with blobs is tied by the own log alone
+				const hasBlobs = (auditRecord.extendedType & HAS_BLOBS) !== 0;
 				if (
 					localSourceNodeId === 0 &&
 					ownOriginRecoveryRequested !== undefined &&
 					!messageIsCopyFrame &&
-					!(auditRecord.extendedType & HAS_BLOBS) &&
-					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version) ||
+					(auditRecord.type === 'message' || !hasBlobs) &&
+					((!hasBlobs && isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version)) ||
 						(auditRecord.type === 'message' &&
 							isHeldOwnMessage(
 								(frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey)),
@@ -12493,6 +12495,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								auditRecord.version
 							)))
 				) {
+					if (hasBlobs) discardRecordBlobs(auditRecord, tableDecoder);
 					decoder.position = start + eventLength;
 					continue;
 				}
