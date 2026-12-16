@@ -953,6 +953,11 @@ type ReplayLogScan = Map<string, any[]> | null;
 export function storedFields(record: any) {
 	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
 }
+const RECORD_TABLE = Symbol('recordTable');
+// legacy SQL SET holds records that no relationship led it to, and their @computed and relationship rules are the table's
+export function tableOfRecord(record: any) {
+	return record[RECORD_TABLE];
+}
 // one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
 // the ones refused for good
 const replayRunScans = new WeakMap<
@@ -13674,6 +13679,10 @@ export function makeTable(options): TableResourceClass {
 
 	defaultAllowReads.add(TableResource.prototype.allowRead);
 	try {
+		Object.defineProperty(primaryStore.encoder.structPrototype, RECORD_TABLE, {
+			value: TableResource,
+			configurable: true,
+		});
 		TableResource.updatedAttributes(); // on creation, update accessors as well
 		// Cold cleanup also covers replicas admitted before an index was dropped.
 		// Select the joint interval before a catalog TTL arms the first timer.

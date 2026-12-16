@@ -115,6 +115,7 @@ describe('legacy SQL UPDATE SET throughput', function () {
 	const OBJECT = 'meta = meta';
 	const COMPUTED = 'label = tag';
 	const RELATED = 'label = account->id';
+	const WHOLE = 'meta = account';
 	for (const [scenario, tableName, set, user] of [
 		['a table that resolves nothing', 'Plain', NUMBER, superUser],
 		['a table with a @computed attribute, super_user', 'Computed', NUMBER, superUser],
@@ -129,6 +130,7 @@ describe('legacy SQL UPDATE SET throughput', function () {
 		['reading a @computed attribute, super_user', 'Computed', COMPUTED, superUser],
 		['reading a @computed attribute, a table with a relationship, another role', 'Related', COMPUTED, otherRole],
 		['reading through a relationship, super_user', 'Related', RELATED, superUser],
+		['assigning a related record whole, super_user', 'Related', WHOLE, superUser],
 	]) {
 		it(scenario, async () => {
 			const rates = [];

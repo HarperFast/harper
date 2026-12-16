@@ -53,7 +53,7 @@ import type {
 	Operator,
 } from '../../resources/ResourceInterface.ts';
 import { collapseData } from '../../resources/tracked.ts';
-import { relatedRecordData, storedFields } from '../../resources/Table.ts';
+import { relatedRecordData, storedFields, tableOfRecord } from '../../resources/Table.ts';
 import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { errorToString } from '../../utility/logging/harper_logger.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
@@ -348,7 +348,7 @@ export class ResourceBridge extends BridgeMethods {
 					if (Object.prototype.hasOwnProperty.call(record, key)) {
 						let value = record[key];
 						if (typeof value === 'function') {
-							// what an expression throws is rethrown as thrown: a resolver may throw one shared error to every caller
+							// not annotated on failure: a resolver may throw one shared error to every caller
 							const valueResults = existingRecord
 								? (evaluateSet ??= setExpressionEvaluator(Table, context.user))(existingRecord, value, key)
 								: value([[existingRecord]]);
@@ -851,7 +851,6 @@ function setExpressionEvaluator(Table: any, user: any) {
 	const recordData = (live: any, source: string): any =>
 		asData(superUser ? relatedRecordData(live) : storedFields(live), source);
 	const asData = (value: any, source: string): any => walk(value, source, recordData);
-	// `Owner` is the table of `owner`, whose resolvers apply to it
 	const read = (owner: any, name: string, Owner: any, source: string): any => {
 		try {
 			const value = owner[name];
@@ -865,8 +864,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 				source,
 				(live) => {
 					viewing = true;
-					// a record a @computed resolver returned comes with no relationship to name its table
-					const Of = Related ?? tableOfRecord(live);
+					const Of = tableOfRecord(live);
 					const view = new Proxy(live, {
 						get: (related, member) =>
 							typeof member !== 'string' || Object.hasOwn(related, member)
@@ -907,26 +905,6 @@ function setExpressionEvaluator(Table: any, user: any) {
 		}
 		return results;
 	};
-}
-
-const tablesByRecordPrototype = new WeakMap<object, any>();
-/** The table whose store decoded `record`, or null when no registered table did. */
-function tableOfRecord(record: any): any {
-	const prototype = Object.getPrototypeOf(record);
-	let Of = tablesByRecordPrototype.get(prototype);
-	if (Of !== undefined) return Of;
-	Of = null;
-	const databases = getDatabases();
-	for (const databaseName in databases) {
-		const tables = databases[databaseName];
-		for (const tableName in tables) {
-			const structPrototype = tables[tableName].primaryStore?.encoder?.structPrototype;
-			// a randomAccessFields record's own prototype inherits from its store's
-			if (structPrototype === prototype || structPrototype?.isPrototypeOf(prototype)) Of = tables[tableName];
-		}
-	}
-	tablesByRecordPrototype.set(prototype, Of);
-	return Of;
 }
 
 function throwSearchValidationError(validationError: any): never {
