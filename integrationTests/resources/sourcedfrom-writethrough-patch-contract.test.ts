@@ -1,17 +1,6 @@
 /**
- * Incremental writes (REST PATCH, SQL UPDATE from a worker) through a sourcedFrom() caching table to an
- * HTTP origin that is the system of record, on RocksDB and LMDB.
- *
- * The origin keeps one store per source shape and counts the requests it receives, so each case reads
- * back exactly what reached it:
- *   - a plain object source with get/put/delete (the documented write-through shape),
- *   - a Resource subclass source with get/put/patch/delete,
- *   - a Resource subclass source with get/put/delete,
- *   - a Resource subclass source with get only, which must keep refusing writes.
- *
- * Every write is made against a record the cache has just read, has never read, holds invalidated, or
- * holds past its expiration. The origin must keep the fields and the Blob the write did not name, at the
- * version it holds at the time of the write, and the cache must then return that same record.
+ * Incremental writes through a sourcedFrom() caching table to an HTTP origin that is the system of record.
+ * The origin counts the requests it receives, so each case reads back what reached it.
  */
 import { suite, test, before, after } from 'node:test';
 import { strictEqual, ok } from 'node:assert';
@@ -128,7 +117,6 @@ function startOrigin() {
 			for (const bucket of buckets) stores[bucket].clear();
 			for (const key of Object.keys(calls)) delete calls[key];
 		},
-		/** What the origin holds, with the Blob reduced to its digest and length. */
 		held(bucket: string, id: string) {
 			const record = stores[bucket].get(id);
 			if (!record) return null;
@@ -228,7 +216,6 @@ suite('Incremental writes through a sourcedFrom caching table', { skip: SKIP_SUI
 				strictEqual(actual.blobLen, BLOB_SIZE, `${label}: Blob length`);
 			}
 
-			/** The origin and then the cache hold `expected` with only the title changed. */
 			async function assertWritten(bucket: string, table: string, expected: OriginRecord, title: string) {
 				assertRecord(origin.held(bucket, expected.id), expected, title, `${table}/${expected.id} origin`);
 				assertRecord(await cached(table, expected.id), expected, title, `${table}/${expected.id} cache`);
