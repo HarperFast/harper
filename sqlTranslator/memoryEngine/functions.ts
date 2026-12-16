@@ -12,6 +12,7 @@ import dateFunctions from '../../utility/functions/date/dateFunctions.js';
 import * as geo from '../../utility/functions/geo.ts';
 import {
 	absBigint,
+	aggregateReading,
 	ExactVariance,
 	numericValue,
 	powerOf,
@@ -532,11 +533,11 @@ const INLINE: Record<string, InlineBuilder> = nullPrototype<InlineBuilder>({
 		};
 	},
 	RANDOM: (args) => {
-		if (args.length === 0) return () => Math.random();
+		if (args.length === 0) return () => draw();
 		const r = args[0];
 		return (ctx) => {
 			const range = r(ctx);
-			return (Math.random() * (typeof range === 'bigint' ? Number(range) : range)) | 0;
+			return (draw() * (typeof range === 'bigint' ? Number(range) : range)) | 0;
 		};
 	},
 	CEIL: mathFunction(Math.ceil, unchanged),
@@ -903,6 +904,16 @@ function quart(v: any, s: any, stage: any, nth?: any): any {
 export const aggregateMode = { exact: false };
 export const RERUN_EXACT = new Error('a SQL aggregate met a BigInt; the query runs again with exact aggregates');
 
+/** RANDOM()'s draws in the running query, which a rerun replays, so it selects and computes what the first run did. */
+export const queryRandom: { draws: number[] | undefined; next: number } = { draws: undefined, next: 0 };
+
+function draw(): number {
+	const draws = queryRandom.draws;
+	if (draws === undefined) return Math.random();
+	if (queryRandom.next === draws.length) draws.push(Math.random());
+	return draws[queryRandom.next++];
+}
+
 // not enumerable: an accumulator AlaSQL never finished is returned as the aggregate's value
 const EXACT_VARIANCE = Symbol('variance parts');
 
@@ -919,7 +930,9 @@ function trackVariance(accumulator: any, v: any, nullAsZero: boolean): boolean {
 		return false;
 	}
 	const exact = accumulator[EXACT_VARIANCE];
-	exact.variance.add(v === null && nullAsZero ? 0 : numericValue(v));
+	// as in a sum, a value with no numeric reading is skipped and not counted
+	const reading = v === null && nullAsZero ? 0 : aggregateReading(v);
+	if (reading === reading) exact.variance.add(reading);
 	if (typeof v !== 'bigint') return false;
 	exact.bigint = true;
 	return true;

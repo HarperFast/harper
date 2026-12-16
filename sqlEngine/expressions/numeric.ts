@@ -374,12 +374,12 @@ export class ExactProduct {
 	#leastBits = 0;
 	#fraction = 1;
 	#fractionExponent = 0;
+	#fractionRounded = false;
 
-	/** A product whose whole values so far multiply to `whole`, a safe integer, and whose fractions to `fraction`. */
-	static startingAt(whole: number, fraction = 1): ExactProduct {
+	/** A product whose whole values so far multiply to `whole`, a safe integer. */
+	static startingAt(whole: number): ExactProduct {
 		const exact = new ExactProduct();
 		exact.multiply(whole);
-		if (fraction !== 1) exact.#multiplyFraction(fraction);
 		return exact;
 	}
 
@@ -426,14 +426,30 @@ export class ExactProduct {
 		this.#partialBits.push(bits);
 	}
 
+	// Each factor is scaled to [1, 2) first, so the product neither underflows nor overflows and rounds at most once
+	// per factor, and the error-free product (Dekker) tells whether it did.
 	#multiplyFraction(value: number): void {
-		this.#fraction *= value;
-		if (this.#fraction === 0 || !Number.isFinite(this.#fraction)) return;
-		// a fraction is below 2^52, so a product kept within [1, 2) stays a normal double after the next one
-		const exponent = Math.floor(Math.log2(Math.abs(this.#fraction)));
-		if (exponent !== 0) {
-			this.#fraction = scaleByPowerOfTwo(this.#fraction, -exponent);
-			this.#fractionExponent += exponent;
+		if (!Number.isFinite(value) || !Number.isFinite(this.#fraction)) {
+			this.#fraction *= value;
+			return;
+		}
+		let exponent = Math.floor(Math.log2(Math.abs(value)));
+		let factor = scaleByPowerOfTwo(value, -exponent);
+		while (Math.abs(factor) >= 2) {
+			factor /= 2;
+			exponent++;
+		}
+		while (Math.abs(factor) < 1) {
+			factor *= 2;
+			exponent--;
+		}
+		const product = this.#fraction * factor;
+		if (!this.#fractionRounded && productError(this.#fraction, factor, product) !== 0) this.#fractionRounded = true;
+		this.#fraction = product;
+		this.#fractionExponent += exponent;
+		if (Math.abs(this.#fraction) >= 2) {
+			this.#fraction /= 2;
+			this.#fractionExponent++;
 		}
 	}
 
@@ -441,16 +457,35 @@ export class ExactProduct {
 		if (!Number.isFinite(this.#fraction)) {
 			return this.#zero ? Number.NaN : this.#negative ? -this.#fraction : this.#fraction;
 		}
-		if (this.#zero || this.#fraction === 0) return 0n;
+		if (this.#zero) return 0n;
 		if (this.#tooLarge) throw tooLarge();
 		let whole = BigInt(this.#chunk);
 		for (let i = this.#partials.length - 1; i >= 0; i--) whole *= this.#partials[i];
-		if (this.#negative) whole = -whole;
+		// the bound is on the whole values' product, as the running check takes it, so it holds in any row order
+		whole = bounded(this.#negative ? -whole : whole);
+		// a fraction's power of two past what a double and the bound can span decides the result alone
+		const sign = this.#fraction < 0 !== this.#negative ? -1 : 1;
+		if (this.#fractionExponent > 1100) return sign * Number.POSITIVE_INFINITY;
+		if (this.#fractionExponent < -(MAX_EXACT_BITS + 1100)) return sign < 0 ? -0 : 0;
 		const fraction = ratioOf(this.#fraction);
 		if (this.#fractionExponent >= 0) fraction.numerator <<= BigInt(this.#fractionExponent);
 		else fraction.denominator <<= BigInt(-this.#fractionExponent);
-		return finish({ numerator: whole * fraction.numerator, denominator: fraction.denominator });
+		const result = { numerator: whole * fraction.numerator, denominator: fraction.denominator };
+		// a rounded fraction product is no exact value, so even a whole-looking result is only the nearest double
+		return this.#fractionRounded ? ratioToNumber(result.numerator, result.denominator) : finish(result);
 	}
+}
+
+// the rounding error of `product`, a * b rounded, for a and b in [1, 2) (Dekker's two-product)
+function productError(a: number, b: number, product: number): number {
+	const split = 134217729;
+	let t = split * a;
+	const aHigh = t - (t - a);
+	const aLow = a - aHigh;
+	t = split * b;
+	const bHigh = t - (t - b);
+	const bLow = b - bHigh;
+	return aHigh * bHigh - product + aHigh * bLow + aLow * bHigh + aLow * bLow;
 }
 
 function bitsOf(value: number): number {
@@ -458,21 +493,16 @@ function bitsOf(value: number): number {
 	return high > 0 ? 64 - Math.clz32(high) : 32 - Math.clz32(value);
 }
 
-/**
- * `SumParts` for a product: whole values in `whole` while it is a safe integer, fractions in `fraction` while it is
- * a normal double, until `exact` takes over.
- */
+/** `SumParts` for a product: whole values in `whole` while it is a safe integer, until `exact` takes over. */
 interface ProductParts {
 	whole: number;
-	fraction: number;
 	bigint: boolean;
 	exact: ExactProduct | undefined;
 }
 
 export function newProductParts(): ProductParts {
-	const parts: ProductParts = { whole: 0.5, fraction: 0.5, bigint: false, exact: undefined };
+	const parts: ProductParts = { whole: 0.5, bigint: false, exact: undefined };
 	parts.whole = 1;
-	parts.fraction = 1;
 	return parts;
 }
 
@@ -482,30 +512,20 @@ export function multiplyParts(parts: ProductParts, value: unknown): void {
 	if (reading !== reading) return;
 	if (typeof value === 'bigint') parts.bigint = true;
 	if (parts.exact === undefined) {
-		if (typeof reading === 'number') {
-			if (Number.isInteger(reading)) {
-				const next = parts.whole * reading;
-				if (Number.isSafeInteger(next)) {
-					parts.whole = next;
-					return;
-				}
-			} else {
-				// a normal product rounded once, as ExactProduct rounds it; one that underflowed or overflowed is not
-				const next = parts.fraction * reading;
-				const magnitude = Math.abs(next);
-				if (magnitude >= 2 ** -1000 && magnitude <= 2 ** 1000) {
-					parts.fraction = next;
-					return;
-				}
+		if (typeof reading === 'number' && Number.isInteger(reading)) {
+			const next = parts.whole * reading;
+			if (Number.isSafeInteger(next)) {
+				parts.whole = next;
+				return;
 			}
 		}
-		parts.exact = ExactProduct.startingAt(parts.whole, parts.fraction);
+		parts.exact = ExactProduct.startingAt(parts.whole);
 	}
 	parts.exact.multiply(reading);
 }
 
 export function productOfParts(parts: ProductParts): Numeric {
-	return (parts.exact ?? ExactProduct.startingAt(parts.whole, parts.fraction)).product();
+	return (parts.exact ?? ExactProduct.startingAt(parts.whole)).product();
 }
 
 /**
