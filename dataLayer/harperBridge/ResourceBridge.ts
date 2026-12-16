@@ -9,6 +9,7 @@ import { threadId } from 'node:worker_threads';
 import {
 	handleHDBError,
 	ClientError,
+	ServerError,
 	DatabaseClosingError,
 	DatabaseShardingHeldError,
 	hdbErrors,
@@ -40,7 +41,8 @@ import * as signalling from '../../utility/signalling.ts';
 import { SchemaEventMsg } from '../../server/threads/itc.ts';
 import { asyncSetTimeout } from '../../utility/common_utils.ts';
 import { transaction } from '../../resources/transaction.ts';
-import { searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
+import { Resource, searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
+import { RecordObject } from '../../resources/RecordEncoder.ts';
 import type {
 	Condition,
 	Query,
@@ -51,6 +53,11 @@ import type {
 	Operator,
 } from '../../resources/ResourceInterface.ts';
 import { collapseData } from '../../resources/tracked.ts';
+<<<<<<< HEAD
+=======
+import { relatedRecordData, storedFields } from '../../resources/Table.ts';
+import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+>>>>>>> 4042b9977 (Legacy SQL UPDATE SET reads @computed and @relationship values instead of writing null)
 import { errorToString } from '../../utility/logging/harper_logger.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { boundedAuditPruneEnd, raiseAuditFloor } from '../../resources/auditStore.ts';
@@ -339,19 +346,15 @@ export class ResourceBridge extends BridgeMethods {
 					skipped.push(record[Table.primaryKey]);
 					continue;
 				}
-				if (existingRecord) existingRecord = collapseData(existingRecord);
-				let setRecord;
+				let setSource;
 				for (const key in record) {
 					if (Object.prototype.hasOwnProperty.call(record, key)) {
 						let value = record[key];
 						if (typeof value === 'function') {
 							try {
-								// a relationship getter on the stored record would read past the caller's role
-								setRecord ??=
-									existingRecord && Table.hasRelationships && !context.user?.role?.permission?.super_user
-										? withoutRelationships(existingRecord, Table)
-										: existingRecord;
-								const valueResults = value([[setRecord]]);
+								const valueResults = existingRecord
+									? (setSource ??= setExpressionSource(existingRecord, Table, context.user))(value, key)
+									: value([[existingRecord]]);
 								if (Array.isArray(valueResults)) {
 									value = valueResults[0].func_val;
 									record[key] = value;
@@ -788,12 +791,87 @@ export class ResourceBridge extends BridgeMethods {
 	}
 }
 
-function withoutRelationships(record: any, Table: any) {
-	const copy = { ...record };
-	for (const name in Table.propertyResolvers)
-		if (!Table.propertyResolvers[name]?.definition?.tableClass && !Object.hasOwn(copy, name))
-			Object.defineProperty(copy, name, { get: () => record[name], enumerable: true, configurable: true });
-	return copy;
+/**
+ * Evaluates legacy SQL SET expressions over the row being updated. The row reads as its stored fields plus, by
+ * name, each attribute the table resolves, resolved on the stored record as on any other read.
+ *
+ * A caller other than a super_user reads no relationship, and holds whatever else a resolver returns as stored
+ * data: legacy SQL walks what it reads (`->`, SEARCH_JSON), and a live record's getters would read tables the
+ * caller was never authorized for. A super_user reads live records, each through a view, so that every read at
+ * every depth is seen here. Legacy SQL evaluates synchronously and would store an operand it cannot have yet as
+ * null, so a read that yields a promise, or a @computed attribute with no resolver, fails the statement.
+ */
+function setExpressionSource(existing: any, Table: any, user: any) {
+	// a `getReturnMutable` table answers `get` with a resource instance
+	const record = existing instanceof Table ? existing.getRecord() : existing;
+	const stored = storedFields(record);
+	const resolved: Set<string> | undefined = Table.primaryStore.encoder.resolvedAttributeNames;
+	if (resolved === undefined) return (expression: (rows: any[][]) => any) => expression([[stored]]);
+	const resolvers = Table.propertyResolvers;
+	const superUser = user?.role?.permission?.super_user === true;
+	const viewed = new WeakMap<object, object>();
+	let refusal: ServerError | undefined;
+	const refuse = (reason: string): never => {
+		throw (refusal = new ServerError(`A legacy SQL SET cannot use ${reason}. Nothing was written.`));
+	};
+	// copies arrays and plain objects, refuses a promise, and hands a record or table instance to `live`
+	const walk = (value: any, source: string, live: (record: any) => any): any => {
+		if (value === null || typeof value !== 'object') return value;
+		if (typeof value.then === 'function') {
+			value.then(undefined, () => {});
+			return refuse(
+				`${source}: a value it holds is not available synchronously (it is still loading, or comes from an asynchronous @computed resolver)`
+			);
+		}
+		const held = viewed.get(value) ?? value;
+		if (held instanceof Resource) return live(collapseData(held));
+		if (held instanceof RecordObject) return live(held);
+		if (Array.isArray(value)) return value.map((element) => walk(element, source, live));
+		const prototype = Object.getPrototypeOf(value);
+		if (prototype !== Object.prototype && prototype !== null) return value;
+		const copy = {};
+		for (const key of Object.keys(value))
+			Object.defineProperty(copy, key, {
+				value: walk(value[key], source, live),
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		return copy;
+	};
+	// a super_user's record as it serializes; anyone else's as its stored fields, which reach no other table
+	const asData = (value: any, source: string): any =>
+		walk(value, source, (live) => asData(superUser ? relatedRecordData(live) : storedFields(live), source));
+	const hold = (value: any, source: string): any =>
+		superUser
+			? walk(value, source, (live) => {
+					const view = new Proxy(live, {
+						get: (related, name) =>
+							typeof name !== 'string' || Object.hasOwn(related, name) ? related[name] : hold(related[name], source),
+					});
+					viewed.set(view, live);
+					return view;
+				})
+			: asData(value, source);
+	const row = new Proxy(stored, {
+		get(fields, name) {
+			if (typeof name !== 'string' || Object.hasOwn(fields, name) || !resolved.has(name)) return fields[name];
+			if (!superUser && resolvers[name]?.definition?.tableClass) return undefined;
+			const value = record[name];
+			if (value === undefined && Table.userResolvers[name]?.unresolved)
+				refuse(`"${name}": this @computed attribute has no resolver on the thread running the statement`);
+			return hold(value, `"${name}"`);
+		},
+	});
+	return (expression: (rows: any[][]) => any, target: string): any => {
+		refusal = undefined;
+		const results = expression([[row]]);
+		// a SQL function that catches, as the geo functions do, would turn the refused read into an absent operand
+		if (refusal) throw refusal;
+		// the write takes data only, so every read a view makes happens here and not while the write serializes it
+		if (Array.isArray(results)) results[0].func_val = asData(results[0].func_val, `the value of "${target}"`);
+		return results;
+	};
 }
 
 function throwSearchValidationError(validationError: any): never {

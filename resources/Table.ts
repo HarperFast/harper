@@ -926,6 +926,35 @@ const UNREACHED_LOG_LIMIT_MS = 5000;
 // buffer the entire backward chain per record, synchronously, on every worker — pinning the JS heap
 // until the worker OOMs (issue #1114). Beyond this depth we fall back to a bounded reconciliation.
 const MAX_OUT_OF_ORDER_AUDIT_DEPTH = 1000;
+<<<<<<< HEAD
+=======
+// a replay run keeps at most this many log entries from its key scans, all keys together; a log that would pass it at a
+// key is read that far and not used for proof
+const MAX_REPLAY_SCAN_ENTRIES = 100_000;
+// a log's scan at a key that read over REREAD_COUNTED_ENTRIES entries and was evicted this many times in one run is
+// not read again; cheaper scans are re-read freely, and past MAX_REPLAY_COUNTED_EVICTIONS keys the oldest count is dropped
+const MAX_REPLAY_KEY_SCANS = 3;
+const REREAD_COUNTED_ENTRIES = 1000;
+const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
+/** A log's entries at one key by table id and stored record key; null when they could not all be read. */
+type ReplayLogScan = Map<string, any[]> | null;
+// a struct record (randomAccessFields) keeps its stored fields on accessors; any other record's toJSON may be the
+// table's response serializer, which runs resolvers
+export function storedFields(record: any) {
+	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
+}
+// one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
+// the ones refused for good
+const replayRunScans = new WeakMap<
+	object,
+	{
+		entries: number;
+		scans: Map<string, { size: number; read: number; records: ReplayLogScan }>;
+		evictions: Map<string, number>;
+		refused: Set<string>;
+	}
+>();
+>>>>>>> 4042b9977 (Legacy SQL UPDATE SET reads @computed and @relationship values instead of writing null)
 // Cap on audit records inspected while backfilling a subscription's `previousCount` history,
 // independent of `count` (the number of accepted events collected). `count` only decrements on
 // records that pass a rowFilter, so an all-deny predicate would otherwise force
