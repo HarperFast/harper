@@ -12818,7 +12818,14 @@ export function makeTable(options): TableResourceClass {
 							case 'BigInt':
 								if (typeof value !== 'bigint') {
 									// do coercion because otherwise it is rather difficult to get numbers to consistently be bigints
-									if (typeof value === 'string' || typeof value === 'number') return BigInt(value);
+									if (typeof value === 'number' && Number.isInteger(value)) return BigInt(value);
+									if (typeof value === 'string') {
+										try {
+											return BigInt(value);
+										} catch {
+											// not an integer: reported below
+										}
+									}
 									addError(name, 'type', `Value ${stringify(value)} in property ${name} must be a bigint`);
 								}
 								break;

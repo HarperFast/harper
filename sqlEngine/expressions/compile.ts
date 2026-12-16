@@ -14,6 +14,7 @@ import { EngineUnsupportedError } from '../errors.ts';
 import { functionRegistry } from '../functions/registry.ts';
 import { compileLike, type LikeMatcher } from './like.ts';
 import { compareValues, looseEquals, stringToNumber, textReader, type TextReader } from './values.ts';
+import { bigintArithmetic, wholeOperand } from './numeric.ts';
 
 export interface CompiledExpr {
 	eval(row: Row): unknown;
@@ -266,14 +267,19 @@ function applyBinaryOp(op: string, a: unknown, b: unknown, readA: TextReader, re
 			return Number.isNaN(order) ? null : order >= 0;
 		}
 		case '+':
+			if (typeof a === 'bigint' || typeof b === 'bigint') return bigintOperation(op, a, b);
 			return numeric(a) + numeric(b);
 		case '-':
+			if (typeof a === 'bigint' || typeof b === 'bigint') return bigintOperation(op, a, b);
 			return numeric(a) - numeric(b);
 		case '*':
+			if (typeof a === 'bigint' || typeof b === 'bigint') return bigintOperation(op, a, b);
 			return numeric(a) * numeric(b);
 		case '/':
+			if (typeof a === 'bigint' || typeof b === 'bigint') return bigintOperation(op, a, b);
 			return numeric(a) / numeric(b);
 		case '%':
+			if (typeof a === 'bigint' || typeof b === 'bigint') return bigintOperation(op, a, b);
 			return numeric(a) % numeric(b);
 		case '||':
 			return String(a) + String(b);
@@ -299,6 +305,10 @@ function arithmeticType(op: string): SqlType {
 // legacy AlaSQL's rule for a predicate
 function truthy(v: unknown): boolean {
 	return Boolean(v);
+}
+
+function bigintOperation(op: string, a: unknown, b: unknown): bigint {
+	return bigintArithmetic(op, wholeOperand(a, numeric), wholeOperand(b, numeric));
 }
 
 function numeric(v: unknown): number {
