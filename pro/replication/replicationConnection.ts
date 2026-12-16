@@ -13819,6 +13819,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (aliasCopySource) {
 			stream = createBlobReceiveStream(blobTimeout);
 			stream.fileId = blobId;
+			// balances the unregister every finished save makes
+			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
 			// either side failing ends both, so a failed save never leaves the stored file held open
 			pipeline(Readable.fromWeb(aliasCopySource.stream()), stream, (error) => {
 				if (error) logger.debug?.(connectionId, 'copy tail alias copy ended early', 'id', id, error);
