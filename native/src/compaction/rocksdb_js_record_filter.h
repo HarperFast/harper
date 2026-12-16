@@ -1,5 +1,6 @@
-/* The wire contract between a record-filter provider (harper.node) and @harperfast/rocksdb-js, which
-   carries its own copy of these declarations. Neither addon links against the other: the address of a
+/* The wire contract between a record-filter provider (harper.node) and @harperfast/rocksdb-js. A
+   rocksdb-js release that takes a filter carries its own copy of these declarations. Neither addon
+   links against the other: the address of a
    rocksdb_js_record_filter_v1 crosses at runtime inside a tagged JS external, and only raw bytes cross
    the call, since each addon may link its own RocksDB and C++ runtime. Change it only in both
    repositories at once. */
