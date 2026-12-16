@@ -722,13 +722,19 @@ function isServableToWaiter(entry: Partial<Entry> | undefined): boolean {
 	);
 }
 // A put that first reads the source would otherwise land after a later write of its transaction to the key.
-function afterPriorSourceWrite(write: any, writeToSource: () => any, stillWanted: () => void) {
+function afterPriorSourceWrite(
+	write: any,
+	writeToSource: () => any,
+	assertWanted: (transaction: any, context: any) => void,
+	transaction: any,
+	context: any
+) {
 	let prior = write.priorWrite;
 	while (prior && prior.sourceWritten === undefined) prior = prior.priorWrite;
 	const pending = prior?.sourceWritten;
 	const written = pending
 		? pending.then(() => {
-				stillWanted();
+				assertWanted(transaction, context);
 				return writeToSource();
 			})
 		: writeToSource();
@@ -7372,7 +7378,7 @@ export function makeTable(options): TableResourceClass {
 						return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
 					return () =>
 						when(sourceWriteBase(source, id, context, write), (base: any) => {
-							// held since the read of the source, so no read caches what it held before this put
+							// held since the read of the source: a fill in between would cache the record from before
 							const release: (() => void) | undefined = base?.releaseWriteBase;
 							let written: any;
 							try {
@@ -7528,7 +7534,7 @@ export function makeTable(options): TableResourceClass {
 				},
 				before:
 					sourceWrite &&
-					(() => afterPriorSourceWrite(write, sourceWrite, () => assertSourceWriteWanted(transaction, context))),
+					(() => afterPriorSourceWrite(write, sourceWrite, assertSourceWriteWanted, transaction, context)),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -9162,7 +9168,9 @@ export function makeTable(options): TableResourceClass {
 								afterPriorSourceWrite(
 									write,
 									() => (this.constructor as any).source.delete(id, undefined, context),
-									() => assertSourceWriteWanted(transaction, context)
+									assertSourceWriteWanted,
+									transaction,
+									context
 								)
 						: undefined,
 				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
@@ -15217,14 +15225,14 @@ export function makeTable(options): TableResourceClass {
 	): MaybePromise<Partial<Entry> | undefined> {
 		let prior = write.priorWrite;
 		while (prior && prior.sourceWritten === undefined) prior = prior.priorWrite;
-		if (prior?.sentToSource) {
-			// its local entry can be staged from an older read (RocksDB) or not staged yet (LMDB)
-			write.baseFromSource = true;
-			return { value: prior.sentToSource };
-		}
 		if (!context?.noCache) {
+			if (prior?.sentToSource) {
+				// its local entry can be staged from an older read (RocksDB) or not staged yet (LMDB)
+				write.baseFromSource = true;
+				return { value: prior.sentToSource };
+			}
 			// not the instance's record: one held across other writes, or loaded stale, can be older
-			const local = priorStagedWrite(write)?.stagedEntry ?? (write.priorWrite ? undefined : primaryStore.getEntry(id));
+			const local = prior ? undefined : (priorStagedWrite(write)?.stagedEntry ?? primaryStore.getEntry(id));
 			if (isServableToWaiter(local)) return local;
 		}
 		if (context?.onlyIfCached) throw new ServerError('Entry is not cached', 504);
@@ -16703,7 +16711,6 @@ export function makeTable(options): TableResourceClass {
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
 					if (writeBase) {
-						// the caller's put gets a tenure of its own
 						heldForWrite = true;
 						clearTimeout(tenure);
 						tenure = setTimeout(releaseFill, sourceFillLockTimeout);
