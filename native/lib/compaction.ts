@@ -24,19 +24,33 @@ interface NativeBinding {
 	evaluateRecordFilter(filter: RecordFilter, key: Uint8Array, value: Uint8Array, cutoffMs: number): boolean;
 }
 
-const native = loadAddon().compaction as NativeBinding;
+let native: NativeBinding | undefined;
+
+// On first use, not on import: a caller that can do without a filter has to be able to catch this.
+function binding(): NativeBinding {
+	if (!native) {
+		const part = loadAddon().compaction as NativeBinding | undefined;
+		if (!part) {
+			throw new Error('This harper.node was built before its compaction part: run npm run build:native');
+		}
+		native = part;
+	}
+	return native;
+}
 
 /** The primary-record header constants the native decision is compiled with. */
-export const recordHeader = native.recordHeader;
+export function recordHeader(): Readonly<Record<string, number>> {
+	return binding().recordHeader;
+}
 
 const RULES: Record<string, string> = { expiration: 'graceMs', tombstone: 'retentionMs' };
 
 // Own properties only, hidden ones included: a rule decides what a compaction deletes, so neither an
 // inherited property nor a misspelled one may pass unnoticed.
 function ruleDuration(rules: object, rule: string): number | undefined {
-	if (!Object.hasOwn(rules, rule)) return undefined;
 	const option = RULES[rule];
-	const settings = (rules as Record<string, unknown>)[rule];
+	const settings = Object.hasOwn(rules, rule) ? (rules as Record<string, unknown>)[rule] : undefined;
+	if (settings === undefined) return undefined;
 	if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
 		throw new TypeError(`The ${rule} rule must be an object with ${option}`);
 	}
@@ -69,12 +83,12 @@ export function createRecordFilter(rules: RecordFilterRules): RecordFilter {
 	if (graceMs === undefined && retentionMs === undefined) {
 		throw new TypeError('A record filter needs an expiration or a tombstone rule');
 	}
-	return native.createRecordFilter(graceMs, retentionMs);
+	return binding().createRecordFilter(graceMs, retentionMs);
 }
 
 /** The address rocksdb-js receives for `filter`; equal for equal rules on every thread. */
 export function recordFilterAddress(filter: RecordFilter): bigint {
-	return native.recordFilterAddress(filter);
+	return binding().recordFilterAddress(filter);
 }
 
 /**
@@ -82,5 +96,5 @@ export function recordFilterAddress(filter: RecordFilter): bigint {
  * rocksdb-js makes. For tests and diagnostics; nothing is removed.
  */
 export function wouldRemoveRecord(filter: RecordFilter, key: Uint8Array, value: Uint8Array, cutoffMs: number): boolean {
-	return native.evaluateRecordFilter(filter, key, value, cutoffMs);
+	return binding().evaluateRecordFilter(filter, key, value, cutoffMs);
 }
