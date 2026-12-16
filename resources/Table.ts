@@ -137,6 +137,7 @@ import {
 	checkpointScope,
 	encodeCheckpoint,
 	positionBefore,
+	readCopyHistoryStart,
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
@@ -181,6 +182,7 @@ import {
 	recordTableDrop,
 	replicateIsFalse,
 	isNodeLocalTable,
+	isClusterReplicatedTable,
 	OMIT_LIFECYCLE_STAMPS_FOR_TEST,
 	sweepDroppedTableBlobs,
 	storeNameFor,
@@ -188,6 +190,7 @@ import {
 	liveStoreNamesFor,
 	isReadOnlyMode,
 	requestComputedIndexRepair,
+	catalogCreatedTime,
 	type StorageEngine,
 } from './databases.ts';
 import { notifyReplicatedApplyFailure } from './replicatedApplyFailure.ts';
@@ -211,6 +214,7 @@ import {
 	validateFullTextScoringOptions,
 	ALTERNATE_COMPARATOR_NAMES,
 	keyPredicate,
+	SCALAR_TYPES,
 } from './search.ts';
 import { logger } from '../utility/logging/logger.ts';
 import { isStaticResourceInstance } from './staticResourceDispatch.ts';
@@ -359,7 +363,11 @@ import {
 	recordAppliedSelect,
 	type ColumnsList,
 } from '../server/serverHelpers/contentTypes.ts';
-import { type JsonSchemaFragment, projectAttributesToProperties } from './jsonSchemaTypes.ts';
+import {
+	type AttributeDeprecation,
+	type JsonSchemaFragment,
+	projectAttributesToProperties,
+} from './jsonSchemaTypes.ts';
 import {
 	persistedFullTextIndexNames,
 	type FullTextDefinition,
@@ -385,6 +393,7 @@ export type Attribute = {
 	computedFromHash?: string;
 	embed?: { source: string; model: string };
 	decide?: DecideConfig;
+	deprecated?: AttributeDeprecation;
 	version?: any;
 	properties?: Array<Attribute>;
 	elements?: Attribute;
@@ -406,8 +415,6 @@ const loggedMessagesByTransaction = new WeakMap<object, Map<string, Set<string> 
 const messageIdentity = (tableId: number, id: Id, version: number) =>
 	`${tableId}:${version}:${toBufferKey(id).toString('latin1')}`;
 const isSourceWriteType = (type: string) => sourceWriteTypes.has(type);
-// declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
-const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
 const SOURCE_APPLY_POSITION = Symbol('sourceApplyPosition');
 type SourceTxnStream = {
 	txn: any;
@@ -975,6 +982,8 @@ const RELOAD_REFUSAL =
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
+const PORTABLE_HISTORY_REFUSAL =
+	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -1512,6 +1521,7 @@ interface TableResourceClass {
 	storageGeneration: any;
 	/** Undefined for a table that predates the stamps. */
 	createdTime: number | undefined;
+	isBranch: boolean;
 	auditStore: any;
 	primaryKey: any;
 	tableName: any;
@@ -1838,6 +1848,7 @@ interface TableResourceClass {
 	 * with `setComputedAttribute` exists only on threads that ran the application.
 	 */
 	unresolvedComputedIndexes(): string[];
+	residesOnSubset(): boolean;
 	requiresApplicationCodeToReplicate(): boolean;
 	/**
 	 * Override the default embedder for an `@embed` attribute. Return the vector to
@@ -2358,6 +2369,8 @@ type SubscriberState = {
 	reportingProgress: boolean;
 	resendsReloadInBand: boolean;
 	endsAtReload: boolean;
+	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
+	closesOnGap: boolean;
 };
 
 type ProgressState = {
@@ -2481,6 +2494,28 @@ function resumeRefusal(auditStore: any, generationId: string | undefined, cursor
 	return getDatabaseGeneration(auditStore)?.id === generationId
 		? new ResumeHistoryUnavailableError()
 		: new DatabaseGenerationChangedError();
+}
+
+/**
+ * Where this node's history of a table begins, for a position another node may have issued: the start of its
+ * database generation, the table's creation here, a copy bound, above which a copy wrote rows with no history, or
+ * the copy fence, below which a copy skipped the log. A bound or fence that cannot be read is an unknown start.
+ */
+function portableHistoryStart(table: any): number {
+	const generation = getDatabaseGeneration(table.auditStore);
+	if (!generation) return Infinity;
+	let start = generation.epoch;
+	try {
+		// the class on this thread may predate a stamp another thread wrote
+		const createdTime = catalogCreatedTime(table) ?? table.createdTime;
+		if (createdTime > start) start = createdTime;
+		const copied = readCopyHistoryStart(table.dbisDB, table.primaryStore?.rootStore);
+		if (copied > start) start = copied;
+	} catch (error) {
+		harperLogger.warn?.(`Could not read where the history of ${table.tableName} begins on this node`, error);
+		return Infinity;
+	}
+	return start;
 }
 
 function projectPlainValue(transformCache: Map<any, (value: any) => any>, attribute: any, value: any) {
@@ -3426,6 +3461,8 @@ export function makeTable(options): TableResourceClass {
 		}
 		static databasePath = databasePath;
 		static databaseName = databaseName;
+		/** An application branch: its store is a copy of the base database under the base's logical name. */
+		static isBranch = Boolean(isBranch);
 		static attributes = attributes;
 		static description = description;
 		static properties = properties;
@@ -10620,6 +10657,38 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
+			let sortLoaded: WeakSet<Entry>;
+			let residentAnswers: WeakMap<Entry, Id>;
+			// loadResidentRecord flags the answers the local read loaded from a resident node
+			const noteResident = sourceLoad
+				? (entry: Entry, id: Id, resident?: boolean) => {
+						if (resident && entry) (residentAnswers ??= new WeakMap()).set(entry, id);
+						return entry;
+					}
+				: identityEntry;
+			const loadForSelect =
+				(hasSourceGet || sourceLoad) &&
+				((entry: Entry, staleHook?: any) => {
+					const resident = needsResidentLoad(entry, context);
+					// captured before yielding, as loadResidentRecord does
+					const checkActive = resident && hasSourceGet ? getReadTransactionGuard(readTxn) : undefined;
+					const loading = ensureLoadedFromSource(
+						source,
+						entry.key ?? entry,
+						entry,
+						context,
+						staleHook,
+						undefined,
+						resident
+					);
+					if (!resident || !hasSourceGet || !loading?.then) return loading;
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || !refreshesFromSource(loaded, includeExpired)) return loaded;
+						checkActive?.();
+						if (readTxn?.isDone) return undefined;
+						return refreshFromSource(resourceClass, context, loaded, loaded.key ?? entry.key);
+					});
+				});
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
@@ -10636,7 +10705,7 @@ export function makeTable(options): TableResourceClass {
 							context,
 							this?.isSync ? syncLoadOptions : asyncLoadOptions,
 							this?.isSync,
-							identityEntry
+							noteResident
 						);
 						if ((entry as any)?.then) return (entry as any).then(transform.bind(this));
 						record = entry?.value;
@@ -10645,8 +10714,11 @@ export function makeTable(options): TableResourceClass {
 						return SKIP;
 					}
 					if (
-						(checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
-						(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))
+						// unset when the query began before the table had a source
+						loadForSelect &&
+						((checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
+							(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))) &&
+						!sortLoaded?.has(entry)
 					) {
 						if (context.onlyIfCached) {
 							if (isHiddenExpiry(entry?.expiresAt)) return canSkip ? SKIP : undefined;
@@ -10655,15 +10727,29 @@ export function makeTable(options): TableResourceClass {
 								message: 'This entry has expired',
 							};
 						}
-						const swrResource = staleKept?.has(entry)
-							? KEEP_STALE
-							: staleResource(resourceClass, context, entry, record);
-						const loadingFromSource = ensureLoadedFromSource(source, entry.key ?? entry, entry, context, swrResource);
+						const loadingFromSource = residentAnswers?.has(entry)
+							? refreshesFromSource(entry, includeExpired) &&
+								refreshFromSource(resourceClass, context, entry, entry.key ?? residentAnswers.get(entry))
+							: loadForSelect(
+									entry,
+									staleKept?.has(entry) ? KEEP_STALE : staleResource(resourceClass, context, entry, record)
+								);
 						if (loadingFromSource?.then) {
-							return loadingFromSource.then(transform.bind(this));
+							return loadingFromSource.then((loaded: Entry) => sourceAnswered.call(this, loaded));
 						}
 					}
 				}
+				return finishRecord.call(this, record, entry);
+			};
+			// Serves a source's answer as get() does: checking it again would reload without end when the source
+			// answers still expired or still invalidated.
+			const sourceAnswered = function (entry: Entry) {
+				if (selectionStopped) return SKIP;
+				if (context?.transaction?.stale) context.transaction.stale = false;
+				if (context?.replicateFrom === false && canSkip && entry?.metadataFlags & INVALIDATED) return SKIP;
+				return finishRecord.call(this, entry?.deref ? entry.deref() : entry?.value, entry);
+			};
+			const finishRecord = function (record, entry: Entry) {
 				if (record == null) return canSkip ? SKIP : record;
 				// Source revalidation (above) may have replaced the record the query filters saw. The view is frozen
 				// because that revalidation's deferred commit still writes and encodes this record.
@@ -10865,7 +10951,7 @@ export function makeTable(options): TableResourceClass {
 					for (const child of Object.values(relationshipSelections)) (child as any).return?.();
 				if (transformCache) for (const child of transformCache.values()) (child as any).return?.();
 			};
-			if (ensure_loaded && (hasSourceGet || sourceLoad))
+			if (ensure_loaded && loadForSelect)
 				(transform as any).prepareForSort = (entry: Entry) => {
 					if (selectionStopped) return SKIP;
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;
@@ -10887,18 +10973,15 @@ export function makeTable(options): TableResourceClass {
 						}
 						if (selectionStopped) return SKIP;
 					}
-					const loading = ensureLoadedFromSource(source, id, entry, context);
+					const loading = loadForSelect(entry);
 					if (!loading?.then) return entry;
 					// an absent row stays absent: returning the flagged stub would send the materializer to the source again
-					return loading.then((loaded: Entry) =>
-						selectionStopped
-							? SKIP
-							: loaded?.value != null
-								? loaded
-								: canSkip
-									? SKIP
-									: (loaded ?? { key: id, value: null })
-					);
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || (canSkip && loaded?.value == null)) return SKIP;
+						if (!loaded) return { key: id, value: null };
+						(sortLoaded ??= new WeakSet()).add(loaded);
+						return loaded;
+					});
 				};
 			return transform;
 		}
@@ -10938,6 +11021,23 @@ export function makeTable(options): TableResourceClass {
 					onlyChildren: request.onlyChildren,
 					filterKey: request.filterKey,
 				});
+			const portable = request.portablePositions === true;
+			if (
+				portable &&
+				(request.reportProgress ||
+					request.resume !== undefined ||
+					request.databaseGeneration !== undefined ||
+					request.rawEvents)
+			) {
+				throw new ClientError(
+					'portablePositions can not be combined with reportProgress, resume, databaseGeneration or rawEvents'
+				);
+			}
+			// a branch, and a table not held whole on every node, differs between nodes under the same names
+			if (portable && (isBranch || !isClusterReplicatedTable(TableResource)))
+				throw new ClientError(
+					'portablePositions is not supported on an application branch or a table not replicated whole to every node'
+				);
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
 			let admittedEpoch = 0;
@@ -10976,9 +11076,37 @@ export function makeTable(options): TableResourceClass {
 			}
 			const resumeGeneration = request.databaseGeneration;
 			const resuming = resumeGeneration !== undefined || request.checkRetention === true;
+			const portableResume = resuming && portable && isRocksDB;
+			let historyStart: number | undefined;
+			let historyStartEpoch: number | undefined;
+			// A copy may begin during the replay and fill in history-less rows anywhere after the position, so the start
+			// is held against the position itself; a prune only removes from below, so the floor is held against what
+			// the replay has read. `floorThrough` is undefined where a record's own history walk stands for the floor.
+			const portableRefusal = portableResume
+				? (floorThrough?: number): Error | undefined => {
+						let floor = -Infinity;
+						try {
+							// sampled before the read, so a bound written during it is read again at the next check
+							const epoch = readOriginStateEpoch(auditStore.rootStore);
+							if (historyStart === undefined || epoch !== historyStartEpoch) {
+								historyStart = portableHistoryStart(TableResource);
+								historyStartEpoch = epoch;
+							}
+							if (floorThrough !== undefined) floor = getAuditResumeFloor(auditStore);
+						} catch (error) {
+							logger.warn?.(`Could not check a resume position of ${tableName} against this node's history`, error);
+							return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
+						}
+						if (!(request.startTime >= historyStart))
+							return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
+						// the position is exclusive, so a floor on the next key has removed nothing after it
+						if (floorThrough !== undefined && !(floor < Infinity && floorThrough >= positionBefore(floor)))
+							return new ResumeHistoryUnavailableError();
+					}
+				: undefined;
 			if (resuming) {
 				// the floor alone cannot tell a replaced database, which a generation does
-				if (resumeGeneration === undefined && isRocksDB) {
+				if (resumeGeneration === undefined && isRocksDB && !portable) {
 					throw new ClientError(
 						'checkRetention without databaseGeneration is for LMDB; name the generation on RocksDB'
 					);
@@ -10990,8 +11118,9 @@ export function makeTable(options): TableResourceClass {
 					throw new ClientError('previousCount can not be combined with a resume position');
 				}
 				// a record's own history walk proves its replay complete, so only a collection needs the floor here
-				const refusal =
-					(request.isCollection ?? thisId == null)
+				const refusal = portableRefusal
+					? portableRefusal((request.isCollection ?? thisId == null) ? request.startTime : undefined)
+					: (request.isCollection ?? thisId == null)
 						? resumeRefusal(auditStore, resumeGeneration, request.startTime)
 						: resumeGeneration === undefined || getDatabaseGeneration(auditStore)?.id === resumeGeneration
 							? undefined
@@ -11027,6 +11156,7 @@ export function makeTable(options): TableResourceClass {
 				reportingProgress: false,
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
+				closesOnGap: portable,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -11057,7 +11187,7 @@ export function makeTable(options): TableResourceClass {
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
 			if (request.reportProgress && subscription.reportsProgress) {
-				state.reportingProgress = true;
+				state.reportingProgress = state.closesOnGap = true;
 				trackSubscriptionProgress(
 					subscription,
 					request,
@@ -11067,6 +11197,10 @@ export function makeTable(options): TableResourceClass {
 					scope(),
 					Boolean(rowFilter || eventFilter) && !request.filterKey
 				);
+			} else if (portable && isRocksDB) {
+				const start = historyStart ?? portableHistoryStart(TableResource);
+				const reloadedThrough = unresumableThrough(auditStore.rootStore);
+				subscription.unresumableThrough = reloadedThrough > start ? reloadedThrough : start;
 			}
 			let settleResume: ((verified: boolean) => void) | undefined;
 			if (resuming || plan) subscription.resumeVerified = new Promise<boolean>((resolve) => (settleResume = resolve));
@@ -11075,13 +11209,16 @@ export function makeTable(options): TableResourceClass {
 			let resumeCheckedThrough = request.startTime;
 			const checkResume = resuming
 				? (refusal?: Error): boolean => {
-						refusal ??= resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
+						refusal ??= portableRefusal
+							? portableRefusal(resumeCheckedThrough)
+							: resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
 						return refusal ? refuseReplay(subscription, tableName, refusal) : true;
 					}
 				: undefined;
 			// request.reportProgress, not reportingProgress: an LMDB consumer keeps positions it gets no certificate for
 			const replayRefusesReload =
-				checkResume !== undefined || (resnapshotsReload && request.reportProgress && !state.resendsReloadInBand);
+				checkResume !== undefined ||
+				(resnapshotsReload && (request.reportProgress || portable) && !state.resendsReloadInBand);
 			// Attach the request.listener BEFORE invoking the IIFE so that sync sends from the
 			// IIFE's prologue go directly to the listener via emit('data') instead of accumulating
 			// in subscription.queue. Without this, the IIFE can fill the queue past
@@ -11746,6 +11883,10 @@ export function makeTable(options): TableResourceClass {
 						if (!send(currentRecordEvent(thisId, entry))) return;
 					}
 				}
+				// a record's walk reads no copy bound, and a copy can land after a collection's last check
+				if (!isActive()) return;
+				const lateRefusal = portableRefusal?.();
+				if (lateRefusal) return void refuseReplay(subscription, tableName, lateRefusal);
 				// now send any queued messages
 				if (state.pendingRealTimeQueue) {
 					for (const event of state.pendingRealTimeQueue) {
@@ -13009,6 +13150,15 @@ export function makeTable(options): TableResourceClass {
 			primaryStore.encoder.resolvedAttributeNamesList = resolvedAttributeNames;
 			primaryStore.encoder.surfacedToJSON = primaryStore.encoder.structPrototype.toJSON;
 		}
+		/** Whether a record can reside on only some nodes: a residency policy or hook, or the database's `replicateTo`. */
+		static residesOnSubset(): boolean {
+			return Boolean(
+				residencyPolicy ||
+				TableResource.getResidency !== defaultGetResidency ||
+				TableResource.getResidencyById ||
+				replicateToCount >= 0
+			);
+		}
 		static requiresApplicationCodeToReplicate(): boolean {
 			if (TableResource.getResidency !== defaultGetResidency || TableResource.getResidencyById) return true;
 			for (const attribute of attributes) {
@@ -13563,8 +13713,8 @@ export function makeTable(options): TableResourceClass {
 		try {
 			if (isLockControlType(auditRecord.type)) return;
 			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {
-				// back-filled rows have no history, so a progress certificate cannot pass the marker
-				if ((state.reportingProgress && !state.resendsReloadInBand) || state.endsAtReload)
+				// back-filled rows have no history, so no later position or certificate can pass the marker
+				if ((state.closesOnGap && !state.resendsReloadInBand) || state.endsAtReload)
 					return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
 				fenceReload(state, txnLogKey);
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
@@ -13588,8 +13738,8 @@ export function makeTable(options): TableResourceClass {
 			}
 		} catch (error) {
 			logger.error?.(error);
-			// a certificate cannot pass an event it failed to deliver
-			if (state.reportingProgress) this.close(error);
+			// a later position or certificate cannot pass an event it failed to deliver
+			if (state.closesOnGap) this.close(error);
 		}
 	}
 	/**
@@ -14318,7 +14468,7 @@ export function makeTable(options): TableResourceClass {
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
 		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
-			return withEntry(options.transaction?.isDone ? null : loaded, id);
+			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
 	}
 	function withLocalEntry(entry, id, context, options, withEntry) {
@@ -14909,12 +15059,21 @@ export function makeTable(options): TableResourceClass {
 		};
 		return read;
 	}
-	function ensureLoadedFromSource(source: TableResourceClass, id, entry, context, resource?, target?) {
+	// residentRoute pins the loader a caller already chose, so a clock tick between its check and this one cannot switch it
+	function ensureLoadedFromSource(
+		source: TableResourceClass,
+		id,
+		entry,
+		context,
+		resource?,
+		target?,
+		residentRoute?: boolean
+	) {
 		if (context?.onlyIfCached) {
 			if (!entry?.value || isHiddenExpiry(entry?.expiresAt)) throw new ServerError('Entry is not cached', 504);
 			return;
 		}
-		if (needsResidentLoad(entry, context))
+		if (residentRoute ?? needsResidentLoad(entry, context))
 			return sourceLoad(entry).then((loaded) => {
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
 				return loaded;
@@ -17317,6 +17476,23 @@ export function makeTable(options): TableResourceClass {
 	}
 	function hasExpired(entry: Partial<Entry> | undefined): boolean {
 		return entry?.expiresAt != undefined && entry.expiresAt < Date.now();
+	}
+	// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so a query
+	// asks the source once more for it; every other answer a query gets is final.
+	function refreshesFromSource(answer: Entry | undefined, includeExpired: boolean): boolean {
+		return hasSourceGet && !includeExpired && hasExpired(answer);
+	}
+	function refreshFromSource(resourceClass, context: Context, answer: Entry, id: Id) {
+		const refreshing = ensureLoadedFromSource(
+			resourceClass.source,
+			id,
+			answer,
+			context,
+			staleResource(resourceClass, context, answer, answer.deref ? answer.deref() : answer.value),
+			undefined,
+			false
+		);
+		return refreshing?.then ? refreshing : answer;
 	}
 	function needsResidentLoad(entry: Partial<Entry> | undefined, context: Context | undefined): boolean {
 		return Boolean(

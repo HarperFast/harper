@@ -759,7 +759,7 @@ describe('Test SQL Engine', function () {
 			})
 		);
 
-		it.skip(
+		it(
 			'should return the top 10 products by ROUND(unitprice) based on limit and order by',
 			mochaAsyncWrapper(async function () {
 				const test_limit = 5;

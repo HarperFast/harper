@@ -13,7 +13,12 @@ import { thisThreadOwnsApplication } from '../server/threads/isolatedApplication
 import { Resources } from './Resources.ts';
 import type { DirectiveNode, NamedTypeNode, StringValueNode, ValueNode } from 'graphql';
 import { ClientError } from '../utility/errors/hdbError.ts';
-import { attributeToFragment, type JsonSchemaFragment } from './jsonSchemaTypes.ts';
+import {
+	attributeToFragment,
+	isSunsetDate,
+	type AttributeDeprecation,
+	type JsonSchemaFragment,
+} from './jsonSchemaTypes.ts';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { compileFullTextDefinitions, compileFullTextFields } from './fullTextSchema.ts';
 import { validateDecisionSchema } from './models/decision.ts';
@@ -145,6 +150,50 @@ function parseDecideDirective(directive: DirectiveNode, property: any): DecideCo
 	if (args.decision) config.decision = args.decision;
 	if (args.instructions) config.instructions = args.instructions;
 	return config;
+}
+
+/**
+ * Spec-shaped mistakes (an unknown argument, a repeat, a non-string reason) loaded before Harper kept this
+ * directive, so they warn and are ignored; a malformed `sunset`, Harper's own argument, fails the load.
+ */
+function parseDeprecatedDirective(
+	directive: DirectiveNode,
+	target: string,
+	where: string,
+	warn: (message: string) => void
+): AttributeDeprecation {
+	let reason: string | undefined;
+	let sunset: string | undefined;
+	const seen = new Set<string>();
+	for (const arg of directive.arguments || []) {
+		const name = arg.name.value;
+		if (name !== 'reason' && name !== 'sunset') {
+			warn(`@deprecated on "${target}" ignores its unknown argument "${name}", ${where}`);
+			continue;
+		}
+		if (seen.has(name)) {
+			warn(`@deprecated on "${target}" ignores a repeated "${name}", ${where}`);
+			continue;
+		}
+		seen.add(name);
+		// the spec types `reason` as a nullable String, so an explicit null is a valid declaration of no reason
+		if (arg.value.kind === 'NullValue') continue;
+		if (name === 'sunset') {
+			if (arg.value.kind !== 'StringValue' || !isSunsetDate(arg.value.value))
+				throw new ClientError(
+					`@deprecated(sunset: ...) on "${target}" expects an ISO 8601 date such as "2027-06-01", ${where}`,
+					400
+				);
+			sunset = arg.value.value;
+		} else if (arg.value.kind !== 'StringValue') {
+			warn(`@deprecated on "${target}" ignores a reason that is not a string, ${where}`);
+		} else reason = arg.value.value;
+	}
+	// built in a fixed key order: the catalog compares rows by JSON, so reordered arguments are no change
+	const deprecation: AttributeDeprecation = {};
+	if (reason !== undefined) deprecation.reason = reason;
+	if (sunset !== undefined) deprecation.sunset = sunset;
+	return deprecation;
 }
 
 if (!server.knownGraphQLDirectives) {
@@ -469,11 +518,31 @@ async function processGraphQLSchema(
 									authorizedRoles.push((arg.value as StringValueNode).value);
 								}
 							}
+						} else if (directiveName === 'deprecated') {
+							const where = `at ${describeLocation(directive.loc)} in ${filePath}`;
+							if (property.deprecated)
+								logger.warn?.(
+									`@deprecated is declared more than once on "${typeName}.${property.name}"; the first applies, ${where}`
+								);
+							else
+								property.deprecated = parseDeprecatedDirective(
+									directive,
+									`${typeName}.${property.name}`,
+									where,
+									(message) => logger.warn?.(message)
+								);
 						} else if (!recognizedDirectives.has(directiveName)) {
 							logger.warn?.(
 								`@${directiveName} is an unknown field directive, at ${describeLocation(directive.loc)} in ${filePath}`
 							);
 						}
+					}
+					// a client cannot stop sending the key it addresses records by
+					if (property.deprecated && property.isPrimaryKey) {
+						logger.warn?.(
+							`@deprecated is ignored on the primary key "${typeName}.${property.name}", at ${describeLocation(field.loc)} in ${filePath}`
+						);
+						delete property.deprecated;
 					}
 					// @embed targets a vector column and auto-indexes it with HNSW; resolved after all
 					// directives so an explicit @indexed (in any order) is honored. The target must be an

@@ -549,7 +549,7 @@ export function assertUploadFits(plan: StagingPlan, budgets: StagingBudgets, con
 	}
 	if (contentLength! > total) {
 		throw new ClientError(
-			`The upload is ${contentLength} bytes, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots`,
+			`The archive is ${contentLength} bytes, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots`,
 			HTTP_STATUS_CODES.INSUFFICIENT_STORAGE
 		);
 	}

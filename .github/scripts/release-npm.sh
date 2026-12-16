@@ -16,6 +16,8 @@
 # registry would otherwise look like an empty one.
 set -euo pipefail
 
+beforePublish=false
+
 fail() {
 	echo "::error::$*" >&2
 	exit 1
@@ -25,10 +27,28 @@ output() {
 	if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
 }
 
+# Sets viewed to `npm view <name> <field> --json`. Before publishing (preflight, publish), a platform package
+# a release has not created yet reads E404, which leaves viewed empty. Any other package, any other command
+# and any other failure return non-zero: reading an existing package as empty would let a moving tag go backwards.
+viewPackage() {
+	local errors status=0
+	errors=$(mktemp)
+	viewed=$(npm view "$@" --json 2> "$errors") || status=$?
+	if [[ $status -ne 0 ]] && ! [[ "$beforePublish" == true && "$1" =~ ^@harperfast/harper-(darwin|linux|win32)- &&
+		"$(jq -r '.error.code? // empty' <<< "$viewed" 2> /dev/null)" == E404 ]]; then
+		cat "$errors" >&2
+		rm -f "$errors"
+		return 1
+	fi
+	rm -f "$errors"
+	if [[ $status -ne 0 ]]; then viewed=; fi
+}
+
 # Sets distTags. The whole map in one call: a per-tag lookup reports E404 both for an absent tag and for a
 # 404 on the package, and reading the second as the first would hand `latest` to an older release.
 readDistTags() {
-	distTags=$(npm view "$1" dist-tags --json) || fail "could not read the dist-tags of $1"
+	viewPackage "$1" dist-tags || fail "could not read the dist-tags of $1"
+	distTags=${viewed:-'{}'}
 }
 
 taggedVersion() {
@@ -47,7 +67,8 @@ advances() {
 }
 
 readVersions() {
-	versions=$(npm view "$1" versions --json) || fail "could not read the versions of $1"
+	viewPackage "$1" versions || fail "could not read the versions of $1"
+	versions=${viewed:-'[]'}
 }
 
 # <line> is X.Y or X. A stable release compares only with stable ones.
@@ -128,6 +149,7 @@ case "$command" in
 
 	preflight)
 		[[ $# -eq 4 ]] || fail 'usage: release-npm.sh preflight <name> <version> <archive>'
+		beforePublish=true
 		readState "$2" "$3" "$4"
 		selectTag "$2" "$3"
 		echo "$2@$3: $registryState; a publish now takes dist-tag $selectedTag"
@@ -139,6 +161,7 @@ case "$command" in
 
 	publish)
 		[[ $# -eq 4 ]] || fail 'usage: release-npm.sh publish <name> <version> <archive>'
+		beforePublish=true
 		name=$2 version=$3 archive=$4
 		readState "$name" "$version" "$archive"
 		if [[ "$registryState" == conflict ]]; then

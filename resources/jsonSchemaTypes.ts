@@ -45,6 +45,30 @@ export interface JsonSchemaFragment {
 	anyOf?: JsonSchemaFragment[];
 	/** Binary encoding of a string-typed value. Emitted on the MCP surface only — not a 3.0.3 keyword. */
 	contentEncoding?: string;
+	deprecated?: boolean;
+	/** Harper metadata beside `deprecated: true`; consumer surfaces fold it into `description`. */
+	deprecationReason?: string;
+	/** Harper metadata beside `deprecated: true`: an ISO 8601 date, `YYYY-MM-DD`. */
+	sunset?: string;
+}
+
+export interface AttributeDeprecation {
+	reason?: string;
+	/** An ISO 8601 date, `YYYY-MM-DD`. */
+	sunset?: string;
+}
+
+const SUNSET_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** An ISO 8601 calendar date, `YYYY-MM-DD`. */
+export function isSunsetDate(value: unknown): value is string {
+	if (typeof value !== 'string') return false;
+	const match = SUNSET_PATTERN.exec(value);
+	if (!match) return false;
+	const [year, month, day] = match.slice(1).map(Number);
+	const lastDayOfMonth = new Date(0);
+	lastDayOfMonth.setUTCFullYear(year, month, 0);
+	return month >= 1 && month <= 12 && day >= 1 && day <= lastDayOfMonth.getUTCDate();
 }
 
 /**
@@ -109,6 +133,7 @@ export interface AttributeLike {
 	relationship?: unknown;
 	relationshipReference?: { database?: string; table?: string };
 	definition?: unknown;
+	deprecated?: AttributeDeprecation;
 }
 
 /**
@@ -149,6 +174,11 @@ export function attributeToFragment(attr: AttributeLike): JsonSchemaFragment {
 	if (attr.assignUpdatedTime) fragment.assignUpdatedTime = true;
 	if (attr.hidden) fragment.hidden = true;
 	if (attr.nullable && !attr.types?.includes('null')) fragment.nullable = true;
+	if (attr.deprecated && !attr.isPrimaryKey) {
+		fragment.deprecated = true;
+		if (attr.deprecated.reason !== undefined) fragment.deprecationReason = attr.deprecated.reason;
+		if (attr.deprecated.sunset !== undefined) fragment.sunset = attr.deprecated.sunset;
+	}
 	// NOTE: enum/format/const are deliberately NOT emitted here. This projector feeds the canonical,
 	// front-end-neutral `Table.properties` Record, where a code-first `types.enum` column must stay
 	// identical to its GraphQL `String` equivalent (types.enum is advisory — see defineTable.ts). The
@@ -302,10 +332,26 @@ function fragmentToAttribute(
 		if (fragment.nullable !== undefined) attr.nullable = fragment.nullable;
 		if (normalizedEnum) attr.enum = [...normalizedEnum.values()];
 		if (fragment.format) attr.format = fragment.format;
+		const deprecation = fragmentDeprecation(name, fragment);
+		if (deprecation && !attr.isPrimaryKey) attr.deprecated = deprecation;
 		return attr;
 	} finally {
 		ancestors.delete(fragment);
 	}
+}
+
+function fragmentDeprecation(name: string, fragment: JsonSchemaFragment): AttributeDeprecation | undefined {
+	// only an explicit declaration is validated: these keys meant nothing before deprecation was kept
+	if (fragment.deprecated !== true) return undefined;
+	const { deprecationReason, sunset } = fragment;
+	if (deprecationReason !== undefined && typeof deprecationReason !== 'string')
+		throw new TypeError(`Schema property "${name}.deprecationReason" must be a string`);
+	if (sunset !== undefined && !isSunsetDate(sunset))
+		throw new TypeError(`Schema property "${name}.sunset" must be an ISO 8601 date (YYYY-MM-DD)`);
+	const deprecation: AttributeDeprecation = {};
+	if (deprecationReason !== undefined) deprecation.reason = deprecationReason;
+	if (sunset !== undefined) deprecation.sunset = sunset;
+	return deprecation;
 }
 
 /**
@@ -476,19 +522,26 @@ function emitAttributeSchema(
 	ancestors.add(attr);
 	try {
 		const fragment: JsonSchemaFragment = {};
+		const deprecation = attr.isPrimaryKey ? undefined : attr.deprecated;
 		const reference = attr.relationship;
 		if (reference) {
 			const target = attr.relationshipReference;
 			const targetType = attr.type === 'array' ? attr.elements?.type : attr.type;
 			const label = [target?.database, target?.table ?? targetType].filter(Boolean).join('.');
 			if (attr.type === 'array') {
-				return {
-					type: 'array',
-					items: {},
-					...(attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {}),
-				};
+				return markDeprecated(
+					{
+						type: 'array',
+						items: {},
+						...(attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {}),
+					},
+					deprecation
+				);
 			}
-			return attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {};
+			return markDeprecated(
+				attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {},
+				deprecation
+			);
 		}
 		// `ignoreHidden` applies to this attribute only — a hidden sub-property of a surfaced primary key
 		// is still a hidden field and stays suppressed.
@@ -639,10 +692,25 @@ function emitAttributeSchema(
 		}
 		// `hidden` / `primaryKey` / `assignCreatedTime` / `assignUpdatedTime` are Harper directives, not
 		// schema vocabulary — they never belong in an emitted document.
-		return fragment;
+		return markDeprecated(fragment, deprecation);
 	} finally {
 		ancestors.delete(attr);
 	}
+}
+
+/** JSON Schema and OpenAPI 3.0 have a `deprecated` keyword but none for a reason or sunset. */
+export function markDeprecated(
+	fragment: JsonSchemaFragment,
+	deprecation: AttributeDeprecation | undefined
+): JsonSchemaFragment {
+	if (!deprecation) return fragment;
+	fragment.deprecated = true;
+	const sunset = isSunsetDate(deprecation.sunset) ? deprecation.sunset : undefined;
+	if (deprecation.reason || sunset) {
+		const note = `Deprecated${sunset ? ` (sunset ${sunset})` : ''}${deprecation.reason ? `: ${deprecation.reason}` : ''}`;
+		fragment.description = fragment.description ? `${fragment.description}\n\n${note}` : note;
+	}
+	return fragment;
 }
 
 function applyNullability(fragment: JsonSchemaFragment, dialect: SchemaDialect): void {

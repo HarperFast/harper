@@ -51,13 +51,5 @@
 	"optionalDependencies": {
 		"utf-8-validate": "5.0.10"
 	},
-	"peerDependencies": {
-		"uWebSockets.js": "20.68.0"
-	},
-	"peerDependenciesMeta": {
-		"uWebSockets.js": {
-			"optional": true
-		}
-	},
 	"files": ["pro/replication/", "pro/security/", "pro/licensing/", "pro/analytics/", "pro/static/", "pro/LICENSE.md"]
 }

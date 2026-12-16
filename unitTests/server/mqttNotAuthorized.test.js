@@ -395,26 +395,50 @@ describe('mqtt.ts reason codes for a refused request', () => {
 	});
 
 	describe('a delivery that reaches a disconnected session', () => {
-		it('stops delivering and names the topic at debug level, not as an error', async () => {
-			const { name, feed, client } = await subscribed();
-			const debug = captureLog('debug');
+		// the message built without the topic must be caught too, so the filter is on its wording, not on the fixture's names
+		const raceErrors = (error) =>
+			error.lines.filter((line) => /while trying to send/.test(String(line[0]?.message ?? line[0])));
+
+		it('is dropped by the session once the client has left, neither sent nor logged as an error', async () => {
+			const { feed, client } = await subscribed();
 			const error = captureLog('error');
 			try {
 				client.socket.handlers.close();
 				feed.deliver({ type: 'message', id: 'k', value: { value: 1 }, version: 1 });
-				const ours = () => debug.lines.filter((line) => String(line[0]).includes(`${name}/k`));
-				await waitFor(() => ours().length > 0, { message: 'no debug line naming the topic' });
-				assert.match(String(ours()[0][0]), new RegExp(`disconnected while trying to send message to ${name}/k`));
-				// the message built without the topic must be caught too, so the filter is on its wording, not on the fixture's names
-				assert.deepStrictEqual(
-					error.lines.filter((line) => /disconnected while trying to send/.test(String(line[0]?.message ?? line[0]))),
-					[],
-					'an expected disconnect race must not be an error'
-				);
 				await waitFor(() => feed.returned === 1, { message: 'the delivery loop did not stop' });
-				assert.strictEqual(feed.nexts, 1, 'the session read past the refused delivery');
+				assert.strictEqual(feed.nexts, 1, 'the session read past the dropped delivery');
 				assert.strictEqual(publishesSent(client).length, 0);
+				assert.deepStrictEqual(raceErrors(error), [], 'an expected disconnect race must not be an error');
 				assert.strictEqual(client.sessions.has(client.session), false, 'the session was left registered');
+			} finally {
+				error.restore();
+			}
+		});
+
+		it('names the topic at debug level, not as an error, when a failed delivery has aborted the connection', async () => {
+			const { feed: failing, client } = await subscribed();
+			const sibling = handFedTopic();
+			await client.subscribe(`${sibling.name}/#`);
+			await waitFor(() => sibling.feed.deliver, { message: 'the session never read the second subscription' });
+			const debug = captureLog('debug');
+			const error = captureLog('error');
+			try {
+				const value = {
+					toJSON() {
+						// read by the session after this send fails and aborts the connection, before onClose ends the session
+						sibling.feed.deliver({ type: 'message', id: 'k', value: { value: 1 }, version: 1 });
+						throw new Error('unserializable');
+					},
+				};
+				failing.deliver({ type: 'message', id: 'k', value });
+				const ours = () => debug.lines.filter((line) => String(line[0]).includes(`${sibling.name}/k`));
+				await waitFor(() => ours().length > 0, { message: 'no debug line naming the topic' });
+				assert.match(String(ours()[0][0]), new RegExp(`aborted while trying to send message to ${sibling.name}/k`));
+				assert.deepStrictEqual(raceErrors(error), [], 'an expected disconnect race must not be an error');
+				await waitFor(() => sibling.feed.returned === 1, { message: 'the delivery loop did not stop' });
+				assert.strictEqual(sibling.feed.nexts, 1, 'the session read past the refused delivery');
+				assert.strictEqual(publishesSent(client).length, 0);
+				await waitFor(() => !client.sessions.has(client.session), { message: 'the session was left registered' });
 			} finally {
 				debug.restore();
 				error.restore();
