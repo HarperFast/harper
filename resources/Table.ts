@@ -7371,7 +7371,6 @@ export function makeTable(options): TableResourceClass {
 					if (source.put) return () => source.put(id, recordUpdate, context);
 					return;
 				}
-				// incremental update
 				if (sourceImplements(source, 'patch')) return () => source.patch(id, recordUpdate, context);
 				// A source that cannot be read is not a cache's: the table's own record is the whole one. A Resource
 				// subclass with only put was not given incremental writes before, and is not now.
