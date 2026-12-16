@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const { setupTestDBPath } = require('../testUtils.js');
 const { table } = require('#src/resources/databases');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
-const { getWorkerIndex, setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { getWorkerIndex, setMainIsWorker } = require('#src/server/threads/manageThreads');
 require('#src/server/serverHelpers/serverUtilities');
 
 const DATABASE = 'sql_update_set_bench';
@@ -47,6 +47,7 @@ describe('legacy SQL UPDATE SET throughput', function () {
 			{ name: 'accountId' },
 			{ name: 'amount', type: 'Int' },
 			{ name: 'meta' },
+			{ name: 'label' },
 		];
 		const computed = { name: 'tag', computed: {}, computedFromExpression: 'status ? status.toUpperCase() : null' };
 		const Account = table({ database: DATABASE, table: 'Account', attributes: [{ name: 'id', isPrimaryKey: true }] });
@@ -112,6 +113,9 @@ describe('legacy SQL UPDATE SET throughput', function () {
 
 	const NUMBER = 'amount = amount + 1';
 	const OBJECT = 'meta = meta';
+	// a build before this fix read both of these as absent and wrote null
+	const COMPUTED = 'label = tag';
+	const RELATED = 'label = account->id';
 	for (const [scenario, tableName, set, user] of [
 		['a table that resolves nothing', 'Plain', NUMBER, superUser],
 		['a table with a @computed attribute, super_user', 'Computed', NUMBER, superUser],
@@ -123,6 +127,9 @@ describe('legacy SQL UPDATE SET throughput', function () {
 			OBJECT,
 			otherRole,
 		],
+		['reading a @computed attribute, super_user', 'Computed', COMPUTED, superUser],
+		['reading a @computed attribute, a table with a relationship, another role', 'Related', COMPUTED, otherRole],
+		['reading through a relationship, super_user', 'Related', RELATED, superUser],
 	]) {
 		it(scenario, async () => {
 			const rates = [];

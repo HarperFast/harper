@@ -362,13 +362,11 @@ export class ResourceBridge extends BridgeMethods {
 							} catch (error) {
 								// a refusal already says what it could not read
 								if (!(error instanceof ServerError)) {
-									let patch = '';
 									try {
-										patch = JSON.stringify(record);
+										error.message += 'Trying to set key ' + key + ' on object' + JSON.stringify(record);
 									} catch {
-										// the patch can hold what JSON cannot write, which must not replace the error
+										// the patch can hold what JSON cannot write, and the error may be frozen: keep the error
 									}
-									error.message += 'Trying to set key ' + key + ' on object' + patch;
 								}
 								throw error;
 							}
@@ -823,9 +821,11 @@ function setExpressionEvaluator(Table: any, user: any) {
 		};
 	const superUser = user?.role?.permission?.super_user === true;
 	const viewed = new WeakMap<object, object>();
-	let row: any, failed: boolean, failure: unknown, viewing: boolean;
-	const refuse = (reason: string, statusCode?: number): never => {
-		throw new ServerError(`A legacy SQL SET cannot use ${reason}. Nothing was written.`, statusCode);
+	let row: any, failed: boolean, failure: unknown, viewing: boolean, assigning: boolean;
+	// `source` is the attribute the expression read, or while `assigning` the one it assigns
+	const refuse = (source: string, reason: string, statusCode?: number): never => {
+		const used = assigning ? `the value of "${source}"` : `"${source}"`;
+		throw new ServerError(`A legacy SQL SET cannot use ${used}: ${reason}. Nothing was written.`, statusCode);
 	};
 	const walk = (value: any, source: string, live: (record: any) => any, loading?: boolean): any => {
 		if (value === null || typeof value !== 'object') return value;
@@ -833,14 +833,18 @@ function setExpressionEvaluator(Table: any, user: any) {
 			value.then(undefined, () => {});
 			// only a relationship that is still loading can be had by running the statement again
 			return refuse(
-				`${source}: a value it holds is not available synchronously (it is still loading, or comes from an asynchronous @computed resolver)`,
+				source,
+				'a value it holds is not available synchronously (it is still loading, or comes from an asynchronous @computed resolver)',
 				loading ? 503 : 500
 			);
 		}
-		let held: any = viewed.get(value) ?? value;
-		// a table instance is read as its stored record
-		if (held instanceof Resource) held = (held as any).getRecord?.();
+		const held = viewed.get(value) ?? value;
 		if (held instanceof RecordObject) return live(held);
+		if (held instanceof Resource) {
+			// its record, or its data when it holds changes or no record at all: never the instance and its getters
+			const data = collapseData(held);
+			return walk(data === held ? {} : data, source, live, loading);
+		}
 		if (Array.isArray(value)) return value.map((element) => walk(element, source, live, loading));
 		const prototype = Object.getPrototypeOf(value);
 		if (prototype !== Object.prototype && prototype !== null) return value;
@@ -862,7 +866,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 		try {
 			const value = owner[name];
 			if (value === undefined && Owner?.userResolvers[name]?.unresolved)
-				refuse(`${source}: the @computed attribute "${name}" has no resolver on the thread running the statement`);
+				refuse(source, `the @computed attribute "${name}" has no resolver on the thread running the statement`);
 			if (!superUser) return asData(value, source);
 			const Related = Owner?.propertyResolvers[name]?.definition?.tableClass;
 			return walk(
@@ -892,7 +896,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 		get(target: any, name: string | symbol) {
 			if (typeof name !== 'string' || Object.hasOwn(target, name) || !resolved.has(name)) return target[name];
 			if (!superUser && Table.propertyResolvers[name]?.definition?.tableClass) return undefined;
-			return read(record, name, Table, `"${name}"`);
+			return read(record, name, Table, name);
 		},
 	};
 	return (updating: any, expression: Expression, target: string): any => {
@@ -900,12 +904,14 @@ function setExpressionEvaluator(Table: any, user: any) {
 			rowOf(updating);
 			row = new Proxy(stored, fields);
 		}
-		failed = viewing = false;
+		failed = viewing = assigning = false;
 		const results = expression([[row]]);
 		if (failed) throw failure;
 		// the write takes data only, so every read a view makes happens here and not while the write serializes it
-		if (viewing && Array.isArray(results))
-			results[0].func_val = asData(results[0].func_val, `the value of "${target}"`);
+		if (viewing && Array.isArray(results)) {
+			assigning = true;
+			results[0].func_val = asData(results[0].func_val, target);
+		}
 		return results;
 	};
 }
