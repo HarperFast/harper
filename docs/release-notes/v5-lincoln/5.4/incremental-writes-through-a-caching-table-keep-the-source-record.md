@@ -8,6 +8,6 @@ An HTTP `PATCH`, `Table.patch()`, a saved `update()` or a SQL `UPDATE` on a tabl
 
 - With a source that defines `put` and no `patch`, Harper merges the change into the whole record and calls `put`. It merged into whatever the cache held, so a write to a record that was not cached, was invalidated, or had expired put a partial or out-of-date record to the source. Fields and Blobs the change did not name were removed, or a newer version at the source was replaced by an older one. Harper now reads the record from the source first in those cases, waiting for it even where `allowStaleWhileRevalidate` would serve the cached record, and the write fails without calling `put` if that read fails.
 - With a source that defines `patch`, a write to a record that was not cached left the change alone as the cached record, and a write to an expired record left the expired record with the change applied. The cache entry is now left invalidated, so the next read loads the record from the source. Subscribers receive an `invalidate` event for such a write instead of a `patch` event.
-- A source class that defines `put` and no `patch` refused incremental writes with `405`. They now go through `put`. A source class that defines neither still refuses writes with `405`.
+- A source class that defines `get` and `put` and no `patch` refused incremental writes with `405`. They now go through `put`. A source class that defines neither `patch` nor `put`, or no `get`, still refuses them with `405`.
 
 A record already damaged at the source is not repaired; write it again in full.

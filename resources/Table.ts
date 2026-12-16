@@ -7699,14 +7699,20 @@ export function makeTable(options): TableResourceClass {
 				if (!source || (context as any)?.source) return;
 				if (fullUpdate) {
 					// full update is a put
-					if (source.put) return () => source.put(id, (write.sentToSource = recordUpdate), context);
+					if (source.put) return () => source.put(id, recordUpdate, context);
 					return;
 				}
 				// incremental update
 				if (sourceImplements(source, 'patch')) return () => source.patch(id, recordUpdate, context);
-				if (sourceImplements(source, 'put')) {
-					if (!sourceImplements(source, 'get'))
-						return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
+				// A source that cannot be read is not a cache's: the table's own record is the whole one. A Resource
+				// subclass with only put was not given incremental writes before, and is not now.
+				if (
+					!sourceImplements(source, 'get') &&
+					source.put &&
+					(!source.put.reliesOnPrototype || (options === RESTRICTED_REPLACEMENT && source.prototype?.put))
+				)
+					return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
+				if (sourceImplements(source, 'put') && sourceImplements(source, 'get')) {
 					return () =>
 						when(sourceWriteBase(source, id, context, write), (base: any) => {
 							// held since the read of the source: a fill in between would cache the record from before
@@ -7731,7 +7737,7 @@ export function makeTable(options): TableResourceClass {
 									merged = Object.freeze({ ...merged, [created]: baseRecord[created] });
 								else if (!baseRecord && primaryKey && merged[primaryKey] === undefined)
 									merged = Object.freeze({ [primaryKey]: id, ...merged });
-								written = source.put(id, (write.sentToSource = merged), context);
+								written = source.put(id, merged, context);
 							} catch (error) {
 								release?.();
 								throw error;
@@ -15784,21 +15790,18 @@ export function makeTable(options): TableResourceClass {
 		context: Context,
 		write: any
 	): MaybePromise<Partial<Entry> | undefined> {
-		// the transaction's last earlier write to the key that changed the record
+		// The transaction's last earlier write to the key that changed the record. Its source call has settled, and
+		// its local entry can be staged from an older read (RocksDB) or not staged yet (LMDB), so the source is asked.
 		let prior = write.priorWrite;
 		while (prior?.keepsRecord) prior = prior.priorWrite;
-		if (!context?.noCache) {
-			if (prior?.sentToSource) {
-				write.baseFromSource = prior.baseFromSource;
-				return { value: prior.sentToSource };
-			}
-			// Not the instance's record: one held across other writes, or loaded stale, can be older. An earlier
-			// write that sent no whole record is known only to the source: LMDB stages it after this hook.
-			const local = prior ? undefined : primaryStore.getEntry(id);
+		if (!prior && !context?.noCache) {
+			// not the instance's record: one held across other writes, or loaded stale, can be older
+			const local = primaryStore.getEntry(id);
 			if (isServableToWaiter(local)) return local;
 		}
 		if (context?.onlyIfCached) throw new ServerError('Entry is not cached', 504);
-		write.baseFromSource = true;
+		// the commit of a write that follows another merges onto what that one staged, as the source did
+		if (!prior) write.baseFromSource = true;
 		return getFromSource(source, id, undefined, context, undefined, false, true).catch((error) => {
 			if (isNotFoundFailure(error)) return undefined;
 			throw error;
