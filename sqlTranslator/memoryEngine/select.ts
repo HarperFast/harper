@@ -22,8 +22,24 @@ import {
 	unescapeq,
 	valueMap,
 } from './expression.ts';
-import { AGGREGATES, cloneDeep, deepEqual, isInlineFunction, Recordset, setOwn } from './functions.ts';
-import { addToParts, ExactSum, newSumParts, numericValue, type SumParts } from '../../sqlEngine/expressions/numeric.ts';
+import {
+	AGGREGATES,
+	aggregateMode,
+	cloneDeep,
+	deepEqual,
+	isInlineFunction,
+	Recordset,
+	RERUN_EXACT,
+	setOwn,
+} from './functions.ts';
+import {
+	addToParts,
+	ExactSum,
+	newSumParts,
+	numericValue,
+	quotientOfParts,
+	type SumParts,
+} from '../../sqlEngine/expressions/numeric.ts';
 import { compareNumeric } from '../../sqlEngine/expressions/values.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -864,6 +880,7 @@ function compileGroup(select: any, query: any): (env: Env) => void {
 	const inits = aggregates.map((a: any) => a.init);
 	const updates = aggregates.map((a: any) => a.update);
 	const afters = aggregates.map((a: any) => a.after).filter(Boolean);
+	query.groupFinishers = aggregates.map((a: any) => a.finish).filter(Boolean);
 	const setKeys = sets.map((set) => set.key);
 	const setColumns = sets.map((set) => set.columns.map(([nick, evaluate]) => [unescapeq(nick), evaluate] as const));
 	const setNulls = sets.map((set) => set.nulls.map(unescapeq));
@@ -892,7 +909,11 @@ function compileGroup(select: any, query: any): (env: Env) => void {
 }
 
 /** First-row value, and the update for each later row, of one aggregate, as `compileGroup` generated them. */
-function compileAggregate(col: any, query: any, cc: CompileContext): { init: Init; update: Update; after?: Init } {
+function compileAggregate(
+	col: any,
+	query: any,
+	cc: CompileContext
+): { init: Init; update: Update; after?: Init; finish?: (g: any) => void } {
 	const colas = unescapeq(col.nick);
 	const value = compileExpression(col.expression, cc);
 	const hasFuncid = 'funcid' in col.expression;
@@ -923,35 +944,44 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 
 	switch (col.aggregatorid) {
 		case 'SUM': {
-			const sum = runningSum(colas);
+			const parts = groupParts();
 			return {
 				init: (g, env) => {
 					const y = value(env);
-					sum.set(g, y instanceof Date ? undefined : y || isNumeric(y) ? y : undefined);
+					if (startExact(parts, g, y)) g[colas] = undefined;
+					else g[colas] = y instanceof Date ? undefined : y || typeof y == 'number' ? y : undefined;
 				},
-				update: wrap(hasFuncid ? sumUpdateFunc(sum, value, first()) : sumUpdate(sum, value)),
+				update: wrap(hasFuncid ? sumUpdateFunc(colas, value, first(), parts) : sumUpdate(colas, value, parts)),
 				after: afterInit,
+				finish: (g) => {
+					const exact = parts.of(g);
+					if (exact?.bigint) g[colas] = quotientOfParts(exact);
+				},
 			};
 		}
 		case 'TOTAL': {
 			const operand = hasFuncid ? first() : value;
-			const total = runningSum(colas);
+			const parts = groupParts();
 			return {
 				init: (g, env) => {
 					const v = operand(env);
-					total.set(
-						g,
-						v || isNumeric(v)
-							? v
-							: v == 'string' && typeof Number(v) == 'number'
-								? Number(v)
-								: typeof v == 'boolean'
+					if (startExact(parts, g, v)) g[colas] = undefined;
+					else
+						g[colas] =
+							v || typeof v == 'number'
+								? v
+								: v == 'string' && typeof Number(v) == 'number'
 									? Number(v)
-									: 0
-					);
+									: typeof v == 'boolean'
+										? Number(v)
+										: 0;
 				},
-				update: wrap(totalUpdate(total, operand)),
+				update: wrap(totalUpdate(colas, operand, parts)),
 				after: afterInit,
+				finish: (g) => {
+					const exact = parts.of(g);
+					if (exact?.bigint) g[colas] = quotientOfParts(exact);
+				},
 			};
 		}
 		case 'FIRST':
@@ -1014,32 +1044,34 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 		case 'AVG': {
 			const sumKey = '_SUM_' + colas;
 			const countKey = '_COUNT_' + colas;
-			const sum = runningSum(sumKey);
+			const parts = groupParts();
 			query.removeKeys.push(`_SUM_${col.nick}`);
 			query.removeKeys.push(`_COUNT_${col.nick}`);
 			return {
 				init: (g, env) => {
 					const t = value(env);
-					g[colas] = t instanceof Date ? undefined : t;
-					sum.set(g, t instanceof Date ? undefined : orZero(t));
+					const bigint = startExact(parts, g, t);
+					g[colas] = t instanceof Date || bigint ? undefined : t;
+					g[sumKey] = t instanceof Date || bigint ? undefined : t || 0;
 					g[countKey] = typeof t == 'undefined' || t === null ? 0 : 1;
 				},
 				update: wrap((g, env) => {
 					const y = value(env);
+					if (addExact(parts, g, y)) return;
 					g[countKey] += typeof y == 'undefined' || y === null ? 0 : 1;
 					if (y instanceof Date || (g[sumKey] && g[sumKey] instanceof Date)) {
-						sum.set(g, undefined);
+						g[sumKey] = undefined;
 						g[colas] = undefined;
-					} else if (sum.holdsBigint(g, y)) {
-						// a value with no numeric reading is skipped beside a BigInt, so it is not counted either
-						if (y != null && numericValue(y) !== numericValue(y)) g[countKey]--;
-						g[colas] = sum.addBesideBigint(g, y)?.quotient(g[countKey]) ?? g[colas];
 					} else {
-						const exact = sum.add(g, y || 0);
-						g[colas] = exact ? exact.quotient(g[countKey]) : g[sumKey] / g[countKey];
+						g[sumKey] += y || 0;
+						g[colas] = g[sumKey] / g[countKey];
 					}
 				}),
 				after: afterInit,
+				finish: (g) => {
+					const exact = parts.of(g);
+					if (exact?.bigint) g[colas] = quotientOfParts(exact, exact.count);
+				},
 			};
 		}
 		case 'AGGR': {
@@ -1075,147 +1107,108 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 	return { init: () => {}, update: wrap(() => {}), after: afterInit };
 }
 
-const isNumeric = (value: any) => typeof value === 'number' || typeof value === 'bigint';
+/** The exact state an aggregate keeps on each group in exact mode, under a key no result row shows. */
+interface GroupParts {
+	start(g: any): SumParts;
+	of(g: any): SumParts | undefined;
+}
 
-interface RunningSum {
-	key: string;
-	set(g: any, value: any): void;
-	add(g: any, addend: any): ExactSum | undefined;
-	holdsBigint(g: any, v: any): boolean;
-	/** A sum holding a BigInt skips NULL and reads anything else as a number, where AlaSQL's type rules threw. */
-	addBesideBigint(g: any, v: any): ExactSum | undefined;
+function groupParts(): GroupParts {
+	const key = Symbol('exact parts');
+	return {
+		start(g) {
+			const parts = newSumParts();
+			Object.defineProperty(g, key, { value: parts });
+			return parts;
+		},
+		of: (g) => g[key],
+	};
 }
 
 /**
- * The sum under `key`, as AlaSQL's `+=` built it, with an exact shadow (`ExactSum`) that takes over once the group
- * holds a BigInt, where `+=` would throw or round. The shadow starts only when the number sum stops being exact.
+ * Starts a group's exact state with its first value. True for a BigInt, which AlaSQL's number code never sees: when
+ * the query runs that code alone, a BigInt reruns it in exact mode instead (`runQuery`).
  */
-function runningSum(key: string): RunningSum {
-	// not enumerable: a group object can become a result row
-	const partsKey = Symbol(key);
-	const partsOf = (g: any): SumParts => {
-		let parts: SumParts | undefined = g[partsKey];
-		if (parts === undefined) {
-			parts = newSumParts();
-			if (Object.hasOwn(g, partsKey)) g[partsKey] = parts;
-			else Object.defineProperty(g, partsKey, { value: parts, writable: true });
-			const current = g[key] == null ? Number.NaN : numericValue(g[key]);
-			if (current === current) addToParts(parts, current);
-		}
-		return parts;
-	};
-	return {
-		key,
-		set(g, value) {
-			g[key] = value;
-			if (g[partsKey] !== undefined) g[partsKey] = undefined;
-		},
-		add(g, addend) {
-			const current = g[key];
-			if (isNumeric(current) && (isNumeric(addend) || typeof addend === 'boolean')) {
-				// with no parts yet, `current` is exact, so a safe integer sum of safe integers needs none
-				if (
-					g[partsKey] === undefined &&
-					Number.isSafeInteger(current) &&
-					Number.isSafeInteger(addend) &&
-					Number.isSafeInteger((current as number) + (addend as number))
-				) {
-					g[key] = (current as number) + (addend as number);
-					return undefined;
-				}
-				const parts = partsOf(g);
-				if (addToParts(parts, numericValue(addend))) {
-					g[key] = parts.exact!.quotient();
-					return parts.exact;
-				}
-				g[key] = (current as any) + addend;
-				return undefined;
-			}
-			g[key] = current + addend;
-			if (g[partsKey] !== undefined) g[partsKey] = undefined;
-			return undefined;
-		},
-		holdsBigint(g, v) {
-			return typeof v === 'bigint' || typeof g[key] === 'bigint' || g[partsKey]?.exact?.sawBigint === true;
-		},
-		addBesideBigint(g, v) {
-			const value = v == null ? Number.NaN : numericValue(v);
-			const parts = partsOf(g);
-			// NULL and a value with no numeric reading are skipped, as the new engine skips them
-			if (value === value) addToParts(parts, value);
-			if (parts.exact?.sawBigint) g[key] = parts.exact.quotient();
-			return parts.exact;
-		},
-	};
+function startExact(parts: GroupParts, g: any, value: any): boolean {
+	if (aggregateMode.exact) addToParts(parts.start(g), value);
+	else if (typeof value === 'bigint') throw RERUN_EXACT;
+	return typeof value === 'bigint';
 }
 
-// AlaSQL's `v || 0`, which would turn 0n into 0
-const orZero = (value: any) => (typeof value === 'bigint' ? value : value || 0);
+/** Adds a later value to a group's exact state; true once the group holds a BigInt, whose result is the exact one. */
+function addExact(parts: GroupParts, g: any, value: any): boolean {
+	if (aggregateMode.exact) {
+		const exact = parts.of(g)!;
+		addToParts(exact, value);
+		return exact.bigint;
+	}
+	if (typeof value === 'bigint') throw RERUN_EXACT;
+	return false;
+}
 
-function sumUpdate(sum: RunningSum, value: Evaluator): Update {
+function sumUpdate(colas: string, value: Evaluator, parts: GroupParts): Update {
 	return (g, env) => {
-		const gv = g[sum.key];
 		const v = value(env);
-		if (sum.holdsBigint(g, v)) {
-			sum.addBesideBigint(g, v);
-			return;
-		}
+		if (addExact(parts, g, v)) return;
+		const gv = g[colas];
 		const tv = typeof v;
-		if (gv == null && v == null) sum.set(g, undefined);
+		if (gv == null && v == null) g[colas] = undefined;
 		else if (
 			(typeof gv !== 'object' && typeof gv !== 'number' && tv !== 'object' && tv !== 'number') ||
 			((gv == null || (typeof gv !== 'number' && typeof gv !== 'object')) &&
 				(v == null || (tv !== 'number' && tv !== 'object')))
 		)
-			sum.set(g, undefined);
-		else if (typeof gv !== 'object' && typeof gv !== 'number' && tv == 'number') sum.set(g, v);
-		else if (typeof gv == 'number' && v == null) return;
-		else if (gv == null && tv == 'number') sum.set(g, v);
-		else if (gv instanceof Date || v instanceof Date) sum.set(g, undefined);
-		else sum.add(g, v || 0);
+			g[colas] = undefined;
+		else if (typeof gv !== 'object' && typeof gv !== 'number' && tv == 'number') g[colas] = v;
+		else if (typeof gv == 'number' && v == null) g[colas] = gv;
+		else if (gv == null && tv == 'number') g[colas] = v;
+		else if (gv instanceof Date || v instanceof Date) g[colas] = undefined;
+		else g[colas] += v || 0;
 	};
 }
 
-/** SUM over a function call: its type checks read the call's first argument, and a row where it is NULL adds nothing. */
-function sumUpdateFunc(sum: RunningSum, value: Evaluator, first: Evaluator): Update {
+/**
+ * SUM over a function call: its type checks read the call's first argument, and a row where that is NULL adds
+ * nothing to the number result. The exact state takes every row's value, as the new engine does, so the function
+ * is called on such a row too, and one that fails there adds nothing.
+ */
+function sumUpdateFunc(colas: string, value: Evaluator, first: Evaluator, parts: GroupParts): Update {
 	return (g, env) => {
-		const gv = g[sum.key];
 		const v1 = first(env);
-		if (sum.holdsBigint(g, undefined)) {
-			if (v1 != null) sum.addBesideBigint(g, value(env));
-			return;
-		}
+		const v = v1 == null ? valueOrUndefined(value, env) : value(env);
+		if (addExact(parts, g, v)) return;
+		const gv = g[colas];
 		const t1 = typeof v1;
-		if (gv == null && v1 == null) sum.set(g, undefined);
+		// a BigInt first argument passes the checks a number does (AlaSQL's threw)
+		const numeric = t1 == 'number' || t1 == 'bigint';
+		if (gv == null && v1 == null) g[colas] = undefined;
 		else if (
-			(typeof gv !== 'object' && typeof gv !== 'number' && t1 !== 'object' && t1 !== 'number' && t1 !== 'bigint') ||
+			(typeof gv !== 'object' && typeof gv !== 'number' && t1 !== 'object' && !numeric) ||
 			((gv == null || (typeof gv !== 'number' && typeof gv !== 'object')) &&
-				(v1 == null || (t1 !== 'number' && t1 !== 'bigint' && t1 !== 'object')))
+				(v1 == null || (!numeric && t1 !== 'object')))
 		)
-			sum.set(g, undefined);
-		else if (
-			(typeof gv !== 'object' && typeof gv !== 'number' && (t1 == 'number' || t1 == 'bigint')) ||
-			(gv == null && (t1 == 'number' || t1 == 'bigint'))
-		)
-			sum.set(g, value(env));
-		else if (typeof gv == 'number' && v1 == null) return;
-		else if (gv instanceof Date || v1 instanceof Date) sum.set(g, undefined);
-		else {
-			const v = value(env);
-			if (typeof v === 'bigint') sum.addBesideBigint(g, v);
-			else sum.add(g, v || 0);
-		}
+			g[colas] = undefined;
+		else if ((typeof gv !== 'object' && typeof gv !== 'number' && numeric) || (gv == null && numeric)) g[colas] = v;
+		else if (typeof gv == 'number' && v1 == null) g[colas] = gv;
+		else if (gv instanceof Date || v1 instanceof Date) g[colas] = undefined;
+		else g[colas] += v || 0;
 	};
 }
 
-function totalUpdate(total: RunningSum, value: Evaluator): Update {
+function valueOrUndefined(value: Evaluator, env: Env): any {
+	try {
+		return value(env);
+	} catch (error) {
+		if (error === RERUN_EXACT) throw error;
+		return undefined;
+	}
+}
+
+function totalUpdate(colas: string, value: Evaluator, parts: GroupParts): Update {
 	return (g, env) => {
-		const gv = g[total.key];
 		const v = value(env);
-		if (total.holdsBigint(g, v)) {
-			total.addBesideBigint(g, v);
-			return;
-		}
+		if (addExact(parts, g, v)) return;
+		const gv = g[colas];
 		const tg = typeof gv;
 		const tv = typeof v;
 		if (
@@ -1226,11 +1219,11 @@ function totalUpdate(total: RunningSum, value: Evaluator): Update {
 			!isNaN(v as any) &&
 			typeof Number(v) === 'number'
 		)
-			total.set(g, Number(gv) + Number(v));
-		else if (tg === 'string' && tv === 'string') total.set(g, 0);
-		else if (tg === 'string' && tv === 'number') total.set(g, v);
-		else if (tv === 'string' && tg === 'number') return;
-		else total.add(g, v || 0);
+			g[colas] = Number(gv) + Number(v);
+		else if (tg === 'string' && tv === 'string') g[colas] = 0;
+		else if (tg === 'string' && tv === 'number') g[colas] = v;
+		else if (tv === 'string' && tg === 'number') g[colas] = gv;
+		else g[colas] += v || 0;
 	};
 }
 
@@ -1362,7 +1355,27 @@ function compileOrder(select: any): (a: any, b: any) => number {
 
 // #section: run
 
+/**
+ * Runs the query with AlaSQL's number code for SUM, TOTAL, AVG and the VAR family; when one of them meets a BigInt,
+ * runs it again with each keeping exact state from its first row, so no result depends on where the BigInt came.
+ */
 function runQuery(query: any, oldscope: any): any[] {
+	const outerMode = aggregateMode.exact;
+	try {
+		aggregateMode.exact = false;
+		try {
+			return runQueryOnce(query, oldscope);
+		} catch (error) {
+			if (error !== RERUN_EXACT) throw error;
+			aggregateMode.exact = true;
+			return runQueryOnce(query, oldscope);
+		}
+	} finally {
+		aggregateMode.exact = outerMode;
+	}
+}
+
+function runQueryOnce(query: any, oldscope: any): any[] {
 	query.subqueryCache = valueMap();
 	if (query.queriesfn) {
 		query.queriesdata = [];
@@ -1404,6 +1417,7 @@ function runQuery(query: any, oldscope: any): any[] {
 			query.groups = [g];
 		}
 		for (const g of query.groups) {
+			if (aggregateMode.exact) for (const finish of query.groupFinishers) finish(g);
 			for (const col of query.aggrKeys) {
 				const aggregate = AGGREGATES[col.funcid];
 				if (!aggregate) throw new TypeError(`alasql.aggr[${JSON.stringify(col.funcid)}] is not a function`);
