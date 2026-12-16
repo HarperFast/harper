@@ -12,10 +12,8 @@ import dateFunctions from '../../utility/functions/date/dateFunctions.js';
 import * as geo from '../../utility/functions/geo.ts';
 import {
 	absBigint,
-	addToVarianceParts,
-	newVarianceParts,
+	ExactVariance,
 	numericValue,
-	type VarianceParts,
 	powerOf,
 	roundBigint,
 	sqrtBigint,
@@ -898,26 +896,56 @@ function quart(v: any, s: any, stage: any, nth?: any): any {
 	return sorted[Math.floor(p)];
 }
 
-// A Symbol, since an accumulator AlaSQL never finished is returned as the aggregate's value
+/**
+ * Whether the running query's SUM, TOTAL, AVG and VAR family keep exact state from their first row; `runQuery` sets
+ * it, and reruns a query in exact mode when an aggregate throws `RERUN_EXACT` on meeting a BigInt.
+ */
+export const aggregateMode = { exact: false };
+export const RERUN_EXACT = new Error('a SQL aggregate met a BigInt; the query runs again with exact aggregates');
+
+// not enumerable: an accumulator AlaSQL never finished is returned as the aggregate's value
 const EXACT_VARIANCE = Symbol('variance parts');
+
+function varianceAccumulator<T extends object>(accumulator: T): T {
+	if (aggregateMode.exact)
+		Object.defineProperty(accumulator, EXACT_VARIANCE, { value: { variance: new ExactVariance(), bigint: false } });
+	return accumulator;
+}
+
+/** Feeds `v` to the accumulator's exact parts (`nullAsZero`: as the number sums take NULL); true for a BigInt. */
+function trackVariance(accumulator: any, v: any, nullAsZero: boolean): boolean {
+	if (!aggregateMode.exact) {
+		if (typeof v === 'bigint') throw RERUN_EXACT;
+		return false;
+	}
+	const exact = accumulator[EXACT_VARIANCE];
+	exact.variance.add(v === null && nullAsZero ? 0 : numericValue(v));
+	if (typeof v !== 'bigint') return false;
+	exact.bigint = true;
+	return true;
+}
+
+function exactVariance(accumulator: any, population: boolean, root: boolean): any {
+	const exact = accumulator?.[EXACT_VARIANCE];
+	return exact?.bigint ? exact.variance.variance(population, root) : undefined;
+}
 
 /** VAR: sample variance; skips NULL but not `undefined`. 0 for fewer than two values. */
 function variance(v: any, s: any, stage: any): any {
 	if (stage === 1) {
-		if (v === null) return { sum: 0, sumSq: 0, count: 0 };
-		s = { sum: 0, sumSq: 0, count: 0 };
-		trackVariance(s, v);
-		if (typeof v !== 'bigint') {
-			s.sum = v;
-			s.sumSq = v * v;
+		s = varianceAccumulator({ sum: 0, sumSq: 0, count: 0 });
+		if (v !== null) {
+			if (!trackVariance(s, v, false)) {
+				s.sum = v;
+				s.sumSq = v * v;
+			}
+			s.count = 1;
 		}
-		s.count = 1;
 		return s;
 	}
 	if (stage === 2) {
 		if (v !== null) {
-			trackVariance(s, v);
-			if (typeof v !== 'bigint') {
+			if (!trackVariance(s, v, false)) {
 				s.sum += v;
 				s.sumSq += v * v;
 			}
@@ -925,7 +953,8 @@ function variance(v: any, s: any, stage: any): any {
 		}
 		return s;
 	}
-	if (s[EXACT_VARIANCE]?.exact?.sawBigint) return s[EXACT_VARIANCE].exact.variance(false, false);
+	const exact = exactVariance(s, false, false);
+	if (exact !== undefined) return exact;
 	if (s.count > 1) return (s.sumSq - (s.sum * s.sum) / s.count) / (s.count - 1);
 	return 0;
 }
@@ -933,37 +962,28 @@ function variance(v: any, s: any, stage: any): any {
 /** VARP: population variance; counts every value, NULL included. */
 function populationVariance(value: any, accumulator: any, stage: any): any {
 	if (stage === 1) {
-		accumulator = { count: 0, sum: 0, sumSq: 0 };
-		trackVariance(accumulator, value);
-		accumulator.count = 1;
-		if (typeof value !== 'bigint') {
+		accumulator = varianceAccumulator({ count: 1, sum: 0, sumSq: 0 });
+		if (!trackVariance(accumulator, value, true)) {
 			accumulator.sum = value;
 			accumulator.sumSq = value * value;
 		}
 		return accumulator;
 	}
 	if (stage === 2) {
-		trackVariance(accumulator, value);
 		accumulator.count++;
-		if (typeof value !== 'bigint') {
+		if (!trackVariance(accumulator, value, true)) {
 			accumulator.sum += value;
 			accumulator.sumSq += value * value;
 		}
 		return accumulator;
 	}
-	if (accumulator[EXACT_VARIANCE]?.exact?.sawBigint) return accumulator[EXACT_VARIANCE].exact.variance(true, false);
+	const exact = exactVariance(accumulator, true, false);
+	if (exact !== undefined) return exact;
 	if (accumulator.count > 0) {
 		const mean = accumulator.sum / accumulator.count;
 		return accumulator.sumSq / accumulator.count - mean * mean;
 	}
 	return 0;
-}
-
-/** Feeds `v`, as the number sums take it (NULL as 0), to the parts a BigInt in the group is combined with. */
-function trackVariance(s: any, v: any): void {
-	const parts: VarianceParts = (s[EXACT_VARIANCE] ??= newVarianceParts());
-	const value = v === null ? 0 : typeof v === 'string' && !parts.exact?.sawBigint ? Number(v) : numericValue(v);
-	addToVarianceParts(parts, value);
 }
 
 const quartWrapped = wrapBuiltin(quart);
@@ -974,16 +994,12 @@ const groupConcatWrapped = wrapBuiltin(groupConcat);
 // The derived aggregates call the wrapped base, as AlaSQL's looked theirs up in `alasql.aggr` at call time.
 const standardDeviation = wrapBuiltin((v: any, s: any, stage: any) => {
 	if (stage === 1 || stage === 2) return varWrapped(v, s, stage);
-	return s[EXACT_VARIANCE]?.exact?.sawBigint
-		? s[EXACT_VARIANCE].exact.variance(false, true)
-		: Math.sqrt(varWrapped(v, s, stage));
+	return exactVariance(s, false, true) ?? Math.sqrt(varWrapped(v, s, stage));
 });
 const populationStandardDeviation = wrapBuiltin((v: any, s: any, stage: any) => {
 	// eslint-disable-next-line eqeqeq
 	if (stage == 1 || stage == 2) return varpWrapped(v, s, stage);
-	return s[EXACT_VARIANCE]?.exact?.sawBigint
-		? s[EXACT_VARIANCE].exact.variance(true, true)
-		: Math.sqrt(varpWrapped(v, s, stage));
+	return exactVariance(s, true, true) ?? Math.sqrt(varpWrapped(v, s, stage));
 });
 
 /** Named aggregates by exact, case-sensitive name: AlaSQL's built-ins plus Harper's MAD, MEAN, MODE, PROD and MEDIAN. */

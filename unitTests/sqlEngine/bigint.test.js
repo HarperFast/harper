@@ -653,6 +653,29 @@ describe('BigInt values on the v2 SQL engine', function () {
 				[18, 'zero-last', null, 0n, 62],
 				[19, 'text', null, 10n, 63],
 				[21, 'text', null, '2', 64],
+				// each pair of groups holds the same values, the BigInt first in one and last in the other
+				[30, 'text-first', null, -TWO_53, 70],
+				[31, 'text-first', null, '9007199254740993', 71],
+				[32, 'text-last', null, '9007199254740993', 72],
+				[33, 'text-last', null, -TWO_53, 73],
+				[34, 'na-first', null, 10n, 74],
+				[35, 'na-first', null, 'N/A', 75],
+				[36, 'na-last', null, 'N/A', 76],
+				[37, 'na-last', null, 10n, 77],
+				[38, 'prod-first', null, 3n, 78],
+				[39, 'prod-first', null, 2 ** 600, 79],
+				[40, 'prod-first', null, 2 ** 600, 80],
+				[41, 'prod-last', null, 2 ** 600, 81],
+				[42, 'prod-last', null, 2 ** 600, 82],
+				[43, 'prod-last', null, 3n, 83],
+				[44, 'coalesce-first', 10n, null, 84],
+				[45, 'coalesce-first', 7n, 1, 85],
+				[46, 'coalesce-last', 7n, 1, 86],
+				[47, 'coalesce-last', 10n, null, 87],
+				[48, 'var-first', null, 2n ** 51n, 88],
+				[49, 'var-first', null, 2 ** 51 + 0.5, 89],
+				[50, 'var-last', null, 2 ** 51 + 0.5, 90],
+				[51, 'var-last', null, 2n ** 51n, 91],
 			];
 			for (const [id, grp, big, anyv, n] of rows) await Ledger.put({ id, grp, big, anyv, n });
 		});
@@ -778,6 +801,50 @@ describe('BigInt values on the v2 SQL engine', function () {
 					}
 				}
 			);
+		});
+
+		it('gives a group the same result whichever of its rows holds the first BigInt', async () => {
+			const text = { s: 1n, a: 0.5, p: -TWO_53 * (TWO_53 + 1n), c: 1n };
+			const na = { s: 10n, a: 10n, p: 10n, c: 10n };
+			const prod = { s: 3n + 2n ** 601n, p: 3n * 2n ** 1200n, c: 3n + 2n ** 601n };
+			// AlaSQL's SUM over a function skips a row whose first argument is NULL; the exact sum takes every row
+			const coalesce = { s: 1, a: 1, p: 1, c: 11n };
+			const expected = {
+				'text-first': text,
+				'text-last': text,
+				'na-first': na,
+				'na-last': na,
+				'prod-first': prod,
+				'prod-last': prod,
+				'coalesce-first': coalesce,
+				'coalesce-last': coalesce,
+			};
+			await onEveryRoute(
+				'SELECT grp, SUM(anyv) AS s, AVG(anyv) AS a, PROD(anyv) AS p, SUM(COALESCE(anyv, big)) AS c FROM test.SqlBigintLedger',
+				`grp IN (${Object.keys(expected)
+					.map((grp) => `'${grp}'`)
+					.join(', ')}) GROUP BY grp`,
+				'n > 69 AND n < 88 GROUP BY grp',
+				(rows, route) => {
+					const groups = Object.fromEntries(rows.map((row) => [row.grp, row]));
+					for (const [grp, fields] of Object.entries(expected)) {
+						for (const [field, value] of Object.entries(fields)) {
+							assert.strictEqual(groups[grp][field], value, `${route} ${grp}.${field}`);
+						}
+					}
+				}
+			);
+			for (const engine of ['auto', 'legacy']) {
+				const rows = await sql(
+					"SELECT grp, VARP(anyv) AS vp, STDEVP(anyv) AS sp, TOTAL(anyv) AS t FROM test.SqlBigintLedger WHERE grp IN ('var-first', 'var-last', 'na-first', 'na-last') GROUP BY grp",
+					engine
+				);
+				const groups = Object.fromEntries(rows.map((row) => [row.grp, row]));
+				for (const grp of ['var-first', 'var-last']) {
+					assert.deepStrictEqual([groups[grp].vp, groups[grp].sp], [0.0625, 0.25], `${engine} ${grp}`);
+				}
+				for (const grp of ['na-first', 'na-last']) assert.strictEqual(groups[grp].t, 10n, `${engine} ${grp}`);
+			}
 		});
 
 		it('takes VAR, VARP, STDEV and TOTAL of BigInt values exactly on legacy', async () => {

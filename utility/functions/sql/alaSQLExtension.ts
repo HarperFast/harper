@@ -9,12 +9,12 @@ import * as mathjs from 'mathjs';
 import jsonata from 'jsonata';
 import * as hdbUtils from '../../common_utils.ts';
 import {
+	aggregateReading,
 	ExactProduct,
 	ExactSum,
 	exactMad,
 	exactMedian,
 	modeValues,
-	numericValue,
 	type Numeric,
 } from '../../../sqlEngine/expressions/numeric.ts';
 export const distinct_array = (array) => {
@@ -29,28 +29,34 @@ function withBigints(numbers: (values: any[]) => any, bigints: (values: any[]) =
 	return (values: any[]) => (values.some((value) => typeof value === 'bigint') ? bigints(values) : numbers(values));
 }
 
+// beside a BigInt, a value with no numeric reading is skipped, as the new engine skips it
+function readings(values: any[]): Numeric[] {
+	return values.map(aggregateReading).filter((reading) => reading === reading);
+}
+
 function exactMean(values: any[]): Numeric {
 	const sum = new ExactSum();
-	for (const value of values) sum.add(numericValue(value));
-	return sum.quotient(values.length);
+	const numbers = readings(values);
+	for (const value of numbers) sum.add(value);
+	return sum.quotient(numbers.length);
 }
 
 function exactProduct(values: any[]): Numeric {
 	const product = new ExactProduct();
-	for (const value of values) product.multiply(numericValue(value));
+	for (const value of readings(values)) product.multiply(value);
 	return product.product();
 }
 
 export const mad = aggregateFunction.bind(
 	null,
-	withBigints(mathjs.mad, (values) => exactMad(values.map(numericValue)))
+	withBigints(mathjs.mad, (values) => exactMad(readings(values)))
 );
 export const mean = aggregateFunction.bind(null, withBigints(mathjs.mean, exactMean));
 export const mode = aggregateFunction.bind(null, withBigints(mathjs.mode, modeValues));
 export const prod = aggregateFunction.bind(null, withBigints(mathjs.prod, exactProduct));
 export const median = aggregateFunction.bind(
 	null,
-	withBigints(mathjs.median, (values) => exactMedian(values.map(numericValue)))
+	withBigints(mathjs.median, (values) => exactMedian(readings(values)))
 );
 export { searchJSON };
 export default { distinct_array, searchJSON, mad, mean, mode, prod, median };

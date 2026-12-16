@@ -14,12 +14,14 @@ import { functionRegistry } from './registry.ts';
 import { compareBigintToText, compareNumeric, readText, textOf, valueKey } from '../expressions/values.ts';
 import {
 	addToParts,
+	aggregateReading,
 	exactMad,
 	exactMedian,
 	multiplyParts,
 	newProductParts,
 	newSumParts,
-	numericValue,
+	productOfParts,
+	quotientOfParts,
 	type Numeric,
 } from '../expressions/numeric.ts';
 
@@ -65,12 +67,12 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = readValue(v, parts.exact?.sawBigint);
-						if (n !== n) return;
-						if (typeof n === 'number') total = (total ?? 0) + n;
-						addToParts(parts, n);
+						addToParts(parts, v);
+						if (typeof v === 'bigint') return;
+						const n = Number(v);
+						if (!Number.isNaN(n)) total = (total ?? 0) + n;
 					},
-					finalize: () => (parts.exact?.sawBigint ? parts.exact.quotient() : total),
+					finalize: () => (parts.bigint ? quotientOfParts(parts) : total),
 				};
 			},
 		},
@@ -86,13 +88,14 @@ export function registerAggregateFunctions(): void {
 		return {
 			step: (v: unknown) => {
 				if (v == null) return;
-				const n = readValue(v, parts.exact?.sawBigint);
-				if (n !== n) return;
+				addToParts(parts, v);
+				if (typeof v === 'bigint') return;
+				const n = Number(v);
+				if (Number.isNaN(n)) return;
+				sum += n;
 				count++;
-				if (typeof n === 'number') sum += n;
-				addToParts(parts, n);
 			},
-			finalize: () => (count === 0 ? null : parts.exact?.sawBigint ? parts.exact.quotient(count) : sum / count),
+			finalize: () => (parts.bigint ? quotientOfParts(parts, parts.count) : count === 0 ? null : sum / count),
 		};
 	};
 	functionRegistry.register({
@@ -162,12 +165,12 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = readValue(v, parts.exact?.sawBigint);
-						if (n !== n) return;
-						if (typeof n === 'number') product = (product ?? 1) * n;
-						multiplyParts(parts, n);
+						multiplyParts(parts, v);
+						if (typeof v === 'bigint') return;
+						const n = Number(v);
+						if (!Number.isNaN(n)) product = (product ?? 1) * n;
 					},
-					finalize: () => (parts.exact?.sawBigint ? parts.exact.product() : product),
+					finalize: () => (parts.bigint ? productOfParts(parts) : product),
 				};
 			},
 		},
@@ -183,21 +186,18 @@ export function registerAggregateFunctions(): void {
 		returnType: 'unknown',
 		impl: {
 			factory: () => {
-				const vals: Numeric[] = [];
+				const vals: unknown[] = [];
 				let sawBigint = false;
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = readValue(v, sawBigint);
-						if (typeof n === 'bigint') {
-							sawBigint = true;
-							vals.push(n);
-						} else if (!Number.isNaN(n)) vals.push(n);
+						if (typeof v === 'bigint') sawBigint = true;
+						vals.push(v);
 					},
 					finalize: () => {
-						if (vals.length === 0) return null;
-						if (sawBigint) return exactMedian(vals);
-						const s = ([...vals] as number[]).sort((a, b) => a - b);
+						if (sawBigint) return exactOf(vals, exactMedian);
+						const s = numbersOf(vals).sort((a, b) => a - b);
+						if (s.length === 0) return null;
 						const m = Math.floor(s.length / 2);
 						return s.length % 2 === 0 ? (s[m - 1] + s[m]) / 2 : s[m];
 					},
@@ -248,21 +248,18 @@ export function registerAggregateFunctions(): void {
 		returnType: 'unknown',
 		impl: {
 			factory: () => {
-				const vals: Numeric[] = [];
+				const vals: unknown[] = [];
 				let sawBigint = false;
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = readValue(v, sawBigint);
-						if (typeof n === 'bigint') {
-							sawBigint = true;
-							vals.push(n);
-						} else if (!Number.isNaN(n)) vals.push(n);
+						if (typeof v === 'bigint') sawBigint = true;
+						vals.push(v);
 					},
 					finalize: () => {
-						if (vals.length === 0) return null;
-						if (sawBigint) return exactMad(vals);
-						const sorted = ([...vals] as number[]).sort((a, b) => a - b);
+						if (sawBigint) return exactOf(vals, exactMad);
+						const sorted = numbersOf(vals).sort((a, b) => a - b);
+						if (sorted.length === 0) return null;
 						const m = Math.floor(sorted.length / 2);
 						const med = sorted.length % 2 === 0 ? (sorted[m - 1] + sorted[m]) / 2 : sorted[m];
 						const devs = sorted.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
@@ -320,7 +317,11 @@ function compareWithBigint(a: unknown, b: unknown): number {
 	return compareNumeric(typeof a === 'bigint' ? a : Number(a), typeof b === 'bigint' ? b : Number(b));
 }
 
-// beside a BigInt, a string that spells an integer beyond 2^53 is read exactly, as the operators read it
-function readValue(v: unknown, besideBigint = false): Numeric {
-	return typeof v === 'bigint' ? v : besideBigint && typeof v === 'string' ? numericValue(v) : Number(v);
+function numbersOf(values: unknown[]): number[] {
+	return values.map(Number).filter((n) => !Number.isNaN(n));
+}
+
+// MEDIAN and MAD keep a group's values, so they read them exactly, or as numbers, once they have them all
+function exactOf(values: unknown[], aggregate: (readings: Numeric[]) => Numeric): Numeric {
+	return aggregate(values.map(aggregateReading).filter((n) => n === n));
 }

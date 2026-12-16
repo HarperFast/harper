@@ -16,11 +16,14 @@ const {
 	modeValues,
 	multiplyParts,
 	newProductParts,
+	productOfParts,
+	addToParts,
+	newSumParts,
+	quotientOfParts,
 	MAX_EXACT_BITS,
 } = require('#src/sqlEngine/expressions/numeric');
 
 const B = 2n ** 53n;
-const TWO_53_N = B;
 const rejects400 = (fn, pattern) =>
 	assert.throws(fn, (error) => {
 		assert.strictEqual(error.statusCode, 400);
@@ -155,65 +158,87 @@ describe('BigInt arithmetic kernel', () => {
 		const sumOf = (values, count = 1) => {
 			const sum = new ExactSum();
 			for (const value of values) sum.add(value);
-			return [sum.sawBigint, sum.quotient(count)];
+			return sum.quotient(count);
 		};
 
 		it('sums exactly, including whole numbers that came before the first BigInt', () => {
-			assert.deepStrictEqual(sumOf([2 ** 53, 1, -B]), [true, 1n]);
-			assert.deepStrictEqual(sumOf([B, 0.5, -B]), [true, 0.5]);
-			assert.deepStrictEqual(sumOf([B + 1n, 0.5, 0.5]), [true, B + 2n]);
-			assert.deepStrictEqual(sumOf([0n]), [true, 0n]);
-			assert.deepStrictEqual(sumOf([1n, Infinity]), [true, Infinity]);
+			assert.strictEqual(sumOf([2 ** 53, 1, -B]), 1n);
+			assert.strictEqual(sumOf([B, 0.5, -B]), 0.5);
+			assert.strictEqual(sumOf([B + 1n, 0.5, 0.5]), B + 2n);
+			assert.strictEqual(sumOf([0n]), 0n);
+			assert.strictEqual(sumOf([1n, Infinity]), Infinity);
 		});
 
 		it('averages exactly: a BigInt when whole, else the nearest double', () => {
-			assert.deepStrictEqual(sumOf([B + 1n, B + 1n], 2), [true, B + 1n]);
-			assert.deepStrictEqual(sumOf([1n, 2n], 2), [true, 1.5]);
-			assert.deepStrictEqual(sumOf([B + 1n, B + 2n], 2), [true, 9007199254740994]);
+			assert.strictEqual(sumOf([B + 1n, B + 1n], 2), B + 1n);
+			assert.strictEqual(sumOf([1n, 2n], 2), 1.5);
+			assert.strictEqual(sumOf([B + 1n, B + 2n], 2), 9007199254740994);
+			// only the result is bounded: the average of two values at the bound is that value
+			const M = (1n << BigInt(MAX_EXACT_BITS)) - 1n;
+			assert.strictEqual(sumOf([M, M], 2), M);
+			rejects400(() => sumOf([M, M]), /larger than/);
 		});
 
-		it('carries a number-only whole product exactly up to the double range, in any row order', () => {
+		it('reads every value of a group the same way, wherever its first BigInt comes', () => {
+			const partsSum = (values, count) => {
+				const parts = newSumParts();
+				for (const value of values) addToParts(parts, value);
+				return [parts.bigint, quotientOfParts(parts, count ? parts.count : 1)];
+			};
+			for (const values of [
+				['9007199254740993', -(2n ** 53n)],
+				[2 ** 53, 1, -B],
+				['N/A', 10n, null],
+				['2', 10n],
+			]) {
+				assert.deepStrictEqual(partsSum(values), partsSum(values.slice().reverse()), String(values));
+				assert.deepStrictEqual(partsSum(values, true), partsSum(values.slice().reverse(), true), String(values));
+			}
+			assert.deepStrictEqual(partsSum(['9007199254740993', -(2n ** 53n)]), [true, 1n]);
+			assert.deepStrictEqual(partsSum(['N/A', 10n, null], true), [true, 10n]);
+			// text that spells a BigInt is read as one, but only a BigInt value makes the group's result exact
+			assert.deepStrictEqual(partsSum(['9007199254740993']), [false, 9007199254740993n]);
+		});
+
+		it('has one PROD bound in every row order, with a zero winning', () => {
 			const partsProduct = (values) => {
 				const parts = newProductParts();
 				for (const value of values) multiplyParts(parts, value);
-				return parts.exact?.product();
+				return parts.bigint ? productOfParts(parts) : undefined;
 			};
-			assert.strictEqual(partsProduct([2 ** 30, 2 ** 20, 3n]), 3n * 2n ** 50n);
-			assert.strictEqual(partsProduct([0.5, 4n]), 2n);
+			const both = (values, expected) => {
+				assert.strictEqual(partsProduct(values), expected);
+				assert.strictEqual(partsProduct(values.slice().reverse()), expected);
+			};
+			both([2 ** 30, 2 ** 20, 3n], 3n * 2n ** 50n);
+			both([0.5, 4n], 2n);
+			both([2 ** 30, 2 ** 30, 3n], 3n * 2n ** 60n);
+			both([2 ** 600, 2 ** 600, 3n], 3n * 2n ** 1200n);
+			both([...Array.from({ length: 35 }, () => 2 ** 30), 3n], 3n * 2n ** 1050n);
+			both([2 ** 30, 2 ** 30, 0n], 0n);
+			both([1e300, 3, 3n], 9n * BigInt(1e300));
+			both([2n ** 2000n, 2 ** -600, 2 ** -600], 2n ** 800n);
+			both([-(2 ** 600), 2 ** 600, Infinity, 1n], -Infinity);
 			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30]), undefined);
-			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30, 3n]), 3n * 2n ** 60n);
-			assert.strictEqual(partsProduct([3n, 2 ** 30, 2 ** 30]), 3n * 2n ** 60n);
-			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30, 0n]), 0n);
-			assert.strictEqual(partsProduct([2 ** 30, 2 ** 30, 0, 3n]), 0n);
-			assert.strictEqual(partsProduct([1e300, 3, 3n]), 9n * BigInt(1e300));
-			// past 2^1024 the number product is Infinity and is not carried: a BigInt after it is a 400, unless a zero comes
-			assert.throws(() => partsProduct([2 ** 600, 2 ** 600, 3n]), /past 2\^1024/);
-			assert.strictEqual(partsProduct([2 ** 600, 2 ** 600, 3n, 0n]), 0n);
-			assert.strictEqual(partsProduct([2 ** 600, 2 ** 600, 0, 3n]), 0n);
-			assert.strictEqual(partsProduct([3n, 2 ** 600, 2 ** 600]), 3n * 2n ** 1200n);
-		});
-
-		it('multiplies exactly, and refuses a product past the bound', () => {
-			const productOf = (values) => {
-				const product = new ExactProduct();
-				for (const value of values) product.multiply(value);
-				return product.product();
-			};
-			assert.strictEqual(productOf([B + 1n, 1n]), B + 1n);
-			assert.strictEqual(productOf([2 ** 30, 2 ** 30, 3n]), 3n * 2n ** 60n);
-			assert.strictEqual(productOf([0.5, 3n]), 1.5);
-			assert.strictEqual(productOf([0.5, 4n]), 2n);
 			const large = 1n << BigInt(MAX_EXACT_BITS / 2 + 1);
-			assert.throws(() => productOf([large, large]), /larger than/);
-			const wide = Array.from({ length: 40 }, () => 2 ** 30);
-			assert.strictEqual(productOf([...wide, 1n]), 2n ** 1200n);
-			assert.strictEqual(productOf([...wide, large, 0, 1n]), 0n);
-			assert.strictEqual(productOf([2 ** 53, 3, 1n]), 3n * TWO_53_N);
-			assert.strictEqual(productOf([large, large, 0n]), 0n);
-			assert.throws(() => productOf([large, large, 1n]), /larger than/);
+			rejects400(() => partsProduct([large, large, 1n]), /larger than/);
+			rejects400(() => partsProduct([1n, large, large]), /larger than/);
+			both([large, large, 0n], 0n);
+			both([large, 2 ** 600, large, 0], 0n);
 		});
 
-		it('takes the variance from n·Σx² − (Σx)² exactly', () => {
+		it('multiplies a long product as a tree, not a growing BigInt per row', () => {
+			const product = new ExactProduct();
+			for (let i = 0; i < 1_000_000; i++) product.multiply(2);
+			product.multiply(1n);
+			assert.strictEqual(product.product(), 2n ** 1_000_000n);
+			const ones = new ExactProduct();
+			ones.multiply(1n << 1_048_000n);
+			for (let i = 0; i < 1_000_000; i++) ones.multiply(i % 2 ? 1n : -1);
+			assert.strictEqual(ones.product(), 1n << 1_048_000n);
+		});
+
+		it('takes the variance from n·Σx² − (Σx)² exactly, fractions included', () => {
 			const variance = (values, population, root) => {
 				const accumulator = new ExactVariance();
 				for (const value of values) accumulator.add(value);
@@ -227,10 +252,15 @@ describe('BigInt arithmetic kernel', () => {
 			assert.strictEqual(variance([B, B + 2n, B + 4n], false, true), 2n);
 			assert.strictEqual(variance([B, B + 2n, B + 4n], true, false), 8 / 3);
 			assert.strictEqual(variance([B], false, false), 0);
-			// a fraction after the first value of the shadow is squared exactly
-			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, false), 2 ** -106);
-			assert.strictEqual(variance([2n ** 51n, 2 ** 51 + 0.5], true, false), 0.0625);
-			assert.strictEqual(variance([1n, 2.5], true, false), 0.5625);
+			for (const [values, expected] of [
+				[[1n, 1 + 2 ** -52], 2 ** -106],
+				[[2n ** 51n, 2 ** 51 + 0.5], 0.0625],
+				[[1n, 2.5], 0.5625],
+				[[1n, 1e-300, 2.5], variance([1, 1e-300, 2.5], true, false)],
+			]) {
+				assert.strictEqual(variance(values, true, false), expected);
+				assert.strictEqual(variance(values.slice().reverse(), true, false), expected);
+			}
 		});
 
 		it('takes the median and MAD exactly', () => {
