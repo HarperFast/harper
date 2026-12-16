@@ -23,7 +23,7 @@ import {
 	valueMap,
 } from './expression.ts';
 import { AGGREGATES, cloneDeep, deepEqual, isInlineFunction, Recordset, setOwn } from './functions.ts';
-import { ExactSum, numericValue, staysExact, wholeOperand } from '../../sqlEngine/expressions/numeric.ts';
+import { addToParts, ExactSum, newSumParts, numericValue, type SumParts } from '../../sqlEngine/expressions/numeric.ts';
 import { compareNumeric } from '../../sqlEngine/expressions/values.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -1030,8 +1030,10 @@ function compileAggregate(col: any, query: any, cc: CompileContext): { init: Ini
 					if (y instanceof Date || (g[sumKey] && g[sumKey] instanceof Date)) {
 						sum.set(g, undefined);
 						g[colas] = undefined;
+					} else if (sum.holdsBigint(g, y)) {
+						g[colas] = sum.addBesideBigint(g, y)?.quotient(g[countKey]) ?? g[colas];
 					} else {
-						const exact = sum.add(g, orZero(y));
+						const exact = sum.add(g, y || 0);
 						g[colas] = exact ? exact.quotient(g[countKey]) : g[sumKey] / g[countKey];
 					}
 				}),
@@ -1079,6 +1081,10 @@ interface RunningSum {
 	set(g: any, value: any): void;
 	/** Adds `addend` to a sum AlaSQL would add it to; returns the exact sum once it holds a BigInt. */
 	add(g: any, addend: any): ExactSum | undefined;
+	/** Whether the group's sum takes `v` as a BigInt sum does: it or `v` is a BigInt. */
+	holdsBigint(g: any, v: any): boolean;
+	/** A sum holding a BigInt skips NULL and reads anything else as a number, where AlaSQL's type rules threw. */
+	addBesideBigint(g: any, v: any): ExactSum | undefined;
 }
 
 /**
@@ -1086,53 +1092,50 @@ interface RunningSum {
  * holds a BigInt, where `+=` would throw or round. The shadow starts only when the number sum stops being exact.
  */
 function runningSum(key: string): RunningSum {
-	const exactKey = Symbol(key);
+	const partsKey = Symbol(key);
+	const partsOf = (g: any): SumParts => {
+		let parts: SumParts | undefined = g[partsKey];
+		if (parts === undefined) {
+			parts = g[partsKey] = newSumParts();
+			const current = g[key] == null ? Number.NaN : numericValue(g[key]);
+			if (current === current) addToParts(parts, current);
+		}
+		return parts;
+	};
 	return {
 		key,
 		set(g, value) {
 			g[key] = value;
-			g[exactKey] = isNumeric(value) && !Number.isSafeInteger(value) ? startExact(value) : undefined;
+			const parts = (g[partsKey] = newSumParts());
+			if (isNumeric(value)) addToParts(parts, value);
 		},
 		add(g, addend) {
-			let current = g[key];
-			let exact: ExactSum | undefined = g[exactKey];
-			if (typeof current === 'bigint' || typeof addend === 'bigint') {
-				if (typeof current === 'string') {
-					current = wholeOperand(current, Number);
-					exact = undefined;
-				}
-				if (typeof addend === 'string') addend = wholeOperand(addend, Number);
-			}
+			const current = g[key];
 			if (isNumeric(current) && (isNumeric(addend) || typeof addend === 'boolean')) {
-				const value = numericValue(addend);
-				if (
-					exact === undefined &&
-					(typeof value === 'bigint' || typeof current === 'bigint' || !staysExact(current as number, value))
-				) {
-					exact = g[exactKey] = startExact(current);
-				}
-				if (exact) {
-					exact.add(value);
-					if (exact.sawBigint) {
-						g[key] = exact.quotient();
-						return exact;
-					}
+				const parts = partsOf(g);
+				if (addToParts(parts, numericValue(addend))) {
+					g[key] = parts.exact!.quotient();
+					return parts.exact;
 				}
 				g[key] = (current as any) + addend;
 				return undefined;
 			}
-			g[key] =
-				typeof current === 'bigint' || typeof addend === 'bigint' ? String(current) + String(addend) : current + addend;
-			g[exactKey] = undefined;
+			g[key] = current + addend;
+			g[partsKey] = newSumParts();
 			return undefined;
 		},
+		holdsBigint(g, v) {
+			return typeof v === 'bigint' || typeof g[key] === 'bigint' || g[partsKey]?.exact?.sawBigint === true;
+		},
+		addBesideBigint(g, v) {
+			const value = v == null ? Number.NaN : numericValue(v);
+			const parts = partsOf(g);
+			// NULL and a value with no numeric reading are skipped, as the new engine skips them
+			if (value === value) addToParts(parts, value);
+			if (parts.exact?.sawBigint) g[key] = parts.exact.quotient();
+			return parts.exact;
+		},
 	};
-}
-
-function startExact(value: number | bigint): ExactSum {
-	const exact = new ExactSum();
-	exact.add(value);
-	return exact;
 }
 
 // AlaSQL's `v || 0`, which would turn 0n into 0
@@ -1143,19 +1146,23 @@ function sumUpdate(sum: RunningSum, value: Evaluator): Update {
 	return (g, env) => {
 		const gv = g[sum.key];
 		const v = value(env);
+		if (sum.holdsBigint(g, v)) {
+			sum.addBesideBigint(g, v);
+			return;
+		}
 		const tv = typeof v;
-		const numericV = tv === 'number' || tv === 'bigint';
 		if (gv == null && v == null) sum.set(g, undefined);
 		else if (
-			(typeof gv !== 'object' && !isNumeric(gv) && tv !== 'object' && !numericV) ||
-			((gv == null || (!isNumeric(gv) && typeof gv !== 'object')) && (v == null || (!numericV && tv !== 'object')))
+			(typeof gv !== 'object' && typeof gv !== 'number' && tv !== 'object' && tv !== 'number') ||
+			((gv == null || (typeof gv !== 'number' && typeof gv !== 'object')) &&
+				(v == null || (tv !== 'number' && tv !== 'object')))
 		)
 			sum.set(g, undefined);
-		else if (typeof gv !== 'object' && !isNumeric(gv) && numericV) sum.set(g, v);
-		else if (isNumeric(gv) && v == null) return;
-		else if (gv == null && numericV) sum.set(g, v);
+		else if (typeof gv !== 'object' && typeof gv !== 'number' && tv == 'number') sum.set(g, v);
+		else if (typeof gv == 'number' && v == null) return;
+		else if (gv == null && tv == 'number') sum.set(g, v);
 		else if (gv instanceof Date || v instanceof Date) sum.set(g, undefined);
-		else sum.add(g, orZero(v));
+		else sum.add(g, v || 0);
 	};
 }
 
@@ -1163,19 +1170,37 @@ function sumUpdate(sum: RunningSum, value: Evaluator): Update {
 function sumUpdateFunc(sum: RunningSum, value: Evaluator, first: Evaluator): Update {
 	return (g, env) => {
 		const gv = g[sum.key];
+		if (sum.holdsBigint(g, undefined)) {
+			sum.addBesideBigint(g, value(env));
+			return;
+		}
 		const v1 = first(env);
 		const t1 = typeof v1;
-		const numeric1 = t1 === 'number' || t1 === 'bigint';
-		if (gv == null && v1 == null) sum.set(g, undefined);
-		else if (
-			(typeof gv !== 'object' && !isNumeric(gv) && t1 !== 'object' && !numeric1) ||
-			((gv == null || (!isNumeric(gv) && typeof gv !== 'object')) && (v1 == null || (!numeric1 && t1 !== 'object')))
+		if (gv == null && v1 == null) {
+			// the first argument skips the row, but a function such as COALESCE can still return a BigInt
+			const v = value(env);
+			if (typeof v === 'bigint') sum.set(g, v);
+			else sum.set(g, undefined);
+		} else if (
+			(typeof gv !== 'object' && typeof gv !== 'number' && t1 !== 'object' && t1 !== 'number' && t1 !== 'bigint') ||
+			((gv == null || (typeof gv !== 'number' && typeof gv !== 'object')) &&
+				(v1 == null || (t1 !== 'number' && t1 !== 'bigint' && t1 !== 'object')))
 		)
 			sum.set(g, undefined);
-		else if ((typeof gv !== 'object' && !isNumeric(gv) && numeric1) || (gv == null && numeric1)) sum.set(g, value(env));
-		else if (isNumeric(gv) && v1 == null) return;
-		else if (gv instanceof Date || v1 instanceof Date) sum.set(g, undefined);
-		else sum.add(g, orZero(value(env)));
+		else if (
+			(typeof gv !== 'object' && typeof gv !== 'number' && (t1 == 'number' || t1 == 'bigint')) ||
+			(gv == null && (t1 == 'number' || t1 == 'bigint'))
+		)
+			sum.set(g, value(env));
+		else if (typeof gv == 'number' && v1 == null) {
+			const v = value(env);
+			if (typeof v === 'bigint') sum.addBesideBigint(g, v);
+		} else if (gv instanceof Date || v1 instanceof Date) sum.set(g, undefined);
+		else {
+			const v = value(env);
+			if (typeof v === 'bigint') sum.addBesideBigint(g, v);
+			else sum.add(g, v || 0);
+		}
 	};
 }
 
@@ -1183,6 +1208,10 @@ function totalUpdate(total: RunningSum, value: Evaluator): Update {
 	return (g, env) => {
 		const gv = g[total.key];
 		const v = value(env);
+		if (total.holdsBigint(g, v)) {
+			total.addBesideBigint(g, v);
+			return;
+		}
 		const tg = typeof gv;
 		const tv = typeof v;
 		if (
@@ -1195,9 +1224,9 @@ function totalUpdate(total: RunningSum, value: Evaluator): Update {
 		)
 			total.set(g, Number(gv) + Number(v));
 		else if (tg === 'string' && tv === 'string') total.set(g, 0);
-		else if (tg === 'string' && (tv === 'number' || tv === 'bigint')) total.set(g, v);
-		else if (tv === 'string' && isNumeric(gv)) return;
-		else total.add(g, orZero(v));
+		else if (tg === 'string' && tv === 'number') total.set(g, v);
+		else if (tv === 'string' && tg === 'number') return;
+		else total.add(g, v || 0);
 	};
 }
 
