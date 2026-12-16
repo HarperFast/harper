@@ -801,6 +801,12 @@ function afterPriorSourceWrite(
 	write.sourceWritten = written?.then ? written : null;
 	return written;
 }
+/** The transaction's last earlier write to the key that changed the record: a message or a no-change update did not. */
+function earlierRecordWrite(write: any) {
+	let prior = write.priorWrite;
+	while (prior?.keepsRecord) prior = prior.priorWrite;
+	return prior;
+}
 // An inherited static verb only dispatches to an instance method, so a class that defines none does not answer it.
 function sourceImplements(source: any, verb: string): boolean {
 	const handler = source?.[verb];
@@ -7695,6 +7701,7 @@ export function makeTable(options): TableResourceClass {
 			const entry = entryBeforeWrite(this.#entry, id, transaction, reloadsCommitBase);
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const source = (this.constructor as any).source;
+			let putsMergedRecord = false;
 			const writeToSource = () => {
 				if (!source || (context as any)?.source) return;
 				if (fullUpdate) {
@@ -7712,6 +7719,7 @@ export function makeTable(options): TableResourceClass {
 				)
 					return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
 				if (sourceImplements(source, 'put') && sourceImplements(source, 'get')) {
+					putsMergedRecord = true;
 					return () =>
 						when(sourceWriteBase(source, id, context, write), (base: any) => {
 							// held since the read of the source: a fill in between would cache the record from before
@@ -7871,7 +7879,13 @@ export function makeTable(options): TableResourceClass {
 				},
 				before:
 					sourceWrite &&
-					(() => afterPriorSourceWrite(write, sourceWrite, assertSourceWriteWanted, transaction, context)),
+					(() => {
+						// Decided before the engine stages this write, which RocksDB does while a queued hook still
+						// waits: the put merges onto what the source holds after the earlier write, not onto what
+						// that write staged.
+						if (putsMergedRecord && earlierRecordWrite(write)) write.baseFromSource = true;
+						return afterPriorSourceWrite(write, sourceWrite, assertSourceWriteWanted, transaction, context);
+					}),
 				commit: (
 					txnTime: number,
 					existingEntry: Entry,
@@ -15791,18 +15805,15 @@ export function makeTable(options): TableResourceClass {
 		context: Context,
 		write: any
 	): MaybePromise<Partial<Entry> | undefined> {
-		// The transaction's last earlier write to the key that changed the record. Its source call has settled, and
-		// its local entry can be staged from an older read (RocksDB) or not staged yet (LMDB), so the source is asked.
-		let prior = write.priorWrite;
-		while (prior?.keepsRecord) prior = prior.priorWrite;
-		if (!prior && !context?.noCache) {
+		// An earlier write's source call has settled, and its local entry can be staged from an older read (RocksDB)
+		// or not staged yet (LMDB), so the source is asked.
+		if (!earlierRecordWrite(write) && !context?.noCache) {
 			// not the instance's record: one held across other writes, or loaded stale, can be older
 			const local = primaryStore.getEntry(id);
 			if (isServableToWaiter(local)) return local;
 		}
 		if (context?.onlyIfCached) throw new ServerError('Entry is not cached', 504);
-		// the commit of a write that follows another merges onto what that one staged, as the source did
-		if (!prior) write.baseFromSource = true;
+		write.baseFromSource = true;
 		return getFromSource(source, id, undefined, context, undefined, false, true).catch((error) => {
 			if (isNotFoundFailure(error)) return undefined;
 			throw error;
@@ -17102,13 +17113,10 @@ export function makeTable(options): TableResourceClass {
 			let resolved, sharedEntry: Entry;
 			let heldForWrite = false;
 			// The caller's put runs under the lock this read took: a fill in between would cache the record from
-			// before. A read that outlived its tenure takes the lock again, unless a fill holds it now.
+			// before. A read that outlived its tenure cannot tell what took the key meanwhile.
 			const handToWrite = (entry: any) => {
-				if (lockReleased) {
-					if (!primaryStore.tryLock(id))
-						throw new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
-					lockReleased = false;
-				}
+				if (lockReleased)
+					throw new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
 				heldForWrite = true;
 				clearTimeout(tenure);
 				tenure = setTimeout(releaseFill, sourceFillLockTimeout);
