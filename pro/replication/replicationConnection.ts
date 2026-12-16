@@ -7613,6 +7613,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	const blobSavesInFlight = new Map<string, number>();
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
+	const aliasFileUsable = (blob: any) => {
+		if (blobSaveInFlight(blob)) return true;
+		const path = getFilePathForBlob(blob);
+		return !!path && existsSync(path);
+	};
 	// Log-frame transfers of a tied record, by stream key, to the row's stored blob. The sender streams a file once
 	// for every record of its send, so a later record sharing a dropped transfer takes the same file instead.
 	const tiedLogBlobAliases = new Map<string, { blob: any; at: number; table: string; keyId: unknown }>();
@@ -10215,7 +10220,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (copyTailTieBelowKey) {
 							copyTailTieBelowKey = Date.now() + COPY_TAIL_CLOCK_SKEW_MS;
 							copyTailSourceBound = STORAGE_IS_ROCKSDB && isValidFrameTxnLogKey(data) ? data : undefined;
-							// with no bound the source's frames fall back to the clock rule
 							copyTailSourceOpen = copyTailSourceBound !== undefined;
 						}
 						if (currentCopyPass && currentCopyPass.passId === copyWatermark.currentPass)
@@ -10302,8 +10306,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							}
 							break;
 						}
-						// a record sharing an aliased transfer copies from the stored file, so nothing will read these
-						if (!stream && tiedLogBlobAliases.size !== 0 && tiedLogBlobAliases.has(streamKey)) break;
+						// while the alias's file is usable, a record sharing this transfer reads that file, not these chunks
+						if (!stream && tiedLogBlobAliases.size !== 0) {
+							const alias = tiedLogBlobAliases.get(streamKey);
+							if (alias && aliasFileUsable(alias.blob)) break;
+						}
 						if (!stream) {
 							stream = createBlobReceiveStream(blobTimeout);
 							stream.fileId = fileId;
@@ -14689,12 +14696,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
-	// Only the copy source's own log resumes at the route's cursor, and only an open connection can persist the hole.
-	// The key the next subscription request resumes the copy source's own log from, with that request's gates: a floor
-	// counts only while the peer certifies floors and no revocation is pending; append order past the last applied
-	// entry (undefined: every entry appended after it is re-sent whatever its key) needs, besides those, a sender that
-	// honours it, which only a source that sent a COPY_COMPLETE bound has shown. Append order unproven, it takes the
-	// request's key start, so a doubt records a hole rather than skipping one.
+	// The key the next subscription request resumes the copy source's own log from (replication/DESIGN.md note 8).
 	function ownLogResumeStart(originId: number): number | undefined {
 		const routeId = routeRowId();
 		const row = routeId !== undefined ? readDbisCursorSync(getDatabaseStores().dbisDB, 'seq', routeId) : undefined;
@@ -14763,11 +14765,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const tiedAlias = repairTarget || tiedLogBlobAliases.size === 0 ? undefined : tiedLogBlobAliases.get(streamKey);
 		let aliasCopySource: any;
 		if (tiedAlias) {
-			let aliasPath: string | undefined;
-			if (
-				blobSaveInFlight(tiedAlias.blob) ||
-				((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath))
-			) {
+			if (aliasFileUsable(tiedAlias.blob)) {
 				discardIncomingBlobStream(remoteBlob, true);
 				if (tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id)) {
 					borrowedAliasBlobs.add(tiedAlias.blob);
