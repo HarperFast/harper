@@ -830,9 +830,10 @@ function setExpressionEvaluator(Table: any, user: any) {
 			);
 		}
 		if (held instanceof Resource) {
-			// its record, or its data when it holds changes or no record at all: never the instance and its getters
+			// an instance is held as data for every caller, the stored fields under its changes: its record is live
+			// only until the instance is saved, and its own getters must stay out of reach
 			const data = collapseData(held);
-			return walk(data === held ? {} : data, source, live, loading);
+			return walk(data === held ? {} : data instanceof RecordObject ? storedFields(data) : data, source, live, loading);
 		}
 		if (Array.isArray(value)) return value.map((element) => walk(element, source, live, loading));
 		const prototype = Object.getPrototypeOf(value);
