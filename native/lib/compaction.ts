@@ -23,8 +23,8 @@ export interface RecordFilterState extends RecordFilterRules {
 	/** True once any thread called `stopRecordFilterExpiration`: the expiration rule stays off. */
 	expirationStopped: boolean;
 	/**
-	 * The shortest `graceMs` the expiration rule has had in this process, or `Infinity` if it was never
-	 * on. A compaction that started before the rule was stopped can still remove a record whose expiry
+	 * The shortest `graceMs` the expiration rule has had in this process, which is its first, or
+	 * `Infinity` if it was never on. A compaction that started before the rule was stopped can still remove a record whose expiry
 	 * plus this has passed.
 	 */
 	lowestGraceMs: number;

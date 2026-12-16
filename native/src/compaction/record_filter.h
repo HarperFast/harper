@@ -48,7 +48,6 @@ inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | 
 	LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
 static_assert(!(REMOVABLE_FLAGS & (HAS_REPLICA_DEADLINE | HAS_ADDITIONAL_AUDIT_REFS)),
 	"removableAfter steps over neither a replica deadline nor audit references");
-inline constexpr size_t MAX_REMOVABLE_HEADER_SIZE = 12 + 8 + 4 + 2 + 4;
 
 // What one table's primary store lets a compaction remove. Compaction threads read it while Harper's
 // threads change it, so every field is atomic and a compaction never takes a lock.

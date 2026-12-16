@@ -549,7 +549,7 @@ describe('record filter identity and rule changes', () => {
 		assert.strictEqual(deadline(filter, expired()), EXPIRES_AT + GRACE * 2);
 		assert.deepStrictEqual(recordFilterState(filter), {
 			expirationStopped: false,
-			lowestGraceMs: 1,
+			lowestGraceMs: GRACE,
 			expiration: { graceMs: GRACE * 2 },
 		});
 	});

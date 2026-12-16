@@ -149,7 +149,8 @@ returns the time after which a record may be removed.
 
 Harper opens every table's primary store with its own filter (`openPrimaryRocksStore` in
 `resources/databases.ts`) and sets the filter's rules from the table (`applyRecordFilterRules` in
-`resources/Table.ts`). The `compactionFilter: { native }` open option belongs to a rocksdb-js release
+`resources/Table.ts`). The table's cleanup scan is what turns the expiration rule on, so the rule is
+off until the first scan after a start. The `compactionFilter: { native }` open option belongs to a rocksdb-js release
 later than the one Harper pins (2.16.1), which ignores it: until the pin moves, no compaction calls the
 function ([rocksdb-js#312](https://github.com/HarperFast/rocksdb-js/issues/312)).
 
@@ -181,7 +182,7 @@ stopRecordFilterExpiration(filter);
   `setRecordFilterRules` cannot turn it back on, so a thread that has not yet seen the table's new
   index cannot undo it.
 - `recordFilterState(filter)` returns the rules in effect, whether expiration was stopped, and
-  `lowestGraceMs`: the shortest grace the expiration rule ever had in this process.
+  `lowestGraceMs`: the shortest grace the expiration rule ever had in this process, which is the first.
 - `recordFilterAddress(filter)` returns the address rocksdb-js receives.
 - `removableAfter(filter, key, value)` makes the call rocksdb-js makes and returns its answer: a time
   in milliseconds since the epoch, or `Infinity` for a value that is kept. It is for tests and

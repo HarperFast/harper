@@ -155,13 +155,14 @@ napi_value setRecordFilterRules(napi_env env, napi_callback_info info) {
 	if (!readDuration(env, argv[1], "graceMs must be a finite number >= 0", &graceMs) ||
 		!readDuration(env, argv[2], "retentionMs must be a finite number >= 0", &retentionMs))
 		return nullptr;
-	// serialized with the stop, so that lowestGraceMs covers every grace a compaction can have read
+	// Serialized with the stop. The grace is only ever longer: a thread still holding an older, shorter
+	// eviction time must not shorten what another thread has published, and a shorter one applies from
+	// the next start. So the first grace is the shortest any compaction can have read.
 	const std::lock_guard<std::mutex> lock(filtersMutex());
-	if (graceMs >= 0 && !rules->expirationStopped.load()) {
-		if (graceMs < rules->lowestGraceMs.load()) rules->lowestGraceMs.store(graceMs);
-		// Only ever longer: a thread still holding an older, shorter eviction time must not shorten what
-		// another thread has published. A shorter one applies from the next start.
-		if (graceMs > rules->expirationGraceMs.load()) rules->expirationGraceMs.store(graceMs);
+	const double current = rules->expirationGraceMs.load();
+	if (graceMs > current && !rules->expirationStopped.load()) {
+		if (current < 0) rules->lowestGraceMs.store(graceMs);
+		rules->expirationGraceMs.store(graceMs);
 	}
 	rules->tombstoneRetentionMs.store(retentionMs);
 	return nullptr;

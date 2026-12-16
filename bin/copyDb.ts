@@ -990,8 +990,8 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 				throw new Error(`Migration of ${sourceDatabase}/${key} failed to write ${copied.failedRecords} record(s)`);
 			if (copied?.firstVersioned !== undefined) {
 				const { firstVersioned } = copied;
-				// Invariant tripwire (#2012): a versioned record must round-trip with its 8-byte
-				// version prefix. The full big-endian float64 is compared to the source version —
+				// Invariant tripwire (#2012): a record must round-trip with its 8-byte
+				// version prefix. The full big-endian float64 is compared to the version it was written with —
 				// a first-byte check alone is ambiguous, since a prefix-less classic record can
 				// also lead with 0x42 (structure ref id 2). Failing here keeps the migration
 				// incomplete (LMDB source intact, migrateOnStart flag retained) instead of
