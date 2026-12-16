@@ -157,8 +157,10 @@ private:
             /* A dispatched request's body is owed, read or not */
             due = httpResponseData->bodyDue;
         } else if ((state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) ||
-                   httpResponseData->buffer.length()) {
-            /* A reply is owed or still leaving: a next request that has begun is timed once it has left */
+                   httpResponseData->buffer.length() || (Super::isCorked() && Super::getLoopData()->corkOffset)) {
+            /* A reply is owed or still leaving (queued, or corked until the uncork that settles again): a next
+             * request that has begun, and keep-alive, are timed once it has left */
+            httpResponseData->idleDue = 0;
             due = 0;
         } else if (httpResponseData->nextStart) {
             /* The next request has begun: its headers are owed */
@@ -641,6 +643,18 @@ public:
     HttpResponse *writeContinue() {
         Super::template write<true>("HTTP/1.1 100 Continue\r\n\r\n", 25);
         return this;
+    }
+
+    /* Write a 103 Early Hints response with these header lines, each ending in CRLF, before the status;
+     * returns false once the status has been written */
+    bool writeEarlyHints(std::string_view headerLines) {
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_STATUS_CALLED) {
+            return false;
+        }
+        Super::template write<true>("HTTP/1.1 103 Early Hints\r\n", 26);
+        Super::template write<true>(headerLines.data(), (int) headerLines.length());
+        Super::template write<true>("\r\n", 2);
+        return true;
     }
 
     /* Write the HTTP status */

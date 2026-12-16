@@ -162,6 +162,7 @@ interface NativeBinding {
 	reqHeaders(): string[];
 	reqGetProxyHeader(): ArrayBuffer | undefined;
 	resWriteStatus(h: Handle, status: RecognizedString): void;
+	resWriteEarlyHints(h: Handle, headerLines: RecognizedString): boolean;
 	resWriteHeader(h: Handle, key: RecognizedString, value: RecognizedString): void;
 	resWrite(h: Handle, data: RecognizedString): boolean;
 	resEnd(h: Handle, data: RecognizedString | undefined, closeConnection: boolean): void;
@@ -366,6 +367,13 @@ export class HttpResponse {
 	writeStatus(status: RecognizedString): HttpResponse {
 		native.resWriteStatus(this.#handle, status);
 		return this;
+	}
+	/**
+	 * Sends a 103 Early Hints response ahead of the status, with header lines each ending in CRLF, which the
+	 * caller has validated. Returns false, sending nothing, once the status has been written.
+	 */
+	writeEarlyHints(headerLines: RecognizedString): boolean {
+		return native.resWriteEarlyHints(this.#handle, headerLines);
 	}
 	writeHeader(key: RecognizedString, value: RecognizedString): HttpResponse {
 		native.resWriteHeader(this.#handle, key, value);

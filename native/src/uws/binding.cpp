@@ -1115,6 +1115,18 @@ napi_value ResWriteStatus(napi_env env, napi_callback_info info) {
 	return nullptr;
 }
 
+napi_value ResWriteEarlyHints(napi_env env, napi_callback_info info) {
+	Args<2> a(env, info);
+	Res *res = resFromHandle(env, a[0]);
+	if (!res) return nullptr;
+	ScratchScope scope;
+	Bytes lines = readBytes(env, a[1]);
+	if (!lines.ok) return nullptr;
+	napi_value result;
+	napi_get_boolean(env, res->writeEarlyHints(lines.view), &result);
+	return result;
+}
+
 napi_value ResWriteHeader(napi_env env, napi_callback_info info) {
 	Args<3> a(env, info);
 	uint32_t slot;
@@ -1646,6 +1658,7 @@ napi_value InitUws(napi_env env, napi_value exports) {
 		FN("reqHeaders", ReqHeaders),
 		FN("reqGetProxyHeader", ReqGetProxyHeader),
 		FN("resWriteStatus", ResWriteStatus),
+		FN("resWriteEarlyHints", ResWriteEarlyHints),
 		FN("resWriteHeader", ResWriteHeader),
 		FN("resWrite", ResWrite),
 		FN("resEnd", ResEnd),

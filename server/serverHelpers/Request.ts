@@ -415,6 +415,7 @@ export class UwsRequest {
 	#socket: ProxiedConnection | undefined;
 	#mtlsConfig: any;
 	#peerCertificate: any;
+	#earlyHints: ((hints: Record<string, any>) => void) | undefined;
 	#signal: AbortSignal | undefined;
 	#abortController: AbortController | undefined;
 	#transportAborted = false;
@@ -441,6 +442,7 @@ export class UwsRequest {
 		signal?: AbortSignal;
 		socket?: ProxiedConnection;
 		mtlsConfig?: any;
+		earlyHints?: (hints: Record<string, any>) => void;
 	}) {
 		this.method = source.method;
 		this.url = source.url;
@@ -449,6 +451,7 @@ export class UwsRequest {
 		this.#ip = source.ip;
 		this.#socket = source.socket;
 		this.#mtlsConfig = source.mtlsConfig;
+		this.#earlyHints = source.earlyHints;
 		this.#body = source.body;
 		this.#signal = source.signal;
 		if (this.#signal) setMaxListeners(0, this.#signal);
@@ -572,8 +575,9 @@ export class UwsRequest {
 			},
 		});
 	}
-	sendEarlyHints(_link: string, _headers: Record<string, any> = {}) {
-		// Early hints not wired for the uWS path
+	sendEarlyHints(link: string, headers: Record<string, any> = {}) {
+		headers.link = link;
+		this.#earlyHints?.(headers);
 	}
 }
 

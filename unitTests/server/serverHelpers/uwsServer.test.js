@@ -241,6 +241,9 @@ function afterCompleteResponse(raw) {
 		switch (request.pathname) {
 			case '/echo':
 				return { status: 200, body: await readBody(request) };
+			case '/early-hints':
+				request.sendEarlyHints('</style.css>; rel=preload', { 'x-hint': ['a', 'b'] });
+				return { status: 200, body: 'after hints' };
 			case '/early':
 				// Signal dispatch synchronously (before draining the body) so a test can prove the handler
 				// runs while the request body is still arriving — i.e. the body streams, not fully buffered.
@@ -452,6 +455,30 @@ function afterCompleteResponse(raw) {
 		assert.strictEqual(res.status, 200);
 		assert.strictEqual(res.body.length, payload.length);
 		assert.ok(res.body.equals(payload), 'echoed body must match sent body exactly');
+	});
+
+	for (const method of ['GET', 'OPTIONS']) {
+		it(`delivers the body of a ${method} request that declares one, as Node does`, async function () {
+			const res = await udsRequest(socketPath, {
+				method,
+				pathName: '/echo',
+				headers: { 'content-length': 5 },
+				body: 'hello',
+			});
+			assert.strictEqual(res.status, 200);
+			assert.strictEqual(res.body.toString(), 'hello');
+		});
+	}
+
+	it('sends a 103 Early Hints response ahead of the response, as Node does', async function () {
+		const { raw } = await rawExchange(socketPath, '/early-hints');
+		assert.ok(
+			raw.startsWith(
+				'HTTP/1.1 103 Early Hints\r\nlink: </style.css>; rel=preload\r\nx-hint: a, b\r\n\r\nHTTP/1.1 200 OK\r\n'
+			),
+			raw
+		);
+		assert.ok(raw.endsWith('after hints'), raw);
 	});
 
 	it('routes a body-bearing QUERY request through the body path', async function () {

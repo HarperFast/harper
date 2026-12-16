@@ -230,7 +230,7 @@ lingering read keep their tick rules, and an app that sets no deadlines behaves 
          HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
          bool owed;
          if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
-@@ -78,6 +82,128 @@ private:
+@@ -78,6 +82,130 @@ private:
          Super::setReceiveDeadline(owed);
      }
  
@@ -309,8 +309,10 @@ lingering read keep their tick rules, and an app that sets no deadlines behaves 
 +            /* A dispatched request's body is owed, read or not */
 +            due = httpResponseData->bodyDue;
 +        } else if ((state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) ||
-+                   httpResponseData->buffer.length()) {
-+            /* A reply is owed or still leaving: a next request that has begun is timed once it has left */
++                   httpResponseData->buffer.length() || (Super::isCorked() && Super::getLoopData()->corkOffset)) {
++            /* A reply is owed or still leaving (queued, or corked until the uncork that settles again): a next
++             * request that has begun, and keep-alive, are timed once it has left */
++            httpResponseData->idleDue = 0;
 +            due = 0;
 +        } else if (httpResponseData->nextStart) {
 +            /* The next request has begun: its headers are owed */

@@ -196,8 +196,18 @@ function methodName(method: string): string {
 	return METHOD_NAMES.get(method.toLowerCase()) ?? method.toUpperCase();
 }
 
-/** Methods that carry no body, matched case-sensitively: any other spelling gets a body stream, which uWS ends at once when no body arrives. */
-function isBodyless(method: string): boolean {
+/**
+ * Whether a request has no body: a method that carries none, matched case-sensitively, whose headers do not
+ * declare one anyway (uWS frames a body by its headers, as Node does). Any other request gets a body stream,
+ * which uWS ends at once when no body arrives.
+ */
+function isBodyless(method: string, headers: Record<string, string | string[]>): boolean {
+	const length = headers['content-length'];
+	if (headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0')) return false;
+	return isBodylessMethod(method);
+}
+
+function isBodylessMethod(method: string): boolean {
 	switch (method) {
 		case 'GET':
 		case 'HEAD':
@@ -354,13 +364,28 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			socket = connectionOf(res);
 			if (!socket) return;
 		}
+		// as Node's writeEarlyHints, while the response has not started
+		const earlyHints = (hints: Record<string, unknown>) => {
+			if (responseCompleted || request.isAborted) return;
+			let lines = '';
+			// Link first, as Node writes it
+			for (const name of ['link', ...Object.keys(hints).filter((key) => key !== 'link')]) {
+				const value = hints[name];
+				if (value === undefined) continue;
+				const text = Array.isArray(value) ? value.join(', ') : String(value);
+				validateHeaderName(name);
+				validateHeaderValue(name, text);
+				lines += `${name}: ${text}\r\n`;
+			}
+			res.cork(() => res.writeEarlyHints(lines));
+		};
 		const url = query ? path + '?' + query : path;
 		const headers = parseHeaderBlock(headerBlock);
 		const method = methodName(rawMethod);
 		// the peer address, asked for on a TCP listener, where it is the client's
 		const ip = remoteAddress === undefined ? undefined : peerAddressText(remoteAddress);
-		const body = isBodyless(rawMethod) ? undefined : new UwsRequestBody();
-		const request = new UwsRequest({ method, url, headers, secure, body, ip, socket, mtlsConfig });
+		const body = isBodyless(rawMethod, headers) ? undefined : new UwsRequestBody();
+		const request = new UwsRequest({ method, url, headers, secure, body, ip, socket, mtlsConfig, earlyHints });
 
 		let bodyDrainTimeout: ReturnType<typeof setTimeout> | undefined;
 		let finishRejectedResponse: (() => void) | undefined;

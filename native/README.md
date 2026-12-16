@@ -39,7 +39,8 @@ The uWebSockets.js API, for a plain-HTTP app:
   `getParameter` (by index or name), `forEach`, `getProxyHeader`.
 - `HttpResponse`: `writeStatus`, `writeHeader`, `write`, `end`, `endWithoutBody`, `tryEnd`, `cork`,
   `close`, `onAborted`, `onData`, `onWritable`, `getRemoteAddress`, `getProxyHeader`, `getWriteOffset`,
-  `pause`, `resume`, `upgrade`, and `getConnectionData` / `setConnectionData` (below).
+  `pause`, `resume`, `upgrade`, `writeEarlyHints` (a 103 response before the status, with header lines the
+  caller validated), and `getConnectionData` / `setConnectionData` (below).
 - `WebSocket`: `send`, `end`, `close`, `ping`, `getBufferedAmount`, `getRemoteAddress`,
   `getUserData`.
 - `us_listen_socket_close`, `us_socket_local_port`, `LIBUS_LISTEN_EXCLUSIVE_PORT`.

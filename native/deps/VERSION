@@ -24,3 +24,4 @@ patch 0021-keep-a-websocket-idle-timeout-of-zero-off.patch
 patch 0022-frame-a-proxy-header-at-connection-start.patch
 patch 0023-time-receive-deadlines-per-app.patch
 patch 0024-keep-a-value-per-connection.patch
+patch 0025-write-an-early-hints-response.patch
