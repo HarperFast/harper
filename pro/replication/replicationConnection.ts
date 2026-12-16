@@ -10302,6 +10302,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							}
 							break;
 						}
+						// a record sharing an aliased transfer copies from the stored file, so nothing will read these
+						if (!stream && tiedLogBlobAliases.size !== 0 && tiedLogBlobAliases.has(streamKey)) break;
 						if (!stream) {
 							stream = createBlobReceiveStream(blobTimeout);
 							stream.fileId = fileId;
