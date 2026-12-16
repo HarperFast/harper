@@ -15,7 +15,7 @@
 typedef struct rocksdb_js_record_filter_v1 {
 	uint32_t abi_version; /* = 1 */
 	uint32_t reserved;    /* = 0 */
-	void* ctx;            /* the provider's rules */
+	void* ctx;            /* the provider's rules, which it may change at any time */
 	/* Returns the time, in milliseconds since the epoch, after which the value may be removed, or
 	   +infinity for a value to keep. rocksdb-js removes the value if and only if the result is finite
 	   and less than its snapshot-bounded cutoff for the compaction (min(now, oldest snapshot time)),

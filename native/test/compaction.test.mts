@@ -2,9 +2,13 @@ import { currentTarget } from '../lib/addon.ts';
 import {
 	createRecordFilter,
 	recordFilterAddress,
+	recordFilterState,
+	setRecordFilterRules,
+	stopRecordFilterExpiration,
 	recordHeader as recordHeaderConstants,
 	removableAfter,
 	type RecordFilter,
+	type RecordFilterRules,
 } from '../lib/compaction.ts';
 import assert from 'node:assert';
 import { existsSync } from 'node:fs';
@@ -22,9 +26,18 @@ const NIL = Buffer.from([recordHeader.MSGPACK_NIL]);
 const BODY = Buffer.from([0x81, 0xa2, 0x69, 0x64, 0x01]);
 const FLAG_BITS = Array.from({ length: 24 }, (_, bit) => 2 ** bit);
 
-const expirationOnly = createRecordFilter({ expiration: { graceMs: GRACE } });
-const tombstoneOnly = createRecordFilter({ tombstone: { retentionMs: RETENTION } });
-const both = createRecordFilter({ expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
+const DATABASE = '/compaction-test';
+let stores = 0;
+/** A filter of a store no other test names, with `rules` set. */
+function filterWith(rules: RecordFilterRules): RecordFilter {
+	const filter = createRecordFilter(DATABASE, `store-${stores++}`);
+	setRecordFilterRules(filter, rules);
+	return filter;
+}
+
+const expirationOnly = filterWith({ expiration: { graceMs: GRACE } });
+const tombstoneOnly = filterWith({ tombstone: { retentionMs: RETENTION } });
+const both = filterWith({ expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
 const EXPIRY_DEADLINE = EXPIRES_AT + GRACE;
 const RETENTION_DEADLINE = VERSION + RETENTION;
 
@@ -97,48 +110,42 @@ const tombstone = (fields: Row = {}) => row({ flags: recordHeader.NULL_RECORD, b
 const deadline = (filter: RecordFilter, value: Uint8Array) => removableAfter(filter, KEY, value);
 
 describe('record filter rules', () => {
+	const target = createRecordFilter(DATABASE, 'validation');
+	const setRules = (rules: object) => setRecordFilterRules(target, rules as RecordFilterRules);
+
 	it('refuses anything but finite durations of 0 or more', () => {
 		for (const duration of [-1, NaN, Infinity, -Infinity, '5', null, undefined, 5n, {}]) {
-			assert.throws(
-				() => createRecordFilter({ expiration: { graceMs: duration as number } }),
-				/expiration\.graceMs must/
-			);
-			assert.throws(
-				() => createRecordFilter({ tombstone: { retentionMs: duration as number } }),
-				/tombstone\.retentionMs must/
-			);
+			assert.throws(() => setRules({ expiration: { graceMs: duration as number } }), /expiration\.graceMs must/);
+			assert.throws(() => setRules({ tombstone: { retentionMs: duration as number } }), /tombstone\.retentionMs must/);
 		}
-		assert.throws(() => createRecordFilter({ expiration: {} as { graceMs: number } }), /expiration\.graceMs must/);
+		assert.throws(() => setRules({ expiration: {} as { graceMs: number } }), /expiration\.graceMs must/);
 	});
 
 	it('refuses unknown rules and options, hidden and inherited ones included', () => {
-		assert.throws(() => createRecordFilter({ expiry: { graceMs: 0 } } as object), /Unknown record filter rule expiry/);
+		assert.throws(() => setRules({ expiry: { graceMs: 0 } } as object), /Unknown record filter rule expiry/);
 		assert.throws(
-			() => createRecordFilter({ tombstone: { retentionMs: 0, graceMs: 0 } } as object),
+			() => setRules({ tombstone: { retentionMs: 0, graceMs: 0 } } as object),
 			/Unknown tombstone rule option graceMs/
 		);
 		assert.throws(
-			() => createRecordFilter({ expiration: { graceMs: 0, excludeFlags: 1 } } as object),
+			() => setRules({ expiration: { graceMs: 0, excludeFlags: 1 } } as object),
 			/Unknown expiration rule option excludeFlags/
 		);
 		const hidden = Object.defineProperty({ tombstone: { retentionMs: 0 } }, 'expiraton', { value: { graceMs: 0 } });
-		assert.throws(() => createRecordFilter(hidden), /Unknown record filter rule expiraton/);
+		assert.throws(() => setRules(hidden), /Unknown record filter rule expiraton/);
 		assert.throws(
-			() => createRecordFilter({ [Symbol('expiration')]: { graceMs: 0 }, tombstone: { retentionMs: 0 } } as object),
+			() => setRules({ [Symbol('expiration')]: { graceMs: 0 }, tombstone: { retentionMs: 0 } } as object),
 			/Unknown record filter rule Symbol\(expiration\)/
 		);
 		const inherited = Object.assign(Object.create({ expiraton: { graceMs: 0 } }), { tombstone: { retentionMs: 0 } });
-		assert.throws(() => createRecordFilter(inherited), /Record filter rules must be a plain object/);
+		assert.throws(() => setRules(inherited), /Record filter rules must be a plain object/);
 		const polluted = Object.prototype as { expiration?: object; expiraton?: object };
 		polluted.expiration = { graceMs: 0 };
 		polluted.expiraton = { graceMs: 0 };
 		try {
-			assert.throws(
-				() => createRecordFilter({ tombstone: { retentionMs: 0 } }),
-				/Unknown record filter rule expiraton/
-			);
+			assert.throws(() => setRules({ tombstone: { retentionMs: 0 } }), /Unknown record filter rule expiraton/);
 			delete polluted.expiraton;
-			assert.throws(() => createRecordFilter({ tombstone: { retentionMs: 0 } }), /expiration must be an own property/);
+			assert.throws(() => setRules({ tombstone: { retentionMs: 0 } }), /expiration must be an own property/);
 		} finally {
 			delete polluted.expiration;
 			delete polluted.expiraton;
@@ -152,29 +159,29 @@ describe('record filter rules', () => {
 				},
 			}),
 		};
-		assert.throws(() => createRecordFilter(inheritedOption), /expiration rule must be a plain object/);
+		assert.throws(() => setRules(inheritedOption), /expiration rule must be a plain object/);
 		assert.strictEqual(read, false);
 	});
 
-	it('refuses rules that are not objects, and a filter with no rule', () => {
+	it('refuses rules that are not objects, and a database or store that is not a string', () => {
 		for (const rules of [null, undefined, 5, 'rules', []]) {
-			assert.throws(() => createRecordFilter(rules as object), /Record filter rules must be a plain object/);
+			assert.throws(() => setRules(rules as object), /Record filter rules must be a plain object/);
 		}
 		for (const rule of [null, 5, [], 'x']) {
-			assert.throws(() => createRecordFilter({ expiration: rule } as object), /expiration rule must be a plain object/);
+			assert.throws(() => setRules({ expiration: rule } as object), /expiration rule must be a plain object/);
 		}
-		assert.throws(() => createRecordFilter({}), /needs an expiration or a tombstone rule/);
-		assert.throws(
-			() => createRecordFilter({ expiration: undefined, tombstone: undefined }),
-			/needs an expiration or a tombstone rule/
-		);
+		for (const name of [undefined, null, 5, {}, '']) {
+			assert.throws(() => createRecordFilter(name as string, 'store'), /database path must be a string/);
+		}
+		for (const name of [undefined, null, 5, {}]) {
+			assert.throws(() => createRecordFilter(DATABASE, name as string), /store name must be a string/);
+		}
 	});
 
-	it('reads a rule given as undefined as a rule left out', () => {
-		assert.strictEqual(
-			recordFilterAddress(createRecordFilter({ expiration: undefined, tombstone: { retentionMs: RETENTION } })),
-			recordFilterAddress(tombstoneOnly)
-		);
+	it('leaves the rules as they were when it refuses new ones', () => {
+		const filter = filterWith({ expiration: { graceMs: GRACE } });
+		assert.throws(() => setRecordFilterRules(filter, { expiration: { graceMs: 1 }, tombstone: { retentionMs: -1 } }));
+		assert.deepStrictEqual(recordFilterState(filter).expiration, { graceMs: GRACE });
 	});
 
 	it('refuses a value that is not a record filter', () => {
@@ -194,7 +201,7 @@ describe('record filter deadline', () => {
 	it('is the expiry plus the grace for a record that expires', () => {
 		assert.strictEqual(deadline(expirationOnly, expired()), EXPIRY_DEADLINE);
 		assert.strictEqual(deadline(both, expired()), EXPIRY_DEADLINE);
-		assert.strictEqual(deadline(createRecordFilter({ expiration: { graceMs: 0 } }), expired()), EXPIRES_AT);
+		assert.strictEqual(deadline(filterWith({ expiration: { graceMs: 0 } }), expired()), EXPIRES_AT);
 	});
 
 	it('is never for a record with no expiry, and for every record when the expiration rule is off', () => {
@@ -205,7 +212,7 @@ describe('record filter deadline', () => {
 	it('is the version plus the retention for a deleted record', () => {
 		assert.strictEqual(deadline(tombstoneOnly, tombstone()), RETENTION_DEADLINE);
 		assert.strictEqual(deadline(both, tombstone()), RETENTION_DEADLINE);
-		assert.strictEqual(deadline(createRecordFilter({ tombstone: { retentionMs: 0 } }), tombstone()), VERSION);
+		assert.strictEqual(deadline(filterWith({ tombstone: { retentionMs: 0 } }), tombstone()), VERSION);
 		assert.strictEqual(deadline(expirationOnly, tombstone()), Infinity);
 	});
 
@@ -481,58 +488,101 @@ describe('record filter deadline for rows RecordEncoder writes', { skip: cannotL
 	});
 });
 
-describe('record filter interning', () => {
+describe('record filter identity and rule changes', () => {
 	const WORKER = new URL('fixtures/compaction-worker.mts', import.meta.url);
 
-	function addressesFromWorker(rules: object[]): Promise<bigint[]> {
+	function inWorker(store: string, rules?: RecordFilterRules, stop = false): Promise<bigint> {
 		return new Promise((resolve, reject) => {
-			const worker = new Worker(WORKER, { workerData: rules });
-			let addresses: bigint[] | undefined;
-			worker.once('message', (message) => (addresses = message));
+			const worker = new Worker(WORKER, { workerData: { database: DATABASE, store, rules, stop } });
+			let address: bigint | undefined;
+			worker.once('message', (message) => (address = message));
 			worker.once('error', reject);
 			worker.once('exit', (code) => {
 				if (code !== 0) reject(new Error(`The worker exited with code ${code}`));
-				else if (!addresses) reject(new Error('The worker sent no addresses'));
-				else resolve(addresses);
+				else if (address === undefined) reject(new Error('The worker sent no address'));
+				else resolve(address);
 			});
 		});
 	}
 
-	it('gives equal rules one address and different rules different ones', () => {
-		const address = recordFilterAddress(both);
+	it('gives one store one address and every other store or database another', () => {
+		const filter = createRecordFilter(DATABASE, 'identity');
+		const address = recordFilterAddress(filter);
 		assert.strictEqual(typeof address, 'bigint');
 		assert.notStrictEqual(address, 0n);
-		const again = createRecordFilter({ tombstone: { retentionMs: RETENTION }, expiration: { graceMs: GRACE } });
-		assert.strictEqual(recordFilterAddress(again), address);
-		assert.strictEqual(
-			recordFilterAddress(createRecordFilter({ expiration: { graceMs: -0 } })),
-			recordFilterAddress(createRecordFilter({ expiration: { graceMs: 0 } }))
-		);
+		assert.strictEqual(recordFilterAddress(createRecordFilter(DATABASE, 'identity')), address);
+		setRecordFilterRules(filter, { tombstone: { retentionMs: RETENTION } });
+		assert.strictEqual(recordFilterAddress(createRecordFilter(DATABASE, 'identity')), address);
 		const addresses = [
-			both,
-			expirationOnly,
-			tombstoneOnly,
-			createRecordFilter({ expiration: { graceMs: GRACE + 1 }, tombstone: { retentionMs: RETENTION } }),
-			createRecordFilter({ expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION + 1 } }),
-			createRecordFilter({ expiration: { graceMs: RETENTION } }),
-			createRecordFilter({ tombstone: { retentionMs: GRACE } }),
+			filter,
+			createRecordFilter(DATABASE, 'identity/'),
+			createRecordFilter(DATABASE, ''),
+			createRecordFilter(`${DATABASE}/`, 'identity'),
+			createRecordFilter(`${DATABASE}identity`, ''),
 		].map(recordFilterAddress);
 		assert.strictEqual(new Set(addresses).size, addresses.length);
 	});
 
-	it('gives every thread the address another thread got for the same rules', async () => {
-		const known = { expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } };
-		const firstSeenInWorker = { tombstone: { retentionMs: 123_456 } };
-		const [first, second] = await Promise.all([
-			addressesFromWorker([known, firstSeenInWorker]),
-			addressesFromWorker([known, firstSeenInWorker]),
-		]);
-		assert.strictEqual(first[0], recordFilterAddress(both));
-		assert.deepStrictEqual(second, first);
-		const [afterExit] = await addressesFromWorker([firstSeenInWorker]);
-		assert.strictEqual(afterExit, first[1]);
-		const here = createRecordFilter(firstSeenInWorker);
-		assert.strictEqual(recordFilterAddress(here), first[1]);
-		assert.strictEqual(deadline(here, tombstone()), VERSION + 123_456);
+	it('removes nothing until a rule is set, and nothing again once the rules are cleared', () => {
+		const filter = createRecordFilter(DATABASE, 'unset');
+		assert.deepStrictEqual(recordFilterState(filter), { expirationStopped: false, lowestGraceMs: Infinity });
+		assert.strictEqual(deadline(filter, expired()), Infinity);
+		assert.strictEqual(deadline(filter, tombstone()), Infinity);
+		setRecordFilterRules(filter, { expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
+		assert.strictEqual(deadline(filter, expired()), EXPIRY_DEADLINE);
+		assert.strictEqual(deadline(filter, tombstone()), RETENTION_DEADLINE);
+		setRecordFilterRules(filter, { expiration: undefined, tombstone: { retentionMs: RETENTION } });
+		assert.strictEqual(deadline(filter, expired()), Infinity);
+		assert.strictEqual(deadline(filter, tombstone()), RETENTION_DEADLINE);
+		setRecordFilterRules(filter, {});
+		assert.strictEqual(deadline(filter, tombstone()), Infinity);
+	});
+
+	it('applies a changed grace or retention to the next call', () => {
+		const filter = filterWith({ expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
+		setRecordFilterRules(filter, { expiration: { graceMs: GRACE * 2 }, tombstone: { retentionMs: RETENTION + 1 } });
+		assert.strictEqual(deadline(filter, expired()), EXPIRES_AT + GRACE * 2);
+		assert.strictEqual(deadline(filter, tombstone()), VERSION + RETENTION + 1);
+		assert.deepStrictEqual(recordFilterState(filter), {
+			expirationStopped: false,
+			lowestGraceMs: GRACE,
+			expiration: { graceMs: GRACE * 2 },
+			tombstone: { retentionMs: RETENTION + 1 },
+		});
+		setRecordFilterRules(filter, { expiration: { graceMs: 1 } });
+		assert.strictEqual(recordFilterState(filter).lowestGraceMs, 1);
+		setRecordFilterRules(filter, {});
+		assert.strictEqual(recordFilterState(filter).lowestGraceMs, 1);
+	});
+
+	it('keeps the expiration rule off once stopped, whatever is set afterwards', () => {
+		const filter = filterWith({ expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
+		stopRecordFilterExpiration(filter);
+		assert.strictEqual(deadline(filter, expired()), Infinity);
+		assert.strictEqual(deadline(filter, tombstone()), RETENTION_DEADLINE);
+		setRecordFilterRules(filter, { expiration: { graceMs: 0 }, tombstone: { retentionMs: RETENTION } });
+		assert.strictEqual(deadline(filter, expired()), Infinity);
+		assert.deepStrictEqual(recordFilterState(filter), {
+			expirationStopped: true,
+			lowestGraceMs: GRACE,
+			tombstone: { retentionMs: RETENTION },
+		});
+		stopRecordFilterExpiration(filter);
+		assert.strictEqual(recordFilterState(filter).expirationStopped, true);
+	});
+
+	it('gives every thread the same filter for a store, rules included', async () => {
+		const seenFirstHere = filterWith({ expiration: { graceMs: GRACE } });
+		const store = `store-${stores - 1}`;
+		assert.strictEqual(await inWorker(store), recordFilterAddress(seenFirstHere));
+		await inWorker(store, { expiration: { graceMs: GRACE + 1 }, tombstone: { retentionMs: 123_456 } });
+		assert.strictEqual(deadline(seenFirstHere, expired()), EXPIRES_AT + GRACE + 1);
+		assert.strictEqual(deadline(seenFirstHere, tombstone()), VERSION + 123_456);
+		await inWorker(store, undefined, true);
+		assert.strictEqual(deadline(seenFirstHere, expired()), Infinity);
+
+		const [first, second] = await Promise.all([inWorker('first-seen-in-worker'), inWorker('first-seen-in-worker')]);
+		assert.strictEqual(second, first);
+		assert.strictEqual(recordFilterAddress(createRecordFilter(DATABASE, 'first-seen-in-worker')), first);
 	});
 });

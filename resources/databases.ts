@@ -84,7 +84,9 @@ import {
 	HAS_BLOBS,
 	type AuditRecord,
 } from './auditStore.ts';
+import { asBinary } from './asBinary.ts';
 import { handleLocalTimeForGets } from './RecordEncoder.ts';
+import { primaryStoreRecordFilter, type RecordFilter } from './recordFilter.ts';
 import {
 	databasePaths,
 	deleteBlobPaths,
@@ -506,8 +508,30 @@ function sizeVerificationTable(): void {
 	verificationTableSized = true;
 }
 
-export function openRocksDatabase(path: string, options: RocksDatabaseOptions & { dupSort?: boolean }) {
+/**
+ * Opens a table's primary store with its record filter, which every open of that store has to pass:
+ * rocksdb-js refuses a column family two different filters. The filter removes nothing until the table
+ * sets its rules (applyRecordFilterRules in Table.ts).
+ */
+export function openPrimaryRocksStore(path: string, options: RocksDatabaseOptions & { name: string }) {
+	const recordFilter = primaryStoreRecordFilter(path, options.name);
+	const store = openRocksDatabase(
+		path,
+		recordFilter ? { ...options, compactionFilter: { native: recordFilter } } : options
+	);
+	(store as { recordFilter?: RecordFilter }).recordFilter = recordFilter;
+	return store;
+}
+
+export function openRocksDatabase(
+	path: string,
+	options: RocksDatabaseOptions & { dupSort?: boolean; compactionFilter?: { native?: RecordFilter } }
+) {
 	options.disableWAL ??= true;
+	// rocksdb-js can give a column family a filter only in a database whose first open in the process
+	// asked for one, so every open does. `{}` sets no rule; a table's primary store passes its own
+	// (openPrimaryRocksStore). A key present as undefined leaves the family whatever it has.
+	if (!('compactionFilter' in options)) options.compactionFilter = {};
 	sizeVerificationTable();
 	const legacyOptions = options as { compression?: unknown };
 	// A configured codec applies to every column family, overriding whatever per-table metadata
@@ -2421,7 +2445,7 @@ function initStores(
 			// the only list a failed open can release it from
 			const opened =
 				rootStore instanceof RocksDatabase
-					? openRocksDatabase(rootStore.path, {
+					? openPrimaryRocksStore(rootStore.path, {
 							...dbiInit,
 							name: storeNameFor(primaryAttribute.key, primaryAttribute.generation),
 							cache: true,
@@ -5548,7 +5572,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 					],
 				};
 				attributesDbi.putSync(generationRowKey(journalId), createJournal);
-				primaryStore = openRocksDatabase(rootStore.path, {
+				primaryStore = openPrimaryRocksStore(rootStore.path, {
 					...dbiInit,
 					name: storeNameFor(dbiName, generation),
 					cache: true,
@@ -6781,6 +6805,8 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			let restarted = false;
 			const primaryStore = Table.primaryStore;
 			const isRocks = primaryStore.rootStore instanceof RocksDatabase;
+			// before any row is read: every row a compaction can still remove is then recognisable below
+			const compactionGraceMs: number = Table._stopCompactionExpiry();
 			// a custom index (e.g. HNSW) maintains its own storage, outside the transactions below
 			const plainIndexes: number[] = [];
 			const customIndexes: number[] = [];
@@ -6828,6 +6854,33 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				if (findsRow(written, record, version, transaction)) return written;
 				if (written !== key && findsRow(key, record, version, transaction)) return key;
 			};
+			// A compaction that began before the stop above can still remove a row it was told had expired,
+			// as a delete at the row's own sequence number. Written again unchanged, the row sits above that
+			// delete, so no entry indexed from it is left without its row.
+			const outlivesCompaction = (key, record, version, transaction?: RocksTransaction) => {
+				const own = transaction ? undefined : new RocksTransaction(primaryStore.store);
+				const options = { transaction: transaction ?? own };
+				try {
+					for (const candidate of new Set([writtenKeyOf(key, record), key])) {
+						const bytes: Uint8Array | undefined = primaryStore.getBinarySync(candidate, options);
+						if (
+							bytes?.length >= 8 &&
+							new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat64(0) === version
+						) {
+							primaryStore.putSync(candidate, asBinary(bytes), options);
+							own?.commitSync();
+							return true;
+						}
+					}
+				} catch (error) {
+					if (transaction || !isRefusal(error)) throw error;
+				}
+				try {
+					own?.abort();
+				} catch {}
+				// a writer replaced the row, and writes its entries itself while the index is building
+				return false;
+			};
 			const RESOLVER_ARRIVED = { resolverArrived: true };
 			const indexRows = (from, exclusiveStart: boolean, limit: number, transaction?: RocksTransaction) => {
 				// a resolver registers only between event turns, and the rows below are computed within one
@@ -6857,7 +6910,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				let lastKey;
 				let lastRecord;
 				let lastVersion;
-				for (const { key, value: record, version } of primaryStore.getRange({
+				for (const { key, value: record, version, expiresAt } of primaryStore.getRange({
 					start: from,
 					exclusiveStart,
 					lazy: attributesLength < 4,
@@ -6870,7 +6923,13 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					lastKey = key;
 					lastRecord = record;
 					lastVersion = version;
-					if (record) {
+					let indexable = Boolean(record);
+					if (indexable && expiresAt + compactionGraceMs < Date.now()) {
+						indexable = outlivesCompaction(key, record, version, transaction);
+						// the chunk commits only with entries to write
+						if (indexable) chunk.entries++;
+					}
+					if (indexable) {
 						for (const i of plainIndexes) {
 							const index = attributes[i].dbi;
 							let values;
@@ -7155,7 +7214,8 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 
 /** Drops one column family by name and removes its HNSW plane file; tolerates an already-dropped family. */
 export function dropColumnFamily(rootStore: RocksDatabase, columnName: string) {
-	const columnStore = openRocksDatabase(rootStore.path, { name: columnName });
+	// it may be a primary store another thread still has open with its filter
+	const columnStore = openRocksDatabase(rootStore.path, { name: columnName, compactionFilter: undefined });
 	try {
 		columnStore.dropSync();
 	} catch (error) {
@@ -7463,7 +7523,7 @@ function scheduleGenerationBlobSweep(
 			let result: Awaited<ReturnType<typeof sweepDroppedTableBlobs>>;
 			try {
 				const primaryStore = handleLocalTimeForGets(
-					openRocksDatabase(rootStore.path, {
+					openPrimaryRocksStore(rootStore.path, {
 						...createOpenDBIObject(false, true),
 						name: row.primaryStore,
 					} as any),

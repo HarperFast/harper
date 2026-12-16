@@ -2,8 +2,8 @@ import { loadAddon } from './addon.ts';
 
 /**
  * What a RocksDB compaction may remove from a table's primary records. A rule left out removes nothing.
- * A compaction removes one key and nothing else, and reads no lock: native/README.md lists what a column
- * family has to guarantee before it may be opened with either rule.
+ * A compaction removes one key and nothing else, and reads no lock: native/README.md lists what a store
+ * has to guarantee while either rule is on.
  */
 export interface RecordFilterRules {
 	/**
@@ -18,16 +18,36 @@ export interface RecordFilterRules {
 	tombstone?: { retentionMs: number };
 }
 
+/** The rules a filter applies now, as every thread of the process sees them. */
+export interface RecordFilterState extends RecordFilterRules {
+	/** True once any thread called `stopRecordFilterExpiration`: the expiration rule stays off. */
+	expirationStopped: boolean;
+	/**
+	 * The shortest `graceMs` the expiration rule has had in this process, or `Infinity` if it was never
+	 * on. A compaction that started before the rule was stopped can still remove a record whose expiry
+	 * plus this has passed.
+	 */
+	lowestGraceMs: number;
+}
+
 declare const recordFilterBrand: unique symbol;
 /**
- * A record filter for rocksdb-js's `compactionFilter: { native }` open option. Equal rules give every
- * thread a filter at the same address, which is what rocksdb-js compares.
+ * A record filter for rocksdb-js's `compactionFilter: { native }` open option. Every thread gets the
+ * filter at the same address for the same database path and store name, which is what rocksdb-js compares.
  */
 export type RecordFilter = { readonly [recordFilterBrand]: true };
 
 interface NativeBinding {
 	recordHeader: Readonly<Record<string, number>>;
-	createRecordFilter(graceMs: number | undefined, retentionMs: number | undefined): RecordFilter;
+	createRecordFilter(databasePath: string, storeName: string): RecordFilter;
+	setRecordFilterRules(filter: RecordFilter, graceMs: number | undefined, retentionMs: number | undefined): void;
+	stopRecordFilterExpiration(filter: RecordFilter): void;
+	recordFilterRules(filter: RecordFilter): {
+		graceMs: number;
+		retentionMs: number;
+		expirationStopped: boolean;
+		lowestGraceMs: number;
+	};
 	recordFilterAddress(filter: RecordFilter): bigint;
 	recordRemovableAfter(filter: RecordFilter, key: Uint8Array, value: Uint8Array): number;
 }
@@ -93,11 +113,20 @@ function ruleDuration(rules: object, rule: string): number | undefined {
 }
 
 /**
- * The filter for `rules`. A filter that removes nothing is refused: rocksdb-js cannot tell that from one
- * that does, so opening a column family with it would stop a later open from turning a rule on. Open
- * with `compactionFilter: {}` instead.
+ * The filter of one store of one database, created with no rule: it removes nothing until
+ * `setRecordFilterRules`. Pass it on every open of that store, as `compactionFilter: { native: filter }`.
  */
-export function createRecordFilter(rules: RecordFilterRules): RecordFilter {
+export function createRecordFilter(databasePath: string, storeName: string): RecordFilter {
+	if (typeof databasePath !== 'string' || !databasePath) throw new TypeError('The database path must be a string');
+	if (typeof storeName !== 'string') throw new TypeError('The store name must be a string');
+	return binding().createRecordFilter(databasePath, storeName);
+}
+
+/**
+ * Replaces both rules of `filter` for every thread, at once for compactions already running. An
+ * expiration rule is ignored once `stopRecordFilterExpiration` was called.
+ */
+export function setRecordFilterRules(filter: RecordFilter, rules: RecordFilterRules): void {
 	if (!isPlainObject(rules)) {
 		throw new TypeError('Record filter rules must be a plain object');
 	}
@@ -106,15 +135,27 @@ export function createRecordFilter(rules: RecordFilterRules): RecordFilter {
 			throw new TypeError(`Unknown record filter rule ${String(key)}`);
 		}
 	}
-	const graceMs = ruleDuration(rules, 'expiration');
-	const retentionMs = ruleDuration(rules, 'tombstone');
-	if (graceMs === undefined && retentionMs === undefined) {
-		throw new TypeError('A record filter needs an expiration or a tombstone rule');
-	}
-	return binding().createRecordFilter(graceMs, retentionMs);
+	binding().setRecordFilterRules(filter, ruleDuration(rules, 'expiration'), ruleDuration(rules, 'tombstone'));
 }
 
-/** The address rocksdb-js receives for `filter`; equal for equal rules on every thread. */
+/**
+ * Turns the expiration rule of `filter` off for the rest of the process: from here every call a
+ * compaction makes keeps an expiring record. A compaction that started earlier can still remove what it
+ * was already told it may; see `RecordFilterState.lowestGraceMs`.
+ */
+export function stopRecordFilterExpiration(filter: RecordFilter): void {
+	binding().stopRecordFilterExpiration(filter);
+}
+
+export function recordFilterState(filter: RecordFilter): RecordFilterState {
+	const { graceMs, retentionMs, expirationStopped, lowestGraceMs } = binding().recordFilterRules(filter);
+	const state: RecordFilterState = { expirationStopped, lowestGraceMs };
+	if (graceMs >= 0 && !expirationStopped) state.expiration = { graceMs };
+	if (retentionMs >= 0) state.tombstone = { retentionMs };
+	return state;
+}
+
+/** The address rocksdb-js receives for `filter`. */
 export function recordFilterAddress(filter: RecordFilter): bigint {
 	return binding().recordFilterAddress(filter);
 }

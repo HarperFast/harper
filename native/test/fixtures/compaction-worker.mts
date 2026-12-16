@@ -1,6 +1,13 @@
-import { createRecordFilter, recordFilterAddress, type RecordFilterRules } from '../../lib/compaction.ts';
+import {
+	createRecordFilter,
+	recordFilterAddress,
+	setRecordFilterRules,
+	stopRecordFilterExpiration,
+} from '../../lib/compaction.ts';
 import { parentPort, workerData } from 'node:worker_threads';
 
-parentPort!.postMessage(
-	(workerData as RecordFilterRules[]).map((rules) => recordFilterAddress(createRecordFilter(rules)))
-);
+const { database, store, rules, stop } = workerData;
+const filter = createRecordFilter(database, store);
+if (rules) setRecordFilterRules(filter, rules);
+if (stop) stopRecordFilterExpiration(filter);
+parentPort!.postMessage(recordFilterAddress(filter));
