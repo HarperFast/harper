@@ -86,33 +86,60 @@ private:
         return (HttpContextData<SSL> *) us_socket_context_ext(SSL, us_socket_context(SSL, (us_socket_t *) this));
     }
 
-    /* A request begins: at the connection's open, or with the first byte after an exchange. Its headers
-     * are held to headersTimeout and the whole request to requestTimeout, from now. With neither, a PROXY
-     * app still bounds the connection's first bytes, as Harper's Node server bounds the PROXY header */
-    void startTimedRequest(bool connectionOpened) {
+    static const uint64_t PROXY_HEADER_TIMEOUT_MS = 10000;
+
+    /* Timed receive deadlines follow facts that the parser's own events record: when the next request's
+     * first byte came (connectionOpened, timedBytesArrived, timedParsed), when the dispatched request's
+     * budget ends (timedHeadersComplete), and when the connection fell idle. settleTimedReceiveDeadline
+     * derives the deadline from them and the exchange's state, whatever path calls it */
+    void timedConnectionOpened() {
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         HttpContextData<SSL> *httpContextData = getHttpContextData();
         uint64_t now = Super::steadyMilliseconds();
-        httpResponseData->requestStart = now;
-        httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_HEADERS;
-        uint64_t due = 0;
-        if (httpContextData->headersTimeout) {
-            due = now + httpContextData->headersTimeout;
+        httpResponseData->nextStart = now;
+        /* With neither header nor request deadline, a PROXY app still bounds the wait for the PROXY header, as
+         * Harper's Node server does */
+        if (httpContextData->proxyProtocol && !httpContextData->headersTimeout && !httpContextData->requestTimeout) {
+            httpResponseData->proxyDue = now + PROXY_HEADER_TIMEOUT_MS;
         }
-        if (httpContextData->requestTimeout && (!due || now + httpContextData->requestTimeout < due)) {
-            due = now + httpContextData->requestTimeout;
-        }
-        if (!due && connectionOpened && httpContextData->proxyProtocol) {
-            due = now + PROXY_HEADER_TIMEOUT_MS;
-        }
-        if (due) {
-            Super::setReceiveDue(due, now);
-        } else {
-            Super::setReceiveDeadline(false);
+        settleTimedReceiveDeadline();
+    }
+
+    /* Bytes arrived while no request is under way: they begin the next one */
+    void timedBytesArrived() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (!httpResponseData->nextStart && (httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+            httpResponseData->nextStart = Super::steadyMilliseconds();
+            httpResponseData->idleDue = 0;
         }
     }
 
-    static const uint64_t PROXY_HEADER_TIMEOUT_MS = 10000;
+    /* After a read is parsed: the PROXY header has been decided, or not, and the start of a request the
+     * read did not complete is held */
+    void timedParsed() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+#ifdef UWS_WITH_PROXY
+        if (httpResponseData->proxyDue && httpResponseData->proxyParser.isDecided()) {
+            httpResponseData->proxyDue = 0;
+        }
+#endif
+        if (!httpResponseData->nextStart && (httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED) &&
+            httpResponseData->holdsRequestBytes()) {
+            httpResponseData->nextStart = Super::steadyMilliseconds();
+            httpResponseData->idleDue = 0;
+        }
+    }
+
+    /* A request's headers are complete and it is dispatched: its whole budget ends requestTimeout after it began */
+    void timedHeadersComplete() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        HttpContextData<SSL> *httpContextData = getHttpContextData();
+        uint64_t start = httpResponseData->nextStart ? httpResponseData->nextStart : Super::steadyMilliseconds();
+        httpResponseData->bodyDue = httpContextData->requestTimeout ? start + httpContextData->requestTimeout : 0;
+        httpResponseData->nextStart = 0;
+        httpResponseData->idleDue = 0;
+        httpResponseData->proxyDue = 0;
+    }
 
     void settleTimedReceiveDeadline() {
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
@@ -123,58 +150,37 @@ private:
             Super::setReceiveDeadline(true);
             return;
         }
+        uint64_t due = 0;
         if (state & HttpResponseData<SSL>::HTTP_DISCARDING) {
-            httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_NONE;
-            Super::setReceiveDeadline(false);
-            return;
-        }
-        /* Dispatch marks the response pending, which ends the headers; the body's end ends the request. A
-         * request dispatched from the read that ended the previous exchange began in that read */
-        if (state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) {
-            if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_IDLE) {
-                httpResponseData->requestStart = Super::steadyMilliseconds();
-                httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_BODY;
-            } else if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_HEADERS) {
-                httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_BODY;
-            }
-        }
-        if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_BODY && (state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
-            httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_EXCHANGE;
-        }
-        switch (httpResponseData->timedPhase) {
-        case HttpResponseData<SSL>::TIMED_BODY:
-            if (httpContextData->requestTimeout) {
-                uint64_t due = httpResponseData->requestStart + httpContextData->requestTimeout;
-                if (httpResponseData->receiveDue != due) {
-                    Super::setReceiveDue(due);
+            due = 0;
+        } else if (state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
+            /* A dispatched request's body is owed, read or not */
+            due = httpResponseData->bodyDue;
+        } else if (httpResponseData->nextStart) {
+            /* The next request has begun: its headers are owed */
+            uint64_t start = httpResponseData->nextStart;
+            for (uint64_t timeout : {httpContextData->headersTimeout, httpContextData->requestTimeout}) {
+                if (timeout && (!due || start + timeout < due)) {
+                    due = start + timeout;
                 }
-            } else {
+            }
+            if (httpResponseData->proxyDue && (!due || httpResponseData->proxyDue < due)) {
+                due = httpResponseData->proxyDue;
+            }
+        } else if (!(state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) &&
+                   !httpResponseData->buffer.length()) {
+            /* The exchange is over and its output has left: the connection is idle */
+            if (!httpResponseData->idleDue) {
+                httpResponseData->idleDue = httpContextData->keepAliveTimeout ? Super::steadyMilliseconds() + httpContextData->keepAliveTimeout : UINT64_MAX;
+            }
+            due = httpResponseData->idleDue == UINT64_MAX ? 0 : httpResponseData->idleDue;
+        }
+        if (!due) {
+            if (httpResponseData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE) {
                 Super::setReceiveDeadline(false);
             }
-            return;
-        case HttpResponseData<SSL>::TIMED_EXCHANGE:
-            /* Output still queued holds back the deadline for the next request */
-            if ((state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) || httpResponseData->buffer.length()) {
-                Super::setReceiveDeadline(false);
-                return;
-            }
-            /* The next request may have begun in the read that ended this one's body */
-            if (httpResponseData->holdsRequestBytes()) {
-                startTimedRequest(false);
-                return;
-            }
-            httpResponseData->requestStart = 0;
-            httpResponseData->timedPhase = HttpResponseData<SSL>::TIMED_IDLE;
-            if (httpContextData->keepAliveTimeout) {
-                uint64_t now = Super::steadyMilliseconds();
-                Super::setReceiveDue(now + httpContextData->keepAliveTimeout, now);
-            } else {
-                Super::setReceiveDeadline(false);
-            }
-            return;
-        default:
-            /* The headers' and keep-alive deadlines run until a request is dispatched or begins */
-            return;
+        } else if (httpResponseData->receiveDue != due || httpResponseData->receiveDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
+            Super::setReceiveDue(due);
         }
     }
 

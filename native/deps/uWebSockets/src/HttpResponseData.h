@@ -118,17 +118,13 @@ private:
     /* Current state (content-length sent, status sent, write called, etc */
     int state = 0;
 
-    /* With timed receive deadlines: the steady-clock millisecond the request under way began (at the
-     * connection's open, or at its first byte), and which deadline the receive deadline follows */
-    enum : unsigned char {
-        TIMED_NONE,
-        TIMED_HEADERS, // headersTimeout or requestTimeout from requestStart, whichever falls first
-        TIMED_BODY, // requestTimeout from requestStart, whether the app reads the body or not
-        TIMED_EXCHANGE, // none: the response is owed
-        TIMED_IDLE // keepAliveTimeout from the end of the exchange
-    };
-    uint64_t requestStart = 0;
-    unsigned char timedPhase = TIMED_NONE;
+    /* With timed receive deadlines, steady-clock milliseconds (0 for none): when the next request's first
+     * byte arrived, when the dispatched request's budget ends, when an idle connection's keep-alive ends
+     * (UINT64_MAX: never), and when the wait for a PROXY header ends */
+    uint64_t nextStart = 0;
+    uint64_t bodyDue = 0;
+    uint64_t idleDue = 0;
+    uint64_t proxyDue = 0;
 
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;

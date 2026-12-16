@@ -276,8 +276,11 @@ describe('receive deadlines an app sets', () => {
 	// another's deadline shows
 	const app = uws.App({ keepAliveTimeout: 16000, headersTimeout: 20000, requestTimeout: 22000 });
 	const none = uws.App({ keepAliveTimeout: 0, headersTimeout: 0, requestTimeout: 0 });
+	// keep-alive far shorter than the request's deadlines, so the two cannot be confused
+	const short = uws.App({ keepAliveTimeout: 8000, headersTimeout: 24000, requestTimeout: 24000 });
 	let port: number;
 	let nonePort: number;
+	let shortPort: number;
 	const sockets: Socket[] = [];
 	let started = 0;
 	const closedAt: Record<string, number> = {};
@@ -302,6 +305,9 @@ describe('receive deadlines an app sets', () => {
 	});
 	app.get('/small', (res) => res.end('small'));
 	none.get('/small', (res) => res.end('small'));
+	short.get('/small', (res) => res.end('small'));
+	short.get('/big', (res) => res.end(Buffer.alloc(4 * MiB, 'b')));
+	short.post('/consume', consume);
 
 	/** Opens a connection that records its reply and when it closed. */
 	function open(name: string, toPort: number): Socket {
@@ -325,6 +331,7 @@ describe('receive deadlines an app sets', () => {
 	before(async () => {
 		({ port } = await listen(app));
 		({ port: nonePort } = await listen(none));
+		({ port: shortPort } = await listen(short));
 		started = Date.now();
 		const kib = 'k'.repeat(1024);
 		// 14 KiB at 1 KiB a second, taking longer than the default rule allows a body
@@ -352,6 +359,14 @@ describe('receive deadlines an app sets', () => {
 		// the second request is dispatched from the read that ends the first exchange
 		open('pipelined', port).write(get('/small') + get('/small'));
 		open('noDeadlines', nonePort).write(get('/small'));
+		// headers split across two reads, answered at once: the connection is then idle, not owed headers
+		const split = open('splitHeaders', shortPort);
+		split.write('GET /small HTTP/1.1\r\nHo');
+		setTimeout(() => split.write('st: x\r\n\r\n'), 100);
+		// a body dispatched while the reply before it is still queued, and never sent
+		open('behindQueuedReply', shortPort).write(
+			get('/big') + `POST /consume HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabcdefghij`
+		);
 		await delay(14000);
 		for (const name of ['keepAlive', 'pipelined', 'noDeadlines', 'pauseResume'])
 			openAt14s[name] = closedAt[name] === undefined;
@@ -361,6 +376,7 @@ describe('receive deadlines an app sets', () => {
 		for (const socket of sockets) socket.destroy();
 		app.close();
 		none.close();
+		short.close();
 	});
 
 	it('serves an upload slower than 16 KiB/s that ends within requestTimeout', () => {
@@ -390,6 +406,18 @@ describe('receive deadlines an app sets', () => {
 		assert.strictEqual(replies.pipelined.match(/small/g)?.length, 2);
 		assert.ok(openAt14s.pipelined);
 		assert.ok(closedAt.pipelined >= 15500 && closedAt.pipelined <= 22000, `closed at ${closedAt.pipelined} ms`);
+	});
+
+	it('times a connection whose split headers were answered at once by keepAliveTimeout', () => {
+		assert.match(replies.splitHeaders, /small$/);
+		assert.ok(closedAt.splitHeaders >= 7500 && closedAt.splitHeaders <= 13500, `closed at ${closedAt.splitHeaders} ms`);
+	});
+
+	it('holds a body dispatched behind a queued reply to requestTimeout', () => {
+		assert.ok(
+			closedAt.behindQueuedReply >= 23500 && closedAt.behindQueuedReply <= 30000,
+			`closed at ${closedAt.behindQueuedReply} ms`
+		);
 	});
 
 	it('sets no deadline for one given as 0', () => {

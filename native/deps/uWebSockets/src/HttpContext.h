@@ -75,7 +75,7 @@ private:
 
             /* Any connected socket should timeout until it has a request */
             if (getSocketContextDataS(s)->timedReceive) {
-                ((HttpResponse<SSL> *) s)->startTimedRequest(true);
+                ((HttpResponse<SSL> *) s)->timedConnectionOpened();
             } else {
                 ((AsyncSocket<SSL> *) s)->setReceiveDeadline(true);
             }
@@ -155,9 +155,8 @@ private:
                 return s;
             }
 
-            /* The first byte after an exchange begins the next request's deadlines */
-            if (httpResponseData->timedPhase == HttpResponseData<SSL>::TIMED_IDLE) {
-                ((HttpResponse<SSL> *) s)->startTimedRequest(false);
+            if (httpContextData->timedReceive) {
+                ((HttpResponse<SSL> *) s)->timedBytesArrived();
             }
 
             /* Cork this socket */
@@ -215,6 +214,9 @@ private:
                 /* The headers have arrived, so the peer owes the body next, if there is one */
                 if (!httpResponseData->hasBodyToReceive()) {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_BODY_RECEIVED;
+                }
+                if (httpContextData->timedReceive) {
+                    ((HttpResponse<SSL> *) s)->timedHeadersComplete();
                 }
                 ((HttpResponse<SSL> *) s)->setReceiveDeadline(false);
                 ((HttpResponse<SSL> *) s)->settleReceiveDeadline(true);
@@ -352,6 +354,9 @@ private:
 
             /* We need to uncork in all cases, except for nullptr (closed socket, or upgraded socket) */
             if (returnedSocket != nullptr) {
+                if (httpContextData->timedReceive) {
+                    ((HttpResponse<SSL> *) s)->timedParsed();
+                }
                 ((AsyncSocket<SSL> *) returnedSocket)->template uncork<true>();
 
                 /* Output still queued holds back the deadline for the next request */
