@@ -51,6 +51,7 @@ describe('Incremental writes through a caching table to its source', function ()
 		// a gated read answers with what the origin held when it was asked
 		await origin.gates.shift();
 		if (origin.failure) throw origin.failure;
+		if (origin.answersStatus) return { status: origin.answersStatus, headers: {}, body: 'part' };
 		if (origin.notModified) return { status: 304, headers: {} };
 		// the documented conditional read: a source that finds nothing newer answers with the cached record
 		if (origin.conditional && context.replacingVersion) return context.replacingRecord;
@@ -85,7 +86,10 @@ describe('Incremental writes through a caching table to its source', function ()
 			put: (id, record) => replace(origin, id, record),
 			delete: (id) => origin.records.delete(id),
 			allowStaleWhileRevalidate: () => origin.stale,
-			available: () => !origin.unavailable,
+			available: () => {
+				if (origin.availabilityFailure) throw origin.availabilityFailure;
+				return !origin.unavailable;
+			},
 		};
 		if (withPatch) source.patch = (id, update) => merge(origin, id, update);
 		return source;
@@ -189,6 +193,8 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.stale = false;
 				origin.failure = undefined;
 				origin.unavailable = false;
+				origin.answersStatus = undefined;
+				origin.availabilityFailure = undefined;
 				origin.gates.length = 0;
 				origin.putGates.length = 0;
 				origin.putsStarted = 0;
@@ -253,6 +259,52 @@ describe('Incremental writes through a caching table to its source', function ()
 				} finally {
 					setSourceFillLockTimeoutForTesting(undefined);
 				}
+			});
+
+			it('does not take a miss reported after the fill lock lapsed as a missing record', async function () {
+				setSourceFillLockTimeoutForTesting(20);
+				try {
+					seed(origin, 'late-miss');
+					origin.failure = Object.assign(new Error('no such record'), { statusCode: 404 });
+					const answer = gate(origin);
+					const patching = Table.patch('late-miss', { title: 'patched' });
+					patching.catch(() => {});
+					await waitFor(() => origin.gets === 1 && !Table.primaryStore.hasLock('late-miss'));
+					answer();
+					await assert.rejects(patching, (error) => error.statusCode === 503);
+					assert.strictEqual(origin.puts.length, 0);
+				} finally {
+					setSourceFillLockTimeoutForTesting(undefined);
+				}
+			});
+
+			it('does not write a record the source supplies part of', async function () {
+				seed(origin, 'partial');
+				origin.answersStatus = 206;
+				await assert.rejects(
+					async () => Table.patch('partial', { title: 'patched' }),
+					(error) => error.statusCode === 502
+				);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('does not take a failed availability check as a missing record', async function () {
+				if (shape !== 'plain object') this.skip();
+				seed(origin, 'unchecked');
+				origin.availabilityFailure = Object.assign(new Error('no such route'), { statusCode: 404 });
+				await assert.rejects(async () => Table.patch('unchecked', { title: 'patched' }), /no such route/);
+				assert.strictEqual(origin.gets, 0);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('does not send the writer a Response the source threw to the read', async function () {
+				seed(origin, 'thrown-response');
+				origin.failure = new Response('upstream detail', { status: 403, headers: { 'Set-Cookie': 'a=b' } });
+				await assert.rejects(
+					async () => Table.patch('thrown-response', { title: 'patched' }),
+					(error) => error instanceof Error && error.statusCode === 502 && !/upstream detail/.test(error.message)
+				);
+				assert.strictEqual(origin.puts.length, 0);
 			});
 
 			it('does not write a record the source declined to supply', async function () {
@@ -799,6 +851,20 @@ describe('Incremental writes through a caching table to its source', function ()
 		it("is put the table's own record with the patch, when it is a plain object", async function () {
 			const origin = makeOrigin();
 			const Table = cachingTable({ put: (id, record) => replace(origin, id, record) });
+			await Table.put('own', { title: 'first', price: 1 });
+			await Table.patch('own', { price: 2 });
+			assert.deepStrictEqual(origin.records.get('own'), { id: 'own', title: 'first', price: 2 });
+		});
+
+		it("is put the table's own record with the patch, when it is a class with a static put that is not a Resource", async function () {
+			const origin = makeOrigin();
+			const Table = cachingTable(
+				class {
+					static put(id, record) {
+						return replace(origin, id, record);
+					}
+				}
+			);
 			await Table.put('own', { title: 'first', price: 1 });
 			await Table.patch('own', { price: 2 });
 			assert.deepStrictEqual(origin.records.get('own'), { id: 'own', title: 'first', price: 2 });
