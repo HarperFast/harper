@@ -299,7 +299,7 @@ import {
 	unregisterBlobReceiveInFlight,
 	BLOB_UNAVAILABLE_STATUS,
 } from '../../resources/blob.ts';
-import { PassThrough, Transform, pipeline, type Readable } from 'node:stream';
+import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
 import { createInflate } from 'node:zlib';
 import { FrameWriter } from './frameWriter.ts';
 import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDatabases.ts';
@@ -7571,7 +7571,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
 	// Log-frame transfers of a tied record, by stream key, to the row's stored blob. The sender streams a file once
 	// for every record of its send, so a later record sharing a dropped transfer takes the same file instead.
-	const tiedLogBlobAliases = new Map<string, { blob: any; at: number }>();
+	const tiedLogBlobAliases = new Map<string, { blob: any; at: number; table: string; keyId: unknown }>();
 	// a committed row's file, which a later record's decode-failure cleanup must not unlink
 	const borrowedAliasBlobs = new WeakSet();
 	// a link that never borrowed one skips the probe
@@ -9187,6 +9187,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			tiedLogBlobAliases.set(getBlobTransferKey(getFileId(skippedBlobs[0]), getBlobTransferId(skippedBlobs[0])), {
 				blob: storedBlob,
 				at: Date.now(),
+				table: tableDecoder.name,
+				keyId: writeKeyId(id),
 			});
 		return true;
 	}
@@ -14725,32 +14727,53 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const transferId = getBlobTransferId(remoteBlob);
 		const streamKey = getBlobTransferKey(blobId, transferId);
 		const tiedAlias = repairTarget || tiedLogBlobAliases.size === 0 ? undefined : tiedLogBlobAliases.get(streamKey);
+		let aliasCopySource: any;
 		if (tiedAlias) {
 			let aliasPath: string | undefined;
 			if (
 				blobSaveInFlight(tiedAlias.blob) ||
 				((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath))
 			) {
-				borrowedAliasBlobs.add(tiedAlias.blob);
-				aliasBorrowed = true;
 				discardIncomingBlobStream(remoteBlob);
-				return tiedAlias.blob;
-			}
-			tiedLogBlobAliases.delete(streamKey);
+				if (tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id)) {
+					borrowedAliasBlobs.add(tiedAlias.blob);
+					aliasBorrowed = true;
+					return tiedAlias.blob;
+				}
+				// another record gets its own file, saved from the stored one, never the tied record's file
+				aliasCopySource = tiedAlias.blob;
+				logger.trace?.(connectionId, 'copy tail alias copied', 'id', id, 'from file', getFileId(aliasCopySource));
+			} else tiedLogBlobAliases.delete(streamKey);
 		}
-		// A record that IS being applied always outranks a tombstone for the same transfer. A matching
-		// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
-		// transfers, and clearing either one's tombstone would route the other record's chunks incorrectly.
-		skippedBlobIds.delete(streamKey);
-		let stream = blobsInFlight.get(streamKey);
-		logger.debug?.('Received transaction with blob', blobId, 'has stream', !!stream, 'ended', !!stream?.writableEnded);
-		if (stream) {
-			if (stream.writableEnded) blobsInFlight.delete(streamKey);
-		} else {
+		let stream: any;
+		if (aliasCopySource) {
 			stream = createBlobReceiveStream(blobTimeout);
 			stream.fileId = blobId;
-			blobsInFlight.set(streamKey, stream);
-			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			const source = Readable.fromWeb(aliasCopySource.stream());
+			source.on('error', (error) => stream.destroy(error));
+			source.pipe(stream);
+		} else {
+			// A record that IS being applied always outranks a tombstone for the same transfer. A matching
+			// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
+			// transfers, and clearing either one's tombstone would route the other record's chunks incorrectly.
+			skippedBlobIds.delete(streamKey);
+			stream = blobsInFlight.get(streamKey);
+			logger.debug?.(
+				'Received transaction with blob',
+				blobId,
+				'has stream',
+				!!stream,
+				'ended',
+				!!stream?.writableEnded
+			);
+			if (stream) {
+				if (stream.writableEnded) blobsInFlight.delete(streamKey);
+			} else {
+				stream = createBlobReceiveStream(blobTimeout);
+				stream.fileId = blobId;
+				blobsInFlight.set(streamKey, stream);
+				registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			}
 		}
 		stream.connectedToBlob = true;
 		stream.lastChunk = Date.now();
