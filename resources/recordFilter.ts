@@ -1,5 +1,6 @@
 import {
 	createRecordFilter,
+	recordHeader,
 	recordFilterState,
 	setRecordFilterRules,
 	stopRecordFilterExpiration,
@@ -17,18 +18,32 @@ let available: boolean | undefined;
  * harper.node cannot supply it: compactions then remove nothing and the cleanup scans do all of it.
  */
 export function primaryStoreRecordFilter(databasePath: string, storeName: string): RecordFilter | undefined {
-	if (available === false) return;
-	try {
-		const filter = createRecordFilter(databasePath, storeName);
-		available = true;
-		return filter;
-	} catch (error) {
-		// once it has supplied a filter, a store opened without one would conflict with its other opens
-		if (available) throw error;
-		available = false;
-		harperLogger.warn(
-			'RocksDB compactions will not remove expired or deleted records, which the cleanup scans still remove: harper.node did not load its compaction part',
-			error
-		);
+	if (available === undefined) {
+		try {
+			recordHeader();
+			available = true;
+		} catch (error) {
+			available = false;
+			harperLogger.warn(
+				'RocksDB compactions will not remove expired or deleted records, which the cleanup scans still remove: harper.node did not load its compaction part',
+				error
+			);
+		}
 	}
+	// a failure here is not a missing addon: a store opened without its filter would conflict with its other opens
+	if (available) return createRecordFilter(databasePath, storeName);
+}
+
+let settled = false;
+
+/**
+ * Called once this thread has loaded its components. Until then a table may still be given a source or
+ * an index, and no cleanup scan lets a compaction remove its expired records.
+ */
+export function tablesAreSettled(): void {
+	settled = true;
+}
+
+export function areTablesSettled(): boolean {
+	return settled;
 }

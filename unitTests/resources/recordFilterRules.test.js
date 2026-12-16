@@ -7,7 +7,7 @@ const { Resource } = require('#src/resources/Resource');
 const { registerDerivedIndexTables } = require('#src/resources/derivedIndexRegistry');
 const { auditRetention } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { recordFilterState } = require('#src/resources/recordFilter');
+const { recordFilterState, tablesAreSettled } = require('#src/resources/recordFilter');
 const { removableAfter } = require('#src/native/lib/compaction');
 const { waitFor } = require('../waitFor');
 
@@ -30,6 +30,8 @@ describe('record filter rules of a table (RocksDB)', () => {
 	before(function () {
 		setupTestDBPath();
 		setMainIsWorker(true);
+		// what a thread does once its components are loaded; until then no scan turns the expiration rule on
+		tablesAreSettled();
 		const Probe = table({ table: 'Probe', database: DATABASE, attributes: attributes() });
 		// a checkout that has not run `npm run build:native` has no filter, and compactions remove nothing
 		if (!Probe.primaryStore.recordFilter) this.skip();

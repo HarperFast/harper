@@ -271,6 +271,7 @@ import {
 	watchDerivedIndexRegistration,
 } from './derivedIndexRegistry.ts';
 import {
+	areTablesSettled,
 	recordFilterState,
 	setRecordFilterRules,
 	stopRecordFilterExpiration,
@@ -5106,17 +5107,31 @@ export function makeTable(options): TableResourceClass {
 		 * log, so they are flushed before the caller writes an index entry that could outlast them.
 		 */
 		static _rewriteRowsCompactionMayRemove(): Promise<void> {
+			const closed = () => {
+				if (disposed || maintenanceClosed) throw new Error(`${tableName} closed while its rows were rewritten`);
+			};
 			return (compactionRewrite ??= (async () => {
 				if (!Number.isFinite(TableResource._stopCompactionExpiry().graceMs)) return;
+				closed();
 				let rows = 0;
 				for (const { key, value, version, expiresAt } of primaryStore.getRange({ versions: true, snapshot: false })) {
-					TableResource._rewriteIfCompactionMayRemove(key, value, version, expiresAt);
+					for (let refusals = 0; ;) {
+						try {
+							TableResource._rewriteIfCompactionMayRemove(key, value, version, expiresAt);
+							break;
+						} catch (error) {
+							if (error?.code !== 'ERR_TRY_AGAIN' || ++refusals === 100) throw error;
+							await rest();
+							closed();
+						}
+					}
 					if (++rows % 1000 === 0) {
 						await rest();
-						if (disposed || maintenanceClosed) throw new Error(`${tableName} closed while its rows were rewritten`);
+						closed();
 					}
 				}
 				await (primaryStore as RocksDatabase).flush();
+				closed();
 			})().catch((error) => {
 				compactionRewrite = undefined;
 				throw error;
@@ -14126,10 +14141,6 @@ export function makeTable(options): TableResourceClass {
 			unwatchDerivedIndexes = watchDerivedIndexRegistration(auditStore, tableId, () => {
 				try {
 					applyRecordFilterRules();
-					// the rebuild's scan rewrites the rows it reads; this makes the rewrites durable
-					TableResource._rewriteRowsCompactionMayRemove().catch((error) =>
-						logger.warn?.(`Could not rewrite the expired rows of ${tableName}`, error)
-					);
 				} catch (error) {
 					logger.warn?.(`Could not update the compaction rules of ${tableName}`, error);
 				}
@@ -18060,9 +18071,10 @@ export function makeTable(options): TableResourceClass {
 	 * the one key and reads no lock, so the expiration rule is on only while nothing else would have to
 	 * follow a removal: no index entry to remove with the row, and no source whose fetch the row's lock
 	 * guards. Either one stops the rule for the rest of the process, because another thread may still be
-	 * setting rules from a definition that predates it. Only the cleanup scan turns the rule on
-	 * (`fromCleanupScan`), with the eviction time it is about to evict by: a table is given its source,
-	 * its derived indexes and its validated TTL after it is made, and the scan runs after all of them.
+	 * setting rules from a definition that predates it. Only the cleanup scan of a table that expires
+	 * records turns the rule on (`fromCleanupScan`), with the eviction time it is about to evict by, once
+	 * this thread has loaded its components: a table is given its source, its derived indexes and its
+	 * validated TTL after it is made.
 	 */
 	function applyRecordFilterRules(fromCleanupScan = false) {
 		if (!recordFilter) return;
@@ -18075,11 +18087,20 @@ export function makeTable(options): TableResourceClass {
 			TableResource.fullTextIndexes.length === 0 &&
 			!hasDerivedIndexRegistration(auditStore, tableId);
 		if (!removalIsWholeCleanup) stopRecordFilterExpiration(recordFilter);
+		// this also runs before a definition's TTL is validated, and audit retention can be unbounded
+		const valid = (milliseconds: unknown) =>
+			typeof milliseconds === 'number' && Number.isFinite(milliseconds) && milliseconds >= 0;
+		// Elsewhere only a rule that is already on follows the table: a longer eviction time at once.
+		const mayPublish = fromCleanupScan
+			? areTablesSettled() && ownsCleanup()
+			: recordFilterState(recordFilter).expiration !== undefined;
 		setRecordFilterRules(recordFilter, {
 			// runCleanup's own horizons
-			expiration: fromCleanupScan && removalIsWholeCleanup ? { graceMs: evictionMs } : undefined,
-			// negative only in tests
-			tombstone: auditRetention >= 0 ? { retentionMs: auditRetention } : undefined,
+			expiration:
+				mayPublish && removalIsWholeCleanup && expiryScanArmed() && valid(evictionMs)
+					? { graceMs: evictionMs }
+					: undefined,
+			tombstone: valid(auditRetention) ? { retentionMs: auditRetention } : undefined,
 		});
 	}
 	function hasSecondaryIndices(): boolean {
