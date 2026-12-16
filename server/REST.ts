@@ -227,13 +227,14 @@ function conditionRecordId(resource, target: RequestTarget, request) {
 	try {
 		// The verb's own dispatch parses this target again (applyContext), so parsePath only sees a copy of the target;
 		// the built-in parsePath reads and writes nothing but `property` on its query
-		const probe: { property?: string } =
+		const probe: { property?: string; select?: unknown; isCollection?: boolean } =
 			resource.parsePath === Resource.parsePath ? { property: target.property } : cloneRequestTarget(target);
 		const parsed = resource.parsePath(target.id, request, probe);
 		const structured = parsed?.id !== undefined;
 		const id = structured ? parsed.id : parsed;
 		const property = structured ? parsed.property : probe.property;
-		if (property !== undefined || id == null || id === '') return;
+		// as the table's isRecordOf reads the dispatched target
+		if (property || probe.select || probe.isCollection || !(id || id === 0)) return;
 		return resource.coerceId(id);
 	} catch {
 		return;

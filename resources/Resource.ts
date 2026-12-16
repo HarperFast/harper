@@ -894,7 +894,7 @@ function transactional(
 						} else {
 							id = parsedId;
 						}
-						if (id != null && id !== '') {
+						if (id || id === 0) {
 							query.id = id = this.coerceId(id);
 						}
 					}
