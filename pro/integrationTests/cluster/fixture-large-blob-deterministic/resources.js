@@ -12,7 +12,6 @@ import { Readable } from 'node:stream';
 const CHUNK = 1024;
 const CHUNKS = 50; // 50 KB, above FILE_STORAGE_THRESHOLD (8192) so it is file-backed
 
-// a composite key's last element seeds its image
 const seedOf = (id) => (Array.isArray(id) ? id[id.length - 1] : id);
 
 function imageFor(id) {

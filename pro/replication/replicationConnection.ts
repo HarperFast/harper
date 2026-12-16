@@ -611,6 +611,52 @@ const MAX_PAYLOAD = env.get('replication_maxPayload') ?? 100_000_000;
 // still relies on raising replication_maxPayload.
 const COPY_FLUSH_BYTES = Math.floor(MAX_PAYLOAD * 0.9);
 
+/**
+ * Drops an incoming transfer no record will consume. With no stream yet, a tombstone drops its chunks until the final
+ * one; `onlyActive` is for a transfer whose chunks may already have finished, where a tombstone has no final chunk to
+ * retire it and would drop a later send of the same file key.
+ */
+export function discardIncomingTransfer(
+	streamKey: any,
+	blobsInFlight: Map<any, any>,
+	skippedBlobIds: Map<any, number>,
+	unregister: (fileId: any) => void,
+	onlyActive = false
+): void {
+	const stream = blobsInFlight.get(streamKey);
+	if (stream?.connectedToBlob) return;
+	if (!stream) {
+		if (!onlyActive) skippedBlobIds.set(streamKey, Date.now());
+		return;
+	}
+	if (stream.writableEnded) {
+		blobsInFlight.delete(streamKey);
+		unregister(stream.fileId);
+		return;
+	}
+	skippedBlobIds.set(streamKey, Date.now());
+	stream.destroy?.();
+}
+
+/**
+ * Whether a failed blob save at `logKey` lies at or below the next request's resume start, so no reconnect re-sends
+ * it. A probe that throws is in doubt, and a doubtful key counts as unreplayable.
+ */
+export function blobSaveBelowResume(
+	resumeStart: () => number | undefined,
+	logKey: number,
+	log?: { warn?: (...args: any[]) => void }
+): boolean {
+	let start: number | undefined;
+	try {
+		start = resumeStart();
+	} catch (error) {
+		log?.warn?.('Could not read the resume start for a failed blob save; treating it as unreplayable', error);
+		return true;
+	}
+	return start !== undefined && logKey <= start;
+}
+
 // Pure oversized-frame predicate, extracted so it is unit-testable (the frameWriter/copyFlushPacer
 // pattern, harper-pro#440). A frame at exactly the cap is allowed; only a strictly larger one is rejected.
 export function exceedsMaxPayload(messageSize: number, maxPayload: number = MAX_PAYLOAD): boolean {
@@ -2571,9 +2617,7 @@ export async function resolveCopyFrameStoredBlobs(
 				count++;
 				if (storedBlobSaving(blob)) saving = true;
 			});
-		} catch {
-			// undecodable: not provably saving, so the checks below decide
-		}
+		} catch {}
 		if (count !== 1) storedBlob = undefined;
 		if (saving && storedBlob) return { tie: true, repairTargets: null, storedBlob };
 	}
@@ -7089,7 +7133,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const tiedLogBlobAliases = new Map<string, { blob: any; at: number; table: string; keyId: unknown }>();
 	// a committed row's file, which a later record's decode-failure cleanup must not unlink
 	const borrowedAliasBlobs = new WeakSet();
-	// a link that never borrowed one skips the probe
 	let aliasBorrowed = false;
 	// Blob-transfer ids whose record was skipped as an identity tie. The chunk handler drops their chunks on sight,
 	// so a blob whose bytes arrive after its record never opens a stream no consumer will ever drain.
@@ -8655,23 +8698,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		return true;
 	}
 
-	// Drop skipped transfer chunks without leaving a reader-less stream in flight.
-	function discardIncomingBlobStream(blob: Blob) {
-		const transferId = getBlobTransferId(blob);
-		const streamKey = getBlobTransferKey(getFileId(blob), transferId);
-		const stream = blobsInFlight.get(streamKey);
-		if (stream?.connectedToBlob) return;
-		if (!stream) {
-			skippedBlobIds.set(streamKey, Date.now());
-			return;
-		}
-		if (stream.writableEnded) {
-			blobsInFlight.delete(streamKey);
-			unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
-			return;
-		}
-		skippedBlobIds.set(streamKey, Date.now());
-		stream.destroy?.();
+	function discardIncomingBlobStream(blob: Blob, onlyActive = false) {
+		discardIncomingTransfer(
+			getBlobTransferKey(getFileId(blob), getBlobTransferId(blob)),
+			blobsInFlight,
+			skippedBlobIds,
+			(fileId) => unregisterBlobReceiveInFlight(fileId, auditStore?.rootStore),
+			onlyActive
+		);
 	}
 
 	/**
@@ -12677,7 +12711,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					else if (frameOrigin !== localSourceNodeId && !frameMoreOrigins?.includes(localSourceNodeId))
 						(frameMoreOrigins ??= []).push(localSourceNodeId);
 				}
-				// Skipped before decode, so it mints no file the row could be re-pointed at; its key still counts.
 				const tiedStoredBlob =
 					!messageIsCopyFrame && copyStored?.tie
 						? queuedCopyTie
@@ -13864,8 +13897,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			logKey === undefined
 		)
 			return;
-		const resumeStart = ownLogResumeStart(originId);
-		if (resumeStart === undefined || logKey > resumeStart) return;
+		if (!blobSaveBelowResume(() => ownLogResumeStart(originId), logKey, logger)) return;
 		markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
 		if (
 			!(await recordReplicationHole(
@@ -13905,7 +13937,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				blobSaveInFlight(tiedAlias.blob) ||
 				((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath))
 			) {
-				discardIncomingBlobStream(remoteBlob);
+				discardIncomingBlobStream(remoteBlob, true);
 				if (tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id)) {
 					borrowedAliasBlobs.add(tiedAlias.blob);
 					aliasBorrowed = true;
@@ -14006,10 +14038,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					: createBlob(stream, remoteBlob));
 			// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
 			// we would skip this
-			finished = decodeFromDatabase(
-				() => saveBlob(localBlob).saving,
-				tableSubscriptionToReplicator.auditStore?.rootStore
-			);
+			try {
+				finished = decodeFromDatabase(
+					() => saveBlob(localBlob).saving,
+					tableSubscriptionToReplicator.auditStore?.rootStore
+				);
+			} catch (error) {
+				if (!aliasCopySource) throw error;
+				// the sender's bytes were discarded, so a copy that cannot start must still hold the cursor and
+				// release its claim through the failed-save path
+				stream.destroy(error);
+				finished = Promise.reject(error);
+			}
 		}
 		stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
 		if (finished && !stream.writableEnded && !stream.destroyed) {
@@ -14149,7 +14189,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						hasBlobGap = true;
 						copyBlobGapped = true;
 						blobGapReconnectTimer?.arm();
-						await reportUnreplayableBlobSave(blobId, id, originId, tableName, logKey);
+						await reportUnreplayableBlobSave(blobId, id, originId, tableName, logKey).catch((reportError) => {
+							// the gap above still holds the cursor; only the marker hold is left to keep
+							markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
+							logger.error?.(`Could not report the failed blob ${blobId} for record ${id}`, reportError);
+						});
 					}
 					// Either failure is an observable divergence: surface the metric (cluster_status) and, on a
 					// sustained link, one escalation line — see harper-pro#386.
