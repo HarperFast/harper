@@ -6,8 +6,7 @@ property of the addon's exports:
 - `uws`, a binding for the [uWebSockets](https://github.com/uNetworking/uWebSockets) C++ HTTP and
   WebSocket server that serves Harper's optional uWS backend (`http.domainSocketServer`,
   `HARPER_UWS_HTTP`).
-- `compaction`, the decision a RocksDB compaction asks to learn whether it may remove one of Harper's
-  primary records.
+- `compaction`, which tells a RocksDB compaction when it may remove one of Harper's primary records.
 
 The addon is not a package of its own. Each Harper release publishes one platform package per target,
 `@harperfast/harper-<target>`, holding only `harper.node`, its LICENSE and NOTICE, at Harper's version;
@@ -144,10 +143,11 @@ example with `buffer.slice(0)`.
 ## The compaction part
 
 RocksDB can drop a record while it compacts the file that holds it, if something tells it which
-records are dead. `lib/compaction.ts` provides that decision for Harper's primary records, as a C
-function [rocksdb-js](https://github.com/HarperFast/rocksdb-js) calls on its compaction threads.
+records are dead. `lib/compaction.ts` provides that for Harper's primary records: a C function that
+[rocksdb-js](https://github.com/HarperFast/rocksdb-js) calls on its compaction threads, and that
+returns the time after which a record may be removed.
 
-This part only provides the decision. Harper does not open any database with a filter, and the
+This part only provides that function. Harper does not open any database with a filter, and the
 rocksdb-js it pins (2.16.1) has no option to take one: the `compactionFilter: { native }` open option
 comes with a later rocksdb-js release ([rocksdb-js#312](https://github.com/HarperFast/rocksdb-js/issues/312)).
 
@@ -168,32 +168,33 @@ const filter = createRecordFilter({
 - `recordFilterAddress(filter)` returns the address rocksdb-js receives. Equal rules give every thread
   the same address, because rocksdb-js treats a different address for an open column family as
   different rules. A filter is never freed.
-- `wouldRemoveRecord(filter, key, value, cutoffMs)` makes the call rocksdb-js makes and returns its
-  answer. It is for tests and diagnostics and removes nothing.
-- `recordHeader()` returns the header constants the decision was compiled with.
+- `removableAfter(filter, key, value)` makes the call rocksdb-js makes and returns its answer: a time
+  in milliseconds since the epoch, or `Infinity` for a value that is kept. It is for tests and
+  diagnostics.
+- `recordHeader()` returns the header constants the function was compiled with.
 
 ### What a filter removes
 
-The decision reads the header `resources/RecordEncoder.ts` writes before each RocksDB primary record
-([storage-format.md](../storage-format.md)). `cutoff` is the time rocksdb-js passes: the current time,
+The function reads the header `resources/RecordEncoder.ts` writes before each RocksDB primary record
+([storage-format.md](../storage-format.md)) and returns the time after which the row may be removed.
+rocksdb-js removes the row when that time is before its cutoff for the compaction: the current time,
 or the time the oldest open snapshot was taken if that is earlier.
 
-| Row                                         | Rule         | Removed when                     |
-| ------------------------------------------- | ------------ | -------------------------------- |
-| A deleted record: its body is a single null | `tombstone`  | `version + retentionMs < cutoff` |
-| Any other row that carries an expiry        | `expiration` | `expiresAt + graceMs < cutoff`   |
+| Row                                         | Rule         | Removable after         |
+| ------------------------------------------- | ------------ | ----------------------- |
+| A deleted record: its body is a single null | `tombstone`  | `version + retentionMs` |
+| Any other row that carries an expiry        | `expiration` | `expiresAt + graceMs`   |
 
 A deleted record is judged by the `tombstone` rule only, so an expiry it carries cannot end its
 retention early. It is recognised by its body, which also covers rows written before the `NULL_RECORD`
 flag existed.
 
-Every other value is kept:
+Every other value is kept (the function returns infinity):
 
 - A value that does not start with a version and the header's tag byte, a header cut short or with no
   body after it, a header longer than the encoder can write, or a `NULL_RECORD` flag on a row whose
   body is not null.
-- A row that is not a deleted record and whose expiry is not finite or is before the epoch, and every
-  row when `cutoff` is not finite.
+- A row that is not a deleted record and whose expiry is not finite or is before the epoch.
 - A row whose key is a symbol: Harper keeps rows of its own under such keys in a table's store. A
   binary key that begins with the same byte (`0x02`) is kept too.
 - A row that carries any flag outside `recordHeader().REMOVABLE_FLAGS`. Removing a key is all a
@@ -222,14 +223,13 @@ Every other value is kept:
 
 `src/compaction/rocksdb_js_record_filter.h` declares the struct the filter's address points to, and the
 Node-API type tag on the value that carries it. rocksdb-js has its own copy of those declarations;
-neither addon links against the other. Only raw bytes cross the call. The struct, its rules and the
-addon's code stay in memory for the life of the process: the addon keeps itself loaded once it has
-created a filter, since a compaction can run after every thread that loaded the addon has exited.
-rocksdb-js applies a removal as a RocksDB delete at the record's own sequence number, so an older
-version of the key in a lower level stays hidden.
+neither addon links against the other. Only raw bytes cross the call. The struct and its rules never
+change and are never freed. rocksdb-js keeps `harper.node` loaded, since a compaction can run after
+every thread that loaded the addon has exited, and it applies a removal as a RocksDB delete at the
+record's own sequence number, so an older version of the key in a lower level stays hidden.
 
 `src/compaction/record_filter.h` repeats the header constants of `resources/RecordEncoder.ts`.
-`test/compaction.test.mts` fails when the two differ, and checks the decision against rows that
+`test/compaction.test.mts` fails when the two differ, and checks the function's answers for rows that
 `RecordEncoder` encodes.
 
 ## Building from source
