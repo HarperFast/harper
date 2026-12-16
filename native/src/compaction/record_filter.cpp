@@ -40,6 +40,8 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (value[0] != VERSION_LEADING_BYTE || value[8] != ACTION_32_BIT) return NEVER;
 	const uint32_t flags = (uint32_t(value[9]) << 16) | (uint32_t(value[10]) << 8) | value[11];
 	if (flags & ~REMOVABLE_FLAGS) return NEVER;
+	// most rows: no expiry, and too long to be a deleted record's
+	if (!(flags & HAS_EXPIRATION) && valueLength > MAX_REMOVABLE_HEADER_SIZE + 1) return NEVER;
 	size_t position = 12;
 	if (flags & HAS_EXPIRATION) position += 8;
 	if (flags & HAS_RESIDENCY_ID) position += 4;

@@ -1109,6 +1109,7 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 		let skippedRecord = 0;
 		let failedRecords = 0;
 		let firstVersioned;
+		let firstCopied;
 		const copyTime = Date.now();
 		const MAX_RETRIES = 1000;
 		let retries = MAX_RETRIES;
@@ -1181,7 +1182,9 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 								typeof key === 'number' ? key : recordsCopied,
 								sourceRootStore
 							);
-							firstVersioned ??= { key, version: writtenVersion };
+							// the exact check below is best made on a version the source supplied
+							if (version) firstVersioned ??= { key, version };
+							else firstCopied ??= { key, version: copyTime };
 							// Feed only the record's SHAPE to the observer so it accumulates the canonical
 							// classic structure (key list) for this shape; the encoded output is discarded.
 							// A classic/named structure depends only on the keys, so we stub every leaf value
@@ -1243,7 +1246,7 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 					}
 				}
 				console.log('finish migrating, copied', recordsCopied, 'entries, skipped', skippedRecord, 'delete records');
-				return { firstVersioned, failedRecords };
+				return { firstVersioned: firstVersioned ?? firstCopied, failedRecords };
 			} catch (err) {
 				// resuming from the last key read, never past it, skips no unread entry
 				resumed = hasStart;

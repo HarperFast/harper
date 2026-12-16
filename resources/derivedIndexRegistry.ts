@@ -123,15 +123,18 @@ async function waitForFenceLease(
 	}
 }
 
-const registrationWatchers = new WeakMap<object, Map<number, () => void>>();
+const registrationWatchers = new WeakMap<object, Map<number, Set<() => void>>>();
 
 /** Calls `watcher` each time a derived index registers for the table, until the returned function is called. */
 export function watchDerivedIndexRegistration(auditStore: object, tableId: number, watcher: () => void): () => void {
-	let watchers = registrationWatchers.get(auditStore);
-	if (!watchers) registrationWatchers.set(auditStore, (watchers = new Map()));
-	watchers.set(tableId, watcher);
+	let byTable = registrationWatchers.get(auditStore);
+	if (!byTable) registrationWatchers.set(auditStore, (byTable = new Map()));
+	let watchers = byTable.get(tableId);
+	if (!watchers) byTable.set(tableId, (watchers = new Set()));
+	watchers.add(watcher);
 	return () => {
-		if (watchers.get(tableId) === watcher) watchers.delete(tableId);
+		watchers.delete(watcher);
+		if (watchers.size === 0 && byTable.get(tableId) === watchers) byTable.delete(tableId);
 	};
 }
 
@@ -145,7 +148,9 @@ export function registerDerivedIndexTables(
 	let counts = registrations.get(auditStore);
 	if (!counts) registrations.set(auditStore, (counts = new Map()));
 	for (const tableId of registeredTableIds) counts.set(tableId, (counts.get(tableId) ?? 0) + 1);
-	for (const tableId of registeredTableIds) registrationWatchers.get(auditStore)?.get(tableId)?.();
+	for (const tableId of registeredTableIds) {
+		for (const watcher of registrationWatchers.get(auditStore)?.get(tableId) ?? []) watcher();
+	}
 	let checks: Map<number, Array<() => string | undefined>> | undefined;
 	if (admission) {
 		checks = admissions.get(auditStore);

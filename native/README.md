@@ -149,8 +149,8 @@ returns the time after which a record may be removed.
 
 Harper opens every table's primary store with its own filter (`openPrimaryRocksStore` in
 `resources/databases.ts`) and sets the filter's rules from the table (`applyRecordFilterRules` in
-`resources/Table.ts`). The table's cleanup scan is what turns the expiration rule on, so the rule is
-off until the first scan after a start. The `compactionFilter: { native }` open option belongs to a rocksdb-js release
+`resources/Table.ts`). The table's cleanup scan is what turns the expiration rule on, once the thread has
+loaded its components, so the rule is off until the first scan after a start. The `compactionFilter: { native }` open option belongs to a rocksdb-js release
 later than the one Harper pins (2.16.1), which ignores it: until the pin moves, no compaction calls the
 function ([rocksdb-js#312](https://github.com/HarperFast/rocksdb-js/issues/312)).
 
@@ -239,8 +239,8 @@ Every other value is kept (the function returns infinity):
   Before the backfill of a new index writes its first entry, Harper stops the rule, writes each such
   row again unchanged, and flushes (`_rewriteRowsCompactionMayRemove` in `resources/Table.ts`).
   rocksdb-js applies a removal as a delete at the row's own sequence number, which the newer write is
-  above, so the row stays for the cleanup scan to evict together with its index entries. The scan
-  that builds a full-text index rewrites the rows it reads the same way, without the flush.
+  above, so the row stays for the cleanup scan to evict together with its index entries. The rebuild
+  of a full-text index waits for the same pass before it scans the table.
 
 ### The contract with rocksdb-js
 
