@@ -20,7 +20,7 @@ const EXACT_LIMIT = 1n << BigInt(MAX_EXACT_BITS);
 const NEGATIVE_EXACT_LIMIT = -EXACT_LIMIT;
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
-interface Ratio {
+export interface Ratio {
 	numerator: bigint;
 	denominator: bigint;
 }
@@ -52,7 +52,12 @@ export function wholeOperand(value: unknown, toNumber: (value: unknown) => numbe
 		if (integer === undefined) throw notWhole();
 		return bounded(integer);
 	}
-	const number = toNumber(value);
+	let number: number;
+	try {
+		number = toNumber(value);
+	} catch {
+		throw notWhole();
+	}
 	if (!Number.isInteger(number)) throw notWhole();
 	return BigInt(number);
 }
@@ -79,11 +84,11 @@ export function bigintArithmetic(operator: string, a: bigint, b: bigint): bigint
 			if (b === 0n) throw new ClientError('Division by zero');
 			return a % b;
 		case '^':
-			return a ^ b;
+			return bounded(a ^ b);
 		case '&':
-			return a & b;
+			return bounded(a & b);
 		case '|':
-			return a | b;
+			return bounded(a | b);
 		case '<<':
 			return shiftLeft(a, b);
 		case '>>':
@@ -112,7 +117,7 @@ export function roundBigint(value: bigint, places: number): bigint {
 	let floor = value / scale;
 	if (value % scale < 0n) floor -= 1n;
 	const remainder = value - floor * scale;
-	return (2n * remainder >= scale ? floor + 1n : floor) * scale;
+	return bounded((2n * remainder >= scale ? floor + 1n : floor) * scale);
 }
 
 /** SQRT: the BigInt root of a perfect square, else the nearest double. */
@@ -237,23 +242,43 @@ function compareRatios(a: Ratio, b: Ratio): number {
 
 /** A whole ratio as a BigInt, any other as the nearest double. */
 function finish({ numerator, denominator }: Ratio): Numeric {
-	return numerator % denominator === 0n ? numerator / denominator : ratioToNumber(numerator, denominator);
+	return numerator % denominator === 0n ? bounded(numerator / denominator) : ratioToNumber(numerator, denominator);
 }
 
 /**
- * Whether a number aggregate that has been exact so far stays exact with `value`: an accumulator starts its exact
- * shadow only when this fails or a BigInt arrives, so a group of small whole numbers never allocates one.
+ * The running parts of a number aggregate, kept beside its number result so that a BigInt arriving later combines
+ * exactly with the values before it: whole values in `whole` while it is a safe integer, fractions in `fraction`.
+ * `exact` takes over, as an `ExactSum`, from the first BigInt or the first whole value the safe range cannot hold.
  */
-export function staysExact(total: number, value: number): boolean {
-	return Number.isInteger(value) && Number.isSafeInteger(total + value);
+export interface SumParts {
+	whole: number;
+	fraction: number;
+	exact: ExactSum | undefined;
 }
 
-function addDyadic(a: Ratio, b: Ratio): Ratio {
-	if (a.denominator === b.denominator) return { numerator: a.numerator + b.numerator, denominator: a.denominator };
-	if (a.denominator > b.denominator) {
-		return { numerator: a.numerator + b.numerator * (a.denominator / b.denominator), denominator: a.denominator };
+// The parts start as doubles (-0, and 0.5 before a product's 1), so a field never changes representation when a
+// value outside the small-integer range arrives: V8 then migrates every object built so far, row after row.
+export function newSumParts(): SumParts {
+	return { whole: -0, fraction: -0, exact: undefined };
+}
+
+/** Adds `value` to `parts`; true once the sum holds a BigInt. */
+export function addToParts(parts: SumParts, value: Numeric): boolean {
+	if (parts.exact === undefined) {
+		if (typeof value === 'number') {
+			if (!Number.isInteger(value)) {
+				parts.fraction += value;
+				return false;
+			}
+			if (Number.isSafeInteger(parts.whole + value)) {
+				parts.whole += value;
+				return false;
+			}
+		}
+		parts.exact = ExactSum.startingAt(parts.whole, parts.fraction);
 	}
-	return { numerator: a.numerator * (b.denominator / a.denominator) + b.numerator, denominator: b.denominator };
+	parts.exact.add(value);
+	return parts.exact.sawBigint;
 }
 
 /**
@@ -267,10 +292,11 @@ export class ExactSum {
 	#wholeCarry = 0n;
 	#fraction = 0;
 
-	/** The shadow of a number sum that was exact so far: `total` is a safe integer. */
-	static startingAt(total: number): ExactSum {
+	/** A sum whose whole values so far total `whole`, a safe integer, and whose fractions total `fraction`. */
+	static startingAt(whole: number, fraction = 0): ExactSum {
 		const sum = new ExactSum();
-		sum.#whole = total;
+		sum.#whole = whole;
+		sum.#fraction = fraction;
 		return sum;
 	}
 
@@ -288,11 +314,17 @@ export class ExactSum {
 		} else this.#fraction += value;
 	}
 
+	/** The exact total; undefined when a number value was NaN or infinite. */
+	ratio(): Ratio | undefined {
+		if (!Number.isFinite(this.#fraction)) return undefined;
+		const whole = bounded(this.#bigints + this.#wholeCarry + BigInt(this.#whole));
+		return addRatios({ numerator: whole, denominator: 1n }, ratioOf(this.#fraction));
+	}
+
 	/** The total divided by `count`, rounded once. */
 	quotient(count = 1): Numeric {
-		if (!Number.isFinite(this.#fraction)) return this.#fraction;
-		const whole = bounded(this.#bigints + this.#wholeCarry + BigInt(this.#whole));
-		const total = addRatios({ numerator: whole, denominator: 1n }, ratioOf(this.#fraction));
+		const total = this.ratio();
+		if (total === undefined) return this.#fraction;
 		return finish({ numerator: total.numerator, denominator: total.denominator * BigInt(count) });
 	}
 }
@@ -305,12 +337,14 @@ export class ExactProduct {
 	#whole = 1;
 	#wholeCarry: bigint | undefined;
 	#wholeTooLarge = false;
+	#bigintsTooLarge = false;
 	#fraction = 1;
 
-	/** The shadow of a number product that was exact so far: `product` is a safe integer. */
-	static startingAt(product: number): ExactProduct {
+	/** A product whose whole values so far multiply to `whole`, a safe integer, and whose fractions to `fraction`. */
+	static startingAt(whole: number, fraction = 1): ExactProduct {
 		const exact = new ExactProduct();
-		exact.multiply(product);
+		exact.multiply(whole);
+		exact.#fraction = fraction;
 		return exact;
 	}
 
@@ -318,9 +352,9 @@ export class ExactProduct {
 		if (typeof value === 'bigint') {
 			this.sawBigint = true;
 			if (value === 0n) this.#zero = true;
-			if (this.#zero) return;
-			bounded(value);
-			this.#bigints = bounded(this.#bigints * value);
+			if (this.#zero || this.#bigintsTooLarge) return;
+			this.#bigints *= value;
+			if (this.#bigints >= EXACT_LIMIT || this.#bigints <= NEGATIVE_EXACT_LIMIT) this.#bigintsTooLarge = true;
 		} else if (Number.isInteger(value)) {
 			if (value === 0) this.#zero = true;
 			if (this.#zero || this.#wholeTooLarge) return;
@@ -340,7 +374,7 @@ export class ExactProduct {
 	product(): Numeric {
 		if (!Number.isFinite(this.#fraction)) return this.#zero ? Number.NaN : this.#fraction * this.#sign();
 		if (this.#zero) return 0n;
-		if (this.#wholeTooLarge) throw tooLarge();
+		if (this.#wholeTooLarge || this.#bigintsTooLarge) throw tooLarge();
 		const whole = bounded(this.#bigints * (this.#wholeCarry ?? BigInt(this.#whole)));
 		const fraction = ratioOf(this.#fraction);
 		return finish({ numerator: whole * fraction.numerator, denominator: fraction.denominator });
@@ -351,39 +385,67 @@ export class ExactProduct {
 	}
 }
 
+/** `SumParts` for a product: whole values in `whole` while it is a safe integer, fractions in `fraction`. */
+export interface ProductParts {
+	whole: number;
+	fraction: number;
+	exact: ExactProduct | undefined;
+}
+
+export function newProductParts(): ProductParts {
+	const parts: ProductParts = { whole: 0.5, fraction: 0.5, exact: undefined };
+	parts.whole = 1;
+	parts.fraction = 1;
+	return parts;
+}
+
+export function multiplyParts(parts: ProductParts, value: Numeric): void {
+	if (parts.exact === undefined) {
+		if (typeof value === 'number') {
+			if (!Number.isInteger(value)) {
+				parts.fraction *= value;
+				return;
+			}
+			const next = parts.whole * value;
+			if (Number.isSafeInteger(next)) {
+				parts.whole = next;
+				return;
+			}
+		}
+		parts.exact = ExactProduct.startingAt(parts.whole, parts.fraction);
+	}
+	parts.exact.multiply(value);
+}
+
 /**
- * VAR, STDEV, VARP and STDEVP of a group: n·Σx² − (Σx)² over every value, a fraction included, is taken exactly
- * and divided once, since a rounded Σx² can put it below zero.
+ * VAR, STDEV, VARP and STDEVP of a group, exact for its BigInt and whole number values: n·Σx² − (Σx)² is taken
+ * exactly and divided once. A fraction adds as a double, as in `ExactSum`, so a rounding below zero is read as 0.
  */
 export class ExactVariance {
 	sawBigint = false;
 	#count = 0;
-	#finite = true;
-	#sum: Ratio = { numerator: 0n, denominator: 1n };
-	#squares: Ratio = { numerator: 0n, denominator: 1n };
+	#sum = new ExactSum();
+	#squares = new ExactSum();
 
-	/** The shadow of number sums that were exact so far: `sum` and `squares` are safe integers. */
-	static startingAt(count: number, sum: number, squares: number): ExactVariance {
+	/** The variance of `count` values whose whole values sum to safe integers, and whose fractions to doubles. */
+	static startingAt(count: number, sum: number, squares: number, fractionSum = 0, fractionSquares = 0): ExactVariance {
 		const variance = new ExactVariance();
 		variance.#count = count;
-		variance.#sum = { numerator: BigInt(sum), denominator: 1n };
-		variance.#squares = { numerator: BigInt(squares), denominator: 1n };
+		variance.#sum = ExactSum.startingAt(sum, fractionSum);
+		variance.#squares = ExactSum.startingAt(squares, fractionSquares);
 		return variance;
 	}
 
 	add(value: Numeric): void {
 		this.#count++;
-		if (typeof value === 'bigint') this.sawBigint = true;
-		else if (!Number.isFinite(value)) {
-			this.#finite = false;
-			return;
-		}
-		const ratio = ratioOf(value);
-		this.#sum = addDyadic(this.#sum, ratio);
-		this.#squares = addDyadic(this.#squares, {
-			numerator: bounded(ratio.numerator * ratio.numerator),
-			denominator: ratio.denominator * ratio.denominator,
-		});
+		this.#sum.add(value);
+		if (typeof value === 'bigint') {
+			this.sawBigint = true;
+			this.#squares.add(bounded(value * value));
+		} else if (Number.isInteger(value)) {
+			const square = value * value;
+			this.#squares.add(Number.isSafeInteger(square) ? square : BigInt(value) * BigInt(value));
+		} else this.#squares.add(value * value);
 	}
 
 	/** The sample variance (`population` false) or the population variance; `root` takes its square root. */
@@ -391,19 +453,60 @@ export class ExactVariance {
 		const count = BigInt(this.#count);
 		const divisor = population ? count * count : count * (count - 1n);
 		if (divisor === 0n) return 0;
-		if (!this.#finite) return Number.NaN;
-		const sum = this.#sum;
-		const squares = this.#squares;
-		const spread = {
-			numerator:
-				count * squares.numerator * sum.denominator * sum.denominator -
-				sum.numerator * sum.numerator * squares.denominator,
-			denominator: squares.denominator * sum.denominator * sum.denominator * divisor,
-		};
-		if (!root) return finish(spread);
-		if (spread.numerator % spread.denominator === 0n) return sqrtBigint(spread.numerator / spread.denominator);
-		return sqrtOfRatio(spread.numerator, spread.denominator);
+		const sum = this.#sum.ratio();
+		const squares = this.#squares.ratio();
+		if (sum === undefined || squares === undefined) return Number.NaN;
+		const numerator =
+			count * squares.numerator * sum.denominator * sum.denominator -
+			sum.numerator * sum.numerator * squares.denominator;
+		if (numerator <= 0n) return 0n;
+		const denominator = squares.denominator * sum.denominator * sum.denominator * divisor;
+		if (!root) return finish({ numerator, denominator });
+		if (numerator % denominator === 0n) return sqrtBigint(numerator / denominator);
+		return sqrtOfRatio(numerator, denominator);
 	}
+}
+
+/** `SumParts` for a variance: the count, Σx and Σx² of whole values and of fractions, until `exact` takes over. */
+export interface VarianceParts {
+	count: number;
+	whole: number;
+	wholeSquares: number;
+	fraction: number;
+	fractionSquares: number;
+	exact: ExactVariance | undefined;
+}
+
+export function newVarianceParts(): VarianceParts {
+	return { count: 0, whole: -0, wholeSquares: -0, fraction: -0, fractionSquares: -0, exact: undefined };
+}
+
+export function addToVarianceParts(parts: VarianceParts, value: Numeric): void {
+	if (parts.exact === undefined) {
+		if (typeof value === 'number') {
+			if (!Number.isInteger(value)) {
+				parts.count++;
+				parts.fraction += value;
+				parts.fractionSquares += value * value;
+				return;
+			}
+			const squares = parts.wholeSquares + value * value;
+			if (Number.isSafeInteger(parts.whole + value) && Number.isSafeInteger(squares)) {
+				parts.count++;
+				parts.whole += value;
+				parts.wholeSquares = squares;
+				return;
+			}
+		}
+		parts.exact = ExactVariance.startingAt(
+			parts.count,
+			parts.whole,
+			parts.wholeSquares,
+			parts.fraction,
+			parts.fractionSquares
+		);
+	}
+	parts.exact.add(value);
 }
 
 /**

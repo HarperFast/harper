@@ -12,7 +12,8 @@ import dateFunctions from '../../utility/functions/date/dateFunctions.js';
 import * as geo from '../../utility/functions/geo.ts';
 import {
 	absBigint,
-	ExactVariance,
+	addToVarianceParts,
+	newVarianceParts,
 	numericValue,
 	powerOf,
 	roundBigint,
@@ -528,10 +529,7 @@ const INLINE: Record<string, InlineBuilder> = nullPrototype<InlineBuilder>({
 			const base = a(ctx);
 			const exponent = b(ctx);
 			if (typeof base !== 'bigint' && typeof exponent !== 'bigint') return Math.pow(base, exponent);
-			return powerOf(
-				typeof base === 'bigint' ? base : Number(base),
-				typeof exponent === 'bigint' ? exponent : Number(exponent)
-			);
+			return powerOf(numericValue(base), numericValue(exponent));
 		};
 	},
 	RANDOM: (args) => {
@@ -900,7 +898,7 @@ function quart(v: any, s: any, stage: any, nth?: any): any {
 }
 
 // A Symbol, since an accumulator AlaSQL never finished is returned as the aggregate's value
-const EXACT_VARIANCE = Symbol('exact variance');
+const EXACT_VARIANCE = Symbol('variance parts');
 
 /** VAR: sample variance; skips NULL but not `undefined`. 0 for fewer than two values. */
 function variance(v: any, s: any, stage: any): any {
@@ -926,7 +924,7 @@ function variance(v: any, s: any, stage: any): any {
 		}
 		return s;
 	}
-	if (s[EXACT_VARIANCE]?.sawBigint) return s[EXACT_VARIANCE].variance(false, false);
+	if (s[EXACT_VARIANCE]?.exact?.sawBigint) return s[EXACT_VARIANCE].exact.variance(false, false);
 	if (s.count > 1) return (s.sumSq - (s.sum * s.sum) / s.count) / (s.count - 1);
 	return 0;
 }
@@ -952,7 +950,7 @@ function populationVariance(value: any, accumulator: any, stage: any): any {
 		}
 		return accumulator;
 	}
-	if (accumulator[EXACT_VARIANCE]?.sawBigint) return accumulator[EXACT_VARIANCE].variance(true, false);
+	if (accumulator[EXACT_VARIANCE]?.exact?.sawBigint) return accumulator[EXACT_VARIANCE].exact.variance(true, false);
 	if (accumulator.count > 0) {
 		const mean = accumulator.sum / accumulator.count;
 		return accumulator.sumSq / accumulator.count - mean * mean;
@@ -960,25 +958,9 @@ function populationVariance(value: any, accumulator: any, stage: any): any {
 	return 0;
 }
 
-/**
- * Feeds `v` to the variance's exact shadow, before the number sums take it. The shadow starts only once the number
- * sums stop being exact: until then they are safe integers, which it starts from.
- */
+/** Feeds `v`, as the number sums take it (NULL as 0), to the parts a BigInt in the group is combined with. */
 function trackVariance(s: any, v: any): void {
-	let exact: ExactVariance | undefined = s[EXACT_VARIANCE];
-	if (exact === undefined) {
-		const number = v === null ? 0 : v;
-		if (
-			typeof number === 'number' &&
-			Number.isInteger(number) &&
-			Number.isSafeInteger(Number(s.sum) + number) &&
-			Number.isSafeInteger(Number(s.sumSq) + number * number)
-		) {
-			return;
-		}
-		exact = s[EXACT_VARIANCE] = ExactVariance.startingAt(s.count, Number(s.sum), Number(s.sumSq));
-	}
-	exact.add(numericValue(v));
+	addToVarianceParts((s[EXACT_VARIANCE] ??= newVarianceParts()), numericValue(v === null ? 0 : v));
 }
 
 const quartWrapped = wrapBuiltin(quart);
@@ -989,12 +971,16 @@ const groupConcatWrapped = wrapBuiltin(groupConcat);
 // The derived aggregates call the wrapped base, as AlaSQL's looked theirs up in `alasql.aggr` at call time.
 const standardDeviation = wrapBuiltin((v: any, s: any, stage: any) => {
 	if (stage === 1 || stage === 2) return varWrapped(v, s, stage);
-	return s[EXACT_VARIANCE]?.sawBigint ? s[EXACT_VARIANCE].variance(false, true) : Math.sqrt(varWrapped(v, s, stage));
+	return s[EXACT_VARIANCE]?.exact?.sawBigint
+		? s[EXACT_VARIANCE].exact.variance(false, true)
+		: Math.sqrt(varWrapped(v, s, stage));
 });
 const populationStandardDeviation = wrapBuiltin((v: any, s: any, stage: any) => {
 	// eslint-disable-next-line eqeqeq
 	if (stage == 1 || stage == 2) return varpWrapped(v, s, stage);
-	return s[EXACT_VARIANCE]?.sawBigint ? s[EXACT_VARIANCE].variance(true, true) : Math.sqrt(varpWrapped(v, s, stage));
+	return s[EXACT_VARIANCE]?.exact?.sawBigint
+		? s[EXACT_VARIANCE].exact.variance(true, true)
+		: Math.sqrt(varpWrapped(v, s, stage));
 });
 
 /** Named aggregates by exact, case-sensitive name: AlaSQL's built-ins plus Harper's MAD, MEAN, MODE, PROD and MEDIAN. */

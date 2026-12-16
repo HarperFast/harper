@@ -186,6 +186,8 @@ describe('BigInt arithmetic kernel', () => {
 			assert.strictEqual(productOf([...wide, 1n]), 2n ** 1200n);
 			assert.strictEqual(productOf([...wide, large, 0, 1n]), 0n);
 			assert.strictEqual(productOf([2 ** 53, 3, 1n]), 3n * TWO_53_N);
+			assert.strictEqual(productOf([large, large, 0n]), 0n);
+			assert.throws(() => productOf([large, large, 1n]), /larger than/);
 		});
 
 		it('takes the variance from n·Σx² − (Σx)² exactly', () => {
@@ -202,9 +204,10 @@ describe('BigInt arithmetic kernel', () => {
 			assert.strictEqual(variance([B, B + 2n, B + 4n], false, true), 2n);
 			assert.strictEqual(variance([B, B + 2n, B + 4n], true, false), 8 / 3);
 			assert.strictEqual(variance([B], false, false), 0);
-			// Σx² of a fraction taken as a double would put n·Σx² − (Σx)² below zero
-			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, false), 2 ** -106);
-			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, true), 2 ** -53);
+			// a fraction adds as a double, and the rounding of its square would put n·Σx² − (Σx)² below zero
+			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, false), 0n);
+			assert.strictEqual(variance([1n, 1 + 2 ** -52], true, true), 0n);
+			assert.strictEqual(variance([1n, 2.5], true, false), 0.5625);
 		});
 
 		it('takes the median and MAD exactly', () => {
