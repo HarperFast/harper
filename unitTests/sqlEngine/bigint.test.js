@@ -6,6 +6,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
+const { query } = require('#src/sqlTranslator/memoryEngine/index');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
 const configUtils = require('#src/config/configUtils');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
@@ -609,6 +610,217 @@ describe('BigInt values on the v2 SQL engine', function () {
 			} finally {
 				configUtils.updateConfigObject(CONFIG_PARAMS.SQL_ALLOWFULLSCAN, allowFullScan);
 			}
+		});
+	});
+	describe('arithmetic, math functions and aggregates', () => {
+		const BIG_A = TWO_53 + 1n;
+		const BIG_B = TWO_53 + 3n;
+		const HUGE = 2n ** 1024n;
+		let Ledger;
+
+		before(async () => {
+			Ledger = table({
+				table: 'SqlBigintLedger',
+				database: 'test',
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'Int' },
+					{ name: 'grp', type: 'String', indexed: true },
+					{ name: 'big', type: 'BigInt' },
+					{ name: 'anyv', type: 'Any' },
+					{ name: 'n', type: 'Int' },
+				],
+			});
+			await clear(Ledger);
+			const rows = [
+				[1, 'pure', BIG_A, BIG_A, 10],
+				[2, 'pure', BIG_B, null, 20],
+				[3, 'pure', 100n, null, 30],
+				[4, 'nulls', BIG_A, null, 5],
+				[5, 'nulls', null, null, 15],
+				[6, 'zeros', 0n, null, 1],
+				[7, 'zeros', 10n, null, 2],
+				[8, 'one-zero', 0n, null, 7],
+				[9, 'huge', HUGE, null, 3],
+				[10, 'neg', -BIG_A, null, 4],
+				[11, 'mixed', null, 2 ** 53, 40],
+				[12, 'mixed', null, 1, 41],
+				[13, 'mixed', null, -TWO_53, 42],
+				[14, 'halves', 1n, null, 50],
+				[15, 'halves', 2n, null, 51],
+			];
+			for (const [id, grp, big, anyv, n] of rows) await Ledger.put({ id, grp, big, anyv, n });
+		});
+
+		// the same statement on the v2 engine (an indexed condition drives it) and on legacy (`auto` falls back
+		// when only an unindexed condition does, which `new` refuses)
+		async function onEveryRoute(select, indexedWhere, unindexedWhere, check) {
+			const indexed = `${select} WHERE ${indexedWhere}`;
+			const unindexed = `${select} WHERE ${unindexedWhere}`;
+			await assert.rejects(sql(unindexed, 'new'), (error) => error.statusCode === 400);
+			for (const [statement, engine] of [
+				[indexed, 'new'],
+				[indexed, 'auto'],
+				[unindexed, 'auto'],
+				[indexed, 'legacy'],
+				[unindexed, 'legacy'],
+			]) {
+				await check(await sql(statement, engine), `${engine}: ${statement}`);
+			}
+		}
+
+		const byId = (rows) => Object.fromEntries(rows.map((row) => [row.id, row]));
+
+		it('computes + - * / % ABS and ROUND on a BigInt exactly, / truncating', async () => {
+			await onEveryRoute(
+				"SELECT id, big + 1 AS p, big - 1 AS m, big * 3 AS t, big / 2 AS d, big % 3 AS r, ABS(big) AS a, ROUND(big) AS r0, ROUND(big, 0 - 1) AS rn, big + '9007199254740993' AS s FROM test.SqlBigintLedger",
+				"grp IN ('pure', 'neg') AND id IN (1, 10)",
+				'n IN (10, 4)',
+				(rows, route) => {
+					const { 1: positive, 10: negative } = byId(rows);
+					assert.deepStrictEqual(
+						{ ...positive },
+						{
+							id: 1,
+							p: BIG_A + 1n,
+							m: TWO_53,
+							t: 27021597764222979n,
+							d: 4503599627370496n,
+							r: 0n,
+							a: BIG_A,
+							r0: BIG_A,
+							rn: 9007199254740990n,
+							s: 2n * BIG_A,
+						},
+						route
+					);
+					assert.deepStrictEqual(
+						[negative.d, negative.a, negative.rn, negative.s],
+						[-4503599627370496n, BIG_A, -9007199254740990n, 0n],
+						route
+					);
+				}
+			);
+		});
+
+		it('refuses a fraction, a non-numeric string or a zero divisor beside a BigInt with a 400', async () => {
+			for (const expression of ['big + 0.5', "big * 'x'", 'big / 0', "big % '0'"]) {
+				for (const [where, engine] of [
+					['id = 1', 'new'],
+					['id = 1', 'auto'],
+					['n = 10', 'auto'],
+					['id = 1', 'legacy'],
+				]) {
+					await assert.rejects(
+						sql(`SELECT ${expression} AS v FROM test.SqlBigintLedger WHERE ${where}`, engine),
+						(error) => error.statusCode === 400,
+						`${engine}: ${expression}`
+					);
+				}
+			}
+		});
+
+		it('answers the math functions only legacy runs (CEIL, FLOOR, SQRT, POWER, EXP, RANDOM, unary +) exactly', async () => {
+			for (const engine of ['auto', 'legacy']) {
+				const [row] = await sql(
+					'SELECT CEIL(big) AS c, CEILING(big) AS cg, FLOOR(big) AS f, SQRT(big * big) AS sq, SQRT(big) AS root, POWER(big, 2) AS p, POWER(2, big - big + 3) AS p3, EXP(big - big) AS e, RANDOM(big - big + 10) AS rnd, +big AS u, -big AS neg FROM test.SqlBigintLedger WHERE id = 1',
+					engine
+				);
+				assert.deepStrictEqual(
+					[row.c, row.cg, row.f, row.sq, row.root, row.p, row.p3, row.e, row.u, row.neg],
+					[BIG_A, BIG_A, BIG_A, BIG_A, Math.sqrt(9007199254740993), BIG_A * BIG_A, 8n, 1, BIG_A, -BIG_A],
+					engine
+				);
+				assert.ok(Number.isInteger(row.rnd) && row.rnd >= 0 && row.rnd < 10, engine);
+				const [huge] = await sql(
+					'SELECT ROUND(big) AS r, ABS(-big) AS a FROM test.SqlBigintLedger WHERE id = 9',
+					engine
+				);
+				assert.deepStrictEqual([huge.r, huge.a], [HUGE, HUGE], engine);
+			}
+		});
+
+		it('computes SUM, AVG, MEDIAN and PROD exactly, alike on both engines', async () => {
+			const expected = {
+				'pure': {
+					s: BIG_A + BIG_B + 100n,
+					a: 6004799503160696n,
+					med: BIG_A,
+					p: BIG_A * BIG_B * 100n,
+					c: BIG_A + BIG_B + 100n,
+				},
+				'nulls': { s: BIG_A, a: BIG_A, med: BIG_A, p: BIG_A, c: BIG_A },
+				'zeros': { s: 10n, a: 5n, med: 5n, p: 0n, c: 10n },
+				'one-zero': { s: 0n, a: 0n, med: 0n, p: 0n, c: 0n },
+				'huge': { s: HUGE, a: HUGE, med: HUGE, p: HUGE, c: HUGE },
+				'halves': { s: 3n, a: 1.5, med: 1.5, p: 2n, c: 3n },
+				'mixed': { x: 1n },
+			};
+			await onEveryRoute(
+				'SELECT grp, SUM(big) AS s, AVG(big) AS a, MEDIAN(big) AS med, PROD(big) AS p, SUM(COALESCE(big, 0)) AS c, SUM(anyv) AS x FROM test.SqlBigintLedger',
+				`grp IN (${Object.keys(expected)
+					.map((grp) => `'${grp}'`)
+					.join(', ')}) GROUP BY grp`,
+				'n > 0 AND n < 99 GROUP BY grp',
+				(rows, route) => {
+					const groups = Object.fromEntries(rows.map((row) => [row.grp, row]));
+					for (const [grp, fields] of Object.entries(expected)) {
+						for (const [field, value] of Object.entries(fields)) {
+							assert.strictEqual(groups[grp][field], value, `${route} ${grp}.${field}`);
+						}
+					}
+				}
+			);
+		});
+
+		it('takes VAR, VARP, STDEV and TOTAL of BigInt values exactly on legacy', async () => {
+			for (const engine of ['auto', 'legacy']) {
+				const [row] = await sql(
+					"SELECT VAR(big) AS v, VARP(big) AS vp, STDEV(big) AS sd, TOTAL(big) AS t FROM test.SqlBigintLedger WHERE grp = 'halves'",
+					engine
+				);
+				assert.deepStrictEqual([row.v, row.vp, row.sd, row.t], [0.5, 0.25, Math.SQRT1_2, 3n], engine);
+			}
+		});
+
+		it('takes a window SUM, AVG and MAX of BigInt values exactly on legacy', () => {
+			const rows = [
+				{ id: 1, grp: 'p', big: BIG_A },
+				{ id: 2, grp: 'p', big: BIG_B },
+				{ id: 3, grp: 'p', big: 100n },
+			];
+			const windowed = query(
+				'SELECT id, grp, big, SUM(big) OVER (PARTITION BY grp) AS w, AVG(big) OVER (PARTITION BY grp) AS wa, MAX(big) OVER (PARTITION BY grp) AS wm FROM ?',
+				[rows]
+			);
+			for (const each of windowed) {
+				assert.deepStrictEqual([each.w, each.wa, each.wm], [BIG_A + BIG_B + 100n, 6004799503160696n, BIG_B]);
+			}
+		});
+
+		it('UPDATE SET adds to a BigInt and an Any column exactly on every route', async () => {
+			const routes = [
+				['id = 20', 'new'],
+				['id = 20', 'auto'],
+				['n = 99', 'auto'],
+				['id = 20', 'legacy'],
+				['n = 99', 'legacy'],
+			];
+			for (const [where, engine] of routes) {
+				await Ledger.put({ id: 20, grp: 'update', big: TWO_53, anyv: -TWO_53, n: 99 });
+				await sql(`UPDATE test.SqlBigintLedger SET big = big + 1, anyv = anyv - 1 WHERE ${where}`, engine);
+				const { big, anyv } = await Ledger.get(20);
+				assert.deepStrictEqual([big, anyv], [TWO_53 + 1n, -TWO_53 - 1n], `${engine}: ${where}`);
+				await sql(`UPDATE test.SqlBigintLedger SET big = big / 2 WHERE ${where}`, engine);
+				assert.strictEqual((await Ledger.get(20)).big, (TWO_53 + 1n) / 2n, `${engine}: ${where}`);
+				await assert.rejects(
+					sql(`UPDATE test.SqlBigintLedger SET big = big + 0.5 WHERE ${where}`, engine),
+					(error) => error.statusCode === 400,
+					`${engine}: ${where}`
+				);
+				assert.strictEqual((await Ledger.get(20)).big, (TWO_53 + 1n) / 2n, `${engine}: ${where}`);
+			}
+			await Ledger.delete(20);
 		});
 	});
 });
