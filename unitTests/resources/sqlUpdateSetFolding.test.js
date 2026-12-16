@@ -33,7 +33,6 @@ describe('SQL UPDATE SET evaluation on the v2 engine', function () {
 				{ name: 'big', type: 'BigInt' },
 				{ name: 'ratio', type: 'Float' },
 				{ name: 'at', type: 'Date' },
-				{ name: 'ratios', type: 'array', elements: { type: 'Float' } },
 			],
 		});
 	});
@@ -230,23 +229,18 @@ describe('SQL UPDATE SET evaluation on the v2 engine', function () {
 			assert.strictEqual((await updated(Typed, { id: 1, big: 7n }, 'big = big / 2')).big, 3n);
 		});
 
-		it('writes an exact BigInt result to a number attribute as that number', async () => {
-			assert.strictEqual((await updated(Typed, { id: 1, big: -3n, ratio: 0 }, 'ratio = ABS(big)')).ratio, 3);
-			assert.strictEqual((await updated(Typed, { id: 1, big: -3n, qty: 0 }, 'qty = ROUND(big)')).qty, -3);
-			// past 2^53, as the tracked setter bounds it, even where a double holds the value (2^60)
-			for (const big of [9007199254740993n, 2n ** 60n]) {
-				await seed(Typed, { id: 1, big, ratio: 0 });
-				await assert.rejects(sql('UPDATE test.SqlSetFoldTyped SET ratio = big WHERE id = 1'), (error) => {
-					assert.strictEqual(error.statusCode, 400);
-					return true;
-				});
+		it('rejects a BigInt result written to a number attribute with a 400, as any BigInt written there is', async () => {
+			for (const [column, expression] of [
+				['ratio', 'ABS(big)'],
+				['qty', 'ROUND(big)'],
+			]) {
+				await seed(Typed, { id: 1, big: -3n, ratio: 0, qty: 0 });
+				await assert.rejects(
+					sql(`UPDATE test.SqlSetFoldTyped SET ${column} = ${expression} WHERE id = 1`),
+					(error) => error.statusCode === 400
+				);
+				assert.strictEqual((await Typed.get(1))[column], 0);
 			}
-		});
-
-		it('converts a BigInt element of a frozen number array in a copy', async () => {
-			await Typed.delete(1);
-			await Typed.put({ id: 1, ratios: Object.freeze([3n, 1.5]) });
-			assert.deepStrictEqual([...(await Typed.get(1)).ratios], [3, 1.5]);
 		});
 
 		it('rejects a fractional number written to a BigInt attribute with a 400', async () => {

@@ -12367,9 +12367,6 @@ export function makeTable(options): TableResourceClass {
 					} else {
 						switch (attribute.type) {
 							case 'Int':
-								if (typeof value === 'bigint' && !attribute.isPrimaryKey && BigInt.asIntN(32, value) === value) {
-									return Number(value);
-								}
 								if (typeof value !== 'number' || value >> 0 !== value)
 									addError(
 										name,
@@ -12378,14 +12375,6 @@ export function makeTable(options): TableResourceClass {
 									);
 								break;
 							case 'Long':
-								if (
-									typeof value === 'bigint' &&
-									!attribute.isPrimaryKey &&
-									value <= 9007199254740992n &&
-									value >= -9007199254740992n
-								) {
-									return Number(value);
-								}
 								if (typeof value !== 'number' || !(Math.floor(value) === value && Math.abs(value) <= 9007199254740992))
 									addError(
 										name,
@@ -12396,15 +12385,6 @@ export function makeTable(options): TableResourceClass {
 									);
 								break;
 							case 'Float':
-								// the bound the tracked setter applies (tracked.ts exactNumber)
-								if (
-									typeof value === 'bigint' &&
-									!attribute.isPrimaryKey &&
-									value <= 9007199254740992n &&
-									value >= -9007199254740992n
-								) {
-									return Number(value);
-								}
 								if (typeof value !== 'number')
 									addError(name, 'type', `Value ${stringify(value)} in property ${name} must be a number`);
 								break;
@@ -12467,17 +12447,11 @@ export function makeTable(options): TableResourceClass {
 							case 'array':
 								if (Array.isArray(value)) {
 									if (attribute.elements) {
-										let elements = value;
 										for (let i = 0, l = value.length; i < l; i++) {
 											const element = value[i];
 											const updated = validateValue(element, attribute.elements, name + '[*]');
-											if (updated !== undefined) {
-												// a stored record's array is frozen, so a converted element goes into a copy
-												if (Object.isFrozen(elements)) elements = elements.slice();
-												elements[i] = updated;
-											}
+											if (updated !== undefined) value[i] = updated;
 										}
-										if (elements !== value) return elements;
 									}
 								} else addError(name, 'type', `Value ${stringify(value)} in property ${name} must be an Array`);
 
