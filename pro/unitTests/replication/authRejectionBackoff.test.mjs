@@ -566,7 +566,8 @@ describe('NodeReplicationConnection against a real peer', () => {
 		await connection.connect();
 		await new Promise((resolve) => setTimeout(resolve, 100));
 		assert.ok(connection.authRejection, 'nothing was accepted while the subscription was empty');
-		connection.nodeSubscriptions = [{ name: 'peer.example.com', url }];
+		connection.subscribe([{ name: 'peer.example.com', url }], true);
+		assert.ok(connection.authRejection, 'the restored request gets a full window before it counts as accepted');
 		await until(() => connection.authRejection === undefined, 'acceptance after the subscription returned');
 		connection.intentionallyUnsubscribed = true;
 		connection.socket.terminate();

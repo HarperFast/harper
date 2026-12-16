@@ -5558,10 +5558,9 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	armAcceptance(socket: ReplicationWebSocket) {
 		clearTimeout(this.acceptanceTimer);
 		this.acceptanceTimer = setTimeout(() => {
-			if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
-			// an empty subscription gives the peer nothing to accept yet; check again in case it is restored
-			if (this.nodeSubscriptions?.length === 0) this.armAcceptance(socket);
-			else this.clearAuthRejection('open');
+			if (this.socket !== socket || socket.readyState !== WebSocket.OPEN || !this.authRejection) return;
+			// an empty subscription gives the peer nothing to accept
+			if (this.nodeSubscriptions?.length !== 0) this.clearAuthRejection('open');
 		}, this.acceptanceDelayMs);
 		this.acceptanceTimer.unref?.();
 	}
@@ -5655,9 +5654,12 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			deferSubscribeUntilSessionForTest(this, nodeSubscriptions, replicateTablesByDefault)
 		)
 			return;
+		const restored = this.nodeSubscriptions?.length === 0 && nodeSubscriptions?.length > 0;
 		this.nodeSubscriptions = nodeSubscriptions;
 		this.replicateTablesByDefault = replicateTablesByDefault;
 		this.emit('subscriptions-updated', nodeSubscriptions);
+		// the peer judges the restored request afresh, so it gets the full acceptance window from now
+		if (restored && this.authRejection && this.socket?.readyState === WebSocket.OPEN) this.armAcceptance(this.socket);
 	}
 	describeDisconnect(finished: boolean, closeCode?: number, closeReason?: string, rejectionWait = false) {
 		const report: {
