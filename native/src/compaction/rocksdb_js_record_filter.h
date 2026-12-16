@@ -17,7 +17,9 @@ typedef struct rocksdb_js_record_filter_v1 {
 	void* ctx;            /* the provider's rules */
 	/* Returns 1 to remove the value, 0 to keep it. Called on RocksDB compaction threads, concurrently:
 	   it must be pure and thread-safe, and must not call Node-API, V8 or any JS. cutoff_ms is the
-	   snapshot-bounded "now" rocksdb-js computes per compaction (min(now, oldest snapshot time)). */
+	   snapshot-bounded "now" rocksdb-js computes per compaction (min(now, oldest snapshot time)).
+	   A removal must become a deletion at the value's own sequence number (RocksDB's kRemove), so that
+	   an older version of the key in a lower level stays hidden. */
 	int (*decide)(void* ctx, const uint8_t* key, size_t key_len, const uint8_t* value, size_t value_len,
 	              double cutoff_ms);
 } rocksdb_js_record_filter_v1;

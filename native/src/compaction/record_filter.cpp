@@ -26,17 +26,20 @@ int decideRecord(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t*
 	if (value[0] != VERSION_LEADING_BYTE || value[8] != ACTION_32_BIT) return 0;
 	const uint32_t flags = (uint32_t(value[9]) << 16) | (uint32_t(value[10]) << 8) | value[11];
 	if (flags & ~REMOVABLE_FLAGS) return 0;
-	const bool mayExpire = rules->expirationGraceMs >= 0 && (flags & HAS_EXPIRATION);
-	// otherwise only a deleted record is removable, and its row is a header and one byte
-	if (!mayExpire && (rules->tombstoneRetentionMs < 0 || valueLength > MAX_HEADER_SIZE + 1)) return 0;
 
 	size_t position = 12;
-	double expiresAt = 0;
+	bool expired = false;
 	if (flags & HAS_EXPIRATION) {
 		if (valueLength - position < 8) return 0;
-		expiresAt = loadFloat64(value + position);
+		const double expiresAt = loadFloat64(value + position);
+		expired = rules->expirationGraceMs >= 0 && std::isfinite(expiresAt) && expiresAt >= 0 &&
+			expiresAt + rules->expirationGraceMs < cutoffMs;
 		position += 8;
 	}
+	// a deleted record's row is a header and one byte
+	const bool retentionPassed = rules->tombstoneRetentionMs >= 0 && valueLength <= MAX_HEADER_SIZE + 1 &&
+		loadFloat64(value) + rules->tombstoneRetentionMs < cutoffMs;
+	if (!expired && !retentionPassed) return 0;
 	if (flags & HAS_RESIDENCY_ID) position += 4;
 	if (flags & HAS_RESIDENCY_SLOT) position += 2;
 	if (flags & HAS_NODE_ID) position += 4;
@@ -53,12 +56,8 @@ int decideRecord(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t*
 	// The body, not NULL_RECORD, says whether the row is a deleted record's: rows written before the
 	// flag existed have none, and an expiry they carry must not end their retention early. No record's
 	// body begins with a nil, so one with more after it is not a row the encoder wrote.
-	if (value[position] == MSGPACK_NIL) {
-		if (valueLength - position != 1) return 0;
-		return rules->tombstoneRetentionMs >= 0 && loadFloat64(value) + rules->tombstoneRetentionMs < cutoffMs;
-	}
-	if (flags & NULL_RECORD) return 0;
-	return mayExpire && std::isfinite(expiresAt) && expiresAt >= 0 && expiresAt + rules->expirationGraceMs < cutoffMs;
+	if (value[position] == MSGPACK_NIL) return valueLength - position == 1 && retentionPassed;
+	return expired && !(flags & NULL_RECORD);
 }
 
 } // namespace harper::compaction
