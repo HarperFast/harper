@@ -1,6 +1,6 @@
 /**
- * BigInt arithmetic for both SQL engines: the operators, the math functions and the numeric aggregates call this
- * module when a value is a BigInt, and only then, so number-only evaluation is unchanged.
+ * BigInt arithmetic for both SQL engines: the operators and the math functions call this module when a value is a
+ * BigInt, and only then; the numeric aggregates keep its exact state beside their number result.
  *
  * - An operator with a BigInt operand is integer arithmetic: exact, `/` truncating toward zero. The other operand
  *   must be a whole number; a fraction, a string that spells no integer, or a zero divisor is a 400.
@@ -210,6 +210,10 @@ function scaleByPowerOfTwo(value: number, exponent: number): number {
 		value *= 2 ** -1000;
 		exponent += 1000;
 	}
+	while (exponent > 1000) {
+		value *= 2 ** 1000;
+		exponent -= 1000;
+	}
 	return value * 2 ** exponent;
 }
 
@@ -255,39 +259,58 @@ function finish({ numerator, denominator }: Ratio): Numeric {
 }
 
 /**
- * The running parts of a number aggregate, kept beside its number result so that a BigInt arriving later combines
- * exactly with the values before it: whole values in `whole` while it is a safe integer, fractions in `fraction`.
- * `exact` takes over, as an `ExactSum`, from the first BigInt or the first whole value the safe range cannot hold.
+ * The exact state of a SUM, AVG or TOTAL, read from a group's first value: whole values in `whole` while it is a
+ * safe integer, fractions in `fraction` (a double, as a number would add them), until `exact` takes over from the
+ * first BigInt or the first whole value the safe range cannot hold. `bigint` records a BigInt value in the group:
+ * only then does the exact result replace the group's number result.
  */
 export interface SumParts {
 	whole: number;
 	fraction: number;
+	count: number;
+	bigint: boolean;
 	exact: ExactSum | undefined;
 }
 
-// The parts start as doubles (-0, and 0.5 before a product's 1), so a field never changes representation when a
-// value outside the small-integer range arrives: V8 then migrates every object built so far, row after row.
+// The parts start as doubles (-0), so a field never changes representation when a value outside the small-integer
+// range arrives: V8 then migrates every object built so far, row after row.
 export function newSumParts(): SumParts {
-	return { whole: -0, fraction: -0, exact: undefined };
+	return { whole: -0, fraction: -0, count: 0, bigint: false, exact: undefined };
 }
 
-/** Adds `value` to `parts`; true once the sum holds a BigInt. */
-export function addToParts(parts: SumParts, value: Numeric): boolean {
+/**
+ * The reading an aggregate's exact state takes of `value`: NaN (skipped) for NULL and for a value with no numeric
+ * reading, a string that spells an integer beyond 2^53 as that BigInt.
+ */
+export function aggregateReading(value: unknown): Numeric {
+	return value == null ? Number.NaN : numericValue(value);
+}
+
+/** Adds `value`, as `aggregateReading` reads it, to `parts`. */
+export function addToParts(parts: SumParts, value: unknown): void {
+	const reading = aggregateReading(value);
+	if (reading !== reading) return;
+	parts.count++;
+	if (typeof value === 'bigint') parts.bigint = true;
 	if (parts.exact === undefined) {
-		if (typeof value === 'number') {
-			if (!Number.isInteger(value)) {
-				parts.fraction += value;
-				return false;
+		if (typeof reading === 'number') {
+			if (!Number.isInteger(reading)) {
+				parts.fraction += reading;
+				return;
 			}
-			if (Number.isSafeInteger(parts.whole + value)) {
-				parts.whole += value;
-				return false;
+			if (Number.isSafeInteger(parts.whole + reading)) {
+				parts.whole += reading;
+				return;
 			}
 		}
 		parts.exact = ExactSum.startingAt(parts.whole, parts.fraction);
 	}
-	parts.exact.add(value);
-	return parts.exact.sawBigint;
+	parts.exact.add(reading);
+}
+
+/** The exact sum of `parts` divided by `count`: a whole result as a BigInt, any other as the nearest double. */
+export function quotientOfParts(parts: SumParts, count = 1): Numeric {
+	return (parts.exact ?? ExactSum.startingAt(parts.whole, parts.fraction)).quotient(count);
 }
 
 /**
@@ -295,7 +318,6 @@ export function addToParts(parts: SumParts, value: Numeric): boolean {
  * is a safe integer and carry into a BigInt beyond); a fraction adds as a double.
  */
 export class ExactSum {
-	sawBigint = false;
 	#bigints = 0n;
 	#whole = 0;
 	#wholeCarry = 0n;
@@ -310,10 +332,8 @@ export class ExactSum {
 	}
 
 	add(value: Numeric): void {
-		if (typeof value === 'bigint') {
-			this.#bigints += value;
-			this.sawBigint = true;
-		} else if (Number.isInteger(value)) {
+		if (typeof value === 'bigint') this.#bigints += value;
+		else if (Number.isInteger(value)) {
 			const next = this.#whole + value;
 			if (Number.isSafeInteger(next)) this.#whole = next;
 			else {
@@ -326,10 +346,11 @@ export class ExactSum {
 	/** The exact total; undefined when a number value was NaN or infinite. */
 	ratio(): Ratio | undefined {
 		if (!Number.isFinite(this.#fraction)) return undefined;
-		const whole = bounded(this.#bigints + this.#wholeCarry + BigInt(this.#whole));
+		const whole = this.#bigints + this.#wholeCarry + BigInt(this.#whole);
 		return addRatios({ numerator: whole, denominator: 1n }, ratioOf(this.#fraction));
 	}
 
+	/** Only the result is bounded: a sum may pass `MAX_EXACT_BITS` before its average is back within it. */
 	quotient(count = 1): Numeric {
 		const total = this.ratio();
 		if (total === undefined) return this.#fraction;
@@ -337,151 +358,170 @@ export class ExactSum {
 	}
 }
 
-/** The product of a group, exact for its BigInt and whole number values; a fraction multiplies as a double. */
+/**
+ * The product of a group, exact for its whole values, BigInt and number alike; fractions multiply as a double, kept
+ * near 1 with its power of two apart so it neither overflows nor underflows before the whole part scales it. The
+ * whole values multiply into a safe-integer chunk, and full chunks into partial products merged with ones of similar
+ * size, so a long product costs a balanced tree of multiplications, not a growing BigInt per row.
+ */
 export class ExactProduct {
-	sawBigint = false;
 	#zero = false;
-	#bigints = 1n;
-	#whole = 1;
-	#wholeCarry: bigint | undefined;
-	#wholeTooLarge = false;
-	#wholeUncarried = false;
-	#bigintsTooLarge = false;
+	#negative = false;
+	#tooLarge = false;
+	#chunk = 1;
+	#partials: bigint[] = [];
+	#partialBits: number[] = [];
+	#leastBits = 0;
 	#fraction = 1;
+	#fractionExponent = 0;
 
-	/** A product whose whole values so far multiply to `whole`, or passed the carry (`uncarried`), and fractions to `fraction`. */
-	static startingAt(whole: number | bigint, fraction: number, uncarried: boolean): ExactProduct {
+	/** A product whose whole values so far multiply to `whole`, a safe integer, and whose fractions to `fraction`. */
+	static startingAt(whole: number, fraction = 1): ExactProduct {
 		const exact = new ExactProduct();
-		if (typeof whole === 'bigint') exact.#wholeCarry = whole;
-		else exact.multiply(whole);
-		exact.#wholeTooLarge = exact.#wholeUncarried = uncarried;
-		exact.#fraction = fraction;
+		exact.multiply(whole);
+		if (fraction !== 1) exact.#multiplyFraction(fraction);
 		return exact;
 	}
 
 	multiply(value: Numeric): void {
+		if (typeof value === 'number' && !Number.isInteger(value)) {
+			this.#multiplyFraction(value);
+			return;
+		}
+		if (value == 0) this.#zero = true;
+		if (value < 0) {
+			this.#negative = !this.#negative;
+			value = -value;
+		}
+		if (this.#zero || this.#tooLarge) return;
 		if (typeof value === 'bigint') {
-			this.sawBigint = true;
-			if (value === 0n) this.#zero = true;
-			if (this.#zero || this.#bigintsTooLarge) return;
-			this.#bigints *= value;
-			if (this.#bigints >= EXACT_LIMIT || this.#bigints <= NEGATIVE_EXACT_LIMIT) this.#bigintsTooLarge = true;
-		} else if (Number.isInteger(value)) {
-			if (value === 0) this.#zero = true;
-			if (this.#zero || this.#wholeTooLarge) return;
-			if (this.#wholeCarry === undefined) {
-				const next = this.#whole * value;
-				if (Number.isSafeInteger(next)) {
-					this.#whole = next;
-					return;
-				}
-				this.#wholeCarry = BigInt(this.#whole);
-			}
-			this.#wholeCarry *= BigInt(value);
-			if (this.#wholeCarry >= EXACT_LIMIT || this.#wholeCarry <= NEGATIVE_EXACT_LIMIT) this.#wholeTooLarge = true;
-		} else this.#fraction *= value;
+			if (value <= MAX_SAFE) this.#multiplyWhole(Number(value));
+			else this.#push(value, bitLength(value));
+		} else this.#multiplyWhole(value);
+	}
+
+	#multiplyWhole(value: number): void {
+		const next = this.#chunk * value;
+		if (Number.isSafeInteger(next)) this.#chunk = next;
+		else if (Number.isSafeInteger(value)) {
+			this.#push(BigInt(this.#chunk), bitsOf(this.#chunk));
+			this.#chunk = value;
+		} else this.#push(BigInt(value), bitLength(BigInt(value)));
+	}
+
+	#push(value: bigint, bits: number): void {
+		// the product is at least 2^(bits - 1) times larger, so past the bound it cannot come back
+		this.#leastBits += bits - 1;
+		if (this.#leastBits >= MAX_EXACT_BITS) {
+			this.#tooLarge = true;
+			this.#partials = [];
+			this.#partialBits = [];
+			return;
+		}
+		while (this.#partials.length > 0 && this.#partialBits[this.#partialBits.length - 1] <= bits) {
+			value *= this.#partials.pop()!;
+			bits += this.#partialBits.pop()!;
+		}
+		this.#partials.push(value);
+		this.#partialBits.push(bits);
+	}
+
+	#multiplyFraction(value: number): void {
+		this.#fraction *= value;
+		if (this.#fraction === 0 || !Number.isFinite(this.#fraction)) return;
+		// a fraction is below 2^52, so a product kept within [1, 2) stays a normal double after the next one
+		const exponent = Math.floor(Math.log2(Math.abs(this.#fraction)));
+		if (exponent !== 0) {
+			this.#fraction = scaleByPowerOfTwo(this.#fraction, -exponent);
+			this.#fractionExponent += exponent;
+		}
 	}
 
 	product(): Numeric {
-		if (!Number.isFinite(this.#fraction)) return this.#zero ? Number.NaN : this.#fraction * this.#sign();
-		if (this.#zero) return 0n;
-		if (this.#wholeUncarried) {
-			throw new ClientError('PROD cannot keep exact a product of numbers past 2^1024 that comes before a BigInt');
+		if (!Number.isFinite(this.#fraction)) {
+			return this.#zero ? Number.NaN : this.#negative ? -this.#fraction : this.#fraction;
 		}
-		if (this.#wholeTooLarge || this.#bigintsTooLarge) throw tooLarge();
-		const whole = bounded(this.#bigints * (this.#wholeCarry ?? BigInt(this.#whole)));
+		if (this.#zero || this.#fraction === 0) return 0n;
+		if (this.#tooLarge) throw tooLarge();
+		let whole = BigInt(this.#chunk);
+		for (let i = this.#partials.length - 1; i >= 0; i--) whole *= this.#partials[i];
+		if (this.#negative) whole = -whole;
 		const fraction = ratioOf(this.#fraction);
+		if (this.#fractionExponent >= 0) fraction.numerator <<= BigInt(this.#fractionExponent);
+		else fraction.denominator <<= BigInt(-this.#fractionExponent);
 		return finish({ numerator: whole * fraction.numerator, denominator: fraction.denominator });
 	}
+}
 
-	#sign(): number {
-		return this.#bigints < 0n !== (this.#wholeCarry ?? BigInt(this.#whole)) < 0n ? -1 : 1;
-	}
+function bitsOf(value: number): number {
+	const high = Math.floor(value / 4294967296);
+	return high > 0 ? 64 - Math.clz32(high) : 32 - Math.clz32(value);
 }
 
 /**
- * `SumParts` for a product: whole values in `whole` while it is a safe integer, then in `carry` up to the double
- * range, past which a number-only product is ±Infinity and is not carried (`beyondCarry`); fractions in `fraction`.
+ * `SumParts` for a product: whole values in `whole` while it is a safe integer, fractions in `fraction` while it is
+ * a normal double, until `exact` takes over.
  */
 export interface ProductParts {
 	whole: number;
-	carry: bigint | undefined;
-	beyondCarry: boolean;
 	fraction: number;
+	bigint: boolean;
 	exact: ExactProduct | undefined;
 }
 
-// a whole product this large has no finite double, so carrying it further would only feed a later BigInt
-const CARRY_LIMIT = 1n << 1024n;
-const NEGATIVE_CARRY_LIMIT = -CARRY_LIMIT;
-
 export function newProductParts(): ProductParts {
-	const parts: ProductParts = { whole: 0.5, carry: undefined, beyondCarry: false, fraction: 0.5, exact: undefined };
+	const parts: ProductParts = { whole: 0.5, fraction: 0.5, bigint: false, exact: undefined };
 	parts.whole = 1;
 	parts.fraction = 1;
 	return parts;
 }
 
-/** Multiplies `value` into `parts`. A BigInt after whole values past the double range is a 400, unless one is zero. */
-export function multiplyParts(parts: ProductParts, value: Numeric): void {
+/** Multiplies `value`, as `aggregateReading` reads it, into `parts`. */
+export function multiplyParts(parts: ProductParts, value: unknown): void {
+	const reading = aggregateReading(value);
+	if (reading !== reading) return;
+	if (typeof value === 'bigint') parts.bigint = true;
 	if (parts.exact === undefined) {
-		if (typeof value === 'number') {
-			if (!Number.isInteger(value)) parts.fraction *= value;
-			else if (value === 0) {
-				parts.whole = 0;
-				parts.carry = undefined;
-				parts.beyondCarry = false;
-			} else if (!parts.beyondCarry) {
-				if (parts.carry === undefined) {
-					const next = parts.whole * value;
-					if (Number.isSafeInteger(next)) {
-						parts.whole = next;
-						return;
-					}
-					parts.carry = BigInt(parts.whole);
+		if (typeof reading === 'number') {
+			if (Number.isInteger(reading)) {
+				const next = parts.whole * reading;
+				if (Number.isSafeInteger(next)) {
+					parts.whole = next;
+					return;
 				}
-				parts.carry *= BigInt(value);
-				if (parts.carry >= CARRY_LIMIT || parts.carry <= NEGATIVE_CARRY_LIMIT) {
-					parts.carry = undefined;
-					parts.beyondCarry = true;
+			} else {
+				// a normal product rounded once, as ExactProduct rounds it; one that underflowed or overflowed is not
+				const next = parts.fraction * reading;
+				const magnitude = Math.abs(next);
+				if (magnitude >= 2 ** -1000 && magnitude <= 2 ** 1000) {
+					parts.fraction = next;
+					return;
 				}
 			}
-			return;
 		}
-		parts.exact = ExactProduct.startingAt(
-			parts.beyondCarry ? 1 : (parts.carry ?? parts.whole),
-			parts.fraction,
-			parts.beyondCarry
-		);
+		parts.exact = ExactProduct.startingAt(parts.whole, parts.fraction);
 	}
-	parts.exact.multiply(value);
+	parts.exact.multiply(reading);
+}
+
+export function productOfParts(parts: ProductParts): Numeric {
+	return (parts.exact ?? ExactProduct.startingAt(parts.whole, parts.fraction)).product();
 }
 
 /**
- * VAR, STDEV, VARP and STDEVP of a group holding a BigInt: n·Σx² − (Σx)² is taken exactly and divided once. Only
- * the fractions summed before the shadow started are doubles, and a rounding of theirs below zero reads as 0.
+ * VAR, STDEV, VARP and STDEVP of a group holding a BigInt, the legacy engine's: n·Σx² − (Σx)² is taken exactly,
+ * fractions included, and divided once.
  */
 export class ExactVariance {
-	sawBigint = false;
 	#count = 0;
 	#sum = new ExactSum();
 	#squares = new ExactSum();
 	#fractions: Ratio = { numerator: 0n, denominator: 1n };
 	#fractionSquares: Ratio = { numerator: 0n, denominator: 1n };
 
-	/** The variance of `count` values whose whole values sum to safe integers, and whose fractions to doubles. */
-	static startingAt(count: number, sum: number, squares: number, fractionSum = 0, fractionSquares = 0): ExactVariance {
-		const variance = new ExactVariance();
-		variance.#count = count;
-		variance.#sum = ExactSum.startingAt(sum, fractionSum);
-		variance.#squares = ExactSum.startingAt(squares, fractionSquares);
-		return variance;
-	}
-
 	add(value: Numeric): void {
 		this.#count++;
 		if (typeof value === 'bigint') {
-			this.sawBigint = true;
 			this.#sum.add(value);
 			this.#squares.add(bounded(value * value));
 		} else if (Number.isInteger(value)) {
@@ -489,7 +529,6 @@ export class ExactVariance {
 			const square = value * value;
 			this.#squares.add(Number.isSafeInteger(square) ? square : BigInt(value) * BigInt(value));
 		} else if (Number.isFinite(value)) {
-			// exact from here on; only fractions before the shadow started were summed as doubles
 			const ratio = ratioOf(value);
 			this.#fractions = addDyadic(this.#fractions, ratio);
 			this.#fractionSquares = addDyadic(this.#fractionSquares, {
@@ -515,7 +554,7 @@ export class ExactVariance {
 		const numerator =
 			count * squares.numerator * sum.denominator * sum.denominator -
 			sum.numerator * sum.numerator * squares.denominator;
-		if (numerator <= 0n) return 0n;
+		if (numerator === 0n) return 0n;
 		const denominator = squares.denominator * sum.denominator * sum.denominator * divisor;
 		if (!root) return finish({ numerator, denominator });
 		if (numerator % denominator === 0n) return sqrtBigint(numerator / denominator);
@@ -523,50 +562,8 @@ export class ExactVariance {
 	}
 }
 
-/** `SumParts` for a variance: the count, Σx and Σx² of whole values and of fractions, until `exact` takes over. */
-export interface VarianceParts {
-	count: number;
-	whole: number;
-	wholeSquares: number;
-	fraction: number;
-	fractionSquares: number;
-	exact: ExactVariance | undefined;
-}
-
-export function newVarianceParts(): VarianceParts {
-	return { count: 0, whole: -0, wholeSquares: -0, fraction: -0, fractionSquares: -0, exact: undefined };
-}
-
-export function addToVarianceParts(parts: VarianceParts, value: Numeric): void {
-	if (parts.exact === undefined) {
-		if (typeof value === 'number') {
-			if (!Number.isInteger(value)) {
-				parts.count++;
-				parts.fraction += value;
-				parts.fractionSquares += value * value;
-				return;
-			}
-			const squares = parts.wholeSquares + value * value;
-			if (Number.isSafeInteger(parts.whole + value) && Number.isSafeInteger(squares)) {
-				parts.count++;
-				parts.whole += value;
-				parts.wholeSquares = squares;
-				return;
-			}
-		}
-		parts.exact = ExactVariance.startingAt(
-			parts.count,
-			parts.whole,
-			parts.wholeSquares,
-			parts.fraction,
-			parts.fractionSquares
-		);
-	}
-	parts.exact.add(value);
-}
-
 /**
- * A value beside a BigInt in an aggregate: a number as it is, a string that spells an integer beyond 2^53 as that
+ * A value as an aggregate or a BigInt partner reads it: a number as it is, a string that spells an integer beyond 2^53 as that
  * BigInt, anything else as `+value` reads it.
  */
 export function numericValue(value: unknown): Numeric {
