@@ -815,10 +815,9 @@ function setExpressionEvaluator(Table: any, user: any) {
 	const superUser = user?.role?.permission?.super_user === true;
 	const viewed = new WeakMap<object, object>();
 	let row: any, reading: string, failed: boolean, failure: unknown, viewing: boolean, assigning: boolean;
-	// `source` is the attribute the expression read, or while `assigning` the one it assigns
 	const refuse = (source: string, reason: string, statusCode?: number): never => {
 		const used = assigning ? `the value of "${source}"` : `"${source}"`;
-		throw new ServerError(`A legacy SQL SET cannot use ${used}: ${reason}. Nothing was written.`, statusCode);
+		throw new ServerError(`A legacy SQL SET cannot use ${used}: ${reason}. No row was written.`, statusCode);
 	};
 	const walk = (value: any, source: string, live: (record: any, source: string) => any, loading?: boolean): any => {
 		if (value === null || typeof value !== 'object') return value;
@@ -839,22 +838,31 @@ function setExpressionEvaluator(Table: any, user: any) {
 			const data = collapseData(held);
 			return walk(data === held ? {} : data instanceof RecordObject ? storedFields(data) : data, source, live, loading);
 		}
-		if (Array.isArray(value)) return value.map((element) => walk(element, source, live, loading));
+		// copied only where a member is converted: most values an expression reads or returns hold nothing to convert
+		if (Array.isArray(value)) {
+			let copy: any[] | undefined;
+			for (let index = 0; index < value.length; index++) {
+				const element = value[index];
+				const walked = walk(element, source, live, loading);
+				if (walked !== element) (copy ??= value.slice())[index] = walked;
+			}
+			return copy ?? value;
+		}
 		const prototype = Object.getPrototypeOf(value);
 		if (prototype !== Object.prototype && prototype !== null) return value;
-		const copy = {};
-		for (const key of Object.keys(value))
-			Object.defineProperty(copy, key, {
-				value: walk(value[key], source, live, loading),
-				enumerable: true,
-				writable: true,
-				configurable: true,
-			});
-		return copy;
+		let copy: any;
+		for (const key of Object.keys(value)) {
+			const member = value[key];
+			const walked = walk(member, source, live, loading);
+			if (walked === member) continue;
+			copy ??= Object.defineProperties({}, Object.getOwnPropertyDescriptors(value));
+			Object.defineProperty(copy, key, { value: walked, enumerable: true, writable: true, configurable: true });
+		}
+		return copy ?? value;
 	};
-	// anyone but a super_user gets a record's stored fields, which reach no other table
+	// stored fields reach no other table and hold nothing to convert
 	const recordData = (live: any, source: string): any =>
-		asData(superUser ? relatedRecordData(live) : storedFields(live), source);
+		superUser ? asData(relatedRecordData(live), source) : storedFields(live);
 	const asData = (value: any, source: string): any => walk(value, source, recordData);
 	const read = (owner: any, name: string, Owner: any, source: string): any => {
 		try {
@@ -887,7 +895,6 @@ function setExpressionEvaluator(Table: any, user: any) {
 			throw error;
 		}
 	};
-	// a @computed that reads another one evaluates it inside the table, where only the table can see it has no resolver
 	const refuseUnresolved = (name: string) => {
 		try {
 			refuse(reading, `the @computed attribute "${name}" has no resolver on the thread running the statement`);

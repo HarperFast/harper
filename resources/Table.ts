@@ -970,7 +970,6 @@ export function withUnresolvedComputedRefused<A, T>(
 	}
 }
 const RECORD_TABLE = Symbol('recordTable');
-// legacy SQL SET holds records that no relationship led it to, and their @computed and relationship rules are the table's
 export function tableOfRecord(record: any) {
 	return record[RECORD_TABLE];
 }
