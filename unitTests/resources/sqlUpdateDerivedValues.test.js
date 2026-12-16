@@ -2,12 +2,13 @@ const assert = require('node:assert');
 const { ExtendedIterable } = require('@harperfast/extended-iterable');
 const { setupTestDBPath } = require('../testUtils.js');
 const { table } = require('#src/resources/databases');
+const { Resource } = require('#src/resources/Resource');
 const { evaluateSQL, convertSQLToAST } = require('#src/sqlTranslator/index');
 const { runStatement } = require('#src/sqlEngine/index');
 const { EngineUnsupportedError } = require('#src/sqlEngine/errors');
 const configUtils = require('#src/config/configUtils');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
-const { getWorkerIndex, setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { getWorkerIndex, setMainIsWorker } = require('#src/server/threads/manageThreads');
 require('#src/server/serverHelpers/serverUtilities');
 
 const DATABASE = 'sql_update_derived';
@@ -68,7 +69,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 	let Invoice, MutableInvoice, StructInvoice, Plain, Account, Owner, Region, Line, Shape, BrokenShape;
 	let priorSchema, priorMainIsWorker, priorEngine, priorAllowFullScan;
 	const slowKeys = new Set();
-	let heldInvoice;
+	let heldInvoice, editedInvoice, holder;
 
 	function invoiceAttributes(typed) {
 		const type = (name) => (typed ? { type: name } : {});
@@ -175,6 +176,8 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				{ name: 'liveAccount', computed: true },
 				{ name: 'asyncTag', computed: true },
 				{ name: 'heldInvoice', computed: true },
+				{ name: 'editedInvoice', computed: true },
+				{ name: 'holder', computed: true },
 				{ name: 'liveOwner', computed: true },
 				{ name: 'bundle', computed: true },
 				{ name: 'orphanTag', computed: true },
@@ -186,6 +189,8 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 		Invoice.setComputedAttribute('liveAccount', (record) => record.account);
 		Invoice.setComputedAttribute('asyncTag', (record) => Promise.resolve(record.status));
 		Invoice.setComputedAttribute('heldInvoice', () => heldInvoice);
+		Invoice.setComputedAttribute('editedInvoice', () => editedInvoice);
+		Invoice.setComputedAttribute('holder', () => holder);
 		Invoice.setComputedAttribute('liveOwner', (record) => record.account.owner);
 		Invoice.setComputedAttribute('bundle', (record) => ({ ready: record.status, later: [Promise.resolve(1)] }));
 		SlowInvoice = answeringSlowly(Invoice, (accountId) => slowKeys.has(accountId));
@@ -225,6 +230,15 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 		for (const line of LINES) await Line.put(line);
 		await MutableInvoice.put(INVOICE);
 		heldInvoice = await MutableInvoice.get(INVOICE.id);
+		editedInvoice = await MutableInvoice.get(INVOICE.id);
+		editedInvoice.label = 'edited';
+		const account = await Account.get(ACCOUNT.id);
+		class Holder extends Resource {
+			get account() {
+				return account;
+			}
+		}
+		holder = new Holder('h1');
 	});
 
 	after(async () => {
@@ -479,7 +493,6 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});
 
-		// geoArea catches whatever reading its argument throws and answers NaN
 		it('fails with what a resolver threw inside a SQL function that catches', async () => {
 			await assert.rejects(
 				sql(update('label = geoArea(brokenShape)', BY_ID), users.super()),
@@ -563,6 +576,29 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			await sql(update("note = heldInvoice, label = CONCAT('x', heldInvoice->account->name)", BY_ID), users.editor());
 			assert.deepStrictEqual(await stored(), { label: 'x', note: INVOICE });
 		});
+
+		for (const as of ['editor', 'super']) {
+			it(`${as}: holds a table instance with a pending change as its changed data`, async () => {
+				assert.strictEqual(editedInvoice.account.name, ACCOUNT.name);
+				const set = "note = editedInvoice, label = CONCAT('x', editedInvoice->account->name)";
+				await sql(update(set, BY_ID), users[as]());
+				assert.deepStrictEqual(await stored(), { label: 'x', note: { ...INVOICE, label: 'edited' } });
+			});
+
+			it(`${as}: holds a resource instance that has no record as its own fields`, async () => {
+				assert.strictEqual(holder.account.name, ACCOUNT.name);
+				const set = "note = holder, label = CONCAT('x', holder->account->name)";
+				await sql(update(set, BY_ID), users[as]());
+				assert.deepStrictEqual(await stored(), { label: 'x', note: {} });
+				holder.name = 'held';
+				try {
+					await sql(update(set, BY_ID), users[as]());
+					assert.deepStrictEqual(await stored(), { label: 'x', note: { name: 'held' } });
+				} finally {
+					delete holder.name;
+				}
+			});
+		}
 
 		it('holds only the stored fields of such a record, where a super_user holds what it serializes to', async () => {
 			const set = "note = liveOwner, label = CONCAT('x', liveOwner->region->name)";

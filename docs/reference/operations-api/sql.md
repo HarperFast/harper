@@ -73,9 +73,9 @@ Every `SET` expression reads the row as it was before the `UPDATE`, so `SET a = 
 
 The legacy engine evaluates a `SET` expression synchronously. When a value the expression reads is not available at that moment, the statement fails and writes nothing, where it stored `NULL` before v5.4.6:
 
-- a relationship the expression reads whose related records are still loading fails with a 503 error; run the statement again;
+- a relationship whose related records are still loading fails with a 503 error when the expression reaches it from the updated record, directly or through other relationships; run the statement again;
 - any other value that is still loading fails with a 500 error, such as a `@computed` attribute whose resolver returns a promise, or a related record assigned whole while one of its own `@enumerable` relationships is loading;
-- a `@computed` attribute of the updated table, or of a table reached through a relationship, that a `setComputedAttribute` function resolves fails with a 500 error when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread.
+- an expression that reads a `@computed` attribute resolved by a `setComputedAttribute` function, on the updated table or on a table reached through a relationship, fails with a 500 error when the thread running the statement has not loaded the application that registers it. A `@computed(from: ...)` expression is evaluated on every thread. A related record assigned whole (`SET payload = account`) is stored as it serializes on that thread, without an attribute the thread cannot resolve.
 
 ### Delete
 
