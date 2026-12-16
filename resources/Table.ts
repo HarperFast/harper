@@ -7375,6 +7375,7 @@ export function makeTable(options): TableResourceClass {
 					} else {
 						// every own change already equals the record
 						if (ownKeys?.length > 0) releaseOwnBaseline(this, undefined, ownKeys);
+						write.keepsRecord = true;
 						(committedBy as any).removeWrite?.(write);
 						return false;
 					}
@@ -11744,6 +11745,7 @@ export function makeTable(options): TableResourceClass {
 			const write: any = {
 				key: id,
 				store: primaryStore,
+				keepsRecord: true,
 				lockHandle: undefined,
 				requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
 				nodeId: options?.nodeId,
@@ -14783,6 +14785,8 @@ export function makeTable(options): TableResourceClass {
 			if (transaction.disconnected || (context as any)?.signal?.aborted) throw requestAbortedError();
 		}
 		if (droppingTable) throw new ServerError(`Table ${tableName} is being dropped`, 503);
+		if (transaction.open === TRANSACTION_STATE.CLOSED && transaction.writes?.length === 0)
+			throw new ServerError('Transaction was aborted while a write to its source was waiting', 500);
 	}
 >>>>>>> 734660037 (Store a stub when the put fallback merged onto a record the commit does not hold, and merge later writes onto what was sent)
 	/** The entry a put to a source without `patch` is merged onto; see resources/DESIGN.md, source versions. */
@@ -14793,16 +14797,17 @@ export function makeTable(options): TableResourceClass {
 		context: Context,
 		write: any
 	): MaybePromise<Partial<Entry> | undefined> {
+		// the transaction's last earlier write to the key that changed the record
 		let prior = write.priorWrite;
-		while (prior && prior.sourceWritten === undefined) prior = prior.priorWrite;
+		while (prior?.keepsRecord) prior = prior.priorWrite;
 		if (!context?.noCache) {
 			if (prior?.sentToSource) {
-				// its local entry can be staged from an older read (RocksDB) or not staged yet (LMDB)
-				write.baseFromSource = true;
+				write.baseFromSource = prior.baseFromSource;
 				return { value: prior.sentToSource };
 			}
-			// not the instance's record: one held across other writes, or loaded stale, can be older
-			const local = prior ? undefined : (priorStagedWrite(write)?.stagedEntry ?? primaryStore.getEntry(id));
+			// Not the instance's record: one held across other writes, or loaded stale, can be older. An earlier
+			// write that sent no whole record is known only to the source: LMDB stages it after this hook.
+			const local = prior ? undefined : primaryStore.getEntry(id);
 			if (isServableToWaiter(local)) return local;
 		}
 		if (context?.onlyIfCached) throw new ServerError('Entry is not cached', 504);
@@ -15953,7 +15958,9 @@ export function makeTable(options): TableResourceClass {
 						sharedEntry = resolvedEntry;
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
-					if (writeBase) {
+					// a read that outlived its tenure takes the lock again for the put, if no fill has it
+					if (writeBase && lockReleased && primaryStore.tryLock(id)) lockReleased = false;
+					if (writeBase && !lockReleased) {
 						heldForWrite = true;
 						clearTimeout(tenure);
 						tenure = setTimeout(releaseFill, sourceFillLockTimeout);
