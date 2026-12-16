@@ -32,6 +32,8 @@
 			'target_name': 'harper',
 			'sources': [
 				'src/addon.cpp',
+				'src/compaction/binding.cpp',
+				'src/compaction/record_filter.cpp',
 				'src/uws/binding.cpp',
 				'src/uws/sockets.c',
 				'deps/uWebSockets/uSockets/src/bsd.c',
@@ -73,6 +75,8 @@
 							'-Wl,--version-script=<(module_root_dir)/src/exports.map',
 							'-s',
 						],
+						# glibc before 2.34 keeps dladdr and dlopen, which the compaction part pins itself with, in libdl
+						'libraries': ['-ldl'],
 					},
 				],
 				[
