@@ -523,15 +523,15 @@ class MySource extends Resource {
 
 Harper waits for the source to confirm the write before committing to the local cache (two-phase write).
 
-An incremental write (an HTTP `PATCH`, `Table.patch()`, a saved `update()`, or a SQL `UPDATE`) goes to the source's `patch` when the source defines one. When it defines `put` and no `patch`, Harper merges the change into the whole record and calls `put` with the result. A source class that defines neither, or `put` without `get`, refuses the write with `405`.
+An incremental write (an HTTP `PATCH`, `Table.patch()`, a saved `update()`, or a SQL `UPDATE`) goes to the source's `patch` when the source defines one. When it defines `put` and no `patch`, Harper merges the change into the whole record and calls `put` with the result. A source class that defines neither, or `put` without `get`, refuses the write with `405`. A plain object source with `put` and no `get` receives the table's own record with the change merged in.
 
 <VersionBadge type="changed" version="v5.4.6" />
 
 For a source with `put` and no `patch`, the record the change is merged into is the one the cache holds, if a read would return it without asking the source. Otherwise Harper first reads the record with the source's `get`, and waits for it even where [`allowStaleWhileRevalidate`](#allowstalewhilerevalidateentry-id-boolean) would serve the cached record to a read:
 
 - If `get` returns nothing, or throws an error with status `404` or `410`, the write creates the record from the change alone.
-- If `get` fails in any other way, the write fails and `put` is not called. A request with `Cache-Control: only-if-cached` fails with `504`, and one with `Cache-Control: no-cache` reads the source even when the cache holds the record.
-- Writes a transaction makes to one record reach the source in the order they were made, and a later one is merged into what the source holds after the earlier one.
+- If `get` fails in any other way, answers `304`, or takes longer than 10 seconds while another read loads the record, the write fails and `put` is not called. A request with `Cache-Control: only-if-cached` fails with `504`, and one with `Cache-Control: no-cache` reads the source even when the cache holds the record.
+- Writes a transaction makes to one record reach the source in the order they were made. A later one is merged into what the source holds after the earlier one, which costs one more `get`; with `Cache-Control: only-if-cached` it fails with `504` after the earlier write has reached the source.
 - What `get` returned is not stored in the cache, and the record passed to `put` has the fields the cache stores.
 - After that read of the source, a read of the record waits until `put` has finished, so it does not cache what the source held before the write. A `put` that reads the record it is writing through the caching table waits too, for up to 10 seconds; read it from the source instead.
 

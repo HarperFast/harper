@@ -7219,12 +7219,12 @@ export function makeTable(options): TableResourceClass {
 					return;
 				}
 				if (sourceImplements(source, 'patch')) return () => source.patch(id, recordUpdate, context);
-				// A source that cannot be read is not a cache's: the table's own record is the whole one. A Resource
-				// subclass with only put was not given incremental writes before, and is not now.
+				// A source that cannot be read is not a cache's: the table's own record is the whole one. A source
+				// class without patch is given only a restricted replacement this way.
 				if (
 					!sourceImplements(source, 'get') &&
 					source.put &&
-					(!source.put.reliesOnPrototype || (options === RESTRICTED_REPLACEMENT && source.prototype?.put))
+					(typeof source !== 'function' || options === RESTRICTED_REPLACEMENT)
 				)
 					return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
 				if (sourceImplements(source, 'put') && sourceImplements(source, 'get')) {
@@ -8599,7 +8599,8 @@ export function makeTable(options): TableResourceClass {
 						// so the files the delta saved are no longer referenced.
 						type = 'invalidate';
 						auditRecordToStore = undefined;
-						write.superseded = true;
+						// a retry is not logged again: the first attempt's entry may be a patch that holds them
+						if (!transaction?.isRetry) write.superseded = true;
 					}
 					logger.trace?.(
 						`Saving record with id: ${id}, timestamp: ${new Date(txnTime).toISOString()}${
@@ -8754,7 +8755,8 @@ export function makeTable(options): TableResourceClass {
 						if (storeRecord) {
 							// blobs this write saved are referenced by its audit entry (if it wrote one), which
 							// then owns their lifetime
-							write.blobsAuditReferenced = Boolean(isCopyApply ? false : audit) && type !== 'invalidate';
+							write.blobsAuditReferenced =
+								Boolean(isCopyApply ? false : audit) && (type !== 'invalidate' || Boolean(transaction?.isRetry));
 							// an id-based omission stores no row, so the stored or earlier staged one stays the basis
 							if (recordToStore !== undefined) {
 								const staged: Partial<Entry> = { value: recordToStore };
@@ -15782,6 +15784,21 @@ export function makeTable(options): TableResourceClass {
 			// and let the transaction commit in the background
 			let resolved, sharedEntry: Entry;
 			let heldForWrite = false;
+			// The caller's put runs under the lock this read took: a fill in between would cache the record from
+			// before. A read that outlived its tenure takes the lock again, unless a fill holds it now.
+			const handToWrite = (entry: any) => {
+				if (lockReleased) {
+					if (!primaryStore.tryLock(id))
+						throw new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
+					lockReleased = false;
+				}
+				heldForWrite = true;
+				clearTimeout(tenure);
+				tenure = setTimeout(releaseFill, sourceFillLockTimeout);
+				tenure.unref?.();
+				entry.releaseWriteBase = releaseFill;
+				return entry;
+			};
 			let stagedWrite: any;
 			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
@@ -15835,6 +15852,11 @@ export function makeTable(options): TableResourceClass {
 							// if the source has a status code and headers, treat it as a response
 							const status = updatedRecord.status;
 							if (status === 304) {
+								if (writeBase)
+									throw new ServerError(
+										`The source answered 304 to a read of record ${id} of ${tableName} that named no cached record`,
+										502
+									);
 								// revalidation of our current cached record
 								updatedRecord = existingRecord;
 								reusedCachedRecord = true;
@@ -15960,15 +15982,7 @@ export function makeTable(options): TableResourceClass {
 						sharedEntry = resolvedEntry;
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
-					// a read that outlived its tenure takes the lock again for the put, if no fill has it
-					if (writeBase && lockReleased && primaryStore.tryLock(id)) lockReleased = false;
-					if (writeBase && !lockReleased) {
-						heldForWrite = true;
-						clearTimeout(tenure);
-						tenure = setTimeout(releaseFill, sourceFillLockTimeout);
-						tenure.unref?.();
-						(resolvedEntry as any).releaseWriteBase = releaseFill;
-					}
+					if (writeBase) handToWrite(resolvedEntry);
 					resolve(resolvedEntry);
 				} catch (error) {
 					// A source may reject with anything at all, so deciding how to settle is itself
@@ -15978,7 +15992,10 @@ export function makeTable(options): TableResourceClass {
 					// has to end in resolve() or reject().
 					try {
 						appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
-						if (
+						if (writeBase && isNotFoundFailure(error)) {
+							// the write creates the record, under the lock as for any other answer
+							resolve(handToWrite({ key: id, value: undefined }));
+						} else if (
 							existingRecord &&
 							(((error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED' || error.code === 'EAI_AGAIN') &&
 								!context?.mustRevalidate) ||
