@@ -10,6 +10,7 @@ import {
 	replicationWorkers,
 	WORKER_SILENCE_THRESHOLD_MS,
 } from '#src/pro/replication/replicationWorkers';
+import { setActiveWorkerPools } from '#src/server/threads/workerPools';
 import {
 	confirmSilentWorkers,
 	dispatchSubscriptionRequest,
@@ -133,6 +134,43 @@ describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
 		const live = reporting(2);
 		const confirmed = confirm([live], []).confirmed;
 		assert.strictEqual(isSuppressedSilentReDrive(live, confirmed, poolMinusSilent([live], confirmed)), false);
+	});
+});
+
+// The dedicated `replication` pool (replication.threads, harper-pro#983) narrows the candidate set the
+// silence relocation runs over: while the pool is active, replicationWorkers() returns only its members and
+// never the HTTP workers, which do not own the replication port. These cases pin that production boundary to
+// the relocation path — a silent pool member is replaced by a healthy one, and a sole silent member is
+// suppressed rather than spilled onto an HTTP worker (harper#4923).
+describe('a silent owner on the dedicated replication pool (replication.threads)', () => {
+	const pooled = (threadId, ago = 1_000) => ({ name: 'replication', threadId, resources: { updated: NOW - ago } });
+	const silentPooled = (threadId) => pooled(threadId, WORKER_SILENCE_THRESHOLD_MS);
+
+	beforeEach(() => setActiveWorkerPools(['replication']));
+	afterEach(() => setActiveWorkerPools([]));
+
+	it('relocates a silent pool member to a healthy pool member, leaving the HTTP workers out', () => {
+		const http = reporting(1);
+		const stalled = silentPooled(2);
+		const live = pooled(3);
+		const liveWorkers = replicationWorkers([http, stalled, live]);
+		assert.deepStrictEqual(liveWorkers, [stalled, live]);
+		const confirmed = confirm(liveWorkers, [stalled]).confirmed;
+		const pool = poolMinusSilent(liveWorkers, confirmed);
+		assert.deepStrictEqual(pool, [live]);
+		assert.strictEqual(hasDeadOwner({ worker: stalled }, pool), true);
+		assert.strictEqual(isSuppressedSilentReDrive(stalled, confirmed, pool), false);
+	});
+
+	it('suppresses the re-drive to a sole silent pool member instead of spilling onto an HTTP worker', () => {
+		const http = reporting(1);
+		const sole = silentPooled(2);
+		const liveWorkers = replicationWorkers([http, sole]);
+		assert.deepStrictEqual(liveWorkers, [sole]);
+		const confirmed = confirm(liveWorkers, [sole]).confirmed;
+		const pool = poolMinusSilent(liveWorkers, confirmed);
+		assert.deepStrictEqual(pool, [sole]);
+		assert.strictEqual(isSuppressedSilentReDrive(sole, confirmed, pool), true);
 	});
 });
 
