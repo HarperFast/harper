@@ -8,7 +8,7 @@ import {
 	AUTH_RETRY_MAX_MS,
 } from '#src/pro/replication/replicationConnection';
 import { inRejectionWait, findWedgedNodeUrls } from '#src/pro/replication/subscriptionManager';
-import { retireDroppedDatabase } from '#src/pro/replication/replicator';
+import { retireDroppedDatabase, certificateRejectReason } from '#src/pro/replication/replicator';
 import { notifyShardingRecoveryChange } from '#src/pro/replication/shardingRecovery';
 import { componentStatusRegistry } from '#src/components/status/registry';
 import { initLogBridge, handleStatusLog } from '#src/components/status/logBridge';
@@ -50,9 +50,6 @@ describe('isAuthRejection', () => {
 			truncatedCloseReason(
 				'no hdb_nodes entry for a.very.long.hostname.example.com; run add_node from this node specifying the peer URL to register it'
 			),
-			truncatedCloseReason(
-				"certificate not accepted (UNABLE_TO_GET_ISSUER_CERT_LOCALLY) from DNS:a.very.long.hostname.example.com, DNS:localhost, IP Address:127.0.0.1, IP Address:0:0:0:0:0:0:0:1; add its CA to this node's trusted CAs or turn on enableRootCAs"
-			),
 			'Access to database "data" is not permitted',
 		])
 			assert.strictEqual(isAuthRejection(1008, reason), true, reason);
@@ -74,6 +71,22 @@ describe('isAuthRejection', () => {
 		])
 			assert.strictEqual(isAuthRejection(code, reason), false, `${code} ${reason}`);
 		assert.strictEqual(isAuthRejection(1006, 'connect ECONNREFUSED', 'ECONNREFUSED'), false);
+	});
+
+	it('sends a certificate refusal whole, with the remedy that fits its code', () => {
+		for (const [code, remedy] of [
+			['UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'enableRootCAs'],
+			['DEPTH_ZERO_SELF_SIGNED_CERT', 'enableRootCAs'],
+			['CERT_HAS_EXPIRED', 'validity dates'],
+			['CERT_NOT_YET_VALID', 'validity dates'],
+			['ERR_TLS_CERT_SIGNATURE_ALGORITHM_UNSUPPORTED', "rejecting node's log"],
+		]) {
+			const reason = certificateRejectReason(code);
+			assert.ok(Buffer.byteLength(reason) <= 123, `${reason} exceeds the close-reason cap`);
+			assert.ok(reason.includes(remedy), reason);
+			assert.strictEqual(isAuthRejection(1008, reason), true, reason);
+		}
+		assert.ok(!certificateRejectReason('CERT_HAS_EXPIRED').includes('CA'));
 	});
 
 	it('classifies a certificate the dialer refuses by the socket error code', () => {
@@ -574,6 +587,25 @@ describe('NodeReplicationConnection against a real peer', () => {
 		await until(() => connection.authRejection === undefined, 'acceptance after the subscription returned');
 		connection.intentionallyUnsubscribed = true;
 		connection.socket.terminate();
+	});
+
+	it("a replaced socket's late open does not cancel the live socket's acceptance", async () => {
+		closeWith = undefined;
+		const { connection } = dial();
+		connection.acceptanceDelayMs = 30;
+		connection.nodeSubscriptions = [{ name: 'peer.example.com', url }];
+		connection.noteAuthRejection(1008, 'Unauthorized');
+		connection.authRejection.reported = true;
+		await connection.connect();
+		const replaced = connection.socket;
+		await until(() => replaced.readyState === WebSocket.OPEN, 'the first socket to open');
+		const live = { readyState: WebSocket.OPEN, _socket: { unref() {} }, terminate() {} };
+		connection.socket = live;
+		connection.armAcceptance(live);
+		replaced.emit('open');
+		await until(() => connection.authRejection === undefined, "acceptance on the live socket's timer");
+		connection.intentionallyUnsubscribed = true;
+		replaced.terminate();
 	});
 
 	it('a session the peer keeps open past the rejection window counts as accepted', async () => {

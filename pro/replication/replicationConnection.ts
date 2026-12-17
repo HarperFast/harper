@@ -5287,7 +5287,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 					`${connected}; awaiting the peer's decision after ${this.authRejection.count} rejected attempt(s)`
 				);
 			else logger[this.isConnected ? 'info' : 'warn']?.(connected);
-			if (this.authRejection) this.armAcceptance(socket);
+			if (this.authRejection && this.socket === socket) this.armAcceptance(socket);
 			// Reset backoff on progress (onFrameSent / onDurableProgress), not here on open: a leg that reopens and
 			// immediately fails to send (an oversized frame throws and closes it) must keep escalating toward the
 			// 30 s cap instead of hot-looping at 500 ms and accumulating native TLS state (harper-pro#339).

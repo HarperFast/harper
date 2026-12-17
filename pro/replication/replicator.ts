@@ -343,14 +343,9 @@ export async function start(options) {
 							`Known nodes and routes: ${Array.from(new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])).join(', ')}`
 						);
 				} else {
-					// A bare 'Unauthorized' cannot tell a trust problem from a missing registration. The fixed prefix
-					// survives the 123-byte close-reason cap; credentials on the request can still authorize it below.
-					const remedy =
-						authorizationError === 'CERT_HAS_EXPIRED' || authorizationError === 'CERT_NOT_YET_VALID'
-							? 'check its validity dates'
-							: "add its CA to this node's trusted CAs or turn on enableRootCAs";
-					(request as any)._replicationAuthRejectReason =
-						`certificate not accepted (${authorizationError}) from ${request.peerCertificate?.subjectaltname ?? request.ip}; ${remedy}`;
+					// A bare 'Unauthorized' cannot tell a trust problem from a missing registration; credentials on the
+					// request can still authorize it below.
+					(request as any)._replicationAuthRejectReason = certificateRejectReason(authorizationError);
 				}
 			}
 		}
@@ -397,6 +392,25 @@ export async function start(options) {
 	monitorNodeCAs(() => {
 		for (const updateContexts of contextUpdaters) updateContexts();
 	});
+}
+const ISSUER_TRUST_ERROR_CODES = new Set([
+	'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+	'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+	'UNABLE_TO_GET_ISSUER_CERT',
+	'SELF_SIGNED_CERT_IN_CHAIN',
+	'DEPTH_ZERO_SELF_SIGNED_CERT',
+]);
+/**
+ * The close reason for a certificate refused at the TLS handshake. It must fit the 123-byte close-reason cap
+ * whole, so it names no peer: the dialer knows whom it dialed, and this node's log names the certificate.
+ */
+export function certificateRejectReason(authorizationError: string): string {
+	let remedy = "; see the rejecting node's log";
+	if (ISSUER_TRUST_ERROR_CODES.has(authorizationError))
+		remedy = '; the rejecting node must trust its CA or turn on enableRootCAs';
+	else if (authorizationError === 'CERT_HAS_EXPIRED' || authorizationError === 'CERT_NOT_YET_VALID')
+		remedy = '; check its validity dates';
+	return `certificate not accepted (${authorizationError})${remedy}`;
 }
 export function monitorNodeCAs(listener: () => void) {
 	let lastCaCount = 0;

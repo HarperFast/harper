@@ -671,6 +671,15 @@ export function findStaleNodeUrls(
 	}
 	return staleNodeUrls;
 }
+// Its retry is armed on the rejection schedule, so a re-drive would only warn; the bound still catches a lost retry.
+export function inRejectionWait(
+	entry: { lastClose?: { at: number; rejected?: boolean } },
+	now: number,
+	thresholdMs: number
+): boolean {
+	const close = entry.lastClose;
+	return close !== undefined && close.rejected === true && now - close.at < AUTH_RETRY_MAX_MS + thresholdMs;
+}
 // Returns the set of node URLs that have a desired replication subscription but have been
 // connected:false on a *live* worker for longer than `thresholdMs`. This is the recovery path for a
 // connection that wedged without a pending retry — most notably the empty-subscription delayed close
@@ -683,15 +692,6 @@ export function findStaleNodeUrls(
 // (shouldReplicateFromNode), so a connection intentionally unsubscribed because this node should NOT
 // subscribe (replication off, or a sendsTo/subscription targeting another database) is not flagged
 // and re-driven forever. See harper-pro#233 / #289.
-// Its retry is armed on the rejection schedule, so a re-drive would only warn; the bound still catches a lost retry.
-export function inRejectionWait(
-	entry: { lastClose?: { at: number; rejected?: boolean } },
-	now: number,
-	thresholdMs: number
-): boolean {
-	const close = entry.lastClose;
-	return close !== undefined && close.rejected === true && now - close.at < AUTH_RETRY_MAX_MS + thresholdMs;
-}
 export function findWedgedNodeUrls(
 	connectionMap: Map<string, DBReplicationStatusMap>,
 	replicationPool: any[],
