@@ -68,9 +68,7 @@ export function registerAggregateFunctions(): void {
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						addToParts(parts, v);
-						if (typeof v === 'bigint') return;
-						const n = numberReading(v);
+						const n = numberAdded(addToParts(parts, v), v);
 						if (!Number.isNaN(n)) total = (total ?? 0) + n;
 					},
 					finalize: () => (parts.bigint ? quotientOfParts(parts) : total),
@@ -89,9 +87,7 @@ export function registerAggregateFunctions(): void {
 		return {
 			step: (v: unknown) => {
 				if (v == null) return;
-				addToParts(parts, v);
-				if (typeof v === 'bigint') return;
-				const n = numberReading(v);
+				const n = numberAdded(addToParts(parts, v), v);
 				if (Number.isNaN(n)) return;
 				sum += n;
 				count++;
@@ -316,6 +312,15 @@ function compareWithBigint(a: unknown, b: unknown): number {
 	if (typeof a === 'string') return -compareBigintToText(b as bigint, readText(a));
 	if (typeof b === 'string') return compareBigintToText(a as bigint, readText(b));
 	return compareNumeric(typeof a === 'bigint' ? a : Number(a), typeof b === 'bigint' ? b : Number(b));
+}
+
+/**
+ * What SUM and AVG add to their number state for a value the exact state read as `reading`: NaN, which they skip,
+ * for a BigInt. A number reading is the one `numberReading` gives, but for text spelling -0, which adds as 0 does.
+ */
+function numberAdded(reading: Numeric, value: unknown): number {
+	if (typeof reading === 'number') return reading;
+	return typeof value === 'bigint' ? Number.NaN : numberReading(value);
 }
 
 function numbersOf(values: unknown[]): number[] {

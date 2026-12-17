@@ -1372,7 +1372,6 @@ function compileOrder(select: any): (a: any, b: any) => number {
  */
 function runQuery(query: any, oldscope: any): any[] {
 	const outerMode = aggregateMode.exact;
-	// only a query with an aggregate that can rerun it records
 	const records = volatileValues.values === undefined && query.exactAggregates === true;
 	if (records) {
 		volatileValues.values = [];

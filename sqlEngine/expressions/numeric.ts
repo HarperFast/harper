@@ -314,25 +314,27 @@ export function textAsNumbers(values: unknown[]): unknown[] {
 	return read;
 }
 
-export function addToParts(parts: SumParts, value: unknown): void {
+/** Adds `value` to `parts`. Returns the reading it took of it: NaN for a value it skipped. */
+export function addToParts(parts: SumParts, value: unknown): Numeric {
 	const reading = aggregateReading(value);
-	if (reading !== reading) return;
+	if (reading !== reading) return reading;
 	parts.count++;
 	if (typeof value === 'bigint') parts.bigint = true;
 	if (parts.exact === undefined) {
 		if (typeof reading === 'number') {
 			if (!Number.isInteger(reading)) {
 				parts.fraction += reading;
-				return;
+				return reading;
 			}
 			if (Number.isSafeInteger(parts.whole + reading)) {
 				parts.whole += reading;
-				return;
+				return reading;
 			}
 		}
 		parts.exact = ExactSum.startingAt(parts.whole, parts.fraction);
 	}
 	parts.exact.add(reading);
+	return reading;
 }
 
 /** The exact sum of `parts` divided by `count`: a whole result as a BigInt, any other as the nearest double. */
@@ -614,11 +616,15 @@ export class ExactVariance {
  */
 export function numericValue(value: unknown): Numeric {
 	if (typeof value === 'bigint' || typeof value === 'number') return value;
-	if (typeof value === 'string') {
-		const integer = integerOfText(value, MAX_EXACT_DIGITS);
-		if (typeof integer === 'bigint') return integer > MAX_SAFE || integer < -MAX_SAFE ? integer : Number(integer);
-	}
-	return Number(value);
+	const number = Number(value);
+	if (typeof value !== 'string') return number;
+	// Only an integer beyond 2^53 has digits a double drops, so a safe integer or a fraction is the whole reading.
+	// -0 is left to the spelling, which reads '-0' as 0.
+	const whole = Number.isInteger(number);
+	if (whole ? Number.isSafeInteger(number) && !Object.is(number, -0) : Number.isFinite(number)) return number;
+	const integer = integerOfText(value, MAX_EXACT_DIGITS);
+	if (typeof integer === 'bigint') return integer > MAX_SAFE || integer < -MAX_SAFE ? integer : Number(integer);
+	return number;
 }
 
 /** MEDIAN of values holding a BigInt: exact order, and the mean of the middle two exact. */
