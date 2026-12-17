@@ -5,9 +5,20 @@ import { decode as cborDecode } from 'cbor-x';
 
 export type LeaderHTTPTarget = {
 	url: string;
-	authorization: string;
+	authorization?: string;
+	cookie?: string;
 	rejectUnauthorized: boolean;
 };
+
+/** The leader refused this clone's credential or session: retrying or copying instead cannot succeed. */
+export class LeaderAuthenticationError extends Error {
+	name = 'LeaderAuthenticationError';
+}
+
+export function isLeaderAuthFailure(error: unknown): boolean {
+	const statusCode = (error as { statusCode?: unknown } | undefined)?.statusCode;
+	return statusCode === 401 || statusCode === 403;
+}
 
 /**
  * Socket inactivity, not total duration. A leader that predates streamed `package_component` sends
@@ -32,7 +43,12 @@ export function postToLeader(
 		headers: {
 			'Content-Type': 'application/json',
 			'Accept': 'application/cbor',
-			'Authorization': target.authorization,
+			// an expired bearer sent beside a live session would still be rejected
+			...(target.cookie
+				? { Cookie: target.cookie }
+				: target.authorization
+					? { Authorization: target.authorization }
+					: undefined),
 			'Content-Length': Buffer.byteLength(body),
 		},
 		signal,
@@ -72,7 +88,10 @@ export async function readLeaderResponse(response: IncomingMessage): Promise<any
 				(contentType.includes('cbor') ? cborDecode(responseBody) : JSON.parse(reason as string))?.error ?? reason;
 		} catch {}
 		reason = String(reason).replace(/\s+/g, ' ').trim().slice(0, 500);
-		throw new Error(`Leader request failed: ${statusCode} ${response.statusMessage}${reason ? `: ${reason}` : ''}`);
+		throw Object.assign(
+			new Error(`Leader request failed: ${statusCode} ${response.statusMessage}${reason ? `: ${reason}` : ''}`),
+			{ statusCode }
+		);
 	}
 
 	if (contentType.includes('application/cbor')) {

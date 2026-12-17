@@ -5284,6 +5284,8 @@ export async function createWebSocket(
 	url: string,
 	options: {
 		authorization?: string;
+		// a session on the target, which authenticates through the same HTTP fallback as `authorization`
+		cookie?: string;
 		rejectUnauthorized?: boolean;
 		serverName?: string;
 		nodeCA?: string;
@@ -5293,7 +5295,7 @@ export async function createWebSocket(
 		handshakeTimeout?: number;
 	}
 ): Promise<ReplicationWebSocket> {
-	const { authorization, rejectUnauthorized, nodeCA } = options || {};
+	const { authorization, cookie, rejectUnauthorized, nodeCA } = options || {};
 
 	const node_name = getThisNodeName();
 	let secureContext;
@@ -5327,6 +5329,9 @@ export async function createWebSocket(
 	const headers: Record<string, string> = {};
 	if (authorization) {
 		headers.Authorization = authorization;
+	}
+	if (cookie) {
+		headers.Cookie = cookie;
 	}
 	const wsOptions: Record<string, any> = {
 		headers,

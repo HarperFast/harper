@@ -39,7 +39,21 @@ import {
 } from '../../utility/hdbTerms.ts';
 import { fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
 import { ApplicationCloneError, cloneFilesystemOnlyApplications, streamsPackages } from './applicationClone.ts';
-import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
+import {
+	isLeaderAuthFailure,
+	LeaderAuthenticationError,
+	postToLeader,
+	readPackageResponse,
+	type LeaderHTTPTarget,
+} from './leaderHTTP.ts';
+import {
+	closeLeaderSession,
+	openLeaderSession,
+	readSavedLeaderSession,
+	removeSavedLeaderSession,
+	saveLeaderSession,
+	sessionCookieFor,
+} from './leaderSession.ts';
 import {
 	leaderSnapshotJoins,
 	requestLeaderSnapshot,
@@ -226,6 +240,8 @@ let freshClone: boolean = false;
 let shardRecord: Pick<SyncStartedMarker, 'shardAware' | 'shard' | 'shardedDatabases'> = {};
 let cloneStatus: CloneStatus | undefined;
 let restartPlanned = false;
+// Replaces the bootstrap token once set: a token sized for setup expires during a long snapshot restore.
+let leaderSessionId: string | undefined;
 const copyFailures = new Map<string, { count: number; message: string }>();
 
 export async function cloneNode(): Promise<void> {
@@ -288,7 +304,10 @@ export async function cloneNode(): Promise<void> {
 	// A marker means a previous start completed setup and began the sync wait; setup must not be
 	// repeated (full app re-install, worker restart under resumed replication). forceClone overrides,
 	// and a marker written against a different leader is discarded rather than resumed.
-	if (forceClone) clearSyncStartedMarker();
+	if (forceClone) {
+		clearSyncStartedMarker();
+		removeSavedLeaderSession(leaderSessionPath());
+	}
 	let resumeMarker = forceClone ? undefined : readSyncStartedMarker();
 	if (resumeMarker && resumeMarker.leaderURL !== leaderURL) {
 		log(`Clone sync marker was for leader ${resumeMarker.leaderURL}; running full clone setup for ${leaderURL}`);
@@ -304,6 +323,7 @@ export async function cloneNode(): Promise<void> {
 			joined: Boolean(resumeMarker.replicationEstablished),
 		});
 	}
+	if (leaderToken) leaderSessionId = readSavedLeaderSession(leaderSessionPath(), leaderURL)?.sessionId;
 	if (!usingCertAuth && !resumeMarker) {
 		// Request to leader to verify connectivity and credentials before proceeding with clone
 		// Cannot check if cloning with WS - module initialization order prevents access to required variables
@@ -316,7 +336,6 @@ export async function cloneNode(): Promise<void> {
 	if (freshClone || !systemExists) {
 		await installHarper();
 	}
-
 	// Custody clone gate (#166): latch BEFORE Harper starts (and on every clone-mode boot, resume
 	// included) so secretCustody never self-generates an env-secrets keypair that diverges from the
 	// cluster key cloned later by cloneEnvSecretsKeys.
@@ -336,6 +355,9 @@ export async function cloneNode(): Promise<void> {
 
 	logger.initLogSettings();
 	harperLogger = logger.loggerWithTag('cloneNode');
+	// Not before install: a file under a fresh root would make the installer treat the root as pre-existing.
+	if (leaderSessionId) log('Using the saved leader session');
+	else if (leaderToken) await openSessionForClone();
 
 	const noteCopyFailure = ({ database, message }: { database: string; message: string }) => {
 		if (!process.env[CLONE_ATTEMPT_ENV]) return; // a worker's inherited copy of it outlives the attempt
@@ -471,6 +493,7 @@ export async function cloneNode(): Promise<void> {
 	// Set a config value to indicate that this node has been cloned, which can be used by other processes to check clone status and prevent duplicate cloning
 	updateConfigValue(CONFIG_PARAMS.CLONED, true);
 	clearSyncStartedMarker();
+	await endLeaderSession();
 	const completedAt = Date.now();
 	process.env[CLONE_COMPLETED_AT_ENV] = String(completedAt);
 	const completedAttemptId = completeCloneAttempt(rootPath, completedAt);
@@ -629,6 +652,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 					password: string;
 			  }
 			| string;
+		cookie?: string;
 	};
 
 	const setNodeRequest: SetNodeRequest = {
@@ -646,7 +670,9 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 
 	if (!usingCertAuth) {
 		// If cloning using credential/token auth, we need to include the leader credentials in the set node request so that the leader can authenticate this node
-		if (leaderToken) {
+		if (leaderSessionId) {
+			setNodeRequest.cookie = sessionCookieFor(leaderReplicationURL, leaderSessionId);
+		} else if (leaderToken) {
 			setNodeRequest.authorization = 'Bearer ' + leaderToken;
 		} else {
 			setNodeRequest.authorization = {
@@ -733,7 +759,10 @@ async function stopUnfinishedClone(reason: string, { keepAttempt = false } = {})
 	// back to it for the life of the process (harper-pro#737) — including from a leader that asked for
 	// that copy because it had lost them. Retiring the attempt costs a retry a fresh base copy, which is
 	// why a stop a restart can resume from keeps it.
-	if (!keepAttempt) clearCloneAttempt();
+	if (!keepAttempt) {
+		clearCloneAttempt();
+		await endLeaderSession();
+	}
 	// a restart the restore asked for stops setup the same way, and is not a failure to report
 	if (!restartPlanned) cloneStatus?.update({ status: 'Failed', message: reason });
 	await cloneStatus?.flush();
@@ -1450,6 +1479,7 @@ async function leaderNodeRows(): Promise<unknown[]> {
 		});
 		if (Array.isArray(rows)) return rows;
 	} catch (error) {
+		throwIfLeaderAuthFailure(error);
 		log(`Could not read the leader's node rows (${error}); copying instead of restoring snapshots`);
 	}
 	return [{ replicates: false }];
@@ -1512,6 +1542,7 @@ async function cloneSnapshots(
 	try {
 		allDb = await leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL });
 	} catch (err) {
+		throwIfLeaderAuthFailure(err);
 		log(`Could not describe the leader's databases to clone from a snapshot (${err}); copying instead`);
 		return skipped(`the leader's databases could not be described (${err})`);
 	}
@@ -1595,6 +1626,7 @@ async function cloneSnapshots(
 				break;
 			} catch (err) {
 				if (err instanceof SnapshotJoinBlocked) throw err;
+				throwIfLeaderAuthFailure(err);
 				if (!snapshotRestoreRetries(err)) {
 					log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
 					cloneStatus?.database(dbName, {
@@ -1755,6 +1787,48 @@ async function cloneSchemas(shardedDatabases: readonly string[]): Promise<void> 
 	}
 }
 
+function leaderSessionPath(): string {
+	return join(rootPath, 'tmp', 'clone-leader-session.json');
+}
+
+/**
+ * Saved so a clone restarted after its token expired can still reach the leader. A leader that cannot issue a
+ * session leaves the clone on its token, as before.
+ */
+async function openSessionForClone(): Promise<void> {
+	try {
+		const opened = await openLeaderSession(leaderHTTPTarget());
+		if ('reason' in opened) {
+			log(`Using the leader token for every leader request (${opened.reason}); a clone that outlasts it will fail`);
+			return;
+		}
+		saveLeaderSession(leaderSessionPath(), { leaderURL, sessionId: opened.sessionId, createdAt: Date.now() });
+		leaderSessionId = opened.sessionId;
+		log('Opened a leader session for the rest of the clone');
+	} catch (error) {
+		log(`Could not open a leader session (${error}); using the leader token for every leader request`);
+	}
+}
+
+async function endLeaderSession(): Promise<void> {
+	if (!leaderSessionId) return;
+	try {
+		await closeLeaderSession(leaderURL, leaderSessionId, !allowSelfSigned);
+	} catch (error) {
+		log(`Could not close the leader session (${error})`, 'error');
+	}
+	leaderSessionId = undefined;
+	removeSavedLeaderSession(leaderSessionPath());
+}
+
+function throwIfLeaderAuthFailure(error: unknown): void {
+	if (!isLeaderAuthFailure(error)) return;
+	throw new LeaderAuthenticationError(
+		`The leader rejected this clone's ${leaderSessionId ? 'session' : 'credentials'} (${error}); fix the leader credentials and restart to resume`,
+		{ cause: error }
+	);
+}
+
 /**
  * Send a request to the leader node for the given operation, using either WebSockets or HTTP based on the useWS flag
  * @param operation
@@ -1773,6 +1847,12 @@ function leaderRequest(
 }
 
 function leaderHTTPTarget(): LeaderHTTPTarget {
+	if (leaderSessionId)
+		return {
+			url: leaderURL,
+			cookie: sessionCookieFor(leaderURL, leaderSessionId),
+			rejectUnauthorized: !allowSelfSigned,
+		};
 	return {
 		url: leaderURL,
 		authorization: leaderToken
@@ -1812,6 +1892,7 @@ async function leaderVersion(): Promise<string | undefined> {
 			}
 			log(`Leader version probe got no version (attempt ${attempt}/3)`);
 		} catch (err) {
+			throwIfLeaderAuthFailure(err);
 			log(`Leader version probe failed (attempt ${attempt}/3): ${err}`);
 		}
 		if (attempt < 3) {

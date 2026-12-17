@@ -32,6 +32,7 @@ import { Headers, addVaryHeader, SHARED_CACHE_OPTIN, PRIVATE_SCOPE } from '../se
 import { isLocalPeerAddress } from '../server/serverHelpers/peerAddress.ts';
 import { convertToMS } from '../utility/common_utils.ts';
 import { verifyCertificate } from './certificateVerification/index.ts';
+import { sessionCookiePrefix } from './sessionCookie.ts';
 import {
 	authenticationChallenge,
 	credentialRejectionError,
@@ -555,10 +556,6 @@ function applyResponseHeaders(request, response, responseHeaders: any[], wasUnau
 		}
 	}
 	return response;
-}
-
-function sessionCookiePrefix(origin: string | undefined): string {
-	return (origin ? origin.replace(/^https?:\/\//, '').replace(/\W/, '_') + '-' : '') + 'hdb-session=';
 }
 
 function authAuditLog(request, sessionId: string | undefined, username, status, strategy) {

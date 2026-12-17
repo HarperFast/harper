@@ -1,0 +1,88 @@
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type { IncomingMessage } from 'node:http';
+import { sessionCookiePrefix } from '../../security/sessionCookie.ts';
+import { postToLeader, readLeaderResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
+
+export type SavedLeaderSession = { leaderURL: string; sessionId: string; createdAt: number };
+
+/**
+ * A session must outlast any clone: the restore step alone may run 24 hours. A leader configured with a shorter
+ * `authentication.cookie.expires` keeps the clone on its bearer token rather than failing mid-clone.
+ */
+export const LEADER_SESSION_MIN_LIFETIME_MS = 48 * 60 * 60 * 1000;
+const LEADER_SESSION_REQUEST_IDLE_MS = 2 * 60 * 1000;
+
+/** The leader names the cookie after the request's Host, which differs between its operations and replication ports. */
+export function sessionCookieFor(url: string, sessionId: string): string {
+	return sessionCookiePrefix(new URL(url).host) + sessionId;
+}
+
+export function parseSessionCookie(
+	setCookie: string[] | string | undefined
+): { sessionId: string; expiresAt: number | undefined } | undefined {
+	for (const header of Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : []) {
+		const [pair, ...attributes] = header.split(/;\s*/);
+		const separator = pair.indexOf('=');
+		if (separator < 0 || !pair.slice(0, separator).endsWith('hdb-session')) continue;
+		const sessionId = pair.slice(separator + 1);
+		if (!sessionId) continue;
+		const expires = attributes.find((attribute) => /^expires=/i.test(attribute));
+		const expiresAt = expires ? Date.parse(expires.slice('expires='.length)) : undefined;
+		return { sessionId, expiresAt: Number.isNaN(expiresAt) ? undefined : expiresAt };
+	}
+	return undefined;
+}
+
+async function send(target: LeaderHTTPTarget, operation: Record<string, any> & { operation: string }) {
+	const response: IncomingMessage = await postToLeader(target, operation, LEADER_SESSION_REQUEST_IDLE_MS);
+	return { response, body: await readLeaderResponse(response) };
+}
+
+/**
+ * Trades the bootstrap token for a leader session through a one-shot login ticket, which writes no refresh token,
+ * so clones sharing the leader's admin user do not revoke each other. Returns the session id, or the reason none
+ * is usable and the clone stays on its token.
+ */
+export async function openLeaderSession(
+	target: LeaderHTTPTarget,
+	now = Date.now()
+): Promise<{ sessionId: string } | { reason: string }> {
+	const { body: ticket } = await send(target, { operation: 'create_authentication_tokens', purpose: 'login' });
+	if (typeof ticket?.operation_token !== 'string') return { reason: 'the leader issued no login ticket' };
+	const { response } = await send(
+		{ url: target.url, rejectUnauthorized: target.rejectUnauthorized },
+		{ operation: 'login', token: ticket.operation_token }
+	);
+	const session = parseSessionCookie(response.headers['set-cookie']);
+	if (!session) return { reason: 'the leader has sessions disabled' };
+	if (session.expiresAt !== undefined && session.expiresAt - now < LEADER_SESSION_MIN_LIFETIME_MS)
+		return { reason: `the leader's sessions expire at ${new Date(session.expiresAt).toISOString()}` };
+	return { sessionId: session.sessionId };
+}
+
+/** Clears the session's user on the leader, so its id authenticates nothing from then on. */
+export async function closeLeaderSession(url: string, sessionId: string, rejectUnauthorized: boolean): Promise<void> {
+	await send({ url, cookie: sessionCookieFor(url, sessionId), rejectUnauthorized }, { operation: 'logout' });
+}
+
+export function readSavedLeaderSession(path: string, leaderURL: string): SavedLeaderSession | undefined {
+	let saved: any;
+	try {
+		saved = JSON.parse(readFileSync(path, 'utf8'));
+	} catch {
+		return undefined;
+	}
+	return saved?.leaderURL === leaderURL && typeof saved.sessionId === 'string' && saved.sessionId ? saved : undefined;
+}
+
+export function saveLeaderSession(path: string, session: SavedLeaderSession): void {
+	mkdirSync(dirname(path), { recursive: true });
+	const temporary = `${path}.${process.pid}.tmp`;
+	writeFileSync(temporary, JSON.stringify(session), { mode: 0o600 });
+	renameSync(temporary, path);
+}
+
+export function removeSavedLeaderSession(path: string): void {
+	rmSync(path, { force: true });
+}
