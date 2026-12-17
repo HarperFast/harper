@@ -821,17 +821,10 @@ export function admitCheckpoint(
 	return { startByLog, boundaries, retainsZeroStarts };
 }
 
-// JSON.stringify calls BigInt.prototype.toJSON, which JSONStream.ts makes throw, before any replacer
-function scopeTarget(target: unknown): unknown {
-	if (typeof target === 'bigint') return { $bigint: target.toString() };
-	if (!Array.isArray(target)) return target;
-	let converted: unknown[] | undefined;
-	for (let index = 0; index < target.length; index++) {
-		const part = scopeTarget(target[index]);
-		if (part !== target[index]) (converted ??= target.slice())[index] = part;
-	}
-	return converted ?? target;
-}
+// JSON.stringify calls BigInt.prototype.toJSON, which JSONStream.ts makes throw, before any replacer. A composite
+// target is left to throw as it did: its bigint parts are not routed in stored form, so no position covers it.
+const scopeTarget = (target: unknown): unknown =>
+	typeof target === 'bigint' ? { $bigint: target.toString() } : target;
 
 /** Canonical scope identity: what a checkpoint's evaluation guarantee is bound to. */
 export function checkpointScope(parts: {

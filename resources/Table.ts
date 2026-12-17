@@ -129,7 +129,8 @@ import {
 	completedReplayThrough,
 	isDispatching,
 } from './transactionBroadcast.ts';
-import { keyArrayToString } from './Resources.ts';
+import { keyArrayToString, storedIdForm } from './Resources.ts';
+export { storedIdForm };
 import {
 	ORIGIN_ID,
 	admitCheckpoint,
@@ -2396,15 +2397,6 @@ type SharedLiveEvent = {
 	event: any;
 	next: SharedLiveEvent | undefined;
 };
-/**
- * The id as the key codec decodes it: a bigint a double holds exactly is stored as that double. A composite id is
- * left alone: its parts are joined into a routing path, where a converted part could spell another id's.
- */
-export function storedIdForm(id: Id): Id {
-	if (typeof id !== 'bigint') return id;
-	const number = Number(id);
-	return Number.isFinite(number) && BigInt(number) === id ? number : id;
-}
 // Field by field: spreading a stored entry or an audit record would deliver storage metadata and the audit user.
 function currentRecordEvent(id: Id, entry: any) {
 	return {
@@ -11951,7 +11943,18 @@ export function makeTable(options): TableResourceClass {
 							if (t > cursorMaxTime) cursorMaxTime = t;
 							if (!value) continue;
 							if (isHiddenExpiry(expiresAt, now)) continue;
-							if (!send({ id: eventId(id), localTime, value, version, type: 'put', size, fromScan: true })) return;
+							if (
+								!send({
+									id: bigintPrimaryKey ? eventId(id) : id,
+									localTime,
+									value,
+									version,
+									type: 'put',
+									size,
+									fromScan: true,
+								})
+							)
+								return;
 							if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
 								// if we have too many messages, we need to pause and let the client catch up
 								if ((await subscription.waitForDrain()) === false) return;
@@ -14421,7 +14424,15 @@ export function makeTable(options): TableResourceClass {
 					: auditRecord.getValue?.(primaryStore, getFullRecord, localTime, history);
 			if (getFullRecord && type === 'patch') type = 'put';
 		}
-		return { id: eventId(id), localTime, value, version, type, beginTxn, size: auditRecord.size };
+		return {
+			id: bigintPrimaryKey ? eventId(id) : id,
+			localTime,
+			value,
+			version,
+			type,
+			beginTxn,
+			size: auditRecord.size,
+		};
 	}
 	function sendSubscriptionEvent(state: SubscriberState, event: any, alreadyFiltered = false) {
 		const { subscription, allowsEvent } = state;
@@ -14470,7 +14481,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				if (!value) continue; // skip tombstones
 				if (isHiddenExpiry(expiresAt, now)) continue;
-				yield { id: eventId(id), localTime, value, version, type: 'put', size, fromScan: true };
+				yield { id: bigintPrimaryKey ? eventId(id) : id, localTime, value, version, type: 'put', size, fromScan: true };
 				if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
 					// the queue can drain and then close before this resumes
 					if ((await subscription.waitForDrain()) === false || !isSubscriptionActive(subscription)) return;
@@ -15518,7 +15529,7 @@ export function makeTable(options): TableResourceClass {
 				report(auditRecord.txnLogKey, error);
 			}
 			const item = {
-				id: eventId(auditRecord.recordId),
+				id: bigintPrimaryKey ? eventId(auditRecord.recordId) : auditRecord.recordId,
 				localTime: isRocksDB ? auditRecord.txnLogKey : auditRecord.version,
 				version: auditRecord.version,
 				type: auditRecord.type,

@@ -90,6 +90,82 @@ describe('Subscriptions to a table with a BigInt primary key', function () {
 		});
 	}
 
+	// On RocksDB a commit hands a same-thread subscriber its own entries, which carry the id the writer passed
+	// rather than the id the log decodes.
+	for (const reportProgress of [false, true]) {
+		it(`delivers this thread's writes to a single-record subscription on its own thread${reportProgress ? ' before its progress passes them' : ''}`, async () => {
+			const T = bigintTable();
+			for (const key of KEYS) {
+				const { events, request } = collect({ id: key, omitCurrent: true, crossThreads: false, reportProgress });
+				const subscription = await T.subscribe(request);
+				try {
+					await T.put(key, { value: 'live' });
+					if (reportProgress && isRocksDB) {
+						const version = T.primaryStore.getEntry(key).version;
+						await waitFor(() => subscription.progress() >= version);
+						assert.strictEqual(puts(events).length, 1, 'progress passed a write that was not delivered');
+					} else await waitFor(() => puts(events).length === 1);
+					assert.strictEqual(puts(events)[0].id, key);
+					await T.delete(key);
+					await waitFor(() => events.some((event) => event.type === 'delete'));
+					assert.strictEqual(events.find((event) => event.type === 'delete').id, key);
+				} finally {
+					subscription.end();
+				}
+			}
+		});
+	}
+
+	it('hands a replay over to live events on a subscription to its own thread', async () => {
+		const T = bigintTable();
+		const startTime = Date.now() - 1;
+		for (const key of KEYS) await T.put(key, { value: 'first' });
+		for (const key of KEYS) {
+			const { events, request } = collect({ id: key, startTime, crossThreads: false });
+			const subscription = await T.subscribe(request);
+			try {
+				await waitFor(() => puts(events).length === 1);
+				await T.put(key, { value: 'live' });
+				await waitFor(() => puts(events).length === 2);
+				assert.deepStrictEqual(
+					puts(events).map((event) => [event.id, event.value.value]),
+					[
+						[key, 'first'],
+						[key, 'live'],
+					]
+				);
+			} finally {
+				subscription.end();
+			}
+		}
+	});
+
+	it('matches a subscriber and a writer on one thread that spell the id differently', async () => {
+		const T = bigintTable();
+		const untyped = table({
+			table: 'UntypedSameThread',
+			database: 'bigkey_UntypedSameThread',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+		});
+		// an untyped key has no declared type to deliver, so the id stays as the path that carried it has it
+		for (const [Table, subscribed, written, delivered] of [
+			[T, 100, 100n, 100n],
+			[T, 100n, 100, 100n],
+			[untyped, 100, 100n, isRocksDB ? 100n : 100],
+		]) {
+			const { events, request } = collect({ id: subscribed, omitCurrent: true, crossThreads: false });
+			const subscription = await Table.subscribe(request);
+			try {
+				await Table.put(written, { value: 'live' });
+				await waitFor(() => puts(events).length === 1);
+				assert.strictEqual(puts(events)[0].id, delivered);
+			} finally {
+				subscription.end();
+			}
+		}
+	});
+
 	it('gives a subscriber that names the record by a number the same events, with bigint ids', async () => {
 		const T = bigintTable();
 		await T.put(100n, { value: 'current' });
@@ -329,10 +405,14 @@ describe('Identities derived from a bigint id', () => {
 
 	it('gives a bigint target a scope of its own', () => {
 		assert.strictEqual(scope(100n), '["d","t",null,{"$bigint":"100"},false,false,false,false,null]');
-		assert.strictEqual(scope([1n, 'a']), '["d","t",null,[{"$bigint":"1"},"a"],false,false,false,false,null]');
-		assert.strictEqual(scope([['a', 1n]]), '["d","t",null,[["a",{"$bigint":"1"}]],false,false,false,false,null]');
 		assert.notStrictEqual(scope(100n), scope(100));
 		assert.notStrictEqual(scope(100n), scope('100'));
 		assert.notStrictEqual(scope(2n ** 70n), scope(2n ** 70n + 1n));
+	});
+
+	it('issues no scope for a composite target with a bigint part, which is not routed in stored form', () => {
+		const refusal = { message: 'Cannot serialize BigInt to JSON' };
+		assert.throws(() => scope(['a', 2n ** 70n]), refusal);
+		assert.throws(() => scope([['a', 1n]]), refusal);
 	});
 });
