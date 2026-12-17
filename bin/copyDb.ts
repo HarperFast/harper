@@ -8,6 +8,7 @@ import {
 	getRocksCompression,
 	isPrimaryCatalogRow,
 	toRocksCompression,
+	RECORD_HEADERS_KEY,
 } from '../resources/databases.ts';
 import { asBinary } from '../resources/asBinary.ts';
 import { isAbsolute, join, relative, sep } from 'node:path';
@@ -1082,6 +1083,8 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 			targetRootStore.putSync(REMOTE_NODE_IDS_KEY, asBinary(idMappingBytes));
 		}
 
+		// every record above was written with the header, and the sweep after each table read it back
+		targetDbisDb.putSync(RECORD_HEADERS_KEY, true);
 		// flushed so the stamp is durable before the caller publishes the staging directory
 		stampDatabaseGeneration(targetRootStore, { carriesLog: false });
 		await targetRootStore.flush({ allowWriteStall: true });

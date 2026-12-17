@@ -55,7 +55,10 @@ static_assert(!(REMOVABLE_FLAGS & (HAS_REPLICA_DEADLINE | HAS_ADDITIONAL_AUDIT_R
 	"removableAfter steps over neither a replica deadline nor audit references");
 
 // What one table's primary store lets a compaction remove. Compaction threads read it while Harper's
-// threads change it, so every field is atomic and a compaction never takes a lock.
+// threads change it, so every field is atomic and a compaction never takes a lock. A call can see one
+// field before a change and another after it, so each rule is a single word (off, or its duration) and
+// the changes are ones no mix of which removes more than the rules before or after: the stop only turns
+// on, and a grace only rises, apart from being turned off.
 struct RecordFilterRules {
 	// A negative duration turns its rule off.
 	std::atomic<double> expirationGraceMs{-1};

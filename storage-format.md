@@ -18,7 +18,7 @@ The primary `0x200` flag and audit `0x200` flag have different meanings. A copy 
 
 Attribute slots require a decoder that understands the added fields. Downgrade requires a preactivation backup and can lose subsequent writes. Key-derived conversion needs no record rewrite and supports previous-binary rollback with equivalent legacy schema and placement function. Wire fallback strips the new audit fields and sends connection-only residency references; it does not make the old local decoder compatible.
 
-`harper.node`'s compaction part reads this header from C++ (`native/src/compaction/record_filter.h`, described in [native/README.md](native/README.md#the-compaction-part)). `unitTests/resources/recordFilterHeader.test.js` compares its constants with the ones here, and `native/test/compaction.test.mts` checks it against rows `RecordEncoder` writes, so a change to the header's layout changes both.
+A RocksDB database whose catalog (`__dbis__`) holds `true` under the key `Symbol.for('record-headers')` has this header on every primary value: Harper writes the key on a database before its first table, and `copyDb` on its target. Only such a database opens its primary stores with a compaction filter. `harper.node`'s compaction part reads this header from C++ (`native/src/compaction/record_filter.h`, described in [native/README.md](native/README.md#the-compaction-part)). `unitTests/resources/recordFilterHeader.test.js` compares its constants with the ones here, and `native/test/compaction.test.mts` checks it against rows `RecordEncoder` writes, so a change to the header's layout changes both.
 
 ## Primary-record null marker
 
