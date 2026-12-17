@@ -193,10 +193,14 @@ These map directly to indexed storage operations:
 - **Range predicates on an indexed attribute** — `<`, `<=`, `>`, `>=`, and `BETWEEN` (compiled to a bounded index range).
 - **`OR` of indexed predicates** — `WHERE a = 1 OR b = 2` is served as a union of index scans, provided **every** branch is an index-driving predicate on an indexed attribute.
 <<<<<<< HEAD
+<<<<<<< HEAD
 - **Prefix `LIKE` on an indexed scalar `String` column** — `WHERE name LIKE 'Har%'` compiles to an indexed `starts_with` scan. The new engine matches it case-sensitively; see [LIKE Pattern Matching](#like-pattern-matching).
 =======
 - **Prefix `LIKE` on an indexed scalar `String` column** — `WHERE name LIKE 'Har%'` compiles to an indexed `starts_with` scan. The new engine matches it case-sensitively; see [LIKE Pattern Matching](#like-pattern-matching). A prefix or exact `ILIKE` is served the same way, by one index scan per upper- and lower-case spelling of the pattern; see [Case-Insensitive Matching With ILIKE](#case-insensitive-matching-with-ilike).
 >>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
+=======
+- **Prefix `LIKE` on an indexed scalar `String` column** — `WHERE name LIKE 'Har%'` compiles to an indexed `starts_with` scan. The new engine matches it case-sensitively; see [LIKE Pattern Matching](#like-pattern-matching). `ILIKE` never uses the index; see [Case-Insensitive Matching With ILIKE](#case-insensitive-matching-with-ilike).
+>>>>>>> 38e0ee9c7 (fix(sql): evaluate ILIKE as a residual on v2 instead of pushing case spellings to the index)
 - **`ORDER BY` on an indexed attribute, combined with an indexed `WHERE`** — served directly from index order, with no separate in-memory sort; `LIMIT`/`OFFSET` push into the scan so only the rows you return are read. Without an index-driving `WHERE` condition, an `ORDER BY` on a _secondary_ indexed attribute runs on the legacy path — except when sorting on the table's **primary key**, which drives the scan from the primary key's natural index order even with no `WHERE` clause.
 - **`GROUP BY` on an indexed attribute, combined with an indexed `WHERE`** — aggregates stream group-by-group with O(1) memory per group (memory is bounded by the group count; every matching row is still read). Without an index-driving `WHERE` condition, a `GROUP BY` currently runs on the legacy path.
 - **`INNER`/`LEFT JOIN` on an indexed join key** — executed as an index-nested-loop join (stream the outer table, probe the inner by index). Keep the join key indexed on the inner (probed) table.
@@ -555,9 +559,7 @@ SELECT * FROM dev.addr WHERE ip ILIKE 't0!%' ESCAPE '!'           -- "t0%" and "
 
 Case is compared one UTF-16 code unit at a time, as a case-insensitive JavaScript regular expression compares it: `'σοφ%'` matches `ΣΟΦΙΑ`, and `σ`, `ς` and `Σ` all match each other, but `'s'` does not match `ſ`, and `'ss'` does not match `ß`. As with `LIKE`, `[...]` is a character class on the legacy engine only, and NULL and omitted values never match `ILIKE` or `NOT ILIKE`.
 
-On the new engine, an `ILIKE` uses the index whenever the same `LIKE` would. A prefix or exact pattern on an indexed scalar `String` column, such as `name ILIKE 'pen%'`, runs one index scan for each upper- and lower-case spelling of the pattern (8 for `pen`). A pattern with more than 64 spellings (7 or more ASCII letters, fewer for letters such as `σ` that have three), or with letters past its 256th character, or whose spellings together exceed 16,384 characters, scans the spellings of its beginning and checks the rest of the pattern on each row found: `name ILIKE 'customer-vip%'` reads every entry starting with a spelling of `custom`. So does a prefix or exact pattern holding a character from U+0000 to U+0004, or half of a character outside the Basic Multilingual Plane (an unpaired surrogate), from the text before that character; if there is none, the pattern uses no index and is checked on the rows the rest of the statement selects.
-
-A suffix or substring pattern (`'%pen'`, `'%pen%'`) uses no index, as with `LIKE`, and is checked on the rows the rest of the statement selects.
+On the new engine, an `ILIKE` never uses the index: it is checked on each row the rest of the statement selects, as a suffix or substring `LIKE` is. Give the statement an indexed condition joined with `AND`, such as `WHERE status = 'active' AND name ILIKE 'pen%'`. Without one, `auto` runs it on the legacy engine, where `LIKE` in the same statement also ignores case, and `sql.engine: new` rejects it with a 400 error unless `sql.allowFullScan` is `true`. An `OR` holding an `ILIKE` is checked on each row the same way.
 
 Before v5.4.6, the new engine matched `ILIKE`, `NOT ILIKE`, `~~*` and `!~~*` case-sensitively, like `LIKE`, while the legacy engine ignored case, so under `auto` the same statement could match different rows depending on its indexes and other conditions. An `UPDATE` or `DELETE` with `NOT ILIKE` could change rows that differed from the pattern only in case.
 
