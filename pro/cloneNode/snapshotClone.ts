@@ -100,6 +100,8 @@ export async function requestLeaderSnapshot(target: LeaderHTTPTarget, database: 
 		operation: OPERATIONS_ENUM.GET_BACKUP,
 		database,
 		snapshot_join: true,
+		// RocksDB files are already compressed, so single-threaded gzip saves ~27% of the bytes at ~45 MB/s
+		gzip: false,
 	});
 	const statusCode = response.statusCode ?? 0;
 	if (statusCode >= 200 && statusCode < 300 && /\b(gzip|x-tar)\b/.test(response.headers['content-type'] ?? '')) {

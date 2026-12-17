@@ -125,7 +125,12 @@ describe('requestLeaderSnapshot', () => {
 			const chunks = [];
 			for await (const chunk of stream) chunks.push(chunk);
 			assert.strictEqual(Buffer.concat(chunks).toString(), 'archive-bytes');
-			assert.deepStrictEqual(received, { operation: 'get_backup', database: 'data', snapshot_join: true });
+			assert.deepStrictEqual(received, {
+				operation: 'get_backup',
+				database: 'data',
+				snapshot_join: true,
+				gzip: false,
+			});
 		});
 	}
 

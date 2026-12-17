@@ -13,7 +13,7 @@ export interface CloneDatabaseStatus {
 	state: 'waiting' | 'restoring' | 'restored' | 'copying' | 'copied';
 	/** Why this database is copied, or what a snapshot is waiting on. */
 	reason?: string;
-	/** Compressed archive bytes read so far in the current restore. */
+	/** Archive bytes read so far in the current restore. */
 	bytesReceived?: number;
 	startedAt?: number;
 	finishedAt?: number;
