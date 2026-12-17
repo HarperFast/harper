@@ -51,7 +51,7 @@ async function measure(makeRow, withFilter, label) {
 		}
 		const store = RocksDatabase.open(directory, { name: 'rows', encoding: false, disableWAL: true, compactionFilter });
 		const key = Buffer.alloc(8);
-		const rows = makeRow === MIXES['live, 1500-byte body'] ? Math.floor(ROWS / 4) : ROWS;
+		const rows = makeRow === MIXES['live, 1500-byte body'] ? Math.max(1, Math.floor(ROWS / 4)) : ROWS;
 		for (let index = 0; index < rows; index++) {
 			key.writeDoubleBE(index);
 			store.putSync(key, makeRow(index));
