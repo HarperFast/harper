@@ -881,6 +881,9 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 		name: INTERNAL_DBIS_NAME,
 	} as any);
 	(targetDbisDb.encoder as any).useVersions = false;
+	// a target that already has tables holds values this copy neither wrote nor reads back
+	let targetWasEmpty = true;
+	for (const _key of targetDbisDb.getKeys({ limit: 1 })) targetWasEmpty = false;
 	targetHandles.push(targetDbisDb);
 
 	const copyStructures = (sourceDbi, storeName: string, extraTarget?: RocksDatabase) => {
@@ -1084,7 +1087,7 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 		}
 
 		// every record above was written with the header, and the sweep after each table read it back
-		targetDbisDb.putSync(RECORD_HEADERS_KEY, true);
+		if (targetWasEmpty) targetDbisDb.putSync(RECORD_HEADERS_KEY, true);
 		// flushed so the stamp is durable before the caller publishes the staging directory
 		stampDatabaseGeneration(targetRootStore, { carriesLog: false });
 		await targetRootStore.flush({ allowWriteStall: true });

@@ -237,8 +237,8 @@ Every other value is kept (the function returns infinity):
   database before its first table, and `copyDb` writes it on its target, which gets the header on
   every record (the oldest version the header can carry for a source record that had none). Every
   other database, and a restore's proof copy, opens with `compactionFilter: {}`.
-  `unitTests/perFileDatabaseTeardown.js` fails any unit test file that leaves a primary value without
-  the header in a stamped database.
+  `unitTests/perFileDatabaseTeardown.js` fails a unit test file that leaves a primary value without
+  the header in a stamped database it created.
 - Removing the key is the whole cleanup while the `expiration` rule is on. Harper turns it on only for
   a table that is set up to expire records (a TTL or an `@expiresAt` field) and has no index of any
   kind and no source: an index entry would be left without its row, and a
