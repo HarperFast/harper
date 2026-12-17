@@ -741,6 +741,14 @@ function afterPriorSourceWrite(
 	write.sourceWritten = written?.then ? written : null;
 	return written;
 }
+// A hash collision only sends a write to the source for its base.
+const PENDING_SOURCE_WRITE_STRIPES = 1024;
+function pendingSourceWriteStripe(keyId: unknown): number {
+	const key = String(keyId);
+	let hash = 0;
+	for (let i = 0; i < key.length; i++) hash = (Math.imul(hash, 31) + key.charCodeAt(i)) | 0;
+	return (hash ^ (hash >>> 16)) & (PENDING_SOURCE_WRITE_STRIPES - 1);
+}
 /** The transaction's last earlier write to the key that changed the record: a message or a no-change update did not. */
 function earlierRecordWrite(write: any) {
 	let prior = write.priorWrite;
@@ -2671,6 +2679,10 @@ export function makeTable(options): TableResourceClass {
 	const maintenanceCommits = new Set<Promise<unknown>>();
 	let maintenanceClosed = false;
 	let droppingTable = false;
+	// Writes whose put to the source the cache entry of their key does not reflect yet, by key stripe, for every
+	// thread of the process. See resources/DESIGN.md, source versions.
+	let pendingSourceWrites: Int32Array | undefined;
+	const ownPendingSourceWrites = new WeakMap<object, Map<number, number>>();
 	let createdTimeProperty: Attribute | undefined,
 		updatedTimeProperty: Attribute | undefined,
 		expiresAtProperty: Attribute | undefined;
@@ -7390,7 +7402,7 @@ export function makeTable(options): TableResourceClass {
 				if (sourceImplements(source, 'put') && sourceImplements(source, 'get')) {
 					putsMergedRecord = true;
 					return () =>
-						when(sourceWriteBase(source, id, context, write), (base: any) => {
+						when(sourceWriteBase(source, id, context, write, transaction), (base: any) => {
 							// held since the read of the source: a fill in between would cache the record from before
 							const release: (() => void) | undefined = base?.releaseWriteBase;
 							let written: any;
@@ -7413,6 +7425,7 @@ export function makeTable(options): TableResourceClass {
 									merged = Object.freeze({ ...merged, [created]: baseRecord[created] });
 								else if (!baseRecord && primaryKey && merged[primaryKey] === undefined)
 									merged = Object.freeze({ [primaryKey]: id, ...merged });
+								noteSourceWritePending(write, id, transaction);
 								written = source.put(id, merged, context);
 							} catch (error) {
 								release?.();
@@ -15244,23 +15257,110 @@ export function makeTable(options): TableResourceClass {
 	function sourceReadOutlivedLock(id: Id) {
 		return new ServerError(`The source took too long to supply record ${id} of ${tableName} for a write`, 503);
 	}
-	/** The entry a put to a source without `patch` is merged onto; see resources/DESIGN.md, source versions. */
+	function pendingSourceWriteCounts(): Int32Array {
+		return (pendingSourceWrites ??= new Int32Array(
+			(primaryStore as any).getUserSharedBuffer(
+				['source-write-pending', tableName],
+				new ArrayBuffer(PENDING_SOURCE_WRITE_STRIPES * Int32Array.BYTES_PER_ELEMENT)
+			)
+		));
+	}
+	/** Counts the write in, under the record's lock and before its put; its outcome counts it out. */
+	function noteSourceWritePending(write: any, id: Id, transaction: object) {
+		if (write.sourceWriteSettled) return;
+		const counts = pendingSourceWriteCounts();
+		const stripe = pendingSourceWriteStripe(write.keyId ?? writeKeyId(id));
+		let own = ownPendingSourceWrites.get(transaction);
+		if (!own) ownPendingSourceWrites.set(transaction, (own = new Map()));
+		own.set(stripe, (own.get(stripe) ?? 0) + 1);
+		Atomics.add(counts, stripe, 1);
+		const countOut = () => {
+			Atomics.sub(counts, stripe, 1);
+		};
+		write.sourceWriteSettled = (stored: boolean) => {
+			// a write staged again counts its next put in
+			write.sourceWriteSettled = undefined;
+			const pending = own.get(stripe) - 1;
+			if (pending > 0) own.set(stripe, pending);
+			else own.delete(stripe);
+			if (stored) return countOut();
+			// The source may hold the change. Left counted when the entry cannot be invalidated: writes to the
+			// stripe then keep asking the source.
+			invalidateUnreflectedSourceWrite(id).then(countOut, (error) => {
+				if (primaryStore.status === 'open' && !droppingTable)
+					logger.warn?.(
+						`Could not invalidate record ${inspectForLog(id, KEY_FOR_LOG)} of ${tableName} after a write that reached its source was not stored`,
+						error
+					);
+			});
+		};
+	}
+	function sourceWritePending(id: Id, write: any, transaction: object): boolean {
+		const stripe = pendingSourceWriteStripe(write.keyId ?? writeKeyId(id));
+		// other keys this transaction is writing say nothing about this one
+		const own = ownPendingSourceWrites.get(transaction)?.get(stripe) ?? 0;
+		return Atomics.load(pendingSourceWriteCounts(), stripe) > own;
+	}
+	async function invalidateUnreflectedSourceWrite(id: Id): Promise<void> {
+		// out of the abort that reported the outcome
+		await undefined;
+		const entry = latestCommittedEntry(id);
+		// residency reads an invalidated entry from its residents, as where a commit decides on a stub
+		if (!isServableToWaiter(entry) || residencyPolicy || entry.residencyId || TableResource.getResidencyById) return;
+		await trackMaintenanceCommit(Promise.resolve(TableResource.invalidate(id, {} as Context)));
+	}
+	/** The committed entry as of now: an earlier read of this turn pins LMDB's shared snapshot. */
+	function latestCommittedEntry(id: Id): Entry | undefined {
+		if (!isRocksDB) (primaryStore as any).resetReadTxn?.();
+		return primaryStore.getEntry(id);
+	}
+	/** Keeps a record lock this thread took until `release` or the fill lock's tenure. */
+	function heldRecordLock(id: Id): () => void {
+		let released = false;
+		const release = () => {
+			if (released) return;
+			released = true;
+			clearTimeout(tenure);
+			releaseRecordLock(id);
+		};
+		const tenure = setTimeout(release, sourceFillLockTimeout);
+		tenure.unref?.();
+		return release;
+	}
+	/**
+	 * The entry a put to a source without `patch` is merged onto, with the record's lock held until
+	 * `releaseWriteBase`; see resources/DESIGN.md, source versions.
+	 */
 	function sourceWriteBase(
 		source: TableResourceClass,
 		id: Id,
 		context: Context,
-		write: any
-	): MaybePromise<Partial<Entry> | undefined> {
+		write: any,
+		transaction: object
+	): MaybePromise<{ value?: any; releaseWriteBase?: () => void } | undefined> {
+		let lockHeld = false;
 		// An earlier write's source call has settled, and its local entry can be staged from an older read (RocksDB)
 		// or not staged yet (LMDB), so the source is asked.
-		if (!earlierRecordWrite(write) && !context?.noCache) {
+		if (!earlierRecordWrite(write) && !context?.noCache && primaryStore.tryLock(id)) {
+			lockHeld = true;
+			let local: Entry | undefined;
+			try {
+				// the count is read first: a write counts itself out after its commit, which the read below then sees
+				if (!sourceWritePending(id, write, transaction)) local = latestCommittedEntry(id);
+			} catch (error) {
+				releaseRecordLock(id);
+				throw error;
+			}
 			// not the instance's record: one held across other writes, or loaded stale, can be older
-			const local = primaryStore.getEntry(id);
-			if (isServableToWaiter(local)) return local;
+			if (isServableToWaiter(local)) return { value: local.value, releaseWriteBase: heldRecordLock(id) };
 		}
-		if (context?.onlyIfCached) throw new ServerError('Entry is not cached', 504);
+		if (context?.onlyIfCached) {
+			if (lockHeld) releaseRecordLock(id);
+			throw new ServerError('Entry is not cached', 504);
+		}
 		write.baseFromSource = true;
-		return getFromSource(source, id, undefined, context, undefined, false, true).catch((error) => {
+		// A writer that found the lock taken waits for it there: the source then holds the put it waited for.
+		return getFromSource(source, id, undefined, context, undefined, lockHeld, true).catch((error) => {
 			if (utilTypes.isNativeError(error)) throw error;
 			// REST sends a thrown Response as the answer: a write is not given what the source said to a read
 			throw new ServerError(`The source failed to supply record ${id} of ${tableName} for a write`, 502);
