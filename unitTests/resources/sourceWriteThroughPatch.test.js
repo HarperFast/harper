@@ -13,6 +13,8 @@ const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { REPLICATION_APPLY } = require('#src/resources/databaseLiveGuard');
 
+const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
+
 describe('Incremental writes through a caching table to its source', function () {
 	const BANNER = Buffer.alloc(24 * 1024, 'banner-bytes');
 	const ATTRIBUTES = [
@@ -291,6 +293,22 @@ describe('Incremental writes through a caching table to its source', function ()
 					(error) => error.statusCode === 502
 				);
 				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('does not write an answer about the record that is not the record', async function () {
+				seed(origin, 'not-implemented');
+				origin.answersStatus = 501;
+				await assert.rejects(
+					async () => Table.patch('not-implemented', { title: 'patched' }),
+					(error) => error.statusCode === 502
+				);
+				assert.strictEqual(origin.puts.length, 0);
+			});
+
+			it('creates the record when the source answers that it is missing', async function () {
+				origin.answersStatus = 404;
+				await Table.patch('answered-missing', { title: 'created' });
+				assert.deepStrictEqual(origin.puts, [{ id: 'answered-missing', title: 'created' }]);
 			});
 
 			it('does not take a failed availability check as a missing record', async function () {
@@ -871,6 +889,57 @@ describe('Incremental writes through a caching table to its source', function ()
 					await assertOrigin(origin, 'aborted', { title: 'kept by the source', price: 20, revision: 'v2' });
 				});
 
+				it('find the record invalidated when a later write of the transaction fails while committing', async function () {
+					await warm('rolled-back');
+					await warm('uncommittable');
+					const context = {};
+					await assert.rejects(
+						async () =>
+							transaction(context, () =>
+								Promise.all([
+									Table.patch('rolled-back', { title: 'kept by the source' }, context),
+									// a record cannot hold a record, which the commit finds after the puts
+									Table.patch('uncommittable', { getRecord: true }, context),
+								])
+							),
+						/Can not assign a record to a record/
+					);
+					await waitFor(() => origin.records.get('rolled-back').title === 'kept by the source');
+					await waitFor(() => isStub(Table, 'rolled-back'));
+					await Table.patch('rolled-back', { price: 20 });
+					await assertOrigin(origin, 'rolled-back', { title: 'kept by the source', price: 20 });
+				});
+
+				it('keep asking the source where residency keeps the entry of a write that was not committed', async function () {
+					const origin = makeOrigin();
+					const Table = cachingTable(plainSource(origin, false));
+					Table.setResidencyById(() => undefined);
+					for (const id of ['resident', 'resident-refused']) {
+						seed(origin, id);
+						await Table.get(id);
+						await filled(Table, id);
+					}
+					const refusal = Promise.reject(new Error('origin refused'));
+					refusal.catch(() => {});
+					origin.putHolds.set('resident-refused', refusal);
+					const context = {};
+					await assert.rejects(
+						async () =>
+							transaction(context, () =>
+								Promise.all([
+									Table.patch('resident', { title: 'kept by the source' }, context),
+									Table.patch('resident-refused', { title: 'refused' }, context),
+								])
+							),
+						/origin refused/
+					);
+					await waitFor(() => origin.puts.length === 1);
+					origin.gets = 0;
+					await Table.patch('resident', { price: 20 });
+					assert.strictEqual(origin.gets, 1);
+					await assertOrigin(origin, 'resident', { title: 'kept by the source', price: 20 });
+				});
+
 				it('release the record and keep the cached one when the put fails', async function () {
 					await warm('refused');
 					refusePut('refused');
@@ -1047,6 +1116,21 @@ describe('Incremental writes through a caching table to its source', function ()
 			await Table.put('own', { title: 'first', price: 1 });
 			await Table.patch('own', { price: 2 });
 			assert.deepStrictEqual(origin.records.get('own'), { id: 'own', title: 'first', price: 2 });
+		});
+
+		it('applies an operation that follows a put of its transaction once', async function () {
+			// LMDB runs the hook at commit, where the instance does not hold the put yet
+			if (isLMDB) this.skip();
+			const origin = makeOrigin();
+			const Table = cachingTable({ put: (id, record) => replace(origin, id, record) });
+			const context = {};
+			await transaction(context, () =>
+				Promise.all([
+					Table.put('own', { title: 'first', price: 10 }, context),
+					Table.patch('own', { price: { __op__: 'add', value: 5 } }, context),
+				])
+			);
+			assert.deepStrictEqual(origin.records.get('own'), { id: 'own', title: 'first', price: 15 });
 		});
 
 		it('refuses a patch when it is a Resource subclass with only a static put', async function () {
