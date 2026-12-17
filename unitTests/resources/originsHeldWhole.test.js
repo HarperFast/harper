@@ -80,6 +80,10 @@ describe('The origins a node holds the whole history of', function () {
 		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'opened-only', 'g9'), true);
 		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'named-only', 'g9'), true);
 		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'unknown', 'g9'), true);
+		// an unaudited table keeps received writes no log records, so holding none of them is unproven
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'named-only', 'g9', undefined, false), false);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'routed', 'g1', undefined, false), true);
+		assert.strictEqual(requesterHoldsOwnWrites(T.auditStore, dbis, 'unknown', 'g9', undefined, false), true);
 	});
 
 	it('holds the source of a snapshot join to the generation that wrote the log it handed over', async () => {

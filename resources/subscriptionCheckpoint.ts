@@ -474,13 +474,15 @@ export function originsHeldWhole(auditStore: any, dbisDb: any): Record<string, n
  * Whether a requester asking under database `generation` still holds the writes of its own that this node holds:
  * the one generation route rows name for it is that one, or this node holds none of its writes, by its log of it and
  * the copy bounds. The source of a snapshot join is named by the generation that wrote the log it handed over.
+ * An unaudited table applies received writes without logging them, so with one present the log proves nothing.
  */
 export function requesterHoldsOwnWrites(
 	auditStore: any,
 	dbisDb: any,
 	name: string,
 	generation: unknown,
-	joined?: { source: string; sourceGeneration?: string }
+	joined?: { source: string; sourceGeneration?: string },
+	everyTableAudited = true
 ): boolean {
 	const mapping = exportIdMapping(auditStore);
 	const named =
@@ -491,7 +493,7 @@ export function requesterHoldsOwnWrites(
 	if (named.size > 0) return named.size === 1 && typeof generation === 'string' && named.has(generation);
 	// a row under an id with no name is refused at join, so an unmapped requester's writes are not here
 	if (!Object.hasOwn(mapping, name)) return true;
-	return !logHoldsHistoryOf(auditStore, name) && !readCopyBounds(dbisDb).has(mapping[name]);
+	return everyTableAudited && !logHoldsHistoryOf(auditStore, name) && !readCopyBounds(dbisDb).has(mapping[name]);
 }
 
 /** Every generation of an origin that a route row names, the ones a route saw it leave included. */

@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startHarper, getNextAvailableLoopbackAddress, killHarper } from '@harperfast/integration-testing';
-import { readLog, sendOperation, waitForCondition } from '../cluster/clusterShared.mjs';
+import { postOperation, readLog, restartNode, sendOperation, waitForCondition } from '../cluster/clusterShared.mjs';
 import {
 	ATTRIBUTES,
 	DATABASE,
@@ -15,6 +15,7 @@ import {
 	startSeededLeader,
 	teardownStarted,
 	waitForAvailable,
+	waitForCloneMarker,
 	waitForCloneStatus,
 	waitForLogLine,
 	waitForSameRows,
@@ -322,5 +323,126 @@ suite('Clone from a leader without sessions', (ctx) => {
 		await sleep(2_000);
 		const log = await readLog(clone);
 		ok(!log.includes('copying instead'), 'an auth failure must never select a row copy');
+	});
+});
+
+suite('Clone through leader faults', (ctx) => {
+	const started = [];
+	const expected = new Map();
+	let leaderCtx;
+
+	/** Stops the leader abruptly, leaves it down for `downMs`, and starts it on the same data. */
+	async function killAndStartLeader(downMs) {
+		await killHarper(leaderCtx);
+		await sleep(downMs);
+		await startHarper(leaderCtx, {
+			config: nodeConfig(leaderCtx.harper.hostname),
+			env: { HARPER_NO_FLUSH_ON_EXIT: true, ...STRICT_LEADER_ENV },
+		});
+		ctx.leader = withAdminAuthorization(leaderCtx.harper);
+		await assertLeaderRefusesAnonymous(ctx.leader);
+	}
+
+	/** `restartNode` resolves on the new pid, before the restarted leader listens. */
+	async function restartLeader() {
+		await restartNode(ctx.leader);
+		await waitForCondition(
+			async () => (await postOperation(ctx.leader, { operation: 'get_status' }).catch(() => undefined))?.status === 200,
+			{ timeoutMs: 120_000, pollMs: 500, description: 'the restarted leader to answer' }
+		);
+		await assertLeaderRefusesAnonymous(ctx.leader);
+	}
+
+	async function startTokenClone(env) {
+		const token = await shortToken(ctx.leader);
+		const cloneCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+		started.push(cloneCtx);
+		await startHarper(cloneCtx, cloneOptions(ctx.leader, cloneCtx.harper.hostname, token, env));
+		return { cloneCtx, token };
+	}
+
+	async function assertFinishedFromSnapshot(clone) {
+		await waitForAvailable(clone, 300_000);
+		const log = await readLog(clone);
+		await assertRestoredFromSnapshot(clone, ctx.leader);
+		ok(log.includes(`Restored database '${SECOND}' from the leader's snapshot`), 'the second database restores too');
+		ok(!log.includes('copying instead'), 'no database may fall back to a row copy');
+		await waitForSameRows([ctx.leader, clone], expected, 'the clone to hold every leader row');
+		equal(await secondRowCount(clone), 200);
+		await waitForCloneStatus(clone, (status) => status.status === 'Complete', 'complete');
+		return log;
+	}
+
+	before(async () => {
+		ctx.leader = await startSeededLeader(ctx, expected, { env: STRICT_LEADER_ENV });
+		leaderCtx = { name: ctx.name, harper: ctx.leader };
+		started.push(leaderCtx);
+		await assertLeaderRefusesAnonymous(ctx.leader);
+		await seedSecondDatabase(ctx.leader);
+	});
+
+	after(async () => {
+		await teardownStarted(started);
+	});
+
+	test('a leader read that fails for a moment is retried, not turned into a row copy', async () => {
+		const { cloneCtx } = await startTokenClone({ CLONE_SIMULATE_LEADER_READ_FAILURES: 3 });
+		const log = await assertFinishedFromSnapshot(cloneCtx.harper);
+		ok(/Could not read the leader's \w+ to clone from a snapshot/.test(log), 'the failed reads must be logged');
+		ok(log.includes('trying again'), 'the clone must retry the read');
+	});
+
+	test('a leader that stays unreadable stops setup without copying', async () => {
+		const { cloneCtx } = await startTokenClone({
+			CLONE_SIMULATE_LEADER_READ_FAILURES: 1_000,
+			CLONE_SIMULATE_SNAPSHOT_WAIT_LIMIT_MS: 5_000,
+		});
+		const clone = cloneCtx.harper;
+		const status = await waitForCloneStatus(clone, (record) => record.status === 'Failed', 'fail', 120_000);
+		ok(/Could not read the leader's \w+ to clone from a snapshot/.test(status.message), status.message);
+		const log = await readLog(clone);
+		ok(!log.includes('copying instead'), 'a leader that cannot be read must never select a row copy');
+		ok(!log.includes(`Requesting full copy of database ${DATABASE} `), 'no database may be copied');
+		await killHarper(cloneCtx);
+	});
+
+	test('the leader restarts while the clone waits to download, and the clone finishes on its session', async () => {
+		const { cloneCtx, token } = await startTokenClone({ CLONE_SIMULATE_SNAPSHOT_DOWNLOAD_DELAY_MS: DOWNLOAD_HOLD_MS });
+		await waitForLogLine(cloneCtx.harper, 'Holding the snapshot download', 'the clone to reach its first download');
+		await restartLeader();
+		await assertFinishedFromSnapshot(cloneCtx.harper);
+		ok(
+			await tokenRejected(ctx.leader, token),
+			'the bootstrap token must have expired, so the session carried the clone'
+		);
+	});
+
+	test('the leader is down when the clone asks for its snapshot, and the clone waits for it', async () => {
+		const { cloneCtx, token } = await startTokenClone({ CLONE_SIMULATE_SNAPSHOT_DOWNLOAD_DELAY_MS: 10_000 });
+		await waitForLogLine(cloneCtx.harper, 'Holding the snapshot download', 'the clone to reach its first download');
+		// down past the hold, so the download request finds no leader
+		await killAndStartLeader(25_000);
+		const log = await assertFinishedFromSnapshot(cloneCtx.harper);
+		ok(/trying again|retrying/i.test(log), 'the clone must retry the download');
+		ok(
+			await tokenRejected(ctx.leader, token),
+			'the bootstrap token must have expired, so the session carried the clone'
+		);
+	});
+
+	test('the leader restarts after the clone joined, and writes made around it reach the clone', async () => {
+		const { cloneCtx } = await startTokenClone({ CLONE_SIMULATE_SETUP_DELAY_MS: 30_000 });
+		await waitForCloneMarker(
+			cloneCtx.harper.dataRootDir,
+			(marker) => marker.replicationEstablished && !marker.setupComplete,
+			'the clone to join the leader',
+			180_000
+		);
+		await put(ctx.leader, [{ id: 'before-restart', value: 'leader' }]);
+		expected.set('before-restart', 'leader');
+		await restartLeader();
+		await put(ctx.leader, [{ id: 'after-restart', value: 'leader' }]);
+		expected.set('after-restart', 'leader');
+		await assertFinishedFromSnapshot(cloneCtx.harper);
 	});
 });

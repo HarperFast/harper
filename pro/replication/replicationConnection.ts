@@ -11082,7 +11082,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												getDatabaseStores().dbisDB,
 												remoteNodeName,
 												ownSubscription.generation,
-												joined
+												joined,
+												Object.values(getDatabases()[databaseName] ?? {}).every((table: any) => table?.audit === true)
 											),
 											joined,
 											ownLogWhole: ownLogProvenWhole(auditStore.rootStore),
@@ -11111,8 +11112,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									}
 									if (refusal) {
 										const message = `copying ${databaseName} to ${remoteNodeName}: ${refusal}`;
-										// a snapshot-born node normally answers from its log, so why it copies instead is worth seeing
-										if (joined?.node === getThisNodeName()) logger.info?.(connectionId, message);
+										// a snapshot-born node normally answers from its log; Fabric logs at warn, and a copy here must be seen
+										if (joined?.node === getThisNodeName()) logger.warn?.(connectionId, message);
 										else logger.debug?.(connectionId, message);
 									} else {
 										const start = positionBefore(joined!.floor);

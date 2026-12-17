@@ -657,8 +657,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// environment that has the cluster CA chain).
 	// with certificate auth nothing is restored, but a restore an earlier credential attempt left unfinished still stops setup
 	const { getHDBNodeTable } = await import('../replication/knownNodes.ts');
-	const restrictedRoutes =
-		!usingCertAuth &&
+	const restrictedRoutes = async () =>
 		[
 			leaderConfigData.replication?.routes,
 			envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES),
@@ -1508,23 +1507,77 @@ async function cloneApplications(): Promise<void> {
 	});
 }
 
-/** The leader's `hdb_nodes` rows; a leader that cannot list them reads as restricted, so nothing is restored. */
+/** The leader's `hdb_nodes` rows; a leader that refuses to list them reads as restricted, so nothing is restored. */
 async function leaderNodeRows(): Promise<unknown[]> {
 	try {
-		const rows = await leaderRequest({
-			operation: OPERATIONS_ENUM.SEARCH_BY_VALUE,
-			database: SYSTEM_SCHEMA_NAME,
-			table: 'hdb_nodes',
-			search_attribute: 'name',
-			search_value: '*',
-			get_attributes: ['*'],
-		});
+		const rows = await readLeaderForSnapshot("the leader's node rows", () =>
+			leaderRequest({
+				operation: OPERATIONS_ENUM.SEARCH_BY_VALUE,
+				database: SYSTEM_SCHEMA_NAME,
+				table: 'hdb_nodes',
+				search_attribute: 'name',
+				search_value: '*',
+				get_attributes: ['*'],
+			})
+		);
 		if (Array.isArray(rows)) return rows;
+		log(`The leader's node rows came back in a shape this node cannot read; copying instead of restoring snapshots`);
 	} catch (error) {
-		throwIfLeaderAuthFailure(error);
-		log(`Could not read the leader's node rows (${error}); copying instead of restoring snapshots`);
+		if (snapshotRestoreRetries(error)) throw error;
+		log(`The leader refused to list its node rows (${error}); copying instead of restoring snapshots`, 'error');
 	}
 	return [{ replicates: false }];
+}
+
+let simulatedLeaderReadFailures = parseInt(process.env.CLONE_SIMULATE_LEADER_READ_FAILURES, 10) || 0;
+
+/** Unlike `leaderVersion`, a passing fault is waited out: an unknown release means every database is copied. */
+async function snapshotLeaderVersion(): Promise<string | undefined> {
+	if (probedLeaderVersion !== undefined) return probedLeaderVersion;
+	try {
+		const registration: any = await readLeaderForSnapshot("the leader's release", () =>
+			leaderRequest({ operation: 'registration_info' })
+		);
+		if (registration?.version != null) probedLeaderVersion = String(registration.version);
+	} catch (error) {
+		if (snapshotRestoreRetries(error)) throw error;
+		log(`The leader refused to report its release (${error})`, 'error');
+	}
+	return probedLeaderVersion;
+}
+
+/**
+ * A leader read the snapshot step depends on, retried within the snapshot wait while its failure may clear, so a
+ * passing fault never turns into a row copy. A refusal (4xx) is the caller's to judge.
+ */
+async function readLeaderForSnapshot<T>(what: string, read: () => Promise<T>): Promise<T> {
+	const backoff = createBackoff({
+		initialMs: SNAPSHOT_RETRY_MIN_DELAY_MS,
+		minMs: SNAPSHOT_RETRY_MIN_DELAY_MS,
+		maxMs: SNAPSHOT_RETRY_MAX_DELAY_MS,
+		budgetMs: parseInt(process.env.CLONE_SIMULATE_SNAPSHOT_WAIT_LIMIT_MS, 10) || SNAPSHOT_WAIT_LIMIT_MS,
+	});
+	for (;;) {
+		try {
+			// Test hook: fails this many leader reads with a 503 before letting them through
+			if (simulatedLeaderReadFailures > 0) {
+				simulatedLeaderReadFailures--;
+				throw Object.assign(new Error('Simulated leader read failure'), { statusCode: 503 });
+			}
+			return await read();
+		} catch (error) {
+			throwIfLeaderAuthFailure(error);
+			if (!snapshotRestoreRetries(error)) throw error;
+			const delay = backoff.nextDelay();
+			if (delay === undefined)
+				throw new Error(
+					`Could not read ${what} to clone from a snapshot (${error}). Setup resumes on the next start; set CLONE_SKIP_SNAPSHOT=true to copy every database row by row instead`,
+					{ cause: error }
+				);
+			log(`Could not read ${what} to clone from a snapshot (${error}); trying again in ${delay}ms`);
+			await sleep(delay);
+		}
+	}
 }
 
 /**
@@ -1534,7 +1587,7 @@ async function leaderNodeRows(): Promise<unknown[]> {
 async function cloneSnapshots(
 	leaderName: unknown,
 	shardedDatabases: readonly string[],
-	restrictedRoutes: boolean
+	readRestrictedRoutes: () => Promise<boolean>
 ): Promise<void> {
 	const { restoreJoinSnapshot, databasesReservedByRestore, SnapshotJoinBlocked } =
 		await import('../../dataLayer/restoreArchive.ts');
@@ -1575,19 +1628,17 @@ async function cloneSnapshots(
 		return skipped('the clone authenticates with a certificate, or the leader reported no node name');
 	if ((process.env.HARPER_STORAGE_ENGINE || envMgr.get(CONFIG_PARAMS.STORAGE_ENGINE)) === 'lmdb')
 		return skipped('this node uses LMDB');
-	const version = await leaderVersion();
+	const version = await snapshotLeaderVersion();
 	if (!leaderSnapshotJoins(version, packageJson.version)) {
-		log(`Databases are copied, not restored from a snapshot: the leader runs ${version ?? 'an unknown release'}`);
-		return skipped(`the leader runs ${version ?? 'an unknown release'}`);
+		const reason = `the leader runs ${version ?? 'an unknown release'}, and only a leader on this node's release line (${packageJson.version}) serves a snapshot it can join`;
+		log(`Databases are copied, not restored from a snapshot: ${reason}`);
+		return skipped(reason);
 	}
-	let allDb: Record<string, any>;
-	try {
-		allDb = await leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL });
-	} catch (err) {
-		throwIfLeaderAuthFailure(err);
-		log(`Could not describe the leader's databases to clone from a snapshot (${err}); copying instead`);
-		return skipped(`the leader's databases could not be described (${err})`);
-	}
+	// cloneSchemas needs the same answer next, so a refusal here would stop setup there anyway
+	const allDb = await readLeaderForSnapshot("the leader's databases", () =>
+		leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL })
+	);
+	const restrictedRoutes = await readRestrictedRoutes();
 	if (cloneStatus?.record.snapshotsSkipped) cloneStatus.update({ snapshotsSkipped: undefined });
 	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
 	for (const dbName of Object.keys(allDb ?? {})) {
