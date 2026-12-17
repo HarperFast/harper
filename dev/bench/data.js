@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797493943104,
+  "lastUpdate": 1797498332210,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -35109,6 +35109,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw write ops",
             "value": 5281,
+            "unit": "ops"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Chris Barber",
+            "username": "cb1kenobi",
+            "email": "chris@harperdb.io"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d59aafc82d47ae45afa842a914a7e33427c64af1",
+          "message": "Give the MQTT release test's fake socket a removeListener (fix red Unit Test on main) (#5500)\n\n#5321 made the MQTT WebSocket handler swap its pre-auth `holdFrame`\nlistener for `onMessage` with `ws.removeListener`. #5306's\nmqttSubscriptionRelease.test.js was written without #5321 and its fake\nsocket has no `removeListener`, so the swap throws on every connect.\nThe uncaught exception fails the file and takes down the rest of the\nserver suite's run (84 failing on every leg at 2fb811afd).\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T17:52:21Z",
+          "url": "https://github.com/HarperFast/harper/commit/d59aafc82d47ae45afa842a914a7e33427c64af1"
+        },
+        "date": 1797498324951,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "indexed-write baseline",
+            "value": 21655,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed3",
+            "value": 16543,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed5",
+            "value": 10997,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "ttl-churn total inserts",
+            "value": 11753920,
+            "unit": "records"
+          },
+          {
+            "name": "concurrent-rw read ops",
+            "value": 8975,
+            "unit": "ops"
+          },
+          {
+            "name": "concurrent-rw write ops",
+            "value": 7462,
             "unit": "ops"
           }
         ]
