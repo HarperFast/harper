@@ -39,6 +39,8 @@ describe('@rowAccess (#5166)', () => {
 			['a chained $user range', { read: '$user.claims.level=gt=1&=lt=5' }, /chained range/],
 			['a one-value =between=', { read: 'level=between=5' }, /=between= takes two values/],
 			['a three-value $user =between=', { read: '$user.claims.level=between=(1,2,3)' }, /=between= takes two values/],
+			['=between= $user.id alone', { read: 'level=between=$user.id' }, /=between= takes two values/],
+			['=between= $user.provider alone', { read: 'level=between=$user.provider' }, /=between= takes two values/],
 			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
 			['select()', { read: 'select(id)&ownerId==$user.id' }, /select\(\) is not a condition/],
 			['an unknown $user reference', { read: 'ownerId==$user.email' }, /\$user.id, \$user.provider or \$user.claims/],
@@ -227,6 +229,49 @@ describe('@rowAccess (#5166)', () => {
 			});
 		});
 
+		it('binds =between= to one claim that holds the low and the high', () => {
+			const ranged = compileRowAccess({ read: 'level=between=$user.claims.range' }, ATTRIBUTES);
+			const claim = [2, 4];
+			const bound = bindRowAccess(ranged, 'read', principal('u1', { range: claim }));
+			assert.deepStrictEqual(bound, { attribute: 'level', comparator: 'between', value: [2, 4] });
+			assert.notStrictEqual(bound.value, claim, 'the condition holds a copy of the claim');
+			assert.deepStrictEqual(bindRowAccess(ranged, 'read', principal('u1', { range: ['b', 'm'] })), {
+				attribute: 'level',
+				comparator: 'between',
+				value: ['b', 'm'],
+			});
+			const outside = compileRowAccess({ read: 'level=not_between=$user.claims.range' }, ATTRIBUTES);
+			assert.deepStrictEqual(bindRowAccess(outside, 'read', principal('u1', { range: [2, 4] })), {
+				attribute: 'level',
+				comparator: 'between',
+				value: [2, 4],
+				negated: true,
+			});
+		});
+
+		it('fails a one-claim =between= closed, negated or not, unless the claim is a low and a high', () => {
+			const ranged = compileRowAccess({ read: 'level=between=$user.claims.range' }, ATTRIBUTES);
+			const outside = compileRowAccess({ read: 'level=not_between=$user.claims.range' }, ATTRIBUTES);
+			for (const range of [
+				undefined,
+				null,
+				3,
+				'3',
+				[],
+				[1],
+				[1, 2, 3],
+				[null, 5],
+				[1, null],
+				[true, 5],
+				[1, [5]],
+				[{}, 5],
+			]) {
+				const claims = range === undefined ? {} : { range };
+				assert.strictEqual(bindRowAccess(ranged, 'read', principal('u1', claims)), false, JSON.stringify(range));
+				assert.strictEqual(bindRowAccess(outside, 'read', principal('u1', claims)), false, JSON.stringify(range));
+			}
+		});
+
 		it('reads only claims the token itself carries', () => {
 			const tenant = compileRowAccess({ read: 'tenantId==$user.claims.tenant' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(tenant, 'read', principal('u1', Object.create({ tenant: 't1' }))), false);
@@ -274,6 +319,10 @@ describe('@rowAccess (#5166)', () => {
 					featured: RowAccessNote @relationship(from: featuredId) @enumerable
 					notes: [RowAccessNote] @relationship(to: ownerId) @enumerable
 				}
+				type RowAccessLevel @table(database: "row_access_test") @rowAccess(read: "level=between=$user.claims.range") {
+					id: ID @primaryKey
+					level: Int @indexed
+				}
 				type RowAccessCached @table(database: "row_access_test") @rowAccess(read: "ownerId==$user.id") {
 					id: ID @primaryKey
 					ownerId: String @indexed
@@ -300,6 +349,20 @@ describe('@rowAccess (#5166)', () => {
 		it('scopes a search to the rows the principal can read', async () => {
 			const ids = (await collect(Notes.search({ conditions: [] }, { user: bob }))).map((row) => row.id).sort();
 			assert.deepStrictEqual(ids, ['a2', 'b1']);
+		});
+
+		it('scopes rows to the range one claim holds', async () => {
+			const Levels = databases.row_access_test.RowAccessLevel;
+			for (let level = 1; level <= 5; level++) await Levels.put(`l${level}`, { level });
+			const ranged = principal('carol', { range: [2, 4] });
+			const ids = (await collect(Levels.search({ conditions: [] }, { user: ranged }))).map((row) => row.id).sort();
+			assert.deepStrictEqual(ids, ['l2', 'l3', 'l4']);
+			assert.strictEqual((await Levels.get('l3', { user: ranged }))?.level, 3);
+			assert.equal(await Levels.get('l5', { user: ranged }), undefined);
+			// a claim that is not a range reads no rows, rather than failing the query
+			const scalar = principal('dave', { range: 3 });
+			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
+			assert.equal(await Levels.get('l3', { user: scalar }), undefined);
 		});
 
 		it('ANDs the scope with an OR query rather than widening it', async () => {
