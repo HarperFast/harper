@@ -3,6 +3,7 @@ import {
 	createRecordFilter,
 	recordFilterAddress,
 	recordFilterState,
+	resetRecordFilterExpiration,
 	setRecordFilterRules,
 	stopRecordFilterExpiration,
 	recordHeader as recordHeaderConstants,
@@ -324,9 +325,26 @@ describe('record filter deadline', () => {
 		}
 	});
 
-	it('cannot tell a headerless value that spells a header from a row', () => {
+	it('is never for a row whose version is not a time Harper could have written', () => {
+		const earliest = recordHeader.EARLIEST_REMOVABLE_VERSION;
+		const day = recordHeader.VERSION_CLOCK_ALLOWANCE_MS;
+		assert.strictEqual(earliest, Date.UTC(2017, 0, 1));
+		for (const version of [2 ** 33, earliest - 1, Date.now() + day + 60_000, 2 ** 52]) {
+			assert.strictEqual(deadline(both, tombstone({ version })), Infinity, String(version));
+			assert.strictEqual(deadline(both, expired({ version })), Infinity, String(version));
+		}
+		const soon = Date.now() + day - 60_000;
+		for (const version of [earliest, soon]) {
+			assert.strictEqual(deadline(both, tombstone({ version })), version + RETENTION);
+			assert.strictEqual(deadline(both, expired({ version })), EXPIRY_DEADLINE);
+		}
+	});
+
+	it('keeps a headerless value that spells a header unless its first bytes also spell a recent time', () => {
 		const structured = Buffer.from([0x42, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0x08, 0, 0, 0xc0]);
-		assert.strictEqual(deadline(tombstoneOnly, structured), 2 ** 33 + RETENTION);
+		assert.strictEqual(deadline(tombstoneOnly, structured), Infinity);
+		structured.writeDoubleBE(VERSION);
+		assert.strictEqual(deadline(tombstoneOnly, structured), RETENTION_DEADLINE);
 	});
 
 	it('is never for an expiry that is not a time, and takes the epoch itself as one', () => {
@@ -415,7 +433,13 @@ describe('record filter deadline for rows RecordEncoder writes', { skip: cannotL
 
 	it('is compiled with the header constants Harper writes', async () => {
 		const sources = [await load('RecordEncoder.ts'), await load('Table.ts'), await load('auditStore.ts')];
-		const local = new Set(['VERSION_LEADING_BYTE', 'SYMBOL_KEY_LEADING_BYTE', 'REMOVABLE_FLAGS']);
+		const local = new Set([
+			'VERSION_LEADING_BYTE',
+			'SYMBOL_KEY_LEADING_BYTE',
+			'REMOVABLE_FLAGS',
+			'EARLIEST_REMOVABLE_VERSION',
+			'VERSION_CLOCK_ALLOWANCE_MS',
+		]);
 		for (const [name, value] of Object.entries(recordHeader)) {
 			if (local.has(name)) continue;
 			const source = sources.find((module) => typeof module[name] === 'number');
@@ -552,6 +576,34 @@ describe('record filter identity and rule changes', () => {
 			lowestGraceMs: GRACE,
 			expiration: { graceMs: GRACE * 2 },
 		});
+	});
+
+	it('turns expiration off for every store of a database on reset, and for no other database', () => {
+		const database = `${DATABASE}/reset`;
+		const first = createRecordFilter(database, 'a');
+		const second = createRecordFilter(database, 'b');
+		const stopped = createRecordFilter(database, 'c');
+		const elsewhere = createRecordFilter(`${database}-other`, 'a');
+		for (const filter of [first, second, stopped, elsewhere]) {
+			setRecordFilterRules(filter, { expiration: { graceMs: GRACE }, tombstone: { retentionMs: RETENTION } });
+		}
+		stopRecordFilterExpiration(stopped);
+		resetRecordFilterExpiration(database);
+		for (const filter of [first, second]) {
+			assert.strictEqual(deadline(filter, expired()), Infinity);
+			assert.strictEqual(deadline(filter, tombstone()), RETENTION_DEADLINE);
+			assert.deepStrictEqual(recordFilterState(filter), {
+				expirationStopped: false,
+				lowestGraceMs: GRACE,
+				tombstone: { retentionMs: RETENTION },
+			});
+		}
+		assert.strictEqual(recordFilterState(stopped).expirationStopped, true);
+		assert.strictEqual(deadline(elsewhere, expired()), EXPIRY_DEADLINE);
+		setRecordFilterRules(first, { expiration: { graceMs: 1 } });
+		assert.strictEqual(deadline(first, expired()), EXPIRES_AT + 1);
+		assert.strictEqual(recordFilterState(first).lowestGraceMs, 1);
+		assert.throws(() => resetRecordFilterExpiration('' as string), /database path must be a string/);
 	});
 
 	it('keeps the expiration rule off once stopped, whatever is set afterwards', () => {
