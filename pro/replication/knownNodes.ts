@@ -64,7 +64,7 @@ server.nodes = [];
 export function getHDBNodeTable(): HdbNodeTable {
 	return (
 		hdbNodeTable ||
-		(hdbNodeTable = table({
+		((hdbNodeTable = table({
 			table: 'hdb_nodes',
 			database: 'system',
 			attributes: [
@@ -103,8 +103,74 @@ export function getHDBNodeTable(): HdbNodeTable {
 					attribute: '__updatedtime__',
 				},
 			],
-		}) as unknown as HdbNodeTable)
+		}) as unknown as HdbNodeTable) &&
+			keepStoredCA(hdbNodeTable))
 	);
+}
+
+const keepsStoredCA = new WeakSet<HdbNodeTable>();
+// see replication/DESIGN.md, `hdb_nodes` system table
+function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
+	if (keepsStoredCA.has(Nodes)) return Nodes;
+	const writeUpdate = Nodes.prototype._writeUpdate;
+	Nodes.prototype._writeUpdate = function (id: string, recordUpdate: any, fullUpdate: boolean, options?: any) {
+		return writeUpdate.call(
+			this,
+			id,
+			withStoredCA(Nodes.primaryStore, id, recordUpdate, fullUpdate, options),
+			fullUpdate,
+			options
+		);
+	};
+	keepsStoredCA.add(Nodes);
+	return Nodes;
+}
+
+function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdate: boolean, options?: any) {
+	if (recordUpdate == null || typeof recordUpdate !== 'object' || recordUpdate.ca != null) return recordUpdate;
+	// not a record: left for core, since a spread copy would turn it into one
+	if (
+		Array.isArray(recordUpdate) ||
+		ArrayBuffer.isView(recordUpdate) ||
+		recordUpdate instanceof ArrayBuffer ||
+		recordUpdate instanceof SharedArrayBuffer
+	)
+		return recordUpdate;
+	if (!fullUpdate && !('ca' in recordUpdate) && !('ca_info' in recordUpdate)) return recordUpdate;
+	const storedRecord = readStoredNode(store, id);
+	if (storedRecord === UNREADABLE) {
+		// a local write can be retried; refusing a replicated one could block the copy that re-encodes the row (harper-pro#352)
+		if (!options?.isNotification)
+			throw new ServerError(`The hdb_nodes row of ${id} did not decode, so a write without a ca could erase its ca`);
+		logger.warn?.('hdb_nodes row', id, 'did not decode, so a write without a ca may erase its ca');
+		return recordUpdate;
+	}
+	if (storedRecord?.ca == null) return recordUpdate;
+	// ca_info describes ca, so it is kept with it
+	const kept = { ca: storedRecord.ca, ca_info: storedRecord.ca_info };
+	// a full put's body may be the caller's and reused; a patch may be the instance's change set, whose identity the write tracks
+	return fullUpdate || Object.isFrozen(recordUpdate) ? { ...recordUpdate, ...kept } : Object.assign(recordUpdate, kept);
+}
+
+const UNREADABLE = Symbol('unreadable hdb_nodes row');
+// A point read can throw or decode to a non-record or null while the row is on disk (harper-pro#352); the scan read may still decode it.
+// A clean null point read whose key the scan lists with no value, or not at all, is a tombstone, and a removed peer must be addable again (probeNodeRow).
+function readStoredNode(store: NodeStore, id: string): any {
+	let record: any = UNREADABLE;
+	try {
+		record = store.getSync(id);
+	} catch {
+		// left as UNREADABLE for the scan read to settle
+	}
+	if (isValidNodeRecord(record)) return record;
+	let scanned: any;
+	try {
+		for (const { key, value } of store.getRange({ start: id, limit: 1 })) if (key === id) scanned = value;
+	} catch {
+		return UNREADABLE;
+	}
+	if (isValidNodeRecord(scanned)) return scanned;
+	return record == null && scanned == null ? record : UNREADABLE;
 }
 export { REPLICATION_SHARED_STATUS_SLOTS };
 export function getReplicationSharedStatus(
