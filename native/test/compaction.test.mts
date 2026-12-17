@@ -393,7 +393,7 @@ async function missingNativeDependency(): Promise<string | false> {
 		const message = String((error as Error)?.message);
 		const target = currentTarget();
 		const known =
-			(target.endsWith('-glibc') && /GLIBCXX_.* not found.*rocksdb-js/s.test(message)) ||
+			(target.endsWith('-glibc') && /GLIBC(XX)?_.* not found.*rocksdb-js/s.test(message)) ||
 			(target === 'darwin-x64' && /No native build was found.*argon2/s.test(message));
 		if (!known) throw error;
 		return `a native dependency of Harper does not load on this image: ${message.split('\n')[0]}`;
