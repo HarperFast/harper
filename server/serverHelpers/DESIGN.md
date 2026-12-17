@@ -107,9 +107,10 @@ control: a `server.getUser` override's rejection text, and `request.pathname` in
 close. So every `ws.close()` carrying a dynamic reason goes through `toCloseReason()`, which truncates
 on a code-point boundary (harper#2703). `UwsWebSocket.close()` (`uwsServer.ts`) enforces the same
 123-byte limit, RFC 6455 section 7.4 close codes, and `string | Uint8Array` reason types before calling
-native `end()` — stricter than `ws` on fractional codes, objects without `.length`, and `ArrayBuffer`,
-where `ws` truncates or falls back to an empty reason — and rethrows any non-closed-socket error without
-marking the socket closed.
+native `end()` — stricter than `ws` on fractional codes and non-string/non-`Uint8Array` values whose
+`.length` is falsy (such as `{}`, `[]`, `new Uint16Array(0)`, `123`, or `ArrayBuffer`), where `ws`
+truncates or falls back to an empty reason — and rethrows any non-closed-socket error without marking
+the socket closed.
 
 The `ClassName: message` in a close reason is deliberate and not something to sanitize: the class name is
 Harper's error code, and `errorToString` is the correct renderer for client-visible error text — see
