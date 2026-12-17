@@ -7,15 +7,18 @@
  * - blob: the save-tracking guard with the relayed-origin clock window held open, which on a link with no
  *   relayed origin it stays for the life of the connection
  * - alias miss: the transfer-alias lookup a live blob pays until the tail's aliases expire (`blobTimeout`)
- * - alias hit: the `existsSync` an aliased record pays instead of writing its blob
+ * - tracked save: what the guard's true branch adds to a blob save inside the window (the in-flight count)
+ * - alias hit: the `existsSync` an aliased record pays; a same-row borrow then writes nothing, while a cross-row
+ *   alias still saves its own file, streamed from the stored one
  *
- * Usage: npm run pro:build && node benchmarks/copy-tail-live-path.mjs
+ * Usage: npm run pro:build && node pro/benchmarks/copy-tail-live-path.mjs
  */
 
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { copyTailSaveTracked } from '../dist/pro/replication/replicationConnection.js';
+import { copyTailSaveTracked } from '../../dist/pro/replication/replicationConnection.js';
 
 const ITERATIONS = 20_000_000;
 const IO_ITERATIONS = 20_000;
@@ -60,6 +63,19 @@ const blob = nsPerOp(ITERATIONS, (n) => {
 	return hits;
 });
 
+const savesInFlight = new Map();
+const fileIds = Array.from({ length: 1024 }, (_, i) => `blob-${i}`);
+const trackedSave = nsPerOp(ITERATIONS, (n) => {
+	for (let i = 0; i < n; i++) {
+		const fileId = fileIds[i & 1023];
+		savesInFlight.set(fileId, (savesInFlight.get(fileId) ?? 0) + 1);
+		const count = savesInFlight.get(fileId) - 1;
+		if (count) savesInFlight.set(fileId, count);
+		else savesInFlight.delete(fileId);
+	}
+	return savesInFlight.size;
+});
+
 const aliases = new Map();
 for (let i = 0; i < 64; i++) aliases.set(`${i}:${i * 31}`, { at: Date.now() });
 const transferKeys = Array.from({ length: 1024 }, (_, i) => `${1000 + i}:${i * 17}`);
@@ -83,13 +99,21 @@ try {
 		for (let i = 0; i < n; i++) writeFileSync(join(dir, `w${i & 63}`), payload);
 		return n;
 	});
+	const copyRuns = IO_ITERATIONS / 10;
+	await pipeline(createReadStream(stored), createWriteStream(join(dir, 'c-warm')));
+	const copyStart = process.hrtime.bigint();
+	for (let i = 0; i < copyRuns; i++)
+		await pipeline(createReadStream(stored), createWriteStream(join(dir, `c${i & 63}`)));
+	const crossRowCopy = Number(process.hrtime.bigint() - copyStart) / copyRuns;
 	const rows = [
 		['empty loop (baseline)', empty],
 		['frame: window comparisons', frame - empty],
 		['blob: save-tracking guard, clock window open', blob - empty],
 		['blob: alias lookup miss (aliases live)', aliasMiss - empty],
+		['blob in the window: in-flight save count', trackedSave - empty],
 		['aliased record: existsSync on the stored file', aliasHit],
-		[`${BLOB_BYTES / 1024} KB blob write (what an alias replaces)`, write],
+		[`${BLOB_BYTES / 1024} KB blob write (what a same-row borrow skips)`, write],
+		[`cross-row alias: ${BLOB_BYTES / 1024} KB streamed from the stored file`, crossRowCopy],
 	];
 	for (const [name, ns] of rows) console.log(`${name.padEnd(52)} ${ns.toFixed(ns < 10 ? 2 : 0).padStart(10)} ns/op`);
 } finally {

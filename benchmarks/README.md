@@ -17,7 +17,6 @@ This directory contains single-node storage and throughput benchmarks for Harper
 | Lockdown            | `lockdown/`                                          | Per-mode `applications.lockdown` cost in a worker: holey-array string building, msgpackr decode             |
 | Full-text admission | [`full-text-admission.cjs`](full-text-admission.cjs) | Table query preparation with optional scoring and per-field authorization                                   |
 | Ops-API event loop  | [`ops-event-loop/`](ops-event-loop/README.md)        | Longest main-thread event-loop block per operations-API read over the domain socket; worker REST cost       |
-| Copy-tail live path | [`copy-tail-live-path.mjs`](copy-tail-live-path.mjs) | Per-frame and per-blob cost of the base-copy tail tie checks on the replication receive path                |
 
 The three new benchmarks (ST-1, ST-2, ST-5) address gaps called out in §6.3 of the
 Harper Release Testing Strategy and §5 of the v5 Integration Test Plan.
