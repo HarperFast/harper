@@ -81,8 +81,7 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 		closers.add(close);
 		const headers: Record<string, string> = { Authorization: auth, Accept: 'text/event-stream' };
 		if (lastEventId) headers['Last-Event-ID'] = lastEventId;
-		// the response goes out with the first frame, so a stream that sends none must not hold the test; the
-		// deadline stays armed until a stream is handed over or an error body is read
+		// the response goes out with the first frame, so a stream that sends none must not hold the test
 		const due = setTimeout(close, 15_000);
 		let response: Response;
 		try {
@@ -109,7 +108,7 @@ suite('Subscriptions to a table with a BigInt primary key', { skip: skipSuite },
 							if (field === 'data' || field === 'id' || field === 'event')
 								frame[field] = line.slice(colon + 1).replace(/^ /, '');
 						}
-						// a keep-alive comment is not an event, and the tests count frames
+						// a keep-alive comment is not an event
 						if (Object.keys(frame).length > 0) frames.push(frame);
 					}
 				}
