@@ -1068,7 +1068,8 @@ function transactional(
 						admittedTarget,
 						selectedByCaller,
 						context,
-						admittedUser,
+						// a handler may authenticate a request that arrived with no user; no sibling can have advanced that one
+						admittedUser ?? context?.user,
 						rulesAtAdmission
 					)
 >>>>>>> 9b53799f2 (Snapshot the admitted principal before subscribe yields)
