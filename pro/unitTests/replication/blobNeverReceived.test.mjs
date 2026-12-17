@@ -4,6 +4,11 @@
  */
 import assert from 'node:assert';
 import {
+	buildLocalCapabilities,
+	peerSupportsBlobNeverReceived,
+	resolvePeerCapabilities,
+} from '#src/pro/replication/protocolCapabilities';
+import {
 	BLOB_NEVER_RECEIVED_FRAME,
 	isAbandonedPlaceholder,
 	localBlobReceiveKey,
@@ -23,12 +28,18 @@ describe('the never-received blob frame (#5527)', () => {
 		assert.notEqual(localBlobReceiveKey('data', '1f'), localBlobReceiveKey('system', '1f'));
 	});
 
-	it('is a permanent source failure to every receiver version, and names no file', () => {
+	it('goes only to a peer that advertises it, so an earlier receiver keeps the 503', () => {
+		assert.equal(peerSupportsBlobNeverReceived(resolvePeerCapabilities(undefined)), false);
+		assert.equal(peerSupportsBlobNeverReceived(resolvePeerCapabilities({ originFloors: 2 })), false);
+		assert.equal(
+			peerSupportsBlobNeverReceived(resolvePeerCapabilities(buildLocalCapabilities(1000, false, true))),
+			true
+		);
+	});
+
+	it('is a permanent source failure, and names no file', () => {
 		const { error, errorCode, errorStatus, sourceNeverReceived } = BLOB_NEVER_RECEIVED_FRAME;
 		assert.equal(isPermanentSourceBlobErrorCode(errorCode, errorStatus), true);
-		// a receiver that predates status codes reads only the code, one that predates the flag only the status
-		assert.equal(isPermanentSourceBlobErrorCode(errorCode, undefined), true);
-		assert.equal(isPermanentSourceBlobErrorCode(undefined, errorStatus), true);
 		assert.equal(sourceNeverReceived, true);
 		assert.equal(error.includes('/'), false);
 	});

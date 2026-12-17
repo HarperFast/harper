@@ -37,6 +37,7 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 const SEED_RECORDS = 6;
 const COPY_FINALIZE_TIMEOUT_MS = 4000;
 const ESCALATION_CYCLES = 3;
+const PENDING_TYPE = 0xfe; // core's blob header type for a placeholder
 const SOURCE_FIXTURES = ['fixture-blob-pending-source', 'fixture-large-blob-authoritative'];
 const RECEIVER_FIXTURES = ['fixture-large-blob-authoritative'];
 
@@ -91,7 +92,6 @@ const recordCount = (node, signal) =>
 		.then((r) => r.record_count ?? 0)
 		.catch(() => 0);
 
-// Every blob file under `dir` whose header type is core's PENDING_TYPE (0x00fe).
 async function pendingPlaceholders(dir) {
 	const found = [];
 	for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
@@ -101,7 +101,7 @@ async function pendingPlaceholders(dir) {
 		if (!file) continue;
 		try {
 			const { bytesRead, buffer } = await file.read(Buffer.alloc(2), 0, 2, 0);
-			if (bytesRead === 2 && buffer.readUInt16BE(0) === 0xfe) found.push(path);
+			if (bytesRead === 2 && buffer.readUInt16BE(0) === PENDING_TYPE) found.push(path);
 		} finally {
 			await file.close();
 		}
