@@ -352,6 +352,7 @@ export function findSilentProxies(
 	if (pool.length === 0) return found;
 	for (const dbReplicationWorkers of connectionMap.values()) {
 		for (const [database, entry] of dbReplicationWorkers) {
+			if (entry.unsubscribed) continue; // nothing is to run through a host this node dropped
 			const nodes = entry.nodes;
 			for (let i = 1; i < (nodes?.length ?? 0); i++) {
 				const node = nodes[i];
@@ -365,7 +366,8 @@ export function findSilentProxies(
 
 // The primary's fresh payload, followed by the failover nodes the entry still proxies for others.
 export function withHostedProxies(nodes: any[], previous: any[] | undefined): any[] {
-	const hosted = previous?.slice(1).filter((node) => node?.worker && !nodes.some((own) => own.name === node.name));
+	// A proxy with no worker is a main-thread session on a single-threaded node, still live.
+	const hosted = previous?.slice(1).filter((node) => node && !nodes.some((own) => own.name === node.name));
 	return hosted?.length ? [...nodes, ...hosted] : nodes;
 }
 
@@ -2280,8 +2282,13 @@ export async function startOnMainThread(options) {
 		if (upCorrections) for (const connection of upCorrections) connectedToNode(connection);
 		const silentProxies = findSilentProxies(connectionReplicationMap, replicationPool, liveWorkers);
 		for (const { entry, database, node, live } of silentProxies) {
-			if (live) node.worker.postMessage(proxyRetirement(database, entry.url, node));
-			connectToNextWorker(node, database, entry.nodes[0]);
+			// Contained per proxy, like the truth pass above: this tick's stale and wedge recovery still has to run.
+			try {
+				if (live) node.worker.postMessage(proxyRetirement(database, entry.url, node));
+				connectToNextWorker(node, database, entry.nodes[0]);
+			} catch (error) {
+				logger.warn('Error moving failover subscription', database, node.name, 'via', entry.url, error);
+			}
 		}
 		if (silentProxies.length)
 			logger.warn(
