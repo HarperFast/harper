@@ -450,7 +450,8 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 			await waitFor(() => attempts.length === 1);
 			attempts[0].accept();
 			await waitFor(() => closed);
-			await delay(0);
+			// long enough for a PUBLISH that wrongly started to commit before the read below
+			await delay(20);
 		} finally {
 			open.events.removeListener('connected', closeIt);
 		}
