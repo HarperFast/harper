@@ -13788,8 +13788,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// from each other at once, so each would answer the other 503 on every cycle. Registered
 				// before the repair takes the writer lock: see placeholderIsAbandoned.
 				if (originId !== undefined && receivingDataFromNodeIds.includes(originId)) {
-					repairInFlightKey = localBlobReceiveKey(databaseName, getFileId(repairTarget));
-					registerBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
+					try {
+						const key = localBlobReceiveKey(databaseName, getFileId(repairTarget));
+						registerBlobReceiveInFlight(key, auditStore?.rootStore);
+						repairInFlightKey = key;
+					} catch (error) {
+						logger.warn?.(`Could not register the repair of blob ${blobId} as in flight`, error);
+					}
 				}
 				try {
 					finished = decodeFromDatabase(
@@ -13798,8 +13803,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					);
 				} finally {
 					if (!finished && repairInFlightKey) {
-						unregisterBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
+						const key = repairInFlightKey;
 						repairInFlightKey = undefined;
+						try {
+							unregisterBlobReceiveInFlight(key, auditStore?.rootStore);
+						} catch (error) {
+							logger.warn?.(`Could not release the repair registration for blob ${blobId}`, error);
+						}
 					}
 				}
 			}
