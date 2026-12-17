@@ -550,6 +550,7 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 			if (!isIndexed(attribute, attributes) || spelledLength(literal) < literal.length) return undefined;
 			if (comparator === 'starts_with' && unstableKeyUnitAt(literal) >= 0) return undefined;
 <<<<<<< HEAD
+<<<<<<< HEAD
 			const { variants, length } = caseVariants(literal);
 			return length === literal.length ? eitherOf(attribute, comparator, variants) : undefined;
 >>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
@@ -559,6 +560,11 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 			if (variants.length > 1 && FULL_SCAN_COMPARATORS.has(comparator)) return undefined;
 			return eitherOf(attribute, comparator, variants);
 >>>>>>> 09cc39e61 (fix(sql): never push a multi-spelling suffix or substring ILIKE; count spellings before building them)
+=======
+			// a filter per spelling, each a pass over the value, and a full scan per spelling where nothing drives
+			if (FULL_SCAN_COMPARATORS.has(comparator) && spelledLength(literal, 1) < literal.length) return undefined;
+			return eitherOf(attribute, comparator, caseVariants(literal));
+>>>>>>> 90b3568b3 (fix(sql): decide a suffix or substring ILIKE before spelling it; scope the docs' index exceptions)
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -604,11 +610,11 @@ function likeShape(
 	return { attribute, comparator, literal };
 }
 
-function spelledLength(literal: string): number {
+function spelledLength(literal: string, maxSpellings = MAX_CASE_VARIANTS): number {
 	let spellings = 1;
 	for (let i = 0; i < literal.length; i++) {
 		spellings *= caseFoldClass(literal[i]).length;
-		if (spellings > MAX_CASE_VARIANTS || spellings * (i + 1) > MAX_SPELLED_UNITS) return i;
+		if (spellings > maxSpellings || spellings * (i + 1) > MAX_SPELLED_UNITS) return i;
 	}
 	return literal.length;
 }
