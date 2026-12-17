@@ -427,6 +427,8 @@ interface RocksRootDatabase extends RocksDatabaseEx {
 	databaseName?: string;
 	dbisDb?: RocksDatabaseEx;
 	store: any;
+	/** No compaction may remove a record: a restore's proof copy. */
+	keepsEveryRecord?: boolean;
 	retryRisk?: number;
 	flushed: Promise<boolean>;
 	rootStore?: RocksRootDatabase;
@@ -509,14 +511,17 @@ function sizeVerificationTable(): void {
 }
 
 /**
- * Opens a table's primary store with its record filter, which every open of that store has to pass:
- * rocksdb-js refuses a column family two different filters. The filter removes nothing until the table
- * sets its rules (applyRecordFilterRules in Table.ts).
+ * Opens a table's primary store, with its record filter when a compaction may decide from its values:
+ * the database is stamped as holding only headered primary values, and is not a restore's proof copy,
+ * which nothing may remove from. Every open of the store has to pass the same filter, since rocksdb-js
+ * refuses a column family two different ones; the stamp cannot change once the database has a table.
+ * The filter removes nothing until the table sets its rules (applyRecordFilterRules in Table.ts).
  */
-function openPrimaryRocksStore(path: string, options: RocksDatabaseOptions & { name: string }) {
-	const recordFilter = primaryStoreRecordFilter(path, options.name);
+function openPrimaryRocksStore(rootStore: RocksRootDatabase, options: RocksDatabaseOptions & { name: string }) {
+	const filtered = !rootStore.keepsEveryRecord && rootStore.dbisDb?.getSync(RECORD_HEADERS_KEY) === true;
+	const recordFilter = filtered ? primaryStoreRecordFilter(rootStore.path, options.name) : undefined;
 	const store = openRocksDatabase(
-		path,
+		rootStore.path,
 		recordFilter ? { ...options, compactionFilter: { native: recordFilter } } : options
 	);
 	(store as { recordFilter?: RecordFilter }).recordFilter = recordFilter;
@@ -810,6 +815,14 @@ _assignPackageExport('databases', databases);
 _assignPackageExport('tables', tables);
 
 const NEXT_TABLE_ID = Symbol.for('next-table-id');
+/**
+ * Catalog key that says every primary value in this database begins with the record header
+ * (storage-format.md), which is what lets a compaction decide from a value's bytes. It lives in the
+ * database, so it travels with the data through a restore, a clone or a copy. It is written only where
+ * every writer puts the header: on a database that has no table yet (`stampRecordHeaders`) and on a
+ * `copyDb` target. A database migrated by a release that wrote version-less records plainly never has it.
+ */
+export const RECORD_HEADERS_KEY = Symbol.for('record-headers');
 const warnedFullTextStates = new Map<string, string>();
 // Restore every field used by `commonChanged`, plus `indexed` and `indexNulls`,
 // from the durable descriptor. In particular, preserve `indexNulls: false` so
@@ -2146,6 +2159,13 @@ interface InitStoresOptions {
 	openedStores?: StoreOwner;
 }
 
+// Before this database's first table: every primary value it will ever hold is written by this release.
+function stampRecordHeaders(rootStore: RootDatabaseKind, catalog: any) {
+	if (!(rootStore instanceof RocksDatabase) || isReadOnlyMode()) return;
+	for (const _key of catalog.getKeys({ limit: 1 })) return;
+	catalog.putSync(RECORD_HEADERS_KEY, true);
+}
+
 export function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
 	let attributesDbi = rootStore.dbisDb;
 	if (!attributesDbi) {
@@ -2161,6 +2181,7 @@ export function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: Sto
 		}
 		openedStores?.push(attributesDbi);
 		rootStore.dbisDb = markInternalDbiNonVersioned(attributesDbi);
+		stampRecordHeaders(rootStore, attributesDbi);
 	}
 	return attributesDbi;
 }
@@ -2186,6 +2207,7 @@ export function openRestoredGeneration(path: string, databaseName: string): Rest
 	// A proof has no use for derived indexes, and a runtime started here would rebuild or apply into the
 	// generation being proven and still be running when `closeRestoredGeneration` closes its stores.
 	permanentlySuspendDerivedIndexActivation(rootStore);
+	rootStore.keepsEveryRecord = true;
 	const openedStores: any[] = [];
 	const tables: Tables = {};
 	try {
@@ -2466,11 +2488,14 @@ function initStores(
 			// the only list a failed open can release it from
 			const opened =
 				rootStore instanceof RocksDatabase
-					? openPrimaryRocksStore(rootStore.path, {
-							...dbiInit,
-							name: storeNameFor(primaryAttribute.key, primaryAttribute.generation),
-							cache: true,
-						} as any)
+					? openPrimaryRocksStore(
+							rootStore as RocksRootDatabase,
+							{
+								...dbiInit,
+								name: storeNameFor(primaryAttribute.key, primaryAttribute.generation),
+								cache: true,
+							} as any
+						)
 					: (rootStore as any).openDB(primaryAttribute.key, dbiInit as any);
 			openedStores?.push(opened);
 			primaryStore = handleLocalTimeForGets(opened, rootStore);
@@ -4588,6 +4613,7 @@ function internalDbisFor(rootStore: any, target: TableTarget): any {
 			: rootStore.openDB(INTERNAL_DBIS_NAME, internalDbiInit as any);
 	target.owner(rootStore)?.push(dbisDb);
 	rootStore.dbisDb = markInternalDbiNonVersioned(dbisDb);
+	stampRecordHeaders(rootStore, dbisDb);
 	return dbisDb;
 }
 
@@ -5596,11 +5622,14 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 					],
 				};
 				attributesDbi.putSync(generationRowKey(journalId), createJournal);
-				primaryStore = openPrimaryRocksStore(rootStore.path, {
-					...dbiInit,
-					name: storeNameFor(dbiName, generation),
-					cache: true,
-				} as any);
+				primaryStore = openPrimaryRocksStore(
+					rootStore as RocksRootDatabase,
+					{
+						...dbiInit,
+						name: storeNameFor(dbiName, generation),
+						cache: true,
+					} as any
+				);
 			} else {
 				primaryStore = (rootStore as any).openDB(dbiName, dbiInit as any);
 			}
@@ -7515,10 +7544,13 @@ function scheduleGenerationBlobSweep(
 			let result: Awaited<ReturnType<typeof sweepDroppedTableBlobs>>;
 			try {
 				const primaryStore = handleLocalTimeForGets(
-					openPrimaryRocksStore(rootStore.path, {
-						...createOpenDBIObject(false, true),
-						name: row.primaryStore,
-					} as any),
+					openPrimaryRocksStore(
+						rootStore as RocksRootDatabase,
+						{
+							...createOpenDBIObject(false, true),
+							name: row.primaryStore,
+						} as any
+					),
 					rootStore
 				);
 				try {

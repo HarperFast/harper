@@ -6,7 +6,7 @@
 const fs = require('fs-extra');
 const assert = require('node:assert');
 const path = require('path');
-const { table } = require('#src/resources/databases');
+const { table, RECORD_HEADERS_KEY } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
@@ -121,6 +121,15 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 		} finally {
 			cf.close();
 			root.close();
+		}
+	});
+
+	it('stamps its target as holding only headered primary values', function () {
+		const catalog = RocksDatabase.open(targetPath, { name: '__dbis__' });
+		try {
+			assert.strictEqual(catalog.getSync(RECORD_HEADERS_KEY), true);
+		} finally {
+			catalog.close();
 		}
 	});
 

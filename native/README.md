@@ -231,9 +231,14 @@ Every other value is kept (the function returns infinity):
 ### What the caller must guarantee
 
 - Every value in the store was written with the header. A value written without one that happens to
-  begin with the same bytes cannot be told apart from a row. `copyDb` writes the header on every record
-  it migrates, with the oldest version the header can carry for a source record that had none; a store migrated by
-  an earlier Harper can still hold such a record without one.
+  begin with the same bytes cannot be told apart from a row, and a database migrated by an earlier
+  Harper can hold such values. So a primary store opens with its filter only in a database whose
+  catalog carries `RECORD_HEADERS_KEY` (`resources/databases.ts`). Harper writes that key on a
+  database before its first table, and `copyDb` writes it on its target, which gets the header on
+  every record (the oldest version the header can carry for a source record that had none). Every
+  other database, and a restore's proof copy, opens with `compactionFilter: {}`.
+  `unitTests/perFileDatabaseTeardown.js` fails any unit test file that leaves a primary value without
+  the header in a stamped database.
 - Removing the key is the whole cleanup while the `expiration` rule is on. Harper turns it on only for
   a table that is set up to expire records (a TTL or an `@expiresAt` field) and has no index of any
   kind and no source: an index entry would be left without its row, and a
