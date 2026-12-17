@@ -1071,8 +1071,8 @@ function transactional(
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
 				// Shared only when a principal a recheck will re-read (a handler may still set one later) was narrowed by
-				// its role to a select: that select is the copy worth sharing. Any other target, such as a topic distinct
-				// per connection, keeps its own copy with no key built.
+				// its role to a select: that select is the copy worth sharing. Any other target keeps its own copy with no
+				// key built.
 				const admittedTarget = isSubscribeAction
 					? admittedTargetSnapshot(query, !selectedByCaller && query?.select != null && isReauthorized(context?.user))
 					: undefined;
