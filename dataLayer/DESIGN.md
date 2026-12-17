@@ -145,7 +145,9 @@ restored generation is usable.
 - **The proof.** Required column families are checked against `requiredStoreNames`
   (`openRestoredGeneration`); replay runs with `policy: 'restore'`, failing on any skipped entry, torn
   transaction or corrupt frame; `assessBlobReferences` decodes every record strictly, and a reference
-  with neither a file nor a capture marker fails unless `accept_unverified_blobs`.
+  with neither a file nor a capture marker fails unless `accept_unverified_blobs`. A managed restore's
+  references resolve through the parent's `blobRoots`, where it wrote the files (`prove`), never the
+  child's own configuration, which only bounds the backup's blob root count before the purge.
 - **Derived indexes are rebuilt, not restored.** A backup never holds a native index file (an HNSW
   plane, a full-text directory). The proof's generation starts no derived index
   (`openRestoredGeneration`): one would write into the generation being proven and still run after its

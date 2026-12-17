@@ -23,6 +23,7 @@ export {
 	findAndValidateUser,
 	getUserImpl,
 	getUserWithRole,
+	providerPrincipal,
 	isCurrentUser,
 	hasReadRecordChanged,
 	canRetryChangedUser,
@@ -602,6 +603,8 @@ export interface UserProvenance {
 	roleStamp: RecordStamp;
 	/** No hdb_user record had the user's name before or after a component's server.getUser resolved it. */
 	recordless?: boolean;
+	/** An identity-provider principal: its `provider:id` name is not an hdb_user's, so only its role is checked. */
+	identityProvider?: true;
 }
 
 // An own property of a user this module built, so a spread copy carries it without a WeakMap write
@@ -669,6 +672,41 @@ export function deepFreeze<T>(value: T): T {
 	Object.freeze(value);
 	for (const key of Object.keys(value)) deepFreeze(value[key]);
 	return value;
+}
+
+/** Why `providerPrincipal` could not build a principal, for the caller's log; never shown to the client. */
+type ProviderPrincipalFailure = 'missing-role' | 'privileged-role';
+
+/**
+ * A principal for an identity-provider token: no hdb_user record behind it, and the stored role `roleId`.
+ * Its provenance records no user record and the role's version, so a change to the role re-resolves a cached
+ * principal. An hdb_user that happens to share its `provider:id` name is never read for it. A provider can never
+ * grant `super_user` or `cluster_user`: those roles are refused rather than mapped.
+ */
+function providerPrincipal(
+	username: string,
+	roleId: string,
+	fields: Record<string, unknown>
+): User | ProviderPrincipalFailure {
+	const roleEntry = readEntry(systemStore(ROLE_TABLE_NAME), roleId);
+	const role = derivedRole(roleId, roleEntry);
+	if (!role) return 'missing-role';
+	if (role.permission?.super_user || (role.permission as any)?.cluster_user) return 'privileged-role';
+	const user: User = {
+		...fields,
+		username,
+		active: true,
+		role: { ...role, permission: { ...role.permission } },
+	};
+	(user as any)[PROVENANCE] = {
+		username,
+		userStamp: null,
+		roleId,
+		roleStamp: stampOf(roleEntry),
+		recordless: true,
+		identityProvider: true,
+	} satisfies UserProvenance;
+	return user;
 }
 
 function getUserWithRole(username: string): User | undefined {
@@ -964,7 +1002,11 @@ function isRoleRequirementLatched(key: unknown): boolean {
 function isCurrentUser(user: User, admitted?: UserProvenance): boolean {
 	const provenance = recordedProvenance(user, admitted);
 	if (!provenance) return true;
-	if (!isUnchanged(systemStore(USER_TABLE_NAME), provenance.username, provenance.userStamp)) return false;
+	if (
+		!provenance.identityProvider &&
+		!isUnchanged(systemStore(USER_TABLE_NAME), provenance.username, provenance.userStamp)
+	)
+		return false;
 	return (
 		provenance.roleId == null || isUnchanged(systemStore(ROLE_TABLE_NAME), provenance.roleId, provenance.roleStamp)
 	);

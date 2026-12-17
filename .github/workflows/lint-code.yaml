@@ -15,10 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A pull request checks out GitHub's merge commit; its first parent is the base the
-          # design-doc ceilings are compared against.
+          # Depth 2 keeps the second parent of a pull request's merge commit, its head; the design-doc step
+          # fetches the history that links it to the base branch's tip.
           fetch-depth: 2
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.node-version'
           # .node-version holds only the major; without this, setup-node uses whatever release of that major the runner has cached.
@@ -26,24 +26,34 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npm run lint:required
+      - run: npm run check:unit-partition
+      - run: npm run check:pro-boundary
+      - run: npm run check:harper-pack
+      - run: npm run typecheck:native
       - name: Check design docs
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         # A push compares against the tip it replaced, so every commit of a multi-commit push is covered; --push
         # skips the floor rule, which judges one change against the base it was made on.
+        # A pull request is merged onto the base branch's tip in place, so this step is last.
         run: |
           base=
           push=
           if [ "$EVENT" = pull_request ]; then
-            base=HEAD^1
+            lock=$(git rev-parse HEAD:package-lock.json)
+            git fetch --no-tags --filter=blob:none --depth=2147483647 origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+            git checkout --quiet --force --detach "origin/$BASE_REF"
+            git -c user.name=design-docs -c user.email=design-docs@invalid merge --no-commit --no-ff "$HEAD_SHA" ||
+              { echo "::error::$HEAD_SHA does not merge onto the current tip of $BASE_REF; rebase it" >&2; exit 1; }
+            [ "$(git hash-object package-lock.json)" = "$lock" ] || npm ci
+            echo "design docs: ${HEAD_SHA:0:10} merged onto origin/$BASE_REF ($(git rev-parse --short origin/$BASE_REF))"
+            base=origin/$BASE_REF
           elif [ "$EVENT" = push ] && [ -n "${BEFORE//0/}" ]; then
             git fetch --no-tags --depth=1 origin "$BEFORE"
             base=$BEFORE
             push=--push
           fi
           npm run check:design-docs -- ${base:+--base "$base"} $push
-      - run: npm run check:unit-partition
-      - run: npm run check:pro-boundary
-      - run: npm run check:harper-pack
-      - run: npm run typecheck:native

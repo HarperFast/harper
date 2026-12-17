@@ -54,6 +54,7 @@ function mqttListener() {
 		socket.removeListener = (event, handler) => {
 			if (socket.handlers[event] === handler) delete socket.handlers[event];
 		};
+		socket.once = () => {};
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
 		listener(
 			socket,

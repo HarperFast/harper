@@ -17,6 +17,7 @@ This directory contains single-node storage and throughput benchmarks for Harper
 | Lockdown            | `lockdown/`                                          | Per-mode `applications.lockdown` cost in a worker: holey-array string building, msgpackr decode             |
 | Full-text admission | [`full-text-admission.cjs`](full-text-admission.cjs) | Table query preparation with optional scoring and per-field authorization                                   |
 | Ops-API event loop  | [`ops-event-loop/`](ops-event-loop/README.md)        | Longest main-thread event-loop block per operations-API read over the domain socket; worker REST cost       |
+| Row access          | [`row-access.cjs`](row-access.cjs)                   | Per-request cost of `@rowAccess`: scoped one-row reads, serialization and super-user reads beside it        |
 
 The three new benchmarks (ST-1, ST-2, ST-5) address gaps called out in §6.3 of the
 Harper Release Testing Strategy and §5 of the v5 Integration Test Plan.
@@ -484,3 +485,20 @@ moved 2.861→2.676 ms and 2.813→2.677 ms. One small operations case rose
 0.522→0.622 ms while p95 stayed near 1.91 ms. Separate localhost runs and ambient
 load limit causal attribution; these are bounded smoke observations, not
 catalog-scale throughput or production latency guarantees.
+
+## Row access (`row-access.cjs`)
+
+Run the opt-in [`@rowAccess` benchmark](row-access.cjs) from the repository root, after `npm ci` and `npm run build`:
+
+```sh
+node node_modules/mocha/bin/mocha.js benchmarks/row-access.cjs
+```
+
+It measures REST-shaped requests (`checkPermission`, response serialized) through real Tables in one process, in groups whose arms must send the same response:
+
+- a one-row search as a provider principal scoped by `@rowAccess`, against the same row found by an explicit `ownerId` condition, with principals cached, past the 1,000-principal cache, and rebuilt per request as a session cookie's are (from a session row the record cache serves, and from one decoded again);
+- a point get of a principal's own row;
+- `toJSON` on records with an `@enumerable` relationship, with and without some other table declaring rules;
+- a super-user get and search through an `@enumerable` relationship into a table with and without rules.
+
+Arms alternate order each round, and each non-baseline arm reports its median delta paired by round, so drift during a round hits both arms. `ROW_ACCESS_BENCH_ROUNDS` (15) and `ROW_ACCESS_BENCH_ITERATIONS` (2000) size a run. On a build without `@rowAccess` it runs only the baseline arms, which compares the two builds' shared paths. Use the default RocksDB engine on a quiet host; no running Harper or loopback setup is needed.
