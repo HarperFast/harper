@@ -17,6 +17,7 @@ import {
 	dispatchSubscriptionRequest,
 	findSilentProxies,
 	recordProxyWorker,
+	retireHostedProxy,
 	withHostedProxies,
 	findStaleNodeUrls,
 	hasDeadOwner,
@@ -350,7 +351,7 @@ describe('findSilentProxies', () => {
 		const entry = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)], unsubscribed: true };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 	});
-	it('ignores the primary, proxies on responsive or exited workers, and every proxy while the whole pool is kept', () => {
+	it('ignores the primary, proxies on responsive workers, and every proxy while the whole pool is kept', () => {
 		const entry = { worker: stalled, url: B.url, nodes: [B, proxied('a', healthy)] };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 		const onStalled = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)] };
@@ -452,5 +453,34 @@ describe('a replacement whose retired owner writes the shared buffer before drai
 		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
 		status[LAST_LIVENESS_TIME_POSITION] = NOW - 1_000;
 		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, NOW), NOW), 'up');
+	});
+});
+
+describe('retireHostedProxy', () => {
+	const B = { name: 'b', url: 'wss://b:9933' };
+	it('tells the worker running the proxy to drop it, without touching the main thread', () => {
+		const posted = [];
+		const node = { name: 'a', url: 'wss://a:9933' };
+		recordProxyWorker(node, 'worker', { postMessage: (message) => posted.push(message) });
+		const onMain = [];
+		retireHostedProxy('data', B.url, node, async (request) => onMain.push(request));
+		assert.deepStrictEqual(posted, [
+			{ type: 'unsubscribe-from-node', database: 'data', url: B.url, nodes: [node], clearStatus: true },
+		]);
+		assert.deepStrictEqual(onMain, []);
+	});
+	it('unsubscribes on the main thread a proxy with no worker, as a single-threaded node runs it there', () => {
+		const node = { name: 'a', url: 'wss://a:9933' };
+		recordProxyWorker(node, 'main');
+		const onMain = [];
+		retireHostedProxy('data', B.url, node, async (request) => onMain.push(request));
+		assert.deepStrictEqual(onMain, [
+			{ type: 'unsubscribe-from-node', database: 'data', url: B.url, nodes: [node], clearStatus: true },
+		]);
+	});
+	it('contains a main-thread unsubscribe that rejects', async () => {
+		const node = { name: 'a', url: 'wss://a:9933' };
+		retireHostedProxy('data', B.url, node, () => Promise.reject(new Error('closed')));
+		await new Promise((resolve) => setImmediate(resolve));
 	});
 });

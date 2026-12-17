@@ -314,6 +314,7 @@ export function recycleOnReconcileTick(args: {
 	if (worker) {
 		const silence = Math.round((silenceOf(worker, now) ?? 0) / 1000);
 		const reason = `replication worker has not reported for ${silence}s and no responsive sibling can take its subscriptions`;
+		// The cooldown counts attempts: one whose terminate later rejects waits it out too, rather than retrying each tick.
 		if (recycle(worker, reason)) state.lastRecycleAt = now;
 		return;
 	}
@@ -412,13 +413,6 @@ export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment
 }
 
 /**
- * The unsubscribes that drop an entry from its previous owner: the primary session, and each failover
- * subscription proxied through this peer that the same worker holds. A proxy is cached under its own node's
- * key, so the primary's unsubscribe never reaches it, and its reports carry no assignment to fence; left in
- * place, it reconnects when the worker yields and reports against the replacement. Releasing the status
- * claim first keeps either teardown from stamping over the new owner's, and its disconnect from being posted.
- */
-/**
  * Record which worker runs a proxied failover subscription, once its subscribe was dispatched: only the worker
  * that was posted to holds it, so a deferred (dropped) placement records none and findSilentProxies places it
  * again, and a dispatch that throws leaves the previous record for the same retry. Non-enumerable, so the node
@@ -430,6 +424,16 @@ export function recordProxyWorker(node: any, outcome: 'worker' | 'main' | 'defer
 
 export function proxyRetirement(database: string, url: string, node: any): any {
 	return { type: 'unsubscribe-from-node', database, url, nodes: [node], clearStatus: true };
+}
+
+// Drops a proxy hosted through `url` from its worker; with none recorded, the session is the main thread's own.
+export function retireHostedProxy(database: string, url: string, node: any, onMainThread = unsubscribeFromNode): void {
+	const retirement = proxyRetirement(database, url, node);
+	if (node.worker) node.worker.postMessage(retirement);
+	else
+		onMainThread(retirement).catch((error) =>
+			logger.warn('Error retiring failover subscription', database, node.name, 'via', url, error)
+		);
 }
 
 /**
@@ -468,6 +472,13 @@ export function withHostedProxies(nodes: any[], previous: any[] | undefined): an
 	return hosted?.length ? [...nodes, ...hosted] : nodes;
 }
 
+/**
+ * The unsubscribes that drop an entry from its previous owner: the primary session, and each failover
+ * subscription proxied through this peer that the same worker holds. A proxy is cached under its own node's
+ * key, so the primary's unsubscribe never reaches it, and its reports carry no assignment to fence; left in
+ * place, it reconnects when the worker yields and reports against the replacement. Releasing the status
+ * claim first keeps either teardown from stamping over the new owner's, and its disconnect from being posted.
+ */
 export function stalledOwnerRetirements(
 	entry: Pick<ReplicationConnectionStatus, 'worker' | 'nodes'>,
 	database: string,
@@ -2070,8 +2081,8 @@ export async function startOnMainThread(options) {
 				let hasMovedNodes = false;
 				for (const node of existingWorkerEntry.nodes) {
 					// A proxy this peer hosted for another node moves too; its own session would reconnect with this peer.
-					if (node !== existingWorkerEntry.nodes[0] && node.worker)
-						node.worker.postMessage(proxyRetirement(connection.database, existingWorkerEntry.url, node));
+					if (node !== existingWorkerEntry.nodes[0])
+						retireHostedProxy(connection.database, existingWorkerEntry.url, node);
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;

@@ -168,7 +168,10 @@ describe('startReplacementWithRetry', () => {
 		timeout = getTerminateTimeout();
 		setTerminateTimeout(20);
 	});
-	afterEach(() => setTerminateTimeout(timeout));
+	// Unset if beforeEach threw; restoring undefined would hide that failure behind another.
+	afterEach(() => {
+		if (timeout !== undefined) setTerminateTimeout(timeout);
+	});
 
 	it('restarts a crashed worker of any type once, unchanged, when its start succeeds', async () => {
 		let exhausted = 0;
@@ -280,7 +283,10 @@ describe('startUnexpectedReplacementFor (the real replacement start)', () => {
 		timeout = getTerminateTimeout();
 		setTerminateTimeout(20);
 	});
-	afterEach(() => setTerminateTimeout(timeout));
+	// Unset if beforeEach threw; restoring undefined would hide that failure behind another.
+	afterEach(() => {
+		if (timeout !== undefined) setTerminateTimeout(timeout);
+	});
 
 	// A worker whose startUnexpectedReplacement is the production one, with startWorker and the release hold injected.
 	function realWorker({ unexpectedRestarts = 0, start, defer = () => false }) {
