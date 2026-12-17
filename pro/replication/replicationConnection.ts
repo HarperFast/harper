@@ -208,6 +208,7 @@ import {
 	peerSupportsOriginCursors,
 	peerSupportsOwnOriginRecovery,
 	peerSupportsOriginFloors,
+	peerSupportsBlobNeverReceived,
 	peerCertifiesCheckpointFloors,
 	peerSupportsRecordLocks,
 	peerSupportsResidencyNotResident,
@@ -2192,9 +2193,9 @@ export function isSourceBlobNeverReceivedError(error: unknown): boolean {
 }
 
 /**
- * The frame `sendBlobs` forwards for a PENDING placeholder nothing on this node is receiving. 404 and
- * ENOENT are what every released receiver already skips past; `sourceNeverReceived` lets a current one
- * record the hole. The text names no file: the placeholder's own error carries the local path.
+ * The frame `sendBlobs` forwards, to a `blobNeverReceived` peer only, for a PENDING placeholder no receive
+ * on this node is completing. 404 and ENOENT make it unrecoverable; `sourceNeverReceived` makes the
+ * receiver record the hole. The text names no file: the placeholder's own error carries the local path.
  */
 export const BLOB_NEVER_RECEIVED_FRAME = Object.freeze({
 	error: 'BlobReadError: Blob pending replication with no receive in flight at the source',
@@ -13657,6 +13658,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// never be sent from this node: a 503 for it would hold the peer's copy open for good
 					// (harper#5527).
 					const neverReceived =
+						peerCapabilitiesLearned &&
+						peerSupportsBlobNeverReceived(peerCapabilities) &&
 						!storedBody &&
 						!sentAnyChunk &&
 						!wsClosed &&

@@ -1594,8 +1594,6 @@ describe('Blob test', () => {
 			return true;
 		});
 	});
-	// harper#5527: a direct read cannot know whether anything will complete a placeholder, so it stays
-	// 503 and says which kind of 503 it is; the replication sender decides what a peer is told.
 	it('#5527: a PENDING read is marked as a placeholder and stays 503', async () => {
 		const { blob, filePath } = await makeDiskBackedBlob();
 		writePendingStub(filePath);
