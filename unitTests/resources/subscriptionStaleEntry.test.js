@@ -375,7 +375,7 @@ describe('Single-record subscription entry read', () => {
 // A node that does not own a record holds a stub of it: its indexed fields, marked invalidated. A request that
 // asks for the record loaded gets the complete row from its owner, and that row is what the subscriber starts from.
 describe('Single-record subscription starting from a row its request loaded', () => {
-	let Stubs, GatedStubs, Cache, owned, duringAuthorization;
+	let Stubs, GatedStubs, Cache, GatedCache, owned, sourced, duringAuthorization;
 	before(() => {
 		setupTestDBPath();
 		setMainIsWorker(true);
@@ -407,7 +407,18 @@ describe('Single-record subscription starting from a row its request loaded', ()
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
 			audit: true,
 		});
-		Cache.sourcedFrom({ get: (id) => ({ id, name: 'from the source' }) });
+		Cache.sourcedFrom({ get: (id) => sourced(id) });
+		GatedCache = class extends Cache {
+			async allowRead() {
+				const write = duringAuthorization;
+				duringAuthorization = undefined;
+				await write?.();
+				return true;
+			}
+		};
+	});
+	beforeEach(() => {
+		sourced = (id) => ({ id, name: 'from the source' });
 	});
 
 	async function storeStub(id) {
@@ -544,6 +555,29 @@ describe('Single-record subscription starting from a row its request loaded', ()
 			await waitFor(() => events.length > 0);
 			assert.deepEqual(summary(events), [['put', 'from the source']]);
 			assert.strictEqual(Cache.primaryStore.getEntry('unstored').value.name, 'stored');
+		} finally {
+			subscription.end();
+		}
+	});
+
+	it('does not restore a removed row that its source only confirmed as unchanged', async () => {
+		await Cache.put('confirmed', { name: 'stored' });
+		// a 304 hands the request the body already stored here, which is not a fetched one
+		sourced = () => ({ status: 304, headers: {} });
+		const events = [];
+		duringAuthorization = () => Cache.primaryStore.remove('confirmed');
+		const subscription = await GatedCache.subscribe(
+			{ id: 'confirmed', ensureLoaded: true, checkPermission: true, listener: (event) => events.push(event) },
+			undefined,
+			{ noCache: true, noCacheStore: true }
+		);
+		try {
+			assert.strictEqual(duringAuthorization, undefined, 'the removal must run inside the subscribe');
+			assert.strictEqual(Cache.primaryStore.getEntry('confirmed'), undefined);
+			sourced = (id) => ({ id, name: 'from the source' });
+			await Cache.put('confirmed', { name: 'v2' });
+			await waitFor(() => events.some((event) => event.value?.name === 'v2'));
+			assert.deepEqual(summary(events), [['put', 'v2']]);
 		} finally {
 			subscription.end();
 		}

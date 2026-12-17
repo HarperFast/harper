@@ -783,6 +783,11 @@ function isFrozenRecordObject(value: any): boolean {
 // shallow anyway, so a typed-array root needs none. Only freeze plain objects: skip ArrayBuffer
 // views/ArrayBuffers, and short-circuit primitives/null/undefined to avoid a needless native
 // Object.freeze call on the hot read/scan path.
+/**
+ * Entries whose body came from the record's owner or source rather than from this store, so a subscriber
+ * can be started from one that says more than what is stored here.
+ */
+const fetchedEntries = new WeakSet<object>();
 export function freezeRecord(value: any): void {
 	if (value !== null && typeof value === 'object' && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer))
 		Object.freeze(value);
@@ -3206,7 +3211,6 @@ export function makeTable(options): TableResourceClass {
 		#version?: number; // version of the record
 		#entry?: Entry; // the entry from the database
 		#entryLoaded = false;
-		#entryFetched = false; // #entry came from the record's owner or source rather than from this store
 		#savingOperation?: any; // operation for the record is currently being saved
 		#baseReadTxn?: any; // staging handle this instance's uncached pre-load read through
 		#baseReadEntry?: Entry; // what that read returned, reusable as the commit base only while it is still #entry
@@ -4498,14 +4502,12 @@ export function makeTable(options): TableResourceClass {
 		static _updateResource(resource, entry) {
 			resource.#entry = entry;
 			resource.#entryLoaded = true;
-			resource.#entryFetched = false;
 			resource.#record = entry?.value ?? null;
 			resource.#version = entry?.version;
 		}
-		static #installLocalEntry(resource: TableResource, entry: Entry | undefined, baseReadTxn?: any, fetched?: boolean) {
+		static #installLocalEntry(resource: TableResource, entry: Entry | undefined, baseReadTxn?: any) {
 			if (entry) {
 				TableResource._updateResource(resource, entry);
-				resource.#entryFetched = fetched === true;
 			} else {
 				resource.#entryLoaded = true;
 				resource.#record = null;
@@ -4518,7 +4520,6 @@ export function makeTable(options): TableResourceClass {
 		}
 		static #installLoadedEntry(resource: TableResource, entry: Entry | undefined) {
 			TableResource._updateResource(resource, entry);
-			resource.#entryFetched = entry !== undefined;
 			return resource;
 		}
 		/**
@@ -4537,7 +4538,6 @@ export function makeTable(options): TableResourceClass {
 			if (loadedFromSource) {
 				return when(loadedFromSource as Promise<Entry>, (entry) => {
 					TableResource._updateResource(this, entry);
-					this.#entryFetched = entry !== undefined;
 				});
 			}
 		}
@@ -5780,10 +5780,7 @@ export function makeTable(options): TableResourceClass {
 			if (!operation || operation.saved || operation.dropped || operation instanceof ConditionLockWait) return;
 			return operation;
 		}
-		/**
-		 * The entry this instance loaded for `id`, unless it holds a write its own transaction has not committed.
-		 * `#entryFetched` says whether it came from the record's owner or source.
-		 */
+		/** The entry this instance loaded for `id`, unless it holds a write its own transaction has not committed. */
 		#committedEntryFor(id: Id): Entry | undefined {
 			const entry = this.#entry;
 			if (!entry || entry.localTime === PENDING_LOCAL_TIME || this.#stagedWrite()) return;
@@ -11708,8 +11705,9 @@ export function makeTable(options): TableResourceClass {
 					if (!(request.omitCurrent && startTime === undefined)) {
 						// The entry this request loaded was read before authorization, so a commit broadcast since then
 						// reached no listener and only what is stored now delivers it.
-						const loaded = this.#committedEntryFor(thisId);
-						const fetched = loaded !== undefined && this.#entryFetched;
+						// of use only when it was fetched, or on RocksDB where its version can be vouched for
+						const loaded = isRocksDB || fetchedEntries.has(this.#entry) ? this.#committedEntryFor(thisId) : undefined;
+						const fetched = loaded !== undefined && fetchedEntries.has(loaded);
 						// the verification table holding its version means no write to the key since a read stored it
 						if (
 							isRocksDB &&
@@ -14476,12 +14474,7 @@ export function makeTable(options): TableResourceClass {
 		resourceOptions: any,
 		target: RequestTarget | undefined,
 		resource: TableResource | undefined,
-		installLocal: (
-			resource: TableResource | undefined,
-			entry: Entry | undefined,
-			baseReadTxn?: any,
-			fetched?: boolean
-		) => T,
+		installLocal: (resource: TableResource | undefined, entry: Entry | undefined, baseReadTxn?: any) => T,
 		installLoaded: (resource: TableResource | undefined, entry: Entry | undefined) => T
 	): MaybePromise<T> {
 		if (typeof id === 'object' && id && !Array.isArray(id)) {
@@ -14512,8 +14505,8 @@ export function makeTable(options): TableResourceClass {
 				uncachedRead: readsCommitBase || readsCopyBase || undefined,
 			},
 			sync,
-			(entry, _id, fetched) => {
-				const installed = installLocal(resource, entry, readsCommitBase ? readTxn : undefined, fetched);
+			(entry) => {
+				const installed = installLocal(resource, entry, readsCommitBase ? readTxn : undefined);
 				if (request.onlyIfCached) {
 					// don't go into the loading from source condition, but HTTP spec says to
 					// return 504 (rather than 404) if there is no content and the cache-control header
@@ -14652,6 +14645,7 @@ export function makeTable(options): TableResourceClass {
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
 		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
+			if (loaded && typeof loaded === 'object') fetchedEntries.add(loaded);
 			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
 	}
@@ -15260,6 +15254,7 @@ export function makeTable(options): TableResourceClass {
 		if (residentRoute ?? needsResidentLoad(entry, context))
 			return sourceLoad(entry).then((loaded) => {
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
+				if (loaded && typeof loaded === 'object') fetchedEntries.add(loaded);
 				return loaded;
 			});
 		if (hasSourceGet) {
@@ -16690,6 +16685,7 @@ export function makeTable(options): TableResourceClass {
 						residencyId: 0,
 						receivedIdentityRefs: reusedCachedRecord && !audit ? existingIdentityRefs : undefined,
 					} as any;
+					if (updatedRecord && !reusedCachedRecord) fetchedEntries.add(resolvedEntry);
 					// Give the plain object the RecordObject prototype so getExpiresAt/getUpdatedTime
 					// are available on the immediately-resolved entry.
 					if (updatedRecord && updatedRecord.constructor === Object) {
