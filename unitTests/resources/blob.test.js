@@ -37,6 +37,7 @@ const {
 	unregisterBlobReceiveInFlight,
 	isBlobReceiveInFlight,
 	isPendingPlaceholderError,
+	isIdlePendingPlaceholder,
 	createPendingMarkerBarrier,
 	watchInProgressFile,
 	blockBlobSavesForRestore,
@@ -1607,6 +1608,25 @@ describe('Blob test', () => {
 		}
 		assert.equal(isPendingPlaceholderError(Object.assign(new Error('busy'), { statusCode: 503 })), false);
 		assert.equal(isPendingPlaceholderError(undefined), false);
+	});
+	it('#5527: a placeholder is idle only when no writer holds its file', async () => {
+		const { blob, filePath, store } = await makeDiskBackedBlob();
+		assert.equal(isIdlePendingPlaceholder(blob), false, 'a whole file is not a placeholder');
+		writePendingStub(filePath);
+		assert.equal(isIdlePendingPlaceholder(blob), true);
+		// a repair holds this lock from its start until it has published
+		const lockKey = getFileId(blob) + ':blob';
+		assert.equal(store.tryLock(lockKey), true);
+		try {
+			assert.equal(isIdlePendingPlaceholder(blob), undefined);
+		} finally {
+			store.unlock(lockKey);
+		}
+		assert.equal(store.tryLock(lockKey), true, 'the look must leave the writer lock free');
+		store.unlock(lockKey);
+		unlinkSync(filePath);
+		assert.equal(isIdlePendingPlaceholder(blob), false, 'a missing file is not a placeholder');
+		assert.equal(isIdlePendingPlaceholder(await createBlob(Buffer.from('small'))), false);
 	});
 	it('#481: isBlobComplete is false for a PENDING blob (repair sweep treats it as incomplete)', async () => {
 		const { blob, filePath } = await makeDiskBackedBlob();
