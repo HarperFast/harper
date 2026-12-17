@@ -86,7 +86,7 @@ import {
 } from './auditStore.ts';
 import { assertStoredOwnNodeId } from './nodeIdMapping.ts';
 import { handleLocalTimeForGets } from './RecordEncoder.ts';
-import { primaryStoreRecordFilter, type RecordFilter } from './recordFilter.ts';
+import { primaryStoreRecordFilter, resetRecordFiltersOnOpen, type RecordFilter } from './recordFilter.ts';
 import {
 	databasePaths,
 	deleteBlobPaths,
@@ -532,6 +532,7 @@ export function openRocksDatabase(
 	// asked for one, so every open does. `{}` sets no rule; a table's primary store passes its own
 	// (openPrimaryRocksStore). A key present as undefined leaves the family whatever it has.
 	if (!('compactionFilter' in options)) options.compactionFilter = {};
+	if (options.name === undefined) resetRecordFiltersOnOpen(path);
 	sizeVerificationTable();
 	const legacyOptions = options as { compression?: unknown };
 	// A configured codec applies to every column family, overriding whatever per-table metadata

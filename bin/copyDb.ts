@@ -239,6 +239,8 @@ function getRootStores(database): Set<any> {
 const BLOB_COPY_SUFFIX = '-blobs';
 
 const STRUCTURES_KEY = Symbol.for('structures');
+// a version's leading byte is 0x42 (RecordEncoder's decode reads the header by it): April 1970
+const OLDEST_HEADER_VERSION = 2 ** 33;
 // The catalog's Symbol-keyed rows that hold without the source's transaction log. The rest (`seq`, `copyBound`)
 // certify coverage of that log, which a migration does not carry.
 const LOG_INDEPENDENT_CATALOG_KEYS = new Set(['residency_by_id', 'residency_by_set', 'next-table-id']);
@@ -1110,7 +1112,6 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 		let failedRecords = 0;
 		let firstVersioned;
 		let firstCopied;
-		const copyTime = Date.now();
 		const MAX_RETRIES = 1000;
 		let retries = MAX_RETRIES;
 		let start = null;
@@ -1171,19 +1172,20 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 										: undefined
 								);
 							} else {
-								// A source record with no version takes the time of the copy and no flags, so every
-								// value in a primary store begins with the header: a RocksDB compaction decides what
-								// it may remove from those bytes, and a plain body can spell a header by accident.
-								setNextEncoding(copyTime, 0);
+								// A source record with no version gets the header too, with no flags: a RocksDB
+								// compaction decides what it may remove from those bytes, and a plain body can
+								// spell a header by accident. Its version is the oldest the header can carry, so it
+								// still loses to every replicated write, as a record with no version does.
+								setNextEncoding(OLDEST_HEADER_VERSION, 0);
 							}
-							const writtenVersion = version || copyTime;
+							const writtenVersion = version || OLDEST_HEADER_VERSION;
 							written = encodeBlobsWithFilePath(
 								() => targetDbi.putSync(key, value, writtenVersion),
 								typeof key === 'number' ? key : recordsCopied,
 								sourceRootStore
 							);
 							if (version) firstVersioned ??= { key, version };
-							else firstCopied ??= { key, version: copyTime };
+							else firstCopied ??= { key, version: OLDEST_HEADER_VERSION };
 							// Feed only the record's SHAPE to the observer so it accumulates the canonical
 							// classic structure (key list) for this shape; the encoded output is discarded.
 							// A classic/named structure depends only on the keys, so we stub every leaf value

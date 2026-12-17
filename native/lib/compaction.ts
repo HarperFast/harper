@@ -42,6 +42,7 @@ interface NativeBinding {
 	createRecordFilter(databasePath: string, storeName: string): RecordFilter;
 	setRecordFilterRules(filter: RecordFilter, graceMs: number | undefined, retentionMs: number | undefined): void;
 	stopRecordFilterExpiration(filter: RecordFilter): void;
+	resetRecordFilterExpiration(databasePath: string): void;
 	recordFilterRules(filter: RecordFilter): {
 		graceMs: number;
 		retentionMs: number;
@@ -147,6 +148,16 @@ export function setRecordFilterRules(filter: RecordFilter, rules: RecordFilterRu
  */
 export function stopRecordFilterExpiration(filter: RecordFilter): void {
 	binding().stopRecordFilterExpiration(filter);
+}
+
+/**
+ * Turns the expiration rule off for every store of the database at `databasePath`, until rules are set
+ * again. For whoever opens a database: the filters outlive every handle, and a restore can put other
+ * files at the same path. A rule that was stopped stays stopped.
+ */
+export function resetRecordFilterExpiration(databasePath: string): void {
+	if (typeof databasePath !== 'string' || !databasePath) throw new TypeError('The database path must be a string');
+	binding().resetRecordFilterExpiration(databasePath);
 }
 
 export function recordFilterState(filter: RecordFilter): RecordFilterState {
