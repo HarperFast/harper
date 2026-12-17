@@ -513,7 +513,7 @@ function sizeVerificationTable(): void {
  * rocksdb-js refuses a column family two different filters. The filter removes nothing until the table
  * sets its rules (applyRecordFilterRules in Table.ts).
  */
-export function openPrimaryRocksStore(path: string, options: RocksDatabaseOptions & { name: string }) {
+function openPrimaryRocksStore(path: string, options: RocksDatabaseOptions & { name: string }) {
 	const recordFilter = primaryStoreRecordFilter(path, options.name);
 	const store = openRocksDatabase(
 		path,
@@ -532,7 +532,6 @@ export function openRocksDatabase(
 	// asked for one, so every open does. `{}` sets no rule; a table's primary store passes its own
 	// (openPrimaryRocksStore). A key present as undefined leaves the family whatever it has.
 	if (!('compactionFilter' in options)) options.compactionFilter = {};
-	if (options.name === undefined) resetRecordFiltersOnOpen(path);
 	sizeVerificationTable();
 	const legacyOptions = options as { compression?: unknown };
 	// A configured codec applies to every column family, overriding whatever per-table metadata
@@ -581,6 +580,7 @@ export function openRocksDatabase(
 		}
 		mkdirSync(path, { recursive: true });
 	}
+	if (options.name === undefined) resetRecordFiltersOnOpen(path);
 	let db: RocksRootDatabase;
 	if (options.dupSort) {
 		db = new RocksIndexStore(path, options).open() as any;

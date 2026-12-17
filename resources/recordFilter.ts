@@ -7,12 +7,23 @@ import {
 	stopRecordFilterExpiration,
 	type RecordFilter,
 } from '../native/lib/compaction.ts';
+import { realpathSync } from 'node:fs';
 import harperLogger from '../utility/logging/harper_logger.ts';
 
 export type { RecordFilter };
 export { recordFilterState, setRecordFilterRules, stopRecordFilterExpiration };
 
 let available: boolean | undefined;
+
+// rocksdb-js knows a database by its real directory, and refuses a store two different filters: two
+// spellings of one path must name one filter
+function databaseIdentity(databasePath: string): string {
+	try {
+		return realpathSync(databasePath);
+	} catch {
+		return databasePath;
+	}
+}
 
 /**
  * The compaction filter of a table's primary store, the same one on every thread, or undefined when
@@ -32,7 +43,7 @@ export function primaryStoreRecordFilter(databasePath: string, storeName: string
 		}
 	}
 	// a failure here is not a missing addon: a store opened without its filter would conflict with its other opens
-	if (available) return createRecordFilter(databasePath, storeName);
+	if (available) return createRecordFilter(databaseIdentity(databasePath), storeName);
 }
 
 /**
@@ -41,7 +52,7 @@ export function primaryStoreRecordFilter(databasePath: string, storeName: string
  * scan turns its own back on.
  */
 export function resetRecordFiltersOnOpen(databasePath: string): void {
-	if (available) resetRecordFilterExpiration(databasePath);
+	if (available) resetRecordFilterExpiration(databaseIdentity(databasePath));
 }
 
 let settled = false;
