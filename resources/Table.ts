@@ -8916,8 +8916,9 @@ export function makeTable(options): TableResourceClass {
 							id,
 							recreatedVersion
 						);
-					// on the record this commit is based on, so a concurrent write cannot move a row past the rule
-					rowWriteCheck?.(existingRecord, recordToStore);
+					// on the record this commit is based on, so a concurrent write cannot move a row past the rule;
+					// a late delete checks only the row it removes, not the record rebuilt from newer patches
+					rowWriteCheck?.(existingRecord, asDelete ? null : recordToStore);
 					if (!asDelete) this.#record = recordToStore;
 					if (recordToStore && recordToStore.getRecord)
 						throw new Error('Can not assign a record to a record, check for circular references');
