@@ -35,8 +35,7 @@ export class SeedBlobAsset extends Resource {
 	}
 }
 
-// GET /SeedDeploymentRows/{count}?from={n} writes `count` system.hdb_deployment rows, each with a file-backed
-// payload_blob, the way a long deploy history accumulates them.
+// Deployment rows with file-backed payloads, the way a long deploy history accumulates them.
 export class SeedDeploymentRows extends Resource {
 	static loadAsInstance = false;
 
@@ -57,8 +56,7 @@ export class SeedDeploymentRows extends Resource {
 	}
 }
 
-// GET /PadDeploymentRows/{count} writes `count` payload-less hdb_deployment rows keyed after every seeded row, so a
-// full copy of system takes long enough to interrupt past the seeded ones.
+// Keyed after every seeded row, so a full copy of system runs long enough to interrupt past them.
 export class PadDeploymentRows extends Resource {
 	static loadAsInstance = false;
 
@@ -73,7 +71,6 @@ export class PadDeploymentRows extends Resource {
 	}
 }
 
-// GET /CountDeploymentRows/ counts this node's seeded and padding system.hdb_deployment rows.
 export class CountDeploymentRows extends Resource {
 	static loadAsInstance = false;
 

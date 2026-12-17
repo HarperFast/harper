@@ -2,11 +2,11 @@
  * Full copy past many missing hdb_deployment payload blobs (HarperFast/harper#1472, 5.3.7 field report).
  *
  * The leader holds 80 system.hdb_deployment rows whose payload blobs are file-backed, and 49 of those files are
- * gone. A fresh receiver full-copies from it, once straight through and once interrupted mid-table so the system
- * copy has to pick up again after a restart.
+ * gone. A fresh receiver full-copies from it straight through, restarted mid-table, and resumed from a mid-table
+ * cursor.
  *
  * Invariant: the receiver skips each missing payload, finalizes the system copy without a no-progress retry, keeps
- * every row, and takes later system writes and deploys.
+ * every row the copy owes it, and takes later system writes and deploys.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -14,11 +14,13 @@ import { ok, equal } from 'node:assert/strict';
 import { existsSync, readdirSync, rmSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startHarper, teardownHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
+import { startHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
 import {
 	sendOperation,
 	postOperation,
 	readLog,
+	logMark,
+	readLogSince,
 	restartNode,
 	stopAndTeardownNodes,
 	waitForCondition,
@@ -44,6 +46,7 @@ const FIXTURE_PATH = join(
 const SEEDED = 80;
 const MISSING = 49;
 const PADDING = 20_000;
+const RESUME_AFTER = 'seed-30';
 
 function walkBlobFiles(dataRootDir, db) {
 	const root = join(dataRootDir, 'blobs', db);
@@ -63,7 +66,7 @@ function walkBlobFiles(dataRootDir, db) {
 const sharedConfig = (host) => ({
 	analytics: { aggregatePeriod: -1 },
 	logging: { colors: false, console: true, level: 'debug' },
-	// a cursor every few rows, so an interrupted copy resumes mid-table like the field nodes
+	// a cursor every few rows, so a restarted copy has somewhere mid-table to resume from
 	replication: { securePort: host + ':9933', copyCheckpointRecords: 5 },
 });
 
@@ -76,43 +79,42 @@ async function deploymentRows(node, signal) {
 	return response.json();
 }
 
-async function seededRows(node, signal) {
-	return (await deploymentRows(node, signal)).count;
+async function seed(node, path) {
+	const response = await fetch(node.httpURL + path);
+	equal(response.status, 200, await response.text());
 }
 
-async function startPair(ctx, { pad = 0, envB = {} } = {}) {
-	const nodeA = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
-	const nodeB = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
-	await Promise.all(
-		[nodeA, nodeB].map((node) =>
-			startHarper(node, {
-				config: sharedConfig(node.harper.hostname),
-				env: { HARPER_NO_FLUSH_ON_EXIT: true, ...(node === nodeB ? envB : {}) },
-			})
-		)
-	);
-	ctx.nodeA = nodeA.harper;
-	ctx.nodeB = nodeB.harper;
-	const payload = await targz(FIXTURE_PATH);
-	for (const node of [ctx.nodeA, ctx.nodeB]) {
-		await sendOperation(node, { operation: 'deploy_component', project: 'many-rows-fixture', payload, restart: true });
-		await waitForCondition(async (signal) => (await seededRows(node, signal)) >= 0, {
-			timeoutMs: 60_000,
-			description: `${node.hostname} to serve the fixture`,
-		});
-	}
+async function startNode(ctx, key, name, env = {}) {
+	const node = { name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+	// startHarper replaces node.harper, so teardown reads it from the wrapper, even after a failed start
+	(ctx.started ??= []).push(node);
+	await startHarper(node, {
+		config: sharedConfig(node.harper.hostname),
+		env: { HARPER_NO_FLUSH_ON_EXIT: true, ...env },
+	});
+	ctx[key] = node.harper;
+	await sendOperation(node.harper, {
+		operation: 'deploy_component',
+		project: 'many-rows-fixture',
+		payload: await targz(FIXTURE_PATH),
+		restart: true,
+	});
+	await waitForCondition(async (signal) => (await deploymentRows(node.harper, signal)).count >= 0, {
+		timeoutMs: 60_000,
+		description: `${node.harper.hostname} to serve the fixture`,
+	});
+}
 
-	const seeded = await fetch(ctx.nodeA.httpURL + `/SeedDeploymentRows/${SEEDED}`);
-	equal(seeded.status, 200, await seeded.text());
-	equal(await seededRows(ctx.nodeA), SEEDED);
+/** A leader with SEEDED payload rows, MISSING of their files gone, and `pad` payload-less rows after them. */
+async function startLeader(ctx, name, { pad = 0 } = {}) {
+	await startNode(ctx, 'nodeA', name);
+	await seed(ctx.nodeA, `/SeedDeploymentRows/${SEEDED}`);
 	const systemBlobs = walkBlobFiles(ctx.nodeA.dataRootDir, 'system');
 	ok(systemBlobs.length >= SEEDED, `expected a payload file per seeded row, found ${systemBlobs.length}`);
 	for (const p of systemBlobs.slice(0, MISSING)) rmSync(p, { force: true });
-	if (pad) {
-		const padded = await fetch(ctx.nodeA.httpURL + `/PadDeploymentRows/${pad}`);
-		equal(padded.status, 200, await padded.text());
-	}
+	if (pad) await seed(ctx.nodeA, `/PadDeploymentRows/${pad}`);
 	ctx.pad = pad;
+	ctx.expectedSeeded = SEEDED;
 }
 
 async function joinB(ctx) {
@@ -125,23 +127,30 @@ async function joinB(ctx) {
 	});
 }
 
-async function assertConvergedAndLive(ctx) {
+async function assertConvergedAndLive(ctx, logSince = () => readLog(ctx.nodeB)) {
 	const { nodeA, nodeB } = ctx;
 	const finalizedSystem = `bulk copy finalized from ${nodeA.hostname} (db: "system")`;
-	await waitForCondition(async () => (await readLog(nodeB)).includes(finalizedSystem), {
+	await waitForCondition(async () => (await logSince()).includes(finalizedSystem), {
 		timeoutMs: 120_000,
-		description: () => 'B to finalize its system copy',
+		description: 'B to finalize its system copy',
 	});
-	const lines = (await readLog(nodeB)).split('\n');
-	const stalls = lines.filter((line) => line.includes('made no durable progress'));
+	const stalls = (await readLog(nodeB)).split('\n').filter((line) => line.includes('made no durable progress'));
 	equal(stalls.length, 0, `B retried its copy with no durable progress:\n${stalls.join('\n')}`);
-	const copied = await deploymentRows(nodeB);
-	equal(copied.count, SEEDED, 'B is missing copied hdb_deployment rows');
-	equal(copied.pad, ctx.pad, 'B is missing copied padding rows');
+	let rows;
+	await waitForCondition(
+		async (signal) => {
+			rows = await deploymentRows(nodeB, signal);
+			return rows.count === ctx.expectedSeeded && rows.pad === ctx.pad;
+		},
+		{
+			timeoutMs: 30_000,
+			description: () =>
+				`B to hold ${ctx.expectedSeeded} seeded and ${ctx.pad} padding rows (has ${JSON.stringify(rows)})`,
+		}
+	);
 
-	// a system write made after the copy reaches B only once its system copy is live
-	await fetch(nodeA.httpURL + `/SeedDeploymentRows/1?from=${SEEDED}`);
-	await waitForCondition(async (signal) => (await seededRows(nodeB, signal)) === SEEDED + 1, {
+	await seed(nodeA, `/SeedDeploymentRows/1?from=${SEEDED}`);
+	await waitForCondition(async (signal) => (await deploymentRows(nodeB, signal)).count === ctx.expectedSeeded + 1, {
 		timeoutMs: 30_000,
 		description: 'a post-join hdb_deployment row to reach B',
 	});
@@ -167,12 +176,13 @@ async function assertConvergedAndLive(ctx) {
 	ok(peer && !peer.error, `B did not report a successful deploy: ${JSON.stringify(body)}`);
 }
 
-suite('Full copy past many missing deployment payloads (harper#1472)', { timeout: 300_000 }, () => {
+suite('Full copy past many missing deployment payloads (harper#1472)', { timeout: 300_000 }, (suiteCtx) => {
 	const ctx = {};
-	before(() => startPair(ctx));
-	after(() =>
-		Promise.all([ctx.nodeA, ctx.nodeB].map((node) => node && teardownHarper({ harper: node }).catch(() => null)))
-	);
+	before(async () => {
+		await startLeader(ctx, suiteCtx.name);
+		await startNode(ctx, 'nodeB', suiteCtx.name);
+	});
+	after(() => stopAndTeardownNodes((ctx.started ?? []).map((node) => node.harper)));
 
 	test('converges and stays live', async () => {
 		await joinB(ctx);
@@ -180,14 +190,16 @@ suite('Full copy past many missing deployment payloads (harper#1472)', { timeout
 	});
 });
 
-suite('Interrupted full copy past many missing deployment payloads (harper#1472)', { timeout: 300_000 }, () => {
+suite('Interrupted full copy past many missing deployment payloads (harper#1472)', { timeout: 300_000 }, (suiteCtx) => {
 	const ctx = {};
-	before(() => startPair(ctx, { pad: PADDING }));
-	after(() => stopAndTeardownNodes([ctx.nodeA, ctx.nodeB].filter(Boolean)));
+	before(async () => {
+		await startLeader(ctx, suiteCtx.name, { pad: PADDING });
+		await startNode(ctx, 'nodeB', suiteCtx.name);
+	});
+	after(() => stopAndTeardownNodes((ctx.started ?? []).map((node) => node.harper)));
 
-	test('resumes, converges and stays live', async () => {
+	test('picks up again after a restart, converges and stays live', async () => {
 		await joinB(ctx);
-		// interrupt after every seeded row, missing payloads included, has been copied but before the table ends
 		const partial = await waitForCondition(
 			async (signal) => {
 				const rows = await deploymentRows(ctx.nodeB, signal);
@@ -195,35 +207,34 @@ suite('Interrupted full copy past many missing deployment payloads (harper#1472)
 			},
 			{ timeoutMs: 60_000, pollMs: 10, description: 'B to copy the seeded rows' }
 		);
-		ok(partial.pad < PADDING, `B copied the whole table before it could be interrupted`);
+		ok(partial.pad < PADDING, 'B copied the whole table before it could be interrupted');
+		const mark = await logMark(ctx.nodeB);
 		await restartNode(ctx.nodeB);
-		await assertConvergedAndLive(ctx);
+		// only a copy finalized after the restart counts
+		await assertConvergedAndLive(ctx, () => readLogSince(ctx.nodeB, mark));
 	});
 });
 
-suite('Resumed full copy past many missing deployment payloads (harper#1472)', { timeout: 300_000 }, () => {
+suite('Resumed full copy past many missing deployment payloads (harper#1472)', { timeout: 300_000 }, (suiteCtx) => {
 	const ctx = {};
-	before(() =>
-		startPair(ctx, {
-			pad: PADDING,
-			// a copy interrupted mid-table, as the field nodes resumed one: it began before the rows were written
-			envB: {
-				HARPER_TEST_INJECT_COPY_CURSOR_JSON: JSON.stringify({
-					db: 'system',
-					cursor: { copyStartTime: Date.now(), currentTable: 'hdb_deployment', afterKey: 'seed-30', copyOrder: 1 },
-				}),
-			},
-		})
-	);
-	after(() =>
-		Promise.all([ctx.nodeA, ctx.nodeB].map((node) => node && teardownHarper({ harper: node }).catch(() => null)))
-	);
+	before(async () => {
+		await startLeader(ctx, suiteCtx.name, { pad: PADDING });
+		// the copy began after every row was written, so only the resumed scan, not the log tail, can deliver them
+		const cursor = { copyStartTime: Date.now(), currentTable: 'hdb_deployment', afterKey: RESUME_AFTER, copyOrder: 1 };
+		await startNode(ctx, 'nodeB', suiteCtx.name, {
+			HARPER_TEST_INJECT_COPY_CURSOR_JSON: JSON.stringify({ db: 'system', cursor }),
+		});
+		ctx.expectedSeeded = Array.from({ length: SEEDED }, (_, i) => 'seed-' + i).filter((id) => id > RESUME_AFTER).length;
+	});
+	after(() => stopAndTeardownNodes((ctx.started ?? []).map((node) => node.harper)));
 
 	test('resumes from the cursor, converges and stays live', async () => {
 		await joinB(ctx);
 		await assertConvergedAndLive(ctx);
 		ok(
-			(await readLog(ctx.nodeB)).includes('Resuming interrupted copy of database system'),
+			(await readLog(ctx.nodeB)).includes(
+				`Resuming interrupted copy of database system from wss://${ctx.nodeA.hostname}:9933 at table hdb_deployment after key ${RESUME_AFTER}`
+			),
 			'B did not resume its system copy from the injected cursor'
 		);
 	});
