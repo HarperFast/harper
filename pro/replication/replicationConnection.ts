@@ -690,8 +690,9 @@ export function sendFrameEndTxn(
 
 /**
  * Retires every copy-tail tie target that points at a file whose save failed: its aliases, and the queued copy rows
- * still awaiting their commit. A re-delivery of such a row is then applied, or repairs the committed row in place,
- * instead of being skipped for a file that will never hold its bytes. A save still pending keeps its tie.
+ * still awaiting their commit, so no later re-delivery is skipped and aliased to a file that will never hold its
+ * bytes. A committed row's re-delivery then repairs it in place; a row still queued heals only through the reconnect
+ * the failed save holds, since core drops a re-delivery that ties behind it. A save still pending keeps its tie.
  */
 export function retireFailedCopyTieTargets(
 	failedFileId: string,
@@ -7684,6 +7685,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	const blobSavesInFlight = new Map<string, number>();
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
+	function releaseBlobSaveInFlight(fileId: string) {
+		const saves = blobSavesInFlight.get(fileId);
+		if (saves > 1) blobSavesInFlight.set(fileId, saves - 1);
+		else blobSavesInFlight.delete(fileId);
+	}
 	const aliasFilePresent = (blob: any) => {
 		if (blobSaveInFlight(blob)) return true;
 		const path = getFilePathForBlob(blob);
@@ -15002,7 +15008,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				(copyTailTieBelowKey !== 0 || copyTailSourceOpen) && copyTailWindowOpen(copyFrameIndex !== undefined, originId)
 					? getFileId(localBlob)
 					: undefined;
-			if (savingFileId) blobSavesInFlight.set(savingFileId, (blobSavesInFlight.get(savingFileId) ?? 0) + 1);
+			let savingCounted = false;
+			if (savingFileId) {
+				blobSavesInFlight.set(savingFileId, (blobSavesInFlight.get(savingFileId) ?? 0) + 1);
+				savingCounted = true;
+			}
 			let copyBlobGapped = false;
 			let saveFailed = false;
 			// We log the rejection via .catch() and also need the resulting promise — not the
@@ -15017,6 +15027,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// `await Promise.all(outstandingBlobsToFinish)` is waiting on; we deliberately do NOT tear
 					// down here. Classify the failure to decide whether the resume cursor holds or advances.
 					saveFailed = true;
+					// no longer saving from here: the awaits below must not let a re-delivery tie on it again
+					if (savingCounted) {
+						savingCounted = false;
+						releaseBlobSaveInFlight(savingFileId);
+					}
 					retireFailedCopyTieTargets(getFileId(localBlob), tiedLogBlobAliases, queuedCopyRows, getFileId);
 					if (isReplicationConnectionClosedError(err)) {
 						// The connection closed mid-blob (e.g. a peer worker restart in the deploy_component
@@ -15158,11 +15173,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
 					unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
-					if (savingFileId) {
-						const saves = blobSavesInFlight.get(savingFileId);
-						if (saves > 1) blobSavesInFlight.set(savingFileId, saves - 1);
-						else blobSavesInFlight.delete(savingFileId);
-					}
+					if (savingCounted) releaseBlobSaveInFlight(savingFileId);
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);
