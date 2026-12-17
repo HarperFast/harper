@@ -904,7 +904,8 @@ describe('Incremental writes through a caching table to its source', function ()
 			// more records than the table has stripes for its pending writes
 			const ids = Array.from({ length: 1100 }, (_, i) => 'row-' + i);
 			for (const id of ids) records.set(id, { id, title: 'original', price: 10 });
-			await Promise.all(ids.map((id) => Table.get(id)));
+			// in batches: the queue of reads waiting on a source is bounded
+			for (let i = 0; i < ids.length; i += 50) await Promise.all(ids.slice(i, i + 50).map((id) => Table.get(id)));
 			await waitFor(() => ids.every((id) => !Table.primaryStore.hasLock(id) && Table.primaryStore.getEntry(id)?.value));
 			gets = 0;
 			const context = {};
