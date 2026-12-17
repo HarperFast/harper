@@ -105,7 +105,10 @@ status code — and every close site Harper has reaches it from a rejection hand
 surfaces as an unhandled rejection rather than a failed close. Two of the reasons are outside Harper's
 control: a `server.getUser` override's rejection text, and `request.pathname` in REST's no-resource
 close. So every `ws.close()` carrying a dynamic reason goes through `toCloseReason()`, which truncates
-on a code-point boundary (harper#2703).
+on a code-point boundary (harper#2703). `UwsWebSocket.close()` (`uwsServer.ts`) enforces the same
+123-byte limit, RFC 6455 section 7.4 close codes, and `string | Uint8Array` reason types before calling
+native `end()` — stricter than `ws` on objects without `.length` and `ArrayBuffer`, where `ws` falls
+back to an empty reason — and rethrows any non-closed-socket error without marking the socket closed.
 
 The `ClassName: message` in a close reason is deliberate and not something to sanitize: the class name is
 Harper's error code, and `errorToString` is the correct renderer for client-visible error text — see

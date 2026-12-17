@@ -158,19 +158,21 @@ describe('WebSocket.close() validation parity (Node ws vs HARPER_UWS_HTTP=1)', f
 
 				const client = new WebSocket(`ws://127.0.0.1:${running.port}/`);
 				client.on('error', () => {});
+				const deadline = AbortSignal.timeout(5000);
 				try {
 					let prematureClose = false;
-					const closePromise = new Promise((resolve) => {
-						client.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
-					});
-					await once(client, 'open', { signal: AbortSignal.timeout(5000) });
+					const closePromise = once(client, 'close', { signal: deadline }).then(([code, reason]) => ({
+						code,
+						reason: reason.toString(),
+					}));
+					await once(client, 'open', { signal: deadline });
 					client.once('close', () => {
 						prematureClose = true;
 					});
 
 					const waitForMessage = () =>
 						Promise.race([
-							once(client, 'message', { signal: AbortSignal.timeout(5000) }).then(([msg]) => msg.toString()),
+							once(client, 'message', { signal: deadline }).then(([msg]) => msg.toString()),
 							closePromise.then(({ code, reason }) => {
 								throw new Error(`socket closed prematurely (code=${code}, reason=${JSON.stringify(reason)})`);
 							}),
@@ -183,7 +185,6 @@ describe('WebSocket.close() validation parity (Node ws vs HARPER_UWS_HTTP=1)', f
 					assert.ok(caught instanceof expectedErrorClass, `expected ${expectedErrorClass.name}, got ${caught}`);
 					assert.strictEqual(readyStateAfterThrow, 1, 'socket must remain OPEN (readyState=1) after invalid close()');
 
-					// Confirm the connection is still usable for subsequent frames before closing cleanly.
 					client.send('echo-check');
 					const secondReply = await waitForMessage();
 					assert.strictEqual(secondReply, 'echo-ok');
@@ -223,13 +224,20 @@ describe('WebSocket.close() validation parity (Node ws vs HARPER_UWS_HTTP=1)', f
 					};
 
 					const client = new WebSocket(`ws://127.0.0.1:${running.port}/`);
-					const closePromise = new Promise((resolve) => {
-						client.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
-					});
-					await once(client, 'open', { signal: AbortSignal.timeout(5000) });
-					client.send('close-now');
-					const closed = await closePromise;
-					assert.deepStrictEqual(closed, { code: expectedCode, reason: expectedReason });
+					client.on('error', () => {});
+					const deadline = AbortSignal.timeout(5000);
+					try {
+						const closePromise = once(client, 'close', { signal: deadline }).then(([code, reason]) => ({
+							code,
+							reason: reason.toString(),
+						}));
+						await once(client, 'open', { signal: deadline });
+						client.send('close-now');
+						const closed = await closePromise;
+						assert.deepStrictEqual(closed, { code: expectedCode, reason: expectedReason });
+					} finally {
+						client.terminate();
+					}
 				});
 			}
 
