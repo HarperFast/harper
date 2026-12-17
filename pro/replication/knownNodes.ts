@@ -586,13 +586,18 @@ function probeRawRow(store: any, key: unknown, readError: unknown): NodeRowProbe
 		logger.warn?.('hdb_nodes row for', key, 'could not be read:', readError, 'raw read:', error);
 		return { outcome: 'unreadable' };
 	}
-	if (raw === undefined && typeof store.getBinarySync !== 'function' && typeof store.getBinary !== 'function')
+	if (raw === undefined && typeof store.getBinarySync !== 'function' && typeof store.getBinary !== 'function') {
+		logger.warn?.('hdb_nodes row for', key, 'failed to read and the store has no raw read to check it:', readError);
 		return { outcome: 'decode-failure' };
+	}
 	if (raw == null) {
 		logger.warn?.('hdb_nodes row for', key, 'could not be read and its raw read found nothing:', readError);
 		return { outcome: 'unreadable' };
 	}
-	if (typeof store.encoder?.decode !== 'function') return { outcome: 'decode-failure' };
+	if (typeof store.encoder?.decode !== 'function') {
+		logger.warn?.('hdb_nodes row for', key, 'failed to read and the store has no encoder to check it:', readError);
+		return { outcome: 'decode-failure' };
+	}
 	let decoded: any;
 	try {
 		decoded = decodeStrictly(() => store.encoder.decode(raw));
