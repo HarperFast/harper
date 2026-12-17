@@ -9,7 +9,7 @@ const { parse: parseSql } = require('#src/sqlTranslator/parser/parser');
 const { query: runLegacySql } = require('#src/sqlTranslator/memoryEngine/index');
 const { legacyLike } = require('#src/sqlTranslator/legacyLike');
 const { compileExpr } = require('#src/sqlEngine/expressions/compile');
-const { tokenizeLike } = require('#src/sqlEngine/expressions/like');
+const { caseFoldClass, tokenizeLike } = require('#src/sqlEngine/expressions/like');
 const { whereToConditions } = require('#src/sqlEngine/optimizer/whereToConditions');
 const { normalizeStatement } = require('#src/sqlEngine/parser/normalizer');
 const { EngineRuntimeError, EngineUnsupportedError } = require('#src/sqlEngine/errors');
@@ -472,6 +472,170 @@ describe('sqlEngine LIKE ESCAPE normalization', () => {
 			);
 		}
 		assert.throws(() => where("SELECT id FROM dev.t WHERE ip LIKE 't0!%' ESCAPE ip"), EngineUnsupportedError);
+	});
+});
+
+describe('sqlEngine ILIKE', () => {
+	const ilikeExpr = (pattern, escape, negated = false) => ({
+		...likeExpr(pattern, escape, negated),
+		caseInsensitive: true,
+	});
+	const ATTRS = [{ name: 'v', type: 'String', indexed: true }];
+	const where = (sql) => normalizeStatement(parseSql(sql).statements[0], 'select').where;
+	const regExpEqual = (a, b) => new RegExp('^' + a.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&') + '$', 'i').test(b);
+
+	it('normalizes ILIKE, NOT ILIKE, ~~* and !~~* to a case-insensitive like, and LIKE, ~~ and !~~ to a case-sensitive one', () => {
+		for (const [op, negated, caseInsensitive] of [
+			['ILIKE', false, true],
+			['ilike', false, true],
+			['~~*', false, true],
+			['NOT ILIKE', true, true],
+			['not\n\tIlike', true, true],
+			['!~~*', true, true],
+			['LIKE', false, undefined],
+			['~~', false, undefined],
+			['NOT LIKE', true, undefined],
+			['!~~', true, undefined],
+		]) {
+			const like = where(`SELECT id FROM dev.t WHERE ip ${op} 't0!%' ESCAPE '!'`);
+			assert.strictEqual(like.kind, 'like', op);
+			assert.strictEqual(like.negated, negated, op);
+			assert.strictEqual(like.caseInsensitive, caseInsensitive, op);
+			assert.strictEqual(like.escape, '!', op);
+		}
+	});
+
+	it('matches case-insensitively with literal and column-valued patterns, and keeps NULL unknown', () => {
+		const match = (pattern, value, escape) => compileExpr(ilikeExpr(pattern, escape)).eval({ v: value });
+		assert.strictEqual(match('keep%', 'KEEP-1'), true);
+		assert.strictEqual(match('%EP-_', 'keep-1'), true);
+		assert.strictEqual(match('σοφ%', 'ΣΟΦΙΑ'), true);
+		assert.strictEqual(match('s', 'ſ'), false);
+		assert.strictEqual(match('k!%%', 'K%x', '!'), true);
+		assert.strictEqual(match('keep%', null), null);
+		assert.strictEqual(compileExpr(ilikeExpr('keep%', undefined, true)).eval({ v: 'KEEP' }), false);
+		const dynamic = compileExpr({ ...ilikeExpr('', '!', true), pattern: { kind: 'column', name: 'p' } });
+		assert.strictEqual(dynamic.eval({ v: 'KEEP-1', p: 'keep%' }), false);
+		assert.strictEqual(dynamic.eval({ v: 'drop', p: 'keep%' }), true);
+		assert.throws(() => dynamic.eval({ v: 'x', p: 'x!' }), EngineRuntimeError);
+		assert.strictEqual(v2Like('keep%', 'KEEP-1'), false);
+	});
+
+	it("folds each code unit into exactly the units the matcher's RegExp i flag treats as equal", function () {
+		this.timeout(60000);
+		for (let code = 0; code <= 0xffff; code++) {
+			const unit = String.fromCharCode(code);
+			const members = caseFoldClass(unit);
+			assert.ok(members.includes(unit), `U+${code.toString(16)}`);
+			assert.strictEqual(new Set(members).size, members.length, `U+${code.toString(16)}`);
+			for (const member of members) assert.ok(regExpEqual(unit, member), `U+${code.toString(16)} ~ ${member}`);
+		}
+		const probes = 'aAkKsSzZ09_%µμΜσςΣıİiIſ\u212aßẞǅǄǆΘθϑΩωΩ';
+		for (const unit of probes) {
+			const expected = [];
+			for (let code = 0; code <= 0xffff; code++) {
+				const other = String.fromCharCode(code);
+				if (regExpEqual(unit, other)) expected.push(other);
+			}
+			assert.deepStrictEqual([...caseFoldClass(unit)].sort(), expected.sort(), unit);
+		}
+		assert.deepStrictEqual(caseFoldClass('σ').sort(), ['Σ', 'ς', 'σ'].sort());
+		assert.deepStrictEqual(caseFoldClass('ſ'), ['ſ']);
+		assert.deepStrictEqual(caseFoldClass('\u212a'), ['\u212a']);
+		assert.deepStrictEqual(caseFoldClass('k').sort(), ['K', 'k']);
+	});
+
+	describe('index conditions', () => {
+		const convert = (expr) => whereToConditions(expr, ATTRS);
+		const either = (comparator, values) => ({
+			conditions: values.map((value) => ({ attribute: 'v', comparator, value })),
+			operator: 'or',
+		});
+
+		it('pushes the comparator LIKE uses, over every case variant, with no residual', () => {
+			for (const [pattern, comparator] of [
+				['ab%', 'starts_with'],
+				['ab', 'equals'],
+				['%ab', 'ends_with'],
+				['%ab%', 'contains'],
+			]) {
+				const result = convert(ilikeExpr(pattern));
+				assert.deepStrictEqual(result.conditions, [either(comparator, ['ab', 'aB', 'Ab', 'AB'])], pattern);
+				assert.strictEqual(result.residual, undefined, pattern);
+			}
+			assert.deepStrictEqual(convert(ilikeExpr('12-%')).conditions, [
+				{ attribute: 'v', comparator: 'starts_with', value: '12-' },
+			]);
+			assert.deepStrictEqual(convert(ilikeExpr('')).conditions, [{ attribute: 'v', comparator: 'equals', value: '' }]);
+			assert.deepStrictEqual(convert(ilikeExpr('%')).conditions, [
+				{ attribute: 'v', comparator: 'contains', value: '' },
+			]);
+			assert.deepStrictEqual(convert(ilikeExpr('k!%%', '!')).conditions, [either('starts_with', ['k%', 'K%'])]);
+			assert.strictEqual(convert(ilikeExpr('σ%')).conditions[0].conditions.length, 3);
+			assert.strictEqual(convert(ilikeExpr('abcdef%')).conditions[0].conditions.length, 64);
+		});
+
+		it('keeps negated and non-literal patterns residual, as LIKE', () => {
+			for (const expr of [ilikeExpr('ab%', undefined, true), ilikeExpr('a_b%'), ilikeExpr('_b%'), ilikeExpr('a%b')]) {
+				const result = convert(expr);
+				assert.deepStrictEqual(result.conditions, []);
+				assert.strictEqual(result.residual, expr);
+			}
+		});
+
+		it('beyond 64 variants, pushes a top-level prefix or exact pattern as a prefix superset and keeps it residual', () => {
+			for (const pattern of ['abcdefg%', 'abcdefg']) {
+				const expr = ilikeExpr(pattern);
+				const result = convert(expr);
+				assert.strictEqual(result.conditions.length, 1, pattern);
+				assert.strictEqual(result.conditions[0].operator, 'or');
+				assert.strictEqual(result.conditions[0].conditions.length, 64);
+				for (const leg of result.conditions[0].conditions) {
+					assert.strictEqual(leg.comparator, 'starts_with');
+					assert.ok(regExpEqual('abcdef', leg.value), leg.value);
+				}
+				assert.strictEqual(result.residual, expr, pattern);
+			}
+			for (const pattern of ['%abcdefg', '%abcdefg%']) {
+				const expr = ilikeExpr(pattern);
+				assert.deepStrictEqual(convert(expr).conditions, [], pattern);
+				assert.strictEqual(convert(expr).residual, expr, pattern);
+			}
+		});
+
+		it('beyond 64 variants inside a compound, leaves the compound residual', () => {
+			const other = {
+				kind: 'binop',
+				op: '=',
+				left: { kind: 'column', name: 'v' },
+				right: { kind: 'literal', value: 'x', sqlType: 'string' },
+			};
+			const or = { kind: 'logical', op: 'or', args: [ilikeExpr('abcdefg%'), other] };
+			assert.strictEqual(convert(or).residual, or);
+			const small = { kind: 'logical', op: 'or', args: [ilikeExpr('ab%'), other] };
+			assert.strictEqual(convert(small).residual, undefined);
+		});
+
+		it('cuts a range prefix before a unit the key encoding does not keep prefix-stable', () => {
+			for (const pattern of ['ab\ud83d%', 'ab\ud83d\ude00%', 'ab\u0000c%']) {
+				const expr = ilikeExpr(pattern);
+				const result = convert(expr);
+				assert.deepStrictEqual(result.conditions, [either('starts_with', ['ab', 'aB', 'Ab', 'AB'])], pattern);
+				assert.strictEqual(result.residual, expr, pattern);
+			}
+			const expr = ilikeExpr('\ud83d%');
+			assert.deepStrictEqual(convert(expr).conditions, []);
+			assert.deepStrictEqual(convert(ilikeExpr('%\ud83d%')).conditions, [
+				{ attribute: 'v', comparator: 'contains', value: '\ud83d' },
+			]);
+		});
+
+		it('pushes nothing for a column that is not a declared String', () => {
+			for (const type of ['Any', 'Int', undefined]) {
+				const expr = ilikeExpr('ab%');
+				assert.strictEqual(whereToConditions(expr, [{ name: 'v', indexed: true, type }]).residual, expr);
+			}
+		});
 	});
 });
 

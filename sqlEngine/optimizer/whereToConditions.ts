@@ -17,7 +17,7 @@
  */
 
 import type { ExprNode } from '../parser/ast.ts';
-import { tokenizeLike } from '../expressions/like.ts';
+import { caseFoldClass, tokenizeLike } from '../expressions/like.ts';
 import { isBigintSpelling } from '../expressions/values.ts';
 import { autoCast } from '../../utility/common_utils.ts';
 import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
@@ -52,6 +52,9 @@ const BINARY_TO_COMPARATOR: Record<string, string> = {
 	'>': 'gt',
 	'>=': 'ge',
 };
+
+// Each spelling of an ILIKE literal is one more index seek.
+const MAX_CASE_VARIANTS = 64;
 
 const REVERSED_COMPARATOR: Record<string, string> = {
 	lt: 'gt',
@@ -94,6 +97,12 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		// representable condition.
 		if (cond && (attributes === undefined || conditionIsPushable(cond, attributes))) {
 			conditions.push(cond);
+			continue;
+		}
+		const superset = cond ? undefined : caseInsensitivePrefixSuperset(e, attributes);
+		if (superset && conditionIsPushable(superset, attributes)) {
+			conditions.push(superset);
+			residuals.push(e);
 			continue;
 		}
 		// A `!=`/NOT IN conjunct whose only unpushable leg is its not-null guard
@@ -488,29 +497,13 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 			};
 		}
 		case 'like': {
-			if (expr.expr.kind !== 'column') return undefined;
-			const name = expr.expr.name;
-			if (typeOf(name, attributes) !== 'String') return undefined;
-			if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
-			if (expr.negated) return undefined;
-			const tokens = tokenizeLike(expr.pattern.value, expr.escape);
-			const startsPct = tokens[0]?.kind === 'any';
-			const endsPct = tokens.at(-1)?.kind === 'any';
-			let middle = '';
-			for (const token of tokens.slice(startsPct ? 1 : 0, endsPct ? -1 : undefined)) {
-				if (token.kind !== 'literal') return undefined;
-				middle += token.char;
-			}
-			if (startsPct && endsPct) {
-				return { attribute: expr.expr.name, comparator: 'contains', value: middle };
-			}
-			if (startsPct) {
-				return { attribute: expr.expr.name, comparator: 'ends_with', value: middle };
-			}
-			if (endsPct) {
-				return { attribute: expr.expr.name, comparator: 'starts_with', value: middle };
-			}
-			return { attribute: expr.expr.name, comparator: 'equals', value: middle };
+			const shape = likeShape(expr, attributes);
+			if (!shape) return undefined;
+			const { attribute, comparator, literal } = shape;
+			if (!expr.caseInsensitive) return { attribute, comparator, value: literal };
+			if (comparator === 'starts_with' && unstableKeyUnitAt(literal) >= 0) return undefined;
+			const { variants, length } = caseVariants(literal);
+			return length === literal.length ? eitherOf(attribute, comparator, variants) : undefined;
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -533,6 +526,74 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 		default:
 			return undefined;
 	}
+}
+
+/** The LIKE patterns the index rewrite serves: a scalar `String` column, a literal pattern, `%` only at its ends. */
+function likeShape(
+	expr: Extract<ExprNode, { kind: 'like' }>,
+	attributes: IndexedAttribute[] | undefined
+): { attribute: string; comparator: string; literal: string } | undefined {
+	if (expr.expr.kind !== 'column') return undefined;
+	const attribute = expr.expr.name;
+	if (typeOf(attribute, attributes) !== 'String') return undefined;
+	if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
+	if (expr.negated) return undefined;
+	const tokens = tokenizeLike(expr.pattern.value, expr.escape);
+	const startsPct = tokens[0]?.kind === 'any';
+	const endsPct = tokens.at(-1)?.kind === 'any';
+	let literal = '';
+	for (const token of tokens.slice(startsPct ? 1 : 0, endsPct ? -1 : undefined)) {
+		if (token.kind !== 'literal') return undefined;
+		literal += token.char;
+	}
+	const comparator = startsPct ? (endsPct ? 'contains' : 'ends_with') : endsPct ? 'starts_with' : 'equals';
+	return { attribute, comparator, literal };
+}
+
+/**
+ * Every spelling the case-insensitive matcher accepts of the longest prefix of `literal` that has at most
+ * MAX_CASE_VARIANTS of them. A comparator over all spellings of the whole literal selects exactly an ILIKE's rows.
+ */
+function caseVariants(literal: string): { variants: string[]; length: number } {
+	let variants = [''];
+	for (let i = 0; i < literal.length; i++) {
+		const units = caseFoldClass(literal[i]);
+		if (variants.length * units.length > MAX_CASE_VARIANTS) return { variants, length: i };
+		variants =
+			units.length === 1 ? variants.map((v) => v + units[0]) : variants.flatMap((v) => units.map((u) => v + u));
+	}
+	return { variants, length: literal.length };
+}
+
+// ordered-binary writes a surrogate, or a unit below U+0020, so that a key starting with a prefix holding one need
+// not fall in the prefix's range
+function unstableKeyUnitAt(text: string): number {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) return i;
+	}
+	return -1;
+}
+
+function eitherOf(attribute: string, comparator: string, values: string[]): ConditionNode {
+	if (values.length === 1) return { attribute, comparator, value: values[0] };
+	return { conditions: values.map((value) => ({ attribute, comparator, value })), operator: 'or' };
+}
+
+/**
+ * A top-level ILIKE `x%` or `x` that has too many spellings, or an unstable key unit: `starts_with`
+ * over the spellings of a prefix. It selects a superset, so the caller keeps the conjunct as a residual.
+ */
+function caseInsensitivePrefixSuperset(
+	expr: ExprNode,
+	attributes: IndexedAttribute[] | undefined
+): ConditionNode | undefined {
+	if (expr.kind !== 'like' || !expr.caseInsensitive) return undefined;
+	const shape = likeShape(expr, attributes);
+	if (!shape || (shape.comparator !== 'starts_with' && shape.comparator !== 'equals')) return undefined;
+	const unstable = unstableKeyUnitAt(shape.literal);
+	const { variants, length } = caseVariants(unstable < 0 ? shape.literal : shape.literal.slice(0, unstable));
+	return length > 0 ? eitherOf(shape.attribute, 'starts_with', variants) : undefined;
 }
 
 function pickColumnAndLiteral(
