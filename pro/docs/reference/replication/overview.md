@@ -562,6 +562,10 @@ Query the `hdb_nodes` system table to inspect the current known nodes and their 
 
 The `hdb_certificate` table contains the certificates used for replication connections.
 
+### Writing `hdb_nodes` Rows Directly
+
+A write to an `hdb_nodes` row that leaves `ca` out, or sets it to `null`, keeps the row's stored `ca` and `ca_info`, on the node that takes the write and on every node it replicates to. Nodes trust a peer through its row's `ca`, so a write from a tool that never learned it, such as an `upsert` of `{ name, replicates, url }`, no longer breaks connections to that peer. To replace the `ca`, write the new one. To clear it, write `ca: ''`. `remove_node` still deletes the row. If the stored row cannot be read, such a write on the local node fails with an error and can be retried.
+
 ## See Also
 
 - [Clustering Operations](./clustering.md) — Operations API for managing cluster nodes and subscriptions
