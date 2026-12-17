@@ -216,6 +216,17 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 			await assertMatches('new', "name ILIKE 'keep%'", ['k1', 'k2', 'k3']);
 			await assertMatches('new', "name ILIKE 'customer-%'", ['c6', 'c7']);
 			await assertMatches('new', "(name ~~* 'keep-1' OR name = 'drop-4')", ['d4', 'k1']);
+			for (const [where, expected] of [
+				["name ILIKE 'customer-%' ORDER BY id", ['c6', 'c7']],
+				["name ILIKE 'keep%' ORDER BY id DESC LIMIT 2", ['k3', 'k2']],
+			]) {
+				const rows = await sql('new', `SELECT id FROM ${TABLE} WHERE ${where}`);
+				assert.deepStrictEqual(
+					rows.map((row) => row.id),
+					expected,
+					where
+				);
+			}
 			await assertMatches('new', "(name ILIKE 'customer-%' OR name = 'drop-4')", ['c6', 'c7', 'd4']);
 			await assertMatches('new', "((name ILIKE '%ep-%' AND grp = 'g') OR name = 'drop-4')", ['d4', 'k1', 'k2', 'k3']);
 		});

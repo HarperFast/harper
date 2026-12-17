@@ -677,6 +677,11 @@ describe('sqlEngine ILIKE', () => {
 			assert.deepStrictEqual(convert(ilikeExpr('0'.repeat(255) + 'ab')).conditions.map(shape), [
 				checked('starts_with', ['0'.repeat(255) + 'ab', '0'.repeat(255) + 'Ab']),
 			]);
+			const primaryKey = [{ name: 'v', type: 'String', indexed: true, isPrimaryKey: true }];
+			assert.deepStrictEqual(
+				whereToConditions(ilikeExpr('0'.repeat(256) + 'abcde%'), primaryKey).conditions.map(shape),
+				[checked('starts_with', ['0'.repeat(256)])]
+			);
 			const result = convert(ilikeExpr('abcdef' + '0'.repeat(9_000) + 'g%'));
 			assert.strictEqual(result.conditions[0].conditions.length, 64);
 			assert.strictEqual(result.conditions[0].conditions[0].value.length, 257);

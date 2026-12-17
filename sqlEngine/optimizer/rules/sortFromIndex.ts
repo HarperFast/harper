@@ -13,7 +13,7 @@
  */
 
 import type { LogicalPlan } from '../../logical/op.ts';
-import { whereToConditions, conditionUsesIndex, holdsRangeUnion, rangeUnionOn } from '../whereToConditions.ts';
+import { whereToConditions, conditionUsesIndex, holdsSpellings } from '../whereToConditions.ts';
 
 export function sortFromIndex(plan: LogicalPlan): LogicalPlan | null {
 	return rewrite(plan);
@@ -31,16 +31,11 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const attributes = child.boundTable?.attributes;
 				const column = attributes?.find((a) => a.name === attribute);
 				if (!column?.indexed) return { ...plan, input: child };
-				const { conditions } = whereToConditions(child.pushedFilter, attributes);
-				if (!column.isPrimaryKey && !conditions.some((c) => conditionUsesIndex(c, attributes, true)))
-					return { ...plan, input: child };
-				// A split range on the sort attribute streams as an ordered union (`orderedUnion`) when it is the scan's
-				// only condition: a more selective sibling must not be forced to follow it. Table.search orders no other
-				// scan holding one.
-				// a @rowAccess scope the search adds would be forced to follow it too
-				const scoped = Boolean((child.boundTable?.resource as { rowAccess?: unknown } | undefined)?.rowAccess);
-				const ordered = !scoped && conditions.length === 1 && rangeUnionOn(conditions[0]) === attribute;
-				if (!ordered && conditions.some(holdsRangeUnion)) return { ...plan, input: child };
+				const driving = whereToConditions(child.pushedFilter, attributes).conditions.filter((c) =>
+					conditionUsesIndex(c, attributes, true)
+				);
+				if (!column.isPrimaryKey && driving.length === 0) return { ...plan, input: child };
+				if (driving.some(holdsSpellings)) return { ...plan, input: child };
 				return { ...child, pushedSort: [key] };
 			}
 			return { ...plan, input: child };
