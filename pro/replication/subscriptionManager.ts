@@ -426,10 +426,17 @@ export function proxyRetirement(database: string, url: string, node: any): any {
 	return { type: 'unsubscribe-from-node', database, url, nodes: [node], clearStatus: true };
 }
 
-// Drops a proxy hosted through `url` from its worker; with none recorded, the session is the main thread's own.
-export function retireHostedProxy(database: string, url: string, node: any, onMainThread = unsubscribeFromNode): void {
+// Drops a proxy hosted through `url` from its worker while that worker can still be told; otherwise (none recorded,
+// or one that is gone) any session is the main thread's own.
+export function retireHostedProxy(
+	database: string,
+	url: string,
+	node: any,
+	live = Boolean(node.worker),
+	onMainThread = unsubscribeFromNode
+): void {
 	const retirement = proxyRetirement(database, url, node);
-	if (node.worker) node.worker.postMessage(retirement);
+	if (live) node.worker.postMessage(retirement);
 	else
 		onMainThread(retirement).catch((error) =>
 			logger.warn('Error retiring failover subscription', database, node.name, 'via', url, error)
@@ -2406,12 +2413,7 @@ export async function startOnMainThread(options) {
 		for (const { entry, database, node, live } of silentProxies) {
 			// Contained per proxy, like the truth pass above: this tick's stale and wedge recovery still has to run.
 			try {
-				const retirement = proxyRetirement(database, entry.url, node);
-				if (live) node.worker.postMessage(retirement);
-				else
-					unsubscribeFromNode(retirement).catch((error) =>
-						logger.warn('Error retiring failover subscription', database, node.name, 'via', entry.url, error)
-					);
+				retireHostedProxy(database, entry.url, node, live);
 				connectToNextWorker(node, database, entry.nodes[0]);
 				if (node.worker) (movedProxies ??= []).push(`${database}/${node.name} via ${entry.url}`);
 			} catch (error) {
