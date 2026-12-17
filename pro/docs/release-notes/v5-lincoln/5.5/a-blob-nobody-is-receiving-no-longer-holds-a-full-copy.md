@@ -10,4 +10,4 @@ A node now answers `503` for a placeholder only while it is receiving that blob 
 
 A peer with no such direct connection still waits, because the node it is copying from may be its only source for that record. That wait ends as before, when `replication.blobGapEscalationCycles` or `replication.blobGapEscalationMs` is reached.
 
-Both nodes need this version. A node on an earlier version that copies from an upgraded node still gets the `503` and waits as before.
+Both nodes need this version. A node on an earlier version that copies from an upgraded node waits as before.
