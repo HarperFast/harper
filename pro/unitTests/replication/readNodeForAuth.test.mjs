@@ -14,7 +14,8 @@
  * resolveNodeForAuth fixes the wedge at the auth decision: when the point lookup yields no valid
  * record but the key is RANGE-VISIBLE (a known peer), it is recovered to a minimal `{ name }`
  * descriptor (the name is the primary key, which the scan path lists reliably), so a
- * certificate-validated peer is authorized instead of stranded. Keying off range-visibility — not
+ * certificate-validated peer is authorized instead of stranded. A clean null is not such a misread:
+ * it is a remove_node tombstone, which keeps its key range-visible and is refused (harper#4859). Keying off range-visibility — not
  * the point-lookup `doesExist`/`get`, which is the very path that misreads — is deliberate. A
  * genuinely unknown (not range-visible) hostname still returns undefined.
  *
