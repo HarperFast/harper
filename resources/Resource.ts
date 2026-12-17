@@ -1374,7 +1374,8 @@ function registerLiveSubscriptionForContext(
 			if (admittedAttributes === UNWATCHED_ATTRIBUTES) return true;
 			const current: ReadonlySet<string> | null | undefined = resourceClass._readableAttributes(fresh);
 			if (current !== verifiedAttributes) {
-				if (!readsEveryAttribute(current, admittedAttributes)) return false;
+				// the subscriptions of one role share both sets, so a pass compares each pair once
+				if (!pass.memo(current, admittedAttributes, readsEveryAttribute)) return false;
 				verifiedAttributes = current;
 			}
 			return true;
