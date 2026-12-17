@@ -539,10 +539,11 @@ describe('sqlEngine ILIKE', () => {
 			}
 			assert.deepStrictEqual([...caseFoldClass(unit)].sort(), expected.sort(), unit);
 		}
-		assert.deepStrictEqual(caseFoldClass('σ').sort(), ['Σ', 'ς', 'σ'].sort());
+		assert.deepStrictEqual([...caseFoldClass('σ')].sort(), ['Σ', 'ς', 'σ'].sort());
+		assert.ok(Object.isFrozen(caseFoldClass('µ')));
 		assert.deepStrictEqual(caseFoldClass('ſ'), ['ſ']);
 		assert.deepStrictEqual(caseFoldClass('\u212a'), ['\u212a']);
-		assert.deepStrictEqual(caseFoldClass('k').sort(), ['K', 'k']);
+		assert.deepStrictEqual([...caseFoldClass('k')].sort(), ['K', 'k']);
 	});
 
 	describe('index conditions', () => {
@@ -556,13 +557,34 @@ describe('sqlEngine ILIKE', () => {
 			for (const [pattern, comparator] of [
 				['ab%', 'starts_with'],
 				['ab', 'equals'],
-				['%ab', 'ends_with'],
-				['%ab%', 'contains'],
 			]) {
 				const result = convert(ilikeExpr(pattern));
 				assert.deepStrictEqual(result.conditions, [either(comparator, ['ab', 'aB', 'Ab', 'AB'])], pattern);
 				assert.strictEqual(result.residual, undefined, pattern);
 			}
+			const driver = {
+				kind: 'binop',
+				op: '=',
+				left: { kind: 'column', name: 'v' },
+				right: { kind: 'literal', value: 'x', sqlType: 'string' },
+			};
+			for (const [pattern, comparator] of [
+				['%ab', 'ends_with'],
+				['%ab%', 'contains'],
+			]) {
+				const expr = ilikeExpr(pattern);
+				assert.deepStrictEqual(convert(expr).conditions, [], pattern);
+				assert.strictEqual(convert(expr).residual, expr, pattern);
+				const or = { kind: 'logical', op: 'or', args: [{ kind: 'logical', op: 'and', args: [driver, expr] }, driver] };
+				assert.deepStrictEqual(
+					convert(or).conditions[0].conditions[0].conditions[1],
+					either(comparator, ['ab', 'aB', 'Ab', 'AB']),
+					pattern
+				);
+			}
+			assert.deepStrictEqual(convert(ilikeExpr('a1-b2-c%')).conditions, [
+				either('starts_with', ['a1-b2-c', 'a1-b2-C', 'a1-B2-c', 'a1-B2-C', 'A1-b2-c', 'A1-b2-C', 'A1-B2-c', 'A1-B2-C']),
+			]);
 			assert.deepStrictEqual(convert(ilikeExpr('12-%')).conditions, [
 				{ attribute: 'v', comparator: 'starts_with', value: '12-' },
 			]);
@@ -628,6 +650,11 @@ describe('sqlEngine ILIKE', () => {
 			assert.deepStrictEqual(convert(ilikeExpr('%\ud83d%')).conditions, [
 				{ attribute: 'v', comparator: 'contains', value: '\ud83d' },
 			]);
+			const long = ilikeExpr('abcdef' + '0'.repeat(9_000) + 'g%');
+			const result = convert(long);
+			assert.strictEqual(result.conditions[0].conditions.length, 64);
+			assert.strictEqual(result.conditions[0].conditions[0].value.length, 9_006);
+			assert.strictEqual(result.residual, long);
 		});
 
 		it('pushes nothing for a column that is not a declared String', () => {
