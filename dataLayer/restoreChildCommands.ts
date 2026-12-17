@@ -24,6 +24,7 @@ import {
 import { replayLogs, type ReplaySummary } from '../resources/replayLogs.ts';
 import {
 	assessBlobReferences,
+	BULK_SCAN_READAHEAD_BYTES,
 	databasePaths,
 	getBlobPathsForDatabaseName,
 	highestAuditedBlobFileId,
@@ -410,7 +411,7 @@ function scanRemainingStores(args: ApplyAndProveArgs, generation: RestoredGenera
 	const read: string[] = [];
 	const readToEnd = (store: any, name: string) => {
 		try {
-			for (const _key of store.getRange({ values: false, snapshot: false }));
+			for (const _key of store.getRange({ values: false, snapshot: false, readaheadSize: BULK_SCAN_READAHEAD_BYTES }));
 		} catch (error) {
 			throw new Error(`${provenDatabase(args.databaseName, staged)} could not read its store '${name}'`, {
 				cause: error,

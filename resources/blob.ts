@@ -4108,6 +4108,10 @@ function formatKey(key: unknown): string {
 	}
 }
 
+// A restore proof reads every store to its end. On cloud block storage 4 KB reads run near 10 MB/s
+// against ~200 MB/s sequential; a 2 MB read-ahead brought a cold primary-store scan from 15 to 140 MB/s.
+export const BULK_SCAN_READAHEAD_BYTES = 2 * 1024 * 1024;
+
 /**
  * Decodes every record of every table and resolves each file-backed blob reference, for a restore that
  * must not publish a generation it cannot read. Unlike {@link findIncompleteBlobRefs}, a record that
@@ -4137,7 +4141,9 @@ export async function assessBlobReferences(
 		let scanned = 0;
 		let entry: any;
 		let inEntry = false;
-		const entries = table.primaryStore.getRange({ versions: true, snapshot: false })[Symbol.iterator]();
+		const entries = table.primaryStore
+			.getRange({ versions: true, snapshot: false, readaheadSize: BULK_SCAN_READAHEAD_BYTES })
+			[Symbol.iterator]();
 		try {
 			// strict only for the synchronous read of each entry: the scan yields between entries, and
 			// reads by anything else on this thread keep the lenient decode
