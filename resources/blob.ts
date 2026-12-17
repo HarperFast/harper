@@ -99,7 +99,7 @@ const ERROR_TYPE = 0xff;
 // A write that aborted on a re-streamable external source (replication receive / origin fetch) stamps the
 // file with this type so a downstream read returns 503 (retry) rather than 500 (confidently incomplete).
 // The re-stream builds a fresh blob and takes a NEW file id (harper-pro's `createBlob` → `saveBlob`), so
-// this stub is orphaned rather than overwritten; a terminal give-up unlinks it (→ 404). No path rewrites
+// this stub is orphaned rather than overwritten; a terminal give-up unlinks a freshly minted one (→ 404). No path rewrites
 // a published blob file in place: `repairBlobFile` is the only same-id writer and it publishes via a
 // `.repair` temp + rename. Distinct from ERROR_TYPE (a permanent corrupt/error stub, replicated as-is).
 // See harper-pro#481.
@@ -163,15 +163,37 @@ function pendingPlaceholderError(filePath: string): BlobReadError {
 	return error;
 }
 
-/**
- * Whether a read failed because the file is a PENDING placeholder. A direct read answers that with 503
- * whoever wrote it (an aborted receive, a backup capture). Only a consumer that knows whether anything
- * can still complete the file may treat it as permanent: replication's `sendBlobs` (harper#5527).
- */
+/** A direct read answers a PENDING placeholder with 503 whoever wrote it: an aborted receive, a backup capture. */
 export function isPendingPlaceholderError(error: unknown): boolean {
 	return (error as { pendingPlaceholder?: boolean } | null)?.pendingPlaceholder === true;
 }
 
+/**
+ * Whether the blob's file is a PENDING placeholder that nothing is writing: looked at under the writer
+ * lock, which a repair holds from its start until it has published, so the answer cannot straddle one.
+ * `undefined` when a writer holds the lock or the file could not be inspected.
+ */
+export function isIdlePendingPlaceholder(blob: Blob): boolean | undefined {
+	const storageInfo = storageInfoForBlob.get(blob);
+	const store = storageInfo?.store;
+	if (!storageInfo?.fileId || !store) return false;
+	const lockKey = storageInfo.fileId + ':blob';
+	let locked = false;
+	let fd: number | undefined;
+	try {
+		if (!(locked = store.tryLock(lockKey))) return undefined;
+		fd = openSync(getFilePath(storageInfo), 'r');
+		const header = Buffer.allocUnsafe(HEADER_SIZE);
+		return readSync(fd, header, 0, HEADER_SIZE, 0) === HEADER_SIZE && header.readUInt16BE(0) === PENDING_TYPE;
+	} catch (error) {
+		if ((error as { code?: string })?.code === 'ENOENT') return false;
+		logger.debug?.('Unable to inspect a pending blob placeholder', storageInfo.fileId, error);
+		return undefined;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+		if (locked) store.unlock(lockKey);
+	}
+}
 let currentBlobCallback: (blob: Blob) => Blob | void;
 export const Blob = global.Blob || polyfillBlob(); // use the global Blob class if it exists (it doesn't on Node v16)
 const blobNameHasSetter = Boolean(Object.getOwnPropertyDescriptor(Blob.prototype, 'name')?.set);
