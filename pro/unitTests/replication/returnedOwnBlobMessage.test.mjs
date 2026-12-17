@@ -1,9 +1,4 @@
-/**
- * Own-origin recovery returns this node's own writes; a returned message that carries a blob is skipped when the own
- * log holds it at the returned key, like any other message (harper#5088 case 2). These drive the real
- * `replicateOverWS` receive path over a fake socket, with the recovery range requested from the peer.
- */
-import assert from 'node:assert/strict';
+import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
@@ -23,7 +18,6 @@ const NODE_NAME = 140;
 const NODE_NAME_TO_ID_MAP = 141;
 const DATABASE = 'returnedOwnBlobMessage';
 const PEER = 'returned-blob-peer';
-// the id the peer's frames give this node's own origin
 const OWN_ON_PEER = 5;
 
 class Socket extends EventEmitter {
@@ -172,31 +166,33 @@ describe('a returned own message that carries a blob', function () {
 			])
 		);
 		await until(() => Media.primaryStore.getEntry(id)?.value || socket.closes.length, 'the frame behind it');
-		assert.deepEqual(socket.closes, []);
+		assert.deepStrictEqual(socket.closes, []);
 	}
 
 	async function publishClip(id) {
 		await Media.publish(id, { payload: await createBlob(Buffer.alloc(64 * 1024, 7)) });
 		const [own] = ownMessages(id);
 		assert.ok(own.extendedType & HAS_BLOBS, 'premise: the logged message carries a blob');
-		// a published blob travels inside its log entry: no blob file stands apart from it
-		assert.ok(getFileId(own.getValue(Media.primaryStore).payload) == null);
+		assert.ok(
+			getFileId(own.getValue(Media.primaryStore).payload) == null,
+			'premise: a published blob is stored inside its log entry, not in a file of its own'
+		);
 		return own;
 	}
 
 	it('is skipped when the own log holds it at the returned key', async () => {
 		const own = await publishClip('held-clip');
 		await returnAt(own.txnLogKey, own);
-		assert.equal(ownMessages('held-clip').length, 1, 'not logged again under a fresh key');
+		assert.strictEqual(ownMessages('held-clip').length, 1, 'not logged again under a fresh key');
 	});
 
 	it('is applied when the own log does not hold it at the returned key, as a lost message is', async () => {
 		const own = await publishClip('lost-clip');
 		await returnAt(own.txnLogKey + 0.25, own);
 		const logged = ownMessages('lost-clip');
-		assert.equal(logged.length, 2, 'applied under a fresh key');
-		assert.equal(logged[1].version, own.version);
+		assert.strictEqual(logged.length, 2, 'applied under a fresh key');
+		assert.strictEqual(logged[1].version, own.version);
 		assert.ok(logged[1].extendedType & HAS_BLOBS);
-		assert.equal(Buffer.from(await logged[1].getValue(Media.primaryStore).payload.bytes()).length, 64 * 1024);
+		assert.strictEqual(Buffer.from(await logged[1].getValue(Media.primaryStore).payload.bytes()).length, 64 * 1024);
 	});
 });

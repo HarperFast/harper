@@ -1,4 +1,3 @@
-// harper#5088 case 2
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { cp, mkdtemp, writeFile } from 'node:fs/promises';
