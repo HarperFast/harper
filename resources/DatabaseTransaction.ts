@@ -866,6 +866,9 @@ export type TransactionWrite = {
 	keepsRecord?: boolean;
 	// The audit entry logged for this write holds its delta, where one stored as a stub logs an invalidation.
 	loggedDelta?: boolean;
+	// Set once the `before` hook has issued a put to the table's source; called once when the write leaves its
+	// transaction, with whether a commit stored it.
+	sourceWriteSettled?: (stored: boolean) => void;
 	// The record lock covering this write's key, whichever instance staged it; DatabaseTransaction.save()
 	// applies the lock's stamps, floor and liveness checks through it.
 	lockHandle?: RecordLockHandle;
@@ -2399,6 +2402,7 @@ export class DatabaseTransaction implements Transaction {
 				if (!write || this.isWriteOwnedByActiveCommit(write, committedTransaction, hasSiblingInFlight, fromAbort))
 					continue;
 				write.releaseResidencyMapFence?.();
+				write.sourceWriteSettled?.(!fromAbort && Boolean(write.saved) && !write.skipped);
 				if (fromAbort && !write.saved) write.dropped = true;
 				this.detachWrite(write);
 			}
@@ -2417,6 +2421,7 @@ export class DatabaseTransaction implements Transaction {
 		for (const write of this.writes) {
 			if (!write) continue;
 			write.releaseResidencyMapFence?.();
+			write.sourceWriteSettled?.(!fromAbort && Boolean(write.saved) && !write.skipped);
 			// a hold instance still pointing at it restages its changes at its next save()
 			if (fromAbort && !write.saved) write.dropped = true;
 			if (write.stagedIn === this) write.stagedIn = undefined;
@@ -3171,6 +3176,7 @@ export class DatabaseTransaction implements Transaction {
 			if (immediateCommit) {
 				this.drainCompletions(transaction, true);
 				operation.releaseResidencyMapFence?.();
+				operation.sourceWriteSettled?.(false);
 				this.detachWrite(operation);
 				if (!this.activeCommitHandle) this.activeHandleStagedTxnTime = 0;
 				abortNativeTransaction(
