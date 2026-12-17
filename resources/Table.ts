@@ -3267,14 +3267,22 @@ export function makeTable(options): TableResourceClass {
 		static _referencesRelationship(target: RequestTarget): boolean {
 			return hasRelationships && someRelationshipPath(target, undefined, false);
 		}
-		/** undefined when attribute permissions do not narrow the role's read here, including when it has no read at all. */
+		/**
+		 * The stored attributes the role may read here; undefined when attribute permissions do not narrow its read,
+		 * including when it has no read at all.
+		 */
 		static _readableAttributes(user: User): ReadonlySet<string> | undefined {
 			const tablePermission = user?.role?.permission ? getTablePermissions(user) : undefined;
 			if (!tablePermission?.read || !(tablePermission.attribute_permissions?.length > 0)) return undefined;
 			let readable = readableAttributeSets.get(tablePermission);
 			if (!readable) {
-				readable = new Set(permittedScalarAttributes(tablePermission.attribute_permissions));
-				readableAttributeSets.set(tablePermission, readable);
+				// Not the default select's names: an attribute with a custom index (HNSW) has a property resolver but is
+				// stored, and a select delivers it. A resolved attribute is a prototype getter, a full-text field query-only.
+				const resolved = primaryStore.encoder.resolvedAttributeNames;
+				const stored = new Set<string>();
+				for (const { attribute_name: name, read } of tablePermission.attribute_permissions)
+					if (read && !resolved?.has(name) && !fullTextFieldNames?.has(name)) stored.add(name);
+				readableAttributeSets.set(tablePermission, (readable = stored));
 			}
 			return readable;
 		}
