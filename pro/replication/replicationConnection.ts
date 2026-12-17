@@ -14449,9 +14449,13 @@ export function replicateOverWS(
 	// Anything unreadable keeps the 503.
 	function placeholderIsAbandoned(blob: Blob, fileId: string): boolean {
 		try {
+			const receiveKey = localBlobReceiveKey(databaseName, fileId);
 			let idle = isIdlePendingPlaceholder(blob);
-			const inFlight = isBlobReceiveInFlight(localBlobReceiveKey(databaseName, fileId), auditStore?.rootStore);
-			if (idle === undefined && !inFlight) idle = isIdlePendingPlaceholder(blob);
+			let inFlight = isBlobReceiveInFlight(receiveKey, auditStore?.rootStore);
+			if (idle === undefined && !inFlight) {
+				idle = isIdlePendingPlaceholder(blob);
+				inFlight = isBlobReceiveInFlight(receiveKey, auditStore?.rootStore);
+			}
 			return isAbandonedPlaceholder(idle, inFlight);
 		} catch (error) {
 			logger.debug?.('Could not tell whether a blob placeholder is still being received', fileId, error);
@@ -15107,11 +15111,16 @@ export function replicateOverWS(
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
 					// A throw here (a store closed mid-receive) would skip the settlement below and leave this
 					// blob outstanding for good.
-					for (const key of [blobId, repairInFlightKey]) {
+					try {
+						unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+					} catch (error) {
+						logger.warn?.(`Could not release the receive registration for blob ${blobId}`, error);
+					}
+					if (repairInFlightKey) {
 						try {
-							if (key) unregisterBlobReceiveInFlight(key, auditStore?.rootStore);
+							unregisterBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
 						} catch (error) {
-							logger.warn?.(`Could not release the receive registration for blob ${blobId}`, error);
+							logger.warn?.(`Could not release the repair registration for blob ${blobId}`, error);
 						}
 					}
 					if (!saveFailed) {
