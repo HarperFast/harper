@@ -1,5 +1,9 @@
 import assert from 'node:assert';
-import { blobSaveBelowResume, discardIncomingTransfer } from '#src/pro/replication/replicationConnection';
+import {
+	blobSaveBelowResume,
+	discardIncomingTransfer,
+	retireFailedCopyTieTargets,
+} from '#src/pro/replication/replicationConnection';
 
 function fakeStream({ ended = false, connected = false } = {}) {
 	return {
@@ -88,5 +92,38 @@ describe('blobSaveBelowResume', () => {
 		);
 		assert.strictEqual(below, true);
 		assert.strictEqual(warnings.length, 1);
+	});
+});
+
+describe('retireFailedCopyTieTargets', () => {
+	const fileIdOf = (blob) => blob.fileId;
+
+	it('drops a queued copy row whose save failed before its frame committed, so its re-delivery is not a tie', () => {
+		const failed = { fileId: 'f1' };
+		const pending = { fileId: 'f2' };
+		const queuedRows = new Map([
+			[
+				't',
+				new Map([
+					['k1', { version: 1, nodeId: 2, blob: failed }],
+					['k2', { version: 1, nodeId: 2, blob: pending }],
+					['k3', { version: 1, nodeId: 2, blob: undefined }],
+				]),
+			],
+			['u', new Map([['k1', { version: 1, nodeId: 2, blob: failed }]])],
+		]);
+		retireFailedCopyTieTargets('f1', new Map(), queuedRows, fileIdOf);
+		assert.deepStrictEqual([...queuedRows.keys()], ['t']);
+		assert.deepStrictEqual([...queuedRows.get('t').keys()], ['k2', 'k3']);
+	});
+
+	it('drops the aliases of the failed file and keeps the others', () => {
+		const aliases = new Map([
+			['s1', { blob: { fileId: 'f1' } }],
+			['s2', { blob: { fileId: 'f2' } }],
+			['s3', { blob: { fileId: 'f1' } }],
+		]);
+		retireFailedCopyTieTargets('f1', aliases, new Map(), fileIdOf);
+		assert.deepStrictEqual([...aliases.keys()], ['s2']);
 	});
 });

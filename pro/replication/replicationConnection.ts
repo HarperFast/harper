@@ -689,6 +689,24 @@ export function sendFrameEndTxn(
 }
 
 /**
+ * Retires every copy-tail tie target that points at a file whose save failed: its aliases, and the queued copy rows
+ * still awaiting their commit. A re-delivery of such a row is then applied, or repairs the committed row in place,
+ * instead of being skipped for a file that will never hold its bytes. A save still pending keeps its tie.
+ */
+export function retireFailedCopyTieTargets(
+	failedFileId: string,
+	aliases: Map<string, { blob: any }>,
+	queuedRows: Map<string, Map<unknown, { blob: any }>>,
+	fileIdOf: (blob: any) => string
+): void {
+	for (const [key, alias] of aliases) if (fileIdOf(alias.blob) === failedFileId) aliases.delete(key);
+	for (const [table, rows] of queuedRows) {
+		for (const [key, queued] of rows) if (queued.blob && fileIdOf(queued.blob) === failedFileId) rows.delete(key);
+		if (rows.size === 0) queuedRows.delete(table);
+	}
+}
+
+/**
  * Drops an incoming transfer no record will consume. With no stream yet, a tombstone drops its chunks until the final
  * one; `onlyActive` is for a transfer whose chunks may already have finished, where a tombstone has no final chunk to
  * retire it and would drop a later send of the same file key.
@@ -10275,6 +10293,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyCompleteReceived = true;
 						if (copyTailTieBelowKey) {
 							copyTailTieBelowKey = Date.now() + COPY_TAIL_CLOCK_SKEW_MS;
+							// the receive loop's frame-key predicate: ownLogResumeStart reads the bound only behind
+							// certifiesOriginFloors, which is gated on STORAGE_IS_ROCKSDB as well
 							copyTailSourceBound = STORAGE_IS_ROCKSDB && isValidFrameTxnLogKey(data) ? data : undefined;
 							copyTailSourceOpen = copyTailSourceBound !== undefined;
 						}
@@ -14997,9 +15017,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// `await Promise.all(outstandingBlobsToFinish)` is waiting on; we deliberately do NOT tear
 					// down here. Classify the failure to decide whether the resume cursor holds or advances.
 					saveFailed = true;
-					const failedFileId = getFileId(localBlob);
-					for (const [key, alias] of tiedLogBlobAliases)
-						if (getFileId(alias.blob) === failedFileId) tiedLogBlobAliases.delete(key);
+					retireFailedCopyTieTargets(getFileId(localBlob), tiedLogBlobAliases, queuedCopyRows, getFileId);
 					if (isReplicationConnectionClosedError(err)) {
 						// The connection closed mid-blob (e.g. a peer worker restart in the deploy_component
 						// lifecycle). Clamp like any transient gap so the reconnect re-requests it, but skip the
