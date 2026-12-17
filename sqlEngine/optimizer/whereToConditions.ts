@@ -18,6 +18,7 @@
 
 import type { ExprNode } from '../parser/ast.ts';
 <<<<<<< HEAD
+<<<<<<< HEAD
 import { tokenizeLike } from '../expressions/like.ts';
 =======
 import { caseFoldClass, tokenizeLike } from '../expressions/like.ts';
@@ -27,6 +28,12 @@ import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
 <<<<<<< HEAD
 >>>>>>> d5a83bfbf (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 =======
+=======
+import { caseFoldClass, compileLike, tokenizeLike, type LikeMatcher } from '../expressions/like.ts';
+import { isBigintSpelling } from '../expressions/values.ts';
+import { autoCast } from '../../utility/common_utils.ts';
+import { ROW_MATCH, SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+>>>>>>> bc8f38af1 (fix(sql): carry the ILIKE matcher on its index conditions instead of re-checking a residual)
 import { MAX_SEARCH_KEY_LENGTH } from '../../utility/lmdb/terms.ts';
 >>>>>>> 828e02bdf (fix(sql): spell an ILIKE only within the index key's first 256 units; share ASCII fold classes)
 
@@ -35,6 +42,11 @@ export interface DirectCondition {
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
+<<<<<<< HEAD
+=======
+	[WHOLE_NULL]?: boolean;
+	[ROW_MATCH]?: LikeMatcher;
+>>>>>>> bc8f38af1 (fix(sql): carry the ILIKE matcher on its index conditions instead of re-checking a residual)
 }
 
 export interface CompoundCondition {
@@ -104,12 +116,6 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		// representable condition.
 		if (cond && (attributes === undefined || conditionIsPushable(cond, attributes))) {
 			conditions.push(cond);
-			continue;
-		}
-		const superset = cond ? undefined : caseInsensitivePrefixSuperset(e, attributes);
-		if (superset && conditionIsPushable(superset, attributes)) {
-			conditions.push(superset);
-			residuals.push(e);
 			continue;
 		}
 		// A `!=`/NOT IN conjunct whose only unpushable leg is its not-null guard
@@ -453,6 +459,7 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			if (!shape) return undefined;
 			const { attribute, comparator, literal } = shape;
 			if (!expr.caseInsensitive) return { attribute, comparator, value: literal };
+<<<<<<< HEAD
 			if (!isIndexed(attribute, attributes) || spelledLength(literal) < literal.length) return undefined;
 			if (comparator === 'starts_with' && unstableKeyUnitAt(literal) >= 0) return undefined;
 <<<<<<< HEAD
@@ -471,6 +478,28 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			if (FULL_SCAN_COMPARATORS.has(comparator) && spelledLength(literal, 1) < literal.length) return undefined;
 			return eitherOf(attribute, comparator, caseVariants(literal));
 >>>>>>> 10a0887db (fix(sql): decide a suffix or substring ILIKE before spelling it; scope the docs' index exceptions)
+=======
+			if (!isIndexed(attribute, attributes)) return undefined;
+			if (FULL_SCAN_COMPARATORS.has(comparator)) {
+				if (spelledLength(literal, 1) === literal.length) return { attribute, comparator, value: literal };
+				return { attribute, comparator, value: literal, [ROW_MATCH]: caseInsensitiveMatcher(expr) };
+			}
+			if (spelledLength(literal) === literal.length && (comparator === 'equals' || unstableKeyUnitAt(literal) < 0)) {
+				return eitherOf(attribute, comparator, caseVariants(literal));
+			}
+			const unstable = unstableKeyUnitAt(literal);
+			const safe = unstable < 0 ? literal : literal.slice(0, unstable);
+			const prefix = safe.slice(0, spelledLength(safe));
+			if (!prefix) return undefined;
+			const matches = caseInsensitiveMatcher(expr);
+			const legs = caseVariants(prefix).map((value): DirectCondition => ({
+				attribute,
+				comparator: 'starts_with',
+				value,
+				[ROW_MATCH]: matches,
+			}));
+			return legs.length === 1 ? legs[0] : { conditions: legs, operator: 'or' };
+>>>>>>> bc8f38af1 (fix(sql): carry the ILIKE matcher on its index conditions instead of re-checking a residual)
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -542,6 +571,10 @@ function caseVariants(text: string): string[] {
 	return run ? variants.map((variant) => variant + run) : variants;
 }
 
+function caseInsensitiveMatcher(expr: Extract<ExprNode, { kind: 'like' }>): LikeMatcher {
+	return compileLike((expr.pattern as { value: string }).value, expr.escape, true);
+}
+
 function isIndexed(attribute: string, attributes: IndexedAttribute[] | undefined): boolean {
 	return attributes?.find((a) => a.name === attribute)?.indexed === true;
 }
@@ -559,20 +592,6 @@ function unstableKeyUnitAt(text: string): number {
 function eitherOf(attribute: string, comparator: string, values: string[]): ConditionNode {
 	if (values.length === 1) return { attribute, comparator, value: values[0] };
 	return { conditions: values.map((value) => ({ attribute, comparator, value })), operator: 'or' };
-}
-
-function caseInsensitivePrefixSuperset(
-	expr: ExprNode,
-	attributes: IndexedAttribute[] | undefined
-): ConditionNode | undefined {
-	if (expr.kind !== 'like' || !expr.caseInsensitive) return undefined;
-	const shape = likeShape(expr, attributes);
-	if (!shape || (shape.comparator !== 'starts_with' && shape.comparator !== 'equals')) return undefined;
-	if (!isIndexed(shape.attribute, attributes)) return undefined;
-	const unstable = unstableKeyUnitAt(shape.literal);
-	const safe = unstable < 0 ? shape.literal : shape.literal.slice(0, unstable);
-	const prefix = safe.slice(0, spelledLength(safe));
-	return prefix ? eitherOf(shape.attribute, 'starts_with', caseVariants(prefix)) : undefined;
 }
 
 function pickColumnAndLiteral(
