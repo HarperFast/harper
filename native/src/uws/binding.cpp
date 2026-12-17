@@ -649,9 +649,9 @@ void dispatchRequest(uint32_t routeId, int mode, bool includeAddress, Res *res, 
 
 void Cleanup(void *arg);
 
-// lib/uws.ts calls this as it loads, before any other function here. This, not the addon's load, is
-// what puts uWS on the thread's event loop: a thread that loads harper.node for another part gets no
-// libuv handle and no cleanup hook from this one.
+// Loading the addon must not put uWS on the thread's event loop. A thread that loads harper.node for
+// another part would get libuv handles whose close callbacks run after the runtime has unloaded the
+// addon, when that thread was the only one to load it.
 napi_value Init(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
 	if (S && S->env != env) {
@@ -689,6 +689,10 @@ void releaseConnectionValue(void *value) {
 
 napi_value AppCreate(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
+	if (!S) {
+		napi_throw_error(env, nullptr, "Harper's uWS binding is not started on this thread: import native/lib/uws.ts");
+		return nullptr;
+	}
 	bool proxyProtocol = getBool(env, a[0]);
 	size_t id;
 	if (S->appFree.empty()) {
