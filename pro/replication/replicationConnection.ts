@@ -297,7 +297,6 @@ import {
 	holdBlobFile,
 	registerBlobReceiveInFlight,
 	unregisterBlobReceiveInFlight,
-	retainStoredBlobFile,
 	BLOB_UNAVAILABLE_STATUS,
 } from '../../resources/blob.ts';
 import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
@@ -7620,6 +7619,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// a committed row's file, which a later record's decode-failure cleanup must not unlink
 	const borrowedAliasBlobs = new WeakSet();
 	let aliasBorrowed = false;
+	// a borrow's file hold, handed synchronously from receiveBlobs to the frame that releases it
+	let lastBorrowHold: (() => void) | undefined;
 	// Blob-transfer ids whose record was skipped as an identity tie. The chunk handler drops their chunks on sight,
 	// so a blob whose bytes arrive after its record never opens a stream no consumer will ever drain.
 	// Retired by the blob's own final chunk, by a record that does apply the same transfer, or by
@@ -13205,6 +13206,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// never advance it and every reconnect would restart the copy from the beginning.
 			let lastCopyFrameKey: { table: string; id: any } | undefined;
 			let frameQueuedCopyRows: any[] | undefined;
+			let frameBorrowHolds: (() => void)[] | undefined;
 			let lastYieldTime = performance.now();
 			// Latch the copy-frame status ONCE for this whole WS message body. The decode loop below awaits
 			// (waitForDrain / setImmediate) and ws does not serialize async message handlers, so a later
@@ -13630,6 +13632,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
 							// cleanup below unlink it.
+							if (lastBorrowHold) {
+								(frameBorrowHolds ??= []).push(lastBorrowHold);
+								lastBorrowHold = undefined;
+							}
 							if (!inPlaceRepairedBlobs.has(localBlob) && !(aliasBorrowed && borrowedAliasBlobs.has(localBlob)))
 								(receivedBlobs ??= []).push(localBlob);
 							if (messageIsCopyFrame) (recordLocalBlobs ??= []).push(localBlob);
@@ -13921,6 +13927,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
+					if (frameBorrowHolds) for (const release of frameBorrowHolds) release();
 					if (!afterCommit) {
 						outstandingCommits--;
 						if (commitBacklogPaused) {
@@ -13935,6 +13942,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
+					if (frameBorrowHolds) for (const release of frameBorrowHolds) release();
 					if (event) {
 						const latency = Date.now() - event.timestamp;
 						if (databaseName !== 'system') {
@@ -14759,11 +14767,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (tiedAlias) {
 			const sameRow = tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id);
 			let usable = false;
-			// the sent bytes are discarded only once the stored file is pinned or open, so a fault falls back to them
+			let borrowHold: (() => void) | null | undefined;
+			// The sent bytes are discarded only once the stored file is held (a borrow, until its frame commits or
+			// fails) or open (a copy), so a fault falls back to them.
 			try {
 				let aliasPath: string | undefined;
 				usable =
-					(!sameRow || retainStoredBlobFile(tiedAlias.blob)) &&
+					(!sameRow || (borrowHold = holdBlobFile(tiedAlias.blob)) !== null) &&
 					(blobSaveInFlight(tiedAlias.blob) ||
 						!!((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath)));
 				if (usable && !sameRow) aliasSource = Readable.fromWeb(tiedAlias.blob.stream());
@@ -14776,11 +14786,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				if (sameRow) {
 					borrowedAliasBlobs.add(tiedAlias.blob);
 					aliasBorrowed = true;
+					lastBorrowHold = borrowHold ?? undefined;
 					return tiedAlias.blob;
 				}
 				aliasCopySource = tiedAlias.blob;
 				logger.trace?.(connectionId, 'copy tail alias copied', 'id', id, 'from file', getFileId(aliasCopySource));
-			} else tiedLogBlobAliases.delete(streamKey);
+			} else {
+				borrowHold?.();
+				tiedLogBlobAliases.delete(streamKey);
+			}
 		}
 		let stream: any;
 		if (aliasCopySource) {
