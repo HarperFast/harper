@@ -5,24 +5,35 @@
  * reports cannot move the entry its replacement now owns.
  */
 import assert from 'node:assert';
+import { getSubscriptionConnectionKey } from '#src/pro/replication/replicator';
 import {
 	isWorkerSilent,
 	replicationWorkers,
 	WORKER_SILENCE_THRESHOLD_MS,
 } from '#src/pro/replication/replicationWorkers';
+import { setActiveWorkerPools } from '#src/server/threads/workerPools';
 import {
 	confirmSilentWorkers,
 	dispatchSubscriptionRequest,
+	findSilentProxies,
+	recordProxyWorker,
+	withHostedProxies,
 	findStaleNodeUrls,
 	hasDeadOwner,
 	isRetiredSessionReport,
+	awaitsOwnReport,
 	isSuppressedSilentReDrive,
+	noteOwnReport,
+	pendingSelfCatchupNode,
 	poolMinusSilent,
+	reconcileEntryWithTruth,
+	stalledOwnerRetirements,
 	trustWorkerSilence,
 } from '#src/pro/replication/subscriptionManager';
 import {
 	CONNECTION_STATE_CONNECTED,
 	CONNECTION_STATE_POSITION,
+	deriveConnectionTruth,
 	LAST_ERROR_CODE_POSITION,
 	LAST_LIVENESS_TIME_POSITION,
 	stampWorkerExitDown,
@@ -136,6 +147,43 @@ describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
 	});
 });
 
+// The dedicated `replication` pool (replication.threads, harper-pro#983) narrows the candidate set the
+// silence relocation runs over: while the pool is active, replicationWorkers() returns only its members and
+// never the HTTP workers, which do not own the replication port. These cases pin that production boundary to
+// the relocation path — a silent pool member is replaced by a healthy one, and a sole silent member is
+// suppressed rather than spilled onto an HTTP worker (harper#4923).
+describe('a silent owner on the dedicated replication pool (replication.threads)', () => {
+	const pooled = (threadId, ago = 1_000) => ({ name: 'replication', threadId, resources: { updated: NOW - ago } });
+	const silentPooled = (threadId) => pooled(threadId, WORKER_SILENCE_THRESHOLD_MS);
+
+	beforeEach(() => setActiveWorkerPools(['replication']));
+	afterEach(() => setActiveWorkerPools([]));
+
+	it('relocates a silent pool member to a healthy pool member, leaving the HTTP workers out', () => {
+		const http = reporting(1);
+		const stalled = silentPooled(2);
+		const live = pooled(3);
+		const liveWorkers = replicationWorkers([http, stalled, live]);
+		assert.deepStrictEqual(liveWorkers, [stalled, live]);
+		const confirmed = confirm(liveWorkers, [stalled]).confirmed;
+		const pool = poolMinusSilent(liveWorkers, confirmed);
+		assert.deepStrictEqual(pool, [live]);
+		assert.strictEqual(hasDeadOwner({ worker: stalled }, pool), true);
+		assert.strictEqual(isSuppressedSilentReDrive(stalled, confirmed, pool), false);
+	});
+
+	it('suppresses the re-drive to a sole silent pool member instead of spilling onto an HTTP worker', () => {
+		const http = reporting(1);
+		const sole = silentPooled(2);
+		const liveWorkers = replicationWorkers([http, sole]);
+		assert.deepStrictEqual(liveWorkers, [sole]);
+		const confirmed = confirm(liveWorkers, [sole]).confirmed;
+		const pool = poolMinusSilent(liveWorkers, confirmed);
+		assert.deepStrictEqual(pool, [sole]);
+		assert.strictEqual(isSuppressedSilentReDrive(sole, confirmed, pool), true);
+	});
+});
+
 describe('trustWorkerSilence', () => {
 	it('trusts silence before the first reconcile tick and while ticks keep their cadence', () => {
 		assert.strictEqual(trustWorkerSilence(undefined, NOW), true);
@@ -221,5 +269,188 @@ describe('isRetiredSessionReport', () => {
 	it('accepts every report for an entry that has no assignment, and for no entry at all', () => {
 		assert.strictEqual(isRetiredSessionReport({}, { assignment: 6 }), false);
 		assert.strictEqual(isRetiredSessionReport(undefined, { assignment: 6 }), false);
+	});
+});
+
+describe('stalledOwnerRetirements', () => {
+	const stalled = { threadId: 2 };
+	const other = { threadId: 3 };
+	const B = { name: 'b', url: 'wss://b:9933' };
+	const proxied = (name, worker) => {
+		const node = { name, url: `wss://${name}:9933` };
+		Object.defineProperty(node, 'worker', { value: worker, configurable: true });
+		return node;
+	};
+	it('also retires a failover proxy the stalled owner holds, under the key its subscribe cached it by', () => {
+		const A = proxied('a', stalled);
+		const { messages, proxies } = stalledOwnerRetirements({ worker: stalled, nodes: [B, A] }, 'data', B.url, 'b');
+		assert.deepStrictEqual(proxies, [A]);
+		assert.strictEqual(messages.length, 2);
+		assert.ok(messages.every((message) => message.clearStatus === true));
+		// connectToNextWorker's subscribe for A through B: url is the connecting peer, nodes[0] the proxied node
+		const proxySubscribe = { url: B.url, nodes: [A] };
+		assert.strictEqual(
+			getSubscriptionConnectionKey(messages[1].url, messages[1].nodes[0].url),
+			getSubscriptionConnectionKey(proxySubscribe.url, proxySubscribe.nodes[0].url)
+		);
+		assert.notStrictEqual(
+			getSubscriptionConnectionKey(messages[0].url, messages[0].nodes[0].url),
+			getSubscriptionConnectionKey(proxySubscribe.url, proxySubscribe.nodes[0].url)
+		);
+	});
+	it('leaves a proxy on another worker alone', () => {
+		const { messages, proxies } = stalledOwnerRetirements(
+			{ worker: stalled, nodes: [B, proxied('a', other)] },
+			'data',
+			B.url,
+			'b'
+		);
+		assert.deepStrictEqual(proxies, []);
+		assert.strictEqual(messages.length, 1);
+	});
+});
+
+describe('findSilentProxies', () => {
+	const healthy = { threadId: 1 };
+	const stalled = { threadId: 2 };
+	const B = { name: 'b', url: 'wss://b:9933' };
+	const proxied = (name, worker) => {
+		const node = { name, url: `wss://${name}:9933` };
+		if (worker) Object.defineProperty(node, 'worker', { value: worker, configurable: true });
+		return node;
+	};
+	const map = (entry) => new Map([[B.url, new Map([['data', entry]])]]);
+	it('finds a proxy on a silent worker even while its host entry’s primary is on a healthy one', () => {
+		const A = proxied('a', stalled);
+		const entry = { worker: healthy, url: B.url, nodes: [B, A] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), [
+			{ entry, database: 'data', node: A, live: true },
+		]);
+	});
+	it('finds a proxy whose worker left the pool without its exit handler running, to be placed again unretired', () => {
+		const gone = { threadId: 3 };
+		const A = proxied('a', gone);
+		const entry = { worker: healthy, url: B.url, nodes: [B, A] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy]), [
+			{ entry, database: 'data', node: A, live: false },
+		]);
+	});
+	it('finds a proxy left with no worker, whose worker exited or whose placement found an empty pool', () => {
+		const C = proxied('c');
+		const entry = { worker: healthy, url: B.url, nodes: [B, C] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy]), [
+			{ entry, database: 'data', node: C, live: false },
+		]);
+	});
+	it('leaves every proxy alone while the pool is empty, as on a single-threaded node', () => {
+		const entry = { worker: undefined, url: B.url, nodes: [B, proxied('c')] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [], []), []);
+	});
+	it('skips an entry this node unsubscribed from', () => {
+		const entry = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)], unsubscribed: true };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
+	});
+	it('ignores the primary, proxies on responsive or exited workers, and every proxy while the whole pool is kept', () => {
+		const entry = { worker: stalled, url: B.url, nodes: [B, proxied('a', healthy)] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
+		const onStalled = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)] };
+		assert.deepStrictEqual(findSilentProxies(map(onStalled), [healthy, stalled], [healthy, stalled]), []);
+	});
+});
+
+describe('recordProxyWorker', () => {
+	const worker = { threadId: 4 };
+	it('records the worker a subscribe was posted to, without making it enumerable', () => {
+		const node = { name: 'a' };
+		recordProxyWorker(node, 'worker', worker);
+		assert.strictEqual(node.worker, worker);
+		assert.deepStrictEqual(Object.keys(node), ['name']);
+	});
+	it('records none for a dropped placement, so the reconcile places the proxy again', () => {
+		const node = { name: 'a' };
+		recordProxyWorker(node, 'worker', { threadId: 2 });
+		recordProxyWorker(node, 'deferred', worker);
+		assert.strictEqual(node.worker, undefined);
+		assert.deepStrictEqual(
+			findSilentProxies(
+				new Map([['wss://b:9933', new Map([['data', { url: 'wss://b:9933', nodes: [{ name: 'b' }, node] }]])]]),
+				[worker],
+				[worker]
+			).length,
+			1
+		);
+	});
+});
+
+describe('withHostedProxies', () => {
+	const worker = { threadId: 1 };
+	const proxy = (name) => {
+		const node = { name };
+		Object.defineProperty(node, 'worker', { value: worker, configurable: true });
+		return node;
+	};
+	it('keeps the proxies an entry hosts after a refreshed primary payload', () => {
+		const A = proxy('a');
+		const fresh = [{ name: 'b', replicates: true }];
+		assert.deepStrictEqual(withHostedProxies(fresh, [{ name: 'b' }, A]), [fresh[0], A]);
+	});
+	it('returns the payload itself when nothing is hosted, and drops a proxy for a node the payload now names', () => {
+		const fresh = [{ name: 'b' }];
+		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }]), fresh);
+		assert.strictEqual(withHostedProxies(fresh, undefined), fresh);
+		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }, proxy('b')]), fresh);
+	});
+	it('keeps a proxy with no worker, which a single-threaded node runs on its main thread', () => {
+		const C = { name: 'c' };
+		assert.deepStrictEqual(withHostedProxies([{ name: 'b' }], [{ name: 'b' }, C]), [{ name: 'b' }, C]);
+	});
+});
+
+describe('a replacement whose retired owner writes the shared buffer before draining its unsubscribe', () => {
+	// The retired owner's pong, handshake or received record can run before its unsubscribe-from-node does,
+	// stamping CONNECTED over the stalled-worker DOWN while the replacement's setup is still armed.
+	function replacementAfterDownCorrection() {
+		const selfCatchupNode = { name: 'self', startTime: NOW - 60_000, endTime: NOW - 1_000, replicates: true };
+		const entry = { assignment: 2, awaitingOwnReport: true, selfCatchupNode };
+		const status = new Float64Array(REPLICATION_SHARED_STATUS_SLOTS);
+		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
+		status[LAST_LIVENESS_TIME_POSITION] = NOW - 1_000;
+		stampWorkerExitDown(status, NOW, WORKER_STALLED_ERROR_CODE);
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, NOW), NOW), 'down');
+		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
+		status[LAST_LIVENESS_TIME_POSITION] = NOW + 1_000;
+		return { entry, status, selfCatchupNode };
+	}
+
+	it('does not up-correct from that write, so the setup still carries the self-catch-up range', () => {
+		const { entry, status, selfCatchupNode } = replacementAfterDownCorrection();
+		const later = NOW + 5_000;
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), undefined);
+		assert.strictEqual(entry.connected, false);
+		assert.strictEqual(pendingSelfCatchupNode(entry), selfCatchupNode);
+	});
+
+	it('ignores a retired or main-thread report, and trusts the truth again once its own assignment reports', () => {
+		const { entry, status } = replacementAfterDownCorrection();
+		const later = NOW + 5_000;
+		noteOwnReport(entry, { assignment: 1 });
+		noteOwnReport(entry, { url: 'ws://a:9933' });
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), undefined);
+		noteOwnReport(entry, { assignment: 2 });
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), 'up');
+	});
+
+	it('carries the wait to a further replacement made before the first one connected', () => {
+		assert.strictEqual(awaitsOwnReport({ awaitingOwnReport: true }, false), true);
+		assert.strictEqual(awaitsOwnReport({}, true), true);
+		assert.strictEqual(awaitsOwnReport({}, false), false);
+	});
+
+	it('leaves an entry that replaced no live owner up-correctable', () => {
+		const entry = { assignment: 3, connected: false };
+		const status = new Float64Array(REPLICATION_SHARED_STATUS_SLOTS);
+		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
+		status[LAST_LIVENESS_TIME_POSITION] = NOW - 1_000;
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, NOW), NOW), 'up');
 	});
 });
