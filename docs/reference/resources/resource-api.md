@@ -539,7 +539,17 @@ When an incremental write goes to the source and the cache does not hold a recor
 
 Before v5.4.6, the merge used whatever the cache held, so a `PATCH` of a record that was not cached, was invalidated, or had expired put a partial or out-of-date record to the source, removing fields and Blobs the change did not name. A source with `patch` left the change alone, or merged into the expired record, as a live cache entry. A source class with `put` and no `patch` refused an incremental write with `405`.
 
-Reading from the source and writing back to it are two separate calls, so a write another client makes to the source between them is overwritten. A source that needs this to be atomic should define `patch`.
+On one Harper node, incremental writes to one record through `put` are applied one at a time, whichever thread handles them: each is merged into a record that holds every earlier one this node sent to the source. Harper takes the record's lock before it chooses the record to merge into and keeps it until `put` has finished. It merges into the cached record only when no other write to the record is in progress and none has reached the source without being in the cache yet. Otherwise it reads the record from the source, as for a record that is not cached: one more `get`, and the cache entry is left invalidated. With `Cache-Control: only-if-cached` such a write fails with `504`.
+
+A write that fails after `put` was called (the `put` failed, or another write of its transaction did) leaves the cache entry invalidated, since the source may hold the change. Subscribers receive an `invalidate` event for it.
+
+This ordering does not cover:
+
+- a `PUT` or `DELETE` of the record made while an incremental write to it is in progress;
+- writes made through another Harper node, or by another client of the source: reading from the source and writing back to it are two separate calls, so a write made to the source between them is overwritten;
+- a `put` that takes longer than 10 seconds, after which the next write to the record proceeds.
+
+A source that needs any of these to be atomic should define `patch`.
 
 <VersionBadge type="changed" version="v5.4.0" />
 
