@@ -22,7 +22,9 @@ if (isMainThread) {
 } else {
 	recordHeader();
 	// uWS is not on this thread's event loop: nothing has imported lib/uws.ts
-	assert.throws(() => (loadAddon().uws as { appCreate(proxy: boolean): number }).appCreate(false), /not started/);
+	const uws = loadAddon().uws as { appCreate(proxy: boolean): number; appClose(app: number): void };
+	assert.throws(() => uws.appCreate(false), /not started/);
+	assert.throws(() => uws.appClose(0), /Invalid app/);
 	parentPort!.postMessage('loaded');
 	parentPort!.on('message', () => (workerData === 'exit' ? process.exit(0) : parentPort!.close()));
 }

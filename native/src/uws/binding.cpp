@@ -496,8 +496,8 @@ Ws *wsFromHandle(napi_env env, napi_value h) {
 
 uWS::App *appFromId(napi_env env, napi_value value, uint32_t &id) {
 	double d;
-	if (!value || napi_get_value_double(env, value, &d) != napi_ok || !(d >= 0 && d < S->apps.size()) || d != std::floor(d) ||
-		!S->apps[(size_t)d]) {
+	if (!S || !value || napi_get_value_double(env, value, &d) != napi_ok || !(d >= 0 && d < S->apps.size()) ||
+		d != std::floor(d) || !S->apps[(size_t)d]) {
 		throwError(env, "Invalid app");
 		return nullptr;
 	}
