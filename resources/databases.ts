@@ -524,7 +524,7 @@ export function openPrimaryRocksStore(path: string, options: RocksDatabaseOption
 
 export function openRocksDatabase(
 	path: string,
-	options: RocksDatabaseOptions & { dupSort?: boolean; compactionFilter?: { native?: RecordFilter } }
+	options: RocksDatabaseOptions & { dupSort?: boolean; compactionFilter?: { native?: object } }
 ) {
 	options.disableWAL ??= true;
 	// rocksdb-js can give a column family a filter only in a database whose first open in the process
