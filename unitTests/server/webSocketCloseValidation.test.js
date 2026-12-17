@@ -160,12 +160,13 @@ describe('WebSocket.close() validation parity (Node ws vs HARPER_UWS_HTTP=1)', f
 				client.on('error', () => {});
 				const deadline = AbortSignal.timeout(5000);
 				try {
+					await once(client, 'open', { signal: deadline });
 					let prematureClose = false;
 					const closePromise = once(client, 'close', { signal: deadline }).then(([code, reason]) => ({
 						code,
 						reason: reason.toString(),
 					}));
-					await once(client, 'open', { signal: deadline });
+					closePromise.catch(() => {});
 					client.once('close', () => {
 						prematureClose = true;
 					});
@@ -227,11 +228,11 @@ describe('WebSocket.close() validation parity (Node ws vs HARPER_UWS_HTTP=1)', f
 					client.on('error', () => {});
 					const deadline = AbortSignal.timeout(5000);
 					try {
+						await once(client, 'open', { signal: deadline });
 						const closePromise = once(client, 'close', { signal: deadline }).then(([code, reason]) => ({
 							code,
 							reason: reason.toString(),
 						}));
-						await once(client, 'open', { signal: deadline });
 						client.send('close-now');
 						const closed = await closePromise;
 						assert.deepStrictEqual(closed, { code: expectedCode, reason: expectedReason });
