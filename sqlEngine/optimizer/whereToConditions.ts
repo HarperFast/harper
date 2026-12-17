@@ -554,10 +554,7 @@ function likeShape(
 	return { attribute, comparator, literal };
 }
 
-/**
- * The spellings the case-insensitive matcher accepts of the longest prefix of `literal` that has at most
- * MAX_CASE_VARIANTS of them. A comparator over all spellings of the whole literal selects exactly an ILIKE's rows.
- */
+// A comparator over every spelling of the whole literal selects exactly an ILIKE's rows.
 function caseVariants(literal: string): { variants: string[]; length: number } {
 	let variants = [''];
 	let caseless = 0;
@@ -600,7 +597,6 @@ function eitherOf(attribute: string, comparator: string, values: string[]): Cond
 	return { conditions: values.map((value) => ({ attribute, comparator, value })), operator: 'or' };
 }
 
-// a superset of the ILIKE's rows, so the caller keeps the conjunct as a residual
 function caseInsensitivePrefixSuperset(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined
