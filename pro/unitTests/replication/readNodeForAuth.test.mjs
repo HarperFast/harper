@@ -43,6 +43,15 @@ function fakeStore({ data = {}, present = null, rangeKeys = null, throwOnGet = n
 		return data[key];
 	};
 	return {
+		// raw read and encoder that model the stored bytes: a present row decodes to its value, and a
+		// throwOnGet row will not decode at all (the #352 shape)
+		getBinarySync: (key) => (presentSet.has(key) || key in data ? { key } : undefined),
+		encoder: {
+			decode(raw) {
+				if (throwOnGet.has(raw.key)) throw new Error('Record id is not defined for 0');
+				return data[raw.key] ?? null;
+			},
+		},
 		get: pointGet,
 		// resolveNodeForAuth uses the SYNCHRONOUS point read (getSync) because the real system store is
 		// RocksDB, whose get() is a MaybePromise. getSync mirrors the synchronous get here.
@@ -406,8 +415,24 @@ describe('probeNodeRow outcomes for a point read that throws', () => {
 		},
 	});
 
-	it('a store with no raw read keeps a throwing row as a decode failure', () => {
-		expect(probeNodeRow(throwing('Record id is not defined for 0'), 'ipnode4').outcome).to.equal('decode-failure');
+	it('a store that cannot check its raw bytes leaves a throwing row unreadable (refused at the gate)', () => {
+		expect(probeNodeRow(throwing('Record id is not defined for 0'), 'ipnode4').outcome).to.equal('unreadable');
+	});
+
+	it('an asynchronous raw read is unreadable, and its rejection is observed', async () => {
+		const store = throwing('IO error: read failed');
+		store.getBinary = () => Promise.reject(new Error('async raw read'));
+		store.encoder = { decode: () => null };
+		let unhandled = 0;
+		const onUnhandled = () => unhandled++;
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			expect(probeNodeRow(store, 'ipnode4').outcome).to.equal('unreadable');
+			await new Promise((resolve) => setImmediate(resolve));
+		} finally {
+			process.off('unhandledRejection', onUnhandled);
+		}
+		expect(unhandled).to.equal(0);
 	});
 
 	it('a row whose raw read also fails is unreadable, not deleted', () => {

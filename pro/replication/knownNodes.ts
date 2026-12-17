@@ -579,24 +579,32 @@ export const SEND_AUTH_UNCHANGED = Symbol('send-auth-unchanged');
  * fails or finds nothing proves nothing, so a removed node is not re-admitted on a storage fault.
  */
 function probeRawRow(store: any, key: unknown, readError: unknown): NodeRowProbe {
+	const rawRead =
+		typeof store.getBinarySync === 'function'
+			? () => store.getBinarySync(key)
+			: typeof store.getBinary === 'function'
+				? () => store.getBinary(key)
+				: undefined;
+	if (!rawRead || typeof store.encoder?.decode !== 'function') {
+		logger.warn?.('hdb_nodes row for', key, 'failed to read and the store cannot check its raw bytes:', readError);
+		return { outcome: 'unreadable' };
+	}
 	let raw: any;
 	try {
-		raw = typeof store.getBinarySync === 'function' ? store.getBinarySync(key) : store.getBinary?.(key);
+		raw = rawRead();
 	} catch (error) {
 		logger.warn?.('hdb_nodes row for', key, 'could not be read:', readError, 'raw read:', error);
 		return { outcome: 'unreadable' };
 	}
-	if (raw === undefined && typeof store.getBinarySync !== 'function' && typeof store.getBinary !== 'function') {
-		logger.warn?.('hdb_nodes row for', key, 'failed to read and the store has no raw read to check it:', readError);
-		return { outcome: 'decode-failure' };
+	if (typeof raw?.then === 'function') {
+		// only a synchronous raw read can decide; a pending one would otherwise reject unobserved
+		raw.then(undefined, () => {});
+		logger.warn?.('hdb_nodes row for', key, 'failed to read and its raw read is asynchronous:', readError);
+		return { outcome: 'unreadable' };
 	}
 	if (raw == null) {
 		logger.warn?.('hdb_nodes row for', key, 'could not be read and its raw read found nothing:', readError);
 		return { outcome: 'unreadable' };
-	}
-	if (typeof store.encoder?.decode !== 'function') {
-		logger.warn?.('hdb_nodes row for', key, 'failed to read and the store has no encoder to check it:', readError);
-		return { outcome: 'decode-failure' };
 	}
 	let decoded: any;
 	try {
