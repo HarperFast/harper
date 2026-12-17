@@ -7,8 +7,9 @@ const { Resource } = require('#src/resources/Resource');
 const { registerDerivedIndexTables } = require('#src/resources/derivedIndexRegistry');
 const { auditRetention } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { recordFilterState, tablesAreSettled } = require('#src/resources/recordFilter');
-const { removableAfter } = require('#src/native/lib/compaction');
+const { recordFilterState, tablesAreSettled, primaryStoreRecordFilter } = require('#src/resources/recordFilter');
+const { symlinkSync, unlinkSync } = require('node:fs');
+const { removableAfter, recordFilterAddress } = require('#src/native/lib/compaction');
 const { waitFor } = require('../waitFor');
 
 // What each table tells RocksDB compactions they may remove, read back from the filter its primary store
@@ -104,6 +105,22 @@ describe('record filter rules of a table (RocksDB)', () => {
 		assert.strictEqual(deadlineOf(Indexed, 'expiring'), Infinity);
 		await Indexed.delete('expiring');
 		assert.ok(Number.isFinite(deadlineOf(Indexed, 'expiring')));
+	});
+
+	it('gives a database reached through a symbolic link the filters of its real path', () => {
+		const Linked = table({ table: 'Linked', database: DATABASE, attributes: attributes() });
+		const real = Linked.primaryStore.rootStore.path;
+		const link = `${real}-link`;
+		symlinkSync(real, link);
+		try {
+			const name = Linked.primaryStore.name ?? 'Linked/';
+			assert.strictEqual(
+				recordFilterAddress(primaryStoreRecordFilter(link, name)),
+				recordFilterAddress(primaryStoreRecordFilter(real, name))
+			);
+		} finally {
+			unlinkSync(link);
+		}
 	});
 
 	it('leaves the expiration rule off until the cleanup scan runs', () => {

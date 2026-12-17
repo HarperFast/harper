@@ -81,7 +81,7 @@ describe('what a RocksDB compaction removes from a table', function () {
 		assert.strictEqual(Table.indices.tag.getValuesCount('a'), 3);
 	});
 
-	it('keeps a record that an index build found at risk, through the compaction', async () => {
+	it('keeps every record and index entry of a table that got its index before the compaction', async () => {
 		let Table = await expiring('ExpiringThenIndexed', [{ name: 'id', isPrimaryKey: true }, { name: 'tag' }]);
 		Table = table({
 			table: 'ExpiringThenIndexed',
