@@ -123,7 +123,7 @@ type ConnectedWorkerStatus = {
 	// Per-entry id that fences a retired owner's late reports; see isRetiredSessionReport.
 	assignment?: number;
 	// Set on an entry that replaced a retired owner still alive to write the shared status buffer, until the
-	// entry's own assignment reports: until then a CONNECTED there may be the retired owner's.
+	// entry's own assignment reports a connect: until then a CONNECTED there may be the retired owner's.
 	awaitingOwnReport?: boolean;
 	// Kept for the entry's life: the main thread cannot see catchup finish, so a replacement worker (a
 	// recreated entry) is sent it again rather than losing the range with the worker that died mid-catchup.
@@ -314,6 +314,12 @@ export function isRetiredSessionReport(
 	report: { assignment?: number } | undefined
 ): boolean {
 	return entry?.assignment !== undefined && report?.assignment !== undefined && report.assignment !== entry.assignment;
+}
+
+// Whether an entry replacing `previous` must wait for its own connect before trusting a CONNECTED in the buffer:
+// an earlier retiree that has not yet drained its unsubscribe can still write it.
+export function awaitsOwnReport(previous: { awaitingOwnReport?: boolean }, retiredLiveOwner: boolean): boolean {
+	return retiredLiveOwner || previous.awaitingOwnReport === true;
 }
 
 export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment?: number }): void {
@@ -1691,8 +1697,9 @@ export async function startOnMainThread(options) {
 				clearTimeout(existingEntry.reDriveTimer);
 				dbReplicationWorkers.delete(databaseName);
 				carriedSharedStatus = existingEntry.sharedStatus;
-				replacesLiveOwner = retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name);
-				if (replacesLiveOwner)
+				const retiredLiveOwner = retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name);
+				replacesLiveOwner = awaitsOwnReport(existingEntry, retiredLiveOwner);
+				if (retiredLiveOwner)
 					logger.warn(
 						`Subscription for ${databaseName} on node ${node.name} is on a worker that stopped yielding; reassigning`
 					);
@@ -1843,7 +1850,6 @@ export async function startOnMainThread(options) {
 				logger.info('Ignoring a disconnect reported by a retired owner of', connection.database, connection.url);
 				return;
 			}
-			noteOwnReport(existingWorkerEntry, connection);
 			// Record the first transition to disconnected so the reconcile can tell a wedged connection
 			// from one that is briefly mid-retry; don't reset it on repeated disconnect notifications.
 			if (existingWorkerEntry.connected !== false) existingWorkerEntry.disconnectedAt = Date.now();

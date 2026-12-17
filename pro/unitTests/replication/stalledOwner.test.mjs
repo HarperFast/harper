@@ -17,6 +17,7 @@ import {
 	findStaleNodeUrls,
 	hasDeadOwner,
 	isRetiredSessionReport,
+	awaitsOwnReport,
 	isSuppressedSilentReDrive,
 	noteOwnReport,
 	pendingSelfCatchupNode,
@@ -298,6 +299,12 @@ describe('a replacement whose retired owner writes the shared buffer before drai
 		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), undefined);
 		noteOwnReport(entry, { assignment: 2 });
 		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), 'up');
+	});
+
+	it('carries the wait to a further replacement made before the first one connected', () => {
+		assert.strictEqual(awaitsOwnReport({ awaitingOwnReport: true }, false), true);
+		assert.strictEqual(awaitsOwnReport({}, true), true);
+		assert.strictEqual(awaitsOwnReport({}, false), false);
 	});
 
 	it('leaves an entry that replaced no live owner up-correctable', () => {
