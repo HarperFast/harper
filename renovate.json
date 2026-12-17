@@ -12,6 +12,10 @@
 	"lockFileMaintenance": {
 		"enabled": false
 	},
+	"npm": {
+		"description": "Also read pro/package.pro.json as an npm manifest. proPackage.mts requires its pins to equal harper's devDependencies, and Renovate updates the same dependency in every file in one PR, so both files move together. The file has no lockfile of its own: pro's lock is derived from the root package-lock.json at pack time.",
+		"managerFilePatterns": ["/(^|/)package\\.pro\\.json$/"]
+	},
 	"packageRules": [
 		{
 			"groupName": "pin digests",

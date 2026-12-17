@@ -26,6 +26,7 @@ import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
+import { rowAccessRulesVersion } from './rowAccess.ts';
 import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
 import { makeSchemaClass, type Contract, type SchemaClass } from './defineResource.ts';
 import { markStaticResourceInstance } from './staticResourceDispatch.ts';
@@ -193,6 +194,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 			function handleSelect(result) {
 				let select;
 				if ((select = query?.select) && result != null && !result.selectApplied) {
+					resource.constructor._refuseScopedRelationships?.(select, request);
 					const transform = transformForSelect(select, resource.constructor);
 					if (Array.isArray(result)) {
 						return recordAppliedSelect(request, select, true, settleAll(result.map(transform)));
@@ -420,6 +422,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 				when(authorizeSearchResult(result, request?.user), (result: any) => {
 					const select = (request as any).select;
 					if (select && request.hasOwnProperty('select') && result != null && !result.selectApplied) {
+						resource.constructor._refuseScopedRelationships?.(select, request);
 						const transform = transformForSelect(select, resource.constructor);
 						return recordAppliedSelect(
 							request,
@@ -1076,6 +1079,8 @@ function transactional(
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
 				const admittedTarget = isSubscribeAction ? cloneRequestTarget(query) : undefined;
+				// before the subscription binds its row scope, so a rule change while it opens still ends it
+				const rulesAtAdmission = isSubscribeAction ? rowAccessRulesVersion() : undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
@@ -1083,7 +1088,14 @@ function transactional(
 				const result = action(resource, query, context, data, checkPermission);
 				if (!isSubscribeAction) return result;
 				return when(result, (subscription: any) =>
-					registerLiveSubscriptionForContext(subscription, resource, admittedTarget, selectedByCaller, context)
+					registerLiveSubscriptionForContext(
+						subscription,
+						resource,
+						admittedTarget,
+						selectedByCaller,
+						context,
+						rulesAtAdmission
+					)
 				);
 			};
 			let checkPermission = false;
@@ -1351,6 +1363,8 @@ function hasPermissionControl(value: any, seen = new WeakSet<object>()): boolean
 }
 
 let securityUser: typeof import('../security/user.ts') | undefined;
+// loaded only once a provider principal subscribes
+let providerTokens: typeof import('../security/authn/jwtProviders/providerTokens.ts') | undefined;
 // module-level, so the closure each subscription keeps holds nothing more for it
 function recordProvenBy(error: unknown, username: string): boolean {
 	return securityUser!.isInactiveUserRejection(error) || securityUser!.userRecordVersions(username).userStamp !== null;
@@ -1382,7 +1396,8 @@ function registerLiveSubscriptionForContext(
 	resource: any,
 	admittedTarget: any,
 	selectedByCaller: boolean,
-	context: Context
+	context: Context,
+	rulesAtAdmission = rowAccessRulesVersion()
 ) {
 	const user: any = context?.user;
 	const username = user?.username;
@@ -1425,6 +1440,7 @@ function registerLiveSubscriptionForContext(
 	const evaluate = sharedDecision
 		? readEvaluator(resource.allowRead, undefined, admittedTarget, context)
 		: readEvaluator(resource.allowRead, resource, admittedTarget, context);
+	let providerPrincipal = user;
 	const handle = registerLiveSubscription({
 		subscription,
 		username,
@@ -1433,6 +1449,7 @@ function registerLiveSubscriptionForContext(
 		// A principal with no record provenance (a component's server.getUser on a path that does not track it)
 		// can't be checked for staleness at admission, so every tick rechecks it.
 		identityOnly: sharedDecision && (user._scopedToken || hasRecordProvenance(user, admitted)),
+		recordlessRoleId: user._identityProvider === true ? user.role?.id : undefined,
 		recheck: async (pass) => {
 			let fresh: any;
 			let viewer: any;
@@ -1440,8 +1457,18 @@ function registerLiveSubscriptionForContext(
 				// A scoped token's identity IS its embedded role, and a component's server.getUser built a
 				// recordless principal from its credential — never re-resolve either username against
 				// hdb_user (it may not exist, or may name an unrelated principal created later). Expiry
-				// (authExpiresAt above) and closing are their only revocation besides allowRead.
-				fresh = viewer = user;
+				// (authExpiresAt above) and closing are their only revocation besides allowRead. An identity
+				// provider's change ends its principal's subscriptions as it does its requests, and its role is read again.
+				if (user._identityProvider === true) {
+					// the scope its subscription delivers under was bound from the rules it was admitted with
+					if (rowAccessRulesVersion() !== rulesAtAdmission) return false;
+					providerTokens ??= await import('../security/authn/jwtProviders/providerTokens.ts');
+					const current = providerTokens.currentProviderPrincipal(providerPrincipal);
+					if (!current) return false;
+					if (current !== providerPrincipal && context) (context as any).user = current;
+					providerPrincipal = current;
+				}
+				fresh = viewer = providerPrincipal;
 			} else {
 				// Re-read current user state from hdb_user/hdb_role, once per username per pass, so a dropped
 				// or role-stripped user no longer authorizes.
@@ -1480,8 +1507,11 @@ function registerLiveSubscriptionForContext(
 	});
 	let stale: boolean;
 	try {
-		// a latched principal with no role would otherwise deliver until its first recheck
-		stale = !fixedPrincipal && ((latched && !user.role) || !isCurrentUser(user, admitted));
+		// a latched principal with no role would otherwise deliver until its first recheck; a provider's principal may
+		// have been verified before a change whose recheck has already run
+		stale = fixedPrincipal
+			? user._identityProvider === true
+			: (latched && !user.role) || !isCurrentUser(user, admitted);
 	} catch {
 		stale = true;
 	}
@@ -1583,6 +1613,8 @@ export function transformForSelect(select, resource) {
 	const propertyResolvers = resource?.propertyResolvers;
 	const context = resource?.getContext?.();
 	let subTransforms: Map<any, (object: any) => any>;
+	// read once per select; null until the first wildcard copy
+	let wildcardOmissions: Set<string> | undefined | null = null;
 	if (
 		select === '*' ||
 		(!resource && Array.isArray(select) && select.length === 1 && select[0] === '*' && !(select as any).asArray)
@@ -1666,13 +1698,17 @@ export function transformForSelect(select, resource) {
 				if (property === '*') {
 					if (select[RELATIONSHIPS_LISTED] && resource?._copyUnlistedAttributes)
 						resource._copyUnlistedAttributes(wildcardSource || object, selectedData);
-					else if (wildcardSource)
+					else if (wildcardSource) {
+						// the copy walks a record's relationship getters, which read past a related table's row scope
+						if (wildcardOmissions === null) wildcardOmissions = resource?._wildcardOmissions?.(context);
 						for (const key in wildcardSource) {
+							if (wildcardOmissions?.has(key)) continue;
 							const value = wildcardSource[key];
 							if (typeof value === 'function') continue;
 							if (key === '__proto__') Object.defineProperty(selectedData, key, { ...ownDataProperty, value });
 							else selectedData[key] = value;
 						}
+					}
 					continue;
 				}
 				let value = getProperty(property);

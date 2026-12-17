@@ -139,6 +139,7 @@ import {
 	checkpointScope,
 	encodeCheckpoint,
 	positionBefore,
+	readCopyHistoryStart,
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
@@ -183,6 +184,7 @@ import {
 	recordTableDrop,
 	replicateIsFalse,
 	isNodeLocalTable,
+	isClusterReplicatedTable,
 	OMIT_LIFECYCLE_STAMPS_FOR_TEST,
 	sweepDroppedTableBlobs,
 	storeNameFor,
@@ -190,6 +192,7 @@ import {
 	liveStoreNamesFor,
 	isReadOnlyMode,
 	requestComputedIndexRepair,
+	catalogCreatedTime,
 	type StorageEngine,
 } from './databases.ts';
 import { notifyReplicatedApplyFailure } from './replicatedApplyFailure.ts';
@@ -213,6 +216,7 @@ import {
 	validateFullTextScoringOptions,
 	ALTERNATE_COMPARATOR_NAMES,
 	keyPredicate,
+	SCALAR_TYPES,
 } from './search.ts';
 import { logger } from '../utility/logging/logger.ts';
 import { isStaticResourceInstance } from './staticResourceDispatch.ts';
@@ -361,7 +365,23 @@ import {
 	recordAppliedSelect,
 	type ColumnsList,
 } from '../server/serverHelpers/contentTypes.ts';
-import { type JsonSchemaFragment, projectAttributesToProperties } from './jsonSchemaTypes.ts';
+import {
+	type AttributeDeprecation,
+	type JsonSchemaFragment,
+	projectAttributesToProperties,
+} from './jsonSchemaTypes.ts';
+import { recheckLiveSubscriptions } from '../server/liveSubscriptionAuth.ts';
+import {
+	bindRowAccess,
+	compileRowAccess,
+	isRowScopedUser,
+	noteRowAccessRulesChanged,
+	rowAccessRulesVersion,
+	rowAccessPrincipalKey,
+	type BoundRowAccess,
+	type CompiledRowAccess,
+	type RowAccessDefinition,
+} from './rowAccess.ts';
 import {
 	persistedFullTextIndexNames,
 	type FullTextDefinition,
@@ -387,6 +407,7 @@ export type Attribute = {
 	computedFromHash?: string;
 	embed?: { source: string; model: string };
 	decide?: DecideConfig;
+	deprecated?: AttributeDeprecation;
 	version?: any;
 	properties?: Array<Attribute>;
 	elements?: Attribute;
@@ -408,8 +429,6 @@ const loggedMessagesByTransaction = new WeakMap<object, Map<string, Set<string> 
 const messageIdentity = (tableId: number, id: Id, version: number) =>
 	`${tableId}:${version}:${toBufferKey(id).toString('latin1')}`;
 const isSourceWriteType = (type: string) => sourceWriteTypes.has(type);
-// declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
-const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
 const SOURCE_APPLY_POSITION = Symbol('sourceApplyPosition');
 type SourceTxnStream = {
 	txn: any;
@@ -443,6 +462,18 @@ const MAX_CONCURRENT_HISTORY_REMOVALS = 10;
 const MAX_CONCURRENT_LMDB_HISTORY_REMOVALS = 1000;
 // Every self-committing commit scans its link's in-flight writes, so unbounded overlap is quadratic in rows.
 const MAX_CONCURRENT_QUERY_DELETES = 16;
+// principals whose bound @rowAccess rules each table keeps; the least recently used goes first
+const ROW_ACCESS_CACHE_SIZE = 1000;
+/** A principal no row scope applies to: its scope and predicate, as `_rowAccessFor` returns them. */
+const UNSCOPED: { scope: BoundRowAccess; predicate?: (record: any) => boolean } = Object.freeze({
+	scope: true,
+	predicate: undefined,
+});
+// moves whenever a table's @rowAccess rules or relationships change, so what was derived from them is recomputed
+let rowAccessGeneration = 0;
+// tables with @rowAccess rules; while there are none, a record's serialization skips the relationship guard
+let rowAccessTableCount = 0;
+let guardReachDepth = 0;
 // RocksDB-only: number of eviction/tombstone removals coalesced into a single transaction commit.
 // Each evict otherwise pays a full transaction commit, so batching amortizes that cost. LMDB already
 // coalesces async writes per event turn (eventTurnBatching), so it keeps the per-record path.
@@ -638,6 +669,37 @@ export function withUpdateAttributesLockNonBlocking<Callback extends () => unkno
 export function ignoreAlreadyDropped(error: any): void {
 	if (error?.message?.includes('Column family already dropped')) return;
 	throw error;
+}
+
+/**
+ * A @rowAccess-scoped principal does not write to a table with a source: the source holds the rows, and what it applies
+ * itself (a `context.source` write) is not checked here. Checked per write, as a source can be attached after declaration.
+ */
+function refuseScopedSourceWrite(tableClass: any, context: any): void {
+	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
+}
+
+/**
+ * A message to a key with no record is checked as that key's row: its own primary key is the topic's. Only a plain
+ * record contributes fields; a binary or array payload has none, and spreading it would copy it one entry at a time.
+ */
+export function publishedRow(message: any, id: Id, primaryKey: string): any {
+	return message != null &&
+		typeof message === 'object' &&
+		!Array.isArray(message) &&
+		!ArrayBuffer.isView(message) &&
+		!(message instanceof ArrayBuffer)
+		? { ...message, [primaryKey]: id }
+		: { [primaryKey]: id };
+}
+
+/** An out-of-scope read, reported as a missing row: with no version or refresh time, which would date a row that exists. */
+function refusedRead(context: any): undefined {
+	if (context) {
+		context.lastModified = undefined;
+		context.lastRefreshed = undefined;
+	}
+	return undefined;
 }
 
 function isRecordOf(id: Id | undefined, target): boolean {
@@ -925,6 +987,23 @@ export function describeTtlValue(value: unknown): string {
 const TEST_WRITE_KEY_BUFFER = Buffer.allocUnsafeSlow(8192);
 const MAX_KEY_BYTES = 1978;
 const EVENT_HIGH_WATER_MARK = 100;
+const DEFAULT_MAX_QUEUED_EVENTS = 10_000;
+// a reload re-send after go-live queues up to EVENT_HIGH_WATER_MARK rows between waits for the consumer
+const MIN_MAX_QUEUED_EVENTS = 1000;
+let configuredMaxQueuedEvents: unknown = Symbol('unread');
+let maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS;
+export function subscriptionQueueLimit(): number {
+	const configured = envMngr.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+	if (configured === configuredMaxQueuedEvents) return maxQueuedEvents;
+	configuredMaxQueuedEvents = configured;
+	if (configured == null) return (maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS);
+	const limit = Number(configured);
+	if (Number.isSafeInteger(limit) && limit >= MIN_MAX_QUEUED_EVENTS) return (maxQueuedEvents = limit);
+	harperLogger.warn?.(
+		`subscriptions.maxQueuedEvents must be an integer of at least ${MIN_MAX_QUEUED_EVENTS}, but is ${configured}; using ${DEFAULT_MAX_QUEUED_EVENTS}`
+	);
+	return (maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS);
+}
 const REPLAY_YIELD_INTERVAL = 100; // yield to the event loop every N records during subscription replay
 const UNREACHED_LOG_POLL_MS = 100;
 const UNREACHED_LOG_LIMIT_MS = 5000;
@@ -976,7 +1055,11 @@ const RELOAD_REFUSAL =
  * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+/** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
+export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
+const PORTABLE_HISTORY_REFUSAL =
+	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -1515,6 +1598,7 @@ interface TableResourceClass {
 	storageGeneration: any;
 	/** Undefined for a table that predates the stamps. */
 	createdTime: number | undefined;
+	isBranch: boolean;
 	auditStore: any;
 	primaryKey: any;
 	tableName: any;
@@ -1564,6 +1648,16 @@ interface TableResourceClass {
 	required?: readonly string[];
 	hidden: any;
 	cacheControl: any;
+	rowAccess: CompiledRowAccess | undefined;
+	setRowAccess(definition: RowAccessDefinition | null | undefined): void;
+	_rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess;
+	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
+	_rowAccessFor(context: any, kind: 'read' | 'write'): { scope: BoundRowAccess; predicate?: (record: any) => boolean };
+	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
+	_refuseScopedRelationships(select: any, context: any): void;
+	_refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void;
+	_wildcardOmissions(context: any): Set<string> | undefined;
+	_reachesGuardedRelationship(): boolean;
 	outputSchemas:
 		| {
 				[verb: string]: JsonSchemaFragment;
@@ -1841,6 +1935,7 @@ interface TableResourceClass {
 	 * with `setComputedAttribute` exists only on threads that ran the application.
 	 */
 	unresolvedComputedIndexes(): string[];
+	residesOnSubset(): boolean;
 	requiresApplicationCodeToReplicate(): boolean;
 	/**
 	 * Override the default embedder for an `@embed` attribute. Return the vector to
@@ -2340,6 +2435,8 @@ type SubscriberState = {
 	getFullRecord: boolean;
 	includeSuperseded: boolean;
 	allowsEvent: ((event: any) => boolean) | null;
+	/** The rules version a provider principal subscribed under: a rule change ends it, and until then it gets no rows */
+	rulesAtBind?: number;
 	/**
 	 * While the count, !omitCurrent, and non-collection branches replay older messages, real-time
 	 * messages from the listener accumulate here and are drained at the end of the replay so they
@@ -2361,6 +2458,14 @@ type SubscriberState = {
 	reportingProgress: boolean;
 	resendsReloadInBand: boolean;
 	endsAtReload: boolean;
+	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
+	closesOnGap: boolean;
+	queueLimit: number;
+	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
+	replaySent: number;
+	/** How far live events held during the replay have outrun what the consumer took, as of `pendingTaken`. */
+	pendingLag: number;
+	pendingTaken: number;
 };
 
 type ProgressState = {
@@ -2413,7 +2518,9 @@ function fenceReload(state: SubscriberState, markerKey: number) {
 		progress.emitCheckpoint = undefined;
 		subscription.send = progress.queueSend;
 	}
-	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
+	// during a replay the frame is one more event its reader takes, which the replay's lag is credited from
+	if (subscription.send({ type: 'checkpoint', reloadedAt: markerKey }) && state.pendingRealTimeQueue)
+		state.replaySent++;
 }
 
 function failSubscription(subscription: any, error: any) {
@@ -2437,11 +2544,24 @@ function wasMergedInto(entry: any, txnLogKey: number, nodeId: number | undefined
 	);
 }
 
+// a rule change ends a provider principal's subscription at its next event, before the recheck does and before the old
+// rule filters it, so a narrowed rule sends nothing it no longer admits and a widened one skips no row. A resume that
+// restarts from a time rather than a checkpoint (whose key includes the bound scope) can still pass a row
+function rulesMoved(state: SubscriberState, event: any): boolean {
+	return (
+		state.rulesAtBind !== undefined &&
+		event.type !== 'end_txn' &&
+		event.type !== 'reload' &&
+		rowAccessRulesVersion() !== state.rulesAtBind
+	);
+}
+
 function subscriptionEventFilter(
 	state: SubscriberState,
 	rowFilter: Function | undefined,
 	eventFilter: Function | undefined,
-	subContext: any
+	subContext: any,
+	rowScoped = false
 ): (event: any) => boolean {
 	const evaluateFilter = (filter: Function, value: any, name: string): boolean => {
 		try {
@@ -2463,7 +2583,8 @@ function subscriptionEventFilter(
 		const hasAuthoritativeRow =
 			!state.rawEvents && (event.type === 'put' || event.type === 'invalidate') && event.value != null;
 		if (!rowFilter) return true;
-		if (!hasAuthoritativeRow) return Boolean(eventFilter);
+		// a @rowAccess scope admits only an event with a row to check, whatever an application filter accepts
+		if (!hasAuthoritativeRow) return !rowScoped && Boolean(eventFilter);
 		return evaluateFilter(rowFilter, event.value, 'rowFilter');
 	};
 }
@@ -2484,6 +2605,28 @@ function resumeRefusal(auditStore: any, generationId: string | undefined, cursor
 	return getDatabaseGeneration(auditStore)?.id === generationId
 		? new ResumeHistoryUnavailableError()
 		: new DatabaseGenerationChangedError();
+}
+
+/**
+ * Where this node's history of a table begins, for a position another node may have issued: the start of its
+ * database generation, the table's creation here, a copy bound, above which a copy wrote rows with no history, or
+ * the copy fence, below which a copy skipped the log. A bound or fence that cannot be read is an unknown start.
+ */
+function portableHistoryStart(table: any): number {
+	const generation = getDatabaseGeneration(table.auditStore);
+	if (!generation) return Infinity;
+	let start = generation.epoch;
+	try {
+		// the class on this thread may predate a stamp another thread wrote
+		const createdTime = catalogCreatedTime(table) ?? table.createdTime;
+		if (createdTime > start) start = createdTime;
+		const copied = readCopyHistoryStart(table.dbisDB, table.primaryStore?.rootStore);
+		if (copied > start) start = copied;
+	} catch (error) {
+		harperLogger.warn?.(`Could not read where the history of ${table.tableName} begins on this node`, error);
+		return Infinity;
+	}
+	return start;
 }
 
 function projectPlainValue(transformCache: Map<any, (value: any) => any>, attribute: any, value: any) {
@@ -2655,6 +2798,12 @@ export function makeTable(options): TableResourceClass {
 	// unset for self/forward refs at collection time); `.tableClass` is resolved lazily at detection.
 	let enumerableAttributeNames: string[] = [];
 	const enumerableRelationDefs = new Set<any>();
+	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
+	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
+	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
+	let guardReachFor: { generation: number; relationships: string[]; reaches: boolean } | undefined;
+	let guardReachVisiting = false;
+	let serializedNamesFor: { guarded: Set<string>; from: string[]; names: string[] } | undefined;
 	let enumerableRelationshipNames: string[] = [];
 	let readableInFullMark = 0;
 	let readableInFullProvenMark = 0;
@@ -2728,6 +2877,8 @@ export function makeTable(options): TableResourceClass {
 		Object.defineProperty(structPrototype, 'toJSON', {
 			configurable: true,
 			value() {
+				const names =
+					rowAccessTableCount > 0 && enumerableRelationshipNames.length > 0 ? serializedNames(enumNames) : enumNames;
 				if (isCyclic === undefined) {
 					isCyclic = detectCyclicEnumerable(tableClass);
 					if (isCyclic && getWorkerIndex() === 0)
@@ -2745,7 +2896,7 @@ export function makeTable(options): TableResourceClass {
 					// treats an own stored key (already copied above) as taking precedence over its getter.
 					const json = {};
 					for (const key of Object.keys(this)) json[key] = this[key];
-					for (const name of enumNames) if (!(name in json)) json[name] = this[name];
+					for (const name of names) if (!(name in json)) json[name] = this[name];
 					return json;
 				}
 				// guarded path: track (tableClass, id) on the current serialization path and fully resolve
@@ -2777,7 +2928,7 @@ export function makeTable(options): TableResourceClass {
 					}
 					const json = {};
 					for (const key of Object.keys(this)) json[key] = resolveStructForJSON(this[key]);
-					for (const name of enumNames) if (!(name in json)) json[name] = resolveStructForJSON(this[name]);
+					for (const name of names) if (!(name in json)) json[name] = resolveStructForJSON(this[name]);
 					return json;
 				} finally {
 					if (added) ids!.delete(idKey);
@@ -3245,6 +3396,9 @@ export function makeTable(options): TableResourceClass {
 			const permission = getTablePermissions(user, target);
 			if (permission?.isSuperUser) return;
 			if (!permission?.read) return { database: databaseName, table: tableName };
+			// reached through a relationship: a related table's @rowAccess scope is not applied to the traversal
+			if (index > 0 && TableResource.rowAccess && TableResource._rowScope({ user }, 'read') !== true)
+				return { database: databaseName, table: tableName };
 			if (index >= path.length) return;
 			const name = path[index];
 			const resolver = propertyResolvers[name];
@@ -3266,6 +3420,8 @@ export function makeTable(options): TableResourceClass {
 			return hasRelationships;
 		}
 		static _readableInFull(user: User, target?: RequestTarget): boolean {
+			// a record's own serialization leaves a relationship into a table with @rowAccess out, so a read lists it
+			if (TableResource._reachesGuardedRelationship()) return false;
 			const principal = typeof target?.checkPermission === 'object' ? target.checkPermission : user;
 			if (readAdmissionDepth === 0 || principal !== readAdmissionPrincipal) {
 				readableInFullAdmission++;
@@ -3289,7 +3445,8 @@ export function makeTable(options): TableResourceClass {
 			try {
 				for (const name of enumerableRelationshipNames) {
 					const relatedTable = propertyResolvers[name]?.definition?.tableClass;
-					if (relatedTable && !relatedTable._readableInFull(user, target)) return proveReadableInFull(false);
+					if (relatedTable && (rowScoped(relatedTable, user) || !relatedTable._readableInFull(user, target)))
+						return proveReadableInFull(false);
 				}
 				if (outermost) {
 					for (let table = readableInFullProvisional; table; table = table._proveReadableInFull());
@@ -3344,6 +3501,7 @@ export function makeTable(options): TableResourceClass {
 		static _authorizeRelatedSelection(property: any, user: User, checkPermission: any, context: Context): any {
 			const relatedTable = propertyResolvers[property?.name || property]?.definition?.tableClass;
 			if (!relatedTable) return property;
+			if (relatedTable.rowAccess && relatedTable._rowScope({ user }, 'read') !== true) throw new AccessViolation(user);
 			if (!property.name) property = { name: property };
 			// a REST property set (`related{a,b}`) is an Array whose entries are the sub-selection
 			if (Array.isArray(property) && (property as any).select == null) (property as any).select = [...property];
@@ -3429,12 +3587,122 @@ export function makeTable(options): TableResourceClass {
 		}
 		static databasePath = databasePath;
 		static databaseName = databaseName;
+		/** An application branch: its store is a copy of the base database under the base's logical name. */
+		static isBranch = Boolean(isBranch);
 		static attributes = attributes;
 		static description = description;
 		static properties = properties;
 		static hidden = hidden;
 		// default `Cache-Control` for anonymous REST reads (from `@table(cacheControl: "...")`), see REST.ts
 		static cacheControl = cacheControl;
+		/** `@rowAccess` rules, compiled; see resources/rowAccess.ts. Set by `setRowAccess` on every declaration. */
+		static rowAccess: CompiledRowAccess | undefined;
+		static setRowAccess(definition: RowAccessDefinition | null | undefined) {
+			// validated against this declaration's attributes; a bad rule throws and leaves the previous rules in place
+			const previous = this.rowAccess;
+			this.rowAccess = compileRowAccess(definition, this.attributes);
+			if (Boolean(previous) !== Boolean(this.rowAccess)) rowAccessTableCount += this.rowAccess ? 1 : -1;
+			rowAccessGeneration++;
+			// a reload that declares the same rules leaves open subscriptions alone; changed rules end those they scope
+			if (JSON.stringify(previous?.definition) !== JSON.stringify(this.rowAccess?.definition)) {
+				noteRowAccessRulesChanged();
+				recheckLiveSubscriptions();
+			}
+		}
+		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
+		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
+			const rowAccess = this.rowAccess;
+			const user = context?.user;
+			if (!rowAccess || !isRowScopedUser(user)) return true;
+			const cached = rowAccessCacheFor(user, rowAccess);
+			return (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
+		}
+		/** The row scope as a record predicate, values coerced as a query's are; undefined when unscoped. */
+		static _rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined {
+			const rowAccess = this.rowAccess;
+			const user = context?.user;
+			if (!rowAccess || !isRowScopedUser(user)) return undefined;
+			const cached = rowAccessCacheFor(user, rowAccess);
+			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
+			return scope === true ? undefined : rowPredicateFor(cached, kind, scope, user);
+		}
+		/** The row scope and its predicate from one cache lookup, for a search or subscription that needs both. */
+		static _rowAccessFor(
+			context: any,
+			kind: 'read' | 'write'
+		): { scope: BoundRowAccess; predicate?: (record: any) => boolean } {
+			const rowAccess = this.rowAccess;
+			const user = context?.user;
+			if (!rowAccess || !isRowScopedUser(user)) return UNSCOPED;
+			const cached = rowAccessCacheFor(user, rowAccess);
+			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
+			return scope === true ? UNSCOPED : { scope, predicate: rowPredicateFor(cached, kind, scope, user) };
+		}
+		/**
+		 * Whether a default serialization of this table's records leaves a relationship out anywhere below it, through
+		 * `@enumerable` relationships: a read that should include it has to list it.
+		 */
+		static _reachesGuardedRelationship(): boolean {
+			if (enumerableRelationshipNames.length === 0 || rowAccessTableCount === 0 || guardReachVisiting) return false;
+			const cached = guardReachFor;
+			if (cached?.generation === rowAccessGeneration && cached.relationships === enumerableRelationshipNames)
+				return cached.reaches;
+			const outermost = guardReachDepth === 0;
+			let reaches = guardedRelationships() !== undefined;
+			let resolved = true;
+			guardReachVisiting = true;
+			guardReachDepth++;
+			try {
+				for (const name of enumerableRelationshipNames) {
+					if (reaches) break;
+					const relatedTable = propertyResolvers?.[name]?.definition?.tableClass;
+					if (!relatedTable) resolved = false;
+					else if (relatedTable._reachesGuardedRelationship?.()) reaches = true;
+				}
+			} finally {
+				guardReachVisiting = false;
+				guardReachDepth--;
+			}
+			// a result found while a table further up is still being walked may have missed a path through it
+			if (resolved && (outermost || reaches))
+				guardReachFor = { generation: rowAccessGeneration, relationships: enumerableRelationshipNames, reaches };
+			return reaches;
+		}
+		/** Refuses a condition or sort whose path crosses a table whose @rowAccess scopes `context`'s principal. */
+		static _refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void {
+			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
+		}
+		static _wildcardOmissions(context: any): Set<string> | undefined {
+			if (rowAccessTableCount === 0 || enumerableRelationshipNames.length === 0) return undefined;
+			return scopedRelationshipsFor((context ?? contextStorage.getStore())?.user);
+		}
+		/**
+		 * Refuses a `select` that reaches, through a relationship at any depth, a table whose @rowAccess scopes
+		 * `context`'s principal: related records are read from the store directly, past that table's scope.
+		 */
+		static _refuseScopedRelationships(select: any, context: any): void {
+			if (!hasRelationships || !isRowScopedUser(context?.user) || select == null) return;
+			for (const attribute of Array.isArray(select) ? select : [select]) {
+				const relatedTable = propertyResolvers?.[attribute?.name ?? attribute]?.definition?.tableClass;
+				if (!relatedTable) continue;
+				if (relatedTable._rowScope(context, 'read') !== true) throw new AccessViolation(context.user);
+				// a property set (`owner{notes{id}}`) is its own select list
+				if (typeof attribute === 'object')
+					relatedTable._refuseScopedRelationships(Array.isArray(attribute) ? attribute : attribute.select, context);
+			}
+		}
+		/**
+		 * The `@rowAccess` write check for `context`'s principal, undefined when unscoped: the row a write replaces and
+		 * the row it leaves must both match the write rule. Run inside the commit, on the record the commit is based on.
+		 */
+		static _rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined {
+			const matches = this._rowPredicate(context, 'write');
+			if (!matches) return undefined;
+			return (existing, next) => {
+				if ((existing != null && !matches(existing)) || (next != null && !matches(next)))
+					throw new AccessViolation(context.user);
+			};
+		}
 		static outputSchemas: { [verb: string]: JsonSchemaFragment } | undefined;
 		static mcp: { annotations?: { [verb: string]: any } } | undefined;
 		static replicate = replicate;
@@ -3733,6 +4001,8 @@ export function makeTable(options): TableResourceClass {
 						supportsTransactions: true,
 						// don't need the current state, should be up-to-date
 						omitCurrent: true,
+						// the apply loop subscribes once: a limit that closed it would end the source's updates for good
+						[UNLIMITED_QUEUE]: true,
 					};
 					const subscribeOnThisThread = source.subscribeOnThisThread
 						? source.subscribeOnThisThread(applicationWorkerIndex(), subscriptionOptions)
@@ -5345,6 +5615,11 @@ export function makeTable(options): TableResourceClass {
 					recordCount: undefined,
 					estimatedRecordRange: undefined,
 				};
+				// the table's size is not the principal's to see when it reads only some rows
+				if (TableResource.rowAccess && TableResource._rowScope(this.getContext(), 'read') !== true) {
+					description.auditSize = undefined;
+					return description;
+				}
 				if ((this.getContext() as any)?.includeExpensiveRecordCountEstimates) {
 					return TableResource.getRecordCount().then((recordCount) => {
 						description.recordCount = recordCount.recordCount;
@@ -5385,7 +5660,7 @@ export function makeTable(options): TableResourceClass {
 									// don't go into the loading from source condition, but HTTP spec says to
 									// return 504 (rather than 404) if there is no content and the cache-control header
 									// dictates not to go to source
-									if (!entry?.value || isHiddenExpiry(entry?.expiresAt))
+									if (!entry?.value || isHiddenExpiry(entry?.expiresAt) || outOfReadScope(context, entry.value))
 										throw new ServerError('Entry is not cached', 504);
 									if (hasSourceGet) setLoadedFromSource(target, false); // mark it as cached
 								} else if (ensureLoaded) {
@@ -5406,12 +5681,20 @@ export function makeTable(options): TableResourceClass {
 							});
 						}),
 						(record) => {
+							if (
+								TableResource.rowAccess &&
+								record != null &&
+								TableResource._rowPredicate(context, 'read')?.(record) === false
+							)
+								return refusedRead(context);
 							const select = target?.select;
 							if (select && record != null) {
+								TableResource._refuseScopedRelationships(select, context);
 								const transform = transformForSelect(select, this.constructor);
 								return recordAppliedSelect(this.getContext(), select, false, transform(record));
 							}
 							if (target?.property) {
+								TableResource._refuseScopedRelationships(target.property, context);
 								return record?.[target.property];
 							}
 							return record;
@@ -5420,12 +5703,21 @@ export function makeTable(options): TableResourceClass {
 					target
 				);
 			}
-			if (target?.property) return this.getProperty(target.property);
+			if (TableResource.rowAccess) {
+				const context = this.getContext();
+				if (this.#record != null && TableResource._rowPredicate(context, 'read')?.(this.#record) === false)
+					return promiseNormalize(refusedRead(context), target);
+			}
+			if (target?.property) {
+				TableResource._refuseScopedRelationships(target.property, this.getContext());
+				return this.getProperty(target.property);
+			}
 			if (!constructor.getReturnMutable) {
 				// if we are not explicitly using getReturnMutable, return the frozen record
 				const record = this.#record;
 				const select = target?.select;
 				if (select && record != null && constructor.loadAsInstance !== true) {
+					TableResource._refuseScopedRelationships(select, this.getContext());
 					const transform = transformForSelect(select, this.constructor);
 					return promiseNormalize(recordAppliedSelect(this.getContext(), select, false, transform(record)), target);
 				}
@@ -5448,7 +5740,8 @@ export function makeTable(options): TableResourceClass {
 			if (TableResource.fullTextIndexes.length > 0 && target?.checkPermission && tablePermission)
 				(target as any)[FULL_TEXT_READ_PERMISSION] = tablePermission;
 			if (tablePermission?.read) {
-				if (tablePermission.isSuperUser) return true;
+				// a super user's read lists a relationship a record's own serialization leaves out
+				if (tablePermission.isSuperUser && !TableResource._reachesGuardedRelationship()) return true;
 				if (!hasRelationships) return authorizeRead(tablePermission, user, target, context);
 				if (readAdmissionDepth++ === 0) readableInFullAdmission++;
 				try {
@@ -7213,6 +7506,8 @@ export function makeTable(options): TableResourceClass {
 			const replaying = transaction.isReplay === true;
 			assertDerivedIndexAdmission(options, transaction);
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
+			const rowWriteCheck = writtenHere && TableResource.rowAccess ? TableResource._rowWriteCheck(context) : undefined;
+			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
 			const localShardingWrite = residencyPolicy && !replaying && !isReplicationApply(transaction);
 			const writerReplicaEligible = Boolean(
 				residencyPolicy && writtenHere && replicaExpirationMs && hasSecondaryIndices()
@@ -8483,6 +8778,8 @@ export function makeTable(options): TableResourceClass {
 					// A patch that merges onto no record may lack both fields (a retry is not re-logged); fill them identically on every node
 					if (!fullUpdate && existingRecord == null && recordToStore)
 						recordToStore = completeCreatedRecord(recordToStore, id, options?.version ?? txnTime);
+					// on the record this commit is based on, so a concurrent write cannot move a row past the rule
+					rowWriteCheck?.(existingRecord, recordToStore);
 					this.#record = recordToStore;
 					if (recordToStore && recordToStore.getRecord)
 						throw new Error('Can not assign a record to a record, check for circular references');
@@ -9011,6 +9308,11 @@ export function makeTable(options): TableResourceClass {
 			const entry = entryBeforeWrite(this.#entry, id, transaction, true);
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const isCopyApply = isRocksDB && options?.isCopyApply === true;
+			const rowWriteCheck =
+				TableResource.rowAccess && !options?.isNotification && !transaction.sourceApply && !transaction.isReplay
+					? TableResource._rowWriteCheck(context)
+					: undefined;
+			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
 
 			const write: any = {
 				key: id,
@@ -9078,6 +9380,7 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
+					rowWriteCheck?.(existingRecord, null);
 					let residencySlot: number | undefined;
 					if (residencyPolicy) {
 						residencySlot = residencyPolicy.byAttribute
@@ -9288,6 +9591,9 @@ export function makeTable(options): TableResourceClass {
 			if (context) context.lastModified = UNCACHEABLE_TIMESTAMP;
 			const sort = typeof target.sort === 'object' && target.sort;
 			if (sort && (sort.text !== undefined || sort.next)) {
+				// a read scope that admits no row has nothing to order, so it bills no model call for a sort text
+				if (TableResource.rowAccess && TableResource._rowScope(context, 'read') === false)
+					return this.#searchSorted(target, undefined, context, txn, rowFilter);
 				const embedding = embedSortTexts(sort, context, target, target.id ?? this.getId());
 				if (embedding) return this.#searchAfterEmbedding(target, embedding, context, rowFilter);
 			}
@@ -9376,6 +9682,7 @@ export function makeTable(options): TableResourceClass {
 			// nested `and`/`or` groups) up front so all downstream mutation is on our own
 			// objects. Entries are small and shallow; the clone is cheap next to the query.
 			conditions = cloneConditions(conditions);
+			if (hasRelationships && isRowScopedUser(context?.user)) refuseScopedConditionPaths(conditions, sort, context);
 			let orderAlignedCondition;
 			let syntheticOrderCondition;
 			const filtered = {};
@@ -9410,7 +9717,24 @@ export function makeTable(options): TableResourceClass {
 					return ordered;
 				} else return conditions;
 			}
-			const operator = target.operator;
+			let operator: any = target.operator;
+			// @rowAccess: the principal's read scope is ANDed into the query, so the scan itself is scoped, and
+			// checked again as a row filter, as an application rowFilter is, after cache or source materialization
+			const { scope: readScope, predicate: inScope } = TableResource.rowAccess
+				? TableResource._rowAccessFor(context, 'read')
+				: UNSCOPED;
+			if (readScope !== true) {
+				if (operator === 'or' && conditions.length > 1) conditions = [{ operator: 'or', conditions }];
+				// a scope that binds to nothing leads the query, an enforced order included, as one primary-key lookup
+				// ('0' coerces to any key type) the row filter then refuses, rather than a scan for a row that never matches
+				if (readScope === false) conditions.unshift({ attribute: primaryKey, comparator: 'equals', value: '0' });
+				else conditions.push(cloneConditions([readScope])[0]);
+				operator = 'and';
+				const applicationFilter = rowFilter;
+				rowFilter = applicationFilter
+					? (record: any, context: any) => inScope(record) && applicationFilter(record, context)
+					: (record: any) => inScope(record);
+			}
 			const prepared = TableResource._prepareQueryConditions(conditions, operator, target, context);
 			conditions = prepared.conditions;
 			const includeFullTextHighlights = prepared.includeFullTextHighlights;
@@ -9764,6 +10088,10 @@ export function makeTable(options): TableResourceClass {
 				throw new ClientError('Nested conditions must be an array');
 			const resolver = propertyResolvers[attribute.name];
 			const targetTable = resolver.definition.tableClass;
+			// the related records are read from the store directly, past the related table's @rowAccess scope
+			if (targetTable.rowAccess && targetTable._rowScope(context, 'read') !== true)
+				throw new AccessViolation(context?.user);
+			targetTable._refuseScopedConditionPaths(attribute.conditions ?? [], attribute.sort, context);
 			const offset = attribute.offset ?? 0;
 			const limit = attribute.limit ?? Infinity;
 			if (
@@ -10618,6 +10946,10 @@ export function makeTable(options): TableResourceClass {
 			const scalarSelect = isScalarSelect(select);
 			const tupleSelect = isTupleSelect(select);
 			let relationshipSelections;
+			TableResource._refuseScopedRelationships(select, context);
+			// a wildcard copy walks the relationship getters as well, so it leaves out what toJSON would
+			const omittedRelationships =
+				Array.isArray(select) && !select[RELATIONSHIPS_LISTED] ? scopedRelationshipsFor(context?.user) : undefined;
 			for (const attribute of Array.isArray(select) ? select : select?.name !== undefined ? [select] : []) {
 				if (propertyResolvers?.[attribute.name]?.definition?.tableClass && hasNestedQueryOptions(attribute)) {
 					(relationshipSelections ||= Object.create(null))[attribute.name] = this._prepareRelationshipSelection(
@@ -10637,6 +10969,38 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
+			let sortLoaded: WeakSet<Entry>;
+			let residentAnswers: WeakMap<Entry, Id>;
+			// loadResidentRecord flags the answers the local read loaded from a resident node
+			const noteResident = sourceLoad
+				? (entry: Entry, id: Id, resident?: boolean) => {
+						if (resident && entry) (residentAnswers ??= new WeakMap()).set(entry, id);
+						return entry;
+					}
+				: identityEntry;
+			const loadForSelect =
+				(hasSourceGet || sourceLoad) &&
+				((entry: Entry, staleHook?: any) => {
+					const resident = needsResidentLoad(entry, context);
+					// captured before yielding, as loadResidentRecord does
+					const checkActive = resident && hasSourceGet ? getReadTransactionGuard(readTxn) : undefined;
+					const loading = ensureLoadedFromSource(
+						source,
+						entry.key ?? entry,
+						entry,
+						context,
+						staleHook,
+						undefined,
+						resident
+					);
+					if (!resident || !hasSourceGet || !loading?.then) return loading;
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || !refreshesFromSource(loaded, includeExpired)) return loaded;
+						checkActive?.();
+						if (readTxn?.isDone) return undefined;
+						return refreshFromSource(resourceClass, context, loaded, loaded.key ?? entry.key);
+					});
+				});
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
@@ -10653,7 +11017,7 @@ export function makeTable(options): TableResourceClass {
 							context,
 							this?.isSync ? syncLoadOptions : asyncLoadOptions,
 							this?.isSync,
-							identityEntry
+							noteResident
 						);
 						if ((entry as any)?.then) return (entry as any).then(transform.bind(this));
 						record = entry?.value;
@@ -10662,8 +11026,11 @@ export function makeTable(options): TableResourceClass {
 						return SKIP;
 					}
 					if (
-						(checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
-						(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))
+						// unset when the query began before the table had a source
+						loadForSelect &&
+						((checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
+							(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))) &&
+						!sortLoaded?.has(entry)
 					) {
 						if (context.onlyIfCached) {
 							if (isHiddenExpiry(entry?.expiresAt)) return canSkip ? SKIP : undefined;
@@ -10672,15 +11039,29 @@ export function makeTable(options): TableResourceClass {
 								message: 'This entry has expired',
 							};
 						}
-						const swrResource = staleKept?.has(entry)
-							? KEEP_STALE
-							: staleResource(resourceClass, context, entry, record);
-						const loadingFromSource = ensureLoadedFromSource(source, entry.key ?? entry, entry, context, swrResource);
+						const loadingFromSource = residentAnswers?.has(entry)
+							? refreshesFromSource(entry, includeExpired) &&
+								refreshFromSource(resourceClass, context, entry, entry.key ?? residentAnswers.get(entry))
+							: loadForSelect(
+									entry,
+									staleKept?.has(entry) ? KEEP_STALE : staleResource(resourceClass, context, entry, record)
+								);
 						if (loadingFromSource?.then) {
-							return loadingFromSource.then(transform.bind(this));
+							return loadingFromSource.then((loaded: Entry) => sourceAnswered.call(this, loaded));
 						}
 					}
 				}
+				return finishRecord.call(this, record, entry);
+			};
+			// Serves a source's answer as get() does: checking it again would reload without end when the source
+			// answers still expired or still invalidated.
+			const sourceAnswered = function (entry: Entry) {
+				if (selectionStopped) return SKIP;
+				if (context?.transaction?.stale) context.transaction.stale = false;
+				if (context?.replicateFrom === false && canSkip && entry?.metadataFlags & INVALIDATED) return SKIP;
+				return finishRecord.call(this, entry?.deref ? entry.deref() : entry?.value, entry);
+			};
+			const finishRecord = function (record, entry: Entry) {
 				if (record == null) return canSkip ? SKIP : record;
 				// Source revalidation (above) may have replaced the record the query filters saw. The view is frozen
 				// because that revalidation's deferred commit still writes and encodes this record.
@@ -10848,6 +11229,7 @@ export function makeTable(options): TableResourceClass {
 									if (select[RELATIONSHIPS_LISTED]) TableResource._copyUnlistedAttributes(record, selected);
 									else
 										for (const key in record) {
+											if (omittedRelationships?.has(key)) continue;
 											const value = record[key];
 											if (typeof value === 'function') continue;
 											if (key === '__proto__') Object.defineProperty(selected, key, { ...ownDataProperty, value });
@@ -10882,7 +11264,7 @@ export function makeTable(options): TableResourceClass {
 					for (const child of Object.values(relationshipSelections)) (child as any).return?.();
 				if (transformCache) for (const child of transformCache.values()) (child as any).return?.();
 			};
-			if (ensure_loaded && (hasSourceGet || sourceLoad))
+			if (ensure_loaded && loadForSelect)
 				(transform as any).prepareForSort = (entry: Entry) => {
 					if (selectionStopped) return SKIP;
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;
@@ -10904,18 +11286,15 @@ export function makeTable(options): TableResourceClass {
 						}
 						if (selectionStopped) return SKIP;
 					}
-					const loading = ensureLoadedFromSource(source, id, entry, context);
+					const loading = loadForSelect(entry);
 					if (!loading?.then) return entry;
 					// an absent row stays absent: returning the flagged stub would send the materializer to the source again
-					return loading.then((loaded: Entry) =>
-						selectionStopped
-							? SKIP
-							: loaded?.value != null
-								? loaded
-								: canSkip
-									? SKIP
-									: (loaded ?? { key: id, value: null })
-					);
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || (canSkip && loaded?.value == null)) return SKIP;
+						if (!loaded) return { key: id, value: null };
+						(sortLoaded ??= new WeakSet()).add(loaded);
+						return loaded;
+					});
 				};
 			return transform;
 		}
@@ -10943,6 +11322,15 @@ export function makeTable(options): TableResourceClass {
 					? selectedNames(request.select)
 					: permissionSelect && permittedScalarAttributes(permissionSelect);
 			const thisId = requestTargetToId(request) ?? null; // treat undefined and null as the root
+			// the principal's @rowAccess read scope filters every delivery, and keys the checkpoint so a position is only
+			// resumed under the same bound rules; hashed, since a bound claim can be longer than a checkpoint may carry
+			const { scope: readScope, predicate: inReadScope } = TableResource.rowAccess
+				? TableResource._rowAccessFor(this.getContext(), 'read')
+				: UNSCOPED;
+			const rowScopeKey =
+				readScope === true
+					? undefined
+					: `rowAccess:${createHash('sha256').update(JSON.stringify(readScope)).digest('base64url')}`;
 			const scope = () =>
 				checkpointScope({
 					database: databaseName,
@@ -10953,8 +11341,27 @@ export function makeTable(options): TableResourceClass {
 					rawEvents: request.rawEvents,
 					includeSuperseded: request.includeSuperseded ?? request.rawEvents,
 					onlyChildren: request.onlyChildren,
-					filterKey: request.filterKey,
+					filterKey: rowScopeKey
+						? [request.filterKey, rowScopeKey].filter((key) => key != null).join('|')
+						: request.filterKey,
 				});
+			const portable = request.portablePositions === true;
+			if (
+				portable &&
+				(request.reportProgress ||
+					request.resume !== undefined ||
+					request.databaseGeneration !== undefined ||
+					request.rawEvents)
+			) {
+				throw new ClientError(
+					'portablePositions can not be combined with reportProgress, resume, databaseGeneration or rawEvents'
+				);
+			}
+			// a branch, and a table not held whole on every node, differs between nodes under the same names
+			if (portable && (isBranch || !isClusterReplicatedTable(TableResource)))
+				throw new ClientError(
+					'portablePositions is not supported on an application branch or a table not replicated whole to every node'
+				);
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
 			let admittedEpoch = 0;
@@ -10967,6 +11374,7 @@ export function makeTable(options): TableResourceClass {
 					throw new ClientError('resume can not be combined with startTime, databaseGeneration or previousCount');
 				}
 				if (!isRocksDB) throw new ClientError('Checkpoints are issued and resumed on RocksDB only', 409);
+				// the bound row scope keys itself (rowScopeKey); only an application filter needs a key from the caller
 				if ((request.rowFilter || request.eventFilter) && !request.filterKey) {
 					throw new ClientError(
 						'A subscription resumed from a checkpoint with a rowFilter or eventFilter must name its filterKey'
@@ -10993,9 +11401,37 @@ export function makeTable(options): TableResourceClass {
 			}
 			const resumeGeneration = request.databaseGeneration;
 			const resuming = resumeGeneration !== undefined || request.checkRetention === true;
+			const portableResume = resuming && portable && isRocksDB;
+			let historyStart: number | undefined;
+			let historyStartEpoch: number | undefined;
+			// A copy may begin during the replay and fill in history-less rows anywhere after the position, so the start
+			// is held against the position itself; a prune only removes from below, so the floor is held against what
+			// the replay has read. `floorThrough` is undefined where a record's own history walk stands for the floor.
+			const portableRefusal = portableResume
+				? (floorThrough?: number): Error | undefined => {
+						let floor = -Infinity;
+						try {
+							// sampled before the read, so a bound written during it is read again at the next check
+							const epoch = readOriginStateEpoch(auditStore.rootStore);
+							if (historyStart === undefined || epoch !== historyStartEpoch) {
+								historyStart = portableHistoryStart(TableResource);
+								historyStartEpoch = epoch;
+							}
+							if (floorThrough !== undefined) floor = getAuditResumeFloor(auditStore);
+						} catch (error) {
+							logger.warn?.(`Could not check a resume position of ${tableName} against this node's history`, error);
+							return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
+						}
+						if (!(request.startTime >= historyStart))
+							return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
+						// the position is exclusive, so a floor on the next key has removed nothing after it
+						if (floorThrough !== undefined && !(floor < Infinity && floorThrough >= positionBefore(floor)))
+							return new ResumeHistoryUnavailableError();
+					}
+				: undefined;
 			if (resuming) {
 				// the floor alone cannot tell a replaced database, which a generation does
-				if (resumeGeneration === undefined && isRocksDB) {
+				if (resumeGeneration === undefined && isRocksDB && !portable) {
 					throw new ClientError(
 						'checkRetention without databaseGeneration is for LMDB; name the generation on RocksDB'
 					);
@@ -11007,8 +11443,9 @@ export function makeTable(options): TableResourceClass {
 					throw new ClientError('previousCount can not be combined with a resume position');
 				}
 				// a record's own history walk proves its replay complete, so only a collection needs the floor here
-				const refusal =
-					(request.isCollection ?? thisId == null)
+				const refusal = portableRefusal
+					? portableRefusal((request.isCollection ?? thisId == null) ? request.startTime : undefined)
+					: (request.isCollection ?? thisId == null)
 						? resumeRefusal(auditStore, resumeGeneration, request.startTime)
 						: resumeGeneration === undefined || getDatabaseGeneration(auditStore)?.id === resumeGeneration
 							? undefined
@@ -11044,20 +11481,33 @@ export function makeTable(options): TableResourceClass {
 				reportingProgress: false,
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
+				closesOnGap: portable,
+				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
+				replaySent: 0,
+				pendingLag: 0,
+				pendingTaken: 0,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
 			const subContext = this.getContext() as any;
-			const rowFilter = typeof request.rowFilter === 'function' ? request.rowFilter : undefined;
+			const applicationRowFilter = typeof request.rowFilter === 'function' ? request.rowFilter : undefined;
+			if (isRowScopedUser(subContext?.user)) state.rulesAtBind = rowAccessRulesVersion();
+			const rowFilter = inReadScope
+				? applicationRowFilter
+					? (record: any, context: any) => inReadScope(record) && applicationRowFilter(record, context)
+					: inReadScope
+				: applicationRowFilter;
 			const eventFilter = typeof request.eventFilter === 'function' ? request.eventFilter : undefined;
-			if (rowFilter?.constructor?.name === 'AsyncFunction') {
+			if (applicationRowFilter?.constructor?.name === 'AsyncFunction') {
 				throw new ClientError('rowFilter must be synchronous');
 			}
 			if (eventFilter?.constructor?.name === 'AsyncFunction') {
 				throw new ClientError('eventFilter must be synchronous');
 			}
 			const allowsEvent = (state.allowsEvent =
-				rowFilter || eventFilter ? subscriptionEventFilter(state, rowFilter, eventFilter, subContext) : null);
+				rowFilter || eventFilter
+					? subscriptionEventFilter(state, rowFilter, eventFilter, subContext, Boolean(inReadScope))
+					: null);
 			const subscription = (state.subscription = addSubscription(
 				TableResource,
 				thisId,
@@ -11074,7 +11524,7 @@ export function makeTable(options): TableResourceClass {
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
 			if (request.reportProgress && subscription.reportsProgress) {
-				state.reportingProgress = true;
+				state.reportingProgress = state.closesOnGap = true;
 				trackSubscriptionProgress(
 					subscription,
 					request,
@@ -11082,8 +11532,12 @@ export function makeTable(options): TableResourceClass {
 					state.isCollection,
 					plan,
 					scope(),
-					Boolean(rowFilter || eventFilter) && !request.filterKey
+					Boolean(applicationRowFilter || eventFilter) && !request.filterKey
 				);
+			} else if (portable && isRocksDB) {
+				const start = historyStart ?? portableHistoryStart(TableResource);
+				const reloadedThrough = unresumableThrough(auditStore.rootStore);
+				subscription.unresumableThrough = reloadedThrough > start ? reloadedThrough : start;
 			}
 			let settleResume: ((verified: boolean) => void) | undefined;
 			if (resuming || plan) subscription.resumeVerified = new Promise<boolean>((resolve) => (settleResume = resolve));
@@ -11092,13 +11546,16 @@ export function makeTable(options): TableResourceClass {
 			let resumeCheckedThrough = request.startTime;
 			const checkResume = resuming
 				? (refusal?: Error): boolean => {
-						refusal ??= resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
+						refusal ??= portableRefusal
+							? portableRefusal(resumeCheckedThrough)
+							: resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
 						return refusal ? refuseReplay(subscription, tableName, refusal) : true;
 					}
 				: undefined;
 			// request.reportProgress, not reportingProgress: an LMDB consumer keeps positions it gets no certificate for
 			const replayRefusesReload =
-				checkResume !== undefined || (resnapshotsReload && request.reportProgress && !state.resendsReloadInBand);
+				checkResume !== undefined ||
+				(resnapshotsReload && (request.reportProgress || portable) && !state.resendsReloadInBand);
 			// Attach the request.listener BEFORE invoking the IIFE so that sync sends from the
 			// IIFE's prologue go directly to the listener via emit('data') instead of accumulating
 			// in subscription.queue. Without this, the IIFE can fill the queue past
@@ -11468,7 +11925,9 @@ export function makeTable(options): TableResourceClass {
 								(event) => (event.localTime ?? event.version) > cursorMaxTime
 							);
 						}
-					} else if (!request.omitCurrent) {
+					} else if (!request.omitCurrent && !inReadScope) {
+						// Not for a @rowAccess-scoped principal, which reads the current rows with a scoped query and
+						// subscribes from that point, or asks for history by startTime or previousCount.
 						// The latest record-time the cursor saw, tombstones included; only includeSuperseded
 						// subscribers without progress reporting gate on it (audit-log time domain).
 						let cursorMaxTime = 0;
@@ -11763,6 +12222,10 @@ export function makeTable(options): TableResourceClass {
 						if (!send(currentRecordEvent(thisId, entry))) return;
 					}
 				}
+				// a record's walk reads no copy bound, and a copy can land after a collection's last check
+				if (!isActive()) return;
+				const lateRefusal = portableRefusal?.();
+				if (lateRefusal) return void refuseReplay(subscription, tableName, lateRefusal);
 				// now send any queued messages
 				if (state.pendingRealTimeQueue) {
 					for (const event of state.pendingRealTimeQueue) {
@@ -11770,6 +12233,9 @@ export function makeTable(options): TableResourceClass {
 					}
 					state.pendingRealTimeQueue = null;
 				}
+				// a resumed record's history goes out unpaced, and counting it would close the subscription on every reconnect
+				const taken = state.replaySent - (subscription.queue?.length ?? 0);
+				subscription.limitQueued(state.queueLimit, Math.max(0, state.pendingLag - (taken - state.pendingTaken)));
 				if (state.reloadPending) scheduleReloadResnapshot(state);
 				settleResume?.(isActive());
 				if (state.reportingProgress) goLive(subscription);
@@ -11777,8 +12243,12 @@ export function makeTable(options): TableResourceClass {
 				replayReader?.memo.close();
 				replayMemo?.close();
 				replayMemo = replayReader = undefined;
+				if (!isActive()) state.pendingRealTimeQueue = null;
 			});
-			result.catch((error) => failSubscription(subscription, error));
+			result.catch((error) => {
+				failSubscription(subscription, error);
+				if (!isActive()) state.pendingRealTimeQueue = null;
+			});
 			if (settleResume) {
 				const settleUnverified = () => settleResume?.(false);
 				result.then(settleUnverified, settleUnverified);
@@ -11843,6 +12313,14 @@ export function makeTable(options): TableResourceClass {
 			const context = this.getContext();
 			const keyed = id !== null;
 			if (keyed) this.#assertLiveHandle(id, true);
+			// @rowAccess: a scoped principal publishes only to a record the write rule admits, or, when there is
+			// no record, a message the rule admits; never to the table's root topic
+			const rowWriteCheck =
+				TableResource.rowAccess && !options?.isNotification && !transaction.sourceApply && !transaction.isReplay
+					? TableResource._rowWriteCheck(context)
+					: undefined;
+			if (rowWriteCheck && !keyed) throw new AccessViolation((context as any)?.user);
+			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
 			const write: any = {
 				key: id,
 				store: primaryStore,
@@ -11890,6 +12368,10 @@ export function makeTable(options): TableResourceClass {
 					) {
 						write.skipped = true;
 						return;
+					}
+					if (rowWriteCheck) {
+						const existing = existingEntry?.value;
+						rowWriteCheck(existing, existing == null ? publishedRow(message, id, primaryKey) : null);
 					}
 					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
 					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
@@ -12976,6 +13458,7 @@ export function makeTable(options): TableResourceClass {
 			enumerableAttributeNames = [];
 			enumerableRelationDefs.clear();
 			enumerableRelationshipNames = [];
+			rowAccessGeneration++;
 			hasSurfacedComputed = false;
 			const resolvedAttributeNames: string[] = [];
 			for (const attribute of attributes) {
@@ -13025,6 +13508,15 @@ export function makeTable(options): TableResourceClass {
 			primaryStore.encoder.resolvedAttributeNames = resolvedAttributeNamesSet;
 			primaryStore.encoder.resolvedAttributeNamesList = resolvedAttributeNames;
 			primaryStore.encoder.surfacedToJSON = primaryStore.encoder.structPrototype.toJSON;
+		}
+		/** Whether a record can reside on only some nodes: a residency policy or hook, or the database's `replicateTo`. */
+		static residesOnSubset(): boolean {
+			return Boolean(
+				residencyPolicy ||
+				TableResource.getResidency !== defaultGetResidency ||
+				TableResource.getResidencyById ||
+				replicateToCount >= 0
+			);
 		}
 		static requiresApplicationCodeToReplicate(): boolean {
 			if (TableResource.getResidency !== defaultGetResidency || TableResource.getResidencyById) return true;
@@ -13499,6 +13991,7 @@ export function makeTable(options): TableResourceClass {
 			context.authorize ||
 			context.onlyIfCached ||
 			context.isCollection ||
+			(TableResource.rowAccess && isRowScopedUser(context.user)) ||
 			context[WRITE_CONDITION] ||
 			// the general path calls it again on the resolved context (getResource, the Resource constructor)
 			context.getContext != null ||
@@ -13580,8 +14073,8 @@ export function makeTable(options): TableResourceClass {
 		try {
 			if (isLockControlType(auditRecord.type)) return;
 			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {
-				// back-filled rows have no history, so a progress certificate cannot pass the marker
-				if ((state.reportingProgress && !state.resendsReloadInBand) || state.endsAtReload)
+				// back-filled rows have no history, so no later position or certificate can pass the marker
+				if ((state.closesOnGap && !state.resendsReloadInBand) || state.endsAtReload)
 					return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
 				fenceReload(state, txnLogKey);
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
@@ -13591,13 +14084,27 @@ export function makeTable(options): TableResourceClass {
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
-			// Queued events are filtered when the queue drains through send() below; events sent
-			// directly (queue already drained) are filtered here. Each event is filtered once.
+			if (rulesMoved(state, event)) {
+				if (!this.closed) this.close();
+				return;
+			}
+			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
+			// it sends can be refreshed to the record's current value.
+			if (state.allowsEvent && !state.allowsEvent(event)) return;
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
+				// credited with the replay events the reader took since the last. A reader holding nothing it was sent is not
+				// behind: the replay has nothing for it yet (a history it is still collecting, rows its filter hides)
+				const queued = this.queue?.length ?? 0;
+				const taken = state.replaySent - queued;
+				state.pendingLag = Math.max(0, state.pendingLag - (taken - state.pendingTaken));
+				state.pendingTaken = taken;
+				if (queued > 0 && ++state.pendingLag > state.queueLimit) {
+					state.pendingRealTimeQueue.length = 0;
+					this.overflow();
+				}
 			} else {
-				if (state.allowsEvent && !state.allowsEvent(event)) return;
 				if (databaseName !== 'system') {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
@@ -13605,8 +14112,8 @@ export function makeTable(options): TableResourceClass {
 			}
 		} catch (error) {
 			logger.error?.(error);
-			// a certificate cannot pass an event it failed to deliver
-			if (state.reportingProgress) this.close(error);
+			// a later position or certificate cannot pass an event it failed to deliver
+			if (state.closesOnGap) this.close(error);
 		}
 	}
 	/**
@@ -13699,8 +14206,10 @@ export function makeTable(options): TableResourceClass {
 	function sendTrackingLate(this: any, event: any) {
 		const progress: ProgressState = this.progressState;
 		const lateSends = progress.lateSends;
-		// a for-await consumer takes the next event only after finishing the last, so only that one can be in hand
-		if (lateSends.length > 0) pruneLate(progress, this.sentCount - (this.queue?.length ?? 0) - 1);
+		// a for-await consumer takes the next event only after finishing the last, so only that one can be in hand;
+		// a close's final message follows a queue it emptied, whose late events were discarded, not consumed
+		if (lateSends.length > 0 && this.closedWith === undefined)
+			pruneLate(progress, this.sentCount - (this.queue?.length ?? 0) - 1);
 		const ordinal = ++this.sentCount;
 		const key = event?.localTime;
 		if (typeof key === 'number' && !event.fromScan) {
@@ -13917,13 +14426,19 @@ export function makeTable(options): TableResourceClass {
 	function sendSubscriptionEvent(state: SubscriberState, event: any, alreadyFiltered = false) {
 		const { subscription, allowsEvent } = state;
 		if (!isSubscriptionActive(subscription)) return false;
+		if (rulesMoved(state, event)) {
+			if (!subscription.closed) subscription.close();
+			return false;
+		}
 		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.
 		if (!alreadyFiltered && allowsEvent && !allowsEvent(event)) return isSubscriptionActive(subscription);
 		if (!isSubscriptionActive(subscription)) return false;
 		if (databaseName !== 'system') {
 			recordAction(event.size ?? 1, 'db-message', tableName, null);
 		}
-		return subscription.send(event);
+		if (!subscription.send(event)) return false;
+		state.replaySent++;
+		return true;
 	}
 	// A copyApply base copy back-fills rows as snapshots with NO per-row audit entries, so the live
 	// listener never fires for them and an already-connected subscriber would miss them until
@@ -14202,7 +14717,11 @@ export function makeTable(options): TableResourceClass {
 					// return 504 (rather than 404) if there is no content and the cache-control header
 					// dictates not to go to source
 					// a primitive-id get that went async has no instance (onlyIfCached can be set while it reads), so check the entry
-					if (!(resource ? resource.doesExist() : entry?.value) || isHiddenExpiry(entry?.expiresAt))
+					if (
+						!(resource ? resource.doesExist() : entry?.value) ||
+						isHiddenExpiry(entry?.expiresAt) ||
+						outOfReadScope(request, entry?.value)
+					)
 						throw new ServerError('Entry is not cached', 504);
 					if (hasSourceGet) setLoadedFromSource(target, false); // mark it as cached
 				} else if (resourceOptions?.ensureLoaded) {
@@ -14335,7 +14854,7 @@ export function makeTable(options): TableResourceClass {
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
 		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
-			return withEntry(options.transaction?.isDone ? null : loaded, id);
+			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
 	}
 	function withLocalEntry(entry, id, context, options, withEntry) {
@@ -14613,6 +15132,106 @@ export function makeTable(options): TableResourceClass {
 		readableInFullProven = readable;
 		return readable;
 	}
+	function rowScoped(table: any, user: User): boolean {
+		return Boolean(table.rowAccess) && table._rowScope({ user }, 'read') !== true;
+	}
+	/** The @enumerable relationships a select for `user` leaves out, as a REST default read does. */
+	function scopedRelationshipsFor(user: any): Set<string> | undefined {
+		if (enumerableRelationshipNames.length === 0 || !isRowScopedUser(user)) return undefined;
+		let omitted: Set<string> | undefined;
+		for (const name of enumerableRelationshipNames) {
+			const relatedTable = propertyResolvers?.[name]?.definition?.tableClass;
+			if (relatedTable && rowScoped(relatedTable, user)) (omitted ??= new Set()).add(name);
+		}
+		return omitted;
+	}
+	/** The @enumerable relationships into a table with @rowAccess; a record's own serialization leaves them out. */
+	function guardedRelationships(): Set<string> | undefined {
+		if (enumerableRelationshipNames.length === 0) return undefined;
+		const cached = guardedRelationshipsFor;
+		if (cached?.generation === rowAccessGeneration && cached.relationships === enumerableRelationshipNames)
+			return cached.guarded;
+		let guarded: Set<string> | undefined;
+		let resolved = true;
+		for (const name of enumerableRelationshipNames) {
+			const relatedTable = propertyResolvers?.[name]?.definition?.tableClass;
+			if (!relatedTable) resolved = false;
+			else if (relatedTable.rowAccess) (guarded ??= new Set()).add(name);
+		}
+		if (resolved)
+			guardedRelationshipsFor = {
+				generation: rowAccessGeneration,
+				relationships: enumerableRelationshipNames,
+				guarded,
+			};
+		return guarded;
+	}
+	/**
+	 * The enumerable names a record's own serialization writes. Who it is serialized for (a response written after the
+	 * request's context, a message subscribers share) is not known there, so a REST read lists the others explicitly.
+	 */
+	function serializedNames(enumNames: string[]): string[] {
+		const guarded = guardedRelationships();
+		if (!guarded) return enumNames;
+		const cached = serializedNamesFor;
+		if (cached?.guarded === guarded && cached.from === enumNames) return cached.names;
+		const names = enumNames.filter((name) => !guarded.has(name));
+		serializedNamesFor = { guarded, from: enumNames, names };
+		return names;
+	}
+
+	function refuseScopedConditionPaths(conditions: any[], sort: any, context: any, prefix?: any[]): void {
+		for (const condition of conditions) {
+			if (condition?.conditions) {
+				const attribute = condition.attribute;
+				const path = attribute == null ? prefix : (prefix ?? []).concat(attribute);
+				if (path) refuseScopedPath(path, context);
+				refuseScopedConditionPaths(condition.conditions, undefined, context, path);
+				continue;
+			}
+			const attribute = condition?.[0] ?? condition?.attribute;
+			if (prefix) refuseScopedPath(attribute == null ? prefix : prefix.concat(attribute), context);
+			else if (attribute != null) refuseScopedPath([].concat(attribute), context);
+		}
+		for (let order = typeof sort === 'object' && sort; order; order = order.next)
+			if (order.attribute != null) refuseScopedPath([].concat(order.attribute), context);
+	}
+	function refuseScopedPath(path: any[], context: any): void {
+		let table: any = TableResource;
+		for (const name of path) {
+			table = table?.propertyResolvers?.[name]?.definition?.tableClass;
+			if (!table) return;
+			if (rowScoped(table, context.user)) throw new AccessViolation(context.user);
+		}
+	}
+	/** `scope` (bound, not `true`) as a cached record predicate. */
+	function rowPredicateFor(cached: any, kind: 'read' | 'write', scope: any, user: object): (record: any) => boolean {
+		const key = kind + 'Predicate';
+		if (cached[key]) return cached[key];
+		if (scope === false) return (cached[key] = () => false);
+		// a rule names only the table's own scalar attributes, so the compiled filter depends on nothing else in context;
+		// the cache outlives the request, so it must not hold the request's context
+		const bindingContext = { user };
+		const prepared = TableResource._prepareQueryConditions(
+			cloneConditions([scope]),
+			'and',
+			{},
+			bindingContext
+		).conditions;
+		const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
+		return (cached[key] = (record) =>
+			record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
+	}
+	function rowAccessCacheFor(user: object, rowAccess: any) {
+		const key = rowAccessPrincipalKey(user);
+		let cached = rowAccessCache.get(key);
+		if (cached) rowAccessCache.delete(key);
+		else if (rowAccessCache.size >= ROW_ACCESS_CACHE_SIZE) rowAccessCache.delete(rowAccessCache.keys().next().value);
+		if (cached?.rowAccess !== rowAccess) cached = { rowAccess };
+		// re-inserted, so the least recently used principal is evicted first
+		rowAccessCache.set(key, cached);
+		return cached;
+	}
 	function listEnumerableRelationships(select: any[], user: User, checkPermission: any, context: Context): void {
 		let named: Set<string> | undefined;
 		for (const property of select) if (property !== '*') (named ??= new Set()).add(property?.name ?? property);
@@ -14623,7 +15242,8 @@ export function makeTable(options): TableResourceClass {
 			for (const name of enumerableRelationshipNames) {
 				if (named?.has(name)) continue;
 				const relatedTable = propertyResolvers[name]?.definition?.tableClass;
-				if (!relatedTable) continue;
+				// left out rather than refused: the principal did not ask for it, and its rows would be read past the scope
+				if (!relatedTable || rowScoped(relatedTable, user)) continue;
 				const property = implicitProjectionPath.has(relatedTable) ? { name, select: [relatedTable.primaryKey] } : name;
 				const entry = TableResource._authorizeRelatedSelection(property, user, checkPermission, context);
 				if (entry) select.push(entry);
@@ -14810,6 +15430,14 @@ export function makeTable(options): TableResourceClass {
 		throw new ClientError('Full-text comparator requires a declared @fullText index', 400);
 	}
 
+	/** Whether `context`'s principal may not read `record`, which a cache-only read then reports as not cached. */
+	function outOfReadScope(context: any, record: any): boolean {
+		return (
+			Boolean(TableResource.rowAccess) &&
+			record != null &&
+			TableResource._rowPredicate(context, 'read')?.(record) === false
+		);
+	}
 	function setLoadedFromSource(target: RequestTarget | undefined, loadedFromSource: boolean) {
 		// cache disposition is a per-get result, recorded on the RequestTarget of the get (#1576)
 		// target may be a primitive id on instance-API calls, which can't hold the flag
@@ -14927,12 +15555,21 @@ export function makeTable(options): TableResourceClass {
 		};
 		return read;
 	}
-	function ensureLoadedFromSource(source: TableResourceClass, id, entry, context, resource?, target?) {
+	// residentRoute pins the loader a caller already chose, so a clock tick between its check and this one cannot switch it
+	function ensureLoadedFromSource(
+		source: TableResourceClass,
+		id,
+		entry,
+		context,
+		resource?,
+		target?,
+		residentRoute?: boolean
+	) {
 		if (context?.onlyIfCached) {
 			if (!entry?.value || isHiddenExpiry(entry?.expiresAt)) throw new ServerError('Entry is not cached', 504);
 			return;
 		}
-		if (needsResidentLoad(entry, context))
+		if (residentRoute ?? needsResidentLoad(entry, context))
 			return sourceLoad(entry).then((loaded) => {
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
 				return loaded;
@@ -17335,6 +17972,23 @@ export function makeTable(options): TableResourceClass {
 	}
 	function hasExpired(entry: Partial<Entry> | undefined): boolean {
 		return entry?.expiresAt != undefined && entry.expiresAt < Date.now();
+	}
+	// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so a query
+	// asks the source once more for it; every other answer a query gets is final.
+	function refreshesFromSource(answer: Entry | undefined, includeExpired: boolean): boolean {
+		return hasSourceGet && !includeExpired && hasExpired(answer);
+	}
+	function refreshFromSource(resourceClass, context: Context, answer: Entry, id: Id) {
+		const refreshing = ensureLoadedFromSource(
+			resourceClass.source,
+			id,
+			answer,
+			context,
+			staleResource(resourceClass, context, answer, answer.deref ? answer.deref() : answer.value),
+			undefined,
+			false
+		);
+		return refreshing?.then ? refreshing : answer;
 	}
 	function needsResidentLoad(entry: Partial<Entry> | undefined, context: Context | undefined): boolean {
 		return Boolean(

@@ -17,6 +17,11 @@
 			"type": "object",
 			"description": "Runtime status monitoring. Health-check changes take effect on restart.",
 			"properties": {
+				"drainOnLoadFailure": {
+					"type": "boolean",
+					"default": false,
+					"description": "Report the availability status as Unavailable while an HTTP worker thread (or the main thread, with threads.count 0) has a component whose last load failed."
+				},
 				"healthChecks": {
 					"type": "object",
 					"additionalProperties": false,
@@ -852,6 +857,25 @@
 					"type": "string",
 					"description": "Directory for managed database backups (RocksDB directory backups created by create_backup), one subdirectory per database. Default: <rootPath>/backup"
 				},
+				"restorePull": {
+					"type": "object",
+					"description": "Limits on restore_backup_archive pulling an archive from a URL, Amazon S3 or Azure Blob Storage.",
+					"additionalProperties": false,
+					"properties": {
+						"allowPrivateNetworks": {
+							"type": "boolean",
+							"description": "Allow a pull from a private address (RFC 1918, 100.64.0.0/10, fc00::/7). Loopback, link-local, metadata and other special-purpose addresses stay refused. Default: false"
+						},
+						"timeout": {
+							"type": ["string", "number"],
+							"description": "The longest a pull may take, from the first connection to the last byte. A string accepts ms, s, m, h or d; a number is seconds. Between 1s and 7d. Default: '6h'"
+						},
+						"idleTimeout": {
+							"type": ["string", "number"],
+							"description": "The longest a pull may wait for the source while the restore is waiting for bytes. A string accepts ms, s, m, h or d; a number is seconds. Between 1s and 1h. Default: '60s'"
+						}
+					}
+				},
 				"blobPaths": {
 					"oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
 					"description": "Path or array of paths for blob storage. Default: <rootPath>/blobs"
@@ -1077,6 +1101,19 @@
 					"description": "Require authentication for MQTT connections. Default: true"
 				},
 				"logging": { "$ref": "#/definitions/loggerConfig" }
+			}
+		},
+
+		"subscriptions": {
+			"type": ["object", "boolean", "null"],
+			"description": "Real-time subscriptions to tables, over Server-Sent Events, WebSockets, MQTT or in-process. Other keys and a false or null value are an application deployed under this name before the section existed.",
+			"properties": {
+				"maxQueuedEvents": {
+					"type": "integer",
+					"minimum": 1000,
+					"maximum": 9007199254740991,
+					"description": "Most events a subscriber may fall behind its subscription; a subscriber that falls further behind is disconnected with a SubscriptionOverflowError (MQTT 5: DISCONNECT 0x97). Applies to subscriptions opened after it changes. Default: 10000"
+				}
 			}
 		},
 
