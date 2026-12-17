@@ -1,4 +1,5 @@
 require('../testUtils');
+const { expectHeaderlessValues } = require('../recordHeaderCheck');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
@@ -169,6 +170,7 @@ describe('evict() owns its RocksDB handle end to end', () => {
 		let commitOutcome;
 		Transaction.prototype.commit = function (...args) {
 			Transaction.prototype.commit = originalCommit;
+			expectHeaderlessValues(OwnedTable);
 			OwnedTable.primaryStore.putSync('contended', { id: 'contended', body: 'competing' }, { version: version + 1 });
 			const committing = originalCommit.apply(this, args);
 			committing.then(

@@ -1,5 +1,6 @@
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
+const { expectHeaderlessValues } = require('../recordHeaderCheck');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -175,6 +176,7 @@ describe('RocksDB range read activity', function () {
 				const iterator = Rows.primaryStore.getRange({ transaction: native })[Symbol.iterator]();
 				assert.notEqual(iterator.next().done, true);
 				iterator.return();
+				expectHeaderlessValues(Rows);
 				Rows.primaryStore.putSync(19, { id: 19, bucket: 'before' }, { transaction: native });
 			},
 		});

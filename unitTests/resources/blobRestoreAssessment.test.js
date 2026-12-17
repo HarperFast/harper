@@ -1,4 +1,5 @@
 require('../testUtils');
+const { expectHeaderlessValues } = require('../recordHeaderCheck');
 const assert = require('node:assert');
 const { randomBytes } = require('node:crypto');
 const { copyFileSync, statSync, truncateSync, unlinkSync, writeFileSync } = require('node:fs');
@@ -248,6 +249,7 @@ describe('restored blob assessment', function () {
 			await Table.put({ id: 1 });
 			await Table.put({ id: 3 });
 			// the same column family, without Harper's record encoding, to store bytes no record decodes from
+			expectHeaderlessValues(Table);
 			const raw = RocksDatabase.open(Table.primaryStore.rootStore.path, {
 				name: Table.primaryStore.name,
 				encoding: 'binary',
