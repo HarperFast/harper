@@ -9,6 +9,16 @@
 const HEADER_TAG = 0x0e;
 const VERSION_LEADING_BYTE = 0x42;
 
+const exempt = new WeakSet();
+
+/**
+ * For a fixture that stores primary values itself, past the table's writers (`primaryStore.put`, or a
+ * raw open of the column family): the check then leaves this table alone.
+ */
+function expectHeaderlessValues(table) {
+	exempt.add(table.primaryStore);
+}
+
 function hasRecordHeader(value) {
 	return value.length >= 13 && value[0] === VERSION_LEADING_BYTE && value[8] === HEADER_TAG;
 }
@@ -21,6 +31,7 @@ function headerlessPrimaryValues(databasesModule, tables) {
 		const store = table?.primaryStore;
 		const rootStore = store?.rootStore;
 		if (typeof store?.getBinarySync !== 'function' || !rootStore || rootStore.status === 'closed') continue;
+		if (exempt.has(store)) continue;
 		if (rootStore.dbisDb?.getSync(RECORD_HEADERS_KEY) !== true) continue;
 		for (const key of store.getKeys()) {
 			// Harper's own rows in a table's store, which a compaction never removes
@@ -32,4 +43,4 @@ function headerlessPrimaryValues(databasesModule, tables) {
 	return found;
 }
 
-module.exports = { headerlessPrimaryValues, hasRecordHeader };
+module.exports = { headerlessPrimaryValues, hasRecordHeader, expectHeaderlessValues };
