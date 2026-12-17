@@ -76,6 +76,12 @@ describe('admittedTargetSnapshot', () => {
 		// still shared with the other roles' selects on the same target
 		assert.strictEqual(admittedTargetSnapshot(target('/names', { select: names(499) })), fewer);
 		assert.strictEqual(admittedTargetSnapshot(target('/names', { select: names(500) })), first);
+		// a name hidden from enumeration, with another property in its place, is not a name list
+		const shaped = Object.assign(['a', 'b'], { name: 'brand' });
+		Object.defineProperty(shaped, 0, { enumerable: false });
+		admittedTargetSnapshot(target('/names-shaped', { select: ['a', 'b'] }));
+		const plainNames = admittedTargetSnapshot(target('/names-shaped', { select: ['a', 'b'] }));
+		assert.notStrictEqual(admittedTargetSnapshot(target('/names-shaped', { select: shaped })), plainNames);
 	});
 
 	it('does not share the caller’s objects, or freeze them', () => {
@@ -274,20 +280,19 @@ describe('admittedTargetSnapshot', () => {
 		admittedTargetSnapshot(aliasTarget());
 		const verifiedAlias = admittedTargetSnapshot(aliasTarget());
 		assert.ok(Object.isFrozen(verifiedAlias));
+		// the same property order as the cached target, so only the alias tells them apart
 		const array = ['a'];
 		const reads = [array, ['a']];
-		const aliased = target('/getter-alias', { extra: array });
+		const aliased = target('/getter-alias');
 		Object.defineProperty(aliased, 'select', { enumerable: true, get: () => reads.shift() ?? array });
-		const fromAliased = admittedTargetSnapshot(aliased);
-		assert.notStrictEqual(fromAliased, verifiedAlias);
-		// a resumed position appearing only on the walk's read is still never shared
-		const resumed = getterTarget('/getter-resume', 'startTime', [undefined, 5]);
-		assert.ok(!Object.isFrozen(admittedTargetSnapshot(resumed)));
-		// string conditions on the first read, an array after: never keyed, so never shared or frozen
-		const fromString = admittedTargetSnapshot(
-			getterTarget('/getter-string', 'conditions', ['abc', [{ attribute: 'x', value: 1 }]])
+		aliased.extra = array;
+		assert.notStrictEqual(admittedTargetSnapshot(aliased), verifiedAlias);
+		// a resumed position or string conditions appearing only on the walk's read are still refused a key
+		assert.strictEqual(admissionKey(getterTarget('/getter-resume', 'startTime', [undefined, 5])), undefined);
+		assert.strictEqual(
+			admissionKey(getterTarget('/getter-string', 'conditions', [[{ attribute: 'x', value: 1 }], 'abc'])),
+			undefined
 		);
-		assert.ok(!Object.isFrozen(fromString));
 	});
 
 	it('copies a shared target as cloneRequestTarget would', () => {
