@@ -14444,14 +14444,15 @@ export function replicateOverWS(
 		});
 	}
 	// The writer lock is looked at before the registry: a repair registers before it takes that lock, so
-	// a writer seen here that the registry does not know is not one that counts. Anything unreadable
-	// keeps the 503.
+	// a writer seen here that the registry does not know is not one that counts, unless it was a
+	// registered repair that finished between the two looks, which the second look at the file settles.
+	// Anything unreadable keeps the 503.
 	function placeholderIsAbandoned(blob: Blob, fileId: string): boolean {
 		try {
-			return isAbandonedPlaceholder(
-				isIdlePendingPlaceholder(blob),
-				isBlobReceiveInFlight(localBlobReceiveKey(databaseName, fileId), auditStore?.rootStore)
-			);
+			let idle = isIdlePendingPlaceholder(blob);
+			const inFlight = isBlobReceiveInFlight(localBlobReceiveKey(databaseName, fileId), auditStore?.rootStore);
+			if (idle === undefined && !inFlight) idle = isIdlePendingPlaceholder(blob);
+			return isAbandonedPlaceholder(idle, inFlight);
 		} catch (error) {
 			logger.debug?.('Could not tell whether a blob placeholder is still being received', fileId, error);
 			return false;
@@ -14880,14 +14881,19 @@ export function replicateOverWS(
 						repairInFlightKey = localBlobReceiveKey(databaseName, getFileId(repairTarget));
 						registerBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
 					}
-					finished = decodeFromDatabase(
-						() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
-						tableSubscriptionToReplicator.auditStore?.rootStore
-					);
+					try {
+						finished = decodeFromDatabase(
+							() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
+							tableSubscriptionToReplicator.auditStore?.rootStore
+						);
+					} finally {
+						if (!finished && repairInFlightKey) {
+							unregisterBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
+							repairInFlightKey = undefined;
+						}
+					}
 				}
 				if (!finished) {
-					if (repairInFlightKey) unregisterBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
-					repairInFlightKey = undefined;
 					const reason = sizesMatch ? 'repair-start-declined' : 'repair-size-mismatch';
 					repairDeclines[reason] = (repairDeclines[reason] ?? 0) + 1;
 					const error = new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (${reason})`);
@@ -15044,7 +15050,7 @@ export function replicateOverWS(
 										}) +
 										`; advancing the resume cursor past it — the record's blob stays diverged until backfilled (repair_blob_data, harper-pro#388/#432).`
 								: `Blob ${blobId} for record ${id} is unrecoverable at source ${remoteNodeName} (${errorToString(err)}); ` +
-										`advancing the resume cursor past it — the record's blob stays diverged until backfilled (${neverReceived ? 'repair_blob_data, harper#5527' : 'harper-pro#388'}).`
+										`advancing the resume cursor past it — the record's blob stays diverged until backfilled (${neverReceived ? 'harper#5527' : 'harper-pro#388'}).`
 						);
 						// Missing is the unambiguous backfill signal for a freshly minted file. An in-place repair
 						// target is the file the stored record already referenced, left as it was by the failed
@@ -15101,11 +15107,12 @@ export function replicateOverWS(
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
 					// A throw here (a store closed mid-receive) would skip the settlement below and leave this
 					// blob outstanding for good.
-					try {
-						unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
-						if (repairInFlightKey) unregisterBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
-					} catch (error) {
-						logger.warn?.(`Could not release the receive registration for blob ${blobId}`, error);
+					for (const key of [blobId, repairInFlightKey]) {
+						try {
+							if (key) unregisterBlobReceiveInFlight(key, auditStore?.rootStore);
+						} catch (error) {
+							logger.warn?.(`Could not release the receive registration for blob ${blobId}`, error);
+						}
 					}
 					if (!saveFailed) {
 						try {

@@ -1626,6 +1626,8 @@ describe('Blob test', () => {
 		store.unlock(lockKey);
 		unlinkSync(filePath);
 		assert.equal(isIdlePendingPlaceholder(blob), false, 'a missing file is not a placeholder');
+		assert.equal(store.tryLock(lockKey), true, 'a failed look must leave the writer lock free');
+		store.unlock(lockKey);
 		assert.equal(isIdlePendingPlaceholder(await createBlob(Buffer.from('small'))), false);
 	});
 	it('#481: isBlobComplete is false for a PENDING blob (repair sweep treats it as incomplete)', async () => {
