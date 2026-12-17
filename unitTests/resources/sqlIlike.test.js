@@ -244,11 +244,13 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 		});
 	});
 
-	it('finds values beginning with a character outside the Basic Multilingual Plane through the index', async () => {
+	it('selects exactly through the index when the pattern holds a character whose key encoding depends on length', async () => {
 		const rows = [
 			{ id: 'e1', grp: 'e', name: '\ud83d\ude00Keep' },
 			{ id: 'e2', grp: 'e', name: '\ud83d\ude00drop' },
 			{ id: 'e3', grp: 'e', name: 'ab\ud83d\ude00' },
+			{ id: 'e5', grp: 'e', name: 'Lone\ud83d' + 'x'.repeat(80) },
+			{ id: 'e6', grp: 'e', name: 'Lone\ufffd' + 'x'.repeat(80) },
 		];
 		try {
 			for (const row of rows) await T.put(row);
@@ -257,6 +259,16 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 			assert.deepStrictEqual(await ids("name ILIKE '\ud83d\ude00KEEP%'"), ['e1']);
 			assert.deepStrictEqual(await ids("name ILIKE 'AB\ud83d%'"), ['e3']);
 			assert.deepStrictEqual(await ids("(name ILIKE '\ud83d\ude00k%' OR name = 'drop-4')"), ['d4', 'e1']);
+			// a stored value, and an index key of 63 units or more, holds a lone surrogate as U+FFFD, so the key of the
+			// pattern's text would also find e6, which the matcher rejects
+			const lone = `name ILIKE 'lone\ud83d${'x'.repeat(80)}'`;
+			assert.deepStrictEqual(await ids(lone), []);
+			process.env.HARPER_SQL_ENGINE = 'legacy';
+			assert.deepStrictEqual(
+				sorted((await sql('legacy', `SELECT id FROM ${TABLE} WHERE grp = 'e' AND ${lone}`)).map((row) => row.id)),
+				[]
+			);
+			assert.deepStrictEqual(await ids("((grp = 'e' AND name ILIKE '\u0000%') OR name = 'drop-4')"), ['d4']);
 		} finally {
 			for (const row of rows) await T.delete(row.id);
 		}

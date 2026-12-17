@@ -504,13 +504,11 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 				return { attribute, comparator, value: literal, [ROW_MATCH]: caseInsensitiveMatcher(expr) };
 			}
 			const spelled = spelledLength(literal);
-			if (spelled === literal.length && (comparator === 'equals' || !endsInHighSurrogate(literal))) {
-				return eitherOf(attribute, comparator, caseVariants(literal));
-			}
-			let prefix = literal.slice(0, spelled);
-			if (endsInHighSurrogate(prefix)) prefix = prefix.slice(0, -1);
-			if (!prefix) return undefined;
+			const unstable = unstableKeyUnitAt(literal);
+			if (spelled === literal.length && unstable < 0) return eitherOf(attribute, comparator, caseVariants(literal));
+			const prefix = literal.slice(0, unstable < 0 ? spelled : Math.min(spelled, unstable));
 			const matches = caseInsensitiveMatcher(expr);
+			if (!prefix) return { attribute, comparator: 'contains', value: '', [ROW_MATCH]: matches };
 			const legs = caseVariants(prefix).map((value): DirectCondition => ({
 				attribute,
 				comparator: 'starts_with',
@@ -614,11 +612,20 @@ function isIndexed(attribute: string, attributes: IndexedAttribute[] | undefined
 	return attributes?.find((a) => a.name === attribute)?.indexed === true;
 }
 
-// ordered-binary writes a high surrogate and the low one after it as one 4-byte character, so a key continuing a
-// prefix that ends in a high surrogate falls outside the prefix's range
-function endsInHighSurrogate(text: string): boolean {
-	const code = text.charCodeAt(text.length - 1);
-	return code >= 0xd800 && code <= 0xdbff;
+// ordered-binary escapes U+0000-U+0004 and writes a lone surrogate as itself in a key shorter than about 63 units,
+// and as UTF-8 (a lone surrogate as U+FFFD) in a longer one, so a key holding such a unit, or continuing one that ends
+// in a high surrogate, need not fall in the range of a prefix holding it
+function unstableKeyUnitAt(text: string): number {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code <= 4) return i;
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = text.charCodeAt(i + 1);
+			if (!(next >= 0xdc00 && next <= 0xdfff)) return i;
+			i++;
+		} else if (code >= 0xdc00 && code <= 0xdfff) return i;
+	}
+	return -1;
 }
 
 function eitherOf(attribute: string, comparator: string, values: string[]): ConditionNode {
