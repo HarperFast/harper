@@ -109,11 +109,6 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		// `attributes` is unknown, keep the legacy behavior of pushing any
 		// representable condition.
 		if (cond && (attributes === undefined || conditionIsPushable(cond, attributes))) {
-			// a spelling each, with no index to drive: the residual matcher tests the row once
-			if (e.kind === 'like' && 'conditions' in cond && FULL_SCAN_COMPARATORS.has(leafComparator(cond))) {
-				residuals.push(e);
-				continue;
-			}
 			conditions.push(cond);
 			continue;
 		}
@@ -547,10 +542,18 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 			if (!shape) return undefined;
 			const { attribute, comparator, literal } = shape;
 			if (!expr.caseInsensitive) return { attribute, comparator, value: literal };
+			if (!isIndexed(attribute, attributes) || spelledLength(literal) < literal.length) return undefined;
 			if (comparator === 'starts_with' && unstableKeyUnitAt(literal) >= 0) return undefined;
+<<<<<<< HEAD
 			const { variants, length } = caseVariants(literal);
 			return length === literal.length ? eitherOf(attribute, comparator, variants) : undefined;
 >>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
+=======
+			const variants = caseVariants(literal);
+			// a filter per spelling, each a pass over the value, and a full scan per spelling where nothing drives
+			if (variants.length > 1 && FULL_SCAN_COMPARATORS.has(comparator)) return undefined;
+			return eitherOf(attribute, comparator, variants);
+>>>>>>> 09cc39e61 (fix(sql): never push a multi-spelling suffix or substring ILIKE; count spellings before building them)
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -596,32 +599,31 @@ function likeShape(
 	return { attribute, comparator, literal };
 }
 
-// A comparator over every spelling of the whole literal selects exactly an ILIKE's rows.
-function caseVariants(literal: string): { variants: string[]; length: number } {
-	let variants = [''];
-	let caseless = 0;
-	const extend = (end: number) => {
-		const run = literal.slice(caseless, end);
-		if (run) variants = variants.map((variant) => variant + run);
-	};
+function spelledLength(literal: string): number {
+	let spellings = 1;
 	for (let i = 0; i < literal.length; i++) {
-		const units = caseFoldClass(literal[i]);
-		if (units.length === 1) continue;
-		if (variants.length * units.length > MAX_CASE_VARIANTS) {
-			extend(i);
-			return { variants, length: i };
-		}
-		extend(i);
-		caseless = i + 1;
-		variants = variants.flatMap((variant) => units.map((unit) => variant + unit));
+		spellings *= caseFoldClass(literal[i]).length;
+		if (spellings > MAX_CASE_VARIANTS) return i;
 	}
-	extend(literal.length);
-	return { variants, length: literal.length };
+	return literal.length;
 }
 
-function leafComparator(cond: CompoundCondition): string | undefined {
-	const first = cond.conditions[0];
-	return 'comparator' in first ? first.comparator : undefined;
+function caseVariants(text: string): string[] {
+	let variants = [''];
+	let caseless = 0;
+	for (let i = 0; i < text.length; i++) {
+		const units = caseFoldClass(text[i]);
+		if (units.length === 1) continue;
+		const run = text.slice(caseless, i);
+		variants = variants.flatMap((variant) => units.map((unit) => variant + run + unit));
+		caseless = i + 1;
+	}
+	const run = text.slice(caseless);
+	return run ? variants.map((variant) => variant + run) : variants;
+}
+
+function isIndexed(attribute: string, attributes: IndexedAttribute[] | undefined): boolean {
+	return attributes?.find((a) => a.name === attribute)?.indexed === true;
 }
 
 // ordered-binary writes a surrogate, or a unit below U+0020, so that a key starting with a prefix holding one need
@@ -646,9 +648,11 @@ function caseInsensitivePrefixSuperset(
 	if (expr.kind !== 'like' || !expr.caseInsensitive) return undefined;
 	const shape = likeShape(expr, attributes);
 	if (!shape || (shape.comparator !== 'starts_with' && shape.comparator !== 'equals')) return undefined;
+	if (!isIndexed(shape.attribute, attributes)) return undefined;
 	const unstable = unstableKeyUnitAt(shape.literal);
-	const { variants, length } = caseVariants(unstable < 0 ? shape.literal : shape.literal.slice(0, unstable));
-	return length > 0 ? eitherOf(shape.attribute, 'starts_with', variants) : undefined;
+	const safe = unstable < 0 ? shape.literal : shape.literal.slice(0, unstable);
+	const prefix = safe.slice(0, spelledLength(safe));
+	return prefix ? eitherOf(shape.attribute, 'starts_with', caseVariants(prefix)) : undefined;
 }
 
 function pickColumnAndLiteral(
