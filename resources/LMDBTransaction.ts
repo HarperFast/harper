@@ -563,6 +563,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 			try {
 				this.open = TRANSACTION_STATE.CLOSED;
 				this.endScopeOwnership();
+				// staging marks a write saved here, and an abort stores none of them
+				for (const write of this.writes) write?.sourceWriteSettled?.(false);
 				this.clearWrites();
 				this.releaseContext(!this.timedOut && !this.disconnected);
 				if (!this.root) this.releaseRequestAbortListener();
