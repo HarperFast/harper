@@ -749,7 +749,7 @@ describe('receiving operation replies', () => {
 			const [, { requestId }] = socket.sent[0];
 			const answer = { requestId, username: 'peer-user' };
 			socket.emit('message', encode([OPERATION_RESPONSE, answer]));
-			expect(await result).to.deep.equal(answer);
+			expect(await result).to.deep.equal({ username: 'peer-user' });
 		} finally {
 			socket.close(1000);
 		}
