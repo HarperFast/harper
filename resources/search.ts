@@ -1604,6 +1604,7 @@ export function searchByIndex(
 			return results;
 		}
 		const coverAttribute = covered?.attribute === attribute_name;
+		const overflowRead = { transaction };
 		const coverEntries = coverAttribute || (covered !== undefined && covered.attribute === Table.primaryKey);
 		const dedupe = !scansOneIndexedValue && Boolean(findAttribute(Table.attributes, attribute_name)?.elements);
 		const resolveOverflow =
@@ -1626,7 +1627,7 @@ export function searchByIndex(
 								let recordMatcher: any;
 								if (typeof key === 'string' && key.length > MAX_SEARCH_KEY_LENGTH) {
 									// if it is an overflow string, need to get the actual value from the database
-									recordMatcher = Table.primaryStore.getSync(value, { transaction });
+									recordMatcher = Table.primaryStore.getSync(value, overflowRead);
 								} else recordMatcher = { [attribute_name]: key };
 								if (this.isSync) return filter(recordMatcher) ? value : SKIP;
 								// for filter operations, we intentionally yield the event turn so that scanning queries
