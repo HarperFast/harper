@@ -124,6 +124,14 @@ describe('resolveNodeForAuth', () => {
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
 	});
 
+	it('refuses a RocksDB tombstone behind two failed reads: the raw decode is an entry whose value is null', async () => {
+		const { METADATA } = await import('#src/resources/RecordEncoder');
+		const store = fakeStore({ present: new Set(['ipnode4']), throwOnGet: new Set(['ipnode4']) });
+		store.getBinarySync = () => Buffer.from([0xc0]);
+		store.encoder = { decode: () => ({ [METADATA]: 1, value: null, version: 1 }) };
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+
 	it('reconstructs { name } when the row fails to decode on every read, raw bytes included', () => {
 		const store = fakeStore({ present: new Set(['ipnode4']), throwOnGet: new Set(['ipnode4']) });
 		store.getBinarySync = () => Buffer.from([0x40]);
