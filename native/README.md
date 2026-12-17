@@ -150,9 +150,11 @@ returns the time after which a record may be removed.
 Harper opens every table's primary store with its own filter (`openPrimaryRocksStore` in
 `resources/databases.ts`) and sets the filter's rules from the table (`applyRecordFilterRules` in
 `resources/Table.ts`). The table's cleanup scan is what turns the expiration rule on, once the thread has
-loaded its components, so the rule is off until the first scan after a start. The `compactionFilter: { native }` open option belongs to a rocksdb-js release
-later than the one Harper pins (2.16.1), which ignores it: until the pin moves, no compaction calls the
-function ([rocksdb-js#312](https://github.com/HarperFast/rocksdb-js/issues/312)).
+loaded its components, so the rule is off until the first scan after a start. The `compactionFilter: { native }` open option comes with
+[rocksdb-js#1268](https://github.com/HarperFast/rocksdb-js/pull/1268). The rocksdb-js Harper pins
+(2.16.1) ignores it, so until the pin moves no compaction calls the function.
+`unitTests/resources/recordFilterCompaction.test.js` runs real compactions and skips on a rocksdb-js
+that ignores the option; `benchmarks/compaction-filter/run.mjs` measures the cost per compacted key.
 
 ```ts
 import { createRecordFilter, setRecordFilterRules, stopRecordFilterExpiration } from './lib/compaction.ts';
@@ -181,6 +183,9 @@ stopRecordFilterExpiration(filter);
 - `stopRecordFilterExpiration(filter)` turns the expiration rule off for the rest of the process.
   `setRecordFilterRules` cannot turn it back on, so a thread that has not yet seen the table's new
   index cannot undo it.
+- `resetRecordFilterExpiration(databasePath)` turns the expiration rule off for every store of that
+  database until rules are set again. Harper calls it on every open of a database: the filters outlive
+  every handle, and a restore can put other files at the same path.
 - `recordFilterState(filter)` returns the rules in effect, whether expiration was stopped, and
   `lowestGraceMs`: the shortest grace the expiration rule ever had in this process, which is the first.
 - `recordFilterAddress(filter)` returns the address rocksdb-js receives.
@@ -207,6 +212,9 @@ flag existed.
 
 Every other value is kept (the function returns infinity):
 
+- A row whose version is before 2017, or more than a day after the time it would become removable.
+  rocksdb-js removes a row only once that time has passed, so every removed row's version is a time
+  Harper could have written, no later than a day past the clock. The function reads no clock.
 - A value that does not start with a version and the header's tag byte, a header cut short or with no
   body after it, or a `NULL_RECORD` flag on a row whose body is not null.
 - A row that is not a deleted record and whose expiry is not finite or is before the epoch.
@@ -224,7 +232,7 @@ Every other value is kept (the function returns infinity):
 
 - Every value in the store was written with the header. A value written without one that happens to
   begin with the same bytes cannot be told apart from a row. `copyDb` writes the header on every record
-  it migrates, with the time of the copy for a source record that had no version; a store migrated by
+  it migrates, with the oldest version the header can carry for a source record that had none; a store migrated by
   an earlier Harper can still hold such a record without one.
 - Removing the key is the whole cleanup while the `expiration` rule is on. Harper turns it on only for
   a table that is set up to expire records (a TTL or an `@expiresAt` field) and has no index of any

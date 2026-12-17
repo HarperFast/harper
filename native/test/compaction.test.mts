@@ -325,19 +325,22 @@ describe('record filter deadline', () => {
 		}
 	});
 
-	it('is never for a row whose version is not a time Harper could have written', () => {
+	it('never lets a row be removed whose version is not a time Harper could have written', () => {
 		const earliest = recordHeader.EARLIEST_REMOVABLE_VERSION;
 		const day = recordHeader.VERSION_CLOCK_ALLOWANCE_MS;
 		assert.strictEqual(earliest, Date.UTC(2017, 0, 1));
-		for (const version of [2 ** 33, earliest - 1, Date.now() + day + 60_000, 2 ** 52]) {
+		for (const version of [2 ** 33, earliest - 1]) {
 			assert.strictEqual(deadline(both, tombstone({ version })), Infinity, String(version));
 			assert.strictEqual(deadline(both, expired({ version })), Infinity, String(version));
 		}
-		const soon = Date.now() + day - 60_000;
-		for (const version of [earliest, soon]) {
-			assert.strictEqual(deadline(both, tombstone({ version })), version + RETENTION);
-			assert.strictEqual(deadline(both, expired({ version })), EXPIRY_DEADLINE);
-		}
+		assert.strictEqual(deadline(both, tombstone({ version: earliest })), earliest + RETENTION);
+		assert.strictEqual(deadline(both, expired({ version: earliest })), EXPIRY_DEADLINE);
+		// rocksdb-js removes only what is due before the current time, so these bound the version by the clock
+		const ahead = Date.now() + day + 60_000;
+		assert.ok(deadline(both, tombstone({ version: ahead })) > Date.now() + day);
+		assert.strictEqual(deadline(both, expired({ version: EXPIRY_DEADLINE + day })), EXPIRY_DEADLINE);
+		assert.strictEqual(deadline(both, expired({ version: EXPIRY_DEADLINE + day + 1 })), Infinity);
+		assert.strictEqual(deadline(both, expired({ version: ahead, expiresAt: 0 })), Infinity);
 	});
 
 	it('keeps a headerless value that spells a header unless its first bytes also spell a recent time', () => {
@@ -347,12 +350,9 @@ describe('record filter deadline', () => {
 		assert.strictEqual(deadline(tombstoneOnly, structured), RETENTION_DEADLINE);
 	});
 
-	it('is never for an expiry that is not a time, and takes the epoch itself as one', () => {
-		for (const expiresAt of [-1, -Number.MIN_VALUE, NaN, Infinity, -Infinity]) {
+	it('is never for an expiry that is not a time, or that passed more than a day before the row was written', () => {
+		for (const expiresAt of [-1, -Number.MIN_VALUE, NaN, Infinity, -Infinity, 0, -0]) {
 			assert.strictEqual(deadline(both, expired({ expiresAt })), Infinity, String(expiresAt));
-		}
-		for (const expiresAt of [0, -0]) {
-			assert.strictEqual(deadline(both, expired({ expiresAt })), GRACE, String(expiresAt));
 		}
 		assert.strictEqual(deadline(both, expired({ expiresAt: Number.MAX_VALUE })), Number.MAX_VALUE);
 	});

@@ -46,7 +46,7 @@ inline constexpr uint32_t HAS_REPLICA_DEADLINE = 0x200000;
 // audit entries.
 inline constexpr uint32_t REMOVABLE_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_NODE_ID | HAS_RESIDENCY_SLOT |
 	LOCAL_ONLY | VERSION_REUSED | FULL_WRITE_HEAD | NULL_RECORD;
-// A removable row's version is a time Harper could have written: from 2017 to a day past the clock.
+// A removed row's version is a time Harper could have written: from 2017 to a day past the clock.
 // Anything else is kept, as a value that only resembles a row would be.
 inline constexpr double EARLIEST_REMOVABLE_VERSION = 1483228800000.0;
 inline constexpr double VERSION_CLOCK_ALLOWANCE_MS = 86400000.0;
