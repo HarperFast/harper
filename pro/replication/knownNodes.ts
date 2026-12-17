@@ -172,6 +172,11 @@ const watcherGenerations = new Map<string, number>();
 const watcherIterators = new Map<string, AsyncIterator<any>>();
 const DEFAULT_WATCHER_KEY = 'default';
 
+/** Identifies the current watcher for `key`: starting or stopping one changes it. */
+export function nodeUpdateWatcherGeneration(key: string = DEFAULT_WATCHER_KEY): number {
+	return watcherGenerations.get(key) ?? 0;
+}
+
 /** Stop the currently-running node-update watcher for `key` (if any). Idempotent. */
 export function stopNodeUpdateWatcher(key: string = DEFAULT_WATCHER_KEY) {
 	watcherGenerations.set(key, (watcherGenerations.get(key) ?? 0) + 1);

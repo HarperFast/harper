@@ -5093,11 +5093,9 @@ let replicationSecureContext: tls.SecureContext & { caCount?: number; derivedFro
 
 /**
  * Build the trusted-CA list for a replication TLS connection: the replication CA set (root CAs plus
- * every peer's hdb_nodes.ca, kept current by monitorNodeCAs) combined with the secure context's own
- * CAs. `nodeCA` explicitly adds a specific peer's CA — used for replicated operations
- * (replicateOperation → sendOperationToNode), which run on the main thread. monitorNodeCAs populates
- * replicationCertificateAuthorities only on the replication worker threads, so on the main thread that
- * set holds just the root CAs — it never contains peer CAs, hence the explicit per-peer CA here.
+ * every hdb_nodes row's ca, kept current on each dialing thread by monitorNodeCAs) combined with the
+ * secure context's own CAs, plus `nodeCA`, the target peer's own CA, for an operation dial
+ * (sendOperationToNode).
  */
 export function mergeReplicationCAs(availableCAs?: Iterable<string>, nodeCA?: string): string[] {
 	const cas = [...replicationCertificateAuthorities, ...(availableCAs ?? [])];
@@ -5174,12 +5172,8 @@ export async function createWebSocket(
 		wsOptions.checkServerIdentity = (_host, cert) => tls.checkServerIdentity(checkHost, cert);
 	if (secureContext) {
 		if (nodeCA) {
-			// Replicated operations (replicateOperation → sendOperationToNode) run on the main thread.
-			// monitorNodeCAs populates replicationCertificateAuthorities only on the replication worker
-			// threads, so on the main thread it holds just the root CAs and never the peers' CAs. Trust
-			// this peer's specific CA (its hdb_nodes.ca) explicitly — the same per-node CA the worker
-			// subscription path trusts. Built fresh rather than reusing replicationSecureContext: the CA is
-			// per-target and this is a cold path (deploy/cert/add_node), not the hot subscription path.
+			// Built fresh rather than reusing replicationSecureContext: the CA is per-target, and operation
+			// dials are a cold path.
 			wsOptions.secureContext = tls.createSecureContext({
 				...secureContext.options,
 				ca: mergeReplicationCAs(secureContext.options.availableCAs?.values(), nodeCA),
