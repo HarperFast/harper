@@ -162,7 +162,6 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 			await new Promise((resolve) => peer.httpsServer.close(resolve));
 		}
 		coreKeys.getPrivateKeys().delete(keyName);
-		// Only a complete snapshot may replace the table.
 		if (certTable && savedCerts) {
 			await certTable.clear();
 			for (const cert of savedCerts) await certTable.put(cert);
@@ -264,36 +263,41 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		expect(replicationCertificateAuthorities.has(authority.cert)).to.equal(true);
 	});
 
-	it("keeps a listener's CA watcher whose initial scan threw", async () => {
+	async function notifiedOfNewCA(label, notifications) {
+		const authority = await createAuthority(label);
+		authorities.push(authority);
+		const before = notifications();
+		await putRows({ name: `ca-${label.toLowerCase()}.harper.test`, url: 'wss://127.0.0.1:1', ca: authority.cert });
+		const deadline = Date.now() + 5_000;
+		while (notifications() === before && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+		return replicationCertificateAuthorities.has(authority.cert) && notifications() > before;
+	}
+
+	it('keeps a listener whose initial scan threw when called again without one', async () => {
+		let notified = 0;
 		const subscribe = knownNodes.subscribeToNodeUpdates;
 		const failingScan = sandbox.stub(knownNodes, 'subscribeToNodeUpdates').callsFake((listener, key) => {
 			subscribe(listener, key);
 			throw new Error('scan failed');
 		});
 		try {
-			expect(() => monitorNodeCAs(() => {})).to.throw('scan failed');
+			expect(() => monitorNodeCAs(() => notified++)).to.throw('scan failed');
 		} finally {
 			failingScan.restore();
 		}
-		const generation = knownNodes.nodeUpdateWatcherGeneration('ca-monitor');
 
 		monitorNodeCAs();
-		expect(knownNodes.nodeUpdateWatcherGeneration('ca-monitor')).to.equal(generation);
+		expect(await notifiedOfNewCA('AfterThrow', () => notified)).to.equal(true);
 	});
 
-	it('keeps the CA watcher that has a listener when called again without one', async () => {
+	it('refreshes server.nodes and keeps the listener when called again without one', async () => {
 		let notified = 0;
 		monitorNodeCAs(() => notified++);
-		monitorNodeCAs();
-		const authority = await createAuthority('Added');
-		authorities.push(authority);
-		const notifiedBefore = notified;
-		await putRows({ name: 'ca-added.harper.test', url: 'wss://127.0.0.1:1', ca: authority.cert });
-		const deadline = Date.now() + 5_000;
-		while (notified === notifiedBefore && Date.now() < deadline)
-			await new Promise((resolve) => setTimeout(resolve, 10));
+		await putRows({ name: 'registry.harper.test', url: 'wss://127.0.0.1:1' });
+		server.nodes = [];
 
-		expect(replicationCertificateAuthorities.has(authority.cert)).to.equal(true);
-		expect(notified).to.be.greaterThan(notifiedBefore);
+		monitorNodeCAs();
+		expect(server.nodes.map((node) => node.name)).to.include('registry.harper.test');
+		expect(await notifiedOfNewCA('Added', () => notified)).to.equal(true);
 	});
 });
