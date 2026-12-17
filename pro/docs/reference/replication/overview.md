@@ -217,6 +217,8 @@ replication:
         - QA69C7E2S
 ```
 
+Removing a node does not remove its CA from the ones a running Harper process trusts for replication: each thread keeps every CA it has loaded from `hdb_nodes` rows until Harper restarts.
+
 ### Insecure IP-Based Authentication
 
 For development, testing, or secure private networks, you can disable TLS and use IP addresses to authenticate nodes. Configure replication on an insecure port and set up IP-based routes:

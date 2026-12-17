@@ -120,12 +120,7 @@ export function buildReplicationMtlsConfig(replicationOptions: any) {
 
 export async function startOnMainThread(options) {
 	// this thread dials peers too, and a peer's own row may lack the `ca` another row carries
-	try {
-		monitorNodeCAs();
-	} catch (error) {
-		// the rest of startup does not depend on it, and a dial without the CA still fails closed
-		logger.error?.('Could not load the hdb_nodes CAs', error);
-	}
+	loadNodeCAs();
 	const configuration = ensureShardingConfiguration();
 	getResidencyMapTable();
 	if (env.get(CONFIG_PARAMS.REPLICATION_SHARDS) !== undefined || residencyDeclarationDatabases().length)
@@ -427,7 +422,8 @@ export function monitorNodeCAs(listener?: () => void) {
 	// server.nodes and CA set, and keeps start()'s listener so this thread's inbound TLS contexts follow new CAs.
 	if (listener) caListener = listener;
 	const notify = caListener;
-	let lastCaCount = 0;
+	// start()'s own call reports the CAs already loaded; a refresh reports only the ones it adds
+	let lastCaCount = listener ? 0 : replicationCertificateAuthorities.size;
 	// keyed 'ca-monitor' so this watcher runs concurrently with the subscription-manager and
 	// replication-confirmation watchers; without a distinct key the subscription-manager's default-key
 	// subscribeToNodeUpdates would supersede (stop) this one and CA additions/rotations would stop
@@ -441,10 +437,20 @@ export function monitorNodeCAs(listener?: () => void) {
 		logger.debug('Adding node CA', ca.slice(0, 60));
 		replicationCertificateAuthorities.add(ca);
 		if (replicationCertificateAuthorities.size !== lastCaCount) {
-			lastCaCount = replicationCertificateAuthorities.size;
 			notify?.();
+			// only once it returns: a row whose listener threw is delivered again
+			lastCaCount = replicationCertificateAuthorities.size;
 		}
 	}, CA_MONITOR_KEY);
+}
+function loadNodeCAs(attempt = 0) {
+	try {
+		monitorNodeCAs();
+	} catch (error) {
+		// the rest of startup does not depend on it, and a dial without the CA fails closed until a retry loads it
+		logger.error?.('Could not load the hdb_nodes CAs; retrying', error);
+		setTimeout(loadNodeCAs, Math.min(1_000 * 2 ** attempt, 60_000), attempt + 1).unref();
+	}
 }
 function nodeCAPem(ca: unknown): string | undefined {
 	if (typeof ca === 'string') return ca;
