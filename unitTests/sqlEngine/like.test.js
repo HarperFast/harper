@@ -7,9 +7,8 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const alasql = require('alasql');
 const { compileExpr } = require('#src/sqlEngine/expressions/compile');
-const { caseFoldClass, tokenizeLike } = require('#src/sqlEngine/expressions/like');
+const { tokenizeLike } = require('#src/sqlEngine/expressions/like');
 const { whereToConditions } = require('#src/sqlEngine/optimizer/whereToConditions');
-const { ROW_MATCH } = require('#src/resources/search');
 const { normalizeStatement } = require('#src/sqlEngine/parser/normalizer');
 const { EngineRuntimeError, EngineUnsupportedError } = require('#src/sqlEngine/errors');
 const { ClientError } = require('#src/utility/errors/hdbError');
@@ -486,7 +485,6 @@ describe('sqlEngine ILIKE', () => {
 	});
 	const ATTRS = [{ name: 'v', type: 'String', indexed: true }];
 	const where = (sql) => normalizeStatement(parseSql(sql).statements[0], 'select').where;
-	const regExpEqual = (a, b) => new RegExp('^' + a.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&') + '$', 'i').test(b);
 
 	it('normalizes ILIKE, NOT ILIKE, ~~* and !~~* to a case-insensitive like, and LIKE, ~~ and !~~ to a case-sensitive one', () => {
 		for (const [op, negated, caseInsensitive] of [
@@ -525,47 +523,7 @@ describe('sqlEngine ILIKE', () => {
 		assert.strictEqual(v2Like('keep%', 'KEEP-1'), false);
 	});
 
-	it("folds each code unit into exactly the units the matcher's RegExp i flag treats as equal", function () {
-		this.timeout(60000);
-		for (let code = 0; code <= 0xffff; code++) {
-			const unit = String.fromCharCode(code);
-			const members = caseFoldClass(unit);
-			assert.ok(members.includes(unit), `U+${code.toString(16)}`);
-			assert.strictEqual(new Set(members).size, members.length, `U+${code.toString(16)}`);
-			for (const member of members) assert.ok(regExpEqual(unit, member), `U+${code.toString(16)} ~ ${member}`);
-		}
-		const probes = 'aAkKsSzZ09_%µμΜσςΣıİiIſ\u212aßẞǅǄǆΘθϑΩωΩ';
-		for (const unit of probes) {
-			const expected = [];
-			for (let code = 0; code <= 0xffff; code++) {
-				const other = String.fromCharCode(code);
-				if (regExpEqual(unit, other)) expected.push(other);
-			}
-			assert.deepStrictEqual([...caseFoldClass(unit)].sort(), expected.sort(), unit);
-		}
-		assert.deepStrictEqual([...caseFoldClass('σ')].sort(), ['Σ', 'ς', 'σ'].sort());
-		assert.ok(Object.isFrozen(caseFoldClass('µ')));
-		assert.ok(Object.isFrozen(caseFoldClass('a')));
-		assert.deepStrictEqual(caseFoldClass('ſ'), ['ſ']);
-		assert.deepStrictEqual(caseFoldClass('\u212a'), ['\u212a']);
-		assert.deepStrictEqual([...caseFoldClass('k')].sort(), ['K', 'k']);
-	});
-
 	describe('index conditions', () => {
-		const convert = (expr) => whereToConditions(expr, ATTRS);
-		const either = (comparator, values) =>
-			values.length === 1 ? { comparator, value: values[0] } : { or: values.map((value) => ({ comparator, value })) };
-		const shape = (cond) => {
-			if (cond.conditions) return { [cond.operator]: cond.conditions.map(shape) };
-			const out = { comparator: cond.comparator, value: cond.value };
-			if (cond[ROW_MATCH]) out.checked = true;
-			return out;
-		};
-		const checked = (comparator, values) => {
-			const legs = values.map((value) => ({ comparator, value, checked: true }));
-			return legs.length === 1 ? legs[0] : { or: legs };
-		};
-		const matcherOf = (cond) => (cond.conditions ? cond.conditions[0] : cond)[ROW_MATCH];
 		const driver = {
 			kind: 'binop',
 			op: '=',
@@ -573,134 +531,25 @@ describe('sqlEngine ILIKE', () => {
 			right: { kind: 'literal', value: 'x', sqlType: 'string' },
 		};
 
-		it('pushes the comparator LIKE uses, over every case spelling, with no residual', () => {
-			for (const [pattern, comparator] of [
-				['ab%', 'starts_with'],
-				['ab', 'equals'],
-			]) {
-				const result = convert(ilikeExpr(pattern));
-				assert.deepStrictEqual(result.conditions.map(shape), [either(comparator, ['ab', 'aB', 'Ab', 'AB'])], pattern);
-				assert.strictEqual(result.residual, undefined, pattern);
-			}
-			assert.deepStrictEqual(convert(ilikeExpr('a1-b2-c%')).conditions.map(shape), [
-				either('starts_with', ['a1-b2-c', 'a1-b2-C', 'a1-B2-c', 'a1-B2-C', 'A1-b2-c', 'A1-b2-C', 'A1-B2-c', 'A1-B2-C']),
-			]);
-			assert.deepStrictEqual(convert(ilikeExpr('12-%')).conditions.map(shape), [either('starts_with', ['12-'])]);
-			assert.deepStrictEqual(convert(ilikeExpr('')).conditions.map(shape), [either('equals', [''])]);
-			assert.deepStrictEqual(convert(ilikeExpr('%')).conditions.map(shape), [either('contains', [''])]);
-			assert.deepStrictEqual(convert(ilikeExpr('%12%')).conditions.map(shape), [either('contains', ['12'])]);
-			assert.deepStrictEqual(convert(ilikeExpr('k!%%', '!')).conditions.map(shape), [
-				either('starts_with', ['k%', 'K%']),
-			]);
-			assert.strictEqual(convert(ilikeExpr('σ%')).conditions[0].conditions.length, 3);
-			assert.strictEqual(convert(ilikeExpr('abcdef%')).conditions[0].conditions.length, 64);
-		});
-
-		it('pushes a suffix or substring with letters as one filter carrying the matcher, also inside a compound', () => {
-			for (const [pattern, comparator] of [
-				['%ab', 'ends_with'],
-				['%ab%', 'contains'],
-			]) {
-				const result = convert(ilikeExpr(pattern));
-				assert.deepStrictEqual(result.conditions.map(shape), [checked(comparator, ['ab'])], pattern);
-				assert.strictEqual(result.residual, undefined, pattern);
-				const matches = matcherOf(result.conditions[0]);
-				assert.strictEqual(matches('xxAB'), true);
-				assert.strictEqual(matches('xxAc'), false);
-				const or = {
-					kind: 'logical',
-					op: 'or',
-					args: [{ kind: 'logical', op: 'and', args: [driver, ilikeExpr(pattern)] }, driver],
-				};
-				assert.strictEqual(convert(or).residual, undefined, pattern);
+		it('never pushes an ILIKE, whose index condition would compare case-sensitively', () => {
+			for (const pattern of ['ab%', 'ab', '%ab', '%ab%', '%', '', '12%', 'k!%%']) {
+				const expr = ilikeExpr(pattern, pattern === 'k!%%' ? '!' : undefined);
+				const result = whereToConditions(expr, ATTRS);
+				assert.deepStrictEqual(result.conditions, [], pattern);
+				assert.strictEqual(result.residual, expr, pattern);
+				const like = { ...expr, caseInsensitive: undefined };
+				assert.strictEqual(whereToConditions(like, ATTRS).conditions.length, 1, `LIKE ${pattern} still pushes`);
 			}
 		});
 
-		it('keeps negated and non-literal patterns residual, as LIKE', () => {
-			for (const expr of [ilikeExpr('ab%', undefined, true), ilikeExpr('a_b%'), ilikeExpr('_b%'), ilikeExpr('a%b')]) {
-				const result = convert(expr);
-				assert.deepStrictEqual(result.conditions, []);
-				assert.strictEqual(result.residual, expr);
-			}
-		});
-
-		it('beyond 64 spellings, scans the spellings of a prefix, each checked by the matcher, anywhere', () => {
-			for (const pattern of ['abcdefg%', 'abcdefg']) {
-				const result = convert(ilikeExpr(pattern));
-				assert.strictEqual(result.residual, undefined, pattern);
-				const legs = result.conditions[0].conditions;
-				assert.strictEqual(legs.length, 64);
-				for (const leg of legs) {
-					assert.strictEqual(leg.comparator, 'starts_with');
-					assert.ok(regExpEqual('abcdef', leg.value), leg.value);
-					assert.strictEqual(leg[ROW_MATCH], legs[0][ROW_MATCH]);
-				}
-				const matches = legs[0][ROW_MATCH];
-				assert.strictEqual(matches('ABCDEFg'), true);
-				assert.strictEqual(matches('ABCDEFx'), false);
-				assert.strictEqual(matches('ABCDEFGx'), pattern.endsWith('%'));
-			}
-			const or = { kind: 'logical', op: 'or', args: [ilikeExpr('abcdefg%'), driver] };
-			assert.strictEqual(convert(or).residual, undefined);
-			assert.strictEqual(convert(or).conditions[0].conditions[0].conditions.length, 64);
-		});
-
-		it('cuts the spelled text before a unit whose key encoding changes with the key length', () => {
-			for (const pattern of ['ab\ud83d%', 'ab\ud83dc%', 'ab\u0000c%', 'ab\u0004c', 'ab\ude00c%']) {
-				const result = convert(ilikeExpr(pattern));
-				assert.deepStrictEqual(
-					result.conditions.map(shape),
-					[checked('starts_with', ['ab', 'aB', 'Ab', 'AB'])],
-					pattern
-				);
-				assert.strictEqual(result.residual, undefined, pattern);
-			}
-			assert.strictEqual(matcherOf(convert(ilikeExpr('ab\ud83d%')).conditions[0])('AB\ud83d\ude00'), true);
-			assert.deepStrictEqual(convert(ilikeExpr('a\ud83d\ude00%')).conditions.map(shape), [
-				either('starts_with', ['a\ud83d\ude00', 'A\ud83d\ude00']),
-			]);
-			assert.deepStrictEqual(convert(ilikeExpr('\ud83d\ude00%')).conditions.map(shape), [
-				either('starts_with', ['\ud83d\ude00']),
-			]);
-			assert.deepStrictEqual(convert(ilikeExpr('a\u0005%')).conditions.map(shape), [
-				either('starts_with', ['a\u0005', 'A\u0005']),
-			]);
-			assert.deepStrictEqual(convert(ilikeExpr('%\ud83d%')).conditions.map(shape), [either('contains', ['\ud83d'])]);
-			for (const pattern of ['\ud83d%', '\u0000ab']) {
-				const result = convert(ilikeExpr(pattern));
-				assert.deepStrictEqual(result.conditions.map(shape), [checked('contains', [''])], pattern);
-				assert.strictEqual(result.residual, undefined, pattern);
-			}
-		});
-
-		it('spells only within the first 256 units an index key keeps, and bounds the spelled text', () => {
-			assert.deepStrictEqual(convert(ilikeExpr('0'.repeat(256) + 'abcde%')).conditions.map(shape), [
-				checked('starts_with', ['0'.repeat(256) + 'a']),
-			]);
-			assert.deepStrictEqual(convert(ilikeExpr('0'.repeat(255) + 'ab')).conditions.map(shape), [
-				checked('starts_with', ['0'.repeat(255) + 'ab', '0'.repeat(255) + 'Ab']),
-			]);
-			const primaryKey = [{ name: 'v', type: 'String', indexed: true, isPrimaryKey: true }];
-			assert.deepStrictEqual(
-				whereToConditions(ilikeExpr('0'.repeat(256) + 'abcde%'), primaryKey).conditions.map(shape),
-				[checked('starts_with', ['0'.repeat(256)])]
-			);
-			const result = convert(ilikeExpr('abcdef' + '0'.repeat(9_000) + 'g%'));
-			assert.strictEqual(result.conditions[0].conditions.length, 64);
-			assert.strictEqual(result.conditions[0].conditions[0].value.length, 257);
-			assert.strictEqual(result.residual, undefined);
-		});
-
-		it('pushes nothing for a column that is not a declared, indexed String', () => {
-			for (const attribute of [
-				{ name: 'v', indexed: true, type: 'Any' },
-				{ name: 'v', indexed: true, type: 'Int' },
-				{ name: 'v', indexed: true },
-				{ name: 'v', type: 'String' },
-			]) {
-				const expr = ilikeExpr('ab%');
-				assert.strictEqual(whereToConditions(expr, [attribute]).residual, expr);
-			}
+		it('leaves an AND beside it pushed and an OR holding it residual, as any unpushable leg', () => {
+			const ilike = ilikeExpr('ab%');
+			const and = whereToConditions({ kind: 'logical', op: 'and', args: [driver, ilike] }, ATTRS);
+			assert.deepStrictEqual(and.conditions, [{ attribute: 'v', comparator: 'equals', value: 'x' }]);
+			assert.strictEqual(and.residual, ilike);
+			const or = { kind: 'logical', op: 'or', args: [driver, ilike] };
+			assert.deepStrictEqual(whereToConditions(or, ATTRS).conditions, []);
+			assert.strictEqual(whereToConditions(or, ATTRS).residual, or);
 		});
 	});
 });

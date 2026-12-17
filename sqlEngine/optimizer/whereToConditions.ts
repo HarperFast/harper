@@ -19,6 +19,7 @@
 import type { ExprNode } from '../parser/ast.ts';
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 import { tokenizeLike } from '../expressions/like.ts';
 =======
 import { caseFoldClass, tokenizeLike } from '../expressions/like.ts';
@@ -36,6 +37,12 @@ import { ROW_MATCH, SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
 >>>>>>> bc8f38af1 (fix(sql): carry the ILIKE matcher on its index conditions instead of re-checking a residual)
 import { MAX_SEARCH_KEY_LENGTH } from '../../utility/lmdb/terms.ts';
 >>>>>>> 828e02bdf (fix(sql): spell an ILIKE only within the index key's first 256 units; share ASCII fold classes)
+=======
+import { tokenizeLike } from '../expressions/like.ts';
+import { isBigintSpelling } from '../expressions/values.ts';
+import { autoCast } from '../../utility/common_utils.ts';
+import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+>>>>>>> fd25f17fa (fix(sql): evaluate ILIKE as a residual on v2 instead of pushing case spellings to the index)
 
 export interface DirectCondition {
 	attribute?: string;
@@ -45,22 +52,16 @@ export interface DirectCondition {
 <<<<<<< HEAD
 =======
 	[WHOLE_NULL]?: boolean;
+<<<<<<< HEAD
 	[ROW_MATCH]?: LikeMatcher;
 >>>>>>> bc8f38af1 (fix(sql): carry the ILIKE matcher on its index conditions instead of re-checking a residual)
+=======
+>>>>>>> fd25f17fa (fix(sql): evaluate ILIKE as a residual on v2 instead of pushing case spellings to the index)
 }
 
 export interface CompoundCondition {
 	conditions: ConditionNode[];
 	operator: 'and' | 'or';
-	[SPELLINGS]?: boolean;
-}
-
-// An ILIKE's OR of spellings. Table.search estimates an OR as the sum of its legs, so with no index statistics an OR
-// of 20 or more outranks a synthetic sort, which then leads and is refused with full scans off (sortFromIndex).
-export const SPELLINGS = Symbol('spellings');
-
-export function holdsSpellings(cond: ConditionNode): boolean {
-	return 'conditions' in cond && (Boolean(cond[SPELLINGS]) || cond.conditions.some(holdsSpellings));
 }
 
 export type ConditionNode = DirectCondition | CompoundCondition;
@@ -80,10 +81,6 @@ const BINARY_TO_COMPARATOR: Record<string, string> = {
 	'>': 'gt',
 	'>=': 'ge',
 };
-
-// Each spelling of an ILIKE literal is one more index seek, and planning builds every spelling.
-const MAX_CASE_VARIANTS = 64;
-const MAX_SPELLED_UNITS = MAX_CASE_VARIANTS * 256;
 
 const REVERSED_COMPARATOR: Record<string, string> = {
 	lt: 'gt',
@@ -440,11 +437,20 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 		}
 		case 'like': {
 <<<<<<< HEAD
+<<<<<<< HEAD
 			if (expr.expr.kind !== 'column') return undefined;
 			const name = expr.expr.name;
 			if (attributes?.find((attribute) => attribute.name === name)?.type !== 'String') return undefined;
 			if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
 			if (expr.negated) return undefined;
+=======
+			if (expr.expr.kind !== 'column') return undefined;
+			const name = expr.expr.name;
+			if (typeOf(name, attributes) !== 'String') return undefined;
+			if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
+			// an index condition compares case-sensitively and replaces the row filter
+			if (expr.negated || expr.caseInsensitive) return undefined;
+>>>>>>> fd25f17fa (fix(sql): evaluate ILIKE as a residual on v2 instead of pushing case spellings to the index)
 			const tokens = tokenizeLike(expr.pattern.value, expr.escape);
 			const startsPct = tokens[0]?.kind === 'any';
 			const endsPct = tokens.at(-1)?.kind === 'any';
@@ -463,6 +469,7 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				return { attribute: expr.expr.name, comparator: 'starts_with', value: middle };
 			}
 			return { attribute: expr.expr.name, comparator: 'equals', value: middle };
+<<<<<<< HEAD
 =======
 			const shape = likeShape(expr, attributes);
 			if (!shape) return undefined;
@@ -501,6 +508,8 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 =======
 			return legs.length === 1 ? legs[0] : { conditions: legs, operator: 'or', [SPELLINGS]: true };
 >>>>>>> 08c9bb934 (fix(sql): push no sort onto a scan an ILIKE's spellings drive; keep a primary key's prefix whole)
+=======
+>>>>>>> fd25f17fa (fix(sql): evaluate ILIKE as a residual on v2 instead of pushing case spellings to the index)
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -523,136 +532,6 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 		default:
 			return undefined;
 	}
-}
-
-function likeShape(
-	expr: Extract<ExprNode, { kind: 'like' }>,
-	attributes: IndexedAttribute[] | undefined
-): { attribute: string; comparator: string; literal: string } | undefined {
-	if (expr.expr.kind !== 'column') return undefined;
-	const attribute = expr.expr.name;
-	if (typeOf(attribute, attributes) !== 'String') return undefined;
-	if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
-	if (expr.negated) return undefined;
-	const tokens = tokenizeLike(expr.pattern.value, expr.escape);
-	const startsPct = tokens[0]?.kind === 'any';
-	const endsPct = tokens.at(-1)?.kind === 'any';
-	let literal = '';
-	for (const token of tokens.slice(startsPct ? 1 : 0, endsPct ? -1 : undefined)) {
-		if (token.kind !== 'literal') return undefined;
-		literal += token.char;
-	}
-	const comparator = startsPct ? (endsPct ? 'contains' : 'ends_with') : endsPct ? 'starts_with' : 'equals';
-	return { attribute, comparator, literal };
-}
-
-function spelledLength(literal: string, maxSpellings = MAX_CASE_VARIANTS): number {
-	let spellings = 1;
-	for (let i = 0; i < literal.length; i++) {
-		const units = caseFoldClass(literal[i]).length;
-		// an index key keeps only its first MAX_SEARCH_KEY_LENGTH units, so spellings differing past them seek one range
-		if (units > 1 && i >= MAX_SEARCH_KEY_LENGTH) return i;
-		spellings *= units;
-		if (spellings > maxSpellings || spellings * (i + 1) > MAX_SPELLED_UNITS) return i;
-	}
-	return literal.length;
-}
-
-function caseVariants(text: string): string[] {
-	let variants = [''];
-	let caseless = 0;
-	for (let i = 0; i < text.length; i++) {
-		const units = caseFoldClass(text[i]);
-		if (units.length === 1) continue;
-		const run = text.slice(caseless, i);
-		variants = variants.flatMap((variant) => units.map((unit) => variant + run + unit));
-		caseless = i + 1;
-	}
-	const run = text.slice(caseless);
-	return run ? variants.map((variant) => variant + run) : variants;
-}
-
-interface SpellingPlan {
-	comparator: string;
-	values: string[];
-	// set when the comparator reaches a superset of the ILIKE's rows
-	matches?: LikeMatcher;
-}
-
-const spellingPlans = new WeakMap<object, SpellingPlan>();
-
-function spellingPlan(
-	expr: Extract<ExprNode, { kind: 'like' }>,
-	comparator: string,
-	literal: string,
-	primaryKey: boolean
-): SpellingPlan {
-	let plan = spellingPlans.get(expr);
-	if (plan) return plan;
-	if (FULL_SCAN_COMPARATORS.has(comparator)) {
-		plan =
-			spelledLength(literal, 1) === literal.length
-				? { comparator, values: [literal] }
-				: { comparator, values: [literal], matches: caseInsensitiveMatcher(expr) };
-	} else {
-		const spelled = spelledLength(literal);
-		const unstable = unstableKeyUnitAt(literal);
-		if (spelled === literal.length && unstable < 0) plan = { comparator, values: caseVariants(literal) };
-		else {
-			const prefix = literal.slice(0, unstable < 0 ? spelled : Math.min(spelled, unstable));
-			const matches = caseInsensitiveMatcher(expr);
-			if (!prefix) plan = { comparator: 'contains', values: [''], matches };
-			else {
-				// a secondary index keeps only a key's first MAX_SEARCH_KEY_LENGTH units, so a longer start seeks past the key
-				// that is exactly the prefix, which cannot match; the primary store keeps whole keys
-				const beyond =
-					!primaryKey && prefix.length === MAX_SEARCH_KEY_LENGTH && literal.length > prefix.length
-						? literal[prefix.length]
-						: '';
-				plan = { comparator: 'starts_with', values: caseVariants(prefix).map((value) => value + beyond), matches };
-			}
-		}
-	}
-	spellingPlans.set(expr, plan);
-	return plan;
-}
-
-// The spellings of one ILIKE share its matcher, and as a row filter their OR asks it once per spelling.
-function caseInsensitiveMatcher(expr: Extract<ExprNode, { kind: 'like' }>): LikeMatcher {
-	const compiled = compileLike((expr.pattern as { value: string }).value, expr.escape, true);
-	let lastText: string | undefined;
-	let lastResult = false;
-	return (text) => {
-		if (text === lastText) return lastResult;
-		const result = compiled(text);
-		lastText = text;
-		lastResult = result;
-		return result;
-	};
-}
-
-function isPrimaryKey(attribute: string, attributes: IndexedAttribute[] | undefined): boolean {
-	return attributes?.find((a) => a.name === attribute)?.isPrimaryKey === true;
-}
-
-function isIndexed(attribute: string, attributes: IndexedAttribute[] | undefined): boolean {
-	return attributes?.find((a) => a.name === attribute)?.indexed === true;
-}
-
-// ordered-binary escapes U+0000-U+0004 and writes a lone surrogate as itself in a key shorter than about 63 units,
-// and as UTF-8 (a lone surrogate as U+FFFD) in a longer one, so a key holding such a unit, or continuing one that ends
-// in a high surrogate, need not fall in the range of a prefix holding it
-function unstableKeyUnitAt(text: string): number {
-	for (let i = 0; i < text.length; i++) {
-		const code = text.charCodeAt(i);
-		if (code <= 4) return i;
-		if (code >= 0xd800 && code <= 0xdbff) {
-			const next = text.charCodeAt(i + 1);
-			if (!(next >= 0xdc00 && next <= 0xdfff)) return i;
-			i++;
-		} else if (code >= 0xdc00 && code <= 0xdfff) return i;
-	}
-	return -1;
 }
 
 function pickColumnAndLiteral(

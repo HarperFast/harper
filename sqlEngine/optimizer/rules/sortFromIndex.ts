@@ -13,9 +13,13 @@
 
 import type { LogicalPlan } from '../../logical/op.ts';
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 import { whereToConditions, conditionUsesIndex, holdsSpellings } from '../whereToConditions.ts';
 >>>>>>> 08c9bb934 (fix(sql): push no sort onto a scan an ILIKE's spellings drive; keep a primary key's prefix whole)
+=======
+import { whereToConditions, conditionUsesIndex } from '../whereToConditions.ts';
+>>>>>>> fd25f17fa (fix(sql): evaluate ILIKE as a residual on v2 instead of pushing case spellings to the index)
 
 export function sortFromIndex(plan: LogicalPlan): LogicalPlan | null {
 	return rewrite(plan);
@@ -37,12 +41,22 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const attributes = child.boundTable?.attributes;
 				const column = attributes?.find((a) => a.name === attribute);
 				if (!column?.indexed) return { ...plan, input: child };
+<<<<<<< HEAD
 				const driving = whereToConditions(child.pushedFilter, attributes).conditions.filter((c) =>
 					conditionUsesIndex(c, attributes, true)
 				);
 				if (!column.isPrimaryKey && driving.length === 0) return { ...plan, input: child };
 				if (driving.some(holdsSpellings)) return { ...plan, input: child };
 >>>>>>> 08c9bb934 (fix(sql): push no sort onto a scan an ILIKE's spellings drive; keep a primary key's prefix whole)
+=======
+				if (
+					!column.isPrimaryKey &&
+					!whereToConditions(child.pushedFilter, attributes).conditions.some((c) =>
+						conditionUsesIndex(c, attributes, true)
+					)
+				)
+					return { ...plan, input: child };
+>>>>>>> fd25f17fa (fix(sql): evaluate ILIKE as a residual on v2 instead of pushing case spellings to the index)
 				return { ...child, pushedSort: [key] };
 			}
 			return { ...plan, input: child };
