@@ -320,20 +320,27 @@ describe('a returned own message', () => {
 			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'reused', entry.version), false);
 		});
 
-		it('is not held when no blob can be found in an entry flagged as carrying blobs', () => {
-			const flagged = {
-				txnLogKey: 5,
-				type: 'message',
-				tableId: 3,
-				recordId: 'unreadable',
-				version: 5,
-				extendedType: HAS_BLOBS,
-				endTxn: true,
-				getValue: () => undefined,
-			};
-			const atKey = ownMessagesLoggedAt({ getRange: () => [flagged] }, 5, () => ({}));
+		it('is not held beside an inline blob when it also reuses a stored blob in a collection', async () => {
+			await Media.put('mixed', { payload: await createBlob(Buffer.alloc(64 * 1024, 3)) });
+			const reused = (await Media.get('mixed')).payload;
+			await Media.publish('mixed', { payload: await createBlob(Buffer.alloc(64 * 1024, 4)), extra: new Set([reused]) });
+			const entry = loggedMessage('mixed');
+			const { payload, extra } = entry.getValue(Media.primaryStore);
+			assert.ok(getFileId(payload) == null && [...extra].some((blob) => getFileId(blob) != null), 'premise');
+			const atKey = ownMessagesLoggedAt(auditStore, entry.txnLogKey, storeFor);
+			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'mixed', entry.version), false);
+		});
+
+		it('is not held when its entry cannot be decoded, while a message beside it without blobs still is', () => {
+			const message = { txnLogKey: 5, type: 'message', tableId: 3, version: 5 };
+			const flagged = { ...message, recordId: 'unreadable', extendedType: HAS_BLOBS };
+			const plain = { ...message, recordId: 'plain', endTxn: true };
+			const atKey = ownMessagesLoggedAt({ getRange: () => [flagged, plain] }, 5, () => ({}));
 			assert.strictEqual(isHeldOwnMessage(atKey, 3, 'unreadable', 5), false);
-			assert.strictEqual(ownMessagesLoggedAt({ getRange: () => [flagged] }, 5).size, 0, 'nor with no store lookup');
+			assert.strictEqual(isHeldOwnMessage(atKey, 3, 'plain', 5), true);
+			const noLookup = ownMessagesLoggedAt({ getRange: () => [flagged, plain] }, 5);
+			assert.strictEqual(isHeldOwnMessage(noLookup, 3, 'unreadable', 5), false, 'nor with no store lookup');
+			assert.strictEqual(isHeldOwnMessage(noLookup, 3, 'plain', 5), true);
 		});
 	});
 

@@ -4624,20 +4624,24 @@ const ownMessageIdentity = (tableId: number, id: any, version: number) =>
  * entry (`saveInRecord`), but one that reuses a stored blob logs a reference to that blob's file, which is not
  * synced with the log, so the entry cannot vouch for it.
  */
-function ownMessageHoldsItsBlobs(entry: any, primaryStore: any): boolean {
-	if (!primaryStore) return false;
-	let found = false;
-	let inline = true;
+function ownMessageHoldsItsBlobs(entry: any, primaryStoreFor: ((tableId: number) => any) | undefined): boolean {
+	let referencesFile = false;
 	try {
-		findBlobsInObject(entry.getValue(primaryStore), (blob) => {
-			found = true;
-			if (getFileId(blob) != null) inline = false;
-		});
+		const primaryStore = primaryStoreFor?.(entry.tableId);
+		if (!primaryStore) return false;
+		// the callback sees every file reference the binary holds, whatever value it is nested in; inline bytes
+		// never reach it
+		decodeWithBlobCallback(
+			() => primaryStore.decoder.decode(entry.getBinaryValue(), { noMetadata: true }),
+			() => {
+				referencesFile = true;
+			},
+			primaryStore.rootStore
+		);
 	} catch {
 		return false;
 	}
-	// a flagged entry whose blobs the walk cannot reach vouches for nothing
-	return found && inline;
+	return !referencesFile;
 }
 
 /**
@@ -4659,7 +4663,7 @@ export function ownMessagesLoggedAt(
 			if (entry.txnLogKey !== txnLogKey) break;
 			if (
 				entry.type === 'message' &&
-				(!(entry.extendedType & HAS_BLOBS) || ownMessageHoldsItsBlobs(entry, primaryStoreFor?.(entry.tableId)))
+				(!(entry.extendedType & HAS_BLOBS) || ownMessageHoldsItsBlobs(entry, primaryStoreFor))
 			)
 				unfinished.push(ownMessageIdentity(entry.tableId, entry.recordId, entry.version));
 			if (entry.endTxn) {
