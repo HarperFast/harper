@@ -2179,23 +2179,31 @@ export function markSourceBlobUnavailable(error: Error, escalation?: BlobGapEsca
 }
 
 /**
- * The source holds only a PENDING placeholder for this blob and no receive there is completing it
- * (harper#5527). Unrecoverable from that source like a 404, but unlike a 404 the origin may still hold
- * the bytes, so the skip records a route hole.
+ * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped like one the source reports
+ * gone, or held as the 503 it was before harper#5527. Skipped only where another route is known to
+ * deliver the record's origin to this node, so this route loses nothing by passing it: a point fetch,
+ * this node's own row echoed back, or an origin in the connection's exclusion set. A route that may be
+ * the only one carrying that origin holds, and the escalation budget bounds it.
  */
-export function markSourceBlobNeverReceived(error: Error): Error {
-	(error as { sourceBlobNeverReceived?: boolean }).sourceBlobNeverReceived = true;
-	return markSourceBlobUnavailable(error);
-}
-
-export function isSourceBlobNeverReceivedError(error: unknown): boolean {
-	return (error as { sourceBlobNeverReceived?: boolean } | null)?.sourceBlobNeverReceived === true;
+export function skipsNeverReceivedBlob(route: {
+	pointFetch: boolean;
+	origin: string | undefined;
+	thisNode: string | undefined;
+	peer: string | undefined;
+	directOrigins: readonly string[];
+	recoveringOwnWrites: boolean;
+}): boolean {
+	if (route.pointFetch) return true;
+	if (!route.origin) return false;
+	if (route.origin === route.thisNode) return !route.recoveringOwnWrites;
+	return route.origin !== route.peer && route.directOrigins.includes(route.origin);
 }
 
 /**
  * The frame `sendBlobs` forwards, to a `blobNeverReceived` peer only, for a PENDING placeholder no receive
- * on this node is completing. 404 and ENOENT make it unrecoverable; `sourceNeverReceived` makes the
- * receiver record the hole. The text names no file: the placeholder's own error carries the local path.
+ * on this node is completing. Without `sourceNeverReceived` it is a blob the source reports gone; with
+ * it the receiver decides by route (`skipsNeverReceivedBlob`). The text names no file: the placeholder's
+ * own error carries the local path.
  */
 export const BLOB_NEVER_RECEIVED_FRAME = Object.freeze({
 	error: 'BlobReadError: Blob pending replication with no receive in flight at the source',
@@ -9637,10 +9645,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									// `errorCode` nor `errorStatus` also stays unmarked — the safe (hold) default for a
 									// mixed-version cluster. A 503 additionally carries its status so the save `.catch`
 									// can charge the cross-reconnect escalation budget (harper-pro#432).
-									if (isPermanentSourceBlobErrorCode(errorCode, errorStatus)) {
-										if (blobInfo.sourceNeverReceived === true) markSourceBlobNeverReceived(blobError);
-										else markSourceBlobUnavailable(blobError);
-									} else markSourceBlobStatus(blobError, errorStatus);
+									// Decided here, before the destroy: core stamps the local file PENDING only for an
+									// error not marked unavailable, and a held blob must stay a placeholder.
+									if (!isPermanentSourceBlobErrorCode(errorCode, errorStatus))
+										markSourceBlobStatus(blobError, errorStatus);
+									else if (blobInfo.sourceNeverReceived === true && !neverReceivedBlobIsSkipped(stream))
+										markSourceBlobStatus(blobError, BLOB_UNAVAILABLE_STATUS);
+									else markSourceBlobUnavailable(blobError);
 									stream.destroy(blobError);
 								} else if (stream.destroyed || stream.writableEnded) {
 									// The stream was torn down mid-blob and intentionally left in blobsInFlight
@@ -13727,6 +13738,22 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
+	// Before the record has attached to the stream nothing is known about its route, so it holds.
+	function neverReceivedBlobIsSkipped(stream: {
+		connectedToBlob?: boolean;
+		originId?: number;
+		subscriptionDelivery?: boolean;
+	}) {
+		if (!stream.connectedToBlob) return false;
+		return skipsNeverReceivedBlob({
+			pointFetch: !stream.subscriptionDelivery,
+			origin: stream.originId === undefined ? undefined : getNodeNameForId(auditStore, stream.originId, true),
+			thisNode: getThisNodeName(),
+			peer: remoteNodeName,
+			directOrigins: options.connection?.exclusionOrigins ?? [],
+			recoveringOwnWrites: ownOriginRecoveryRequested !== undefined,
+		});
+	}
 	function receiveBlobs(
 		remoteBlob: Blob,
 		id: string | number,
@@ -13756,6 +13783,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		stream.connectedToBlob = true;
 		stream.lastChunk = Date.now();
 		stream.recordId = id;
+		stream.originId = originId;
+		stream.subscriptionDelivery = copyFrameIndex !== undefined || originId !== undefined;
 		if (remoteBlob.size === undefined && stream.expectedSize !== undefined)
 			(remoteBlob as any).size = stream.expectedSize;
 		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) return stream.blob;
@@ -13783,11 +13812,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// here rather than freezing it alongside repairSize above, or that race permanently wedges
 				// every retry of a repair whose local descriptor never carries a size (harper-pro#699).
 				// While this repair runs, a peer asking for the target must retry, not be told it was never
-				// received (harper#5527). Only on a route subscribed to the record's origin: a base copy
-				// also delivers other origins' rows, and two nodes holding the same placeholder repair it
-				// from each other at once, so each would answer the other 503 on every cycle. Registered
-				// before the repair takes the writer lock: see placeholderIsAbandoned.
-				if (originId !== undefined && receivingDataFromNodeIds.includes(originId)) {
+				// received (harper#5527). Not on a route that would itself skip a never-received answer:
+				// two nodes that hold the same placeholder repair it from each other at once, and each
+				// would answer the other 503 on every cycle. Registered before the repair takes the writer
+				// lock: see placeholderIsAbandoned.
+				if (!neverReceivedBlobIsSkipped(stream)) {
 					try {
 						const key = localBlobReceiveKey(databaseName, getFileId(repairTarget));
 						registerBlobReceiveInFlight(key, auditStore?.rootStore);
@@ -13925,19 +13954,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// The cursor may pass it, but no marker may vouch for delivery: one held now, or any later.
 						markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
 						const escalation = getBlobGapEscalation(err);
-						// A point fetch (no origin) skipped no subscribed delivery, and a hole for it would mark
-						// every origin of the route.
-						const neverReceived = originId !== undefined && isSourceBlobNeverReceivedError(err);
-						// A source that still holds the bytes (a transient failure escalated past its budget), or one
-						// that never received them (the origin may still hold them), leaves a write this node lacks,
-						// so no floor of this route may vouch for it. A blob the source reports gone is gone there
-						// too: a receipt for that origin loses nothing more.
+						// A source that still holds the bytes (a transient failure escalated past its budget) leaves a
+						// write this node lacks, so no floor of this route may vouch for it. A blob the source reports
+						// gone is gone there too: a receipt for that origin loses nothing more.
 						if (
-							(escalation || neverReceived) &&
+							escalation &&
 							!(await recordReplicationHole(
 								originId,
 								tableName ?? ANY_TABLE,
-								escalation ? 'blob its source could not send' : 'blob its source never received',
+								'blob its source could not send',
 								undefined,
 								false
 							))
@@ -13956,7 +13981,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										}) +
 										`; advancing the resume cursor past it — the record's blob stays diverged until backfilled (repair_blob_data, harper-pro#388/#432).`
 								: `Blob ${blobId} for record ${id} is unrecoverable at source ${remoteNodeName} (${errorToString(err)}); ` +
-										`advancing the resume cursor past it — the record's blob stays diverged until backfilled (${neverReceived ? 'harper#5527' : 'harper-pro#388'}).`
+										`advancing the resume cursor past it — the record's blob stays diverged until backfilled (harper-pro#388).`
 						);
 						// Missing is the unambiguous backfill signal for a freshly minted file. An in-place repair
 						// target is the file the stored record already referenced, left as it was by the failed
