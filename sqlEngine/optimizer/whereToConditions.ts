@@ -53,8 +53,9 @@ const BINARY_TO_COMPARATOR: Record<string, string> = {
 	'>=': 'ge',
 };
 
-// Each spelling of an ILIKE literal is one more index seek.
+// Each spelling of an ILIKE literal is one more index seek, and planning builds every spelling.
 const MAX_CASE_VARIANTS = 64;
+const MAX_SPELLED_UNITS = MAX_CASE_VARIANTS * 256;
 
 const REVERSED_COMPARATOR: Record<string, string> = {
 	lt: 'gt',
@@ -556,7 +557,7 @@ function spelledLength(literal: string): number {
 	let spellings = 1;
 	for (let i = 0; i < literal.length; i++) {
 		spellings *= caseFoldClass(literal[i]).length;
-		if (spellings > MAX_CASE_VARIANTS) return i;
+		if (spellings > MAX_CASE_VARIANTS || spellings * (i + 1) > MAX_SPELLED_UNITS) return i;
 	}
 	return literal.length;
 }
