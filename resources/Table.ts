@@ -3508,11 +3508,18 @@ export function makeTable(options): TableResourceClass {
 			let readable = readableAttributeSets.get(tablePermission);
 			if (!readable) {
 				// what a delivery can carry: a custom-indexed (HNSW) attribute is stored, though it has a property resolver
-				// and the default select omits it; a resolved attribute is a prototype getter, a full-text field query-only
+				// and the default select omits it; a resolved attribute is a prototype getter, a full-text field query-only,
+				// and a sealed table stores no undeclared one
 				const resolved = primaryStore.encoder.resolvedAttributeNames;
 				const stored = new Set<string>();
 				for (const { attribute_name: name, read } of tablePermission.attribute_permissions)
-					if (read && !resolved?.has(name) && !fullTextFieldNames?.has(name)) stored.add(name);
+					if (
+						read &&
+						!resolved?.has(name) &&
+						!fullTextFieldNames?.has(name) &&
+						(!sealed || declaredAttributeNames.has(name))
+					)
+						stored.add(name);
 				readableAttributeSets.set(tablePermission, (readable = stored));
 			}
 			return readable;

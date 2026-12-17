@@ -1979,6 +1979,30 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 				},
 			});
 
+			const tableRole = (tableName, readable) => ({
+				id: roleId,
+				role: roleId,
+				permission: {
+					super_user: false,
+					test: {
+						tables: {
+							[tableName]: {
+								read: true,
+								insert: false,
+								update: false,
+								delete: false,
+								attribute_permissions: readable.map((attribute_name) => ({
+									attribute_name,
+									read: true,
+									insert: false,
+									update: false,
+								})),
+							},
+						},
+					},
+				},
+			});
+
 			async function subscribeAs(user, shape = {}, authorize = true) {
 				const context = authorize ? { user, authorize: true } : { user };
 				const target = new RequestTarget('/topic');
@@ -2229,31 +2253,10 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 					],
 				});
 				Vectors.setComputedAttribute('shout', (record) => record.title?.toUpperCase());
-				const vectorRole = (readable) => ({
-					id: roleId,
-					role: roleId,
-					permission: {
-						super_user: false,
-						test: {
-							tables: {
-								ReauthVectorNotes: {
-									read: true,
-									insert: false,
-									update: false,
-									delete: false,
-									attribute_permissions: readable.map((attribute_name) => ({
-										attribute_name,
-										read: true,
-										insert: false,
-										update: false,
-									})),
-								},
-							},
-						},
-					},
-				});
 				const seedRole = (readable) =>
-					testUtils.seedUsers([{ username: 'vector_reader', active: true, role: vectorRole(readable) }]);
+					testUtils.seedUsers([
+						{ username: 'vector_reader', active: true, role: tableRole('ReauthVectorNotes', readable) },
+					]);
 				await seedRole(['title', 'embedding', 'shout']);
 				const context = { user: await resolve('vector_reader'), authorize: true };
 				const events = [];
@@ -2313,6 +2316,59 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 
 				assert.ok(ended(reader), 'its role reads none of what it read, though the override still admits it');
 				assert.ok(ended(none), 'admitted with no read on the table, it may carry any attribute');
+			});
+
+			it('keeps a subscription whose sealed table never stored the attribute its role lost', async () => {
+				const Sealed = table({
+					table: 'ReauthSealedNotes',
+					database: 'test',
+					sealed: true,
+					attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'note' }],
+				});
+				class SealedNotes extends Sealed {
+					subscribe() {
+						const subscription = fakeSubscription();
+						subscription.endSpy = subscription.end;
+						return subscription;
+					}
+				}
+				const seedRole = (readable) =>
+					testUtils.seedUsers([
+						{ username: 'sealed_reader', active: true, role: tableRole('ReauthSealedNotes', readable) },
+					]);
+				await seedRole(['title', 'note', 'undeclared']);
+				const context = { user: await resolve('sealed_reader'), authorize: true };
+				const subscription = await SealedNotes.subscribe('topic', undefined, context);
+				handles.push({ unregister: () => subscription.end() });
+
+				await seedRole(['title', 'note']);
+				await _sweepNow();
+				assert.ok(!ended(subscription), 'a sealed table stores no undeclared attribute');
+
+				await seedRole(['title']);
+				await _sweepNow();
+				assert.ok(ended(subscription));
+			});
+
+			it('registers a subscription whose handler authenticated a request that arrived with no user', async () => {
+				await testUtils.seedUsers([
+					{ username: 'notes_late_user', active: true, role: notesRole(roleId, ['title', 'note']) },
+				]);
+				const user = await resolve('notes_late_user');
+				const context = {};
+				class Authenticating extends Notes {
+					subscribe() {
+						context.user = user;
+						return super.subscribe();
+					}
+				}
+				const subscription = await Authenticating.subscribe('topic', undefined, context);
+				handles.push({ unregister: () => subscription.end() });
+				assert.strictEqual(_liveSubscriptionCount(), 1);
+
+				await testUtils.seedUsers([{ username: 'notes_late_user', active: true, role: notesRole(roleId, ['title']) }]);
+				await _sweepNow();
+				assert.ok(ended(subscription));
 			});
 		});
 	});
