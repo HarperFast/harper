@@ -1418,8 +1418,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						session.setListener(listener);
 						admission = SESSION_READY;
 						// armed only once admitted: no DISCONNECT may precede the CONNACK [MQTT-3.2.0-1], so a token that
-						// lapses before the session is read is refused above
-						if (isProviderPrincipal(user)) armAuthExpiry(user.authExpiresAt);
+						// lapses before the session is read is refused above. A `connected` listener may have closed the
+						// connection since, and onClose has no timer to clear if it already ran.
+						if (isProviderPrincipal(user) && !(disconnected || connection.closing || aborted))
+							armAuthExpiry(user.authExpiresAt);
 					} finally {
 						if ((session as any) === connectPending) session = undefined;
 						releaseConnect();
