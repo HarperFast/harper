@@ -379,13 +379,20 @@ describe('record filter deadline', () => {
 });
 
 const RECORD_ENCODER = new URL('../../resources/RecordEncoder.ts', import.meta.url);
-// AddressSanitizer runs the tests on a copy of native/ without Harper's sources, and Harper itself does
-// not run on musl; every other target must load the encoder.
+// AddressSanitizer runs the tests on a copy of native/ without Harper's sources, Harper itself does not
+// run on musl, and the glibc build images are older than rocksdb-js's prebuilt binary, which the encoder
+// imports. Every other target must load the encoder; unitTests/resources/recordFilterHeader.test.js
+// compares the constants everywhere.
+const rocksdbFailsToLoad = (): Promise<string | false> =>
+	import('@harperfast/rocksdb-js').then(
+		() => false,
+		(error) => (error?.code === 'ERR_DLOPEN_FAILED' ? 'rocksdb-js does not load on this image' : false)
+	);
 const cannotLoadHarper = !existsSync(fileURLToPath(RECORD_ENCODER))
 	? 'this copy has no resources/'
 	: currentTarget().endsWith('-musl')
 		? 'Harper does not run on musl'
-		: false;
+		: await rocksdbFailsToLoad();
 
 describe('record filter deadline for rows RecordEncoder writes', { skip: cannotLoadHarper }, () => {
 	const load = (file: string) => import(new URL(file, RECORD_ENCODER).href);
