@@ -145,9 +145,9 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 		}
 		case 'like': {
 			const e = compileExpr(expr.expr, qualified);
-			const { escape, negated } = expr;
+			const { escape, negated, caseInsensitive } = expr;
 			if (expr.pattern.kind === 'literal' && typeof expr.pattern.value === 'string') {
-				const matches = compileLike(expr.pattern.value, escape);
+				const matches = compileLike(expr.pattern.value, escape, caseInsensitive);
 				return {
 					eval: (row) => {
 						const v = e.eval(row);
@@ -168,7 +168,7 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 					if (v == null || pat == null) return null;
 					if (typeof pat !== 'string') return null;
 					if (pat !== lastPattern) {
-						lastMatches = compileLike(pat, escape);
+						lastMatches = compileLike(pat, escape, caseInsensitive);
 						lastPattern = pat;
 					}
 					const r = lastMatches!(String(v));
