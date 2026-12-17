@@ -855,9 +855,11 @@ describe('Incremental writes through a caching table to its source', function ()
 					// the refusal ends the transaction while the other put can still be on its way
 					await waitFor(() => origin.puts.length === 1);
 					await assertOrigin(origin, 'aborted', { title: 'kept by the source' });
-					// the source may hold either change, so neither entry is a base or an answer any more
-					await waitFor(() => isStub(Table, 'aborted') && isStub(Table, 'aborted-refused'));
+					// the source holds the change, so the entry is no longer a base or an answer
+					await waitFor(() => isStub(Table, 'aborted'));
 					assert.strictEqual(await lastLogged(Table, 'aborted'), 'invalidate');
+					// the put the source refused changed nothing there
+					assert.ok(!isStub(Table, 'aborted-refused'));
 					await Table.patch('aborted', { price: 20 });
 					await assertOrigin(origin, 'aborted', { title: 'kept by the source', price: 20 });
 					await assertCached(Table, 'aborted', { title: 'kept by the source', price: 20 });
@@ -869,14 +871,16 @@ describe('Incremental writes through a caching table to its source', function ()
 					await assertOrigin(origin, 'aborted', { title: 'kept by the source', price: 20, revision: 'v2' });
 				});
 
-				it('release the record when the put fails', async function () {
+				it('release the record and keep the cached one when the put fails', async function () {
 					await warm('refused');
 					refusePut('refused');
 					await assert.rejects(async () => Table.patch('refused', { title: 'patched' }), /origin refused/);
 					assert.ok(!Table.primaryStore.hasLock('refused'));
-					await waitFor(() => isStub(Table, 'refused'));
 					await assertOrigin(origin, 'refused', {});
+					// the source refused it, so the cached record still stands and is merged onto again
 					await Table.patch('refused', { title: 'patched' });
+					assert.strictEqual(origin.gets, 0);
+					assert.ok(!isStub(Table, 'refused'));
 					await assertOrigin(origin, 'refused', { title: 'patched' });
 				});
 			});
