@@ -5,6 +5,7 @@
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
+import { HAS_BLOBS } from '#src/resources/auditStore';
 import { getFileId } from '#src/resources/blob';
 import { table } from '#src/resources/databases';
 import { transaction } from '#src/resources/transaction';
@@ -317,6 +318,22 @@ describe('a returned own message', () => {
 			assert.ok(getFileId(entry.getValue(Media.primaryStore).payload) != null, 'premise: the entry references a file');
 			const atKey = ownMessagesLoggedAt(auditStore, entry.txnLogKey, storeFor);
 			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'reused', entry.version), false);
+		});
+
+		it('is not held when no blob can be found in an entry flagged as carrying blobs', () => {
+			const flagged = {
+				txnLogKey: 5,
+				type: 'message',
+				tableId: 3,
+				recordId: 'unreadable',
+				version: 5,
+				extendedType: HAS_BLOBS,
+				endTxn: true,
+				getValue: () => undefined,
+			};
+			const atKey = ownMessagesLoggedAt({ getRange: () => [flagged] }, 5, () => ({}));
+			assert.strictEqual(isHeldOwnMessage(atKey, 3, 'unreadable', 5), false);
+			assert.strictEqual(ownMessagesLoggedAt({ getRange: () => [flagged] }, 5).size, 0, 'nor with no store lookup');
 		});
 	});
 

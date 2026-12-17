@@ -4626,26 +4626,29 @@ const ownMessageIdentity = (tableId: number, id: any, version: number) =>
  */
 function ownMessageHoldsItsBlobs(entry: any, primaryStore: any): boolean {
 	if (!primaryStore) return false;
+	let found = false;
 	let inline = true;
 	try {
 		findBlobsInObject(entry.getValue(primaryStore), (blob) => {
+			found = true;
 			if (getFileId(blob) != null) inline = false;
 		});
 	} catch {
 		return false;
 	}
-	return inline;
+	// a flagged entry whose blobs the walk cannot reach vouches for nothing
+	return found && inline;
 }
 
 /**
  * The messages this node's own log holds at `txnLogKey`, from transactions read through their `endTxn` only:
  * replayLogs may not restore a torn transaction's readable prefix. A message with blobs counts only when its
- * entry holds them (`primaryStoreFor` gives its table's store).
+ * entry holds them.
  */
 export function ownMessagesLoggedAt(
 	auditStore: any,
 	txnLogKey: number,
-	primaryStoreFor: (tableId: number) => any
+	primaryStoreFor?: (tableId: number) => any
 ): Set<string> {
 	const logged = new Set<string>();
 	// several transactions can share a key
@@ -4656,7 +4659,7 @@ export function ownMessagesLoggedAt(
 			if (entry.txnLogKey !== txnLogKey) break;
 			if (
 				entry.type === 'message' &&
-				(!(entry.extendedType & HAS_BLOBS) || ownMessageHoldsItsBlobs(entry, primaryStoreFor(entry.tableId)))
+				(!(entry.extendedType & HAS_BLOBS) || ownMessageHoldsItsBlobs(entry, primaryStoreFor?.(entry.tableId)))
 			)
 				unfinished.push(ownMessageIdentity(entry.tableId, entry.recordId, entry.version));
 			if (entry.endTxn) {
