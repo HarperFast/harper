@@ -2,7 +2,7 @@ require('../testUtils');
 const assert = require('node:assert');
 const { setTimeout: delay } = require('timers/promises');
 const { setupTestDBPath } = require('../testUtils');
-const { table } = require('#src/resources/databases');
+const { table, openRocksDatabase } = require('#src/resources/databases');
 const { Resource } = require('#src/resources/Resource');
 const { registerDerivedIndexTables } = require('#src/resources/derivedIndexRegistry');
 const { auditRetention } = require('#src/resources/auditStore');
@@ -74,6 +74,16 @@ describe('record filter rules of a table (RocksDB)', () => {
 		Other.setTTLExpiration({ expiration: 60, eviction: 5, scanInterval: SCAN });
 		await expirationRule(Other, 5000);
 		assert.strictEqual(stateOf(First).expiration, undefined);
+	});
+
+	it('drops the expiration rule when the database is opened again, until the next cleanup scan', async () => {
+		const Reopened = table({ table: 'Reopened', database: DATABASE, attributes: attributes() });
+		Reopened.setTTLExpiration({ expiration: 60, eviction: 30, scanInterval: SCAN });
+		await expirationRule(Reopened, 30_000);
+		openRocksDatabase(Reopened.primaryStore.rootStore.path, {}).close();
+		assert.strictEqual(stateOf(Reopened).expiration, undefined);
+		assert.deepStrictEqual(stateOf(Reopened).tombstone, { retentionMs: auditRetention });
+		await expirationRule(Reopened, 30_000);
 	});
 
 	it('leaves expired records of an indexed table to the cleanup scan', async () => {

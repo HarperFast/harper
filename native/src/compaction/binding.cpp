@@ -31,10 +31,16 @@ std::mutex& filtersMutex() {
 // One filter per database path and store name for the whole process, never freed: rocksdb-js compares
 // the address every thread passes for a column family, and a compaction may call it at any time. The
 // struct rocksdb-js reads never changes; only the rules behind its ctx do.
+using Filters = std::map<std::pair<std::string, std::string>, RecordFilter*>;
+
+Filters& allFilters() {
+	static auto& filters = *new Filters;
+	return filters;
+}
+
 RecordFilter* internFilter(std::string database, std::string store) {
-	static auto& filters = *new std::map<std::pair<std::string, std::string>, RecordFilter*>;
 	const std::lock_guard<std::mutex> lock(filtersMutex());
-	RecordFilter*& filter = filters[{std::move(database), std::move(store)}];
+	RecordFilter*& filter = allFilters()[{std::move(database), std::move(store)}];
 	if (!filter) {
 		auto* created = new RecordFilter;
 		created->abi = {ROCKSDB_JS_RECORD_FILTER_ABI_VERSION, 0, &created->rules, &removableAfter};
@@ -161,7 +167,8 @@ napi_value setRecordFilterRules(napi_env env, napi_callback_info info) {
 	const std::lock_guard<std::mutex> lock(filtersMutex());
 	const double current = rules->expirationGraceMs.load();
 	if (graceMs > current && !rules->expirationStopped.load()) {
-		if (current < 0) rules->lowestGraceMs.store(graceMs);
+		// current is negative when the rule is first turned on, and again after a reset
+		if (current < 0 && graceMs < rules->lowestGraceMs.load()) rules->lowestGraceMs.store(graceMs);
 		rules->expirationGraceMs.store(graceMs);
 	}
 	rules->tombstoneRetentionMs.store(retentionMs);
@@ -179,6 +186,29 @@ napi_value stopRecordFilterExpiration(napi_env env, napi_callback_info info) {
 	if (!rules) return nullptr;
 	const std::lock_guard<std::mutex> lock(filtersMutex());
 	rules->expirationStopped.store(true);
+	return nullptr;
+}
+
+// The filters outlive every handle on a database, and the directory at a path can be replaced by a
+// restore: whoever opens it next must not inherit a grace set for the files that were there before.
+napi_value resetRecordFilterExpiration(napi_env env, napi_callback_info info) {
+	size_t argc = 1;
+	napi_value argv[1];
+	if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc < 1) {
+		napi_throw_type_error(env, nullptr, "The database path must be a string");
+		return nullptr;
+	}
+	try {
+		std::string database;
+		if (!readString(env, argv[0], "The database path must be a string", &database)) return nullptr;
+		const std::lock_guard<std::mutex> lock(filtersMutex());
+		Filters& filters = allFilters();
+		for (auto entry = filters.lower_bound({database, std::string()});
+			entry != filters.end() && entry->first.first == database; ++entry)
+			entry->second->rules.expirationGraceMs.store(-1);
+	} catch (const std::bad_alloc&) {
+		napi_throw_error(env, nullptr, "Out of memory resetting record filters");
+	}
 	return nullptr;
 }
 
@@ -291,11 +321,15 @@ napi_value InitCompaction(napi_env env, napi_value exports) {
 	for (const auto& [name, constant] : constants) {
 		if (!setConstant(env, header, name, constant)) return nullptr;
 	}
+	if (!setDouble(env, header, "EARLIEST_REMOVABLE_VERSION", EARLIEST_REMOVABLE_VERSION) ||
+		!setDouble(env, header, "VERSION_CLOCK_ALLOWANCE_MS", VERSION_CLOCK_ALLOWANCE_MS))
+		return nullptr;
 	if (napi_object_freeze(env, header) != napi_ok ||
 		napi_set_named_property(env, exports, "recordHeader", header) != napi_ok ||
 		!setFunction(env, exports, "createRecordFilter", createRecordFilter) ||
 		!setFunction(env, exports, "setRecordFilterRules", setRecordFilterRules) ||
 		!setFunction(env, exports, "stopRecordFilterExpiration", stopRecordFilterExpiration) ||
+		!setFunction(env, exports, "resetRecordFilterExpiration", resetRecordFilterExpiration) ||
 		!setFunction(env, exports, "recordFilterRules", recordFilterRules) ||
 		!setFunction(env, exports, "recordFilterAddress", recordFilterAddress) ||
 		!setFunction(env, exports, "recordRemovableAfter", recordRemovableAfter))

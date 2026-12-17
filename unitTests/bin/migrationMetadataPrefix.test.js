@@ -23,7 +23,6 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 	let rootPath, targetPath, Tbl;
 	const sourceVersions = new Map();
 	let steppedBack;
-	let copyStarted;
 
 	before(async function () {
 		// this.skip() (not a bare return in the describe body) so the gate is visible as pending
@@ -49,7 +48,6 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 		steppedBack = Tbl.primaryStore.getEntry('d');
 
 		await Tbl.primaryStore.put('e', { id: 'e', name: 'epsilon', rank: 5 });
-		copyStarted = Date.now();
 		targetPath = path.join(rootPath, 'rocks-migrated-prefix', 'pgtest');
 		await fs.remove(targetPath);
 		await copyDB.copyDbToRocks(Tbl.primaryStore.rootStore, 'pgtest', targetPath);
@@ -95,13 +93,13 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 		}
 	});
 
-	it('gives a record the source had no version for the header, with the time of the copy', function () {
+	it('gives a record the source had no version for the header, with the oldest version it can carry', function () {
 		assert.ok(!Tbl.primaryStore.getEntry('e').version, 'the source row has no version');
 		const raw = RocksDatabase.open(targetPath, { name: 'PrefixGuard/', encoding: false });
 		try {
 			const bytes = raw.getBinarySync('e');
-			const version = bytes.readDoubleBE(0);
-			assert.ok(version >= copyStarted && version <= Date.now(), `version ${version}`);
+			assert.strictEqual(bytes.readDoubleBE(0), 2 ** 33);
+			assert.strictEqual(bytes[0], 0x42);
 			assert.strictEqual(bytes.readUInt32BE(8), 0x0e000000);
 		} finally {
 			raw.close();
@@ -117,7 +115,8 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 			const entry = cf.getEntry('e');
 			assert.strictEqual(entry.value.name, 'epsilon');
 			assert(entry.value instanceof RecordObject);
-			assert.ok(entry.version >= copyStarted);
+			assert.strictEqual(entry.version, 2 ** 33);
+			assert.ok(entry.version < sourceVersions.get('a'));
 			assert.strictEqual(entry.metadataFlags & 0xffffff, 0);
 		} finally {
 			cf.close();

@@ -1,6 +1,7 @@
 import {
 	createRecordFilter,
 	recordHeader,
+	resetRecordFilterExpiration,
 	recordFilterState,
 	setRecordFilterRules,
 	stopRecordFilterExpiration,
@@ -32,6 +33,15 @@ export function primaryStoreRecordFilter(databasePath: string, storeName: string
 	}
 	// a failure here is not a missing addon: a store opened without its filter would conflict with its other opens
 	if (available) return createRecordFilter(databasePath, storeName);
+}
+
+/**
+ * For every open of a database's root: its stores' filters outlive every handle, and a restore can put
+ * other files at the same path. No store keeps an expiration rule across the open; each table's cleanup
+ * scan turns its own back on.
+ */
+export function resetRecordFiltersOnOpen(databasePath: string): void {
+	if (available) resetRecordFilterExpiration(databasePath);
 }
 
 let settled = false;

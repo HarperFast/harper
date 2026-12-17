@@ -1,6 +1,7 @@
 #include "record_filter.h"
 
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -30,6 +31,13 @@ double loadFloat64(const uint8_t* bytes) noexcept {
 	return value;
 }
 
+bool plausibleVersion(double version) noexcept {
+	if (!(version >= EARLIEST_REMOVABLE_VERSION)) return false;
+	const double now = std::chrono::duration<double, std::milli>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	return version <= now + VERSION_CLOCK_ALLOWANCE_MS;
+}
+
 } // namespace
 
 double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uint8_t* value,
@@ -56,13 +64,14 @@ double removableAfter(void* ctx, const uint8_t* key, size_t keyLength, const uin
 	if (value[position] == MSGPACK_NIL) {
 		if (valueLength - position != 1) return NEVER;
 		const double retentionMs = rules->tombstoneRetentionMs.load();
-		return retentionMs >= 0 ? loadFloat64(value) + retentionMs : NEVER;
+		const double version = loadFloat64(value);
+		return retentionMs >= 0 && plausibleVersion(version) ? version + retentionMs : NEVER;
 	}
 	if (!(flags & HAS_EXPIRATION) || (flags & NULL_RECORD)) return NEVER;
 	const double expiresAt = loadFloat64(value + 12);
 	if (!std::isfinite(expiresAt) || expiresAt < 0 || rules->expirationStopped.load()) return NEVER;
 	const double graceMs = rules->expirationGraceMs.load();
-	return graceMs >= 0 ? expiresAt + graceMs : NEVER;
+	return graceMs >= 0 && plausibleVersion(loadFloat64(value)) ? expiresAt + graceMs : NEVER;
 }
 
 } // namespace harper::compaction
