@@ -76,7 +76,7 @@ async function deploymentRows(node, signal) {
 		await response?.body?.cancel().catch(() => {});
 		return { count: -1, pad: -1 };
 	}
-	return response.json();
+	return response.json().catch(() => ({ count: -1, pad: -1 }));
 }
 
 async function seed(node, path) {
@@ -211,10 +211,14 @@ suite('Interrupted full copy past many missing deployment payloads (harper#1472)
 		await restartNode(ctx.nodeB);
 		// a finalize the old process logged while shutting down precedes the restarted copy's request
 		const restartedCopy =
-			/(Requesting full copy|Resuming interrupted copy) of database system |database system without an active copy; requesting a full copy/;
+			/(Requesting full copy|Resuming interrupted copy|Restarting full copy) of database system |database system without an active copy; requesting a full copy/;
+		const finalizedSystem = `bulk copy finalized from ${ctx.nodeA.hostname} (db: "system")`;
 		await assertConvergedAndLive(ctx, async () => {
 			const since = await readLogSince(ctx.nodeB, mark);
 			const request = since.search(restartedCopy);
+			const finalized = since.indexOf(finalizedSystem);
+			if (finalized !== -1 && (request === -1 || finalized < request))
+				throw new Error('B finalized its system copy while shutting down, before the restart could interrupt it');
 			return request === -1 ? '' : since.slice(request);
 		});
 	});
