@@ -119,9 +119,13 @@ export function buildReplicationMtlsConfig(replicationOptions: any) {
 }
 
 export async function startOnMainThread(options) {
-	// This thread dials peers over fresh sockets (record-lock RPCs, replicated operations, sharding bootstrap), and
-	// a peer's own row may carry no `ca` while another row carries the CA that signed its certificate.
-	monitorNodeCAs();
+	// this thread dials peers too, and a peer's own row may lack the `ca` another row carries
+	try {
+		monitorNodeCAs();
+	} catch (error) {
+		// the rest of startup does not depend on it, and a dial without the CA still fails closed
+		logger.error?.('Could not load the hdb_nodes CAs', error);
+	}
 	const configuration = ensureShardingConfiguration();
 	getResidencyMapTable();
 	if (env.get(CONFIG_PARAMS.REPLICATION_SHARDS) !== undefined || residencyDeclarationDatabases().length)
@@ -389,29 +393,31 @@ export async function start(options) {
 const CA_MONITOR_KEY = 'ca-monitor';
 let listeningCAMonitor: number | undefined;
 export function monitorNodeCAs(listener?: () => void) {
-	// Without a listener the caller needs only the CAs loaded, which any current watcher does; replacing one that
-	// has a listener would stop that thread's inbound TLS contexts following new CAs (both hooks run on the main
-	// thread when threads.count is 0).
+	// A caller without a listener (startOnMainThread, core's restart handler on a worker) needs only the CAs loaded.
+	// Replacing start()'s watcher would stop this thread's inbound TLS contexts following new CAs.
 	if (!listener && listeningCAMonitor === nodeUpdateWatcherGeneration(CA_MONITOR_KEY)) return;
 	let lastCaCount = 0;
 	// keyed 'ca-monitor' so this watcher runs concurrently with the subscription-manager and
 	// replication-confirmation watchers; without a distinct key the subscription-manager's default-key
 	// subscribeToNodeUpdates would supersede (stop) this one and CA additions/rotations would stop
 	// updating the replication TLS contexts (harper-pro#460 review follow-up).
-	subscribeToNodeUpdates((node, name) => {
-		redialOnPrivateUrlChange(node, name);
-		logger.debug('Adding node CA', node?.ca?.slice(0, 60));
-		if (node?.ca) {
-			// we only care about nodes that have a CA
+	try {
+		subscribeToNodeUpdates((node, name) => {
+			redialOnPrivateUrlChange(node, name);
+			if (!node?.ca) return;
+			// one malformed value in the shared set would fail every TLS context built from it
+			if (typeof node.ca !== 'string') return logger.warn?.('Ignoring a non-string ca on hdb_nodes row', name);
+			logger.debug('Adding node CA', node.ca.slice(0, 60));
 			replicationCertificateAuthorities.add(node.ca);
-			// created a set of all the CAs that have been replicated, if changed, update the secure context
 			if (replicationCertificateAuthorities.size !== lastCaCount) {
 				lastCaCount = replicationCertificateAuthorities.size;
 				listener?.();
 			}
-		}
-	}, CA_MONITOR_KEY);
-	listeningCAMonitor = listener ? nodeUpdateWatcherGeneration(CA_MONITOR_KEY) : undefined;
+		}, CA_MONITOR_KEY);
+	} finally {
+		// also when the initial scan throws: the watcher it started is still current
+		listeningCAMonitor = listener ? nodeUpdateWatcherGeneration(CA_MONITOR_KEY) : undefined;
+	}
 }
 // Newest advertisement seen per peer: a queued redial must not act on one a later update replaced.
 const advertisedPrivateUrls = new Map<string, string | undefined>();
@@ -736,8 +742,8 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 export async function sendOperationToNode(node, operation, options?) {
 	if (!options) options = {};
 	options.serverName = node.name;
-	// Passed directly too: a row's CA reaches replicationCertificateAuthorities only once this thread's CA watcher sees it
-	if (node.ca) options.nodeCA = node.ca;
+	// covers a row this thread's CA watcher has not seen yet
+	if (typeof node.ca === 'string') options.nodeCA = node.ca;
 	const nodeUrl = getNodeURL(node);
 	// The receiver runs a forwarded operation as the connection's node, replacing hdb_user with that
 	// identity, so the sender's user record — and its refresh_token — is never needed there.
