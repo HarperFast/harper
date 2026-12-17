@@ -1220,11 +1220,12 @@ export function cloneRequestTarget(
 
 // A fan-out admits thousands of subscriptions with the same target (an MQTT topic), and each one keeps its
 // snapshot for its whole life, so the snapshots of recently admitted targets whose role narrowed the select are
-// shared; that select is most of a snapshot. A shared snapshot is frozen: a recheck clones it (readEvaluator), and
-// _referencesRelationship reads it without writing as long as string conditions, which it would rewrite in place,
-// stay unshared (admissionKey). The cache is bounded rather than weak (MAX_SHARED_SNAPSHOTS keys, each holding up
-// to MAX_SELECTS_PER_TARGET snapshots, the least recently admitted dropped first): it may keep that many snapshots
-// after their subscriptions end, but never grows with the number of subscriptions.
+// shared; that select is most of a snapshot. A snapshot is frozen once shared: nothing writes it before then either,
+// since a recheck clones it (readEvaluator) and _referencesRelationship only reads it as long as string conditions,
+// which it would rewrite in place, stay unshared (admissionKey). The cache is bounded rather than weak
+// (MAX_SHARED_SNAPSHOTS keys, each holding up to MAX_SELECTS_PER_TARGET snapshots, the least recently admitted
+// dropped first): it may keep that many snapshots after their subscriptions end, but never grows with the number of
+// subscriptions.
 const sharedSnapshots = new Map<string, SharedAdmission[]>();
 let newestSnapshotKey: string | undefined;
 // beyond this many targets subscribed in a cycle, a least-recently-used cache would never hit
@@ -1269,9 +1270,9 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 		if (!sameNames(admission.names, names)) continue;
 		for (let next = index + 1; next < shared.length; next++) shared[next - 1] = shared[next];
 		shared[shared.length - 1] = admission;
-		return admission.snapshot;
+		// frozen once it is shared, so a target admitted only once (a per-connection topic) never pays for the walk
+		return userRuntimeModule.deepFreeze(admission.snapshot);
 	}
-	userRuntimeModule.deepFreeze(copy);
 	if (shared.length >= MAX_SELECTS_PER_TARGET) shared.shift();
 	shared.push({ names, snapshot: copy });
 	return copy;
