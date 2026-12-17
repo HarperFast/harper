@@ -17,13 +17,24 @@
  */
 
 import type { ExprNode } from '../parser/ast.ts';
+<<<<<<< HEAD
 import { tokenizeLike } from '../expressions/like.ts';
+=======
+import { caseFoldClass, tokenizeLike } from '../expressions/like.ts';
+import { isBigintSpelling } from '../expressions/values.ts';
+import { autoCast } from '../../utility/common_utils.ts';
+import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 
 export interface DirectCondition {
 	attribute?: string;
 	value?: unknown;
 	comparator?: string;
 	negated?: boolean;
+<<<<<<< HEAD
+=======
+	[WHOLE_NULL]?: boolean;
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 }
 
 export interface CompoundCondition {
@@ -49,6 +60,12 @@ const BINARY_TO_COMPARATOR: Record<string, string> = {
 	'>=': 'ge',
 };
 
+<<<<<<< HEAD
+=======
+// Each spelling of an ILIKE literal is one more index seek.
+const MAX_CASE_VARIANTS = 64;
+
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 const REVERSED_COMPARATOR: Record<string, string> = {
 	lt: 'gt',
 	le: 'ge',
@@ -79,6 +96,10 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 	const residuals: ExprNode[] = [];
 	for (const e of conjuncts) {
 		const cond = leafToCondition(e, attributes);
+<<<<<<< HEAD
+=======
+		if (cond && attributes) markWholeNull(cond, attributes);
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 		// Only push a conjunct into the Resource API condition tree when every
 		// attribute it references is indexed: Table.search runs searchByIndex on
 		// each condition and throws "…is not indexed" for an unindexed attribute.
@@ -89,6 +110,12 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		// representable condition.
 		if (cond && (attributes === undefined || conditionIsPushable(cond, attributes))) {
 			conditions.push(cond);
+			continue;
+		}
+		const superset = cond ? undefined : caseInsensitivePrefixSuperset(e, attributes);
+		if (superset && conditionIsPushable(superset, attributes)) {
+			conditions.push(superset);
+			residuals.push(e);
 			continue;
 		}
 		// A `!=`/NOT IN conjunct whose only unpushable leg is its not-null guard
@@ -331,6 +358,77 @@ function fuseRangeBounds(conditions: ConditionNode[], attributes?: IndexedAttrib
 }
 
 function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
+<<<<<<< HEAD
+=======
+	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
+}
+
+function markWholeNull(condition: ConditionNode, attributes: IndexedAttribute[]): void {
+	if ('conditions' in condition) {
+		for (const child of condition.conditions) markWholeNull(child, attributes);
+	} else if (condition.comparator === 'ne') {
+		const attribute = attributes.find((x) => x.name === condition.attribute);
+		// a list is typed 'array'; search compares a primary key as one value
+		if (attribute && !attribute.isPrimaryKey && !SCALAR_TYPES.has(attribute.type as string))
+			condition[WHOLE_NULL] = true;
+	}
+}
+
+// the indexed BigInt attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan
+export function findWithheldBound(
+	predicate: ExprNode | undefined,
+	attributes: IndexedAttribute[] | undefined
+): string | undefined {
+	if (!predicate) return undefined;
+	if (predicate.kind === 'logical') {
+		if (predicate.op === 'not') return undefined;
+		for (const arg of predicate.args) {
+			const found = findWithheldBound(arg, attributes);
+			if (found !== undefined) return found;
+		}
+		return undefined;
+	}
+	const name = withheldBigintBound(predicate, attributes);
+	return name !== undefined && attributes?.find((attribute) => attribute.name === name)?.indexed ? name : undefined;
+}
+
+function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | undefined): string | undefined {
+	let name: string;
+	let bounds: ExprNode[];
+	let nullable = false;
+	if (expr.kind === 'binop') {
+		const column = expr.left.kind === 'column' ? expr.left : expr.right;
+		if (column.kind !== 'column' || !BINARY_TO_COMPARATOR[expr.op]) return undefined;
+		name = column.name;
+		bounds = [column === expr.left ? expr.right : expr.left];
+		nullable = true;
+	} else if (expr.kind === 'in') {
+		if (expr.expr.kind !== 'column' || !Array.isArray(expr.list)) return undefined;
+		name = expr.expr.name;
+		bounds = expr.list;
+	} else if (expr.kind === 'between') {
+		if (expr.expr.kind !== 'column') return undefined;
+		name = expr.expr.name;
+		bounds = [expr.low, expr.high];
+		nullable = true;
+	} else return undefined;
+	if (typeOf(name, attributes) !== 'BigInt') return undefined;
+	let withheld = false;
+	for (const bound of bounds) {
+		if (bound.kind !== 'literal') return undefined;
+		const { value } = bound;
+		if (value == null ? nullable : typeof value === 'number' ? Number.isInteger(value) : isIntegerText(value)) continue;
+		withheld = true;
+	}
+	return withheld ? name : undefined;
+}
+
+function isIntegerText(value: unknown): boolean {
+	return typeof value === 'string' && isBigintSpelling(value);
+}
+
+function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 	switch (expr.kind) {
 		case 'binop': {
 			const baseComparator = BINARY_TO_COMPARATOR[expr.op];
@@ -364,13 +462,20 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			const attribute = expr.expr.name;
 			const variants: unknown[] = [];
 			const seen = new Set<unknown>();
+			const type = typeOf(attribute, attributes);
+			// Table.search reads either form with BigInt(), and beyond 2^53 the other form spells another integer
+			const asWritten = type === 'BigInt';
 			for (const item of expr.list) {
 				if (item.kind !== 'literal') return undefined;
 				// Legacy AlaSQL evaluates IN with loose (`==`) membership, so a quoted
 				// numeric (`id IN ('5')`) matches a numeric value (and vice versa).
 				// Single `=` is NOT loose in legacy, so this coercion is IN-only.
 				// Expanding to both forms keeps each branch an indexed equality lookup.
+<<<<<<< HEAD
 				for (const variant of looseEqualVariants(item.value)) {
+=======
+				for (const variant of asWritten ? [item.value] : looseEqualVariants(item.value)) {
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 					if (!seen.has(variant)) {
 						seen.add(variant);
 						variants.push(variant);
@@ -390,6 +495,11 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
+<<<<<<< HEAD
+=======
+			// Table.search refuses an `or` of one condition
+			if (conditions.length === 1) return isReadAsWritten(variants[0], type) ? conditions[0] : undefined;
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {
@@ -403,6 +513,7 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			};
 		}
 		case 'like': {
+<<<<<<< HEAD
 			if (expr.expr.kind !== 'column') return undefined;
 			const name = expr.expr.name;
 			if (attributes?.find((attribute) => attribute.name === name)?.type !== 'String') return undefined;
@@ -426,6 +537,15 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				return { attribute: expr.expr.name, comparator: 'starts_with', value: middle };
 			}
 			return { attribute: expr.expr.name, comparator: 'equals', value: middle };
+=======
+			const shape = likeShape(expr, attributes);
+			if (!shape) return undefined;
+			const { attribute, comparator, literal } = shape;
+			if (!expr.caseInsensitive) return { attribute, comparator, value: literal };
+			if (comparator === 'starts_with' && unstableKeyUnitAt(literal) >= 0) return undefined;
+			const { variants, length } = caseVariants(literal);
+			return length === literal.length ? eitherOf(attribute, comparator, variants) : undefined;
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -450,6 +570,74 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 	}
 }
 
+/** The LIKE patterns the index rewrite serves: a scalar `String` column, a literal pattern, `%` only at its ends. */
+function likeShape(
+	expr: Extract<ExprNode, { kind: 'like' }>,
+	attributes: IndexedAttribute[] | undefined
+): { attribute: string; comparator: string; literal: string } | undefined {
+	if (expr.expr.kind !== 'column') return undefined;
+	const attribute = expr.expr.name;
+	if (typeOf(attribute, attributes) !== 'String') return undefined;
+	if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
+	if (expr.negated) return undefined;
+	const tokens = tokenizeLike(expr.pattern.value, expr.escape);
+	const startsPct = tokens[0]?.kind === 'any';
+	const endsPct = tokens.at(-1)?.kind === 'any';
+	let literal = '';
+	for (const token of tokens.slice(startsPct ? 1 : 0, endsPct ? -1 : undefined)) {
+		if (token.kind !== 'literal') return undefined;
+		literal += token.char;
+	}
+	const comparator = startsPct ? (endsPct ? 'contains' : 'ends_with') : endsPct ? 'starts_with' : 'equals';
+	return { attribute, comparator, literal };
+}
+
+/**
+ * Every spelling the case-insensitive matcher accepts of the longest prefix of `literal` that has at most
+ * MAX_CASE_VARIANTS of them. A comparator over all spellings of the whole literal selects exactly an ILIKE's rows.
+ */
+function caseVariants(literal: string): { variants: string[]; length: number } {
+	let variants = [''];
+	for (let i = 0; i < literal.length; i++) {
+		const units = caseFoldClass(literal[i]);
+		if (variants.length * units.length > MAX_CASE_VARIANTS) return { variants, length: i };
+		variants =
+			units.length === 1 ? variants.map((v) => v + units[0]) : variants.flatMap((v) => units.map((u) => v + u));
+	}
+	return { variants, length: literal.length };
+}
+
+// ordered-binary writes a surrogate, or a unit below U+0020, so that a key starting with a prefix holding one need
+// not fall in the prefix's range
+function unstableKeyUnitAt(text: string): number {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) return i;
+	}
+	return -1;
+}
+
+function eitherOf(attribute: string, comparator: string, values: string[]): ConditionNode {
+	if (values.length === 1) return { attribute, comparator, value: values[0] };
+	return { conditions: values.map((value) => ({ attribute, comparator, value })), operator: 'or' };
+}
+
+/**
+ * A top-level ILIKE `x%` or `x` that has too many spellings, or an unstable key unit: `starts_with`
+ * over the spellings of a prefix. It selects a superset, so the caller keeps the conjunct as a residual.
+ */
+function caseInsensitivePrefixSuperset(
+	expr: ExprNode,
+	attributes: IndexedAttribute[] | undefined
+): ConditionNode | undefined {
+	if (expr.kind !== 'like' || !expr.caseInsensitive) return undefined;
+	const shape = likeShape(expr, attributes);
+	if (!shape || (shape.comparator !== 'starts_with' && shape.comparator !== 'equals')) return undefined;
+	const unstable = unstableKeyUnitAt(shape.literal);
+	const { variants, length } = caseVariants(unstable < 0 ? shape.literal : shape.literal.slice(0, unstable));
+	return length > 0 ? eitherOf(shape.attribute, 'starts_with', variants) : undefined;
+}
+
 function pickColumnAndLiteral(
 	a: ExprNode,
 	b: ExprNode
@@ -459,6 +647,29 @@ function pickColumnAndLiteral(
 	return undefined;
 }
 
+<<<<<<< HEAD
+=======
+// whether Table.search reads a lone IN item as the residual does: it casts a literal of another kind than the
+// attribute's (`coerceType`), and on an untyped attribute a string such as 'null' or 'true' (`autoCast`)
+function isReadAsWritten(value: unknown, type: string | undefined): boolean {
+	const untyped = type === undefined || type === 'Any';
+	switch (typeof value) {
+		case 'number':
+			return untyped || type === 'Int' || type === 'Long' || type === 'Float' || type === 'BigInt' || type === 'ID';
+		case 'string':
+			if (untyped) return autoCast(value) === value;
+			return type === 'String' || type === 'BigInt' || (type === 'ID' && value !== '');
+		case 'boolean':
+			return untyped || type === 'Boolean';
+	}
+	return false;
+}
+
+function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
+	return attributes?.find((attribute) => attribute.name === name)?.type;
+}
+
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 /**
  * Values an IN literal should match under legacy AlaSQL's loose (`==`) IN
  * semantics: a numeric string also matches the equivalent number and vice versa

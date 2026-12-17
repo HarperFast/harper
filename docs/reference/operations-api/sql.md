@@ -129,6 +129,29 @@ On the new engine, comparisons and arithmetic operators do not read an empty or 
 
 `NaN` has no order: on a column without an index, `<`, `<=`, `>`, `>=`, `BETWEEN` and `NOT BETWEEN` with a `NaN` value are `NULL` and match no row. An index sorts a stored `NaN` above every number, so a range the index answers, such as `score > 0` on an indexed `score`, still matches it. A `NaN` join key matches nothing. With a `NULL` bound, `NOT BETWEEN` now matches a value the other bound already excludes (`5 NOT BETWEEN NULL AND 1`), as `NOT (v >= NULL AND v <= 1)` does.
 
+<<<<<<< HEAD
+=======
+### BigInt Values
+
+<VersionBadge type="changed" version="v5.4.4" />
+
+On the new engine, a `BigInt` value is compared, ordered and grouped as the number of the same value, at full precision:
+
+- `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN` and `BETWEEN` compare a `BigInt` with a number, another `BigInt` or a numeric string by value: `balance < 50` matches `9n` and not `100n`, and `balance = 100` and `balance = '100'` both match `100n`.
+- `ORDER BY`, `MIN` and `MAX` order `BigInt` values numerically, and tell `9007199254740993n` from `9007199254740992n`.
+- `DISTINCT`, `GROUP BY`, `MODE` and `DISTINCT_ARRAY` treat a `BigInt` and a number of the same value as one value. A `BigInt` and a string stay two values there, as a number and a string do. `NULLIF(balance, 100)` is `NULL` for `100n`; `NULLIF` does not read a string as a number, so `NULLIF(balance, '100')` returns `100n`.
+
+Before v5.4.4, a condition on a `BigInt` that no index answered compared it as text. With only `category` indexed, `WHERE category = 'a' AND balance < 50` selected `100n` and `-100n` and skipped `9n`, in `SELECT`, `UPDATE` and `DELETE`; `=` and `IN` matched no `BigInt`. `ORDER BY` on an unindexed `BigInt` column sorted as text, `MIN` and `MAX` could return either of two values that differ only beyond 2^53, and `DISTINCT`, `GROUP BY` and `MODE` over `BigInt` values, and a join on an unindexed `BigInt` column, failed with an error.
+
+A numeric literal is read as a double, so an unquoted integer beyond 2^53 is rounded before it is compared: `balance = 9007199254740993` matches `9007199254740992n`. Quote it to compare it exactly: `balance = '9007199254740993'`. A quoted number is compared with a `BigInt` exactly in any form (`'9007199254740993.0'`, `'9.007199254740993e15'`, `'100.5'`), not as the double it would round to.
+
+An index on a `BigInt` column answers a condition whose bound is an integer, written as a number or as a quoted integer. Any other bound (a fraction, an exponent form, a blank string, a boolean) is compared row by row, with the result it has on an unindexed column: `balance < 9.5` matches `9n`, `balance = '1e2'` matches `100n`, and a blank string or a boolean equals no `BigInt`. Such a condition does not drive the statement: when nothing else does (and `sql.allowFullScan` is off), the statement is rejected with a 400 error under `auto` and `new` alike, rather than run on the legacy engine, which reads such a bound differently. Before v5.4.4, a fraction or an exponent form on an indexed `BigInt` column was rejected with a 400 error, a string of spaces matched `0n`, an empty string matched the rows with no value, `IN` with an unquoted integer beyond 2^53 also matched the integer the rounded value prints as, and an `IN` list of one string on an indexed column failed with an error.
+
+A join matches a `BigInt` with a number of the same value (`100n` joins `100`), whether or not the joined column is indexed. One case differs: on an indexed column with no declared type, a join that also filters the joined table by another indexed condition can miss a row that stores the value as the other of the two types. Before v5.4.4, a `BigInt` joined to an indexed `Int`, `Long` or `Float` column, and a number with a fraction joined to an indexed `BigInt` column, were rejected with a 400 error, and a string or boolean joined to an indexed `BigInt` column was read as a number.
+
+Arithmetic on a `BigInt` is `NaN`, except the `SET col = col + N` increment described under [UPDATE](#update), and `SUM`, `AVG` and the other numeric aggregates read a `BigInt` as a double.
+
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 ### Relationship Columns
 
 <VersionBadge type="changed" version="v5.4.0" />
@@ -169,7 +192,11 @@ These map directly to indexed storage operations:
 - **Equality and `IN` on an indexed attribute** — `WHERE status = 'active'`, `WHERE breed_id IN (1, 2, 3)`.
 - **Range predicates on an indexed attribute** — `<`, `<=`, `>`, `>=`, and `BETWEEN` (compiled to a bounded index range).
 - **`OR` of indexed predicates** — `WHERE a = 1 OR b = 2` is served as a union of index scans, provided **every** branch is an index-driving predicate on an indexed attribute.
+<<<<<<< HEAD
 - **Prefix `LIKE` on an indexed scalar `String` column** — `WHERE name LIKE 'Har%'` compiles to an indexed `starts_with` scan. The new engine matches it case-sensitively; see [LIKE Pattern Matching](#like-pattern-matching).
+=======
+- **Prefix `LIKE` on an indexed scalar `String` column** — `WHERE name LIKE 'Har%'` compiles to an indexed `starts_with` scan. The new engine matches it case-sensitively; see [LIKE Pattern Matching](#like-pattern-matching). A prefix or exact `ILIKE` is served the same way, by one index scan per upper- and lower-case spelling of the pattern; see [Case-Insensitive Matching With ILIKE](#case-insensitive-matching-with-ilike).
+>>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 - **`ORDER BY` on an indexed attribute, combined with an indexed `WHERE`** — served directly from index order, with no separate in-memory sort; `LIMIT`/`OFFSET` push into the scan so only the rows you return are read. Without an index-driving `WHERE` condition, an `ORDER BY` on a _secondary_ indexed attribute runs on the legacy path — except when sorting on the table's **primary key**, which drives the scan from the primary key's natural index order even with no `WHERE` clause.
 - **`GROUP BY` on an indexed attribute, combined with an indexed `WHERE`** — aggregates stream group-by-group with O(1) memory per group (memory is bounded by the group count; every matching row is still read). Without an index-driving `WHERE` condition, a `GROUP BY` currently runs on the legacy path.
 - **`INNER`/`LEFT JOIN` on an indexed join key** — executed as an index-nested-loop join (stream the outer table, probe the inner by index). Keep the join key indexed on the inner (probed) table.
@@ -453,6 +480,7 @@ Geospatial data must be stored using the [GeoJSON standard](https://geojson.org/
 | `BETWEEN` | Returns values within a given range (inclusive).                                                                                 |
 | `IN`      | Specifies multiple values in a WHERE clause.                                                                                     |
 | `LIKE`    | Matches a string against a pattern. Case sensitivity depends on the engine; see [LIKE Pattern Matching](#like-pattern-matching). |
+| `ILIKE`   | Matches a string against a pattern, ignoring case, on both engines; see [ILIKE](#case-insensitive-matching-with-ilike).          |
 
 ---
 
@@ -513,7 +541,23 @@ Under the default `sql.engine: auto`, the same pattern can be either, and the wh
 
 This applies to `UPDATE` and `DELETE` as well: adding an index on the declared `String` column `note` moves `DELETE FROM dev.addr WHERE note LIKE 't0%'` to the new engine, and it stops deleting `T0b`. With `logging.level` set to `info`, a statement that falls back is logged, which tells you which engine ran it (see [The fallback contract](#the-fallback-contract)).
 
-To match regardless of case on both engines, lower-case both the value and the pattern: `LOWER(note) LIKE 't0%'` (write the pattern in lower case, or lower-case a user-supplied pattern before sending it). `LOWER()` uses JavaScript's lower-casing, which treats a few non-ASCII characters differently from the legacy engine's case-insensitive matching. The index can't serve an expression, so combine it with an indexed condition using `AND`. Otherwise the statement scans the whole table, or is rejected with a 400 error under `sql.engine: new` with `sql.allowFullScan: false`. To keep a case-insensitive prefix search on the index, store a lower-cased copy of the value in its own indexed attribute and query that.
+To match regardless of case on both engines, use [`ILIKE`](#case-insensitive-matching-with-ilike).
+
+### Case-Insensitive Matching With ILIKE
+
+<VersionBadge type="changed" version="v5.4.6" /> `value ILIKE pattern` matches like `LIKE`, ignoring case, on both engines and in `SELECT`, `UPDATE` and `DELETE`. `NOT ILIKE` negates it. `~~*` and `!~~*` are other spellings of `ILIKE` and `NOT ILIKE`; `~~` and `!~~` are `LIKE` and `NOT LIKE`. `ESCAPE` works as it does with `LIKE`.
+
+```sql
+SELECT * FROM dev.dog WHERE dog_name ILIKE 'pen%'                 -- "Penny", "PENELOPE", "penguin"
+DELETE FROM dev.dog WHERE dog_name NOT ILIKE 'keep%'              -- keeps "Keep-1" and "KEEP-2"
+SELECT * FROM dev.addr WHERE ip ILIKE 't0!%' ESCAPE '!'           -- "t0%" and "T0%"
+```
+
+Case is compared one UTF-16 code unit at a time, as a case-insensitive JavaScript regular expression compares it: `'σοφ%'` matches `ΣΟΦΙΑ`, and `σ`, `ς` and `Σ` all match each other, but `'s'` does not match `ſ`, and `'ss'` does not match `ß`. As with `LIKE`, `[...]` is a character class on the legacy engine only, and NULL and omitted values never match `ILIKE` or `NOT ILIKE`.
+
+On the new engine, an `ILIKE` uses the index whenever the same `LIKE` would. A prefix or exact pattern on an indexed scalar `String` column, such as `name ILIKE 'pen%'`, runs one index scan for each upper- and lower-case spelling of the pattern (8 for `pen`). A pattern with more than 64 spellings (7 or more letters) scans the spellings of its first letters and checks the rest of the pattern on each row found; inside an `OR` it uses no index, so give the statement another indexed condition. A suffix or substring pattern (`'%pen'`, `'%pen%'`) uses no index, as with `LIKE`.
+
+Before v5.4.6, the new engine matched `ILIKE`, `NOT ILIKE`, `~~*` and `!~~*` case-sensitively, like `LIKE`, while the legacy engine ignored case, so under `auto` the same statement could match different rows depending on its indexes and other conditions. An `UPDATE` or `DELETE` with `NOT ILIKE` could change rows that differed from the pattern only in case.
 
 ### Character Classes on the Legacy Engine
 
