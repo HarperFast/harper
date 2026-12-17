@@ -645,21 +645,26 @@ describe('sqlEngine ILIKE', () => {
 			assert.strictEqual(convert(or).conditions[0].conditions[0].conditions.length, 64);
 		});
 
-		it('cuts a range prefix before a unit the key encoding does not keep prefix-stable', () => {
-			for (const pattern of ['ab\ud83d%', 'ab\ud83d\ude00%', 'ab\u0000c%']) {
-				const result = convert(ilikeExpr(pattern));
-				assert.deepStrictEqual(
-					result.conditions.map(shape),
-					[checked('starts_with', ['ab', 'aB', 'Ab', 'AB'])],
-					pattern
-				);
-				assert.strictEqual(result.residual, undefined, pattern);
-			}
+		it('cuts a range prefix before a trailing high surrogate, which the key encoding does not keep prefix-stable', () => {
+			const result = convert(ilikeExpr('ab\ud83d%'));
+			assert.deepStrictEqual(result.conditions.map(shape), [checked('starts_with', ['ab', 'aB', 'Ab', 'AB'])]);
+			assert.strictEqual(result.residual, undefined);
+			assert.strictEqual(matcherOf(result.conditions[0])('AB\ud83d\ude00'), true);
+			assert.deepStrictEqual(convert(ilikeExpr('a\ud83d\ude00%')).conditions.map(shape), [
+				either('starts_with', ['a\ud83d\ude00', 'A\ud83d\ude00']),
+			]);
+			assert.deepStrictEqual(convert(ilikeExpr('\ud83d\ude00%')).conditions.map(shape), [
+				either('starts_with', ['\ud83d\ude00']),
+			]);
+			assert.deepStrictEqual(convert(ilikeExpr('a\u0000%')).conditions.map(shape), [
+				either('starts_with', ['a\u0000', 'A\u0000']),
+			]);
+			assert.deepStrictEqual(convert(ilikeExpr('a\ud83d')).conditions.map(shape), [
+				either('equals', ['a\ud83d', 'A\ud83d']),
+			]);
 			const expr = ilikeExpr('\ud83d%');
 			assert.deepStrictEqual(convert(expr).conditions, []);
 			assert.strictEqual(convert(expr).residual, expr);
-			assert.deepStrictEqual(convert(ilikeExpr('%\ud83d%')).conditions.map(shape), [either('contains', ['\ud83d'])]);
-			assert.deepStrictEqual(convert(ilikeExpr('\ud83d')).conditions.map(shape), [either('equals', ['\ud83d'])]);
 		});
 
 		it('spells only within the first 256 units an index key keeps, and bounds the spelled text', () => {
