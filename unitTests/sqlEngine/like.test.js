@@ -11,6 +11,7 @@ const { legacyLike } = require('#src/sqlTranslator/legacyLike');
 const { compileExpr } = require('#src/sqlEngine/expressions/compile');
 const { caseFoldClass, tokenizeLike } = require('#src/sqlEngine/expressions/like');
 const { whereToConditions } = require('#src/sqlEngine/optimizer/whereToConditions');
+const { ROW_MATCH } = require('#src/resources/search');
 const { normalizeStatement } = require('#src/sqlEngine/parser/normalizer');
 const { EngineRuntimeError, EngineUnsupportedError } = require('#src/sqlEngine/errors');
 const { ClientError } = require('#src/utility/errors/hdbError');
@@ -549,49 +550,68 @@ describe('sqlEngine ILIKE', () => {
 
 	describe('index conditions', () => {
 		const convert = (expr) => whereToConditions(expr, ATTRS);
-		const either = (comparator, values) => ({
-			conditions: values.map((value) => ({ attribute: 'v', comparator, value })),
-			operator: 'or',
-		});
+		const either = (comparator, values) =>
+			values.length === 1 ? { comparator, value: values[0] } : { or: values.map((value) => ({ comparator, value })) };
+		// a condition tree with each attribute dropped and each ROW_MATCH matcher replaced by `checked`
+		const shape = (cond) => {
+			if (cond.conditions) return { [cond.operator]: cond.conditions.map(shape) };
+			const out = { comparator: cond.comparator, value: cond.value };
+			if (cond[ROW_MATCH]) out.checked = true;
+			return out;
+		};
+		const checked = (comparator, values) => {
+			const legs = values.map((value) => ({ comparator, value, checked: true }));
+			return legs.length === 1 ? legs[0] : { or: legs };
+		};
+		const matcherOf = (cond) => (cond.conditions ? cond.conditions[0] : cond)[ROW_MATCH];
+		const driver = {
+			kind: 'binop',
+			op: '=',
+			left: { kind: 'column', name: 'v' },
+			right: { kind: 'literal', value: 'x', sqlType: 'string' },
+		};
 
-		it('pushes the comparator LIKE uses, over every case variant, with no residual', () => {
+		it('pushes the comparator LIKE uses, over every case spelling, with no residual', () => {
 			for (const [pattern, comparator] of [
 				['ab%', 'starts_with'],
 				['ab', 'equals'],
 			]) {
 				const result = convert(ilikeExpr(pattern));
-				assert.deepStrictEqual(result.conditions, [either(comparator, ['ab', 'aB', 'Ab', 'AB'])], pattern);
+				assert.deepStrictEqual(result.conditions.map(shape), [either(comparator, ['ab', 'aB', 'Ab', 'AB'])], pattern);
 				assert.strictEqual(result.residual, undefined, pattern);
 			}
-			const driver = {
-				kind: 'binop',
-				op: '=',
-				left: { kind: 'column', name: 'v' },
-				right: { kind: 'literal', value: 'x', sqlType: 'string' },
-			};
-			for (const pattern of ['%ab', '%ab%']) {
-				const expr = ilikeExpr(pattern);
-				assert.deepStrictEqual(convert(expr).conditions, [], pattern);
-				assert.strictEqual(convert(expr).residual, expr, pattern);
-				const or = { kind: 'logical', op: 'or', args: [{ kind: 'logical', op: 'and', args: [driver, expr] }, driver] };
-				assert.strictEqual(convert(or).residual, or, pattern);
-			}
-			assert.deepStrictEqual(convert(ilikeExpr('%12%')).conditions, [
-				{ attribute: 'v', comparator: 'contains', value: '12' },
-			]);
-			assert.deepStrictEqual(convert(ilikeExpr('a1-b2-c%')).conditions, [
+			assert.deepStrictEqual(convert(ilikeExpr('a1-b2-c%')).conditions.map(shape), [
 				either('starts_with', ['a1-b2-c', 'a1-b2-C', 'a1-B2-c', 'a1-B2-C', 'A1-b2-c', 'A1-b2-C', 'A1-B2-c', 'A1-B2-C']),
 			]);
-			assert.deepStrictEqual(convert(ilikeExpr('12-%')).conditions, [
-				{ attribute: 'v', comparator: 'starts_with', value: '12-' },
+			assert.deepStrictEqual(convert(ilikeExpr('12-%')).conditions.map(shape), [either('starts_with', ['12-'])]);
+			assert.deepStrictEqual(convert(ilikeExpr('')).conditions.map(shape), [either('equals', [''])]);
+			assert.deepStrictEqual(convert(ilikeExpr('%')).conditions.map(shape), [either('contains', [''])]);
+			assert.deepStrictEqual(convert(ilikeExpr('%12%')).conditions.map(shape), [either('contains', ['12'])]);
+			assert.deepStrictEqual(convert(ilikeExpr('k!%%', '!')).conditions.map(shape), [
+				either('starts_with', ['k%', 'K%']),
 			]);
-			assert.deepStrictEqual(convert(ilikeExpr('')).conditions, [{ attribute: 'v', comparator: 'equals', value: '' }]);
-			assert.deepStrictEqual(convert(ilikeExpr('%')).conditions, [
-				{ attribute: 'v', comparator: 'contains', value: '' },
-			]);
-			assert.deepStrictEqual(convert(ilikeExpr('k!%%', '!')).conditions, [either('starts_with', ['k%', 'K%'])]);
 			assert.strictEqual(convert(ilikeExpr('σ%')).conditions[0].conditions.length, 3);
 			assert.strictEqual(convert(ilikeExpr('abcdef%')).conditions[0].conditions.length, 64);
+		});
+
+		it('pushes a suffix or substring with letters as one filter carrying the matcher, also inside a compound', () => {
+			for (const [pattern, comparator] of [
+				['%ab', 'ends_with'],
+				['%ab%', 'contains'],
+			]) {
+				const result = convert(ilikeExpr(pattern));
+				assert.deepStrictEqual(result.conditions.map(shape), [checked(comparator, ['ab'])], pattern);
+				assert.strictEqual(result.residual, undefined, pattern);
+				const matches = matcherOf(result.conditions[0]);
+				assert.strictEqual(matches('xxAB'), true);
+				assert.strictEqual(matches('xxAc'), false);
+				const or = {
+					kind: 'logical',
+					op: 'or',
+					args: [{ kind: 'logical', op: 'and', args: [driver, ilikeExpr(pattern)] }, driver],
+				};
+				assert.strictEqual(convert(or).residual, undefined, pattern);
+			}
 		});
 
 		it('keeps negated and non-literal patterns residual, as LIKE', () => {
@@ -602,71 +622,66 @@ describe('sqlEngine ILIKE', () => {
 			}
 		});
 
-		it('beyond 64 variants, pushes a top-level prefix or exact pattern as a prefix superset and keeps it residual', () => {
+		it('beyond 64 spellings, scans the spellings of a prefix, each checked by the matcher, anywhere', () => {
 			for (const pattern of ['abcdefg%', 'abcdefg']) {
-				const expr = ilikeExpr(pattern);
-				const result = convert(expr);
-				assert.strictEqual(result.conditions.length, 1, pattern);
-				assert.strictEqual(result.conditions[0].operator, 'or');
-				assert.strictEqual(result.conditions[0].conditions.length, 64);
-				for (const leg of result.conditions[0].conditions) {
+				const result = convert(ilikeExpr(pattern));
+				assert.strictEqual(result.residual, undefined, pattern);
+				const legs = result.conditions[0].conditions;
+				assert.strictEqual(legs.length, 64);
+				for (const leg of legs) {
 					assert.strictEqual(leg.comparator, 'starts_with');
 					assert.ok(regExpEqual('abcdef', leg.value), leg.value);
+					assert.strictEqual(leg[ROW_MATCH], legs[0][ROW_MATCH]);
 				}
-				assert.strictEqual(result.residual, expr, pattern);
+				const matches = legs[0][ROW_MATCH];
+				assert.strictEqual(matches('ABCDEFg'), true);
+				assert.strictEqual(matches('ABCDEFx'), false);
+				assert.strictEqual(matches('ABCDEFGx'), pattern.endsWith('%'));
 			}
-			for (const pattern of ['%abcdefg', '%abcdefg%']) {
-				const expr = ilikeExpr(pattern);
-				assert.deepStrictEqual(convert(expr).conditions, [], pattern);
-				assert.strictEqual(convert(expr).residual, expr, pattern);
-			}
-		});
-
-		it('beyond 64 variants inside a compound, leaves the compound residual', () => {
-			const other = {
-				kind: 'binop',
-				op: '=',
-				left: { kind: 'column', name: 'v' },
-				right: { kind: 'literal', value: 'x', sqlType: 'string' },
-			};
-			const or = { kind: 'logical', op: 'or', args: [ilikeExpr('abcdefg%'), other] };
-			assert.strictEqual(convert(or).residual, or);
-			const small = { kind: 'logical', op: 'or', args: [ilikeExpr('ab%'), other] };
-			assert.strictEqual(convert(small).residual, undefined);
+			const or = { kind: 'logical', op: 'or', args: [ilikeExpr('abcdefg%'), driver] };
+			assert.strictEqual(convert(or).residual, undefined);
+			assert.strictEqual(convert(or).conditions[0].conditions[0].conditions.length, 64);
 		});
 
 		it('cuts a range prefix before a unit the key encoding does not keep prefix-stable', () => {
 			for (const pattern of ['ab\ud83d%', 'ab\ud83d\ude00%', 'ab\u0000c%']) {
-				const expr = ilikeExpr(pattern);
-				const result = convert(expr);
-				assert.deepStrictEqual(result.conditions, [either('starts_with', ['ab', 'aB', 'Ab', 'AB'])], pattern);
-				assert.strictEqual(result.residual, expr, pattern);
+				const result = convert(ilikeExpr(pattern));
+				assert.deepStrictEqual(
+					result.conditions.map(shape),
+					[checked('starts_with', ['ab', 'aB', 'Ab', 'AB'])],
+					pattern
+				);
+				assert.strictEqual(result.residual, undefined, pattern);
 			}
 			const expr = ilikeExpr('\ud83d%');
 			assert.deepStrictEqual(convert(expr).conditions, []);
-			assert.deepStrictEqual(convert(ilikeExpr('%\ud83d%')).conditions, [
-				{ attribute: 'v', comparator: 'contains', value: '\ud83d' },
-			]);
-			const late = ilikeExpr('0'.repeat(256) + 'abcde%');
-			assert.deepStrictEqual(convert(late).conditions, [
-				{ attribute: 'v', comparator: 'starts_with', value: '0'.repeat(256) },
-			]);
-			assert.strictEqual(convert(late).residual, late);
-			const lateExact = ilikeExpr('0'.repeat(255) + 'ab');
-			assert.deepStrictEqual(convert(lateExact).conditions, [
-				either('starts_with', ['0'.repeat(255) + 'a', '0'.repeat(255) + 'A']),
-			]);
-			const long = ilikeExpr('abcdef' + '0'.repeat(9_000) + 'g%');
-			const result = convert(long);
-			assert.strictEqual(result.conditions[0].conditions.length, 64);
-			assert.strictEqual(result.conditions[0].conditions[0].value.length, 256);
-			assert.strictEqual(result.residual, long);
+			assert.strictEqual(convert(expr).residual, expr);
+			assert.deepStrictEqual(convert(ilikeExpr('%\ud83d%')).conditions.map(shape), [either('contains', ['\ud83d'])]);
+			assert.deepStrictEqual(convert(ilikeExpr('\ud83d')).conditions.map(shape), [either('equals', ['\ud83d'])]);
 		});
 
-		it('pushes nothing for a column that is not a declared String', () => {
-			for (const type of ['Any', 'Int', undefined]) {
+		it('spells only within the first 256 units an index key keeps, and bounds the spelled text', () => {
+			assert.deepStrictEqual(convert(ilikeExpr('0'.repeat(256) + 'abcde%')).conditions.map(shape), [
+				checked('starts_with', ['0'.repeat(256)]),
+			]);
+			assert.deepStrictEqual(convert(ilikeExpr('0'.repeat(255) + 'ab')).conditions.map(shape), [
+				checked('starts_with', ['0'.repeat(255) + 'a', '0'.repeat(255) + 'A']),
+			]);
+			const result = convert(ilikeExpr('abcdef' + '0'.repeat(9_000) + 'g%'));
+			assert.strictEqual(result.conditions[0].conditions.length, 64);
+			assert.strictEqual(result.conditions[0].conditions[0].value.length, 256);
+			assert.strictEqual(result.residual, undefined);
+		});
+
+		it('pushes nothing for a column that is not a declared, indexed String', () => {
+			for (const attribute of [
+				{ name: 'v', indexed: true, type: 'Any' },
+				{ name: 'v', indexed: true, type: 'Int' },
+				{ name: 'v', indexed: true },
+				{ name: 'v', type: 'String' },
+			]) {
 				const expr = ilikeExpr('ab%');
-				assert.strictEqual(whereToConditions(expr, [{ name: 'v', indexed: true, type }]).residual, expr);
+				assert.strictEqual(whereToConditions(expr, [attribute]).residual, expr);
 			}
 		});
 	});
