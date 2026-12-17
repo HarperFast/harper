@@ -228,7 +228,7 @@ describe('admittedTargetSnapshot', () => {
 		assert.strictEqual(shared, 4);
 	});
 
-	it('reads a getter-backed property once, so the key and the snapshot agree', () => {
+	it('never shares a snapshot whose own key differs from the key it was looked up by', () => {
 		const getterTarget = (path, name, values) => {
 			let reads = 0;
 			const source = target(path);
@@ -236,32 +236,28 @@ describe('admittedTargetSnapshot', () => {
 				enumerable: true,
 				get: () => values[Math.min(reads++, values.length - 1)],
 			});
-			return { source, reads: () => reads };
+			return source;
 		};
-		// a select that changes between reads: the first read is what both the key and the snapshot hold
+		// a select that changes between reads never gets the snapshot stored for another select
 		const shared = admittedTargetSnapshot(target('/getter', { select: ['a'] }));
-		const selectGetter = getterTarget('/getter', 'select', [['b'], ['a']]);
-		const fromSelect = admittedTargetSnapshot(selectGetter.source);
-		assert.strictEqual(selectGetter.reads(), 1);
-		assert.deepStrictEqual(fromSelect.select, ['b']);
-		assert.notStrictEqual(fromSelect, shared, 'a select read as b must not get the snapshot keyed for a');
-		// conditions that change between reads
-		const conditionsGetter = getterTarget('/getter-conditions', 'conditions', [
-			[{ attribute: 'x', value: 1 }],
-			[{ attribute: 'x', value: 2 }],
-		]);
-		const fromConditions = admittedTargetSnapshot(conditionsGetter.source);
-		assert.strictEqual(conditionsGetter.reads(), 1);
-		assert.strictEqual(fromConditions.conditions[0].value, 1);
-		assert.strictEqual(
-			admittedTargetSnapshot(target('/getter-conditions', { conditions: [{ attribute: 'x', value: 1 }] })),
-			fromConditions
+		assert.notStrictEqual(admittedTargetSnapshot(getterTarget('/getter', 'select', [['b'], ['a']])), shared);
+		// conditions keyed as value 1 but copied as value 2: stored under the key for 1, which the copy is not
+		const fromConditions = admittedTargetSnapshot(
+			getterTarget('/getter-conditions', 'conditions', [[{ attribute: 'x', value: 1 }], [{ attribute: 'x', value: 2 }]])
 		);
-		// string conditions on the first read, an array after: never frozen, so someRelationshipPath can still rewrite it
-		const stringGetter = getterTarget('/getter-string', 'conditions', ['abc', [{ attribute: 'x', value: 1 }]]);
-		const fromString = admittedTargetSnapshot(stringGetter.source);
-		assert.strictEqual(stringGetter.reads(), 1);
-		assert.strictEqual(fromString.conditions, 'abc');
+		assert.strictEqual(fromConditions.conditions[0].value, 2);
+		const conditionsOne = () => target('/getter-conditions', { conditions: [{ attribute: 'x', value: 1 }] });
+		const first = admittedTargetSnapshot(conditionsOne());
+		assert.notStrictEqual(first, fromConditions, 'the copy holding value 2 was dropped when its key did not match');
+		assert.strictEqual(first.conditions[0].value, 1);
+		assert.ok(!Object.isFrozen(fromConditions));
+		// the entry that replaced it does match, and is shared from then on
+		assert.strictEqual(admittedTargetSnapshot(conditionsOne()), first);
+		assert.ok(Object.isFrozen(first));
+		// string conditions on the first read, an array after: never keyed, so never shared or frozen
+		const fromString = admittedTargetSnapshot(
+			getterTarget('/getter-string', 'conditions', ['abc', [{ attribute: 'x', value: 1 }]])
+		);
 		assert.ok(!Object.isFrozen(fromString));
 	});
 
@@ -281,7 +277,6 @@ describe('admittedTargetSnapshot', () => {
 			}),
 			target('/copy', { sort: { attribute: 'a', next: { attribute: 'b', descending: true } } }),
 			target('/copy', { bare: Object.assign(Object.create(null), { a: null, b: undefined }) }),
-			Object.assign(Object.create(null), { id: 'plain', select: ['a'] }),
 		];
 		for (const fixture of fixtures) {
 			const snapshot = admittedTargetSnapshot(fixture);
@@ -290,6 +285,12 @@ describe('admittedTargetSnapshot', () => {
 			assert.deepStrictEqual(cloneRequestTarget(snapshot), cloneRequestTarget(fixture));
 			assert.strictEqual(snapshot.toString(), cloneRequestTarget(fixture).toString());
 		}
+		// a query that is not a RequestTarget lacks the properties its copy's constructor sets, so the copy's key differs
+		// from the query's and it is never shared, but it is still copied alike
+		const plain = () => Object.assign(Object.create(null), { id: 'plain', select: ['a'] });
+		const first = admittedTargetSnapshot(plain());
+		assert.notStrictEqual(admittedTargetSnapshot(plain()), first);
+		assert.deepStrictEqual(cloneRequestTarget(first), cloneRequestTarget(plain()));
 	});
 
 	it('keeps only the most recently admitted targets', () => {
