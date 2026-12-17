@@ -8,6 +8,11 @@ const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { Resource } = require('#src/resources/Resource');
+const { INVALIDATED } = require('#src/resources/Table');
+
+const lmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
+const summary = (events) => events.map((event) => [event.type, event.value?.name]);
 
 describe('Single-record subscription entry read', () => {
 	let StaleTable, GatedTable, sibling, duringAuthorization;
@@ -54,8 +59,6 @@ describe('Single-record subscription entry read', () => {
 		assert.strictEqual(duringAuthorization, undefined, 'the write must run inside the subscribe');
 		return { subscription, events };
 	}
-
-	const summary = (events) => events.map((event) => [event.type, event.value?.name]);
 
 	async function lastEventTime(id) {
 		const events = [];
@@ -319,10 +322,12 @@ describe('Single-record subscription entry read', () => {
 		]);
 	});
 
-	it('reads no entry for a live-only subscription', async () => {
+	it('reads no entry for a live-only subscription, and none again while the loaded one is vouched for', async () => {
 		// broadcast first, so no live delivery of this write reads the entry while reads are counted
 		await broadcast('live-only', 'put', (context) => StaleTable.put('live-only', { name: 'v1' }, context));
 		const store = StaleTable.primaryStore;
+		// RocksDB vouches for a version once a read outside a transaction has stored it in its verification table
+		store.getEntry('live-only');
 		const getEntry = store.getEntry;
 		let reads = 0;
 		store.getEntry = function (id, options) {
@@ -332,7 +337,8 @@ describe('Single-record subscription entry read', () => {
 		const subscriptions = [];
 		try {
 			subscriptions.push(await StaleTable.subscribe({ id: 'live-only', listener: () => {} }));
-			assert.strictEqual(reads, 2, "the wrapper's load and the subscription's own read");
+			// RocksDB then knows without a read that nothing was written since the load; LMDB has to read again
+			assert.strictEqual(reads, lmdb ? 2 : 1, "the wrapper's load, and on LMDB the subscription's own read");
 			reads = 0;
 			const events = [];
 			subscriptions.push(
@@ -346,6 +352,124 @@ describe('Single-record subscription entry read', () => {
 		} finally {
 			store.getEntry = getEntry;
 			for (const subscription of subscriptions) subscription.end();
+		}
+	});
+});
+
+// A node that does not own a record holds a stub of it: its indexed fields, marked invalidated. A request that
+// asks for the record loaded gets the complete row from its owner, and that row is what the subscriber starts from.
+describe('Single-record subscription starting from a row its request loaded', () => {
+	let Stubs, GatedStubs, Cache, owned, duringAuthorization;
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		Stubs = table({
+			table: 'SubLoadedRow',
+			database: 'subStaleEntry',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name', indexed: true }, { name: 'body' }],
+			audit: true,
+		});
+		Stubs.sourcedFrom(
+			class extends Resource {
+				static async load(entry) {
+					return owned(entry);
+				}
+			},
+			{ intermediateSource: true }
+		);
+		GatedStubs = class extends Stubs {
+			async allowRead() {
+				const write = duringAuthorization;
+				duringAuthorization = undefined;
+				await write?.();
+				return true;
+			}
+		};
+		Cache = table({
+			table: 'SubUnstoredRow',
+			database: 'subStaleEntry',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+			audit: true,
+		});
+		Cache.sourcedFrom({ get: (id) => ({ id, name: 'from the source' }) });
+	});
+
+	async function storeStub(id) {
+		const context = {};
+		await transaction(context, async () => {
+			const resource = await Stubs.getResource(id, context, { ensureLoaded: false });
+			resource._writeInvalidate(id, Object.freeze({ name: 'indexed' }), { residencyId: 123 });
+		});
+		const stub = Stubs.primaryStore.getEntry(id);
+		assert.ok(stub.metadataFlags & INVALIDATED);
+		assert.strictEqual(stub.value.body, undefined);
+		return stub;
+	}
+
+	const bodies = (events) => events.map((event) => [event.type, event.value?.body]);
+
+	it('starts from the complete row rather than the stub stored for it', async () => {
+		const stub = await storeStub('complete');
+		owned = (entry) => ({
+			key: entry.key,
+			value: { id: entry.key, name: 'indexed', body: 'complete' },
+			version: stub.version,
+			metadataFlags: 0,
+		});
+		const events = [];
+		const subscription = await Stubs.subscribe({
+			id: 'complete',
+			ensureLoaded: true,
+			listener: (event) => events.push(event),
+		});
+		try {
+			await waitFor(() => events.length > 0);
+			assert.deepEqual(bodies(events), [['put', 'complete']]);
+		} finally {
+			subscription.end();
+		}
+	});
+
+	it('starts from what is stored once that is newer than the row its request loaded', async () => {
+		const stub = await storeStub('superseded');
+		owned = (entry) => ({
+			key: entry.key,
+			value: { id: entry.key, name: 'indexed', body: 'loaded' },
+			version: stub.version,
+			metadataFlags: 0,
+		});
+		const events = [];
+		duringAuthorization = () => Stubs.put('superseded', { name: 'indexed', body: 'stored' }, {});
+		const subscription = await GatedStubs.subscribe({
+			id: 'superseded',
+			ensureLoaded: true,
+			checkPermission: true,
+			listener: (event) => events.push(event),
+		});
+		try {
+			assert.strictEqual(duringAuthorization, undefined, 'the write must run inside the subscribe');
+			await waitFor(() => events.length > 0);
+			assert.strictEqual(events[0].value.body, 'stored');
+			assert.ok(!events.some((event) => event.value?.body === 'loaded'));
+		} finally {
+			subscription.end();
+		}
+	});
+
+	it('starts from the value a source returned for the request when it was not stored', async () => {
+		await Cache.put('unstored', { name: 'stored' });
+		const events = [];
+		const subscription = await Cache.subscribe(
+			{ id: 'unstored', ensureLoaded: true, listener: (event) => events.push(event) },
+			undefined,
+			{ noCache: true, noCacheStore: true }
+		);
+		try {
+			await waitFor(() => events.length > 0);
+			assert.deepEqual(summary(events), [['put', 'from the source']]);
+			assert.strictEqual(Cache.primaryStore.getEntry('unstored').value.name, 'stored');
+		} finally {
+			subscription.end();
 		}
 	});
 });

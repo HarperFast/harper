@@ -5775,6 +5775,18 @@ export function makeTable(options): TableResourceClass {
 			if (!operation || operation.saved || operation.dropped || operation instanceof ConditionLockWait) return;
 			return operation;
 		}
+		/** The entry this instance loaded for `id`, unless it holds a write its own transaction has not committed. */
+		#committedEntryFor(id: Id): Entry | undefined {
+			const entry = this.#entry;
+			if (!entry || entry.localTime === PENDING_LOCAL_TIME || this.#stagedWrite()) return;
+			// an override may subscribe to another record than the one this instance loaded
+			const keyId = writeKeyId(id);
+			const loadedId = this.getId();
+			if (!Object.is(id, loadedId) && keyId !== writeKeyId(loadedId)) return;
+			for (let link = (this.getContext() as any)?.transaction; link; link = link.next)
+				if (link.hasPendingWriteTo?.(primaryStore, keyId)) return;
+			return entry;
+		}
 		/**
 		 * A fresh lock() on this record would reload over this instance's staged write, which can still be in
 		 * its model hooks and so absent from `writesByKey`.
@@ -11685,27 +11697,41 @@ export function makeTable(options): TableResourceClass {
 					let entry: Entry | undefined;
 					let localTime: number | undefined;
 					if (!(request.omitCurrent && startTime === undefined)) {
-						// Read once the listener is registered: a commit broadcast before that reached no listener, so only
-						// this read delivers it. The instance's own entry was loaded before authorization, and may be staged.
-						if (!isRocksDB) {
-							// a read of a closing LMDB store arms a reset timer that throws outside this subscription
-							const status = (primaryStore.rootStore ?? primaryStore).status;
-							if (status === 'closing' || status === 'closed') throw new DatabaseClosingError(databaseName);
-							// LMDB answers from the snapshot of an earlier read until its read transaction is reset
-							primaryStore.resetReadTxn?.();
-						}
-						entry = primaryStore.getEntry(thisId);
-						localTime = entry?.localTime;
-						if (localTime === PENDING_LOCAL_TIME) {
-							// we can't use the pending commit because it doesn't have the local audit time yet,
-							// so try to retrieve the previous/committed record
-							primaryStore.cache?.delete(thisId);
+						// The entry this request loaded was read before authorization, so a commit broadcast since then
+						// reached no listener and only what is stored now delivers it. The loaded entry still stands
+						// while nothing newer is stored: its owner or source can have sent more than the stub held here.
+						const loaded = this.#committedEntryFor(thisId);
+						// the verification table holding its version means no write to the key since a read stored it
+						if (isRocksDB && loaded?.version > 0 && (primaryStore as any).verifyVersion(thisId, loaded.version))
+							entry = loaded;
+						else {
+							if (!isRocksDB) {
+								// a read of a closing LMDB store arms a reset timer that throws outside this subscription
+								const status = (primaryStore.rootStore ?? primaryStore).status;
+								if (status === 'closing' || status === 'closed') throw new DatabaseClosingError(databaseName);
+								// LMDB answers from the snapshot of an earlier read until its read transaction is reset
+								primaryStore.resetReadTxn?.();
+							}
 							entry = primaryStore.getEntry(thisId);
-							logger.trace?.('re-retrieved record', localTime, entry?.localTime);
-							localTime = entry?.localTime;
+							if (entry?.localTime === PENDING_LOCAL_TIME) {
+								// we can't use the pending commit because it doesn't have the local audit time yet,
+								// so try to retrieve the previous/committed record
+								primaryStore.cache?.delete(thisId);
+								entry = primaryStore.getEntry(thisId);
+								logger.trace?.('re-retrieved record', PENDING_LOCAL_TIME, entry?.localTime);
+							}
+							// the value is shared with the record cache
+							freezeRecord(entry?.value);
+							// a reused version does not say which of the two is newer, so what is stored stands
+							if (
+								loaded &&
+								(!entry ||
+									loaded.version > entry.version ||
+									(loaded.version === entry.version && !(entry.metadataFlags & VERSION_REUSED)))
+							)
+								entry = loaded;
 						}
-						// the value is shared with the record cache
-						freezeRecord(entry?.value);
+						localTime = entry?.localTime;
 					}
 					let nodeId = entry?.nodeId;
 					// the head locates history; with no startTime (and no count) none is read below
