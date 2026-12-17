@@ -20,6 +20,7 @@ import {
 	createSilenceTracker,
 	dispatchSubscriptionRequest,
 	findSilentProxies,
+	withHostedProxies,
 	findStaleNodeUrls,
 	hasDeadOwner,
 	isRetiredSessionReport,
@@ -420,7 +421,15 @@ describe('findSilentProxies', () => {
 		const A = proxied('a', stalled);
 		const entry = { worker: healthy, url: B.url, nodes: [B, A] };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), [
-			{ entry, database: 'data', node: A },
+			{ entry, database: 'data', node: A, live: true },
+		]);
+	});
+	it('finds a proxy whose worker left the pool without its exit handler running, to be placed again unretired', () => {
+		const gone = { threadId: 3 };
+		const A = proxied('a', gone);
+		const entry = { worker: healthy, url: B.url, nodes: [B, A] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy]), [
+			{ entry, database: 'data', node: A, live: false },
 		]);
 	});
 	it('ignores the primary, proxies on responsive or exited workers, and every proxy while the whole pool is kept', () => {
@@ -428,6 +437,26 @@ describe('findSilentProxies', () => {
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 		const onStalled = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)] };
 		assert.deepStrictEqual(findSilentProxies(map(onStalled), [healthy, stalled], [healthy, stalled]), []);
+	});
+});
+
+describe('withHostedProxies', () => {
+	const worker = { threadId: 1 };
+	const proxy = (name) => {
+		const node = { name };
+		Object.defineProperty(node, 'worker', { value: worker, configurable: true });
+		return node;
+	};
+	it('keeps the proxies an entry hosts after a refreshed primary payload', () => {
+		const A = proxy('a');
+		const fresh = [{ name: 'b', replicates: true }];
+		assert.deepStrictEqual(withHostedProxies(fresh, [{ name: 'b' }, A]), [fresh[0], A]);
+	});
+	it('returns the payload itself when nothing is hosted, and drops a proxy for a node the payload now names or one with no worker', () => {
+		const fresh = [{ name: 'b' }];
+		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }]), fresh);
+		assert.strictEqual(withHostedProxies(fresh, undefined), fresh);
+		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }, proxy('b'), { name: 'c' }]), fresh);
 	});
 });
 
