@@ -7383,6 +7383,8 @@ export function makeTable(options): TableResourceClass {
 			const baseReadTxn = this.#commitBaseTxn(id);
 			const source = (this.constructor as any).source;
 			let putsMergedRecord = false;
+			let putsOwnRecord = false;
+			let ownRecord: any;
 			const writeToSource = () => {
 				if (!source || (context as any)?.source) return;
 				if (fullUpdate) {
@@ -7397,8 +7399,10 @@ export function makeTable(options): TableResourceClass {
 					!sourceImplements(source, 'get') &&
 					source.put &&
 					(!source.patch?.reliesOnPrototype || options === RESTRICTED_REPLACEMENT)
-				)
-					return () => source.put(id, updateAndFreeze(this, recordUpdate, !tracksInstance), context);
+				) {
+					putsOwnRecord = true;
+					return () => source.put(id, ownRecord, context);
+				}
 				if (sourceImplements(source, 'put') && sourceImplements(source, 'get')) {
 					putsMergedRecord = true;
 					return () =>
@@ -7572,6 +7576,8 @@ export function makeTable(options): TableResourceClass {
 						// waits: the put merges onto what the source holds after the earlier write, not onto what
 						// that write staged.
 						if (putsMergedRecord && earlierRecordWrite(write)) write.baseFromSource = true;
+						// likewise: once staged, the instance's record already holds this update
+						if (putsOwnRecord) ownRecord = updateAndFreeze(this, recordUpdate, !tracksInstance);
 						return afterPriorSourceWrite(write, sourceWrite, assertSourceWriteWanted, transaction, context);
 					}),
 				commit: (
@@ -8795,16 +8801,17 @@ export function makeTable(options): TableResourceClass {
 						// we use our own data as the basis for the audit record, which will include information about the incremental updates, even if it was overwritten by CRDT resolution
 						auditRecordToStore = recordUpdate;
 					}
+					// a retry that is not logged again leaves the first attempt's entry, which may be a patch
+					const logsEntry = hasSourceGet && (!transaction?.isRetry || transaction.relogOnRetry);
 					if (unservedCacheBase && patchesStub) {
 						// Replay and peers apply a logged patch without this table's source, onto whatever base
 						// they hold; an invalidation leaves the stub on each of them. Its entry holds no delta,
 						// so the files the delta saved are no longer referenced.
 						type = 'invalidate';
 						auditRecordToStore = undefined;
-					}
-					// a retry that is not logged again leaves the first attempt's entry, which may be a patch
-					if (!transaction?.isRetry || transaction.relogOnRetry) write.loggedDelta = type !== 'invalidate';
-					if (type === 'invalidate' && !write.loggedDelta) write.superseded = true;
+						if (logsEntry) write.loggedStub = true;
+						if (write.loggedStub) write.superseded = true;
+					} else if (logsEntry && write.loggedStub) write.loggedStub = false;
 					logger.trace?.(
 						`Saving record with id: ${id}, timestamp: ${new Date(txnTime).toISOString()}${
 							expiresAt > 0 ? ', expires at: ' + new Date(expiresAt).toISOString() : ''
@@ -8959,7 +8966,7 @@ export function makeTable(options): TableResourceClass {
 							// blobs this write saved are referenced by its audit entry (if it wrote one), which
 							// then owns their lifetime
 							write.blobsAuditReferenced =
-								Boolean(isCopyApply ? false : audit) && (type !== 'invalidate' || write.loggedDelta === true);
+								Boolean(isCopyApply ? false : audit) && (type !== 'invalidate' || !write.loggedStub);
 							// an id-based omission stores no row, so the stored or earlier staged one stays the basis
 							if (recordToStore !== undefined) {
 								const staged: Partial<Entry> = { value: recordToStore };
@@ -15294,13 +15301,16 @@ export function makeTable(options): TableResourceClass {
 			if (!accepted) return countOut();
 			// The source holds the change. Left counted when the entry cannot be invalidated: writes to the stripe
 			// then keep asking the source.
-			invalidateUnreflectedSourceWrite(id).then(countOut, (error) => {
-				if (primaryStore.status === 'open' && !droppingTable)
-					logger.warn?.(
-						`Could not invalidate record ${inspectForLog(id, KEY_FOR_LOG)} of ${tableName} after a write that reached its source was not stored`,
-						error
-					);
-			});
+			invalidateUnreflectedSourceWrite(id).then(
+				(invalidated) => invalidated && countOut(),
+				(error) => {
+					if (primaryStore.status === 'open' && !droppingTable)
+						logger.warn?.(
+							`Could not invalidate record ${inspectForLog(id, KEY_FOR_LOG)} of ${tableName} after a write that reached its source was not stored`,
+							error
+						);
+				}
+			);
 		};
 		write.sourceWriteSettled = (stored: boolean) => {
 			// a write staged again counts its next put in
@@ -15308,7 +15318,8 @@ export function makeTable(options): TableResourceClass {
 			const pending = own.get(stripe) - 1;
 			if (pending > 0) own.set(stripe, pending);
 			else own.delete(stripe);
-			if (stored) countOut();
+			// a commit that kept a newer row logged this write and stored nothing for it
+			if (stored && write.stagedEntry) countOut();
 			// an abort can come while the put is on its way
 			else if (accepted === undefined) unstored = true;
 			else settleUnstored();
@@ -15324,13 +15335,17 @@ export function makeTable(options): TableResourceClass {
 		const own = ownPendingSourceWrites.get(transaction)?.get(stripe) ?? 0;
 		return Atomics.load(pendingSourceWriteCounts(), stripe) > own;
 	}
-	async function invalidateUnreflectedSourceWrite(id: Id): Promise<void> {
+	/** Whether the entry is no longer a base for a write: false leaves the write counted. */
+	async function invalidateUnreflectedSourceWrite(id: Id): Promise<boolean> {
 		// out of the abort that reported the outcome
 		await undefined;
+		if (droppingTable || maintenanceClosed || primaryStore.status !== 'open') return false;
 		const entry = latestCommittedEntry(id);
+		if (!isServableToWaiter(entry)) return true;
 		// residency reads an invalidated entry from its residents, as where a commit decides on a stub
-		if (!isServableToWaiter(entry) || residencyPolicy || entry.residencyId || TableResource.getResidencyById) return;
+		if (residencyPolicy || entry.residencyId || TableResource.getResidencyById) return false;
 		await trackMaintenanceCommit(Promise.resolve(TableResource.invalidate(id, {} as Context)));
+		return true;
 	}
 	/** The committed entry as of now: an earlier read of this turn pins LMDB's shared snapshot. */
 	function latestCommittedEntry(id: Id): Entry | undefined {
@@ -16743,8 +16758,16 @@ export function makeTable(options): TableResourceClass {
 						if (updatedRecord.status > 0 && updatedRecord.headers) {
 							// if the source has a status code and headers, treat it as a response
 							const status = updatedRecord.status;
-							// neither is the whole record: a 304 here names no cached one, and a 206 is part of one
-							if (writeBase && (status === 304 || status === 206))
+							if (writeBase && NOT_FOUND_STATUSES.has(status))
+								throw new ServerError(`The source holds no record ${id} of ${tableName}`, status);
+							// not the whole record: a 304 here names no cached one, a 206 is part of one, and any other
+							// status a read would cache is an answer about the record
+							if (
+								writeBase &&
+								status !== 200 &&
+								status !== 203 &&
+								(status === 304 || CACHEABLE_STATUS_CODES.has(status))
+							)
 								throw new ServerError(
 									`The source answered ${status} to a read of the whole record ${id} of ${tableName}`,
 									502
