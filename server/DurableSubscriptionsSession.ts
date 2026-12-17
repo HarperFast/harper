@@ -26,6 +26,11 @@ import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { isLocalPrincipal, localPrincipal, type UserProvenance } from '../security/user.ts';
 import {
+	isProviderPrincipal,
+	principalFromStored,
+	storedProviderPrincipal,
+} from '../security/authn/jwtProviders/providerTokens.ts';
+import {
 	ARRIVED_AFTER_SAVE,
 	LOG_BEFORE,
 	LOG_CURSORS,
