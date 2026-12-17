@@ -136,9 +136,10 @@ In a distributed cluster, messages may arrive out of order due to network topolo
 
 ## Authentication
 
-MQTT connections support two authentication methods:
+MQTT connections support these authentication methods:
 
 - **Credential-based** — Standard MQTT username/password in the CONNECT packet.
+- **Identity-provider token** — Added in v5.5.0. A JSON Web Token from a trusted [external identity provider](../security/identity-providers.md#mqtt) as the CONNECT password, with any user name. The connection is closed when the token expires.
 - **mTLS** — Added in v4.3.0. Mutual TLS authentication using client certificates. The `CN` (common name) from the client certificate subject is used as the Harper username by default.
 
 On raw-TCP loopback connections, [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) also permits access without CONNECT credentials, even when `requireAuthentication` is `true`. From v5.4.0, these locally trusted connections run as the built-in [`local` super user](../security/configuration.md#local-request-identity).

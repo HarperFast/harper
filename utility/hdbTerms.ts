@@ -244,6 +244,7 @@ export const SYSTEM_TABLE_NAMES = {
 	MODEL_OUTCOMES_TABLE_NAME: 'hdb_model_outcomes',
 	MODEL_CALIBRATIONS_TABLE_NAME: 'hdb_model_calibrations',
 	NETWORK_ACCESS_TABLE_NAME: 'hdb_network_access',
+	IDENTITY_PROVIDER_TABLE_NAME: 'hdb_identity_provider',
 } as const;
 
 /** Hash attribute for the system info table */
@@ -390,6 +391,9 @@ export const OPERATIONS_ENUM = {
 	ADD_OIDC_TRUST: 'add_oidc_trust',
 	LIST_OIDC_TRUST: 'list_oidc_trust',
 	DROP_OIDC_TRUST: 'drop_oidc_trust',
+	ADD_IDENTITY_PROVIDER: 'add_identity_provider',
+	LIST_IDENTITY_PROVIDERS: 'list_identity_providers',
+	DROP_IDENTITY_PROVIDER: 'drop_identity_provider',
 	EXCHANGE_OIDC_TOKEN: 'exchange_oidc_token',
 	ENABLE_PREVIEWS: 'enable_previews',
 	DISABLE_PREVIEWS: 'disable_previews',
