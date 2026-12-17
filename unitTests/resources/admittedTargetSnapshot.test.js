@@ -263,11 +263,26 @@ describe('admittedTargetSnapshot', () => {
 		assert.ok(!Object.isFrozen(fromExtra));
 		assert.strictEqual(admittedTargetSnapshot(keyed()), verified);
 		// a select read as names, then as null by the copy: not cached, so later subscribes to the topic still work
-		const nullSelect = getterTarget('/getter-null', 'select', [['a'], ['a'], null]);
+		const nullSelect = getterTarget('/getter-null', 'select', [['a'], null]);
 		assert.strictEqual(admittedTargetSnapshot(nullSelect).select, null);
 		const named = () => target('/getter-null', { select: ['a'] });
 		const firstNamed = admittedTargetSnapshot(named());
 		assert.strictEqual(admittedTargetSnapshot(named()), firstNamed);
+		// a select read once: an incoming target whose select aliases another property is refused on a hit too, even when
+		// a later read of its select returns another array
+		const aliasTarget = () => target('/getter-alias', { select: ['a'], extra: ['a'] });
+		admittedTargetSnapshot(aliasTarget());
+		const verifiedAlias = admittedTargetSnapshot(aliasTarget());
+		assert.ok(Object.isFrozen(verifiedAlias));
+		const array = ['a'];
+		const reads = [array, ['a']];
+		const aliased = target('/getter-alias', { extra: array });
+		Object.defineProperty(aliased, 'select', { enumerable: true, get: () => reads.shift() ?? array });
+		const fromAliased = admittedTargetSnapshot(aliased);
+		assert.notStrictEqual(fromAliased, verifiedAlias);
+		// a resumed position appearing only on the walk's read is still never shared
+		const resumed = getterTarget('/getter-resume', 'startTime', [undefined, 5]);
+		assert.ok(!Object.isFrozen(admittedTargetSnapshot(resumed)));
 		// string conditions on the first read, an array after: never keyed, so never shared or frozen
 		const fromString = admittedTargetSnapshot(
 			getterTarget('/getter-string', 'conditions', ['abc', [{ attribute: 'x', value: 1 }]])
