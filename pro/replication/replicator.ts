@@ -53,6 +53,7 @@ import * as env from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { verifyCertificate } from '../../security/certificateVerification/index.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
+import { createBackoff } from './backoff.ts';
 import {
 	subscribeToNodeUpdates,
 	getHDBNodeTable,
@@ -386,18 +387,23 @@ export async function start(options) {
 }
 const CA_MONITOR_KEY = 'ca-monitor';
 let caListener: (() => void) | undefined;
+// the CA set's size when caListener last returned, kept across the watcher a refresh replaces
+let notifiedCaCount = 0;
 export function monitorNodeCAs(listener?: () => void) {
 	// A caller without a listener (startOnMainThread, core's restart handler) still re-scans, for a current
 	// server.nodes and CA set, and keeps start()'s listener so this thread's inbound TLS contexts follow new CAs.
-	if (listener) caListener = listener;
+	if (listener) {
+		caListener = listener;
+		notifiedCaCount = 0;
+	}
 	const notify = caListener;
-	// start()'s own call reports the CAs already loaded; a refresh reports only the ones it adds
-	let lastCaCount = listener ? 0 : replicationCertificateAuthorities.size;
 	// keyed 'ca-monitor' so this watcher runs concurrently with the subscription-manager and
 	// replication-confirmation watchers; without a distinct key the subscription-manager's default-key
 	// subscribeToNodeUpdates would supersede (stop) this one and CA additions/rotations would stop
 	// updating the replication TLS contexts (harper-pro#460 review follow-up).
 	subscribeToNodeUpdates((node, name) => {
+		// a delivery means this watcher has scanned every row, so a pending load retry is moot
+		cancelCALoadRetry();
 		redialOnPrivateUrlChange(node, name);
 		if (!node?.ca) return;
 		const ca = nodeCAPem(node.ca);
@@ -405,20 +411,31 @@ export function monitorNodeCAs(listener?: () => void) {
 		if (!ca) return logger.warn?.('Ignoring an unsupported ca value on hdb_nodes row', name);
 		logger.debug('Adding node CA', ca.slice(0, 60));
 		replicationCertificateAuthorities.add(ca);
-		if (replicationCertificateAuthorities.size !== lastCaCount) {
+		if (replicationCertificateAuthorities.size !== notifiedCaCount) {
 			notify?.();
-			// only once it returns: a row whose listener threw is delivered again
-			lastCaCount = replicationCertificateAuthorities.size;
+			// only once it returns, so a notification that threw is retried
+			notifiedCaCount = replicationCertificateAuthorities.size;
 		}
 	}, CA_MONITOR_KEY);
+	cancelCALoadRetry();
 }
-function loadNodeCAs(attempt = 0) {
+let caLoadRetry: ReturnType<typeof setTimeout> | undefined;
+const caLoadBackoff = createBackoff({ initialMs: 1_000, maxMs: 60_000, minMs: 100 });
+function cancelCALoadRetry() {
+	clearTimeout(caLoadRetry);
+	caLoadRetry = undefined;
+	caLoadBackoff.reset();
+}
+function loadNodeCAs() {
 	try {
 		monitorNodeCAs();
 	} catch (error) {
 		// the rest of startup does not depend on it, and a dial without the CA fails closed until a retry loads it
 		logger.error?.('Could not load the hdb_nodes CAs; retrying', error);
-		setTimeout(loadNodeCAs, Math.min(1_000 * 2 ** attempt, 60_000), attempt + 1).unref();
+		caLoadRetry ??= setTimeout(() => {
+			caLoadRetry = undefined;
+			loadNodeCAs();
+		}, caLoadBackoff.nextDelay()).unref();
 	}
 }
 function nodeCAPem(ca: unknown): string | undefined {

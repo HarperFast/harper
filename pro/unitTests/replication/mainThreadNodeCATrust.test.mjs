@@ -320,6 +320,48 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		expect(await notifiedOfNewCA('Refresh', () => notified)).to.equal(true);
 	});
 
+	it('retries through a refresh a notification that threw', async () => {
+		let calls = 0;
+		let failNext = false;
+		monitorNodeCAs(() => {
+			calls++;
+			if (failNext) {
+				failNext = false;
+				throw new Error('listener failed');
+			}
+		});
+		failNext = true;
+		const authority = await createAuthority('Pending');
+		authorities.push(authority);
+		const before = calls;
+		await putRows({ name: 'ca-pending.harper.test', url: 'wss://127.0.0.1:1', ca: authority.cert });
+		await waitFor(() => calls > before);
+		const afterThrow = calls;
+
+		monitorNodeCAs();
+		expect(calls).to.be.greaterThan(afterThrow);
+	});
+
+	it('keeps one pending CA-load retry, and drops it once a load succeeds', async () => {
+		const subscribe = sandbox.stub(knownNodes, 'subscribeToNodeUpdates').callThrough();
+		subscribe.onCall(0).throws(new Error('scan failed'));
+		subscribe.onCall(1).throws(new Error('scan failed'));
+		subscribe.onCall(3).throws(new Error('scan failed'));
+		try {
+			await startOnMainThread({});
+			await startOnMainThread({});
+			await new Promise((resolve) => setTimeout(resolve, 1_100));
+			expect(subscribe.callCount, 'two failed loads arm one retry').to.equal(3);
+
+			await startOnMainThread({});
+			monitorNodeCAs();
+			await new Promise((resolve) => setTimeout(resolve, 1_100));
+			expect(subscribe.callCount, 'a load that succeeds drops the retry').to.equal(5);
+		} finally {
+			subscribe.restore();
+		}
+	});
+
 	it('notifies the listener again after a notification throws', async () => {
 		const certs = [];
 		for (const label of ['ThrowA', 'ThrowB']) {
@@ -328,8 +370,8 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 			certs.push(authority.cert);
 			await putRows({ name: `ca-${label.toLowerCase()}.harper.test`, url: 'wss://127.0.0.1:1', ca: authority.cert });
 		}
-		// a CA still arriving would notify again by itself
-		await waitFor(() => certs.every((cert) => replicationCertificateAuthorities.has(cert)));
+		monitorNodeCAs();
+		expect(certs.every((cert) => replicationCertificateAuthorities.has(cert))).to.equal(true);
 		let calls = 0;
 
 		monitorNodeCAs(() => {

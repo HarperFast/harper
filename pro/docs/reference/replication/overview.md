@@ -217,7 +217,7 @@ replication:
         - QA69C7E2S
 ```
 
-Removing a node does not remove its CA from the ones a running Harper process trusts for replication: each thread keeps every CA it has loaded from `hdb_nodes` rows until Harper restarts.
+Removing a node does not remove its CA from the ones Harper trusts for replication: each thread keeps every CA it has loaded from `hdb_nodes` rows for as long as that thread runs.
 
 ### Insecure IP-Based Authentication
 
