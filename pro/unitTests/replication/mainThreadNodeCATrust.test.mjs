@@ -238,18 +238,27 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		expect(await sendRecordLockOperation(peer.name, 'data', { ...APPLY }, 5_000)).to.deep.equal({ applied: true });
 	});
 
-	it('finishes startup when loading the CAs throws', async () => {
-		const subscribe = sandbox.stub(knownNodes, 'subscribeToNodeUpdates').throws(new Error('scan failed'));
+	it('finishes startup when loading the CAs throws, and loads them on a retry', async () => {
+		const authority = await createAuthority('Retry');
+		authorities.push(authority);
+		await putRows({ name: 'ca-retry.harper.test', url: 'wss://127.0.0.1:1', ca: authority.cert });
+		stopNodeUpdateWatcher('ca-monitor');
+		replicationCertificateAuthorities.delete(authority.cert);
+		const subscribe = sandbox.stub(knownNodes, 'subscribeToNodeUpdates').callThrough();
+		subscribe.onFirstCall().throws(new Error('scan failed'));
 		recordLockTransport.admitRecordLocks.resetHistory();
 		shardingBootstrap.startShardingBootstrap.resetHistory();
 		try {
 			await startOnMainThread({});
+			expect(recordLockTransport.admitRecordLocks.callCount).to.equal(1);
+			expect(shardingBootstrap.startShardingBootstrap.callCount).to.equal(1);
+			expect(replicationCertificateAuthorities.has(authority.cert)).to.equal(false);
+
+			await waitFor(() => replicationCertificateAuthorities.has(authority.cert));
+			expect(replicationCertificateAuthorities.has(authority.cert)).to.equal(true);
 		} finally {
 			subscribe.restore();
 		}
-
-		expect(recordLockTransport.admitRecordLocks.callCount).to.equal(1);
-		expect(shardingBootstrap.startShardingBootstrap.callCount).to.equal(1);
 	});
 
 	it("loads every row's CA before monitorNodeCAs returns", async () => {
@@ -299,5 +308,33 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		monitorNodeCAs();
 		expect(server.nodes.map((node) => node.name)).to.include('registry.harper.test');
 		expect(await notifiedOfNewCA('Added', () => notified)).to.equal(true);
+	});
+
+	it('notifies the listener only for a CA a refresh adds', async () => {
+		let notified = 0;
+		monitorNodeCAs(() => notified++);
+		const before = notified;
+
+		monitorNodeCAs();
+		expect(notified).to.equal(before);
+		expect(await notifiedOfNewCA('Refresh', () => notified)).to.equal(true);
+	});
+
+	it('notifies the listener again after a notification throws', async () => {
+		const certs = [];
+		for (const label of ['ThrowA', 'ThrowB']) {
+			const authority = await createAuthority(label);
+			authorities.push(authority);
+			certs.push(authority.cert);
+			await putRows({ name: `ca-${label.toLowerCase()}.harper.test`, url: 'wss://127.0.0.1:1', ca: authority.cert });
+		}
+		// a CA still arriving would notify again by itself
+		await waitFor(() => certs.every((cert) => replicationCertificateAuthorities.has(cert)));
+		let calls = 0;
+
+		monitorNodeCAs(() => {
+			if (++calls === 1) throw new Error('listener failed');
+		});
+		expect(calls).to.be.greaterThan(1);
 	});
 });
