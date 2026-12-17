@@ -1499,7 +1499,7 @@ interface TableResourceClass {
 	_authorizeRelatedSelection(property: any, user: User, checkPermission: any, context: Context): any;
 	_authorizeSelectedRelationships(select: any[], user: User): any[];
 	_referencesRelationship(target: RequestTarget): boolean;
-	_readableAttributes(user: User): ReadonlySet<string> | undefined;
+	_readableAttributes(user: User): ReadonlySet<string> | null | undefined;
 	_readableInFull(user: User, target?: RequestTarget): boolean;
 	_inReadAdmission<T>(authorize: () => T): T;
 	_proveReadableInFull(): any;
@@ -3268,16 +3268,17 @@ export function makeTable(options): TableResourceClass {
 			return hasRelationships && someRelationshipPath(target, undefined, false);
 		}
 		/**
-		 * The stored attributes the role may read here; undefined when attribute permissions do not narrow its read,
-		 * including when it has no read at all.
+		 * The stored attributes the role may read here: undefined when attribute permissions do not narrow its read, null
+		 * when it has no read on the table.
 		 */
-		static _readableAttributes(user: User): ReadonlySet<string> | undefined {
+		static _readableAttributes(user: User): ReadonlySet<string> | null | undefined {
 			const tablePermission = user?.role?.permission ? getTablePermissions(user) : undefined;
-			if (!tablePermission?.read || !(tablePermission.attribute_permissions?.length > 0)) return undefined;
+			if (!tablePermission?.read) return null;
+			if (!(tablePermission.attribute_permissions?.length > 0)) return undefined;
 			let readable = readableAttributeSets.get(tablePermission);
 			if (!readable) {
-				// Not the default select's names: an attribute with a custom index (HNSW) has a property resolver but is
-				// stored, and a select delivers it. A resolved attribute is a prototype getter, a full-text field query-only.
+				// what a delivery can carry: a custom-indexed (HNSW) attribute is stored, though it has a property resolver
+				// and the default select omits it; a resolved attribute is a prototype getter, a full-text field query-only
 				const resolved = primaryStore.encoder.resolvedAttributeNames;
 				const stored = new Set<string>();
 				for (const { attribute_name: name, read } of tablePermission.attribute_permissions)

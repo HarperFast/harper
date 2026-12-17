@@ -1291,6 +1291,7 @@ function registerLiveSubscriptionForContext(
 	let providerPrincipal = user;
 	// allowRead narrows rather than denies an attribute the role lost, so the recheck compares the role's readable sets
 <<<<<<< HEAD
+<<<<<<< HEAD
 	const watchesAttributes = typeof resourceClass._readableAttributes === 'function';
 	const admittedAttributes: ReadonlySet<string> | undefined = watchesAttributes
 		? resourceClass._readableAttributes(user)
@@ -1300,6 +1301,9 @@ function registerLiveSubscriptionForContext(
 =======
 =======
 	const admittedAttributes: ReadonlySet<string> | undefined | typeof UNWATCHED_ATTRIBUTES =
+=======
+	const admittedAttributes: ReadonlySet<string> | null | undefined | typeof UNWATCHED_ATTRIBUTES =
+>>>>>>> f82e38b96 (End an override-admitted subscription once its role loses read on the table)
 		typeof resourceClass._readableAttributes === 'function'
 			? resourceClass._readableAttributes(user)
 			: UNWATCHED_ATTRIBUTES;
@@ -1359,7 +1363,7 @@ function registerLiveSubscriptionForContext(
 			// Re-run the same operation-level allowRead that granted the subscription.
 			if (!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)))) return false;
 			if (admittedAttributes === UNWATCHED_ATTRIBUTES) return true;
-			const current: ReadonlySet<string> | undefined = resourceClass._readableAttributes(fresh);
+			const current: ReadonlySet<string> | null | undefined = resourceClass._readableAttributes(fresh);
 			if (current !== verifiedAttributes) {
 				if (!readsEveryAttribute(current, admittedAttributes)) return false;
 				verifiedAttributes = current;
@@ -1396,13 +1400,16 @@ function readEvaluator(allowRead: Function, resource: any, admittedTarget: any, 
 	};
 }
 
-/** Whether a role that can read `current` still reads every attribute of `admitted`; undefined is every attribute. */
+/**
+ * undefined is every attribute. null, a role with no read on the table, reads none now, while a subscription it
+ * admitted may carry any: an allowRead override admitted it, and decided what it delivers.
+ */
 function readsEveryAttribute(
-	current: ReadonlySet<string> | undefined,
-	admitted: ReadonlySet<string> | undefined
+	current: ReadonlySet<string> | null | undefined,
+	admitted: ReadonlySet<string> | null | undefined
 ): boolean {
 	if (current === undefined || current === admitted) return true;
-	if (admitted === undefined) return false;
+	if (!admitted || !current) return false;
 	for (const name of admitted) if (!current.has(name)) return false;
 	return true;
 }

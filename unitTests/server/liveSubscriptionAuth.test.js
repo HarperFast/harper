@@ -2261,6 +2261,43 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 				await _sweepNow();
 				assert.ok(closed, 'the role lost the vector the subscription delivers');
 			});
+
+			it('ends a subscription an allowRead override admits once its role loses read on the table', async () => {
+				class Admitting extends Notes {
+					allowRead() {
+						return true;
+					}
+				}
+				const unreadable = (id) => {
+					const role = notesRole(id, ['title']);
+					role.permission.test.tables.ReauthNotes.read = false;
+					return role;
+				};
+				const noneRoleId = 'notes_none_role';
+				await testUtils.seedUsers([
+					{ username: 'notes_admitted_reader', active: true, role: notesRole(roleId, ['title', 'note']) },
+					{ username: 'notes_admitted_none', active: true, role: unreadable(noneRoleId) },
+				]);
+				const subscribe = async (username) => {
+					const context = { user: await resolve(username), authorize: true };
+					const subscription = await Admitting.subscribe('topic', undefined, context);
+					handles.push({ unregister: () => subscription.end() });
+					return subscription;
+				};
+				const reader = await subscribe('notes_admitted_reader');
+				const none = await subscribe('notes_admitted_none');
+				await _sweepNow();
+				assert.ok(!ended(reader) && !ended(none), 'unchanged roles keep both');
+
+				await testUtils.seedUsers([
+					{ username: 'notes_admitted_reader', active: true, role: unreadable(roleId) },
+					{ username: 'notes_admitted_none', active: true, role: notesRole(noneRoleId, ['title']) },
+				]);
+				await _sweepNow();
+
+				assert.ok(ended(reader), 'its role reads none of what it read, though the override still admits it');
+				assert.ok(ended(none), 'admitted with no read on the table, it may carry any attribute');
+			});
 		});
 	});
 });
