@@ -1,6 +1,7 @@
 require('../testUtils');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { Resource } = require('#src/resources/Resource');
@@ -847,6 +848,8 @@ describe('Attribute permissions that omit the primary key (harper#3284)', () => 
 				Cached.loadAsInstance = loadAsInstance;
 				Cached.sourcedFrom(source);
 				assert.equal((await Cached.get(id)).secret, 'protected');
+				// the fill keeps the record lock until its commit settles, and a write that finds it taken reads the source
+				await waitFor(() => !Cached.primaryStore.hasLock(id));
 				await Cached.put(id, { ...stored, title: 'unrestricted' });
 				assert.deepEqual(calls, { get: 1, put: 1, patch: 0 });
 				const permission = title_owner_user.role.permission.attribute_permissions.tables.AttrPermDoc;
