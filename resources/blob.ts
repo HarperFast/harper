@@ -141,8 +141,9 @@ export function unregisterBlobReceiveInFlight(fileId: string | null | undefined,
 		state.count--;
 		return;
 	}
-	if (state.hasLock) store.unlock(key);
+	// before the unlock: were it to throw, this thread would report the file in flight until it exits
 	receiveInFlight.delete(key);
+	if (state.hasLock) store.unlock(key);
 }
 
 export function isBlobReceiveInFlight(fileId: string | null | undefined, store: any): boolean {
