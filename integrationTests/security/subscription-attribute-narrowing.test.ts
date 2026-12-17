@@ -31,7 +31,6 @@ const WIDE_ROLE = 'narrowing_wide_role';
 const NARROW_ROLE = 'narrowing_narrow_role';
 const PASSWORD = 'Narrowing-pw-1!';
 const NOTE = 'NOTEVALUE';
-// the MQTT 5 SUBACK reason code
 const NOT_AUTHORIZED = 0x87;
 
 const docRole = (readable: string[]) => ({
@@ -191,12 +190,13 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 			});
 			connecting.once('error', reject);
 		});
-		/** Resolves with the granted QoS, or NOT_AUTHORIZED; rejects on any other refusal. */
+		/** Resolves with the SUBACK reason code, a refusal's included; rejects when there is none. */
 		const subscribe = () =>
 			new Promise<number>((res, reject) =>
 				client.subscribe('Doc/#', { qos: 1 }, (error, granted) => {
+					const refusal = (error as any)?.packet?.granted?.[0];
 					if (!error) res(granted![0].qos);
-					else if (/not authorized/i.test(error.message)) res(NOT_AUTHORIZED);
+					else if (refusal >= 128) res(refusal);
 					else reject(error);
 				})
 			);
@@ -303,8 +303,8 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 			// the user-change notification reaches every thread
 			await sleep(1000);
 			strictEqual(await connection.subscribe(), NOT_AUTHORIZED, 'the SUBSCRIBE is refused');
-			strictEqual(await connection.subscribe(), NOT_AUTHORIZED, 'and so is the next one');
 			ok(connection.connected(), 'the refusal leaves the connection open');
+			strictEqual(await connection.subscribe(), NOT_AUTHORIZED, 'and so is the next one');
 			const reconnected = await connectMqtt(username);
 			ok((await reconnected.subscribe()) < 128, 'a new connection subscribes');
 			await putDoc('stale after');
