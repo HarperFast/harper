@@ -151,9 +151,10 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 	}
 
 	async function openWs(authorization: string) {
-		const ws = new WebSocket(`${wsBase}/Doc/`, { headers: { Authorization: authorization } });
+		const ws = new WebSocket(`${wsBase}/Doc/`, { headers: { Authorization: authorization }, handshakeTimeout: 8_000 });
 		const frames: string[] = [];
 		let closed = false;
+		open.push({ close: () => ws.terminate() });
 		ws.on('message', (data: Buffer) => frames.push(data.toString()));
 		ws.on('close', () => (closed = true));
 		ws.on('error', () => {});
@@ -161,7 +162,6 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 			ws.once('open', res);
 			ws.once('error', reject);
 		});
-		open.push({ close: () => ws.terminate() });
 		return { frames, closed: () => closed };
 	}
 
@@ -178,12 +178,10 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 		};
 		const client = await new Promise<MqttClient>((res, reject) => {
 			const connecting = mqtt.connect(`${wsBase}/mqtt`, options);
+			open.push({ close: () => connecting.end(true) });
+			connecting.on('error', () => {});
 			connecting.on('message', (_topic, payload) => frames.push(payload.toString()));
-			connecting.once('connect', () => {
-				connecting.on('error', () => {});
-				open.push({ close: () => connecting.end(true) });
-				res(connecting);
-			});
+			connecting.once('connect', () => res(connecting));
 			connecting.once('error', reject);
 			// with reconnectPeriod 0, a transport closed before CONNACK emits neither
 			connecting.once('close', () => reject(new Error(`${username}: MQTT closed before CONNACK`)));
