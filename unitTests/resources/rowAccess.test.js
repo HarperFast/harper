@@ -37,8 +37,17 @@ describe('@rowAccess (#5166)', () => {
 			['an unknown attribute', { read: 'nope==x' }, /not an attribute/],
 			['a chained range', { read: 'level=gt=1&=lt=5' }, /chained range/],
 			['a chained $user range', { read: '$user.claims.level=gt=1&=lt=5' }, /chained range/],
-			['a one-value =between=', { read: 'level=between=5' }, /=between= takes two values/],
-			['a three-value $user =between=', { read: '$user.claims.level=between=(1,2,3)' }, /=between= takes two values/],
+			[
+				'a one-value =between=',
+				{ read: 'level=between=5' },
+				/takes two values, as \(low,high\), or one \$user\.claims/,
+			],
+			// a $user comparison takes literals only, so no claim range is offered
+			[
+				'a three-value $user =between=',
+				{ read: '$user.claims.level=between=(1,2,3)' },
+				/takes two values, as \(low,high\)$/,
+			],
 			['=between= $user.id alone', { read: 'level=between=$user.id' }, /=between= takes two values/],
 			['=between= $user.provider alone', { read: 'level=between=$user.provider' }, /=between= takes two values/],
 			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
@@ -265,6 +274,8 @@ describe('@rowAccess (#5166)', () => {
 				[true, 5],
 				[1, [5]],
 				[{}, 5],
+				new Array(2),
+				Object.assign(new Array(2), { 1: 5 }),
 			]) {
 				const claims = range === undefined ? {} : { range };
 				assert.strictEqual(bindRowAccess(ranged, 'read', principal('u1', claims)), false, JSON.stringify(range));
@@ -363,6 +374,17 @@ describe('@rowAccess (#5166)', () => {
 			const scalar = principal('dave', { range: 3 });
 			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
 			assert.equal(await Levels.get('l3', { user: scalar }), undefined);
+			Levels.setRowAccess({ read: 'level=not_between=$user.claims.range' });
+			try {
+				const outside = (await collect(Levels.search({ conditions: [] }, { user: ranged })))
+					.map((row) => row.id)
+					.sort();
+				assert.deepStrictEqual(outside, ['l1', 'l5']);
+				assert.equal(await Levels.get('l3', { user: ranged }), undefined);
+				assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
+			} finally {
+				Levels.setRowAccess({ read: 'level=between=$user.claims.range' });
+			}
 		});
 
 		it('ANDs the scope with an OR query rather than widening it', async () => {

@@ -111,7 +111,7 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 			if (hasRef(value)) throw new ClientError(`@rowAccess rule '${rule}': compare a $user value to a literal`);
 			// `=in=admin` is a list of one, so its negation excludes `admin` rather than matching it
 			const literal = comparator === 'in' && !Array.isArray(condition.value) ? [condition.value] : condition.value;
-			checkBetween(comparator, literal, rule);
+			checkBetween(comparator, literal, rule, false);
 			return { kind: 'user', ref, comparator, negated: isNegated, value: literal };
 		}
 		throw new ClientError(
@@ -130,21 +130,19 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 		// a subscription's routing, and every scoped search, read rule attributes from an index
 		throw new ClientError(`@rowAccess rule '${rule}': '${attribute}' must be @indexed`);
 	}
-	checkBetween(comparator, condition.value, rule);
+	checkBetween(comparator, condition.value, rule, true);
 	return { kind: 'attribute', attribute, comparator, negated: isNegated, value: ruleValue(condition.value, rule) };
 }
 
 /**
- * `=between=` takes a low and a high, or one claim that holds both; anything else fails the load rather than every
- * scoped request. `$user.id` and `$user.provider` are single values, so they cannot be a range alone.
+ * `=between=` takes a low and a high, or, comparing an attribute, one claim that holds both; anything else fails the
+ * load rather than every scoped request. `$user.id` and `$user.provider` are single values, so they cannot be a range.
  */
-function checkBetween(comparator: string, value: unknown, rule: string) {
-	const sole = typeof value === 'string' && value.startsWith(USER_PREFIX + 'claims.');
-	if (comparator === 'between' && !sole && !(Array.isArray(value) && value.length === 2)) {
-		throw new ClientError(
-			`@rowAccess rule '${rule}': =between= takes two values, as (low,high), or one $user.claims value that holds both`
-		);
-	}
+function checkBetween(comparator: string, value: unknown, rule: string, claimRange: boolean) {
+	if (comparator !== 'between' || (Array.isArray(value) && value.length === 2)) return;
+	if (claimRange && typeof value === 'string' && value.startsWith(USER_PREFIX + 'claims.')) return;
+	const or = claimRange ? ', or one $user.claims value that holds both' : '';
+	throw new ClientError(`@rowAccess rule '${rule}': =between= takes two values, as (low,high)${or}`);
 }
 
 function compileRule(rule: unknown, attributes: Map<string, AttributeInfo>): RuleNode {
@@ -317,14 +315,18 @@ function compareUserValue(userValue: unknown, comparator: string, literal: unkno
 }
 
 /**
- * `attr=between=$user.claims.<name>`: the claim is the range, so it must hold exactly a low and a high, each a string
- * or a number. Anything else fails the term closed, before any negation, which would otherwise turn the failure into a
- * match: the search rejects a range that is not a pair, and opens one at a null bound.
+ * `attr=between=$user.claims.<name>`, where the claim is the whole range. It fails closed before any negation, which
+ * would otherwise turn the failure into a match: the search rejects a range that is not a pair, and opens one at a
+ * missing bound.
  */
 function bindClaimRange(node: Extract<RuleNode, { kind: 'attribute' }>, user: any): BoundRowAccess {
 	const bounds = bindValue(node.value, user);
-	if (!Array.isArray(bounds) || bounds.length !== 2 || !bounds.every(isRangeBound)) return false;
-	const condition: Record<string, any> = { attribute: node.attribute, comparator: 'between', value: [...bounds] };
+	if (!Array.isArray(bounds) || bounds.length !== 2) return false;
+	// indexed reads, since `every` would skip a hole in an array built in code
+	const low = bounds[0];
+	const high = bounds[1];
+	if (!isRangeBound(low) || !isRangeBound(high)) return false;
+	const condition: Record<string, any> = { attribute: node.attribute, comparator: 'between', value: [low, high] };
 	if (node.negated) condition.negated = true;
 	return condition;
 }
