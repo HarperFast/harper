@@ -90,7 +90,9 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 
 		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
 			config: {
-				mqtt: { network: { securePort: MQTTS_PORT, mtls: { user: 'CN', required: true } } },
+				// No securePort: the harness binds it on this node's own address. A bare port binds every interface,
+				// where it answers other suites' nodes' addresses on 8883 too, and the harness refuses to start them.
+				mqtt: { network: { mtls: { user: 'CN', required: true } } },
 				tls: { certificateAuthority: caPath },
 				authentication: { authorizeLocal: false },
 			},
@@ -205,6 +207,11 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 		await waitFor(() => rawClients.every((raw) => raw.closed));
 		rawClients.length = 0;
 	}
+
+	test("MQTTS is configured on this node's own address, not every interface", async () => {
+		const { body } = await client.req().send({ operation: 'get_configuration' }).expect(200);
+		strictEqual(body.mqtt.network.securePort, `${ctx.harper.hostname}:${MQTTS_PORT}`);
+	});
 
 	test('each refused connection counts once under its own reason', async () => {
 		const since = Date.now();
