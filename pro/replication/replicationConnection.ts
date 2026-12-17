@@ -9419,6 +9419,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			return;
 		}
 		lastMessageTime = performance.now();
+		// a frame's copy-tail borrow holds; its end_txn takes them, and the finally releases them on any other exit
+		let frameBorrowHolds: (() => void)[] | undefined;
 		try {
 			const decoder = ((body as any).dataView = new Decoder(body.buffer, body.byteOffset, body.byteLength));
 			if (body[0] > 127) {
@@ -13208,12 +13210,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// never advance it and every reconnect would restart the copy from the beginning.
 			let lastCopyFrameKey: { table: string; id: any } | undefined;
 			let frameQueuedCopyRows: any[] | undefined;
-			let frameBorrowHolds: (() => void)[] | undefined;
-			// a frame abandoned before commit must not leave its borrowed files held until the hold age cap
-			const releaseFrameBorrowHolds = () => {
-				if (frameBorrowHolds) for (const release of frameBorrowHolds) release();
-				frameBorrowHolds = undefined;
-			};
 			let lastYieldTime = performance.now();
 			// Latch the copy-frame status ONCE for this whole WS message body. The decode loop below awaits
 			// (waitForDrain / setImmediate) and ws does not serialize async message handlers, so a later
@@ -13430,7 +13426,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					!Array.isArray(residencyList) &&
 					(!tableDecoder.table?.residency || !isResidencyRecord(auditRecord.type))
 				) {
-					if (connectionSuperseded()) return releaseFrameBorrowHolds();
+					if (connectionSuperseded()) return;
 					const error = new Error('Received a slot reference without its table policy');
 					recordResidencyPolicyAgreement(databaseName, remoteNodeName, error);
 					throw error;
@@ -13472,7 +13468,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								messageIsCopyFrame ? undefined : blobSaveInFlight
 							)
 						: undefined;
-				if (connectionSuperseded()) return releaseFrameBorrowHolds();
+				if (connectionSuperseded()) return;
 				// A copy frame is applied as a snapshot with no duplicate detection, so it re-mints the
 				// record's blobs as fresh local files and dereferences the durable ones we already hold —
 				// and if the copy is interrupted mid-blob the record is left on a PENDING stub the source
@@ -13592,14 +13588,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						);
 						repairDeclines['no-stored-entry'] = (repairDeclines['no-stored-entry'] ?? 0) + 1;
 					}
-					if (connectionSuperseded()) return releaseFrameBorrowHolds();
+					if (connectionSuperseded()) return;
 				}
 				if (messageIsCopyFrame && copyCertification && incompleteCopyTie && !copyCertificateRevoked) {
 					copyCertificateRevoked = true;
 					await revokeShardingCertificate(databaseName);
 				}
 				// Async repair inspection may have outlived this socket; do not mint files after its close sweep.
-				if (connectionSuperseded()) return releaseFrameBorrowHolds();
+				if (connectionSuperseded()) return;
 				let repairIndex = 0;
 				try {
 					maybeInjectDecodeFailureForTest(id);
@@ -13711,7 +13707,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						event.residencySlot = residencySlot;
 					} catch (error) {
 						if (receivedBlobs) setTimeout(() => receivedBlobs.forEach(deleteBlob), 60000).unref();
-						if (connectionSuperseded()) return releaseFrameBorrowHolds();
+						if (connectionSuperseded()) return;
 						if (error.statusCode !== 503) recordResidencyMapAgreement(databaseName, remoteNodeName, error);
 						wsClosed = true;
 						close(1011, 'sharding agreement failed');
@@ -13920,6 +13916,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Capture the end_txn in a const so onCommit can clamp its `localTime` before the apply loop reads
 			// it: core Table.ts awaits onCommit and only THEN reads `event.localTime` to persist the resume
 			// cursor (same object — onCommit being callable proves the event isn't cloned across send()).
+			let endTxnBorrowHolds: (() => void)[] | undefined;
 			const endTxnEvent: any = {
 				type: 'end_txn',
 				localTime:
@@ -13932,7 +13929,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
-					if (frameBorrowHolds) for (const release of frameBorrowHolds) release();
+					if (endTxnBorrowHolds) for (const release of endTxnBorrowHolds) release();
 					if (!afterCommit) {
 						outstandingCommits--;
 						if (commitBacklogPaused) {
@@ -13947,7 +13944,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
-					if (frameBorrowHolds) for (const release of frameBorrowHolds) release();
+					if (endTxnBorrowHolds) for (const release of endTxnBorrowHolds) release();
 					if (event) {
 						const latency = Date.now() - event.timestamp;
 						if (databaseName !== 'system') {
@@ -14064,6 +14061,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			};
 			pendingRouteState.attachTo(endTxnEvent);
 			if (frameSettle) endTxnEvent.onSettled = frameSettle;
+			endTxnBorrowHolds = frameBorrowHolds;
+			frameBorrowHolds = undefined;
 			tableSubscriptionToReplicator.send(endTxnEvent);
 			frameSettle = undefined;
 			frameOpen = false;
@@ -14103,6 +14102,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				reportFailure: reportCloneCopyFailure,
 			});
 		} finally {
+			if (frameBorrowHolds) for (const release of frameBorrowHolds) release();
 			if (frameOpen) {
 				frameOpen = false;
 				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream, onSettled: frameSettle });
