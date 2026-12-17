@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797412149290,
+  "lastUpdate": 1797491658887,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -11225,6 +11225,63 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 2449.46,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Chris Barber",
+            "username": "cb1kenobi",
+            "email": "chris@harperdb.io"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d59aafc82d47ae45afa842a914a7e33427c64af1",
+          "message": "Give the MQTT release test's fake socket a removeListener (fix red Unit Test on main) (#5500)\n\n#5321 made the MQTT WebSocket handler swap its pre-auth `holdFrame`\nlistener for `onMessage` with `ws.removeListener`. #5306's\nmqttSubscriptionRelease.test.js was written without #5321 and its fake\nsocket has no `removeListener`, so the swap throws on every connect.\nThe uncaught exception fails the file and takes down the rest of the\nserver suite's run (84 failing on every leg at 2fb811afd).\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T17:52:21Z",
+          "url": "https://github.com/HarperFast/harper/commit/d59aafc82d47ae45afa842a914a7e33427c64af1"
+        },
+        "date": 1797491654669,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 8397.4,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 13651.98,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 13071.05,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 9244.28,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 6660.62,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload D — Read latest (95% read / 5% insert), read recently inserted",
+            "value": 13271.56,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 2781.83,
             "unit": "ops/sec"
           }
         ]
