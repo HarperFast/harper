@@ -380,20 +380,23 @@ describe('record filter deadline', () => {
 
 const RECORD_ENCODER = new URL('../../resources/RecordEncoder.ts', import.meta.url);
 // AddressSanitizer runs the tests on a copy of native/ without Harper's sources, and Harper itself does
-// not run on musl. Some build images also lack a native dependency Harper's modules import (rocksdb-js
-// on the older glibc images, argon2 on darwin-x64): there the group is skipped and says why. Any other
-// failure to load fails the tests. unitTests/resources/recordFilterHeader.test.js compares the constants
-// wherever the unit suite runs.
+// not run on musl. Two build images lack a native dependency Harper's modules import: the glibc images
+// are older than rocksdb-js's prebuilt binary, and argon2 has no darwin-x64 build. There the group is
+// skipped and says why; any other failure to load fails the tests.
+// unitTests/resources/recordFilterHeader.test.js compares the constants wherever the unit suite runs.
 const HARPER_MODULES = ['RecordEncoder.ts', 'Table.ts', 'auditStore.ts'];
 async function missingNativeDependency(): Promise<string | false> {
 	try {
 		for (const file of HARPER_MODULES) await import(new URL(file, RECORD_ENCODER).href);
 		return false;
 	} catch (error) {
-		const message = String((error as Error)?.message).split('\n')[0];
-		if ((error as { code?: string }).code === 'ERR_DLOPEN_FAILED' || /No native build was found/.test(message))
-			return `a native dependency of Harper does not load here: ${message}`;
-		throw error;
+		const message = String((error as Error)?.message);
+		const target = currentTarget();
+		const known =
+			(target.endsWith('-glibc') && /GLIBCXX_.* not found.*rocksdb-js/s.test(message)) ||
+			(target === 'darwin-x64' && /No native build was found.*argon2/s.test(message));
+		if (!known) throw error;
+		return `a native dependency of Harper does not load on this image: ${message.split('\n')[0]}`;
 	}
 }
 const cannotLoadHarper = !existsSync(fileURLToPath(RECORD_ENCODER))
