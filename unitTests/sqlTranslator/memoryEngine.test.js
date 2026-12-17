@@ -291,6 +291,38 @@ describe('in-memory SQL engine', function () {
 			assert.strictEqual(typeof Object.prototype['SUM([1])'], 'undefined');
 		});
 
+		it('reads text in SUM, TOTAL and AVG as the number it spells, and any other value as AlaSQL did', function () {
+			const one = (sql, column) => query(sql, [column.map((v) => [v])])[0];
+			const all = 'SELECT SUM([0]) AS s, TOTAL([0]) AS t, AVG([0]) AS a FROM ? AS t';
+			for (const column of [
+				[1, '2', 3],
+				[1, 3, '2'],
+				['2', 1, 3],
+				['1', '2', '3'],
+			]) {
+				assert.deepStrictEqual(one(all, column), { s: 6, t: 6, a: 2 });
+			}
+			assert.deepStrictEqual(one(all, [1, 'x', 3]), { s: 4, t: 4, a: 2 });
+			assert.deepStrictEqual(one(all, ['x', 1, 3]), { s: 4, t: 4, a: 2 });
+			// text that spells no number is skipped as a NULL is
+			assert.deepStrictEqual(one(all, ['x', 'y']), one(all, [null, null]));
+			assert.deepStrictEqual(one(all, ['7']), { s: 7, t: 7, a: 7 });
+			// blank text is 0, as Number reads it
+			assert.deepStrictEqual(one(all, [1, '', 3]), { s: 4, t: 4, a: 4 / 3 });
+			// a literal operand is read the same way
+			assert.deepStrictEqual(one("SELECT TOTAL('5') AS t, SUM('5') AS s FROM ? AS t", [1, 2, 3, 4]), { t: 20, s: 20 });
+			// DISTINCT keys a number and the text that spells it as one value
+			assert.deepStrictEqual(one('SELECT SUM(DISTINCT [0]) AS s, AVG(DISTINCT [0]) AS a FROM ? AS t', [1, '1', 2]), {
+				s: 3,
+				a: 1.5,
+			});
+			// what is not text is untouched: a Date restarts SUM and TOTAL and undoes AVG, a boolean adds as 0 or 1,
+			// and TOTAL of nothing is 0
+			assert.deepStrictEqual(one(all, [1, new Date(0), 3]), { s: 3, t: 3, a: undefined });
+			assert.deepStrictEqual(one(all, [1, true, 3]), { s: 5, t: 5, a: 5 / 3 });
+			assert.deepStrictEqual(one(all, [null, null]), { s: undefined, t: 0, a: undefined });
+		});
+
 		it('refuses to evaluate JavaScript', function () {
 			assert.throws(() => query('SELECT ``1 + 1`` AS v'), /JavaScript expressions are not supported/);
 		});

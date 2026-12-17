@@ -24,6 +24,12 @@ const LEDGER = [
 	{ id: 8, grp: 'one-zero', amount: 0n, qty: 7 },
 	{ id: 9, grp: 'huge', amount: HUGE, qty: 3 },
 	{ id: 10, grp: 'neg', amount: -BIG_A, anyAmount: -BIG_A, qty: 4 },
+	{ id: 30, grp: 'text', anyAmount: 1, qty: 70 },
+	{ id: 31, grp: 'text', anyAmount: '2', qty: 70 },
+	{ id: 32, grp: 'text', anyAmount: 'x', qty: 70 },
+	{ id: 33, grp: 'text', anyAmount: 3, qty: 70 },
+	{ id: 34, grp: 'words', anyAmount: 'x', qty: 71 },
+	{ id: 35, grp: 'words', anyAmount: 'y', qty: 71 },
 ];
 const GROUPS = {
 	'pure': {
@@ -153,6 +159,40 @@ for (const engine of ['auto', 'legacy', 'new'] as const) {
 								strictEqual(groups[grp][field], value, `${grp}.${field}`);
 							}
 						}
+					}
+				);
+			}
+
+			for (const [route, column, text, words] of [
+				['indexed', 'grp', "'text'", "'words'"],
+				['unindexed', 'qty', '70', '71'],
+			]) {
+				const onlyIndexed = { skip: engine === 'new' && route === 'unindexed' };
+				test(`an aggregate with no BigInt reads text as the number it spells (${route})`, onlyIndexed, async () => {
+					const [row] = await sql(
+						`SELECT SUM(anyAmount) AS s, AVG(anyAmount) AS a, MEDIAN(anyAmount) AS med, PROD(anyAmount) AS p FROM data.Ledger WHERE ${column} = ${text}`
+					);
+					deepStrictEqual([row.s, row.a, row.med, row.p], [6, 2, 2, 6]);
+					const response = await raw(
+						{
+							operation: 'sql',
+							sql: `SELECT SUM(anyAmount) AS s, MEDIAN(anyAmount) AS med FROM data.Ledger WHERE ${column} = ${words}`,
+						},
+						'application/json'
+					);
+					strictEqual(response.status, 200, response.body?.toString());
+					const [none] = JSON.parse(response.body.toString());
+					deepStrictEqual([none.s ?? null, none.med ?? null], [null, null]);
+				});
+
+				test(
+					`TOTAL and the VAR family, which legacy runs, read text the same way (${route})`,
+					{ skip: engine === 'new' },
+					async () => {
+						const [row] = await sql(
+							`SELECT TOTAL(anyAmount) AS t, VAR(anyAmount) AS v, STDEV(anyAmount) AS sd, VARP(anyAmount) AS vp FROM data.Ledger WHERE ${column} = ${text}`
+						);
+						deepStrictEqual([row.t, row.v, row.sd, Math.round(row.vp * 1e9)], [6, 1, 1, 666666667]);
 					}
 				);
 			}
