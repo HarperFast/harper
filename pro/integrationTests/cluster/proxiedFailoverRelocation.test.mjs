@@ -149,7 +149,7 @@ suite('Proxied failover subscription relocation (harper#5189)', { timeout: 450_0
 			async () => {
 				const log = await readLog(subscriber);
 				const placed = placements(log, proxiedOn.name);
-				return placed.length > proxiedOn.count && /Relocating failover subscriptions proxied/.test(log)
+				return placed.length > proxiedOn.count && /Moving failover subscriptions off workers/.test(log)
 					? placed.at(-1)
 					: false;
 			},
