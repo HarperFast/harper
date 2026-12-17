@@ -612,10 +612,11 @@ const MAX_PAYLOAD = env.get('replication_maxPayload') ?? 100_000_000;
 const COPY_FLUSH_BYTES = Math.floor(MAX_PAYLOAD * 0.9);
 
 /**
- * How one record takes a copy-tail alias (replication/DESIGN.md note 8): `false` when it cannot, `true` for a copy of
- * the stored file, or, for a log frame's record of the alias's own row, the release of the file hold its borrow took.
- * Only the log-frame decode hands a borrow to its frame, so any other caller (GET_RECORD) copies. The hold is taken
- * before the stored file is probed, so a reclaim queued in between cannot remove the file the borrow relies on.
+ * Claims a copy-tail alias for one record (replication/DESIGN.md note 8), or returns undefined when it cannot be used.
+ * The stored file is held before it is probed, so a reclaim queued in between cannot remove it. A borrow (a log
+ * frame's record of the alias's own row) hands that hold to its frame; any other record (including a GET_RECORD
+ * read, whose decode hands nothing to a frame) copies, and releases the hold once its read of the file has taken its
+ * own.
  */
 export function claimCopyTailAlias(
 	alias: { blob: any; table: string; keyId: unknown },
@@ -624,17 +625,17 @@ export function claimCopyTailAlias(
 	logKey: number | undefined,
 	holdFile: (blob: any) => (() => void) | null,
 	storedFilePresent: (blob: any) => boolean
-): boolean | (() => void) {
-	const sameRow = logKey !== undefined && alias.table === tableName && alias.keyId === writeKeyId(id);
-	const hold = sameRow ? holdFile(alias.blob) : undefined;
-	if (hold === null) return false;
+): { release: () => void; borrow: boolean } | undefined {
+	const release = holdFile(alias.blob);
+	if (release === null) return undefined;
 	let present = false;
 	try {
 		present = storedFilePresent(alias.blob);
 	} finally {
-		if (!present) hold?.();
+		if (!present) release();
 	}
-	return present && (hold ?? true);
+	if (!present) return undefined;
+	return { release, borrow: logKey !== undefined && alias.table === tableName && alias.keyId === writeKeyId(id) };
 }
 
 /** Releases a frame's copy-tail borrow holds. */
@@ -14007,9 +14008,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// fails) or open (a copy), so a fault falls back to them.
 			try {
 				const claim = claimCopyTailAlias(tiedAlias, tableName, id, logKey, holdBlobFile, aliasFilePresent);
-				if (typeof claim === 'function') borrowHold = claim;
-				else if (claim) aliasSource = Readable.fromWeb(tiedAlias.blob.stream());
-				usable = claim !== false;
+				if (claim?.borrow) borrowHold = claim.release;
+				else if (claim) {
+					// stream() takes its own hold as it is built, so the claim's is released only after it
+					try {
+						aliasSource = Readable.fromWeb(tiedAlias.blob.stream());
+					} finally {
+						claim.release();
+					}
+				}
+				usable = claim !== undefined;
 			} catch (error) {
 				usable = false;
 				logger.debug?.(connectionId, 'copy tail alias unusable, taking the sent bytes', 'id', id, error);
@@ -14022,10 +14030,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				}
 				aliasCopySource = tiedAlias.blob;
 				logger.trace?.(connectionId, 'copy tail alias copied', 'id', id, 'from file', getFileId(aliasCopySource));
-			} else {
-				borrowHold?.();
-				tiedLogBlobAliases.delete(streamKey);
-			}
+			} else tiedLogBlobAliases.delete(streamKey);
 		}
 		let stream: any;
 		if (aliasCopySource) {
