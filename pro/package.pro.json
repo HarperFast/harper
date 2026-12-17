@@ -42,22 +42,14 @@
 	"license": "Elastic-2.0",
 	"dependencies": {
 		"@aws-sdk/client-s3": "^3.1164.0",
-		"@aws-sdk/lib-storage": "3.1161.0",
-		"@datadog/pprof": "5.18.1",
+		"@aws-sdk/lib-storage": "3.1188.0",
+		"@datadog/pprof": "5.21.0",
 		"inquirer": "8.2.7",
 		"prompt": "1.3.0",
 		"re2": "^1.26.0"
 	},
 	"optionalDependencies": {
 		"utf-8-validate": "5.0.10"
-	},
-	"peerDependencies": {
-		"uWebSockets.js": "20.68.0"
-	},
-	"peerDependenciesMeta": {
-		"uWebSockets.js": {
-			"optional": true
-		}
 	},
 	"files": ["pro/replication/", "pro/security/", "pro/licensing/", "pro/analytics/", "pro/static/", "pro/LICENSE.md"]
 }

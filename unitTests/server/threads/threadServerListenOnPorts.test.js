@@ -6,9 +6,10 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { SERVERS } = require('#src/server/serverRegistry');
-const { listenOnDomainSocket, listenOnPorts } = require('#src/server/threads/threadServer');
+const { listenOnDomainSocket, listenOnPorts, listenOnUwsServer } = require('#src/server/threads/threadServer');
 const { registerUdsCleanupPaths, cleanupUdsFiles } = require('#src/server/http');
 const { getDomainSocketPathMaxBytes } = require('#src/utility/domainSocket');
+const { waitFor } = require('../../waitFor.js');
 
 /**
  * An overlong path is the only domain-socket bind failure that startup may tolerate. Node versions
@@ -39,6 +40,47 @@ describe('threadServer listenOnPorts — domain socket fail-soft', () => {
 		const result = await listenOnDomainSocket(overlongPath, overlongServer);
 		assert.strictEqual(result.failed, true);
 		assert.strictEqual(overlongServer.listening, false);
+	});
+
+	it('skips a uWS mirror whose domain socket path is overlong', async () => {
+		const overlongPath = '/' + 'a'.repeat(getDomainSocketPathMaxBytes());
+		const result = await listenOnUwsServer(overlongPath, { socketPath: overlongPath, secure: true, handler() {} });
+		assert.deepStrictEqual(result, { port: overlongPath, failed: true });
+		assert.strictEqual(SERVERS[overlongPath], undefined);
+	});
+
+	it('reports a uWS mirror closed only once its response in flight is sent', async function () {
+		try {
+			require('#src/native/lib/addon').loadAddon();
+		} catch {
+			this.skip(); // Harper's native addon is not built or installed here
+		}
+		const socketPath = path.join(os.tmpdir(), `harper-uws-drain-${process.pid}.sock`);
+		if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
+		let release;
+		const handler = () => new Promise((resolve) => (release = () => resolve({ status: 200, body: 'sent' })));
+		await listenOnUwsServer(socketPath, { socketPath, handler });
+		try {
+			let reply = '';
+			const socket = net.connect(socketPath, () => socket.write('GET / HTTP/1.1\r\nHost: h\r\n\r\n'));
+			socket.setEncoding('latin1');
+			socket.on('data', (chunk) => (reply += chunk));
+			const ended = new Promise((resolve) => socket.on('close', resolve));
+			await waitFor(() => release, 5000);
+			let closed = false;
+			SERVERS[socketPath].close(() => (closed = true));
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			assert.strictEqual(closed, false, 'reported closed with a response in flight');
+			release();
+			await ended;
+			await waitFor(() => closed, 5000);
+			assert.match(reply, /^HTTP\/1\.1 200 OK\r\n/);
+			assert.match(reply, /\r\nConnection: close\r\n/i);
+			assert.ok(reply.endsWith('\r\n\r\nsent'), reply);
+		} finally {
+			delete SERVERS[socketPath];
+			if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
+		}
 	});
 
 	it('removes its bind-error listener after a successful listen', async () => {
@@ -137,9 +179,9 @@ describe('threadServer listenOnDomainSocket — per-thread mirrors survive the p
 	it('the uWS mirror keeps its direct bind because uWS close() never unlinks a listen_unix path', async function () {
 		let uWS;
 		try {
-			uWS = require('uWebSockets.js');
+			uWS = require('#src/native/lib/uws');
 		} catch {
-			this.skip(); // optional, platform-specific dependency
+			this.skip(); // Harper's native addon is not built or installed here
 		}
 		const uwsPath = path.join(socketsDir, '2-9926.sock');
 		const listenUnix = (app) =>
@@ -205,5 +247,32 @@ describe('threadServer bindsDomainSocketHere — a mirror its pool owns', () => 
 		claimListener(socketPath, 'replication');
 		setActiveWorkerPools([]);
 		assert.strictEqual(bindsDomainSocketHere(socketPath, { isPerThreadSocket: true }), true);
+	});
+});
+
+describe('uncaught exception reporters', () => {
+	const { reportUncaughtException } = require('#src/server/threads/threadServer');
+	const { reportMainThreadUncaughtException } = require('#src/server/threads/socketRouter');
+	const hostile = new Proxy(
+		{},
+		{
+			get() {
+				throw new Error('getter');
+			},
+		}
+	);
+
+	it('report any thrown value without throwing themselves: null, primitives, and getters that throw', () => {
+		const consoleError = console.error;
+		console.error = () => {};
+		try {
+			for (const report of [reportUncaughtException, reportMainThreadUncaughtException]) {
+				for (const value of [null, undefined, 0, 'text', Symbol('thrown'), new Error('boom'), hostile]) {
+					assert.doesNotThrow(() => report(value));
+				}
+			}
+		} finally {
+			console.error = consoleError;
+		}
 	});
 });
