@@ -864,8 +864,8 @@ export type TransactionWrite = {
 	baseFromSource?: boolean;
 	// A message, or an update that changed nothing: the record of its key is as the write before it left it.
 	keepsRecord?: boolean;
-	// The audit entry logged for this write holds its delta, where one stored as a stub logs an invalidation.
-	loggedDelta?: boolean;
+	// The audit entry logged for this write is an invalidation: it was stored as a stub, and the entry holds no delta.
+	loggedStub?: boolean;
 	// Set once the `before` hook has issued a put to the table's source; called once when the write leaves its
 	// transaction, with whether a commit stored it.
 	sourceWriteSettled?: (stored: boolean) => void;
