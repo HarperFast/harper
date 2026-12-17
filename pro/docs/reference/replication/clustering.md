@@ -146,6 +146,8 @@ A node that restarts that way while fenced lifts its own fence at startup, unles
 
 `force: true` removes the node without fencing or waiting. Writes that only that node held are lost. Use it for a node that is permanently down.
 
+A removed node that missed the removal (it was down or unreachable) still lists this node as a peer and keeps trying to reconnect. This node refuses it with close code `1008` and `no hdb_nodes entry for <name>` until it is added again with `add_node`. Two things still let it in: a `replication.routes` entry for it on this node, which is configuration and is honored, so remove the route too (see [Cluster Delete Routes](#cluster-delete-routes)); and a credential it kept from being added with `retain_authorization`, so revoke or rotate that credential.
+
 **Parameters**:
 
 - `operation` _(required)_ — must be `remove_node`
