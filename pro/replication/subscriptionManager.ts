@@ -2290,13 +2290,10 @@ export async function startOnMainThread(options) {
 					const worker = entry.worker;
 					const nodes = entry.nodes;
 					if (!worker || !nodes) continue;
-					// An owner dropped from the placement pool is reassigned by the stale path (findStaleNodeUrls →
-					// staleNodesToReassign, applied after this loop), so leave it to that path rather than record a
-					// pointless fire against it here.
+					// The stale path reassigns an owner dropped from the placement pool.
 					if (!replicationPool.includes(worker)) continue;
-					// Suppress a re-drive to an owner the pool had to keep (isSuppressedSilentReDrive). Stamp
-					// disconnectedAt as a real re-drive would so findWedgedNodeUrls backs off to its normal cadence,
-					// and count only when we claimed the entry — a pending re-drive timer already owns it.
+					// Stamping disconnectedAt keeps findWedgedNodeUrls on its normal cadence; a pending re-drive
+					// timer already owns the entry, so count only a claim.
 					if (isSuppressedSilentReDrive(worker, confirmedSilentWorkers, replicationPool)) {
 						if (claimRecovery(entry, 'disconnectedAt', reconcileNow)) suppressedSilentNoTarget++;
 						continue;
@@ -2343,8 +2340,8 @@ export async function startOnMainThread(options) {
 				if (suppressedSilentNoTarget > 0)
 					logger.warn(
 						`Suppressed ${suppressedSilentNoTarget} wedge re-drive(s) for ${url} to a non-yielding owner with no ` +
-							`responsive worker to relocate to (sole replication worker, or every worker silent) — recovery is ` +
-							`a worker recycle (#5189) or a restart`
+							`responsive worker to relocate to (sole replication worker, or every worker silent) — it recovers ` +
+							`once that worker yields again, or on a restart`
 					);
 			}
 			if (stalledDatabases) {
