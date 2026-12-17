@@ -317,6 +317,23 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 	// Negative case against the same real-store machinery: a genuinely absent key (no row, no route)
 	// still yields undefined -> isValidNodeRecord false -> auth correctly requires credentials. The
 	// fix recovers undecodable *known* peers, it does not authorize unknown hostnames.
+	it('the point read decides an absent key and a tombstone, without the raw-byte fallback', async () => {
+		const { probeNodeRow } = await import('#src/pro/replication/knownNodes');
+		for (const store of [emptyStore, tombstoneStore]) {
+			expect(store.getSync).to.be.a('function');
+			const guarded = Object.create(store, {
+				getBinary: {
+					value() {
+						throw new Error('the raw-byte fallback must not run for a clean point read');
+					},
+				},
+				getBinarySync: { value: undefined },
+			});
+			guarded.getSync = (key) => store.getSync(key);
+			expect(probeNodeRow(guarded, store === emptyStore ? 'stranger' : 'ipnode4').outcome).to.equal('deleted');
+		}
+	});
+
 	it('a genuinely unknown hostname still resolves to undefined (credentials required)', () => {
 		const resolved = resolveNodeForAuth(emptyStore, 'stranger');
 		expect(resolved).to.equal(undefined);
