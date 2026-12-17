@@ -130,8 +130,10 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 		// a subscription's routing, and every scoped search, read rule attributes from an index
 		throw new ClientError(`@rowAccess rule '${rule}': '${attribute}' must be @indexed`);
 	}
+	// parsed first, so an unknown $user reference is reported as one rather than as a malformed range
+	const value = ruleValue(condition.value, rule);
 	checkBetween(comparator, condition.value, rule, true, isNegated);
-	return { kind: 'attribute', attribute, comparator, negated: isNegated, value: ruleValue(condition.value, rule) };
+	return { kind: 'attribute', attribute, comparator, negated: isNegated, value };
 }
 
 /**
@@ -358,9 +360,9 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 		return node.negated ? !result : result;
 	}
 	if (node.kind === 'attribute') {
-		if (node.comparator === 'between' && hasRef(node.value)) {
+		if (node.comparator === 'between') {
 			// refused when the rule loads (checkBetween), as the negation of a range a claim leaves empty is every row
-			if (node.negated) return false;
+			if (node.negated && hasRef(node.value)) return false;
 			if ('ref' in node.value) return bindClaimRange(node, user);
 		}
 		// negating a list claim would match every row the list leaves out, all of them when it is empty
@@ -373,6 +375,8 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 				// a missing member may drop out of a plain `in` list; anywhere else (a negated list, a range bound) it
 				// would widen or break the term
 				if (member === MISSING && (node.negated || node.comparator !== 'in')) return false;
+				// a range bound from $user is held to a one-claim range's: an empty string would open the range
+				if (node.comparator === 'between' && 'ref' in each && !isRangeBound(member)) return false;
 			}
 		}
 		const bound = bindValue(node.value, user);

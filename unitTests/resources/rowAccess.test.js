@@ -49,6 +49,11 @@ describe('@rowAccess (#5166)', () => {
 			],
 			['=between= $user.id alone', { read: 'level=between=$user.id' }, /=between= takes two values/],
 			['=between= $user.provider alone', { read: 'level=between=$user.provider' }, /=between= takes two values/],
+			[
+				'=between= an unknown $user value',
+				{ read: 'level=between=$user.email' },
+				/\$user.id, \$user.provider or \$user.claims/,
+			],
 			['a negated claim range', { read: 'level=not_between=$user.claims.range' }, /cannot take a bound from \$user/],
 			[
 				'a negated range with a claim bound',
@@ -233,7 +238,7 @@ describe('@rowAccess (#5166)', () => {
 			const upTo = compileRowAccess({ read: 'level=between=(1,$user.claims.max)' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(upTo, 'read', principal('u1')), false);
 			// a list in a list literal would change the range's arity
-			for (const max of [[], [2, 10], { value: 2 }])
+			for (const max of [[], [2, 10], { value: 2 }, '', true])
 				assert.strictEqual(bindRowAccess(upTo, 'read', principal('u1', { max })), false, JSON.stringify(max));
 			const listed = compileRowAccess({ read: 'tenantId=in=(t0,$user.claims.tenants)' }, ATTRIBUTES);
 			assert.strictEqual(bindRowAccess(listed, 'read', principal('u1', { tenants: ['t1'] })), false);
