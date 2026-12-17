@@ -1254,7 +1254,7 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 	const select = query.select;
 	const names = isNameList(select) ? select : undefined;
 	// keyed from the query, so a hit returns a stored snapshot without copying the target; a snapshot is only ever
-	// shared once its own key matches (verifySnapshot), so a getter that reads differently cannot make them disagree
+	// shared once its own key matches (verifySnapshot)
 	const key = admissionKey(query, search, names);
 	if (key === undefined) return cloneRequestTarget(query, search, AdmittedTarget);
 	let shared = sharedSnapshots.get(key);
@@ -1308,8 +1308,11 @@ function verifySnapshot(admission: SharedAdmission, key: string, search: string)
 /** A plain array of strings with no holes or other properties: what a role-narrowed select is. */
 function isNameList(value: any): value is string[] {
 	if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return false;
-	for (let index = 0; index < value.length; index++) if (typeof value[index] !== 'string') return false;
-	return Object.keys(value).length === value.length;
+	const { length } = value;
+	for (let index = 0; index < length; index++) if (typeof value[index] !== 'string') return false;
+	const names = Object.keys(value);
+	// index names come first, ascending, so all of them are present, enumerable, when the last is
+	return names.length === length && (length === 0 || names[length - 1] === String(length - 1));
 }
 
 function sameNames(stored: readonly string[] | undefined, names: readonly string[] | undefined): boolean {
@@ -1336,8 +1339,9 @@ interface AdmissionKeyBuilder {
  * search, and the same keys in the same order with equal primitives or plain objects and arrays. Undefined
  * for a source the copy would share a value of by reference (a `rowFilter`, a class instance), that aliases
  * an object, or whose key is too long. With `listed`, the select the caller read from the source, the source's select
- * is not read again: it is left out of the key and only marked, for the caller to compare by its names. Every other
- * property is read once, so a getter cannot give the key one value and its checks another.
+ * is not read again: it is left out of the key and only marked, for the caller to compare by its names. The walk reads
+ * each other property once and applies the refusals to the value it keys, so a getter cannot pass them by reading
+ * differently there.
  * @internal
  */
 export function admissionKey(
@@ -1370,21 +1374,23 @@ function appendKeyString(builder: AdmissionKeyBuilder, value: string): boolean {
 }
 const NEEDS_NO_ESCAPE = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/;
 
-const RESUMING = new Set(['startTime', 'resume']);
-
 function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean {
 	for (const name of Object.keys(value ?? {})) {
 		if (name === 'checkPermission') continue;
 		if (name === '__proto__') return false;
 		if (value === builder.source) {
 			if (name === 'select' && builder.listed !== undefined) {
-				if (builder.seen?.has(builder.listed)) return false;
 				if (!appendKeyPart(builder, '"select":L,')) return false;
 				continue;
 			}
 			const property = value[name];
 			// as the checks before the walk, for a getter that reads differently there
-			if (name === 'conditions' ? typeof property === 'string' : RESUMING.has(name) && property != null) return false;
+			if (
+				name === 'conditions'
+					? typeof property === 'string'
+					: (name === 'startTime' || name === 'resume') && property != null
+			)
+				return false;
 			if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, property))
 				return false;
 		} else if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
