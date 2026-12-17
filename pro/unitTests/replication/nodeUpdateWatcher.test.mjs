@@ -26,7 +26,7 @@ function captureTimerDelays() {
 	globalThis.setTimeout = (fn, ms) => {
 		const timer = realSetTimeout(fn, ms);
 		// count only the watcher's own: the logger and analytics arm timers too, from its logging or an earlier test's writes
-		if (!/[\\/]knownNodes\.[jt]s:\d/.test(new Error().stack.split('\n')[2])) return timer;
+		if (!/[\\/]knownNodes\.[jt]s:\d+:\d+\)?$/.test(new Error().stack.split('\n')[2])) return timer;
 		values.push(ms);
 		const unref = timer.unref.bind(timer);
 		timer.unref = () => {
