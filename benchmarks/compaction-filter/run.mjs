@@ -79,6 +79,21 @@ async function measure(makeRow, withFilter, label) {
 	}
 }
 
+// rocksdb-js throws on an option of `compactionFilter` it does not know once it takes the option at all
+{
+	const directory = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'compaction-filter-bench-'));
+	let honoured = true;
+	try {
+		RocksDatabase.open(directory, { compactionFilter: { notAnOption: true } }).close();
+		honoured = false;
+	} catch {}
+	rmSync(directory, { recursive: true, force: true });
+	if (!honoured) {
+		console.error('This rocksdb-js ignores compactionFilter: no compaction would call the filter');
+		process.exit(1);
+	}
+}
+
 console.log(`rows ${ROWS}, median of ${ROUNDS} full compactions each; CPU is the whole process`);
 for (const [name, makeRow] of Object.entries(MIXES)) {
 	const baseline = await measure(makeRow, false, name);
