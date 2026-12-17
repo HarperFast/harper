@@ -74,6 +74,18 @@ async function dataSocket(subscriber, signal) {
 	return undefined;
 }
 
+// One poll of a wait: a pooled keep-alive socket can land on the stalled worker, and without its own bound only
+// the wait's deadline would end the request. An aborted request's socket is dropped, so the next poll dials anew.
+async function polledDataSocket(subscriber, signal) {
+	const probe = AbortSignal.any([signal, AbortSignal.timeout(PROBE_FLOOR_MS)]);
+	try {
+		return await dataSocket(subscriber, probe);
+	} catch (error) {
+		if (signal.aborted || !probe.aborted) throw error;
+		return undefined;
+	}
+}
+
 async function hasRow(node, id, signal) {
 	const result = await sendOperation(
 		node,
@@ -158,7 +170,7 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		);
 		const owning = await waitForCondition(
 			async (signal) => {
-				const socket = await dataSocket(subscriber, signal);
+				const socket = await polledDataSocket(subscriber, signal);
 				return socket?.connected === true && socket.threadId ? socket : false;
 			},
 			{
@@ -174,7 +186,7 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 
 		const relocated = await waitForCondition(
 			async (signal) => {
-				const socket = await dataSocket(subscriber, signal);
+				const socket = await polledDataSocket(subscriber, signal);
 				return socket?.connected === true && socket.threadId !== stalledThreadId ? socket : false;
 			},
 			{
