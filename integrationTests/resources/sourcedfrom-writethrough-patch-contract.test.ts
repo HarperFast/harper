@@ -380,6 +380,46 @@ suite('Incremental writes through a sourcedFrom caching table', { skip: SKIP_SUI
 				strictEqual(response.status, 204, JSON.stringify(response));
 				await assertWritten('staticPutOnly', 'OfferStaticPutOnly', cold, 'patched cold');
 			});
+
+			test('PATCHes of one cached record from several connections each keep their field at the origin', async () => {
+				const table = 'OfferObjPutOnly';
+				const bucket = 'objPutOnly';
+				const changes = { sku: 'SKU-changed', tier: 'silver', price: 555, title: 'changed', versionTag: 'v9' };
+
+				async function assertChanged(record: OriginRecord, label: string) {
+					for (const [where, held] of [
+						['origin', origin.held(bucket, record.id)],
+						['cache', await cached(table, record.id)],
+					] as const) {
+						for (const [name, value] of Object.entries(changes))
+							strictEqual(held?.[name], value, `${label} ${record.id} ${where}: ${name}`);
+						strictEqual(held?.blobSha, record.bannerSha256, `${label} ${record.id} ${where}: Blob digest`);
+					}
+				}
+
+				// each request opens its own connection, and the four workers share them out
+				for (let round = 0; round < 12; round++) {
+					const record = seed(bucket, String(300 + round), 'v1', 100);
+					await read(table, record.id);
+					const responses = await Promise.all(
+						Object.entries(changes).map(([name, value]) =>
+							request('PATCH', `/${table}/${record.id}`, { [name]: value })
+						)
+					);
+					for (const response of responses) strictEqual(response.status, 204, JSON.stringify(response));
+					strictEqual(origin.count('PUT', bucket, record.id), 5);
+					await assertChanged(record, 'at once');
+				}
+
+				// one after the other: each next writer can run on a worker that did not make the write before it
+				for (let round = 0; round < 4; round++) {
+					const record = seed(bucket, String(400 + round), 'v1', 100);
+					await read(table, record.id);
+					for (const [name, value] of Object.entries(changes))
+						strictEqual((await request('PATCH', `/${table}/${record.id}`, { [name]: value })).status, 204);
+					await assertChanged(record, 'in turn');
+				}
+			});
 		});
 	}
 });

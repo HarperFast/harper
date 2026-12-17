@@ -37,6 +37,7 @@ describe('Incremental writes through a caching table to its source', function ()
 			unavailable: false,
 			gates: [],
 			putGates: [],
+			putHolds: new Map(),
 			putsStarted: 0,
 			conditional: false,
 		};
@@ -71,7 +72,10 @@ describe('Incremental writes through a caching table to its source', function ()
 	async function replace(origin, id, record) {
 		const plain = await stored(record);
 		origin.putsStarted++;
-		await origin.putGates.shift();
+		// a hold is for one record's next put, whichever put reaches the origin first
+		const hold = origin.putHolds.get(id);
+		origin.putHolds.delete(id);
+		await (hold ?? origin.putGates.shift());
 		origin.puts.push(plain);
 		origin.records.set(id, plain);
 	}
@@ -197,6 +201,7 @@ describe('Incremental writes through a caching table to its source', function ()
 				origin.availabilityFailure = undefined;
 				origin.gates.length = 0;
 				origin.putGates.length = 0;
+				origin.putHolds.clear();
 				origin.putsStarted = 0;
 				origin.conditional = false;
 			});
@@ -734,8 +739,177 @@ describe('Incremental writes through a caching table to its source', function ()
 				assert.deepStrictEqual(origin.records.get('replaced'), { id: 'replaced', title: 'replacement' });
 				assert.strictEqual(await lastLogged(Table, 'replaced'), 'put');
 			});
+
+			describe('writers of one cached record', function () {
+				async function warm(id) {
+					seed(origin, id);
+					await Table.get(id);
+					await filled(Table, id);
+					origin.gets = 0;
+				}
+				// a transaction whose put for `id` has settled while its commit waits on the put for `held`
+				function holdPut(id) {
+					let proceed;
+					origin.putHolds.set(id, new Promise((resolve) => (proceed = resolve)));
+					return proceed;
+				}
+				function refusePut(id) {
+					const refusal = Promise.reject(new Error('origin refused'));
+					refusal.catch(() => {});
+					origin.putHolds.set(id, refusal);
+				}
+				function pendingCommit(id, held, change) {
+					const proceed = holdPut(held);
+					const context = {};
+					const committing = transaction(context, () =>
+						Promise.all([Table.patch(id, change, context), Table.patch(held, { title: 'held' }, context)])
+					);
+					committing.catch(() => {});
+					return { committing, proceed, started: waitFor(() => origin.puts.length === 1 && origin.putsStarted === 2) };
+				}
+
+				it('keep every field when they patch it at once', async function () {
+					await warm('crowd');
+					const fields = {};
+					const writes = [];
+					for (let i = 0; i < 6; i++) {
+						fields['field' + i] = i;
+						writes.push(Table.patch('crowd', { ['field' + i]: i }));
+					}
+					await Promise.all(writes);
+					assert.ok(!Table.primaryStore.hasLock('crowd'));
+					assert.strictEqual(origin.puts.length, 6);
+					await assertOrigin(origin, 'crowd', fields);
+					await assertCached(Table, 'crowd', fields);
+				});
+
+				it('keep every field when one starts before the other has committed', async function () {
+					await warm('window');
+					await warm('window-held');
+					const first = pendingCommit('window', 'window-held', { title: 'first' });
+					await first.started;
+					// the lock is given back as the put settles, not held for the commit
+					await waitFor(() => !Table.primaryStore.hasLock('window'));
+					await Table.patch('window', { price: 20 });
+					// the cache did not hold the first change yet, so the second writer asked the source
+					assert.strictEqual(origin.gets, 1);
+					await assertOrigin(origin, 'window', { title: 'first', price: 20 });
+					first.proceed();
+					await first.committing;
+					await assertOrigin(origin, 'window', { title: 'first', price: 20 });
+					await assertCached(Table, 'window', { title: 'first', price: 20 });
+				});
+
+				it('patch from the cache again once an earlier write has committed', async function () {
+					await warm('settled');
+					await Table.patch('settled', { title: 'first' });
+					await Table.patch('settled', { price: 20 });
+					assert.strictEqual(origin.gets, 0);
+					assert.ok(!isStub(Table, 'settled'));
+					await assertOrigin(origin, 'settled', { title: 'first', price: 20 });
+					await assertCached(Table, 'settled', { title: 'first', price: 20 });
+				});
+
+				it('do not make a read of the record wait for a put', async function () {
+					await warm('read');
+					const proceed = holdPut('read');
+					const patching = Table.patch('read', { title: 'patched' });
+					await waitFor(() => origin.putsStarted === 1);
+					assert.strictEqual((await Table.get('read')).title, 'original');
+					proceed();
+					await patching;
+					await assertCached(Table, 'read', { title: 'patched' });
+				});
+
+				it('refuse an only-if-cached write while an earlier write has not committed', async function () {
+					await warm('cached-only');
+					await warm('cached-only-held');
+					const first = pendingCommit('cached-only', 'cached-only-held', { title: 'first' });
+					await first.started;
+					await assert.rejects(
+						async () => Table.patch('cached-only', { price: 20 }, { onlyIfCached: true }),
+						(error) => error.statusCode === 504
+					);
+					assert.ok(!Table.primaryStore.hasLock('cached-only'));
+					first.proceed();
+					await first.committing;
+					await Table.patch('cached-only', { price: 30 }, { onlyIfCached: true });
+					await assertOrigin(origin, 'cached-only', { title: 'first', price: 30 });
+				});
+
+				it('find the record invalidated after a write that reached the source was not committed', async function () {
+					await warm('aborted');
+					await warm('aborted-refused');
+					refusePut('aborted-refused');
+					const context = {};
+					await assert.rejects(
+						async () =>
+							transaction(context, () =>
+								Promise.all([
+									Table.patch('aborted', { title: 'kept by the source' }, context),
+									Table.patch('aborted-refused', { title: 'refused' }, context),
+								])
+							),
+						/origin refused/
+					);
+					// the refusal ends the transaction while the other put can still be on its way
+					await waitFor(() => origin.puts.length === 1);
+					await assertOrigin(origin, 'aborted', { title: 'kept by the source' });
+					// the source may hold either change, so neither entry is a base or an answer any more
+					await waitFor(() => isStub(Table, 'aborted') && isStub(Table, 'aborted-refused'));
+					assert.strictEqual(await lastLogged(Table, 'aborted'), 'invalidate');
+					await Table.patch('aborted', { price: 20 });
+					await assertOrigin(origin, 'aborted', { title: 'kept by the source', price: 20 });
+					await assertCached(Table, 'aborted', { title: 'kept by the source', price: 20 });
+					// counted out by the invalidation: the next write merges onto the cache again
+					await filled(Table, 'aborted');
+					origin.gets = 0;
+					await Table.patch('aborted', { revision: 'v2' });
+					assert.strictEqual(origin.gets, 0);
+					await assertOrigin(origin, 'aborted', { title: 'kept by the source', price: 20, revision: 'v2' });
+				});
+
+				it('release the record when the put fails', async function () {
+					await warm('refused');
+					refusePut('refused');
+					await assert.rejects(async () => Table.patch('refused', { title: 'patched' }), /origin refused/);
+					assert.ok(!Table.primaryStore.hasLock('refused'));
+					await waitFor(() => isStub(Table, 'refused'));
+					await assertOrigin(origin, 'refused', {});
+					await Table.patch('refused', { title: 'patched' });
+					await assertOrigin(origin, 'refused', { title: 'patched' });
+				});
+			});
 		});
 	}
+
+	describe('many cached records patched in one transaction', function () {
+		it('are merged from the cache, whatever they share with each other', async function () {
+			const records = new Map();
+			let gets = 0;
+			const Table = cachingTable(
+				{
+					get: (id) => {
+						gets++;
+						return { ...records.get(id) };
+					},
+					put: (id, record) => void records.set(id, { ...record }),
+				},
+				[{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'price' }]
+			);
+			// more records than the table has stripes for its pending writes
+			const ids = Array.from({ length: 1100 }, (_, i) => 'row-' + i);
+			for (const id of ids) records.set(id, { id, title: 'original', price: 10 });
+			await Promise.all(ids.map((id) => Table.get(id)));
+			await waitFor(() => ids.every((id) => !Table.primaryStore.hasLock(id) && Table.primaryStore.getEntry(id)?.value));
+			gets = 0;
+			const context = {};
+			await transaction(context, () => Promise.all(ids.map((id) => Table.patch(id, { price: 20 }, context))));
+			assert.strictEqual(gets, 0);
+			for (const id of ids) assert.deepStrictEqual(records.get(id), { id, title: 'original', price: 20 });
+			assert.ok(ids.every((id) => !(Table.primaryStore.getEntry(id).metadataFlags & INVALIDATED)));
+		});
+	});
 
 	for (const shape of ['plain object', 'Resource subclass']) {
 		describe(`a ${shape} source with patch`, function () {
