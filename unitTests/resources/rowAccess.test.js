@@ -249,6 +249,12 @@ describe('@rowAccess (#5166)', () => {
 				comparator: 'between',
 				value: ['b', 'm'],
 			});
+			// numeric strings order as numbers, so '10' is above '2'
+			assert.deepStrictEqual(bindRowAccess(ranged, 'read', principal('u1', { range: ['2', '10'] })), {
+				attribute: 'level',
+				comparator: 'between',
+				value: ['2', '10'],
+			});
 			const outside = compileRowAccess({ read: 'level=not_between=$user.claims.range' }, ATTRIBUTES);
 			assert.deepStrictEqual(bindRowAccess(outside, 'read', principal('u1', { range: [2, 4] })), {
 				attribute: 'level',
@@ -276,6 +282,12 @@ describe('@rowAccess (#5166)', () => {
 				[{}, 5],
 				new Array(2),
 				Object.assign(new Array(2), { 1: 5 }),
+				['', 5],
+				[2, ''],
+				[4, 2],
+				['4', '2'],
+				['10', 9],
+				['m', 'b'],
 			]) {
 				const claims = range === undefined ? {} : { range };
 				assert.strictEqual(bindRowAccess(ranged, 'read', principal('u1', claims)), false, JSON.stringify(range));
@@ -370,7 +382,6 @@ describe('@rowAccess (#5166)', () => {
 			assert.deepStrictEqual(ids, ['l2', 'l3', 'l4']);
 			assert.strictEqual((await Levels.get('l3', { user: ranged }))?.level, 3);
 			assert.equal(await Levels.get('l5', { user: ranged }), undefined);
-			// a claim that is not a range reads no rows, rather than failing the query
 			const scalar = principal('dave', { range: 3 });
 			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
 			assert.equal(await Levels.get('l3', { user: scalar }), undefined);
@@ -382,6 +393,9 @@ describe('@rowAccess (#5166)', () => {
 				assert.deepStrictEqual(outside, ['l1', 'l5']);
 				assert.equal(await Levels.get('l3', { user: ranged }), undefined);
 				assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
+				const inverted = principal('erin', { range: [4, 2] });
+				assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: inverted })), []);
+				assert.equal(await Levels.get('l3', { user: inverted }), undefined);
 			} finally {
 				Levels.setRowAccess({ read: 'level=between=$user.claims.range' });
 			}

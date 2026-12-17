@@ -316,8 +316,8 @@ function compareUserValue(userValue: unknown, comparator: string, literal: unkno
 
 /**
  * `attr=between=$user.claims.<name>`, where the claim is the whole range. It fails closed before any negation, which
- * would otherwise turn the failure into a match: the search rejects a range that is not a pair, and opens one at a
- * missing bound.
+ * would otherwise turn the failure into a match: the search rejects a range that is not a pair, opens one at a missing
+ * or empty bound, and an inverted one is empty, so its negation is every row.
  */
 function bindClaimRange(node: Extract<RuleNode, { kind: 'attribute' }>, user: any): BoundRowAccess {
 	const bounds = bindValue(node.value, user);
@@ -326,13 +326,14 @@ function bindClaimRange(node: Extract<RuleNode, { kind: 'attribute' }>, user: an
 	const low = bounds[0];
 	const high = bounds[1];
 	if (!isRangeBound(low) || !isRangeBound(high)) return false;
+	if (isNumeric(low) && isNumeric(high) ? Number(low) > Number(high) : String(low) > String(high)) return false;
 	const condition: Record<string, any> = { attribute: node.attribute, comparator: 'between', value: [low, high] };
 	if (node.negated) condition.negated = true;
 	return condition;
 }
 
 function isRangeBound(value: unknown): boolean {
-	return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
+	return (typeof value === 'string' && value !== '') || (typeof value === 'number' && Number.isFinite(value));
 }
 
 function bindNode(node: RuleNode, user: any): BoundRowAccess {
