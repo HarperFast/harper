@@ -431,6 +431,35 @@ describe('MQTT packets sent right behind a CONNECT that carries credentials (har
 		assert.ok(!(await T.get('a')), 'a publish behind a closed connection took effect');
 	});
 
+	it('drops what waited when a connected listener ends the connection through closeConnection', async () => {
+		const { T, name } = topicTable();
+		const attempts = holdLogins();
+		const client = open();
+		let closed = false;
+		const closeIt = (session) => {
+			closed = true;
+			session.closeConnection();
+		};
+		open.events.once('connected', closeIt);
+		try {
+			client.send(
+				connectPacket('pipelined-listener-close-connection', { username: 'someone', password: Buffer.from('secret') }),
+				publishPacket(`${name}/a`, 'never', 13),
+				generate({ cmd: 'pingreq' })
+			);
+			await waitFor(() => attempts.length === 1);
+			attempts[0].accept();
+			await waitFor(() => closed);
+			await delay(0);
+		} finally {
+			open.events.removeListener('connected', closeIt);
+		}
+		assert.ok(!client.open(), 'the connection stayed open');
+		assert.ok(!client.commands().includes('pingresp'), 'a packet behind a closing connection was served');
+		assert.ok(!client.commands().includes('puback'), 'a publish behind a closing connection was acknowledged');
+		assert.ok(!(await T.get('a')), 'a publish behind a closing connection took effect');
+	});
+
 	it('makes no session for a connection whose next read was malformed, even if the check returns before its close', async () => {
 		const { T, name } = topicTable();
 		const attempts = holdLogins();
