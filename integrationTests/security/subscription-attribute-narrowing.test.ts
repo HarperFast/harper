@@ -31,6 +31,8 @@ const WIDE_ROLE = 'narrowing_wide_role';
 const NARROW_ROLE = 'narrowing_narrow_role';
 const PASSWORD = 'Narrowing-pw-1!';
 const NOTE = 'NOTEVALUE';
+// the MQTT 5 SUBACK reason code
+const NOT_AUTHORIZED = 0x87;
 
 const docRole = (readable: string[]) => ({
 	super_user: false,
@@ -189,12 +191,16 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 			});
 			connecting.once('error', reject);
 		});
-		/** Resolves with the granted QoS: 128 or more, or none, when refused. */
+		/** Resolves with the granted QoS, or NOT_AUTHORIZED; rejects on any other refusal. */
 		const subscribe = () =>
-			new Promise<number | undefined>((res) =>
-				client.subscribe('Doc/#', { qos: 1 }, (error, granted) => res(error ? 128 : granted?.[0]?.qos))
+			new Promise<number>((res, reject) =>
+				client.subscribe('Doc/#', { qos: 1 }, (error, granted) => {
+					if (!error) res(granted![0].qos);
+					else if (/not authorized/i.test(error.message)) res(NOT_AUTHORIZED);
+					else reject(error);
+				})
 			);
-		return { frames, subscribe };
+		return { frames, subscribe, connected: () => client.connected };
 	}
 
 	async function assertNoteDelivered(frames: string[], label: string) {
@@ -268,24 +274,26 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 	test('alter_role ends an MQTT subscription', { skip: skipWebSocket }, async () => {
 		const { role, username } = await roleOf('mqtt');
 		const connection = await connectMqtt(username);
-		ok(((await connection.subscribe()) ?? 128) < 128, 'the subscription is granted');
+		ok((await connection.subscribe()) < 128, 'the subscription is granted');
 		await assertNoteDelivered(connection.frames, 'MQTT alter_role');
 		await narrowRole(role);
 		await assertEnded(connection.frames, 'MQTT alter_role');
+		ok(connection.connected(), 'only the subscription ends');
 	});
 
 	test('alter_user ends an MQTT subscription', { skip: skipWebSocket }, async () => {
 		const username = 'narrowing_mqtt_user';
 		await addUser(username, WIDE_ROLE);
 		const connection = await connectMqtt(username);
-		ok(((await connection.subscribe()) ?? 128) < 128, 'the subscription is granted');
+		ok((await connection.subscribe()) < 128, 'the subscription is granted');
 		await assertNoteDelivered(connection.frames, 'MQTT alter_user');
 		await moveToNarrowRole(username);
 		await assertEnded(connection.frames, 'MQTT alter_user');
+		ok(connection.connected(), 'only the subscription ends');
 	});
 
 	test(
-		'a SUBSCRIBE on an MQTT connection authenticated before alter_role delivers no note',
+		'an MQTT connection authenticated before alter_role is refused SUBSCRIBE until it reconnects',
 		{ skip: skipWebSocket },
 		async () => {
 			const { role, username } = await roleOf('mqtt_stale');
@@ -294,12 +302,15 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 			await narrowRole(role);
 			// the user-change notification reaches every thread
 			await sleep(1000);
-			const granted = await connection.subscribe();
+			strictEqual(await connection.subscribe(), NOT_AUTHORIZED, 'the SUBSCRIBE is refused');
+			strictEqual(await connection.subscribe(), NOT_AUTHORIZED, 'and so is the next one');
+			ok(connection.connected(), 'the refusal leaves the connection open');
+			const reconnected = await connectMqtt(username);
+			ok((await reconnected.subscribe()) < 128, 'a new connection subscribes');
 			await putDoc('stale after');
-			ok(await waitFor(() => hasNote(superUserStream, 'stale after')));
-			await sleep(500);
-			ok(!connection.frames.some((frame) => frame.includes(NOTE)), `delivered: ${connection.frames}`);
-			ok(granted === undefined || granted >= 128, `the SUBSCRIBE was granted QoS ${granted}`);
+			ok(await waitFor(() => hasTitle(reconnected.frames, 'stale after')), 'with the new list');
+			const frames = [...connection.frames, ...reconnected.frames];
+			ok(!frames.some((frame) => frame.includes(NOTE)), `delivered: ${frames}`);
 		}
 	);
 });
