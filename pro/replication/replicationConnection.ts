@@ -11894,7 +11894,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								// code — so a second close here would only overwrite the reason.
 								if (closed || wsClosed) return;
 								closed = true;
-								// as the inbound catch-all: an internal fault is not a policy rejection
+								// 1011, never 1008: an internal fault must stay on the transient retry schedule
 								close(1011, 'Error handling subscription to node ' + error);
 							});
 						break;

@@ -345,8 +345,12 @@ export async function start(options) {
 				} else {
 					// A bare 'Unauthorized' cannot tell a trust problem from a missing registration. The fixed prefix
 					// survives the 123-byte close-reason cap; credentials on the request can still authorize it below.
+					const remedy =
+						authorizationError === 'CERT_HAS_EXPIRED' || authorizationError === 'CERT_NOT_YET_VALID'
+							? 'check its validity dates'
+							: "add its CA to this node's trusted CAs or turn on enableRootCAs";
 					(request as any)._replicationAuthRejectReason =
-						`certificate not accepted (${authorizationError}) from ${request.peerCertificate?.subjectaltname ?? request.ip}; add its CA to this node's trusted CAs or turn on enableRootCAs`;
+						`certificate not accepted (${authorizationError}) from ${request.peerCertificate?.subjectaltname ?? request.ip}; ${remedy}`;
 				}
 			}
 		}

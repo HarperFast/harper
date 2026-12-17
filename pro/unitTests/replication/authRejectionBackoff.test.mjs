@@ -44,7 +44,6 @@ describe('isAuthRejection', () => {
 		for (const reason of [
 			'Unauthorized',
 			'Unauthorized database subscription to data',
-			// a connection-setup refusal of a credential with no replication grant
 			'Unauthorized replication principal',
 			'Node name mismatch',
 			'no hdb_nodes entry for IP 10.0.0.9; run add_node from this node specifying the peer URL to register it',
@@ -65,7 +64,6 @@ describe('isAuthRejection', () => {
 			[1008, 'Invalid sequence idNaN'],
 			[1008, 'Invalid copy anchor'],
 			[1008, 'Connection has no subscriptions and is no longer used'],
-			// a local setup fault and a reply-only protocol close are not refusals by the peer
 			[1008, 'Replication database setup failed'],
 			[1008, 'Expected an operation response'],
 			[1008, ''],
