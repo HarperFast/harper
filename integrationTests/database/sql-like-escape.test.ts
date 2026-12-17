@@ -15,7 +15,8 @@ const ENGINE = process.env.HARPER_STORAGE_ENGINE ?? 'rocksdb';
 const IPS = ['t_0', 'tx0', 't!x0', 't!_0', 't0%', 't0!z', 't0a'];
 // The long value lives in the unindexed column: index keys have a size limit.
 const LONG = { id: 'long', ip: 'tlong', note: 'a'.repeat(10_000), flag: 'none' };
-const SEED = [...IPS.map((ip) => ({ id: ip, ip, note: ip, flag: 'none' })), LONG];
+const CASED = ['Keep-1', 'KEEP-2', 'keep-3'];
+const SEED = [...[...IPS, ...CASED].map((ip) => ({ id: ip, ip, note: ip, flag: 'none' })), LONG];
 const ALL_IDS = SEED.map((row) => row.id).sort();
 
 const ESCAPE_CASES: { where: string; expected: string[] }[] = [
@@ -25,6 +26,10 @@ const ESCAPE_CASES: { where: string; expected: string[] }[] = [
 	{ where: `ip LIKE 't0!%%' ESCAPE '!'`, expected: ['t0%'] },
 	{ where: `ip LIKE 't0%'`, expected: ['t0!z', 't0%', 't0a'] },
 	{ where: `ip LIKE 't0!%'`, expected: ['t0!z'] },
+	{ where: `ip ILIKE 'keep%'`, expected: ['KEEP-2', 'Keep-1', 'keep-3'] },
+	{ where: `ip ~~* 'KEEP-1'`, expected: ['Keep-1'] },
+	{ where: `ip ILIKE 'k%' AND ip NOT ILIKE 'keep-1'`, expected: ['KEEP-2', 'keep-3'] },
+	{ where: `ip ILIKE 'k%' AND note !~~* '%P-2'`, expected: ['Keep-1', 'keep-3'] },
 ];
 
 const REDOS_PATTERNS = ['%_%_%_%_%_%_%_%_%_%_%_%_%_%_Z', '%a%a%a%a%a%a%a%a%a%a%a%a%a%aZ'];

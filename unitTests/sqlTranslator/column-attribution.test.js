@@ -76,6 +76,52 @@ describe('SQL column attribution for attribute permissions', () => {
 		});
 	});
 
+<<<<<<< HEAD
+=======
+	describe('DISTINCT ON', () => {
+		it('records the DISTINCT ON column, which decides how many rows the statement returns', () => {
+			const bucket = bucketFor('SELECT DISTINCT ON (ssn) label FROM data.L');
+			assert.ok(attributesOf(bucket, 'data', 'L').includes('ssn'));
+			assert.ok(attributesOf(bucket, 'data', 'L').includes('label'));
+		});
+
+		it('refuses a role that may not read the DISTINCT ON column and admits one that may', () => {
+			const distinctOnSsn = 'SELECT DISTINCT ON (ssn) label FROM data.L';
+			withLSchema(() => {
+				assert.ok(checkSelect(distinctOnSsn, roleReading('id', 'label')), 'ssn is not readable');
+				assert.strictEqual(checkSelect(distinctOnSsn, roleReading('id', 'label', 'ssn')), null);
+				assert.strictEqual(
+					checkSelect('SELECT DISTINCT ON (label) label FROM data.L', roleReading('id', 'label')),
+					null
+				);
+			});
+		});
+
+		it('attributes a qualified DISTINCT ON column to its table and reports an unknown qualifier', () => {
+			const joined = bucketFor('SELECT DISTINCT ON (r.code) l.label FROM data.L l JOIN data.R r ON l.id = r.id');
+			assert.ok(attributesOf(joined, 'data', 'R').includes('code'));
+			assert.ok(!attributesOf(joined, 'data', 'L').includes('code'));
+			assert.deepStrictEqual(bucketFor('SELECT DISTINCT ON (x.ssn) label FROM data.L').getUnresolvedColumnRefs(), [
+				'x.ssn',
+			]);
+		});
+	});
+
+	describe('ILIKE', () => {
+		it('records both operands and the ESCAPE of every LIKE-family operator, and refuses a role that may not read them', () => {
+			for (const op of ['ILIKE', 'NOT ILIKE', '~~*', '!~~*', 'LIKE', 'NOT LIKE']) {
+				const sql = `SELECT id FROM data.L WHERE label ${op} ssn ESCAPE '!'`;
+				const recorded = attributesOf(bucketFor(sql), 'data', 'L');
+				assert.ok(recorded.includes('label') && recorded.includes('ssn'), op);
+				withLSchema(() => {
+					assert.ok(checkSelect(sql, roleReading('id', 'label')), `${op}: ssn is not readable`);
+					assert.strictEqual(checkSelect(sql, roleReading('id', 'label', 'ssn')), null, op);
+				});
+			}
+		});
+	});
+
+>>>>>>> d5a83bfbf (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 	describe('unqualified columns in a join', () => {
 		it('attributes an unqualified ON column to the joined table that declares it', () => {
 			const bucket = bucketFor(`SELECT l.label FROM data.L l JOIN data.R r ON l.label = r.label AND code = 'c1'`);
