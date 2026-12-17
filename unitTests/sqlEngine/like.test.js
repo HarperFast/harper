@@ -571,20 +571,16 @@ describe('sqlEngine ILIKE', () => {
 				left: { kind: 'column', name: 'v' },
 				right: { kind: 'literal', value: 'x', sqlType: 'string' },
 			};
-			for (const [pattern, comparator] of [
-				['%ab', 'ends_with'],
-				['%ab%', 'contains'],
-			]) {
+			for (const pattern of ['%ab', '%ab%']) {
 				const expr = ilikeExpr(pattern);
 				assert.deepStrictEqual(convert(expr).conditions, [], pattern);
 				assert.strictEqual(convert(expr).residual, expr, pattern);
 				const or = { kind: 'logical', op: 'or', args: [{ kind: 'logical', op: 'and', args: [driver, expr] }, driver] };
-				assert.deepStrictEqual(
-					convert(or).conditions[0].conditions[0].conditions[1],
-					either(comparator, ['ab', 'aB', 'Ab', 'AB']),
-					pattern
-				);
+				assert.strictEqual(convert(or).residual, or, pattern);
 			}
+			assert.deepStrictEqual(convert(ilikeExpr('%12%')).conditions, [
+				{ attribute: 'v', comparator: 'contains', value: '12' },
+			]);
 			assert.deepStrictEqual(convert(ilikeExpr('a1-b2-c%')).conditions, [
 				either('starts_with', ['a1-b2-c', 'a1-b2-C', 'a1-B2-c', 'a1-B2-C', 'A1-b2-c', 'A1-b2-C', 'A1-B2-c', 'A1-B2-C']),
 			]);
