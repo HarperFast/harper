@@ -394,9 +394,9 @@ export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment
 /**
  * The unsubscribes that drop an entry from its previous owner: the primary session, and each failover
  * subscription proxied through this peer that the same worker holds. A proxy is cached under its own node's
- * key, so the primary's unsubscribe never reaches it, and its reports carry no assignment to fence; left in
- * place, it reconnects when the worker yields and reports against the replacement. Releasing the status
- * claim first keeps either teardown from stamping over the new owner's, and its disconnect from being posted.
+ * key, so the primary's unsubscribe never reaches it; left in place, it reconnects when the worker yields.
+ * Releasing the status claim first keeps either teardown from stamping over the new owner's, and its
+ * disconnect from being posted.
  */
 /**
  * Record which worker runs a proxied failover subscription, once its subscribe was dispatched: only the worker
@@ -524,9 +524,14 @@ function retireStalledOwner(
 	const { messages, proxies } = stalledOwnerRetirements(entry, database, url, name, (node) =>
 		proxyWorker(database, url, node)
 	);
-	for (const message of messages) worker.postMessage(message);
-	// Retired with the primary, so their records go too; each is placed again with a fresh one.
-	for (const node of proxies) proxyOwners.delete(proxyOwnerKey(database, url, node));
+	try {
+		for (const message of messages) worker.postMessage(message);
+	} catch (error) {
+		// The entry is replaced either way; the old session is fenced by its assignment.
+		logger.warn('Error retiring a stalled owner', database, name, error);
+	}
+	// Ownerless until placed again: their old sessions are fenced and none reads the shared node's worker.
+	for (const node of proxies) proxyOwners.set(proxyOwnerKey(database, url, node), { onMain: false });
 	return proxies;
 }
 
@@ -2020,11 +2025,15 @@ export async function startOnMainThread(options) {
 				}
 				// Keep the entry for URL/iterator cleanup, but bypass the reuse fast path after an
 				// explicit unsubscribe so restoring membership can schedule subscribe-to-node again.
+				// Its hosted proxies would keep relaying through a peer this node dropped. Only a peer that stopped
+				// relaying hands them on; this node no longer replicating the database moves nothing.
+				const keepsRelaying = Boolean(selfNodeRow?.replicates) && Boolean(databases[databaseName]);
 				if (existingEntry) {
 					existingEntry.unsubscribed = true;
-					// Its hosted proxies would keep relaying through a peer this node dropped. Only a peer that stopped
-					// replicating hands them on; this node stopping moves nothing.
-					moveHostedProxies(existingEntry, databaseName, node.name, Boolean(selfNodeRow?.replicates));
+					moveHostedProxies(existingEntry, databaseName, node.name, keepsRelaying);
+				} else if (hostedProxies) {
+					// A stale owner's entry was dropped above, and no replacement takes its proxies.
+					moveHostedProxies({ url: getNodeURL(node), nodes: hostedProxies }, databaseName, node.name, keepsRelaying);
 				}
 				subscribeSetupScheduler.cancel(getNodeURL(node), databaseName);
 				if (existingEntry) {
@@ -2106,6 +2115,7 @@ export async function startOnMainThread(options) {
 				if (
 					!failoverWorkerEntry ||
 					failoverWorkerEntry.connected === false ||
+					failoverWorkerEntry.unsubscribed ||
 					failoverWorkerEntry.nodes[0].shard !== shard ||
 					!shardingPeerCanRelay(connection.database, nextNodeName)
 				) {
@@ -2233,14 +2243,18 @@ export async function startOnMainThread(options) {
 		// Only a proxy gets an assignment of its own: a direct restore shares the primary connection's key on the
 		// worker and must not replace the primary's.
 		const proxied = node.url !== url;
-		if (proxied) request.assignment = ++nextAssignment;
+		const key = proxied ? proxyOwnerKey(database, url, node) : undefined;
+		if (proxied) {
+			request.assignment = ++nextAssignment;
+			// Ownerless until dispatched, so a placement that throws or is dropped reads as having no worker (never the
+			// shared node's) and the sweep places it again; its reports are fenced meanwhile.
+			proxyOwners.set(key, { onMain: false });
+		}
 		const outcome = dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode);
 		recordProxyWorker(node, outcome, worker);
 		if (proxied) {
-			const key = proxyOwnerKey(database, url, node);
-			// A dropped placement has no owner, so the sweep places it again and its reports are fenced meanwhile.
-			if (outcome === 'deferred') proxyOwners.delete(key);
-			else {
+			if (outcome === 'worker') ensureWorkerExitHandler(worker);
+			if (outcome !== 'deferred') {
 				proxyOwners.set(key, {
 					worker: outcome === 'worker' ? worker : undefined,
 					onMain: outcome === 'main',

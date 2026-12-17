@@ -85,6 +85,22 @@ describe('proxy owner records', () => {
 		assert.strictEqual(proxyWorker('data', peerUrl, node), proxyOwner);
 		assert.strictEqual(proxyWorker('data', 'wss://elsewhere:9933', node), node.worker, 'no record: the node’s own');
 	});
+	it('read a proxy whose placement threw or was dropped as having no worker, so the sweep places it again', () => {
+		const node = failedNode(worker(5));
+		proxyOwners.set(proxyOwnerKey('data', peerUrl, node), { onMain: false });
+		assert.strictEqual(proxyWorker('data', peerUrl, node), undefined);
+		const entry = { url: peerUrl, nodes: [{ name: 'peer', url: peerUrl }, node] };
+		const map = new Map([[peerUrl, new Map([['data', entry]])]]);
+		const pool = [node.worker];
+		assert.deepStrictEqual(
+			findSilentProxies(map, pool, pool, (database, e, n) => proxyWorker(database, e.url, n)),
+			[{ entry, database: 'data', node, live: false }]
+		);
+	});
+	it('fence every report of a proxy that has no owner yet', () => {
+		const report = { url: peerUrl, subscriptionUrl: failedUrl, assignment: 4 };
+		assert.strictEqual(isRetiredSessionReport({ assignment: 1 }, report, { onMain: false }), true);
+	});
 });
 
 describe('retireProxy', () => {
