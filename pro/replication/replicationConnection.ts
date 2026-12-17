@@ -4620,10 +4620,33 @@ const ownMessageIdentity = (tableId: number, id: any, version: number) =>
 	`${tableId}:${version}:${toBufferKey(id).toString('latin1')}`;
 
 /**
- * The messages this node's own log holds at `txnLogKey`, from transactions read through their `endTxn` only:
- * replayLogs may not restore a torn transaction's readable prefix.
+ * Whether a logged message holds the bytes of every blob it carries. A publish stores a new blob inside the
+ * entry (`saveInRecord`), but one that reuses a stored blob logs a reference to that blob's file, which is not
+ * synced with the log, so the entry cannot vouch for it.
  */
-export function ownMessagesLoggedAt(auditStore: any, txnLogKey: number): Set<string> {
+function ownMessageHoldsItsBlobs(entry: any, primaryStore: any): boolean {
+	if (!primaryStore) return false;
+	let inline = true;
+	try {
+		findBlobsInObject(entry.getValue(primaryStore), (blob) => {
+			if (getFileId(blob) != null) inline = false;
+		});
+	} catch {
+		return false;
+	}
+	return inline;
+}
+
+/**
+ * The messages this node's own log holds at `txnLogKey`, from transactions read through their `endTxn` only:
+ * replayLogs may not restore a torn transaction's readable prefix. A message with blobs counts only when its
+ * entry holds them (`primaryStoreFor` gives its table's store).
+ */
+export function ownMessagesLoggedAt(
+	auditStore: any,
+	txnLogKey: number,
+	primaryStoreFor: (tableId: number) => any
+): Set<string> {
 	const logged = new Set<string>();
 	// several transactions can share a key
 	let unfinished: string[] = [];
@@ -4631,7 +4654,11 @@ export function ownMessagesLoggedAt(auditStore: any, txnLogKey: number): Set<str
 		const range: any = auditStore.getRange({ start: txnLogKey, exactStart: true, log: 'local' });
 		for (const entry of range) {
 			if (entry.txnLogKey !== txnLogKey) break;
-			if (entry.type === 'message') unfinished.push(ownMessageIdentity(entry.tableId, entry.recordId, entry.version));
+			if (
+				entry.type === 'message' &&
+				(!(entry.extendedType & HAS_BLOBS) || ownMessageHoldsItsBlobs(entry, primaryStoreFor(entry.tableId)))
+			)
+				unfinished.push(ownMessageIdentity(entry.tableId, entry.recordId, entry.version));
 			if (entry.endTxn) {
 				for (const identity of unfinished) logged.add(identity);
 				unfinished = [];
@@ -12486,7 +12513,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						(!hasBlobs && isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version)) ||
 						(auditRecord.type === 'message' &&
 							isHeldOwnMessage(
-								(frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey)),
+								(frameOwnMessages ??= ownMessagesLoggedAt(
+									auditStore,
+									frameTxnLogKey,
+									(tableId) => tableSubscriptionToReplicator?.tableById?.[tableId]?.primaryStore
+								)),
 								tableDecoder.table?.tableId,
 								id,
 								auditRecord.version

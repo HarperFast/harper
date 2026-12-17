@@ -122,7 +122,7 @@ describe('a returned own message that carries a blob', function () {
 
 	afterEach(() => socket?.close());
 
-	async function returnAt(txnLogKey, own) {
+	async function returnAt(txnLogKey, own, encodedRecord = own.getBinaryValue()) {
 		const id = `barrier-${barrier++}`;
 		const encodedBarrier = Buffer.from(Media.primaryStore.encoder.encode({ id, n: 1 }));
 		const version = Date.now();
@@ -147,7 +147,7 @@ describe('a returned own message that carries a blob', function () {
 					version: own.version,
 					nodeId: OWN_ON_PEER,
 					extendedType: own.extendedType & ~0xff,
-					encodedRecord: own.getBinaryValue(),
+					encodedRecord,
 				},
 			])
 		);
@@ -184,6 +184,24 @@ describe('a returned own message that carries a blob', function () {
 		const own = await publishClip('held-clip');
 		await returnAt(own.txnLogKey, own);
 		assert.strictEqual(ownMessages('held-clip').length, 1, 'not logged again under a fresh key');
+	});
+
+	it('is applied when it reuses a stored blob, since its entry holds only a reference to the file', async () => {
+		await Media.put('reused-clip', { payload: await createBlob(Buffer.alloc(64 * 1024, 9)) });
+		await Media.publish('reused-clip', { payload: (await Media.get('reused-clip')).payload });
+		const [own] = ownMessages('reused-clip');
+		assert.ok(own.extendedType & HAS_BLOBS, 'premise: the logged message carries a blob');
+		assert.ok(
+			getFileId(own.getValue(Media.primaryStore).payload) != null,
+			'premise: a reused blob is logged as a reference to its file'
+		);
+		// the peer's copy carries the bytes inline, so no blob stream is needed behind it
+		const payload = await createBlob(Buffer.alloc(64 * 1024, 9));
+		payload.saveInRecord = true;
+		await returnAt(own.txnLogKey, own, Buffer.from(Media.primaryStore.encoder.encode({ id: 'reused-clip', payload })));
+		const logged = ownMessages('reused-clip');
+		assert.strictEqual(logged.length, 2, 'applied under a fresh key, as before blob messages were tied');
+		assert.strictEqual(logged[1].version, own.version);
 	});
 
 	it('is applied when the own log does not hold it at the returned key, as a lost message is', async () => {
