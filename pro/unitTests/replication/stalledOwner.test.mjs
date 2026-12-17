@@ -16,6 +16,7 @@ import {
 	confirmSilentWorkers,
 	dispatchSubscriptionRequest,
 	findSilentProxies,
+	recordProxyWorker,
 	withHostedProxies,
 	findStaleNodeUrls,
 	hasDeadOwner,
@@ -354,6 +355,30 @@ describe('findSilentProxies', () => {
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 		const onStalled = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)] };
 		assert.deepStrictEqual(findSilentProxies(map(onStalled), [healthy, stalled], [healthy, stalled]), []);
+	});
+});
+
+describe('recordProxyWorker', () => {
+	const worker = { threadId: 4 };
+	it('records the worker a subscribe was posted to, without making it enumerable', () => {
+		const node = { name: 'a' };
+		recordProxyWorker(node, 'worker', worker);
+		assert.strictEqual(node.worker, worker);
+		assert.deepStrictEqual(Object.keys(node), ['name']);
+	});
+	it('records none for a dropped placement, so the reconcile places the proxy again', () => {
+		const node = { name: 'a' };
+		recordProxyWorker(node, 'worker', { threadId: 2 });
+		recordProxyWorker(node, 'deferred', worker);
+		assert.strictEqual(node.worker, undefined);
+		assert.deepStrictEqual(
+			findSilentProxies(
+				new Map([['wss://b:9933', new Map([['data', { url: 'wss://b:9933', nodes: [{ name: 'b' }, node] }]])]]),
+				[worker],
+				[worker]
+			).length,
+			1
+		);
 	});
 });
 
