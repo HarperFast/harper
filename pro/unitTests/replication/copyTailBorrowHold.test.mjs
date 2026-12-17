@@ -37,17 +37,33 @@ describe('claimCopyTailAlias', () => {
 		const steps = [];
 		const files = fileHolds(steps);
 		const claim = claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k1', LOG_KEY, files.hold, probe(true, steps));
-		assert.strictEqual(typeof claim, 'function');
+		assert.strictEqual(claim.borrow, true);
 		assert.deepStrictEqual(steps, ['hold', 'probe']);
 		assert.strictEqual(files.held, 1);
-		claim();
+		claim.release();
+		assert.strictEqual(files.held, 0);
+	});
+
+	it('holds the stored file before probing it for a copy too, until the caller releases it', () => {
+		const steps = [];
+		const files = fileHolds(steps);
+		const claim = claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k2', LOG_KEY, files.hold, probe(true, steps));
+		assert.strictEqual(claim.borrow, false);
+		assert.deepStrictEqual(steps, ['hold', 'probe']);
+		assert.strictEqual(files.held, 1);
+		claim.release();
 		assert.strictEqual(files.held, 0);
 	});
 
 	it('releases the hold when the stored file is gone, and declines the alias', () => {
-		const files = fileHolds();
-		assert.strictEqual(claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k1', LOG_KEY, files.hold, probe(false)), false);
-		assert.strictEqual(files.held, 0);
+		for (const id of ['k1', 'k2']) {
+			const files = fileHolds();
+			assert.strictEqual(
+				claimCopyTailAlias(aliasFor('t', 'k1'), 't', id, LOG_KEY, files.hold, probe(false)),
+				undefined
+			);
+			assert.strictEqual(files.held, 0);
+		}
 	});
 
 	it('releases the hold when probing the stored file throws', () => {
@@ -62,43 +78,37 @@ describe('claimCopyTailAlias', () => {
 		assert.strictEqual(files.held, 0);
 	});
 
-	it('declines without probing a file that is already being reclaimed', () => {
-		const steps = [];
-		const claim = claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k1', LOG_KEY, () => null, probe(true, steps));
-		assert.strictEqual(claim, false);
-		assert.deepStrictEqual(steps, []);
+	it('declines a borrow or a copy of a file already being reclaimed, without probing it', () => {
+		for (const id of ['k1', 'k2']) {
+			const steps = [];
+			assert.strictEqual(
+				claimCopyTailAlias(aliasFor('t', 'k1'), 't', id, LOG_KEY, () => null, probe(true, steps)),
+				undefined
+			);
+			assert.deepStrictEqual(steps, []);
+		}
 	});
 
-	it('gives a GET_RECORD read of the same row its own copy, with no hold to hand off', () => {
-		const steps = [];
-		const files = fileHolds(steps);
-		assert.strictEqual(
-			claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k1', undefined, files.hold, probe(true, steps)),
-			true
-		);
-		assert.deepStrictEqual(steps, ['probe']);
-		assert.strictEqual(files.held, 0);
+	it('makes a GET_RECORD read of the same row a copy, so no hold is left for a frame to adopt', () => {
+		const claim = claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k1', undefined, fileHolds().hold, probe(true));
+		assert.strictEqual(claim.borrow, false);
 	});
 
-	it('gives another row, or the same key in another table, its own copy', () => {
+	it('makes another row, or the same key in another table, a copy', () => {
 		const files = fileHolds();
-		assert.strictEqual(claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k2', LOG_KEY, files.hold, probe(true)), true);
-		assert.strictEqual(claimCopyTailAlias(aliasFor('t', 'k1'), 'u', 'k1', LOG_KEY, files.hold, probe(true)), true);
-		assert.strictEqual(files.held, 0);
+		assert.strictEqual(
+			claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k2', LOG_KEY, files.hold, probe(true)).borrow,
+			false
+		);
+		assert.strictEqual(
+			claimCopyTailAlias(aliasFor('t', 'k1'), 'u', 'k1', LOG_KEY, files.hold, probe(true)).borrow,
+			false
+		);
 	});
 
 	it('matches a composite key by value, not by identity', () => {
-		const files = fileHolds();
-		const claim = claimCopyTailAlias(aliasFor('t', ['a', 1]), 't', ['a', 1], LOG_KEY, files.hold, probe(true));
-		assert.strictEqual(typeof claim, 'function');
-		claim();
-	});
-
-	it('declines a copy whose stored file is gone', () => {
-		assert.strictEqual(
-			claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k2', LOG_KEY, fileHolds().hold, probe(false)),
-			false
-		);
+		const claim = claimCopyTailAlias(aliasFor('t', ['a', 1]), 't', ['a', 1], LOG_KEY, fileHolds().hold, probe(true));
+		assert.strictEqual(claim.borrow, true);
 	});
 });
 
@@ -107,7 +117,7 @@ describe('borrow hold release', () => {
 		const files = fileHolds();
 		const holds = [];
 		for (let i = 0; i < count; i++)
-			holds.push(claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k1', LOG_KEY, files.hold, probe(true)));
+			holds.push(claimCopyTailAlias(aliasFor('t', 'k1'), 't', 'k1', LOG_KEY, files.hold, probe(true)).release);
 		return { files, holds };
 	}
 
@@ -147,7 +157,6 @@ describe('borrow hold release', () => {
 	});
 
 	it('releases the holds of a frame abandoned before its end_txn, as on a superseded connection', () => {
-		// the message handler's finally releases a frame's holds whenever no end_txn took them
 		const { files, holds } = frameWithBorrows(3);
 		releaseBorrowHolds(holds);
 		assert.strictEqual(files.held, 0);
