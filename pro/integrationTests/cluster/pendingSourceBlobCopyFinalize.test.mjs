@@ -4,18 +4,19 @@
  * default (blobTimeout, 900s), so the only thing that reconnects a copy held on the blob is the
  * copy-finalization watchdog: the field shape.
  *
- * Suite 1, a placeholder no receive on the source is completing: the source reports it as never
- * received, the receiver skips it once with a recorded hole, keeps no file of its own for it, the
- * watchdog never fires, and a later write replicates.
+ * Suite 1, the placeholder is on a relay: S received O's record but holds its blob as a placeholder,
+ * and O is down. B copies from S and also knows O. S reports the blob as never received, and B, which
+ * is owed O's records by its own route to O, skips it once and finishes its copy from S. Unfixed, S
+ * answers 503 for good and B's copy never finalizes.
  *
- * Suite 2, a placeholder with a receive in flight that never ends (the fixture holds core's
- * receive-in-flight registration on the source's file, a 503-forever source): the receiver holds, and
- * the harper-pro#432 budget exhausts on the copy-finalize reconnect path at the configured cycle count.
+ * Suite 2, the placeholder is on the record's origin, the only route that carries it: the receiver
+ * holds, as before, and the harper-pro#432 budget exhausts on the copy-finalize reconnect path at the
+ * configured cycle count.
  */
 
 import { suite, test, before, after } from 'node:test';
 import { ok, equal } from 'node:assert';
-import { cp, mkdtemp, open, readdir } from 'node:fs/promises';
+import { cp, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect as netConnect } from 'node:net';
@@ -37,7 +38,6 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 const SEED_RECORDS = 6;
 const COPY_FINALIZE_TIMEOUT_MS = 4000;
 const ESCALATION_CYCLES = 3;
-const PENDING_TYPE = 0xfe; // core's blob header type for a placeholder
 const SOURCE_FIXTURES = ['fixture-blob-pending-source', 'fixture-large-blob-authoritative'];
 const RECEIVER_FIXTURES = ['fixture-large-blob-authoritative'];
 
@@ -62,9 +62,8 @@ async function waitForPort(host, port, timeoutMs = 30000) {
 const count = (log, pattern) => (log.match(pattern) ?? []).length;
 const FINALIZE_WATCHDOG_FIRE = /Copy-finalization watchdog/g;
 const BLOB_GAP_WATCHDOG_FIRE = /Blob-gap watchdog/g;
-const UNRECOVERABLE_SKIP = /is unrecoverable at source/g;
-const TRANSIENT_HOLD = /Blob save failed for/g;
 const NEVER_RECEIVED = 'Blob pending replication with no receive in flight at the source';
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 async function startWithComponents(ctx, hostname, fixtures, options) {
 	const dataRootDir = await mkdtemp(
@@ -92,42 +91,28 @@ const recordCount = (node, signal) =>
 		.then((r) => r.record_count ?? 0)
 		.catch(() => 0);
 
-async function pendingPlaceholders(dir) {
-	const found = [];
-	for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
-		if (!entry.isFile()) continue;
-		const path = join(entry.parentPath, entry.name);
-		const file = await open(path, 'r').catch(() => null);
-		if (!file) continue;
-		try {
-			const { bytesRead, buffer } = await file.read(Buffer.alloc(2), 0, 2, 0);
-			if (bytesRead === 2 && buffer.readUInt16BE(0) === PENDING_TYPE) found.push(path);
-		} finally {
-			await file.close();
-		}
-	}
-	return found;
-}
-
-async function seedSourceWithOnePlaceholder(A) {
-	for (let id = 0; id < SEED_RECORDS; id++) {
-		const response = await fetchWithRetry(A.httpURL + '/SeedAuthLocation/' + id);
+async function seed(node, ids) {
+	for (const id of ids) {
+		const response = await fetchWithRetry(node.httpURL + '/SeedAuthLocation/' + id);
 		ok(response.ok, `seeding record ${id} failed: HTTP ${response.status}`);
 	}
-	await waitForCondition((signal) => recordCount(A, signal).then((n) => n >= SEED_RECORDS), {
-		timeoutMs: 30000,
-		description: `A to hold ${SEED_RECORDS} seeded records`,
+}
+
+const holdsRecords = (node, expected) =>
+	waitForCondition((signal) => recordCount(node, signal).then((n) => n >= expected), {
+		timeoutMs: 60000,
+		description: `${node.hostname} to hold ${expected} records`,
 	});
-	const stampedLog = await waitForCondition(
+
+async function stampedPlaceholder(node) {
+	const log = await waitForCondition(
 		async () => {
-			const log = await readLog(A);
+			const log = await readLog(node);
 			return log.includes('[blob-pending-source] stamped ') ? log : false;
 		},
-		{ timeoutMs: 30000, description: 'the pending-source injector to stamp a blob on A' }
+		{ timeoutMs: 30000, description: `the pending-source injector to stamp a blob on ${node.hostname}` }
 	);
-	equal(count(stampedLog, /\[blob-pending-source\] stamped /g), 1, 'expected exactly one stamped source blob');
-	ok(await waitForPort(A.hostname, 9933), `A never listened on ${A.hostname}:9933`);
-	return stampedLog;
+	equal(count(log, /\[blob-pending-source\] stamped /g), 1, 'expected exactly one stamped blob');
 }
 
 async function addNode(node, source) {
@@ -148,13 +133,12 @@ const teardown = (ctx) => async () => {
 	await Promise.all(ctx.nodes.map((n) => teardownHarper({ harper: n }).catch(() => null)));
 };
 
-const sourceOptions = (host, env) => ({
+const placeholderOptions = (host) => ({
 	config: sharedConfig(host),
 	env: {
 		HARPER_NO_FLUSH_ON_EXIT: true,
 		HARPER_TEST_BLOB_PENDING_MODULUS: '1',
 		HARPER_TEST_BLOB_PENDING_COUNT: '1',
-		...env,
 	},
 });
 
@@ -166,135 +150,120 @@ const receiverOptions = (host, replication) => ({
 	},
 });
 
-suite('A PENDING source blob nothing is receiving does not hold a base copy (#5527)', { timeout: 300000 }, (ctx) => {
+suite("A relay's PENDING placeholder does not hold a base copy (#5527)", { timeout: 300000 }, (ctx) => {
+	before(async () => {
+		const hostO = await getNextAvailableLoopbackAddress();
+		const hostS = await getNextAvailableLoopbackAddress();
+		const hostB = await getNextAvailableLoopbackAddress();
+		const O = await startWithComponents(ctx, hostO, RECEIVER_FIXTURES, { config: sharedConfig(hostO) });
+		// the injector stamps the first blob S writes, which is one it receives from O
+		const S = await startWithComponents(ctx, hostS, SOURCE_FIXTURES, placeholderOptions(hostS));
+		const B = await startWithComponents(ctx, hostB, RECEIVER_FIXTURES, receiverOptions(hostB));
+		ctx.nodes = [O, S, B];
+	});
+
+	after(teardown(ctx));
+
+	test('the copy from the relay finalizes past the placeholder, and later writes replicate', async () => {
+		const [O, S, B] = ctx.nodes;
+		const ids = Array.from({ length: SEED_RECORDS }, (_, id) => id);
+		await seed(O, ids);
+		await holdsRecords(O, SEED_RECORDS);
+		ok(await waitForPort(O.hostname, 9933), `O never listened on ${O.hostname}:9933`);
+		await addNode(S, O);
+		await holdsRecords(S, SEED_RECORDS);
+		await stampedPlaceholder(S);
+
+		// Nothing can now complete S's placeholder, and no node B can reach holds the blob.
+		await teardownHarper({ harper: O });
+		ctx.nodes = [S, B];
+		ok(await waitForPort(S.hostname, 9933), `S never listened on ${S.hostname}:9933`);
+		await addNode(B, S);
+
+		const skipped = new RegExp(
+			`Blob \\S+ for record \\S+ is unrecoverable at source ${escapeRegExp(S.hostname)} [^\\n]*${escapeRegExp(NEVER_RECEIVED)}`,
+			'g'
+		);
+		await waitForCondition(async () => skipped.test(await readLog(B)), {
+			timeoutMs: 90000,
+			description: () => "B to skip S's placeholder as never received (unfixed code holds the copy on it)",
+		});
+		await holdsRecords(B, SEED_RECORDS);
+
+		// The copy left copy mode: a record written on S afterwards replicates.
+		await seed(S, [100]);
+		await holdsRecords(B, SEED_RECORDS + 1);
+
+		// Long enough for a copy still held to fire its finalization watchdog again (up to 2x the threshold).
+		const firesBefore = count(await readLog(B), FINALIZE_WATCHDOG_FIRE);
+		await delay(COPY_FINALIZE_TIMEOUT_MS * 3);
+		const bLog = await readLog(B);
+		equal(count(bLog, FINALIZE_WATCHDOG_FIRE), firesBefore, 'the copy from S is still held open');
+		equal(count(bLog, skipped), 1, 'the skip must be logged exactly once');
+		ok(!bLog.includes('stayed transiently unavailable'), 'the skip waited for the escalation budget');
+		// a skip on a route that does not carry the origin is no lost write: nothing permanent is recorded
+		ok(!bLog.includes('has a replication hole'), 'the skip recorded a replication hole');
+	});
+});
+
+suite("A PENDING placeholder on the record's origin is held, within the budget (#5527)", { timeout: 300000 }, (ctx) => {
 	before(async () => {
 		const hostA = await getNextAvailableLoopbackAddress();
 		const hostB = await getNextAvailableLoopbackAddress();
-		const A = await startWithComponents(ctx, hostA, SOURCE_FIXTURES, sourceOptions(hostA));
-		const B = await startWithComponents(ctx, hostB, RECEIVER_FIXTURES, receiverOptions(hostB));
+		const A = await startWithComponents(ctx, hostA, SOURCE_FIXTURES, placeholderOptions(hostA));
+		// Cycles only, so the count asserted below is exact.
+		const B = await startWithComponents(
+			ctx,
+			hostB,
+			RECEIVER_FIXTURES,
+			receiverOptions(hostB, { blobGapEscalationCycles: ESCALATION_CYCLES, blobGapEscalationMs: 0 })
+		);
 		ctx.nodes = [A, B];
 	});
 
 	after(teardown(ctx));
 
-	test('the copy finalizes past the placeholder, records the skip once, and later writes replicate', async () => {
+	test('the copy is held as a transient gap and the budget exhausts on copy-finalize reconnects', async () => {
 		const [A, B] = ctx.nodes;
-		await seedSourceWithOnePlaceholder(A);
+		await seed(
+			A,
+			Array.from({ length: SEED_RECORDS }, (_, id) => id)
+		);
+		await holdsRecords(A, SEED_RECORDS);
+		await stampedPlaceholder(A);
+		ok(await waitForPort(A.hostname, 9933), `A never listened on ${A.hostname}:9933`);
 		await addNode(B, A);
 
-		const skip = await waitForCondition(
-			async () => (await readLog(B)).match(/Blob (\S+) for record (\S+) is unrecoverable at source [^\n]*/) ?? false,
-			{
-				timeoutMs: 60000,
-				description: () => 'B to skip the PENDING source blob as unrecoverable (unfixed code holds the copy on it)',
-			}
+		const escalation = await waitForCondition(
+			async () =>
+				(await readLog(B)).match(
+					/stayed transiently unavailable at source .*blob-gap escalation budget exhausted after (\d+) reconnect cycle/
+				) ?? false,
+			{ timeoutMs: 180000, description: 'B to escalate the held delivery on the copy-finalize reconnect path' }
 		);
-		ok(skip[0].includes(NEVER_RECEIVED), `the skip should be the never-received class: ${skip[0]}`);
-		await waitForCondition((signal) => recordCount(B, signal).then((n) => n >= SEED_RECORDS), {
-			timeoutMs: 60000,
-			description: `B to receive all ${SEED_RECORDS} seeded records`,
-		});
-		// A never had the bytes, but another node may: B's receipt for A must not vouch for the write.
-		await waitForCondition(
-			async (signal) => {
-				const receipt = await sendOperation(
-					B,
-					{ operation: 'get_received_origin_floors', origin: A.hostname, databases: ['data'] },
-					{ signal }
-				);
-				return receipt?.databases?.data?.hole === true;
-			},
-			{ timeoutMs: 30000, description: "B's receipt for A to record the skipped blob as a hole" }
-		);
-
-		// A later record replicates: the copy left copy mode.
-		ok((await fetchWithRetry(A.httpURL + '/SeedAuthLocation/100')).ok, 'seeding the marker record failed');
-		await waitForCondition((signal) => recordCount(B, signal).then((n) => n >= SEED_RECORDS + 1), {
-			timeoutMs: 60000,
-			description: 'the marker record to replicate to B after the copy',
-		});
-
-		// Long enough for a held copy to have fired its finalization watchdog (up to 2x the threshold).
-		await delay(COPY_FINALIZE_TIMEOUT_MS * 3);
+		equal(Number(escalation[1]), ESCALATION_CYCLES, `escalated after ${escalation[1]} cycles`);
 		const bLog = await readLog(B);
-		equal(count(bLog, FINALIZE_WATCHDOG_FIRE), 0, 'the copy was held open and reconnected by its watchdog');
-		equal(count(bLog, UNRECOVERABLE_SKIP), 1, 'the skip must be logged exactly once');
-		equal(count(bLog, TRANSIENT_HOLD), 0, 'B held the PENDING source blob as a transient gap');
+		ok(
+			new RegExp(
+				`Blob save failed for \\S+ from ${escapeRegExp(A.hostname)} [^\\n]*${escapeRegExp(NEVER_RECEIVED)}`
+			).test(bLog),
+			'B should have held the never-received answer as a transient gap'
+		);
+		ok(!bLog.includes('is unrecoverable at source'), 'B skipped a blob only its origin could have sent');
+		const finalizeFires = count(bLog, FINALIZE_WATCHDOG_FIRE);
+		ok(
+			finalizeFires >= ESCALATION_CYCLES - 1,
+			`expected ${ESCALATION_CYCLES - 1} copy-finalization reconnects before the escalation, saw ${finalizeFires}`
+		);
+		equal(
+			count(bLog, BLOB_GAP_WATCHDOG_FIRE),
+			0,
+			'the blob-gap watchdog drove a reconnect; this test is for the other one'
+		);
 
-		// B kept no placeholder of its own for the skipped blob, so it has none to serve onward.
-		await waitForCondition(async () => (await pendingPlaceholders(join(B.dataRootDir, 'blobs'))).length === 0, {
-			timeoutMs: 30000,
-			description: 'B to hold no PENDING placeholder file',
-		});
+		// The copy finalizes once the delivery is skipped: a later record replicates.
+		await holdsRecords(B, SEED_RECORDS);
+		await seed(A, [100]);
+		await holdsRecords(B, SEED_RECORDS + 1);
 	});
 });
-
-suite(
-	'A PENDING source blob with a receive in flight is held, within the budget (#5527)',
-	{ timeout: 300000 },
-	(ctx) => {
-		before(async () => {
-			const hostA = await getNextAvailableLoopbackAddress();
-			const hostB = await getNextAvailableLoopbackAddress();
-			const A = await startWithComponents(
-				ctx,
-				hostA,
-				SOURCE_FIXTURES,
-				sourceOptions(hostA, { HARPER_TEST_BLOB_PENDING_IN_FLIGHT: '1' })
-			);
-			// Cycles only, so the count asserted below is exact.
-			const B = await startWithComponents(
-				ctx,
-				hostB,
-				RECEIVER_FIXTURES,
-				receiverOptions(hostB, { blobGapEscalationCycles: ESCALATION_CYCLES, blobGapEscalationMs: 0 })
-			);
-			ctx.nodes = [A, B];
-		});
-
-		after(teardown(ctx));
-
-		test('the copy is held as a transient gap and the budget exhausts on copy-finalize reconnects', async () => {
-			const [A, B] = ctx.nodes;
-			const stampedLog = await seedSourceWithOnePlaceholder(A);
-			ok(
-				/\[blob-pending-source\] in flight .*: true/.test(stampedLog),
-				'the fixture did not register the stamped file'
-			);
-			await addNode(B, A);
-
-			const escalation = await waitForCondition(
-				async () =>
-					(await readLog(B)).match(
-						/stayed transiently unavailable at source .*blob-gap escalation budget exhausted after (\d+) reconnect cycle/
-					) ?? false,
-				{ timeoutMs: 180000, description: 'B to escalate the held delivery on the copy-finalize reconnect path' }
-			);
-			equal(Number(escalation[1]), ESCALATION_CYCLES, `escalated after ${escalation[1]} cycles`);
-			const bLog = await readLog(B);
-			ok(bLog.includes('Blob pending replication for '), 'the held failure should be the source 503 (PENDING) class');
-			ok(!bLog.includes(NEVER_RECEIVED), 'a placeholder with a receive in flight was reported as never received');
-			const finalizeFires = count(bLog, FINALIZE_WATCHDOG_FIRE);
-			ok(
-				finalizeFires >= ESCALATION_CYCLES - 1,
-				`expected ${ESCALATION_CYCLES - 1} copy-finalization reconnects before the escalation, saw ${finalizeFires}`
-			);
-			equal(
-				count(bLog, BLOB_GAP_WATCHDOG_FIRE),
-				0,
-				'the blob-gap watchdog drove a reconnect; this test is for the other one'
-			);
-
-			// The copy finalizes once the delivery is skipped: a later record replicates.
-			await waitForCondition((signal) => recordCount(B, signal).then((n) => n >= SEED_RECORDS), {
-				timeoutMs: 60000,
-				description: `B to receive all ${SEED_RECORDS} seeded records`,
-			});
-			ok((await fetchWithRetry(A.httpURL + '/SeedAuthLocation/100')).ok, 'seeding the marker record failed');
-			await waitForCondition((signal) => recordCount(B, signal).then((n) => n >= SEED_RECORDS + 1), {
-				timeoutMs: 60000,
-				description: 'the marker record to replicate to B after the escalation',
-			});
-		});
-	}
-);

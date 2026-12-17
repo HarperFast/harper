@@ -97,9 +97,9 @@ export const BLOB_RESEND_CAPABILITY = 1;
 export const LOG_ANSWER_CAPABILITY = 1;
 
 /**
- * Level at which a receiver reads `sourceNeverReceived` on a terminal `BLOB_CHUNK` and records a route hole
- * for the blob it skips (harper#5527). The frame is otherwise a 404, which a receiver below this level would
- * skip with no hole, so such a peer keeps getting the 503 it gets today.
+ * Level at which a receiver reads `sourceNeverReceived` on a terminal `BLOB_CHUNK` and holds the blob as a
+ * 503 on a route that may be the only one carrying the record's origin (harper#5527). The frame is otherwise
+ * a 404, which a receiver below this level would skip on every route, so such a peer keeps getting the 503.
  */
 export const BLOB_NEVER_RECEIVED_CAPABILITY = 1;
 
