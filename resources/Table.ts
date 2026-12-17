@@ -943,25 +943,21 @@ type ReplayLogScan = Map<string, any[]> | null;
 export function storedFields(record: any) {
 	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
 }
-let refuseUnresolvedComputed: ((name: string) => void) | undefined;
-// A @computed with no resolver on this thread reads as undefined, which a caller that stores what it read would
-// write as null. `read` runs synchronously, so `refuse` is called for no read but its own, at any depth.
-export function withUnresolvedComputedRefused<A, T>(
-	refuse: (name: string) => void,
-	read: (argument: A) => T,
-	argument: A
-): T {
-	const outer = refuseUnresolvedComputed;
-	refuseUnresolvedComputed = refuse;
+/** `pending` is the promise a resolved attribute answered with, or undefined when a @computed has no resolver. */
+type UnavailableRead = (name: string, pending: PromiseLike<unknown> | undefined, relationship: boolean) => void;
+let refuseUnavailableRead: UnavailableRead | undefined;
+// A resolved attribute that is still loading, or a @computed with no resolver on this thread, reads as a promise
+// or as undefined, and a @computed that reads it can turn either into null before its caller sees a value. A
+// caller that stores what it read is told here, where the read happens. `read` runs synchronously, so `refuse`
+// is called for no read but its own, at any depth.
+export function withUnavailableReadsRefused<A, T>(refuse: UnavailableRead, read: (argument: A) => T, argument: A): T {
+	const outer = refuseUnavailableRead;
+	refuseUnavailableRead = refuse;
 	try {
 		return read(argument);
 	} finally {
-		refuseUnresolvedComputed = outer;
+		refuseUnavailableRead = outer;
 	}
-}
-const RECORD_TABLE = Symbol('recordTable');
-export function tableOfRecord(record: any) {
-	return record[RECORD_TABLE];
 }
 // one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
 // the ones refused for good
@@ -12755,7 +12751,7 @@ export function makeTable(options): TableResourceClass {
 							throw new PoolWorkerResolverRefusal(
 								`Computed index "${attribute.name}" of table "${tableName}" is resolved by application code, which this replication worker does not run`
 							);
-						refuseUnresolvedComputed?.(attribute.name);
+						refuseUnavailableRead?.(attribute.name, undefined, false);
 						if (warnedUnresolvedComputed.has(attribute.name)) return;
 						logger.warn?.(
 							`Computed attribute "${attribute.name}" does not have a function assigned to it. Please use setComputedAttribute('${attribute.name}', resolver) to assign a resolver function.`
@@ -12764,9 +12760,12 @@ export function makeTable(options): TableResourceClass {
 						// throw above still applies if the attribute is indexed later
 						if (isDedicatedPoolWorker()) warnedUnresolvedComputed.add(attribute.name);
 						else
-							this.userResolvers[attribute.name] = Object.assign(() => refuseUnresolvedComputed?.(attribute.name), {
-								unresolved: true,
-							});
+							this.userResolvers[attribute.name] = Object.assign(
+								() => refuseUnavailableRead?.(attribute.name, undefined, false),
+								{
+									unresolved: true,
+								}
+							);
 					};
 					attribute.resolve.directReturn = true;
 				} else if (indices[attribute.name]?.customIndex?.propertyResolver) {
@@ -12820,7 +12819,10 @@ export function makeTable(options): TableResourceClass {
 					resolvedAttributeNames.push(name);
 					Object.defineProperty(primaryStore.encoder.structPrototype, name, {
 						get() {
-							return attribute.resolve(this, contextStorage.getStore()); // it is only possible to get the context from ALS, we don't have a direct reference to the current context
+							const value = attribute.resolve(this, contextStorage.getStore()); // it is only possible to get the context from ALS, we don't have a direct reference to the current context
+							if (refuseUnavailableRead !== undefined && typeof value?.then === 'function')
+								refuseUnavailableRead(name, value, Boolean(attribute.relationship));
+							return value;
 						},
 						set(related) {
 							// A read-only resolver must never be the reason a record fails to materialize — the
@@ -13378,10 +13380,6 @@ export function makeTable(options): TableResourceClass {
 
 	defaultAllowReads.add(TableResource.prototype.allowRead);
 	try {
-		Object.defineProperty(primaryStore.encoder.structPrototype, RECORD_TABLE, {
-			value: TableResource,
-			configurable: true,
-		});
 		TableResource.updatedAttributes(); // on creation, update accessors as well
 		// Cold cleanup also covers replicas admitted before an index was dropped.
 		// Select the joint interval before a catalog TTL arms the first timer.

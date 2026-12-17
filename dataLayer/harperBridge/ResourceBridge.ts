@@ -56,6 +56,7 @@ import { collapseData } from '../../resources/tracked.ts';
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 import { relatedRecordData, storedFields } from '../../resources/Table.ts';
 =======
@@ -69,6 +70,9 @@ import {
 	withUnresolvedComputedRefused,
 } from '../../resources/Table.ts';
 >>>>>>> fc1b65da5 (Refuse a missing @computed resolver where the table finds it, so a legacy SET sees one read inside another)
+=======
+import { relatedRecordData, storedFields, withUnavailableReadsRefused } from '../../resources/Table.ts';
+>>>>>>> 826eac7ca (Refuse a loading value where the table reads it, so a legacy SET sees one a @computed consumed)
 import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 >>>>>>> 4042b9977 (Legacy SQL UPDATE SET reads @computed and @relationship values instead of writing null)
 import { errorToString } from '../../utility/logging/harper_logger.ts';
@@ -800,6 +804,8 @@ export class ResourceBridge extends BridgeMethods {
 	}
 }
 
+const PENDING =
+	'a value it holds is not available synchronously (it is still loading, or comes from an asynchronous @computed resolver)';
 /**
  * Evaluates a statement's legacy SQL SET expressions, each over the row it updates: the stored fields plus, by
  * name, each attribute the table resolves. `sqlTranslator/DESIGN.md` (SQL column attribution) has what each
@@ -828,31 +834,26 @@ function setExpressionEvaluator(Table: any, user: any) {
 		const used = assigning ? `the value of "${source}"` : `"${source}"`;
 		throw new ServerError(`A legacy SQL SET cannot use ${used}: ${reason}. No row was written.`, statusCode);
 	};
-	const walk = (value: any, source: string, live: (record: any, source: string) => any, loading?: boolean): any => {
+	const walk = (value: any, source: string, live: (record: any, source: string) => any): any => {
 		if (value === null || typeof value !== 'object') return value;
 		const held = viewed.get(value) ?? value;
 		if (held instanceof RecordObject) return live(held, source);
 		if (typeof value.then === 'function') {
 			value.then(undefined, () => {});
-			// only a relationship that is still loading can be had by running the statement again
-			return refuse(
-				source,
-				'a value it holds is not available synchronously (it is still loading, or comes from an asynchronous @computed resolver)',
-				loading ? 503 : 500
-			);
+			return refuse(source, PENDING);
 		}
 		if (held instanceof Resource) {
 			// an instance is held as data for every caller, the stored fields under its changes: its record is live
 			// only until the instance is saved, and its own getters must stay out of reach
 			const data = collapseData(held);
-			return walk(data === held ? {} : data instanceof RecordObject ? storedFields(data) : data, source, live, loading);
+			return walk(data === held ? {} : data instanceof RecordObject ? storedFields(data) : data, source, live);
 		}
 		// copied only where a member is converted: most values an expression reads or returns hold nothing to convert
 		if (Array.isArray(value)) {
 			let copy: any[] | undefined;
 			for (let index = 0; index < value.length; index++) {
 				const element = value[index];
-				const walked = walk(element, source, live, loading);
+				const walked = walk(element, source, live);
 				if (walked !== element) (copy ??= value.slice())[index] = walked;
 			}
 			return copy ?? value;
@@ -862,7 +863,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 		let copy: any;
 		for (const key of Object.keys(value)) {
 			const member = value[key];
-			const walked = walk(member, source, live, loading);
+			const walked = walk(member, source, live);
 			if (walked === member) continue;
 			copy ??= Object.defineProperties({}, Object.getOwnPropertyDescriptors(value));
 			Object.defineProperty(copy, key, { value: walked, enumerable: true, writable: true, configurable: true });
@@ -873,30 +874,21 @@ function setExpressionEvaluator(Table: any, user: any) {
 	const recordData = (live: any, source: string): any =>
 		superUser ? asData(relatedRecordData(live), source) : storedFields(live);
 	const asData = (value: any, source: string): any => walk(value, source, recordData);
-	const read = (owner: any, name: string, Owner: any, source: string): any => {
+	const view = (live: any, source: string): any => {
+		viewing = true;
+		const viewOf = new Proxy(live, {
+			get: (related, member) =>
+				typeof member !== 'string' || Object.hasOwn(related, member) ? related[member] : read(related, member, source),
+		});
+		viewed.set(viewOf, live);
+		return viewOf;
+	};
+	const read = (owner: any, name: string, source: string): any => {
 		try {
 			reading = source;
 			const value = owner[name];
 			if (value === null || typeof value !== 'object') return value;
-			if (!superUser) return asData(value, source);
-			const Related = Owner?.propertyResolvers[name]?.definition?.tableClass;
-			return walk(
-				value,
-				source,
-				(live) => {
-					viewing = true;
-					const Of = tableOfRecord(live);
-					const view = new Proxy(live, {
-						get: (related, member) =>
-							typeof member !== 'string' || Object.hasOwn(related, member)
-								? related[member]
-								: read(related, member, Of, source),
-					});
-					viewed.set(view, live);
-					return view;
-				},
-				Related !== undefined
-			);
+			return superUser ? walk(value, source, view) : asData(value, source);
 		} catch (error) {
 			// a SQL function that catches, as the geo functions do, would evaluate this read as an absent operand
 			failed = true;
@@ -904,9 +896,15 @@ function setExpressionEvaluator(Table: any, user: any) {
 			throw error;
 		}
 	};
-	const refuseUnresolved = (name: string) => {
+	// the table calls this where the read happens: a @computed that reads another attribute can turn its promise
+	// or its missing resolver into null before any value comes back here
+	const refuseUnavailable = (name: string, pending: PromiseLike<unknown> | undefined, relationship: boolean) => {
 		try {
-			refuse(reading, `the @computed attribute "${name}" has no resolver on the thread running the statement`);
+			if (pending === undefined)
+				refuse(reading, `the @computed attribute "${name}" has no resolver on the thread running the statement`);
+			pending.then(undefined, () => {});
+			// only a relationship that is still loading can be had by running the statement again
+			refuse(reading, PENDING, relationship ? 503 : 500);
 		} catch (error) {
 			failed = true;
 			failure = error;
@@ -917,7 +915,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 		get(target: any, name: string | symbol) {
 			if (typeof name !== 'string' || Object.hasOwn(target, name) || !resolved.has(name)) return target[name];
 			if (!superUser && Table.propertyResolvers[name]?.definition?.tableClass) return undefined;
-			return read(record, name, Table, name);
+			return read(record, name, name);
 		},
 	};
 	return (updating: any, expression: Expression, target: string): any => {
@@ -926,7 +924,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 			row = new Proxy(stored, fields);
 		}
 		failed = viewing = assigning = false;
-		const results = withUnresolvedComputedRefused(refuseUnresolved, expression, [[row]]);
+		const results = withUnavailableReadsRefused(refuseUnavailable, expression, [[row]]);
 		if (failed) throw failure;
 		// the write takes data only, so every read a view makes happens here and not while the write serializes it
 		if (viewing && Array.isArray(results)) {

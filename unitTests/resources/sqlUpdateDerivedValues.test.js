@@ -186,6 +186,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				{ name: 'bundle', computed: true },
 				{ name: 'orphanTag', computed: true },
 				{ name: 'dependentTag', computed: {}, computedFromExpression: 'orphanTag ?? null' },
+				{ name: 'firstSlowSku', computed: {}, computedFromExpression: 'slowLines?.[0]?.sku ?? null' },
 				{ name: 'nullTag', computed: true },
 				{ name: 'guardedTag', computed: true },
 				{ name: 'wrapped', computed: true },
@@ -460,6 +461,18 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 				slowKeys.clear();
 				await sql(update(set, BY_ID), users.super());
 				assert.notDeepStrictEqual(await stored(), UNCHANGED);
+			});
+		}
+
+		for (const as of ['super', 'editor']) {
+			it(`${as}: refuses a loading relationship that a @computed expression reads and would turn into null`, async () => {
+				slowKeys.add(INVOICE.id);
+				const statement = update('label = firstSlowSku', BY_ID);
+				await assert.rejects(sql(statement, users[as]()), refused('"firstSlowSku"', LOADING));
+				assert.deepStrictEqual(await stored(), UNCHANGED);
+				slowKeys.clear();
+				await sql(statement, users[as]());
+				assert.strictEqual((await stored()).label, LINES[0].sku);
 			});
 		}
 
