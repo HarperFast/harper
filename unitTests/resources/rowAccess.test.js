@@ -49,7 +49,12 @@ describe('@rowAccess (#5166)', () => {
 			],
 			['=between= $user.id alone', { read: 'level=between=$user.id' }, /=between= takes two values/],
 			['=between= $user.provider alone', { read: 'level=between=$user.provider' }, /=between= takes two values/],
-			['a negated claim range', { read: 'level=not_between=$user.claims.range' }, /cannot take its range from a claim/],
+			['a negated claim range', { read: 'level=not_between=$user.claims.range' }, /cannot take a bound from \$user/],
+			[
+				'a negated range with a claim bound',
+				{ read: 'level=not_between=(1,$user.claims.max)' },
+				/cannot take a bound from \$user/,
+			],
 			['a one-value =not_between=', { read: 'level=not_between=5' }, /takes two values, as \(low,high\)$/],
 			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
 			['select()', { read: 'select(id)&ownerId==$user.id' }, /select\(\) is not a condition/],
@@ -372,7 +377,7 @@ describe('@rowAccess (#5166)', () => {
 			assert.equal(await Levels.get('l3', { user: inverted }), undefined);
 			assert.throws(
 				() => Levels.setRowAccess({ read: 'level=not_between=$user.claims.range' }),
-				/cannot take its range from a claim/
+				/cannot take a bound from \$user/
 			);
 			assert.strictEqual(
 				(await Levels.get('l3', { user: ranged }))?.level,

@@ -137,17 +137,22 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 /**
  * `=between=` takes a low and a high, or, comparing an attribute, one claim that holds both; anything else fails the
  * load rather than every scoped request. `$user.id` and `$user.provider` are single values, so they cannot be a range.
- * A claim's range is never negated: whether it is empty depends on the attribute's ordering, which a claim can get
- * wrong (`['2', '10']` is empty for a string), and the negation of an empty range is every row.
+ * A range with a bound from `$user` is never negated: whether it is empty depends on the attribute's ordering, which a
+ * claim can get wrong (`['2', '10']` is empty for a string), and the negation of an empty range is every row.
  */
 function checkBetween(comparator: string, value: unknown, rule: string, attributeTerm: boolean, negated: boolean) {
-	if (comparator !== 'between' || (Array.isArray(value) && value.length === 2)) return;
-	if (attributeTerm && typeof value === 'string' && value.startsWith(USER_PREFIX + 'claims.')) {
-		if (!negated) return;
-		throw new ClientError(`@rowAccess rule '${rule}': =not_between= cannot take its range from a claim`);
+	if (comparator !== 'between') return;
+	if (attributeTerm && negated && (Array.isArray(value) ? value.some(isUserRefText) : isUserRefText(value))) {
+		throw new ClientError(`@rowAccess rule '${rule}': =not_between= cannot take a bound from $user`);
 	}
+	if (Array.isArray(value) && value.length === 2) return;
+	if (attributeTerm && typeof value === 'string' && value.startsWith(USER_PREFIX + 'claims.')) return;
 	const or = attributeTerm && !negated ? ', or one $user.claims value that holds both' : '';
 	throw new ClientError(`@rowAccess rule '${rule}': =between= takes two values, as (low,high)${or}`);
+}
+
+function isUserRefText(value: unknown): boolean {
+	return typeof value === 'string' && value.startsWith(USER_PREFIX);
 }
 
 function compileRule(rule: unknown, attributes: Map<string, AttributeInfo>): RuleNode {
@@ -324,11 +329,8 @@ function compareUserValue(userValue: unknown, comparator: string, literal: unkno
  * since the search rejects a range that is not a pair, and opens one at a missing or empty bound.
  */
 function bindClaimRange(node: Extract<RuleNode, { kind: 'attribute' }>, user: any): BoundRowAccess {
-	// refused when the rule loads (checkBetween); a negated term reaching here would otherwise lose its negation
-	if (node.negated) return false;
 	const bounds = bindValue(node.value, user);
 	if (!Array.isArray(bounds) || bounds.length !== 2) return false;
-	// indexed reads, since `every` would skip a hole in an array built in code
 	const low = bounds[0];
 	const high = bounds[1];
 	if (!isRangeBound(low) || !isRangeBound(high)) return false;
@@ -356,7 +358,11 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 		return node.negated ? !result : result;
 	}
 	if (node.kind === 'attribute') {
-		if (node.comparator === 'between' && 'ref' in node.value) return bindClaimRange(node, user);
+		if (node.comparator === 'between' && hasRef(node.value)) {
+			// refused when the rule loads (checkBetween), as the negation of a range a claim leaves empty is every row
+			if (node.negated) return false;
+			if ('ref' in node.value) return bindClaimRange(node, user);
+		}
 		// negating a list claim would match every row the list leaves out, all of them when it is empty
 		if (node.negated && refersToList(node.value, user)) return false;
 		if ('list' in node.value) {
