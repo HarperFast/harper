@@ -577,22 +577,12 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 >>>>>>> 90b3568b3 (fix(sql): decide a suffix or substring ILIKE before spelling it; scope the docs' index exceptions)
 =======
 			if (!isIndexed(attribute, attributes)) return undefined;
-			if (FULL_SCAN_COMPARATORS.has(comparator)) {
-				if (spelledLength(literal, 1) === literal.length) return { attribute, comparator, value: literal };
-				return { attribute, comparator, value: literal, [ROW_MATCH]: caseInsensitiveMatcher(expr) };
-			}
-			const spelled = spelledLength(literal);
-			const unstable = unstableKeyUnitAt(literal);
-			if (spelled === literal.length && unstable < 0) return eitherOf(attribute, comparator, caseVariants(literal));
-			const prefix = literal.slice(0, unstable < 0 ? spelled : Math.min(spelled, unstable));
-			const matches = caseInsensitiveMatcher(expr);
-			if (!prefix) return { attribute, comparator: 'contains', value: '', [ROW_MATCH]: matches };
-			const legs = caseVariants(prefix).map((value): DirectCondition => ({
-				attribute,
-				comparator: 'starts_with',
-				value,
-				[ROW_MATCH]: matches,
-			}));
+			const plan = spellingPlan(expr, comparator, literal);
+			const legs = plan.values.map((value): DirectCondition =>
+				plan.matches
+					? { attribute, comparator: plan.comparator, value, [ROW_MATCH]: plan.matches }
+					: { attribute, comparator: plan.comparator, value }
+			);
 			return legs.length === 1 ? legs[0] : { conditions: legs, operator: 'or' };
 >>>>>>> 4b0adc280 (fix(sql): carry the ILIKE matcher on its index conditions instead of re-checking a residual)
 		}
@@ -666,6 +656,43 @@ function caseVariants(text: string): string[] {
 	return run ? variants.map((variant) => variant + run) : variants;
 }
 
+interface SpellingPlan {
+	comparator: string;
+	values: string[];
+	// set when the comparator reaches a superset of the ILIKE's rows
+	matches?: LikeMatcher;
+}
+
+const spellingPlans = new WeakMap<object, SpellingPlan>();
+
+function spellingPlan(expr: Extract<ExprNode, { kind: 'like' }>, comparator: string, literal: string): SpellingPlan {
+	let plan = spellingPlans.get(expr);
+	if (plan) return plan;
+	if (FULL_SCAN_COMPARATORS.has(comparator)) {
+		plan =
+			spelledLength(literal, 1) === literal.length
+				? { comparator, values: [literal] }
+				: { comparator, values: [literal], matches: caseInsensitiveMatcher(expr) };
+	} else {
+		const spelled = spelledLength(literal);
+		const unstable = unstableKeyUnitAt(literal);
+		if (spelled === literal.length && unstable < 0) plan = { comparator, values: caseVariants(literal) };
+		else {
+			const prefix = literal.slice(0, unstable < 0 ? spelled : Math.min(spelled, unstable));
+			const matches = caseInsensitiveMatcher(expr);
+			if (!prefix) plan = { comparator: 'contains', values: [''], matches };
+			else {
+				// a start longer than an index key seeks past the key that is exactly the prefix, which cannot match
+				const beyond =
+					prefix.length === MAX_SEARCH_KEY_LENGTH && literal.length > prefix.length ? literal[prefix.length] : '';
+				plan = { comparator: 'starts_with', values: caseVariants(prefix).map((value) => value + beyond), matches };
+			}
+		}
+	}
+	spellingPlans.set(expr, plan);
+	return plan;
+}
+
 const caseInsensitiveMatchers = new WeakMap<object, LikeMatcher>();
 
 // The spellings of one ILIKE share its matcher, and as a row filter their OR asks it once per spelling.
@@ -705,11 +732,6 @@ function unstableKeyUnitAt(text: string): number {
 		} else if (code >= 0xdc00 && code <= 0xdfff) return i;
 	}
 	return -1;
-}
-
-function eitherOf(attribute: string, comparator: string, values: string[]): ConditionNode {
-	if (values.length === 1) return { attribute, comparator, value: values[0] };
-	return { conditions: values.map((value) => ({ attribute, comparator, value })), operator: 'or' };
 }
 
 function pickColumnAndLiteral(

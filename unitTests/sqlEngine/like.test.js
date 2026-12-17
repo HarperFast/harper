@@ -675,14 +675,14 @@ describe('sqlEngine ILIKE', () => {
 
 		it('spells only within the first 256 units an index key keeps, and bounds the spelled text', () => {
 			assert.deepStrictEqual(convert(ilikeExpr('0'.repeat(256) + 'abcde%')).conditions.map(shape), [
-				checked('starts_with', ['0'.repeat(256)]),
+				checked('starts_with', ['0'.repeat(256) + 'a']),
 			]);
 			assert.deepStrictEqual(convert(ilikeExpr('0'.repeat(255) + 'ab')).conditions.map(shape), [
-				checked('starts_with', ['0'.repeat(255) + 'a', '0'.repeat(255) + 'A']),
+				checked('starts_with', ['0'.repeat(255) + 'ab', '0'.repeat(255) + 'Ab']),
 			]);
 			const result = convert(ilikeExpr('abcdef' + '0'.repeat(9_000) + 'g%'));
 			assert.strictEqual(result.conditions[0].conditions.length, 64);
-			assert.strictEqual(result.conditions[0].conditions[0].value.length, 256);
+			assert.strictEqual(result.conditions[0].conditions[0].value.length, 257);
 			assert.strictEqual(result.residual, undefined);
 		});
 
