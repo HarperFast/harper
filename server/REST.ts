@@ -1158,11 +1158,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				} catch (error) {
 					harperLogger.warn(errorForLog(error));
 				}
-				try {
-					Promise.resolve(iterator?.return?.()).catch(logIteratorReturnFailure);
-				} catch (error) {
-					logIteratorReturnFailure(error);
-				}
+				releaseResponse();
 			};
 			try {
 				await chainCompletion;

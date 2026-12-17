@@ -321,6 +321,17 @@ describe('IterableEventQueue', () => {
 			assert.equal(q.send({ live: 3 }), false);
 		});
 
+		it('keeps the allowance for what a one-time data listener leaves queued', () => {
+			const q = new IterableEventQueue();
+			for (let n = 0; n < 50; n++) q.send({ replayed: n });
+			q.limitQueued(10);
+			const seen = [];
+			q.once('data', (event) => seen.push(event));
+			assert.deepEqual(seen, [{ replayed: 0 }]);
+			assert.equal(q.send({ live: 1 }), true, 'the 49 it left are within the allowance');
+			assert.equal(q.closed, false);
+		});
+
 		it('wakes waitForDrain with false when an overflow closes the queue', async () => {
 			const q = new IterableEventQueue();
 			q.limitQueued(2);

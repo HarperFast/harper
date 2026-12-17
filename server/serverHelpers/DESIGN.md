@@ -155,7 +155,7 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   1009 past it. A message handed to a waiting reader or `data` listener is never counted, and a lone
   message is held whatever its size (the transport's `maxPayload` bounds it), so a busy resource
   still gets a large one. `deliver` checks `canAccept` before decoding, so nothing past the bound is
-  decoded. A transport emits every message of one read before a `for await` reader resumes, so the
+  decoded. Node's `ws` emits every message of one read before a `for await` reader resumes, so the
   bound, `UNREAD_MAX_FRAMES`, is sized above what one turn can deliver (see its comment); 1,024 closed
   a reader that keeps up. The queue drains by head index (`getNextMessage`), since `shift()` past about
   16,000 entries copies the array per call. The queue closes before `refuse()`, whose uWS close

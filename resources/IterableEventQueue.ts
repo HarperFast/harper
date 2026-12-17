@@ -216,7 +216,9 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 					}
 				}
 			}
-			if (this.queueCeiling > this.maxQueued) this.queueCeiling = this.maxQueued;
+			// a listener that removed itself leaves the rest queued, with its allowance
+			const ceiling = this.maxQueued + (this.queue?.length ?? 0);
+			if (this.queueCeiling > ceiling) this.queueCeiling = ceiling;
 		} finally {
 			this.drainingBacklog = false;
 			this.hasDataListeners = this.listenerCount('data') > 0;
