@@ -42,7 +42,6 @@ describe('@rowAccess (#5166)', () => {
 				{ read: 'level=between=5' },
 				/takes two values, as \(low,high\), or one \$user\.claims/,
 			],
-			// a $user comparison takes literals only, so no claim range is offered
 			[
 				'a three-value $user =between=',
 				{ read: '$user.claims.level=between=(1,2,3)' },
@@ -51,6 +50,7 @@ describe('@rowAccess (#5166)', () => {
 			['=between= $user.id alone', { read: 'level=between=$user.id' }, /=between= takes two values/],
 			['=between= $user.provider alone', { read: 'level=between=$user.provider' }, /=between= takes two values/],
 			['a negated claim range', { read: 'level=not_between=$user.claims.range' }, /cannot take its range from a claim/],
+			['a one-value =not_between=', { read: 'level=not_between=5' }, /takes two values, as \(low,high\)$/],
 			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
 			['select()', { read: 'select(id)&ownerId==$user.id' }, /select\(\) is not a condition/],
 			['an unknown $user reference', { read: 'ownerId==$user.email' }, /\$user.id, \$user.provider or \$user.claims/],
@@ -367,7 +367,6 @@ describe('@rowAccess (#5166)', () => {
 			const scalar = principal('dave', { range: 3 });
 			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
 			assert.equal(await Levels.get('l3', { user: scalar }), undefined);
-			// an inverted range is empty, which reads no rows
 			const inverted = principal('erin', { range: [4, 2] });
 			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: inverted })), []);
 			assert.equal(await Levels.get('l3', { user: inverted }), undefined);

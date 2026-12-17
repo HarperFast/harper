@@ -146,7 +146,7 @@ function checkBetween(comparator: string, value: unknown, rule: string, attribut
 		if (!negated) return;
 		throw new ClientError(`@rowAccess rule '${rule}': =not_between= cannot take its range from a claim`);
 	}
-	const or = attributeTerm ? ', or one $user.claims value that holds both' : '';
+	const or = attributeTerm && !negated ? ', or one $user.claims value that holds both' : '';
 	throw new ClientError(`@rowAccess rule '${rule}': =between= takes two values, as (low,high)${or}`);
 }
 
