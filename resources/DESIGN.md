@@ -138,6 +138,8 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 
 ## Blob compression: policy at `saveBlob`, completeness from the writer lock
 
+**A PENDING read is 503 whoever wrote the stub** (an aborted receive, a backup capture) and says so (`isPendingPlaceholderError`). Whether to tell a peer the blob was never received is the replication sender's decision, from `isBlobReceiveInFlight` (harper#5527, `blob.test.js`).
+
 **Completeness comes from the writer lock, never the length**, and the header byte is per-file truth. Inflate verifiers settle on `error`/`close` (a `Z_DATA_ERROR` skips the `write` callback); repair never inflates on the event loop (`blobCompression.test.js`).
 
 ## Over-time transactions are aborted, not force-committed
