@@ -338,25 +338,35 @@ export function proxyRetirement(database: string, url: string, node: any): any {
 }
 
 /**
- * Failover subscriptions proxied through a peer whose worker is confirmed silent while the pool still has
- * somewhere else to put them. Their host entry's primary may sit on a healthy worker, and the stale path reads
- * only `entry.worker`, so it never sees them.
+ * Failover subscriptions proxied through a peer whose worker has left the placement pool: confirmed silent, or
+ * gone without its exit handler clearing `node.worker`. Their host entry's primary may sit on a healthy worker,
+ * and the stale path reads only `entry.worker`, so it never sees them. `live` says whether the old worker can
+ * still be told to drop its session.
  */
 export function findSilentProxies(
 	connectionMap: Map<string, DBReplicationStatusMap>,
 	pool: any[],
 	liveWorkers: any[]
-): { entry: ReplicationConnectionStatus; database: string; node: any }[] {
+): { entry: ReplicationConnectionStatus; database: string; node: any; live: boolean }[] {
 	const found = [];
+	if (pool.length === 0) return found;
 	for (const dbReplicationWorkers of connectionMap.values()) {
 		for (const [database, entry] of dbReplicationWorkers) {
-			for (const node of entry.nodes?.slice(1) ?? []) {
-				if (node?.worker && liveWorkers.includes(node.worker) && !pool.includes(node.worker))
-					found.push({ entry, database, node });
+			const nodes = entry.nodes;
+			for (let i = 1; i < (nodes?.length ?? 0); i++) {
+				const node = nodes[i];
+				if (node?.worker && !pool.includes(node.worker))
+					found.push({ entry, database, node, live: liveWorkers.includes(node.worker) });
 			}
 		}
 	}
 	return found;
+}
+
+// The primary's fresh payload, followed by the failover nodes the entry still proxies for others.
+export function withHostedProxies(nodes: any[], previous: any[] | undefined): any[] {
+	const hosted = previous?.slice(1).filter((node) => node?.worker && !nodes.some((own) => own.name === node.name));
+	return hosted?.length ? [...nodes, ...hosted] : nodes;
 }
 
 export function stalledOwnerRetirements(
@@ -1747,14 +1757,13 @@ export async function startOnMainThread(options) {
 			let carriedSharedStatus: Float64Array | undefined;
 			let replacesLiveOwner = false;
 			let retiredProxies: any[] | undefined;
-			let hostedProxies: any[] | undefined;
+			let hostedProxies: any[] | undefined; // the outgoing entry's nodes, whose failover proxies the replacement keeps
 			if (existingEntry && replicationPool.length > 0 && !replicationPool.includes(existingEntry.worker as any)) {
 				clearTimeout(existingEntry.reDriveTimer);
 				dbReplicationWorkers.delete(databaseName);
 				carriedSharedStatus = existingEntry.sharedStatus;
 				retiredProxies = retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name);
-				// A proxy on an exited worker has no `worker` left (clearWorkerFromEntries) and no session to keep.
-				hostedProxies = existingEntry.nodes.slice(1).filter((proxied: any) => proxied?.worker);
+				hostedProxies = existingEntry.nodes;
 				const retiredLiveOwner = retiredProxies !== undefined;
 				replacesLiveOwner = awaitsOwnReport(existingEntry, retiredLiveOwner);
 				if (retiredLiveOwner)
@@ -1766,7 +1775,7 @@ export async function startOnMainThread(options) {
 			}
 			if (existingEntry) {
 				worker = existingEntry.worker;
-				existingEntry.nodes = nodes;
+				existingEntry.nodes = withHostedProxies(nodes, existingEntry.nodes);
 				// Reached again once a database that did not exist at creation appears, which is the earliest
 				// the main thread can hold its buffer. Never clears an anchor a failed resolve cannot replace.
 				const resolvedSharedStatus = resolveSharedStatus(databaseName, nodes[0]?.name);
@@ -1813,9 +1822,9 @@ export async function startOnMainThread(options) {
 					sharedStatus: resolveSharedStatus(databaseName, nodes[0]?.name) ?? carriedSharedStatus,
 				});
 				ensureWorkerExitHandler(worker);
-				if (hostedProxies?.length) {
+				if (hostedProxies) {
 					// Kept in the entry, apart from the primary's payload, so a restored node still tears its proxy down.
-					dbReplicationWorkers.get(databaseName).nodes = [...nodes, ...hostedProxies];
+					dbReplicationWorkers.get(databaseName).nodes = withHostedProxies(nodes, hostedProxies);
 					for (const proxied of retiredProxies ?? []) connectToNextWorker(proxied, databaseName, nodes[0]);
 				}
 			}
@@ -1961,6 +1970,9 @@ export async function startOnMainThread(options) {
 				// record which node we are now redirecting to
 				let hasMovedNodes = false;
 				for (const node of existingWorkerEntry.nodes) {
+					// A proxy this peer hosted for another node moves too; its own session would reconnect with this peer.
+					if (node !== existingWorkerEntry.nodes[0] && node.worker)
+						node.worker.postMessage(proxyRetirement(connection.database, existingWorkerEntry.url, node));
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;
@@ -2267,13 +2279,13 @@ export async function startOnMainThread(options) {
 			);
 		if (upCorrections) for (const connection of upCorrections) connectedToNode(connection);
 		const silentProxies = findSilentProxies(connectionReplicationMap, replicationPool, liveWorkers);
-		for (const { entry, database, node } of silentProxies) {
-			node.worker.postMessage(proxyRetirement(database, entry.url, node));
+		for (const { entry, database, node, live } of silentProxies) {
+			if (live) node.worker.postMessage(proxyRetirement(database, entry.url, node));
 			connectToNextWorker(node, database, entry.nodes[0]);
 		}
 		if (silentProxies.length)
 			logger.warn(
-				'Moved failover subscriptions off workers that stopped yielding:',
+				'Moved failover subscriptions off workers that stopped yielding or are gone:',
 				silentProxies.map(({ entry, database, node }) => `${database}/${node.name} via ${entry.url}`).join(', ')
 			);
 		const staleNodeUrls = findStaleNodeUrls(connectionReplicationMap, replicationPool);
@@ -2397,7 +2409,8 @@ export async function startOnMainThread(options) {
 						if (entry.unsubscribed) return; // forceReconnect would reopen work we just told the worker to drop
 						if (entry.worker !== worker) return;
 						if (!entry.nodes?.[0]) return;
-						const requestNodes = attachSelfCatchupNode(entry.nodes, pendingSelfCatchupNode(entry));
+						// The primary's own subscription only: the proxies listed after it run on their own connections.
+						const requestNodes = attachSelfCatchupNode([entry.nodes[0]], pendingSelfCatchupNode(entry));
 						worker.postMessage({
 							...requestNodes[0],
 							type: 'subscribe-to-node',
