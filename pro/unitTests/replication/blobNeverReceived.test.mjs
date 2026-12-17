@@ -4,15 +4,12 @@
  */
 import assert from 'node:assert';
 import {
-	buildLocalCapabilities,
-	peerSupportsBlobNeverReceived,
-	resolvePeerCapabilities,
-} from '#src/pro/replication/protocolCapabilities';
-import {
 	BLOB_NEVER_RECEIVED_FRAME,
 	isAbandonedPlaceholder,
 	localBlobReceiveKey,
+	isBudgetedSourceBlobError,
 	isPermanentSourceBlobErrorCode,
+	markSourceBlobStatus,
 	isRetriableSourceBlobReadError,
 	skipsNeverReceivedBlob,
 	isSourceBlobNeverReceivedError,
@@ -28,42 +25,34 @@ describe('the never-received blob frame (#5527)', () => {
 		assert.notEqual(localBlobReceiveKey('data', '1f'), localBlobReceiveKey('system', '1f'));
 	});
 
-	it('goes only to a peer that advertises it, so an earlier receiver keeps the 503', () => {
-		assert.equal(peerSupportsBlobNeverReceived(resolvePeerCapabilities(undefined)), false);
-		assert.equal(peerSupportsBlobNeverReceived(resolvePeerCapabilities({ originFloors: 2 })), false);
-		assert.equal(
-			peerSupportsBlobNeverReceived(resolvePeerCapabilities(buildLocalCapabilities(1000, false, true))),
-			true
-		);
-	});
-
-	it('is a permanent source failure, and names no file', () => {
+	it('is still a 503, so a receiver that does not read the tag holds it, and names no file', () => {
 		const { error, errorCode, errorStatus, sourceNeverReceived } = BLOB_NEVER_RECEIVED_FRAME;
-		assert.equal(isPermanentSourceBlobErrorCode(errorCode, errorStatus), true);
+		assert.equal(isPermanentSourceBlobErrorCode(errorCode, errorStatus), false);
+		assert.equal(isBudgetedSourceBlobError(markSourceBlobStatus(new Error('Blob error'), errorStatus)), true);
 		assert.equal(sourceNeverReceived, true);
 		assert.equal(error.includes('/'), false);
 	});
 
-	it('is skipped only where another route delivers the origin, and held everywhere else', () => {
+	it('is skipped only for a base-copy row another route delivers, and held everywhere else', () => {
 		const route = (overrides) =>
 			skipsNeverReceivedBlob({
-				pointFetch: false,
+				copyFrame: true,
 				origin: 'origin',
 				thisNode: 'self',
 				peer: 'relay',
 				subscribedHere: false,
-				directOrigins: [],
+				directOrigins: ['origin'],
 				...overrides,
 			});
-		assert.equal(route({ directOrigins: ['origin'] }), true, 'the origin reaches this node directly');
-		assert.equal(route({}), false, 'this may be the only route carrying the origin');
-		assert.equal(route({ origin: undefined, directOrigins: ['origin'] }), false, 'an unnamed origin holds');
+		assert.equal(route({}), true, 'the origin reaches this node directly');
+		assert.equal(route({ directOrigins: [] }), false, 'this may be the only route carrying the origin');
+		assert.equal(route({ copyFrame: false }), false, 'a live delivery or a point fetch holds, as before');
+		assert.equal(route({ origin: undefined }), false, 'an unnamed origin holds');
 		// a failover relay: the exclusion set still lists the origin, but this connection is what carries it
-		assert.equal(route({ directOrigins: ['origin'], subscribedHere: true }), false);
+		assert.equal(route({ subscribedHere: true }), false);
 		// the exclusion set lists every direct peer, this one included: its own writes arrive only here
 		assert.equal(route({ origin: 'relay', directOrigins: ['relay'] }), false);
 		assert.equal(route({ origin: 'self', directOrigins: ['self'] }), false, 'no other route owes a node its own rows');
-		assert.equal(route({ pointFetch: true, origin: undefined }), true, 'a point fetch owes no delivery');
 	});
 
 	it('a skip keeps the local file a placeholder, so this node reports never received in turn', () => {

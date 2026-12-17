@@ -15,7 +15,6 @@ import {
 	CONFIRMATION_MARKERS_CAPABILITY,
 	peerSupportsConfirmationMarkers,
 	OWN_ORIGIN_RECOVERY_CAPABILITY,
-	BLOB_NEVER_RECEIVED_CAPABILITY,
 	BLOB_RESEND_CAPABILITY,
 	LOG_ANSWER_CAPABILITY,
 	peerSupportsLogAnswer,
@@ -58,7 +57,6 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 				shardingRecovery: 0,
 				confirmationMarkers: 0,
 				ownOriginRecovery: 0,
-				blobNeverReceived: 0,
 				blobResend: 0,
 				logAnswer: 0,
 			}
@@ -80,7 +78,6 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 	it('drops keys this build does not know instead of carrying them', () => {
 		const resolved = resolvePeerCapabilities({ subscriptionSetupAck: 1, futureThing: 3, somethingElse: 'x' });
 		assert.deepStrictEqual(Object.keys(resolved).sort(), [
-			'blobNeverReceived',
 			'blobResend',
 			'confirmationMarkers',
 			'logAnswer',
@@ -276,7 +273,6 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				shardingRecovery: SHARDING_RECOVERY_CAPABILITY,
 				confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
-				blobNeverReceived: BLOB_NEVER_RECEIVED_CAPABILITY,
 				blobResend: BLOB_RESEND_CAPABILITY,
 				logAnswer: LOG_ANSWER_CAPABILITY,
 			}
@@ -338,7 +334,6 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				shardingRecovery: SHARDING_RECOVERY_CAPABILITY,
 				confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
-				blobNeverReceived: BLOB_NEVER_RECEIVED_CAPABILITY,
 				blobResend: BLOB_RESEND_CAPABILITY,
 				logAnswer: LOG_ANSWER_CAPABILITY,
 			}
