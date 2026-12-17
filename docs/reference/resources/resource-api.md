@@ -541,7 +541,7 @@ Before v5.4.6, the merge used whatever the cache held, so a `PATCH` of a record 
 
 On one Harper node, incremental writes to one record through `put` are applied one at a time, whichever thread handles them: each is merged into a record that holds every earlier one this node sent to the source. Harper takes the record's lock before it chooses the record to merge into and keeps it until `put` has finished. It merges into the cached record only when no other write to the record is in progress and none has reached the source without being in the cache yet. Otherwise it reads the record from the source, as for a record that is not cached: one more `get`, and the cache entry is left invalidated. With `Cache-Control: only-if-cached` such a write fails with `504`.
 
-A write that fails after `put` was called (the `put` failed, or another write of its transaction did) leaves the cache entry invalidated, since the source may hold the change. Subscribers receive an `invalidate` event for it.
+When a write's `put` succeeded and the write is then not committed (another write of its transaction failed, or the transaction was aborted), the cache entry is left invalidated, since the source holds the change. Subscribers receive an `invalidate` event for it. A write whose `put` failed leaves the cache entry as it was.
 
 This ordering does not cover:
 
