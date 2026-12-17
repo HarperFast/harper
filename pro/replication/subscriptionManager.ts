@@ -339,10 +339,12 @@ export function proxyRetirement(database: string, url: string, node: any): any {
 }
 
 /**
- * Failover subscriptions proxied through a peer whose worker has left the placement pool: confirmed silent, or
- * gone without its exit handler clearing `node.worker`. Their host entry's primary may sit on a healthy worker,
- * and the stale path reads only `entry.worker`, so it never sees them. `live` says whether the old worker can
- * still be told to drop its session.
+ * Failover subscriptions proxied through a peer that no worker in the placement pool runs: their worker is
+ * confirmed silent or gone, or they have none at all, because it exited (clearWorkerFromEntries) or the pool was
+ * empty when they were placed. Their host entry's primary may sit on a healthy worker, and the stale path reads
+ * only `entry.worker`, so it never sees them. `live` says whether that worker can still be told to drop its
+ * session; otherwise any session is the main thread's own. Nothing while the pool is empty: a single-threaded
+ * node runs every proxy on its main thread.
  */
 export function findSilentProxies(
 	connectionMap: Map<string, DBReplicationStatusMap>,
@@ -357,7 +359,7 @@ export function findSilentProxies(
 			const nodes = entry.nodes;
 			for (let i = 1; i < (nodes?.length ?? 0); i++) {
 				const node = nodes[i];
-				if (node?.worker && !pool.includes(node.worker))
+				if (node && !pool.includes(node.worker))
 					found.push({ entry, database, node, live: liveWorkers.includes(node.worker) });
 			}
 		}
@@ -2285,7 +2287,12 @@ export async function startOnMainThread(options) {
 		for (const { entry, database, node, live } of silentProxies) {
 			// Contained per proxy, like the truth pass above: this tick's stale and wedge recovery still has to run.
 			try {
-				if (live) node.worker.postMessage(proxyRetirement(database, entry.url, node));
+				const retirement = proxyRetirement(database, entry.url, node);
+				if (live) node.worker.postMessage(retirement);
+				else
+					unsubscribeFromNode(retirement).catch((error) =>
+						logger.warn('Error retiring failover subscription', database, node.name, 'via', entry.url, error)
+					);
 				connectToNextWorker(node, database, entry.nodes[0]);
 			} catch (error) {
 				logger.warn('Error moving failover subscription', database, node.name, 'via', entry.url, error);
