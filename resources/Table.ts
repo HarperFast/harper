@@ -7737,6 +7737,7 @@ export function makeTable(options): TableResourceClass {
 							// held since the read of the source: a fill in between would cache the record from before
 							const release: (() => void) | undefined = base?.releaseWriteBase;
 							let written: any;
+							let putSettled: ((accepted: boolean) => void) | undefined;
 							try {
 								assertSourceWriteWanted(transaction, context);
 								const baseRecord = base?.value ?? null;
@@ -7756,15 +7757,21 @@ export function makeTable(options): TableResourceClass {
 									merged = Object.freeze({ ...merged, [created]: baseRecord[created] });
 								else if (!baseRecord && primaryKey && merged[primaryKey] === undefined)
 									merged = Object.freeze({ [primaryKey]: id, ...merged });
-								noteSourceWritePending(write, id, transaction);
+								putSettled = noteSourceWritePending(write, id, transaction);
 								written = source.put(id, merged, context);
 							} catch (error) {
+								putSettled?.(false);
 								release?.();
 								throw error;
 							}
-							if (release) {
-								if (written?.then) written.then(release, release);
-								else release();
+							if (written?.then)
+								written.then(
+									() => (putSettled?.(true), release?.()),
+									() => (putSettled?.(false), release?.())
+								);
+							else {
+								putSettled?.(true);
+								release?.();
 							}
 							return written;
 						});
@@ -15822,8 +15829,11 @@ export function makeTable(options): TableResourceClass {
 			)
 		));
 	}
-	/** Counts the write in, under the record's lock and before its put; its outcome counts it out. */
-	function noteSourceWritePending(write: any, id: Id, transaction: object) {
+	/**
+	 * Counts the write in, under the record's lock and before its put. It is counted out once it has left its
+	 * transaction and the returned function has been given the put's outcome.
+	 */
+	function noteSourceWritePending(write: any, id: Id, transaction: object): ((accepted: boolean) => void) | undefined {
 		if (write.sourceWriteSettled) return;
 		const counts = pendingSourceWriteCounts();
 		const stripe = pendingSourceWriteStripe(write.keyId ?? writeKeyId(id));
@@ -15834,15 +15844,13 @@ export function makeTable(options): TableResourceClass {
 		const countOut = () => {
 			Atomics.sub(counts, stripe, 1);
 		};
-		write.sourceWriteSettled = (stored: boolean) => {
-			// a write staged again counts its next put in
-			write.sourceWriteSettled = undefined;
-			const pending = own.get(stripe) - 1;
-			if (pending > 0) own.set(stripe, pending);
-			else own.delete(stripe);
-			if (stored) return countOut();
-			// The source may hold the change. Left counted when the entry cannot be invalidated: writes to the
-			// stripe then keep asking the source.
+		let accepted: boolean | undefined;
+		let unstored = false;
+		const settleUnstored = () => {
+			// a put the source refused is taken as not made
+			if (!accepted) return countOut();
+			// The source holds the change. Left counted when the entry cannot be invalidated: writes to the stripe
+			// then keep asking the source.
 			invalidateUnreflectedSourceWrite(id).then(countOut, (error) => {
 				if (primaryStore.status === 'open' && !droppingTable)
 					logger.warn?.(
@@ -15850,6 +15858,21 @@ export function makeTable(options): TableResourceClass {
 						error
 					);
 			});
+		};
+		write.sourceWriteSettled = (stored: boolean) => {
+			// a write staged again counts its next put in
+			write.sourceWriteSettled = undefined;
+			const pending = own.get(stripe) - 1;
+			if (pending > 0) own.set(stripe, pending);
+			else own.delete(stripe);
+			if (stored) countOut();
+			// an abort can come while the put is on its way
+			else if (accepted === undefined) unstored = true;
+			else settleUnstored();
+		};
+		return (outcome: boolean) => {
+			accepted = outcome;
+			if (unstored) settleUnstored();
 		};
 	}
 	function sourceWritePending(id: Id, write: any, transaction: object): boolean {
