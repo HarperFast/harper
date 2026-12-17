@@ -13209,6 +13209,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			let lastCopyFrameKey: { table: string; id: any } | undefined;
 			let frameQueuedCopyRows: any[] | undefined;
 			let frameBorrowHolds: (() => void)[] | undefined;
+			// a frame abandoned before commit must not leave its borrowed files held until the hold age cap
+			const releaseFrameBorrowHolds = () => {
+				if (frameBorrowHolds) for (const release of frameBorrowHolds) release();
+				frameBorrowHolds = undefined;
+			};
 			let lastYieldTime = performance.now();
 			// Latch the copy-frame status ONCE for this whole WS message body. The decode loop below awaits
 			// (waitForDrain / setImmediate) and ws does not serialize async message handlers, so a later
@@ -13425,7 +13430,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					!Array.isArray(residencyList) &&
 					(!tableDecoder.table?.residency || !isResidencyRecord(auditRecord.type))
 				) {
-					if (connectionSuperseded()) return;
+					if (connectionSuperseded()) return releaseFrameBorrowHolds();
 					const error = new Error('Received a slot reference without its table policy');
 					recordResidencyPolicyAgreement(databaseName, remoteNodeName, error);
 					throw error;
@@ -13467,7 +13472,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								messageIsCopyFrame ? undefined : blobSaveInFlight
 							)
 						: undefined;
-				if (connectionSuperseded()) return;
+				if (connectionSuperseded()) return releaseFrameBorrowHolds();
 				// A copy frame is applied as a snapshot with no duplicate detection, so it re-mints the
 				// record's blobs as fresh local files and dereferences the durable ones we already hold —
 				// and if the copy is interrupted mid-blob the record is left on a PENDING stub the source
@@ -13587,14 +13592,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						);
 						repairDeclines['no-stored-entry'] = (repairDeclines['no-stored-entry'] ?? 0) + 1;
 					}
-					if (connectionSuperseded()) return;
+					if (connectionSuperseded()) return releaseFrameBorrowHolds();
 				}
 				if (messageIsCopyFrame && copyCertification && incompleteCopyTie && !copyCertificateRevoked) {
 					copyCertificateRevoked = true;
 					await revokeShardingCertificate(databaseName);
 				}
 				// Async repair inspection may have outlived this socket; do not mint files after its close sweep.
-				if (connectionSuperseded()) return;
+				if (connectionSuperseded()) return releaseFrameBorrowHolds();
 				let repairIndex = 0;
 				try {
 					maybeInjectDecodeFailureForTest(id);
@@ -13706,7 +13711,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						event.residencySlot = residencySlot;
 					} catch (error) {
 						if (receivedBlobs) setTimeout(() => receivedBlobs.forEach(deleteBlob), 60000).unref();
-						if (connectionSuperseded()) return;
+						if (connectionSuperseded()) return releaseFrameBorrowHolds();
 						if (error.statusCode !== 503) recordResidencyMapAgreement(databaseName, remoteNodeName, error);
 						wsClosed = true;
 						close(1011, 'sharding agreement failed');
@@ -14765,7 +14770,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		let aliasCopySource: any;
 		let aliasSource: Readable | undefined;
 		if (tiedAlias) {
-			const sameRow = tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id);
+			// only a log frame drains lastBorrowHold, so any other caller (GET_RECORD) copies instead of borrowing
+			const sameRow = logKey !== undefined && tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id);
 			let usable = false;
 			let borrowHold: (() => void) | null | undefined;
 			// The sent bytes are discarded only once the stored file is held (a borrow, until its frame commits or
