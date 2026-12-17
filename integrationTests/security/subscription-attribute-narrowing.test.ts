@@ -190,16 +190,19 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 			});
 			connecting.once('error', reject);
 		});
-		/** Resolves with the SUBACK reason code, a refusal's included; rejects when there is none. */
+		// a closed client queues a SUBSCRIBE and never calls back
 		const subscribe = () =>
-			new Promise<number>((res, reject) =>
+			new Promise<number>((res, reject) => {
+				if (!client.connected) return reject(new Error('SUBSCRIBE on a closed MQTT connection'));
+				const timer = setTimeout(() => reject(new Error('no SUBACK')), 8_000);
 				client.subscribe('Doc/#', { qos: 1 }, (error, granted) => {
+					clearTimeout(timer);
 					const refusal = (error as any)?.packet?.granted?.[0];
 					if (!error) res(granted![0].qos);
 					else if (refusal >= 128) res(refusal);
 					else reject(error);
-				})
-			);
+				});
+			});
 		return { frames, subscribe, connected: () => client.connected };
 	}
 
@@ -305,6 +308,7 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 			strictEqual(await connection.subscribe(), NOT_AUTHORIZED, 'the SUBSCRIBE is refused');
 			ok(connection.connected(), 'the refusal leaves the connection open');
 			strictEqual(await connection.subscribe(), NOT_AUTHORIZED, 'and so is the next one');
+			ok(connection.connected(), 'and so does the second');
 			const reconnected = await connectMqtt(username);
 			ok((await reconnected.subscribe()) < 128, 'a new connection subscribes');
 			await putDoc('stale after');
