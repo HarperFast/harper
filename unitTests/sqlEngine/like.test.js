@@ -541,6 +541,7 @@ describe('sqlEngine ILIKE', () => {
 		}
 		assert.deepStrictEqual([...caseFoldClass('σ')].sort(), ['Σ', 'ς', 'σ'].sort());
 		assert.ok(Object.isFrozen(caseFoldClass('µ')));
+		assert.ok(Object.isFrozen(caseFoldClass('a')));
 		assert.deepStrictEqual(caseFoldClass('ſ'), ['ſ']);
 		assert.deepStrictEqual(caseFoldClass('\u212a'), ['\u212a']);
 		assert.deepStrictEqual([...caseFoldClass('k')].sort(), ['K', 'k']);
@@ -645,6 +646,15 @@ describe('sqlEngine ILIKE', () => {
 			assert.deepStrictEqual(convert(expr).conditions, []);
 			assert.deepStrictEqual(convert(ilikeExpr('%\ud83d%')).conditions, [
 				{ attribute: 'v', comparator: 'contains', value: '\ud83d' },
+			]);
+			const late = ilikeExpr('0'.repeat(256) + 'abcde%');
+			assert.deepStrictEqual(convert(late).conditions, [
+				{ attribute: 'v', comparator: 'starts_with', value: '0'.repeat(256) },
+			]);
+			assert.strictEqual(convert(late).residual, late);
+			const lateExact = ilikeExpr('0'.repeat(255) + 'ab');
+			assert.deepStrictEqual(convert(lateExact).conditions, [
+				either('starts_with', ['0'.repeat(255) + 'a', '0'.repeat(255) + 'A']),
 			]);
 			const long = ilikeExpr('abcdef' + '0'.repeat(9_000) + 'g%');
 			const result = convert(long);
