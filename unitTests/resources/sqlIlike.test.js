@@ -244,6 +244,24 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 		});
 	});
 
+	it('finds values beginning with a character outside the Basic Multilingual Plane through the index', async () => {
+		const rows = [
+			{ id: 'e1', grp: 'e', name: '\ud83d\ude00Keep' },
+			{ id: 'e2', grp: 'e', name: '\ud83d\ude00drop' },
+			{ id: 'e3', grp: 'e', name: 'ab\ud83d\ude00' },
+		];
+		try {
+			for (const row of rows) await T.put(row);
+			const ids = async (where) =>
+				sorted((await sql('new', `SELECT id FROM ${TABLE} WHERE ${where}`)).map((row) => row.id));
+			assert.deepStrictEqual(await ids("name ILIKE '\ud83d\ude00KEEP%'"), ['e1']);
+			assert.deepStrictEqual(await ids("name ILIKE 'AB\ud83d%'"), ['e3']);
+			assert.deepStrictEqual(await ids("(name ILIKE '\ud83d\ude00k%' OR name = 'drop-4')"), ['d4', 'e1']);
+		} finally {
+			for (const row of rows) await T.delete(row.id);
+		}
+	});
+
 	it('matches a column-valued ILIKE pattern case-insensitively on v2', async () => {
 		await sql('new', `UPDATE ${TABLE} SET tag = 'KEEP%' WHERE grp = 'g'`);
 		const rows = await sql('new', `SELECT id FROM ${TABLE} WHERE grp = 'g' AND name ILIKE tag`);

@@ -484,12 +484,12 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				if (spelledLength(literal, 1) === literal.length) return { attribute, comparator, value: literal };
 				return { attribute, comparator, value: literal, [ROW_MATCH]: caseInsensitiveMatcher(expr) };
 			}
-			const unstable = unstableKeyUnitAt(literal);
 			const spelled = spelledLength(literal);
-			if (spelled === literal.length && (comparator === 'equals' || unstable < 0)) {
+			if (spelled === literal.length && (comparator === 'equals' || !endsInHighSurrogate(literal))) {
 				return eitherOf(attribute, comparator, caseVariants(literal));
 			}
-			const prefix = literal.slice(0, unstable < 0 ? spelled : Math.min(spelled, unstable));
+			let prefix = literal.slice(0, spelled);
+			if (endsInHighSurrogate(prefix)) prefix = prefix.slice(0, -1);
 			if (!prefix) return undefined;
 			const matches = caseInsensitiveMatcher(expr);
 			const legs = caseVariants(prefix).map((value): DirectCondition => ({
@@ -596,14 +596,11 @@ function isIndexed(attribute: string, attributes: IndexedAttribute[] | undefined
 	return attributes?.find((a) => a.name === attribute)?.indexed === true;
 }
 
-// ordered-binary writes a surrogate, or a unit below U+0020, so that a key starting with a prefix holding one need
-// not fall in the prefix's range
-function unstableKeyUnitAt(text: string): number {
-	for (let i = 0; i < text.length; i++) {
-		const code = text.charCodeAt(i);
-		if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) return i;
-	}
-	return -1;
+// ordered-binary writes a high surrogate and the low one after it as one 4-byte character, so a key continuing a
+// prefix that ends in a high surrogate falls outside the prefix's range
+function endsInHighSurrogate(text: string): boolean {
+	const code = text.charCodeAt(text.length - 1);
+	return code >= 0xd800 && code <= 0xdbff;
 }
 
 function eitherOf(attribute: string, comparator: string, values: string[]): ConditionNode {
