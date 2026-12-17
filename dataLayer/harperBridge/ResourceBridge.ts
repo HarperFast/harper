@@ -832,8 +832,12 @@ function setExpressionEvaluator(Table: any, user: any) {
 	let row: any, reading: string, failed: boolean, failure: unknown, viewing: boolean, assigning: boolean;
 	const refuse = (source: string, reason: string, statusCode?: number): never => {
 		const used = assigning ? `the value of "${source}"` : `"${source}"`;
-		throw new ServerError(`A legacy SQL SET cannot use ${used}: ${reason}. No row was written.`, statusCode);
+		const refusal = new ServerError(`A legacy SQL SET cannot use ${used}: ${reason}. No row was written.`, statusCode);
+		if (statusCode === 503) (refusal as any).retryable = true;
+		throw refusal;
 	};
+	const define = (object: any, key: string, value: any) =>
+		Object.defineProperty(object, key, { value, enumerable: true, writable: true, configurable: true });
 	const walk = (value: any, source: string, live: (record: any, source: string) => any): any => {
 		if (value === null || typeof value !== 'object') return value;
 		const held = viewed.get(value) ?? value;
@@ -861,12 +865,16 @@ function setExpressionEvaluator(Table: any, user: any) {
 		const prototype = Object.getPrototypeOf(value);
 		if (prototype !== Object.prototype && prototype !== null) return value;
 		let copy: any;
-		for (const key of Object.keys(value)) {
-			const member = value[key];
+		const keys = Object.keys(value);
+		for (let index = 0; index < keys.length; index++) {
+			const member = value[keys[index]];
 			const walked = walk(member, source, live);
-			if (walked === member) continue;
-			copy ??= Object.defineProperties({}, Object.getOwnPropertyDescriptors(value));
-			Object.defineProperty(copy, key, { value: walked, enumerable: true, writable: true, configurable: true });
+			if (copy === undefined) {
+				if (walked === member) continue;
+				copy = {};
+				for (let prior = 0; prior < index; prior++) define(copy, keys[prior], value[keys[prior]]);
+			}
+			define(copy, keys[index], walked);
 		}
 		return copy ?? value;
 	};
@@ -900,8 +908,11 @@ function setExpressionEvaluator(Table: any, user: any) {
 	// or its missing resolver into null before any value comes back here
 	const refuseUnavailable = (name: string, pending: PromiseLike<unknown> | undefined, relationship: boolean) => {
 		try {
-			if (pending === undefined)
+			if (pending === undefined) {
+				// a record assigned whole is stored as it serializes on this thread, without what it cannot resolve
+				if (assigning) return;
 				refuse(reading, `the @computed attribute "${name}" has no resolver on the thread running the statement`);
+			}
 			pending.then(undefined, () => {});
 			// only a relationship that is still loading can be had by running the statement again
 			refuse(reading, PENDING, relationship ? 503 : 500);
@@ -911,6 +922,7 @@ function setExpressionEvaluator(Table: any, user: any) {
 			throw error;
 		}
 	};
+	const convert = (value: any) => asData(value, reading);
 	const fields = {
 		get(target: any, name: string | symbol) {
 			if (typeof name !== 'string' || Object.hasOwn(target, name) || !resolved.has(name)) return target[name];
@@ -929,7 +941,9 @@ function setExpressionEvaluator(Table: any, user: any) {
 		// the write takes data only, so every read a view makes happens here and not while the write serializes it
 		if (viewing && Array.isArray(results)) {
 			assigning = true;
-			results[0].func_val = asData(results[0].func_val, target);
+			reading = target;
+			results[0].func_val = withUnavailableReadsRefused(refuseUnavailable, convert, results[0].func_val);
+			if (failed) throw failure;
 		}
 		return results;
 	};

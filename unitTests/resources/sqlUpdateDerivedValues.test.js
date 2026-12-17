@@ -195,11 +195,9 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 		});
 		Invoice.setComputedAttribute('bigTag', () => 10n);
 		Invoice.setComputedAttribute('nullTag', () => null);
-		Invoice.setComputedAttribute('wrapped', (record) => ({
-			kind: 'pair',
-			account: record.account,
-			list: [record.account],
-		}));
+		Invoice.setComputedAttribute('wrapped', (record) =>
+			Object.freeze({ kind: 'pair', account: record.account, list: Object.freeze([record.account]) })
+		);
 		Invoice.setComputedAttribute('guardedTag', (record) => {
 			try {
 				return record.orphanTag ?? 'none';
@@ -437,6 +435,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			(source, statusCode, reason = 'is not available synchronously') =>
 			(error) => {
 				assert.strictEqual(error.statusCode, statusCode, error.message);
+				assert.strictEqual(error.retryable, statusCode === LOADING ? true : undefined);
 				assert.ok(error.message.includes(`cannot use ${source}: `), error.message);
 				assert.ok(error.message.includes(reason), error.message);
 				assert.ok(error.message.endsWith('No row was written.'), error.message);
@@ -513,7 +512,7 @@ describe('legacy SQL UPDATE SET reads @computed and @relationship values', funct
 			assert.deepStrictEqual((await stored()).note, { id: ACCOUNT.id, type: 'FeatureCollection', features: [] });
 			await Invoice.put(INVOICE);
 			slowKeys.add(ACCOUNT.id);
-			await assert.rejects(sql(statement, users.super()), refused('the value of "note"', UNAVAILABLE));
+			await assert.rejects(sql(statement, users.super()), refused('the value of "note"', LOADING));
 			assert.deepStrictEqual(await stored(), UNCHANGED);
 		});
 
