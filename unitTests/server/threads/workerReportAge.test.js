@@ -8,10 +8,10 @@ const { waitFor } = require('../../waitFor.js');
 const NOW = 1_700_000_000_000;
 const FIXTURE = path.join(__dirname, 'stuckWorker-fixture.cjs');
 
-function startFixtureWorker(mode) {
+function startFixtureWorker(mode, name = 'http') {
 	return new Promise((resolve, reject) => {
 		startWorker(FIXTURE, {
-			name: 'http',
+			name,
 			workerIndex: 0,
 			threadCount: 2,
 			autoRestart: false,
@@ -70,6 +70,17 @@ describe('sinceLastWorkerReport', () => {
 				`healthy worker silent for ${sinceLastWorkerReport(healthy)}ms`
 			);
 			assert.ok(sinceLastWorkerReport(blocked) >= 2_000);
+		});
+
+		// A dedicated replication-pool slot is started through the same launcher, which is not load-admitted.
+		it('reports from a worker started for the dedicated replication pool', async () => {
+			const worker = await startFixtureWorker('acknowledge', 'replication');
+			started.push(worker);
+			await waitFor(() => worker.resources?.updated > 0, { timeout: 5_000 });
+			assert.ok(
+				sinceLastWorkerReport(worker) < 2_000,
+				`replication worker silent for ${sinceLastWorkerReport(worker)}ms`
+			);
 		});
 	});
 });

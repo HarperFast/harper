@@ -18,12 +18,16 @@ import {
 	hasDeadOwner,
 	isRetiredSessionReport,
 	isSuppressedSilentReDrive,
+	noteOwnReport,
+	pendingSelfCatchupNode,
 	poolMinusSilent,
+	reconcileEntryWithTruth,
 	trustWorkerSilence,
 } from '#src/pro/replication/subscriptionManager';
 import {
 	CONNECTION_STATE_CONNECTED,
 	CONNECTION_STATE_POSITION,
+	deriveConnectionTruth,
 	LAST_ERROR_CODE_POSITION,
 	LAST_LIVENESS_TIME_POSITION,
 	stampWorkerExitDown,
@@ -259,5 +263,48 @@ describe('isRetiredSessionReport', () => {
 	it('accepts every report for an entry that has no assignment, and for no entry at all', () => {
 		assert.strictEqual(isRetiredSessionReport({}, { assignment: 6 }), false);
 		assert.strictEqual(isRetiredSessionReport(undefined, { assignment: 6 }), false);
+	});
+});
+
+describe('a replacement whose retired owner writes the shared buffer before draining its unsubscribe', () => {
+	// The retired owner's pong, handshake or received record can run before its unsubscribe-from-node does,
+	// stamping CONNECTED over the stalled-worker DOWN while the replacement's setup is still armed.
+	function replacementAfterDownCorrection() {
+		const selfCatchupNode = { name: 'self', startTime: NOW - 60_000, endTime: NOW - 1_000, replicates: true };
+		const entry = { assignment: 2, awaitingOwnReport: true, selfCatchupNode };
+		const status = new Float64Array(REPLICATION_SHARED_STATUS_SLOTS);
+		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
+		status[LAST_LIVENESS_TIME_POSITION] = NOW - 1_000;
+		stampWorkerExitDown(status, NOW, WORKER_STALLED_ERROR_CODE);
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, NOW), NOW), 'down');
+		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
+		status[LAST_LIVENESS_TIME_POSITION] = NOW + 1_000;
+		return { entry, status, selfCatchupNode };
+	}
+
+	it('does not up-correct from that write, so the setup still carries the self-catch-up range', () => {
+		const { entry, status, selfCatchupNode } = replacementAfterDownCorrection();
+		const later = NOW + 5_000;
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), undefined);
+		assert.strictEqual(entry.connected, false);
+		assert.strictEqual(pendingSelfCatchupNode(entry), selfCatchupNode);
+	});
+
+	it('ignores a retired or main-thread report, and trusts the truth again once its own assignment reports', () => {
+		const { entry, status } = replacementAfterDownCorrection();
+		const later = NOW + 5_000;
+		noteOwnReport(entry, { assignment: 1 });
+		noteOwnReport(entry, { url: 'ws://a:9933' });
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), undefined);
+		noteOwnReport(entry, { assignment: 2 });
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), 'up');
+	});
+
+	it('leaves an entry that replaced no live owner up-correctable', () => {
+		const entry = { assignment: 3, connected: false };
+		const status = new Float64Array(REPLICATION_SHARED_STATUS_SLOTS);
+		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
+		status[LAST_LIVENESS_TIME_POSITION] = NOW - 1_000;
+		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, NOW), NOW), 'up');
 	});
 });
