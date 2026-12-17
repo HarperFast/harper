@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797498332210,
+  "lastUpdate": 1797498337822,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -42918,6 +42918,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw read p99",
             "value": 668.6,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Chris Barber",
+            "username": "cb1kenobi",
+            "email": "chris@harperdb.io"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d59aafc82d47ae45afa842a914a7e33427c64af1",
+          "message": "Give the MQTT release test's fake socket a removeListener (fix red Unit Test on main) (#5500)\n\n#5321 made the MQTT WebSocket handler swap its pre-auth `holdFrame`\nlistener for `onMessage` with `ws.removeListener`. #5306's\nmqttSubscriptionRelease.test.js was written without #5321 and its fake\nsocket has no `removeListener`, so the swap throws on every connect.\nThe uncaught exception fails the file and takes down the rest of the\nserver suite's run (84 failing on every leg at 2fb811afd).\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T17:52:21Z",
+          "url": "https://github.com/HarperFast/harper/commit/d59aafc82d47ae45afa842a914a7e33427c64af1"
+        },
+        "date": 1797498336372,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ttl-churn peak size",
+            "value": 22397.04,
+            "unit": "MB"
+          },
+          {
+            "name": "ttl-churn final size",
+            "value": 22397.04,
+            "unit": "MB"
+          },
+          {
+            "name": "concurrent-rw read p50",
+            "value": 97,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p95",
+            "value": 743.9,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p99",
+            "value": 856.8,
             "unit": "ms"
           }
         ]
