@@ -2234,6 +2234,14 @@ export async function startOnMainThread(options) {
 		const replicationPool = placementPool();
 		const worker = placeSubscription(database, replicationPool);
 		const url = getNodeURL(connectingNode);
+		// Only a proxy gets an assignment of its own: a direct restore shares the primary connection's key on the
+		// worker and must not replace the primary's.
+		const proxied = node.url !== url;
+		const key = proxied ? proxyOwnerKey(database, url, node) : undefined;
+		// Ownerless until dispatched, and before anything below can throw, so a placement that fails or is dropped
+		// reads as having no worker (never the shared node's) and the sweep places it again; its reports are fenced
+		// meanwhile.
+		if (proxied) proxyOwners.set(key, { onMain: false });
 		const request: any = {
 			url,
 			name: connectingNode.name,
@@ -2242,16 +2250,7 @@ export async function startOnMainThread(options) {
 			nodes: [node],
 			exclusionOrigins: computeExclusionOrigins(database),
 		};
-		// Only a proxy gets an assignment of its own: a direct restore shares the primary connection's key on the
-		// worker and must not replace the primary's.
-		const proxied = node.url !== url;
-		const key = proxied ? proxyOwnerKey(database, url, node) : undefined;
-		if (proxied) {
-			request.assignment = ++nextAssignment;
-			// Ownerless until dispatched, so a placement that throws or is dropped reads as having no worker (never the
-			// shared node's) and the sweep places it again; its reports are fenced meanwhile.
-			proxyOwners.set(key, { onMain: false });
-		}
+		if (proxied) request.assignment = ++nextAssignment;
 		const outcome = dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode);
 		recordProxyWorker(node, outcome, worker);
 		if (proxied) {
