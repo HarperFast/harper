@@ -7123,18 +7123,20 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Not yet readable when the tail's re-delivery of them can arrive.
 	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
 	function releaseQueuedCopyRows(queued: any[]) {
-		for (let i = 0; i < queued.length; i += 3)
-			if (queued[i].get(queued[i + 1]) === queued[i + 2]) queued[i].delete(queued[i + 1]);
+		for (let i = 0; i < queued.length; i += 3) {
+			const rows = queuedCopyRows.get(queued[i]);
+			if (rows?.get(queued[i + 1]) !== queued[i + 2]) continue;
+			rows.delete(queued[i + 1]);
+			if (rows.size === 0) queuedCopyRows.delete(queued[i]);
+		}
 	}
 	const blobSavesInFlight = new Map<string, number>();
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
 	// Log-frame transfers of a tied record, by stream key, to the row's stored blob. The sender streams a file once
 	// for every record of its send, so a later record sharing a dropped transfer takes the same file instead.
 	const tiedLogBlobAliases = new Map<string, { blob: any; at: number; table: string; keyId: unknown }>();
-	// a committed row's file, which a later record's decode-failure cleanup must not unlink
-	const borrowedAliasBlobs = new WeakSet();
-	let aliasBorrowed = false;
-	// a borrow's file hold, handed synchronously from receiveBlobs to the frame that releases it
+	// a borrow's file hold, handed synchronously from receiveBlobs to the frame that releases it; set only by a borrow, so
+	// it also marks the returned blob as a committed row's file that the decode-failure cleanup must not unlink
 	let lastBorrowHold: (() => void) | undefined;
 	// Blob-transfer ids whose record was skipped as an identity tie. The chunk handler drops their chunks on sight,
 	// so a blob whose bytes arrive after its record never opens a stream no consumer will ever drain.
@@ -12830,9 +12832,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							if (lastBorrowHold) {
 								(frameBorrowHolds ??= []).push(lastBorrowHold);
 								lastBorrowHold = undefined;
-							}
-							if (!inPlaceRepairedBlobs.has(localBlob) && !(aliasBorrowed && borrowedAliasBlobs.has(localBlob)))
-								(receivedBlobs ??= []).push(localBlob);
+							} else if (!inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
 							if (messageIsCopyFrame) (recordLocalBlobs ??= []).push(localBlob);
 							return localBlob;
 						}
@@ -13011,7 +13011,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						};
 						const rowKey = writeKeyId(id);
 						rows.set(rowKey, queued);
-						(frameQueuedCopyRows ??= []).push(rows, rowKey, queued);
+						(frameQueuedCopyRows ??= []).push(event.table, rowKey, queued);
 					}
 					// every copy frame, and a relayed entry of one (COPIED_RECORD), carries a copied body: never certified
 					event.copyFrame = messageIsCopyFrame || Boolean(auditRecord.extendedType & COPIED_RECORD);
@@ -13955,9 +13955,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			if (usable) {
 				discardIncomingBlobStream(remoteBlob, true);
 				if (sameRow) {
-					borrowedAliasBlobs.add(tiedAlias.blob);
-					aliasBorrowed = true;
-					lastBorrowHold = borrowHold ?? undefined;
+					lastBorrowHold = borrowHold!;
 					return tiedAlias.blob;
 				}
 				aliasCopySource = tiedAlias.blob;
