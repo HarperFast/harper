@@ -336,6 +336,7 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		const before = calls;
 		await putRows({ name: 'ca-pending.harper.test', url: 'wss://127.0.0.1:1', ca: authority.cert });
 		await waitFor(() => calls > before);
+		expect(failNext, 'the live delivery threw').to.equal(false);
 		const afterThrow = calls;
 
 		monitorNodeCAs();
