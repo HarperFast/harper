@@ -112,7 +112,6 @@ suite('WebSocket subprotocols and unread messages', (ctx: ContextWithHarper) => 
 		async () => {
 			const ws = await open('/Counted/', []);
 			await until(() => ws.received.length > 0, 'the resource to start');
-			// more than the unread limit, in as few reads as the transport makes of it
 			const total = 50_000;
 			for (let i = 0; i < total; i++) ws.send(JSON.stringify({ sequence: i }));
 			ws.send(JSON.stringify({ done: true }));

@@ -20,7 +20,6 @@ describe('BoundedEventQueue', () => {
 		const queue = new BoundedEventQueue(5000, 1e9);
 		let sent = 0;
 		let read = 0;
-		// past the head index's compaction, with messages left unread each time
 		for (let round = 0; round < 4; round++) {
 			for (let i = 0; i < 3000; i++) queue.deliver({ n: sent++ }, 2);
 			for (let i = 0; i < 2500; i++) assert.strictEqual(queue.getNextMessage().n, read++);

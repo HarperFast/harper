@@ -2453,9 +2453,7 @@ try {
 					const state = { ws, failures: [], closed: false, sent: 0 };
 					connections.push(state);
 					ws.once('close', () => (state.closed = true));
-					// a sender that ignores drain, as MQTT's does
 					ws.once('message', () => {
-						// until a send is refused: past the 16 MiB a connection may queue, plus what the kernel holds
 						for (let id = 0; id < 512 && state.failures.length === 0; id++) {
 							const message = Buffer.alloc(256 * 1024);
 							message.writeUInt32BE(id);
