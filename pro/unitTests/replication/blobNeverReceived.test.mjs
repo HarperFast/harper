@@ -15,6 +15,8 @@ import {
 	isSourceBlobNeverReceivedError,
 	isUnrecoverableSourceBlobError,
 	markSourceBlobNeverReceived,
+	isSourceBlobNeverReceivedTagged,
+	tagSourceBlobNeverReceived,
 	markSourceBlobUnavailable,
 } from '#src/pro/replication/replicationConnection';
 
@@ -55,13 +57,18 @@ describe('the never-received blob frame (#5527)', () => {
 		assert.equal(route({ origin: 'self', directOrigins: ['self'] }), false, 'no other route owes a node its own rows');
 	});
 
-	it('a skip keeps the local file a placeholder, so this node reports never received in turn', () => {
-		const skipped = markSourceBlobNeverReceived(new Error('Blob error'));
+	it('the tag alone holds; the decided skip is unrecoverable and keeps the local placeholder', () => {
+		const tagged = tagSourceBlobNeverReceived(markSourceBlobStatus(new Error('Blob error'), 503));
+		assert.equal(isSourceBlobNeverReceivedTagged(tagged), true);
+		assert.equal(isUnrecoverableSourceBlobError(tagged), false);
+		assert.equal(isBudgetedSourceBlobError(tagged), true);
+		const skipped = markSourceBlobNeverReceived(tagged);
 		assert.equal(isUnrecoverableSourceBlobError(skipped), true);
 		assert.equal(isSourceBlobNeverReceivedError(skipped), true);
-		// core stamps PENDING only for an error without this mark, and deletes nothing for it
+		// core stamps PENDING only for an error without this mark, and the skip deletes nothing for it
 		assert.equal(skipped.sourceBlobUnavailable, undefined);
 		assert.equal(isSourceBlobNeverReceivedError(markSourceBlobUnavailable(new Error('gone'))), false);
+		assert.equal(isSourceBlobNeverReceivedTagged(undefined), false);
 	});
 
 	it('is sent only for a placeholder no registered receive is completing', () => {
