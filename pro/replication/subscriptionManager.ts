@@ -333,6 +333,32 @@ export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment
  * place, it reconnects when the worker yields and reports against the replacement. Releasing the status
  * claim first keeps either teardown from stamping over the new owner's, and its disconnect from being posted.
  */
+export function proxyRetirement(database: string, url: string, node: any): any {
+	return { type: 'unsubscribe-from-node', database, url, nodes: [node], clearStatus: true };
+}
+
+/**
+ * Failover subscriptions proxied through a peer whose worker is confirmed silent while the pool still has
+ * somewhere else to put them. Their host entry's primary may sit on a healthy worker, and the stale path reads
+ * only `entry.worker`, so it never sees them.
+ */
+export function findSilentProxies(
+	connectionMap: Map<string, DBReplicationStatusMap>,
+	pool: any[],
+	liveWorkers: any[]
+): { entry: ReplicationConnectionStatus; database: string; node: any }[] {
+	const found = [];
+	for (const dbReplicationWorkers of connectionMap.values()) {
+		for (const [database, entry] of dbReplicationWorkers) {
+			for (const node of entry.nodes?.slice(1) ?? []) {
+				if (node?.worker && liveWorkers.includes(node.worker) && !pool.includes(node.worker))
+					found.push({ entry, database, node });
+			}
+		}
+	}
+	return found;
+}
+
 export function stalledOwnerRetirements(
 	entry: Pick<ReplicationConnectionStatus, 'worker' | 'nodes'>,
 	database: string,
@@ -343,8 +369,7 @@ export function stalledOwnerRetirements(
 		{ type: 'unsubscribe-from-node', database, url, name, nodes: entry.nodes, clearStatus: true },
 	];
 	const proxies = entry.nodes.slice(1).filter((node: any) => node?.worker === entry.worker);
-	for (const node of proxies)
-		messages.push({ type: 'unsubscribe-from-node', database, url, nodes: [node], clearStatus: true });
+	for (const node of proxies) messages.push(proxyRetirement(database, url, node));
 	return { messages, proxies };
 }
 
@@ -1722,11 +1747,14 @@ export async function startOnMainThread(options) {
 			let carriedSharedStatus: Float64Array | undefined;
 			let replacesLiveOwner = false;
 			let retiredProxies: any[] | undefined;
+			let hostedProxies: any[] | undefined;
 			if (existingEntry && replicationPool.length > 0 && !replicationPool.includes(existingEntry.worker as any)) {
 				clearTimeout(existingEntry.reDriveTimer);
 				dbReplicationWorkers.delete(databaseName);
 				carriedSharedStatus = existingEntry.sharedStatus;
 				retiredProxies = retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name);
+				// A proxy on an exited worker has no `worker` left (clearWorkerFromEntries) and no session to keep.
+				hostedProxies = existingEntry.nodes.slice(1).filter((proxied: any) => proxied?.worker);
 				const retiredLiveOwner = retiredProxies !== undefined;
 				replacesLiveOwner = awaitsOwnReport(existingEntry, retiredLiveOwner);
 				if (retiredLiveOwner)
@@ -1785,11 +1813,10 @@ export async function startOnMainThread(options) {
 					sharedStatus: resolveSharedStatus(databaseName, nodes[0]?.name) ?? carriedSharedStatus,
 				});
 				ensureWorkerExitHandler(worker);
-				if (retiredProxies?.length) {
+				if (hostedProxies?.length) {
 					// Kept in the entry, apart from the primary's payload, so a restored node still tears its proxy down.
-					const entry = dbReplicationWorkers.get(databaseName);
-					entry.nodes = [...nodes, ...retiredProxies];
-					for (const proxied of retiredProxies) connectToNextWorker(proxied, databaseName, nodes[0]);
+					dbReplicationWorkers.get(databaseName).nodes = [...nodes, ...hostedProxies];
+					for (const proxied of retiredProxies ?? []) connectToNextWorker(proxied, databaseName, nodes[0]);
 				}
 			}
 			if (shouldSubscribe) {
@@ -2001,7 +2028,9 @@ export async function startOnMainThread(options) {
 			return;
 		}
 
-		mainWorkerEntry.nodes = [restoredNode]; // restart with just our own connection
+		// The entry's own failovers were moved off it (and its list trimmed) when it disconnected, so what follows
+		// nodes[0] here is proxied through this peer for other nodes: their restore still needs them listed to
+		// tear the proxy down, and a pong reaches this path as often as a reconnect does.
 		recordShardingWait(connection.database, restoredNode.name, false);
 		for (const nodeWorkers of connectionReplicationMap.values()) {
 			const failOverConnections = nodeWorkers.get(connection.database);
@@ -2237,6 +2266,16 @@ export async function startOnMainThread(options) {
 				clearedNonMembers.join(', ')
 			);
 		if (upCorrections) for (const connection of upCorrections) connectedToNode(connection);
+		const silentProxies = findSilentProxies(connectionReplicationMap, replicationPool, liveWorkers);
+		for (const { entry, database, node } of silentProxies) {
+			node.worker.postMessage(proxyRetirement(database, entry.url, node));
+			connectToNextWorker(node, database, entry.nodes[0]);
+		}
+		if (silentProxies.length)
+			logger.warn(
+				'Moved failover subscriptions off workers that stopped yielding:',
+				silentProxies.map(({ entry, database, node }) => `${database}/${node.name} via ${entry.url}`).join(', ')
+			);
 		const staleNodeUrls = findStaleNodeUrls(connectionReplicationMap, replicationPool);
 		const wedgedNodeUrls = findWedgedNodeUrls(
 			connectionReplicationMap,
