@@ -39,6 +39,8 @@ import {
 	ExactSum,
 	newSumParts,
 	quotientOfParts,
+	textAsNumber,
+	textAsNumbers,
 	type SumParts,
 } from '../../sqlEngine/expressions/numeric.ts';
 import { compareNumeric } from '../../sqlEngine/expressions/values.ts';
@@ -949,9 +951,12 @@ function compileAggregate(
 			const parts = groupParts();
 			return {
 				init: (g, env) => {
-					const y = hasFuncid && aggregateMode.exact ? firstValueInExactMode(value, first(), env) : value(env);
-					if (startExact(parts, g, y)) g[colas] = undefined;
-					else g[colas] = y instanceof Date ? undefined : y || typeof y == 'number' ? y : undefined;
+					const raw = hasFuncid && aggregateMode.exact ? firstValueInExactMode(value, first(), env) : value(env);
+					if (startExact(parts, g, raw)) g[colas] = undefined;
+					else {
+						const y: any = textAsNumber(raw);
+						g[colas] = y instanceof Date ? undefined : y || typeof y == 'number' ? y : undefined;
+					}
 				},
 				update: wrap(hasFuncid ? sumUpdateFunc(colas, value, first(), parts) : sumUpdate(colas, value, parts)),
 				after: afterInit,
@@ -967,17 +972,12 @@ function compileAggregate(
 			const parts = groupParts();
 			return {
 				init: (g, env) => {
-					const v = operand(env);
-					if (startExact(parts, g, v)) g[colas] = undefined;
-					else
-						g[colas] =
-							v || typeof v == 'number'
-								? v
-								: v == 'string' && typeof Number(v) == 'number'
-									? Number(v)
-									: typeof v == 'boolean'
-										? Number(v)
-										: 0;
+					const raw = operand(env);
+					if (startExact(parts, g, raw)) g[colas] = undefined;
+					else {
+						const v: any = textAsNumber(raw);
+						g[colas] = v || typeof v == 'number' ? v : typeof v == 'boolean' ? Number(v) : 0;
+					}
 				},
 				update: wrap(totalUpdate(colas, operand, parts)),
 				after: afterInit,
@@ -1053,15 +1053,17 @@ function compileAggregate(
 			query.removeKeys.push(`_COUNT_${col.nick}`);
 			return {
 				init: (g, env) => {
-					const t = value(env);
-					const bigint = startExact(parts, g, t);
+					const raw = value(env);
+					const bigint = startExact(parts, g, raw);
+					const t: any = textAsNumber(raw);
 					g[colas] = t instanceof Date || bigint ? undefined : t;
 					g[sumKey] = t instanceof Date || bigint ? undefined : t || 0;
 					g[countKey] = typeof t == 'undefined' || t === null ? 0 : 1;
 				},
 				update: wrap((g, env) => {
-					const y = value(env);
-					if (addExact(parts, g, y)) return;
+					const raw = value(env);
+					if (addExact(parts, g, raw)) return;
+					const y: any = textAsNumber(raw);
 					g[countKey] += typeof y == 'undefined' || y === null ? 0 : 1;
 					if (y instanceof Date || (g[sumKey] && g[sumKey] instanceof Date)) {
 						g[sumKey] = undefined;
@@ -1153,8 +1155,9 @@ function addExact(parts: GroupParts, g: any, value: any): boolean {
 
 function sumUpdate(colas: string, value: Evaluator, parts: GroupParts): Update {
 	return (g, env) => {
-		const v = value(env);
-		if (addExact(parts, g, v)) return;
+		const raw = value(env);
+		if (addExact(parts, g, raw)) return;
+		const v: any = textAsNumber(raw);
 		const gv = g[colas];
 		const tv = typeof v;
 		if (gv == null && v == null) g[colas] = undefined;
@@ -1181,12 +1184,13 @@ function sumUpdate(colas: string, value: Evaluator, parts: GroupParts): Update {
 function sumUpdateFunc(colas: string, value: Evaluator, first: Evaluator, parts: GroupParts): Update {
 	return (g, env) => {
 		const v1 = first(env);
-		const v = v1 == null ? valueOrUndefined(value, env) : value(env);
-		if (addExact(parts, g, v)) return;
+		const raw = v1 == null ? valueOrUndefined(value, env) : value(env);
+		if (addExact(parts, g, raw)) return;
+		const v: any = textAsNumber(raw);
 		const gv = g[colas];
 		const t1 = typeof v1;
-		// a BigInt first argument passes the checks a number does (AlaSQL's threw)
-		const numeric = t1 == 'number' || t1 == 'bigint';
+		// a BigInt first argument (AlaSQL's threw) and text that spells a number pass the checks a number does
+		const numeric = t1 == 'number' || t1 == 'bigint' || (t1 == 'string' && textAsNumber(v1) !== null);
 		if (gv == null && v1 == null) g[colas] = undefined;
 		else if (
 			(typeof gv !== 'object' && typeof gv !== 'number' && t1 !== 'object' && !numeric) ||
@@ -1225,23 +1229,11 @@ function valueOrUndefined(value: Evaluator, env: Env): any {
 
 function totalUpdate(colas: string, value: Evaluator, parts: GroupParts): Update {
 	return (g, env) => {
-		const v = value(env);
-		if (addExact(parts, g, v)) return;
-		const gv = g[colas];
-		const tg = typeof gv;
-		const tv = typeof v;
-		if (
-			tg === 'string' &&
-			!isNaN(gv) &&
-			typeof Number(gv) === 'number' &&
-			tv === 'string' &&
-			!isNaN(v as any) &&
-			typeof Number(v) === 'number'
-		)
-			g[colas] = Number(gv) + Number(v);
-		else if (tg === 'string' && tv === 'string') g[colas] = 0;
-		else if (tg === 'string' && tv === 'number') g[colas] = v;
-		else if (tv === 'string' && tg === 'number') g[colas] = gv;
+		const raw = value(env);
+		if (addExact(parts, g, raw)) return;
+		const v: any = textAsNumber(raw);
+		// the total is text only once an object was added to it
+		if (typeof g[colas] === 'string' && typeof v === 'number') g[colas] = v;
 		else g[colas] += v || 0;
 	};
 }
@@ -1939,14 +1931,19 @@ function applyWindowAggregates(query: any, res: any[]) {
 			const rowIndices = partitions[partitionKey];
 			const values: any[] = [];
 			const colId = config.expression && config.expression.columnid;
+			let bigint = false;
+			let text = false;
 			if (config.aggregatorid !== 'COUNT' || (colId && colId !== '*')) {
 				for (const k of rowIndices) {
 					const val = res[k][colId];
-					if (val != null) values.push(val);
+					if (val == null) continue;
+					values.push(val);
+					if (typeof val === 'bigint') bigint = true;
+					else if (typeof val === 'string') text = true;
 				}
 			}
 			let aggregateValue;
-			if (values.some((value) => typeof value === 'bigint')) {
+			if (bigint) {
 				aggregateValue = bigintWindowAggregate(config.aggregatorid, values, rowIndices.length, colId);
 				for (const k of rowIndices) res[k][config.as] = aggregateValue;
 				continue;
@@ -1956,11 +1953,13 @@ function applyWindowAggregates(query: any, res: any[]) {
 					aggregateValue = colId && colId !== '*' ? values.length : rowIndices.length;
 					break;
 				case 'SUM':
-					aggregateValue = values.reduce((sum, v) => sum + v, 0);
+				case 'AVG': {
+					const numbers: any[] = text ? textAsNumbers(values) : values;
+					aggregateValue = numbers.reduce((sum, v) => sum + v, 0);
+					if (config.aggregatorid === 'AVG')
+						aggregateValue = numbers.length > 0 ? aggregateValue / numbers.length : null;
 					break;
-				case 'AVG':
-					aggregateValue = values.length > 0 ? values.reduce((sum, v) => sum + v, 0) / values.length : null;
-					break;
+				}
 				case 'MAX':
 					aggregateValue = values.length > 0 ? Math.max(...values) : null;
 					break;

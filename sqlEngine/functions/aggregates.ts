@@ -20,6 +20,7 @@ import {
 	multiplyParts,
 	newProductParts,
 	newSumParts,
+	numberReading,
 	productOfParts,
 	quotientOfParts,
 	type Numeric,
@@ -69,7 +70,7 @@ export function registerAggregateFunctions(): void {
 						if (v == null) return;
 						addToParts(parts, v);
 						if (typeof v === 'bigint') return;
-						const n = Number(v);
+						const n = numberReading(v);
 						if (!Number.isNaN(n)) total = (total ?? 0) + n;
 					},
 					finalize: () => (parts.bigint ? quotientOfParts(parts) : total),
@@ -90,7 +91,7 @@ export function registerAggregateFunctions(): void {
 				if (v == null) return;
 				addToParts(parts, v);
 				if (typeof v === 'bigint') return;
-				const n = Number(v);
+				const n = numberReading(v);
 				if (Number.isNaN(n)) return;
 				sum += n;
 				count++;
@@ -167,7 +168,7 @@ export function registerAggregateFunctions(): void {
 						if (v == null) return;
 						multiplyParts(parts, v);
 						if (typeof v === 'bigint') return;
-						const n = Number(v);
+						const n = numberReading(v);
 						if (!Number.isNaN(n)) product = (product ?? 1) * n;
 					},
 					finalize: () => (parts.bigint ? productOfParts(parts) : product),
@@ -318,7 +319,7 @@ function compareWithBigint(a: unknown, b: unknown): number {
 }
 
 function numbersOf(values: unknown[]): number[] {
-	return values.map(Number).filter((n) => !Number.isNaN(n));
+	return values.map(numberReading).filter((n) => !Number.isNaN(n));
 }
 
 function exactOf(values: unknown[], aggregate: (readings: Numeric[]) => Numeric): Numeric {
