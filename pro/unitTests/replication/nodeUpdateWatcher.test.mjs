@@ -24,10 +24,10 @@ function captureTimerDelays() {
 	const values = [];
 	let unrefCalls = 0;
 	globalThis.setTimeout = (fn, ms) => {
-		// the logger batches writes on a 1 ms timer after a log-heavy stretch, such as an earlier test file's
-		if (fn?.name === 'logQueuedData') return realSetTimeout(fn, ms);
-		values.push(ms);
 		const timer = realSetTimeout(fn, ms);
+		// count only the watcher's own: the logger and analytics arm timers too, from its logging or an earlier test's writes
+		if (!new Error().stack.split('\n')[2]?.includes('knownNodes')) return timer;
+		values.push(ms);
 		const unref = timer.unref.bind(timer);
 		timer.unref = () => {
 			unrefCalls++;
