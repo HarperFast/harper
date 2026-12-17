@@ -111,7 +111,7 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 			if (hasRef(value)) throw new ClientError(`@rowAccess rule '${rule}': compare a $user value to a literal`);
 			// `=in=admin` is a list of one, so its negation excludes `admin` rather than matching it
 			const literal = comparator === 'in' && !Array.isArray(condition.value) ? [condition.value] : condition.value;
-			checkBetween(comparator, literal, rule, false, isNegated);
+			checkBetween(comparator, value, rule, false, isNegated);
 			return { kind: 'user', ref, comparator, negated: isNegated, value: literal };
 		}
 		throw new ClientError(
@@ -130,9 +130,8 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 		// a subscription's routing, and every scoped search, read rule attributes from an index
 		throw new ClientError(`@rowAccess rule '${rule}': '${attribute}' must be @indexed`);
 	}
-	// parsed first, so an unknown $user reference is reported as one rather than as a malformed range
 	const value = ruleValue(condition.value, rule);
-	checkBetween(comparator, condition.value, rule, true, isNegated);
+	checkBetween(comparator, value, rule, true, isNegated);
 	return { kind: 'attribute', attribute, comparator, negated: isNegated, value };
 }
 
@@ -142,19 +141,15 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
  * A range with a bound from `$user` is never negated: whether it is empty depends on the attribute's ordering, which a
  * claim can get wrong (`['2', '10']` is empty for a string), and the negation of an empty range is every row.
  */
-function checkBetween(comparator: string, value: unknown, rule: string, attributeTerm: boolean, negated: boolean) {
+function checkBetween(comparator: string, value: RuleValue, rule: string, attributeTerm: boolean, negated: boolean) {
 	if (comparator !== 'between') return;
-	if (attributeTerm && negated && (Array.isArray(value) ? value.some(isUserRefText) : isUserRefText(value))) {
+	if (attributeTerm && negated && hasRef(value)) {
 		throw new ClientError(`@rowAccess rule '${rule}': =not_between= cannot take a bound from $user`);
 	}
-	if (Array.isArray(value) && value.length === 2) return;
-	if (attributeTerm && typeof value === 'string' && value.startsWith(USER_PREFIX + 'claims.')) return;
+	if ('list' in value && value.list.length === 2) return;
+	if (attributeTerm && 'ref' in value && value.ref.field === 'claims') return;
 	const or = attributeTerm && !negated ? ', or one $user.claims value that holds both' : '';
 	throw new ClientError(`@rowAccess rule '${rule}': =between= takes two values, as (low,high)${or}`);
-}
-
-function isUserRefText(value: unknown): boolean {
-	return typeof value === 'string' && value.startsWith(USER_PREFIX);
 }
 
 function compileRule(rule: unknown, attributes: Map<string, AttributeInfo>): RuleNode {
@@ -361,7 +356,7 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 	}
 	if (node.kind === 'attribute') {
 		if (node.comparator === 'between') {
-			// refused when the rule loads (checkBetween), as the negation of a range a claim leaves empty is every row
+			// refused when the rule loads (checkBetween)
 			if (node.negated && hasRef(node.value)) return false;
 			if ('ref' in node.value) return bindClaimRange(node, user);
 		}
@@ -375,7 +370,7 @@ function bindNode(node: RuleNode, user: any): BoundRowAccess {
 				// a missing member may drop out of a plain `in` list; anywhere else (a negated list, a range bound) it
 				// would widen or break the term
 				if (member === MISSING && (node.negated || node.comparator !== 'in')) return false;
-				// a range bound from $user is held to a one-claim range's: an empty string would open the range
+				// held to a one-claim range's bounds (bindClaimRange)
 				if (node.comparator === 'between' && 'ref' in each && !isRangeBound(member)) return false;
 			}
 		}
