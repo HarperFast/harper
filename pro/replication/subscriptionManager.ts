@@ -391,6 +391,15 @@ export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment
 	if (report.assignment !== undefined && report.assignment === entry.assignment) entry.awaitingOwnReport = undefined;
 }
 
+// A proxy relayed through this peer does not show the entry's own session opened: until that session reports,
+// its connect must not mark the entry connected and hide a replacement that never opens from the wedge re-drive.
+export function proxiedReportAwaitsOwn(
+	entry: { awaitingOwnReport?: boolean },
+	report: { url?: string; subscriptionUrl?: string }
+): boolean {
+	return entry.awaitingOwnReport === true && isProxiedReport(report);
+}
+
 /**
  * Record which worker runs a proxied failover subscription, once its subscribe was dispatched: only the worker
  * that was posted to holds it, so a deferred (dropped) placement records none and findSilentProxies places it
@@ -2182,6 +2191,7 @@ export async function startOnMainThread(options) {
 			logger.debug?.(
 				`Proxied failover subscription ${connection.database} ${connection.subscriptionUrl} via ${connection.url} connected on worker ${connection.threadId}`
 			);
+		if (proxiedReportAwaitsOwn(mainWorkerEntry, connection)) return;
 		noteOwnReport(mainWorkerEntry, connection);
 		mainWorkerEntry.connected = true;
 		if (connectReportAdvancesGeneration(mainWorkerEntry, connection))

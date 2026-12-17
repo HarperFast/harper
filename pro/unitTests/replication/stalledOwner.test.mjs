@@ -24,6 +24,7 @@ import {
 	awaitsOwnReport,
 	isSuppressedSilentReDrive,
 	noteOwnReport,
+	proxiedReportAwaitsOwn,
 	pendingSelfCatchupNode,
 	poolMinusSilent,
 	reconcileEntryWithTruth,
@@ -438,6 +439,14 @@ describe('a replacement whose retired owner writes the shared buffer before drai
 		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), undefined);
 		noteOwnReport(entry, { assignment: 2 });
 		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, later), later), 'up');
+	});
+
+	it('does not let a proxy relayed through the peer stand in for the replacement’s own connect', () => {
+		const proxied = { url: 'ws://a:9933', subscriptionUrl: 'ws://b:9933', assignment: 9 };
+		assert.strictEqual(proxiedReportAwaitsOwn({ assignment: 1, awaitingOwnReport: true }, proxied), true);
+		assert.strictEqual(proxiedReportAwaitsOwn({ assignment: 1 }, proxied), false);
+		const own = { url: 'ws://a:9933', subscriptionUrl: 'ws://a:9933', assignment: 1 };
+		assert.strictEqual(proxiedReportAwaitsOwn({ assignment: 1, awaitingOwnReport: true }, own), false);
 	});
 
 	it('carries the wait to a further replacement made before the first one connected', () => {
