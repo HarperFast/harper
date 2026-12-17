@@ -208,7 +208,6 @@ import {
 	peerSupportsOriginCursors,
 	peerSupportsOwnOriginRecovery,
 	peerSupportsOriginFloors,
-	peerSupportsBlobNeverReceived,
 	peerCertifiesCheckpointFloors,
 	peerSupportsRecordLocks,
 	peerSupportsResidencyNotResident,
@@ -2179,22 +2178,21 @@ export function markSourceBlobUnavailable(error: Error, escalation?: BlobGapEsca
 }
 
 /**
- * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped, or held as the 503 it was before
- * harper#5527. Skipped only where another route is known to deliver the record's origin to this node, so
- * this route loses nothing by passing it: a point fetch, or an origin that is in the connection's
- * exclusion set and that this connection does not itself carry. A route that may be the only one
- * carrying the origin holds, this node's own rows included, and the escalation budget bounds it.
+ * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped, or held as the 503 it is.
+ * Skipped only for a base-copy row whose origin another route is known to deliver to this node: the
+ * origin is in the connection's exclusion set and this connection does not itself carry it. A route that
+ * may be the only one carrying the origin holds, this node's own rows included, and the escalation
+ * budget bounds it.
  */
 export function skipsNeverReceivedBlob(route: {
-	pointFetch: boolean;
+	copyFrame: boolean;
 	origin: string | undefined;
 	thisNode: string | undefined;
 	peer: string | undefined;
 	subscribedHere: boolean;
 	directOrigins: readonly string[];
 }): boolean {
-	if (route.pointFetch) return true;
-	if (!route.origin || route.subscribedHere) return false;
+	if (!route.copyFrame || !route.origin || route.subscribedHere) return false;
 	if (route.origin === route.thisNode || route.origin === route.peer) return false;
 	return route.directOrigins.includes(route.origin);
 }
@@ -2215,15 +2213,14 @@ export function isSourceBlobNeverReceivedError(error: unknown): boolean {
 }
 
 /**
- * The frame `sendBlobs` forwards, to a `blobNeverReceived` peer only, for a PENDING placeholder no receive
- * on this node is completing. Without `sourceNeverReceived` it is a blob the source reports gone; with
- * it the receiver decides by route (`skipsNeverReceivedBlob`). The text names no file: the placeholder's
- * own error carries the local path.
+ * The frame `sendBlobs` forwards for a PENDING placeholder no receive on this node is completing. Still
+ * a 503, so a receiver that does not read `sourceNeverReceived` holds it as it always has; one that does
+ * decides by route (`skipsNeverReceivedBlob`). The text names no file: the placeholder's own error
+ * carries the local path.
  */
 export const BLOB_NEVER_RECEIVED_FRAME = Object.freeze({
 	error: 'BlobReadError: Blob pending replication with no receive in flight at the source',
-	errorCode: 'ENOENT',
-	errorStatus: 404,
+	errorStatus: BLOB_UNAVAILABLE_STATUS,
 	sourceNeverReceived: true,
 });
 
@@ -9661,11 +9658,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									// `errorCode` nor `errorStatus` also stays unmarked — the safe (hold) default for a
 									// mixed-version cluster. A 503 additionally carries its status so the save `.catch`
 									// can charge the cross-reconnect escalation budget (harper-pro#432).
-									if (!isPermanentSourceBlobErrorCode(errorCode, errorStatus))
-										markSourceBlobStatus(blobError, errorStatus);
-									else if (blobInfo.sourceNeverReceived !== true) markSourceBlobUnavailable(blobError);
-									else if (neverReceivedBlobIsSkipped(stream)) markSourceBlobNeverReceived(blobError);
-									else markSourceBlobStatus(blobError, BLOB_UNAVAILABLE_STATUS);
+									if (isPermanentSourceBlobErrorCode(errorCode, errorStatus)) markSourceBlobUnavailable(blobError);
+									else if (blobInfo.sourceNeverReceived === true && neverReceivedBlobIsSkipped(stream))
+										markSourceBlobNeverReceived(blobError);
+									else markSourceBlobStatus(blobError, errorStatus);
 									stream.destroy(blobError);
 								} else if (stream.destroyed || stream.writableEnded) {
 									// The stream was torn down mid-blob and intentionally left in blobsInFlight
@@ -13683,8 +13679,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// never be sent from this node: a 503 for it would hold the peer's copy open for good
 					// (harper#5527).
 					const neverReceived =
-						peerCapabilitiesLearned &&
-						peerSupportsBlobNeverReceived(peerCapabilities) &&
 						!storedBody &&
 						!sentAnyChunk &&
 						!wsClosed &&
@@ -13752,18 +13746,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
-	// Before the record has attached to the stream nothing is known about its route, so it holds. A route
-	// lookup that fails holds too: this runs where a throw would drop the terminal frame.
-	function neverReceivedBlobIsSkipped(stream: { connectedToBlob?: boolean; originId?: number }): boolean {
-		if (!stream.connectedToBlob) return false;
+	// `copyOriginId` is set when a base-copy row attaches to the stream; until then, and for any other
+	// delivery, nothing says another route owes the blob, so it holds. A route lookup that fails holds
+	// too: this runs where a throw would drop the terminal frame.
+	function neverReceivedBlobIsSkipped(stream: { copyOriginId?: number }): boolean {
+		const originId = stream.copyOriginId;
+		if (originId === undefined) return false;
 		try {
-			const originId = stream.originId;
 			return skipsNeverReceivedBlob({
-				pointFetch: originId === undefined,
-				origin: originId === undefined ? undefined : getNodeNameForId(auditStore, originId, true),
+				copyFrame: true,
+				origin: getNodeNameForId(auditStore, originId, true),
 				thisNode: getThisNodeName(),
 				peer: remoteNodeName,
-				subscribedHere: originId !== undefined && receivingDataFromNodeIds.includes(originId),
+				subscribedHere: receivingDataFromNodeIds.includes(originId),
 				directOrigins: options.connection?.exclusionOrigins ?? [],
 			});
 		} catch (error) {
@@ -13772,11 +13767,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		}
 	}
 	// A repair of this node's own row is fed by an echo, never by the route that carries its origin.
-	function repairCountsAsInFlight(stream: { originId?: number }): boolean {
+	function repairCountsAsInFlight(stream: { copyOriginId?: number }, originId: number | undefined): boolean {
 		return (
-			stream.originId !== undefined &&
+			originId !== undefined &&
 			!neverReceivedBlobIsSkipped(stream) &&
-			getNodeNameForId(auditStore, stream.originId, true) !== getThisNodeName()
+			getNodeNameForId(auditStore, originId, true) !== getThisNodeName()
 		);
 	}
 	function receiveBlobs(
@@ -13808,7 +13803,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		stream.connectedToBlob = true;
 		stream.lastChunk = Date.now();
 		stream.recordId = id;
-		stream.originId = originId; // undefined only for a point fetch
+		stream.copyOriginId = copyFrameIndex === undefined ? undefined : originId;
 		if (remoteBlob.size === undefined && stream.expectedSize !== undefined)
 			(remoteBlob as any).size = stream.expectedSize;
 		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) return stream.blob;
@@ -13841,7 +13836,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// would answer the other 503 on every cycle. Registered before the repair takes the writer
 				// lock: see placeholderIsAbandoned.
 				try {
-					if (repairCountsAsInFlight(stream)) {
+					if (repairCountsAsInFlight(stream, originId)) {
 						const key = localBlobReceiveKey(databaseName, getFileId(repairTarget));
 						registerBlobReceiveInFlight(key, auditStore?.rootStore);
 						repairInFlightKey = key;
