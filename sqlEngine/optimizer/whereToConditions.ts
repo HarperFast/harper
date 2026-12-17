@@ -484,12 +484,12 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				if (spelledLength(literal, 1) === literal.length) return { attribute, comparator, value: literal };
 				return { attribute, comparator, value: literal, [ROW_MATCH]: caseInsensitiveMatcher(expr) };
 			}
-			if (spelledLength(literal) === literal.length && (comparator === 'equals' || unstableKeyUnitAt(literal) < 0)) {
+			const unstable = unstableKeyUnitAt(literal);
+			const spelled = spelledLength(literal);
+			if (spelled === literal.length && (comparator === 'equals' || unstable < 0)) {
 				return eitherOf(attribute, comparator, caseVariants(literal));
 			}
-			const unstable = unstableKeyUnitAt(literal);
-			const safe = unstable < 0 ? literal : literal.slice(0, unstable);
-			const prefix = safe.slice(0, spelledLength(safe));
+			const prefix = literal.slice(0, unstable < 0 ? spelled : Math.min(spelled, unstable));
 			if (!prefix) return undefined;
 			const matches = caseInsensitiveMatcher(expr);
 			const legs = caseVariants(prefix).map((value): DirectCondition => ({
@@ -571,8 +571,25 @@ function caseVariants(text: string): string[] {
 	return run ? variants.map((variant) => variant + run) : variants;
 }
 
+const caseInsensitiveMatchers = new WeakMap<object, LikeMatcher>();
+
+// The spellings of one ILIKE share its matcher, and as a row filter their OR asks it once per spelling.
 function caseInsensitiveMatcher(expr: Extract<ExprNode, { kind: 'like' }>): LikeMatcher {
-	return compileLike((expr.pattern as { value: string }).value, expr.escape, true);
+	let matches = caseInsensitiveMatchers.get(expr);
+	if (!matches) {
+		const compiled = compileLike((expr.pattern as { value: string }).value, expr.escape, true);
+		let lastText: string | undefined;
+		let lastResult = false;
+		matches = (text) => {
+			if (text === lastText) return lastResult;
+			const result = compiled(text);
+			lastText = text;
+			lastResult = result;
+			return result;
+		};
+		caseInsensitiveMatchers.set(expr, matches);
+	}
+	return matches;
 }
 
 function isIndexed(attribute: string, attributes: IndexedAttribute[] | undefined): boolean {
