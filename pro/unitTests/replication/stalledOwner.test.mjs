@@ -334,12 +334,23 @@ describe('findSilentProxies', () => {
 			{ entry, database: 'data', node: A, live: false },
 		]);
 	});
+	it('finds a proxy left with no worker, whose worker exited or whose placement found an empty pool', () => {
+		const C = proxied('c');
+		const entry = { worker: healthy, url: B.url, nodes: [B, C] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy]), [
+			{ entry, database: 'data', node: C, live: false },
+		]);
+	});
+	it('leaves every proxy alone while the pool is empty, as on a single-threaded node', () => {
+		const entry = { worker: undefined, url: B.url, nodes: [B, proxied('c')] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [], []), []);
+	});
 	it('skips an entry this node unsubscribed from', () => {
 		const entry = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)], unsubscribed: true };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 	});
 	it('ignores the primary, proxies on responsive or exited workers, and every proxy while the whole pool is kept', () => {
-		const entry = { worker: stalled, url: B.url, nodes: [B, proxied('a', healthy), proxied('c')] };
+		const entry = { worker: stalled, url: B.url, nodes: [B, proxied('a', healthy)] };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
 		const onStalled = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)] };
 		assert.deepStrictEqual(findSilentProxies(map(onStalled), [healthy, stalled], [healthy, stalled]), []);
