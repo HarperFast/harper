@@ -1,5 +1,5 @@
 ---
-section: Authentication
+section: Security
 ---
 
 ### Operation tokens and session cookies require an active user
