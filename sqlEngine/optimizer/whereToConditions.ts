@@ -98,6 +98,11 @@ export function whereToConditions(predicate: ExprNode | undefined, attributes?: 
 		// `attributes` is unknown, keep the legacy behavior of pushing any
 		// representable condition.
 		if (cond && (attributes === undefined || conditionIsPushable(cond, attributes))) {
+			// a spelling each, with no index to drive: the residual matcher tests the row once
+			if (e.kind === 'like' && 'conditions' in cond && FULL_SCAN_COMPARATORS.has(leafComparator(cond))) {
+				residuals.push(e);
+				continue;
+			}
 			conditions.push(cond);
 			continue;
 		}
@@ -476,7 +481,6 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 	}
 }
 
-/** The LIKE patterns the index rewrite serves: a scalar `String` column, a literal pattern, `%` only at its ends. */
 function likeShape(
 	expr: Extract<ExprNode, { kind: 'like' }>,
 	attributes: IndexedAttribute[] | undefined
@@ -499,18 +503,34 @@ function likeShape(
 }
 
 /**
- * Every spelling the case-insensitive matcher accepts of the longest prefix of `literal` that has at most
+ * The spellings the case-insensitive matcher accepts of the longest prefix of `literal` that has at most
  * MAX_CASE_VARIANTS of them. A comparator over all spellings of the whole literal selects exactly an ILIKE's rows.
  */
 function caseVariants(literal: string): { variants: string[]; length: number } {
 	let variants = [''];
+	let caseless = 0;
+	const extend = (end: number) => {
+		const run = literal.slice(caseless, end);
+		if (run) variants = variants.map((variant) => variant + run);
+	};
 	for (let i = 0; i < literal.length; i++) {
 		const units = caseFoldClass(literal[i]);
-		if (variants.length * units.length > MAX_CASE_VARIANTS) return { variants, length: i };
-		variants =
-			units.length === 1 ? variants.map((v) => v + units[0]) : variants.flatMap((v) => units.map((u) => v + u));
+		if (units.length === 1) continue;
+		if (variants.length * units.length > MAX_CASE_VARIANTS) {
+			extend(i);
+			return { variants, length: i };
+		}
+		extend(i);
+		caseless = i + 1;
+		variants = variants.flatMap((variant) => units.map((unit) => variant + unit));
 	}
+	extend(literal.length);
 	return { variants, length: literal.length };
+}
+
+function leafComparator(cond: CompoundCondition): string | undefined {
+	const first = cond.conditions[0];
+	return 'comparator' in first ? first.comparator : undefined;
 }
 
 // ordered-binary writes a surrogate, or a unit below U+0020, so that a key starting with a prefix holding one need
@@ -528,10 +548,7 @@ function eitherOf(attribute: string, comparator: string, values: string[]): Cond
 	return { conditions: values.map((value) => ({ attribute, comparator, value })), operator: 'or' };
 }
 
-/**
- * A top-level ILIKE `x%` or `x` that has too many spellings, or an unstable key unit: `starts_with`
- * over the spellings of a prefix. It selects a superset, so the caller keeps the conjunct as a residual.
- */
+// a superset of the ILIKE's rows, so the caller keeps the conjunct as a residual
 function caseInsensitivePrefixSuperset(
 	expr: ExprNode,
 	attributes: IndexedAttribute[] | undefined
