@@ -327,15 +327,43 @@ export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment
 }
 
 /**
- * Tell a previous owner that is still a live thread to drop the subscription once it yields again, releasing
- * its claim on the shared status buffer first so its teardown cannot stamp over the new owner's. Returns
- * whether there was such an owner: an exited worker has no port to post to.
+ * The unsubscribes that drop an entry from its previous owner: the primary session, and each failover
+ * subscription proxied through this peer that the same worker holds. A proxy is cached under its own node's
+ * key, so the primary's unsubscribe never reaches it, and its reports carry no assignment to fence; left in
+ * place, it reconnects when the worker yields and reports against the replacement. Releasing the status
+ * claim first keeps either teardown from stamping over the new owner's, and its disconnect from being posted.
  */
-function retireStalledOwner(entry: ReplicationConnectionStatus, database: string, url: string, name: string): boolean {
+export function stalledOwnerRetirements(
+	entry: Pick<ReplicationConnectionStatus, 'worker' | 'nodes'>,
+	database: string,
+	url: string,
+	name: string
+): { messages: any[]; proxies: any[] } {
+	const messages: any[] = [
+		{ type: 'unsubscribe-from-node', database, url, name, nodes: entry.nodes, clearStatus: true },
+	];
+	const proxies = entry.nodes.slice(1).filter((node: any) => node?.worker === entry.worker);
+	for (const node of proxies)
+		messages.push({ type: 'unsubscribe-from-node', database, url, nodes: [node], clearStatus: true });
+	return { messages, proxies };
+}
+
+/**
+ * Tell a previous owner that is still a live thread to drop the subscription once it yields again. Returns
+ * the failover nodes it was proxying, to be placed again, or undefined when there was no such owner: an
+ * exited worker has no port to post to.
+ */
+function retireStalledOwner(
+	entry: ReplicationConnectionStatus,
+	database: string,
+	url: string,
+	name: string
+): any[] | undefined {
 	const worker = entry.worker;
-	if (!worker || !replicationWorkers().includes(worker)) return false;
-	worker.postMessage({ type: 'unsubscribe-from-node', database, url, name, nodes: entry.nodes, clearStatus: true });
-	return true;
+	if (!worker || !replicationWorkers().includes(worker)) return undefined;
+	const { messages, proxies } = stalledOwnerRetirements(entry, database, url, name);
+	for (const message of messages) worker.postMessage(message);
+	return proxies;
 }
 
 interface SubscribeSchedule {
@@ -1693,11 +1721,13 @@ export async function startOnMainThread(options) {
 			// since a peer renamed while its worker was down owns a different buffer.
 			let carriedSharedStatus: Float64Array | undefined;
 			let replacesLiveOwner = false;
+			let retiredProxies: any[] | undefined;
 			if (existingEntry && replicationPool.length > 0 && !replicationPool.includes(existingEntry.worker as any)) {
 				clearTimeout(existingEntry.reDriveTimer);
 				dbReplicationWorkers.delete(databaseName);
 				carriedSharedStatus = existingEntry.sharedStatus;
-				const retiredLiveOwner = retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name);
+				retiredProxies = retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name);
+				const retiredLiveOwner = retiredProxies !== undefined;
 				replacesLiveOwner = awaitsOwnReport(existingEntry, retiredLiveOwner);
 				if (retiredLiveOwner)
 					logger.warn(
@@ -1755,6 +1785,12 @@ export async function startOnMainThread(options) {
 					sharedStatus: resolveSharedStatus(databaseName, nodes[0]?.name) ?? carriedSharedStatus,
 				});
 				ensureWorkerExitHandler(worker);
+				if (retiredProxies?.length) {
+					// Kept in the entry, apart from the primary's payload, so a restored node still tears its proxy down.
+					const entry = dbReplicationWorkers.get(databaseName);
+					entry.nodes = [...nodes, ...retiredProxies];
+					for (const proxied of retiredProxies) connectToNextWorker(proxied, databaseName, nodes[0]);
+				}
 			}
 			if (shouldSubscribe) {
 				const { leaderName, nodeName } = getLeaderContext();

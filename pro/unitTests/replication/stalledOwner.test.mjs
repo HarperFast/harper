@@ -5,6 +5,7 @@
  * reports cannot move the entry its replacement now owns.
  */
 import assert from 'node:assert';
+import { getSubscriptionConnectionKey } from '#src/pro/replication/replicator';
 import {
 	isWorkerSilent,
 	replicationWorkers,
@@ -23,6 +24,7 @@ import {
 	pendingSelfCatchupNode,
 	poolMinusSilent,
 	reconcileEntryWithTruth,
+	stalledOwnerRetirements,
 	trustWorkerSilence,
 } from '#src/pro/replication/subscriptionManager';
 import {
@@ -264,6 +266,44 @@ describe('isRetiredSessionReport', () => {
 	it('accepts every report for an entry that has no assignment, and for no entry at all', () => {
 		assert.strictEqual(isRetiredSessionReport({}, { assignment: 6 }), false);
 		assert.strictEqual(isRetiredSessionReport(undefined, { assignment: 6 }), false);
+	});
+});
+
+describe('stalledOwnerRetirements', () => {
+	const stalled = { threadId: 2 };
+	const other = { threadId: 3 };
+	const B = { name: 'b', url: 'wss://b:9933' };
+	const proxied = (name, worker) => {
+		const node = { name, url: `wss://${name}:9933` };
+		Object.defineProperty(node, 'worker', { value: worker, configurable: true });
+		return node;
+	};
+	it('also retires a failover proxy the stalled owner holds, under the key its subscribe cached it by', () => {
+		const A = proxied('a', stalled);
+		const { messages, proxies } = stalledOwnerRetirements({ worker: stalled, nodes: [B, A] }, 'data', B.url, 'b');
+		assert.deepStrictEqual(proxies, [A]);
+		assert.strictEqual(messages.length, 2);
+		assert.ok(messages.every((message) => message.clearStatus === true));
+		// connectToNextWorker's subscribe for A through B: url is the connecting peer, nodes[0] the proxied node
+		const proxySubscribe = { url: B.url, nodes: [A] };
+		assert.strictEqual(
+			getSubscriptionConnectionKey(messages[1].url, messages[1].nodes[0].url),
+			getSubscriptionConnectionKey(proxySubscribe.url, proxySubscribe.nodes[0].url)
+		);
+		assert.notStrictEqual(
+			getSubscriptionConnectionKey(messages[0].url, messages[0].nodes[0].url),
+			getSubscriptionConnectionKey(proxySubscribe.url, proxySubscribe.nodes[0].url)
+		);
+	});
+	it('leaves a proxy on another worker alone', () => {
+		const { messages, proxies } = stalledOwnerRetirements(
+			{ worker: stalled, nodes: [B, proxied('a', other)] },
+			'data',
+			B.url,
+			'b'
+		);
+		assert.deepStrictEqual(proxies, []);
+		assert.strictEqual(messages.length, 1);
 	});
 });
 
