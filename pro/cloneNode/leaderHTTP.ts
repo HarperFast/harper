@@ -10,14 +10,17 @@ export type LeaderHTTPTarget = {
 	rejectUnauthorized: boolean;
 };
 
-/** The leader refused this clone's credential or session: retrying or copying instead cannot succeed. */
+/**
+ * The leader refused this clone's credential or session: retrying or copying instead cannot succeed. A 403 is a
+ * refusal on permission, which a copy may still clear, so it is not one.
+ */
 export class LeaderAuthenticationError extends Error {
 	name = 'LeaderAuthenticationError';
 }
 
 export function isLeaderAuthFailure(error: unknown): boolean {
 	const statusCode = (error as { statusCode?: unknown } | undefined)?.statusCode;
-	return statusCode === 401 || statusCode === 403;
+	return statusCode === 401;
 }
 
 /**

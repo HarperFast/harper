@@ -19,6 +19,13 @@ export const nodeConfig = (hostname, level = 'info') => ({
 	replication: { port: hostname + ':9933', securePort: null },
 });
 
+// A leader started with AUTHENTICATION_AUTHORIZELOCAL=false refuses the harness's anonymous loopback requests.
+export function withAdminAuthorization(node) {
+	const { username, password } = node.admin;
+	node.operationsAuthorization = 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
+	return node;
+}
+
 export function waitForAvailable(node, timeoutMs = 180_000) {
 	return waitForCondition(
 		async (signal) => {
@@ -85,14 +92,18 @@ export async function startClone(ctx, leader, options) {
 	return (await startCloneContext(ctx, leader, options)).harper;
 }
 
-export async function startSeededLeader(ctx, expected, { seeded = 2_000, harperBinPath, logLevel, env = {} } = {}) {
+export async function startSeededLeader(
+	ctx,
+	expected,
+	{ seeded = 2_000, harperBinPath, logLevel, env = {}, config = {} } = {}
+) {
 	const leaderCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 	await startHarper(leaderCtx, {
-		config: nodeConfig(leaderCtx.harper.hostname, logLevel),
+		config: { ...nodeConfig(leaderCtx.harper.hostname, logLevel), ...config },
 		...(harperBinPath && { harperBinPath }),
 		env: { HARPER_NO_FLUSH_ON_EXIT: true, ...env },
 	});
-	const leader = leaderCtx.harper;
+	const leader = withAdminAuthorization(leaderCtx.harper);
 	await sendOperation(leader, { operation: 'create_database', database: DATABASE });
 	await sendOperation(leader, {
 		operation: 'create_table',

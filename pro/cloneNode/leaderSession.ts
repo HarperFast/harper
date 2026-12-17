@@ -4,13 +4,13 @@ import type { IncomingMessage } from 'node:http';
 import { sessionCookiePrefix } from '../../security/sessionCookie.ts';
 import { postToLeader, readLeaderResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
 
-export type SavedLeaderSession = { leaderURL: string; sessionId: string; createdAt: number };
+type SavedLeaderSession = { leaderURL: string; sessionId: string; createdAt: number; expiresAt?: number };
+export type OpenedLeaderSession = { sessionId: string; expiresAt: number | undefined };
 
-/**
- * A session must outlast any clone: the restore step alone may run 24 hours. A leader configured with a shorter
- * `authentication.cookie.expires` keeps the clone on its bearer token rather than failing mid-clone.
- */
-export const LEADER_SESSION_MIN_LIFETIME_MS = 48 * 60 * 60 * 1000;
+/** Too short to renew before it lapses: the clone stays on its bearer token. */
+export const LEADER_SESSION_MIN_LIFETIME_MS = 2 * 60 * 1000;
+// Harper's default cookie expiry is the year 8307; treat anything this far out as never expiring.
+const LEADER_SESSION_NO_EXPIRY_MS = 365 * 24 * 60 * 60 * 1000;
 const LEADER_SESSION_REQUEST_IDLE_MS = 2 * 60 * 1000;
 
 /** The leader names the cookie after the request's Host, which differs between its operations and replication ports. */
@@ -40,14 +40,14 @@ async function send(target: LeaderHTTPTarget, operation: Record<string, any> & {
 }
 
 /**
- * Trades the bootstrap token for a leader session through a one-shot login ticket, which writes no refresh token,
- * so clones sharing the leader's admin user do not revoke each other. Returns the session id, or the reason none
- * is usable and the clone stays on its token.
+ * Trades the bootstrap token, or a live session when renewing, for a leader session through a one-shot login
+ * ticket, which writes no refresh token, so clones sharing the leader's admin user do not revoke each other. Returns
+ * the session, or the reason none is usable and the clone stays on its token.
  */
 export async function openLeaderSession(
 	target: LeaderHTTPTarget,
 	now = Date.now()
-): Promise<{ sessionId: string } | { reason: string }> {
+): Promise<OpenedLeaderSession | { reason: string }> {
 	const { body: ticket } = await send(target, { operation: 'create_authentication_tokens', purpose: 'login' });
 	if (typeof ticket?.operation_token !== 'string') return { reason: 'the leader issued no login ticket' };
 	const { response } = await send(
@@ -58,7 +58,21 @@ export async function openLeaderSession(
 	if (!session) return { reason: 'the leader has sessions disabled' };
 	if (session.expiresAt !== undefined && session.expiresAt - now < LEADER_SESSION_MIN_LIFETIME_MS)
 		return { reason: `the leader's sessions expire at ${new Date(session.expiresAt).toISOString()}` };
-	return { sessionId: session.sessionId };
+	const expiresAt =
+		session.expiresAt !== undefined && session.expiresAt - now < LEADER_SESSION_NO_EXPIRY_MS
+			? session.expiresAt
+			: undefined;
+	return { sessionId: session.sessionId, expiresAt };
+}
+
+/** Renewal opens a new session with the current one, so a clone no longer needs its bootstrap token to renew. */
+export function renewLeaderSession(
+	url: string,
+	sessionId: string,
+	rejectUnauthorized: boolean,
+	now = Date.now()
+): Promise<OpenedLeaderSession | { reason: string }> {
+	return openLeaderSession({ url, cookie: sessionCookieFor(url, sessionId), rejectUnauthorized }, now);
 }
 
 /** Clears the session's user on the leader, so its id authenticates nothing from then on. */
@@ -66,14 +80,17 @@ export async function closeLeaderSession(url: string, sessionId: string, rejectU
 	await send({ url, cookie: sessionCookieFor(url, sessionId), rejectUnauthorized }, { operation: 'logout' });
 }
 
-export function readSavedLeaderSession(path: string, leaderURL: string): SavedLeaderSession | undefined {
+/** Without `leaderURL`, the session saved for any leader. */
+export function readSavedLeaderSession(path: string, leaderURL?: string): SavedLeaderSession | undefined {
 	let saved: any;
 	try {
 		saved = JSON.parse(readFileSync(path, 'utf8'));
 	} catch {
 		return undefined;
 	}
-	return saved?.leaderURL === leaderURL && typeof saved.sessionId === 'string' && saved.sessionId ? saved : undefined;
+	if (typeof saved?.leaderURL !== 'string' || typeof saved.sessionId !== 'string' || !saved.sessionId) return undefined;
+	if (typeof saved.expiresAt === 'number' && saved.expiresAt <= Date.now()) return undefined;
+	return leaderURL === undefined || saved.leaderURL === leaderURL ? saved : undefined;
 }
 
 export function saveLeaderSession(path: string, session: SavedLeaderSession): void {
