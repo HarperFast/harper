@@ -43,6 +43,7 @@ const {
 	blobRestoreGeneration,
 	blobRestoreGenerationChanged,
 	getRootBlobPathsForDB,
+	retainStoredBlobFile,
 } = require('#src/resources/blob');
 const {
 	existsSync,
@@ -592,6 +593,22 @@ describe('Blob test', () => {
 		assert.ok(existsSync(getFilePathForBlob(first)), 'the first pending cleanup sees the later generation');
 		await BlobTest.delete(309);
 		await deleteBlobAndWait(first);
+		setDeletionDelay(500);
+	});
+	it('a retained stored file outlives the reclamation already queued for it', async () => {
+		setDeletionDelay(50);
+		const kept = await createBlob(randomBytes(20000));
+		const control = await createBlob(randomBytes(20000));
+		await BlobTest.put({ id: 330, blob: kept });
+		await BlobTest.put({ id: 331, blob: control });
+		const reclaimed = Promise.all([deleteBlobAndWait(kept), deleteBlobAndWait(control)]);
+		assert.strictEqual(retainStoredBlobFile(kept), true);
+		await reclaimed;
+		assert.ok(existsSync(getFilePathForBlob(kept)), 'the retained file is kept');
+		assert.ok(!existsSync(getFilePathForBlob(control)), 'an unretained file is reclaimed');
+		await BlobTest.delete(330);
+		await BlobTest.delete(331);
+		await deleteBlobAndWait(kept);
 		setDeletionDelay(500);
 	});
 	it('reports a retryable refusal for an unrelated blob in a claimed hash slot', async () => {
