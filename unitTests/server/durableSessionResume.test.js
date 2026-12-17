@@ -1,5 +1,6 @@
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
+const { expectHeaderlessValues } = require('../recordHeaderCheck');
 const { table, databases } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { Resource } = require('#src/resources/Resource');
@@ -180,6 +181,7 @@ function resetsAcrossReloadWhileAway(otherGeneration) {
 			const entry = await storedEntry(clientId, (saved) => !otherGeneration || saved.databaseGeneration !== undefined);
 			first.session.disconnect(true);
 			await first.session.writes;
+			expectHeaderlessValues(T);
 			await T.primaryStore.put('team/back', { id: 'team/back', value: 'back' });
 			await T.writeReloadMarker();
 			await T.put('team/after', { value: 'after' });
