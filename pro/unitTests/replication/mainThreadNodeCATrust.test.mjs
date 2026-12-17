@@ -1,8 +1,6 @@
 /**
- * The main thread dials peers over fresh sockets (record-lock RPCs, replicated operations, sharding
- * bootstrap), so it must trust every hdb_nodes row's CA, as the worker threads do. A peer whose own row
- * carries no `ca`, while another row carries the CA that signed its certificate, is the shape that
- * failed `record_lock_apply_homes` with "self-signed certificate in certificate chain".
+ * A main-thread fresh-socket dial trusts every hdb_nodes row's CA: the target peer's own row may carry none
+ * while another row carries the CA that signed its certificate.
  */
 import { expect } from 'chai';
 import sinon from 'sinon';
@@ -28,6 +26,7 @@ const shardingConfiguration = require('#src/core/config/shardingConfiguration');
 const sshKeyOperations = require('#src/security/sshKeyOperations');
 const nodeRemoval = require('#src/replication/nodeRemoval');
 const recordLockTransport = require('#src/replication/recordLockTransport');
+const knownNodes = require('#src/replication/knownNodes');
 
 const APPLY = { operation: 'record_lock_apply_homes', database: 'data' };
 
@@ -40,6 +39,11 @@ async function createAuthority(label) {
 		validity: 1,
 	});
 	return { ...authority, name: new X509Certificate(authority.cert).subject.match(/CN=(.*)/)[1] };
+}
+
+async function waitFor(condition) {
+	const deadline = Date.now() + 5_000;
+	while (!condition() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
 async function rejection(promise) {
@@ -64,7 +68,6 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 	let priorNodes;
 	let priorShards;
 
-	/** A replication peer on loopback whose certificate `authority` signed, presented with its chain. */
 	async function startPeer(name, authority) {
 		const leaf = await mkcert.createCert({ domains: [name, '127.0.0.1'], validity: 1, ca: authority });
 		const httpsServer = createServer({ key: leaf.key, cert: leaf.cert + authority.cert });
@@ -77,7 +80,6 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		return peer;
 	}
 
-	/** Writes the rows, and lists them on `server.nodes` as the main thread's subscription manager does. */
 	async function putRows(...records) {
 		const nodes = getHDBNodeTable();
 		for (const record of records) {
@@ -87,13 +89,30 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		server.nodes = rows.map((name) => nodes.primaryStore.getSync(name));
 	}
 
+	/** A started main thread and a peer whose own row has no `ca`, signed by a CA only `<label>-sibling` carries. */
+	async function peerTrustedBySibling(label) {
+		await startOnMainThread({});
+		const authority = await createAuthority(label);
+		authorities.push(authority);
+		const peer = await startPeer(`ca-${label}-peer.harper.test`, authority);
+		await putRows(
+			{ name: peer.name, url: peer.url },
+			{ name: `ca-${label}-sibling.harper.test`, url: 'wss://127.0.0.1:1', ca: authority.cert }
+		);
+		await waitFor(() => replicationCertificateAuthorities.has(authority.cert));
+		return peer;
+	}
+
 	before(async () => {
+		priorNodes = server.nodes;
+		priorShards = server.shards;
 		expect(isMainThread, 'the fresh-socket fallback under test is the main thread').to.equal(true);
 		certTable = coreKeys.getCertTable();
 		databases.system ??= {};
 		databases.system.hdb_certificate ??= certTable;
-		savedCerts = [];
-		for await (const cert of certTable.search([])) savedCerts.push({ ...cert });
+		const snapshot = [];
+		for await (const cert of certTable.search([])) snapshot.push({ ...cert });
+		savedCerts = snapshot;
 		await certTable.clear();
 
 		const nodeName = getThisNodeName();
@@ -120,15 +139,12 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 			is_self_signed: true,
 		});
 
-		priorNodes = server.nodes;
-		priorShards = server.shards;
 		sandbox.stub(shardingConfiguration, 'ensureShardingConfiguration').resolves();
 		sandbox.stub(sshKeyOperations, 'migrateSSHConfigOnce').resolves();
 		sandbox.stub(recordLockTransport, 'admitRecordLocks');
 		sandbox.stub(subscriptionManager, 'startOnMainThread').resolves();
 		sandbox.stub(nodeRemoval, 'liftFenceForOwnRecovery').resolves();
 		sandbox.stub(shardingBootstrap, 'startShardingBootstrap');
-		// the real socket must be open before the operation is sent
 		sandbox.stub(replicationConnection, 'replicateOverWS').callsFake((socket) => ({
 			async sendOperation(operation) {
 				sent.push({ operation, open: socket.readyState === 1 });
@@ -151,7 +167,8 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 			await new Promise((resolve) => peer.httpsServer.close(resolve));
 		}
 		coreKeys.getPrivateKeys().delete(keyName);
-		if (certTable) {
+		// Only a complete snapshot may replace the table.
+		if (savedCerts) {
 			await certTable.clear();
 			for (const cert of savedCerts) await certTable.put(cert);
 		}
@@ -176,6 +193,9 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 	});
 
 	it('trusts a CA whose row arrives after startup', async () => {
+		// a dial first, so this thread's cached replication TLS context predates the late CA
+		const early = await peerTrustedBySibling('early');
+		expect(await sendRecordLockOperation(early.name, 'data', { ...APPLY }, 5_000)).to.deep.equal({ applied: true });
 		const authority = await createAuthority('Late');
 		authorities.push(authority);
 		const peer = await startPeer('ca-late-peer.harper.test', authority);
@@ -183,9 +203,7 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 			{ name: peer.name, url: peer.url },
 			{ name: 'ca-late-sibling.harper.test', url: 'wss://127.0.0.1:1', ca: authority.cert }
 		);
-		const deadline = Date.now() + 5_000;
-		while (!replicationCertificateAuthorities.has(authority.cert) && Date.now() < deadline)
-			await new Promise((resolve) => setTimeout(resolve, 10));
+		await waitFor(() => replicationCertificateAuthorities.has(authority.cert));
 
 		expect(await sendRecordLockOperation(peer.name, 'data', { ...APPLY }, 5_000)).to.deep.equal({ applied: true });
 		expect(peer.accepted).to.have.lengthOf(1);
@@ -201,7 +219,7 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 	});
 
 	it("still checks the peer's hostname against its certificate", async () => {
-		const trusted = peers[0];
+		const trusted = await peerTrustedBySibling('hostname');
 		await putRows({ name: 'ca-wrong-name.harper.test', url: trusted.url });
 		const acceptedBefore = trusted.accepted.length;
 
@@ -210,8 +228,58 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		expect(trusted.accepted).to.have.lengthOf(acceptedBefore);
 	});
 
-	// with threads.count 0 the main thread runs both startOnMainThread and start(), whose listener rebuilds the
-	// inbound TLS contexts
+	it('ignores a non-string ca, so other peers stay trusted', async () => {
+		const peer = await peerTrustedBySibling('malformed');
+		await putRows({ name: 'ca-malformed.harper.test', url: 'wss://127.0.0.1:1', ca: ['not', 'a', 'pem'] });
+		stopNodeUpdateWatcher('ca-monitor');
+		monitorNodeCAs();
+
+		expect([...replicationCertificateAuthorities].every((ca) => typeof ca === 'string')).to.equal(true);
+		expect(await sendRecordLockOperation(peer.name, 'data', { ...APPLY }, 5_000)).to.deep.equal({ applied: true });
+	});
+
+	it('finishes startup when loading the CAs throws', async () => {
+		const subscribe = sandbox.stub(knownNodes, 'subscribeToNodeUpdates').throws(new Error('scan failed'));
+		recordLockTransport.admitRecordLocks.resetHistory();
+		shardingBootstrap.startShardingBootstrap.resetHistory();
+		try {
+			await startOnMainThread({});
+		} finally {
+			subscribe.restore();
+		}
+
+		expect(recordLockTransport.admitRecordLocks.callCount).to.equal(1);
+		expect(shardingBootstrap.startShardingBootstrap.callCount).to.equal(1);
+	});
+
+	it("loads every row's CA before monitorNodeCAs returns", async () => {
+		const authority = await createAuthority('Sync');
+		authorities.push(authority);
+		await putRows({ name: 'ca-sync.harper.test', url: 'wss://127.0.0.1:1', ca: authority.cert });
+		stopNodeUpdateWatcher('ca-monitor');
+		replicationCertificateAuthorities.delete(authority.cert);
+
+		monitorNodeCAs();
+		expect(replicationCertificateAuthorities.has(authority.cert)).to.equal(true);
+	});
+
+	it("keeps a listener's CA watcher whose initial scan threw", async () => {
+		const subscribe = knownNodes.subscribeToNodeUpdates;
+		const failingScan = sandbox.stub(knownNodes, 'subscribeToNodeUpdates').callsFake((listener, key) => {
+			subscribe(listener, key);
+			throw new Error('scan failed');
+		});
+		try {
+			expect(() => monitorNodeCAs(() => {})).to.throw('scan failed');
+		} finally {
+			failingScan.restore();
+		}
+		const generation = knownNodes.nodeUpdateWatcherGeneration('ca-monitor');
+
+		monitorNodeCAs();
+		expect(knownNodes.nodeUpdateWatcherGeneration('ca-monitor')).to.equal(generation);
+	});
+
 	it('keeps the CA watcher that has a listener when called again without one', async () => {
 		let notified = 0;
 		monitorNodeCAs(() => notified++);

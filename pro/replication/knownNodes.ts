@@ -172,7 +172,6 @@ const watcherGenerations = new Map<string, number>();
 const watcherIterators = new Map<string, AsyncIterator<any>>();
 const DEFAULT_WATCHER_KEY = 'default';
 
-/** Identifies the current watcher for `key`: starting or stopping one changes it. */
 export function nodeUpdateWatcherGeneration(key: string = DEFAULT_WATCHER_KEY): number {
 	return watcherGenerations.get(key) ?? 0;
 }
@@ -186,9 +185,13 @@ export function stopNodeUpdateWatcher(key: string = DEFAULT_WATCHER_KEY) {
 	// makes the loop exit instead of restarting even if the close races the next iteration.
 	// `iterator.return()` can return a rejecting Promise (the underlying subscription may reject on
 	// close); swallow it so superseding a watcher can't surface an unhandled rejection.
-	Promise.resolve(iterator?.return?.(undefined)).catch((error) => {
-		logger.error?.('Error closing node update watcher iterator', error);
-	});
+	const logCloseError = (error) => logger.error?.('Error closing node update watcher iterator', error);
+	try {
+		Promise.resolve(iterator?.return?.(undefined)).catch(logCloseError);
+	} catch (error) {
+		// a synchronous throw would otherwise abort the replacement watcher that called this
+		logCloseError(error);
+	}
 }
 
 export async function runNodeUpdateWatcher(
