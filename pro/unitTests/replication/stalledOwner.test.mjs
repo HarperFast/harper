@@ -432,6 +432,10 @@ describe('findSilentProxies', () => {
 			{ entry, database: 'data', node: A, live: false },
 		]);
 	});
+	it('skips an entry this node unsubscribed from', () => {
+		const entry = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)], unsubscribed: true };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
+	});
 	it('ignores the primary, proxies on responsive or exited workers, and every proxy while the whole pool is kept', () => {
 		const entry = { worker: stalled, url: B.url, nodes: [B, proxied('a', healthy), proxied('c')] };
 		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
@@ -452,11 +456,15 @@ describe('withHostedProxies', () => {
 		const fresh = [{ name: 'b', replicates: true }];
 		assert.deepStrictEqual(withHostedProxies(fresh, [{ name: 'b' }, A]), [fresh[0], A]);
 	});
-	it('returns the payload itself when nothing is hosted, and drops a proxy for a node the payload now names or one with no worker', () => {
+	it('returns the payload itself when nothing is hosted, and drops a proxy for a node the payload now names', () => {
 		const fresh = [{ name: 'b' }];
 		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }]), fresh);
 		assert.strictEqual(withHostedProxies(fresh, undefined), fresh);
-		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }, proxy('b'), { name: 'c' }]), fresh);
+		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }, proxy('b')]), fresh);
+	});
+	it('keeps a proxy with no worker, which a single-threaded node runs on its main thread', () => {
+		const C = { name: 'c' };
+		assert.deepStrictEqual(withHostedProxies([{ name: 'b' }], [{ name: 'b' }, C]), [{ name: 'b' }, C]);
 	});
 });
 
