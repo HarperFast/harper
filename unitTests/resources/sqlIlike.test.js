@@ -15,8 +15,6 @@ const configUtils = require('#src/config/configUtils');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const TABLE = 'test.SqlIlike';
-// `name` is a declared, indexed String (the only column the v2 LIKE index rewrite touches); `plain` holds the same
-// values unindexed.
 const VALUES = {
 	k1: 'Keep-1',
 	k2: 'KEEP-2',
@@ -56,7 +54,6 @@ const CASES = [
 	{ where: "$ ILIKE 'k_ep-%'", expected: ['k1', 'k2', 'k3'] },
 	{ where: "$ ILIKE 'k!%ep%' ESCAPE '!'", expected: [] },
 	{ where: "$ ILIKE 'σοφ%'", expected: ['s9'] },
-	// `customer-` has 256 case variants, over the cap: the index serves a prefix of it and the matcher the rest
 	{ where: "$ ILIKE 'customer-%'", expected: ['c6', 'c7'] },
 	{ where: "$ NOT ILIKE 'customer-%'", expected: ['c8', 'd4', 'd5', 'k1', 'k2', 'k3', 's9'] },
 	{ where: "($ ILIKE 'keep%' OR $ = 'drop-4')", expected: ['d4', 'k1', 'k2', 'k3'] },
