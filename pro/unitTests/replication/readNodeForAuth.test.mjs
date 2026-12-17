@@ -99,6 +99,42 @@ describe('resolveNodeForAuth', () => {
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
 	});
 
+	it('refuses a range-visible peer whose point read and raw read both fail (store read error)', () => {
+		const store = fakeStore({ present: new Set(['ipnode4']), throwOnGet: new Set(['ipnode4']) });
+		store.getBinarySync = () => {
+			throw new Error('IO error: read failed');
+		};
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+
+	it('refuses a tombstone whose first strict read fails transiently (the retry reads a clean null)', () => {
+		const store = fakeStore({ data: { ipnode4: null }, present: new Set(['ipnode4']) });
+		let reads = 0;
+		store.getSync = () => {
+			if (reads++ === 0) throw new Error('IO error: transient');
+			return null;
+		};
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+
+	it('refuses a tombstone whose two strict reads both fail but whose raw bytes decode to null', () => {
+		const store = fakeStore({ present: new Set(['ipnode4']), throwOnGet: new Set(['ipnode4']) });
+		store.getBinarySync = () => Buffer.from([0xc0]);
+		store.encoder = { decode: () => null };
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+
+	it('reconstructs { name } when the row fails to decode on every read, raw bytes included', () => {
+		const store = fakeStore({ present: new Set(['ipnode4']), throwOnGet: new Set(['ipnode4']) });
+		store.getBinarySync = () => Buffer.from([0x40]);
+		store.encoder = {
+			decode() {
+				throw new Error('Record id is not defined for 0');
+			},
+		};
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
+	});
+
 	it('does not reconstruct from a throwing point read when the key is not range-visible', () => {
 		const store = fakeStore({ present: new Set(), throwOnGet: new Set(['ipnode4']) });
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
@@ -311,9 +347,11 @@ describe('resolveNodeForAuth through the production encoder (decode failure is n
 		});
 	});
 
-	function encoderStore() {
+	function encoderStore(rowBytes = bytes) {
 		return {
-			getSync: (key) => (key === 'ipnode4' ? reader.decode(bytes) : undefined),
+			encoder: reader,
+			getBinarySync: (key) => (key === 'ipnode4' ? rowBytes : undefined),
+			getSync: (key) => (key === 'ipnode4' ? reader.decode(rowBytes) : undefined),
 			getKeys({ start, limit } = {}) {
 				const keys = ['ipnode4'].filter((key) => start == null || key >= start);
 				return limit == null ? keys : keys.slice(0, limit);
@@ -332,5 +370,48 @@ describe('resolveNodeForAuth through the production encoder (decode failure is n
 
 	it('the gate still rebuilds { name } for the range-visible row (the peer is authorized, not 1008)', () => {
 		expect(resolveNodeForAuth(encoderStore(), 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
+	});
+
+	it('a tombstone whose point reads fail is still refused: its raw bytes decode strictly to null', () => {
+		const store = encoderStore(Buffer.from(reader.encode(null)));
+		store.getSync = () => {
+			throw new Error('IO error: read failed');
+		};
+		expect(probeNodeRow(store, 'ipnode4').outcome).to.equal('deleted');
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+});
+
+describe('probeNodeRow outcomes for a point read that throws', () => {
+	let probeNodeRow;
+	let resolveNodeForSendAuth;
+	let resolveScannedNode;
+	let SEND_AUTH_UNCHANGED;
+	before(async () => {
+		({ probeNodeRow, resolveNodeForSendAuth, resolveScannedNode, SEND_AUTH_UNCHANGED } =
+			await import('#src/pro/replication/knownNodes'));
+	});
+	const throwing = (message) => ({
+		getSync() {
+			throw new Error(message);
+		},
+	});
+
+	it('a store with no raw read keeps a throwing row as a decode failure', () => {
+		expect(probeNodeRow(throwing('Record id is not defined for 0'), 'ipnode4').outcome).to.equal('decode-failure');
+	});
+
+	it('a row whose raw read also fails is unreadable, not deleted', () => {
+		const store = throwing('IO error: read failed');
+		store.getBinarySync = () => {
+			throw new Error('IO error: read failed');
+		};
+		expect(probeNodeRow(store, 'ipnode4').outcome).to.equal('unreadable');
+	});
+
+	it('an unreadable row leaves the send-authorization watch to re-probe and keeps the peer on the scan', () => {
+		const unreadable = () => ({ outcome: 'unreadable' });
+		expect(resolveNodeForSendAuth('ipnode4', unreadable)).to.equal(SEND_AUTH_UNCHANGED);
+		expect(resolveScannedNode(null, 'ipnode4', unreadable)).to.deep.equal({ name: 'ipnode4', replicates: true });
 	});
 });
