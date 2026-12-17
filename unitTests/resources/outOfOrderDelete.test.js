@@ -554,6 +554,36 @@ for (const loadAsInstance of [true, false]) {
 					Placed.setResidency();
 				}
 			});
+
+			it('checks @rowAccess against the removed row, not the record rebuilt from newer patches', async () => {
+				const Scoped = table({
+					table: `Scoped${loadAsInstance}`,
+					database: 'outOfOrderDelete',
+					audit: true,
+					attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'ownerId', indexed: true }, { name: 'score' }],
+				});
+				Scoped.loadAsInstance = loadAsInstance;
+				Scoped.setRowAccess({ read: 'ownerId==$user.id', write: 'ownerId==$user.id' });
+				const scopedUser = (id) => ({
+					username: `acme:${id}`,
+					id,
+					provider: 'acme',
+					claims: {},
+					_identityProvider: true,
+					role: {},
+				});
+				const id = 'scoped-late-delete';
+				const timestamp = (nextTimestamp += 1000);
+				await Scoped.put(id, { ownerId: 'alice', score: 100 }, { timestamp });
+				await Scoped.patch(id, { score: add(5) }, { timestamp: timestamp + 2 });
+				await assert.rejects(
+					() => Scoped.delete(id, { timestamp: timestamp + 1, user: scopedUser('bob') }),
+					(error) => error.statusCode === 403
+				);
+				assert.deepStrictEqual({ ...Scoped.primaryStore.getEntry(id).value }, { id, ownerId: 'alice', score: 105 });
+				await Scoped.delete(id, { timestamp: timestamp + 1, user: scopedUser('alice') });
+				assert.deepStrictEqual({ ...Scoped.primaryStore.getEntry(id).value }, { id, score: 5 });
+			});
 		});
 
 		describe('across a commit conflict retry', () => {
