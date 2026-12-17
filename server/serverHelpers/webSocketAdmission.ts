@@ -1,6 +1,6 @@
 // These count complete messages: the transport assembles a fragmented one first, bounded by its own maxPayload
-// (server/http.ts). The pre-verdict byte bound also bounds the bytes an admitted connection leaves unread past
-// its first unread message.
+// (server/http.ts). The pre-verdict byte bound also bounds the bytes an admitted connection leaves unread, except
+// that one unread message is held whatever its size.
 export const PRE_VERDICT_MAX_BYTES = 4 * 1024 * 1024;
 export const PRE_VERDICT_MAX_FRAMES = 1024;
 // An admitted connection's unread messages: above what Node's ws emits from one read before a reader can resume
