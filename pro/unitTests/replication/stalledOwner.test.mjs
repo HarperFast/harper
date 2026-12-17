@@ -19,6 +19,7 @@ import {
 	confirmSilentWorkers,
 	createSilenceTracker,
 	dispatchSubscriptionRequest,
+	findSilentProxies,
 	findStaleNodeUrls,
 	hasDeadOwner,
 	isRetiredSessionReport,
@@ -402,6 +403,31 @@ describe('stalledOwnerRetirements', () => {
 		);
 		assert.deepStrictEqual(proxies, []);
 		assert.strictEqual(messages.length, 1);
+	});
+});
+
+describe('findSilentProxies', () => {
+	const healthy = { threadId: 1 };
+	const stalled = { threadId: 2 };
+	const B = { name: 'b', url: 'wss://b:9933' };
+	const proxied = (name, worker) => {
+		const node = { name, url: `wss://${name}:9933` };
+		if (worker) Object.defineProperty(node, 'worker', { value: worker, configurable: true });
+		return node;
+	};
+	const map = (entry) => new Map([[B.url, new Map([['data', entry]])]]);
+	it('finds a proxy on a silent worker even while its host entry’s primary is on a healthy one', () => {
+		const A = proxied('a', stalled);
+		const entry = { worker: healthy, url: B.url, nodes: [B, A] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), [
+			{ entry, database: 'data', node: A },
+		]);
+	});
+	it('ignores the primary, proxies on responsive or exited workers, and every proxy while the whole pool is kept', () => {
+		const entry = { worker: stalled, url: B.url, nodes: [B, proxied('a', healthy), proxied('c')] };
+		assert.deepStrictEqual(findSilentProxies(map(entry), [healthy], [healthy, stalled]), []);
+		const onStalled = { worker: healthy, url: B.url, nodes: [B, proxied('a', stalled)] };
+		assert.deepStrictEqual(findSilentProxies(map(onStalled), [healthy, stalled], [healthy, stalled]), []);
 	});
 });
 
