@@ -930,8 +930,10 @@ function releaseIdleCopyPassHold(hold: CopyPassHold, attempt = 0): void {
 		hold.rootStore.unlock(hold.lockKey);
 		hold.released = true;
 	} catch (error) {
+		// closing the database released its locks
+		if (hold.rootStore.isOpen?.() === false) return void logger.debug?.('A base copy pass lock closed with its store');
 		// nothing settles an ended pass again, so only a retry can still release it
-		if (attempt < COPY_PASS_UNLOCK_RETRIES && hold.rootStore.isOpen?.() !== false) {
+		if (attempt < COPY_PASS_UNLOCK_RETRIES) {
 			logger.debug?.('Could not release a base copy pass lock; retrying', error);
 			setTimeout(releaseIdleCopyPassHold, 1000 << attempt, hold, attempt + 1).unref();
 		} else
@@ -4540,6 +4542,33 @@ export function copyFenceFor(
 	if (advertised > fence) fence = advertised;
 	return fence;
 }
+
+/**
+ * Why this thread must not send a base copy of a database, or undefined. A copy is complete by construction, so one
+ * iterated from a catalog holding none of the database's tables would arrive empty and marked complete; the peer
+ * reconnects instead, and the new connection binds the live catalog.
+ */
+export function copyNotHeldReason(
+	databaseName: string,
+	boundTables: Record<string, any> | undefined,
+	liveTables: Record<string, any> | undefined,
+	holdsNewDatabases: boolean,
+	storageExists: () => boolean
+): string | undefined {
+	const holdsTables = (catalog: Record<string, any> | undefined) =>
+		Object.values(catalog ?? {}).some((table: any) => table?.attributes);
+	if (databaseName === 'system' || holdsTables(boundTables)) return;
+	if (holdsNewDatabases) return 'this worker has not loaded the tables the clone restored';
+	// a loaded database that has no tables yet
+	if (boundTables && boundTables === liveTables) return;
+	if (!holdsTables(liveTables) && !storageExists()) return;
+	return boundTables
+		? 'this connection bound an earlier instance of the database'
+		: 'this connection opened before the database loaded here';
+}
+
+const copyRefusals = new Map<string, number>();
+const COPY_REFUSAL_WARN_AT = 10;
 
 /**
  * The fence a copy from this node advertises: its own copy fence, raised to what its log prunes removed, since the
@@ -11713,26 +11742,30 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													anchoredInLogOrder && boundaryLogName === logName && anchorKey !== 0
 														? new Map([...(relayedAnchors ?? []), [getThisNodeName(), copyStartTime]])
 														: relayedAnchors;
-												// A copy is complete by construction, so a thread whose catalog holds none of the database's
-												// tables must not send one: a worker started before a clone restored it (it exits at the
-												// restart), or a connection that bound no tables before the database loaded here. The peer
-												// reconnects to a thread that holds them.
 												// the copy below iterates `tables`, so that is the catalog to check
-												const catalogHasTables = Object.values(tables ?? {}).some((table: any) => table?.attributes);
-												const notHeldHere =
-													databaseName === 'system' || catalogHasTables
-														? undefined
-														: cloneHoldsNewDatabases()
-															? 'this worker has not loaded the tables the clone restored'
-															: !tables && databaseStorageExists(databaseName)
-																? 'this connection opened before the database loaded here'
-																: undefined;
+												const notHeldHere = copyNotHeldReason(
+													databaseName,
+													tables,
+													getDatabases()[databaseName],
+													cloneHoldsNewDatabases(),
+													() => databaseStorageExists(databaseName)
+												);
+												const refusalKey = `${databaseName}\0${remoteNodeName}`;
 												if (notHeldHere) {
-													logger.info?.(`Not copying ${databaseName} to ${remoteNodeName}: ${notHeldHere}`);
+													const refusals = (copyRefusals.get(refusalKey) ?? 0) + 1;
+													copyRefusals.set(refusalKey, refusals);
+													const message = `Not copying ${databaseName} to ${remoteNodeName}: ${notHeldHere}`;
+													if (refusals === 1) logger.info?.(message);
+													else if (refusals === COPY_REFUSAL_WARN_AT)
+														logger.warn?.(
+															`${message} (refused ${refusals} times; no thread here has offered the copy yet)`
+														);
+													else logger.debug?.(message);
 													wsClosed = true;
 													close(1013, 'Database not held whole on this thread');
 													return;
 												}
+												copyRefusals.delete(refusalKey);
 												logger.info?.(`Starting a base copy of ${databaseName} to ${remoteNodeName}`);
 												const copyAuditStore = auditStore ?? getDatabaseStores().auditStore;
 												const copyFence = advertisedCopyFence(

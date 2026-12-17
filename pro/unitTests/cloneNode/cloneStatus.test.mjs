@@ -130,6 +130,39 @@ describe('cloneStatus', () => {
 		status.update({ status: 'Failed', message: `Clone from leader node ${leader} failed` });
 		assert.equal(status.record.message, 'Clone from leader node https://leader.example:9925 failed');
 		assert.equal(safeStatusText('from https://admin:pre@suffix@leader:9925 x'), 'from https://leader:9925 x');
+		status.update({ message: 'no certificate for wss://admin:two words@pre@leader.example:9933' });
+		assert.equal(status.record.message, 'no certificate for wss://leader.example:9933');
+	});
+
+	it('keeps an @ in a query out of the userinfo it strips', () => {
+		assert.equal(safeStatusText('to https://leader:9925?user=a@b now'), 'to https://leader:9925 now');
+	});
+
+	it('keeps the omitted-database count across a resume', () => {
+		const prior = { status: 'Cloning', leader: 'http://l:9925', databases: {}, databasesOmitted: 5 };
+		const resumed = createCloneStatus({ write() {}, leader: 'http://l:9925', startedAt: 1, prior });
+		assert.equal(resumed.record.databasesOmitted, 5);
+		for (let index = 0; index < 201; index++) resumed.database(`db${index}`, { state: 'copying' });
+		assert.equal(resumed.record.databasesOmitted, 5);
+	});
+
+	it('releases the writer when the warning callback throws, and writes again', async () => {
+		let calls = 0;
+		const status = createCloneStatus({
+			write() {
+				calls++;
+				throw new Error('store closed');
+			},
+			warn() {
+				throw new Error('logger gone');
+			},
+			startedAt: 1,
+		});
+		status.update({ step: 'snapshots' });
+		await status.flush();
+		status.update({ step: 'joining' });
+		await status.flush();
+		assert.equal(calls, 2);
 	});
 
 	it('a resumed attempt keeps its databases from an unfinished record for the same leader', () => {

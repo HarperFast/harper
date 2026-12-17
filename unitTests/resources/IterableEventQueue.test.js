@@ -131,6 +131,24 @@ describe('IterableEventQueue', () => {
 		assert.equal(q.closed, true);
 	});
 
+	it('rethrows the close’s own failure, not a dropped-event callback’s, when both throw', () => {
+		const q = new IterableEventQueue();
+		const told = [];
+		q.send({
+			onDropped: () => {
+				told.push('dropped');
+				throw new Error('callback failed');
+			},
+		});
+		const closeFailure = new Error('close listener failed');
+		q.on('close', () => {
+			throw closeFailure;
+		});
+		assert.throws(() => q.close(), closeFailure);
+		assert.deepEqual(told, ['dropped']);
+		assert.equal(q.closed, true);
+	});
+
 	it('close can deliver one terminal error before completing iteration', async () => {
 		const q = new IterableEventQueue();
 		const error = new Error('policy failed');

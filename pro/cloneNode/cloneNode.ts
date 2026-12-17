@@ -478,9 +478,11 @@ export async function cloneNode(): Promise<void> {
 	else clearCloneAttempt();
 
 	const copied = syncOutcome === 'synced';
-	if (copied)
-		for (const [name, entry] of Object.entries(cloneStatus.record.databases))
-			if (entry.state === 'copying') cloneStatus.database(name, { state: 'copied', finishedAt: completedAt });
+	for (const [name, entry] of Object.entries(cloneStatus.record.databases)) {
+		if (copied && entry.state === 'copying') cloneStatus.database(name, { state: 'copied', finishedAt: completedAt });
+		// an earlier attempt's entry for a database the leader no longer lists, which this one never visited
+		else if (entry.state === 'waiting' || entry.state === 'restoring') delete cloneStatus.record.databases[name];
+	}
 	cloneStatus.update({ status: 'Complete', step: 'complete', completedAt, syncVerified: copied });
 	await cloneStatus.flush();
 	log(`Clone from leader node ${leaderURL} complete`);
@@ -1465,9 +1467,11 @@ async function cloneSnapshots(
 	const { restoreJoinSnapshot, databasesReservedByRestore, SnapshotJoinBlocked } =
 		await import('../../dataLayer/restoreArchive.ts');
 	const { getThisNodeName } = await import('../../server/nodeName.ts');
-	const finish = (dbName: string, restart: (() => void) | undefined) => {
+	const finish = async (dbName: string, restart: (() => void) | undefined) => {
 		if (!restart) return;
 		restartPlanned = true;
+		// the restart closes the stores shortly after, so the status write must land first
+		await cloneStatus?.flush();
 		restart();
 		throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
 	};
@@ -1485,7 +1489,7 @@ async function cloneSnapshots(
 		log(`Finished the interrupted restore of database '${dbName}' from the leader's snapshot`);
 		cloneStatus?.database(dbName, { method: 'snapshot', state: 'restored', finishedAt: Date.now() });
 		if (!restart) await proveRestored(dbName);
-		finish(dbName, restart);
+		await finish(dbName, restart);
 	}
 	const skipped = (reason: string) => {
 		// an earlier attempt's unfinished snapshots are copied by this one
@@ -1511,6 +1515,7 @@ async function cloneSnapshots(
 		log(`Could not describe the leader's databases to clone from a snapshot (${err}); copying instead`);
 		return skipped(`the leader's databases could not be described (${err})`);
 	}
+	if (cloneStatus?.record.snapshotsSkipped) cloneStatus.update({ snapshotsSkipped: undefined });
 	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
 	for (const dbName of Object.keys(allDb ?? {})) {
 		const describe = allDb[dbName];
@@ -1616,7 +1621,7 @@ async function cloneSnapshots(
 				clearInterval(sample);
 			}
 		}
-		finish(dbName, restart);
+		await finish(dbName, restart);
 	}
 }
 

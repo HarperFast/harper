@@ -68,6 +68,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		if (this.closed) return;
 		// Closing is authoritative: buffered events must not leak after revocation or policy failure.
 		const dropped = this.queue?.length ? this.queue.splice(0) : undefined;
+		let closeFailed = false;
 		try {
 			this.closedWith = finalMessage;
 			try {
@@ -87,6 +88,9 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 					}
 				}
 			}
+		} catch (error) {
+			closeFailed = true;
+			throw error;
 		} finally {
 			if (dropped) {
 				let failure: unknown;
@@ -98,7 +102,8 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 						failure ??= error;
 					}
 				}
-				if (failure !== undefined) throw failure;
+				// the close's own failure, already propagating, is the one to report
+				if (failure !== undefined && !closeFailed) throw failure;
 			}
 		}
 	}

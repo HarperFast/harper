@@ -576,13 +576,13 @@ suite(
 
 for (const [build, env, reason, copyLine] of [
 	[
-		'a released build that certifies floors but predates log answers',
+		'a build that certifies floors but predates log answers (simulated by omitting the capability)',
 		{ HARPER_TEST_OMIT_LOG_ANSWER_CAPABILITY: '1' },
 		'the requester does not apply a log answer',
 		copySentLine,
 	],
 	[
-		'a build that sends no capabilities',
+		'a build that sends no capabilities (simulated by omitting them), which is only shown the copy starting',
 		{ HARPER_TEST_OMIT_REPLICATION_CAPABILITIES: '1' },
 		'the requester cannot record a position without a copy',
 		// it gets the legacy copy, which the joiner's worker restart during setup can cut short

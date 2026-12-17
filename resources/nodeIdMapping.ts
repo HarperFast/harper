@@ -40,9 +40,10 @@ export function assertStoredOwnNodeId(rootStore: any) {
 export function mappedNames(stored: any): string[] {
 	return Object.keys((stored ? unpack(stored) : null)?.remoteNameToId ?? {});
 }
-/** Every id the mapping in `stored` names, and 0, which a database with no stored own id reads as its own. */
+/** Every id the mapping in `stored` names, and the database's own id (0 when none is stored), named or not. */
 export function mappedIds(stored: any): Set<number> {
-	return new Set<number>([0, ...Object.values<number>((stored ? unpack(stored) : null)?.remoteNameToId ?? {})]);
+	const record = stored ? unpack(stored) : null;
+	return new Set<number>([record ? ownNodeIdOf(record) : 0, ...Object.values<number>(record?.remoteNameToId ?? {})]);
 }
 export function mintedIdOf(stored: any, nodeName: string): number | undefined {
 	const nameToId = (stored ? unpack(stored) : null)?.remoteNameToId;

@@ -46,11 +46,24 @@ export function leaderOrigin(url: string | undefined): string | undefined {
 	}
 }
 
+/** The userinfo of a configured URL exactly as written, which a URL parser would percent-encode. */
+function configuredUserinfo(url: string | undefined): string | undefined {
+	if (!url) return undefined;
+	try {
+		const { host } = new URL(url);
+		const schemeEnd = url.indexOf('://') + 3;
+		const at = url.lastIndexOf(`@${host}`);
+		return schemeEnd >= 3 && at > schemeEnd ? url.slice(schemeEnd, at) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** One bounded line with the credentials and query of any URL in it removed. */
 export function safeStatusText(text: unknown): string | undefined {
 	if (text === undefined || text === null) return undefined;
 	const line = String(text)
-		.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/]*@/gi, '$1')
+		.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1')
 		.replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#]\S*/gi, '$1')
 		.replace(/\s+/g, ' ')
 		.trim();
@@ -94,13 +107,17 @@ export function createCloneStatus(options: {
 		databases: resumed ? structuredClone(prior.databases!) : {},
 	};
 	if (resumed && prior.snapshotsSkipped) record.snapshotsSkipped = prior.snapshotsSkipped;
-	// the URL as configured can hold userinfo no pattern would recognize, such as a password with a space
-	const scrub = (text: unknown) =>
-		safeStatusText(
-			text === undefined || text === null || !options.leader
-				? text
-				: String(text).replaceAll(options.leader, leader ?? 'the leader')
-		);
+	const priorOmitted = resumed ? (prior.databasesOmitted ?? 0) : 0;
+	if (priorOmitted) record.databasesOmitted = priorOmitted;
+	// The URL as configured can hold userinfo no pattern would recognize, such as a password with a space, and
+	// URLs derived from it (the replication one) carry the same userinfo with another scheme or port.
+	const userinfo = configuredUserinfo(options.leader);
+	const scrub = (text: unknown) => {
+		if (text === undefined || text === null || !options.leader) return safeStatusText(text);
+		let line = String(text).replaceAll(options.leader, leader ?? 'the leader');
+		if (userinfo) line = line.replaceAll(`${userinfo}@`, '');
+		return safeStatusText(line);
+	};
 	const omitted = new Set<string>();
 	let dirty = false;
 	let writing: Promise<void> | undefined;
@@ -113,18 +130,23 @@ export function createCloneStatus(options: {
 		writing ??= (async () => {
 			// a writer that throws at once must not finish this before it is assigned
 			await undefined;
-			while (dirty) {
-				dirty = false;
-				try {
-					await options.write(structuredClone(record));
-				} catch (error) {
-					if (now() - lastWarning >= WRITE_WARNING_INTERVAL_MS) {
-						lastWarning = now();
-						options.warn?.(`Could not record the clone's status: ${error}`);
+			try {
+				while (dirty) {
+					dirty = false;
+					try {
+						await options.write(structuredClone(record));
+					} catch (error) {
+						if (now() - lastWarning >= WRITE_WARNING_INTERVAL_MS) {
+							lastWarning = now();
+							try {
+								options.warn?.(`Could not record the clone's status: ${error}`);
+							} catch {}
+						}
 					}
 				}
+			} finally {
+				writing = undefined;
 			}
-			writing = undefined;
 		})();
 		return writing;
 	};
@@ -147,7 +169,8 @@ export function createCloneStatus(options: {
 			let entry = record.databases[name];
 			if (!entry) {
 				if (Object.keys(record.databases).length >= MAX_DATABASES) {
-					record.databasesOmitted = omitted.add(name).size;
+					// a resumed attempt that enumerates again re-adds the earlier names, one that does not keeps their count
+					record.databasesOmitted = Math.max(priorOmitted, omitted.add(name).size);
 					return changed(true);
 				}
 				entry = record.databases[name] = { method: 'copy', state: 'copying' };

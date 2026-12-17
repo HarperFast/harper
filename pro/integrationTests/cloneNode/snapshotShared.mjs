@@ -85,7 +85,6 @@ export async function startClone(ctx, leader, options) {
 	return (await startCloneContext(ctx, leader, options)).harper;
 }
 
-/** Starts a node holding `seeded` rows of `snap.Item`, each recorded in `expected`. */
 export async function startSeededLeader(ctx, expected, { seeded = 2_000, harperBinPath, logLevel, env = {} } = {}) {
 	const leaderCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 	await startHarper(leaderCtx, {
@@ -158,7 +157,6 @@ export async function waitForSameRows(nodes, expected, description, timeoutMs = 
 	}
 }
 
-/** Writes and deletes on each node while `during()` runs, recording the outcome in `expected`. */
 export async function whileWriting(nodes, expected, during) {
 	let writing = true;
 	let sequence = 0;
@@ -202,7 +200,7 @@ export const copySentLine = (peer) => `Finished copy table ${TABLE} ${peer.hostn
 export const copyStartLine = (peer) => `Starting a base copy of ${DATABASE} to ${peer.hostname}\n`;
 export const copyReasonLine = (peer, reason = '') => `copying ${DATABASE} to ${peer.hostname}: ${reason}`;
 
-/** Tears down each started node, a context through its latest node: a restart puts a new node object on its context. */
+// a context is torn down through its latest node: a restart puts a new node object on it
 export function teardownStarted(started) {
 	return stopAndTeardownNodes(started.map((entry) => entry.harper ?? entry));
 }
