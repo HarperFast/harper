@@ -645,26 +645,32 @@ describe('sqlEngine ILIKE', () => {
 			assert.strictEqual(convert(or).conditions[0].conditions[0].conditions.length, 64);
 		});
 
-		it('cuts a range prefix before a trailing high surrogate, which the key encoding does not keep prefix-stable', () => {
-			const result = convert(ilikeExpr('ab\ud83d%'));
-			assert.deepStrictEqual(result.conditions.map(shape), [checked('starts_with', ['ab', 'aB', 'Ab', 'AB'])]);
-			assert.strictEqual(result.residual, undefined);
-			assert.strictEqual(matcherOf(result.conditions[0])('AB\ud83d\ude00'), true);
+		it('cuts the spelled text before a unit whose key encoding changes with the key length', () => {
+			for (const pattern of ['ab\ud83d%', 'ab\ud83dc%', 'ab\u0000c%', 'ab\u0004c', 'ab\ude00c%']) {
+				const result = convert(ilikeExpr(pattern));
+				assert.deepStrictEqual(
+					result.conditions.map(shape),
+					[checked('starts_with', ['ab', 'aB', 'Ab', 'AB'])],
+					pattern
+				);
+				assert.strictEqual(result.residual, undefined, pattern);
+			}
+			assert.strictEqual(matcherOf(convert(ilikeExpr('ab\ud83d%')).conditions[0])('AB\ud83d\ude00'), true);
 			assert.deepStrictEqual(convert(ilikeExpr('a\ud83d\ude00%')).conditions.map(shape), [
 				either('starts_with', ['a\ud83d\ude00', 'A\ud83d\ude00']),
 			]);
 			assert.deepStrictEqual(convert(ilikeExpr('\ud83d\ude00%')).conditions.map(shape), [
 				either('starts_with', ['\ud83d\ude00']),
 			]);
-			assert.deepStrictEqual(convert(ilikeExpr('a\u0000%')).conditions.map(shape), [
-				either('starts_with', ['a\u0000', 'A\u0000']),
+			assert.deepStrictEqual(convert(ilikeExpr('a\u0005%')).conditions.map(shape), [
+				either('starts_with', ['a\u0005', 'A\u0005']),
 			]);
-			assert.deepStrictEqual(convert(ilikeExpr('a\ud83d')).conditions.map(shape), [
-				either('equals', ['a\ud83d', 'A\ud83d']),
-			]);
-			const expr = ilikeExpr('\ud83d%');
-			assert.deepStrictEqual(convert(expr).conditions, []);
-			assert.strictEqual(convert(expr).residual, expr);
+			assert.deepStrictEqual(convert(ilikeExpr('%\ud83d%')).conditions.map(shape), [either('contains', ['\ud83d'])]);
+			for (const pattern of ['\ud83d%', '\u0000ab']) {
+				const result = convert(ilikeExpr(pattern));
+				assert.deepStrictEqual(result.conditions.map(shape), [checked('contains', [''])], pattern);
+				assert.strictEqual(result.residual, undefined, pattern);
+			}
 		});
 
 		it('spells only within the first 256 units an index key keeps, and bounds the spelled text', () => {
