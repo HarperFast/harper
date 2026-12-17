@@ -44,6 +44,8 @@ describe('isAuthRejection', () => {
 		for (const reason of [
 			'Unauthorized',
 			'Unauthorized database subscription to data',
+			// the connection-setup principal check proposed in #5130
+			'Unauthorized replication principal',
 			'Node name mismatch',
 			'no hdb_nodes entry for IP 10.0.0.9; run add_node from this node specifying the peer URL to register it',
 			truncatedCloseReason(
@@ -63,6 +65,9 @@ describe('isAuthRejection', () => {
 			[1008, 'Invalid sequence idNaN'],
 			[1008, 'Invalid copy anchor'],
 			[1008, 'Connection has no subscriptions and is no longer used'],
+			// #5130's local setup fault and reply-only protocol close are not refusals by the peer
+			[1008, 'Replication database setup failed'],
+			[1008, 'Expected an operation response'],
 			[1008, ''],
 			[1008, undefined],
 			[1011, 'Unauthorized'],
