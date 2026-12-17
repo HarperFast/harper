@@ -2179,24 +2179,39 @@ export function markSourceBlobUnavailable(error: Error, escalation?: BlobGapEsca
 }
 
 /**
- * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped like one the source reports
- * gone, or held as the 503 it was before harper#5527. Skipped only where another route is known to
- * deliver the record's origin to this node, so this route loses nothing by passing it: a point fetch,
- * this node's own row echoed back, or an origin in the connection's exclusion set. A route that may be
- * the only one carrying that origin holds, and the escalation budget bounds it.
+ * Whether a never-received blob (`BLOB_NEVER_RECEIVED_FRAME`) is skipped, or held as the 503 it was before
+ * harper#5527. Skipped only where another route is known to deliver the record's origin to this node, so
+ * this route loses nothing by passing it: a point fetch, or an origin that is in the connection's
+ * exclusion set and that this connection does not itself carry. A route that may be the only one
+ * carrying the origin holds, this node's own rows included, and the escalation budget bounds it.
  */
 export function skipsNeverReceivedBlob(route: {
 	pointFetch: boolean;
 	origin: string | undefined;
 	thisNode: string | undefined;
 	peer: string | undefined;
+	subscribedHere: boolean;
 	directOrigins: readonly string[];
-	recoveringOwnWrites: boolean;
 }): boolean {
 	if (route.pointFetch) return true;
-	if (!route.origin) return false;
-	if (route.origin === route.thisNode) return !route.recoveringOwnWrites;
-	return route.origin !== route.peer && route.directOrigins.includes(route.origin);
+	if (!route.origin || route.subscribedHere) return false;
+	if (route.origin === route.thisNode || route.origin === route.peer) return false;
+	return route.directOrigins.includes(route.origin);
+}
+
+/**
+ * The skip `skipsNeverReceivedBlob` allows. Not `markSourceBlobUnavailable`: core stamps the local file
+ * PENDING only for an error without that mark, and the file must stay a placeholder so this node tells
+ * its own peers "never received" too. A deleted file would read as gone, which a peer with no other
+ * route to the origin would skip.
+ */
+export function markSourceBlobNeverReceived(error: Error): Error {
+	(error as { sourceBlobNeverReceived?: boolean }).sourceBlobNeverReceived = true;
+	return error;
+}
+
+export function isSourceBlobNeverReceivedError(error: unknown): boolean {
+	return (error as { sourceBlobNeverReceived?: boolean } | null)?.sourceBlobNeverReceived === true;
 }
 
 /**
@@ -2273,7 +2288,8 @@ export function isUnrecoverableSourceBlobError(error: unknown): boolean {
 	return (
 		typeof error === 'object' &&
 		error !== null &&
-		(error as { sourceBlobUnavailable?: boolean }).sourceBlobUnavailable === true
+		((error as { sourceBlobUnavailable?: boolean }).sourceBlobUnavailable === true ||
+			isSourceBlobNeverReceivedError(error))
 	);
 }
 
@@ -9645,13 +9661,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									// `errorCode` nor `errorStatus` also stays unmarked — the safe (hold) default for a
 									// mixed-version cluster. A 503 additionally carries its status so the save `.catch`
 									// can charge the cross-reconnect escalation budget (harper-pro#432).
-									// Decided here, before the destroy: core stamps the local file PENDING only for an
-									// error not marked unavailable, and a held blob must stay a placeholder.
 									if (!isPermanentSourceBlobErrorCode(errorCode, errorStatus))
 										markSourceBlobStatus(blobError, errorStatus);
-									else if (blobInfo.sourceNeverReceived === true && !neverReceivedBlobIsSkipped(stream))
-										markSourceBlobStatus(blobError, BLOB_UNAVAILABLE_STATUS);
-									else markSourceBlobUnavailable(blobError);
+									else if (blobInfo.sourceNeverReceived !== true) markSourceBlobUnavailable(blobError);
+									else if (neverReceivedBlobIsSkipped(stream)) markSourceBlobNeverReceived(blobError);
+									else markSourceBlobStatus(blobError, BLOB_UNAVAILABLE_STATUS);
 									stream.destroy(blobError);
 								} else if (stream.destroyed || stream.writableEnded) {
 									// The stream was torn down mid-blob and intentionally left in blobsInFlight
@@ -13738,21 +13752,32 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
-	// Before the record has attached to the stream nothing is known about its route, so it holds.
-	function neverReceivedBlobIsSkipped(stream: {
-		connectedToBlob?: boolean;
-		originId?: number;
-		subscriptionDelivery?: boolean;
-	}) {
+	// Before the record has attached to the stream nothing is known about its route, so it holds. A route
+	// lookup that fails holds too: this runs where a throw would drop the terminal frame.
+	function neverReceivedBlobIsSkipped(stream: { connectedToBlob?: boolean; originId?: number }): boolean {
 		if (!stream.connectedToBlob) return false;
-		return skipsNeverReceivedBlob({
-			pointFetch: !stream.subscriptionDelivery,
-			origin: stream.originId === undefined ? undefined : getNodeNameForId(auditStore, stream.originId, true),
-			thisNode: getThisNodeName(),
-			peer: remoteNodeName,
-			directOrigins: options.connection?.exclusionOrigins ?? [],
-			recoveringOwnWrites: ownOriginRecoveryRequested !== undefined,
-		});
+		try {
+			const originId = stream.originId;
+			return skipsNeverReceivedBlob({
+				pointFetch: originId === undefined,
+				origin: originId === undefined ? undefined : getNodeNameForId(auditStore, originId, true),
+				thisNode: getThisNodeName(),
+				peer: remoteNodeName,
+				subscribedHere: originId !== undefined && receivingDataFromNodeIds.includes(originId),
+				directOrigins: options.connection?.exclusionOrigins ?? [],
+			});
+		} catch (error) {
+			logger.debug?.('Could not resolve the route of a never-received blob', error);
+			return false;
+		}
+	}
+	// A repair of this node's own row is fed by an echo, never by the route that carries its origin.
+	function repairCountsAsInFlight(stream: { originId?: number }): boolean {
+		return (
+			stream.originId !== undefined &&
+			!neverReceivedBlobIsSkipped(stream) &&
+			getNodeNameForId(auditStore, stream.originId, true) !== getThisNodeName()
+		);
 	}
 	function receiveBlobs(
 		remoteBlob: Blob,
@@ -13783,8 +13808,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		stream.connectedToBlob = true;
 		stream.lastChunk = Date.now();
 		stream.recordId = id;
-		stream.originId = originId;
-		stream.subscriptionDelivery = copyFrameIndex !== undefined || originId !== undefined;
+		stream.originId = originId; // undefined only for a point fetch
 		if (remoteBlob.size === undefined && stream.expectedSize !== undefined)
 			(remoteBlob as any).size = stream.expectedSize;
 		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) return stream.blob;
@@ -13816,14 +13840,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// two nodes that hold the same placeholder repair it from each other at once, and each
 				// would answer the other 503 on every cycle. Registered before the repair takes the writer
 				// lock: see placeholderIsAbandoned.
-				if (!neverReceivedBlobIsSkipped(stream)) {
-					try {
+				try {
+					if (repairCountsAsInFlight(stream)) {
 						const key = localBlobReceiveKey(databaseName, getFileId(repairTarget));
 						registerBlobReceiveInFlight(key, auditStore?.rootStore);
 						repairInFlightKey = key;
-					} catch (error) {
-						logger.warn?.(`Could not register the repair of blob ${blobId} as in flight`, error);
 					}
+				} catch (error) {
+					logger.warn?.(`Could not register the repair of blob ${blobId} as in flight`, error);
 				}
 				try {
 					finished = decodeFromDatabase(
@@ -13987,7 +14011,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// target is the file the stored record already referenced, left as it was by the failed
 						// repair: one peer lacking the bytes does not make it ours to destroy (it may be the
 						// origin's own file, or fillable from another peer).
-						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
+						// A never-received skip keeps its placeholder: see markSourceBlobNeverReceived.
+						if (!inPlaceRepairedBlobs.has(localBlob) && !isSourceBlobNeverReceivedError(err)) deleteBlob(localBlob);
 					} else {
 						logger.error?.(`Blob save failed for ${blobId} from ${remoteNodeName}`, err);
 						// A local/transient save fault. Mark a blob gap so onCommit and the sequence-update branch
