@@ -159,7 +159,7 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			server.operation = (data, context) => {
 				dispatched.push({
 					operation: data.operation,
-					requestId: data.requestId,
+					tag: data.tag,
 					user: context.user,
 					replicatedFrom: context.replicatedFrom,
 				});
@@ -279,7 +279,10 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			const lookups = [];
 			const socket = open(localPrincipal(), () => new Promise((resolve) => lookups.push(resolve)));
 			const large = (requestId) =>
-				encode([OPERATION_REQUEST, { operation: 'record_lock_delegate', requestId, padding: 'x'.repeat(20_000_000) }]);
+				encode([
+					OPERATION_REQUEST,
+					{ operation: 'record_lock_delegate', requestId, tag: requestId, padding: 'x'.repeat(20_000_000) },
+				]);
 			socket.emit('message', large(1));
 			socket.emit('message', large(2));
 			const refused = () =>
@@ -289,8 +292,8 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			lookups[0]({ name: PEER, replicates: true });
 			assert.ok(!refusedAsNonNode(await answerTo(socket, 'record_lock_delegate')));
 			assert.deepStrictEqual(
-				dispatched.map(({ requestId }) => requestId),
-				[1, nextRequestId - 1]
+				dispatched.map(({ tag }) => tag),
+				[1, undefined]
 			);
 		});
 
