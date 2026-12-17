@@ -2211,6 +2211,73 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 				assert.ok(!ended(subscription));
 				assert.strictEqual(_liveSubscriptionCount(), 1);
 			});
+
+			it('counts a stored attribute that resolves through its index, and not a computed one', async () => {
+				// an HNSW index gives its attribute a property resolver, yet the vector is stored and a select delivers it
+				const Vectors = table({
+					table: 'ReauthVectorNotes',
+					database: 'test',
+					audit: true,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'title' },
+						{
+							name: 'embedding',
+							type: 'Array',
+							indexed: { type: 'HNSW', distance: 'euclidean', quantization: 'none' },
+						},
+						{ name: 'shout', computed: true },
+					],
+				});
+				Vectors.setComputedAttribute('shout', (record) => record.title?.toUpperCase());
+				const vectorRole = (readable) => ({
+					id: roleId,
+					role: roleId,
+					permission: {
+						super_user: false,
+						test: {
+							tables: {
+								ReauthVectorNotes: {
+									read: true,
+									insert: false,
+									update: false,
+									delete: false,
+									attribute_permissions: readable.map((attribute_name) => ({
+										attribute_name,
+										read: true,
+										insert: false,
+										update: false,
+									})),
+								},
+							},
+						},
+					},
+				});
+				const seedRole = (readable) =>
+					testUtils.seedUsers([{ username: 'vector_reader', active: true, role: vectorRole(readable) }]);
+				await seedRole(['title', 'embedding', 'shout']);
+				const context = { user: await resolve('vector_reader'), authorize: true };
+				const events = [];
+				const target = new RequestTarget('/vector-1');
+				target.id = 'vector-1';
+				target.select = ['title', 'embedding'];
+				target.listener = (event) => events.push(event);
+				const subscription = await Vectors.subscribe(target, undefined, context);
+				let closed = false;
+				subscription.on('close', () => (closed = true));
+				handles.push({ unregister: () => subscription.end() });
+				await Vectors.put('vector-1', { title: 'first', embedding: [1, 0] });
+				await waitFor(() => events.some((event) => event.value?.title === 'first'));
+				assert.deepStrictEqual(events.find((event) => event.value?.title === 'first').value.embedding, [1, 0]);
+
+				await seedRole(['title', 'embedding']);
+				await _sweepNow();
+				assert.ok(!closed, 'a computed attribute is not stored, so no delivery carried it');
+
+				await seedRole(['title', 'shout']);
+				await _sweepNow();
+				assert.ok(closed, 'the role lost the vector the subscription delivers');
+			});
 		});
 	});
 });
