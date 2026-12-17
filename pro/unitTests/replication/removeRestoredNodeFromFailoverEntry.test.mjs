@@ -47,6 +47,8 @@ describe('removeRestoredNodeFromFailoverEntry', () => {
 			database: 'data',
 			url: ENTRY_URL,
 			nodes: [failedOver],
+			// Released first, so the proxy's close cannot stamp the relay's live buffer DOWN.
+			clearStatus: true,
 		});
 		expect(worker.messages[0].url).to.not.equal(RESTORED_URL);
 		expect(entry.nodes).to.deep.equal([own]);
@@ -95,6 +97,8 @@ describe('removeRestoredNodeFromFailoverEntry', () => {
 			database: 'data',
 			url: ENTRY_URL,
 			nodes: [matching],
+			// Released first, so the proxy's close cannot stamp the relay's live buffer DOWN.
+			clearStatus: true,
 		});
 		expect(entry.nodes).to.deep.equal([own]);
 	});

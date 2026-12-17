@@ -335,7 +335,7 @@ export function isProxiedReport(report: { url?: string; subscriptionUrl?: string
  * peer, proxied node) because the node object is shared: it is also its own entry's `nodes[0]`, whose `worker`
  * the restore path repoints, so a proxy's teardown cannot read its owner from `node.worker` (harper#5189).
  */
-export interface ProxyOwner {
+interface ProxyOwner {
 	worker?: any;
 	onMain: boolean;
 	assignment?: number;
@@ -391,13 +391,6 @@ export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment
 	if (report.assignment !== undefined && report.assignment === entry.assignment) entry.awaitingOwnReport = undefined;
 }
 
-/**
- * The unsubscribes that drop an entry from its previous owner: the primary session, and each failover
- * subscription proxied through this peer that the same worker holds. A proxy is cached under its own node's
- * key, so the primary's unsubscribe never reaches it; left in place, it reconnects when the worker yields.
- * Releasing the status claim first keeps either teardown from stamping over the new owner's, and its
- * disconnect from being posted.
- */
 /**
  * Record which worker runs a proxied failover subscription, once its subscribe was dispatched: only the worker
  * that was posted to holds it, so a deferred (dropped) placement records none and findSilentProxies places it
@@ -493,6 +486,13 @@ export function withHostedProxies(nodes: any[], previous: any[] | undefined): an
 	return hosted?.length ? [...nodes, ...hosted] : nodes;
 }
 
+/**
+ * The unsubscribes that drop an entry from its previous owner: the primary session, and each failover
+ * subscription proxied through this peer that the same worker holds. A proxy is cached under its own node's
+ * key, so the primary's unsubscribe never reaches it; left in place, it reconnects when the worker yields.
+ * Releasing the status claim first keeps either teardown from stamping over the new owner's, and its
+ * disconnect from being posted.
+ */
 export function stalledOwnerRetirements(
 	entry: Pick<ReplicationConnectionStatus, 'worker' | 'nodes'>,
 	database: string,
@@ -1229,12 +1229,8 @@ export function removeRestoredNodeFromFailoverEntry(
 	const filtered = failOverNodes.filter((node) => {
 		if (!node) return false;
 		if (node.name !== restoredNode.name) return true;
-		const request = {
-			type: 'unsubscribe-from-node',
-			database,
-			url: failOverConnections.url,
-			nodes: [node],
-		};
+		// clearStatus, like every proxy retirement: the proxy's close must not stamp the relay's live buffer DOWN.
+		const request = proxyRetirement(database, failOverConnections.url, node);
 		// The owner record names the proxy's worker; node.worker is shared with the restored node's own entry.
 		const key = proxyOwnerKey(database, failOverConnections.url, node);
 		const owner = proxyOwners.get(key);
@@ -1972,7 +1968,13 @@ export async function startOnMainThread(options) {
 				if (hostedProxies) {
 					// Kept in the entry, apart from the primary's payload, so a restored node still tears its proxy down.
 					dbReplicationWorkers.get(databaseName).nodes = withHostedProxies(nodes, hostedProxies);
-					for (const proxied of retiredProxies ?? []) connectToNextWorker(proxied, databaseName, nodes[0]);
+					for (const proxied of retiredProxies ?? []) {
+						try {
+							connectToNextWorker(proxied, databaseName, nodes[0]);
+						} catch (error) {
+							logger.warn('Error moving failover subscription', databaseName, proxied.name, error);
+						}
+					}
 				}
 			}
 			if (shouldSubscribe) {

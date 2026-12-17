@@ -4,8 +4,8 @@
  * yielding (harper#5189). Its placements are read from the subscriber's debug log: no status surface reports
  * a proxied subscription's worker.
  *
- * The retired connection is unsubscribed with clearStatus, which drops its nodeSubscriptions, the gate every
- * report from it passes; with no late report reaching the main thread, the fence is covered by
+ * The retired connection is unsubscribed with clearStatus, which drops its nodeSubscriptions, the gate its
+ * session's status reports pass; with no late report reaching the main thread, the fence is covered by
  * proxiedFailoverFence.test.mjs instead.
  */
 import { suite, test, before, after } from 'node:test';
