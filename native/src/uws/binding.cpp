@@ -647,8 +647,26 @@ void dispatchRequest(uint32_t routeId, int mode, bool includeAddress, Res *res, 
 }
 
 
+void Cleanup(void *arg);
+
+// lib/uws.ts calls this as it loads, before any other function here. This, not the addon's load, is
+// what puts uWS on the thread's event loop: a thread that loads harper.node for another part gets no
+// libuv handle and no cleanup hook from this one.
 napi_value Init(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
+	if (S && S->env != env) {
+		napi_throw_error(env, nullptr, "Harper's uWS binding is already loaded on this thread");
+		return nullptr;
+	}
+	if (!S) {
+		S = new State();
+		S->env = env;
+		uv_loop_t *loop = nullptr;
+		napi_get_uv_event_loop(env, &loop);
+		uWS::Loop::get(loop);
+		initCommonNames(env);
+		napi_add_env_cleanup_hook(env, Cleanup, S);
+	}
 	static const char *names[H_COUNT] = {"request", "requestBatch", "aborted", "writable", "wsUpgrade", "wsOpen", "wsMessage", "wsDrain", "wsClose"};
 	for (int i = 0; i < H_COUNT; i++) {
 		napi_value fn;
@@ -1644,18 +1662,6 @@ void Cleanup(void *arg) {
 } // namespace
 
 napi_value InitUws(napi_env env, napi_value exports) {
-	if (S) {
-		napi_throw_error(env, nullptr, "Harper's uWS binding is already loaded on this thread");
-		return nullptr;
-	}
-	S = new State();
-	S->env = env;
-	uv_loop_t *loop = nullptr;
-	napi_get_uv_event_loop(env, &loop);
-	uWS::Loop::get(loop);
-	initCommonNames(env);
-	napi_add_env_cleanup_hook(env, Cleanup, S);
-
 	napi_property_descriptor props[] = {
 #define FN(name, fn) {name, nullptr, fn, nullptr, nullptr, nullptr, napi_default, nullptr}
 		FN("init", Init),

@@ -8,6 +8,10 @@ property of the addon's exports:
   `HARPER_UWS_HTTP`).
 - `compaction`, which tells a RocksDB compaction when it may remove one of Harper's primary records.
 
+Loading the addon starts neither part. uWS goes on a thread's event loop when that thread imports
+`lib/uws.ts`, so a thread that loads the addon only to open a database gets no libuv handle from it and
+leaves nothing for the event loop to call once the thread has ended and the runtime has unloaded the addon.
+
 The addon is not a package of its own. Each Harper release publishes one platform package per target,
 `@harperfast/harper-<target>`, holding only `harper.node`, its LICENSE and NOTICE, at Harper's version;
 `harper`, `@harperfast/harper` and `@harperfast/harper-pro` pin all of them exactly as optional
