@@ -555,7 +555,6 @@ describe('sqlEngine ILIKE', () => {
 		const convert = (expr) => whereToConditions(expr, ATTRS);
 		const either = (comparator, values) =>
 			values.length === 1 ? { comparator, value: values[0] } : { or: values.map((value) => ({ comparator, value })) };
-		// a condition tree with each attribute dropped and each ROW_MATCH matcher replaced by `checked`
 		const shape = (cond) => {
 			if (cond.conditions) return { [cond.operator]: cond.conditions.map(shape) };
 			const out = { comparator: cond.comparator, value: cond.value };
