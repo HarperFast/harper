@@ -1,4 +1,6 @@
+import { loadAddon } from '../../lib/addon.ts';
 import { recordHeader } from '../../lib/compaction.ts';
+import assert from 'node:assert';
 import { once } from 'node:events';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
@@ -19,6 +21,8 @@ if (isMainThread) {
 	process.exit(0);
 } else {
 	recordHeader();
+	// uWS is not on this thread's event loop: nothing has imported lib/uws.ts
+	assert.throws(() => (loadAddon().uws as { appCreate(proxy: boolean): number }).appCreate(false), /not started/);
 	parentPort!.postMessage('loaded');
 	parentPort!.on('message', () => (workerData === 'exit' ? process.exit(0) : parentPort!.close()));
 }
