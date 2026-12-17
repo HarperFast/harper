@@ -1954,7 +1954,6 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 				};
 			});
 
-			// `readable` undefined: table read with no attribute permissions
 			const notesRole = (id, readable, superUser = false) => ({
 				id,
 				role: id,
