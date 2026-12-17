@@ -334,6 +334,16 @@ export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment
  * place, it reconnects when the worker yields and reports against the replacement. Releasing the status
  * claim first keeps either teardown from stamping over the new owner's, and its disconnect from being posted.
  */
+/**
+ * Record which worker runs a proxied failover subscription, once its subscribe was dispatched: only the worker
+ * that was posted to holds it, so a deferred (dropped) placement records none and findSilentProxies places it
+ * again, and a dispatch that throws leaves the previous record for the same retry. Non-enumerable, so the node
+ * object is not serialized with it in a later postMessage.
+ */
+export function recordProxyWorker(node: any, outcome: 'worker' | 'main' | 'deferred', worker: any): void {
+	Object.defineProperty(node, 'worker', { value: outcome === 'worker' ? worker : undefined, configurable: true });
+}
+
 export function proxyRetirement(database: string, url: string, node: any): any {
 	return { type: 'unsubscribe-from-node', database, url, nodes: [node], clearStatus: true };
 }
@@ -2071,8 +2081,6 @@ export async function startOnMainThread(options) {
 	function connectToNextWorker(node: any, database: string, connectingNode = node) {
 		const replicationPool = placementPool();
 		const worker = placeSubscription(database, replicationPool);
-		// not enumerable property, we don't want this to be serialized in the postMessage
-		Object.defineProperty(node, 'worker', { value: worker, configurable: true });
 		const request = {
 			url: getNodeURL(connectingNode),
 			name: connectingNode.name,
@@ -2081,7 +2089,9 @@ export async function startOnMainThread(options) {
 			nodes: [node],
 			exclusionOrigins: computeExclusionOrigins(database),
 		};
-		if (dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode) === 'deferred')
+		const outcome = dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode);
+		recordProxyWorker(node, outcome, worker);
+		if (outcome === 'deferred')
 			logger.warn('No replication workers available to fail over', database, 'to node', connectingNode.name);
 	}
 	// Read the per-(database, node) replication progress out of the process-shared status buffer the owning
@@ -2284,6 +2294,7 @@ export async function startOnMainThread(options) {
 			);
 		if (upCorrections) for (const connection of upCorrections) connectedToNode(connection);
 		const silentProxies = findSilentProxies(connectionReplicationMap, replicationPool, liveWorkers);
+		let movedProxies: string[] | undefined;
 		for (const { entry, database, node, live } of silentProxies) {
 			// Contained per proxy, like the truth pass above: this tick's stale and wedge recovery still has to run.
 			try {
@@ -2294,14 +2305,15 @@ export async function startOnMainThread(options) {
 						logger.warn('Error retiring failover subscription', database, node.name, 'via', entry.url, error)
 					);
 				connectToNextWorker(node, database, entry.nodes[0]);
+				if (node.worker) (movedProxies ??= []).push(`${database}/${node.name} via ${entry.url}`);
 			} catch (error) {
 				logger.warn('Error moving failover subscription', database, node.name, 'via', entry.url, error);
 			}
 		}
-		if (silentProxies.length)
+		if (movedProxies)
 			logger.warn(
 				'Moved failover subscriptions off workers that stopped yielding or are gone:',
-				silentProxies.map(({ entry, database, node }) => `${database}/${node.name} via ${entry.url}`).join(', ')
+				movedProxies.join(', ')
 			);
 		const staleNodeUrls = findStaleNodeUrls(connectionReplicationMap, replicationPool);
 		const wedgedNodeUrls = findWedgedNodeUrls(
