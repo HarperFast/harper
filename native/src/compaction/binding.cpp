@@ -205,7 +205,8 @@ napi_value resetRecordFilterExpiration(napi_env env, napi_callback_info info) {
 		Filters& filters = allFilters();
 		for (auto entry = filters.lower_bound({database, std::string()});
 			entry != filters.end() && entry->first.first == database; ++entry)
-			entry->second->rules.expirationGraceMs.store(-1);
+			// null where creating the filter ran out of memory
+			if (entry->second) entry->second->rules.expirationGraceMs.store(-1);
 	} catch (const std::bad_alloc&) {
 		napi_throw_error(env, nullptr, "Out of memory resetting record filters");
 	}
