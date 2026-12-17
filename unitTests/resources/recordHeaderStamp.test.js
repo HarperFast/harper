@@ -1,7 +1,6 @@
 require('../testUtils');
 const assert = require('node:assert');
-const { copyFileSync, mkdirSync, readdirSync, rmSync } = require('node:fs');
-const { join } = require('node:path');
+const { rmSync } = require('node:fs');
 const { setupTestDBPath } = require('../testUtils');
 const {
 	table,
@@ -19,21 +18,6 @@ describe('the stamp that lets compactions decide from primary values (RocksDB)',
 	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return;
 	const attributes = () => [{ name: 'id', isPrimaryKey: true }, { name: 'tag' }];
 	let addonBuilt;
-
-	// File by file: RocksDB may delete an obsolete file of the open database while it is being copied.
-	function copyDatabaseFiles(from, to) {
-		mkdirSync(to, { recursive: true });
-		for (const entry of readdirSync(from, { withFileTypes: true })) {
-			if (entry.isDirectory()) copyDatabaseFiles(join(from, entry.name), join(to, entry.name));
-			else {
-				try {
-					copyFileSync(join(from, entry.name), join(to, entry.name));
-				} catch (error) {
-					if (error.code !== 'ENOENT') throw error;
-				}
-			}
-		}
-	}
 
 	before(() => {
 		setupTestDBPath();
@@ -106,9 +90,8 @@ describe('the stamp that lets compactions decide from primary values (RocksDB)',
 		const Source = table({ table: 'Proven', database: 'recordHeaderProof', attributes: attributes() });
 		await Source.put({ id: 'a', tag: 'a' });
 		const rootStore = Source.primaryStore.rootStore;
-		await rootStore.flush();
 		const copy = `${rootStore.path}-proof-copy`;
-		copyDatabaseFiles(rootStore.path, copy);
+		await rootStore.createCheckpoint(copy);
 		try {
 			const generation = openRestoredGeneration(copy, 'recordHeaderProof');
 			try {
