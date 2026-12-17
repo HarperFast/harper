@@ -19,6 +19,17 @@ describe('admittedTargetSnapshot', () => {
 		assert.ok(Object.isFrozen(first) && Object.isFrozen(first.select) && Object.isFrozen(first.conditions[0]));
 	});
 
+	it('freezes a snapshot when a second admission shares it, not when a target is admitted once', () => {
+		const first = admittedTargetSnapshot(target('/once', { select: ['a', 'b'], conditions: [{ attribute: 'a' }] }));
+		assert.ok(!Object.isFrozen(first) && !Object.isFrozen(first.select));
+		assert.throws(() => first.set('a', '1'), TypeError);
+		assert.strictEqual(
+			admittedTargetSnapshot(target('/once', { select: ['a', 'b'], conditions: [{ attribute: 'a' }] })),
+			first
+		);
+		assert.ok(Object.isFrozen(first) && Object.isFrozen(first.select) && Object.isFrozen(first.conditions[0]));
+	});
+
 	it('shares the select a role with attribute permissions writes', () => {
 		const select = () => Array.from({ length: 100 }, (_, index) => `readable_attribute_${index}`);
 		const first = admittedTargetSnapshot(target('/narrowed', { select: select() }));
@@ -274,7 +285,8 @@ describe('admittedTargetSnapshot', () => {
 		];
 		for (const fixture of fixtures) {
 			const snapshot = admittedTargetSnapshot(fixture);
-			assert.ok(Object.isFrozen(snapshot), 'the fixture should be shareable');
+			assert.strictEqual(admittedTargetSnapshot(fixture), snapshot, 'the fixture should be shareable');
+			assert.ok(Object.isFrozen(snapshot));
 			assert.deepStrictEqual(cloneRequestTarget(snapshot), cloneRequestTarget(fixture));
 			assert.strictEqual(snapshot.toString(), cloneRequestTarget(fixture).toString());
 		}
