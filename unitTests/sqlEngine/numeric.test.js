@@ -334,6 +334,28 @@ describe('BigInt arithmetic kernel', () => {
 			assert.strictEqual(aggregateReading('9007199254740993'), 9007199254740993n);
 		});
 
+		it('reads text beside a BigInt exactly, as a number while a double holds every digit', () => {
+			const EXACT = [
+				['42', 42],
+				['-7', -7],
+				['1.5', 1.5],
+				['0', 0],
+				['-0', 0],
+				['-0.0', 0],
+				['-1e-400', -0],
+				['9007199254740991', 9007199254740991],
+				['9007199254740992', 9007199254740992n],
+				['-9007199254740993', -9007199254740993n],
+				['9007199254740993.0', 9007199254740993n],
+				['9007199254740992.5', 9007199254740992],
+				['0x20000000000001', 9007199254740993n],
+				['1e21', 10n ** 21n],
+			];
+			for (const [text, expected] of EXACT) {
+				assert.ok(Object.is(aggregateReading(text), expected), `aggregateReading(${JSON.stringify(text)})`);
+			}
+		});
+
 		it('leaves a value that is not text as it is', () => {
 			const date = new Date(0);
 			const list = [1];
