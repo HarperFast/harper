@@ -286,6 +286,34 @@ export function aggregateReading(value: unknown): Numeric {
 	return value == null ? Number.NaN : numericValue(value);
 }
 
+/**
+ * The number an aggregate reads `value` as in a group with no BigInt: NaN, which it skips, for a value with none.
+ * Blank text reads as 0 here, as `Number` has it (`stringToNumber` reads it as no number).
+ */
+export function numberReading(value: unknown): number {
+	return Number(value);
+}
+
+/**
+ * An operand as the legacy engine's number code takes it: text as the number `numberReading` gives it, NULL for
+ * text that spells none, and any other value as it is.
+ */
+export function textAsNumber(value: unknown): unknown {
+	if (typeof value !== 'string') return value;
+	const reading = numberReading(value);
+	return reading === reading ? reading : null;
+}
+
+/** `values`, which hold no NULL, with their text read by `textAsNumber` and the text that spells no number dropped. */
+export function textAsNumbers(values: unknown[]): unknown[] {
+	const read: unknown[] = [];
+	for (const value of values) {
+		const reading = textAsNumber(value);
+		if (reading !== null) read.push(reading);
+	}
+	return read;
+}
+
 export function addToParts(parts: SumParts, value: unknown): void {
 	const reading = aggregateReading(value);
 	if (reading !== reading) return;

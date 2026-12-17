@@ -20,6 +20,10 @@ const {
 	addToParts,
 	newSumParts,
 	quotientOfParts,
+	numberReading,
+	textAsNumber,
+	textAsNumbers,
+	aggregateReading,
 	MAX_EXACT_BITS,
 } = require('#src/sqlEngine/expressions/numeric');
 
@@ -294,6 +298,50 @@ describe('BigInt arithmetic kernel', () => {
 			assert.strictEqual(exactMad([B - 10n, B, B + 1n, B + 1n]), 0.5);
 			const C = 2n ** 60n;
 			assert.strictEqual(exactMad([C, C + 1n, C + 2n, C + 3n]), 1n);
+		});
+
+		it('reads text in a group with no BigInt as the number it spells', () => {
+			const READINGS = [
+				['2', 2],
+				[' 2 ', 2],
+				['+2', 2],
+				['2.50', 2.5],
+				['1e3', 1000],
+				['0x10', 16],
+				['0b11', 3],
+				['', 0],
+				['  ', 0],
+				['-0', -0],
+				['Infinity', Infinity],
+				['-Infinity', -Infinity],
+				['1e309', Infinity],
+				['9007199254740993', 9007199254740992],
+				['x', NaN],
+				['2x', NaN],
+				['1,000', NaN],
+				['NaN', NaN],
+			];
+			for (const [text, expected] of READINGS) {
+				assert.ok(Object.is(numberReading(text), expected), `numberReading(${JSON.stringify(text)})`);
+				assert.ok(
+					Object.is(textAsNumber(text), Number.isNaN(expected) ? null : expected),
+					`textAsNumber(${JSON.stringify(text)})`
+				);
+				// the reading beside a BigInt is the same number, exact where a double is not (and unsigned at zero)
+				const exact = aggregateReading(text);
+				assert.ok(Object.is(Number(exact) + 0, expected + 0), `aggregateReading(${JSON.stringify(text)})`);
+			}
+			assert.strictEqual(aggregateReading('9007199254740993'), 9007199254740993n);
+		});
+
+		it('leaves a value that is not text as it is', () => {
+			const date = new Date(0);
+			const list = [1];
+			for (const value of [1, -0, NaN, true, null, undefined, 5n, date, list]) {
+				assert.ok(Object.is(textAsNumber(value), value));
+			}
+			assert.deepStrictEqual(textAsNumbers([1, '2', 'x', true, date, list, '']), [1, 2, true, date, list, 0]);
+			assert.deepStrictEqual(textAsNumbers(['x', 'y']), []);
 		});
 
 		it("returns MODE's every most frequent value, a BigInt and a number of one value as one", () => {

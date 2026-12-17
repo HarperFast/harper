@@ -18,6 +18,7 @@ import {
 	powerOf,
 	roundBigint,
 	sqrtBigint,
+	textAsNumber,
 	type Numeric,
 } from '../../sqlEngine/expressions/numeric.ts';
 
@@ -960,24 +961,29 @@ function exactVariance(accumulator: any, population: boolean, root: boolean): an
 	return exact?.bigint ? exact.variance.variance(population, root) : undefined;
 }
 
-/** VAR: sample variance; skips NULL but not `undefined`. 0 for fewer than two values. */
+/**
+ * VAR: sample variance; skips NULL and text that spells no number, but not `undefined`. 0 for fewer than two
+ * values.
+ */
 function variance(v: any, s: any, stage: any): any {
 	if (stage === 1) {
 		s = varianceAccumulator({ sum: 0, sumSq: 0, count: 0 });
-		if (v !== null) {
+		const n: any = textAsNumber(v);
+		if (n !== null) {
 			if (!trackVariance(s, v, false)) {
-				s.sum = v;
-				s.sumSq = v * v;
+				s.sum = n;
+				s.sumSq = n * n;
 			}
 			s.count = 1;
 		}
 		return s;
 	}
 	if (stage === 2) {
-		if (v !== null) {
+		const n: any = textAsNumber(v);
+		if (n !== null) {
 			if (!trackVariance(s, v, false)) {
-				s.sum += v;
-				s.sumSq += v * v;
+				s.sum += n;
+				s.sumSq += n * n;
 			}
 			s.count++;
 		}
@@ -989,21 +995,25 @@ function variance(v: any, s: any, stage: any): any {
 	return 0;
 }
 
-/** VARP: population variance; counts every value, NULL included. */
+/** VARP: population variance; counts every value, NULL included, but not text that spells no number. */
 function populationVariance(value: any, accumulator: any, stage: any): any {
 	if (stage === 1) {
-		accumulator = varianceAccumulator({ count: 1, sum: 0, sumSq: 0 });
-		if (!trackVariance(accumulator, value, true)) {
-			accumulator.sum = value;
-			accumulator.sumSq = value * value;
+		const n: any = textAsNumber(value);
+		const skipped = n === null && value !== null;
+		accumulator = varianceAccumulator({ count: skipped ? 0 : 1, sum: 0, sumSq: 0 });
+		if (!skipped && !trackVariance(accumulator, value, true)) {
+			accumulator.sum = n;
+			accumulator.sumSq = n * n;
 		}
 		return accumulator;
 	}
 	if (stage === 2) {
+		const n: any = textAsNumber(value);
+		if (n === null && value !== null) return accumulator;
 		accumulator.count++;
 		if (!trackVariance(accumulator, value, true)) {
-			accumulator.sum += value;
-			accumulator.sumSq += value * value;
+			accumulator.sum += n;
+			accumulator.sumSq += n * n;
 		}
 		return accumulator;
 	}

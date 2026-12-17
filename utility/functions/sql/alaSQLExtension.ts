@@ -15,6 +15,7 @@ import {
 	exactMad,
 	exactMedian,
 	modeValues,
+	textAsNumbers,
 	type Numeric,
 } from '../../../sqlEngine/expressions/numeric.ts';
 export const distinct_array = (array) => {
@@ -27,6 +28,21 @@ export const distinct_array = (array) => {
 // mathjs has no BigInt, so values holding one are computed exactly here
 function withBigints(numbers: (values: any[]) => any, bigints: (values: any[]) => any) {
 	return (values: any[]) => (values.some((value) => typeof value === 'bigint') ? bigints(values) : numbers(values));
+}
+
+// With no BigInt, text is read as the number it spells and text that spells none is dropped, as the new engine
+// reads it; any other value is mathjs's to read.
+function numeric(numbers: (values: any[]) => any, bigints: (values: any[]) => any) {
+	return (values: any[]) => {
+		let text = false;
+		for (const value of values) {
+			if (typeof value === 'bigint') return bigints(values);
+			if (typeof value === 'string') text = true;
+		}
+		if (!text) return numbers(values);
+		const read = textAsNumbers(values);
+		return read.length === 0 ? null : numbers(read);
+	};
 }
 
 // beside a BigInt, a value with no numeric reading is skipped, as the new engine skips it
@@ -49,14 +65,14 @@ function exactProduct(values: any[]): Numeric {
 
 export const mad = aggregateFunction.bind(
 	null,
-	withBigints(mathjs.mad, (values) => exactMad(readings(values)))
+	numeric(mathjs.mad, (values) => exactMad(readings(values)))
 );
-export const mean = aggregateFunction.bind(null, withBigints(mathjs.mean, exactMean));
+export const mean = aggregateFunction.bind(null, numeric(mathjs.mean, exactMean));
 export const mode = aggregateFunction.bind(null, withBigints(mathjs.mode, modeValues));
-export const prod = aggregateFunction.bind(null, withBigints(mathjs.prod, exactProduct));
+export const prod = aggregateFunction.bind(null, numeric(mathjs.prod, exactProduct));
 export const median = aggregateFunction.bind(
 	null,
-	withBigints(mathjs.median, (values) => exactMedian(readings(values)))
+	numeric(mathjs.median, (values) => exactMedian(readings(values)))
 );
 export { searchJSON };
 export default { distinct_array, searchJSON, mad, mean, mode, prod, median };
