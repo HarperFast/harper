@@ -1223,7 +1223,7 @@ export function removeRestoredNodeFromFailoverEntry(
 	failOverConnections: ReplicationConnectionStatus,
 	restoredNode: { name: string },
 	database: string,
-	unsubscribe: (request: any) => void = unsubscribeFromNode
+	unsubscribe: (request: any) => unknown = unsubscribeFromNode
 ) {
 	const failOverNodes = failOverConnections.nodes;
 	const filtered = failOverNodes.filter((node) => {
@@ -1238,7 +1238,11 @@ export function removeRestoredNodeFromFailoverEntry(
 		try {
 			// single-threaded instances have no worker assigned; unsubscribe directly on this thread
 			if (worker) worker.postMessage(request);
-			else if (!owner || owner.onMain) unsubscribe(request);
+			else if (!owner || owner.onMain)
+				// unsubscribeFromNode is async: its rejection is not this filter's throw, so log it like retireProxy does.
+				Promise.resolve(unsubscribe(request)).catch((error) =>
+					logger.warn('Error tearing down a restored node’s failover subscription', database, node.name, error)
+				);
 		} catch (error) {
 			logger.warn('Error tearing down a restored node’s failover subscription', database, node.name, error);
 			return true; // still listed, so the next restore tries again

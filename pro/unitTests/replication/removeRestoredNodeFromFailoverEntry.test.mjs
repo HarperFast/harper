@@ -150,4 +150,25 @@ describe('removeRestoredNodeFromFailoverEntry', () => {
 		expect(flaky.messages).to.have.length(1);
 		expect(flaky.messages[0].type).to.equal('unsubscribe-from-node');
 	});
+
+	it('contains a main-thread unsubscribe that rejects, still dropping the node from the entry', async () => {
+		const unhandled = [];
+		const onUnhandled = (reason) => unhandled.push(reason);
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			const matching = makeNode('restored-node', undefined, RESTORED_URL);
+			const own = makeNode('failover-node', makeWorker(), ENTRY_URL);
+			const entry = { url: ENTRY_URL, nodes: [own, matching] };
+
+			removeRestoredNodeFromFailoverEntry(entry, { name: 'restored-node' }, 'data', () =>
+				Promise.reject(new Error('connection already closed'))
+			);
+			await new Promise((resolve) => setImmediate(resolve));
+
+			expect(unhandled).to.deep.equal([]);
+			expect(entry.nodes).to.deep.equal([own]);
+		} finally {
+			process.off('unhandledRejection', onUnhandled);
+		}
+	});
 });
