@@ -296,6 +296,8 @@ import {
 	holdBlobFile,
 	registerBlobReceiveInFlight,
 	unregisterBlobReceiveInFlight,
+	isBlobReceiveInFlight,
+	isPendingPlaceholderError,
 	BLOB_UNAVAILABLE_STATUS,
 } from '../../resources/blob.ts';
 import { PassThrough, Transform, pipeline, type Readable } from 'node:stream';
@@ -2463,6 +2465,50 @@ export function markSourceBlobUnavailable(error: Error, escalation?: BlobGapEsca
 	(error as { sourceBlobUnavailable?: boolean }).sourceBlobUnavailable = true;
 	if (escalation) (error as { blobGapEscalation?: BlobGapEscalation }).blobGapEscalation = escalation;
 	return error;
+}
+
+/**
+ * The source holds only a PENDING placeholder for this blob and no receive there is completing it
+ * (harper#5527). Unrecoverable from that source like a 404, but unlike a 404 the origin may still hold
+ * the bytes, so the skip records a route hole.
+ */
+export function markSourceBlobNeverReceived(error: Error): Error {
+	(error as { sourceBlobNeverReceived?: boolean }).sourceBlobNeverReceived = true;
+	return markSourceBlobUnavailable(error);
+}
+
+export function isSourceBlobNeverReceivedError(error: unknown): boolean {
+	return (error as { sourceBlobNeverReceived?: boolean } | null)?.sourceBlobNeverReceived === true;
+}
+
+/**
+ * The frame `sendBlobs` forwards for a PENDING placeholder nothing on this node is receiving. 404 and
+ * ENOENT are what every released receiver already skips past; `sourceNeverReceived` lets a current one
+ * record the hole. The text names no file: the placeholder's own error carries the local path.
+ */
+export const BLOB_NEVER_RECEIVED_FRAME = Object.freeze({
+	error: 'BlobReadError: Blob pending replication with no receive in flight at the source',
+	errorCode: 'ENOENT',
+	errorStatus: 404,
+	sourceNeverReceived: true,
+});
+
+/**
+ * The receive registry's key for one of THIS node's blob files. Its other keys are the file ids on the
+ * wire, which are the sender's: two nodes number their files independently, so a bare local id would
+ * read as in flight whenever an unrelated receive happened to carry the same number.
+ */
+export function localBlobReceiveKey(fileId: string): string {
+	return 'local:' + fileId;
+}
+
+/**
+ * Whether a failed source read is a PENDING placeholder that no receive on this node is completing.
+ * One such answer is not enough for `sendBlobs`: a repair can publish the file and end between the read
+ * that failed and the in-flight check, so the caller reads once more after the first true answer.
+ */
+export function isAbandonedPlaceholderRead(error: unknown, receiveInFlight: boolean): boolean {
+	return isPendingPlaceholderError(error) && !receiveInFlight;
 }
 
 /** The escalation that reclassified this held delivery as unrecoverable, if the budget did (harper-pro#432). */
@@ -10289,7 +10335,8 @@ export function replicateOverWS(
 						if (inCopyMode) noteCopyProgress(); // copy blob chunk arriving — the copy is advancing (#453)
 						// this is a blob chunk, we need to write it to the blob store
 						const blobInfo = message[1];
-						const { fileId, transferId, size, finished, error, errorCode, errorStatus, codec } = blobInfo;
+						const { fileId, transferId, size, finished, error, errorCode, errorStatus, codec, sourceNeverReceived } =
+							blobInfo;
 						const streamKey = getBlobTransferKey(fileId, transferId);
 						let stream = blobsInFlight.get(streamKey);
 						logger.debug?.(
@@ -10392,8 +10439,10 @@ export function replicateOverWS(
 									// `errorCode` nor `errorStatus` also stays unmarked — the safe (hold) default for a
 									// mixed-version cluster. A 503 additionally carries its status so the save `.catch`
 									// can charge the cross-reconnect escalation budget (harper-pro#432).
-									if (isPermanentSourceBlobErrorCode(errorCode, errorStatus)) markSourceBlobUnavailable(blobError);
-									else markSourceBlobStatus(blobError, errorStatus);
+									if (isPermanentSourceBlobErrorCode(errorCode, errorStatus)) {
+										if (sourceNeverReceived === true) markSourceBlobNeverReceived(blobError);
+										else markSourceBlobUnavailable(blobError);
+									} else markSourceBlobStatus(blobError, errorStatus);
 									stream.destroy(blobError);
 								} else if (stream.destroyed || stream.writableEnded) {
 									// The stream was torn down mid-blob and intentionally left in blobsInFlight
@@ -14562,6 +14611,7 @@ export function replicateOverWS(
 			// gap and pins its resume cursor until a reconnect (#683).
 			let sentAnyChunk = false;
 			let readRetryBackoff: Backoff | undefined;
+			let placeholderSeenAbandoned = false;
 			while (true) {
 				// Opened inside the try: if core surfaces the 503 synchronously from stream() rather than
 				// from the first iterator.next(), the retry (and the error frame) must still engage.
@@ -14675,6 +14725,23 @@ export function replicateOverWS(
 						await delay(retryDelay);
 						continue;
 					}
+					// A placeholder that outlasted the retries above and that nothing here is receiving can
+					// never be sent from this node: holding the peer on a 503 for it would hold its copy open
+					// for good (harper#5527). Read, check, read: the second read is what proves no repair
+					// published the file between the failed read and the check.
+					let neverReceived = false;
+					if (
+						!storedBody &&
+						!sentAnyChunk &&
+						!wsClosed &&
+						isAbandonedPlaceholderRead(error, isBlobReceiveInFlight(localBlobReceiveKey(id), auditStore?.rootStore))
+					) {
+						if (!placeholderSeenAbandoned) {
+							placeholderSeenAbandoned = true;
+							continue;
+						}
+						neverReceived = true;
+					} else placeholderSeenAbandoned = false;
 					// Throttle the warn (a peer backfilling thousands of already-deleted blobs makes this fire
 					// at kHz); the error frame below is unconditional
 					const errorLogTime = Date.now();
@@ -14697,14 +14764,16 @@ export function replicateOverWS(
 					ws.send(
 						encode([
 							BLOB_CHUNK,
-							{
-								fileId: id,
-								transferId,
-								finished: true,
-								error: errorToString(error),
-								errorCode: (error as { code?: string })?.code,
-								errorStatus: (error as { statusCode?: number })?.statusCode,
-							},
+							neverReceived
+								? { fileId: id, transferId, finished: true, ...BLOB_NEVER_RECEIVED_FRAME }
+								: {
+										fileId: id,
+										transferId,
+										finished: true,
+										error: errorToString(error),
+										errorCode: (error as { code?: string })?.code,
+										errorStatus: (error as { statusCode?: number })?.statusCode,
+									},
 							Buffer.alloc(0),
 						])
 					);
@@ -14779,6 +14848,7 @@ export function replicateOverWS(
 		// saving fresh would let the tie-skipped record keep its damaged reference while the cursor advances.
 		let localBlob: any;
 		let finished: Promise<void> | undefined;
+		let repairInFlightKey: string | undefined;
 		try {
 			if (repairTarget && !stream.blob) {
 				const sizesMatch =
@@ -14809,6 +14879,15 @@ export function replicateOverWS(
 				}
 				localBlob = repairTarget;
 				inPlaceRepairedBlobs.add(repairTarget);
+				// While this repair runs, the target's placeholder is being completed: a peer asking for it
+				// must retry, not be told it was never received (harper#5527). Only on a route subscribed to
+				// the record's origin. A base copy also delivers other origins' rows, and two nodes that hold
+				// the same placeholder repair it from each other at once: were both to count, each would
+				// answer the other 503 on every cycle and neither copy would finalize.
+				if (finished && originId !== undefined && receivingDataFromNodeIds.includes(originId)) {
+					repairInFlightKey = localBlobReceiveKey(getFileId(repairTarget));
+					registerBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
+				}
 			}
 			if (!localBlob) {
 				// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
@@ -14926,15 +15005,17 @@ export function replicateOverWS(
 						// The cursor may pass it, but no marker may vouch for delivery: one held now, or any later.
 						markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
 						const escalation = getBlobGapEscalation(err);
-						// A source that still holds the bytes (a transient failure escalated past its budget) leaves a
-						// write this node lacks, so no floor of this route may vouch for it. A blob the source reports
-						// gone is gone there too: a receipt for that origin loses nothing more.
+						const neverReceived = isSourceBlobNeverReceivedError(err);
+						// A source that still holds the bytes (a transient failure escalated past its budget), or one
+						// that never received them (the origin may still hold them), leaves a write this node lacks,
+						// so no floor of this route may vouch for it. A blob the source reports gone is gone there
+						// too: a receipt for that origin loses nothing more.
 						if (
-							escalation &&
+							(escalation || neverReceived) &&
 							!(await recordReplicationHole(
 								originId,
 								tableName ?? ANY_TABLE,
-								'blob its source could not send',
+								escalation ? 'blob its source could not send' : 'blob its source never received',
 								undefined,
 								false
 							))
@@ -14953,7 +15034,7 @@ export function replicateOverWS(
 										}) +
 										`; advancing the resume cursor past it — the record's blob stays diverged until backfilled (repair_blob_data, harper-pro#388/#432).`
 								: `Blob ${blobId} for record ${id} is unrecoverable at source ${remoteNodeName} (${errorToString(err)}); ` +
-										`advancing the resume cursor past it — the record's blob stays diverged until backfilled (harper-pro#388).`
+										`advancing the resume cursor past it — the record's blob stays diverged until backfilled (${neverReceived ? 'repair_blob_data, harper#5527' : 'harper-pro#388'}).`
 						);
 						// Missing is the unambiguous backfill signal for a freshly minted file. An in-place repair
 						// target is the file the stored record already referenced, left as it was by the failed
@@ -15009,6 +15090,7 @@ export function replicateOverWS(
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
 					unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+					if (repairInFlightKey) unregisterBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);

@@ -131,6 +131,8 @@ suite('Blob-gap escalation budget bounds a 503-forever source (#432)', { timeout
 					HARPER_NO_FLUSH_ON_EXIT: true,
 					HARPER_TEST_BLOB_PENDING_MODULUS: '1',
 					HARPER_TEST_BLOB_PENDING_COUNT: '1',
+					// a placeholder with no receive in flight is reported as never received instead (harper#5527)
+					HARPER_TEST_BLOB_PENDING_IN_FLIGHT: '1',
 					HARPER_TEST_BLOB_PENDING_HEAL_FILE: ctx.healFile,
 				},
 			}

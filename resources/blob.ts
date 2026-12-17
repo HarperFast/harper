@@ -156,6 +156,22 @@ export function isBlobReceiveInFlight(fileId: string | null | undefined, store: 
 	}
 	return true;
 }
+
+function pendingPlaceholderError(filePath: string): BlobReadError {
+	const error = new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
+	error.pendingPlaceholder = true;
+	return error;
+}
+
+/**
+ * Whether a read failed because the file is a PENDING placeholder. A direct read answers that with 503
+ * whoever wrote it (an aborted receive, a backup capture). Only a consumer that knows whether anything
+ * can still complete the file may treat it as permanent: replication's `sendBlobs` (harper#5527).
+ */
+export function isPendingPlaceholderError(error: unknown): boolean {
+	return (error as { pendingPlaceholder?: boolean } | null)?.pendingPlaceholder === true;
+}
+
 let currentBlobCallback: (blob: Blob) => Blob | void;
 export const Blob = global.Blob || polyfillBlob(); // use the global Blob class if it exists (it doesn't on Node v16)
 const blobNameHasSetter = Boolean(Object.getOwnPropertyDescriptor(Blob.prototype, 'name')?.set);
@@ -308,6 +324,8 @@ class BlobReclamationBusyError extends Error {
 class BlobReadError extends Error {
 	statusCode: number;
 	code?: string;
+	/** The file is a PENDING placeholder: see `isPendingPlaceholderError`. */
+	pendingPlaceholder?: true;
 	constructor(message: string, statusCode: number) {
 		super(message);
 		this.name = 'BlobReadError';
@@ -456,7 +474,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 					}
 					if (Number(headerValue >> 48n) === PENDING_TYPE) {
 						// half-replicated blob whose source stream aborted; the bytes are still expected — retry (harper-pro#481)
-						throw new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
+						throw pendingPlaceholderError(filePath);
 					}
 
 					size = Number(headerValue & 0xffffffffffffn);
@@ -773,7 +791,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 				);
 				throw type === ERROR_TYPE
 					? new BlobReadError('Error in blob: ' + message.subarray(0, messageBytes), BLOB_CORRUPT_STATUS)
-					: new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS);
+					: pendingPlaceholderError(filePath);
 			}
 			const declaredSize = Number(headerValue & 0xffffffffffffn);
 			if (type === UNCOMPRESSED_TYPE) {
@@ -998,7 +1016,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 							}
 							if (Number(headerValue >> 48n) === PENDING_TYPE) {
 								// half-replicated blob whose source stream aborted; the bytes are still expected — retry (harper-pro#481)
-								return onError(new BlobReadError('Blob pending replication for ' + filePath, BLOB_UNAVAILABLE_STATUS));
+								return onError(pendingPlaceholderError(filePath));
 							}
 							if (buffer[1] === DEFLATE_TYPE) {
 								// a deflate body cannot be length-checked or offset-seeked: this and every later

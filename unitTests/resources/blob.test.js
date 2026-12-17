@@ -36,6 +36,7 @@ const {
 	registerBlobReceiveInFlight,
 	unregisterBlobReceiveInFlight,
 	isBlobReceiveInFlight,
+	isPendingPlaceholderError,
 	createPendingMarkerBarrier,
 	watchInProgressFile,
 	blockBlobSavesForRestore,
@@ -1591,6 +1592,21 @@ describe('Blob test', () => {
 			assert.equal(error.statusCode, 503);
 			return true;
 		});
+	});
+	// harper#5527: a direct read cannot know whether anything will complete a placeholder, so it stays
+	// 503 and says which kind of 503 it is; the replication sender decides what a peer is told.
+	it('#5527: a PENDING read is marked as a placeholder and stays 503', async () => {
+		const { blob, filePath } = await makeDiskBackedBlob();
+		writePendingStub(filePath);
+		for (const read of [() => blob.bytes(), () => streamToBuffer(blob.stream())]) {
+			await assert.rejects(read(), (error) => {
+				assert.equal(error.statusCode, 503);
+				assert.equal(isPendingPlaceholderError(error), true);
+				return true;
+			});
+		}
+		assert.equal(isPendingPlaceholderError(Object.assign(new Error('busy'), { statusCode: 503 })), false);
+		assert.equal(isPendingPlaceholderError(undefined), false);
 	});
 	it('#481: isBlobComplete is false for a PENDING blob (repair sweep treats it as incomplete)', async () => {
 		const { blob, filePath } = await makeDiskBackedBlob();
