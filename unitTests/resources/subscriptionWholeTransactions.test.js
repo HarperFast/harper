@@ -11,7 +11,13 @@ const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { addSubscription, fenceWholeTransactions, routeByIdPattern } = require('#src/resources/transactionBroadcast');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { ClientError, ResumeHistoryUnavailableError } = require('#src/utility/errors/hdbError');
+const {
+	ClientError,
+	ResumeHistoryUnavailableError,
+	SubscriptionOverflowError,
+} = require('#src/utility/errors/hdbError');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const AUDIT_FLOOR_KEY = Symbol.for('audit-floor');
 const floorBytes = (value) => new Uint8Array(new Float64Array([value]).buffer);
@@ -146,6 +152,23 @@ describe('wholeTransactions subscriptions', () => {
 			const startTime = Date.now();
 			const { events } = await subscribe(T, { startTime });
 			assert.deepEqual(events, [{ type: 'replayed', through: startTime }]);
+		});
+
+		it('closes a reader that stops reading once live delivery passes subscriptions.maxQueuedEvents', async () => {
+			const previous = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, 1000);
+			try {
+				const T = freshTable();
+				const subscription = await T.subscribe({ isCollection: true, wholeTransactions: true, startTime: Date.now() });
+				opened.push(subscription);
+				await waitFor(() => subscription.queue?.[0]?.type === 'replayed', { message: 'the replay ends' });
+				// each transaction is a record and its end_txn
+				await Promise.all(Array.from({ length: 600 }, (_, i) => writeTransaction(T, [`r${i}`])));
+				await waitFor(() => subscription.closed, { timeout: 30_000, message: 'the overflow closes it' });
+				assert.ok(subscription.closedWith instanceof SubscriptionOverflowError);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, previous);
+			}
 		});
 
 		it('passes replayed through an event filter as a control event', async () => {

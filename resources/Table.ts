@@ -11626,6 +11626,11 @@ export function makeTable(options): TableResourceClass {
 			if (deliveredAttributes) projectDeliveries(subscription, deliveredAttributes);
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
+			// a resumed record's history goes out unpaced, and counting it would close the subscription on every reconnect
+			const limitQueued = () => {
+				const taken = state.replaySent - (subscription.queue?.length ?? 0);
+				subscription.limitQueued(state.queueLimit, Math.max(0, state.pendingLag - (taken - state.pendingTaken)));
+			};
 			if (request.reportProgress && subscription.reportsProgress) {
 				state.reportingProgress = state.closesOnGap = true;
 				trackSubscriptionProgress(
@@ -11991,6 +11996,8 @@ export function makeTable(options): TableResourceClass {
 									send({ type: 'replayed', through });
 									settle?.(isActive());
 								};
+								// before the fence opens the live gate, which returns before the limit below
+								limitQueued();
 								let owed: boolean;
 								try {
 									owed = fenceWholeTransactions(subscription, replayRange.openTransactions(), sendReplayed);
@@ -12431,9 +12438,7 @@ export function makeTable(options): TableResourceClass {
 					}
 					state.pendingRealTimeQueue = null;
 				}
-				// a resumed record's history goes out unpaced, and counting it would close the subscription on every reconnect
-				const taken = state.replaySent - (subscription.queue?.length ?? 0);
-				subscription.limitQueued(state.queueLimit, Math.max(0, state.pendingLag - (taken - state.pendingTaken)));
+				limitQueued();
 				if (state.reloadPending) scheduleReloadResnapshot(state);
 				settleResume?.(isActive());
 				if (state.reportingProgress) goLive(subscription);
