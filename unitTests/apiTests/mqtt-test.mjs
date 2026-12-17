@@ -1329,6 +1329,8 @@ describe('test MQTT connections and commands', function () {
 	it('installs the ws handler on a uWS-served UDS mirror config (HARPER_UWS_UDS)', async function () {
 		// The HARPER_UWS_UDS mirror is served by uWS from uwsServeConfigs, not a Node http.Server;
 		// server.ws() must install its wsHandler (and maxPayload) on that mirror config too.
+		const { uwsUsable } = await import('#src/server/serverHelpers/uwsServer');
+		if (!uwsUsable()) this.skip(); // without Harper's native addon the mirror stays on Node
 		const { uwsServeConfigs } = await import('#src/server/http');
 		const preexistingServers = { ...SERVERS };
 		const preexistingPortServer = new Map([...portServer.entries()].map(([key, servers]) => [key, [...servers]]));

@@ -1,13 +1,13 @@
 'use strict';
 
-// Runs in its own process: a worker that stops with uWebSockets.js sockets open aborts the whole process,
-// which must not take the mocha process with it.
+// Runs in its own process: uWebSockets.js aborted the whole process when a worker stopped with its sockets open,
+// and a regression must not take the mocha process with it.
 require('../../testUtils.js').preTestPrep();
 
 const http = require('node:http');
 const path = require('node:path');
 const { once } = require('node:events');
-const { startWorker, shutdownWorkersNow, forceUwsWorkersToExit } = require('#src/server/threads/manageThreads');
+const { startWorker, shutdownWorkersNow } = require('#src/server/threads/manageThreads');
 
 const [mode, socketPath] = process.argv.slice(2);
 const FIXTURE_NAME = 'uws-worker-exit-fixture';
@@ -36,7 +36,7 @@ async function main() {
 		await held;
 	}
 	if (mode === 'main-exit') {
-		await forceUwsWorkersToExit();
+		// main's exit tears the worker down as terminate() does
 		process.stdout.write('survived\n');
 		process.exit(0);
 	}

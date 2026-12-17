@@ -590,6 +590,7 @@ export const CONFIG_PARAMS = {
 	APPLICATIONS_ALLOWEDBUILTINMODULES: 'applications_allowedBuiltInModules',
 	APPLICATIONS_ALLOWEDSPAWNCOMMANDS: 'applications_allowedSpawnCommands',
 	APPLICATIONS_ALLOWEDDIRECTORY: 'applications_allowedDirectory',
+	STATUS_DRAINONLOADFAILURE: 'status_drainOnLoadFailure',
 	STATUS_HEALTHCHECKS_ENABLED: 'status_healthChecks_enabled',
 	STATUS_HEALTHCHECKS_INTERVALSECONDS: 'status_healthChecks_intervalSeconds',
 	STATUS_HEALTHCHECKS_THRESHOLDS_DISK_WARNING: 'status_healthChecks_thresholds_disk_warning',
@@ -867,6 +868,9 @@ export const CONFIG_PARAMS = {
 	STORAGE_LONGTRANSACTIONREPORTTHRESHOLD: 'storage_longTransactionReportThreshold',
 	STORAGE_PATH: 'storage_path',
 	STORAGE_BACKUPPATH: 'storage_backupPath',
+	STORAGE_RESTOREPULL_ALLOWPRIVATENETWORKS: 'storage_restorePull_allowPrivateNetworks',
+	STORAGE_RESTOREPULL_TIMEOUT: 'storage_restorePull_timeout',
+	STORAGE_RESTOREPULL_IDLETIMEOUT: 'storage_restorePull_idleTimeout',
 	STORAGE_BLOBPATHS: 'storage_blobPaths',
 	STORAGE_BLOBS_COMPRESSION: 'storage_blobs_compression',
 	STORAGE_BLOBCLEANUPSPEED: 'storage_blobCleanupSpeed',
@@ -916,6 +920,7 @@ export const CONFIG_PARAMS = {
 	MQTT_LOGGING_ROOT: 'mqtt_logging_root',
 	MQTT_LOGGING_STDSTREAMS: 'mqtt_logging_stdStreams',
 	MQTT_LOGGING_TAG: 'mqtt_logging_tag',
+	SUBSCRIPTIONS_MAXQUEUEDEVENTS: 'subscriptions_maxQueuedEvents',
 	COMPONENTSROOT: 'componentsRoot',
 	TLS_CERTIFICATE: 'tls_certificate',
 	TLS_PRIVATEKEY: 'tls_privateKey',
@@ -940,6 +945,12 @@ export const CONFIG_PARAMS = {
 export const STUDIO_CONFIG_PARAMS = {
 	NAVIGATION: 'studio_navigation',
 	LANDING: 'studio_landing',
+} as const;
+
+// storage.restorePull's durations, in ms; the config validator holds a configured value to these bounds
+export const RESTORE_PULL_TIMEOUTS = {
+	timeout: { default: '6h', min: 1000, max: 7 * 24 * 3600_000 },
+	idleTimeout: { default: '60s', min: 1000, max: 3600_000 },
 } as const;
 
 /**

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundlePlan } from '../../../build-tools/bundleDependencies.ts';
+import { bundlePlan, nativePackages } from '../../../build-tools/bundleDependencies.ts';
 import { lock as proLock, manifest as proManifest } from '../../build-tools/proPackage.mts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -47,12 +47,11 @@ describe('harper-pro release dependency bundle', function () {
 		for (const [key] of platformSpecific) assert.ok(!plan.packages.has(key), `${key} is not bundled`);
 	});
 
-	it('keeps uWebSockets.js an opt-in peer that the bundle never captures', () => {
-		assert.strictEqual(manifest.dependencies['uWebSockets.js'], undefined);
-		assert.strictEqual(manifest.optionalDependencies['uWebSockets.js'], undefined);
-		assert.strictEqual(manifest.peerDependencies['uWebSockets.js'], '20.68.0');
-		assert.strictEqual(manifest.peerDependenciesMeta['uWebSockets.js'].optional, true);
-		assert.ok(!bundlePlan(lock).packages.has('node_modules/uWebSockets.js'));
+	it('leaves the native platform packages to the release manifest, out of the source manifest and lock', () => {
+		for (const name of Object.keys(nativePackages(manifest.version))) {
+			assert.strictEqual(manifest.optionalDependencies[name], undefined);
+			assert.strictEqual(lock.packages[`node_modules/${name}`], undefined);
+		}
 	});
 
 	it('declares no shipped package as a devDependency, so the lock resolves the published declaration', () => {
