@@ -96,6 +96,13 @@ export const BLOB_RESEND_CAPABILITY = 1;
  */
 export const LOG_ANSWER_CAPABILITY = 1;
 
+/**
+ * Level at which a receiver reads `sourceNeverReceived` on a terminal `BLOB_CHUNK` and records a route hole
+ * for the blob it skips (harper#5527). The frame is otherwise a 404, which a receiver below this level would
+ * skip with no hole, so such a peer keeps getting the 503 it gets today.
+ */
+export const BLOB_NEVER_RECEIVED_CAPABILITY = 1;
+
 /** Effective values for one socket: versions and levels are already `min(local, peer)`. */
 export interface ResolvedPeerCapabilities {
 	safeCopyAudit: number;
@@ -114,6 +121,7 @@ export interface ResolvedPeerCapabilities {
 	ownOriginRecovery: number;
 	blobResend: number;
 	logAnswer: number;
+	blobNeverReceived: number;
 }
 
 /** Coerces, because the comparison it replaces did: see the kind table in DESIGN.md. */
@@ -171,6 +179,7 @@ export function resolvePeerCapabilities(
 		ownOriginRecovery: resolveLevel(bag?.ownOriginRecovery, OWN_ORIGIN_RECOVERY_CAPABILITY, 0),
 		blobResend: resolveLevel(bag?.blobResend, BLOB_RESEND_CAPABILITY, 0),
 		logAnswer: resolveLevel(bag?.logAnswer, LOG_ANSWER_CAPABILITY, 0),
+		blobNeverReceived: resolveLevel(bag?.blobNeverReceived, BLOB_NEVER_RECEIVED_CAPABILITY, 0),
 	});
 }
 
@@ -196,6 +205,10 @@ export function peerSupportsShardingRecovery(resolved: ResolvedPeerCapabilities)
 
 export function peerSupportsConfirmationMarkers(resolved: ResolvedPeerCapabilities): boolean {
 	return resolved.confirmationMarkers >= CONFIRMATION_MARKERS_CAPABILITY;
+}
+
+export function peerSupportsBlobNeverReceived(resolved: ResolvedPeerCapabilities): boolean {
+	return resolved.blobNeverReceived >= BLOB_NEVER_RECEIVED_CAPABILITY;
 }
 
 export function peerSupportsOwnOriginRecovery(resolved: ResolvedPeerCapabilities): boolean {
@@ -273,6 +286,7 @@ export function buildLocalCapabilities(
 		ownOriginRecovery: perOriginLogs ? OWN_ORIGIN_RECOVERY_CAPABILITY : 0,
 		blobResend: BLOB_RESEND_CAPABILITY,
 		logAnswer: perOriginLogs ? LOG_ANSWER_CAPABILITY : 0,
+		blobNeverReceived: BLOB_NEVER_RECEIVED_CAPABILITY,
 	});
 }
 
@@ -295,7 +309,8 @@ export function samePeerCapabilities(a: ResolvedPeerCapabilities | undefined, b:
 		a.confirmationMarkers === b.confirmationMarkers &&
 		a.ownOriginRecovery === b.ownOriginRecovery &&
 		a.blobResend === b.blobResend &&
-		a.logAnswer === b.logAnswer
+		a.logAnswer === b.logAnswer &&
+		a.blobNeverReceived === b.blobNeverReceived
 	);
 }
 
