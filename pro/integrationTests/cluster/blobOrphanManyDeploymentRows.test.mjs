@@ -2,8 +2,8 @@
  * Full copy past many missing hdb_deployment payload blobs (HarperFast/harper#1472, 5.3.7 field report).
  *
  * The leader holds 80 system.hdb_deployment rows whose payload blobs are file-backed, and 49 of those files are
- * gone. A fresh receiver full-copies from it straight through, restarted mid-table, and resumed from a mid-table
- * cursor.
+ * gone. A fresh receiver full-copies from it straight through, restarted mid-table (it may start over or resume),
+ * and resumed from a mid-table cursor.
  *
  * Invariant: the receiver skips each missing payload, finalizes the system copy without a no-progress retry, keeps
  * every row the copy owes it, and takes later system writes and deploys.
@@ -66,7 +66,7 @@ function walkBlobFiles(dataRootDir, db) {
 const sharedConfig = (host) => ({
 	analytics: { aggregatePeriod: -1 },
 	logging: { colors: false, console: true, level: 'debug' },
-	// a cursor every few rows, so a restarted copy has somewhere mid-table to resume from
+	// commits every few rows, so a restart lands mid-table
 	replication: { securePort: host + ':9933', copyCheckpointRecords: 5 },
 });
 
@@ -105,7 +105,6 @@ async function startNode(ctx, key, name, env = {}) {
 	});
 }
 
-/** A leader with SEEDED payload rows, MISSING of their files gone, and `pad` payload-less rows after them. */
 async function startLeader(ctx, name, { pad = 0 } = {}) {
 	await startNode(ctx, 'nodeA', name);
 	await seed(ctx.nodeA, `/SeedDeploymentRows/${SEEDED}`);
@@ -210,7 +209,6 @@ suite('Interrupted full copy past many missing deployment payloads (harper#1472)
 		ok(partial.pad < PADDING, 'B copied the whole table before it could be interrupted');
 		const mark = await logMark(ctx.nodeB);
 		await restartNode(ctx.nodeB);
-		// only a copy finalized after the restart counts
 		await assertConvergedAndLive(ctx, () => readLogSince(ctx.nodeB, mark));
 	});
 });

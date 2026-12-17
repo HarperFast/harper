@@ -35,7 +35,6 @@ export class SeedBlobAsset extends Resource {
 	}
 }
 
-// Deployment rows with file-backed payloads, the way a long deploy history accumulates them.
 export class SeedDeploymentRows extends Resource {
 	static loadAsInstance = false;
 
