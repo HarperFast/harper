@@ -10,7 +10,7 @@ import {
 	sameCertifiedFloors,
 	type CertifiedFloors,
 } from './subscriptionCheckpoint.ts';
-import { keyArrayToString } from './Resources.ts';
+import { keyArrayToString, storedIdForm } from './Resources.ts';
 import type { Id } from './ResourceInterface.ts';
 
 const allSubscriptions = Object.create(null); // using it as a map that doesn't change much
@@ -780,6 +780,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	let processed = 0;
 	let yielded = false;
 	let iteratorFailed = false;
+	// a commit's own entries (an array, never a log range) carry the id the writer passed, not the id the log decodes
+	let writerIds = false;
 	let trackProgress = subscriptions.progressConsumers > 0 && !subscriptions.progressStopped;
 	let progressKey = trackProgress ? subscriptions.pendingProgressKey : undefined;
 	// the floors a fresh pass starts with are certified once it drains; a continuation keeps its pass's capture
@@ -795,6 +797,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					exclusiveStart: true,
 				});
 			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+			writerIds = Array.isArray(auditLogIterable);
 		} catch (error) {
 			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
@@ -849,6 +852,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					}
 					// TODO: How to handle invalidation
 					let matchingKey = keyArrayToString(recordId);
+					// buckets are keyed as the log decodes an id; the listener still gets the record's own
+					if (writerIds && typeof matchingKey === 'bigint') matchingKey = storedIdForm(matchingKey);
 					let ancestorLevel = 0;
 					const idPatterns: Map<string | null, IdPatternGroup> | undefined = tableSubscriptions.idPatterns;
 					let levels: unknown[] | null | undefined;
