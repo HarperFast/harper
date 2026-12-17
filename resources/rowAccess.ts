@@ -111,7 +111,7 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 			if (hasRef(value)) throw new ClientError(`@rowAccess rule '${rule}': compare a $user value to a literal`);
 			// `=in=admin` is a list of one, so its negation excludes `admin` rather than matching it
 			const literal = comparator === 'in' && !Array.isArray(condition.value) ? [condition.value] : condition.value;
-			checkBetween(comparator, literal, rule, false);
+			checkBetween(comparator, literal, rule, false, isNegated);
 			return { kind: 'user', ref, comparator, negated: isNegated, value: literal };
 		}
 		throw new ClientError(
@@ -130,18 +130,23 @@ function compileNode(condition: any, rule: string, attributes: Map<string, Attri
 		// a subscription's routing, and every scoped search, read rule attributes from an index
 		throw new ClientError(`@rowAccess rule '${rule}': '${attribute}' must be @indexed`);
 	}
-	checkBetween(comparator, condition.value, rule, true);
+	checkBetween(comparator, condition.value, rule, true, isNegated);
 	return { kind: 'attribute', attribute, comparator, negated: isNegated, value: ruleValue(condition.value, rule) };
 }
 
 /**
  * `=between=` takes a low and a high, or, comparing an attribute, one claim that holds both; anything else fails the
  * load rather than every scoped request. `$user.id` and `$user.provider` are single values, so they cannot be a range.
+ * A claim's range is never negated: whether it is empty depends on the attribute's ordering, which a claim can get
+ * wrong (`['2', '10']` is empty for a string), and the negation of an empty range is every row.
  */
-function checkBetween(comparator: string, value: unknown, rule: string, claimRange: boolean) {
+function checkBetween(comparator: string, value: unknown, rule: string, attributeTerm: boolean, negated: boolean) {
 	if (comparator !== 'between' || (Array.isArray(value) && value.length === 2)) return;
-	if (claimRange && typeof value === 'string' && value.startsWith(USER_PREFIX + 'claims.')) return;
-	const or = claimRange ? ', or one $user.claims value that holds both' : '';
+	if (attributeTerm && typeof value === 'string' && value.startsWith(USER_PREFIX + 'claims.')) {
+		if (!negated) return;
+		throw new ClientError(`@rowAccess rule '${rule}': =not_between= cannot take its range from a claim`);
+	}
+	const or = attributeTerm ? ', or one $user.claims value that holds both' : '';
 	throw new ClientError(`@rowAccess rule '${rule}': =between= takes two values, as (low,high)${or}`);
 }
 
@@ -315,21 +320,19 @@ function compareUserValue(userValue: unknown, comparator: string, literal: unkno
 }
 
 /**
- * `attr=between=$user.claims.<name>`, where the claim is the whole range. It fails closed before any negation, which
- * would otherwise turn the failure into a match: the search rejects a range that is not a pair, opens one at a missing
- * or empty bound, and an inverted one is empty, so its negation is every row.
+ * `attr=between=$user.claims.<name>`, where the claim is the whole range: anything but a pair of bounds fails closed,
+ * since the search rejects a range that is not a pair, and opens one at a missing or empty bound.
  */
 function bindClaimRange(node: Extract<RuleNode, { kind: 'attribute' }>, user: any): BoundRowAccess {
+	// refused when the rule loads (checkBetween); a negated term reaching here would otherwise lose its negation
+	if (node.negated) return false;
 	const bounds = bindValue(node.value, user);
 	if (!Array.isArray(bounds) || bounds.length !== 2) return false;
 	// indexed reads, since `every` would skip a hole in an array built in code
 	const low = bounds[0];
 	const high = bounds[1];
 	if (!isRangeBound(low) || !isRangeBound(high)) return false;
-	if (isNumeric(low) && isNumeric(high) ? Number(low) > Number(high) : String(low) > String(high)) return false;
-	const condition: Record<string, any> = { attribute: node.attribute, comparator: 'between', value: [low, high] };
-	if (node.negated) condition.negated = true;
-	return condition;
+	return { attribute: node.attribute, comparator: 'between', value: [low, high] };
 }
 
 function isRangeBound(value: unknown): boolean {

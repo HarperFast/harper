@@ -50,6 +50,7 @@ describe('@rowAccess (#5166)', () => {
 			],
 			['=between= $user.id alone', { read: 'level=between=$user.id' }, /=between= takes two values/],
 			['=between= $user.provider alone', { read: 'level=between=$user.provider' }, /=between= takes two values/],
+			['a negated claim range', { read: 'level=not_between=$user.claims.range' }, /cannot take its range from a claim/],
 			['a relationship path', { read: 'owner.name==x' }, /nested path or relationship/],
 			['select()', { read: 'select(id)&ownerId==$user.id' }, /select\(\) is not a condition/],
 			['an unknown $user reference', { read: 'ownerId==$user.email' }, /\$user.id, \$user.provider or \$user.claims/],
@@ -249,24 +250,10 @@ describe('@rowAccess (#5166)', () => {
 				comparator: 'between',
 				value: ['b', 'm'],
 			});
-			// numeric strings order as numbers, so '10' is above '2'
-			assert.deepStrictEqual(bindRowAccess(ranged, 'read', principal('u1', { range: ['2', '10'] })), {
-				attribute: 'level',
-				comparator: 'between',
-				value: ['2', '10'],
-			});
-			const outside = compileRowAccess({ read: 'level=not_between=$user.claims.range' }, ATTRIBUTES);
-			assert.deepStrictEqual(bindRowAccess(outside, 'read', principal('u1', { range: [2, 4] })), {
-				attribute: 'level',
-				comparator: 'between',
-				value: [2, 4],
-				negated: true,
-			});
 		});
 
-		it('fails a one-claim =between= closed, negated or not, unless the claim is a low and a high', () => {
+		it('fails a one-claim =between= closed unless the claim is a low and a high', () => {
 			const ranged = compileRowAccess({ read: 'level=between=$user.claims.range' }, ATTRIBUTES);
-			const outside = compileRowAccess({ read: 'level=not_between=$user.claims.range' }, ATTRIBUTES);
 			for (const range of [
 				undefined,
 				null,
@@ -284,14 +271,9 @@ describe('@rowAccess (#5166)', () => {
 				Object.assign(new Array(2), { 1: 5 }),
 				['', 5],
 				[2, ''],
-				[4, 2],
-				['4', '2'],
-				['10', 9],
-				['m', 'b'],
 			]) {
 				const claims = range === undefined ? {} : { range };
 				assert.strictEqual(bindRowAccess(ranged, 'read', principal('u1', claims)), false, JSON.stringify(range));
-				assert.strictEqual(bindRowAccess(outside, 'read', principal('u1', claims)), false, JSON.stringify(range));
 			}
 		});
 
@@ -385,20 +367,19 @@ describe('@rowAccess (#5166)', () => {
 			const scalar = principal('dave', { range: 3 });
 			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
 			assert.equal(await Levels.get('l3', { user: scalar }), undefined);
-			Levels.setRowAccess({ read: 'level=not_between=$user.claims.range' });
-			try {
-				const outside = (await collect(Levels.search({ conditions: [] }, { user: ranged })))
-					.map((row) => row.id)
-					.sort();
-				assert.deepStrictEqual(outside, ['l1', 'l5']);
-				assert.equal(await Levels.get('l3', { user: ranged }), undefined);
-				assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: scalar })), []);
-				const inverted = principal('erin', { range: [4, 2] });
-				assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: inverted })), []);
-				assert.equal(await Levels.get('l3', { user: inverted }), undefined);
-			} finally {
-				Levels.setRowAccess({ read: 'level=between=$user.claims.range' });
-			}
+			// an inverted range is empty, which reads no rows
+			const inverted = principal('erin', { range: [4, 2] });
+			assert.deepStrictEqual(await collect(Levels.search({ conditions: [] }, { user: inverted })), []);
+			assert.equal(await Levels.get('l3', { user: inverted }), undefined);
+			assert.throws(
+				() => Levels.setRowAccess({ read: 'level=not_between=$user.claims.range' }),
+				/cannot take its range from a claim/
+			);
+			assert.strictEqual(
+				(await Levels.get('l3', { user: ranged }))?.level,
+				3,
+				'a refused rule leaves the rules as they were'
+			);
 		});
 
 		it('ANDs the scope with an OR query rather than widening it', async () => {
