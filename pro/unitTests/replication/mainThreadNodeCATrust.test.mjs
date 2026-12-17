@@ -6,23 +6,23 @@ import { X509Certificate } from 'node:crypto';
 import { isMainThread } from 'node:worker_threads';
 import mkcert from 'mkcert';
 import { WebSocketServer } from 'ws';
-import * as coreKeys from '#src/core/security/keys';
-import { databases } from '#src/core/resources/databases';
-import { getThisNodeName } from '#src/core/server/nodeName';
-import { server } from '#src/core/server/Server';
-import { getHDBNodeTable, stopNodeUpdateWatcher } from '#src/replication/knownNodes';
-import { sendRecordLockOperation } from '#src/replication/recordLockRpc';
-import { monitorNodeCAs, replicationCertificateAuthorities, startOnMainThread } from '#src/replication/replicator';
+import * as coreKeys from '#src/security/keys';
+import { databases } from '#src/resources/databases';
+import { getThisNodeName } from '#src/server/nodeName';
+import { server } from '#src/server/Server';
+import { getHDBNodeTable, stopNodeUpdateWatcher } from '#src/pro/replication/knownNodes';
+import { sendRecordLockOperation } from '#src/pro/replication/recordLockRpc';
+import { monitorNodeCAs, replicationCertificateAuthorities, startOnMainThread } from '#src/pro/replication/replicator';
 
 const require = createRequire(import.meta.url);
-const replicationConnection = require('#src/replication/replicationConnection');
-const subscriptionManager = require('#src/replication/subscriptionManager');
-const shardingBootstrap = require('#src/replication/shardingBootstrap');
-const shardingConfiguration = require('#src/core/config/shardingConfiguration');
-const sshKeyOperations = require('#src/security/sshKeyOperations');
-const nodeRemoval = require('#src/replication/nodeRemoval');
-const recordLockTransport = require('#src/replication/recordLockTransport');
-const knownNodes = require('#src/replication/knownNodes');
+const replicationConnection = require('#src/pro/replication/replicationConnection');
+const subscriptionManager = require('#src/pro/replication/subscriptionManager');
+const shardingBootstrap = require('#src/pro/replication/shardingBootstrap');
+const shardingConfiguration = require('#src/config/shardingConfiguration');
+const sshKeyOperations = require('#src/pro/security/sshKeyOperations');
+const nodeRemoval = require('#src/pro/replication/nodeRemoval');
+const recordLockTransport = require('#src/pro/replication/recordLockTransport');
+const knownNodes = require('#src/pro/replication/knownNodes');
 
 const APPLY = { operation: 'record_lock_apply_homes', database: 'data' };
 
