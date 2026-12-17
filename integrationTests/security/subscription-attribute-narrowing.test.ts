@@ -1,8 +1,4 @@
 /**
- * An open SSE, REST WebSocket or MQTT subscription ends once its role can no longer read an attribute it could read
- * when the subscription was admitted, whether `alter_role` narrows the role or `alter_user` moves the user to a
- * narrower one. Super-user and unchanged-role subscriptions keep delivering.
- *
  * The periodic pass is off, so every ending comes from the recheck the role or user change triggers.
  *
  * Reproduction:
@@ -189,6 +185,8 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 				res(connecting);
 			});
 			connecting.once('error', reject);
+			// with reconnectPeriod 0, a transport closed before CONNACK emits neither
+			connecting.once('close', () => reject(new Error(`${username}: MQTT closed before CONNACK`)));
 		});
 		// a closed client queues a SUBSCRIBE and never calls back
 		const subscribe = () =>
@@ -212,15 +210,16 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 		ok(await waitFor(() => hasNote(frames, title)), `${label}: note is delivered while the role can read it`);
 	}
 
-	// a probe written before the recheck landed may still arrive with the old projection
-	async function assertEnded(frames: string[], label: string) {
+	// a probe written before the recheck landed may still arrive with the old projection; MQTT, whose deliveries can
+	// trail SSE's, passes controls of its own
+	async function assertEnded(frames: string[], label: string, controls = [superUserStream, steadyStream]) {
 		const deadline = Date.now() + 20_000;
 		let ended = false;
 		while (!ended && Date.now() < deadline) {
 			const title = `${label} probe ${seq}`;
 			await putDoc(title);
 			ok(
-				await waitFor(() => hasNote(superUserStream, title) && hasNote(steadyStream, title)),
+				await waitFor(() => controls.every((control) => hasNote(control, title))),
 				`${label}: the super-user and unchanged-role subscriptions keep delivering note`
 			);
 			await sleep(300);
@@ -230,7 +229,7 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 		const delivered = frames.length;
 		const title = `${label} after`;
 		await putDoc(title);
-		ok(await waitFor(() => hasNote(superUserStream, title) && hasNote(steadyStream, title)));
+		ok(await waitFor(() => controls.every((control) => hasNote(control, title))));
 		await sleep(500);
 		strictEqual(frames.length, delivered, `${label}: delivered after it ended: ${frames.slice(delivered)}`);
 	}
@@ -277,10 +276,12 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 	test('alter_role ends an MQTT subscription', { skip: skipWebSocket }, async () => {
 		const { role, username } = await roleOf('mqtt');
 		const connection = await connectMqtt(username);
+		const control = await connectMqtt('narrowing_steady');
 		ok((await connection.subscribe()) < 128, 'the subscription is granted');
+		ok((await control.subscribe()) < 128, 'the control subscription is granted');
 		await assertNoteDelivered(connection.frames, 'MQTT alter_role');
 		await narrowRole(role);
-		await assertEnded(connection.frames, 'MQTT alter_role');
+		await assertEnded(connection.frames, 'MQTT alter_role', [superUserStream, steadyStream, control.frames]);
 		ok(connection.connected(), 'only the subscription ends');
 	});
 
@@ -288,10 +289,12 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 		const username = 'narrowing_mqtt_user';
 		await addUser(username, WIDE_ROLE);
 		const connection = await connectMqtt(username);
+		const control = await connectMqtt('narrowing_steady');
 		ok((await connection.subscribe()) < 128, 'the subscription is granted');
+		ok((await control.subscribe()) < 128, 'the control subscription is granted');
 		await assertNoteDelivered(connection.frames, 'MQTT alter_user');
 		await moveToNarrowRole(username);
-		await assertEnded(connection.frames, 'MQTT alter_user');
+		await assertEnded(connection.frames, 'MQTT alter_user', [superUserStream, steadyStream, control.frames]);
 		ok(connection.connected(), 'only the subscription ends');
 	});
 
@@ -303,7 +306,7 @@ suite('Narrowing attribute read permissions ends open subscriptions', (ctx: Cont
 			await putDoc('stale stored');
 			const connection = await connectMqtt(username);
 			await narrowRole(role);
-			// the user-change notification reaches every thread
+			// no response tells when the role change has reached the thread serving this connection
 			await sleep(1000);
 			strictEqual(await connection.subscribe(), NOT_AUTHORIZED, 'the SUBSCRIBE is refused');
 			ok(connection.connected(), 'the refusal leaves the connection open');
