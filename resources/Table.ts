@@ -8440,9 +8440,15 @@ export function makeTable(options): TableResourceClass {
 							id,
 							recreatedVersion
 						);
+<<<<<<< HEAD
 >>>>>>> e369fe790 (Skip a late delete behind a full-write head before building its commit)
 					// on the record this commit is based on, so a concurrent write cannot move a row past the rule
 					rowWriteCheck?.(existingRecord, recordToStore);
+=======
+					// on the record this commit is based on, so a concurrent write cannot move a row past the rule;
+					// a late delete checks only the row it removes, not the record rebuilt from newer patches
+					rowWriteCheck?.(existingRecord, asDelete ? null : recordToStore);
+>>>>>>> 8a1e7a5f7 (Check @rowAccess only on the row a late delete removes)
 					if (!asDelete) this.#record = recordToStore;
 >>>>>>> 25be629c8 (Keep replicas converged when a delete arrives after a newer patch)
 					if (recordToStore && recordToStore.getRecord)
