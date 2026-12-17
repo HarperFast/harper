@@ -56,7 +56,6 @@ import { verifyCertificate } from '../../security/certificateVerification/index.
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
 import {
 	subscribeToNodeUpdates,
-	nodeUpdateWatcherGeneration,
 	getHDBNodeTable,
 	iterateRoutes,
 	shouldReplicateFromNode,
@@ -422,34 +421,30 @@ export function certificateRejectReason(authorizationError: string): string {
 	return `certificate not accepted (${authorizationError})${remedy}`;
 }
 const CA_MONITOR_KEY = 'ca-monitor';
-let listeningCAMonitor: number | undefined;
+let caListener: (() => void) | undefined;
 export function monitorNodeCAs(listener?: () => void) {
-	// A caller without a listener (startOnMainThread, core's restart handler on a worker) needs only the CAs loaded.
-	// Replacing start()'s watcher would stop this thread's inbound TLS contexts following new CAs.
-	if (!listener && listeningCAMonitor === nodeUpdateWatcherGeneration(CA_MONITOR_KEY)) return;
+	// A caller without a listener (startOnMainThread, core's restart handler) still re-scans, for a current
+	// server.nodes and CA set, and keeps start()'s listener so this thread's inbound TLS contexts follow new CAs.
+	if (listener) caListener = listener;
+	const notify = caListener;
 	let lastCaCount = 0;
 	// keyed 'ca-monitor' so this watcher runs concurrently with the subscription-manager and
 	// replication-confirmation watchers; without a distinct key the subscription-manager's default-key
 	// subscribeToNodeUpdates would supersede (stop) this one and CA additions/rotations would stop
 	// updating the replication TLS contexts (harper-pro#460 review follow-up).
-	try {
-		subscribeToNodeUpdates((node, name) => {
-			redialOnPrivateUrlChange(node, name);
-			if (!node?.ca) return;
-			const ca = nodeCAPem(node.ca);
-			// one malformed value in the shared set would fail every TLS context built from it
-			if (!ca) return logger.warn?.('Ignoring an unsupported ca value on hdb_nodes row', name);
-			logger.debug('Adding node CA', ca.slice(0, 60));
-			replicationCertificateAuthorities.add(ca);
-			if (replicationCertificateAuthorities.size !== lastCaCount) {
-				lastCaCount = replicationCertificateAuthorities.size;
-				listener?.();
-			}
-		}, CA_MONITOR_KEY);
-	} finally {
-		// also when the initial scan throws: the watcher it started is still current
-		listeningCAMonitor = listener ? nodeUpdateWatcherGeneration(CA_MONITOR_KEY) : undefined;
-	}
+	subscribeToNodeUpdates((node, name) => {
+		redialOnPrivateUrlChange(node, name);
+		if (!node?.ca) return;
+		const ca = nodeCAPem(node.ca);
+		// a value that is neither text nor bytes would fail every TLS context built from the shared set
+		if (!ca) return logger.warn?.('Ignoring an unsupported ca value on hdb_nodes row', name);
+		logger.debug('Adding node CA', ca.slice(0, 60));
+		replicationCertificateAuthorities.add(ca);
+		if (replicationCertificateAuthorities.size !== lastCaCount) {
+			lastCaCount = replicationCertificateAuthorities.size;
+			notify?.();
+		}
+	}, CA_MONITOR_KEY);
 }
 function nodeCAPem(ca: unknown): string | undefined {
 	if (typeof ca === 'string') return ca;

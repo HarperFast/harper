@@ -5172,8 +5172,7 @@ export async function createWebSocket(
 		wsOptions.checkServerIdentity = (_host, cert) => tls.checkServerIdentity(checkHost, cert);
 	if (secureContext) {
 		if (nodeCA) {
-			// Built fresh rather than reusing replicationSecureContext: the CA is per-target, and operation
-			// dials are a cold path.
+			// the CA is per-target, so the shared replicationSecureContext cannot carry it
 			wsOptions.secureContext = tls.createSecureContext({
 				...secureContext.options,
 				ca: mergeReplicationCAs(secureContext.options.availableCAs?.values(), nodeCA),

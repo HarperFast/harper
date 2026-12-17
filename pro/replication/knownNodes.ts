@@ -172,10 +172,6 @@ const watcherGenerations = new Map<string, number>();
 const watcherIterators = new Map<string, AsyncIterator<any>>();
 const DEFAULT_WATCHER_KEY = 'default';
 
-export function nodeUpdateWatcherGeneration(key: string = DEFAULT_WATCHER_KEY): number {
-	return watcherGenerations.get(key) ?? 0;
-}
-
 /** Stop the currently-running node-update watcher for `key` (if any). Idempotent. */
 export function stopNodeUpdateWatcher(key: string = DEFAULT_WATCHER_KEY) {
 	watcherGenerations.set(key, (watcherGenerations.get(key) ?? 0) + 1);
@@ -189,7 +185,7 @@ export function stopNodeUpdateWatcher(key: string = DEFAULT_WATCHER_KEY) {
 	try {
 		Promise.resolve(iterator?.return?.(undefined)).catch(logCloseError);
 	} catch (error) {
-		// a synchronous throw would otherwise abort the replacement watcher that called this
+		// return() may also throw synchronously
 		logCloseError(error);
 	}
 }
