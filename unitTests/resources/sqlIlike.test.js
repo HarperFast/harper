@@ -25,6 +25,9 @@ const VALUES = {
 	c7: 'CUSTOMER-b',
 	c8: 'customerX',
 	s9: 'ΣΟΦΙΑ',
+	// longer than the 256 units an index key keeps
+	x1: '0'.repeat(256) + 'Abc',
+	x2: '0'.repeat(256) + 'xyz',
 	nul: null,
 	omitted: undefined,
 };
@@ -39,14 +42,14 @@ const sorted = (ids) => [...ids].sort();
 const CASES = [
 	{ where: "$ ILIKE 'keep%'", expected: ['k1', 'k2', 'k3'] },
 	{ where: "$ ~~* 'KEEP%'", expected: ['k1', 'k2', 'k3'] },
-	{ where: "$ NOT ILIKE 'keep%'", expected: ['c6', 'c7', 'c8', 'd4', 'd5', 's9'] },
-	{ where: "$ !~~* 'keep%'", expected: ['c6', 'c7', 'c8', 'd4', 'd5', 's9'] },
-	{ where: "$ not\n  ilike 'KEEP%'", expected: ['c6', 'c7', 'c8', 'd4', 'd5', 's9'] },
+	{ where: "$ NOT ILIKE 'keep%'", expected: ['c6', 'c7', 'c8', 'd4', 'd5', 's9', 'x1', 'x2'] },
+	{ where: "$ !~~* 'keep%'", expected: ['c6', 'c7', 'c8', 'd4', 'd5', 's9', 'x1', 'x2'] },
+	{ where: "$ not\n  ilike 'KEEP%'", expected: ['c6', 'c7', 'c8', 'd4', 'd5', 's9', 'x1', 'x2'] },
 	// legacy's NOT of a LIKE is two-valued, for LIKE as for ILIKE, so it admits NULL and omitted values
 	{
 		where: "NOT ($ ILIKE 'keep%')",
-		expected: ['c6', 'c7', 'c8', 'd4', 'd5', 's9'],
-		legacy: ['c6', 'c7', 'c8', 'd4', 'd5', 'nul', 'omitted', 's9'],
+		expected: ['c6', 'c7', 'c8', 'd4', 'd5', 's9', 'x1', 'x2'],
+		legacy: ['c6', 'c7', 'c8', 'd4', 'd5', 'nul', 'omitted', 's9', 'x1', 'x2'],
 	},
 	{ where: "$ ILIKE 'keep-1'", expected: ['k1'] },
 	{ where: "$ ILIKE '%P-5'", expected: ['d5'] },
@@ -55,9 +58,12 @@ const CASES = [
 	{ where: "$ ILIKE 'k!%ep%' ESCAPE '!'", expected: [] },
 	{ where: "$ ILIKE 'σοφ%'", expected: ['s9'] },
 	{ where: "$ ILIKE 'customer-%'", expected: ['c6', 'c7'] },
-	{ where: "$ NOT ILIKE 'customer-%'", expected: ['c8', 'd4', 'd5', 'k1', 'k2', 'k3', 's9'] },
+	{ where: "$ NOT ILIKE 'customer-%'", expected: ['c8', 'd4', 'd5', 'k1', 'k2', 'k3', 's9', 'x1', 'x2'] },
 	{ where: "($ ILIKE 'keep%' OR $ = 'drop-4')", expected: ['d4', 'k1', 'k2', 'k3'] },
 	{ where: "($ ILIKE 'customer-%' OR $ = 'drop-4')", expected: ['c6', 'c7', 'd4'] },
+	{ where: "($ ILIKE '%EP-%' OR $ = 'drop-4')", expected: ['d4', 'k1', 'k2', 'k3'] },
+	{ where: `$ ILIKE '${'0'.repeat(256)}a%'`, expected: ['x1'] },
+	{ where: `$ ILIKE '${'0'.repeat(256)}ABC'`, expected: ['x1'] },
 ];
 
 describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both engines', function () {
@@ -189,6 +195,8 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 			"name ILIKE 'customer-%'",
 			"name ILIKE 'σοφ%'",
 			"(name ILIKE 'keep%' OR name = 'drop-4')",
+			"(name ILIKE 'customer-%' OR name = 'drop-4')",
+			"((name ILIKE '%ep-%' AND grp = 'g') OR name = 'drop-4')",
 		]) {
 			it(where, async () => {
 				assert.strictEqual(plansOnV2(where), true);
@@ -208,6 +216,8 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 			await assertMatches('new', "name ILIKE 'keep%'", ['k1', 'k2', 'k3']);
 			await assertMatches('new', "name ILIKE 'customer-%'", ['c6', 'c7']);
 			await assertMatches('new', "(name ~~* 'keep-1' OR name = 'drop-4')", ['d4', 'k1']);
+			await assertMatches('new', "(name ILIKE 'customer-%' OR name = 'drop-4')", ['c6', 'c7', 'd4']);
+			await assertMatches('new', "((name ILIKE '%ep-%' AND grp = 'g') OR name = 'drop-4')", ['d4', 'k1', 'k2', 'k3']);
 		});
 	});
 
@@ -227,6 +237,8 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 					'k1',
 					'k2',
 					's9',
+					'x1',
+					'x2',
 				]);
 			}
 		});
@@ -237,6 +249,6 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 		const rows = await sql('new', `SELECT id FROM ${TABLE} WHERE grp = 'g' AND name ILIKE tag`);
 		assert.deepStrictEqual(sorted(rows.map((row) => row.id)), ['k1', 'k2', 'k3']);
 		const negated = await sql('new', `SELECT id FROM ${TABLE} WHERE grp = 'g' AND name NOT ILIKE tag`);
-		assert.deepStrictEqual(sorted(negated.map((row) => row.id)), ['c6', 'c7', 'c8', 'd4', 'd5', 's9']);
+		assert.deepStrictEqual(sorted(negated.map((row) => row.id)), ['c6', 'c7', 'c8', 'd4', 'd5', 's9', 'x1', 'x2']);
 	});
 });
