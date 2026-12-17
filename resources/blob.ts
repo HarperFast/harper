@@ -171,7 +171,7 @@ export function isPendingPlaceholderError(error: unknown): boolean {
 /**
  * Whether the blob's file is a PENDING placeholder that nothing is writing: looked at under the writer
  * lock, which a repair holds from its start until it has published, so the answer cannot straddle one.
- * `undefined` when a writer holds the lock or the file could not be inspected.
+ * `undefined` when a writer holds the lock; false when the file could not be shown to be a placeholder.
  */
 export function isIdlePendingPlaceholder(blob: Blob): boolean | undefined {
 	const storageInfo = storageInfoForBlob.get(blob);
@@ -186,12 +186,15 @@ export function isIdlePendingPlaceholder(blob: Blob): boolean | undefined {
 		const header = Buffer.allocUnsafe(HEADER_SIZE);
 		return readSync(fd, header, 0, HEADER_SIZE, 0) === HEADER_SIZE && header.readUInt16BE(0) === PENDING_TYPE;
 	} catch (error) {
-		if ((error as { code?: string })?.code === 'ENOENT') return false;
-		logger.debug?.('Unable to inspect a pending blob placeholder', storageInfo.fileId, error);
-		return undefined;
+		if ((error as { code?: string })?.code !== 'ENOENT')
+			logger.debug?.('Unable to inspect a pending blob placeholder', storageInfo.fileId, error);
+		return false;
 	} finally {
-		if (fd !== undefined) closeSync(fd);
-		if (locked) store.unlock(lockKey);
+		try {
+			if (fd !== undefined) closeSync(fd);
+		} finally {
+			if (locked) store.unlock(lockKey);
+		}
 	}
 }
 let currentBlobCallback: (blob: Blob) => Blob | void;
