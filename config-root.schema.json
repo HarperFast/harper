@@ -17,6 +17,11 @@
 			"type": "object",
 			"description": "Runtime status monitoring. Health-check changes take effect on restart.",
 			"properties": {
+				"drainOnLoadFailure": {
+					"type": "boolean",
+					"default": false,
+					"description": "Report the availability status as Unavailable while an HTTP worker thread (or the main thread, with threads.count 0) has a component whose last load failed."
+				},
 				"healthChecks": {
 					"type": "object",
 					"additionalProperties": false,
@@ -1096,6 +1101,19 @@
 					"description": "Require authentication for MQTT connections. Default: true"
 				},
 				"logging": { "$ref": "#/definitions/loggerConfig" }
+			}
+		},
+
+		"subscriptions": {
+			"type": ["object", "boolean", "null"],
+			"description": "Real-time subscriptions to tables, over Server-Sent Events, WebSockets, MQTT or in-process. Other keys and a false or null value are an application deployed under this name before the section existed.",
+			"properties": {
+				"maxQueuedEvents": {
+					"type": "integer",
+					"minimum": 1000,
+					"maximum": 9007199254740991,
+					"description": "Most events a subscriber may fall behind its subscription; a subscriber that falls further behind is disconnected with a SubscriptionOverflowError (MQTT 5: DISCONNECT 0x97). Applies to subscriptions opened after it changes. Default: 10000"
+				}
 			}
 		},
 

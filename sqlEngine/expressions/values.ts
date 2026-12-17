@@ -148,7 +148,13 @@ export function compareValues(a: unknown, b: unknown, readA = readText, readB = 
 }
 
 export function textOf(value: unknown): string {
-	return typeof value === 'bigint' ? (numberText(value) ?? value.toString()) : String(value);
+	if (typeof value === 'bigint') return numberText(value) ?? value.toString();
+	try {
+		return String(value);
+	} catch {
+		// a stored object whose own `toString` is not a function
+		return '[object Object]';
+	}
 }
 
 function orderBigintAndText(big: bigint, reading: TextReading): number {

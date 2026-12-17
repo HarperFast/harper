@@ -137,7 +137,7 @@ import {
 	checkpointScope,
 	encodeCheckpoint,
 	positionBefore,
-	readCopyBounds,
+	readCopyHistoryStart,
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
@@ -214,6 +214,7 @@ import {
 	validateFullTextScoringOptions,
 	ALTERNATE_COMPARATOR_NAMES,
 	keyPredicate,
+	SCALAR_TYPES,
 } from './search.ts';
 import { logger } from '../utility/logging/logger.ts';
 import { isStaticResourceInstance } from './staticResourceDispatch.ts';
@@ -426,8 +427,6 @@ const loggedMessagesByTransaction = new WeakMap<object, Map<string, Set<string> 
 const messageIdentity = (tableId: number, id: Id, version: number) =>
 	`${tableId}:${version}:${toBufferKey(id).toString('latin1')}`;
 const isSourceWriteType = (type: string) => sourceWriteTypes.has(type);
-// declared types `validate` holds to one value on validated writes: `ID` admits an array of strings
-const SCALAR_TYPES = new Set(['String', 'Int', 'Long', 'Float', 'Boolean', 'Date', 'BigInt']);
 const SOURCE_APPLY_POSITION = Symbol('sourceApplyPosition');
 type SourceTxnStream = {
 	txn: any;
@@ -986,6 +985,23 @@ export function describeTtlValue(value: unknown): string {
 const TEST_WRITE_KEY_BUFFER = Buffer.allocUnsafeSlow(8192);
 const MAX_KEY_BYTES = 1978;
 const EVENT_HIGH_WATER_MARK = 100;
+const DEFAULT_MAX_QUEUED_EVENTS = 10_000;
+// a reload re-send after go-live queues up to EVENT_HIGH_WATER_MARK rows between waits for the consumer
+const MIN_MAX_QUEUED_EVENTS = 1000;
+let configuredMaxQueuedEvents: unknown = Symbol('unread');
+let maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS;
+export function subscriptionQueueLimit(): number {
+	const configured = envMngr.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+	if (configured === configuredMaxQueuedEvents) return maxQueuedEvents;
+	configuredMaxQueuedEvents = configured;
+	if (configured == null) return (maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS);
+	const limit = Number(configured);
+	if (Number.isSafeInteger(limit) && limit >= MIN_MAX_QUEUED_EVENTS) return (maxQueuedEvents = limit);
+	harperLogger.warn?.(
+		`subscriptions.maxQueuedEvents must be an integer of at least ${MIN_MAX_QUEUED_EVENTS}, but is ${configured}; using ${DEFAULT_MAX_QUEUED_EVENTS}`
+	);
+	return (maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS);
+}
 const REPLAY_YIELD_INTERVAL = 100; // yield to the event loop every N records during subscription replay
 const UNREACHED_LOG_POLL_MS = 100;
 const UNREACHED_LOG_LIMIT_MS = 5000;
@@ -1037,6 +1053,8 @@ const RELOAD_REFUSAL =
  * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+/** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
+export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
@@ -2439,6 +2457,12 @@ type SubscriberState = {
 	endsAtReload: boolean;
 	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
 	closesOnGap: boolean;
+	queueLimit: number;
+	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
+	replaySent: number;
+	/** How far live events held during the replay have outrun what the consumer took, as of `pendingTaken`. */
+	pendingLag: number;
+	pendingTaken: number;
 };
 
 type ProgressState = {
@@ -2491,7 +2515,9 @@ function fenceReload(state: SubscriberState, markerKey: number) {
 		progress.emitCheckpoint = undefined;
 		subscription.send = progress.queueSend;
 	}
-	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
+	// during a replay the frame is one more event its reader takes, which the replay's lag is credited from
+	if (subscription.send({ type: 'checkpoint', reloadedAt: markerKey }) && state.pendingRealTimeQueue)
+		state.replaySent++;
 }
 
 function failSubscription(subscription: any, error: any) {
@@ -2580,8 +2606,8 @@ function resumeRefusal(auditStore: any, generationId: string | undefined, cursor
 
 /**
  * Where this node's history of a table begins, for a position another node may have issued: the start of its
- * database generation, the table's creation here, or a copy bound, above which a copy wrote rows with no history.
- * A copy bound that cannot be read is an unknown start.
+ * database generation, the table's creation here, a copy bound, above which a copy wrote rows with no history, or
+ * the copy fence, below which a copy skipped the log. A bound or fence that cannot be read is an unknown start.
  */
 function portableHistoryStart(table: any): number {
 	const generation = getDatabaseGeneration(table.auditStore);
@@ -2591,7 +2617,8 @@ function portableHistoryStart(table: any): number {
 		// the class on this thread may predate a stamp another thread wrote
 		const createdTime = catalogCreatedTime(table) ?? table.createdTime;
 		if (createdTime > start) start = createdTime;
-		for (const bound of readCopyBounds(table.dbisDB).values()) if (bound > start) start = bound;
+		const copied = readCopyHistoryStart(table.dbisDB, table.primaryStore?.rootStore);
+		if (copied > start) start = copied;
 	} catch (error) {
 		harperLogger.warn?.(`Could not read where the history of ${table.tableName} begins on this node`, error);
 		return Infinity;
@@ -3971,6 +3998,8 @@ export function makeTable(options): TableResourceClass {
 						supportsTransactions: true,
 						// don't need the current state, should be up-to-date
 						omitCurrent: true,
+						// the apply loop subscribes once: a limit that closed it would end the source's updates for good
+						[UNLIMITED_QUEUE]: true,
 					};
 					const subscribeOnThisThread = source.subscribeOnThisThread
 						? source.subscribeOnThisThread(applicationWorkerIndex(), subscriptionOptions)
@@ -10923,6 +10952,38 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
+			let sortLoaded: WeakSet<Entry>;
+			let residentAnswers: WeakMap<Entry, Id>;
+			// loadResidentRecord flags the answers the local read loaded from a resident node
+			const noteResident = sourceLoad
+				? (entry: Entry, id: Id, resident?: boolean) => {
+						if (resident && entry) (residentAnswers ??= new WeakMap()).set(entry, id);
+						return entry;
+					}
+				: identityEntry;
+			const loadForSelect =
+				(hasSourceGet || sourceLoad) &&
+				((entry: Entry, staleHook?: any) => {
+					const resident = needsResidentLoad(entry, context);
+					// captured before yielding, as loadResidentRecord does
+					const checkActive = resident && hasSourceGet ? getReadTransactionGuard(readTxn) : undefined;
+					const loading = ensureLoadedFromSource(
+						source,
+						entry.key ?? entry,
+						entry,
+						context,
+						staleHook,
+						undefined,
+						resident
+					);
+					if (!resident || !hasSourceGet || !loading?.then) return loading;
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || !refreshesFromSource(loaded, includeExpired)) return loaded;
+						checkActive?.();
+						if (readTxn?.isDone) return undefined;
+						return refreshFromSource(resourceClass, context, loaded, loaded.key ?? entry.key);
+					});
+				});
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
@@ -10939,7 +11000,7 @@ export function makeTable(options): TableResourceClass {
 							context,
 							this?.isSync ? syncLoadOptions : asyncLoadOptions,
 							this?.isSync,
-							identityEntry
+							noteResident
 						);
 						if ((entry as any)?.then) return (entry as any).then(transform.bind(this));
 						record = entry?.value;
@@ -10948,8 +11009,11 @@ export function makeTable(options): TableResourceClass {
 						return SKIP;
 					}
 					if (
-						(checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
-						(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))
+						// unset when the query began before the table had a source
+						loadForSelect &&
+						((checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
+							(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))) &&
+						!sortLoaded?.has(entry)
 					) {
 						if (context.onlyIfCached) {
 							if (isHiddenExpiry(entry?.expiresAt)) return canSkip ? SKIP : undefined;
@@ -10958,15 +11022,29 @@ export function makeTable(options): TableResourceClass {
 								message: 'This entry has expired',
 							};
 						}
-						const swrResource = staleKept?.has(entry)
-							? KEEP_STALE
-							: staleResource(resourceClass, context, entry, record);
-						const loadingFromSource = ensureLoadedFromSource(source, entry.key ?? entry, entry, context, swrResource);
+						const loadingFromSource = residentAnswers?.has(entry)
+							? refreshesFromSource(entry, includeExpired) &&
+								refreshFromSource(resourceClass, context, entry, entry.key ?? residentAnswers.get(entry))
+							: loadForSelect(
+									entry,
+									staleKept?.has(entry) ? KEEP_STALE : staleResource(resourceClass, context, entry, record)
+								);
 						if (loadingFromSource?.then) {
-							return loadingFromSource.then(transform.bind(this));
+							return loadingFromSource.then((loaded: Entry) => sourceAnswered.call(this, loaded));
 						}
 					}
 				}
+				return finishRecord.call(this, record, entry);
+			};
+			// Serves a source's answer as get() does: checking it again would reload without end when the source
+			// answers still expired or still invalidated.
+			const sourceAnswered = function (entry: Entry) {
+				if (selectionStopped) return SKIP;
+				if (context?.transaction?.stale) context.transaction.stale = false;
+				if (context?.replicateFrom === false && canSkip && entry?.metadataFlags & INVALIDATED) return SKIP;
+				return finishRecord.call(this, entry?.deref ? entry.deref() : entry?.value, entry);
+			};
+			const finishRecord = function (record, entry: Entry) {
 				if (record == null) return canSkip ? SKIP : record;
 				// Source revalidation (above) may have replaced the record the query filters saw. The view is frozen
 				// because that revalidation's deferred commit still writes and encodes this record.
@@ -11169,7 +11247,7 @@ export function makeTable(options): TableResourceClass {
 					for (const child of Object.values(relationshipSelections)) (child as any).return?.();
 				if (transformCache) for (const child of transformCache.values()) (child as any).return?.();
 			};
-			if (ensure_loaded && (hasSourceGet || sourceLoad))
+			if (ensure_loaded && loadForSelect)
 				(transform as any).prepareForSort = (entry: Entry) => {
 					if (selectionStopped) return SKIP;
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;
@@ -11191,18 +11269,15 @@ export function makeTable(options): TableResourceClass {
 						}
 						if (selectionStopped) return SKIP;
 					}
-					const loading = ensureLoadedFromSource(source, id, entry, context);
+					const loading = loadForSelect(entry);
 					if (!loading?.then) return entry;
 					// an absent row stays absent: returning the flagged stub would send the materializer to the source again
-					return loading.then((loaded: Entry) =>
-						selectionStopped
-							? SKIP
-							: loaded?.value != null
-								? loaded
-								: canSkip
-									? SKIP
-									: (loaded ?? { key: id, value: null })
-					);
+					return loading.then((loaded: Entry) => {
+						if (selectionStopped || (canSkip && loaded?.value == null)) return SKIP;
+						if (!loaded) return { key: id, value: null };
+						(sortLoaded ??= new WeakSet()).add(loaded);
+						return loaded;
+					});
 				};
 			return transform;
 		}
@@ -11390,6 +11465,10 @@ export function makeTable(options): TableResourceClass {
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
 				closesOnGap: portable,
+				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
+				replaySent: 0,
+				pendingLag: 0,
+				pendingTaken: 0,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -12137,6 +12216,9 @@ export function makeTable(options): TableResourceClass {
 					}
 					state.pendingRealTimeQueue = null;
 				}
+				// a resumed record's history goes out unpaced, and counting it would close the subscription on every reconnect
+				const taken = state.replaySent - (subscription.queue?.length ?? 0);
+				subscription.limitQueued(state.queueLimit, Math.max(0, state.pendingLag - (taken - state.pendingTaken)));
 				if (state.reloadPending) scheduleReloadResnapshot(state);
 				settleResume?.(isActive());
 				if (state.reportingProgress) goLive(subscription);
@@ -12144,8 +12226,12 @@ export function makeTable(options): TableResourceClass {
 				replayReader?.memo.close();
 				replayMemo?.close();
 				replayMemo = replayReader = undefined;
+				if (!isActive()) state.pendingRealTimeQueue = null;
 			});
-			result.catch((error) => failSubscription(subscription, error));
+			result.catch((error) => {
+				failSubscription(subscription, error);
+				if (!isActive()) state.pendingRealTimeQueue = null;
+			});
 			if (settleResume) {
 				const settleUnverified = () => settleResume?.(false);
 				result.then(settleUnverified, settleUnverified);
@@ -13981,17 +14067,27 @@ export function makeTable(options): TableResourceClass {
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
-			// Queued events are filtered when the queue drains through send() below; events sent
-			// directly (queue already drained) are filtered here. Each event is filtered once.
+			if (rulesMoved(state, event)) {
+				if (!this.closed) this.close();
+				return;
+			}
+			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
+			// it sends can be refreshed to the record's current value.
+			if (state.allowsEvent && !state.allowsEvent(event)) return;
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
-			} else {
-				if (rulesMoved(state, event)) {
-					if (!this.closed) this.close();
-					return;
+				// credited with the replay events the reader took since the last. A reader holding nothing it was sent is not
+				// behind: the replay has nothing for it yet (a history it is still collecting, rows its filter hides)
+				const queued = this.queue?.length ?? 0;
+				const taken = state.replaySent - queued;
+				state.pendingLag = Math.max(0, state.pendingLag - (taken - state.pendingTaken));
+				state.pendingTaken = taken;
+				if (queued > 0 && ++state.pendingLag > state.queueLimit) {
+					state.pendingRealTimeQueue.length = 0;
+					this.overflow();
 				}
-				if (state.allowsEvent && !state.allowsEvent(event)) return;
+			} else {
 				if (databaseName !== 'system') {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
@@ -14093,8 +14189,10 @@ export function makeTable(options): TableResourceClass {
 	function sendTrackingLate(this: any, event: any) {
 		const progress: ProgressState = this.progressState;
 		const lateSends = progress.lateSends;
-		// a for-await consumer takes the next event only after finishing the last, so only that one can be in hand
-		if (lateSends.length > 0) pruneLate(progress, this.sentCount - (this.queue?.length ?? 0) - 1);
+		// a for-await consumer takes the next event only after finishing the last, so only that one can be in hand;
+		// a close's final message follows a queue it emptied, whose late events were discarded, not consumed
+		if (lateSends.length > 0 && this.closedWith === undefined)
+			pruneLate(progress, this.sentCount - (this.queue?.length ?? 0) - 1);
 		const ordinal = ++this.sentCount;
 		const key = event?.localTime;
 		if (typeof key === 'number' && !event.fromScan) {
@@ -14321,7 +14419,9 @@ export function makeTable(options): TableResourceClass {
 		if (databaseName !== 'system') {
 			recordAction(event.size ?? 1, 'db-message', tableName, null);
 		}
-		return subscription.send(event);
+		if (!subscription.send(event)) return false;
+		state.replaySent++;
+		return true;
 	}
 	// A copyApply base copy back-fills rows as snapshots with NO per-row audit entries, so the live
 	// listener never fires for them and an already-connected subscriber would miss them until
@@ -14737,7 +14837,7 @@ export function makeTable(options): TableResourceClass {
 		const checkActive = options.transaction && getReadTransactionGuard(options.transaction);
 		return sourceLoad(entry).then((loaded) => {
 			checkActive?.();
-			return withEntry(options.transaction?.isDone ? null : loaded, id);
+			return withEntry(options.transaction?.isDone ? null : loaded, id, true);
 		});
 	}
 	function withLocalEntry(entry, id, context, options, withEntry) {
@@ -15437,12 +15537,21 @@ export function makeTable(options): TableResourceClass {
 		};
 		return read;
 	}
-	function ensureLoadedFromSource(source: TableResourceClass, id, entry, context, resource?, target?) {
+	// residentRoute pins the loader a caller already chose, so a clock tick between its check and this one cannot switch it
+	function ensureLoadedFromSource(
+		source: TableResourceClass,
+		id,
+		entry,
+		context,
+		resource?,
+		target?,
+		residentRoute?: boolean
+	) {
 		if (context?.onlyIfCached) {
 			if (!entry?.value || isHiddenExpiry(entry?.expiresAt)) throw new ServerError('Entry is not cached', 504);
 			return;
 		}
-		if (needsResidentLoad(entry, context))
+		if (residentRoute ?? needsResidentLoad(entry, context))
 			return sourceLoad(entry).then((loaded) => {
 				if (context && loaded?.version > (context.lastModified || 0)) context.lastModified = loaded.version;
 				return loaded;
@@ -17845,6 +17954,23 @@ export function makeTable(options): TableResourceClass {
 	}
 	function hasExpired(entry: Partial<Entry> | undefined): boolean {
 		return entry?.expiresAt != undefined && entry.expiresAt < Date.now();
+	}
+	// A resident copy can itself be past its expiry. get() reads that copy before its own source check, so a query
+	// asks the source once more for it; every other answer a query gets is final.
+	function refreshesFromSource(answer: Entry | undefined, includeExpired: boolean): boolean {
+		return hasSourceGet && !includeExpired && hasExpired(answer);
+	}
+	function refreshFromSource(resourceClass, context: Context, answer: Entry, id: Id) {
+		const refreshing = ensureLoadedFromSource(
+			resourceClass.source,
+			id,
+			answer,
+			context,
+			staleResource(resourceClass, context, answer, answer.deref ? answer.deref() : answer.value),
+			undefined,
+			false
+		);
+		return refreshing?.then ? refreshing : answer;
 	}
 	function needsResidentLoad(entry: Partial<Entry> | undefined, context: Context | undefined): boolean {
 		return Boolean(

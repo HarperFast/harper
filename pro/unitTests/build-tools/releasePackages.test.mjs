@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
+import { TARGETS } from '../../../native/lib/addon.ts';
 
 // The release flow's archive checks (.github/scripts/release-packages.sh), on archives shaped like the
 // three a merged tree releases. They live with pro's tests because their fixtures name pro's build output.
@@ -38,6 +39,26 @@ describe('release-packages.sh', function () {
 	});
 
 	const version = '1.2.0';
+	const commit = 'a'.repeat(40);
+	const nativePins = Object.fromEntries(TARGETS.map((target) => [`@harperfast/harper-${target}`, version]));
+	const platformArchives = TARGETS.map((target) => `harperfast-harper-${target}-${version}.tgz`);
+	function platformFiles(target, extra = {}) {
+		const [os, cpu, libc] = target.split('-');
+		return {
+			'package.json': {
+				name: `@harperfast/harper-${target}`,
+				version,
+				os: [os],
+				cpu: [cpu],
+				...(libc ? { libc: [libc] } : {}),
+				gitHead: commit,
+			},
+			'harper.node': '',
+			'LICENSE': '',
+			'NOTICE': '',
+			...extra,
+		};
+	}
 
 	// An archive laid out as npm packs it, under package/.
 	function archive(file, files) {
@@ -57,6 +78,7 @@ describe('release-packages.sh', function () {
 		bin: { harper: 'dist/bin/harper.js', harperdb: 'dist/bin/harper.js' },
 		exports: { '.': { types: './dist/index.d.ts', default: './dist/index.js' } },
 		harper: { entry: 'dist/pro/bin/harper.js', defaultConfig: 'pro/static/defaultConfig.yaml' },
+		optionalDependencies: nativePins,
 	};
 	function proFiles(manifest = proContract, extra = {}) {
 		return {
@@ -73,12 +95,26 @@ describe('release-packages.sh', function () {
 		};
 	}
 
-	// A release directory with harper, its alias and (unless coreOnly) Harper Pro.
-	function packages({ coreOnly = false, harperFiles = {}, pro = proFiles() } = {}) {
+	// A release directory with the platform packages, harper, its alias and (unless coreOnly) Harper Pro.
+	function packages({
+		coreOnly = false,
+		harperFiles = {},
+		pro = proFiles(),
+		harperPins = nativePins,
+		platforms = {},
+	} = {}) {
 		const out = join(dir, 'release-packages');
 		mkdirSync(out, { recursive: true });
+		for (const target of TARGETS) {
+			archive(join(out, `harperfast-harper-${target}-${version}.tgz`), platforms[target] ?? platformFiles(target));
+		}
 		archive(join(out, `harper-${version}.tgz`), {
-			'package.json': { name: 'harper', version, bin: { harper: './dist/bin/harper.js' } },
+			'package.json': {
+				name: 'harper',
+				version,
+				bin: { harper: './dist/bin/harper.js' },
+				optionalDependencies: harperPins,
+			},
 			'dist/bin/harper.js': '',
 			...harperFiles,
 		});
@@ -105,15 +141,16 @@ describe('release-packages.sh', function () {
 			name: '@harperfast/harper',
 			version,
 			bin: { harper: './dist/bin/harper.js' },
+			optionalDependencies: nativePins,
 		});
 	});
 
-	it('refuses Pro files in the harper archive', () => {
-		for (const leaked of ['pro/replication/replicator.js', 'dist/pro/bin/harper.js']) {
+	it('refuses Pro and native files in the harper archive', () => {
+		for (const leaked of ['pro/replication/replicator.js', 'dist/pro/bin/harper.js', 'native/lib/uws.ts']) {
 			rmSync(join(dir, 'release-packages'), { recursive: true, force: true });
 			const result = run(['verify', packages({ harperFiles: { [leaked]: '' } }), version, 'true']);
 			assert.strictEqual(result.status, 1, `${leaked} was accepted`);
-			assert.match(result.stderr, new RegExp(`must not contain pro files[\\s\\S]*${leaked}`));
+			assert.match(result.stderr, new RegExp(`must not contain pro/ or native/ files[\\s\\S]*${leaked}`));
 		}
 	});
 
@@ -128,8 +165,9 @@ describe('release-packages.sh', function () {
 		assert.strictEqual(missing.status, 1);
 		assert.match(
 			missing.stderr,
-			/expected \[harper-1\.2\.0\.tgz harperfast-harper-1\.2\.0\.tgz harperfast-harper-pro-1\.2\.0\.tgz\]/
+			/expected \[harper-1\.2\.0\.tgz harperfast-harper-1\.2\.0\.tgz [^\]]*harperfast-harper-pro-1\.2\.0\.tgz/
 		);
+		assert.match(missing.stderr, /expected \[[^\]]*harperfast-harper-linux-x64-musl-1\.2\.0\.tgz/);
 		writeFileSync(join(out, 'stray-1.2.0.tgz'), '');
 		assert.strictEqual(run(['verify', out, version, 'false']).status, 1);
 
@@ -149,10 +187,71 @@ describe('release-packages.sh', function () {
 		assert.match(contract.stderr, /breaks the package contract[\s\S]*harper\.entry is dist\/bin\/harper\.js/);
 	});
 
+	it('refuses a release without a platform package, or whose main packages pin them otherwise', () => {
+		const out = packages();
+		rmSync(join(out, `harperfast-harper-win32-x64-${version}.tgz`));
+		const missing = run(['verify', out, version, 'true']);
+		assert.strictEqual(missing.status, 1);
+		assert.match(missing.stderr, /expected \[[^\]]*harperfast-harper-win32-x64-1\.2\.0\.tgz/);
+
+		rmSync(join(dir, 'release-packages'), { recursive: true });
+		const { '@harperfast/harper-win32-x64': _dropped, ...partial } = nativePins;
+		const unpinned = run(['verify', packages({ harperPins: partial }), version, 'true']);
+		assert.strictEqual(unpinned.status, 1);
+		assert.match(unpinned.stderr, /harper-1\.2\.0\/package\.json does not pin exactly the platform packages/);
+
+		rmSync(join(dir, 'release-packages'), { recursive: true });
+		const skewed = run([
+			'verify',
+			packages({
+				pro: proFiles({
+					...proContract,
+					optionalDependencies: { ...nativePins, '@harperfast/harper-darwin-x64': '1.1.0' },
+				}),
+			}),
+			version,
+			'true',
+		]);
+		assert.strictEqual(skewed.status, 1);
+		assert.match(skewed.stderr, /harper-pro-1\.2\.0\/package\.json does not pin exactly the platform packages/);
+	});
+
+	it('refuses a platform package built from another commit than the release', () => {
+		const otherBuild = platformFiles('darwin-x64');
+		otherBuild['package.json'].gitHead = 'c'.repeat(40);
+		const out = packages({ platforms: { 'darwin-x64': otherBuild } });
+		const result = run(['manifest', out, version, commit, 'true']);
+		assert.strictEqual(result.status, 1);
+		assert.match(result.stderr, /the darwin-x64 archive was built from c{40}, not a{40}/);
+	});
+
+	it('refuses a platform package with other files or for another platform', () => {
+		const extra = run([
+			'verify',
+			packages({ platforms: { 'linux-x64-glibc': platformFiles('linux-x64-glibc', { 'index.js': '' }) } }),
+			version,
+			'true',
+		]);
+		assert.strictEqual(extra.status, 1);
+		assert.match(extra.stderr, /the linux-x64-glibc archive holds/);
+
+		rmSync(join(dir, 'release-packages'), { recursive: true });
+		const wrongLibc = platformFiles('linux-x64-musl');
+		wrongLibc['package.json'].libc = ['glibc'];
+		const result = run(['verify', packages({ platforms: { 'linux-x64-musl': wrongLibc } }), version, 'true']);
+		assert.strictEqual(result.status, 1);
+		assert.match(result.stderr, /the linux-x64-musl archive is not limited to linux-x64-musl/);
+	});
+
 	it('refuses an alias that differs from harper beyond its name', () => {
 		const out = packages({ coreOnly: true });
 		archive(join(out, `harperfast-harper-${version}.tgz`), {
-			'package.json': { name: '@harperfast/harper', version, bin: { harper: './dist/bin/harper.js' } },
+			'package.json': {
+				name: '@harperfast/harper',
+				version,
+				bin: { harper: './dist/bin/harper.js' },
+				optionalDependencies: nativePins,
+			},
 			'dist/bin/harper.js': 'changed',
 		});
 		const result = run(['verify', out, version, 'false']);
@@ -163,7 +262,12 @@ describe('release-packages.sh', function () {
 	it('compares the alias with harper down to its bundled manifests', () => {
 		const out = packages({ coreOnly: true, harperFiles: { 'node_modules/dep/package.json': { version: '1.0.0' } } });
 		archive(join(out, `harperfast-harper-${version}.tgz`), {
-			'package.json': { name: '@harperfast/harper', version, bin: { harper: './dist/bin/harper.js' } },
+			'package.json': {
+				name: '@harperfast/harper',
+				version,
+				bin: { harper: './dist/bin/harper.js' },
+				optionalDependencies: nativePins,
+			},
 			'dist/bin/harper.js': '',
 			'node_modules/dep/package.json': { version: '2.0.0' },
 		});
@@ -174,7 +278,6 @@ describe('release-packages.sh', function () {
 
 	it('binds the archives to their commit and bytes through the manifest', () => {
 		const out = packages();
-		const commit = 'a'.repeat(40);
 		assert.strictEqual(run(['manifest', out, version, commit, 'true']).status, 0);
 		const manifest = JSON.parse(readFileSync(join(out, 'release-manifest.json'), 'utf8'));
 		const harper = readFileSync(join(out, `harper-${version}.tgz`));
@@ -184,6 +287,10 @@ describe('release-packages.sh', function () {
 			integrity: `sha512-${createHash('sha512').update(harper).digest('base64')}`,
 		});
 		assert.strictEqual(manifest.files[`harperfast-harper-pro-${version}.tgz`].name, '@harperfast/harper-pro');
+		assert.strictEqual(
+			manifest.files[`harperfast-harper-linux-arm64-musl-${version}.tgz`].name,
+			'@harperfast/harper-linux-arm64-musl'
+		);
 		assert.strictEqual(run(['check-manifest', out, version, commit, 'true']).status, 0);
 
 		const otherCommit = run(['check-manifest', out, version, 'b'.repeat(40), 'true']);
@@ -224,6 +331,7 @@ done
 			for (const tool of ['gh', 'sleep']) chmodSync(join(bin, tool), 0o755);
 			mkdirSync(join(dir, 'release'));
 			for (const asset of [
+				...platformArchives,
 				`harper-${version}.tgz`,
 				`harperfast-harper-${version}.tgz`,
 				`harperfast-harper-pro-${version}.tgz`,
@@ -246,12 +354,16 @@ done
 			assert.strictEqual(result.status, 0, result.stderr);
 			assert.strictEqual(readFileSync(join(dir, 'attempts'), 'utf8').trim(), '3');
 			assert.match(result.stdout, /missing harperfast-harper-1\.2\.0\.tgz/);
-			assert.deepStrictEqual(readdirSync(join(dir, 'out')).sort(), [
-				'harper-1.2.0.tgz',
-				'harperfast-harper-1.2.0.tgz',
-				'harperfast-harper-pro-1.2.0.tgz',
-				'release-manifest.json',
-			]);
+			assert.deepStrictEqual(
+				readdirSync(join(dir, 'out')).sort(),
+				[
+					...platformArchives,
+					'harper-1.2.0.tgz',
+					'harperfast-harper-1.2.0.tgz',
+					'harperfast-harper-pro-1.2.0.tgz',
+					'release-manifest.json',
+				].sort()
+			);
 		});
 
 		it('leaves Pro out of a core-only release, and fails when an asset never arrives', () => {

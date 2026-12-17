@@ -94,11 +94,9 @@ async function writeProbeApp(parent: string, probeOptions: Record<string, unknow
 
 // Windows delivers no POSIX signal: child.kill('SIGTERM') there is TerminateProcess, so no handler runs
 const SKIP_SIGNALS = process.platform === 'win32' ? 'Windows cannot deliver SIGTERM to a handler' : false;
-// uWS closes its sockets at server close, and Bun's server stop has its own wait
+// Bun's server stop has its own wait
 const SKIP_WEBSOCKET_CLOSE =
-	process.env.HARPER_UWS_HTTP || process.env.HARPER_RUNTIME === 'bun'
-		? 'closing WebSockets at shutdown applies to the Node HTTP server'
-		: false;
+	process.env.HARPER_RUNTIME === 'bun' ? 'closing WebSockets at shutdown applies to the Node HTTP server' : false;
 
 function authHeader(ctx: ContextWithHarper) {
 	return `Basic ${Buffer.from(`${ctx.harper.admin.username}:${ctx.harper.admin.password}`).toString('base64')}`;
@@ -192,25 +190,20 @@ for (const threadCount of [1, 0]) {
 				if (fixtureParent) await rm(fixtureParent, { recursive: true, force: true });
 			});
 
-			test(
-				'the request completes with its scope still open, then the process exits 0',
-				// the uWS shim's close() is uWS App.close(), which drops connections still in flight
-				{ skip: process.env.HARPER_UWS_HTTP ? 'uWS closes in-flight requests at server close' : false },
-				async () => {
-					const proc = ctx.harper.process;
-					const pending = appGet(ctx, '/Slow/');
-					await waitFor(async () => (await enteredCount(ctx)) > 0, { timeout: 10_000 });
-					const signalledAt = Date.now();
-					proc.kill('SIGTERM');
-					const response = await pending;
-					strictEqual(response.status, 200);
-					deepStrictEqual(await response.json(), { completed: true });
-					const exit = await exitOf(proc, signalledAt);
-					deepStrictEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
-					ok(exit.afterMs < 8000, `exited ${exit.afterMs} ms after SIGTERM`);
-					ok((await hdbLog(ctx)).includes('Received SIGTERM; shutting down'), 'the graceful path logged its start');
-				}
-			);
+			test('the request completes with its scope still open, then the process exits 0', async () => {
+				const proc = ctx.harper.process;
+				const pending = appGet(ctx, '/Slow/');
+				await waitFor(async () => (await enteredCount(ctx)) > 0, { timeout: 10_000 });
+				const signalledAt = Date.now();
+				proc.kill('SIGTERM');
+				const response = await pending;
+				strictEqual(response.status, 200);
+				deepStrictEqual(await response.json(), { completed: true });
+				const exit = await exitOf(proc, signalledAt);
+				deepStrictEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
+				ok(exit.afterMs < 8000, `exited ${exit.afterMs} ms after SIGTERM`);
+				ok((await hdbLog(ctx)).includes('Received SIGTERM; shutting down'), 'the graceful path logged its start');
+			});
 
 			test('an idle instance stops well inside a 5 s grace and restarts without replaying its log', async () => {
 				if (ctx.harper.process.exitCode === null && ctx.harper.process.signalCode === null) {

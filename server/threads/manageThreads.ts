@@ -221,7 +221,6 @@ export {
 	shutdownWorkers,
 	shutdownWorkersNow,
 	forceWorkerExit,
-	forceUwsWorkersToExit,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
@@ -427,13 +426,7 @@ function armWorkerTerminate(worker: any, delay: number) {
 	).unref();
 }
 
-/**
- * Stop `worker` from outside, resolving once it has exited (at once on Bun, which is only asked). terminate() stops
- * its JavaScript where it stands, and a worker holding uWebSockets.js sockets cannot survive that: they are libuv
- * handles Node never closes, so its teardown aborts the process, as does a request uWS hands the stopped isolate.
- * Such a worker exits itself instead (its `exit` listener closes them). One still busy after
- * threadTerminationTimeout is terminated anyway, and aborts the process.
- */
+/** Stop `worker` from outside, resolving once it has exited (at once on Bun, which is only asked). */
 function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 	if (isBun) {
 		try {
@@ -441,44 +434,7 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 		} catch {}
 		return;
 	}
-	if (!worker.usesUwsBackend) return worker.terminate();
-	return (worker.forcedExit ??= new Promise<void>((resolve) => {
-		if (worker.threadId === -1) return resolve();
-		const terminate = () => {
-			clearTimeout(fallback);
-			worker.terminate().then(() => resolve());
-		};
-		const fallback = setTimeout(
-			() => {
-				harperLogger.warn(
-					'Thread did not exit on request; terminating it, which aborts the process if it holds uWebSockets.js sockets',
-					worker.threadId
-				);
-				terminate();
-			},
-			Math.min(threadTerminationTimeout, shutdownDrainRuntimeModule.MAX_TIMER_MS)
-		);
-		worker.once('exit', () => {
-			clearTimeout(fallback);
-			resolve();
-		});
-		try {
-			worker.postMessage({ type: FORCE_EXIT });
-		} catch {
-			terminate();
-		}
-	}));
-}
-
-/** Main exits on a signal without waiting for workers, and Node's exit tears them down as terminate() does. */
-function forceUwsWorkersToExit(): Promise<unknown> {
-	beginProcessShutdown();
-	return Promise.all(workers.filter((worker) => worker.usesUwsBackend).map(forceWorkerExit));
-}
-
-// Node hands a worker `${value}` for every key it is given, so a key counts as set exactly when http.ts will read it so.
-function usesUwsBackend(env: NodeJS.Dict<unknown>): boolean {
-	return ['HARPER_UWS_UDS', 'HARPER_UWS_HTTP'].some((name) => Object.hasOwn(env, name) && `${env[name]}` !== '');
+	return worker.terminate();
 }
 
 let workersStoppedForExit: Promise<unknown> = Promise.resolve();
@@ -1628,8 +1584,6 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		);
 	}
 	addPort(worker, true, isJobWorker);
-	worker.usesUwsBackend =
-		!isJobWorker && usesUwsBackend(options.env && typeof options.env === 'object' ? options.env : process.env);
 	worker.unexpectedRestarts = options.unexpectedRestarts || 0;
 	worker.replaceable = options.replaceable !== false;
 	worker.startCopy = (copyOptions) => {
@@ -3626,8 +3580,7 @@ if (isMainThread) {
 		armSelfExit(threadTerminationTimeout);
 	});
 	onMessageByType(ALL_REQUESTS_DRAINED, () => allRequestsDrained.resolve());
-	// Sent where terminate() would crash the process: always on Bun (a NAPI segfault), and to a worker serving
-	// through uWebSockets.js, whose exit listener closes its sockets.
+	// Sent where terminate() would crash the process: on Bun (a NAPI segfault).
 	onMessageByType(FORCE_EXIT, () => {
 		realExit(0);
 	});

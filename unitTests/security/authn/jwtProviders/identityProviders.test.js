@@ -1198,6 +1198,7 @@ describe('identity providers (#5166)', function () {
 				socket.terminate = () => setImmediate(() => socket.handlers.close?.());
 				socket.send = (message) => socket.sends.push(message);
 				socket.on = (event, handler) => (socket.handlers[event] = handler);
+				socket.once = () => {};
 				socket.removeListener = (event, handler) => {
 					if (socket.handlers[event] === handler) delete socket.handlers[event];
 				};

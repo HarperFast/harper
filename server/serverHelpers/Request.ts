@@ -392,7 +392,7 @@ export class BunRequest {
 }
 
 /**
- * uWebSockets.js Request adapter. Wraps the data extracted from a uWS HttpRequest/HttpResponse
+ * uWS Request adapter. Wraps the data extracted from a uWS HttpRequest/HttpResponse
  * (which is only valid synchronously inside the route handler) into Harper's request interface,
  * matching BunRequest. Intended for the plaintext-UDS-behind-symphony path: TLS/mTLS are
  * terminated upstream, so peerCertificate/authorized are not available here and the real client
@@ -531,10 +531,17 @@ export class UwsRequest {
 // as it arrives off the socket, so consumers (streamToBuffer, future streaming deserializers) see a
 // real stream instead of a pre-buffered blob. Extends Readable so it matches the RequestBody/
 // BunRequestBody contract — on/pipe, `for await` async iteration, destroy() for abort handling.
-// _read() is a no-op because flow is driven by push() from the uWS onData callback; uWS has no inbound
-// backpressure, so pushed-but-unread chunks queue here (bounded by the server's maxBodyBytes ceiling).
+// The server pauses the socket when push() reports a full buffer and resumes it through onRead.
 export class UwsRequestBody extends Readable {
-	_read() {}
+	onRead: (() => void) | undefined;
+	_read() {
+		this.onRead?.();
+	}
+	// a destroyed body is never read again, so a paused upload resumes and its rest is dropped
+	_destroy(error: Error | null, callback: (error?: Error | null) => void) {
+		this.onRead?.();
+		callback(error);
+	}
 }
 
 class RequestBody {
