@@ -12,6 +12,10 @@
  */
 
 import type { LogicalPlan } from '../../logical/op.ts';
+<<<<<<< HEAD
+=======
+import { whereToConditions, conditionUsesIndex, holdsSpellings } from '../whereToConditions.ts';
+>>>>>>> f101ddcbe (fix(sql): push no sort onto a scan an ILIKE's spellings drive; keep a primary key's prefix whole)
 
 export function sortFromIndex(plan: LogicalPlan): LogicalPlan | null {
 	return rewrite(plan);
@@ -26,8 +30,19 @@ function rewrite(plan: LogicalPlan): LogicalPlan {
 				const key = plan.keys[0];
 				if (key.expr.kind !== 'column') return { ...plan, input: child };
 				const attribute = key.expr.name;
+<<<<<<< HEAD
 				const indexed = child.boundTable?.attributes.some((a) => a.name === attribute && a.indexed);
 				if (!indexed) return { ...plan, input: child };
+=======
+				const attributes = child.boundTable?.attributes;
+				const column = attributes?.find((a) => a.name === attribute);
+				if (!column?.indexed) return { ...plan, input: child };
+				const driving = whereToConditions(child.pushedFilter, attributes).conditions.filter((c) =>
+					conditionUsesIndex(c, attributes, true)
+				);
+				if (!column.isPrimaryKey && driving.length === 0) return { ...plan, input: child };
+				if (driving.some(holdsSpellings)) return { ...plan, input: child };
+>>>>>>> f101ddcbe (fix(sql): push no sort onto a scan an ILIKE's spellings drive; keep a primary key's prefix whole)
 				return { ...child, pushedSort: [key] };
 			}
 			return { ...plan, input: child };

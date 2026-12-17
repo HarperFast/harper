@@ -55,6 +55,15 @@ export interface DirectCondition {
 export interface CompoundCondition {
 	conditions: ConditionNode[];
 	operator: 'and' | 'or';
+	[SPELLINGS]?: boolean;
+}
+
+// An ILIKE's OR of spellings. Table.search estimates an OR as the sum of its legs, so with no index statistics an OR
+// of 20 or more outranks a synthetic sort, which then leads and is refused with full scans off (sortFromIndex).
+export const SPELLINGS = Symbol('spellings');
+
+export function holdsSpellings(cond: ConditionNode): boolean {
+	return 'conditions' in cond && (Boolean(cond[SPELLINGS]) || cond.conditions.some(holdsSpellings));
 }
 
 export type ConditionNode = DirectCondition | CompoundCondition;
@@ -577,14 +586,18 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 >>>>>>> 90b3568b3 (fix(sql): decide a suffix or substring ILIKE before spelling it; scope the docs' index exceptions)
 =======
 			if (!isIndexed(attribute, attributes)) return undefined;
-			const plan = spellingPlan(expr, comparator, literal);
+			const plan = spellingPlan(expr, comparator, literal, isPrimaryKey(attribute, attributes));
 			const legs = plan.values.map((value): DirectCondition =>
 				plan.matches
 					? { attribute, comparator: plan.comparator, value, [ROW_MATCH]: plan.matches }
 					: { attribute, comparator: plan.comparator, value }
 			);
+<<<<<<< HEAD
 			return legs.length === 1 ? legs[0] : { conditions: legs, operator: 'or' };
 >>>>>>> 4b0adc280 (fix(sql): carry the ILIKE matcher on its index conditions instead of re-checking a residual)
+=======
+			return legs.length === 1 ? legs[0] : { conditions: legs, operator: 'or', [SPELLINGS]: true };
+>>>>>>> f101ddcbe (fix(sql): push no sort onto a scan an ILIKE's spellings drive; keep a primary key's prefix whole)
 		}
 		case 'isNull': {
 			if (expr.expr.kind !== 'column') return undefined;
@@ -665,7 +678,12 @@ interface SpellingPlan {
 
 const spellingPlans = new WeakMap<object, SpellingPlan>();
 
-function spellingPlan(expr: Extract<ExprNode, { kind: 'like' }>, comparator: string, literal: string): SpellingPlan {
+function spellingPlan(
+	expr: Extract<ExprNode, { kind: 'like' }>,
+	comparator: string,
+	literal: string,
+	primaryKey: boolean
+): SpellingPlan {
 	let plan = spellingPlans.get(expr);
 	if (plan) return plan;
 	if (FULL_SCAN_COMPARATORS.has(comparator)) {
@@ -682,9 +700,12 @@ function spellingPlan(expr: Extract<ExprNode, { kind: 'like' }>, comparator: str
 			const matches = caseInsensitiveMatcher(expr);
 			if (!prefix) plan = { comparator: 'contains', values: [''], matches };
 			else {
-				// a start longer than an index key seeks past the key that is exactly the prefix, which cannot match
+				// a secondary index keeps only a key's first MAX_SEARCH_KEY_LENGTH units, so a longer start seeks past the key
+				// that is exactly the prefix, which cannot match; the primary store keeps whole keys
 				const beyond =
-					prefix.length === MAX_SEARCH_KEY_LENGTH && literal.length > prefix.length ? literal[prefix.length] : '';
+					!primaryKey && prefix.length === MAX_SEARCH_KEY_LENGTH && literal.length > prefix.length
+						? literal[prefix.length]
+						: '';
 				plan = { comparator: 'starts_with', values: caseVariants(prefix).map((value) => value + beyond), matches };
 			}
 		}
@@ -693,25 +714,22 @@ function spellingPlan(expr: Extract<ExprNode, { kind: 'like' }>, comparator: str
 	return plan;
 }
 
-const caseInsensitiveMatchers = new WeakMap<object, LikeMatcher>();
-
 // The spellings of one ILIKE share its matcher, and as a row filter their OR asks it once per spelling.
 function caseInsensitiveMatcher(expr: Extract<ExprNode, { kind: 'like' }>): LikeMatcher {
-	let matches = caseInsensitiveMatchers.get(expr);
-	if (!matches) {
-		const compiled = compileLike((expr.pattern as { value: string }).value, expr.escape, true);
-		let lastText: string | undefined;
-		let lastResult = false;
-		matches = (text) => {
-			if (text === lastText) return lastResult;
-			const result = compiled(text);
-			lastText = text;
-			lastResult = result;
-			return result;
-		};
-		caseInsensitiveMatchers.set(expr, matches);
-	}
-	return matches;
+	const compiled = compileLike((expr.pattern as { value: string }).value, expr.escape, true);
+	let lastText: string | undefined;
+	let lastResult = false;
+	return (text) => {
+		if (text === lastText) return lastResult;
+		const result = compiled(text);
+		lastText = text;
+		lastResult = result;
+		return result;
+	};
+}
+
+function isPrimaryKey(attribute: string, attributes: IndexedAttribute[] | undefined): boolean {
+	return attributes?.find((a) => a.name === attribute)?.isPrimaryKey === true;
 }
 
 function isIndexed(attribute: string, attributes: IndexedAttribute[] | undefined): boolean {
