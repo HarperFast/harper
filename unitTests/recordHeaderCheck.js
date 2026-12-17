@@ -43,4 +43,4 @@ function headerlessPrimaryValues(databasesModule, tables) {
 	return found;
 }
 
-module.exports = { headerlessPrimaryValues, hasRecordHeader, expectHeaderlessValues };
+module.exports = { headerlessPrimaryValues, expectHeaderlessValues };
