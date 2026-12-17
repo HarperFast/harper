@@ -409,6 +409,17 @@ describe('retireProxy', () => {
 		const found = findSilentProxies(new Map([[B.url, new Map([['data', entry]])]]), [W1, W2], [W1, W2]);
 		assert.deepStrictEqual(found, [{ entry, database: 'data', node: A, live: false }]);
 	});
+	it('keeps the record when the drop cannot be sent, since that worker still runs the session', () => {
+		const W1 = {
+			threadId: 2,
+			postMessage() {
+				throw new Error('port closed');
+			},
+		};
+		const A = on(W1);
+		assert.throws(() => retireProxy('data', B.url, A, true), /port closed/);
+		assert.strictEqual(A.worker, W1);
+	});
 	it('retires a proxy no live worker holds on the main thread', async () => {
 		const requests = [];
 		const A = on({ threadId: 5 });
@@ -479,6 +490,21 @@ describe('retireHostedProxies', () => {
 		);
 		assert.deepStrictEqual(dropped, [A, C]);
 	});
+	it('keeps a proxy whose drop could not be sent on the host, for the next update to retry', () => {
+		const broken = {
+			threadId: 2,
+			postMessage() {
+				throw new Error('port closed');
+			},
+		};
+		const W2 = posting(3);
+		const A = on('a', broken);
+		const C = on('c', W2);
+		const { nodes, dropped } = retireHostedProxies([B, A, C], 'data', B.url, [broken, W2]);
+		assert.deepStrictEqual(nodes, [B, A]);
+		assert.deepStrictEqual(dropped, [C]);
+		assert.strictEqual(A.worker, broken);
+	});
 	it('drops nothing for a host with no proxies or no entry', () => {
 		assert.deepStrictEqual(retireHostedProxies([B], 'data', B.url, []), { nodes: [B], dropped: [] });
 		assert.deepStrictEqual(retireHostedProxies(undefined, 'data', B.url, []), { nodes: undefined, dropped: [] });
@@ -518,7 +544,7 @@ describe('withHostedProxies', () => {
 		assert.strictEqual(withHostedProxies(fresh, undefined), fresh);
 		assert.strictEqual(withHostedProxies(fresh, [{ name: 'old-b' }, proxy('b')]), fresh);
 	});
-	it('keeps a proxy with no worker, which a single-threaded node runs on its main thread', () => {
+	it('keeps a proxy with no worker: a main-thread session, or one waiting to be placed again', () => {
 		const C = { name: 'c' };
 		assert.deepStrictEqual(withHostedProxies([{ name: 'b' }], [{ name: 'b' }, C]), [{ name: 'b' }, C]);
 	});

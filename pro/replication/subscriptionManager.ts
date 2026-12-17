@@ -340,9 +340,10 @@ export function proxyRetirement(database: string, url: string, node: any): any {
 }
 
 /**
- * Tell whoever runs a proxied failover subscription to drop it, and forget that worker at once. A placement
- * that then throws leaves the proxy with no worker, which findSilentProxies places again; kept, the record
- * would name a worker that drains the drop and rejoins the pool, so the proxy would run nowhere for good.
+ * Tell whoever runs a proxied failover subscription to drop it, then forget that worker. A placement that then
+ * throws leaves the proxy with no worker, which findSilentProxies places again; kept, the record would name a
+ * worker that drains the drop and rejoins the pool, so the proxy would run nowhere for good. A send that throws
+ * keeps the record, since that worker still runs the session.
  */
 export function retireProxy(
 	database: string,
@@ -352,21 +353,19 @@ export function retireProxy(
 	unsubscribe: (request: any) => Promise<void> = unsubscribeFromNode
 ): void {
 	const retirement = proxyRetirement(database, url, node);
-	try {
-		if (live) node.worker.postMessage(retirement);
-		else
-			unsubscribe(retirement).catch((error) =>
-				logger.warn('Error retiring failover subscription', database, node.name, 'via', url, error)
-			);
-	} finally {
-		recordProxyWorker(node, 'deferred', undefined);
-	}
+	if (live) node.worker.postMessage(retirement);
+	else
+		unsubscribe(retirement).catch((error) =>
+			logger.warn('Error retiring failover subscription', database, node.name, 'via', url, error)
+		);
+	recordProxyWorker(node, 'deferred', undefined);
 }
 
 /**
  * Drop every failover proxy a host carries once this node stops subscribing to that host: an intentional close
  * reports no disconnect that would move them, so each would keep running untracked. `skip` holds proxies a
- * stalled owner was already told to drop. Returns the host's own node alone, and the proxies it dropped.
+ * stalled owner was already told to drop. Returns the host's own node with any proxy whose drop could not be sent,
+ * kept for the next update to retry, and the proxies it dropped.
  */
 export function retireHostedProxies(
 	nodes: any[] | undefined,
@@ -376,16 +375,23 @@ export function retireHostedProxies(
 	skip?: any[],
 	unsubscribe?: (request: any) => Promise<void>
 ): { nodes: any[] | undefined; dropped: any[] } {
-	const dropped = nodes?.slice(1).filter(Boolean) ?? [];
-	for (const node of dropped) {
-		if (skip?.includes(node)) continue;
-		try {
-			retireProxy(database, url, node, !!node.worker && liveWorkers.includes(node.worker), unsubscribe);
-		} catch (error) {
-			logger.warn('Error retiring failover subscription', database, node.name, 'via', url, error);
+	if (!nodes) return { nodes, dropped: [] };
+	const kept = nodes.slice(0, 1);
+	const dropped = [];
+	for (const node of nodes.slice(1)) {
+		if (!node) continue;
+		if (!skip?.includes(node)) {
+			try {
+				retireProxy(database, url, node, !!node.worker && liveWorkers.includes(node.worker), unsubscribe);
+			} catch (error) {
+				logger.warn('Error retiring failover subscription', database, node.name, 'via', url, error);
+				kept.push(node);
+				continue;
+			}
 		}
+		dropped.push(node);
 	}
-	return { nodes: nodes?.slice(0, 1), dropped };
+	return { nodes: kept, dropped };
 }
 
 // Whether disconnectedFromNode can move a peer's subscriptions onto this entry: it must be live and not on
@@ -425,7 +431,7 @@ export function findSilentProxies(
 
 // The primary's fresh payload, followed by the failover nodes the entry still proxies for others.
 export function withHostedProxies(nodes: any[], previous: any[] | undefined): any[] {
-	// A proxy with no worker is a main-thread session on a single-threaded node, still live.
+	// A proxy with no worker still counts: a main-thread session, or one waiting to be placed again.
 	const hosted = previous?.slice(1).filter((node) => node && !nodes.some((own) => own.name === node.name));
 	return hosted?.length ? [...nodes, ...hosted] : nodes;
 }
@@ -465,10 +471,24 @@ function retireStalledOwner(
 	const worker = entry.worker;
 	if (!worker || !replicationWorkers().includes(worker)) return undefined;
 	const { messages, proxies } = stalledOwnerRetirements(entry, database, url, name);
-	for (const message of messages) worker.postMessage(message);
-	// Placed again from no worker, as retireProxy leaves one, should the placement below throw.
-	for (const node of proxies) recordProxyWorker(node, 'deferred', undefined);
-	return proxies;
+	try {
+		worker.postMessage(messages[0]);
+	} catch (error) {
+		// Its reports are fenced by assignment, so the replacement still proceeds.
+		logger.warn('Error retiring the stalled owner of', database, 'via', url, error);
+	}
+	const retired = [];
+	for (let i = 1; i < messages.length; i++) {
+		try {
+			worker.postMessage(messages[i]);
+		} catch (error) {
+			logger.warn('Error retiring failover subscription', database, proxies[i - 1].name, 'via', url, error);
+			continue;
+		}
+		recordProxyWorker(proxies[i - 1], 'deferred', undefined);
+		retired.push(proxies[i - 1]);
+	}
+	return retired;
 }
 
 interface SubscribeSchedule {
@@ -1962,7 +1982,6 @@ export async function startOnMainThread(options) {
 					clearTimeout(existingEntry.reDriveTimer);
 					existingEntry.reDriveTimer = undefined;
 				}
-				// A host retired as stale above has no entry left, but its proxies still run on other workers.
 				const hosted = retireHostedProxies(
 					existingEntry?.nodes ?? hostedProxies,
 					databaseName,
@@ -1971,7 +1990,6 @@ export async function startOnMainThread(options) {
 					retiredProxies
 				);
 				if (existingEntry) existingEntry.nodes = hosted.nodes;
-				// Each proxied peer that is still down fails over again, now past this host.
 				for (const proxied of hosted.dropped) failOverAgain(proxied, databaseName);
 				const request = {
 					type: 'unsubscribe-from-node',
@@ -2055,8 +2073,18 @@ export async function startOnMainThread(options) {
 				let hasMovedNodes = false;
 				for (const node of existingWorkerEntry.nodes) {
 					// A proxy this peer hosted for another node moves too; its own session would reconnect with this peer.
-					if (node !== existingWorkerEntry.nodes[0] && node.worker)
-						node.worker.postMessage(proxyRetirement(connection.database, existingWorkerEntry.url, node));
+					if (node !== existingWorkerEntry.nodes[0]) {
+						try {
+							retireProxy(
+								connection.database,
+								existingWorkerEntry.url,
+								node,
+								!!node.worker && replicationWorkers().includes(node.worker)
+							);
+						} catch (error) {
+							logger.warn('Error retiring failover subscription', connection.database, node.name, error);
+						}
+					}
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;
@@ -2150,7 +2178,8 @@ export async function startOnMainThread(options) {
 	// A proxied peer whose relay was dropped gets no disconnect of its own while it stays down, so run its failover again.
 	function failOverAgain(node: any, database: string) {
 		const url = getNodeURL(node);
-		if (connectionReplicationMap.get(url)?.get(database)?.connected === false)
+		const entry = connectionReplicationMap.get(url)?.get(database);
+		if (entry && !entry.unsubscribed && entry.connected === false)
 			disconnectedFromNode({ name: node.name, database, url, finished: false });
 	}
 	function connectToNextWorker(node: any, database: string, connectingNode = node) {
