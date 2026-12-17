@@ -130,6 +130,22 @@ describe('Single-record subscription entry read', () => {
 		}
 	});
 
+	it('does not send a fresh subscriber a row removed from the store before it registered', async () => {
+		await StaleTable.put('fresh-removed', { name: 'v1' });
+		// no tombstone and no broadcast: only the entry stored now says the loaded row is gone
+		const { subscription, events } = await subscribeDuring('fresh-removed', {}, () =>
+			StaleTable.primaryStore.remove('fresh-removed')
+		);
+		try {
+			assert.strictEqual(StaleTable.primaryStore.getEntry('fresh-removed'), undefined);
+			await StaleTable.put('fresh-removed', { name: 'v2' });
+			await waitFor(() => events.some((event) => event.value?.name === 'v2'));
+			assert.deepEqual(summary(events), [['put', 'v2']]);
+		} finally {
+			subscription.end();
+		}
+	});
+
 	it('delivers a write staged earlier in the transaction that subscribes', async () => {
 		await StaleTable.put('same-transaction', { name: 'v1' });
 		const events = [];
@@ -425,6 +441,66 @@ describe('Single-record subscription starting from a row its request loaded', ()
 		try {
 			await waitFor(() => events.length > 0);
 			assert.deepEqual(bodies(events), [['put', 'complete']]);
+		} finally {
+			subscription.end();
+		}
+	});
+
+	it('still delivers the stored write behind a complete row its request fetched', async () => {
+		const before = Date.now() - 1;
+		const stub = await storeStub('fetched-then-live');
+		owned = (entry) => ({
+			key: entry.key,
+			value: { id: entry.key, name: 'indexed', body: 'complete' },
+			version: stub.version,
+			metadataFlags: 0,
+		});
+		const events = [];
+		const subscription = await Stubs.subscribe({
+			id: 'fetched-then-live',
+			ensureLoaded: true,
+			listener: (event) => events.push(event),
+		});
+		try {
+			await waitFor(() => events.length > 0);
+			// the stub's write reaches the subscriber after its start, as a commit on another thread can
+			const writes = [];
+			for (const auditRecord of Stubs.auditStore.getRange({ start: before, exclusiveStart: true })) {
+				if (auditRecord.tableId === Stubs.tableId && auditRecord.recordId === 'fetched-then-live')
+					writes.push(auditRecord);
+			}
+			assert.strictEqual(writes.length, 1);
+			subscription.listener('fetched-then-live', writes[0], writes[0].txnLogKey, false);
+			await waitFor(() => events.length > 1);
+			assert.deepEqual(bodies(events), [
+				['put', 'complete'],
+				['invalidate', undefined],
+			]);
+		} finally {
+			subscription.end();
+		}
+	});
+
+	it('replays the stored history to a resuming subscriber whose request fetched the row', async () => {
+		await Stubs.put('fetched-resume', { name: 'indexed', body: 'first' });
+		const startTime = Stubs.primaryStore.getEntry('fetched-resume').version;
+		const stub = await storeStub('fetched-resume');
+		owned = (entry) => ({
+			key: entry.key,
+			value: { id: entry.key, name: 'indexed', body: 'complete' },
+			version: stub.version,
+			metadataFlags: 0,
+		});
+		const events = [];
+		const subscription = await Stubs.subscribe({
+			id: 'fetched-resume',
+			startTime,
+			ensureLoaded: true,
+			listener: (event) => events.push(event),
+		});
+		try {
+			await waitFor(() => events.length > 0);
+			assert.deepEqual(bodies(events), [['invalidate', undefined]]);
 		} finally {
 			subscription.end();
 		}

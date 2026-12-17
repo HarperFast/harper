@@ -3206,6 +3206,7 @@ export function makeTable(options): TableResourceClass {
 		#version?: number; // version of the record
 		#entry?: Entry; // the entry from the database
 		#entryLoaded = false;
+		#entryFetched = false; // #entry came from the record's owner or source rather than from this store
 		#savingOperation?: any; // operation for the record is currently being saved
 		#baseReadTxn?: any; // staging handle this instance's uncached pre-load read through
 		#baseReadEntry?: Entry; // what that read returned, reusable as the commit base only while it is still #entry
@@ -4497,12 +4498,14 @@ export function makeTable(options): TableResourceClass {
 		static _updateResource(resource, entry) {
 			resource.#entry = entry;
 			resource.#entryLoaded = true;
+			resource.#entryFetched = false;
 			resource.#record = entry?.value ?? null;
 			resource.#version = entry?.version;
 		}
-		static #installLocalEntry(resource: TableResource, entry: Entry | undefined, baseReadTxn?: any) {
+		static #installLocalEntry(resource: TableResource, entry: Entry | undefined, baseReadTxn?: any, fetched?: boolean) {
 			if (entry) {
 				TableResource._updateResource(resource, entry);
+				resource.#entryFetched = fetched === true;
 			} else {
 				resource.#entryLoaded = true;
 				resource.#record = null;
@@ -4515,6 +4518,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		static #installLoadedEntry(resource: TableResource, entry: Entry | undefined) {
 			TableResource._updateResource(resource, entry);
+			resource.#entryFetched = entry !== undefined;
 			return resource;
 		}
 		/**
@@ -4533,6 +4537,7 @@ export function makeTable(options): TableResourceClass {
 			if (loadedFromSource) {
 				return when(loadedFromSource as Promise<Entry>, (entry) => {
 					TableResource._updateResource(this, entry);
+					this.#entryFetched = entry !== undefined;
 				});
 			}
 		}
@@ -5775,7 +5780,10 @@ export function makeTable(options): TableResourceClass {
 			if (!operation || operation.saved || operation.dropped || operation instanceof ConditionLockWait) return;
 			return operation;
 		}
-		/** The entry this instance loaded for `id`, unless it holds a write its own transaction has not committed. */
+		/**
+		 * The entry this instance loaded for `id`, unless it holds a write its own transaction has not committed.
+		 * `#entryFetched` says whether it came from the record's owner or source.
+		 */
 		#committedEntryFor(id: Id): Entry | undefined {
 			const entry = this.#entry;
 			if (!entry || entry.localTime === PENDING_LOCAL_TIME || this.#stagedWrite()) return;
@@ -11696,13 +11704,19 @@ export function makeTable(options): TableResourceClass {
 					if (count && !startTime) startTime = 0;
 					let entry: Entry | undefined;
 					let localTime: number | undefined;
+					let fetchedCurrent: Entry | undefined;
 					if (!(request.omitCurrent && startTime === undefined)) {
 						// The entry this request loaded was read before authorization, so a commit broadcast since then
-						// reached no listener and only what is stored now delivers it. The loaded entry still stands
-						// while nothing newer is stored: its owner or source can have sent more than the stub held here.
+						// reached no listener and only what is stored now delivers it.
 						const loaded = this.#committedEntryFor(thisId);
+						const fetched = loaded !== undefined && this.#entryFetched;
 						// the verification table holding its version means no write to the key since a read stored it
-						if (isRocksDB && loaded?.version > 0 && (primaryStore as any).verifyVersion(thisId, loaded.version))
+						if (
+							isRocksDB &&
+							loaded?.version > 0 &&
+							!fetched &&
+							(primaryStore as any).verifyVersion(thisId, loaded.version)
+						)
 							entry = loaded;
 						else {
 							if (!isRocksDB) {
@@ -11722,16 +11736,20 @@ export function makeTable(options): TableResourceClass {
 							}
 							// the value is shared with the record cache
 							freezeRecord(entry?.value);
-							// a reused version does not say which of the two is newer, so what is stored stands
-							if (
-								loaded &&
-								(!entry ||
-									loaded.version > entry.version ||
-									(loaded.version === entry.version && !(entry.metadataFlags & VERSION_REUSED)))
-							)
-								entry = loaded;
 						}
 						localTime = entry?.localTime;
+						// A row fetched from its owner or source can hold more than what is stored here (a stub of its
+						// indexed fields, or nothing), so it is the value sent unless something newer is stored. A reused
+						// version does not say which is newer, so there only a stub gives way. History and the duplicate
+						// filter below still go by the stored entry.
+						if (
+							fetched &&
+							(!entry ||
+								loaded.version > entry.version ||
+								(loaded.version === entry.version &&
+									(!(entry.metadataFlags & VERSION_REUSED) || entry.metadataFlags & INVALIDATED)))
+						)
+							fetchedCurrent = loaded;
 					}
 					let nodeId = entry?.nodeId;
 					// the head locates history; with no startTime (and no count) none is read below
@@ -11968,24 +11986,30 @@ export function makeTable(options): TableResourceClass {
 								});
 							}
 						}
+						let replayedHead = false;
 						for (let i = history.length; i > 0;) {
-							if (!send(history[--i], true)) return;
-						}
-						if (
-							headKey !== undefined &&
-							history.some(
-								(event) => event.localTime === headKey && event.version === entry.version && event.type !== 'message'
+							const event = history[--i];
+							if (!send(event, true)) return;
+							if (
+								headKey !== undefined &&
+								event.localTime === headKey &&
+								event.version === entry.version &&
+								event.type !== 'message'
 							)
-						)
-							startedFrom(state, headKey, entry.version, headNodeId);
+								replayedHead = true;
+						}
+						if (replayedHead) startedFrom(state, headKey, entry.version, headNodeId);
 						// with no entry, a pruned tombstone may have taken the history with it
 					} else if (checkResume && !entry && !checkResume()) return;
-					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry?.expiresAt)) {
+					const currentEntry = fetchedCurrent ?? entry;
+					if (!request.omitCurrent && currentEntry?.value && !isHiddenExpiry(currentEntry?.expiresAt)) {
 						// if retain and it exists, send the current value first
-						const current = currentRecordEvent(thisId, entry);
+						const current = currentRecordEvent(thisId, currentEntry);
 						if (!allowsEvent || allowsEvent(current)) {
 							if (!send(current, true)) return;
-							if (headKey !== undefined) startedFrom(state, headKey, entry.version, headNodeId);
+							// a fetched value is not the stored write, whose live copy then still has to arrive
+							if (headKey !== undefined && currentEntry === entry)
+								startedFrom(state, headKey, entry.version, headNodeId);
 						} else if (!isActive()) return;
 					}
 				}
@@ -14452,7 +14476,12 @@ export function makeTable(options): TableResourceClass {
 		resourceOptions: any,
 		target: RequestTarget | undefined,
 		resource: TableResource | undefined,
-		installLocal: (resource: TableResource | undefined, entry: Entry | undefined, baseReadTxn?: any) => T,
+		installLocal: (
+			resource: TableResource | undefined,
+			entry: Entry | undefined,
+			baseReadTxn?: any,
+			fetched?: boolean
+		) => T,
 		installLoaded: (resource: TableResource | undefined, entry: Entry | undefined) => T
 	): MaybePromise<T> {
 		if (typeof id === 'object' && id && !Array.isArray(id)) {
@@ -14483,8 +14512,8 @@ export function makeTable(options): TableResourceClass {
 				uncachedRead: readsCommitBase || readsCopyBase || undefined,
 			},
 			sync,
-			(entry) => {
-				const installed = installLocal(resource, entry, readsCommitBase ? readTxn : undefined);
+			(entry, _id, fetched) => {
+				const installed = installLocal(resource, entry, readsCommitBase ? readTxn : undefined, fetched);
 				if (request.onlyIfCached) {
 					// don't go into the loading from source condition, but HTTP spec says to
 					// return 504 (rather than 404) if there is no content and the cache-control header
