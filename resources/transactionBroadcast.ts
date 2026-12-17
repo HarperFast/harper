@@ -9,7 +9,7 @@ import {
 	readOriginStateEpoch,
 	type CertifiedFloors,
 } from './subscriptionCheckpoint.ts';
-import { keyArrayToString } from './Resources.ts';
+import { keyArrayToString, storedIdForm } from './Resources.ts';
 import type { Id } from './ResourceInterface.ts';
 
 const allSubscriptions = Object.create(null); // using it as a map that doesn't change much
@@ -549,6 +549,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	let processed = 0;
 	let yielded = false;
 	let iteratorFailed = false;
+	// a commit's own entries (an array, never a log range) carry the id the writer passed, not the id the log decodes
+	let writerIds = false;
 	let trackProgress = subscriptions.progressConsumers > 0 && !subscriptions.progressStopped;
 	let progressKey = trackProgress ? subscriptions.pendingProgressKey : undefined;
 	// the floors a fresh pass starts with are certified once it drains; a continuation keeps its pass's capture
@@ -557,6 +559,23 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
 	try {
+<<<<<<< HEAD
+=======
+		try {
+			if (!auditLogIterable)
+				auditLogIterable = auditStore.getRange({
+					start: subscriptions.lastTxnTime,
+					exclusiveStart: true,
+				});
+			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+			writerIds = Array.isArray(auditLogIterable);
+		} catch (error) {
+			if (registrationDrain) throw error;
+			warn('Audit log iterator failed during broadcast; stopping this pass', error);
+			if (trackProgress) stopProgress(subscriptions);
+			return; // before end_txn: open transactions finish in a later pass
+		}
+>>>>>>> 6b0d2dfda (fix(subscriptions): route a same-thread commit's BigInt id to its stored-form bucket)
 		if (freshPass) {
 			if (trackProgress) captureCeiling(subscriptions, auditStore);
 			else subscriptions.passCeiling = undefined;
@@ -605,6 +624,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					}
 					// TODO: How to handle invalidation
 					let matchingKey = keyArrayToString(recordId);
+					// buckets are keyed as the log decodes an id; the listener still gets the record's own
+					if (writerIds && typeof matchingKey === 'bigint') matchingKey = storedIdForm(matchingKey);
 					let ancestorLevel = 0;
 					do {
 						// we iterate through the key hierarchy, notifying all subscribers for each key,
