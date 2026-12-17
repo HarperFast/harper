@@ -30,7 +30,8 @@ suite('Stored user credential revocation', (ctx: ContextWithHarper) => {
 	before(async () => {
 		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
 			config: {
-				authentication: { authorizeLocal: false },
+				// the cacheTTL timer resets the failed-session dedupe, so a tick mid-test would log a second audit event
+				authentication: { authorizeLocal: false, cacheTTL: 3_600_000 },
 				logging: { auditAuthEvents: { logFailed: true } },
 				mcp: { application: { mountPath: '/mcp', authentication: { required: true } } },
 				threads: { count: 1 },
