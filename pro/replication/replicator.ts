@@ -436,10 +436,11 @@ export function monitorNodeCAs(listener?: () => void) {
 		subscribeToNodeUpdates((node, name) => {
 			redialOnPrivateUrlChange(node, name);
 			if (!node?.ca) return;
+			const ca = nodeCAPem(node.ca);
 			// one malformed value in the shared set would fail every TLS context built from it
-			if (typeof node.ca !== 'string') return logger.warn?.('Ignoring a non-string ca on hdb_nodes row', name);
-			logger.debug('Adding node CA', node.ca.slice(0, 60));
-			replicationCertificateAuthorities.add(node.ca);
+			if (!ca) return logger.warn?.('Ignoring an unsupported ca value on hdb_nodes row', name);
+			logger.debug('Adding node CA', ca.slice(0, 60));
+			replicationCertificateAuthorities.add(ca);
 			if (replicationCertificateAuthorities.size !== lastCaCount) {
 				lastCaCount = replicationCertificateAuthorities.size;
 				listener?.();
@@ -449,6 +450,10 @@ export function monitorNodeCAs(listener?: () => void) {
 		// also when the initial scan throws: the watcher it started is still current
 		listeningCAMonitor = listener ? nodeUpdateWatcherGeneration(CA_MONITOR_KEY) : undefined;
 	}
+}
+function nodeCAPem(ca: unknown): string | undefined {
+	if (typeof ca === 'string') return ca;
+	if (ca instanceof Uint8Array) return Buffer.from(ca).toString();
 }
 // Newest advertisement seen per peer: a queued redial must not act on one a later update replaced.
 const advertisedPrivateUrls = new Map<string, string | undefined>();
@@ -767,7 +772,8 @@ export async function sendOperationToNode(node, operation, options?) {
 	if (!options) options = {};
 	options.serverName = node.name;
 	// covers a row this thread's CA watcher has not seen yet
-	if (typeof node.ca === 'string') options.nodeCA = node.ca;
+	const nodeCA = nodeCAPem(node.ca);
+	if (nodeCA) options.nodeCA = nodeCA;
 	const nodeUrl = getNodeURL(node);
 	// The receiver runs a forwarded operation as the connection's node, replacing hdb_user with that
 	// identity, so the sender's user record — and its refresh_token — is never needed there.

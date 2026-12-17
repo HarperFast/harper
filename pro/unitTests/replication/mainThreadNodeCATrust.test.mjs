@@ -1,7 +1,3 @@
-/**
- * A main-thread fresh-socket dial trusts every hdb_nodes row's CA: the target peer's own row may carry none
- * while another row carries the CA that signed its certificate.
- */
 import { expect } from 'chai';
 import sinon from 'sinon';
 import { createServer } from 'node:https';
@@ -89,15 +85,14 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		server.nodes = rows.map((name) => nodes.primaryStore.getSync(name));
 	}
 
-	/** A started main thread and a peer whose own row has no `ca`, signed by a CA only `<label>-sibling` carries. */
-	async function peerTrustedBySibling(label) {
+	async function peerTrustedBySibling(label, encodeCA = (pem) => pem) {
 		await startOnMainThread({});
 		const authority = await createAuthority(label);
 		authorities.push(authority);
 		const peer = await startPeer(`ca-${label}-peer.harper.test`, authority);
 		await putRows(
 			{ name: peer.name, url: peer.url },
-			{ name: `ca-${label}-sibling.harper.test`, url: 'wss://127.0.0.1:1', ca: authority.cert }
+			{ name: `ca-${label}-sibling.harper.test`, url: 'wss://127.0.0.1:1', ca: encodeCA(authority.cert) }
 		);
 		await waitFor(() => replicationCertificateAuthorities.has(authority.cert));
 		return peer;
@@ -168,7 +163,7 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		}
 		coreKeys.getPrivateKeys().delete(keyName);
 		// Only a complete snapshot may replace the table.
-		if (savedCerts) {
+		if (certTable && savedCerts) {
 			await certTable.clear();
 			for (const cert of savedCerts) await certTable.put(cert);
 		}
@@ -228,13 +223,19 @@ describe('main-thread replication trust of hdb_nodes CAs', function () {
 		expect(trusted.accepted).to.have.lengthOf(acceptedBefore);
 	});
 
-	it('ignores a non-string ca, so other peers stay trusted', async () => {
+	it('ignores a ca that is neither text nor bytes, so other peers stay trusted', async () => {
 		const peer = await peerTrustedBySibling('malformed');
 		await putRows({ name: 'ca-malformed.harper.test', url: 'wss://127.0.0.1:1', ca: ['not', 'a', 'pem'] });
 		stopNodeUpdateWatcher('ca-monitor');
 		monitorNodeCAs();
 
 		expect([...replicationCertificateAuthorities].every((ca) => typeof ca === 'string')).to.equal(true);
+		expect(await sendRecordLockOperation(peer.name, 'data', { ...APPLY }, 5_000)).to.deep.equal({ applied: true });
+	});
+
+	it('trusts a CA stored as PEM bytes', async () => {
+		const peer = await peerTrustedBySibling('bytes', (pem) => Buffer.from(pem));
+
 		expect(await sendRecordLockOperation(peer.name, 'data', { ...APPLY }, 5_000)).to.deep.equal({ applied: true });
 	});
 

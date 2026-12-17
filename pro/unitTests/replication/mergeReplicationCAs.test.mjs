@@ -1,9 +1,3 @@
-/**
- * mergeReplicationCAs builds an operation dial's trusted CAs (sendOperationToNode): the replication CA set
- * that monitorNodeCAs keeps, the secure context's own CAs, and the target peer's own CA (its hdb_nodes.ca),
- * which covers a row this thread's CA watcher has not seen yet.
- */
-
 import { expect } from 'chai';
 import { mergeReplicationCAs } from '#src/pro/replication/replicationConnection';
 import { replicationCertificateAuthorities } from '#src/pro/replication/replicator';

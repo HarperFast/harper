@@ -5092,10 +5092,10 @@ type NodeSubscription = {
 let replicationSecureContext: tls.SecureContext & { caCount?: number; derivedFromContext?: tls.SecureContext };
 
 /**
- * Build the trusted-CA list for a replication TLS connection: the replication CA set (root CAs plus
- * every hdb_nodes row's ca, kept current on each dialing thread by monitorNodeCAs) combined with the
- * secure context's own CAs, plus `nodeCA`, the target peer's own CA, for an operation dial
- * (sendOperationToNode).
+ * Build the trusted-CA list for a replication TLS connection: the replication CA set (every hdb_nodes row's
+ * ca, plus the public root CAs unless replication.enableRootCAs is false, kept current on each dialing thread
+ * by monitorNodeCAs) combined with the secure context's own CAs, plus `nodeCA`, the target peer's own CA, for
+ * an operation dial (sendOperationToNode).
  */
 export function mergeReplicationCAs(availableCAs?: Iterable<string>, nodeCA?: string): string[] {
 	const cas = [...replicationCertificateAuthorities, ...(availableCAs ?? [])];
