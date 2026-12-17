@@ -17,6 +17,9 @@ import {
 	dispatchSubscriptionRequest,
 	findSilentProxies,
 	recordProxyWorker,
+	retireProxy,
+	retireHostedProxies,
+	canRelayFailover,
 	withHostedProxies,
 	findStaleNodeUrls,
 	hasDeadOwner,
@@ -379,6 +382,121 @@ describe('recordProxyWorker', () => {
 			).length,
 			1
 		);
+	});
+});
+
+describe('retireProxy', () => {
+	const B = { name: 'b', url: 'wss://b:9933' };
+	const posting = (threadId) => {
+		const posted = [];
+		return { threadId, posted, postMessage: (message) => posted.push(message) };
+	};
+	const on = (worker) => {
+		const node = { name: 'a', url: 'wss://a:9933' };
+		recordProxyWorker(node, 'worker', worker);
+		return node;
+	};
+	it('forgets the retired worker, so a move that then fails is placed again once that worker resumes', () => {
+		const W1 = posting(2);
+		const W2 = { threadId: 3 };
+		const A = on(W1);
+		const entry = { worker: W2, url: B.url, nodes: [B, A] };
+		retireProxy('data', B.url, A, true);
+		assert.strictEqual(W1.posted[0].type, 'unsubscribe-from-node');
+		assert.strictEqual(W1.posted[0].nodes[0], A);
+		// connectToNextWorker throws here, then W1 drains the drop and reports again, rejoining the pool
+		assert.strictEqual(A.worker, undefined);
+		const found = findSilentProxies(new Map([[B.url, new Map([['data', entry]])]]), [W1, W2], [W1, W2]);
+		assert.deepStrictEqual(found, [{ entry, database: 'data', node: A, live: false }]);
+	});
+	it('retires a proxy no live worker holds on the main thread', async () => {
+		const requests = [];
+		const A = on({ threadId: 5 });
+		retireProxy('data', B.url, A, false, async (request) => void requests.push(request));
+		await Promise.resolve();
+		assert.deepStrictEqual(requests, [
+			{ type: 'unsubscribe-from-node', database: 'data', url: B.url, nodes: [A], clearStatus: true },
+		]);
+		assert.strictEqual(A.worker, undefined);
+	});
+});
+
+describe('retireHostedProxies', () => {
+	const B = { name: 'b', url: 'wss://b:9933' };
+	const posting = (threadId) => {
+		const posted = [];
+		return { threadId, posted, postMessage: (message) => posted.push(message) };
+	};
+	const on = (name, worker) => {
+		const node = { name, url: `wss://${name}:9933` };
+		if (worker) recordProxyWorker(node, 'worker', worker);
+		return node;
+	};
+	it('drops every proxy through a host this node unsubscribes from, on the worker that holds it', async () => {
+		const W1 = posting(2);
+		const W2 = posting(3);
+		const mainThread = [];
+		const A = on('a', W1);
+		const C = on('c', W2);
+		const D = on('d'); // a main-thread session
+		const { nodes, dropped } = retireHostedProxies(
+			[B, A, C, D],
+			'data',
+			B.url,
+			[W1, W2],
+			undefined,
+			async (r) => void mainThread.push(r)
+		);
+		await Promise.resolve();
+		assert.deepStrictEqual(nodes, [B]);
+		assert.deepStrictEqual(dropped, [A, C, D]);
+		assert.deepStrictEqual(
+			W1.posted.map((m) => m.nodes[0]),
+			[A]
+		);
+		assert.deepStrictEqual(
+			W2.posted.map((m) => m.nodes[0]),
+			[C]
+		);
+		assert.deepStrictEqual(
+			mainThread.map((m) => m.nodes[0]),
+			[D]
+		);
+		assert.ok([A, C, D].every((node) => node.worker === undefined));
+	});
+	it('drops the proxies of a stale host on other workers, and does not tell a stalled owner twice', () => {
+		const stalled = posting(2);
+		const W2 = posting(3);
+		const A = on('a', stalled);
+		const C = on('c', W2);
+		const { messages, proxies } = stalledOwnerRetirements({ worker: stalled, nodes: [B, A, C] }, 'data', B.url, 'b');
+		for (const message of messages) stalled.postMessage(message);
+		const { dropped } = retireHostedProxies([B, A, C], 'data', B.url, [stalled, W2], proxies);
+		assert.strictEqual(stalled.posted.length, 2);
+		assert.deepStrictEqual(
+			W2.posted.map((m) => m.nodes[0]),
+			[C]
+		);
+		assert.deepStrictEqual(dropped, [A, C]);
+	});
+	it('drops nothing for a host with no proxies or no entry', () => {
+		assert.deepStrictEqual(retireHostedProxies([B], 'data', B.url, []), { nodes: [B], dropped: [] });
+		assert.deepStrictEqual(retireHostedProxies(undefined, 'data', B.url, []), { nodes: undefined, dropped: [] });
+	});
+});
+
+describe('canRelayFailover', () => {
+	const entry = (fields) => ({ nodes: [{ name: 'b', shard: 1 }], ...fields });
+	it('relays through a connected entry of the same shard', () => {
+		assert.strictEqual(canRelayFailover(entry({}), 1), true);
+	});
+	it('never relays through a host this node unsubscribed from, though it reports connected until its close lands', () => {
+		assert.strictEqual(canRelayFailover(entry({ unsubscribed: true }), 1), false);
+	});
+	it('skips a missing, disconnected or other-shard entry', () => {
+		assert.strictEqual(canRelayFailover(undefined, 1), false);
+		assert.strictEqual(canRelayFailover(entry({ connected: false }), 1), false);
+		assert.strictEqual(canRelayFailover(entry({}), 2), false);
 	});
 });
 
