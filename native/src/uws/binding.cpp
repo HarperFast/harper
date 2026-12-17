@@ -475,7 +475,7 @@ Res *resFromHandle(napi_env env, napi_value h, uint32_t *slotOut = nullptr) {
 Ws *wsFromHandle(napi_env env, napi_value h) {
 	uint32_t slot, gen;
 	if (!unpackHandle(env, h, slot, gen) || slot >= S->ws.size() || S->ws[slot].gen != gen || !S->ws[slot].ws) {
-		throwError(env, "Invalid access of closed uWS.WebSocket/SSLWebSocket.");
+		napi_throw_error(env, "ERR_UWS_WEBSOCKET_CLOSED", "Invalid access of closed uWS.WebSocket/SSLWebSocket.");
 		return nullptr;
 	}
 	return S->ws[slot].ws;
@@ -1483,17 +1483,33 @@ napi_value WsSend(napi_env env, napi_callback_info info) {
 	return num(env, ws->send(d.view, binary ? uWS::OpCode::BINARY : uWS::OpCode::TEXT, compress));
 }
 
+// RFC 6455 section 7.4: status codes allowed in a Close frame (1000-1014 excluding 1004-1006, and 3000-4999).
+inline bool isValidCloseCode(int code) {
+	return (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999);
+}
+
 napi_value WsEnd(napi_env env, napi_callback_info info) {
 	Args<3> a(env, info);
 	Ws *ws = wsFromHandle(env, a[0]);
 	if (!ws) return nullptr;
 	double code = 0;
-	if (!isUndefined(env, a[1]) && !readInteger(env, a[1], "code", 0, 65535, code)) return nullptr;
+	if (!isUndefined(env, a[1])) {
+		if (!readInteger(env, a[1], "code", 1000, 4999, code)) return nullptr;
+		if (!isValidCloseCode((int)code)) {
+			napi_throw_range_error(env, nullptr, "code is not a valid RFC 6455 close status code");
+			return nullptr;
+		}
+	}
 	ScratchScope scope;
 	Bytes msg;
 	if (a.argc >= 3) {
 		msg = readBytes(env, a[2]);
 		if (!msg.ok) return nullptr;
+		// RFC 6455 Section 5.5 / 5.5.1: a Close control frame's 125-byte payload holds the 2-byte code plus at most 123 reason bytes.
+		if (msg.view.size() > 123) {
+			napi_throw_range_error(env, nullptr, "A close reason carries at most 123 bytes");
+			return nullptr;
+		}
 	}
 	ws->end((int)code, msg.view);
 	return nullptr;

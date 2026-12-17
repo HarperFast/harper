@@ -111,6 +111,7 @@ example with `buffer.slice(0)`.
   `tryEnd` from that offset. `write()` does not advance it, so a chunked producer tracks its own
   progress.
 - **`ping()`** throws a `RangeError` for a message over 125 bytes, which the client would refuse.
+- **`end()`** throws a `RangeError` for a close code RFC 6455 section 7.4 does not permit in a Close frame (outside 1000–1014 except 1004–1006, and 3000–4999) or a close reason over 123 bytes.
 - **A cut-off body after its response.** When the connection closes before a body ends whose response
   has already ended, its `onData` callback is called once more with an empty buffer, `isLast` false and
   a third argument, `aborted`, true. While the response is pending, `onAborted` reports the close

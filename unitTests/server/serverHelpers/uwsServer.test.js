@@ -2064,7 +2064,7 @@ try {
 		it('throws on an invalid close code and leaves the socket open, as ws does', async function () {
 			const client = new WebSocket(`ws://127.0.0.1:${port}/invalid-close`);
 			const [code] = await once(client, 'close');
-			assert.deepStrictEqual(invalidClose, { name: 'RangeError', readyState: 1 });
+			assert.deepStrictEqual(invalidClose, { name: 'TypeError', readyState: 1 });
 			assert.strictEqual(code, 1000);
 		});
 
