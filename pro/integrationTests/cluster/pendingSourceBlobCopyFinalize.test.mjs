@@ -15,7 +15,7 @@
 
 import { suite, test, before, after } from 'node:test';
 import { ok, equal } from 'node:assert';
-import { cp, mkdtemp } from 'node:fs/promises';
+import { cp, mkdtemp, open, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect as netConnect } from 'node:net';
@@ -90,6 +90,24 @@ const recordCount = (node, signal) =>
 	sendOperation(node, { operation: 'describe_table', table: 'AuthLocation' }, { signal })
 		.then((r) => r.record_count ?? 0)
 		.catch(() => 0);
+
+// Every blob file under `dir` whose header type is core's PENDING_TYPE (0x00fe).
+async function pendingPlaceholders(dir) {
+	const found = [];
+	for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+		if (!entry.isFile()) continue;
+		const path = join(entry.parentPath, entry.name);
+		const file = await open(path, 'r').catch(() => null);
+		if (!file) continue;
+		try {
+			const { bytesRead, buffer } = await file.read(Buffer.alloc(2), 0, 2, 0);
+			if (bytesRead === 2 && buffer.readUInt16BE(0) === 0xfe) found.push(path);
+		} finally {
+			await file.close();
+		}
+	}
+	return found;
+}
 
 async function seedSourceWithOnePlaceholder(A) {
 	for (let id = 0; id < SEED_RECORDS; id++) {
@@ -203,15 +221,11 @@ suite('A PENDING source blob nothing is receiving does not hold a base copy (#55
 		equal(count(bLog, UNRECOVERABLE_SKIP), 1, 'the skip must be logged exactly once');
 		equal(count(bLog, TRANSIENT_HOLD), 0, 'B held the PENDING source blob as a transient gap');
 
-		// B kept no file for the skipped blob, so it has no placeholder of its own to serve onward.
-		const blobResp = await fetchWithRetry(B.httpURL + '/AuthLocationImage/' + skip[2], { retries: 2 }).catch(
-			(error) => ({ ok: false, status: `fetch failed: ${error?.cause?.message ?? error?.message}` })
-		);
-		ok(!blobResp.ok, `B served bytes for the skipped blob of record ${skip[2]}`);
-		ok(
-			!(await readLog(B)).includes('Blob pending replication for ' + join(B.dataRootDir, 'blobs')),
-			'B holds its own PENDING placeholder for the skipped blob'
-		);
+		// B kept no placeholder of its own for the skipped blob, so it has none to serve onward.
+		await waitForCondition(async () => (await pendingPlaceholders(join(B.dataRootDir, 'blobs'))).length === 0, {
+			timeoutMs: 30000,
+			description: 'B to hold no PENDING placeholder file',
+		});
 	});
 });
 

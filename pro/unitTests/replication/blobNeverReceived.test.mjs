@@ -5,7 +5,7 @@
 import assert from 'node:assert';
 import {
 	BLOB_NEVER_RECEIVED_FRAME,
-	isAbandonedPlaceholderRead,
+	isAbandonedPlaceholder,
 	localBlobReceiveKey,
 	isPermanentSourceBlobErrorCode,
 	isRetriableSourceBlobReadError,
@@ -17,9 +17,10 @@ import {
 } from '#src/pro/replication/replicationConnection';
 
 describe('the never-received blob frame (#5527)', () => {
-	it('keys a local file apart from the wire file ids the receive registry also holds', () => {
-		assert.notEqual(localBlobReceiveKey('1f'), '1f');
-		assert.notEqual(localBlobReceiveKey('1f'), localBlobReceiveKey('20'));
+	it('keys a local file apart from wire file ids and from other databases', () => {
+		assert.notEqual(localBlobReceiveKey('data', '1f'), '1f');
+		assert.notEqual(localBlobReceiveKey('data', '1f'), localBlobReceiveKey('data', '20'));
+		assert.notEqual(localBlobReceiveKey('data', '1f'), localBlobReceiveKey('system', '1f'));
 	});
 
 	it('is a permanent source failure to every receiver version, and names no file', () => {
@@ -42,24 +43,15 @@ describe('the never-received blob frame (#5527)', () => {
 		assert.equal(isSourceBlobNeverReceivedError(undefined), false);
 	});
 
-	it('is only for a placeholder read with no receive in flight', () => {
-		for (const error of [
-			Object.assign(new Error('Blob 1 is unavailable; a write or replication receive is in flight'), {
-				statusCode: 503,
-			}),
-			Object.assign(new Error('Blob file not found'), { statusCode: 404, code: 'ENOENT' }),
-			Object.assign(new Error('Incomplete blob'), { statusCode: 500 }),
-			new Error('EIO'),
-			undefined,
-		])
-			assert.equal(isAbandonedPlaceholderRead(error, false), false);
-		const placeholder = Object.assign(new Error('Blob pending replication for /blobs/x'), {
-			statusCode: 503,
-			pendingPlaceholder: true,
-		});
-		// still a 503 the sender retries in place before it decides anything
+	it('is sent only for a placeholder no registered receive is completing', () => {
+		assert.equal(isAbandonedPlaceholder(true, false), true);
+		assert.equal(isAbandonedPlaceholder(true, true), false, 'a registered receive keeps it a 503');
+		assert.equal(isAbandonedPlaceholder(false, false), false, 'the file is no longer a placeholder');
+		// a writer holds the file: it counts only if it is a registered receive
+		assert.equal(isAbandonedPlaceholder(undefined, true), false);
+		assert.equal(isAbandonedPlaceholder(undefined, false), true);
+		// the placeholder read is still a 503 the sender retries in place before it decides anything
+		const placeholder = Object.assign(new Error('Blob pending replication for /blobs/x'), { statusCode: 503 });
 		assert.equal(isRetriableSourceBlobReadError(placeholder), true);
-		assert.equal(isAbandonedPlaceholderRead(placeholder, false), true);
-		assert.equal(isAbandonedPlaceholderRead(placeholder, true), false, 'a receive in flight keeps it a 503');
 	});
 });

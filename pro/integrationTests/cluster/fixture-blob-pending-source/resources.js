@@ -1,10 +1,10 @@
 // Test-only component: makes a DETERMINISTIC subset of blob files on the SOURCE read back as core's
 // PENDING placeholder forever — the origin state behind the circular-503 wedge in harper-pro#432.
-// Every source read of such a blob rejects with `BlobReadError('Blob pending replication …', 503)`;
-// `sendBlobs` retries it in place (BLOB_SEND_RETRY_BACKOFF), then forwards `errorStatus: 503`,
-// which the receiver classifies as TRANSIENT and holds. Each reconnect re-streams the same record
-// and gets the same 503, so without an escalation budget the receiver's resume cursor is pinned
-// indefinitely.
+// Every source read of such a blob rejects with `BlobReadError('Blob pending replication …', 503)`.
+// With HARPER_TEST_BLOB_PENDING_IN_FLIGHT=1 (below), `sendBlobs` retries it in place
+// (BLOB_SEND_RETRY_BACKOFF), then forwards `errorStatus: 503`, which the receiver classifies as
+// TRANSIENT and holds. Each reconnect re-streams the same record and gets the same 503, so without an
+// escalation budget the receiver's resume cursor is pinned indefinitely.
 //
 // Mechanism: let each blob write complete normally. Core opens the file with `autoClose: false` and
 // finalizes the 8-byte header (type + size) with a positioned `fs.write` AFTER the stream's `finish`,
@@ -69,8 +69,9 @@ if (Number.isFinite(modulus) && modulus > 0) {
 	// The lock registerBlobReceiveInFlight takes for replication's localBlobReceiveKey. The fixture only
 	// stamps ids short enough that the file name is the whole file id.
 	const setInFlight = (p, held) => {
-		const store = Object.values(databases[path.basename(path.resolve(p, '../../..'))] ?? {})[0]?.primaryStore;
-		const key = 'local:' + path.basename(p) + ':blob:receive';
+		const database = path.basename(path.resolve(p, '../../..'));
+		const store = Object.values(databases[database] ?? {})[0]?.primaryStore;
+		const key = 'local:' + database + ':' + path.basename(p) + ':blob:receive';
 		const done = held ? store?.tryLock(key) : store?.unlock(key);
 		console.log('[blob-pending-source] ' + (held ? 'in flight ' : 'ended ') + p + ': ' + done);
 	};
