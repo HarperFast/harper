@@ -9399,6 +9399,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyTailSourceBound = undefined;
 						copyTailSourceOpen = true;
 						tiedLogBlobAliases.clear();
+						queuedCopyRows.clear();
 						if (!copyWasAlreadyActive) subscriptionSetupWatchdog?.pause();
 						copiedTablesThisPass.clear(); // reset per-pass reload-marker tracking (harper-pro#495)
 						copyBytesSinceFlush = 0; // reset the copy-apply flush gate for this (re)start (harper-pro#480)
@@ -13246,7 +13247,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			pendingRouteState.attachTo(endTxnEvent);
 			endTxnBorrowHolds = frameBorrowHolds;
 			frameBorrowHolds = undefined;
-			tableSubscriptionToReplicator.send(endTxnEvent);
+			// a refused end_txn runs neither onCommit nor onFailure, so release what they would have
+			if (tableSubscriptionToReplicator.send(endTxnEvent) === false) {
+				if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
+				if (endTxnBorrowHolds) for (const release of endTxnBorrowHolds) release();
+			}
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;

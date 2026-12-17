@@ -11,6 +11,9 @@
  * - alias hit: the `existsSync` an aliased record pays; a same-row borrow then writes nothing, while a cross-row
  *   alias still saves its own file, streamed from the stored one
  *
+ * The alias and cross-row cases time only their file-system call (an fs stream copy for the cross-row save),
+ * so they are lower bounds for the receiver's path.
+ *
  * Usage: npm run pro:build && node pro/benchmarks/copy-tail-live-path.mjs
  */
 
