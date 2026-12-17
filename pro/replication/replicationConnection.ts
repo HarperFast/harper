@@ -285,6 +285,7 @@ import {
 	holdBlobFile,
 	registerBlobReceiveInFlight,
 	unregisterBlobReceiveInFlight,
+	retainStoredBlobFile,
 	BLOB_UNAVAILABLE_STATUS,
 } from '../../resources/blob.ts';
 import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
@@ -13925,14 +13926,25 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const streamKey = getBlobTransferKey(blobId, transferId);
 		const tiedAlias = repairTarget || tiedLogBlobAliases.size === 0 ? undefined : tiedLogBlobAliases.get(streamKey);
 		let aliasCopySource: any;
+		let aliasSource: Readable | undefined;
 		if (tiedAlias) {
-			let aliasPath: string | undefined;
-			if (
-				blobSaveInFlight(tiedAlias.blob) ||
-				((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath))
-			) {
+			const sameRow = tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id);
+			let usable = false;
+			// the sent bytes are discarded only once the stored file is pinned or open, so a fault falls back to them
+			try {
+				let aliasPath: string | undefined;
+				usable =
+					(!sameRow || retainStoredBlobFile(tiedAlias.blob)) &&
+					(blobSaveInFlight(tiedAlias.blob) ||
+						!!((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath)));
+				if (usable && !sameRow) aliasSource = Readable.fromWeb(tiedAlias.blob.stream());
+			} catch (error) {
+				usable = false;
+				logger.debug?.(connectionId, 'copy tail alias unusable, taking the sent bytes', 'id', id, error);
+			}
+			if (usable) {
 				discardIncomingBlobStream(remoteBlob, true);
-				if (tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id)) {
+				if (sameRow) {
 					borrowedAliasBlobs.add(tiedAlias.blob);
 					aliasBorrowed = true;
 					return tiedAlias.blob;
@@ -13943,12 +13955,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		}
 		let stream: any;
 		if (aliasCopySource) {
-			const source = Readable.fromWeb(aliasCopySource.stream());
 			stream = createBlobReceiveStream(blobTimeout);
 			stream.fileId = blobId;
-			// after the open, which can throw
 			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
-			pipeline(source, stream, (error) => {
+			pipeline(aliasSource, stream, (error) => {
 				if (error) logger.debug?.(connectionId, 'copy tail alias copy ended early', 'id', id, error);
 			});
 		} else {

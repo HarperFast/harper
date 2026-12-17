@@ -1483,6 +1483,20 @@ function cancelBlobReclamation(storageInfo: StorageInfo): void {
 	if (pendingReclamation.size === 0) resetDrainedQueue();
 }
 
+/**
+ * Voids any reclamation queued for a stored blob's file before a new record version references it, as encoding that
+ * version would. Returns false while the file is being unlinked, so the caller does not take it.
+ */
+export function retainStoredBlobFile(blob: Blob): boolean {
+	try {
+		cancelBlobReclamation(storageInfoForBlob.get(blob));
+		return true;
+	} catch (error) {
+		if (error instanceof BlobReclamationBusyError) return false;
+		throw error;
+	}
+}
+
 /** A drained queue has no tail to order against and nothing left to wake up for. */
 function resetDrainedQueue(): void {
 	queueTailDeadline = 0;
