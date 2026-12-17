@@ -652,7 +652,7 @@ describe('sqlEngine ILIKE', () => {
 			const long = ilikeExpr('abcdef' + '0'.repeat(9_000) + 'g%');
 			const result = convert(long);
 			assert.strictEqual(result.conditions[0].conditions.length, 64);
-			assert.strictEqual(result.conditions[0].conditions[0].value.length, 9_006);
+			assert.strictEqual(result.conditions[0].conditions[0].value.length, 256);
 			assert.strictEqual(result.residual, long);
 		});
 

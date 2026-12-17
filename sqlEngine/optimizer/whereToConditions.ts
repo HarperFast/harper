@@ -61,9 +61,14 @@ const BINARY_TO_COMPARATOR: Record<string, string> = {
 };
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 // Each spelling of an ILIKE literal is one more index seek.
+=======
+// Each spelling of an ILIKE literal is one more index seek, and planning builds every spelling.
+>>>>>>> 55676e17b (fix(sql): bound the text an ILIKE's spellings may total)
 const MAX_CASE_VARIANTS = 64;
+const MAX_SPELLED_UNITS = MAX_CASE_VARIANTS * 256;
 
 >>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
 const REVERSED_COMPARATOR: Record<string, string> = {
@@ -603,7 +608,7 @@ function spelledLength(literal: string): number {
 	let spellings = 1;
 	for (let i = 0; i < literal.length; i++) {
 		spellings *= caseFoldClass(literal[i]).length;
-		if (spellings > MAX_CASE_VARIANTS) return i;
+		if (spellings > MAX_CASE_VARIANTS || spellings * (i + 1) > MAX_SPELLED_UNITS) return i;
 	}
 	return literal.length;
 }
