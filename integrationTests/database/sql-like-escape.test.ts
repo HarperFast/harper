@@ -26,10 +26,11 @@ const ESCAPE_CASES: { where: string; expected: string[] }[] = [
 	{ where: `ip LIKE 't0!%%' ESCAPE '!'`, expected: ['t0%'] },
 	{ where: `ip LIKE 't0%'`, expected: ['t0!z', 't0%', 't0a'] },
 	{ where: `ip LIKE 't0!%'`, expected: ['t0!z'] },
-	{ where: `ip ILIKE 'keep%'`, expected: ['KEEP-2', 'Keep-1', 'keep-3'] },
-	{ where: `ip ~~* 'KEEP-1'`, expected: ['Keep-1'] },
-	{ where: `ip ILIKE 'k%' AND ip NOT ILIKE 'keep-1'`, expected: ['KEEP-2', 'keep-3'] },
-	{ where: `ip ILIKE 'k%' AND note !~~* '%P-2'`, expected: ['Keep-1', 'keep-3'] },
+	// an ILIKE is never an index driver, so the range keeps sql.engine new from refusing these
+	{ where: `ip >= 'K' AND ip ILIKE 'keep%'`, expected: ['KEEP-2', 'Keep-1', 'keep-3'] },
+	{ where: `ip >= 'K' AND ip ~~* 'KEEP-1'`, expected: ['Keep-1'] },
+	{ where: `ip >= 'K' AND ip ILIKE 'k%' AND ip NOT ILIKE 'keep-1'`, expected: ['KEEP-2', 'keep-3'] },
+	{ where: `ip >= 'K' AND ip ILIKE 'k%' AND note !~~* '%P-2'`, expected: ['Keep-1', 'keep-3'] },
 ];
 
 const REDOS_PATTERNS = ['%_%_%_%_%_%_%_%_%_%_%_%_%_%_Z', '%a%a%a%a%a%a%a%a%a%a%a%a%a%aZ'];

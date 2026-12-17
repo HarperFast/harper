@@ -1386,7 +1386,6 @@ export function searchByIndex(
 		inclusiveEnd = true;
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	}
-	if (searchCondition[ROW_MATCH]) filter ??= filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
 	if (reverse) {
 		let newEnd = start;
@@ -1601,7 +1600,6 @@ export function searchByIndex(
 			return results;
 		}
 		const coverAttribute = covered?.attribute === attribute_name;
-		const overflowRead = { transaction };
 		const coverEntries = coverAttribute || (covered !== undefined && covered.attribute === Table.primaryKey);
 		const dedupe = !scansOneIndexedValue && Boolean(findAttribute(Table.attributes, attribute_name)?.elements);
 		const resolveOverflow =
@@ -1625,7 +1623,7 @@ export function searchByIndex(
 								let recordMatcher: any;
 								if (typeof key === 'string' && key.length > MAX_SEARCH_KEY_LENGTH) {
 									// if it is an overflow string, need to get the actual value from the database
-									recordMatcher = Table.primaryStore.getSync(value, overflowRead);
+									recordMatcher = Table.primaryStore.getSync(value);
 								} else recordMatcher = { [attribute_name]: key };
 								if (this.isSync) return filter(recordMatcher) ? value : SKIP;
 								const pause = (budget ??= new EventLoopBudget()).pause();
@@ -2410,9 +2408,6 @@ export function filterByType(searchCondition, Table, context, filtered, isPrimar
 	if (value instanceof Date) value = value.getTime();
 	const distanceFilter = vectorDistanceFilter(searchCondition, Table, attribute, value);
 	if (distanceFilter) return negated ? (record) => !distanceFilter(record) : distanceFilter;
-	const rowMatch = searchCondition[ROW_MATCH];
-	if (rowMatch)
-		return attributeComparator(attribute, (recordValue) => recordValue != null && rowMatch(String(recordValue)));
 
 	let baseFilter;
 	switch (ALTERNATE_COMPARATOR_NAMES[comparator] || comparator) {
@@ -2843,9 +2838,6 @@ function relationshipScanRuns(table, path: any[], offset: number, comparator, va
 
 // SQL's reading of `ne`: an array or object is a value, so it is not NULL, and an empty array equals no value
 export const WHOLE_NULL = Symbol('wholeNull');
-// A `(text) => boolean` a SQL condition carries: the rows it selects are those its comparator reaches whose value it
-// accepts, so a comparator that reaches a superset still selects exactly (SQL ILIKE, in sqlEngine/DESIGN.md).
-export const ROW_MATCH = Symbol('rowMatch');
 
 // a condition value SQL already read as a typed literal, which `_prepareQueryConditions` must not re-read as URL text
 export const SQL_VALUE = Symbol('sqlValue');

@@ -188,34 +188,32 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 		});
 	}
 
-	describe('a prefix or exact ILIKE on an indexed String column keeps the index driver LIKE has', () => {
-		for (const where of [
-			"name ILIKE 'keep%'",
-			"name ~~* 'keep-1'",
-			"name ILIKE 'customer-%'",
-			"name ILIKE 'σοφ%'",
-			"(name ILIKE 'keep%' OR name = 'drop-4')",
-			"(name ILIKE 'customer-%' OR name = 'drop-4')",
-			"((name ILIKE '%ep-%' AND grp = 'g') OR name = 'drop-4')",
-		]) {
-			it(where, async () => {
-				assert.strictEqual(plansOnV2(where), true);
-				const like = where.replace(/ILIKE|~~\*/, 'LIKE');
-				assert.strictEqual(plansOnV2(like), true, like);
-			});
-		}
-
-		it('and a suffix, substring or negated ILIKE has none, as with LIKE', () => {
-			for (const where of ["name ILIKE '%p-5'", "name ILIKE '%ep%'", "name NOT ILIKE 'keep%'"]) {
+	describe('an ILIKE never drives the index; the rest of the statement must', () => {
+		it('plans a lone ILIKE only when the same LIKE has no index driver either', () => {
+			for (const where of ["name ILIKE 'keep%'", "name ~~* 'keep-1'", "(name ILIKE 'keep%' OR name = 'drop-4')"]) {
+				assert.strictEqual(plansOnV2(where), false, where);
+				assert.strictEqual(plansOnV2(where.replace(/ILIKE|~~\*/, 'LIKE')), true, where);
+			}
+			for (const where of ["name ILIKE '%ep%'", "name NOT ILIKE 'keep%'"]) {
 				assert.strictEqual(plansOnV2(where), false, where);
 				assert.strictEqual(plansOnV2(where.replace('ILIKE', 'LIKE')), false, where);
 			}
 		});
 
-		it('runs on v2 under sql.engine new without full scans', async () => {
-			await assertMatches('new', "name ILIKE 'keep%'", ['k1', 'k2', 'k3']);
-			await assertMatches('new', "name ILIKE 'customer-%'", ['c6', 'c7']);
-			await assertMatches('new', "(name ~~* 'keep-1' OR name = 'drop-4')", ['d4', 'k1']);
+		it('runs on v2 under sql.engine new beside an index driver or a primary-key sort', async () => {
+			for (const where of [
+				"grp = 'g' AND name ILIKE 'keep%'",
+				"(name ILIKE 'keep%' OR name = 'drop-4') AND grp = 'g'",
+				"name ILIKE 'keep%' ORDER BY id",
+			]) {
+				assert.strictEqual(plansOnV2(where), true, where);
+			}
+			await assertMatches('new', "(name ~~* 'keep-1' OR name = 'drop-4') AND grp = 'g'", ['d4', 'k1']);
+			// an OR holding an ILIKE is residual, so this one has no index driver
+			const or = "((name ILIKE '%ep-%' AND grp = 'g') OR name = 'drop-4')";
+			assert.strictEqual(plansOnV2(or), false);
+			await assertMatches('auto', or, ['d4', 'k1', 'k2', 'k3']);
+			await reseed();
 			for (const [where, expected] of [
 				["name ILIKE 'customer-%' ORDER BY id", ['c6', 'c7']],
 				["name ILIKE 'keep%' ORDER BY id DESC LIMIT 2", ['k3', 'k2']],
@@ -227,8 +225,12 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 					where
 				);
 			}
-			await assertMatches('new', "(name ILIKE 'customer-%' OR name = 'drop-4')", ['c6', 'c7', 'd4']);
-			await assertMatches('new', "((name ILIKE '%ep-%' AND grp = 'g') OR name = 'drop-4')", ['d4', 'k1', 'k2', 'k3']);
+		});
+
+		it('fails a lone ILIKE under sql.engine new with full scans off, and runs it on legacy under auto', async () => {
+			await assert.rejects(sql('new', `SELECT id FROM ${TABLE} WHERE name ILIKE 'keep%'`), /no usable index/);
+			const rows = await sql('auto', `SELECT id FROM ${TABLE} WHERE name ILIKE 'keep%'`);
+			assert.deepStrictEqual(sorted(rows.map((row) => row.id)), ['k1', 'k2', 'k3']);
 		});
 	});
 
@@ -255,31 +257,27 @@ describe('SQL ILIKE, NOT ILIKE, ~~* and !~~* match case-insensitively on both en
 		});
 	});
 
-	it('selects exactly through the index when the pattern holds a character whose key encoding depends on length', async () => {
+	it('matches characters outside the Basic Multilingual Plane, control characters and long values', async () => {
 		const rows = [
 			{ id: 'e1', grp: 'e', name: '\ud83d\ude00Keep' },
 			{ id: 'e2', grp: 'e', name: '\ud83d\ude00drop' },
 			{ id: 'e3', grp: 'e', name: 'ab\ud83d\ude00' },
-			{ id: 'e5', grp: 'e', name: 'Lone\ud83d' + 'x'.repeat(80) },
-			{ id: 'e6', grp: 'e', name: 'Lone\ufffd' + 'x'.repeat(80) },
+			{ id: 'e4', grp: 'e', name: 'Nul\u0000' + 'x'.repeat(80) },
 		];
 		try {
 			for (const row of rows) await T.put(row);
-			const ids = async (where) =>
-				sorted((await sql('new', `SELECT id FROM ${TABLE} WHERE ${where}`)).map((row) => row.id));
-			assert.deepStrictEqual(await ids("name ILIKE '\ud83d\ude00KEEP%'"), ['e1']);
-			assert.deepStrictEqual(await ids("name ILIKE 'AB\ud83d%'"), ['e3']);
-			assert.deepStrictEqual(await ids("(name ILIKE '\ud83d\ude00k%' OR name = 'drop-4')"), ['d4', 'e1']);
-			// a stored value, and an index key of 63 units or more, holds a lone surrogate as U+FFFD, so the key of the
-			// pattern's text would also find e6, which the matcher rejects
-			const lone = `name ILIKE 'lone\ud83d${'x'.repeat(80)}'`;
-			assert.deepStrictEqual(await ids(lone), []);
-			process.env.HARPER_SQL_ENGINE = 'legacy';
+			for (const engine of ['new', 'legacy']) {
+				const ids = async (where) =>
+					sorted((await sql(engine, `SELECT id FROM ${TABLE} WHERE grp = 'e' AND ${where}`)).map((row) => row.id));
+				assert.deepStrictEqual(await ids("name ILIKE '\ud83d\ude00KEEP%'"), ['e1'], engine);
+				assert.deepStrictEqual(await ids("name ILIKE 'AB\ud83d%'"), ['e3'], engine);
+				assert.deepStrictEqual(await ids("name NOT ILIKE '\ud83d\ude00k%'"), ['e2', 'e3', 'e4'], engine);
+			}
+			const v2 = await sql('new', `SELECT id FROM ${TABLE} WHERE grp = 'e' AND name ILIKE 'nul\u0000x%'`);
 			assert.deepStrictEqual(
-				sorted((await sql('legacy', `SELECT id FROM ${TABLE} WHERE grp = 'e' AND ${lone}`)).map((row) => row.id)),
-				[]
+				v2.map((row) => row.id),
+				['e4']
 			);
-			assert.deepStrictEqual(await ids("((grp = 'e' AND name ILIKE '\u0000%') OR name = 'drop-4')"), ['d4']);
 		} finally {
 			for (const row of rows) await T.delete(row.id);
 		}
