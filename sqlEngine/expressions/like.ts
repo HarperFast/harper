@@ -46,6 +46,11 @@ export function compileLike(pattern: string, escape?: string, caseInsensitive = 
 	return compileLikeTokens(tokenizeLike(pattern, escape), caseInsensitive);
 }
 
+const ASCII_FOLD_CLASSES: readonly (readonly string[])[] = Array.from({ length: 128 }, (_, code) => {
+	const unit = String.fromCharCode(code);
+	const other = unit.toUpperCase() !== unit ? unit.toUpperCase() : unit.toLowerCase();
+	return Object.freeze(other !== unit ? [unit, other] : [unit]);
+});
 let nonAsciiFoldClasses: Map<string, readonly string[]> | undefined;
 
 /**
@@ -53,12 +58,8 @@ let nonAsciiFoldClasses: Map<string, readonly string[]> | undefined;
  * with the same non-unicode RegExp `i` Canonicalize (ECMA-262 22.2.2.7.3), under which ASCII is closed.
  */
 export function caseFoldClass(unit: string): readonly string[] {
-	if (unit.charCodeAt(0) < 128) {
-		const upper = unit.toUpperCase();
-		if (upper !== unit) return [unit, upper];
-		const lower = unit.toLowerCase();
-		return lower !== unit ? [unit, lower] : [unit];
-	}
+	const code = unit.charCodeAt(0);
+	if (code < 128) return ASCII_FOLD_CLASSES[code];
 	nonAsciiFoldClasses ??= buildNonAsciiFoldClasses();
 	return nonAsciiFoldClasses.get(canonicalize(unit)) ?? [unit];
 }

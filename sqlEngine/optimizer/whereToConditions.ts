@@ -24,7 +24,11 @@ import { caseFoldClass, tokenizeLike } from '../expressions/like.ts';
 import { isBigintSpelling } from '../expressions/values.ts';
 import { autoCast } from '../../utility/common_utils.ts';
 import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
+<<<<<<< HEAD
 >>>>>>> c668a2393 (fix(sql): match ILIKE, NOT ILIKE, ~~* and !~~* case-insensitively on the v2 engine)
+=======
+import { MAX_SEARCH_KEY_LENGTH } from '../../utility/lmdb/terms.ts';
+>>>>>>> 74ce0f1ba (fix(sql): spell an ILIKE only within the index key's first 256 units; share ASCII fold classes)
 
 export interface DirectCondition {
 	attribute?: string;
@@ -613,7 +617,10 @@ function likeShape(
 function spelledLength(literal: string, maxSpellings = MAX_CASE_VARIANTS): number {
 	let spellings = 1;
 	for (let i = 0; i < literal.length; i++) {
-		spellings *= caseFoldClass(literal[i]).length;
+		const units = caseFoldClass(literal[i]).length;
+		// an index key keeps only its first MAX_SEARCH_KEY_LENGTH units, so spellings differing past them seek one range
+		if (units > 1 && i >= MAX_SEARCH_KEY_LENGTH) return i;
+		spellings *= units;
 		if (spellings > maxSpellings || spellings * (i + 1) > MAX_SPELLED_UNITS) return i;
 	}
 	return literal.length;
