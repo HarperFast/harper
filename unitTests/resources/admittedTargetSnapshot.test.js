@@ -241,19 +241,33 @@ describe('admittedTargetSnapshot', () => {
 		// a select that changes between reads never gets the snapshot stored for another select
 		const shared = admittedTargetSnapshot(target('/getter', { select: ['a'] }));
 		assert.notStrictEqual(admittedTargetSnapshot(getterTarget('/getter', 'select', [['b'], ['a']])), shared);
-		// conditions keyed as value 1 but copied as value 2: stored under the key for 1, which the copy is not
+		// conditions that change between reads: a target holding the other value never gets that copy
 		const fromConditions = admittedTargetSnapshot(
 			getterTarget('/getter-conditions', 'conditions', [[{ attribute: 'x', value: 1 }], [{ attribute: 'x', value: 2 }]])
 		);
 		assert.strictEqual(fromConditions.conditions[0].value, 2);
 		const conditionsOne = () => target('/getter-conditions', { conditions: [{ attribute: 'x', value: 1 }] });
 		const first = admittedTargetSnapshot(conditionsOne());
-		assert.notStrictEqual(first, fromConditions, 'the copy holding value 2 was dropped when its key did not match');
+		assert.notStrictEqual(first, fromConditions, 'a target with value 1 never gets the copy holding value 2');
 		assert.strictEqual(first.conditions[0].value, 1);
 		assert.ok(!Object.isFrozen(fromConditions));
-		// the entry that replaced it does match, and is shared from then on
 		assert.strictEqual(admittedTargetSnapshot(conditionsOne()), first);
 		assert.ok(Object.isFrozen(first));
+		// keyed as one value and copied as another: stored under the key for the first, which its first share checks
+		const extraGetter = getterTarget('/getter-extra', 'extra', ['keyed', 'copied']);
+		const fromExtra = admittedTargetSnapshot(extraGetter);
+		assert.strictEqual(fromExtra.extra, 'copied');
+		const keyed = () => target('/getter-extra', { extra: 'keyed' });
+		const verified = admittedTargetSnapshot(keyed());
+		assert.notStrictEqual(verified, fromExtra, 'a copy whose own key differs is dropped, not shared');
+		assert.ok(!Object.isFrozen(fromExtra));
+		assert.strictEqual(admittedTargetSnapshot(keyed()), verified);
+		// a select read as names, then as null by the copy: not cached, so later subscribes to the topic still work
+		const nullSelect = getterTarget('/getter-null', 'select', [['a'], ['a'], null]);
+		assert.strictEqual(admittedTargetSnapshot(nullSelect).select, null);
+		const named = () => target('/getter-null', { select: ['a'] });
+		const firstNamed = admittedTargetSnapshot(named());
+		assert.strictEqual(admittedTargetSnapshot(named()), firstNamed);
 		// string conditions on the first read, an array after: never keyed, so never shared or frozen
 		const fromString = admittedTargetSnapshot(
 			getterTarget('/getter-string', 'conditions', ['abc', [{ attribute: 'x', value: 1 }]])
@@ -285,8 +299,7 @@ describe('admittedTargetSnapshot', () => {
 			assert.deepStrictEqual(cloneRequestTarget(snapshot), cloneRequestTarget(fixture));
 			assert.strictEqual(snapshot.toString(), cloneRequestTarget(fixture).toString());
 		}
-		// a query that is not a RequestTarget lacks the properties its copy's constructor sets, so the copy's key differs
-		// from the query's and it is never shared, but it is still copied alike
+		// a query that is not a RequestTarget is never shared, but it is still copied alike
 		const plain = () => Object.assign(Object.create(null), { id: 'plain', select: ['a'] });
 		const first = admittedTargetSnapshot(plain());
 		assert.notStrictEqual(admittedTargetSnapshot(plain()), first);

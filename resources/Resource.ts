@@ -1246,15 +1246,16 @@ interface SharedAdmission {
 
 /** @internal */
 export function admittedTargetSnapshot(query: any, shareable = true): RequestTarget {
-	if (!shareable) return cloneRequestTarget(query);
-	const search = query instanceof URLSearchParams ? query.toString() : undefined;
+	// any other query (a plain object, a bare URLSearchParams) lacks the fields its copy's class sets, so the copy's
+	// key could never match the query's
+	if (!shareable || !(query instanceof RequestTarget)) return cloneRequestTarget(query);
+	const search = query.toString();
 	// a role's select is a long list of names: comparing it costs less than hashing it into the key
-	const select = query?.select;
+	const select = query.select;
 	const names = isNameList(select) ? select : undefined;
 	// keyed from the query, so a hit returns a stored snapshot without copying the target; a snapshot is only ever
-	// shared once its own key matches (verifySnapshot), so a getter that reads differently cannot make them disagree.
-	// null, not undefined: the copy is a URLSearchParams, but a query that was not has no search to key
-	const key = admissionKey(query, search ?? null, names !== undefined);
+	// shared once its own key matches (verifySnapshot), so a getter that reads differently cannot make them disagree
+	const key = admissionKey(query, search, names !== undefined);
 	if (key === undefined) return cloneRequestTarget(query, search, AdmittedTarget);
 	let shared = sharedSnapshots.get(key);
 	if (shared === undefined) {
@@ -1278,9 +1279,12 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 		return admission.snapshot;
 	}
 	const copy = cloneRequestTarget(query, search, AdmittedTarget);
+	// the copy's own select, never the caller's, so names compared against it later cannot change under it; a getter
+	// may have given the copy something else, and only a name list can be compared
+	const copiedNames = copy.select;
+	if (names !== undefined && !isNameList(copiedNames)) return copy;
 	if (shared.length >= MAX_SELECTS_PER_TARGET) shared.shift();
-	// the copy's own select, never the caller's: names compared against it later must not change under it
-	shared.push({ names: names === undefined ? undefined : (copy.select as string[]), snapshot: copy });
+	shared.push({ names: names === undefined ? undefined : (copiedNames as string[]), snapshot: copy });
 	return copy;
 }
 
@@ -1288,13 +1292,13 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
  * Checked on a stored snapshot's first share, so a target admitted only once (a per-connection topic) never pays for
  * it: the copy's own key must be the one it is stored under, and only then is it frozen.
  */
-function verifySnapshot(admission: SharedAdmission, key: string, search: string | undefined): boolean {
+function verifySnapshot(admission: SharedAdmission, key: string, search: string): boolean {
 	const { snapshot } = admission;
 	// an own __proto__ was assigned through the setter, giving the copy a prototype deepFreeze would not reach
 	if (Object.getPrototypeOf(snapshot) !== AdmittedTarget.prototype) return false;
 	const listed = admission.names !== undefined;
 	if (listed && !isNameList(snapshot.select)) return false;
-	if (admissionKey(snapshot, search ?? null, listed) !== key) return false;
+	if (admissionKey(snapshot, search, listed) !== key) return false;
 	userRuntimeModule.deepFreeze(snapshot);
 	admission.verified = true;
 	return true;
