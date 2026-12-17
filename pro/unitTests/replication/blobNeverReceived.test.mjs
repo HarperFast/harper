@@ -15,6 +15,10 @@ import {
 	isPermanentSourceBlobErrorCode,
 	isRetriableSourceBlobReadError,
 	skipsNeverReceivedBlob,
+	isSourceBlobNeverReceivedError,
+	isUnrecoverableSourceBlobError,
+	markSourceBlobNeverReceived,
+	markSourceBlobUnavailable,
 } from '#src/pro/replication/replicationConnection';
 
 describe('the never-received blob frame (#5527)', () => {
@@ -47,18 +51,28 @@ describe('the never-received blob frame (#5527)', () => {
 				origin: 'origin',
 				thisNode: 'self',
 				peer: 'relay',
+				subscribedHere: false,
 				directOrigins: [],
-				recoveringOwnWrites: false,
 				...overrides,
 			});
 		assert.equal(route({ directOrigins: ['origin'] }), true, 'the origin reaches this node directly');
 		assert.equal(route({}), false, 'this may be the only route carrying the origin');
 		assert.equal(route({ origin: undefined, directOrigins: ['origin'] }), false, 'an unnamed origin holds');
+		// a failover relay: the exclusion set still lists the origin, but this connection is what carries it
+		assert.equal(route({ directOrigins: ['origin'], subscribedHere: true }), false);
 		// the exclusion set lists every direct peer, this one included: its own writes arrive only here
 		assert.equal(route({ origin: 'relay', directOrigins: ['relay'] }), false);
-		assert.equal(route({ origin: 'self' }), true, "an echo of this node's own row");
-		assert.equal(route({ origin: 'self', recoveringOwnWrites: true }), false, 'the echo is the recovery');
+		assert.equal(route({ origin: 'self', directOrigins: ['self'] }), false, 'no other route owes a node its own rows');
 		assert.equal(route({ pointFetch: true, origin: undefined }), true, 'a point fetch owes no delivery');
+	});
+
+	it('a skip keeps the local file a placeholder, so this node reports never received in turn', () => {
+		const skipped = markSourceBlobNeverReceived(new Error('Blob error'));
+		assert.equal(isUnrecoverableSourceBlobError(skipped), true);
+		assert.equal(isSourceBlobNeverReceivedError(skipped), true);
+		// core stamps PENDING only for an error without this mark, and deletes nothing for it
+		assert.equal(skipped.sourceBlobUnavailable, undefined);
+		assert.equal(isSourceBlobNeverReceivedError(markSourceBlobUnavailable(new Error('gone'))), false);
 	});
 
 	it('is sent only for a placeholder no registered receive is completing', () => {
