@@ -54,7 +54,12 @@ import {
 	reportDeliveryHealth,
 	verificationRefusalReason,
 } from './mqttMetrics.ts';
-import { DatabaseGenerationChangedError, ResumeHistoryUnavailableError } from '../utility/errors/hdbError.ts';
+import {
+	DatabaseGenerationChangedError,
+	ResumeHistoryUnavailableError,
+	SubscriptionOverflowError,
+} from '../utility/errors/hdbError.ts';
+import { METRIC } from '../resources/analytics/metadata.ts';
 import {
 	assertNoDeferredCredentialRejection,
 	getAuthenticationRejectedInPlace,
@@ -429,6 +434,8 @@ interface MqttConnection {
 	drainingWill?: boolean;
 	/** A connection is refused at most once, however many packets it sends after the first refusal. */
 	refused: boolean;
+	/** Its DISCONNECT is sent and its socket is closing: a shutdown still takes its will, and sends it nothing more. */
+	closing?: boolean;
 }
 const liveConnections = new Set<MqttConnection>();
 const mqttListeners: (SocketServer | void)[] = [];
@@ -603,16 +610,19 @@ async function prepareShutdownWills(
 			protocolVersion: 5,
 		});
 		for (const connection of liveConnections) {
+			// one already closing has sent its DISCONNECT, its last packet, and ended its socket
+			const alreadyClosing = connection.closing;
+			connection.closing = true;
 			try {
 				// recorded now: the close events can arrive after the exit flush has sent its last report
 				markClose(connection.socket, MQTT_REASON.SHUTDOWN);
 				recordConnectionEnd(connection, closeCauseOf(connection.socket));
-				if (connection.mqttOptions.protocolVersion >= 5) connection.send(disconnectPacket);
+				if (!alreadyClosing && connection.mqttOptions.protocolVersion >= 5) connection.send(disconnectPacket);
 			} catch (error) {
 				mqttLog.debug?.('Could not notify MQTT connection of shutdown', error);
 			} finally {
 				try {
-					closeSocket(connection.socket);
+					if (!alreadyClosing) closeSocket(connection.socket);
 				} catch (error) {
 					mqttLog.debug?.('Could not close MQTT connection during shutdown', error);
 				}
@@ -739,8 +749,18 @@ function refuseDrainingConnect(connection: MqttConnection, protocolVersion: numb
 		closeSocket(socket);
 	}
 }
+let closeGrace = 10_000;
+export function setCloseGraceForTests(milliseconds: number): number {
+	const previous = closeGrace;
+	closeGrace = milliseconds;
+	return previous;
+}
 function closeSocket(socket) {
 	return socket.close ? socket.close() : socket.end();
+}
+function dropSocket(socket) {
+	if (socket?.destroy) socket.destroy();
+	else socket?.terminate?.();
 }
 function parseFailed(connection: MqttConnection | null, error) {
 	mqttLog.warn?.('MQTT parsing error, closing connection:', error?.message);
@@ -750,8 +770,7 @@ function parseFailed(connection: MqttConnection | null, error) {
 		refuseConnection(connection, reason);
 		markClose(socket, reason);
 	} else markClose(socket, MQTT_REASON.PROTOCOL_ERROR);
-	if (socket?.destroy) socket.destroy();
-	else socket?.terminate();
+	dropSocket(socket);
 }
 function releaseParser(reading) {
 	reading.target = reading.connection = null;
@@ -779,8 +798,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let disconnected;
 	// set by a failed delivery, so sibling subscriptions stop writing before the aborted socket's 'close' arrives
 	let aborted = false;
-	// set once closeConnection ends the transport, so a publish settling later writes no acknowledgement after the end
-	let closing = false;
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
@@ -805,6 +822,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		session: undefined,
 		disconnectRecorded: false,
 		refused: false,
+		closing: false,
 	};
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
@@ -813,7 +831,21 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		return session.terminated || disconnected || aborted || !liveConnections.has(connection);
 	}
 	function closeConnection(error?: Error) {
+		// a failure can reach here through its session and again through the packet that raised it
+		if (connection.closing) return;
+		connection.closing = true;
 		if (error) markClose(socket, closeCauseFor(error));
+		aborted = true;
+		const overflowed = error instanceof SubscriptionOverflowError;
+		if (overflowed) {
+			// the keepalive could drop the connection before a client that reads again takes its DISCONNECT
+			session?.stopKeepalive?.();
+			try {
+				recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'mqtt');
+			} catch (recordError) {
+				mqttLog.warn?.('Could not record a subscription overflow', recordError);
+			}
+		}
 		try {
 			if (mqttOptions.protocolVersion >= 5) {
 				const packet: any = {
@@ -824,6 +856,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const describable =
 					error instanceof DatabaseGenerationChangedError ||
 					error instanceof ResumeHistoryUnavailableError ||
+					error instanceof SubscriptionOverflowError ||
 					hasClientSafeMessage(error);
 				const reasonString =
 					describable && error.message && sendProblemInformation ? boundedReasonString(error.message) : undefined;
@@ -837,7 +870,13 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		} catch (sendError) {
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
-			closing = true;
+			// A peer that is gone, or stopped reading, never answers the end. Its keepalive drops it then; with none
+			// running (an overflow stopped it, or the client asked for none) this does.
+			if (!session?.keepaliveTimer) {
+				const dropTimer = setTimeout(dropSocket, closeGrace, socket).unref();
+				// before the close: a transport can emit 'close' from within it
+				socket.once('close', () => clearTimeout(dropTimer));
+			}
 			closeSocket(socket);
 		}
 	}
@@ -868,6 +907,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		else socket?.terminate();
 	}
 	function onMessage(data) {
+		if (connection.closing) return;
 		// a destroyed socket can still deliver what it had already read
 		if (admission === REFUSED) {
 			parser = undefined;
@@ -951,8 +991,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		markClose(socket, MQTT_REASON.SERVER_ERROR);
 		// what this turn sent before the failed delivery goes out, as it would had it not been held
 		send.release?.();
-		if (socket.destroy) socket.destroy();
-		else socket.terminate();
+		// a closing connection has its DISCONNECT queued, which a destroy would discard
+		if (!connection.closing) dropSocket(socket);
 		return false;
 	};
 	// consecutive messages under one topic string (a record's, or one fan-out's) share its first
@@ -1030,9 +1070,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 	const listener = (topic, message, messageId, subscription, version, dup, latencySample) => {
 		try {
-			if (disconnected || aborted) {
-				// a delivery already past the subscription when the client left or a failed delivery aborted
-				// the connection; onClose ends the session
+			if (disconnected || aborted || connection.closing) {
+				// a delivery already past the subscription when the client left, a failed delivery aborted the
+				// connection, or a shutdown sent its DISCONNECT; onClose ends the session
 				mqttLog.debug?.(
 					`Session ${session?.sessionId} ${aborted ? 'aborted' : 'disconnected'} while trying to send message to ${topic}`
 				);
@@ -1046,7 +1086,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			if (typeof (encoded as any)?.then === 'function') {
 				const serialized: any = resolveSharedPayload(encoding, message, request, version).then(
 					(payload) =>
-						disconnected || aborted
+						disconnected || aborted || connection.closing
 							? false
 							: deliver(topic, payload, encoding, messageId, subscription, dup, latencySample),
 					failDelivery
@@ -1061,6 +1101,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 
 	const handlePacket = async (packet: any, reading?: any) => {
+		if (connection.closing) return;
 		const command = packet.cmd;
 		// before any wait, so a refusal lands in the turn that parsed the packet, and stops its parser
 		if (command === 'connect') {
@@ -1275,6 +1316,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					// a SUBACK carries one reason string for the whole packet, so the first refusal's is the one sent
 					let refusalMessage: string | undefined;
 					for (const subscription of packet.subscriptions) {
+						if (connection.closing) break;
 						let grantedQos;
 						try {
 							const grantedSubscription = await session.addSubscription(subscription, subscription.qos >= 1);
@@ -1314,7 +1356,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						delete subackPacket.properties;
 						suback = generate(subackPacket, mqttOptions);
 					}
-					sendPacket(send, suback, 'suback');
+					if (!connection.closing) sendPacket(send, suback, 'suback');
 					break;
 				case 'unsubscribe': {
 					const granted = [];
@@ -1351,7 +1393,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					if (track) connection.publishing = (connection.publishing ?? 0) + 1;
 					try {
 						const acknowledgement = await publication;
-						if (acknowledgement && !(disconnected || aborted || closing))
+						if (acknowledgement && !(disconnected || aborted || connection.closing))
 							generateAndSendPacket(acknowledgement, packet.topic);
 					} finally {
 						if (track && --connection.publishing === 0) connection.publishesFinished?.();
@@ -1368,7 +1410,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						pubrel[0] = 0x62;
 						pubrel[1] = 2;
 						pubrel.writeUInt16BE(packet.messageId, 2);
-						sendPacket(send, pubrel, 'pubrel');
+						if (!connection.closing) sendPacket(send, pubrel, 'pubrel');
 					} else generateAndSendPacket({ cmd: 'pubrel', messageId: packet.messageId, reasonCode: 0x92 }); // packet identifier not found
 					break;
 				}
@@ -1419,7 +1461,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			}
 		}
 		function generateAndSendPacket(packetData, path?) {
-			sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);
+			// a packet handled across an await can finish after the connection sent its DISCONNECT
+			if (!connection.closing) sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);
 		}
 		async function publish(packet) {
 			const responseCmd = packet.qos === 2 ? 'pubrec' : 'puback';

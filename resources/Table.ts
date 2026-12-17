@@ -930,6 +930,23 @@ export function describeTtlValue(value: unknown): string {
 const TEST_WRITE_KEY_BUFFER = Buffer.allocUnsafeSlow(8192);
 const MAX_KEY_BYTES = 1978;
 const EVENT_HIGH_WATER_MARK = 100;
+const DEFAULT_MAX_QUEUED_EVENTS = 10_000;
+// a reload re-send after go-live queues up to EVENT_HIGH_WATER_MARK rows between waits for the consumer
+const MIN_MAX_QUEUED_EVENTS = 1000;
+let configuredMaxQueuedEvents: unknown = Symbol('unread');
+let maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS;
+export function subscriptionQueueLimit(): number {
+	const configured = envMngr.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+	if (configured === configuredMaxQueuedEvents) return maxQueuedEvents;
+	configuredMaxQueuedEvents = configured;
+	if (configured == null) return (maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS);
+	const limit = Number(configured);
+	if (Number.isSafeInteger(limit) && limit >= MIN_MAX_QUEUED_EVENTS) return (maxQueuedEvents = limit);
+	harperLogger.warn?.(
+		`subscriptions.maxQueuedEvents must be an integer of at least ${MIN_MAX_QUEUED_EVENTS}, but is ${configured}; using ${DEFAULT_MAX_QUEUED_EVENTS}`
+	);
+	return (maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS);
+}
 const REPLAY_YIELD_INTERVAL = 100; // yield to the event loop every N records during subscription replay
 const UNREACHED_LOG_POLL_MS = 100;
 const UNREACHED_LOG_LIMIT_MS = 5000;
@@ -981,6 +998,8 @@ const RELOAD_REFUSAL =
  * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+/** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
+export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
@@ -2371,6 +2390,12 @@ type SubscriberState = {
 	endsAtReload: boolean;
 	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
 	closesOnGap: boolean;
+	queueLimit: number;
+	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
+	replaySent: number;
+	/** How far live events held during the replay have outrun what the consumer took, as of `pendingTaken`. */
+	pendingLag: number;
+	pendingTaken: number;
 };
 
 type ProgressState = {
@@ -2423,7 +2448,9 @@ function fenceReload(state: SubscriberState, markerKey: number) {
 		progress.emitCheckpoint = undefined;
 		subscription.send = progress.queueSend;
 	}
-	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
+	// during a replay the frame is one more event its reader takes, which the replay's lag is credited from
+	if (subscription.send({ type: 'checkpoint', reloadedAt: markerKey }) && state.pendingRealTimeQueue)
+		state.replaySent++;
 }
 
 function failSubscription(subscription: any, error: any) {
@@ -3767,6 +3794,8 @@ export function makeTable(options): TableResourceClass {
 						supportsTransactions: true,
 						// don't need the current state, should be up-to-date
 						omitCurrent: true,
+						// the apply loop subscribes once: a limit that closed it would end the source's updates for good
+						[UNLIMITED_QUEUE]: true,
 					};
 					const subscribeOnThisThread = source.subscribeOnThisThread
 						? source.subscribeOnThisThread(applicationWorkerIndex(), subscriptionOptions)
@@ -11157,6 +11186,10 @@ export function makeTable(options): TableResourceClass {
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
 				closesOnGap: portable,
+				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
+				replaySent: 0,
+				pendingLag: 0,
+				pendingTaken: 0,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -11894,6 +11927,9 @@ export function makeTable(options): TableResourceClass {
 					}
 					state.pendingRealTimeQueue = null;
 				}
+				// a resumed record's history goes out unpaced, and counting it would close the subscription on every reconnect
+				const taken = state.replaySent - (subscription.queue?.length ?? 0);
+				subscription.limitQueued(state.queueLimit, Math.max(0, state.pendingLag - (taken - state.pendingTaken)));
 				if (state.reloadPending) scheduleReloadResnapshot(state);
 				settleResume?.(isActive());
 				if (state.reportingProgress) goLive(subscription);
@@ -11901,8 +11937,12 @@ export function makeTable(options): TableResourceClass {
 				replayReader?.memo.close();
 				replayMemo?.close();
 				replayMemo = replayReader = undefined;
+				if (!isActive()) state.pendingRealTimeQueue = null;
 			});
-			result.catch((error) => failSubscription(subscription, error));
+			result.catch((error) => {
+				failSubscription(subscription, error);
+				if (!isActive()) state.pendingRealTimeQueue = null;
+			});
 			if (settleResume) {
 				const settleUnverified = () => settleResume?.(false);
 				result.then(settleUnverified, settleUnverified);
@@ -13724,13 +13764,23 @@ export function makeTable(options): TableResourceClass {
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
-			// Queued events are filtered when the queue drains through send() below; events sent
-			// directly (queue already drained) are filtered here. Each event is filtered once.
+			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
+			// it sends can be refreshed to the record's current value.
+			if (state.allowsEvent && !state.allowsEvent(event)) return;
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
+				// credited with the replay events the reader took since the last. A reader holding nothing it was sent is not
+				// behind: the replay has nothing for it yet (a history it is still collecting, rows its filter hides)
+				const queued = this.queue?.length ?? 0;
+				const taken = state.replaySent - queued;
+				state.pendingLag = Math.max(0, state.pendingLag - (taken - state.pendingTaken));
+				state.pendingTaken = taken;
+				if (queued > 0 && ++state.pendingLag > state.queueLimit) {
+					state.pendingRealTimeQueue.length = 0;
+					this.overflow();
+				}
 			} else {
-				if (state.allowsEvent && !state.allowsEvent(event)) return;
 				if (databaseName !== 'system') {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
@@ -13832,8 +13882,10 @@ export function makeTable(options): TableResourceClass {
 	function sendTrackingLate(this: any, event: any) {
 		const progress: ProgressState = this.progressState;
 		const lateSends = progress.lateSends;
-		// a for-await consumer takes the next event only after finishing the last, so only that one can be in hand
-		if (lateSends.length > 0) pruneLate(progress, this.sentCount - (this.queue?.length ?? 0) - 1);
+		// a for-await consumer takes the next event only after finishing the last, so only that one can be in hand;
+		// a close's final message follows a queue it emptied, whose late events were discarded, not consumed
+		if (lateSends.length > 0 && this.closedWith === undefined)
+			pruneLate(progress, this.sentCount - (this.queue?.length ?? 0) - 1);
 		const ordinal = ++this.sentCount;
 		const key = event?.localTime;
 		if (typeof key === 'number' && !event.fromScan) {
@@ -14056,7 +14108,9 @@ export function makeTable(options): TableResourceClass {
 		if (databaseName !== 'system') {
 			recordAction(event.size ?? 1, 'db-message', tableName, null);
 		}
-		return subscription.send(event);
+		if (!subscription.send(event)) return false;
+		state.replaySent++;
+		return true;
 	}
 	// A copyApply base copy back-fills rows as snapshots with NO per-row audit entries, so the live
 	// listener never fires for them and an already-connected subscriber would miss them until
