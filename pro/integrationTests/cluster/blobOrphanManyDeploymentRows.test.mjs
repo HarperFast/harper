@@ -209,7 +209,14 @@ suite('Interrupted full copy past many missing deployment payloads (harper#1472)
 		ok(partial.pad < PADDING, 'B copied the whole table before it could be interrupted');
 		const mark = await logMark(ctx.nodeB);
 		await restartNode(ctx.nodeB);
-		await assertConvergedAndLive(ctx, () => readLogSince(ctx.nodeB, mark));
+		// a finalize the old process logged while shutting down precedes the restarted copy's request
+		const restartedCopy =
+			/(Requesting full copy|Resuming interrupted copy) of database system |database system without an active copy; requesting a full copy/;
+		await assertConvergedAndLive(ctx, async () => {
+			const since = await readLogSince(ctx.nodeB, mark);
+			const request = since.search(restartedCopy);
+			return request === -1 ? '' : since.slice(request);
+		});
 	});
 });
 
