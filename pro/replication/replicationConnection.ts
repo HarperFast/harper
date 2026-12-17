@@ -640,6 +640,54 @@ const MAX_PAYLOAD = env.get('replication_maxPayload') ?? 100_000_000;
 const COPY_FLUSH_BYTES = Math.floor(MAX_PAYLOAD * 0.9);
 
 /**
+ * How one record takes a copy-tail alias (replication/DESIGN.md note 8): `false` when it cannot, `true` for a copy of
+ * the stored file, or, for a log frame's record of the alias's own row, the release of the file hold its borrow took.
+ * Only the log-frame decode hands a borrow to its frame, so any other caller (GET_RECORD) copies. The hold is taken
+ * before the stored file is probed, so a reclaim queued in between cannot remove the file the borrow relies on.
+ */
+export function claimCopyTailAlias(
+	alias: { blob: any; table: string; keyId: unknown },
+	tableName: string | undefined,
+	id: any,
+	logKey: number | undefined,
+	holdFile: (blob: any) => (() => void) | null,
+	storedFilePresent: (blob: any) => boolean
+): boolean | (() => void) {
+	const sameRow = logKey !== undefined && alias.table === tableName && alias.keyId === writeKeyId(id);
+	const hold = sameRow ? holdFile(alias.blob) : undefined;
+	if (hold === null) return false;
+	let present = false;
+	try {
+		present = storedFilePresent(alias.blob);
+	} finally {
+		if (!present) hold?.();
+	}
+	return present && (hold ?? true);
+}
+
+/** Releases a frame's copy-tail borrow holds. */
+export function releaseBorrowHolds(holds: (() => void)[] | undefined): void {
+	if (holds) for (const release of holds) release();
+}
+
+/**
+ * Sends a frame's end_txn, whose onCommit or onFailure releases the borrow holds and queued copy rows it carries. A
+ * refused send runs neither, so they are released here. Returns whether the event was taken.
+ */
+export function sendFrameEndTxn(
+	subscription: any,
+	endTxnEvent: any,
+	borrowHolds: (() => void)[] | undefined,
+	queuedCopyRows: any[] | undefined,
+	releaseQueuedCopyRows: (queued: any[]) => void
+): boolean {
+	if (subscription.send(endTxnEvent) !== false) return true;
+	if (queuedCopyRows) releaseQueuedCopyRows(queuedCopyRows);
+	releaseBorrowHolds(borrowHolds);
+	return false;
+}
+
+/**
  * Drops an incoming transfer no record will consume. With no stream yet, a tombstone drops its chunks until the final
  * one; `onlyActive` is for a transfer whose chunks may already have finished, where a tombstone has no final chunk to
  * retire it and would drop a later send of the same file key.
@@ -7617,6 +7665,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	const blobSavesInFlight = new Map<string, number>();
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
+	const aliasFilePresent = (blob: any) => {
+		if (blobSaveInFlight(blob)) return true;
+		const path = getFilePathForBlob(blob);
+		return !!path && existsSync(path);
+	};
 	// Log-frame transfers of a tied record, by stream key, to the row's stored blob. The sender streams a file once
 	// for every record of its send, so a later record sharing a dropped transfer takes the same file instead.
 	const tiedLogBlobAliases = new Map<string, { blob: any; at: number; table: string; keyId: unknown }>();
@@ -13930,7 +13983,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
-					if (endTxnBorrowHolds) for (const release of endTxnBorrowHolds) release();
+					releaseBorrowHolds(endTxnBorrowHolds);
 					if (!afterCommit) {
 						outstandingCommits--;
 						if (commitBacklogPaused) {
@@ -13945,7 +13998,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
 					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
-					if (endTxnBorrowHolds) for (const release of endTxnBorrowHolds) release();
+					releaseBorrowHolds(endTxnBorrowHolds);
 					if (event) {
 						const latency = Date.now() - event.timestamp;
 						if (databaseName !== 'system') {
@@ -14064,11 +14117,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			if (frameSettle) endTxnEvent.onSettled = frameSettle;
 			endTxnBorrowHolds = frameBorrowHolds;
 			frameBorrowHolds = undefined;
-			// a refused end_txn runs neither onCommit nor onFailure, so release what they would have
-			if (tableSubscriptionToReplicator.send(endTxnEvent) === false) {
-				if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
-				if (endTxnBorrowHolds) for (const release of endTxnBorrowHolds) release();
-			}
+			sendFrameEndTxn(
+				tableSubscriptionToReplicator,
+				endTxnEvent,
+				endTxnBorrowHolds,
+				frameQueuedCopyRows,
+				releaseQueuedCopyRows
+			);
 			frameSettle = undefined;
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
@@ -14107,7 +14162,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				reportFailure: reportCloneCopyFailure,
 			});
 		} finally {
-			if (frameBorrowHolds) for (const release of frameBorrowHolds) release();
+			releaseBorrowHolds(frameBorrowHolds);
 			if (frameOpen) {
 				frameOpen = false;
 				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream, onSettled: frameSettle });
@@ -14775,27 +14830,23 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		let aliasCopySource: any;
 		let aliasSource: Readable | undefined;
 		if (tiedAlias) {
-			// only a log frame drains lastBorrowHold, so any other caller (GET_RECORD) copies instead of borrowing
-			const sameRow = logKey !== undefined && tiedAlias.table === tableName && tiedAlias.keyId === writeKeyId(id);
 			let usable = false;
-			let borrowHold: (() => void) | null | undefined;
+			let borrowHold: (() => void) | undefined;
 			// The sent bytes are discarded only once the stored file is held (a borrow, until its frame commits or
 			// fails) or open (a copy), so a fault falls back to them.
 			try {
-				let aliasPath: string | undefined;
-				usable =
-					(!sameRow || (borrowHold = holdBlobFile(tiedAlias.blob)) !== null) &&
-					(blobSaveInFlight(tiedAlias.blob) ||
-						!!((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath)));
-				if (usable && !sameRow) aliasSource = Readable.fromWeb(tiedAlias.blob.stream());
+				const claim = claimCopyTailAlias(tiedAlias, tableName, id, logKey, holdBlobFile, aliasFilePresent);
+				if (typeof claim === 'function') borrowHold = claim;
+				else if (claim) aliasSource = Readable.fromWeb(tiedAlias.blob.stream());
+				usable = claim !== false;
 			} catch (error) {
 				usable = false;
 				logger.debug?.(connectionId, 'copy tail alias unusable, taking the sent bytes', 'id', id, error);
 			}
 			if (usable) {
 				discardIncomingBlobStream(remoteBlob, true);
-				if (sameRow) {
-					lastBorrowHold = borrowHold!;
+				if (borrowHold) {
+					lastBorrowHold = borrowHold;
 					return tiedAlias.blob;
 				}
 				aliasCopySource = tiedAlias.blob;
