@@ -64,6 +64,7 @@ describe('native compiled-core guard', () => {
 			for (const entry of [
 				'mocha.init.js',
 				'perPidRoot.js',
+				'recordHeaderCheck.js',
 				'perFileDatabaseTeardown.js',
 				'restoreChildGuard.js',
 				'nativeModules.mts',
