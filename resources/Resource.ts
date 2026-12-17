@@ -1227,7 +1227,7 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 	const names = isNameList(select) ? select : undefined;
 	// keyed from the query, so a hit returns a stored snapshot without copying the target; a snapshot is only ever
 	// shared once its own key matches (verifySnapshot), so a getter that reads differently cannot make them disagree
-	const key = admissionKey(query, search, names !== undefined);
+	const key = admissionKey(query, search, names);
 	if (key === undefined) return cloneRequestTarget(query, search, AdmittedTarget);
 	let shared = sharedSnapshots.get(key);
 	if (shared === undefined) {
@@ -1268,9 +1268,10 @@ function verifySnapshot(admission: SharedAdmission, key: string, search: string)
 	const { snapshot } = admission;
 	// an own __proto__ was assigned through the setter, giving the copy a prototype deepFreeze would not reach
 	if (Object.getPrototypeOf(snapshot) !== AdmittedTarget.prototype) return false;
-	const listed = admission.names !== undefined;
-	if (listed && !isNameList(snapshot.select)) return false;
-	if (admissionKey(snapshot, search, listed) !== key) return false;
+	const select = snapshot.select;
+	const listed = admission.names === undefined ? undefined : select;
+	if (listed !== undefined && !isNameList(listed)) return false;
+	if (admissionKey(snapshot, search, listed as string[] | undefined) !== key) return false;
 	userRuntimeModule.deepFreeze(snapshot);
 	admission.verified = true;
 	return true;
@@ -1292,10 +1293,11 @@ function sameNames(stored: readonly string[] | undefined, names: readonly string
 
 interface AdmissionKeyBuilder {
 	source: any;
-	/** The source's own select is a name list its caller compares, so the key only marks that it has one. */
-	listedSelect: boolean;
-	/** That select, once marked: an object the copy keeps, so another property naming it is an alias. */
-	listed?: unknown;
+	/**
+	 * The source's own select, already read by the caller, who compares its names: the key only marks it, and another
+	 * property naming the same object is an alias.
+	 */
+	listed: readonly string[] | undefined;
 	parts: string[];
 	length: number;
 	seen?: Set<object>;
@@ -1305,20 +1307,21 @@ interface AdmissionKeyBuilder {
  * A string equal for two sources exactly when `cloneRequestTarget` makes the same copy of each: the same
  * search, and the same keys in the same order with equal primitives or plain objects and arrays. Undefined
  * for a source the copy would share a value of by reference (a `rowFilter`, a class instance), that aliases
- * an object, or whose key is too long. With `listedSelect`, the source's own select is left out of the key and only
- * marked, for the caller to compare by its names.
+ * an object, or whose key is too long. With `listed`, the select the caller read from the source, the source's select
+ * is not read again: it is left out of the key and only marked, for the caller to compare by its names. Every other
+ * property is read once, so a getter cannot give the key one value and its checks another.
  * @internal
  */
 export function admissionKey(
 	source: any,
 	search: string | null | undefined = source instanceof URLSearchParams ? source.toString() : undefined,
-	listedSelect = false
+	listed?: readonly string[]
 ): string | undefined {
 	// someRelationshipPath replaces an iterable non-array `conditions` with an array, which a frozen snapshot refuses
 	if (typeof source?.conditions === 'string') return undefined;
 	// a resumed subscription's position is its own, so its target is never admitted again
 	if (source?.startTime != null || source?.resume != null) return undefined;
-	const builder: AdmissionKeyBuilder = { source, listedSelect, parts: [], length: 0 };
+	const builder: AdmissionKeyBuilder = { source, listed, parts: [], length: 0 };
 	if (search != null && !(appendKeyPart(builder, '?') && appendKeyString(builder, search))) return undefined;
 	// a key built by concatenation is retained as its whole chain of pieces; join makes it one flat string
 	return appendKeyProperties(builder, source) ? builder.parts.join('') : undefined;
@@ -1339,14 +1342,23 @@ function appendKeyString(builder: AdmissionKeyBuilder, value: string): boolean {
 }
 const NEEDS_NO_ESCAPE = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/;
 
+const RESUMING = new Set(['startTime', 'resume']);
+
 function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean {
 	for (const name of Object.keys(value ?? {})) {
 		if (name === 'checkPermission') continue;
 		if (name === '__proto__') return false;
-		if (builder.listedSelect && name === 'select' && value === builder.source) {
-			if (builder.seen?.has(value.select)) return false;
-			builder.listed = value.select;
-			if (!appendKeyPart(builder, '"select":L')) return false;
+		if (value === builder.source) {
+			if (name === 'select' && builder.listed !== undefined) {
+				if (builder.seen?.has(builder.listed)) return false;
+				if (!appendKeyPart(builder, '"select":L,')) return false;
+				continue;
+			}
+			const property = value[name];
+			// as the checks before the walk, for a getter that reads differently there
+			if (name === 'conditions' ? typeof property === 'string' : RESUMING.has(name) && property != null) return false;
+			if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, property))
+				return false;
 		} else if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
 			return false;
 		if (!appendKeyPart(builder, ',')) return false;
