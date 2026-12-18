@@ -82,7 +82,12 @@ export function historyRead(metric: string, options: HistoryReadOptions): AsyncI
 	return readHistory(store, metric, options);
 }
 
-async function* readHistory(store: HistoryStore, metric: string, options: HistoryReadOptions): AsyncGenerator<Metric> {
+/** The store's rows for `metric`, with `options.tableRead` asked for every interval the store does not vouch for. */
+export async function* readHistory(
+	store: HistoryStore,
+	metric: string,
+	options: HistoryReadOptions
+): AsyncGenerator<Metric> {
 	const { bucketMs, getAttributes } = options;
 	const start = options.startTime ?? 0;
 	const end = options.endTime ?? Infinity;
@@ -123,8 +128,8 @@ async function* readHistory(store: HistoryStore, metric: string, options: Histor
 					const labels = store.labels(block.ids[i]);
 					if (!labels || !passes(block.ids[i], labels)) continue;
 					const row: Metric = { id: piece.entry.key, ...labels };
-					stateToRow(block.states[i], row, percentiles);
-					if (piece.tier > 0) row.bucketRows = block.states[i].rows;
+					block.row(i, row, percentiles);
+					if (piece.tier > 0) row.bucketRows = block.rows[i];
 					row.node = node;
 					yield project(row);
 				}
@@ -247,7 +252,9 @@ async function* plan(
 	let cursor = from;
 	let previous: Entry | undefined;
 	let skipped = false;
-	for (const entry of store.entries(tierIndex, from - tier.period - CYCLE_SPAN_ALLOWANCE, metric)) {
+	// a fold needs the histograms; a row of one entry takes the percentiles stored with it
+	const histograms = context.bucketMs !== undefined;
+	for (const entry of store.entries(tierIndex, from - tier.period - CYCLE_SPAN_ALLOWANCE, metric, histograms)) {
 		if (store.closing) throw new Error('Analytics history is closing');
 		if (entry.key >= to) break;
 		if (entry.max < from) continue;

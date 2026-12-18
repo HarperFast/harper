@@ -9,7 +9,9 @@ import { parseDurationMs } from '../../utility/common_utils.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
 import {
 	type Block,
+	type DecodedBlock,
 	type SeriesState,
+	addPercentileColumns,
 	decodeBlock,
 	encodeBlock,
 	foldState,
@@ -92,7 +94,7 @@ export interface Entry {
 	continuous: boolean;
 	metrics: string[];
 	// decoded while the entry's bytes are current; undefined for a metric whose block could not be decoded
-	blocks: Map<string, Block | undefined>;
+	blocks: Map<string, DecodedBlock | undefined>;
 }
 
 export interface CycleRow {
@@ -242,7 +244,12 @@ export class HistoryStore {
 	 * Entries of a tier with key ≥ start, in key order (keys strictly increase within a tier). The blocks asked for are
 	 * decoded before the iterator moves on, so nothing holds the log's bytes past that.
 	 */
-	*#readEntries(tierIndex: number, start: number, decode: string | typeof ALL | typeof NONE): Generator<Entry> {
+	*#readEntries(
+		tierIndex: number,
+		start: number,
+		decode: string | typeof ALL | typeof NONE,
+		histograms = true
+	): Generator<Entry> {
 		const iterator = this.db.useLog(this.tiers[tierIndex].name).query({ start });
 		try {
 			for (const { timestamp, data } of iterator as Iterable<{ timestamp: number; data: Buffer }>) {
@@ -253,16 +260,19 @@ export class HistoryStore {
 					log.warn?.(`Skipping an analytics history entry that could not be decoded`, error);
 					continue;
 				}
+				// a read of one metric never lists the others
 				const metrics = [];
-				for (const field of Object.keys(record)) {
-					if (field.startsWith(METRIC_KEY_PREFIX)) metrics.push(field.slice(METRIC_KEY_PREFIX.length));
+				if (typeof decode !== 'string') {
+					for (const field of Object.keys(record)) {
+						if (field.startsWith(METRIC_KEY_PREFIX)) metrics.push(field.slice(METRIC_KEY_PREFIX.length));
+					}
 				}
-				const blocks = new Map<string, Block | undefined>();
+				const blocks = new Map<string, DecodedBlock | undefined>();
 				for (const metric of decode === ALL ? metrics : decode === NONE ? [] : [decode]) {
 					const bytes = record[METRIC_KEY_PREFIX + metric];
 					if (!bytes) continue;
 					try {
-						blocks.set(metric, decodeBlock(bytes));
+						blocks.set(metric, decodeBlock(bytes, histograms));
 					} catch (error) {
 						log.warn?.(`Analytics history block for '${metric}' could not be decoded`, error);
 						blocks.set(metric, undefined);
@@ -283,9 +293,9 @@ export class HistoryStore {
 		}
 	}
 
-	/** Entries of a tier from `start`, with `metric`'s block decoded. */
-	entries(tierIndex: number, start: number, metric: string): Generator<Entry> {
-		return this.#readEntries(tierIndex, start, metric);
+	/** Entries of a tier from `start`, with `metric`'s block decoded (its histograms only if asked for). */
+	entries(tierIndex: number, start: number, metric: string, histograms = true): Generator<Entry> {
+		return this.#readEntries(tierIndex, start, metric, histograms);
 	}
 
 	newestKey(tierIndex: number): number | undefined {
@@ -403,6 +413,8 @@ export class HistoryStore {
 			}
 		}
 		if (rows) this.#stageCatalog(metric, info, rows, time, staged);
+		// every block carries its percentiles, so a read that does not fold never decodes a histogram
+		for (const state of states) addPercentileColumns(state);
 		return { incomplete, ids, states };
 	}
 
@@ -571,33 +583,41 @@ export class HistoryStore {
 				if (pause) await pause;
 			}
 		}
+		const folded = new Map<string, { incomplete: boolean; series: { labels: Labels; state: SeriesState }[] }>();
+		for (const [metric, folding] of byMetric) {
+			const series = [];
+			for (const [id, state] of folding.series) {
+				const labels = this.#seriesById.get(id);
+				if (labels) series.push({ labels, state });
+			}
+			folded.set(metric, { incomplete: folding.incomplete, series });
+		}
+		const last = sources[sources.length - 1];
+		await this.writeFolded(tierIndex, bucketStart, sources[0].min, last.max, sources[0].previous, continuous, folded);
+	}
+
+	/** Writes an entry of already folded series, as the rollup does. */
+	async writeFolded(
+		tierIndex: number,
+		key: number,
+		min: number,
+		max: number,
+		previous: number,
+		continuous: boolean,
+		byMetric: Map<string, { incomplete?: boolean; series: { labels: Labels; state: SeriesState }[] }>
+	): Promise<void> {
+		const budget = new EventLoopBudget();
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
 		for (const [metric, folding] of byMetric) {
-			const series = [...folding.series].map(([id, state]) => ({ labels: this.#seriesById.get(id), state }));
-			const block = this.#prepareBlock(
-				metric,
-				series.filter((item) => item.labels),
-				staged,
-				bucketStart
-			);
+			const block = this.#prepareBlock(metric, folding.series, staged, key);
 			if (!block) continue;
 			if (folding.incomplete) block.incomplete = true;
 			fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();
 			if (pause) await pause;
 		}
-		const last = sources[sources.length - 1];
-		await this.#append(
-			tierIndex,
-			bucketStart,
-			sources[0].min,
-			last.max,
-			sources[0].previous,
-			continuous,
-			fields,
-			staged
-		);
+		await this.#append(tierIndex, key, min, max, previous, continuous, fields, staged);
 	}
 
 	/** After each cycle: a flush moves every log's flushed position (log-only commits leave nothing to flush otherwise),

@@ -120,6 +120,34 @@ describe('analytics history blocks', () => {
 		assert.strictEqual(decoded.states[1].numbers.get('total').weight, 1);
 	});
 
+	it('builds the same row from the columns as from the decoded state, with and without histograms', () => {
+		const states = [];
+		for (let i = 0; i < 40; i++) {
+			let state = stateFromRow(
+				{
+					count: i + 1,
+					mean: i / 3,
+					total: i % 4,
+					period: 60000,
+					time: 1000 + i,
+					maxDepth: i,
+					note: i % 2 ? 'odd' : null,
+				},
+				i % 3 ? [{ value: i + 1, count: i + 1 }] : undefined
+			);
+			if (i % 5 === 0) state = foldState(state, stateFromRow({ count: 2, mean: 9, extra: i, period: 30000 }, [9, 10]));
+			states.push(state);
+		}
+		const bytes = encodeBlock({ incomplete: false, ids: states.map((_, i) => i + 1), states });
+		for (const histograms of [true, false]) {
+			const block = decodeBlock(bytes, histograms);
+			const fresh = decodeBlock(bytes, histograms);
+			states.forEach((_, i) => {
+				assert.deepStrictEqual(block.row(i, {}), stateToRow(fresh.states[i], {}), `series ${i}`);
+			});
+		}
+	});
+
 	it('refuses a truncated block instead of allocating from a corrupt count', () => {
 		const bytes = encodeBlock({ incomplete: false, ids: [1], states: [stateFromRow({ count: 3, mean: 1 })] });
 		for (const length of [0, 1, 3, bytes.length - 1]) {
