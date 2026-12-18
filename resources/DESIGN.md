@@ -84,7 +84,7 @@ The operations thread loads no schema; `table()` stores `@relationship` targets 
 
 ## Typed, discoverable resources
 
-`attributeToSchema` is the one JSON Schema source for MCP and OpenAPI; only `compileVerb` sets `bodyRequired` (`defineResource.test.js`); projections refresh per read (`schemaProjectionInvariants.test.js`).
+`attributeToSchema` shares MCP/OpenAPI traversal; mapper output passes `PRIMITIVE_SCHEMA_KEYWORDS`; every traversal keyword must be in `STRUCTURAL_SCHEMA_KEYWORDS`; only `compileVerb` sets `bodyRequired` (`defineResource.test.js`); projections refresh per read (`schemaProjectionInvariants.test.js`).
 
 ## Conventions
 
