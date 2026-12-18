@@ -53,6 +53,7 @@ import * as env from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { verifyCertificate } from '../../security/certificateVerification/index.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
+import { createBackoff } from './backoff.ts';
 import {
 	subscribeToNodeUpdates,
 	getHDBNodeTable,
@@ -118,6 +119,8 @@ export function buildReplicationMtlsConfig(replicationOptions: any) {
 }
 
 export async function startOnMainThread(options) {
+	// this thread dials peers too, and a peer's own row may lack the `ca` another row carries
+	loadNodeCAs();
 	const configuration = ensureShardingConfiguration();
 	getResidencyMapTable();
 	if (env.get(CONFIG_PARAMS.REPLICATION_SHARDS) !== undefined || residencyDeclarationDatabases().length)
@@ -382,25 +385,62 @@ export async function start(options) {
 		for (const updateContexts of contextUpdaters) updateContexts();
 	});
 }
-export function monitorNodeCAs(listener: () => void) {
-	let lastCaCount = 0;
+const CA_MONITOR_KEY = 'ca-monitor';
+let caListener: (() => void) | undefined;
+// the CA set's size when caListener last returned, kept across the watcher a refresh replaces
+let notifiedCaCount = 0;
+export function monitorNodeCAs(listener?: () => void) {
+	// A caller without a listener (startOnMainThread, core's restart handler) still re-scans, for a current
+	// server.nodes and CA set, and keeps start()'s listener so this thread's inbound TLS contexts follow new CAs.
+	if (listener) {
+		caListener = listener;
+		notifiedCaCount = 0;
+	}
+	const notify = caListener;
 	// keyed 'ca-monitor' so this watcher runs concurrently with the subscription-manager and
 	// replication-confirmation watchers; without a distinct key the subscription-manager's default-key
 	// subscribeToNodeUpdates would supersede (stop) this one and CA additions/rotations would stop
 	// updating the replication TLS contexts (harper-pro#460 review follow-up).
 	subscribeToNodeUpdates((node, name) => {
+		// a delivery means this watcher has scanned every row, so a pending load retry is moot
+		cancelCALoadRetry();
 		redialOnPrivateUrlChange(node, name);
-		logger.debug('Adding node CA', node?.ca?.slice(0, 60));
-		if (node?.ca) {
-			// we only care about nodes that have a CA
-			replicationCertificateAuthorities.add(node.ca);
-			// created a set of all the CAs that have been replicated, if changed, update the secure context
-			if (replicationCertificateAuthorities.size !== lastCaCount) {
-				lastCaCount = replicationCertificateAuthorities.size;
-				listener?.();
-			}
+		if (!node?.ca) return;
+		const ca = nodeCAPem(node.ca);
+		// a value that is neither text nor bytes would fail every TLS context built from the shared set
+		if (!ca) return logger.warn?.('Ignoring an unsupported ca value on hdb_nodes row', name);
+		logger.debug('Adding node CA', ca.slice(0, 60));
+		replicationCertificateAuthorities.add(ca);
+		if (replicationCertificateAuthorities.size !== notifiedCaCount) {
+			notify?.();
+			// only once it returns, so a notification that threw is retried
+			notifiedCaCount = replicationCertificateAuthorities.size;
 		}
-	}, 'ca-monitor');
+	}, CA_MONITOR_KEY);
+	cancelCALoadRetry();
+}
+let caLoadRetry: ReturnType<typeof setTimeout> | undefined;
+const caLoadBackoff = createBackoff({ initialMs: 1_000, maxMs: 60_000, minMs: 100 });
+function cancelCALoadRetry() {
+	clearTimeout(caLoadRetry);
+	caLoadRetry = undefined;
+	caLoadBackoff.reset();
+}
+function loadNodeCAs() {
+	try {
+		monitorNodeCAs();
+	} catch (error) {
+		// the rest of startup does not depend on it, and a dial without the CA fails closed until a retry loads it
+		logger.error?.('Could not load the hdb_nodes CAs; retrying', error);
+		caLoadRetry ??= setTimeout(() => {
+			caLoadRetry = undefined;
+			loadNodeCAs();
+		}, caLoadBackoff.nextDelay()).unref();
+	}
+}
+function nodeCAPem(ca: unknown): string | undefined {
+	if (typeof ca === 'string') return ca;
+	if (ca instanceof Uint8Array) return Buffer.from(ca).toString();
 }
 // Newest advertisement seen per peer: a queued redial must not act on one a later update replaced.
 const advertisedPrivateUrls = new Map<string, string | undefined>();
@@ -725,11 +765,9 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 export async function sendOperationToNode(node, operation, options?) {
 	if (!options) options = {};
 	options.serverName = node.name;
-	// This runs on the main thread (operations API), which never populates replicationCertificateAuthorities
-	// with peer CAs (monitorNodeCAs runs only on the replication worker threads). Pass the target peer's
-	// specific CA (hdb_nodes.ca) so createWebSocket trusts it, matching how the worker subscription path
-	// trusts each node's CA. Bootstrap callers (add_node/clone) pass a bare { url } node with no ca and are unaffected.
-	if (node.ca) options.nodeCA = node.ca;
+	// covers a row this thread's CA watcher has not seen yet
+	const nodeCA = nodeCAPem(node.ca);
+	if (nodeCA) options.nodeCA = nodeCA;
 	const nodeUrl = getNodeURL(node);
 	// The receiver runs a forwarded operation as the connection's node, replacing hdb_user with that
 	// identity, so the sender's user record — and its refresh_token — is never needed there.
