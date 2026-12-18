@@ -50,6 +50,8 @@ function otherThread() {
 		async callBeforeLogIsRead(command, details) {
 			Atomics.store(latch, 0, 0);
 			const done = call(command, details);
+			// a wait that times out throws before the command's own failure is awaited
+			done.catch(() => {});
 			assert.notEqual(Atomics.wait(latch, 0, 0, 15000), 'timed-out', `${command} did not commit`);
 			await done;
 		},
@@ -65,7 +67,7 @@ describe('a table sourced from a table that another thread writes', function () 
 		setupTestDBPath();
 		setMainIsWorker(true);
 		other = otherThread();
-		// its first open reads every database earlier suites left in the test root
+		// the worker answers once it has opened every database earlier suites left in the test root
 		await other.call('open', {}, 120000);
 	});
 	after(() => other?.worker.terminate());

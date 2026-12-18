@@ -32,7 +32,6 @@ async function handle({ command, table, derived, key, record, names }) {
 async function run({ command, Table, Derived, key, record, names }) {
 	switch (command) {
 		case 'open':
-			tables = resetDatabases()[database];
 			return {};
 		case 'put':
 			await Table.put(key, record);

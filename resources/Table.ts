@@ -14081,10 +14081,10 @@ export function makeTable(options): TableResourceClass {
 			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
 			// it sends can be refreshed to the record's current value.
 			if (state.allowsEvent && !state.allowsEvent(event)) return;
-			state.owesBeginTxn = false;
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
+				state.owesBeginTxn = false;
 				// credited with the replay events the reader took since the last. A reader holding nothing it was sent is not
 				// behind: the replay has nothing for it yet (a history it is still collecting, rows its filter hides)
 				const queued = this.queue?.length ?? 0;
@@ -14100,6 +14100,7 @@ export function makeTable(options): TableResourceClass {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
 				this.send(event);
+				state.owesBeginTxn = false;
 			}
 		} catch (error) {
 			logger.error?.(error);
@@ -18626,7 +18627,7 @@ const tableSubscribeStatics = new WeakSet<Function>();
 export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
 }
-/** Whether `source` subscribes as a table does: no override of `subscribe` or of the thread choice that a class shows. */
+/** An override of any of these can read anything, on any thread: only a table's own are known to read its log once. */
 export function subscribesToTableLog(source: any): boolean {
 	return (
 		source?.subscribe === Resource.subscribe &&
