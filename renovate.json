@@ -16,6 +16,19 @@
 		"description": "Also read pro/package.pro.json as an npm manifest. proPackage.mts requires its pins to equal harper's devDependencies, and Renovate updates the same dependency in every file in one PR, so both files move together. The file has no lockfile of its own: pro's lock is derived from the root package-lock.json at pack time.",
 		"managerFilePatterns": ["/(^|/)package\\.pro\\.json$/"]
 	},
+	"customManagers": [
+		{
+			"description": "Workflow Node versions we hold back on purpose. Each is a workflow-level env var whose line follows a `# renovate: hold <depName> -- <reason>` comment, and its setup-node steps read it as ${{ env.X }}, which the github-actions manager skips. This manager tracks the held value under its own depName so the packageRules below decide when it moves, instead of the default node major update. A literal `node-version:` is for versions that should follow the latest Node.",
+			"customType": "regex",
+			"managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+			"matchStrings": [
+				"#\\s*renovate:\\s*hold\\s+(?<depName>node-[a-z-]+)\\b[^\\n]*\\n(?:\\s*#[^\\n]*\\n)*\\s*[A-Z_]+:\\s*'?(?<currentValue>\\d+(?:\\.\\d+){0,2})'?"
+			],
+			"datasourceTemplate": "node-version",
+			"packageNameTemplate": "node",
+			"versioningTemplate": "node"
+		}
+	],
 	"packageRules": [
 		{
 			"groupName": "pin digests",
@@ -60,6 +73,19 @@
 			"description": "Keep the separately provisioned historical fulltext upgrade engines exact-pinned; remove each fixture when its migration support ends.",
 			"matchManagers": ["npm"],
 			"matchFileNames": ["unitTests/resources/fixtures/fulltext-upgrade/**"],
+			"enabled": false
+		},
+		{
+			"description": "The Node major native addon builds and install checks use (NATIVE_BUILD_NODE in native-build.yml, unit-test.yml and npm-package-app-e2e.yml). Releases build the Node-API addon on it, and the node:<major>-* matrix images in native-build.yml and npm-package-app-e2e.yml must move with it, which Renovate cannot do. So never raise a PR on its own: approve it on the Dependency Dashboard when we choose to move the build major, then bump those images in the same PR.",
+			"matchManagers": ["custom.regex"],
+			"matchDepNames": ["node-native-build"],
+			"dependencyDashboardApproval": true,
+			"automerge": false
+		},
+		{
+			"description": "NODE_ENGINES_FLOOR tests the oldest Node package.json's engines accepts (^22.18.0). It moves only when engines does, by hand.",
+			"matchManagers": ["custom.regex"],
+			"matchDepNames": ["node-engines-floor"],
 			"enabled": false
 		}
 	]

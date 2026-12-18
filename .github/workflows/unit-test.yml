@@ -29,6 +29,11 @@ concurrency:
   group: unit-test-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # renovate: hold node-native-build -- builds the checkout's Node-API addon on the major the release
+  # builds it on (native-build.yml); see renovate.json.
+  NATIVE_BUILD_NODE: 24
+
 jobs:
   unit-test:
     name: Unit Test (${{ matrix.shard }}, Node.js v${{ matrix.node-version }})
@@ -220,12 +225,12 @@ jobs:
         run: npm ci --ignore-scripts
       # The uWS cases in `core` load the checkout's own addon. node-gyp needs a newer Node than the
       # 22.18.0 and 24.0.0 floors, so the addon (Node-API, one binary for every major) builds on Node 24.
-      - name: Setup Node.js 24 for the native build
+      - name: Setup Node.js ${{ env.NATIVE_BUILD_NODE }} for the native build
         if: matrix.shard == 'core'
         timeout-minutes: 3
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: ${{ env.NATIVE_BUILD_NODE }}
           check-latest: true
           package-manager-cache: false
       - name: Build the native addon
@@ -279,10 +284,10 @@ jobs:
 
       # The uWS cases the gate runs load the checkout's own addon, built on Node 24 as the release
       # builds win32-x64; the binary is Node-API, so Node 26 loads it.
-      - name: Setup Node.js 24 for the native build
+      - name: Setup Node.js ${{ env.NATIVE_BUILD_NODE }} for the native build
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: ${{ env.NATIVE_BUILD_NODE }}
           check-latest: true
           package-manager-cache: false
 
