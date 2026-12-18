@@ -193,7 +193,7 @@ These map directly to indexed storage operations:
 - **Equality and `IN` on an indexed attribute** — `WHERE status = 'active'`, `WHERE breed_id IN (1, 2, 3)`.
 - **Range predicates on an indexed attribute** — `<`, `<=`, `>`, `>=`, and `BETWEEN` (compiled to a bounded index range).
 - **`OR` of indexed predicates** — `WHERE a = 1 OR b = 2` is served as a union of index scans, provided **every** branch is an index-driving predicate on an indexed attribute.
-- **Prefix `LIKE` on an indexed scalar `String` column** — `WHERE name LIKE 'Har%'` compiles to an indexed `starts_with` scan. The new engine matches it case-sensitively; see [LIKE Pattern Matching](#like-pattern-matching).
+- **Prefix `LIKE` on an indexed scalar `String` column** — `WHERE name LIKE 'Har%'` compiles to an indexed `starts_with` scan. The new engine matches it case-sensitively; see [LIKE Pattern Matching](#like-pattern-matching). `ILIKE` never uses the index; see [Case-Insensitive Matching With ILIKE](#case-insensitive-matching-with-ilike).
 - **`ORDER BY` on an indexed attribute, combined with an indexed `WHERE`** — served directly from index order, with no separate in-memory sort; `LIMIT`/`OFFSET` push into the scan so only the rows you return are read. Without an index-driving `WHERE` condition, an `ORDER BY` on a _secondary_ indexed attribute runs on the legacy path — except when sorting on the table's **primary key**, which drives the scan from the primary key's natural index order even with no `WHERE` clause.
 - **`GROUP BY` on an indexed attribute, combined with an indexed `WHERE`** — aggregates stream group-by-group with O(1) memory per group (memory is bounded by the group count; every matching row is still read). Without an index-driving `WHERE` condition, a `GROUP BY` currently runs on the legacy path.
 - **`INNER`/`LEFT JOIN` on an indexed join key** — executed as an index-nested-loop join (stream the outer table, probe the inner by index). Keep the join key indexed on the inner (probed) table.
@@ -479,6 +479,7 @@ Geospatial data must be stored using the [GeoJSON standard](https://geojson.org/
 | `BETWEEN` | Returns values within a given range (inclusive).                                                                                 |
 | `IN`      | Specifies multiple values in a WHERE clause.                                                                                     |
 | `LIKE`    | Matches a string against a pattern. Case sensitivity depends on the engine; see [LIKE Pattern Matching](#like-pattern-matching). |
+| `ILIKE`   | Matches a string against a pattern, ignoring case, on both engines; see [ILIKE](#case-insensitive-matching-with-ilike).          |
 
 ---
 
@@ -539,7 +540,23 @@ Under the default `sql.engine: auto`, the same pattern can be either, and the wh
 
 This applies to `UPDATE` and `DELETE` as well: adding an index on the declared `String` column `note` moves `DELETE FROM dev.addr WHERE note LIKE 't0%'` to the new engine, and it stops deleting `T0b`. With `logging.level` set to `info`, a statement that falls back is logged, which tells you which engine ran it (see [The fallback contract](#the-fallback-contract)).
 
-To match regardless of case on both engines, lower-case both the value and the pattern: `LOWER(note) LIKE 't0%'` (write the pattern in lower case, or lower-case a user-supplied pattern before sending it). `LOWER()` uses JavaScript's lower-casing, which treats a few non-ASCII characters differently from the legacy engine's case-insensitive matching. The index can't serve an expression, so combine it with an indexed condition using `AND`. Otherwise the statement scans the whole table, or is rejected with a 400 error under `sql.engine: new` with `sql.allowFullScan: false`. To keep a case-insensitive prefix search on the index, store a lower-cased copy of the value in its own indexed attribute and query that.
+To match regardless of case on both engines, use [`ILIKE`](#case-insensitive-matching-with-ilike).
+
+### Case-Insensitive Matching With ILIKE
+
+<VersionBadge type="changed" version="v5.4.6" /> `value ILIKE pattern` matches like `LIKE`, ignoring case, on both engines and in `SELECT`, `UPDATE` and `DELETE`. `NOT ILIKE` negates it. `~~*` and `!~~*` are other spellings of `ILIKE` and `NOT ILIKE`; `~~` and `!~~` are `LIKE` and `NOT LIKE`. `ESCAPE` works as it does with `LIKE`.
+
+```sql
+SELECT * FROM dev.dog WHERE dog_name ILIKE 'pen%'                 -- "Penny", "PENELOPE", "penguin"
+DELETE FROM dev.dog WHERE dog_name NOT ILIKE 'keep%'              -- keeps "Keep-1" and "KEEP-2"
+SELECT * FROM dev.addr WHERE ip ILIKE 't0!%' ESCAPE '!'           -- "t0%" and "T0%"
+```
+
+Case is compared one UTF-16 code unit at a time, as a case-insensitive JavaScript regular expression compares it: `'σοφ%'` matches `ΣΟΦΙΑ`, and `σ`, `ς` and `Σ` all match each other, but `'s'` does not match `ſ`, and `'ss'` does not match `ß`. As with `LIKE`, `[...]` is a character class on the legacy engine only, and NULL and omitted values never match `ILIKE` or `NOT ILIKE`.
+
+On the new engine, an `ILIKE` never uses the index: it is checked on each row the rest of the statement selects, as a suffix or substring `LIKE` is. Give the statement an indexed condition joined with `AND`, such as `WHERE status = 'active' AND name ILIKE 'pen%'`, or an `ORDER BY` on the primary key. Without either, `auto` runs it on the legacy engine, where `LIKE` in the same statement also ignores case, and `sql.engine: new` rejects it with a 400 error unless `sql.allowFullScan` is `true`. An `OR` holding an `ILIKE` is checked on each row as a whole, so its other conditions compare as a row filter does, which can differ from the index for numeric strings, booleans and NaN (see [Falsy, Blank and NaN Values](#falsy-blank-and-nan-values)).
+
+Before v5.4.6, the new engine matched `ILIKE`, `NOT ILIKE`, `~~*` and `!~~*` case-sensitively, like `LIKE`, while the legacy engine ignored case, so under `auto` the same statement could match different rows depending on its indexes and other conditions. An `UPDATE` or `DELETE` with `NOT ILIKE` could change rows that differed from the pattern only in case.
 
 ### Character Classes on the Legacy Engine
 

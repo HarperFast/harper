@@ -160,6 +160,24 @@ describe('SQL column attribution for attribute permissions', () => {
 		});
 	});
 
+	describe('ILIKE', () => {
+		it('records both operands and the ESCAPE of every LIKE-family operator, and refuses a role that may not read them', () => {
+			for (const op of ['ILIKE', 'NOT ILIKE', '~~*', '!~~*', 'LIKE', 'NOT LIKE']) {
+				for (const sql of [
+					`SELECT id FROM data.L WHERE label ${op} ssn ESCAPE '!'`,
+					`SELECT id FROM data.L WHERE label ${op} 'a%' ESCAPE ssn`,
+				]) {
+					const recorded = attributesOf(bucketFor(sql), 'data', 'L');
+					assert.ok(recorded.includes('label') && recorded.includes('ssn'), sql);
+					withLSchema(() => {
+						assert.ok(checkSelect(sql, roleReading('id', 'label')), `${sql}: ssn is not readable`);
+						assert.strictEqual(checkSelect(sql, roleReading('id', 'label', 'ssn')), null, sql);
+					});
+				}
+			}
+		});
+	});
+
 	describe('unqualified columns in a join', () => {
 		it('attributes an unqualified ON column to the joined table that declares it', () => {
 			const bucket = bucketFor(`SELECT l.label FROM data.L l JOIN data.R r ON l.label = r.label AND code = 'c1'`);
