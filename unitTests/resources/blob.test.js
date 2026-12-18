@@ -2542,6 +2542,29 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 		}
 	});
 
+	it('#5527: repairBlobFile releases the target lock when the temp lock refuses its unlock', async () => {
+		const { blob, filePath, store } = await savedBlob('repair-temp-unlock-refused', randomBytes(25000));
+		stampHeaderType(filePath, 0xfe);
+		const targetLockKey = getFileId(blob) + ':blob';
+		const tempLockKey = filePath + '.repair:blob';
+		const unlock = store.unlock;
+		store.unlock = function (key) {
+			if (key === tempLockKey) throw new Error('unlock refused');
+			return unlock.call(this, key);
+		};
+		try {
+			await assert.rejects(
+				repairBlobFile(blob, Readable.from(randomBytes(25000)), () => 24999),
+				/Blob repair source size mismatch/
+			);
+		} finally {
+			store.unlock = unlock;
+			store.unlock(tempLockKey);
+		}
+		assert.ok(store.tryLock(targetLockKey), 'the target lock should be released');
+		store.unlock(targetLockKey);
+	});
+
 	it('repairBlobFile contains a throwing source-size getter and releases both locks', async () => {
 		const { blob, filePath, store } = await savedBlob('repair-source-size-error', randomBytes(25000));
 		stampHeaderType(filePath, 0xfe);

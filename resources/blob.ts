@@ -2244,11 +2244,13 @@ function writeBlobWithStream(
 		// Never throws: every caller settles the repair next, and a store closed mid-repair refuses the
 		// unlock. A repair that never settled would keep its receive registration for good (harper#5527).
 		function unlockWriteLocks() {
-			try {
-				if (repairTempLockKey) store.unlock(repairTempLockKey);
-				store.unlock(lockKey);
-			} catch (error) {
-				logger.debug?.('Could not release blob repair locks', error);
+			for (const key of [repairTempLockKey, lockKey]) {
+				if (!key) continue;
+				try {
+					store.unlock(key);
+				} catch (error) {
+					logger.debug?.('Could not release blob repair lock', key, error);
+				}
 			}
 		}
 		function closeWriteStreamFile() {
