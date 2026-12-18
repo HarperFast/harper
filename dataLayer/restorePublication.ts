@@ -50,6 +50,7 @@ import { runRestoreChild } from './restoreChildRunner.ts';
 import type { RestoreEvidence } from './restoreChildCommands.ts';
 import {
 	acquireRestoreLockFor,
+	assertRestoreTargetNotLmdb,
 	assertTargetClaimable,
 	beginRestoreForDatabase,
 	logCompatibilityWaived,
@@ -254,6 +255,9 @@ export async function finishOutstandingRestore(databaseDir: string, reload?: () 
 	try {
 		const again = readRestoreReceipt(databaseDir);
 		if (again.kind === 'valid' && again.receipt.state === 'committed') {
+			// published beside an LMDB file, both engines would claim the name at the next load; startup
+			// publishes through finishWithLock instead, with no request to refuse
+			assertRestoreTargetNotLmdb(databaseDir, again.receipt.database);
 			publishCommittedRestore(lock, again.receipt);
 			published = again.receipt;
 		}
@@ -573,7 +577,7 @@ async function applyAndPublish(
 			// carry the replaced generation's queued unlinks into whatever restore runs next
 			await releaseFence(request, true);
 			throw new Error(
-				`Restore of database '${targetDatabase}' was applied and proven but could not be published; it is published by the next restore_backup of it or the next restart`,
+				`Restore of database '${targetDatabase}' was applied and proven but could not be published; it is published by the next restore_backup of it or the next restart. If an LMDB .mdb file is beside the database, move only that file away first`,
 				{ cause: error }
 			);
 		}
