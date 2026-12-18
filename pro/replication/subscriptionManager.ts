@@ -8,6 +8,7 @@ import { anchorResidencySender } from './residencyTopology.ts';
 import { getDatabases } from '../../resources/databases.ts';
 import { transaction } from '../../resources/transaction.ts';
 import { onMessageByType, whenThreadsStarted, getWorkerCount } from '../../server/threads/manageThreads.js';
+import { scheduleBlobBackfill } from './blobRepair.ts';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
 import { replicationWorkers } from './replicationWorkers.ts';
 import { isWorkerPoolActive } from '../../server/threads/workerPools.ts';
@@ -31,7 +32,7 @@ import {
 	updateExclusionOrigins,
 } from './replicator.ts';
 import { getThisNodeName, getThisNodeUrl } from '../../server/nodeName.ts';
-import { isMainThread, parentPort } from 'worker_threads';
+import { isMainThread, parentPort, threadId } from 'worker_threads';
 import {
 	subscribeToNodeUpdates,
 	getHDBNodeTable,
@@ -2240,6 +2241,35 @@ export async function startOnMainThread(options) {
 	onMessageByType('disconnected-from-node', disconnectedFromNode);
 	onMessageByType('connected-to-node', connectedToNode);
 	onMessageByType('request-cluster-status', requestClusterStatus);
+	onMessageByType('blob-backfill', (message) => relayBlobBackfill(message));
+}
+
+/**
+ * A blob gap is detected on the worker that owns the source link, but its donors are the database's other
+ * links, placed across workers: hand the gap to every worker holding one. The detecting worker drops
+ * its own echo by origin; a link on this thread is served here.
+ */
+export function relayBlobBackfill(
+	message: any,
+	{
+		links = connectionReplicationMap as Map<string, Map<string, { worker?: { postMessage(message: any): void } }>>,
+		schedule = scheduleBlobBackfill as (message: any) => unknown,
+		ownThreadId = threadId,
+	} = {}
+) {
+	const targets = new Set<any>();
+	for (const dbReplicationWorkers of links.values()) {
+		const entry = dbReplicationWorkers.get(message.database);
+		if (entry) targets.add(entry.worker ?? null);
+	}
+	for (const target of targets) {
+		try {
+			if (target) target.postMessage(message);
+			else if (message.origin !== ownThreadId) schedule(message);
+		} catch (error) {
+			logger.debug?.('Could not relay a blob backfill for', message.database, error);
+		}
+	}
 }
 
 /**
@@ -2427,6 +2457,12 @@ if (parentPort) {
 		// subscribe that creates the connection it targets; applying to a connection that doesn't
 		// exist yet would silently drop the set (the subscribe carries its own copy anyway).
 		whenWorkerComponentsLoaded().then(() => updateExclusionOrigins(message));
+	});
+	onMessageByType('blob-backfill', (message) => {
+		if (message.origin === threadId) return;
+		whenWorkerComponentsLoaded()
+			.then(() => scheduleBlobBackfill(message))
+			.catch((error) => logger.debug?.('Could not queue a relayed blob backfill for', message.database, error));
 	});
 	onMessageByType('force-reconnect-node', (message) => {
 		// Reconcile-driven recovery for a connected:true / Receiving / no-progress stall. Acts on an

@@ -1,11 +1,26 @@
-import { findIncompleteBlobRefs, findBlobsInObject, isSaving, isBlobComplete } from '../../resources/blob.ts';
-import { getRepairConnectionsForDB } from './replicator.ts';
+import { parentPort, threadId } from 'node:worker_threads';
+import {
+	findIncompleteBlobRefs,
+	isBlobComplete,
+	blobFileMissingOrIncompleteAsync,
+	getFileId,
+	BlobRepairSupersededError,
+} from '../../resources/blob.ts';
+import { getRepairConnectionsForDB, hasRepairLinkForDB } from './replicator.ts';
+import { collectBlobRepairTargets } from './replicationConnection.ts';
 import { databases } from '../../resources/databases.ts';
 import { server } from '../../server/Server.ts';
 import harperLogger from '../../utility/logging/harper_logger.js';
 import type { Logger } from '../../utility/logging/logger.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createBackoff, type Backoff } from './backoff.ts';
+import {
+	createBlobBackfillQueue,
+	runExclusiveBackfill,
+	type BlobBackfillOutcome,
+	type BlobBackfillRequest,
+} from './blobBackfill.ts';
+import { createThrottleState, decideThrottledWarn } from './blobSendWarnThrottle.ts';
 
 const logger = harperLogger.forComponent('blob-repair').conditional as Logger;
 
@@ -14,6 +29,14 @@ const REPAIR_RETRY_MAX_MS = 1000;
 // Do not stop the sweep when this budget is spent: a later record may still be repairable.
 const REPAIR_PACING_BUDGET_MS = 60_000;
 const REPAIR_UNPACED_WARN_EVERY = 100;
+// A donor that keeps its socket alive but never answers must not hold a repair, or the backfill queue
+// behind it, for the life of the connection.
+const REPAIR_FETCH_TIMEOUT_MS = 60_000;
+// A transfer is abandoned only once it stops making progress: a large blob may take longer than any fixed deadline.
+const REPAIR_PROGRESS_CHECK_MS = 1_000;
+// An abandoned transfer hands its file lock back only once its partial file is unlinked.
+const REPAIR_ABORT_GRACE_MS = 5_000;
+const noop = () => {};
 
 export function createRepairPacing(deps: { now?: () => number; random?: () => number } = {}) {
 	let backoff: Backoff | undefined;
@@ -34,11 +57,165 @@ export function createRepairPacing(deps: { now?: () => number; random?: () => nu
 	};
 }
 
-export async function allBlobsAreComplete(
-	blobs: any[],
-	checkBlob: (blob: any) => Promise<boolean> = isBlobComplete
-): Promise<boolean> {
-	return blobs.length > 0 && (await Promise.all(blobs.map((blob) => checkBlob(blob)))).every(Boolean);
+export type RecordBlobRepairOutcome =
+	| 'repaired'
+	| 'healthy'
+	| 'no-entry'
+	| 'stale'
+	| 'superseded'
+	| 'not-in-place'
+	| 'transient'
+	| 'unrepairable'
+	| 'no-donor';
+
+export interface BlobRepairDonor {
+	nodeName?: string;
+	isConnected?: boolean;
+	getRecord(request: any): Promise<any>;
+}
+
+export interface RepairRecordBlobsOptions {
+	/** The version the caller saw fail: an older stored row is not there yet, so the attempt waits. */
+	version?: number;
+	timeoutMs?: number;
+	deps?: Partial<RepairRecordBlobsDeps>;
+}
+
+interface RepairRecordBlobsDeps {
+	readEntry: (table: any, recordId: unknown) => any;
+	collectTargets: typeof collectBlobRepairTargets;
+	blobDamaged: typeof blobFileMissingOrIncompleteAsync;
+	isComplete: typeof isBlobComplete;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, what: string): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	const expiry = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error(`Blob repair ${what} did not arrive within ${timeoutMs}ms`)), timeoutMs);
+		timer.unref?.();
+	});
+	return Promise.race([promise, expiry]).finally(() => clearTimeout(timer));
+}
+
+function withIdleTimeout<T>(promise: Promise<T>, idleMs: number, lastProgress: () => number): Promise<T> {
+	let lastSeen = Date.now();
+	let timer: NodeJS.Timeout | undefined;
+	const expiry = new Promise<never>((_, reject) => {
+		timer = setInterval(
+			() => {
+				// latched: progress reported through a socket pause restarts the clock when the pause ends
+				lastSeen = Math.max(lastSeen, lastProgress() || 0);
+				if (Date.now() - lastSeen >= idleMs)
+					reject(new Error(`Blob repair transfer made no progress within ${idleMs}ms`));
+			},
+			Math.max(1, Math.min(Math.floor(idleMs / 4), REPAIR_PROGRESS_CHECK_MS))
+		);
+		timer.unref?.();
+	});
+	return Promise.race([promise, expiry]).finally(() => clearInterval(timer));
+}
+
+/**
+ * Repair one stored record's damaged file-backed blob in place from the first donor whose copy of the
+ * record ties with the stored one (same version, same origin — proved on the answer, not assumed). The
+ * bytes stream into the stored fileId, so the record is never rewritten. Single-blob rows only, as
+ * `collectBlobRepairTargets` pairs them. `transient` is a donor that failed to deliver (a timeout, a
+ * torn transfer, a publish refused by a reclaim in progress); `unrepairable` is every donor answering
+ * that it holds no tied copy.
+ */
+export async function repairRecordBlobs(
+	table: any,
+	recordId: unknown,
+	donors: Iterable<BlobRepairDonor>,
+	options: RepairRecordBlobsOptions = {}
+): Promise<RecordBlobRepairOutcome> {
+	const deps: RepairRecordBlobsDeps = {
+		readEntry: (table, id) => table.primaryStore.getEntry(id),
+		collectTargets: collectBlobRepairTargets,
+		blobDamaged: blobFileMissingOrIncompleteAsync,
+		isComplete: isBlobComplete,
+		...options.deps,
+	};
+	let entry = deps.readEntry(table, recordId);
+	if (entry && typeof entry.then === 'function') entry = await entry;
+	if (!entry) return 'no-entry';
+	// a newer row is repaired as it stands: collectTargets picks whatever damaged blob it references now
+	if (options.version !== undefined && typeof entry.version === 'number' && entry.version < options.version)
+		return 'stale';
+	const declines: Record<string, number> = {};
+	const targets = await deps.collectTargets(
+		undefined,
+		recordId,
+		entry.version,
+		entry.nodeId ?? 0,
+		deps.blobDamaged,
+		declines,
+		entry
+	);
+	if (!targets) return declines.healthy ? 'healthy' : 'not-in-place';
+	const target = targets[0];
+	const timeoutMs = options.timeoutMs ?? REPAIR_FETCH_TIMEOUT_MS;
+	let asked = 0;
+	let transient = false;
+	for (const donor of donors) {
+		if (donor.isConnected === false) continue;
+		asked++;
+		try {
+			const answer = await donor.getRecord({
+				table,
+				id: recordId,
+				blobRepairOnly: true,
+				entry,
+				repairTarget: target,
+				timeoutMs,
+			});
+			if (answer === 'superseded') return 'superseded';
+			if (answer === undefined || answer === 'behind') {
+				transient = true;
+				continue;
+			}
+			if (!answer) continue;
+			if (answer.repairSettled) {
+				try {
+					await (answer.repairProgress
+						? withIdleTimeout(answer.repairSettled, timeoutMs, answer.repairProgress)
+						: withTimeout(answer.repairSettled, timeoutMs, 'transfer'));
+				} catch (error) {
+					// a stalled transfer holds the file's lock until its idle limit; drop it before the next donor
+					answer.repairAbort?.();
+					const released = await withTimeout(
+						answer.repairSettled.then(noop, noop),
+						Math.min(timeoutMs, REPAIR_ABORT_GRACE_MS),
+						'abort'
+					).then(
+						() => true,
+						() => false
+					);
+					if (!released) {
+						// the lock may still be held, so another donor now would only be declined; leave it to the retry
+						logger.debug?.('Blob repair transfer abandoned for record', recordId, 'in', table.tableName, error);
+						transient = true;
+						break;
+					}
+					throw error;
+				}
+			}
+			if (await deps.isComplete(target)) {
+				logger.info?.(
+					`Repaired blob ${getFileId(target)} of record ${String(recordId)} in ${table.tableName} from ${donor.nodeName ?? 'a peer'}`
+				);
+				return 'repaired';
+			}
+			transient = true;
+		} catch (error) {
+			// the stored row stopped referencing the file mid-transfer: nothing to repair, from any donor
+			if (error instanceof BlobRepairSupersededError) return 'superseded';
+			transient = true;
+			logger.debug?.('Blob repair fetch failed for record', recordId, 'in', table.tableName, error);
+		}
+	}
+	if (transient) return 'transient';
+	return asked ? 'unrepairable' : 'no-donor';
 }
 
 export async function repairBlobs(
@@ -69,44 +246,16 @@ export async function repairBlobs(
 
 		// Once unpaced, the per-record warns fire at peer-RTT rate for the rest of the sweep; sample them.
 		const logRecord = !pacingSpent || (failed + 1) % REPAIR_UNPACED_WARN_EVERY === 0;
-		let peerRepaired = false;
-		for (const connection of peerConnections) {
-			try {
-				const entry = await connection.getRecord({ table, id: recordId, blobRepairOnly: true });
-				if (!entry?.value) continue; // peer doesn't have the record
-
-				// Collect in-flight blob save promises set up by receiveBlobs during GET_RECORD_RESPONSE decode.
-				const savingPromises: Promise<void>[] = [];
-				findBlobsInObject(entry.value, (blob) => {
-					const saving = isSaving(blob);
-					if (saving) savingPromises.push(saving);
-				});
-
-				if (!savingPromises.length) continue; // peer sent no blob data
-
-				await Promise.all(savingPromises);
-
-				// Verify the blobs are now complete on disk — the peer may have sent empty bytes if
-				// its own copy was also incomplete (promisedWrites returns Buffer.alloc(0)).
-				const repairedBlobs: any[] = [];
-				findBlobsInObject(entry.value, (blob) => repairedBlobs.push(blob));
-				const allComplete = await allBlobsAreComplete(repairedBlobs);
-
-				if (!allComplete) continue; // peer's copy was also incomplete, try next peer
-
-				repaired++;
-				peerRepaired = true;
-				logger.info?.('Repaired blob for record', recordId, 'in', tableName);
-				break;
-			} catch (error) {
-				if (logRecord) logger.warn?.('Blob repair fetch failed for record', recordId, 'in', tableName, error);
-			}
-		}
-
-		if (peerRepaired) {
+		const outcome = await repairRecordBlobs(table, recordId, peerConnections);
+		if (outcome === 'repaired') {
+			repaired++;
 			pacing.reset();
 			pacingSpent = false;
-		} else {
+		} else if (outcome === 'no-donor') {
+			noConnection++;
+			logger.warn?.('No peer connections available for blob repair, stopping', dbName, 'checked so far', checked);
+			break;
+		} else if (outcome === 'unrepairable' || outcome === 'transient' || outcome === 'not-in-place') {
 			failed++;
 			if (logRecord)
 				logger.warn?.(
@@ -114,7 +263,13 @@ export async function repairBlobs(
 					recordId,
 					'in',
 					tableName,
-					'— no peer had a complete copy',
+					`— ${
+						outcome === 'not-in-place'
+							? 'the row is not repairable in place'
+							: outcome === 'transient'
+								? 'a peer failed to deliver its copy'
+								: 'no peer had a tied complete copy'
+					}`,
 					pacingSpent ? `(${failed} failed so far; sampling 1 in ${REPAIR_UNPACED_WARN_EVERY})` : ''
 				);
 			const delay = pacing.nextDelay();
@@ -133,6 +288,90 @@ export async function repairBlobs(
 
 	logger.warn?.('Blob repair complete for', dbName, { checked, repaired, failed, noConnection });
 	return { checked, repaired, failed, noConnection };
+}
+
+async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfillOutcome> {
+	const table = (databases as any)[request.database]?.[request.table];
+	if (!table) return 'unrepairable';
+	const donors = getRepairConnectionsForDB(request.database).filter(
+		(connection) => request.sourceNode === undefined || connection.nodeName !== request.sourceNode
+	);
+	if (!donors.some((connection) => connection.isConnected !== false)) return 'retry';
+	const outcome = await runExclusiveBackfill(table.primaryStore?.rootStore ?? table.primaryStore, request, () =>
+		repairRecordBlobs(table, request.id, donors, { version: request.version })
+	);
+	switch (outcome) {
+		case 'no-entry':
+		case 'stale':
+		case 'no-donor':
+		case 'transient':
+			return 'retry';
+		case 'not-in-place':
+			return 'unrepairable';
+		default:
+			return outcome;
+	}
+}
+
+const dropWarnThrottle = createThrottleState();
+const backfillQueue = createBlobBackfillQueue({
+	attempt: backfillAttempt,
+	onSettled(request, outcome, attempts) {
+		if (outcome === 'repaired' || outcome === 'healthy' || outcome === 'superseded') return;
+		logger.debug?.(
+			`Blob backfill for record ${String(request.id)} in ${request.database}.${request.table} ended ${outcome} after ${attempts} attempt(s)`
+		);
+	},
+	onDropped(request, pending) {
+		const { emit, suppressedCount } = decideThrottledWarn(dropWarnThrottle, Date.now());
+		if (emit)
+			logger.warn?.(
+				`Blob backfill queue is full (${pending} pending); record ${String(request.id)} in ${request.database}.${request.table} is left to the other workers' queues and repair_blob_data` +
+					(suppressedCount ? ` (${suppressedCount} more dropped since the last warning)` : '')
+			);
+	},
+});
+
+export function scheduleBlobBackfill(request: BlobBackfillRequest) {
+	return backfillQueue.schedule(request);
+}
+
+function hasDonorLink(gap: BlobBackfillRequest): boolean {
+	return hasRepairLinkForDB(gap.database, gap.sourceNode);
+}
+
+const gapListeners = new Set<(gap: BlobBackfillRequest) => void>();
+
+/** Observe the gaps this worker announces (metrics, tests). Returns the function that stops observing. */
+export function onBlobGapAnnounced(listener: (gap: BlobBackfillRequest) => void): () => void {
+	gapListeners.add(listener);
+	return () => gapListeners.delete(listener);
+}
+
+/**
+ * Announce a gap this worker detected: queue it here and hand it to the main thread, which relays it to
+ * every other worker holding a link of the database — links are placed across workers, so the donor
+ * is usually elsewhere. Never throws into the receive path.
+ */
+export function announceBlobGap(gap: BlobBackfillRequest): void {
+	for (const listener of gapListeners) {
+		try {
+			listener(gap);
+		} catch (error) {
+			logger.debug?.('A blob gap listener threw', error);
+		}
+	}
+	try {
+		// a worker linked only to the source leaves the gap to the workers the relay reaches
+		const admitted = hasDonorLink(gap) ? scheduleBlobBackfill(gap) : 'relayed';
+		if (admitted !== 'duplicate' && admitted !== 'cooling')
+			parentPort?.postMessage({ type: 'blob-backfill', origin: threadId, ...gap });
+	} catch (error) {
+		logger.warn?.(
+			`Could not queue a blob backfill for record ${String(gap.id)} in ${gap.database}.${gap.table}`,
+			error
+		);
+	}
 }
 
 server.registerOperation?.({

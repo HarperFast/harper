@@ -136,6 +136,9 @@ jobs:
           - name: 'send-log-break-recovery'
             file: 'pro/integrationTests/cluster/sendLogBreakRecovery.test.mjs'
             env_vars: ''
+          - name: 'blob-auto-backfill'
+            file: 'pro/integrationTests/cluster/replicationBlobAutoBackfill.test.mjs'
+            env_vars: ''
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
