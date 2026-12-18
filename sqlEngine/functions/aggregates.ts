@@ -4,7 +4,7 @@
  * Standard aggregates: COUNT, SUM, AVG, MIN, MAX.
  * Custom aggregates (ported from alaSQLExtension.js): MEAN, PROD, MEDIAN, MODE, MAD.
  *   MEAN is an alias for AVG.
- *   PROD, MEDIAN, MODE, MAD buffer all values (same as mathjs-backed originals).
+ *   MEDIAN, MODE and MAD buffer all values (same as mathjs-backed originals); PROD streams.
  *
  * DISTINCT_ARRAY scalar is also registered here since it shares the extensions file.
  * SEARCH_JSON is intentionally omitted in phase 2 (depends on AlaSQL context).
@@ -12,6 +12,19 @@
 
 import { functionRegistry } from './registry.ts';
 import { compareBigintToText, compareNumeric, readText, textOf, valueKey } from '../expressions/values.ts';
+import {
+	addToParts,
+	aggregateReading,
+	exactMad,
+	exactMedian,
+	multiplyParts,
+	newProductParts,
+	newSumParts,
+	numberReading,
+	productOfParts,
+	quotientOfParts,
+	type Numeric,
+} from '../expressions/numeric.ts';
 
 let registered = false;
 
@@ -47,18 +60,18 @@ export function registerAggregateFunctions(): void {
 		name: 'sum',
 		aliases: ['SUM'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: {
 			factory: () => {
 				let total: number | null = null;
+				const parts = newSumParts();
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = Number(v);
-						if (Number.isNaN(n)) return;
-						total = (total ?? 0) + n;
+						const n = numberAdded(addToParts(parts, v), v);
+						if (!Number.isNaN(n)) total = (total ?? 0) + n;
 					},
-					finalize: () => total,
+					finalize: () => (parts.bigint ? quotientOfParts(parts) : total),
 				};
 			},
 		},
@@ -70,22 +83,23 @@ export function registerAggregateFunctions(): void {
 	const avgFactory = () => {
 		let sum = 0;
 		let count = 0;
+		const parts = newSumParts();
 		return {
 			step: (v: unknown) => {
 				if (v == null) return;
-				const n = Number(v);
+				const n = numberAdded(addToParts(parts, v), v);
 				if (Number.isNaN(n)) return;
 				sum += n;
 				count++;
 			},
-			finalize: () => (count === 0 ? null : sum / count),
+			finalize: () => (parts.bigint ? quotientOfParts(parts, parts.count) : count === 0 ? null : sum / count),
 		};
 	};
 	functionRegistry.register({
 		name: 'avg',
 		aliases: ['AVG', 'mean', 'MEAN'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: { factory: avgFactory },
 	});
 
@@ -140,18 +154,20 @@ export function registerAggregateFunctions(): void {
 		name: 'prod',
 		aliases: ['PROD'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: {
 			factory: () => {
 				let product: number | null = null;
+				const parts = newProductParts();
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = Number(v);
-						if (Number.isNaN(n)) return;
-						product = (product ?? 1) * n;
+						multiplyParts(parts, v);
+						if (typeof v === 'bigint') return;
+						const n = numberReading(v);
+						if (!Number.isNaN(n)) product = (product ?? 1) * n;
 					},
-					finalize: () => product,
+					finalize: () => (parts.bigint ? productOfParts(parts) : product),
 				};
 			},
 		},
@@ -164,19 +180,21 @@ export function registerAggregateFunctions(): void {
 		name: 'median',
 		aliases: ['MEDIAN'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: {
 			factory: () => {
-				const vals: number[] = [];
+				const vals: unknown[] = [];
+				let sawBigint = false;
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = Number(v);
-						if (!Number.isNaN(n)) vals.push(n);
+						if (typeof v === 'bigint') sawBigint = true;
+						vals.push(v);
 					},
 					finalize: () => {
-						if (vals.length === 0) return null;
-						const s = [...vals].sort((a, b) => a - b);
+						if (sawBigint) return exactOf(vals, exactMedian);
+						const s = numbersOf(vals).sort((a, b) => a - b);
+						if (s.length === 0) return null;
 						const m = Math.floor(s.length / 2);
 						return s.length % 2 === 0 ? (s[m - 1] + s[m]) / 2 : s[m];
 					},
@@ -224,19 +242,21 @@ export function registerAggregateFunctions(): void {
 		name: 'mad',
 		aliases: ['MAD'],
 		kind: 'aggregate',
-		returnType: 'number',
+		returnType: 'unknown',
 		impl: {
 			factory: () => {
-				const vals: number[] = [];
+				const vals: unknown[] = [];
+				let sawBigint = false;
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						const n = Number(v);
-						if (!Number.isNaN(n)) vals.push(n);
+						if (typeof v === 'bigint') sawBigint = true;
+						vals.push(v);
 					},
 					finalize: () => {
-						if (vals.length === 0) return null;
-						const sorted = [...vals].sort((a, b) => a - b);
+						if (sawBigint) return exactOf(vals, exactMad);
+						const sorted = numbersOf(vals).sort((a, b) => a - b);
+						if (sorted.length === 0) return null;
 						const m = Math.floor(sorted.length / 2);
 						const med = sorted.length % 2 === 0 ? (sorted[m - 1] + sorted[m]) / 2 : sorted[m];
 						const devs = sorted.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
@@ -292,4 +312,21 @@ function compareWithBigint(a: unknown, b: unknown): number {
 	if (typeof a === 'string') return -compareBigintToText(b as bigint, readText(a));
 	if (typeof b === 'string') return compareBigintToText(a as bigint, readText(b));
 	return compareNumeric(typeof a === 'bigint' ? a : Number(a), typeof b === 'bigint' ? b : Number(b));
+}
+
+/**
+ * What SUM and AVG add to their number state for a value the exact state read as `reading`: NaN, which they skip,
+ * for a BigInt. A number reading is the one `numberReading` gives, but for text spelling -0, which adds as 0 does.
+ */
+function numberAdded(reading: Numeric, value: unknown): number {
+	if (typeof reading === 'number') return reading;
+	return typeof value === 'bigint' ? Number.NaN : numberReading(value);
+}
+
+function numbersOf(values: unknown[]): number[] {
+	return values.map(numberReading).filter((n) => !Number.isNaN(n));
+}
+
+function exactOf(values: unknown[], aggregate: (readings: Numeric[]) => Numeric): Numeric {
+	return aggregate(values.map(aggregateReading).filter((n) => n === n));
 }
