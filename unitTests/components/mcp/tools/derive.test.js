@@ -234,6 +234,18 @@ describe('mcp/tools/schemas/derive', () => {
 				assert.equal(schema.type, 'string');
 				assert.equal(schema.contentEncoding, undefined, JSON.stringify(schema));
 			}
+			const compound = [
+				{ name: 'id', type: 'array', isPrimaryKey: true, elements: { type: 'Bytes' } },
+				{ name: 'data', type: 'Bytes' },
+			];
+			for (const schema of [
+				deriveUpdateSchema(compound).properties.id,
+				deriveGetSchema(compound).properties.id,
+				deriveCreateSchema(compound).properties.id,
+				deriveGetOutputSchema(compound).properties.id,
+			]) {
+				assert.deepEqual(schema.items, { type: 'string' }, JSON.stringify(schema));
+			}
 			const record = deriveGetOutputSchema(attributes);
 			assert.equal(record.properties.data.contentEncoding, 'base64');
 			const renamed = [
