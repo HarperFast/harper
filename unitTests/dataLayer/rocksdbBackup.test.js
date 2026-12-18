@@ -1678,7 +1678,11 @@ describe('rocksdbBackup', function () {
 					try {
 						assert.throws(
 							() =>
-								assertTargetClaimable({ databaseDir: target, databaseName: 'lmdb-claim', inPlace }, '', preexisting),
+								assertTargetClaimable(
+									{ databaseDir: target, databaseName: 'lmdb-claim', inPlace, blobRoots: [] },
+									'',
+									preexisting
+								),
 							(error) =>
 								error.statusCode === 409 &&
 								/Cannot claim.*LMDB.*with this database's blob directories/.test(error.message)
@@ -1986,7 +1990,12 @@ describe('rocksdbBackup', function () {
 					symlinkSync(`${targetDir}.mdb`, `${targetDir}.mdb`);
 					try {
 						assert.throws(
-							() => assertTargetClaimable({ databaseDir: targetDir, databaseName: source, inPlace: true }, '', false),
+							() =>
+								assertTargetClaimable(
+									{ databaseDir: targetDir, databaseName: source, inPlace: true, blobRoots: [] },
+									'',
+									false
+								),
 							(error) => error.code === 'ELOOP' && error.statusCode === undefined
 						);
 						const { runRestartAttempt } = require('#src/dataLayer/restoreIntent');
