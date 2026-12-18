@@ -2,7 +2,11 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
-const { requesterHoldsOwnWrites, originsHeldWhole } = require('#src/resources/subscriptionCheckpoint');
+const {
+	requesterHoldsOwnWrites,
+	originsHeldWhole,
+	clearWholeByCopyMarks,
+} = require('#src/resources/subscriptionCheckpoint');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 
 const isRocksDB = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
@@ -115,6 +119,26 @@ describe('The origins a node holds the whole history of', function () {
 			'copied': [1_000, 'g'],
 			'copy-bounded': [1_000, 'g'],
 		});
+	});
+
+	it('lose every copy mark when data last ran on a build without them, and keep the rest of the row', async () => {
+		const T = table({
+			table: 'Cleared',
+			database: 'origins_held_whole_cleared',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const dbis = T.auditStore.rootStore.dbisDb;
+		const marked = getIdOfRemoteNode('marked', T.auditStore);
+		const plain = getIdOfRemoteNode('plain', T.auditStore);
+		const node = { id: marked, originLogKey: 2_000, closedFloor: 1_000, originGeneration: 'g', fullCoverage: true };
+		await dbis.put([SEQ, marked], { seqId: 2_000, nodes: [{ ...node, wholeByCopy: ['g', 2_000] }] });
+		await dbis.put([SEQ, plain], { seqId: 2_000, nodes: [{ ...node, id: plain }] });
+		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { marked: [1_000, 'g'] });
+		assert.strictEqual(clearWholeByCopyMarks(dbis), 1);
+		assert.deepStrictEqual(JSON.parse(JSON.stringify(dbis.getSync([SEQ, marked]))), { seqId: 2_000, nodes: [node] });
+		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), {});
+		assert.strictEqual(clearWholeByCopyMarks(dbis), 0);
 	});
 
 	it('take the higher floor when a route holds an origin both by history and by its copy', async () => {

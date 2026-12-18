@@ -3588,8 +3588,8 @@ export function ownLogFilterStart(ownSubscription: any): number {
 
 /**
  * The generation a full copy of this node's own rows proves the receiver holds whole, if any. Anchored on its own
- * log's exact boundary, or with its own log empty, the copy holds every row this node has of its own; a projection
- * or a start_time cutoff leaves some out.
+ * log's exact boundary, or with its own log empty, the copy holds every row this node has of its own; a projection,
+ * a start_time cutoff or a table the copy does not send leaves some out.
  */
 export function copyEarnsWholeRoute(copy: {
 	projection: boolean;
@@ -3597,10 +3597,12 @@ export function copyEarnsWholeRoute(copy: {
 	anchoredOnOwnLog: boolean;
 	ownLogEmpty: boolean;
 	filterStart: number;
+	sendsEveryTable: boolean;
 	ownGeneration: unknown;
 	peerTakesLogAnswer: boolean;
 }): string | undefined {
 	return !copy.projection &&
+		copy.sendsEveryTable &&
 		copy.anchoredInLogOrder &&
 		copy.filterStart === 0 &&
 		(copy.anchoredOnOwnLog || copy.ownLogEmpty) &&
@@ -10533,6 +10535,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								return { table };
 							}
 						};
+						const liveTableSet = (included: (table: any) => unknown) => {
+							const live = getDatabases()[databaseName] ?? {};
+							return Object.keys(live)
+								.filter((name) => included(live[name]))
+								.sort()
+								.join('\0');
+						};
+						const sentTableSet = () => liveTableSet(tableToTableEntry);
+						const replicatingTableSet = () =>
+							liveTableSet((table) => table && tableReplicates(liveDeclaration(table, table.tableName)));
 						const sourceReadiness =
 							receiverLayout && !restrictedSendingOrigins
 								? shardingNativeRoots(databaseName).map(({ root }) => shardingBaselineState(root, databaseName))
@@ -11342,9 +11354,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								let wholeTailOwed: string | undefined;
 								// the range the copy left to tail: a scan of it, and of no rebuilt one, proves the copy whole
 								let wholeTailRange: unknown;
+								// the replicating tables the copy sent; the grant is withheld if the set changes before it
+								let wholeTableSet: string | undefined;
 								const withdrawRouteWhole = () => {
 									wholeTailOwed = undefined;
 									wholeTailRange = undefined;
+									wholeTableSet = undefined;
 									if (peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities) && !closed && !wsClosed)
 										ws.send(encode([ROUTE_WHOLE, false]));
 								};
@@ -11931,11 +11946,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													anchoredOnOwnLog: Boolean(copyAnchors?.has(getThisNodeName())),
 													ownLogEmpty: anchorKey === 0,
 													filterStart: ownLogFilterStart(ownSubscription),
+													sendsEveryTable: sentTableSet() === replicatingTableSet(),
 													ownGeneration,
 													peerTakesLogAnswer: peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities),
 												});
 												// so the first floor certified after the copy is sent again, from a scan of the tail
 												wholeTailRange = wholeTailOwed !== undefined ? auditLogIterable : undefined;
+												wholeTableSet = wholeTailOwed !== undefined ? sentTableSet() : undefined;
 												if (wholeTailOwed !== undefined) connectionCertifiedFloors.delete(getThisNodeName());
 												logger.debug?.(
 													connectionId,
@@ -12513,7 +12530,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											} else if (floorEmissionLatchedRange !== liveRange && !ownLogRangeFailed) {
 												certifyOriginFloors(capturedFloors);
 												// this scan read the tail from the copy's anchor in append order through the floor it certified
-												if (
+												if (wholeTailOwed !== undefined && wholeTableSet !== sentTableSet()) {
+													logger.debug?.(
+														connectionId,
+														`the tables sent to ${remoteNodeName} changed after the copy; the route is not marked whole`
+													);
+													withdrawRouteWhole();
+												} else if (
 													wholeTailOwed !== undefined &&
 													wholeTailRange !== undefined &&
 													auditLogIterable === wholeTailRange &&

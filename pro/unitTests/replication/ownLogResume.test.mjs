@@ -191,6 +191,7 @@ describe('copyEarnsWholeRoute', () => {
 		anchoredOnOwnLog: true,
 		ownLogEmpty: false,
 		filterStart: 0,
+		sendsEveryTable: true,
 		ownGeneration: 'g1',
 		peerTakesLogAnswer: true,
 	};
@@ -203,6 +204,7 @@ describe('copyEarnsWholeRoute', () => {
 	it('names nothing for a copy that can leave out rows of this node or a peer that cannot use it', () => {
 		for (const change of [
 			{ filterStart: 1_000 },
+			{ sendsEveryTable: false },
 			{ projection: true },
 			{ anchoredInLogOrder: false },
 			{ anchoredOnOwnLog: false },

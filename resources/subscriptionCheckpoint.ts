@@ -477,6 +477,27 @@ export function wholeByCopyCurrent(mark: unknown, rowSeqId: unknown): string | u
 }
 
 /**
+ * Removes every route's copy mark from a database's sequence rows, returning how many rows changed. Run when data last
+ * ran on a build without the mark, which could have repeated a copy without moving the row's sequence id.
+ */
+export function clearWholeByCopyMarks(dbisDb: any): number {
+	const rewrites: { key: unknown; value: any }[] = [];
+	for (const { key, value } of dbisDb.getRange({ start: SEQ_KEY, end: [SEQ_KEY, Buffer.from([0xff])] })) {
+		const nodes = value?.nodes;
+		if (!Array.isArray(nodes) || !nodes.some((node) => node?.wholeByCopy !== undefined)) continue;
+		const cleared = nodes.map((node) => {
+			if (node?.wholeByCopy === undefined) return node;
+			const copy = { ...node };
+			delete copy.wholeByCopy;
+			return copy;
+		});
+		rewrites.push({ key, value: { ...value, nodes: cleared } });
+	}
+	for (const { key, value } of rewrites) dbisDb.putSync(key, value);
+	return rewrites.length;
+}
+
+/**
  * The origins this node holds whole, each with the floor it holds it through and the generation it holds: every row the origin wrote at or below
  * that floor is here, or a later version of it. Either the route that certified the floor did so from the origin's first
  * entry, or a direct route began with every row the origin had of itself (a copy it anchored on its own log, or a
