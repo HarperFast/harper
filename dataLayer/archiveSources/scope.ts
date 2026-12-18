@@ -17,6 +17,7 @@ const ignore = () => {};
 export class AcquisitionScope implements HttpsGetScope {
 	readonly deadline: number;
 	readonly idleTimeoutMs: number;
+	readonly settleFallbackMs: number;
 	#controller = new AbortController();
 	#open = new Map<Resource, Promise<void>>();
 	#deadlineTimer: NodeJS.Timeout | undefined;
@@ -24,9 +25,18 @@ export class AcquisitionScope implements HttpsGetScope {
 	#timersStopped = false;
 	#idlePaused = false;
 
-	constructor({ deadline, idleTimeoutMs }: { deadline: number; idleTimeoutMs: number }) {
+	constructor({
+		deadline,
+		idleTimeoutMs,
+		settleFallbackMs = SETTLE_FALLBACK_MS,
+	}: {
+		deadline: number;
+		idleTimeoutMs: number;
+		settleFallbackMs?: number;
+	}) {
 		this.deadline = deadline;
 		this.idleTimeoutMs = idleTimeoutMs;
+		this.settleFallbackMs = settleFallbackMs;
 		this.#deadlineTimer = setTimeout(
 			() => this.fail(new HttpsGetError('DEADLINE')),
 			Math.max(0, deadline - Date.now())
@@ -95,7 +105,7 @@ export class AcquisitionScope implements HttpsGetScope {
 		let fallback: NodeJS.Timeout;
 		const closed = await Promise.race([
 			Promise.all(pending).then(() => true),
-			new Promise<false>((resolve) => (fallback = setTimeout(() => resolve(false), SETTLE_FALLBACK_MS))),
+			new Promise<false>((resolve) => (fallback = setTimeout(() => resolve(false), this.settleFallbackMs))),
 		]);
 		clearTimeout(fallback!);
 		if (!closed) logger.warn(`An archive source left ${this.#open.size} resource(s) unclosed after it was destroyed`);
