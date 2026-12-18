@@ -2474,6 +2474,8 @@ type SubscriberState = {
 	pendingTaken: number;
 	/** Ended rather than handed part of a transaction: a reload or a listener failure ends it too. */
 	wholeTransactions: boolean;
+	/** A filtered `wholeTransactions` subscription: whether it was sent an event since its last `end_txn` or `replayed`. */
+	deliveredInTxn?: boolean;
 };
 
 type ProgressState = {
@@ -11425,7 +11427,7 @@ export function makeTable(options): TableResourceClass {
 					request.resume !== undefined ||
 					request.databaseGeneration !== undefined ||
 					request.rawEvents ||
-					request.wholeTransactions)
+					request.wholeTransactions === true)
 			) {
 				throw new ClientError(
 					'portablePositions can not be combined with reportProgress, resume, databaseGeneration, rawEvents or wholeTransactions'
@@ -14327,6 +14329,7 @@ export function makeTable(options): TableResourceClass {
 					this.overflow();
 				}
 			} else {
+				if (state.wholeTransactions && state.allowsEvent && dropsHiddenTransactionEnd(state, event)) return;
 				if (databaseName !== 'system') {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
@@ -14646,6 +14649,17 @@ export function makeTable(options): TableResourceClass {
 		}
 		return { id, localTime, value, version, type, beginTxn, size: auditRecord.size };
 	}
+	/**
+	 * Whether a filtered `wholeTransactions` subscription is spared this event: an `end_txn` after no event it was sent,
+	 * which would tell it when a transaction committed rows its filter hides. Called in the order events are queued.
+	 */
+	function dropsHiddenTransactionEnd(state: SubscriberState, event: any): boolean {
+		if (event.type === 'end_txn') {
+			if (!state.deliveredInTxn) return true;
+			state.deliveredInTxn = false;
+		} else state.deliveredInTxn = event.type !== 'replayed';
+		return false;
+	}
 	function sendSubscriptionEvent(state: SubscriberState, event: any, alreadyFiltered = false) {
 		const { subscription, allowsEvent } = state;
 		if (!isSubscriptionActive(subscription)) return false;
@@ -14655,6 +14669,8 @@ export function makeTable(options): TableResourceClass {
 		}
 		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.
 		if (!alreadyFiltered && allowsEvent && !allowsEvent(event)) return isSubscriptionActive(subscription);
+		if (state.wholeTransactions && allowsEvent && dropsHiddenTransactionEnd(state, event))
+			return isSubscriptionActive(subscription);
 		if (!isSubscriptionActive(subscription)) return false;
 		if (databaseName !== 'system') {
 			recordAction(event.size ?? 1, 'db-message', tableName, null);

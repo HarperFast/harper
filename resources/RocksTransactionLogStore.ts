@@ -552,8 +552,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 					);
 					for (let log of latestLogs) {
 						if (!logs.includes(log)) {
-							logs.push(log);
-							logNames.push(log.name);
 							let queryOptions = options;
 							let expectedExactStart: number | undefined;
 							if (options.startByLog) {
@@ -576,7 +574,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 							if (options.until) {
 								queryOptions = { ...queryOptions, until: options.until.sourceOf(log) } as any;
 							}
-							iterators.push(trackCorruptFrames(log, queryOptions));
+							// opened before any of the parallel arrays grows, so a log that fails to open is retried rather than
+							// left named at an index whose iterator is another log's
+							const iterator = trackCorruptFrames(log, queryOptions);
+							logs.push(log);
+							logNames.push(log.name);
+							iterators.push(iterator);
 							expectedExactStarts.push(expectedExactStart);
 						}
 					}

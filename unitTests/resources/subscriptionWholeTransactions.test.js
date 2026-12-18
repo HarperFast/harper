@@ -171,6 +171,18 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it('sends no end_txn for a live transaction its filter hid entirely', async () => {
+			const T = freshTable();
+			const { events } = await subscribe(T, {
+				startTime: Date.now(),
+				eventFilter: (event) => !String(event.id).startsWith('hidden'),
+			});
+			await writeTransaction(T, ['hidden-1']);
+			await writeTransaction(T, ['seen', 'hidden-2']);
+			await waitFor(() => shape(events).includes('seen') && shape(events).at(-1) === 'end_txn');
+			assert.deepEqual(shape(events), ['replayed', 'seen', 'end_txn']);
+		});
+
 		it('passes replayed through an event filter as a control event', async () => {
 			const T = freshTable();
 			const startTime = Date.now() - 1;
@@ -499,6 +511,7 @@ describe('wholeTransactions subscriptions', () => {
 
 		it('keeps through at its start when a log grows while its unread tail is read', async () => {
 			const T = freshTable();
+			const startTime = Date.now() - 1;
 			const peerId = getIdOfRemoteNode('whole-transactions-growing-tail-replayed', T.auditStore);
 			const tailId = getIdOfRemoteNode('whole-transactions-growing-tail-unread', T.auditStore);
 			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
@@ -556,6 +569,17 @@ describe('wholeTransactions subscriptions', () => {
 					});
 				}
 				assert.strictEqual(logStore.subscriptionLogRange.lowestUnreturnedKey(), -Infinity);
+				const events = [];
+				opened.push(
+					await T.subscribe({
+						isCollection: true,
+						wholeTransactions: true,
+						startTime,
+						listener: (event) => events.push(event),
+					})
+				);
+				assert.deepEqual(shape(events), ['peer', 'replayed']);
+				assert.strictEqual(events.at(-1).through, startTime);
 			} finally {
 				for (const restore of patched) restore();
 				registry.passYielded = registry.notifyScheduled = false;

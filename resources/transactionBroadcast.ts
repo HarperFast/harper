@@ -730,7 +730,8 @@ class Subscription extends IterableEventQueue {
 	declare sharesLiveEvents?: boolean;
 	/**
 	 * Ended, never left open, by a record it could not be handed whole: see `failWholeTransactions`. Defined on every
-	 * subscription: set on only some, it gives the delivery loop's property reads two shapes, a measured ~40% per record.
+	 * subscription: set on only some, it gives the property reads of the delivery loop and the pass drain two shapes, a
+	 * measured ~40% per record.
 	 */
 	wholeTransactions = false;
 	/** Leaves a resume owed its `replayed` unverified, as the queue closes and before any close listener runs. */
