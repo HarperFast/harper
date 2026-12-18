@@ -1260,6 +1260,21 @@ export function recordUpdater(
 				const auditFiles = retainAuditBlobs?.(id, existingEntry, retainedFileIds, options?.transaction);
 				if (auditFiles) for (const fileId of auditFiles) (retainedFileIds ??= new Set()).add(fileId);
 			}
+			const reclaimAfterWrite =
+				releaseBlobs &&
+				((result: Promise<void>) => {
+					// A failed encode, audit append or storage commit leaves the old row owning these files.
+					const reclaim = () => releaseBlobs(retainedFileIds);
+					if (options?.transaction) (options.transaction.postCommitNotifications ??= new Set()).add(reclaim);
+					else if (result?.then)
+						result.then(
+							(committed: unknown) => {
+								if (committed !== false) reclaim();
+							},
+							() => {}
+						);
+					else reclaim();
+				});
 			let result: Promise<void>;
 			if (record !== undefined) {
 				result = encodeBlobsWithFilePath(
@@ -1334,6 +1349,7 @@ export function recordUpdater(
 							{ transaction: options.transaction, nodeId, viaNodeId }
 						);
 						noteStagedAudit(options, extendedType);
+						reclaimAfterWrite?.(result);
 						return result;
 					}
 				}
@@ -1373,19 +1389,7 @@ export function recordUpdater(
 				recordAction(lastValueEncoding?.length ?? 1, 'db-write', options.tableToTrack, null);
 			}
 
-			if (releaseBlobs) {
-				// A failed encode, audit append or storage commit leaves the old row owning these files.
-				const reclaim = () => releaseBlobs(retainedFileIds);
-				if (options?.transaction) (options.transaction.postCommitNotifications ??= new Set()).add(reclaim);
-				else if (result?.then)
-					result.then(
-						(committed: unknown) => {
-							if (committed !== false) reclaim();
-						},
-						() => {}
-					);
-				else reclaim();
-			}
+			reclaimAfterWrite?.(result);
 			return result;
 		} catch (error) {
 			error.message += ' id: ' + id + ' options: ' + putOptions;
