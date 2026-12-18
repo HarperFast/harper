@@ -857,6 +857,18 @@ export type TransactionWrite = {
 	// Audit pruning owns blobs referenced by an appended audit entry once its handle commits or
 	// has a durable log; a staged entry in an unsubmitted handle owns none.
 	blobsAuditReferenced?: boolean;
+	// The call this write's `before` hook made to the table's source: pending, for a later write to the key to wait
+	// on, or null once made synchronously.
+	sourceWritten?: Promise<unknown> | null;
+	// The hook merged onto a record other than the entry the commit merges onto, so the commit stores a stub.
+	baseFromSource?: boolean;
+	// A message, or an update that changed nothing: the record of its key is as the write before it left it.
+	keepsRecord?: boolean;
+	// The audit entry logged for this write is an invalidation: it was stored as a stub, and the entry holds no delta.
+	loggedStub?: boolean;
+	// Set once the `before` hook has issued a put to the table's source; called once when the write leaves its
+	// transaction, with whether a commit stored it.
+	sourceWriteSettled?: (stored: boolean) => void;
 	// The record lock covering this write's key, whichever instance staged it; DatabaseTransaction.save()
 	// applies the lock's stamps, floor and liveness checks through it.
 	lockHandle?: RecordLockHandle;
@@ -2390,6 +2402,7 @@ export class DatabaseTransaction implements Transaction {
 				if (!write || this.isWriteOwnedByActiveCommit(write, committedTransaction, hasSiblingInFlight, fromAbort))
 					continue;
 				write.releaseResidencyMapFence?.();
+				write.sourceWriteSettled?.(!fromAbort && Boolean(write.saved) && !write.skipped);
 				if (fromAbort && !write.saved) write.dropped = true;
 				this.detachWrite(write);
 			}
@@ -2408,6 +2421,7 @@ export class DatabaseTransaction implements Transaction {
 		for (const write of this.writes) {
 			if (!write) continue;
 			write.releaseResidencyMapFence?.();
+			write.sourceWriteSettled?.(!fromAbort && Boolean(write.saved) && !write.skipped);
 			// a hold instance still pointing at it restages its changes at its next save()
 			if (fromAbort && !write.saved) write.dropped = true;
 			if (write.stagedIn === this) write.stagedIn = undefined;
@@ -3162,6 +3176,7 @@ export class DatabaseTransaction implements Transaction {
 			if (immediateCommit) {
 				this.drainCompletions(transaction, true);
 				operation.releaseResidencyMapFence?.();
+				operation.sourceWriteSettled?.(false);
 				this.detachWrite(operation);
 				if (!this.activeCommitHandle) this.activeHandleStagedTxnTime = 0;
 				abortNativeTransaction(

@@ -525,6 +525,37 @@ class MySource extends Resource {
 
 Harper waits for the source to confirm the write before committing to the local cache (two-phase write).
 
+An incremental write (an HTTP `PATCH`, `Table.patch()`, a saved `update()`, or a SQL `UPDATE`) goes to the source's `patch` when the source defines one. When it defines `put` and no `patch`, Harper merges the change into the whole record and calls `put` with the result. A source class that defines neither, or `put` without `get`, refuses the write with `405`. A plain object source with `put` and no `get` receives the table's own record with the change merged in.
+
+<VersionBadge type="changed" version="v5.4.6" />
+
+For a source with `put` and no `patch`, the record the change is merged into is the one the cache holds, if a read would return it without asking the source. Otherwise Harper first reads the record with the source's `get`, and waits for it even where [`allowStaleWhileRevalidate`](#allowstalewhilerevalidateentry-id-boolean) would serve the cached record to a read:
+
+- If `get` returns nothing, or throws an error with status `404` or `410`, the write creates the record from the change alone.
+- If `get` fails in any other way, answers `304` or `206`, or takes longer than 10 seconds, the write fails and `put` is not called. A request with `Cache-Control: only-if-cached` fails with `504`, and one with `Cache-Control: no-cache` reads the source even when the cache holds the record.
+- Writes a transaction makes to one record reach the source in the order they were made. A later one is merged into what the source holds after the earlier one, which costs one more `get` and leaves the cache entry invalidated; with `Cache-Control: only-if-cached` it fails with `504` after the earlier write has reached the source.
+- What `get` returned is not stored in the cache, and the record passed to `put` has the fields the cache stores.
+- After that read of the source, a read of the record waits until `put` has finished, for up to 10 seconds, so it does not cache what the source held before the write. A `put` that reads the record it is writing through the caching table waits those 10 seconds too; read it from the source instead.
+
+When an incremental write goes to the source and the cache does not hold a record a read would return (it was never read, was invalidated, or has expired), the cache entry is left invalidated, so the next read loads the record from the source. The same applies to a write made with `Cache-Control: no-cache`, and to a patch applied from the source or replicated from another node onto such an entry. For a record that was never read or has expired, and for a `no-cache` write, the write is recorded as an invalidation: subscribers receive an `invalidate` event instead of a `patch` event. A write to a record that was already invalidated is still a `patch` event. A record that has a residency (a sharded table, or a record whose `getResidency` names the nodes that hold it) is not left invalidated by these rules: its cache entry is merged as before. As after `invalidate()`, the invalidated entry holds only the primary key and indexed attributes, and a read for which [`allowStaleWhileRevalidate`](#allowstalewhilerevalidateentry-id-boolean) returns `true` is served that entry while the record loads; return `false` for an entry without the attributes the read needs.
+
+Before v5.4.6, the merge used whatever the cache held, so a `PATCH` of a record that was not cached, was invalidated, or had expired put a partial or out-of-date record to the source, removing fields and Blobs the change did not name. A source with `patch` left the change alone, or merged into the expired record, as a live cache entry. A source class with `put` and no `patch` refused an incremental write with `405`.
+
+On one Harper node, incremental writes to one record through `put` are applied one at a time, whichever thread handles them: each is merged into a record that holds every earlier one this node sent to the source. Harper takes the record's lock before it chooses the record to merge into and keeps it until `put` has finished. It merges into the cached record only when no other write to the record is in progress and none has reached the source without being in the cache yet. Otherwise it reads the record from the source, as for a record that is not cached: one more `get`, and the cache entry is left invalidated. With `Cache-Control: only-if-cached` such a write fails with `504`. Harper tracks writes that are not in the cache yet for groups of keys, so now and then a write to a different record has the same effect.
+
+When a write's `put` succeeded and the write is then not committed (another write of its transaction failed, or the transaction was aborted), the cache entry is left invalidated, since the source holds the change. Subscribers receive an `invalidate` event for it. A record that has a residency keeps its cache entry instead, and later incremental writes read it from the source. A write whose `put` failed leaves the cache entry as it was.
+
+This ordering does not cover:
+
+- a `PUT` or `DELETE` of the record made while an incremental write to it is in progress;
+- writes made through another Harper node, or by another client of the source: reading from the source and writing back to it are two separate calls, so a write made to the source between them is overwritten;
+- a `put` that takes longer than 10 seconds, after which the next write to the record proceeds;
+- a `put` that failed after the source had applied it (a lost response, for example): the cache entry is kept, and the next write is merged into it;
+- a process that stops between a successful `put` and its commit: the cache entry lacks the change until the record is next loaded from the source;
+- a source whose `get` can return a record older than the last `put` it accepted.
+
+A source that needs any of these to be atomic should define `patch`.
+
 <VersionBadge type="changed" version="v5.4.0" />
 
 On RocksDB, a source method that writes the record being written must do so after its first `await`, by when the cached write has been applied; that write then follows it. One made before that is refused with `409`, since the cached write would overwrite it. When the cached write goes through a `lock()` holder, the source method can not save that record through the holder (`409`, the lock stays usable), and before its first `await` it can not change the holder either. Outside `transaction()` an `update()` through the holder is refused too; inside `transaction()` one left unsaved is committed after the cached write. Await (or catch) every write a source method makes: a refused one is otherwise an unhandled rejection, and the cached write still commits.
