@@ -750,6 +750,26 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it('calls the request listener with the subscription as this, and off() removes it', async () => {
+			const T = freshTable();
+			const receivers = [];
+			const listener = function (event) {
+				receivers.push([event.id, this]);
+			};
+			const subscription = await T.subscribe({
+				isCollection: true,
+				wholeTransactions: true,
+				startTime: Date.now(),
+				listener,
+			});
+			opened.push(subscription);
+			await T.put('first', { name: 'first' });
+			await waitFor(() => receivers.some(([id]) => id === 'first'));
+			assert.ok(receivers.every(([, receiver]) => receiver === subscription));
+			subscription.off('data', listener);
+			assert.strictEqual(subscription.listenerCount('data'), 0);
+		});
+
 		it('keeps the range a pass reads when its last listener ends and opens another inside a transaction', async () => {
 			const T = freshTable();
 			const ids = Array.from({ length: 300 }, (_, i) => `row${i}`);

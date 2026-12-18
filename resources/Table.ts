@@ -2584,14 +2584,17 @@ function wholeTransactionEvent<T extends { type?: string; value?: unknown } | un
 
 /** EventEmitter drops a listener's returned promise, so a rejection would leave the subscription open. */
 function rejectionFailsDelivery(subscription: any, listener: (event: any) => unknown) {
-	return (event: any) => {
-		const result: any = listener(event);
+	const deliver = function (this: unknown, event: any) {
+		const result: any = listener.call(this, event);
 		if (typeof result?.then === 'function')
 			result.then(undefined, (error: unknown) => {
 				harperLogger.error?.('Error in real-time subscription listener:', error);
 				if (!subscription.closed) failWholeTransactions(subscription, deliveryFailure());
 			});
 	};
+	// EventEmitter's removeListener() matches a wrapper by this, as it does a once() wrapper
+	(deliver as any).listener = listener;
+	return deliver;
 }
 
 function failSubscription(subscription: any, error: any) {

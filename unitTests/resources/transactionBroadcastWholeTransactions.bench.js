@@ -150,10 +150,12 @@ describe('commit broadcast delivery to transactional collection subscribers', fu
 			const cpuStart = process.cpuUsage();
 			const start = process.hrtime.bigint();
 			await T.put(`r${sequence++}`, { value: -1 });
-			while (counter.delivered < expected) await turn();
+			// through the pass's end, so the time includes the last end_txn and a duplicate delivery is counted
+			while (counter.delivered < expected || registry.notifyScheduled || registry.passYielded || registry.dispatching)
+				await turn();
 			const wallMs = Number(process.hrtime.bigint() - start) / 1e6;
 			const cpu = process.cpuUsage(cpuStart);
-			assert.ok(counter.delivered >= expected);
+			assert.strictEqual(counter.delivered, expected);
 			return {
 				wallMs,
 				cpuMs: (cpu.user + cpu.system) / 1000,
