@@ -15457,10 +15457,12 @@ export function replicateOverWS(
 				if (liveReceive && !sharedBlob) {
 					const reclaim = captureBlobReclamation(localBlob);
 					const releaseHold = holdBlobFile(localBlob);
+					const releaseMarker = blobReceiveMarkers.get(stream);
 					const ownership = {
-						users: 1,
+						users: releaseMarker ? 2 : 1,
 						release() {
 							if (--ownership.users > 0) return;
+							liveBlobReceives.delete(localBlob);
 							try {
 								reclaim();
 							} finally {
@@ -15469,7 +15471,12 @@ export function replicateOverWS(
 						},
 					};
 					liveBlobReceives.set(localBlob, ownership);
-					finished = finished?.finally(ownership.release);
+					if (releaseMarker)
+						blobReceiveMarkers.set(stream, () => {
+							releaseMarker();
+							ownership.release();
+						});
+					finished = Promise.resolve(finished).finally(ownership.release);
 				}
 			}
 			if (liveReceive && finished) liveBlobSaves.set(localBlob, finished);
@@ -15673,7 +15680,12 @@ export function replicateOverWS(
 						}
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
-					if (!sharedBlob) releaseBlobReceiveMarker(stream);
+					// An errored save can settle before its last chunk. Keep its ownership
+					// until the chunk handler or connection teardown removes that stream.
+					if (!sharedBlob) {
+						if (connectionSuperseded() && blobsInFlight.get(streamKey) === stream) blobsInFlight.delete(streamKey);
+						if (!liveReceive || blobsInFlight.get(streamKey) !== stream) releaseBlobReceiveMarker(stream);
+					}
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);
