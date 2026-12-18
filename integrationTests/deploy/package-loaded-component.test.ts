@@ -285,6 +285,8 @@ suite(
 				deployment_id: deploymentId,
 				restart: true,
 			});
+			const livePackage = JSON.parse(await readFile(join(livePath, 'package.json'), 'utf8'));
+			strictEqual(livePackage.version, '1.0.0', 'activation put the kept tree back on disk');
 			await expectPluginVersion(ctx, 1);
 		});
 	}
