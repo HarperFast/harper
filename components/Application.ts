@@ -1592,16 +1592,16 @@ const SEPARATORS_IN_LINK_TARGETS = process.platform === 'win32' ? /[\\/]/ : /\//
 const LOADER_OWNED_LINKS = new Set(['harper', 'harperdb']);
 
 function namesHarperInstall(target: string): boolean {
-	if (target === PACKAGE_ROOT) return true;
+	const installPath = PACKAGE_ROOT.toLowerCase();
+	const linkPath = target.toLowerCase();
+	if (linkPath === installPath) return true;
 	if (process.platform !== 'win32') return false;
-	const withoutTrailingSeparators = target.replace(/[\\/]+$/, '');
-	return (
-		withoutTrailingSeparators === PACKAGE_ROOT || withoutTrailingSeparators === win32.toNamespacedPath(PACKAGE_ROOT)
-	);
+	const windowsTarget = linkPath.replace(/[\\/]+$/, '');
+	return windowsTarget === installPath || windowsTarget === win32.toNamespacedPath(PACKAGE_ROOT).toLowerCase();
 }
 
 /**
- * Reject a staged artifact that reaches outside itself.
+ * Reject a staged artifact that reaches outside itself, apart from the loader's runtime links.
  *
  * Certification fsyncs the tree but follows no links, and the post-swap relocation repair deliberately
  * leaves external targets alone — so a symlink into a directory this artifact does not own is a hole in
@@ -1639,7 +1639,7 @@ async function assertOwnedArtifactTree(
 			// it will resolve to by the time somebody activates it.
 			const target = await realpath(entryPath).catch(() => undefined);
 			if (target === undefined || (target !== ownedRoot && !target.startsWith(ownedRoot + sep))) {
-				// A nested runtime link must name the install directly so its meaning survives the swap.
+				// The stored path must survive the swap. The resolved path must match even when the spelling differs.
 				if (
 					harperModule &&
 					target !== undefined &&
