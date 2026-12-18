@@ -312,7 +312,7 @@ export function deriveUpdateSchema(
 	permissions: AttributePermissionEntry[] | undefined
 ): object {
 	const pk = findPrimaryKey(attributes);
-	// `id` is the record's address in update_*/patch_*, so a non-key attribute by that name cannot be set here.
+	// `id` is the record's address in these tools.
 	const { properties } = buildPropertiesObject(
 		attributes,
 		permissions,

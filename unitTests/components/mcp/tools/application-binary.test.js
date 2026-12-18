@@ -322,6 +322,53 @@ describe('mcp/tools/application — where binary conversion does not apply', () 
 		assert.ok(received.data.equals(Buffer.from([0, 1])));
 	});
 
+	it('does not dispatch a get_* whose call was already cancelled', async () => {
+		let dispatched = false;
+		const Cancelled = customResource({
+			verbs: ['get'],
+			statics: {
+				get: async () => {
+					dispatched = true;
+					return { id: 'x' };
+				},
+			},
+		});
+		register([['Cancelled', Cancelled]]);
+		const controller = new AbortController();
+		controller.abort();
+		const result = await getTool('get_Cancelled').handler({ id: 'x' }, { user: SUPER, signal: controller.signal });
+		assert.strictEqual(result.isError, true);
+		assert.strictEqual(dispatched, false);
+	});
+
+	it('stops draining search_* rows when the call is cancelled, closing the iterator', async () => {
+		const controller = new AbortController();
+		let pulled = 0;
+		let closed = false;
+		const Draining = customResource({
+			verbs: ['search'],
+			statics: {
+				search: async () =>
+					(async function* () {
+						try {
+							for (;;) {
+								pulled++;
+								if (pulled === 2) controller.abort();
+								yield { id: String(pulled), data: Buffer.from([pulled]) };
+							}
+						} finally {
+							closed = true;
+						}
+					})(),
+			},
+		});
+		register([['Draining', Draining]]);
+		const result = await getTool('search_Draining').handler({}, { user: SUPER, signal: controller.signal });
+		assert.strictEqual(result.isError, true);
+		assert.strictEqual(pulled, 2);
+		assert.strictEqual(closed, true);
+	});
+
 	it('leaves a get_* result alone when the author declared its outputSchema', async () => {
 		const Authored = customResource({
 			verbs: ['get'],

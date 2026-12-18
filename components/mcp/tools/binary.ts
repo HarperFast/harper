@@ -174,8 +174,8 @@ async function readBlob(blob: Blob, limit: number, path: string, signal: AbortSi
 			chunks.push(chunk.value);
 		}
 	} catch (error) {
-		// An abort already cancelled the reader, and a source whose cancel never settles must not hold the call.
-		if (!signal?.aborted) await reader.cancel().catch(() => {});
+		// Not awaited: a source whose cancel never settles must not hold the call.
+		if (!signal?.aborted) reader.cancel().catch(() => {});
 		throw error;
 	} finally {
 		signal?.removeEventListener('abort', cancelOnAbort);

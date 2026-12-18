@@ -631,6 +631,7 @@ function makeGetHandler(toolName: string, path: string, capturedClass: ResourceC
 	return async function (args: unknown, context: { user: AuthedUser; signal?: AbortSignal }): Promise<ToolResult> {
 		const a = (args ?? {}) as Record<string, unknown>;
 		try {
+			context.signal?.throwIfAborted();
 			const ResourceClass = liveResource(path, capturedClass);
 			const target = makeTarget();
 			target.id = a.id;
@@ -655,6 +656,7 @@ function makeSearchHandler(toolName: string, path: string, capturedClass: Resour
 	return async function (args: unknown, context: { user: AuthedUser; signal?: AbortSignal }): Promise<ToolResult> {
 		const a = (args ?? {}) as Record<string, unknown>;
 		try {
+			context.signal?.throwIfAborted();
 			const ResourceClass = liveResource(path, capturedClass);
 			const target = makeTarget();
 			if (Array.isArray(a.conditions)) target.conditions = a.conditions as unknown[];
@@ -671,8 +673,7 @@ function makeSearchHandler(toolName: string, path: string, capturedClass: Resour
 			target.limit = limit + 1;
 			target.offset = offset;
 			const rawData = await ResourceClass.search!(target, buildContext(context.user));
-			context.signal?.throwIfAborted();
-			const rows: unknown[] = await collectRows(rawData);
+			const rows: unknown[] = await collectRows(rawData, context.signal);
 			context.signal?.throwIfAborted();
 			const hasMore = rows.length > limit;
 			const page = hasMore ? rows.slice(0, limit) : rows;
@@ -687,13 +688,16 @@ function makeSearchHandler(toolName: string, path: string, capturedClass: Resour
 	};
 }
 
-async function collectRows(rawData: unknown): Promise<unknown[]> {
+async function collectRows(rawData: unknown, signal?: AbortSignal): Promise<unknown[]> {
 	if (rawData == null) return [];
 	if (Array.isArray(rawData)) return rawData;
 	// AsyncIterable
 	if (typeof (rawData as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function') {
 		const out: unknown[] = [];
-		for await (const row of rawData as AsyncIterable<unknown>) out.push(row);
+		for await (const row of rawData as AsyncIterable<unknown>) {
+			signal?.throwIfAborted();
+			out.push(row);
+		}
 		return out;
 	}
 	// Sync iterable
@@ -983,7 +987,7 @@ function deriveVerbTools(ctx: ResourceContext): ToolDef[] {
 		ResourceClass.requestContract && verb !== 'search'
 			? contractInputSchema(ResourceClass, CONTRACT_VERB[verb])
 			: undefined;
-	// Only a derived write schema advertises base64; a contract input is the author's, validated by its own types.
+	// A request contract validates its body against the author's types, which a decoded Buffer would fail.
 	const writeInput = (verb: Verb, derive: () => object): { inputSchema: object; base64Plan?: Base64Plan } => {
 		const contractInput = overrideInput(verb);
 		if (contractInput) return { inputSchema: contractInput };
