@@ -109,7 +109,7 @@ A `Bytes`, `[Bytes]` or `Blob` attribute travels as base64 text, as its schema's
 - **Inline limit.** One `get_*` or `search_*` result carries at most 1 MiB (1,048,576 bytes) of Blob content, summed over every Blob in the record or page; `Bytes` values are not counted. A larger result fails with an `isError` result naming the attribute. Leave it out with `get_attributes`, request fewer rows with `limit`, or read the Blob over REST. A `get_*` must still return an attribute its schema requires (a `Blob!`), so leave a required Blob out through `search_*` instead.
 - **Not decoded.** `search_*` condition values (their schema accepts any JSON value), and the input of a Resource with a request contract, which keeps the schema its author declared.
 
-Before v5.5.0, these tools stored the base64 text itself as the bytes, and returned `Bytes` values as `{ "type": "Buffer", "data": [...] }` and non-text Blobs as a placeholder, which MCP clients that validate `structuredContent` rejected. A `Blob` written through MCP before then holds its base64 text, so it now reads back encoded a second time. During a rolling upgrade, a write that reaches a node still on an earlier version stores the text, so send binary writes to upgraded nodes.
+Before v5.5.0, these tools stored the base64 text itself as the bytes, and returned `Bytes` values as `{ "type": "Buffer", "data": [...] }` and non-text Blobs as a placeholder, which MCP clients that validate `structuredContent` rejected. A `Bytes` or `Blob` value written through MCP before then holds its base64 text, so it now reads back encoded a second time. During a rolling upgrade, a write that reaches a node still on an earlier version stores the text, so send binary writes to upgraded nodes.
 
 ### Custom `mcpTools` opt-in
 

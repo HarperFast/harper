@@ -236,6 +236,14 @@ describe('mcp/tools/schemas/derive', () => {
 			}
 			const record = deriveGetOutputSchema(attributes);
 			assert.equal(record.properties.data.contentEncoding, 'base64');
+			const renamed = [
+				{ name: 'key', type: 'ID', isPrimaryKey: true },
+				{ name: 'id', type: 'Bytes' },
+			];
+			assert.deepEqual(deriveUpdateSchema(renamed).properties.id, {
+				type: 'string',
+				description: 'Primary key (key). Required.',
+			});
 			assert.equal(record.properties.meta.properties.thumb.contentEncoding, 'base64');
 		});
 	});

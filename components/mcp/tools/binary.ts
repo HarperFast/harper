@@ -26,38 +26,35 @@ function acceptsPlainString(member: unknown): boolean {
 	return type === undefined || type === 'string' || (Array.isArray(type) && type.includes('string'));
 }
 
-function mergePlans(into: Base64Plan | undefined, from: Base64Plan | undefined): Base64Plan | undefined {
-	if (!from || !into) return into ?? from;
-	if (from.base64) into.base64 = true;
-	if (from.properties) {
-		into.properties ??= new Map();
-		for (const [name, plan] of from.properties) into.properties.set(name, mergePlans(into.properties.get(name), plan)!);
-	}
-	if (from.items) into.items = mergePlans(into.items, from.items);
-	return into;
+function isSchemaNode(member: unknown): member is SchemaNode {
+	return Boolean(member) && typeof member === 'object';
 }
 
-/** A union decodes a string only when every member that accepts a string is a base64 one. */
+/** A union decodes a string only when every member that accepts a string is a base64 one, at every depth. */
 export function compileBase64Plan(schema: unknown): Base64Plan | undefined {
-	if (!schema || typeof schema !== 'object') return undefined;
-	const node = schema as SchemaNode;
-	let plan: Base64Plan | undefined = node.contentEncoding === 'base64' ? { base64: true } : undefined;
-	if (node.properties && typeof node.properties === 'object') {
-		for (const [name, propertySchema] of Object.entries(node.properties)) {
-			const propertyPlan = compileBase64Plan(propertySchema);
-			if (propertyPlan) ((plan ??= {}).properties ??= new Map()).set(name, propertyPlan);
+	if (!isSchemaNode(schema)) return undefined;
+	const members = Array.isArray(schema.anyOf) ? schema.anyOf.filter(isSchemaNode) : [schema];
+	const propertySchemas = new Map<string, unknown[]>();
+	const itemSchemas: unknown[] = [];
+	for (const member of members) {
+		if (isSchemaNode(member.properties)) {
+			for (const [name, propertySchema] of Object.entries(member.properties)) {
+				const alternatives = propertySchemas.get(name);
+				if (alternatives) alternatives.push(propertySchema);
+				else propertySchemas.set(name, [propertySchema]);
+			}
 		}
+		if (member.items) itemSchemas.push(member.items);
 	}
-	const itemsPlan = compileBase64Plan(node.items);
-	if (itemsPlan) (plan ??= {}).items = itemsPlan;
-	if (Array.isArray(node.anyOf)) {
-		let union: Base64Plan | undefined;
-		for (const member of node.anyOf) union = mergePlans(union, compileBase64Plan(member));
-		if (union) {
-			union.base64 = union.base64 === true && !node.anyOf.some(acceptsPlainString);
-			if (!union.base64) delete union.base64;
-			if (union.base64 || union.properties || union.items) plan = mergePlans(plan, union);
-		}
+	const base64 = members.some((member) => member.contentEncoding === 'base64') && !members.some(acceptsPlainString);
+	let plan: Base64Plan | undefined = base64 ? { base64 } : undefined;
+	for (const [name, alternatives] of propertySchemas) {
+		const propertyPlan = compileBase64Plan(alternatives.length === 1 ? alternatives[0] : { anyOf: alternatives });
+		if (propertyPlan) ((plan ??= {}).properties ??= new Map()).set(name, propertyPlan);
+	}
+	if (itemSchemas.length > 0) {
+		const itemsPlan = compileBase64Plan(itemSchemas.length === 1 ? itemSchemas[0] : { anyOf: itemSchemas });
+		if (itemsPlan) (plan ??= {}).items = itemsPlan;
 	}
 	return plan;
 }
@@ -101,7 +98,7 @@ function decodeValue(value: unknown, plan: Base64Plan, path: string): unknown {
 	return decoded ?? value;
 }
 
-/** Copies only the containers it changes: the received `args` is what the audit log records. */
+// `args` is what the audit log records, so containers are copied rather than changed.
 export function decodeBase64Arguments(
 	args: Record<string, unknown>,
 	plan: Base64Plan | undefined
@@ -118,11 +115,12 @@ function knownSize(blob: Blob): number | undefined {
 	return Number.isSafeInteger(size) && size >= 0 && size < UNKNOWN_SIZE ? size : undefined;
 }
 
-function overLimit(path: string, size: number | undefined): ClientError {
+function overLimit(path: string, total: number | undefined): ClientError {
 	return new ClientError(
-		`Blob content in this result exceeds the ${MAX_INLINE_BLOB_BYTES}-byte inline limit at "${path}"` +
-			(size === undefined ? '' : ` (${size} bytes)`) +
-			'. Leave the attribute out with get_attributes, request fewer rows with limit, or read the Blob over REST.'
+		`Blob content in this result passes the ${MAX_INLINE_BLOB_BYTES}-byte inline limit at "${path}"` +
+			(total === undefined ? '' : `, reaching ${total} bytes`) +
+			'. Leave the attribute out with get_attributes (through search_* if get_* requires it), ask search_* for' +
+			' fewer rows with limit, or read the Blob over REST.'
 	);
 }
 
@@ -176,15 +174,17 @@ async function readBlob(blob: Blob, limit: number, path: string, signal: AbortSi
 class PendingBlob {
 	blob: Blob;
 	path: string;
+	// Read once: `FileBackedBlob.stream()` can replace a slice's size with its backing file's.
+	size: number | undefined;
 	holder: Record<string, unknown> | unknown[] | undefined;
 	key: string | number | undefined;
 	constructor(blob: Blob, path: string) {
 		this.blob = blob;
 		this.path = path;
+		this.size = knownSize(blob);
 	}
 }
 
-/** Walks a result as `JSON.stringify` does, checking for binary before `toJSON`, reading each value once. */
 export class PreparedResult {
 	#root: { '': unknown };
 	#blobs: PendingBlob[] | undefined;
@@ -221,6 +221,7 @@ export class PreparedResult {
 		if (applyToJSON && typeof toJSON === 'function') {
 			return this.#walk(toJSON.call(value, String(key)), key, false);
 		}
+		if (ArrayBuffer.isView(value)) return value;
 		if (this.#ancestors.has(value)) throw new TypeError('Converting circular structure to JSON');
 		this.#ancestors.add(value);
 		try {
@@ -294,13 +295,16 @@ export class PreparedResult {
 		if (!blobs) return this.value;
 		let knownTotal = 0;
 		for (const pending of blobs) {
-			const size = knownSize(pending.blob);
-			if (size !== undefined && (knownTotal += size) > MAX_INLINE_BLOB_BYTES) throw overLimit(pending.path, size);
+			if (pending.size === undefined) continue;
+			knownTotal += pending.size;
+			if (knownTotal > MAX_INLINE_BLOB_BYTES) throw overLimit(pending.path, knownTotal);
 		}
 		let remaining = MAX_INLINE_BLOB_BYTES;
 		for (const pending of blobs) {
-			const size = knownSize(pending.blob);
-			if (size !== undefined && size > remaining) throw overLimit(pending.path, size);
+			signal?.throwIfAborted();
+			if (pending.size !== undefined && pending.size > remaining) {
+				throw overLimit(pending.path, MAX_INLINE_BLOB_BYTES - remaining + pending.size);
+			}
 			const bytes = await readBlob(pending.blob, remaining, pending.path, signal);
 			remaining -= bytes.length;
 			const encoded = bytes.toString('base64');

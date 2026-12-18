@@ -301,7 +301,13 @@ export function deriveUpdateSchema(
 	permissions: AttributePermissionEntry[] | undefined
 ): object {
 	const pk = findPrimaryKey(attributes);
-	const { properties } = buildPropertiesObject(attributes, permissions, 'update', (a) => !a.isPrimaryKey);
+	// `id` is the record's address in update_*/patch_*, so a non-key attribute by that name cannot be set here.
+	const { properties } = buildPropertiesObject(
+		attributes,
+		permissions,
+		'update',
+		(a) => !a.isPrimaryKey && a.name !== 'id'
+	);
 	return {
 		type: 'object',
 		properties: {

@@ -215,7 +215,7 @@ describe('mcp/tools/application — inline Blob limit', () => {
 		const result = await call('get_McpBinaryAsset', { id: 'b-over' });
 		assert.strictEqual(result.isError, true);
 		const { message } = payload(result);
-		assert.match(message, /exceeds the 1048576-byte inline limit at "body" \(1048577 bytes\)/);
+		assert.match(message, /passes the 1048576-byte inline limit at "body", reaching 1048577 bytes/);
 		assert.match(message, /get_attributes/);
 		const projected = await call('get_McpBinaryAsset', { id: 'b-over', get_attributes: ['id', 'name'] });
 		assert.deepStrictEqual(projected.structuredContent, { id: 'b-over', name: 'over' });
@@ -292,6 +292,7 @@ describe('mcp/tools/application — where binary conversion does not apply', () 
 			},
 		});
 		register([['Renamed', Renamed]]);
+		assert.strictEqual(getTool('update_Renamed').inputSchema.properties.id.contentEncoding, undefined);
 		const result = await call('update_Renamed', { id: 'k1', data: 'AAE=' });
 		assert.strictEqual(result.isError, undefined, JSON.stringify(result));
 		assert.strictEqual(receivedId, 'k1');

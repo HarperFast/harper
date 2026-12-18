@@ -85,6 +85,14 @@ describe('mcp/tools/binary — compileBase64Plan', () => {
 		assert.strictEqual(compileBase64Plan(objectSchema({ value: bytesOrInt })).properties.get('value').base64, true);
 	});
 
+	it('decodes no property that another object member of the union types as plain text', () => {
+		const schema = objectSchema({
+			value: { anyOf: [objectSchema({ raw: { type: 'string' } }), objectSchema({ raw: BASE64, other: BASE64 })] },
+		});
+		const value = compileBase64Plan(schema).properties.get('value');
+		assert.deepStrictEqual([...value.properties.keys()], ['other']);
+	});
+
 	it('keeps the structural members of a union', () => {
 		const plan = compileBase64Plan(
 			objectSchema({
@@ -205,6 +213,13 @@ describe('mcp/tools/binary — PreparedResult', () => {
 		assert.deepStrictEqual(value, { counted: 'first', data: 'Ag==' });
 	});
 
+	it('returns typed arrays other than Uint8Array as they are', () => {
+		const vector = new Float32Array([1, 2]);
+		const value = new PreparedResult({ vector, data: Buffer.from([1]) }).value;
+		assert.strictEqual(value.vector, vector);
+		assert.strictEqual(value.data, 'AQ==');
+	});
+
 	it('copies an array by index, not through its iterator', () => {
 		const list = ['a', Buffer.from([1])];
 		list[Symbol.iterator] = function* () {
@@ -272,7 +287,7 @@ describe('mcp/tools/binary — PreparedResult', () => {
 		const first = new CountingBlob([Buffer.alloc(10)]);
 		const second = new CountingBlob([Buffer.alloc(10)], MAX_INLINE_BLOB_BYTES);
 		await assert.rejects(new PreparedResult({ rows: [{ body: first }, { body: second }] }).readBlobs(), (error) => {
-			assert.match(error.message, /exceeds the 1048576-byte inline limit at "rows\[1\]\.body" \(1048576 bytes\)/);
+			assert.match(error.message, /passes the 1048576-byte inline limit at "rows\[1\]\.body", reaching 1048586 bytes/);
 			assert.match(error.message, /get_attributes/);
 			return true;
 		});
@@ -284,7 +299,7 @@ describe('mcp/tools/binary — PreparedResult', () => {
 		const blob = new StreamingBlob([chunk, chunk, chunk, chunk, chunk, chunk, chunk, chunk]);
 		await assert.rejects(
 			new PreparedResult({ body: blob }).readBlobs(),
-			/exceeds the 1048576-byte inline limit at "body"\./
+			/passes the 1048576-byte inline limit at "body"\. /
 		);
 		assert.ok(blob.pulls <= 6, `read ${blob.pulls} chunks`);
 		assert.strictEqual(blob.cancelled, true);
@@ -303,12 +318,23 @@ describe('mcp/tools/binary — PreparedResult', () => {
 		});
 	});
 
+	it('uses the size a Blob had before any read, so a second reference to it is not refused', async () => {
+		class ResizingBlob extends CountingBlob {
+			stream() {
+				this.declaredSize = MAX_INLINE_BLOB_BYTES * 2;
+				return super.stream();
+			}
+		}
+		const slice = new ResizingBlob([Buffer.from([1, 2])], 2);
+		assert.deepStrictEqual(await new PreparedResult({ a: slice, b: slice }).readBlobs(), { a: 'AQI=', b: 'AQI=' });
+	});
+
 	it('refuses a Blob of known size that no longer fits, without reading it', async () => {
 		const streamed = new StreamingBlob([Buffer.alloc(MAX_INLINE_BLOB_BYTES - 100)]);
 		const known = new CountingBlob([Buffer.alloc(200)]);
 		await assert.rejects(
 			new PreparedResult({ rows: [{ body: streamed }, { body: known }] }).readBlobs(),
-			/inline limit at "rows\[1\]\.body" \(200 bytes\)/
+			/inline limit at "rows\[1\]\.body", reaching 1048676 bytes/
 		);
 		assert.strictEqual(known.streams, 0);
 	});
@@ -323,7 +349,7 @@ describe('mcp/tools/binary — PreparedResult', () => {
 			return new ReadableStream({
 				async pull(streamController) {
 					const { done, value } = await reader.read();
-					if (done) return new Promise(() => {}); // never finishes until cancelled
+					if (done) return new Promise(() => {}); // stalls; only the abort ends the read
 					streamController.enqueue(value);
 				},
 				cancel() {

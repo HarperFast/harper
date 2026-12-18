@@ -123,7 +123,7 @@ suite('MCP application profile — binary attributes as base64', (ctx: ContextWi
 		const result = await callTool('get_BinaryDoc', { id: 'doc-big' });
 		strictEqual(result.isError, true);
 		const { message } = JSON.parse(textFrame(result));
-		match(message, /exceeds the 1048576-byte inline limit at "body" \(1048577 bytes\)/);
+		match(message, /passes the 1048576-byte inline limit at "body", reaching 1048577 bytes/);
 		match(message, /get_attributes/);
 
 		const projected = await callTool('get_BinaryDoc', { id: 'doc-big', get_attributes: ['id', 'name'] });
