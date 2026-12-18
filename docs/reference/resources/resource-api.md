@@ -501,6 +501,20 @@ class MySource extends Resource {
 }
 ```
 
+#### A table as the source
+
+A source can be another table. The sourced table then follows that table's writes without a `subscribe` of your own:
+
+```javascript
+tables.Mirror.sourcedFrom(tables.Origin);
+```
+
+<VersionBadge type="changed" version="v5.4.7" /> Every write to the source table is applied to the sourced table, whichever way it is made: REST, the Operations API, SQL, a bulk load job, or replication from another node. One worker thread reads the source table's transaction log and applies each write in order, with the record and version that write stored, so a record written several times in a row passes through each of its versions in the sourced table too. Before v5.4.7, each worker thread applied only the writes it made itself, so a write made by the Operations API, SQL, a bulk load job or a replication worker thread never reached the sourced table.
+
+While that worker thread is being replaced, after a crash or during a restart of the HTTP workers, writes to the source table are not applied. A record written in that window stays as it was in the sourced table until it is written again, or until its cached copy expires and is fetched from the source. Where a restart starts the replacement before the old thread stops (a rolling restart on Linux), there is no such window, but a delete or a published message that commits while both threads run is applied twice.
+
+This applies to a table used as the source directly, and to a class that extends one without replacing `subscribe`. A source that defines its own `subscribe` is called as described above.
+
 #### Write-through caching
 
 If the source implements `put`, `patch`, or `delete`, writes to the caching table are forwarded to the source before being committed locally:

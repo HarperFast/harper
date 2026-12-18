@@ -18622,7 +18622,8 @@ export function isTableSubscribe(method: unknown): boolean {
 }
 /**
  * Whether `source.subscribe()` with no id runs a table's own `subscribe`, so it reads that table's commit log.
- * An override, static or on the class a collection request dispatches to, can read anything.
+ * An override, static or on the class a collection request dispatches to, can read anything. One assigned to
+ * each instance as a field is not seen here.
  */
 export function subscribesToTableLog(source: any): boolean {
 	return (
