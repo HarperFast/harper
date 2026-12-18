@@ -14,6 +14,7 @@ This directory contains single-node storage and throughput benchmarks for Harper
 | **SQL engine A/B**  | `sql-engine/`                                                  | New (Resource-API) vs legacy SQL engine latency, per query shape                                                |
 | **Compression**     | `compression/`                                                 | RocksDB codec comparison: on-disk size and throughput per codec                                                 |
 | WebSocket scale     | [`ws-scale/`](ws-scale/README.md)                              | Memory and CPU per WebSocket connection, subscription and delivered message; write rates that drive fan-out     |
+| Unix socket REST    | [`uds-rest/run.mts`](uds-rest/run.mts)                         | REST GET/PUT throughput, Harper CPU per request and p99 over the per-worker socket mirrors, uWS against Node    |
 | Lockdown            | `lockdown/`                                                    | Per-mode `applications.lockdown` cost in a worker: holey-array string building, msgpackr decode                 |
 | Full-text admission | [`full-text-admission.cjs`](full-text-admission.cjs)           | Table query preparation with optional scoring and per-field authorization                                       |
 | Ops-API event loop  | [`ops-event-loop/`](ops-event-loop/README.md)                  | Longest main-thread event-loop block per operations-API read over the domain socket; worker REST cost           |

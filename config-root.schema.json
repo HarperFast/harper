@@ -151,6 +151,11 @@
 				"port": { "type": "integer", "description": "HTTP port. Default: 9926" },
 				"securePort": { "type": ["integer", "null"], "description": "HTTPS port. Requires valid certificate + key." },
 				"http2": { "type": "boolean", "description": "Enable HTTP/2. Default: false" },
+				"domainSocketServer": {
+					"type": "string",
+					"enum": ["uws", "node"],
+					"description": "Server for the per-worker Unix domain socket that `tls.unixDomainSockets` adds to each secure HTTP port: `uws` (uWebSockets) or `node` (the Node.js HTTP server). The operations API's socket, replication's sockets and the HTTP/2 socket always use Node.js, and so does a port with `server.upgrade()` middleware or a server registered with `server.http(server)`. Falls back to `node`, with a warning, when the uWebSockets addon cannot load or bind. Does not apply on Windows, where no worker serves these sockets, or under Bun, whose own server serves them. Takes effect on restart. Default: uws"
+				},
 				"timeout": { "type": "integer", "description": "Request timeout (ms). Default: 120000" },
 				"mtls": {
 					"description": "Enable and configure mTLS authentication for HTTP.",

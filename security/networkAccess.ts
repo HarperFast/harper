@@ -157,8 +157,8 @@ const callerAddressStorage = new AsyncLocalStorage<{ address: string | null | un
 /**
  * The source address of an operations API Fastify request: a string; undefined for Node's operations domain
  * socket, which no proxy fronts (the same test security/auth.ts uses for its local bypass); or null when it
- * is unknown. Only the Node path has a baseRequest; Bun and uWS inject into Fastify, whose `request.ip` is
- * then light-my-request's 127.0.0.1, and carry the address in a header.
+ * is unknown. Bun injects into Fastify with no baseRequest, so its `request.ip` is light-my-request's
+ * 127.0.0.1 and the address travels in a header; uWS injects one (server/serverHelpers/fastifyInjectContext.ts).
  */
 export function clientAddressOf(req: any): string | null | undefined {
 	const baseRequest = req.raw?.baseRequest;

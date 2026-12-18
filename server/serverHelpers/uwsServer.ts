@@ -1,5 +1,5 @@
 /**
- * uWebSockets HTTP server adapter (#914, github.com/HarperFast/harper, default-off backend).
+ * uWebSockets HTTP server adapter (#914).
  *
  * Creates a non-SSL uWS App — on a Unix domain socket (`socketPath`) or a TCP port (`port`) —
  * and bridges each request through Harper's existing pipeline: it builds a {@link UwsRequest}
@@ -8,9 +8,9 @@
  * Streaming/SSE bodies are written incrementally with backpressure; a WebSocket `wsHandler`
  * (when supplied) accepts upgrades via native app.ws() bridged through {@link UwsWebSocket}.
  *
- * Two topologies, both gated default-off in http.ts:
- *  - HARPER_UWS_UDS: the plaintext-UDS-behind-symphony mirror — TLS/mTLS/HTTP-2 terminated by
- *    symphony upstream, real client IP via X-Forwarded-For, so this server never touches certs.
+ * Two topologies, chosen in http.ts:
+ *  - the per-worker UDS mirror (http.domainSocketServer, default uws) — TLS/mTLS/HTTP-2 terminated by
+ *    symphony upstream, so this server never touches certs.
  *  - HARPER_UWS_HTTP: a direct plaintext TCP HTTP port (real peer IP from the socket).
  *
  * uWS is part of Harper's native addon (native/), which npm installs from an optional platform package;
@@ -22,6 +22,7 @@ import { workerData } from 'node:worker_threads';
 import { UwsRequest, UwsRequestBody } from './Request.ts';
 import { Headers } from './Headers.ts';
 import { formatPeerAddress } from './peerAddress.ts';
+import { connectionFromProxyHeader, type ProxiedConnection } from './proxyProtocol.ts';
 import { when } from '../../utility/when.ts';
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { errorToString, errorForLog, trace, warn, error as logError } from '../../utility/logging/harper_logger.ts';
@@ -56,6 +57,20 @@ export interface UwsServerOptions {
 	/** Max WebSocket frame payload; falls back to maxBodyBytes when unset. */
 	wsMaxPayload?: number;
 	/**
+	 * Read a PROXY protocol header at each connection's start, and take the client's address, TLS facts and
+	 * certificate from it as the Node mirror does. Only for a listener no one but the fronting proxy reaches.
+	 */
+	proxyProtocol?: boolean;
+	/** The port's mTLS configuration, which `request.mtlsConfig` reports as on the Node mirror. */
+	mtlsConfig?: any;
+	/**
+	 * Node's http.Server timeouts in ms, which uWS then applies as Node does (native/lib/uws.ts AppOptions);
+	 * unset, uWS keeps its own deadlines.
+	 */
+	keepAliveTimeout?: number;
+	headersTimeout?: number;
+	requestTimeout?: number;
+	/**
 	 * Optional WebSocket handler. When provided, uWS accepts upgrades on this app/port and calls this
 	 * with a ws-library-shaped {@link UwsWebSocket} adapter plus the captured upgrade request, so
 	 * Harper's existing websocket chain (auth + listeners) runs unchanged.
@@ -66,7 +81,10 @@ export interface UwsServerOptions {
 export interface UwsUpgrade {
 	url: string;
 	headers: Record<string, string | string[]>;
-	ip: string;
+	/** The client's address: undefined on a mirror connection that sent no PROXY header */
+	ip: string | undefined;
+	/** The client a PROXY header declared, with `proxyProtocol` */
+	socket?: ProxiedConnection;
 	adapter?: UwsWebSocket;
 }
 
@@ -76,6 +94,8 @@ export interface HarperResponse {
 	body?: string | Buffer | Uint8Array | Iterable<any> | AsyncIterable<any> | { pipe?: any } | null;
 	handlesHeaders?: boolean;
 	wasCacheMiss?: boolean;
+	/** The length of a stream body, which is then sent with this Content-Length instead of chunked. */
+	contentLength?: number;
 }
 
 const METHOD_NAMES = new Map(
@@ -176,8 +196,18 @@ function methodName(method: string): string {
 	return METHOD_NAMES.get(method.toLowerCase()) ?? method.toUpperCase();
 }
 
-/** Methods that carry no body, matched case-sensitively: any other spelling gets a body stream, which uWS ends at once when no body arrives. */
-function isBodyless(method: string): boolean {
+/**
+ * Whether a request has no body: a method that carries none, matched case-sensitively, whose headers do not
+ * declare one anyway (uWS frames a body by its headers, as Node does). Any other request gets a body stream,
+ * which uWS ends at once when no body arrives.
+ */
+function isBodyless(method: string, headers: Record<string, string | string[]>): boolean {
+	const length = headers['content-length'];
+	if (headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0')) return false;
+	return isBodylessMethod(method);
+}
+
+function isBodylessMethod(method: string): boolean {
 	switch (method) {
 		case 'GET':
 		case 'HEAD':
@@ -214,10 +244,8 @@ const DRAIN_BACKSTOP_MS = 2_500;
 const usable = new Map<() => unknown, boolean>();
 
 function loadUws(): unknown {
-	const { uws } = loadAddon();
-	if (typeof (uws as { appCreate?: unknown })?.appCreate !== 'function') {
-		throw new Error("Harper's native addon has no uWS part");
-	}
+	const { uws } = loadAddon() as { uws?: Record<string, unknown> };
+	if (typeof uws?.appCreate !== 'function') throw new Error("Harper's native addon has no uWS part");
 	return uws;
 }
 
@@ -235,13 +263,22 @@ export function uwsUsable(load: () => unknown = loadUws): boolean {
 		} catch (error) {
 			result = false;
 			((workerData?.workerIndex ?? 0) === 0 ? warn : trace)(
-				`HARPER_UWS_HTTP or HARPER_UWS_UDS is set, but Harper's native addon did not load, so Node's HTTP server serves instead: ${(error as Error).message}`
+				`The uWS HTTP server cannot load, so Node's HTTP server serves instead: ${(error as Error).message}. To stop trying uWS, unset HARPER_UWS_HTTP, or set http.domainSocketServer to node for Unix domain sockets.`
 			);
 		}
 		usable.set(load, result);
 	}
 	return result;
 }
+
+/** Makes {@link uwsUsable} answer `result` for the addon, or, with no argument, check again on next use. */
+export function setUwsUsableForTests(result?: boolean): void {
+	if (result === undefined) usable.delete(loadUws);
+	else usable.set(loadUws, result);
+}
+
+/** Ends the request's hold on the drain list, and drops a body no one has started reading. */
+type Release = () => void;
 
 export async function createUwsServer(options: UwsServerOptions): Promise<UwsServer> {
 	const uWS = await import('../../native/lib/uws.ts');
@@ -254,6 +291,11 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		wsHandler,
 		wsMaxPayload,
 		maxBodyBytes = 100 * 1024 * 1024,
+		proxyProtocol = false,
+		mtlsConfig,
+		keepAliveTimeout,
+		headersTimeout,
+		requestTimeout,
 	} = options;
 	// `??`, not a destructuring default: a YAML key with no value arrives as null; a delay past the
 	// timer ceiling would fire after 1 ms
@@ -264,7 +306,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		);
 	}
 	const uploadStallTimeout = Math.min(stallOption, MAX_TIMER_DELAY);
-	const app: UwsApp = uWS.App();
+	const app: UwsApp = uWS.App({ proxyProtocol, keepAliveTimeout, headersTimeout, requestTimeout });
 	let listenSocket: object | undefined;
 	// Worker shutdown: responses in flight finish and close their connections, as closeServers lets a
 	// Node server's do. Connections left idle close with the worker.
@@ -287,7 +329,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 
 	// Accept WebSocket upgrades on this app/port when a ws handler is supplied. Registered before the
 	// HTTP route so uWS routes upgrade requests here; other requests reach the route below.
-	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes, isDraining);
+	if (wsHandler) registerWsBehavior(app, wsHandler, wsMaxPayload ?? maxBodyBytes, isDraining, proxyProtocol);
 
 	// Unlike uWS's HttpRequest, the route's arguments stay valid after this call returns.
 	const onRequest = (
@@ -313,27 +355,31 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			entry.prev = entry.next = null;
 			if (--inFlightCount === 0 && onDrained) setImmediate(finishDrain);
 		};
+		let socket: ProxiedConnection | undefined;
+		if (proxyProtocol) {
+			socket = connectionOf(res);
+			if (!socket) return;
+		}
 		const url = query ? path + '?' + query : path;
 		const headers = parseHeaderBlock(headerBlock);
 		const method = methodName(rawMethod);
-		// The route asks for the peer address only on the direct-TCP path, where it is authoritative;
-		// behind symphony on a UDS it is left unset so the real client IP comes from X-Forwarded-For
-		// (UwsRequest.ip falls back to XFF only when no socket address is set). request.ip feeds
-		// local-auth (security/auth.ts AUTHORIZE_LOCAL), rate limiting, and logging.
+		// the peer address, asked for on a TCP listener, where it is the client's
 		const ip = remoteAddress === undefined ? undefined : peerAddressText(remoteAddress);
-		const body = isBodyless(rawMethod) ? undefined : new UwsRequestBody();
-		const request = new UwsRequest({ method, url, headers, secure, body, ip });
+		const body = isBodyless(rawMethod, headers) ? undefined : new UwsRequestBody();
+		const request = new UwsRequest({ method, url, headers, secure, body, ip, socket, mtlsConfig, response: res });
 
 		let bodyDrainTimeout: ReturnType<typeof setTimeout> | undefined;
 		let finishRejectedResponse: (() => void) | undefined;
 		let tearDownBody: ((error?: Error) => void) | undefined;
-		// uWS retires the response handle once the response completes or aborts, and pause/resume
-		// throw on a retired handle, so the upload is released while it is still live.
+		// uWS retires the response handle once the response completes or aborts; a handle whose request
+		// body is still arriving keeps pausing and resuming that read until the body ends (`reading`)
 		let responseLive = true;
-		let release = settle;
+		let reading = true;
+		let release: Release = () => settle();
 		res.onAborted(() => {
 			settle();
 			responseLive = false;
+			reading = false;
 			clearTimeout(bodyDrainTimeout);
 			finishRejectedResponse = undefined;
 			tearDownBody?.(new Error('request aborted'));
@@ -357,28 +403,31 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			let total = 0;
 			let ended = false;
 			let paused = false;
-			// pause() stops only reading, and uWS times nothing while the app holds the read, so a consumer
-			// that stops reading is bounded here
+			// pause() stops only reading, and without receive deadlines (HARPER_UWS_HTTP) uWS times nothing
+			// while the app holds the read, so a consumer that stops reading is bounded here
 			let stallTimer: ReturnType<typeof setTimeout> | undefined;
 			const resumeUpload = () => {
 				if (!paused) return;
 				paused = false;
 				clearTimeout(stallTimer);
-				if (responseLive) res.resume();
+				if (reading) res.resume();
 			};
 			const closeStalledUpload = () => {
-				if (!paused || !responseLive) return;
+				if (!paused || !reading) return;
+				reading = false;
 				res.close();
 				settle();
 			};
 			body.onRead = resumeUpload;
-			// After the response, nothing can pause the socket, so a body no one has started reading is
-			// dropped, as Node dumps one; a consumer already reading keeps receiving it unless the reply
-			// closes the connection.
+			// A body no one has started reading is dropped with the response, as Node dumps one; a consumer
+			// already reading keeps receiving it, paused while it is behind, unless the reply closes the
+			// connection.
 			release = () => {
-				resumeUpload();
 				// even a body that has all arrived, which a teardown leaves to the reader it may have
-				if (body.readableFlowing === null && !body.readableDidRead) discardBody();
+				if (body.readableFlowing === null && !body.readableDidRead) {
+					resumeUpload();
+					discardBody();
+				}
 				responseLive = false;
 				settle();
 			};
@@ -398,6 +447,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 			res.onData((chunk: ArrayBuffer, isLast: boolean, aborted?: boolean) => {
 				// the connection closed before the body ended, after the response (onAborted reports it before)
 				if (aborted) {
+					reading = false;
 					tearDownBody?.(new Error('request aborted'));
 					return;
 				}
@@ -414,6 +464,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					resumeUpload();
 					if (!request.isAborted && !responseCompleted) {
 						responseCompleted = true;
+						request.endEarlyHints();
 						res.cork(() => {
 							res.writeStatus('413 Payload Too Large');
 							if (!isLast && listsClose(headers.connection)) {
@@ -466,8 +517,10 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					return;
 				}
 				// reading again, so the client leaving is seen; uWS times no read once the body has ended
-				if (isLast) resumeUpload();
-				else if (!wantsMore && !paused && responseLive) {
+				if (isLast) {
+					resumeUpload();
+					reading = false;
+				} else if (!wantsMore && !paused) {
 					paused = true;
 					res.pause();
 					if (uploadStallTimeout > 0) {
@@ -481,6 +534,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 		const onError = (error: unknown) => {
 			if (request.isAborted || responseCompleted) return;
 			responseCompleted = true;
+			request.endEarlyHints();
 			respondWithError(res, method, release, error, draining);
 		};
 		let handled: ReturnType<typeof handler>;
@@ -499,6 +553,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 					return;
 				}
 				responseCompleted = true;
+				request.endEarlyHints();
 				try {
 					writeResponse(res, response, request, method, release, draining, isDraining);
 				} catch (error) {
@@ -575,7 +630,7 @@ export async function createUwsServer(options: UwsServerOptions): Promise<UwsSer
 function respondWithError(
 	res: UwsResponse,
 	method: string,
-	release: () => void,
+	release: Release,
 	error: any,
 	closeConnection = false
 ): void {
@@ -686,7 +741,7 @@ function writeResponse(
 	response: HarperResponse | undefined,
 	request: UwsRequest,
 	method: string,
-	release: () => void,
+	release: Release,
 	closing: boolean,
 	isClosing: () => boolean
 ): void {
@@ -739,7 +794,17 @@ function writeResponse(
 		return;
 	}
 	const isSse = String(headers.get('content-type') ?? '').includes('text/event-stream');
-	streamResponse(res, head, closeConnection, isClosing, isSse, body as any, request.signal, release);
+	streamResponse(
+		res,
+		head,
+		closeConnection,
+		isClosing,
+		isSse,
+		body as any,
+		request.signal,
+		release,
+		response.contentLength
+	);
 }
 
 function discardSource(body: unknown): void {
@@ -776,7 +841,9 @@ function closeIfLive(res: UwsResponse): void {
  *
  * The response is completed only when the source ends cleanly. A source that errors, or closes
  * without ending, aborts the connection instead: `res.end()` would write the chunked terminator and
- * hand the client a truncated body as a complete response.
+ * hand the client a truncated body as a complete response. With a `totalSize` the body goes out with
+ * that Content-Length (tryEnd), and a source that ends short of it, or runs past it, aborts the
+ * connection too.
  */
 function streamResponse(
 	res: UwsResponse,
@@ -792,22 +859,26 @@ function streamResponse(
 		destroy?: Function;
 		destroyed?: boolean;
 		errored?: Error | null;
+		readableEnded?: boolean;
 	},
 	signal: AbortSignal | undefined,
-	release: () => void
+	release: Release,
+	totalSize?: number
 ): void {
+	const sized = totalSize !== undefined && totalSize > 0;
 	let finished = false;
-	const finish = (sourceEnded: boolean) => {
+	const finish = (cleanly: boolean) => {
 		if (finished) return;
 		finished = true;
 		signal?.removeEventListener('abort', onAbort);
 		release();
-		// a stream that began before a worker shutdown still closes its connection once it ends
-		if (sourceEnded) res.cork(() => res.end(undefined, closeConnection || isClosing()));
-		else {
+		if (!cleanly) {
 			destroyQuietly(source);
-			// runs onAborted, so `finished` has to be set by now
-			res.close();
+			// runs onAborted, so `finished` has to be set by now; tryEnd may have retired the handle already
+			closeIfLive(res);
+		} else if (!sized) {
+			// a stream that began before a worker shutdown still closes its connection once it ends
+			res.cork(() => res.end(undefined, closeConnection || isClosing()));
 		}
 	};
 	const fail = (error?: Error | null) => {
@@ -832,33 +903,108 @@ function streamResponse(
 	res.cork(() => {
 		res.writeStatus(head);
 		if (closeConnection) res.writeHeader('Connection', 'close');
-		if (isSse) res.write(':\n\n'); // SSE comment: flushes headers immediately, ignored by clients
+		// SSE comment: flushes headers immediately, ignored by clients (a sized body has no room for it)
+		if (isSse && !sized) res.write(':\n\n');
 	});
-	// uWS calls this once the socket takes queued output again; the source pauses below until it does
-	res.onWritable(() => {
-		if (finished) return true;
+	if (sized) streamSized(res, source, totalSize, release, () => finished, finish, fail);
+	else {
+		// uWS calls this once the socket takes queued output again; the source pauses below until it does
+		res.onWritable(() => {
+			if (finished) return true;
+			try {
+				source.resume();
+			} catch (error) {
+				fail(error);
+			}
+			return true;
+		});
+		source.on('data', (chunk: Buffer) => {
+			if (finished) return;
+			try {
+				let ok = true;
+				res.cork(() => {
+					ok = res.write(chunk);
+				});
+				if (!ok) source.pause();
+			} catch (error) {
+				fail(error);
+			}
+		});
+		source.once('end', () => finish(true));
+	}
+	// a paused source can end, and then close, while its last chunk still waits for the socket
+	source.once('close', () => {
+		if (!source.readableEnded) fail();
+	});
+}
+
+/**
+ * The body of a response whose head declared `totalSize` (tryEnd frames it with that Content-Length).
+ * tryEnd retires the response once it has taken the last byte, so that is where the response is done;
+ * a source that ends short of the total, or runs past it, fails it.
+ */
+function streamSized(
+	res: UwsResponse,
+	source: { on: Function; once: Function; pause: Function; resume: Function; readableEnded?: boolean },
+	totalSize: number,
+	release: Release,
+	isFinished: () => boolean,
+	finish: (cleanly: boolean) => void,
+	fail: (error?: Error | null) => void
+): void {
+	// the part of a chunk tryEnd has not taken yet, and the body offset it starts at
+	let unsent: Buffer | undefined;
+	let unsentOffset = 0;
+	/** Offers `chunk`, starting at body offset `offset`, to tryEnd; returns whether it all went. */
+	const send = (chunk: Buffer, offset: number): boolean => {
+		let taken = false;
+		let complete = false;
+		res.cork(() => {
+			[taken, complete] = res.tryEnd(chunk, totalSize);
+		});
+		if (complete) {
+			unsent = undefined;
+			finish(true);
+			return true;
+		}
+		if (taken) {
+			unsent = undefined;
+			return true;
+		}
+		unsent = chunk;
+		unsentOffset = offset;
+		return false;
+	};
+	res.onWritable((offset: number) => {
+		if (isFinished()) return true;
 		try {
-			source.resume();
+			if (unsent && !send(unsent.subarray(offset - unsentOffset), offset)) return true;
+			if (isFinished()) return true;
+			if (source.readableEnded) fail(new Error(`Response body ended short of its Content-Length of ${totalSize}`));
+			else source.resume();
 		} catch (error) {
 			fail(error);
 		}
 		return true;
 	});
-
 	source.on('data', (chunk: Buffer) => {
-		if (finished) return;
+		if (isFinished()) return;
 		try {
-			let ok = true;
-			res.cork(() => {
-				ok = res.write(chunk);
-			});
-			if (!ok) source.pause();
+			const offset = res.getWriteOffset();
+			// tryEnd refuses a chunk past the total, as the client would a body past its Content-Length
+			if (offset + chunk.length > totalSize) {
+				return fail(new Error(`Response body is longer than its Content-Length of ${totalSize}`));
+			}
+			if (!send(chunk, offset)) source.pause();
 		} catch (error) {
 			fail(error);
 		}
 	});
-	source.once('end', () => finish(true));
-	source.once('close', () => fail());
+	source.once('end', () => {
+		// still waiting for the socket to take the last chunk, which onWritable then settles
+		if (unsent || isFinished()) return;
+		fail(new Error(`Response body ended short of its Content-Length of ${totalSize}`));
+	});
 }
 
 // This thread's previous peer, so a keep-alive client's requests share one address string.
@@ -889,11 +1035,33 @@ function isLastPeer(bytes: Uint8Array): boolean {
 const WS_MAX_BACKPRESSURE = 16 * 1024 * 1024;
 const WS_SEND_DROPPED = 2;
 
+/**
+ * The client the connection's PROXY header declared, decoded on its first request and kept with the
+ * connection. A header that does not decode closes the connection, and gives undefined.
+ */
+function connectionOf(res: UwsResponse): ProxiedConnection | undefined {
+	try {
+		let socket = res.getConnectionData() as ProxiedConnection | undefined;
+		if (socket) return socket;
+		const header = res.getProxyHeader();
+		socket = connectionFromProxyHeader(header && Buffer.from(header));
+		if (socket) {
+			res.setConnectionData(socket);
+			return socket;
+		}
+	} catch (error) {
+		warn('Closing a connection whose PROXY header failed to decode:', errorForLog(error));
+	}
+	res.close();
+	return undefined;
+}
+
 function registerWsBehavior(
 	app: UwsApp,
 	wsHandler: (ws: UwsWebSocket, upgrade: UwsUpgrade) => void,
 	maxPayload: number,
-	isDraining: () => boolean
+	isDraining: () => boolean,
+	proxyProtocol: boolean
 ): void {
 	app.ws('/*', {
 		// uWS's option key — a plain `maxPayload` is silently ignored (default 16 KiB cap)
@@ -904,12 +1072,18 @@ function registerWsBehavior(
 		upgrade: (res: UwsResponse, req: UwsRequestRaw, context: unknown) => {
 			// as a plain request on a connection that was idle when the drain started
 			if (isDraining()) return respondWithoutBody(res, '408 Request Timeout', true);
+			let socket: ProxiedConnection | undefined;
+			if (proxyProtocol) {
+				// read before the upgrade, which ends the connection's HTTP state and its value with it
+				socket = connectionOf(res);
+				if (!socket) return;
+			}
 			const query = req.getQuery();
 			const url = req.getUrl() + (query ? '?' + query : '');
 			const headers: Record<string, string | string[]> = {};
 			req.forEach((name: string, value: string) => addHeader(headers, headerName(name), value));
-			const ip = peerAddressText(res.getRemoteAddress());
-			const upgradeData: UwsUpgrade = { url, headers, ip };
+			const ip = socket ? socket.remoteAddress : peerAddressText(res.getRemoteAddress());
+			const upgradeData: UwsUpgrade = { url, headers, ip, socket };
 			res.upgrade(
 				upgradeData,
 				req.getHeader('sec-websocket-key'),

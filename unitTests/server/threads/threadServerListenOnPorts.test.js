@@ -276,3 +276,148 @@ describe('uncaught exception reporters', () => {
 		}
 	});
 });
+
+describe('threadServer listenOnUwsServer — a UDS mirror falls back to the Node server', () => {
+	const http = require('node:http');
+	const { setUwsUsableForTests } = require('#src/server/serverHelpers/uwsServer');
+	const { server } = require('#src/server/Server');
+	let uwsAvailable = true;
+	try {
+		require('#src/native/lib/addon').loadAddon();
+	} catch {
+		uwsAvailable = false;
+	}
+	const started = [];
+	let sequence = 0;
+
+	function mirror(overrides = {}) {
+		const socketPath = path.join(os.tmpdir(), `harper-uws-fb-${process.pid}-${++sequence}.sock`);
+		if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
+		const fallbackServer = http.createServer((request, response) => response.end('node'));
+		fallbackServer.isPerThreadSocket = true;
+		const cfg = {
+			socketPath,
+			secure: true,
+			handler: () => ({ status: 200, body: 'uws' }),
+			chainPort: 19900 + sequence,
+			fallbackServer,
+			...overrides,
+		};
+		started.push(cfg);
+		return cfg;
+	}
+
+	function get(socketPath) {
+		return new Promise((resolve, reject) => {
+			http
+				.get({ socketPath, path: '/', agent: false }, (response) => {
+					let body = '';
+					response.setEncoding('utf8');
+					response.on('data', (chunk) => (body += chunk));
+					response.on('end', () => resolve(body));
+				})
+				.on('error', reject);
+		});
+	}
+
+	afterEach(() => setUwsUsableForTests());
+	after(async () => {
+		for (const cfg of started) {
+			const listener = SERVERS[cfg.socketPath];
+			delete SERVERS[cfg.socketPath];
+			if (listener?.close) await new Promise((resolve) => listener.close(() => resolve()));
+			try {
+				fs.unlinkSync(cfg.socketPath);
+			} catch {}
+		}
+	});
+
+	it('binds the Node server when the uWS binding cannot load', async () => {
+		setUwsUsableForTests(false);
+		const cfg = mirror();
+		await listenOnUwsServer(cfg.socketPath, cfg);
+		assert.strictEqual(cfg.servedBy, 'node');
+		assert.strictEqual(SERVERS[cfg.socketPath], cfg.fallbackServer);
+		assert.strictEqual(await get(cfg.socketPath), 'node');
+	});
+
+	it('binds the Node server when uWS fails to start, instead of failing the worker (#2924)', async function () {
+		if (!uwsAvailable) this.skip();
+		// createUwsServer rejects this option before it binds
+		const cfg = mirror({ uploadStallTimeout: -1 });
+		await listenOnUwsServer(cfg.socketPath, cfg);
+		assert.strictEqual(cfg.servedBy, 'node');
+		assert.strictEqual(await get(cfg.socketPath), 'node');
+	});
+
+	it('still fails startup for a uWS port that has no Node server to fall back to', async function () {
+		if (!uwsAvailable) this.skip();
+		const cfg = mirror({ uploadStallTimeout: -1, fallbackServer: undefined });
+		await assert.rejects(listenOnUwsServer(cfg.socketPath, cfg), /non-negative integer/);
+	});
+
+	it('binds the Node server when the port has server.upgrade() middleware, which may take over the socket', async function () {
+		if (!uwsAvailable) this.skip();
+		const cfg = mirror();
+		server.upgrade((request, socket, head, next) => next(request, socket, head), {
+			port: cfg.chainPort,
+			name: 'listenOnUwsServerTakeover',
+		});
+		await listenOnUwsServer(cfg.socketPath, cfg);
+		assert.strictEqual(cfg.servedBy, 'node');
+		assert.strictEqual(await get(cfg.socketPath), 'node');
+	});
+
+	it('binds the Node server when the port cascades to a server registered with server.http(), which uWS cannot reach', async function () {
+		if (!uwsAvailable) this.skip();
+		const { hasCascadedServer } = require('#src/server/http');
+		const cfg = mirror();
+		try {
+			server.http(http.createServer(), { port: cfg.chainPort });
+			assert.strictEqual(hasCascadedServer(cfg.chainPort), true);
+			await listenOnUwsServer(cfg.socketPath, cfg);
+			assert.strictEqual(cfg.servedBy, 'node');
+			assert.strictEqual(await get(cfg.socketPath), 'node');
+		} finally {
+			delete SERVERS[cfg.chainPort];
+		}
+	});
+
+	it('binds the Node server when a replication listener registered on the port after another built its server', async function () {
+		if (!uwsAvailable) this.skip();
+		const cfg = mirror();
+		server.http(() => {}, { port: cfg.chainPort });
+		server.ws(() => {}, { port: cfg.chainPort, usageType: 'replication' });
+		await listenOnUwsServer(cfg.socketPath, cfg);
+		assert.strictEqual(cfg.servedBy, 'node');
+		assert.strictEqual(await get(cfg.socketPath), 'node');
+	});
+
+	it('binds the Node server instead when such a server registers while uWS is binding', async function () {
+		if (!uwsAvailable) this.skip();
+		const cfg = mirror();
+		try {
+			const listening = listenOnUwsServer(cfg.socketPath, cfg);
+			server.http(http.createServer(), { port: cfg.chainPort });
+			await listening;
+			assert.strictEqual(cfg.servedBy, 'node');
+			assert.strictEqual(await get(cfg.socketPath), 'node');
+		} finally {
+			delete SERVERS[cfg.chainPort];
+		}
+	});
+
+	it('serves an eligible mirror with uWS, published by rename so no temp name is left behind', async function () {
+		if (!uwsAvailable) this.skip();
+		const cfg = mirror();
+		// middleware another file registered for every port (port: 'all') rightly keeps every mirror on Node
+		if (require('#src/server/http').hasUpgradeMiddleware(cfg.chainPort)) this.skip();
+		await listenOnUwsServer(cfg.socketPath, cfg);
+		assert.strictEqual(cfg.servedBy, 'uws');
+		assert.strictEqual(await get(cfg.socketPath), 'uws');
+		const leftovers = fs
+			.readdirSync(path.dirname(cfg.socketPath))
+			.filter((name) => name.startsWith(`.${require('node:worker_threads').threadId}.`));
+		assert.deepStrictEqual(leftovers, []);
+	});
+});
