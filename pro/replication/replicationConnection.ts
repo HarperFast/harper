@@ -2488,7 +2488,20 @@ export function skipsNeverReceivedBlob(route: {
 	return route.directOrigins.includes(route.origin);
 }
 
-/** The frame carried `sourceNeverReceived`: still a held 503 until the save's `.catch` decides by route. */
+/**
+ * Whether in-place repair can pair a re-delivered blob with this record's stored one: the value holds
+ * exactly one blob, inline ones counted, which is `collectBlobRepairTargets`' own rule. A never-received
+ * blob is skipped without a hole only on such a row, since no route's re-delivery heals any other.
+ */
+export function hasOneBlob(value: unknown): boolean {
+	let blobs = 0;
+	findBlobsInObject(value, () => {
+		blobs++;
+	});
+	return blobs === 1;
+}
+
+/** The frame carried `sourceNeverReceived`: still a held 503 until the save's `.catch` decides by route and row. */
 export function tagSourceBlobNeverReceived(error: Error): Error {
 	(error as { sourceNeverReceivedTag?: boolean }).sourceNeverReceivedTag = true;
 	return error;
@@ -2882,7 +2895,8 @@ export async function collectBlobRepairTargets(
 		// unambiguously its counterpart. Multi-blob rows would require pairing the stored blobs to the
 		// incoming decode callbacks positionally — an unverified cross-traversal ordering assumption
 		// where a mismatch writes one field's bytes into another field's file — so they are left to
-		// backfill (harper-pro#388). The field population is single-blob rows.
+		// backfill (harper-pro#388). The field population is single-blob rows. `hasOneBlob` is this rule
+		// for the never-received skip, which relies on this repair.
 		if (blobs.length !== 1) return decline(blobs.length === 0 ? 'no-file-blobs' : 'multi-blob');
 		const damaged = await blobFileDamaged(blobs[0]);
 		return damaged === true ? [blobs[0]] : decline(damaged === false ? 'healthy' : 'not-probeable');
@@ -13639,6 +13653,8 @@ export function replicateOverWS(
 						(STORAGE_IS_ROCKSDB && auditRecord.type === 'invalidate'));
 				event = undefined; // reset before each decode attempt
 				let receivedBlobs: any[] | undefined;
+				// The decoded value of a copy row, for a failed blob save to read once the decode is done.
+				let copyRow: { value?: unknown } | undefined;
 				// Dangling-blob repair pairing (#699): computed only for blob-carrying records in the windows
 				// where identity-tie duplicates occur — every copy frame and a resume's leading-duplicate tail —
 				// so live replication never pays the existing-entry read. A tie's re-delivered bytes stream
@@ -13736,7 +13752,15 @@ export function replicateOverWS(
 							const repairTarget = repairTargets?.[repairIndex++];
 							let localBlob;
 							try {
-								localBlob = receiveBlobs(blob, id, copyFrameIndex, repairTarget, tableDecoder.name, localSourceNodeId);
+								localBlob = receiveBlobs(
+									blob,
+									id,
+									copyFrameIndex,
+									repairTarget,
+									tableDecoder.name,
+									localSourceNodeId,
+									copyFrameIndex === undefined ? undefined : (copyRow ??= {})
+								);
 							} catch (blobSetupFault) {
 								// A sync throw here is a local blob-store fault, not an undecodable value; tag it so
 								// the catch below holds instead of skip-and-advancing (harper-pro#715).
@@ -13749,6 +13773,7 @@ export function replicateOverWS(
 							return localBlob;
 						}
 					);
+					if (copyRow) copyRow.value = event?.value;
 				} catch (error) {
 					// tableDecoder is guaranteed set here (the unknown-tableId case returns above), so the derefs
 					// below are safe without optional chaining. Every failure is counted; classifyReplicationDecodeError
@@ -14879,7 +14904,8 @@ export function replicateOverWS(
 		copyFrameIndex?: number,
 		repairTarget?: any,
 		tableName?: string,
-		originId?: number
+		originId?: number,
+		copyRow?: { value?: unknown }
 	) {
 		// write the blob to the blob store
 		const blobId = getFileId(remoteBlob);
@@ -15053,13 +15079,15 @@ export function replicateOverWS(
 						copyBlobGapped = true;
 						return;
 					}
-					// A never-received blob another route delivers is skipped (harper#5527), but only once the
-					// local file is confirmed a placeholder: that is what makes this node answer its own peers
-					// "never received" rather than "gone". Anything else holds as the 503 it is.
+					// A never-received blob another route delivers is skipped (harper#5527), but only on a row
+					// that route's re-delivery can repair in place, and only once the local file is confirmed a
+					// placeholder: that is what makes this node answer its own peers "never received" rather
+					// than "gone". Anything else holds as the 503 it is.
 					try {
 						if (
 							isSourceBlobNeverReceivedTagged(err) &&
 							neverReceivedBlobIsSkipped(copyFrameIndex !== undefined, originId) &&
+							hasOneBlob(copyRow?.value) &&
 							isIdlePendingPlaceholder(localBlob) === true
 						)
 							markSourceBlobNeverReceived(err);
