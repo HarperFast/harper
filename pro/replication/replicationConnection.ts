@@ -10668,7 +10668,10 @@ export function replicateOverWS(
 									if (!stream.connectedToBlob && !stream.destroyed)
 										orphanedBlobs.completedUnconnected(streamKey, stream);
 								}
-								if (stream.connectedToBlob) blobsInFlight.delete(streamKey);
+								if (stream.connectedToBlob) {
+									blobsInFlight.delete(streamKey);
+									if (stream.saveSettled) releaseBlobReceiveMarker(stream);
+								}
 							} else if (stream.destroyed || stream.writableEnded) {
 								// The stream was already torn down before this mid-blob chunk arrived —
 								// typically because saveBlob's pipeline failed (e.g. ENOENT on
@@ -10725,7 +10728,7 @@ export function replicateOverWS(
 								error
 							);
 							blobsInFlight.delete(streamKey);
-							if (!stream.connectedToBlob) releaseBlobReceiveMarker(stream);
+							if (!stream.connectedToBlob || stream.saveSettled) releaseBlobReceiveMarker(stream);
 						}
 						break;
 					}
@@ -15421,6 +15424,7 @@ export function replicateOverWS(
 					// An errored save can settle before its last chunk. Keep its ownership
 					// until the chunk handler or connection teardown removes that stream.
 					if (!sharedBlob) {
+						stream.saveSettled = true;
 						if (connectionSuperseded() && blobsInFlight.get(streamKey) === stream) blobsInFlight.delete(streamKey);
 						if (!liveReceive || blobsInFlight.get(streamKey) !== stream) releaseBlobReceiveMarker(stream);
 					}
