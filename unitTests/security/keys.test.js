@@ -35,7 +35,6 @@ describe('Test keys module', () => {
 	let savedCerts = null;
 	let root_path;
 
-	// The rebuild debounce only coalesces bursts; these tests wait on outcomes, not on its length.
 	const testTlsTimings = { rebuildDebounce: 100 };
 	let previousTlsTimings;
 	let previousSourceTlsTimings;
@@ -134,8 +133,8 @@ describe('Test keys module', () => {
 
 	after(async () => {
 		sandbox.restore();
-		keys.setTlsTimingsForTests(previousTlsTimings);
-		require('#src/security/keys').setTlsTimingsForTests(previousSourceTlsTimings);
+		if (previousSourceTlsTimings) require('#src/security/keys').setTlsTimingsForTests(previousSourceTlsTimings);
+		if (previousTlsTimings) keys.setTlsTimingsForTests(previousTlsTimings);
 		await fs.remove(test_dir);
 		if (savedCerts !== null) {
 			const { databases: dbs } = require('#src/resources/databases');

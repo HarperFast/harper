@@ -207,11 +207,16 @@ const TLS_WATCH_RECHECK_DELAY_MS = 1000;
 let tlsRebuildDebounce = TLS_REBUILD_DEBOUNCE_MS;
 let tlsWatchRecheckDelay = TLS_WATCH_RECHECK_DELAY_MS;
 
-/** Tests only: shortens the TLS rebuild debounce and watch re-check; `undefined` restores a default. Returns the previous values. */
-export function setTlsTimingsForTests(timings: { rebuildDebounce?: number; watchRecheckDelay?: number }) {
+/** Tests only: sets the TLS rebuild debounce and watch re-check, keeping any not given; no argument restores both defaults. Returns the previous values. */
+export function setTlsTimingsForTests(timings?: { rebuildDebounce?: number; watchRecheckDelay?: number }) {
 	const previous = { rebuildDebounce: tlsRebuildDebounce, watchRecheckDelay: tlsWatchRecheckDelay };
-	tlsRebuildDebounce = timings.rebuildDebounce ?? TLS_REBUILD_DEBOUNCE_MS;
-	tlsWatchRecheckDelay = timings.watchRecheckDelay ?? TLS_WATCH_RECHECK_DELAY_MS;
+	if (!timings) {
+		tlsRebuildDebounce = TLS_REBUILD_DEBOUNCE_MS;
+		tlsWatchRecheckDelay = TLS_WATCH_RECHECK_DELAY_MS;
+	} else {
+		tlsRebuildDebounce = timings.rebuildDebounce ?? tlsRebuildDebounce;
+		tlsWatchRecheckDelay = timings.watchRecheckDelay ?? tlsWatchRecheckDelay;
+	}
 	return previous;
 }
 
