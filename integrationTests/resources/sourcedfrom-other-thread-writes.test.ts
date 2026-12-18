@@ -21,11 +21,12 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 			let headers: Record<string, string>;
 			const frames: Frame[] = [];
 			const stream = new AbortController();
+			let streamFailure: string | undefined;
 
 			async function rest(path: string, method = 'GET', body?: unknown, contentType = 'application/json') {
 				const response = await fetch(`${ctx.harper.httpURL}${path}`, {
 					method,
-					// a connection per request, so the writes spread over both HTTP workers
+					// a connection per request, so the writes are not all bound to the worker that took the first one
 					headers: { ...headers, 'Content-Type': contentType, 'Connection': 'close' },
 					body:
 						body === undefined ? undefined : contentType === 'application/json' ? JSON.stringify(body) : (body as any),
@@ -63,7 +64,8 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 				await waitFor(
 					async () => {
 						rows = await stored();
-						return name === null ? rows.mirror[id] === null : rows.mirror[id]?.name === name;
+						if (name === null) return rows.mirror[id] === null;
+						return rows.mirror[id]?.name === name && rows.origin[id]?.name === name;
 					},
 					{ timeout: 20_000, message: () => `Mirror/${id} never became ${name}: ${JSON.stringify(rows)}` }
 				);
@@ -77,7 +79,11 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 			async function assertEvents(id: string, expected: string[]) {
 				const sentinel = `sentinel-${id}`;
 				await rest(`/Origin/${sentinel}`, 'PUT', { name: sentinel });
-				await waitFor(() => eventsFor(sentinel).length > 0, { timeout: 20_000, message: `no event for ${sentinel}` });
+				await waitFor(() => streamFailure !== undefined || eventsFor(sentinel).length > 0, {
+					timeout: 20_000,
+					message: `no event for ${sentinel}`,
+				});
+				assert.strictEqual(streamFailure, undefined);
 				assert.deepStrictEqual(eventsFor(id), expected);
 			}
 
@@ -90,12 +96,13 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 					Authorization: `Basic ${Buffer.from(`${ctx.harper.admin.username}:${ctx.harper.admin.password}`).toString('base64')}`,
 				};
 				await waitFor(async () => (await rest('/StoredRows/').catch(() => undefined))?.status === 200, 30_000);
-				// the response goes out with the first frame, so the stream is read without waiting for it to open
+				// read without waiting for the response: the primer below waits for the first frame instead
 				fetch(`${ctx.harper.httpURL}/Mirror/`, {
 					headers: { ...headers, Accept: 'text/event-stream' },
 					signal: stream.signal,
 				})
 					.then(async (response) => {
+						if (!response.ok) throw new Error(`status ${response.status}: ${await response.text()}`);
 						const decoder = new TextDecoder();
 						let buffer = '';
 						for await (const chunk of response.body as any) {
@@ -109,15 +116,20 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 									if (line.slice(0, colon) === 'data') frame.data = JSON.parse(value);
 									else if (line.slice(0, colon) === 'event') frame.event = value;
 								}
+								if (frame.event === 'harper-error') throw new Error(JSON.stringify(frame.data));
 								frames.push(frame);
 							}
 						}
+						throw new Error('the stream ended');
 					})
-					.catch(() => {});
+					.catch((error) => {
+						if (!stream.signal.aborted) streamFailure = `the Mirror event stream failed: ${error.message}`;
+					});
 				// writes until the stream reports one, so every later event is live
 				let primer = 0;
 				await waitFor(
 					async () => {
+						assert.strictEqual(streamFailure, undefined);
 						await rest(`/Origin/primer-${++primer}`, 'PUT', { name: 'primer' });
 						return frames.some((frame) => String(frame.data?.id).startsWith('primer-'));
 					},

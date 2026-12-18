@@ -75,9 +75,13 @@ async function run({ command, Table, Derived, key, record, names }) {
 	}
 }
 
+// one command at a time: the latch holds only the last finished id
+let last = Promise.resolve();
 parentPort.on('message', (message) => {
 	if (message.type !== CONTROL) return;
-	handle(message).then(
+	const settled = last.then(() => handle(message));
+	last = settled.catch(() => {});
+	settled.then(
 		(result) => parentPort.postMessage({ type: REPLY, id: message.id, result }),
 		(error) => parentPort.postMessage({ type: REPLY, id: message.id, error: error.stack || String(error) })
 	);

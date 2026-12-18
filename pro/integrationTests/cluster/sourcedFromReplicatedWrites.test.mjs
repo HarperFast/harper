@@ -111,7 +111,7 @@ suite('sourcedFrom applies the writes replication delivers to its source', { tim
 			async (signal) => {
 				rows = await stored(node, signal);
 				if (name === null) return rows?.origin[id] === null && rows.mirror[id] === null;
-				return rows?.mirror[id]?.name === name;
+				return rows?.mirror[id]?.name === name && rows.origin[id]?.name === name;
 			},
 			() => `Mirror/${id} on ${node.hostname} to become ${name}: ${JSON.stringify(rows)}`
 		);
