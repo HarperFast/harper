@@ -1678,7 +1678,7 @@ export function assertRestoreTargetNotLmdb(databaseDir: string, databaseName: st
 		// an unreadable record may be an applied restore's, so nothing here may tell the operator to move the blobs
 		if (earlier.kind === 'unreadable') {
 			throw new ClientError(
-				`Cannot claim database '${databaseName}': an LMDB database exists beside it, and its restore record cannot be read (${earlier.reason}), so an earlier restore may already own the blob directories. Stop Harper if it is running and move only the LMDB .mdb file to a safe location; copy the blob directories rather than moving them if the LMDB store needs its blobs`,
+				`Cannot claim database '${databaseName}': an LMDB database exists beside it, and its restore record cannot be read (${earlier.reason}), so an earlier restore may already own the blob directories. Stop Harper if it is running and move only the LMDB .mdb file to a safe location, leaving the blob directories in place. If a restore already replaced them, the LMDB store's blobs can only come from a backup of that store`,
 				409
 			);
 		}

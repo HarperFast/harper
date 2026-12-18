@@ -590,7 +590,7 @@ async function applyAndPublish(
 			// carry the replaced generation's queued unlinks into whatever restore runs next
 			await releaseFence(request, true);
 			throw new Error(
-				`Restore of database '${targetDatabase}' was applied and proven but could not be published; it is published by the next restore_backup of it or the next restart`,
+				`Restore of database '${targetDatabase}' was applied and proven but could not be published; it is published by the next restore_backup of it or the next restart. If an LMDB .mdb file is beside the database, move only that file away first`,
 				{ cause: error }
 			);
 		}
