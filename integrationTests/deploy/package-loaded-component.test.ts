@@ -34,7 +34,7 @@ import tar from 'tar-fs';
 import { startHarper, teardownHarper, targz, type ContextWithHarper } from '@harperfast/integration-testing';
 
 const PROJECT = 'pkg-loaded-probe';
-const PLUGIN = 'pkg-loaded-plugin';
+const PLUGIN = '@fixture/pkg-loaded-plugin';
 
 // Skipped on Windows for the same reason as the sibling `deploy-dangling-symlink` suite: `restart: true`
 // restarts there consistently miss even a 45s readiness deadline (harper#1813 — `canPreStartReplacement` is
@@ -44,15 +44,16 @@ const PLUGIN = 'pkg-loaded-plugin';
 // packer broken when it is fine.
 const skipSuite = process.platform === 'win32';
 
-async function operation(ctx: ContextWithHarper, body: Record<string, unknown>): Promise<any> {
+async function operation(ctx: ContextWithHarper, body: Record<string, unknown>, expectedStatus = 200): Promise<any> {
 	const auth = 'Basic ' + Buffer.from(`${ctx.harper.admin.username}:${ctx.harper.admin.password}`).toString('base64');
 	const response = await fetch(ctx.harper.operationsAPIURL, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json', 'Authorization': auth },
 		body: JSON.stringify(body),
 	});
-	strictEqual(response.status, 200, `${body.operation} failed with ${response.status}`);
-	return response.json();
+	const result = await response.json();
+	strictEqual(response.status, expectedStatus, JSON.stringify(result));
+	return result;
 }
 
 /** A real `harperdb` at the root and under the sub-component: the loader turns an existing one into the install link. */
@@ -94,13 +95,13 @@ async function waitFor(what: string, condition: () => Promise<boolean>): Promise
 }
 
 /** A component with a loadable resource, so a worker actually loads it and plants the links. */
-async function buildPayload(): Promise<string> {
+async function buildPayload(version = 1, broken = false): Promise<string> {
 	const dir = await mkdtemp(join(tmpdir(), 'pkg-loaded-fixture-'));
 	try {
-		await writeFile(join(dir, 'package.json'), JSON.stringify({ name: PROJECT, version: '1.0.0' }));
+		await writeFile(join(dir, 'package.json'), JSON.stringify({ name: PROJECT, version: `${version}.0.0` }));
 		await writeFile(
 			join(dir, 'config.yaml'),
-			`rest: true\njsResource:\n  files: resource.js\n${PLUGIN}:\n  package: ${PLUGIN}\n`
+			`rest: true\njsResource:\n  files: resource.js\n"${PLUGIN}":\n  package: "${PLUGIN}"\n`
 		);
 		await writeFile(
 			join(dir, 'resource.js'),
@@ -114,7 +115,8 @@ async function buildPayload(): Promise<string> {
 		await writeFile(join(pluginDir, 'config.yaml'), 'jsResource:\n  files: plugin.js\n');
 		await writeFile(
 			join(pluginDir, 'plugin.js'),
-			'export class PkgLoadedPlugin extends Resource {\n\tget() {\n\t\treturn { ok: true };\n\t}\n}\n'
+			(broken ? "throw new Error('test package component failed to load');\n" : '') +
+				`export class PkgLoadedPlugin extends Resource {\n\tget() {\n\t\treturn { version: ${version} };\n\t}\n}\n`
 		);
 		await seedLegacyHarperdb(dir);
 		return await targz(dir);
@@ -124,10 +126,10 @@ async function buildPayload(): Promise<string> {
 }
 
 /** Deploys the fixture and returns its live path once a worker has loaded it and planted every link under test. */
-async function deployLoaded(ctx: ContextWithHarper): Promise<string> {
+async function deployLoaded(ctx: ContextWithHarper): Promise<{ livePath: string; deploymentId: string }> {
 	// `restart: true` is the whole point: it makes a serving worker load the component, which is what
 	// creates the link. Without the restart nothing has loaded it and the bug is unreachable.
-	await operation(ctx, {
+	const { deployment_id: deploymentId } = await operation(ctx, {
 		operation: 'deploy_component',
 		project: PROJECT,
 		payload: await buildPayload(),
@@ -154,11 +156,17 @@ async function deployLoaded(ctx: ContextWithHarper): Promise<string> {
 		const legacy = join(base, 'node_modules', 'harperdb');
 		await waitFor(`${legacy} to be linked`, () => linksToInstall(legacy, installLink));
 	}
-	return livePath;
+	return { livePath, deploymentId };
+}
+
+async function expectPluginVersion(ctx: ContextWithHarper, version: number): Promise<void> {
+	await waitForRoute(ctx, '/PkgLoadedPlugin/', (status) => status === 200);
+	const response = await fetch(`${ctx.harper.httpURL}/PkgLoadedPlugin/`);
+	deepStrictEqual(await response.json(), { version });
 }
 
 suite(
-	'package_component does not follow a loaded component into the install',
+	'package or reactivate a release whose package component linked to the Harper install',
 	{ skip: skipSuite },
 	(ctx: ContextWithHarper) => {
 		before(async () => {
@@ -169,7 +177,7 @@ suite(
 		});
 
 		test('a component a worker has loaded packages as itself, not as Harper', async () => {
-			const livePath = await deployLoaded(ctx);
+			const { livePath } = await deployLoaded(ctx);
 
 			const estimate = await operation(ctx, { operation: 'package_component', project: PROJECT, estimate: true });
 			ok(
@@ -204,7 +212,7 @@ suite(
 		});
 
 		test('deploying that package to a fresh component relinks the legacy harperdb', async () => {
-			const livePath = await deployLoaded(ctx);
+			const { livePath } = await deployLoaded(ctx);
 			const { payload } = await operation(ctx, { operation: 'package_component', project: PROJECT });
 
 			await operation(ctx, { operation: 'drop_component', project: PROJECT, restart: true });
@@ -219,6 +227,51 @@ suite(
 				const legacy = join(base, 'node_modules', 'harperdb');
 				await waitFor(`${legacy} to be relinked`, () => linksToInstall(legacy, installLink));
 			}
+		});
+
+		test('a rejected canary restores the release whose package component Harper loaded', async () => {
+			const { deploymentId } = await deployLoaded(ctx);
+			const refusal = await operation(
+				ctx,
+				{ operation: 'deploy_component', project: PROJECT, payload: await buildPayload(2, true), restart: true },
+				400
+			);
+			strictEqual(refusal.certification.status, 'rejected');
+			strictEqual(refusal.certification.restored, deploymentId);
+			strictEqual(refusal.certification.failed_closed, false);
+			await expectPluginVersion(ctx, 1);
+		});
+
+		test('activating a kept release by id preserves both Harper runtime links in its package component', async () => {
+			const { livePath, deploymentId } = await deployLoaded(ctx);
+			await operation(ctx, {
+				operation: 'deploy_component',
+				project: PROJECT,
+				payload: await buildPayload(2),
+				restart: true,
+			});
+			await expectPluginVersion(ctx, 2);
+			const keptModules = join(
+				ctx.harper.dataRootDir,
+				'components',
+				'.deploy-staging',
+				deploymentId,
+				PROJECT,
+				'node_modules',
+				PLUGIN,
+				'node_modules'
+			);
+			const installLink = join(livePath, 'node_modules', 'harper');
+			for (const moduleName of ['harper', 'harperdb']) {
+				ok(await linksToInstall(join(keptModules, moduleName), installLink), `kept release still links ${moduleName}`);
+			}
+			await operation(ctx, {
+				operation: 'deploy_component',
+				project: PROJECT,
+				deployment_id: deploymentId,
+				restart: true,
+			});
+			await expectPluginVersion(ctx, 1);
 		});
 	}
 );

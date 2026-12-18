@@ -1,4 +1,4 @@
-import { RUNTIME_SRC_ROOT } from '../utility/packageUtils.js';
+import { PACKAGE_ROOT, RUNTIME_SRC_ROOT } from '../utility/packageUtils.js';
 import { type Logger } from '../utility/logging/logger.ts';
 import {
 	getConfigObj,
@@ -1589,11 +1589,16 @@ export async function releaseRoutingOf(
 
 const SEPARATORS_IN_LINK_TARGETS = process.platform === 'win32' ? /[\\/]/ : /\//;
 
-// `node_modules/harper` and `node_modules/harperdb` are links the LOADER owns: it points them at the
-// running install on every non-root component load and repairs them when they are missing or stale. They
-// are outside the artifact by construction and by design, so they are the one external link a staged
-// artifact may carry.
 const LOADER_OWNED_LINKS = new Set(['harper', 'harperdb']);
+
+function namesHarperInstall(target: string): boolean {
+	if (target === PACKAGE_ROOT) return true;
+	if (process.platform !== 'win32') return false;
+	const withoutTrailingSeparators = target.replace(/[\\/]+$/, '');
+	return (
+		withoutTrailingSeparators === PACKAGE_ROOT || withoutTrailingSeparators === win32.toNamespacedPath(PACKAGE_ROOT)
+	);
+}
 
 /**
  * Reject a staged artifact that reaches outside itself.
@@ -1615,10 +1620,8 @@ async function assertOwnedArtifactTree(
 	// operations handler as a bare 500 until a live run showed what that looks like to a caller.
 	const refuse = (message: string) => new ClientError(message, action === 'stage' ? 400 : 409);
 	const ownedRoot = await realpath(candidateDirPath);
-	// The loader repairs the component's OWN `node_modules/harper`, not a copy nested inside a dependency,
-	// so only that one path is exempt. Matching the name at any depth would let `dep/node_modules/harper`
-	// point anywhere and still pass.
 	const loaderOwnedDir = join(candidateDirPath, 'node_modules');
+	let installRealpath: Promise<string | undefined> | undefined;
 	const walk = async (dirPath: string): Promise<void> => {
 		const entries = await readdir(dirPath, { withFileTypes: true });
 		for (const entry of entries) {
@@ -1629,11 +1632,22 @@ async function assertOwnedArtifactTree(
 			}
 			// Junctions report as symbolic links here, which is what makes this cover Windows.
 			if (!entry.isSymbolicLink()) continue;
-			if (LOADER_OWNED_LINKS.has(entry.name) && dirPath === loaderOwnedDir) continue;
+			const harperModule = LOADER_OWNED_LINKS.has(entry.name) && basename(dirPath) === 'node_modules';
+			// The loader reconciles the application's top-level links even when their target is stale.
+			if (harperModule && dirPath === loaderOwnedDir) continue;
 			// An unresolvable link is rejected for the same reason a foreign one is: nothing certified what
 			// it will resolve to by the time somebody activates it.
 			const target = await realpath(entryPath).catch(() => undefined);
 			if (target === undefined || (target !== ownedRoot && !target.startsWith(ownedRoot + sep))) {
+				// A nested runtime link must name the install directly so its meaning survives the swap.
+				if (
+					harperModule &&
+					target !== undefined &&
+					namesHarperInstall(await readlink(entryPath).catch(() => '')) &&
+					target === (await (installRealpath ??= realpath(PACKAGE_ROOT).catch(() => undefined)))
+				) {
+					continue;
+				}
 				throw refuse(
 					`Cannot ${action} ${componentName}: ${entryPath} links outside the build to ${target ?? 'a missing target'}, ` +
 						`so the bytes activated later would not be the bytes this build certified`

@@ -29,6 +29,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { packageDirectory } = require('#src/components/packageComponent');
 const { unconfirmedStagingPeers, confirmedStagingPeers, certificationFailure } = require('#src/components/operations');
 const { getConfigFilePath } = require('#src/config/configUtils');
+const { PACKAGE_ROOT } = require('#src/utility/packageUtils');
 const { preserveRootConfig, rootConfigEntry, setRootConfigEntry } = require('../rootConfigFixture.js');
 
 async function newRoot(label) {
@@ -245,7 +246,31 @@ describe('staging a build without activating it', () => {
 		await fs.rm(root, { recursive: true, force: true });
 	});
 
-	it('exempts only the loader-owned link at the top level, not a copy nested in a dependency', async function () {
+	it('stages and activates direct Harper install links in a workspace package', async function () {
+		this.timeout(20000);
+		const root = await newRoot('workspace-loader-links');
+		const workspaceModules = path.join('packages', 'plugin', 'node_modules');
+		try {
+			const app = await stage(root, 'web', 'a1', 'STAGED\n', {
+				validateCandidate: async (candidateDirPath) => {
+					const modules = path.join(candidateDirPath, workspaceModules);
+					await fs.mkdir(modules, { recursive: true });
+					for (const name of ['harper', 'harperdb']) {
+						await fs.symlink(PACKAGE_ROOT, path.join(modules, name), 'junction');
+					}
+				},
+			});
+			await prepareApplication(app, { mode: 'activate', artifactId: 'a1' });
+			const install = await fs.realpath(PACKAGE_ROOT);
+			for (const name of ['harper', 'harperdb']) {
+				assert.strictEqual(await fs.realpath(path.join(root, 'web', workspaceModules, name)), install);
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it('refuses a nested Harper module link to a different directory', async function () {
 		this.timeout(20000);
 		if (process.platform === 'win32') return this.skip();
 		const root = await newRoot('nested-loader-link');
@@ -263,8 +288,6 @@ describe('staging a build without activating it', () => {
 					mode: 'stage',
 					artifactId: 'a1',
 					validateCandidate: async (candidateDirPath) => {
-						// The loader repairs the component's own node_modules/harper. It never touches one nested
-						// inside a dependency, so that name there is an ordinary external link.
 						const nested = path.join(candidateDirPath, 'node_modules', 'dep', 'node_modules');
 						await fs.mkdir(nested, { recursive: true });
 						await fs.symlink(outside, path.join(nested, 'harper'), 'dir');
