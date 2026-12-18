@@ -7,7 +7,14 @@ const { Resource } = require('#src/resources/Resource');
 const { registerDerivedIndexTables } = require('#src/resources/derivedIndexRegistry');
 const { auditRetention } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { recordFilterState, tablesAreSettled, primaryStoreRecordFilter } = require('#src/resources/recordFilter');
+const {
+	recordFilterState,
+	setRecordFilterRules,
+	tablesAreSettled,
+	primaryStoreRecordFilter,
+} = require('#src/resources/recordFilter');
+const { Worker } = require('node:worker_threads');
+const { once } = require('node:events');
 const { symlinkSync, unlinkSync } = require('node:fs');
 const { removableAfter, recordFilterAddress } = require('#src/native/lib/compaction');
 const { waitFor } = require('../waitFor');
@@ -85,6 +92,20 @@ describe('record filter rules of a table (RocksDB)', () => {
 		assert.strictEqual(stateOf(Reopened).expiration, undefined);
 		assert.deepStrictEqual(stateOf(Reopened).tombstone, { retentionMs: auditRetention });
 		await expirationRule(Reopened, 30_000);
+	});
+
+	it('drops the expiration rule for a thread that opens the database before any primary store', async () => {
+		const Opened = table({ table: 'OpenedFirst', database: DATABASE, attributes: attributes() });
+		// no table opens this store, so no cleanup scan sets the rule again
+		const filter = primaryStoreRecordFilter(Opened.primaryStore.rootStore.path, 'NoTable/');
+		setRecordFilterRules(filter, { expiration: { graceMs: 5000 } });
+		assert.deepStrictEqual(recordFilterState(filter).expiration, { graceMs: 5000 });
+		const worker = new Worker(__dirname + '/fixtures/recordFilterFreshThread.cjs', {
+			workerData: { path: Opened.primaryStore.rootStore.path, store: 'NoTable/', noServerStart: true },
+		});
+		const [exitCode] = await once(worker, 'exit');
+		assert.strictEqual(exitCode, 0);
+		assert.strictEqual(recordFilterState(filter).expiration, undefined);
 	});
 
 	it('leaves expired records of an indexed table to the cleanup scan', async () => {

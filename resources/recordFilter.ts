@@ -14,6 +14,8 @@ export type { RecordFilter };
 export { recordFilterState, setRecordFilterRules, stopRecordFilterExpiration };
 
 let available: boolean | undefined;
+// databases this thread opened before it had asked whether harper.node loads
+let openedBeforeProbe: Set<string> | undefined = new Set();
 
 // rocksdb-js knows a database by its real directory, and refuses a store two different filters: two
 // spellings of one path must name one filter
@@ -41,6 +43,9 @@ export function primaryStoreRecordFilter(databasePath: string, storeName: string
 				error
 			);
 		}
+		const opened = openedBeforeProbe;
+		openedBeforeProbe = undefined;
+		if (available) for (const identity of opened) resetRecordFilterExpiration(identity);
 	}
 	// a failure here is not a missing addon: a store opened without its filter would conflict with its other opens
 	if (available) return createRecordFilter(databaseIdentity(databasePath), storeName);
@@ -49,10 +54,12 @@ export function primaryStoreRecordFilter(databasePath: string, storeName: string
 /**
  * For every open of a database's root: its stores' filters outlive every handle, and a restore can put
  * other files at the same path. No store keeps an expiration rule across the open; each table's cleanup
- * scan turns its own back on.
+ * scan turns its own back on. A thread loads harper.node only for its first filter, so an open before
+ * that takes effect then, which is still before the thread opens any store with a filter.
  */
 export function resetRecordFiltersOnOpen(databasePath: string): void {
 	if (available) resetRecordFilterExpiration(databaseIdentity(databasePath));
+	else openedBeforeProbe?.add(databaseIdentity(databasePath));
 }
 
 let settled = false;
