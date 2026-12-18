@@ -262,6 +262,16 @@ A forced exit that skips the shutdown sequence can lose the last second of these
 
 These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges each second while it has a connected session. When its last session leaves it reports zeros for two seconds, then none until a session connects; an aggregated row covering that moment can still show earlier values, so treat a thread with no newer row as 0. Being sampled once a report, a queue that fills and empties between reports is not seen.
 
+### Subscription Metrics
+
+<VersionBadge version="v5.4.4" />
+
+| `metric`                | `path`                                  | `method` | `type` | Unit  | Description                                                                                                                                                                                                              |
+| ----------------------- | --------------------------------------- | -------- | ------ | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `subscription-overflow` | `sse`, `ws`, `mqtt`, `ndjson` or `http` |          |        | count | Subscribers disconnected for falling more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) behind; `http` is a subscription streamed in any other format (JSON, CBOR, MessagePack, CSV) |
+
+An MQTT connection closed for an overflow is also counted in `mqtt-disconnect`, under the `server-error` cause.
+
 ### Replication Metrics
 
 | `metric`              | `path`              | `method`      | `type`    | Unit  | Description                                                |

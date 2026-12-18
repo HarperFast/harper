@@ -110,10 +110,15 @@ lock blocks a claim until it has.
 - **A pin lives exactly as long as its restore's lock, marker or receipt (`pinIsLive`)**, so it needs
   no owner, expiry or sweep. A marked `target_database` is proved this source's debris by the marker's
   `source` line (`assertTargetClaimable`), never by a pin, except a marker that predates the line
-  (harper#3106); an in-place restore is always admitted. The existence check and the
-  pin are one step under the management lock. A rerun over an interrupted attempt retires the
-  inherited pins (`superseded_pin_ids`) only once its own source has proved: until then the earlier
-  backup may be the blocked database's only recovery source.
+  (harper#3106); an in-place restore is always admitted, and any repository may claim a target whose
+  whole replaced footprint (directory, plus blob roots when the backup restores blobs) is empty. The
+  existence check and the pin are one step under the management lock. A rerun over an interrupted
+  attempt, marked or only recorded, `immutable_source` too, carries that receipt's pins
+  (`inheritedPins`) and retires them (`superseded_pin_ids`) only once its own source has proved: until
+  then the earlier backup may be the blocked database's only recovery source, and a pin dropped from
+  the trail would re-arm the next time the target is blocked. The exception is a claim that fails
+  before it marks the target: the database is intact, so it releases its own and the inherited pins
+  (`abandonOrRelease`).
 - **The restoring marker is an exclusion, not a check.** `withRestoreExclusion` holds the restore lock
   shared across the marker check and the open; `checkRestoreState` probes shared. On an unwritable root
   it degrades to the marker check and warns once.
@@ -145,7 +150,9 @@ restored generation is usable.
 - **The proof.** Required column families are checked against `requiredStoreNames`
   (`openRestoredGeneration`); replay runs with `policy: 'restore'`, failing on any skipped entry, torn
   transaction or corrupt frame; `assessBlobReferences` decodes every record strictly, and a reference
-  with neither a file nor a capture marker fails unless `accept_unverified_blobs`.
+  with neither a file nor a capture marker fails unless `accept_unverified_blobs`. A managed restore's
+  references resolve through the parent's `blobRoots`, where it wrote the files (`prove`), never the
+  child's own configuration, which only bounds the backup's blob root count before the purge.
 - **Derived indexes are rebuilt, not restored.** A backup never holds a native index file (an HNSW
   plane, a full-text directory). The proof's generation starts no derived index
   (`openRestoredGeneration`): one would write into the generation being proven and still run after its
@@ -299,8 +306,8 @@ that echoes its bearer into the archive it serves gets it recorded (docs: backup
 
 ## RocksDB managed backups: blob snapshots (`dataLayer/blobBackup.ts`)
 
-`immutable_source` takes no management lock and writes nothing in the repository
-(`withBackupRepositoryReadAccess`): the operator asserts nothing modifies it until the restore
+`immutable_source` takes no management lock and creates no pin in the repository
+(`withBackupRepositoryReadAccess`); its commit, or a claim that fails before marking its target, still tries to remove the pins it took over: the operator asserts nothing modifies it until the restore
 finishes, and the marker's source line proves a rerun's ownership. rocksdb-js `backups.restore`
 tolerates its shared `.backup.lock` only on `EROFS`. Delete and purge reconcile Harper's files even
 after an engine failure.

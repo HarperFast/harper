@@ -14,6 +14,7 @@ on:
       - package-lock.json
       - build-tools/**
       - unitTests/build-tools/**
+      - native/**
       - .github/workflows/npm-package-app-e2e.yml
   schedule:
     - cron: '17 8 * * *' # 08:17 UTC nightly, offset from other nightly suites
@@ -36,7 +37,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.node-version'
           # .node-version holds only the major; without this, setup-node uses whatever release of that major the runner has cached.
@@ -78,6 +79,45 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  native-install:
+    name: Native addon install (${{ matrix.target }})
+    needs: build-package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64-glibc
+            runner: ubuntu-latest
+          - target: linux-x64-musl
+            runner: ubuntu-latest
+            image: node:24-alpine
+          - target: darwin-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !matrix.image }}
+        with:
+          node-version: 24
+          check-latest: true
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: harper-npm-package
+          path: package
+      - name: Install with and without the platform package
+        if: ${{ !matrix.image }}
+        run: sh native/scripts/ciInstall.sh package/harper.tgz
+      - name: Install with and without the platform package in ${{ matrix.image }}
+        if: ${{ matrix.image }}
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: docker run --rm -v "$PWD:/src" -w /src "$IMAGE" sh native/scripts/ciInstall.sh package/harper.tgz
+
   consumer-install:
     name: Consumer install (npm ${{ matrix.npm }}, ${{ matrix.os }})
     needs: build-package
@@ -101,7 +141,7 @@ jobs:
             npm: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
@@ -117,7 +157,7 @@ jobs:
           set -euo pipefail
           consumer="$RUNNER_TEMP/harper-consumer"
           mkdir -p "$consumer"
-          printf '%s\n' '{"name":"harper-consumer","private":true}' > "$consumer/package.json"
+          node native/scripts/stubPlatformPackages.mts "$consumer" "$(jq -r .version package.json)"
           npm install --prefix "$consumer" "$GITHUB_WORKSPACE/package/harper.tgz" --ignore-scripts --no-audit --no-fund
           rm -rf "$consumer/node_modules"
           npm ci --prefix "$consumer" --ignore-scripts --no-audit --no-fund
@@ -185,7 +225,7 @@ jobs:
     steps:
       - name: Generate app token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.HARPERFAST_AI_CLIENT_ID }}
           private-key: ${{ secrets.HARPERFAST_AI_APP_PRIVATE_KEY }}
@@ -203,7 +243,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           package-manager-cache: false
@@ -331,7 +371,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.node-version'
           check-latest: true

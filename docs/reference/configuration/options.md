@@ -49,6 +49,7 @@ http:
 - `port` — HTTP port; _Default_: `9926`
 - `securePort` — HTTPS port; requires [TLS configuration](../http/tls.md); _Default_: `null`
 - `http2` — Enable HTTP/2; _Default_: `false` (Added in: v4.5.0)
+- `domainSocketServer` <VersionBadge version="v5.5.0" /> — Server for each worker's [Unix domain socket](#tls): `uws` or `node`; see [`http.domainSocketServer`](../http/configuration.md#httpdomainsocketserver); _Default_: `uws`
 - `timeout` — Request timeout (ms); _Default_: `120000`
 - `mtls` — Enable [mTLS authentication](../security/mtls-authentication.md) for incoming connections; sub-options: `user`, `required`, `certificateVerification` (see [Certificate Verification](../security/certificate-verification.md))
 - `logging` — HTTP request logging (disabled by default, Added in: v4.6.0); sub-options: `level`, `path`, `timing`, `headers`, `id`. See [Logging Configuration](../logging/configuration.md)
@@ -137,21 +138,21 @@ When the Harper process receives SIGTERM, SIGINT (Ctrl+C) or SIGQUIT, it shuts d
 
 1. Harper stops accepting new connections.
 2. Requests already in flight get a few seconds to finish (see the first note below).
-3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun or the uWS HTTP server, they are not closed this way. MQTT clients are disconnected earlier, when shutdown starts.
+3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun, they are not closed this way, and a client that is behind in reading from the uWS HTTP server may see the connection drop instead. MQTT clients are disconnected earlier, when shutdown starts.
 4. Component scopes close. Their [`'close'` listeners](../components/plugin-api.md#cleanup-on-shutdown) run once requests in flight have had a few seconds to finish.
 5. The process exits with code `0`.
 
-`threads.shutdownTimeout` bounds this sequence. If it has not finished in time, Harper logs `Shutdown did not finish within <n> ms (threads.shutdownTimeout)` and exits anyway. A second signal during the shutdown makes Harper exit at once; running `harper stop` again sends one. Under the uWS HTTP server, every exit first lets each worker close its uWS sockets, which adds up to 10 seconds (30 in dev mode) for a busy worker on top of `threads.shutdownTimeout`; a worker still busy after that is stopped anyway, and the process crashes. Otherwise Harper exits with code `0` in all three cases, so a `0` exit status does not mean every `'close'` listener finished.
+`threads.shutdownTimeout` bounds this sequence. If it has not finished in time, Harper logs `Shutdown did not finish within <n> ms (threads.shutdownTimeout)` and exits anyway. A second signal during the shutdown makes Harper exit at once; running `harper stop` again sends one. Harper exits with code `0` in all three cases, so a `0` exit status does not mean every `'close'` listener finished. In v5.4, under the uWS HTTP server, every exit first let each worker close its uWS sockets, which added up to 10 seconds (30 in dev mode) for a busy worker on top of `threads.shutdownTimeout`; a worker still busy after that was stopped anyway, and the process crashed.
 
 ```yaml
 threads:
   shutdownTimeout: 25000 # Kubernetes' default 30-second grace period, no preStop hook
 ```
 
-The environment variable is `THREADS_SHUTDOWNTIMEOUT`. Like other settings, a changed value takes effect when Harper restarts; `harper stop` reads the configuration file, so its wait uses the new value right away. `0` restores the behavior from before v5.4.0: Harper exits when the signal arrives (under the uWS HTTP server, once its workers have closed their uWS sockets), without draining requests or closing scopes.
+The environment variable is `THREADS_SHUTDOWNTIMEOUT`. Like other settings, a changed value takes effect when Harper restarts; `harper stop` reads the configuration file, so its wait uses the new value right away. `0` restores the behavior from before v5.4.0: Harper exits when the signal arrives (in v5.4 under the uWS HTTP server, once its workers have closed their uWS sockets), without draining requests or closing scopes.
 
-- **Requests get a few seconds, not the whole timeout.** After it stops accepting connections, Harper waits a few seconds for requests in flight (about 2.5 seconds on Node.js, 5 on Bun), however high `threads.shutdownTimeout` is set. A request still running then may not finish: on Node.js its connection is closed, and its handler can still be running when `'close'` listeners start. The rest of the timeout is for component cleanup.
-- **Fit it inside your orchestrator's grace period.** A container platform or service manager sends SIGTERM, waits for its grace period, then kills the process. After the shutdown above, Harper closes its databases as the process exits, and `threads.shutdownTimeout` does not limit that step. Set `threads.shutdownTimeout` a few seconds below the grace period to leave time for it. The default of 8 seconds fits Docker's default, except under the uWS HTTP server when a worker is busy, because of the wait above. On Kubernetes, the grace period also covers a `preStop` hook, which runs before SIGTERM, so subtract its time too.
+- **Requests get a few seconds, not the whole timeout.** After it stops accepting connections, Harper waits a few seconds for requests in flight (about 2.5 seconds on Node.js, the uWS HTTP server included, 5 on Bun), however high `threads.shutdownTimeout` is set. A request still running then may not finish: on Node.js its connection is closed, and its handler can still be running when `'close'` listeners start. On the uWS HTTP server, a finished response a slow client is still receiving when the worker exits is cut off. The rest of the timeout is for component cleanup.
+- **Fit it inside your orchestrator's grace period.** A container platform or service manager sends SIGTERM, waits for its grace period, then kills the process. After the shutdown above, Harper closes its databases as the process exits, and `threads.shutdownTimeout` does not limit that step. Set `threads.shutdownTimeout` a few seconds below the grace period to leave time for it. The default of 8 seconds fits Docker's default, except in v5.4 under the uWS HTTP server when a worker is busy, because of the wait above. On Kubernetes, the grace period also covers a `preStop` hook, which runs before SIGTERM, so subtract its time too.
 
 | Platform               | Grace period setting            | Default    |
 | ---------------------- | ------------------------------- | ---------- |
@@ -223,7 +224,7 @@ tls:
 - `certificateAuthority` — Path to CA file; _Default_: `<rootPath>/keys/ca.pem`
 - `privateKey` — Path to private key; _Default_: `<rootPath>/keys/privateKey.pem`
 - `ciphers` — Allowed TLS cipher suites
-- `unixDomainSockets` <VersionBadge version="v5.1.0" /> — `true` makes each HTTP worker thread also listen on a Unix domain socket under `<rootPath>/sockets` for each secure port, for a proxy on the same host to forward to. [Isolated applications](../components/applications.md#isolated-applications) are reachable only this way, so they require it; _Default_: `false`
+- `unixDomainSockets` <VersionBadge version="v5.1.0" /> — `true` makes each HTTP worker thread also listen on a Unix domain socket under `<rootPath>/sockets` for each secure port, for a proxy on the same host to forward to. From v5.5.0 an HTTP port's socket is served by uWebSockets unless [`http.domainSocketServer`](../http/configuration.md#httpdomainsocketserver) is `node`. [Isolated applications](../components/applications.md#isolated-applications) are reachable only this way, so they require it; _Default_: `false`
 
 With `tls` as a single object, put `unixDomainSockets: true` inside it. With an SNI certificate array, put `tls_unixDomainSockets: true` at the root of `harper-config.yaml`, alongside `tls`; placing `unixDomainSockets` inside an array entry does not enable the global setting. On v5.3.0, a standalone `TLS_UNIXDOMAINSOCKETS=true` environment variable does not enable this SNI configuration; use the root YAML setting:
 
@@ -256,6 +257,21 @@ mqtt:
 - `webSocket` — Enable MQTT over WebSocket on HTTP port; _Default_: `true`
 - `requireAuthentication` — Require credentials or mTLS; _Default_: `true`
 - `logging` — MQTT event logging (Added in: v4.6.0); sub-options: `path`, `level`, `tag`, `stdStreams`. See [Logging Configuration](../logging/configuration.md)
+
+---
+
+## `subscriptions`
+
+<VersionBadge version="v5.4.4" />
+
+Real-time subscriptions to tables, over [Server-Sent Events](../rest/server-sent-events.md), [WebSockets](../rest/websockets.md), [MQTT](../mqtt/overview.md) or application code.
+
+```yaml
+subscriptions:
+  maxQueuedEvents: 10000
+```
+
+- `maxQueuedEvents` — Most events a subscriber may fall behind its subscription before Harper disconnects it. A subscriber that stops reading, or reads more slowly than its table is written, has its events held in memory until it takes them; once it falls more than this many events behind, Harper ends that subscription with a `SubscriptionOverflowError` instead of holding more, and other subscribers are unaffected. A subscriber that reads faster than its table is written is not ended, however many events it still has to read. While a subscription is still sending its initial records or a resume, the changes that arrive meanwhile are held for after them, and it is ended once they outnumber what the client has read by this many. How each transport reports it, and how a client resumes, is described in [When a Subscriber Falls Behind](../rest/server-sent-events.md#when-a-subscriber-falls-behind). It is a count of events: the memory it allows grows with the size of the records, and the records themselves are shared by every subscriber that is waiting on them. An integer of at least `1000`. A change applies to subscriptions opened after it takes effect ([`restart_service`](../operations-api/operations.md#restart_service)); _Default_: `10000`
 
 ---
 
