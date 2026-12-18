@@ -309,14 +309,16 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 	#head = 0;
 	#sizes: number[] | undefined;
 	#endsWhenRead = false;
+	#unreadCeiling = Infinity;
 	constructor(maxMessages: number, maxBytes: number) {
 		super();
 		this.maxMessages = maxMessages;
 		this.maxBytes = maxBytes;
 	}
-	limitQueued(): never {
-		// the base class's ceiling counts the slots already read before #head
-		throw new Error('A BoundedEventQueue bounds its unread messages itself');
+	/** The base class's limit, kept over the unread messages: `queue` also holds the slots read before #head. */
+	limitQueued(maxQueued: number, behind = 0) {
+		this.maxQueued = maxQueued;
+		this.#unreadCeiling = maxQueued + Math.max(0, this.unreadCount - behind);
 	}
 	get unreadCount(): number {
 		return (this.queue?.length ?? 0) - this.#head;
@@ -333,7 +335,9 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		// recorded before the push, which can wake a consumer that reads it at once
 		(this.#sizes ??= []).push(byteLength);
 		this.queuedBytes += byteLength;
-		return super.enqueue(message);
+		// the base class's own ceiling is never set on this class
+		if (!super.enqueue(message)) return false;
+		return this.unreadCount > this.#unreadCeiling ? this.overflow() : true;
 	}
 	getNextMessage() {
 		const queue = this.queue;
@@ -355,6 +359,8 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 			sizes.length -= this.#head;
 			this.#head = 0;
 		}
+		const ceiling = this.maxQueued + this.unreadCount;
+		if (this.#unreadCeiling > ceiling) this.#unreadCeiling = ceiling;
 		try {
 			if (!message && queue.length === 0 && this.drainWaiters > 0) this.emit('drained');
 		} finally {

@@ -1090,7 +1090,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				} catch (error) {
 					// runs inside the transport's callback, where a throw is uncaught
 					harperLogger.error(errorForLog(error));
-					refuse(1011, toCloseReason(errorToString(error)));
+					// a listener may already have closed it for an overflow, which keeps its slow reader
+					if (!refused && !closed) refuse(1011, toCloseReason(errorToString(error)));
 					return false;
 				}
 				return true;

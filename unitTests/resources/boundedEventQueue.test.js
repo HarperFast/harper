@@ -1,6 +1,7 @@
 const assert = require('assert');
 const { BoundedEventQueue } = require('#src/resources/IterableEventQueue');
 const { Resource } = require('#src/resources/Resource');
+const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
 
 describe('BoundedEventQueue', () => {
 	it('counts only what it holds unread, by message and by byte', () => {
@@ -59,8 +60,16 @@ describe('BoundedEventQueue', () => {
 		assert.deepStrictEqual(iterator.next(), { value: undefined, done: true });
 	});
 
-	it('refuses the base class limit, whose count would include messages already read', () => {
-		assert.throws(() => new BoundedEventQueue(4, 1024).limitQueued(2), /bounds its unread messages itself/);
+	it('applies the base class limit to its unread messages, not to the slots it has read', () => {
+		const queue = new BoundedEventQueue(100, 1024);
+		queue.limitQueued(2);
+		queue.send({ n: 1 }, 1);
+		queue.send({ n: 2 }, 1);
+		assert.deepStrictEqual(queue.getNextMessage(), { n: 1 });
+		queue.send({ n: 3 }, 1);
+		assert.strictEqual(queue.closed, false);
+		queue.send({ n: 4 }, 1);
+		assert.ok(queue.closedWith instanceof SubscriptionOverflowError);
 	});
 
 	it('counts the bytes of a lone oversized message, so the next one is refused', () => {
@@ -294,7 +303,6 @@ describe('BoundedEventQueue', () => {
 		queue.on('removeListener', (name) => {
 			if (name === 'data') queue.close({ n: 'final' });
 		});
-		// as a consumer cleaning up on close would
 		queue.on('close', () => queue.removeAllListeners('data'));
 		queue.off('data', leaving);
 		assert.deepEqual(received, ['final']);
@@ -510,7 +518,7 @@ describe('The default Resource connect()', () => {
 				return super.connect(input, query);
 			}
 		}
-		// a static override that calls the base dispatcher reaches the default instance method
+		// the base static dispatcher, which this override calls, reaches the instance method called directly below
 		class StaticReading extends Resource {
 			static connect(...args) {
 				return super.connect(...args);

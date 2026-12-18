@@ -547,6 +547,33 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});
 
+		it('keeps the overflow close of a slow reader when the message listener that caused it throws', async () => {
+			const { listener } = restListener({
+				respond: (connection, incomingMessages) => {
+					const response = new IterableEventQueue();
+					incomingMessages.on('data', () => {
+						response.close(new SubscriptionOverflowError());
+						throw new Error('listener failed after the overflow');
+					});
+					return response;
+				},
+			});
+			accept = (ws, request) => listener(ws, request, Promise.resolve());
+			const peer = await connectDeafPeer();
+			const received = [];
+			peer.on('data', (chunk) => received.push(chunk));
+			peer.write(clientFrame(Buffer.from(JSON.stringify({ sequence: 1 }))));
+			// a server close frame (0x88) whose code is 1013
+			await waitFor(() => {
+				const bytes = Buffer.concat(received);
+				const at = bytes.indexOf(0x88);
+				return at >= 0 && bytes.length >= at + 4 && bytes.readUInt16BE(at + 2) === 1013;
+			});
+			// asserting a non-event: no cut-off once a refusal's grace period would have ended
+			await new Promise((resolve) => setTimeout(resolve, REFUSED_CLOSE_GRACE_MS + 500));
+			assert.strictEqual(peer.destroyed, false);
+		});
+
 		it('admits one message larger than the unread limit into an empty queue, and nothing behind it', async () => {
 			const { client } = await admittedClient(neverResponds);
 			client.send(JSON.stringify({ padding: 'x'.repeat(PRE_VERDICT_MAX_BYTES + 1) }));
