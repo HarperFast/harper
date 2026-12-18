@@ -228,7 +228,7 @@ import {
 } from '../../resources/RecordEncoder.ts';
 import { INVALIDATED, REPLICA, fullWriteHeadKey } from '../../resources/Table.ts';
 import { server } from '../../server/Server.ts';
-import { decode, encode, Packr } from 'msgpackr';
+import { decode, Packr } from 'msgpackr';
 import { createStructon } from 'structon';
 import { WebSocket } from 'ws';
 import { threadId, workerData } from 'node:worker_threads';
@@ -327,6 +327,9 @@ let lmdbGetLastVersion: typeof import('lmdb').getLastVersion;
 // marker bytes (0x20–0x3f) decode as plain integers and the decode aborts with
 // "Data read, but end of buffer not reached".
 const StructonPackr = createStructon(Packr);
+// Match RecordEncoder's useBigIntExtension so any primary key a table stores can cross the wire.
+const replicationWirePackr = new Packr({ useRecords: false, useBigIntExtension: true });
+const encode = replicationWirePackr.pack;
 
 // these are the codes we use for the different commands
 const SUBSCRIPTION_REQUEST = 129;

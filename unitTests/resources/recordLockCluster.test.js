@@ -241,6 +241,36 @@ describe('Cluster record locks on a real table (harper#483 Phase 1)', () => {
 			});
 		});
 
+		it('encodes and decodes >64-bit BigInt release keys through the TABLE decoder', async function () {
+			if (isLMDB) return this.skip();
+			useSoloTransport();
+			const before = controlEntries().length;
+			const keys = [
+				2n ** 70n + 1n,
+				-(2n ** 64n + 1n),
+				2n ** 64n,
+				-(2n ** 63n) - 1n,
+				2n ** 63n,
+				-(2n ** 63n),
+				[2n ** 70n + 1n, 'composite'],
+			];
+			for (const key of keys)
+				await ClusterLockTest.writeLockControlEntry({
+					type: 'lockRelease',
+					key,
+					requester: NODE_NAME,
+					token: [1, 1, 1],
+				});
+			const written = controlEntries().slice(before);
+			assert.strictEqual(written.length, keys.length, 'not every BigInt control entry landed');
+			written.forEach((entry, i) => {
+				assert.ok(Array.isArray(entry.value), `the table decoder did not decode BigInt entry for ${String(keys[i])}`);
+				const decoded = decodeLockControlPayload(entry.type, entry.value);
+				assert.ok(decoded, `the payload for BigInt key ${String(keys[i])} did not decode`);
+				assert.deepStrictEqual(decoded.key, keys[i]);
+			});
+		});
+
 		it('does not shadow the holder’s own audit entry at the same timestamp', async function () {
 			if (isLMDB) return this.skip();
 			const homes = [getThisNodeName(), 'peer-asking'];
