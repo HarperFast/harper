@@ -53,6 +53,16 @@ private:
 
     bool proxyProtocol = false;
 
+    /* Releases a connection's HttpResponse::setConnectionData value (TemplatedApp::onConnectionDataRelease) */
+    void (*releaseConnectionData)(void *) = nullptr;
+
+    /* Set by TemplatedApp::receiveDeadlines: the receive deadline follows these, in milliseconds (0 is
+     * none), as Node's http.Server follows keepAliveTimeout, headersTimeout and requestTimeout */
+    bool timedReceive = false;
+    uint64_t keepAliveTimeout = 0;
+    uint64_t headersTimeout = 0;
+    uint64_t requestTimeout = 0;
+
     /* If we are main acceptor, distribute to these apps */
     std::vector<void *> childApps;
     unsigned int roundRobin = 0;
