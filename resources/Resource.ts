@@ -1256,11 +1256,19 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 	const search = query.toString();
 	// a role's select is a long list of names: comparing it costs less than hashing it into the key
 	const select = query.select;
-	const names = isNameList(select) ? select : undefined;
 	// keyed from the query, so a hit returns a stored snapshot without copying the target; a snapshot is only ever
-	// shared once its own key matches (verifySnapshot)
-	const key = admissionKey(query, search, names);
+	// shared once its own key matches (verifySnapshot). The key comes first, so a target over its cap is copied
+	// without scanning the names
+	const listed = Array.isArray(select) ? (select as string[]) : undefined;
+	let key = admissionKey(query, search, listed);
 	if (key === undefined) return cloneRequestTarget(query, search, AdmittedTarget);
+	let names: string[] | undefined = listed;
+	if (listed !== undefined && !isNameList(listed)) {
+		// a select of more than names (a relationship's) is keyed in full instead
+		names = undefined;
+		key = admissionKey(query, search);
+		if (key === undefined) return cloneRequestTarget(query, search, AdmittedTarget);
+	}
 	let shared = sharedSnapshots.get(key);
 	if (shared === undefined) {
 		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
@@ -1284,9 +1292,9 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 	}
 	const copy = cloneRequestTarget(query, search, AdmittedTarget);
 	// the copy's own select, never the caller's, so names compared against it later cannot change under it; a getter
-	// may have given the copy something else, and only a name list can be compared
+	// may have given the copy something else, which verifySnapshot checks in full before it is ever shared
 	const copiedNames = copy.select;
-	if (names !== undefined && !isNameList(copiedNames)) return copy;
+	if (names !== undefined && !Array.isArray(copiedNames)) return copy;
 	if (shared.length >= MAX_SELECTS_PER_TARGET) shared.shift();
 	shared.push({ names: names === undefined ? undefined : (copiedNames as string[]), snapshot: copy });
 	return copy;
@@ -1306,6 +1314,8 @@ function verifySnapshot(admission: SharedAdmission, key: string, search: string)
 	const listed = admission.names === undefined ? undefined : select;
 	if (listed !== undefined && !isNameList(listed)) return false;
 	if (admissionKey(snapshot, search, listed as string[] | undefined) !== key) return false;
+	// names just checked hold only strings: frozen directly, deepFreeze skips them
+	if (listed !== undefined) Object.freeze(listed);
 	userRuntimeModule.deepFreeze(snapshot);
 	admission.verified = true;
 	return true;
