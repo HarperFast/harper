@@ -225,6 +225,11 @@ describe('a table sourced from a table that another thread writes', function () 
 					return true;
 				}
 			},
+			accessor: class extends Source {
+				get subscribe() {
+					throw new Error('not for reading');
+				}
+			},
 			resource: class extends Resource {},
 			object: { subscribe() {} },
 		};

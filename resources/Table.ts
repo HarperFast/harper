@@ -18629,12 +18629,17 @@ export function isTableSubscribe(method: unknown): boolean {
 }
 /** An override of any of these can read anything, on any thread: only a table's own are known to read its log once. */
 export function subscribesToTableLog(source: any): boolean {
-	return (
-		source?.subscribe === Resource.subscribe &&
-		isTableSubscribe((source.Collection ?? source).prototype?.subscribe) &&
-		tableSubscribeStatics.has(source.subscribeOnThisThread) &&
-		tableSubscribeStatics.has(source.getResource)
-	);
+	try {
+		return (
+			source?.subscribe === Resource.subscribe &&
+			isTableSubscribe((source.Collection ?? source).prototype?.subscribe) &&
+			tableSubscribeStatics.has(source.subscribeOnThisThread) &&
+			tableSubscribeStatics.has(source.getResource)
+		);
+	} catch {
+		// an accessor that throws is an override too
+		return false;
+	}
 }
 /**
  * Recreate a computed "from" function from a stored expression string. This is used when a table
