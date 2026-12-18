@@ -138,7 +138,7 @@ class Origin {
 login(username: string, password: string): Promise<void>
 ```
 
-Authenticates the user by username and password. On success, creates a session and sets a cookie on the response. Rejects if authentication fails.
+Authenticates the user by username and password. On success, creates a session and sets a cookie on the response. The promise resolves once the session is stored. Rejects if authentication fails.
 
 #### `request.sendEarlyHints(link, headers?)`
 
