@@ -9,14 +9,20 @@
 const HEADER_TAG = 0x0e;
 const VERSION_LEADING_BYTE = 0x42;
 
-const exempt = new WeakSet();
+// by database path and store name, not by store object: a fixture may close the database after its write
+const exempt = new Set();
+const exemptionKey = (store) => `${store.rootStore?.path}\0${store.name}`;
 
 /**
  * For a fixture that stores primary values itself, past the table's writers (`primaryStore.put`, or a
- * raw open of the column family): the check then leaves this table alone.
+ * raw open of the column family): the check then leaves this table alone, until the file's teardown.
  */
 function expectHeaderlessValues(table) {
-	exempt.add(table.primaryStore);
+	exempt.add(exemptionKey(table.primaryStore));
+}
+
+function clearHeaderlessExpectations() {
+	exempt.clear();
 }
 
 function hasRecordHeader(value) {
@@ -31,7 +37,7 @@ function headerlessPrimaryValues(databasesModule, tables) {
 		const store = table?.primaryStore;
 		const rootStore = store?.rootStore;
 		if (typeof store?.getBinarySync !== 'function' || !rootStore || rootStore.status === 'closed') continue;
-		if (exempt.has(store)) continue;
+		if (exempt.has(exemptionKey(store))) continue;
 		if (rootStore.dbisDb?.getSync(RECORD_HEADERS_KEY) !== true) continue;
 		for (const key of store.getKeys()) {
 			// Harper's own rows in a table's store, which a compaction never removes
@@ -43,4 +49,4 @@ function headerlessPrimaryValues(databasesModule, tables) {
 	return found;
 }
 
-module.exports = { headerlessPrimaryValues, expectHeaderlessValues };
+module.exports = { headerlessPrimaryValues, expectHeaderlessValues, clearHeaderlessExpectations };
