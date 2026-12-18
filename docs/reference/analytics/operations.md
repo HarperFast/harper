@@ -161,6 +161,18 @@ Bucketing reduces what is returned, not what is read: the query still scans ever
 }
 ```
 
+### Analytics history
+
+<VersionBadge version="v5.5.0" />
+
+With [`analytics.history`](./overview.md#analyticshistory) on, `get_analytics`, `list_metrics` and `describe_metric` read the node's analytics history store, which keeps one wide record per aggregation period in three tiers (by default, every aggregation period for 48 hours, 10-minute buckets for 30 days and 1-hour buckets for a year). `hdb_analytics` is still written, and it still answers whatever the store does not hold.
+
+- **Which tier.** Without `bucket_ms`, the read uses the finest tier that keeps data back to `start_time` (a 24-hour window reads tier 1, a 30-day window tier 2, a year tier 3), or the coarsest tier without `start_time`. With `bucket_ms`, it uses the coarsest tier whose bucket length divides `bucket_ms` and whose retention reaches `start_time`. The newest part of a window, not yet rolled up into the chosen tier, comes from the finer tiers.
+- **Rows.** A tier-1 row is the row `hdb_analytics` holds for that aggregation period. A tier-2 or tier-3 row covers its whole bucket and is the mean row of the aggregation periods it holds, exactly as a [bucketed](#bucketing) row is: `count`, `period` and every other measure are means per aggregation period, `bucketRows` is the number of aggregation periods in the row, and `id` is the bucket's start. Its percentiles are computed from the merged histograms of those periods, so a bucket's or a rolled-up row's `p95` is a real percentile (within about 2.2% of the recorded values), not a mean of percentiles. With `bucket_ms`, buckets are folded from those histograms too.
+- **From the table.** These parts of a window are read from `hdb_analytics` as before: the time before the store's first record (before `analytics.history` was turned on), a period the store did not record (a failed write, or a crash between a period's table write and its store write), a period in which a metric had more than 1,000 series (the store keeps the busiest and counts the rest in one `path: '(other)'` series), and a query with a condition on anything but `metric`, `path`, `method`, `type`, `thread`, `database`, `table`, `log`, `series` or `node`, which reads the whole window from the table.
+- **`list_metrics` and `describe_metric`** answer from the store's catalog. For the part of `custom_metrics_window` before the store's first record, `list_metrics` also scans `hdb_analytics`, and `describe_metric` describes a metric the store has never held from the table.
+- **Threads.** The store is read on the main thread, so a call that reaches a worker thread (from a component's `server.operation()`, an MCP tool or a cluster peer) is answered by the main thread, and the rows stream back in chunks.
+
 ### Read behavior
 
 `get_analytics` queries read against the latest committed data without holding a consistent read
