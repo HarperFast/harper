@@ -514,6 +514,7 @@ describe('Test custom functions operations', () => {
 			]);
 
 			let getAggregatedFromAllThreadsStub;
+			let getAggregatedReportFromAllThreadsStub;
 			try {
 				componentStatusRegistry.reset();
 				componentLoader.loadedPaths.clear();
@@ -536,6 +537,9 @@ describe('Test custom functions operations', () => {
 				getAggregatedFromAllThreadsStub = sinon
 					.stub(statusModule.internal.ComponentStatusRegistry, 'getAggregatedFromAllThreads')
 					.resolves(aggregatedStatuses);
+				getAggregatedReportFromAllThreadsStub = sinon
+					.stub(statusModule.internal.ComponentStatusRegistry, 'getAggregatedReportFromAllThreads')
+					.resolves({ statuses: aggregatedStatuses, complete: true });
 
 				const rawStatusResult = await serverStatus.get({});
 				const wireComponentStatus = JSON.parse(JSON.stringify(rawStatusResult.componentStatus));
@@ -587,6 +591,7 @@ describe('Test custom functions operations', () => {
 				});
 			} finally {
 				getAggregatedFromAllThreadsStub?.restore();
+				getAggregatedReportFromAllThreadsStub?.restore();
 				delete componentLoader.TRUSTED_RESOURCE_PLUGINS[pluginName];
 				componentLoader.loadedPaths.clear();
 				componentStatusRegistry.reset();

@@ -549,15 +549,15 @@ describe('ComponentStatusRegistry', function () {
 		it('should collect and aggregate statuses', async function () {
 			// Mock the crossThreadCollector to avoid actual ITC communication
 			const { crossThreadCollector } = require('#src/components/status/crossThread');
-			const originalCollect = crossThreadCollector.collect;
+			const originalCollectReport = crossThreadCollector.collectReport;
 
 			// Create a fresh registry for this test
 			const testRegistry = new ComponentStatusRegistry();
 			testRegistry.setStatus('sharedComp', 'healthy');
 
 			// Mock the collector to return local statuses only
-			crossThreadCollector.collect = async () => {
-				return new Map([
+			crossThreadCollector.collectReport = async () => ({
+				statuses: new Map([
 					[
 						'sharedComp@main',
 						{
@@ -566,8 +566,9 @@ describe('ComponentStatusRegistry', function () {
 							message: 'Local component healthy',
 						},
 					],
-				]);
-			};
+				]),
+				complete: false,
+			});
 
 			try {
 				const aggregated = await ComponentStatusRegistry.getAggregatedFromAllThreads(testRegistry);
@@ -579,9 +580,13 @@ describe('ComponentStatusRegistry', function () {
 				assert.equal(aggStatus.componentName, 'sharedComp');
 				assert.equal(aggStatus.status, 'healthy');
 				assert.equal(aggStatus.abnormalities, undefined); // No abnormalities with single thread
+
+				const report = await ComponentStatusRegistry.getAggregatedReportFromAllThreads(testRegistry);
+				assert.equal(report.complete, false);
+				assert.equal(report.statuses.get('sharedComp')?.status, 'healthy');
 			} finally {
 				// Restore original collector
-				crossThreadCollector.collect = originalCollect;
+				crossThreadCollector.collectReport = originalCollectReport;
 				testRegistry.reset();
 			}
 		});

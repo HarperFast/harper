@@ -437,6 +437,18 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual(records.find((record) => record.id === 'availability')?.status, 'Available');
 		});
 
+		it('the no-id response says whether every thread answered, with the setting on or off', async () => {
+			complete = false;
+			assert.strictEqual((await status.get({})).componentStatusComplete, false);
+			status.resetLoadFailuresCache();
+			complete = true;
+			assert.strictEqual((await status.get({})).componentStatusComplete, true);
+			setDrain(undefined);
+			complete = false;
+			assert.strictEqual((await status.get({})).componentStatusComplete, false);
+			assert.strictEqual(collections, 3);
+		});
+
 		it('the no-id response derives availability from the same single collection', async () => {
 			await status.set({ id: 'primary', status: 'testing' });
 			threadStatuses = [['app.jsResource@worker-1', entry('error', { loadFailed: true })]];

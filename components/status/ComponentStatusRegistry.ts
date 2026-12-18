@@ -221,8 +221,17 @@ export class ComponentStatusRegistry {
 	public static async getAggregatedFromAllThreads(
 		registry: ComponentStatusRegistry
 	): Promise<Map<string, AggregatedComponentStatus>> {
-		const allStatuses = await crossThreadCollector.collect(registry);
-		return StatusAggregator.aggregate(allStatuses);
+		return (await ComponentStatusRegistry.getAggregatedReportFromAllThreads(registry)).statuses;
+	}
+
+	/**
+	 * Like getAggregatedFromAllThreads, and also says whether every thread answered (see collectReport)
+	 */
+	public static async getAggregatedReportFromAllThreads(
+		registry: ComponentStatusRegistry
+	): Promise<{ statuses: Map<string, AggregatedComponentStatus>; complete: boolean }> {
+		const { statuses, complete } = await crossThreadCollector.collectReport(registry);
+		return { statuses: StatusAggregator.aggregate(statuses), complete };
 	}
 
 	/**
