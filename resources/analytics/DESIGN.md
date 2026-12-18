@@ -36,10 +36,11 @@ double every count in it.
 other errors are warned, and the sample is dropped without retry. The wedged-commit regression in
 `noAbortAfterTxnLog.test.js` keeps rejected metrics from escaping the collector or leaking rejections.
 
-Still open: restart markers come from the newest stored analytics record, which can skip backlog;
-aggregate writes are not joined before advancing the cursor, so failed rows are lost. Synchronous
-refusals now drop a row instead of aborting a partially written cycle. Durable replay needs a cursor
-persisted with the rows.
+Still open for `hdb_analytics`: restart markers come from the newest stored analytics record, which can
+skip backlog; aggregate writes are not joined before advancing the cursor, so failed rows are lost.
+Synchronous refusals now drop a row instead of aborting a partially written cycle. The history store's
+rollups do not share this (their cursor is the data, below); its tier 1 is written by the same cycle, so
+it follows the same `rawCursor`, which `analytics.history` leaves alone.
 
 **Retention cleanup keeps a cursor of its own.** `cleanupExpiredAnalytics` (`cleanup.ts`, used by
 `hdb_raw_analytics`, `hdb_analytics` and the model-call writer) deletes keys below `now - retention`
@@ -59,6 +60,41 @@ compaction is exclusive in rocksdb-js, so automatic compaction of the whole data
 runs, and the three tables' compactions, uncoordinated, can queue back to back. Raw and aggregate
 cleanup run only on the main thread; the model-call writer's timer runs on every worker that loads it,
 so only the worker that owns store maintenance (`ownsStoreMaintenance`) cleans that table.
+
+## Analytics history answers each cycle from exactly one source (`resources/analytics/history*.ts`)
+
+With `analytics.history`, every cycle is also one tier-1 entry of the store (`HistoryStore.writeCycle`), and a
+read uses, per cycle, either the store or `hdb_analytics`, never both and never neither. That rests on:
+
+- **Sealed spans.** Only `aggregation()` mints local `hdb_analytics` ids (`storeMetric`), cycles are single-flight,
+  and a tier-1 entry carries the lowest and highest id its cycle minted. A rollup entry's span is the hull of its
+  sources'. A read serves an entry only when its span lies inside the window (and, with `bucket_ms`, one bucket).
+- **Positive continuity.** An entry's `#prev` is the highest id of the cycle this process ran before it, whether or
+  not that cycle's own entry was written (`historyPrevious` in `write.ts`); none after a start. `plan` in
+  `historyRead.ts` reads the table between two served entries unless the later one names the earlier, so the time
+  before enablement, a failed write, a restart and entries purged before they were rolled up all fall to the table.
+  A rollup entry is continuous only when its sources are. Never infer completeness from the absence of a marker.
+- **Incomplete blocks are not served.** A block that folded series into `path: '(other)'` (the per-entry or lifetime
+  series caps) is marked incomplete; the table, which has every series, answers that cycle. Below the table's own
+  retention floor the store answers with what it has.
+- **The rollup cursor is the data.** `rollup` folds tier n into tier n+1 from the bucket after the newest tier-(n+1)
+  entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
+  bucket. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first key past the
+  window: `log.query({ end })` filters rather than stops.
+- **Definitions before references.** New series ids, catalog rows and structon structures are `putSync` and
+  `syncWal()`ed before the entry that uses them is appended (`#append`); a failed write reloads the in-memory
+  dictionary and encoder from the store. The entry's transaction writes nothing else, so `maintain` flushes after
+  each cycle (a log-only log's flushed position moves only on a flush) and purges hourly (retention runs only at open
+  and on `purgeLogs()`).
+
+Per-measure presentation follows `bucketResults`, so a rolled-up or bucketed row means what a bucketed table row
+means (`foldState`): the store cannot tell a per-period delta from a gauge, so no sum is ever presented. Stored
+percentiles ride with every block (`addPercentileColumns`) so a read that does not fold never decodes a histogram.
+The store is opened and read only on the main thread (`getHistoryStore`); `chooseOperation` forwards the three read
+operations from a worker, and the bridge streams an iterable result back over a transferred port
+(`serveStreamedResult`, `readStreamedResult`). It stands aside while `hdb_analytics` replicates
+(`historyConfigured`), and its directory is nested under `` `analytics` `` so no database scan opens it. Pinned by
+`historyRead.test.js`, `historyStore.test.js` and `historyRecord.test.js`.
 
 ## A reset ends the window that was being flushed too (`resources/analytics/write.ts`)
 
