@@ -4,10 +4,10 @@
  * Root cause (harper-pro#352, field variant #345): during a rolling in-place v4->v5 upgrade, a
  * freshly-flipped node's replication auth path reads a peer's hdb_nodes row via the POINT lookup
  * (`primaryStore.get()`) very early at boot. A v5-era msgpackr *shared-structure* row can
- * transiently misread through that point-lookup path — yielding `[]`/null (it does not necessarily
- * throw) — even though the row and the table's shared structures are present on disk (the misread
- * loses a race with the hdb_nodes base-copy resync that heals it within seconds; the SCAN path
- * lists the key reliably the whole time). The #345 guard (isValidNodeRecord) correctly refuses the
+ * transiently misread through that point-lookup path — yielding `[]` or throwing — even though the
+ * row and the table's shared structures are present on disk (the misread loses a race with the
+ * hdb_nodes base-copy resync that heals it within seconds; the SCAN path lists the key reliably the
+ * whole time). The #345 guard (isValidNodeRecord) correctly refuses the
  * misread, but on a replication socket the "require credentials" fallback can never succeed — the
  * peer is rejected with cycling 1008 Unauthorized and its post-flip writes strand at origin.
  *
@@ -15,8 +15,9 @@
  * record but the key is RANGE-VISIBLE (a known peer), it is recovered to a minimal `{ name }`
  * descriptor (the name is the primary key, which the scan path lists reliably), so a
  * certificate-validated peer is authorized instead of stranded. A clean null is not such a misread:
- * it is a remove_node tombstone, which keeps its key range-visible and is refused (harper#4859). Keying off range-visibility — not
- * the point-lookup `doesExist`/`get`, which is the very path that misreads — is deliberate. A
+ * it is a remove_node tombstone, which keeps its key range-visible and is refused (harper#4859).
+ * Keying off range-visibility — not the point-lookup `doesExist`/`get`, which is the very path that
+ * misreads — is deliberate. A
  * genuinely unknown (not range-visible) hostname still returns undefined.
  *
  * The first block tests the resolution logic against a fake store modeling each failure mode. The
@@ -43,8 +44,6 @@ function fakeStore({ data = {}, present = null, rangeKeys = null, throwOnGet = n
 		return data[key];
 	};
 	return {
-		// raw read and encoder that model the stored bytes: a present row decodes to its value, and a
-		// throwOnGet row will not decode at all (the #352 shape)
 		getBinarySync: (key) => (presentSet.has(key) || key in data ? { key } : undefined),
 		encoder: {
 			decode(raw) {
@@ -154,7 +153,7 @@ describe('resolveNodeForAuth', () => {
 	});
 
 	it('does not reconstruct from a throwing point read when the key is not range-visible', () => {
-		const store = fakeStore({ present: new Set(), throwOnGet: new Set(['ipnode4']) });
+		const store = fakeStore({ present: new Set(['ipnode4']), rangeKeys: new Set(), throwOnGet: new Set(['ipnode4']) });
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
 	});
 
@@ -283,7 +282,6 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 
 		emptyStore = open({ path: path.join(lmdbDir, 'empty'), encoding: 'msgpack' });
 
-		// Phase 3 — remove_node's shape: a delete writes the row as a null value and keeps its key.
 		tombstoneStore = open({ path: path.join(lmdbDir, 'tombstone'), encoding: 'msgpack' });
 		await tombstoneStore.put('ipnode4', { name: 'ipnode4', url: 'wss://ipnode4:9933', replicates: true });
 		await tombstoneStore.put('ipnode4', null);

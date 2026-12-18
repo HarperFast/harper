@@ -530,18 +530,10 @@ function publishKnownNodes(event?: any): Map<string, any> {
 export type NodeRowProbe = { outcome: 'deleted' | 'decode-failure' | 'unreadable'; record?: any };
 
 /**
- * Distinguish a genuine `remove_node` tombstone from a transient decode failure for a range-visible
- * hdb_nodes row whose scan value was nullish (harper-pro#460 review). A deleted node leaves a row
- * whose POINT lookup returns `null` cleanly (the startup path in subscriptionManager already keys off
- * `primaryStore.get(name) === null` to mean "previously deleted, do not recreate"). A decode failure
- * (missing shared structure — the #352/#1163 misread) is read strictly so that it THROWS from the
- * point lookup: the encoder otherwise swallows it and returns `null`, which reads as a tombstone. A
- * present-but-invalid value also counts as a decode failure. So: a clean `null` ⇒ `'deleted'` (skip,
- * must NOT revive a removed peer); a non-null point result, or a row that will not decode
- * (see probeRawRow) ⇒ `'decode-failure'` (reconstruct so outbound replication survives); a row that
- * cannot be read ⇒ `'unreadable'`, which only the auth gate refuses. Returns the
- * point-looked-up record too, so a point lookup that succeeds where the range value was null can be
- * used directly.
+ * Distinguish a `remove_node` tombstone from a range-visible hdb_nodes row that will not decode
+ * (harper-pro#460, #352/#1163). The read is strict because the encoder otherwise turns a missing shared
+ * structure into `null`, which is what a tombstone reads as. `'unreadable'` (the row could not be read
+ * at all) is refused only by the inbound auth gate; the other callers keep the peer.
  */
 export function probeNodeRow(store: any, key: unknown): NodeRowProbe {
 	// Synchronous read: RocksDB get() is a MaybePromise. An un-awaited get() returns Promise<null>
@@ -573,10 +565,8 @@ export function probeNodeRow(store: any, key: unknown): NodeRowProbe {
 export const SEND_AUTH_UNCHANGED = Symbol('send-auth-unchanged');
 
 /**
- * Classify a row whose strict point read threw twice from its stored bytes, which a raw read returns
- * without decoding. A tombstone keeps its bytes, so presence alone cannot clear it: the bytes are decoded
- * strictly again, and only a decode that throws is the row that will not decode (#352). A raw read that
- * fails or finds nothing proves nothing, so a removed node is not re-admitted on a storage fault.
+ * A tombstone keeps its stored bytes, so only a strict decode of them that throws marks the row as
+ * undecodable. A raw read that fails or finds nothing is `'unreadable'`, never a reason to re-admit.
  */
 function probeRawRow(store: any, key: unknown, readError: unknown): NodeRowProbe {
 	const rawRead =
