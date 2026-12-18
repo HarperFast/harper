@@ -2457,7 +2457,7 @@ type SubscriberState = {
 	endsAtReload: boolean;
 	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
 	closesOnGap: boolean;
-	/** A dropped event began a source transaction; the next one delivered begins it instead. */
+	/** An event that began a source transaction was not delivered; the next one delivered begins it instead. */
 	owesBeginTxn: boolean;
 	queueLimit: number;
 	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
@@ -14069,10 +14069,10 @@ export function makeTable(options): TableResourceClass {
 				return scheduleReloadResnapshot(state);
 			}
 			if (state.owesBeginTxn) beginTxn = true;
+			else if (beginTxn === true) state.owesBeginTxn = true;
 			const event = this.sharesLiveEvents
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
-			state.owesBeginTxn = !event && beginTxn === true;
 			if (!event) return;
 			if (rulesMoved(state, event)) {
 				if (!this.closed) this.close();
@@ -14081,6 +14081,7 @@ export function makeTable(options): TableResourceClass {
 			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
 			// it sends can be refreshed to the record's current value.
 			if (state.allowsEvent && !state.allowsEvent(event)) return;
+			state.owesBeginTxn = false;
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);

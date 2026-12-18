@@ -137,7 +137,6 @@ describe('a table sourced from a table that another thread writes', function () 
 		await other.callBeforeLogIsRead('burst', { table: Source.tableName, key: 'a', names });
 		await waitFor(() => stored(Derived, 'a') && !stored(Derived, 'a').value);
 		assert.equal(stored(Derived, 'a').version, stored(Source, 'a').version);
-		// the sentinel: once it is applied, every event of the burst has been
 		await other.call('put', { table: Source.tableName, key: 'b', record: { name: 'after' } });
 		await waitFor(() => stored(Derived, 'b')?.value?.name === 'after');
 		assert.deepEqual(await history(Derived, 'a'), ['put', 'delete']);
@@ -154,7 +153,6 @@ describe('a table sourced from a table that another thread writes', function () 
 		assert.equal(a.localTime, b.localTime, 'both rows were logged by one transaction');
 	});
 
-	// the first row of the middle transaction is superseded by the last write, and its boundary must not go with it
 	it('keeps a transaction apart from the one before it when its first row is superseded', async () => {
 		const { Source, Derived } = declarePair();
 		Derived.sourcedFrom(Source);
@@ -176,7 +174,6 @@ describe('a table sourced from a table that another thread writes', function () 
 
 	it('subscribes only on the application’s worker 0', async () => {
 		const { Source, Derived } = declarePair();
-		// the other thread, worker 1, relates the pair first, and its own write follows
 		await other.call('source', { table: Source.tableName, derived: Derived.tableName });
 		await other.call('put', { table: Source.tableName, key: 'a', record: { name: 'one' } });
 		Derived.sourcedFrom(Source);
@@ -184,7 +181,6 @@ describe('a table sourced from a table that another thread writes', function () 
 		await waitFor(() => stored(Derived, 'c')?.value);
 		await other.call('delete', { table: Source.tableName, key: 'c' });
 		await waitFor(() => stored(Derived, 'c') && !stored(Derived, 'c').value);
-		// the sentinel: a second reader's delete of `c` would be logged before it
 		await Source.put('d', { name: 'after' });
 		await waitFor(() => stored(Derived, 'd')?.value);
 		assert.equal(stored(Derived, 'a'), undefined, 'worker 1 applied the write it made before worker 0 subscribed');

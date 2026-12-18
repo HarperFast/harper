@@ -517,7 +517,7 @@ While that worker thread is being replaced, after a crash or during a restart of
 
 On a cluster, every node that runs the application applies the source table's writes to its own copy of the sourced table. If the sourced table is also replicated (the default), each node receives its peers' copies of the same change as well, so the sourced table records the change, and its subscribers receive it, more than once. Declare the sourced table with `@table(replicate: false)` to keep one copy of each change per node.
 
-This applies to a table used as the source directly, and to a class that extends one without defining `subscribe` or `subscribeOnThisThread`. A source that defines either as a method is called as described above. A `subscribe` assigned to each instance as a field, or reached through a `getResource` that returns another class's instance, is not detected, and is called on one thread only.
+This applies to a table used as the source directly, and to a class that extends one without defining `subscribe`, `subscribeOnThisThread` or `getResource`. A source that defines any of them as a method is called as described above. A `subscribe` assigned to each instance as a field is not detected, and is called on one thread only.
 
 #### Write-through caching
 

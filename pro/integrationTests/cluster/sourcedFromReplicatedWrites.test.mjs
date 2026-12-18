@@ -105,7 +105,6 @@ suite('sourcedFrom applies the writes replication delivers to its source', { tim
 		await stopAndTeardownNodes([ctx.nodeA, ctx.nodeB]);
 	});
 
-	/** Waits on what Mirror has stored on `node`, with the version Origin holds there. */
 	async function mirrored(node, id, name) {
 		let rows;
 		await until(

@@ -13,10 +13,9 @@ setupTestDBPath();
 onMessageByType(CONTROL, () => {});
 
 async function handle({ command, table, derived, key, record, names }) {
-	const tables = resetDatabases()[database];
-	const Table = tables[table];
 	try {
-		return await run({ command, tables, Table, derived, key, record, names });
+		const tables = resetDatabases()[database];
+		return await run({ command, tables, Table: tables[table], derived, key, record, names });
 	} finally {
 		// a caller holding its thread until the commits have landed is released on a failure too
 		Atomics.store(latch, 0, 1);

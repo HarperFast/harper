@@ -25,7 +25,6 @@ export class StoredRows extends Resource {
 	}
 }
 
-/** Writes an Origin row with a file from an HTTP worker, as an application would. */
 export class OriginFile extends Resource {
 	static loadAsInstance = false;
 
