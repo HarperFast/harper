@@ -574,11 +574,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 							if (options.until) {
 								queryOptions = { ...queryOptions, until: options.until.sourceOf(log) } as any;
 							}
-							// opened before any of the parallel arrays grows, so a log that fails to open is retried rather than
-							// left named at an index whose iterator is another log's
+							// named and opened before any of the parallel arrays grows, so a log that fails either is retried
+							// rather than left at an index whose iterator is another log's
+							const name = log.name;
 							const iterator = trackCorruptFrames(log, queryOptions);
 							logs.push(log);
-							logNames.push(log.name);
+							logNames.push(name);
 							iterators.push(iterator);
 							expectedExactStarts.push(expectedExactStart);
 						}

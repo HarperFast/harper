@@ -2474,8 +2474,8 @@ type SubscriberState = {
 	pendingTaken: number;
 	/** Ended rather than handed part of a transaction: a reload or a listener failure ends it too. */
 	wholeTransactions: boolean;
-	/** A filtered `wholeTransactions` subscription: whether it was sent an event since its last `end_txn` or `replayed`. */
-	deliveredInTxn?: boolean;
+	/** A filtered `wholeTransactions` subscription: whether it was sent an event of the transaction being queued. */
+	deliveredInTxn: boolean;
 };
 
 type ProgressState = {
@@ -2568,12 +2568,14 @@ function wholeTransactionEvent<T extends { type?: string; value?: unknown } | un
 		throw decodeRefusal();
 	}
 	// an entry that advertises a record but has none reads as undefined; a message is judged by its bytes, which
-	// can decode to undefined
+	// can decode to undefined, and so is a patch delivered whole: rebuilding the record passes over one with no body
 	if (
-		event?.value === undefined &&
-		(event?.type === 'put' ||
-			event?.type === 'patch' ||
-			(event?.type === 'message' && !(auditRecord.getBinaryValue?.()?.length > 0)))
+		event !== undefined &&
+		(event.value === undefined
+			? event.type === 'put' ||
+				event.type === 'patch' ||
+				(event.type === 'message' && !(auditRecord.getBinaryValue?.()?.length > 0))
+			: auditRecord.type === 'patch' && !(auditRecord.getBinaryValue?.()?.length > 0))
 	)
 		throw decodeRefusal();
 	return event;
@@ -11591,6 +11593,7 @@ export function makeTable(options): TableResourceClass {
 				pendingLag: 0,
 				pendingTaken: 0,
 				wholeTransactions,
+				deliveredInTxn: false,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -11912,6 +11915,8 @@ export function makeTable(options): TableResourceClass {
 								) {
 									recordCursor(handledTxnLogKey);
 								}
+								// the replay sends no end_txn between transactions, so a row shown of one says nothing of the next
+								if (wholeTransactions && auditRecord.txnLogKey !== handledTxnLogKey) state.deliveredInTxn = false;
 								const id = auditRecord.recordId;
 								if (checkResume && id === undefined) {
 									checkResume(new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL));
@@ -14302,7 +14307,8 @@ export function makeTable(options): TableResourceClass {
 					return scheduleReloadResnapshot(state);
 				}
 			}
-			const event = state.wholeTransactions
+			const { wholeTransactions } = state;
+			const event = wholeTransactions
 				? wholeTransactionEvent(liveEventFor, state, id, auditRecord, txnLogKey, beginTxn)
 				: this.sharesLiveEvents
 					? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
@@ -14329,7 +14335,7 @@ export function makeTable(options): TableResourceClass {
 					this.overflow();
 				}
 			} else {
-				if (state.wholeTransactions && state.allowsEvent && dropsHiddenTransactionEnd(state, event)) return;
+				if (wholeTransactions && state.allowsEvent && dropsHiddenTransactionEnd(state, event)) return;
 				if (databaseName !== 'system') {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
@@ -14669,7 +14675,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.
 		if (!alreadyFiltered && allowsEvent && !allowsEvent(event)) return isSubscriptionActive(subscription);
-		if (state.wholeTransactions && allowsEvent && dropsHiddenTransactionEnd(state, event))
+		if (allowsEvent && state.wholeTransactions && dropsHiddenTransactionEnd(state, event))
 			return isSubscriptionActive(subscription);
 		if (!isSubscriptionActive(subscription)) return false;
 		if (databaseName !== 'system') {

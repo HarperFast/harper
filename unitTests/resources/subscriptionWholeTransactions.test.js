@@ -171,16 +171,43 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
-		it('sends no end_txn for a live transaction its filter hid entirely', async () => {
-			const T = freshTable();
-			const { events } = await subscribe(T, {
-				startTime: Date.now(),
-				eventFilter: (event) => !String(event.id).startsWith('hidden'),
+		const hidingFilters = {
+			eventFilter: (event) => !String(event.id).startsWith('hidden'),
+			rowFilter: (record) => !record?.name?.startsWith('hidden'),
+		};
+
+		for (const [filterName, filter] of Object.entries(hidingFilters)) {
+			it(`sends no end_txn for a live transaction its ${filterName} hid entirely`, async () => {
+				const T = freshTable();
+				const { events } = await subscribe(T, { startTime: Date.now(), [filterName]: filter });
+				await writeTransaction(T, ['hidden-1']);
+				await writeTransaction(T, ['seen', 'hidden-2']);
+				await waitFor(() => shape(events).includes('seen') && shape(events).at(-1) === 'end_txn');
+				assert.deepEqual(shape(events), ['replayed', 'seen', 'end_txn']);
 			});
-			await writeTransaction(T, ['hidden-1']);
-			await writeTransaction(T, ['seen', 'hidden-2']);
-			await waitFor(() => shape(events).includes('seen') && shape(events).at(-1) === 'end_txn');
-			assert.deepEqual(shape(events), ['replayed', 'seen', 'end_txn']);
+		}
+
+		it('sends no end_txn for a split transaction its filter hid entirely, after a replayed one it showed', async () => {
+			const T = freshTable();
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const startTime = Date.now() - 1;
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await writeTransaction(T, ['seen']);
+				await writeTransaction(T, ['hidden-0', 'hidden-1', 'hidden-2', 'hidden-3']);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				for (let read = 0; read < 2;) if (broadcast.next().value.recordId?.startsWith?.('hidden')) read++;
+				const { events } = await subscribe(T, { startTime, eventFilter: hidingFilters.eventFilter });
+				assert.deepEqual(shape(events), ['seen']);
+				registry.passYielded = registry.notifyScheduled = false;
+				await writeTransaction(T, ['later']);
+				await waitFor(() => shape(events).at(-1) === 'end_txn', { message: () => JSON.stringify(shape(events)) });
+				assert.deepEqual(shape(events), ['seen', 'replayed', 'later', 'end_txn']);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+			}
 		});
 
 		it('passes replayed through an event filter as a control event', async () => {
@@ -1296,6 +1323,43 @@ describe('wholeTransactions subscriptions', () => {
 				// another log can still return entries after one fails, so none is routed to it once the failure is seen
 				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
 				assert.deepEqual(shape(optedOut), ['a1', 'a2', 'b1', 'c1', 'end_txn']);
+			});
+
+			it('ends on a patch it would deliver whole that has no body of its own', async () => {
+				const R = freshTable();
+				const { events } = await subscribe(R, { startTime: Date.now() });
+				await R.put('patched', { name: 'before' });
+				await R.patch('patched', { name: 'after' });
+				await waitFor(() => shape(events).filter((type) => type === 'end_txn').length === 2);
+				assert.deepEqual(
+					events.filter((event) => event.id === 'patched').map((event) => [event.type, event.value.name]),
+					[
+						['put', 'before'],
+						['put', 'after'],
+					]
+				);
+
+				const T = freshTable();
+				const { optedOut, whole } = await liveSubscribers(T);
+				const key = Date.now() + 60_000;
+				const restore = injectEntry(T.auditStore.subscriptionLogRange, {
+					type: 'patch',
+					tableId: T.tableId,
+					recordId: 'patched',
+					version: key,
+					txnLogKey: key,
+					endTxn: true,
+					// rebuilding the record passes over the missing body and returns what was there before
+					getValue: () => ({ name: 'before' }),
+					getBinaryValue: () => new Uint8Array(0),
+				});
+				try {
+					await T.put('next', { name: 'next' });
+					await waitFor(() => whole.subscription.closed && optedOut.some((event) => event.id === 'next'));
+				} finally {
+					restore();
+				}
+				assert.deepEqual(shape(whole.events), ['replayed', 'error:410']);
 			});
 
 			it('ends on an entry that could not be decoded, on one whose action could not be, and on one whose id could not be', async () => {

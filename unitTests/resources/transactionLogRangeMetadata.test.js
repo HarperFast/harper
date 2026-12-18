@@ -226,25 +226,38 @@ describe('RocksTransactionLogStore range metadata', () => {
 		assert.strictEqual(newLogOptions.exclusiveStart, false);
 		assert.strictEqual(iterable.exactStartFailures.size, 0);
 	});
-	it('opens a log that failed to open when it is next seen, and names it at its own index', () => {
-		const local = makeLog('local', [entry(10, 'local-record')]);
-		const store = makeStore([local]);
-		const iterable = store.getRange({ includeLogName: 'range' });
-		const iterator = iterable[Symbol.iterator]();
-		assert.strictEqual(iterator.next().value.recordId, 'local-record');
-		assert.strictEqual(iterator.next().done, true);
+	for (const failing of ['open', 'name']) {
+		it(`retries a log it failed to ${failing} when it is next seen, and names it at its own index`, () => {
+			const local = makeLog('local', [entry(10, 'local-record')]);
+			const store = makeStore([local]);
+			const iterable = store.getRange({ includeLogName: 'range' });
+			const iterator = iterable[Symbol.iterator]();
+			assert.strictEqual(iterator.next().value.recordId, 'local-record');
+			assert.strictEqual(iterator.next().done, true);
 
-		let failures = 1;
-		const peer = makeLog('peer', [entry(20, 'peer-record')], () => {
-			if (failures-- > 0) throw new Error('could not open the log');
+			let failures = 1;
+			const fail = () => {
+				if (failures-- > 0) throw new Error(`could not ${failing} the log`);
+			};
+			const peer = makeLog('peer', [entry(20, 'peer-record')], failing === 'open' ? fail : undefined);
+			if (failing === 'name') {
+				// opening the log reads its name too: this one first fails once that read has passed
+				let reads = 0;
+				Object.defineProperty(peer, 'name', {
+					get() {
+						if (++reads === 2) fail();
+						return 'peer';
+					},
+				});
+			}
+			store.nodeLogs.push(peer);
+			store.logByName.set('peer', peer);
+			store.updates++;
+			assert.throws(() => iterator.next(), new RegExp(`could not ${failing} the log`));
+
+			const retried = iterator.next();
+			assert.strictEqual(retried.value?.recordId, 'peer-record');
+			assert.strictEqual(iterable.lastReturned.logName, 'peer');
 		});
-		store.nodeLogs.push(peer);
-		store.logByName.set('peer', peer);
-		store.updates++;
-		assert.throws(() => iterator.next(), /could not open the log/);
-
-		const retried = iterator.next();
-		assert.strictEqual(retried.value?.recordId, 'peer-record');
-		assert.strictEqual(iterable.lastReturned.logName, 'peer');
-	});
+	}
 });
