@@ -2733,9 +2733,9 @@ describeUnlessLmdbFilter('HNSW filtered search via Table.search (#1241)', () => 
 		});
 		try {
 			sourceRecords.set(1, { kind: 'doc', ownerId: 1 });
-			// 10ms — expiry retains the stale value (unlike invalidate), which is the vulnerable path; the long scan
-			// interval keeps the cleanup scan from evicting it first
-			C.setTTLExpiration({ expiration: 0.01, scanInterval: 3600 });
+			// 10ms — expiry retains the stale value (unlike invalidate), which is the vulnerable path; a cleanup scan
+			// can run at any time, and the eviction grace keeps it from removing that value
+			C.setTTLExpiration({ expiration: 0.01, eviction: 3600 });
 			const cached = await C.get(1, { user: { id: 1 } });
 			assert.strictEqual(cached.ownerId, 1, 'cache populated with the original owner');
 			// Ownership changes at the source; let the cached copy expire so the next query revalidates
