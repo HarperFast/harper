@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { statfsSync } from 'node:fs';
+import { dirname, resolve as resolvePath } from 'node:path';
 import { readKey, writeKey } from 'ordered-binary';
 import { pack, unpack } from 'msgpackr';
 import { get as envGet } from '../utility/environment/environmentManager.ts';
@@ -224,6 +225,9 @@ function warnContained(message: string, error: unknown) {
 	} catch {}
 }
 let DEFAULT_AUDIT_CLEANUP_DELAY = 10000; // default delay of 10 seconds
+// A RocksDB retention pass blocks its thread while it purges, so a pass that follows one to drain a backlog
+// waits at least this multiple of the time the pass took.
+const CATCH_UP_IDLE_RATIO = 4;
 let timestampErrored = false;
 export function openAuditStore(rootStore) {
 	let auditStore;
@@ -293,6 +297,8 @@ export function openAuditStore(rootStore) {
 	let pendingCleanupResolve: (() => void) | null = null;
 	let lastCleanupResolution: Promise<void>;
 	let cleanupPriority = 0;
+	// not auditCleanupDelay, which an explicit scheduleAuditCleanup(delay) overwrites
+	let stalledCleanupDelay = 0;
 	auditStore.auditCleanupDelay = DEFAULT_AUDIT_CLEANUP_DELAY;
 	let cleanupStopped = false;
 	// a last-removed marker whose write failed, retried on later passes: dropping it would leave
@@ -345,13 +351,16 @@ export function openAuditStore(rootStore) {
 				const passCleanupPriority = cleanupPriority;
 				let deleted = 0;
 				let lastKey: any;
+				let purgeCutoff: number | undefined;
+				let purged: string[] | undefined;
+				const passStarted = performance.now();
 				try {
 					if (isRocksAuditStore) {
-						const before = retentionCutoff(1 + passCleanupPriority * passCleanupPriority);
+						const before = (purgeCutoff = retentionCutoff(1 + passCleanupPriority * passCleanupPriority));
 						raiseAuditFloor(auditStore, before, true);
 						// the floor and purge bounds reach disk before the files they account for are unlinked
 						if (originFloorsDurable(auditStore.rootStore)) await auditStore.rootStore.syncWal();
-						if (!cleanupStopped && !storeClosing()) auditStore.rootStore.purgeLogs({ before });
+						if (!cleanupStopped && !storeClosing()) purged = auditStore.rootStore.purgeLogs({ before });
 					} else {
 						// Driven explicitly rather than with for-of: this loop suspends on the awaits below, and a
 						// close landing mid-pass closes the env under it. for-of calls next() before the body, so a
@@ -417,7 +426,7 @@ export function openAuditStore(rootStore) {
 							// delete count — would only rescan the same segments. A pass every quarter of the native
 							// retention keeps each idle log's quiet time ahead of the native horizon (logPurgeBoundsCover).
 							const nativeRetention = (!storeClosing() && nativeLogRetention(auditStore)) || Infinity;
-							auditStore.auditCleanupDelay = Math.max(
+							const cadence = Math.max(
 								DEFAULT_AUDIT_CLEANUP_DELAY,
 								Math.min(
 									auditRetention / (1 + cleanupPriority * cleanupPriority) / 10,
@@ -425,6 +434,26 @@ export function openAuditStore(rootStore) {
 									MAX_CLEANUP_DELAY
 								)
 							);
+							auditStore.auditCleanupDelay = cadence;
+							if (purgeCutoff !== undefined && !cleanupStopped && !storeClosing()) {
+								const { behind, caughtUp, complete } = logsLeftBehind(auditStore.rootStore, purgeCutoff);
+								const purgedFrom = purged?.map((file) => resolvePath(dirname(file))) ?? [];
+								const idle = (performance.now() - passStarted) * CATCH_UP_IDLE_RATIO;
+								if (purgedFrom.some((directory) => behind.has(directory))) {
+									stalledCleanupDelay = 0;
+									auditStore.auditCleanupDelay = Math.min(cadence, Math.max(DEFAULT_AUDIT_CLEANUP_DELAY, idle));
+								} else if (!complete && purgedFrom.some((directory) => !caughtUp.has(directory))) {
+									// it may have come from a log that could not say, so the backoff stands
+									auditStore.auditCleanupDelay = Math.min(cadence, Math.max(DEFAULT_AUDIT_CLEANUP_DELAY, idle));
+								} else if (behind.size > 0) {
+									auditStore.auditCleanupDelay = stalledCleanupDelay = Math.min(
+										cadence,
+										Math.max(stalledCleanupDelay ? stalledCleanupDelay * 2 : DEFAULT_AUDIT_CLEANUP_DELAY, idle)
+									);
+								} else if (complete) {
+									stalledCleanupDelay = 0;
+								}
+							}
 						} else {
 							if (deleted === 0) {
 								// if we didn't delete anything, we can increase the delay (double until we get to one tenth of
@@ -2049,6 +2078,44 @@ function hasPurgeableLogFile(rootStore: RocksDatabase, before: number): boolean 
 		warnContained('Error reading transaction-log file ages before the boot purge', error);
 		return true;
 	}
+}
+
+/**
+ * The directories of the logs a retention pass at `before` left holding a file it removes by age (as
+ * `hasPurgeableLogFile` reads it), those of the logs it left with none, and whether every log could say. A log
+ * that cannot is in neither set, so it does not hide another log's backlog. The age is rocksdb-js's in-memory
+ * write time in whole milliseconds, while a purge stats the file, so the two can disagree: the answer may
+ * schedule a pass, never justify a purge.
+ */
+function logsLeftBehind(
+	rootStore: RocksDatabase,
+	before: number
+): { behind: Set<string>; caughtUp: Set<string>; complete: boolean } {
+	const behind = new Set<string>();
+	const caughtUp = new Set<string>();
+	let unreadable: unknown;
+	let names: string[] = [];
+	try {
+		names = rootStore.listLogs();
+	} catch (error) {
+		unreadable = error;
+	}
+	for (const name of names) {
+		try {
+			const now = Date.now();
+			const { purge, config, path } = rootStore.useLog(name).getStats();
+			// one millisecond for the age being rounded down
+			const aged =
+				purge.oldestFileAgeMs > now - before - 1 ||
+				(config.retentionMs > 0 && purge.oldestFileAgeMs > config.retentionMs);
+			(aged ? behind : caughtUp).add(resolvePath(path));
+		} catch (error) {
+			unreadable ??= error;
+		}
+	}
+	if (unreadable !== undefined)
+		warnContained('Error reading transaction-log file ages after a retention pass', unreadable);
+	return { behind, caughtUp, complete: unreadable === undefined };
 }
 
 /**
