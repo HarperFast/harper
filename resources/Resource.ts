@@ -1202,8 +1202,9 @@ const sharedSnapshots = new Map<string, SharedAdmission[]>();
 let newestSnapshotKey: string | undefined;
 // beyond this many targets subscribed in a cycle, a least-recently-used cache would never hit
 const MAX_SHARED_SNAPSHOTS = 1024;
-// past this, a target keeps a clone of its own; a role-narrowed select is compared apart from the key
-const MAX_ADMISSION_KEY_LENGTH = 4096;
+// past this, a target keeps a clone of its own: a topic with a few conditions keys in ~350 characters, and a larger
+// query costs more to key than its copy, so this bounds what any target pays; a role-narrowed select is compared apart
+const MAX_ADMISSION_KEY_LENGTH = 512;
 
 // the snapshots kept under one key: one per distinct role select on the same target
 const MAX_SELECTS_PER_TARGET = 8;
