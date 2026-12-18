@@ -4310,6 +4310,7 @@ export function makeTable(options): TableResourceClass {
 									logger.error?.('Bad subscription event', event);
 									continue;
 								}
+								event.onApplyStart?.();
 								const firstWrite = event.type === 'transaction' ? event.writes[0] : event;
 								if (!firstWrite) {
 									logger.error?.('Bad subscription event', event);
@@ -4564,7 +4565,7 @@ export function makeTable(options): TableResourceClass {
 								if (!applied)
 									await notifyReplicatedApplyFailure(databaseName, failureEvent, failurePosition, error, tableName);
 							} finally {
-								event.onSettled?.();
+								event?.onSettled?.();
 								while (pendingApplyFailures) {
 									const notification = pendingApplyFailures;
 									pendingApplyFailures = undefined;
