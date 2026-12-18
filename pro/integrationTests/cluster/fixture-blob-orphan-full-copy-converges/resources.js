@@ -34,3 +34,53 @@ export class SeedBlobAsset extends Resource {
 		return { seeded: id };
 	}
 }
+
+export class SeedDeploymentRows extends Resource {
+	static loadAsInstance = false;
+
+	async get(target) {
+		target.checkPermission = false;
+		const count = Number(target.id);
+		const from = Number(target.get?.('from') ?? 0);
+		const table = databases.system.hdb_deployment;
+		for (let i = from; i < from + count; i++) {
+			await table.put({
+				deployment_id: 'seed-' + i,
+				project: 'seed',
+				status: 'success',
+				payload_blob: blobForId(10_000 + i),
+			});
+		}
+		return { seeded: count, from };
+	}
+}
+
+// Keyed after every seeded row, so a full copy of system runs long enough to interrupt past them.
+export class PadDeploymentRows extends Resource {
+	static loadAsInstance = false;
+
+	async get(target) {
+		target.checkPermission = false;
+		const count = Number(target.id);
+		const table = databases.system.hdb_deployment;
+		for (let i = 0; i < count; i++) {
+			await table.put({ deployment_id: 'seed-pad-' + String(i).padStart(6, '0'), project: 'pad', status: 'success' });
+		}
+		return { padded: count };
+	}
+}
+
+export class CountDeploymentRows extends Resource {
+	static loadAsInstance = false;
+
+	async get(target) {
+		target.checkPermission = false;
+		let count = 0;
+		let pad = 0;
+		for await (const row of databases.system.hdb_deployment.search([])) {
+			if (row?.project === 'seed') count++;
+			else if (row?.project === 'pad') pad++;
+		}
+		return { count, pad };
+	}
+}
