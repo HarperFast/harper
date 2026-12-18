@@ -30,8 +30,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # renovate: hold node-native-build -- builds the checkout's Node-API addon on the major the release
-  # builds it on (native-build.yml); see renovate.json.
+  # Builds the checkout's Node-API addon on the major the release builds it on (native-build.yml).
+  # renovate: hold node-native-build
   NATIVE_BUILD_NODE: 24
 
 jobs:

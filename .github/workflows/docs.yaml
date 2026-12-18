@@ -32,8 +32,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # The documentation site pins its own Node in its .node-version.
           node-version-file: site/.node-version
+          check-latest: true
           cache: 'npm'
           cache-dependency-path: site/package-lock.json
       - name: Require a site that assembles docs/ from this checkout

@@ -24,11 +24,13 @@ permissions:
   contents: read
 
 env:
-  # renovate: hold node-native-build -- the Node major every native addon build and install check uses
-  # (node-gyp 13.1.0 needs ^22.22.2, ^24.15.0 or >=26). Move it together with the node:24-* matrix
-  # images here and in npm-package-app-e2e.yml, which Renovate does not see; see renovate.json.
+  # The Node major every native addon build and install check uses (node-gyp 13.1.0 needs ^22.22.2,
+  # ^24.15.0 or >=26). It moves with this file's and npm-package-app-e2e.yml's matrix images, which
+  # Renovate does not see; see renovate.json.
+  # renovate: hold node-native-build
   NATIVE_BUILD_NODE: 24
-  # renovate: hold node-engines-floor -- package.json's engines floor (^22.18.0); Renovate never moves it.
+  # package.json's engines floor; Renovate never moves it.
+  # renovate: hold node-engines-floor
   NODE_ENGINES_FLOOR: 22.18.0
 
 jobs:
@@ -99,7 +101,6 @@ jobs:
             exit 1
           fi
 
-      # check-latest takes the newest release of NATIVE_BUILD_NODE's major.
       - name: Setup Node.js ${{ env.NATIVE_BUILD_NODE }}
         if: ${{ !matrix.image }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -188,7 +189,7 @@ jobs:
         if: ${{ !matrix.image }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 26.15.1
+          node-version: 26
           check-latest: true
           package-manager-cache: false
 

@@ -107,6 +107,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
+          check-latest: ${{ matrix.node == 26 }}
       - name: Derive Pro's package lock
         run: |
           mkdir -p node_modules/.cache

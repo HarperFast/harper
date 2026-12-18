@@ -18,11 +18,11 @@
 	},
 	"customManagers": [
 		{
-			"description": "Workflow Node versions we hold back on purpose. Each is a workflow-level env var whose line follows a `# renovate: hold <depName> -- <reason>` comment, and its setup-node steps read it as ${{ env.X }}, which the github-actions manager skips. This manager tracks the held value under its own depName so the packageRules below decide when it moves, instead of the default node major update. A literal `node-version:` is for versions that should follow the latest Node.",
+			"description": "Workflow Node versions we hold back on purpose. Each is a workflow-level env var on the line right after a bare `# renovate: hold <depName>` comment (its reason goes on the lines above, so the match holds no other version), and its setup-node steps read it as ${{ env.X }}, which the github-actions manager skips. This manager tracks the held value under its own depName so the packageRules below decide when it moves, instead of the default node major update. A literal `node-version:` is for versions that should follow the latest Node.",
 			"customType": "regex",
 			"managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
 			"matchStrings": [
-				"#\\s*renovate:\\s*hold\\s+(?<depName>node-[a-z-]+)\\b[^\\n]*\\n(?:\\s*#[^\\n]*\\n)*\\s*[A-Z_]+:\\s*'?(?<currentValue>\\d+(?:\\.\\d+){0,2})'?"
+				"#\\s*renovate:\\s*hold\\s+(?<depName>node-[a-z-]+)[ \\t]*\\n[ \\t]*[A-Z_]+:[ \\t]*'?(?<currentValue>\\d+(?:\\.\\d+){0,2})'?"
 			],
 			"datasourceTemplate": "node-version",
 			"packageNameTemplate": "node",
