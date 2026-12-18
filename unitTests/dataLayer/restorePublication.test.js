@@ -295,25 +295,31 @@ describeUnlessLmdb('restore publication', function () {
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.backedUp);
 		});
 
-		it('refuses an offline restore beside an LMDB file before it finishes an earlier committed restore', async function () {
-			const fixture = await seededDatabase();
-			await plantCommittedRestore(fixture);
-			const lmdbPath = `${fixture.dir}.mdb`;
-			writeFileSync(lmdbPath, 'existing LMDB');
-			try {
-				await assert.rejects(
-					restoreBackupOffline(fixture.name, fixture.backupId),
-					(error) => error.statusCode === 409 && /LMDB database already exists/.test(error.message)
-				);
-				assert.strictEqual(receiptOf(fixture.dir).state, 'committed', 'left for startup to finish');
-				assert.strictEqual(restoreMarkerPresent(fixture.dir), true);
-				assert.strictEqual(readFileSync(lmdbPath, 'utf8'), 'existing LMDB');
-			} finally {
-				rmSync(lmdbPath, { force: true });
-			}
-			await finishOutstandingRestore(fixture.dir);
-			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
-		});
+		for (const [route, restore] of [
+			['offline', (fixture) => restoreBackupOffline(fixture.name, fixture.backupId)],
+			['online', (fixture) => requestRestore(fixture.name, { backup_id: fixture.backupId })],
+			['on_restart', (fixture) => requestRestore(fixture.name, { backup_id: fixture.backupId, on_restart: true })],
+		]) {
+			it(`refuses an ${route} restore beside an LMDB file before it finishes an earlier committed restore`, async function () {
+				const fixture = await seededDatabase();
+				await plantCommittedRestore(fixture);
+				const lmdbPath = `${fixture.dir}.mdb`;
+				writeFileSync(lmdbPath, 'existing LMDB');
+				try {
+					await assert.rejects(
+						restore(fixture),
+						(error) => error.statusCode === 409 && /LMDB database already exists/.test(error.message)
+					);
+					assert.strictEqual(receiptOf(fixture.dir).state, 'committed', 'left for startup to finish');
+					assert.strictEqual(restoreMarkerPresent(fixture.dir), true);
+					assert.strictEqual(readFileSync(lmdbPath, 'utf8'), 'existing LMDB');
+				} finally {
+					rmSync(lmdbPath, { force: true });
+				}
+				await finishOutstandingRestore(fixture.dir);
+				assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			});
+		}
 
 		it('releases the blob fence as a replaced generation when an online restore commits but cannot publish', async function () {
 			const fixture = await seededDatabase();

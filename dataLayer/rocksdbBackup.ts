@@ -769,8 +769,7 @@ function restoreTargetDir(
 	const rootStore = loaded != null && Object.keys(loaded).length > 0 ? resolveSingleRootStore(databaseName) : undefined;
 	const databaseDir = rootStore instanceof RocksDatabase ? rootStore.path : resolveDatabasePath(targetDatabase);
 	if (resume) resumableReceipt(databaseName, readRestoreReceipt(databaseDir), { archive: true });
-	// an archive's job is refused where its staging is released: a pull before it connects (stagePulledArchive),
-	// a staged online one by verifyStagedSwap, a staged on_restart one by requestRestartRestore
+	// an archive's job is refused later, where its staging can be released
 	if (!cancel && !archiveJob) assertRestoreTargetNotLmdb(databaseDir, targetDatabase);
 	if (rootStore && !(rootStore instanceof RocksDatabase))
 		requireRocksRootStore(databaseName, OPERATIONS_ENUM.RESTORE_BACKUP);
@@ -1547,8 +1546,7 @@ export async function restoreBackupOffline(
 	if (targetDatabase !== undefined) validateDatabaseName(targetDatabase);
 	const target = targetDatabase ?? databaseName;
 	const databaseDir = resolveDatabasePath(target);
-	// before publishRestore can finish an earlier committed restore, as online and on_restart refuse:
-	// publishing it would expose two engines under one name, so startup is left to finish it
+	// ahead of publishRestore's finish of an earlier committed restore, which would load both engines
 	assertRestoreTargetNotLmdb(databaseDir, target);
 	return publishRestore({
 		route: 'offline',
