@@ -90,13 +90,26 @@ The Resource's path is sanitized into a valid tool name: `/` and `.` become `_`.
 
 Input schemas come from `Table.attributes`:
 
-- Harper types map to JSON Schema primitive types (`Int`/`Long`/`BigInt` → `integer`, `Float` → `number`, `String`/`ID` → `string`, `Boolean` → `boolean`, `Date` → `[string, number]`, `Bytes`/`Blob` → `string` with `contentEncoding: base64`).
+- Harper types map to JSON Schema primitive types (`Int`/`Long`/`BigInt` → `integer`, `Float` → `number`, `String`/`ID` → `string`, `Boolean` → `boolean`, `Date` → `[string, number]`, `Bytes`/`Blob` → `string` with `contentEncoding: base64`, see [Binary attributes](#binary-attributes)). A primary key typed `Bytes` is a plain `string`: Harper stores and looks up a key as the string it is given.
 - Nested `Object` and `Array` attributes recurse into their `properties` / `elements`.
 - `nullable: true` adds `"null"` to the type union.
 - Auto-managed columns (`assignCreatedTime`, `assignUpdatedTime`, `expiresAt`) and computed columns are stripped from write schemas (`create_*`, `update_*`) — the server fills them in.
 - Every remaining attribute is included. Schemas are derived **once at registration time**, with no caller permissions in scope, so `attribute_permissions` does not narrow them — the descriptor a restricted user receives is identical to a super-user's.
 
 `attribute_permissions` is enforced when the tool runs, not when it is described: runtime `Table.allowUpdate` / `Table.allowCreate` and the per-attribute checks reject a restricted read or write regardless of what the advertised schema listed. What RBAC does filter is the tool _list_ — `tools/list` omits a Resource's verb tools unless the caller holds the matching table-level permission (`read` or `describe` for `get_*` / `search_*`, and `insert` / `update` / `delete` for the write verbs). Because the schema is caller-agnostic, treat every attribute name and `description` in it as visible to any authenticated caller who can see the tool, and use `@hidden` for anything that shouldn't be.
+
+### Binary attributes
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+A `Bytes`, `[Bytes]` or `Blob` attribute travels as base64 text, as its schema's `contentEncoding: base64` says, at the top level, in arrays and inside nested objects:
+
+- **Writes.** `create_*`, `update_*` and `patch_*` decode each such string into the bytes it encodes before the record is written. The string must be standard base64 with padding ([RFC 4648 §4](https://www.rfc-editor.org/rfc/rfc4648#section-4)): no whitespace or line breaks, no base64url `-` or `_`, no `data:` prefix, and no stray bits in the last character before the padding. Any other string fails the call with an `isError` result naming the attribute, for example `"chunks[1]" is not valid base64`, and nothing is written. A `Blob` written this way is stored with the type `text/plain`, which Harper gives any plain bytes written to a `Blob` attribute.
+- **Reads.** `get_*` and `search_*` return every `Bytes` value, and the content of every `Blob`, `text/*` Blobs included, as base64. A `get_*` whose Resource declares `static outputSchemas.get` returns what the Resource produced, unchanged.
+- **Inline limit.** One `get_*` or `search_*` result carries at most 1 MiB (1,048,576 bytes) of Blob content, summed over every Blob in the record or page; `Bytes` values are not counted. A larger result fails with an `isError` result naming the attribute. Leave it out with `get_attributes`, request fewer rows with `limit`, or read the Blob over REST.
+- **Not decoded.** `search_*` condition values (their schema accepts any JSON value), and the input of a Resource with a request contract, which keeps the schema its author declared.
+
+Before v5.5.0, these tools stored the base64 text itself as the bytes, and returned `Bytes` values as `{ "type": "Buffer", "data": [...] }` and non-text Blobs as a placeholder, which MCP clients that validate `structuredContent` rejected. A `Blob` written through MCP before then holds its base64 text, so it now reads back encoded a second time.
 
 ### Custom `mcpTools` opt-in
 

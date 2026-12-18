@@ -76,14 +76,17 @@ export function compileBase64Plan(schema: unknown): Base64Plan | undefined {
 }
 
 function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
-	if (key === '__proto__') Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+	if (key === '__proto__')
+		Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 	else target[key] = value;
 }
 
 function decodeBase64(value: string, path: string): Buffer {
 	const bytes = Buffer.from(value, 'base64');
 	if (bytes.toString('base64') !== value) {
-		throw new ClientError(`"${path}" is not valid base64: binary attributes take standard base64 with padding (RFC 4648)`);
+		throw new ClientError(
+			`"${path}" is not valid base64: binary attributes take standard base64 with padding (RFC 4648)`
+		);
 	}
 	return bytes;
 }

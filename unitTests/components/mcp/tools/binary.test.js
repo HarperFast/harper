@@ -55,7 +55,10 @@ class CountingBlob extends Blob {
 
 describe('mcp/tools/binary — compileBase64Plan', () => {
 	it('is undefined for a schema with no base64 leaf, so such tools pay nothing', () => {
-		assert.strictEqual(compileBase64Plan(objectSchema({ name: { type: 'string' }, n: { type: 'integer' } })), undefined);
+		assert.strictEqual(
+			compileBase64Plan(objectSchema({ name: { type: 'string' }, n: { type: 'integer' } })),
+			undefined
+		);
 		assert.strictEqual(compileBase64Plan(undefined), undefined);
 	});
 
@@ -258,7 +261,10 @@ describe('mcp/tools/binary — PreparedResult', () => {
 	it('stops reading a Blob of unknown size once it passes the remaining budget, and cancels it', async () => {
 		const chunk = Buffer.alloc(MAX_INLINE_BLOB_BYTES / 4);
 		const blob = new StreamingBlob([chunk, chunk, chunk, chunk, chunk, chunk, chunk, chunk]);
-		await assert.rejects(new PreparedResult({ body: blob }).readBlobs(), /exceeds the 1048576-byte inline limit at "body"\./);
+		await assert.rejects(
+			new PreparedResult({ body: blob }).readBlobs(),
+			/exceeds the 1048576-byte inline limit at "body"\./
+		);
 		assert.ok(blob.pulls <= 6, `read ${blob.pulls} chunks`);
 		assert.strictEqual(blob.cancelled, true);
 	});
