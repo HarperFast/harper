@@ -1,6 +1,6 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert';
-import { mkdir, mkdtemp, readdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { startHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
@@ -10,6 +10,7 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '
 
 const size = 1024 * 1024;
 const nodes = [];
+const roots = [];
 let origin;
 let peer;
 
@@ -17,6 +18,7 @@ before(async () => {
 	for (const name of ['blob-reuse-origin', 'blob-reuse-peer']) {
 		const hostname = await getNextAvailableLoopbackAddress();
 		const dataRootDir = await mkdtemp(join(tmpdir(), name + '-'));
+		roots.push(dataRootDir);
 		const component = join(dataRootDir, 'components', 'blob-reuse');
 		await mkdir(component, { recursive: true });
 		await writeFile(
@@ -30,6 +32,7 @@ before(async () => {
 				id: String @primaryKey
 				step: Int
 				payload: Blob
+				other: Blob
 			}`
 		);
 		await writeFile(
@@ -37,19 +40,21 @@ before(async () => {
 			`
 			import { createHash } from 'node:crypto';
 			export class BlobReuse extends Resource {
-				async post({ step, fill }) {
+				async post({ step, fill, fillOther }) {
 					const id = 'test';
-					const payload = fill === undefined
-						? (await tables.BlobReuseRecord.get(id))?.payload
-						: createBlob(Buffer.alloc(${size}, fill), { type: 'application/octet-stream' });
-					await tables.BlobReuseRecord.put({ id, step, payload });
+					const row = await tables.BlobReuseRecord.get(id);
+					const makeBlob = (value) => createBlob(Buffer.alloc(${size}, value), { type: 'application/octet-stream' });
+					const payload = fill === undefined ? row?.payload : makeBlob(fill);
+					const other = fillOther === undefined ? row?.other : makeBlob(fillOther);
+					await tables.BlobReuseRecord.put({ id, step, payload, other });
 					return step;
 				}
 				async get() {
 					const row = await tables.BlobReuseRecord.get('test');
 					if (!row?.payload) return { step: row?.step };
-					const bytes = await row.payload.arrayBuffer();
-					return { step: row.step, hash: createHash('sha256').update(Buffer.from(bytes)).digest('hex') };
+					const hash = async (blob) =>
+						createHash('sha256').update(Buffer.from(await blob.arrayBuffer())).digest('hex');
+					return { step: row.step, hash: await hash(row.payload), otherHash: await hash(row.other) };
 				}
 			}`
 		);
@@ -76,7 +81,13 @@ before(async () => {
 	});
 });
 
-after(() => stopAndTeardownNodes(nodes));
+after(async () => {
+	try {
+		await stopAndTeardownNodes(nodes);
+	} finally {
+		for (const dataRootDir of roots) await rm(dataRootDir, { recursive: true, force: true });
+	}
+});
 
 async function call(node, method, data) {
 	const response = await fetch(node.httpURL + '/BlobReuse/test', {
@@ -128,27 +139,35 @@ test(
 	async () => {
 		await call(origin, 'POST', { step: 0 });
 		await waitForBlobStep(peer, 0);
-		await call(origin, 'POST', { step: 1, fill: 65 });
+		await call(origin, 'POST', { step: 1, fill: 65, fillOther: 67 });
 		const initial = await waitForBlobStep(peer, 1);
-		const [sourceFile] = await blobFiles(origin);
-		const [peerFile] = await blobFiles(peer);
-		assert.ok(peerFile);
-		await waitForReuseReceipt(sourceFile);
+		const peerFiles = await blobFiles(peer);
+		assert.equal(peerFiles.length, 2);
+		for (const sourceFile of await blobFiles(origin)) await waitForReuseReceipt(sourceFile);
 
 		const beforeUpdate = await blobBodyCount();
 		await call(origin, 'POST', { step: 2 });
-		assert.equal((await waitForBlobStep(peer, 2)).hash, initial.hash);
-		assert.deepEqual(await blobFiles(peer), [peerFile]);
+		assert.deepEqual(await waitForBlobStep(peer, 2), { ...initial, step: 2 });
+		assert.deepEqual(await blobFiles(peer), peerFiles);
 		assert.equal(await blobBodyCount(), beforeUpdate);
 
-		await unlink(peerFile);
+		const countReceipts = async () => (await readLog(origin)).split('Peer can reuse live blob ').length - 1;
+		const receiptsBeforeMiss = await countReceipts();
+		const [removedFile] = peerFiles;
+		await unlink(removedFile);
 		await call(origin, 'POST', { step: 3 });
-		assert.equal((await waitForBlobStep(peer, 3)).hash, initial.hash);
+		assert.deepEqual(await waitForBlobStep(peer, 3), { ...initial, step: 3 });
 		assert.equal(await blobBodyCount(), beforeUpdate + 1);
-		assert.ok(!(await blobFiles(peer)).includes(peerFile));
+		assert.ok(!(await blobFiles(peer)).includes(removedFile));
+		await waitForCondition(async () => (await countReceipts()) > receiptsBeforeMiss, {
+			timeoutMs: 20_000,
+			description: 'origin has received the peer’s replacement blob receipt',
+		});
 
 		await call(origin, 'POST', { step: 4, fill: 66 });
-		assert.notEqual((await waitForBlobStep(peer, 4)).hash, initial.hash);
+		const updated = await waitForBlobStep(peer, 4);
+		assert.notEqual(updated.hash, initial.hash);
+		assert.equal(updated.otherHash, initial.otherHash);
 		assert.equal(await blobBodyCount(), beforeUpdate + 2);
 	}
 );

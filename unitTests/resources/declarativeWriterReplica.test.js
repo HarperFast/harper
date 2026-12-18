@@ -385,9 +385,9 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 			const cleanupPath = getFilePathForBlob(Rows.primaryStore.getEntry('blob').value.cleanup);
 			assert.ok(existsSync(cleanupPath));
 			Transaction.prototype.commit = function (...args) {
-				if (this.store?.db === Rows.primaryStore.store.db && this.replicaCommitNotifications?.size) {
-					for (const notify of this.replicaCommitNotifications) parked.push(notify);
-					this.replicaCommitNotifications.clear();
+				if (this.store?.db === Rows.primaryStore.store.db && this.postCommitNotifications?.size) {
+					for (const notify of this.postCommitNotifications) parked.push(notify);
+					this.postCommitNotifications.clear();
 				}
 				return originalCommit.apply(this, args);
 			};
@@ -531,21 +531,21 @@ const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 					abandonedCalls = 0;
 				const attempts = [];
 				Transaction.prototype.commit = function (...args) {
-					if (this.store?.db === Rows.primaryStore.store.db && this.replicaCommitNotifications?.size) {
+					if (this.store?.db === Rows.primaryStore.store.db && this.postCommitNotifications?.size) {
 						attempts.push(this.id);
 						if (!injected) {
 							injected = true;
 							if (fault === 'earlier callback throws') {
-								this.replicaCommitNotifications = new Set([
+								this.postCommitNotifications = new Set([
 									() => {
 										throw new Error('earlier notification failed');
 									},
-									...this.replicaCommitNotifications,
+									...this.postCommitNotifications,
 								]);
 							} else {
 								assert.ok(binding, 'native retry seam is available');
-								this.replicaCommitNotifications = new Set(
-									[...this.replicaCommitNotifications].map((notify) => () => {
+								this.postCommitNotifications = new Set(
+									[...this.postCommitNotifications].map((notify) => () => {
 										abandonedCalls++;
 										notify();
 									})
