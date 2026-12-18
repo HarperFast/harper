@@ -2457,6 +2457,8 @@ type SubscriberState = {
 	endsAtReload: boolean;
 	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
 	closesOnGap: boolean;
+	/** An event that began a source transaction was not delivered; the next one delivered begins it instead. */
+	owesBeginTxn: boolean;
 	queueLimit: number;
 	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
 	replaySent: number;
@@ -3988,9 +3990,9 @@ export function makeTable(options): TableResourceClass {
 					// if subscriptions come in out-of-order, we need to track deletes to ensure consistency
 					if (hasSubscribe && trackDeletes == undefined) trackDeletes = true;
 					const subscriptionOptions = {
-						// this is used to indicate that all threads are (presumably) making this subscription
-						// and we do not need to propagate events across threads (more efficient)
-						crossThreads: false,
+						// a table's writers include threads that never run this, so one thread reads its log for all of
+						// them, and nothing is applied while that thread is being replaced (DESIGN.md)
+						crossThreads: subscribesToTableLog(source) ? undefined : false,
 						// this is used to indicate that we want, if possible, immediate notification of writes
 						// within the process (not supported yet)
 						inTransactionUpdates: true,
@@ -11465,6 +11467,7 @@ export function makeTable(options): TableResourceClass {
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
 				closesOnGap: portable,
+				owesBeginTxn: false,
 				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
 				replaySent: 0,
 				pendingLag: 0,
@@ -14045,6 +14048,8 @@ export function makeTable(options): TableResourceClass {
 	}
 	registerStoreTable(primaryStore, () => isNodeLocalTable(TableResource));
 	tableSubscribeMethods.add(TableResource.prototype.subscribe);
+	tableSubscribeStatics.add(TableResource.subscribeOnThisThread);
+	tableSubscribeStatics.add(TableResource.getResource);
 	return TableResource;
 	/**
 	 * Every subscription's live listener, one function for the table: the commit broadcast calls it with
@@ -14063,6 +14068,8 @@ export function makeTable(options): TableResourceClass {
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
 				return scheduleReloadResnapshot(state);
 			}
+			if (state.owesBeginTxn) beginTxn = true;
+			else if (beginTxn === true) state.owesBeginTxn = true;
 			const event = this.sharesLiveEvents
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
@@ -14077,6 +14084,7 @@ export function makeTable(options): TableResourceClass {
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
+				state.owesBeginTxn = false;
 				// credited with the replay events the reader took since the last. A reader holding nothing it was sent is not
 				// behind: the replay has nothing for it yet (a history it is still collecting, rows its filter hides)
 				const queued = this.queue?.length ?? 0;
@@ -14092,6 +14100,7 @@ export function makeTable(options): TableResourceClass {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
 				this.send(event);
+				state.owesBeginTxn = false;
 			}
 		} catch (error) {
 			logger.error?.(error);
@@ -18613,9 +18622,23 @@ function returnTrue() {
 // Compiled from a schema @computed(from:) expression, so every thread, pool workers included, has it.
 const schemaExpressionResolvers = new WeakSet<Function>();
 const tableSubscribeMethods = new WeakSet<Function>();
+const tableSubscribeStatics = new WeakSet<Function>();
 /** Whether this is a table's own `subscribe`, rather than an application's override of it. */
 export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
+}
+/** An override of any of these can read anything, on any thread: only a table's own are known to read its log once. */
+export function subscribesToTableLog(source: any): boolean {
+	try {
+		return (
+			source?.subscribe === Resource.subscribe &&
+			isTableSubscribe((source.Collection ?? source).prototype?.subscribe) &&
+			tableSubscribeStatics.has(source.subscribeOnThisThread) &&
+			tableSubscribeStatics.has(source.getResource)
+		);
+	} catch {
+		return false;
+	}
 }
 /**
  * Recreate a computed "from" function from a stored expression string. This is used when a table

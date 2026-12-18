@@ -1,0 +1,11 @@
+type Origin @table(audit: true) @export {
+	id: ID @primaryKey
+	name: String
+	file: Blob
+}
+
+type Mirror @table(audit: true) @export {
+	id: ID @primaryKey
+	name: String
+	file: Blob
+}
