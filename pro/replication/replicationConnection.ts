@@ -10649,7 +10649,8 @@ export function replicateOverWS(
 									if (isPermanentSourceBlobErrorCode(errorCode, errorStatus)) markSourceBlobUnavailable(blobError);
 									else {
 										markSourceBlobStatus(blobError, errorStatus);
-										if (blobInfo.sourceNeverReceived === true) tagSourceBlobNeverReceived(blobError);
+										if (errorStatus === 503 && blobInfo.sourceNeverReceived === true)
+											tagSourceBlobNeverReceived(blobError);
 									}
 									stream.destroy(blobError);
 								} else if (stream.destroyed || stream.writableEnded) {
@@ -15260,6 +15261,8 @@ export function replicateOverWS(
 		let repairingInPlace = false;
 		let sweepMinted = false;
 		let repairInFlightKey: string | undefined;
+		// The store the repair registered on: `auditStore` can be rebound before the save settles.
+		let repairInFlightStore: any;
 		try {
 			if (blockedBySweep) {
 				repairDeclines['repair-stream-taken'] = (repairDeclines['repair-stream-taken'] ?? 0) + 1;
@@ -15295,8 +15298,10 @@ export function replicateOverWS(
 					try {
 						if (repairCountsAsInFlight(copyFrameIndex !== undefined, originId)) {
 							const key = localBlobReceiveKey(databaseName, getFileId(repairTarget));
-							registerBlobReceiveInFlight(key, auditStore?.rootStore);
+							const rootStore = auditStore?.rootStore;
+							registerBlobReceiveInFlight(key, rootStore);
 							repairInFlightKey = key;
+							repairInFlightStore = rootStore;
 						}
 					} catch (error) {
 						logger.warn?.(`Could not register the repair of blob ${blobId} as in flight`, error);
@@ -15580,7 +15585,7 @@ export function replicateOverWS(
 					}
 					if (repairInFlightKey) {
 						try {
-							unregisterBlobReceiveInFlight(repairInFlightKey, auditStore?.rootStore);
+							unregisterBlobReceiveInFlight(repairInFlightKey, repairInFlightStore);
 						} catch (error) {
 							logger.warn?.(`Could not release the repair registration for blob ${blobId}`, error);
 						}
