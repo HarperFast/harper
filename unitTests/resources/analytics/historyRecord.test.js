@@ -1,0 +1,204 @@
+'use strict';
+
+const assert = require('node:assert');
+const { Histogram, RELATIVE_ERROR, PERCENTILES } = require('#src/resources/analytics/historyHistogram');
+const {
+	stateFromRow,
+	foldState,
+	newState,
+	stateToRow,
+	encodeBlock,
+	decodeBlock,
+} = require('#src/resources/analytics/historyBlock');
+const { bucketResults } = require('#src/resources/analytics/read');
+
+async function collect(iterable) {
+	const rows = [];
+	for await (const row of iterable) rows.push(row);
+	return rows;
+}
+
+function exactQuantile(sorted, fraction) {
+	return sorted[Math.max(1, Math.ceil(fraction * sorted.length)) - 1];
+}
+
+function assertWithinBucketError(actual, expected, label) {
+	const error = Math.abs(actual - expected) / expected;
+	assert.ok(error <= RELATIVE_ERROR + 1e-12, `${label}: ${actual} vs ${expected} is ${error} off`);
+}
+
+function fold(rows) {
+	const state = newState();
+	for (const row of rows) foldState(state, stateFromRow(row));
+	return state;
+}
+
+describe('analytics history histograms', () => {
+	it('computes every percentile within the bucket error', () => {
+		const values = [];
+		for (let i = 1; i <= 5000; i++) values.push(0.05 * Math.exp(i / 400));
+		const histogram = new Histogram();
+		for (const value of values) histogram.record(value);
+		const sorted = [...values].sort((a, b) => a - b);
+		const quantiles = histogram.quantiles(PERCENTILES.map(([, fraction]) => fraction));
+		PERCENTILES.forEach(([name, fraction], i) =>
+			assertWithinBucketError(quantiles[i], exactQuantile(sorted, fraction), name)
+		);
+	});
+
+	it('merges histograms of several periods and series to the percentiles of their union', () => {
+		const parts = [];
+		const all = [];
+		for (let part = 0; part < 7; part++) {
+			const histogram = new Histogram();
+			for (let i = 0; i < 400; i++) {
+				// each part (a period, or a series) has its own distribution
+				const value = (part + 1) * 3 + ((i * 7919) % 1000) / (10 + part);
+				histogram.record(value);
+				all.push(value);
+			}
+			parts.push(histogram);
+		}
+		const merged = new Histogram();
+		for (const histogram of parts) merged.merge(histogram);
+		assert.strictEqual(merged.total, all.length);
+		const sorted = all.sort((a, b) => a - b);
+		const quantiles = merged.quantiles(PERCENTILES.map(([, fraction]) => fraction));
+		PERCENTILES.forEach(([name, fraction], i) =>
+			assertWithinBucketError(quantiles[i], exactQuantile(sorted, fraction), name)
+		);
+	});
+
+	it('counts zero and negative values in the zero bucket and skips values that are not finite', () => {
+		const histogram = new Histogram();
+		histogram.record(0);
+		histogram.record(-3);
+		histogram.record(NaN);
+		histogram.record(Infinity);
+		histogram.record(5);
+		assert.strictEqual(histogram.zero, 2);
+		assert.strictEqual(histogram.total, 3);
+		assert.deepStrictEqual(
+			histogram.quantiles([0.1, 0.9]).map((value) => value === 0),
+			[true, false]
+		);
+	});
+});
+
+describe('analytics history blocks', () => {
+	it('round-trips series, weights, other values and histograms', () => {
+		const first = stateFromRow(
+			{
+				metric: 'duration',
+				path: 'a',
+				count: 4,
+				mean: 12.5,
+				p90: 20,
+				maxDepth: 3,
+				period: 60000,
+				time: 1000,
+				label: 'x',
+				ok: true,
+				nothing: null,
+				huge: '9007199254740993',
+			},
+			[{ value: 10, count: 3 }, 20]
+		);
+		const second = foldState(
+			stateFromRow({ metric: 'duration', path: 'b', count: 2, mean: 3, period: 60000, time: 2000 }),
+			stateFromRow({ metric: 'duration', path: 'b', count: 6, mean: 1, total: 2, period: 60000, time: 3000 })
+		);
+		const bytes = encodeBlock({ incomplete: true, ids: [7, 2 ** 40], states: [first, second] });
+		const decoded = decodeBlock(bytes);
+		assert.strictEqual(decoded.incomplete, true);
+		assert.deepStrictEqual(decoded.ids, [7, 2 ** 40]);
+		assert.deepStrictEqual(stateToRow(decoded.states[0], {}), stateToRow(first, {}));
+		assert.deepStrictEqual(stateToRow(decoded.states[1], {}), stateToRow(second, {}));
+		assert.strictEqual(decoded.states[0].histogram.total, 4);
+		assert.strictEqual(decoded.states[1].rows, 2);
+		assert.strictEqual(decoded.states[1].numbers.get('mean').weight, 8);
+		assert.strictEqual(decoded.states[1].numbers.get('total').weight, 1);
+	});
+
+	it('refuses a truncated block instead of allocating from a corrupt count', () => {
+		const bytes = encodeBlock({ incomplete: false, ids: [1], states: [stateFromRow({ count: 3, mean: 1 })] });
+		for (const length of [0, 1, 3, bytes.length - 1]) {
+			assert.throws(() => decodeBlock(bytes.subarray(0, length)), RangeError);
+		}
+		const corrupt = Buffer.from(bytes);
+		corrupt[2] = 0xff;
+		corrupt[3] = 0xff;
+		corrupt[4] = 0x7f;
+		assert.throws(() => decodeBlock(corrupt), RangeError);
+	});
+
+	it('keeps counts above 2^31 and up to 2^53 exact', () => {
+		const histogram = new Histogram();
+		histogram.record(5, 2 ** 53 - 1);
+		const state = stateFromRow({ count: 2 ** 40 + 3, mean: 1 });
+		state.histogram = histogram;
+		const decoded = decodeBlock(encodeBlock({ incomplete: false, ids: [1], states: [state] }));
+		assert.strictEqual(decoded.states[0].histogram.total, 2 ** 53 - 1);
+		assert.strictEqual(decoded.states[0].numbers.get('count').value, 2 ** 40 + 3);
+	});
+});
+
+describe('analytics history fold rules', () => {
+	it('folds as bucketResults does: means per row, observations weight mean, max takes the max', async () => {
+		const rows = [
+			{ id: [1000, 1], metric: 'm', path: 'p', count: 10, mean: 2, total: 5, period: 60000, maxDepth: 3, size: 4 },
+			{ id: [2000, 1], metric: 'm', path: 'p', count: 30, mean: 6, total: 9, period: 60000, maxDepth: 7, size: 8 },
+			// a measure only some rows carry, and a row without `total`
+			{ id: [3000, 1], metric: 'm', path: 'p', count: 20, mean: 4, period: 30000, maxDepth: 1, extra: 3 },
+		];
+		const [bucketed] = await collect(bucketResults(rows, 10000, true));
+		const row = stateToRow(fold(rows), {});
+		for (const name of ['count', 'mean', 'total', 'period', 'maxDepth', 'size', 'extra', 'ratio']) {
+			assert.ok(Math.abs(row[name] - bucketed[name]) < 1e-9, `${name}: ${row[name]} vs ${bucketed[name]}`);
+		}
+		assert.strictEqual(fold(rows).rows, bucketed.bucketRows);
+		// sums are value × weight
+		const state = fold(rows);
+		assert.strictEqual(state.numbers.get('count').value * state.numbers.get('count').weight, 60);
+		assert.strictEqual(state.numbers.get('total').value * state.numbers.get('total').weight, 14);
+		assert.strictEqual(row.ratio, 14 / 40);
+	});
+
+	it('keeps a single row as it was stored, ratio and stored percentiles included', () => {
+		const stored = { count: 3, mean: 2, total: 1, ratio: 1 / 3, p90: 7, median: 2, period: 60000, time: 5 };
+		const state = stateFromRow({ metric: 'm', ...stored }, [{ value: 1, count: 2 }, 9]);
+		assert.deepStrictEqual(stateToRow(state, {}), stored);
+	});
+
+	it('recomputes percentiles from the summed histograms once two periods fold', () => {
+		const first = stateFromRow({ count: 3, mean: 1, p90: 100 }, [{ value: 1, count: 3 }]);
+		const second = stateFromRow({ count: 1, mean: 50, p90: 100 }, [50]);
+		const row = stateToRow(foldState(first, second), {});
+		assertWithinBucketError(row.p90, 50, 'p90');
+		assertWithinBucketError(row.median, 1, 'median');
+		assert.strictEqual(row.count, 2);
+	});
+
+	it('weighs a histogram fold against a stored row by observations', () => {
+		const histogramState = foldState(
+			stateFromRow({ count: 2, mean: 1 }, [{ value: 10, count: 2 }]),
+			stateFromRow({ count: 2, mean: 1 }, [{ value: 10, count: 2 }])
+		);
+		const tableRow = stateFromRow({ count: 4, mean: 1, p90: 40 });
+		const row = stateToRow(foldState(histogramState, tableRow), {});
+		// four observations near 10 and four at 40
+		assert.ok(Math.abs(row.p90 - 25) < 25 * RELATIVE_ERROR, `p90 ${row.p90}`);
+		// `count` is a mean per row, as bucketResults reports it
+		assert.strictEqual(row.count, 8 / 3);
+	});
+
+	it('takes the newest cumulative row whole', () => {
+		const older = stateFromRow({ cumulative: true, sampledAt: 1, requests: '100', count: 1 });
+		const newer = stateFromRow({ cumulative: true, sampledAt: 2, requests: '150', count: 1 });
+		const state = foldState(foldState(newState(), older), newer);
+		const row = stateToRow(state, {});
+		assert.strictEqual(row.requests, '150');
+		assert.strictEqual(row.sampledAt, 2);
+		assert.strictEqual(state.rows, 2);
+	});
+});
