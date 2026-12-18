@@ -771,7 +771,7 @@ export function restoreTargetDir(
 	const rootStore = loaded != null && Object.keys(loaded).length > 0 ? resolveSingleRootStore(databaseName) : undefined;
 	const databaseDir = rootStore instanceof RocksDatabase ? rootStore.path : resolveDatabasePath(targetDatabase);
 	if (resume) resumableReceipt(databaseName, readRestoreReceipt(databaseDir), { archive: true });
-	// an archive's job is refused later, where its staging can be released
+	// an archive job's sibling check runs later, where its staging can be released
 	if (!cancel && !archiveJob) assertRestoreTargetNotLmdb(databaseDir, targetDatabase);
 	if (rootStore && !(rootStore instanceof RocksDatabase))
 		requireRocksRootStore(databaseName, OPERATIONS_ENUM.RESTORE_BACKUP);
@@ -1672,6 +1672,13 @@ export function assertRestoreTargetNotLmdb(databaseDir: string, databaseName: st
 		if (earlier.kind === 'valid' && earlier.receipt.state === 'committed') {
 			throw new ClientError(
 				`Cannot claim database '${databaseName}': an LMDB database exists beside a restore of it that was applied but not published. Stop Harper if it is running and move only the LMDB .mdb file to a safe location, leaving the blob directories, which the applied restore uses; the next start publishes that restore`,
+				409
+			);
+		}
+		// an unreadable record may be an applied restore's, so nothing here may tell the operator to move the blobs
+		if (earlier.kind === 'unreadable') {
+			throw new ClientError(
+				`Cannot claim database '${databaseName}': an LMDB database exists beside it, and its restore record cannot be read (${earlier.reason}), so an earlier restore may already own the blob directories. Stop Harper if it is running and move only the LMDB .mdb file to a safe location; copy the blob directories rather than moving them if the LMDB store needs its blobs`,
 				409
 			);
 		}
