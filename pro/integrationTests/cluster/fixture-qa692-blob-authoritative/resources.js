@@ -35,6 +35,21 @@ export class BlobCopyImage extends tables.BlobCopyRecord {
 	}
 }
 
+// The re-put keeps the stored blob, so it replicates the same source blob file as the version it supersedes.
+export class TouchBlobCopyRecord extends Resource {
+	static loadAsInstance = false;
+
+	async get(target) {
+		target.checkPermission = false;
+		const id = Number(target.id);
+		const record = await tables.BlobCopyRecord.get(id);
+		if (!record?.payload) return new Response(null, { status: 404 });
+		const name = target.get('name');
+		await tables.BlobCopyRecord.put(id, { id, name, payload: record.payload });
+		return { touched: id, name };
+	}
+}
+
 // Seed endpoint: GET /SeedBlobCopyRecord/{id} writes record {id} (with its deterministic
 // file-backed blob) into the authoritative BlobCopyRecord table.
 export class SeedBlobCopyRecord extends Resource {

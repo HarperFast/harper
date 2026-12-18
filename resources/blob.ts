@@ -77,6 +77,7 @@ type StorageInfo = {
 	end?: number;
 	saving?: Promise<void>;
 	saved?: boolean; // saving settled successfully; distinguishes durable from still-streaming when fileId is already assigned
+	restoreEpoch?: number;
 	asString?: string;
 	deleteOnFailure?: boolean;
 	// Slices share this state with their source, so condemning either instance invalidates every view
@@ -1669,32 +1670,86 @@ function runReclamation(): void {
 					`still held, but has reached the blob retention age cap`
 			);
 		}
-		// Keep the entry until the unlink lands so a concurrent re-reference can tell that the file is
-		// already going away instead of silently adopting a doomed path.
-		pending.unlinking = true;
-		// Once reclamation has claimed this file, a later write must not preserve its soon-to-be-deleted
-		// fileId. The retention window above still permits legitimate re-references before this point.
-		for (const blobRef of pending.blobs) {
-			const blob = blobRef.deref();
-			if (!blob) continue;
-			const instanceStorageInfo = storageInfoForBlob.get(blob);
-			if (instanceStorageInfo) discardStorage(instanceStorageInfo);
-		}
-		const unlinkDone = beginBlobUnlink(blobSaveDatabaseName(storageInfo?.store));
-		unlink(filePath, (error) => {
-			unlinkDone();
-			pendingReclamation.delete(filePath);
-			if (pendingReclamation.size === 0) queueTailDeadline = 0;
-			// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
-			// hold on a colliding fileId report the file as already reclaimed.
-			releaseReclaimClaim(storageInfo);
-			if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
-				logger.debug?.('Error trying to remove blob file', error);
-				settleReclamationWaiters(pending, error);
-			} else settleReclamationWaiters(pending);
-		});
+		dispatchReclamationUnlink(filePath, pending);
 	}
 	if (earliest !== Infinity) scheduleReclamation(earliest);
+}
+
+function dispatchReclamationUnlink(filePath: string, pending: PendingReclamation): void {
+	const storageInfo = pending.fileInfo;
+	// Keep the entry until the unlink lands so a concurrent re-reference can tell that the file is
+	// already going away instead of silently adopting a doomed path.
+	pending.unlinking = true;
+	// Once reclamation has claimed this file, a later write must not preserve its soon-to-be-deleted
+	// fileId. The retention window above still permits legitimate re-references before this point.
+	for (const blobRef of pending.blobs) {
+		const blob = blobRef.deref();
+		if (!blob) continue;
+		const instanceStorageInfo = storageInfoForBlob.get(blob);
+		if (instanceStorageInfo) discardStorage(instanceStorageInfo);
+	}
+	const unlinkDone = beginBlobUnlink(blobSaveDatabaseName(storageInfo?.store));
+	unlink(filePath, (error) => {
+		unlinkDone();
+		pendingReclamation.delete(filePath);
+		if (pendingReclamation.size === 0) queueTailDeadline = 0;
+		// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
+		// hold on a colliding fileId report the file as already reclaimed.
+		releaseReclaimClaim(storageInfo);
+		if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+			logger.debug?.('Error trying to remove blob file', error);
+			settleReclamationWaiters(pending, error);
+		} else settleReclamationWaiters(pending);
+	});
+}
+
+/**
+ * Delete the file of a blob that no committed record version or retained log entry has ever
+ * referenced, which the caller must have established (replication: a file it minted for a record it
+ * then skipped). Nothing can have resolved such a file, so once this process has saved it completely
+ * the unlink is submitted now rather than after `storage.blobRetention`: that wait is an in-memory
+ * timer, and a process that stops inside it keeps the file. A save that did not complete must wait,
+ * because its failure path writes a stub into the file without awaiting it and an unlink ahead of
+ * that write would be undone. So must a file whose hash slot something holds, and one already
+ * queued. Those take {@link deleteBlob}'s queue, and can still be left behind by a stop inside the
+ * window, as can an unlink the process exits before completing.
+ */
+export function deleteUncommittedBlob(blob: Blob): void {
+	const storageInfo = storageInfoForBlob.get(blob);
+	const filePath = getFilePathForBlob(blob as any);
+	if (!filePath) return;
+	const store = storageInfo.store;
+	// A restore that replaced the blob roots since the save owns this path now, whatever it holds:
+	// neither unlink nor queue. One that aborted left the file this save wrote.
+	if (blobRootsReplacedSince(store, storageInfo.restoreEpoch)) return;
+	if (!storageInfo.saved || pendingReclamation.has(filePath) || isBlobRestoreFenced(store)) {
+		queueBlobReclamation(blob);
+		return;
+	}
+	let referenceGeneration: number;
+	try {
+		referenceGeneration = blobReferenceGeneration(storageInfo);
+		// The slot is shared by hash, so another file's consumer can hold it.
+		if (isBlobHeld(storageInfo, true)) {
+			queueBlobReclamation(blob);
+			return;
+		}
+	} catch {
+		queueBlobReclamation(blob);
+		return;
+	}
+	const now = Date.now();
+	const pending: PendingReclamation = {
+		blobs: [new WeakRef(blob)],
+		seenBlobs: new WeakSet<Blob>([blob]),
+		fileInfo: { store, fileId: storageInfo.fileId },
+		referenceGeneration,
+		deadline: now,
+		enqueuedAt: now,
+		supersededAt: now,
+	};
+	pendingReclamation.set(filePath, pending);
+	dispatchReclamationUnlink(filePath, pending);
 }
 
 /**
@@ -1852,6 +1907,10 @@ const blobRestoreFences = new Map<string, string>();
 // entire restore happen while it awaits an unlink, and then keep deleting on a verdict reached
 // against the generation that restore replaced. Long-running work captures this instead.
 const blobRestoreEpochs = new Map<string, number>();
+// The restore epoch at which a database's blob roots were last replaced. A restore that aborts before
+// destroying anything bumps the epoch above without moving this, so a file saved before it is still
+// the file at its path.
+const blobRootReplacementEpochs = new Map<string, number>();
 const inFlightBlobSaves = new Map<string, Set<Promise<void>>>();
 // Count of blob-root unlinks dispatched per database, with the waiters a fence parks on until that
 // count reaches zero. A counter rather than a set of promises: this sits on the deletion path for
@@ -1920,10 +1979,23 @@ function liftBlobRestoreFences(databaseNames: string[], generationReplaced: bool
 	// reclamations still condemn the files they were queued against. Discarding those would strand
 	// every superseded blob the database had pending at the moment an admission check happened to fail.
 	if (!generationReplaced) return;
+	for (const databaseName of databaseNames)
+		blobRootReplacementEpochs.set(databaseName, blobRestoreEpochs.get(databaseName) ?? 0);
 	// Every queued reclamation for this database belongs to the generation the restore just replaced:
 	// its file paths were condemned against records that no longer exist. Draining them now would
 	// unlink restored bytes at the same paths, so they are dropped rather than resumed.
 	discardReclamationForDatabases(new Set(databaseNames));
+}
+
+function blobRestoreEpoch(store: any): number {
+	const databaseName = blobSaveDatabaseName(store);
+	return databaseName ? (blobRestoreEpochs.get(databaseName) ?? 0) : 0;
+}
+
+function blobRootsReplacedSince(store: any, savedAtEpoch: number | undefined): boolean {
+	const databaseName = blobSaveDatabaseName(store);
+	if (!databaseName || savedAtEpoch === undefined) return false;
+	return (blobRootReplacementEpochs.get(databaseName) ?? 0) > savedAtEpoch;
 }
 
 function isBlobRestoreFenced(store: any): boolean {
@@ -2018,6 +2090,7 @@ export function saveBlob(blob: FileBackedBlob, deleteOnFailure = false) {
 		if (resolveBlobCompression(blob.type, size)) storageInfo.compress = true;
 	}
 	generateFilePath(storageInfo);
+	storageInfo.restoreEpoch = blobRestoreEpoch(storageInfo.store);
 	if (storageInfo.source) writeBlobWithStream(blob as any, storageInfo.source, storageInfo);
 	else if (storageInfo.contentBuffer) writeBlobWithBuffer(blob as any, storageInfo);
 	else {
