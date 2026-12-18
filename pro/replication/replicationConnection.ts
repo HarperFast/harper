@@ -4657,6 +4657,92 @@ export function isHeldOwnMessage(logged: Set<string>, tableId: number | undefine
 	}
 }
 
+const MESSAGE_UNCLAIMED = 0;
+const MESSAGE_APPLYING = 1;
+const MESSAGE_APPLIED = 2;
+
+// RocksDB frees a user shared buffer once every view of it is collected, which would reset an applied claim
+const heldOwnMessageClaims = new Map<string, Int32Array>();
+
+/**
+ * A returned own message the own log lost is applied under a fresh key, which `ownMessagesLoggedAt` cannot find, so
+ * every return of it after the first (another peer, a repeated pass, another thread's connection) is tied here
+ * instead: the first to claim it applies it, and the claim lives in memory every thread of this process shares. Keyed
+ * by the transaction's original log key, since explicit timestamps let two transactions share a version, and by
+ * `occurrence`, since one transaction's same-topic messages share an identity. `'applying'` while another return holds
+ * it, which may still fail; `'applied'` once one committed; `undefined` when it cannot be claimed, so it is applied.
+ */
+export function claimRecoveredOwnMessage(
+	auditStore: any,
+	databaseName: string,
+	epoch: number,
+	txnLogKey: number,
+	tableId: number | undefined,
+	id: any,
+	version: number,
+	occurrence = 0
+): Int32Array | 'applying' | 'applied' | undefined {
+	if (tableId === undefined || typeof auditStore?.getUserSharedBuffer !== 'function') return undefined;
+	let state: number;
+	let claim: Int32Array | undefined;
+	try {
+		const identity = `${txnLogKey}:${ownMessageIdentity(tableId, id, version)}:${occurrence}`;
+		const key = `${databaseName}:${epoch}:${identity}`;
+		claim = heldOwnMessageClaims.get(key);
+		if (!claim) {
+			claim = new Int32Array(
+				auditStore.getUserSharedBuffer(['ownOriginMessage', databaseName, epoch, identity], new ArrayBuffer(4))
+			);
+			heldOwnMessageClaims.set(key, claim);
+		}
+		state = Atomics.compareExchange(claim, 0, MESSAGE_UNCLAIMED, MESSAGE_APPLYING);
+	} catch (error) {
+		logger.warn?.('Own-origin recovery: could not claim a returned message; it is published again', error);
+		return undefined;
+	}
+	if (state === MESSAGE_UNCLAIMED) return claim;
+	return state === MESSAGE_APPLIED ? 'applied' : 'applying';
+}
+
+export function nextOwnMessageOccurrence(
+	occurrences: Map<string, number>,
+	tableId: number | undefined,
+	id: any,
+	version: number
+): number {
+	if (tableId === undefined) return 0;
+	try {
+		const identity = ownMessageIdentity(tableId, id, version);
+		const occurrence = occurrences.get(identity) ?? 0;
+		occurrences.set(identity, occurrence + 1);
+		return occurrence;
+	} catch {
+		return 0;
+	}
+}
+
+/**
+ * Whether this node still holds a returned own entry. A message is held only by the own log at its returned key: its
+ * row can carry its transaction's version from a put to the same id, or from part of the transaction another return
+ * applied, while the message itself was never applied.
+ */
+export function heldReturnedOwnEntry(
+	type: string,
+	row: { version?: number; nodeId?: number } | undefined,
+	version: number,
+	loggedAtKey: Set<string> | undefined,
+	tableId: number | undefined,
+	id: any
+): boolean {
+	if (type === 'message') return loggedAtKey !== undefined && isHeldOwnMessage(loggedAtKey, tableId, id, version);
+	return isHeldOwnWrite(row, version);
+}
+
+export function settleRecoveredOwnMessage(claim: Int32Array, applied: boolean): void {
+	if (applied) Atomics.store(claim, 0, MESSAGE_APPLIED);
+	else Atomics.compareExchange(claim, 0, MESSAGE_APPLYING, MESSAGE_UNCLAIMED);
+}
+
 /**
  * The receiver applies its own residency records of a sharded table only from a snapshot copy, and closes the
  * link on one sent live (non-obvious behavior 39, "Known limits"), so the recovery pass leaves them out.
@@ -12136,6 +12222,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// A valid prefix must not commit the frame cursor past a later forbidden origin or owner projection.
 			const messageIsCopyFrame = inCopyMode && !copyCompleteReceived;
 			let frameOwnMessages: Set<string> | undefined;
+			let frameOwnMessageOccurrences: Map<string, number> | undefined;
 			let selfCopyBound = 0;
 			if (admittedLayout || residencyMapInstalled()) {
 				decoder.position = 8;
@@ -12492,22 +12579,45 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						continue;
 					}
 				}
+				let ownMessageClaim: Int32Array | undefined;
 				if (
 					localSourceNodeId === 0 &&
 					ownOriginRecoveryRequested !== undefined &&
 					!messageIsCopyFrame &&
-					!(auditRecord.extendedType & HAS_BLOBS) &&
-					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version) ||
-						(auditRecord.type === 'message' &&
-							isHeldOwnMessage(
-								(frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey)),
-								tableDecoder.table?.tableId,
-								id,
-								auditRecord.version
-							)))
+					!(auditRecord.extendedType & HAS_BLOBS)
 				) {
-					decoder.position = start + eventLength;
-					continue;
+					const tableId = tableDecoder.table?.tableId;
+					let claimed: ReturnType<typeof claimRecoveredOwnMessage>;
+					if (
+						heldReturnedOwnEntry(
+							auditRecord.type,
+							auditRecord.type === 'message' ? undefined : readLocalEntry(tableDecoder, id),
+							auditRecord.version,
+							auditRecord.type === 'message'
+								? (frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey))
+								: undefined,
+							tableId,
+							id
+						) ||
+						(auditRecord.type === 'message' &&
+							typeof (claimed = claimRecoveredOwnMessage(
+								auditStore,
+								databaseName,
+								ownOriginRecoveryRequested,
+								frameTxnLogKey,
+								tableId,
+								id,
+								auditRecord.version,
+								nextOwnMessageOccurrence((frameOwnMessageOccurrences ??= new Map()), tableId, id, auditRecord.version)
+							)) === 'string')
+					) {
+						// the return holding it may still fail, so this pass cannot report it applied
+						if (claimed === 'applying') ownOriginFrameSkips++;
+						decoder.position = start + eventLength;
+						continue;
+					}
+					ownMessageClaim = claimed as Int32Array | undefined;
+					if (ownMessageClaim) (decodingOwnMessageClaims ??= []).push(ownMessageClaim);
 				}
 				const isCopyApply =
 					messageIsCopyFrame &&
@@ -12698,6 +12808,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						throw error;
 					}
 				}
+				if (ownMessageClaim && !event) dropOwnMessageClaim(ownMessageClaim);
 				if (
 					!event &&
 					!(await recordReplicationHole(
@@ -12767,6 +12878,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// messages and written independently) and does not affect txn framing: we simply do not
 						// enqueue it for the apply loop. Leave `beginTxn` as-is so the first record we *do*
 						// dispatch still correctly opens the transaction. Advance the decoder past this record.
+						if (ownMessageClaim) dropOwnMessageClaim(ownMessageClaim);
 						decoder.position = start + eventLength;
 						continue;
 					}
@@ -12877,6 +12989,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Capture the end_txn in a const so onCommit can clamp its `localTime` before the apply loop reads
 			// it: core Table.ts awaits onCommit and only THEN reads `event.localTime` to persist the resume
 			// cursor (same object — onCommit being callable proves the event isn't cloned across send()).
+			const frameOwnMessageClaims = decodingOwnMessageClaims;
 			const endTxnEvent: any = {
 				type: 'end_txn',
 				localTime:
@@ -12889,6 +13002,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
 					if (!afterCommit) {
+						if (frameOwnMessageClaims) settleOwnMessageClaims(frameOwnMessageClaims, false);
 						outstandingCommits--;
 						if (commitBacklogPaused) {
 							commitBacklogPaused = false;
@@ -12901,6 +13015,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// Test-only: hold this copy commit (and so the commit-backlog pause) open — see the hook.
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
+					if (frameOwnMessageClaims) settleOwnMessageClaims(frameOwnMessageClaims, true);
 					if (event) {
 						const latency = Date.now() - event.timestamp;
 						if (databaseName !== 'system') {
@@ -13015,8 +13130,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 				},
 			};
+			if (frameOwnMessageClaims)
+				endTxnEvent.onHeldSettle = (committed: boolean) => settleOwnMessageClaims(frameOwnMessageClaims, committed);
 			pendingRouteState.attachTo(endTxnEvent);
-			tableSubscriptionToReplicator.send(endTxnEvent);
+			if (tableSubscriptionToReplicator.send(endTxnEvent) === false && frameOwnMessageClaims)
+				settleOwnMessageClaims(frameOwnMessageClaims, false);
+			decodingOwnMessageClaims = undefined;
 			frameOpen = false;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;
@@ -13054,6 +13173,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				reportFailure: reportCloneCopyFailure,
 			});
 		} finally {
+			if (decodingOwnMessageClaims) {
+				settleOwnMessageClaims(decodingOwnMessageClaims, false);
+				decodingOwnMessageClaims = undefined;
+			}
 			if (frameOpen) {
 				frameOpen = false;
 				tableSubscriptionToReplicator.send({ type: 'abort_txn', txnStream });
@@ -13952,6 +14075,17 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// request's report is not clean; the next request's pass re-sends it. Counted, not flagged: a frame can
 	// fail after a newer request is sent, and it counts against every request still settling.
 	let ownOriginFrameSkips = 0;
+	// Lost own messages claimed by the frame being decoded. Once its end_txn is queued, only that frame's onCommit,
+	// onFailure or onHeldSettle settles them: a queued frame still commits after the socket closes.
+	let decodingOwnMessageClaims: Int32Array[] | undefined;
+	function settleOwnMessageClaims(claims: Int32Array[], applied: boolean) {
+		for (const claim of claims) settleRecoveredOwnMessage(claim, applied);
+	}
+	// a claimed message that is not queued is never applied by this frame, whatever the frame's outcome
+	function dropOwnMessageClaim(claim: Int32Array) {
+		settleRecoveredOwnMessage(claim, false);
+		decodingOwnMessageClaims = decodingOwnMessageClaims?.filter((held) => held !== claim);
+	}
 	let ownOriginPass = { skipsBefore: 0 };
 	let ownOriginRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	const ownOriginRetryBackoff = createBackoff({
