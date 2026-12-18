@@ -172,7 +172,7 @@ case "$command" in
 			exit 0
 		fi
 		echo "Publishing $name@$version"
-		if ! npm publish "$archive" --access=public --tag="tmp-publish-$version"; then
+		if ! npm publish "$archive" --access=public --tag="tmp-publish-$version" --provenance; then
 			# A publish can be committed and still report failure.
 			readState "$name" "$version" "$archive"
 			[[ "$registryState" == published ]] || fail "npm publish of $name@$version failed"

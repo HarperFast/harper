@@ -17,7 +17,7 @@
 	"contributors": [],
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/harperfast/harper.git"
+		"url": "git+https://github.com/HarperFast/harper.git"
 	},
 	"bin": {
 		"harper": "./dist/bin/harper.js"
