@@ -13,7 +13,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { performance } = require('node:perf_hooks');
+const { performance, PerformanceObserver } = require('node:perf_hooks');
 const { ensureSystemTables } = require('../unitTests/testUtils');
 const { databases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
@@ -103,22 +103,37 @@ function directorySize(directory) {
 }
 
 async function measure(read) {
-	let longest = 0;
+	const slices = [];
 	let last = performance.now();
 	let running = true;
 	const tick = () => {
 		const now = performance.now();
-		longest = Math.max(longest, now - last);
+		slices.push([last, now]);
 		last = now;
 		if (running) setImmediate(tick);
 	};
+	const collections = [];
+	const observer = new PerformanceObserver((list) => collections.push(...list.getEntries()));
+	observer.observe({ entryTypes: ['gc'] });
 	setImmediate(tick);
 	const start = performance.now();
 	let rows = 0;
 	for await (const _row of await read()) rows++;
 	const elapsed = performance.now() - start;
 	running = false;
-	return { elapsed, rows, longest };
+	await new Promise((resolve) => setImmediate(resolve));
+	collections.push(...observer.takeRecords());
+	observer.disconnect();
+	let longest = 0;
+	let longestWithoutGc = 0;
+	for (const [from, to] of slices) {
+		let collecting = 0;
+		for (const { startTime, duration } of collections)
+			collecting += Math.max(0, Math.min(to, startTime + duration) - Math.max(from, startTime));
+		longest = Math.max(longest, to - from);
+		longestWithoutGc = Math.max(longestWithoutGc, to - from - collecting);
+	}
+	return { elapsed, rows, longest, longestWithoutGc };
 }
 
 async function best(read) {
@@ -150,7 +165,7 @@ describe('analytics history store against hdb_analytics', function () {
 					`24 h: table ${result.table.query24h} ms, store ${result.store.query24h.elapsed} ms | ` +
 					`30 d: table ~${result.table.query30d} ms, store ${result.store.query30d.elapsed} ms | ` +
 					`1 y: table ~${result.table.query1y} ms, store ${result.store.query1y.elapsed} ms | ` +
-					`longest store read slice ${result.store.longestReadSlice} ms`
+					`longest store read slice ${result.store.longestReadSlice} ms (${result.store.longestReadSliceWithoutGc} ms without GC)`
 			);
 		}
 	});
@@ -203,7 +218,8 @@ describe('analytics history store against hdb_analytics', function () {
 					tableRead: async () => [],
 				});
 				const query24h = await best(() => readHistory(store, LATENCY_METRIC, options(now - DAY)));
-				const query30d = await best(() => readHistory(store, LATENCY_METRIC, options(now - 30 * DAY)));
+				// tier 2 keeps exactly 30 days, so a window reaching back the full 30 would be answered from tier 3
+				const query30d = await best(() => readHistory(store, LATENCY_METRIC, options(now - 29 * DAY)));
 				const query1y = await best(() => readHistory(store, LATENCY_METRIC, options(now - 364 * DAY)));
 				const rollupStart = performance.now();
 				const latency = series.filter((labels) => labels.metric === LATENCY_METRIC).length;
@@ -212,7 +228,8 @@ describe('analytics history store against hdb_analytics', function () {
 				// hdb_analytics: the same rows through Table.put, as storeMetric writes them
 				const table = databases.system.hdb_analytics;
 				const nodeId = stableNodeId(server.hostname);
-				const tableStart = now - 400 * DAY;
+				// inside hdb_analytics' one-year retention, or its cleanup deletes the rows mid-run; a day apart per scale
+				const tableStart = now - (200 + SCALES.indexOf(scale)) * DAY;
 				const sizeBefore = directorySize(path.dirname(table.primaryStore.path));
 				let pending = [];
 				for (let at = tableStart; at < tableStart + TABLE_HOURS * HOUR; at += MINUTE) {
@@ -241,6 +258,9 @@ describe('analytics history store against hdb_analytics', function () {
 						query30d: { elapsed: ms(query30d.elapsed), rows: query30d.rows },
 						query1y: { elapsed: ms(query1y.elapsed), rows: query1y.rows },
 						longestReadSlice: ms(Math.max(query24h.longest, query30d.longest, query1y.longest)),
+						longestReadSliceWithoutGc: ms(
+							Math.max(query24h.longestWithoutGc, query30d.longestWithoutGc, query1y.longestWithoutGc)
+						),
 						measuredIn: ms(performance.now() - rollupStart),
 					},
 					table: {
