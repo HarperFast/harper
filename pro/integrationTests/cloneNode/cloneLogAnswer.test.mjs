@@ -643,6 +643,63 @@ for (const [build, env, reason, copyLine] of [
 	});
 
 suite(
+	'Clone Node - a copy whose tail falls back holds the removed writer by nothing (harper#5119)',
+	{ timeout: 600_000 },
+	(ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			ctx.writer = await startSeededLeader(ctx, expected, {
+				seeded: 0,
+				env: { HARPER_TEST_FAIL_TAIL_AFTER_COPY: '1' },
+			});
+			started.push(ctx.writer);
+			await sleep(FIRST_FLOOR_MS);
+			ctx.replayed = await startClone(ctx, ctx.writer);
+			started.push(ctx.replayed);
+			await waitForAvailable(ctx.replayed);
+			await put(
+				ctx.writer,
+				Array.from({ length: 500 }, (_, j) => record(`seed-${j}`, `writer-${j}`))
+			);
+			ctx.copied = await startClone(ctx, ctx.writer, { env: { CLONE_SKIP_SNAPSHOT: 'true' } });
+			started.push(ctx.copied);
+			await waitForAvailable(ctx.copied);
+			await waitForLogLine(
+				ctx.writer,
+				'the resume boundary failed while tailing; falling back to a timestamp resume',
+				'the writer to fall back from the copy’s anchor'
+			);
+			await put(ctx.writer, [record('after-fallback', 'writer')]);
+			await waitForSameRows([ctx.writer, ctx.replayed, ctx.copied], expected, 'both members to hold the writer');
+			await waitForFloorOf([ctx.replayed, ctx.copied], ctx.writer);
+			await sendOperation(ctx.replayed, { operation: 'remove_node', hostname: ctx.writer.hostname });
+			await killHarper({ harper: ctx.writer });
+		});
+
+		after(() => teardownStarted(started));
+
+		test('a node joining after the writer left copies to the member whose copy the tail never proved', async () => {
+			const members = [ctx.replayed, ctx.copied];
+			const joiner = await startClone(ctx, ctx.replayed, { namedTo: members });
+			started.push(joiner);
+			await waitForAvailable(joiner);
+			await assertRestoredFromSnapshot(joiner, ctx.replayed);
+			await waitForLogLine(
+				joiner,
+				copyReasonLine(ctx.copied, `the requester does not hold the whole history of ${ctx.writer.hostname}`),
+				'the joiner to refuse a log answer to the member whose copy was never proven whole'
+			);
+			await put(joiner, [record('from-joiner', 'joiner')]);
+			await waitForSameRows([...members, joiner], expected, 'the joiner and both members to agree');
+			await assertReplayedTo(joiner, [ctx.replayed]);
+		});
+	}
+);
+
+suite(
 	'Clone Node - a joiner replays to members that hold a removed writer by copy and replay (harper#5119)',
 	{ timeout: 900_000 },
 	(ctx) => {

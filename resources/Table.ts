@@ -141,6 +141,7 @@ import {
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
+	wholeByCopyCurrent,
 	withReplacedGeneration,
 	type CertifiedFloors,
 	type MemberBoundary,
@@ -3979,7 +3980,7 @@ export function makeTable(options): TableResourceClass {
 									// only the origin's own copy holds every row it has of itself; the mark names the generation it held
 									if (copiedWhole !== undefined && nodeId === event.remoteNodeIds[0]) {
 										const wholeByCopy = typeof copiedWhole === 'string' ? copiedWhole : undefined;
-										if (nodeState.wholeByCopy !== wholeByCopy) {
+										if (wholeByCopyCurrent(nodeState.wholeByCopy, existingSeq?.seqId) !== wholeByCopy) {
 											nodeState.wholeByCopy = wholeByCopy;
 											qualifiersChanged = true;
 										}
@@ -4035,6 +4036,15 @@ export function makeTable(options): TableResourceClass {
 								new Date(event.localTime),
 								event.remoteNodeIds
 							);
+							// the mark moves with the row, so one an earlier build carried through its own write reads as stale
+							const routeNode = nodeStates.find((existingNode) => existingNode.id === event.remoteNodeIds[0]);
+							if (routeNode?.wholeByCopy !== undefined) {
+								const mark =
+									typeof routeNode.wholeByCopy === 'string'
+										? routeNode.wholeByCopy
+										: wholeByCopyCurrent(routeNode.wholeByCopy, existingSeq?.seqId);
+								routeNode.wholeByCopy = mark === undefined ? undefined : [mark, seqId];
+							}
 							const seqRecord = { seqId, nodes: nodeStates };
 							// On RocksDB `put` is aliased to `putSync` (see openRocksDatabase), so writing
 							// the cursor directly absorbs RocksDB write-stall back-pressure on the event

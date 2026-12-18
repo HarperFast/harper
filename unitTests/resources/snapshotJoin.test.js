@@ -275,7 +275,7 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		assert.strictEqual(typeof joined.sourceGeneration, 'string');
 		assert.deepStrictEqual(
 			sourceRow.nodes.map((node) => ({ ...node })),
-			[{ id: 0, wholeByCopy: joined.sourceGeneration }]
+			[{ id: 0, wholeByCopy: [joined.sourceGeneration, sourceRow.seqId] }]
 		);
 		assert.ok(positionBefore(copy.floor) < copy.floor);
 		// the peer's row is the source's, less what the peer relayed back of the source's own writes

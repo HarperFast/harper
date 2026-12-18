@@ -14,6 +14,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		excluded: ['leader', 'member'],
 		originCursors: undefined,
 		wholeOrigins: {},
+		generationsHeld: (name) => new Set(name === 'removed' ? ['gr'] : []),
 		plainRequest: true,
 		peerRecordsPosition: true,
 		peerAppliesLogAnswer: true,
@@ -31,7 +32,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		const state = answerable({
 			heldOrigins: ['local', 'leader', 'member', 'removed'],
 			originCursors: new Map([['removed', 4]]),
-			wholeOrigins: { removed: 5 },
+			wholeOrigins: { removed: [5, 'gr'] },
 		});
 		assert.strictEqual(logAnswerRefusal(state), undefined);
 	});
@@ -70,7 +71,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 			{
 				heldOrigins: ['local', 'leader', 'member', 'removed'],
 				originCursors: new Map([['removed', 9]]),
-				wholeOrigins: { removed: 5 },
+				wholeOrigins: { removed: [5, 'gr'] },
 			},
 			/cursor for removed is not below/,
 		],
@@ -79,9 +80,47 @@ describe('Answering a request with no position from the log of a snapshot-born n
 			{
 				heldOrigins: ['local', 'leader', 'member', 'removed'],
 				originCursors: new Map([['removed', 5]]),
-				wholeOrigins: { removed: 5 },
+				wholeOrigins: { removed: [5, 'gr'] },
 			},
 			/cursor for removed is not below/,
+		],
+		[
+			'a whole claim with no generation',
+			{
+				heldOrigins: ['local', 'leader', 'member', 'removed'],
+				originCursors: new Map([['removed', 4]]),
+				wholeOrigins: { removed: 5 },
+			},
+			/does not hold the whole history of removed/,
+		],
+		[
+			'a requester that holds another incarnation of a removed origin whole',
+			{
+				heldOrigins: ['local', 'leader', 'member', 'removed'],
+				originCursors: new Map([['removed', 4]]),
+				wholeOrigins: { removed: [5, 'g-earlier'] },
+			},
+			/another generation of removed/,
+		],
+		[
+			'a removed origin this node holds rows of two generations of',
+			{
+				heldOrigins: ['local', 'leader', 'member', 'removed'],
+				originCursors: new Map([['removed', 4]]),
+				wholeOrigins: { removed: [5, 'gr'] },
+				generationsHeld: () => new Set(['gr', 'g-earlier']),
+			},
+			/more than one generation of removed/,
+		],
+		[
+			'a removed origin whose generation this node cannot name',
+			{
+				heldOrigins: ['local', 'leader', 'member', 'removed'],
+				originCursors: new Map([['removed', 4]]),
+				wholeOrigins: { removed: [5, 'gr'] },
+				generationsHeld: () => new Set(),
+			},
+			/cannot name the generation of removed/,
 		],
 		[
 			'the requester’s own writes when its database is not the one this node recorded, though it excludes itself',

@@ -115,6 +115,7 @@ import {
 	type CopyBoundChange,
 	copyPassLockKey,
 	requesterHoldsOwnWrites,
+	generationsNamedFor,
 	originsHeldWhole,
 	positionBefore,
 	copyFenceAtLeast,
@@ -375,6 +376,9 @@ const CONFIRMATION_MARKER_ACK = 153;
 // sender -> receiver: a snapshot-born node answers a request with no position for it from its own log, which is
 // its whole history; carries the replay start and this database's generation. Sent only to a `noCursor` request.
 const LOG_ANSWER = 154;
+// sender -> receiver: the copy anchored on the sender's own log of this generation holds every row it has of its own,
+// proven by a clean scan of the tail; `false` withdraws the mark from the route
+const ROUTE_WHOLE = 155;
 // Identifies the table ordering the leader copies in (see orderTablesForCopy). The resume skip-loop
 // trusts that every table before the cursor's currentTable was already copied — only true if the
 // resume runs under the SAME order that built the cursor. Bump this whenever orderTablesForCopy
@@ -879,8 +883,10 @@ export function logAnswerRefusal(state: {
 	excluded: readonly string[] | undefined;
 	/** Where the requester's own cursor for each origin starts the replay. */
 	originCursors: { get(name: string): number | undefined } | undefined;
-	/** Origins the requester holds whole, each with the floor it holds it through. */
-	wholeOrigins: Readonly<Record<string, number>> | undefined;
+	/** Origins the requester holds whole, each with the floor it holds it through and the generation it holds. */
+	wholeOrigins: Readonly<Record<string, readonly [number, string]>> | undefined;
+	/** Every generation of an origin this node's route rows name. */
+	generationsHeld: (name: string) => ReadonlySet<string>;
 	plainRequest: boolean;
 	peerRecordsPosition: boolean;
 	peerAppliesLogAnswer: boolean;
@@ -903,9 +909,14 @@ export function logAnswerRefusal(state: {
 		if (state.excluded.includes(name)) continue;
 		const start = state.originCursors?.get(name);
 		if (start === undefined) return `the requester has no other route to ${name}`;
-		const through =
-			state.wholeOrigins && Object.hasOwn(state.wholeOrigins, name) ? state.wholeOrigins[name] : undefined;
+		const claim = state.wholeOrigins && Object.hasOwn(state.wholeOrigins, name) ? state.wholeOrigins[name] : undefined;
+		const through = claim?.[0];
 		if (!isValidFloor(through)) return `the requester does not hold the whole history of ${name}`;
+		// rows of another incarnation under the same name are no part of what the requester holds whole
+		const held = state.generationsHeld(name);
+		if (held.size === 0) return `this node cannot name the generation of ${name} it holds`;
+		if (held.size > 1) return `this node holds rows of more than one generation of ${name}`;
+		if (!held.has(claim![1])) return `the requester holds the whole history of another generation of ${name}`;
 		// the start is exclusive and the floor's own key can be a transaction still open at the origin
 		if (start >= through) return `the requester's cursor for ${name} is not below the history it holds whole`;
 	}
@@ -956,7 +967,7 @@ function copyPassFrameSettler(hold: CopyPassHold): () => void {
 }
 
 /** An unreadable copy bound proves nothing whole, so the request claims no origin. */
-function wholeOriginsOrNone(auditStore: any, dbisDB: any): Record<string, number> {
+function wholeOriginsOrNone(auditStore: any, dbisDB: any): Record<string, [number, string]> {
 	if (!auditStore || !dbisDB) return {};
 	try {
 		return originsHeldWhole(auditStore, dbisDB);
@@ -965,10 +976,12 @@ function wholeOriginsOrNone(auditStore: any, dbisDB: any): Record<string, number
 	}
 }
 
-function parseWholeOrigins(value: unknown): Record<string, number> | undefined {
+function parseWholeOrigins(value: unknown): Record<string, [number, string]> | undefined {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-	const whole: Record<string, number> = {};
-	for (const [name, through] of Object.entries(value)) if (isValidFloor(through)) whole[name] = through as number;
+	const whole: Record<string, [number, string]> = {};
+	for (const [name, claim] of Object.entries(value))
+		if (Array.isArray(claim) && isValidFloor(claim[0]) && typeof claim[1] === 'string')
+			whole[name] = [claim[0], claim[1]];
 	return whole;
 }
 
@@ -1336,6 +1349,8 @@ const unknownCommandWarnThrottle = createThrottleState();
 // millisecond, and an NTP step backwards would make every later session compare older.
 let nextConnectionSessionOrdinal = 0;
 const TEST_OMIT_CAPABILITIES = process.env.HARPER_TEST_OMIT_REPLICATION_CAPABILITIES === '1';
+// Test-only: the tail behind a copy anchored on this node's own log fails once, as a broken boundary would.
+const TEST_FAIL_TAIL_AFTER_COPY = process.env.HARPER_TEST_FAIL_TAIL_AFTER_COPY === '1';
 const TEST_ORIGIN_FLOOR_INTERVAL_MS = Number(process.env.HARPER_TEST_ORIGIN_FLOOR_INTERVAL_MS);
 // Test-only: certify no floor to any peer, so a receiver resumes with none (harper-pro#1454).
 const TEST_WITHHOLD_ORIGIN_FLOORS = process.env.HARPER_TEST_WITHHOLD_ORIGIN_FLOORS === '1';
@@ -4381,6 +4396,8 @@ type CopyPassState = {
 	routeId?: number;
 	/** The sender's generation, when the sender anchored this copy on its own log's exact boundary. */
 	wholeOwnGeneration?: string;
+	/** What the sender's tail after the copy proved: the generation it holds whole, or `false` when it fell back. */
+	tailProven?: string | false;
 };
 
 /**
@@ -4388,7 +4405,8 @@ type CopyPassState = {
  * reached `copyStartTime` in the current pass. Never sets `certifiedFrom`: base-copy rows are applied
  * without audit entries (`isCopyApply`), so `certifiedFrom` is earned only by a later floor-only resume.
  * A copy the sender anchored on its own log's exact boundary marks the route as holding every row the sender has of
- * its own (`copiedWhole`); any other completed copy clears that mark.
+ * its own (`copiedWhole`) once a clean scan of the tail behind it proves the generation (`ROUTE_WHOLE`); any other
+ * completed copy clears that mark.
  */
 export function restoreCompletedCopyPass(
 	pass: CopyPassState | undefined,
@@ -4413,7 +4431,13 @@ export function restoreCompletedCopyPass(
 			}
 		}
 		partialMarked.clear();
-		if (pass.routeId !== undefined) pendingRouteState.copiedWhole(pass.routeId, pass.wholeOwnGeneration ?? false);
+		if (pass.routeId !== undefined)
+			pendingRouteState.copiedWhole(
+				pass.routeId,
+				typeof pass.wholeOwnGeneration === 'string' && pass.tailProven === pass.wholeOwnGeneration
+					? pass.wholeOwnGeneration
+					: false
+			);
 	}
 	return true;
 }
@@ -8494,6 +8518,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		}
 	}
 	let currentCopyPass: CopyPassState | undefined;
+	/** The latest copy pass on this connection, when the sender anchored it on its own log. */
+	let anchoredCopyPass: CopyPassState | undefined;
 	function tryRestoreCopyPass(pass: CopyPassState | undefined, eventForImmediateTake?: any, deferFlush = false): void {
 		// the marks are shared with a replacement connection, whose own pass owns them now
 		if (connectionSuperseded()) return;
@@ -9552,14 +9578,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyOriginAnchors = !projectionCopy && recordsOriginCursors() ? parseOriginKeyMap(message[3]) : undefined;
 						copyFromNodeId = getIdOfRemoteNode(remoteNodeName, auditStore);
 						const anchoredGeneration = message[4]?.anchoredGeneration;
+						anchoredCopyPass = undefined;
+						// only a grant after a clean scan of the tail (ROUTE_WHOLE) makes it a mark
 						if (
 							currentCopyPass &&
 							typeof anchoredGeneration === 'string' &&
-							copyOriginAnchors?.has(remoteNodeName) &&
+							!projectionCopy &&
 							copyFromNodeId !== undefined &&
 							currentCopyPass.routeId === copyFromNodeId
-						)
+						) {
 							currentCopyPass.wholeOwnGeneration = anchoredGeneration;
+							anchoredCopyPass = currentCopyPass;
+						}
 						noteCopyStall((tracker) =>
 							tracker.noteCopyStart(
 								copyStartKey(readDbisCursorSync(getDatabaseStores().dbisDB, 'copyCursor', copyFromNodeId), encode)
@@ -9664,6 +9694,34 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						optimisticCertifiedOrigins.set(peerId, { start: 0, generation });
 						// held only in memory until written, and the joiner's first restart drops this connection
 						flushRouteState();
+						break;
+					}
+					case ROUTE_WHOLE: {
+						const generation = typeof data === 'string' ? data : false;
+						const pass = anchoredCopyPass;
+						if (generation === false) {
+							if (pass) pass.tailProven = false;
+							const routeId = routeRowId();
+							if (routeId !== undefined) {
+								pendingRouteState.copiedWhole(routeId, false);
+								flushRouteState();
+							}
+							break;
+						}
+						if (!pass || pass.wholeOwnGeneration !== generation || pass.tailProven === false) {
+							logger.debug?.(
+								connectionId,
+								`ignoring a whole-route mark from ${remoteNodeName}: no matching anchored copy`
+							);
+							break;
+						}
+						pass.tailProven = generation;
+						logger.debug?.(connectionId, `${remoteNodeName} proved its copy whole`, pass.restored);
+						// a pass not yet restored grants it when it is (restoreCompletedCopyPass)
+						if (pass.restored && pass.routeId !== undefined && !connectionSuperseded()) {
+							pendingRouteState.copiedWhole(pass.routeId, generation);
+							flushRouteState();
+						}
 						break;
 					}
 					case OWN_ORIGIN_SENT: {
@@ -11121,6 +11179,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											excluded: excludedNodes,
 											originCursors: originFloors,
 											wholeOrigins: parseWholeOrigins(ownSubscription.wholeOrigins),
+											generationsHeld: (name) => generationsNamedFor(auditStore, getDatabaseStores().dbisDB, name),
 											plainRequest:
 												databaseName !== 'system' &&
 												!restrictedSendingOrigins &&
@@ -11232,6 +11291,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								const lastKnownGenerations = new Map<string, string>();
 								const revokedSent = new Set<string>();
 								let floorEmissionLatchedRange: unknown;
+								// the generation a copy anchored on this node's own log offers, until a clean scan of the tail proves it
+								let wholeTailOwed: string | undefined;
+								// the range the copy left to tail: a scan of it, and of no rebuilt one, proves the copy whole
+								let wholeTailRange: unknown;
+								const withdrawRouteWhole = () => {
+									wholeTailOwed = undefined;
+									wholeTailRange = undefined;
+									if (peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities) && !closed && !wsClosed)
+										ws.send(encode([ROUTE_WHOLE, false]));
+								};
 								// set once a scan may have skipped an entry: no later marker on this connection proves delivery
 								let markersUnproven = false;
 								const stopMarkers = () => {
@@ -11809,13 +11878,28 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												);
 												if (closed || wsClosed) return;
 												const ownGeneration = getDatabaseGeneration(auditStore)?.id;
+												// anchored on its own log's exact boundary, a full copy holds every row this node has of its own
+												// or its own log was empty, so the tail reads it from its first entry
+												wholeTailOwed =
+													!sendingProjection &&
+													anchoredInLogOrder &&
+													(copyAnchors?.has(getThisNodeName()) || anchorKey === 0) &&
+													typeof ownGeneration === 'string' &&
+													peerCapabilitiesLearned &&
+													peerSupportsLogAnswer(peerCapabilities)
+														? ownGeneration
+														: undefined;
+												// so the first floor certified after the copy is sent again, from a scan of the tail
+												wholeTailRange = wholeTailOwed !== undefined ? auditLogIterable : undefined;
+												if (wholeTailOwed !== undefined) connectionCertifiedFloors.delete(getThisNodeName());
+												logger.debug?.(
+													connectionId,
+													`copy of ${databaseName} to ${remoteNodeName} ${wholeTailOwed !== undefined ? 'is' : 'is not'} anchored on this node's own log`
+												);
 												const copyStartOptions = {
 													...(sendingProjection && { shardingProjection: true }),
 													copyFence,
-													// anchored on its own log's exact boundary, a full copy holds every row this node has of its own
-													...(!sendingProjection &&
-														copyAnchors?.has(getThisNodeName()) &&
-														typeof ownGeneration === 'string' && { anchoredGeneration: ownGeneration }),
+													...(wholeTailOwed !== undefined && { anchoredGeneration: wholeTailOwed }),
 												};
 												// Tell the follower a bulk copy is starting, its anchor, and the copy-cursor version, so it tracks
 												// a resume cursor a later leader can validate before trusting the skip or the anchor.
@@ -12224,7 +12308,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										const range: any = auditLogIterable;
 										if (
 											boundaryLogName &&
-											(range?.exactStartFailures?.size > 0 ||
+											((TEST_FAIL_TAIL_AFTER_COPY && wholeTailOwed !== undefined) ||
+												range?.exactStartFailures?.size > 0 ||
 												range?.failedLogs?.size > 0 ||
 												range?.corruptFrameStop?.breaks > 0)
 										) {
@@ -12239,6 +12324,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											boundaryLogName = undefined;
 											auditLogIterable = undefined;
 											stopMarkers();
+											withdrawRouteWhole();
 											if (originFloors?.size) {
 												({ originFloors, originFloorById } = applyRelayedAnchorFloors(
 													originFloors,
@@ -12371,14 +12457,39 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												liveRange?.corruptFrameStop?.breaks > 0
 											) {
 												// a scan that may have skipped an entry can certify nothing more on this range
-												if (floorEmissionLatchedRange !== liveRange)
+												if (floorEmissionLatchedRange !== liveRange) {
 													logger.warn?.(
 														connectionId,
 														`A transaction-log scan for ${remoteNodeName} reported a failure; origin floors are no longer certified on this connection until it reconnects`
 													);
+													withdrawRouteWhole();
+												}
 												floorEmissionLatchedRange = liveRange;
-											} else if (floorEmissionLatchedRange !== liveRange && !ownLogRangeFailed)
+											} else if (floorEmissionLatchedRange !== liveRange && !ownLogRangeFailed) {
 												certifyOriginFloors(capturedFloors);
+												// this scan read the tail from the copy's anchor in append order through the floor it certified
+												if (
+													wholeTailOwed !== undefined &&
+													wholeTailRange !== undefined &&
+													auditLogIterable === wholeTailRange &&
+													connectionCertifiedFloors.has(getThisNodeName()) &&
+													!closed &&
+													!wsClosed
+												) {
+													ws.send(encode([ROUTE_WHOLE, wholeTailOwed]));
+													logger.debug?.(
+														connectionId,
+														`the tail behind the copy to ${remoteNodeName} is proven; marking the route whole`
+													);
+													wholeTailOwed = undefined;
+												} else if (wholeTailOwed !== undefined)
+													logger.debug?.(
+														connectionId,
+														`the tail behind the copy to ${remoteNodeName} is not proven yet`,
+														auditLogIterable === wholeTailRange,
+														connectionCertifiedFloors.has(getThisNodeName())
+													);
+											}
 											capturedFloors = undefined;
 										}
 										let markersProven = false;

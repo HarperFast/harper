@@ -119,9 +119,13 @@ no copy bound naming it). A requester whose database was recreated may have lost
 only for an origin the requester says it holds whole (`originsHeldWhole`), since a cursor alone says nothing about rows
 below it; otherwise the copy runs as before. Whole is either a route certified from the origin's first entry, or a
 direct route that began with every row the origin had of itself (`wholeByCopy`, naming that generation): a completed
-copy the origin anchored on its own log's boundary (`anchoredGeneration`, never the timestamp fallback), or the
-snapshot join's source. Any other completed copy over that route clears it, and a hole, partial pass or revocation
-voids it; it is state, not history, so it never sets `certifiedFrom`. Joiners inherit it with the route rows.
+copy the origin anchored on its own log's boundary, granted only once a clean scan of the tail behind the anchor
+certifies a floor (`ROUTE_WHOLE`), or the snapshot join's source. The sender withdraws it when that tail falls back
+to a timestamp or a scan fails. Any other completed copy over that route clears it, and a hole, partial pass or
+revocation voids it; it is state, not history, so it never sets `certifiedFrom`. The mark holds the row's `seqId`
+from its last write (`wholeByCopyCurrent`): an earlier build moves the row, and can copy over it, without touching a
+field it does not know. Joiners inherit it with the route rows. Each claim names the origin's generation, and the
+sender counts it only when its own rows name that one generation, so another incarnation's rows are never skipped.
 Only a log answer certifies a route from that first entry: the sender announces it (`LOG_ANSWER`) before replaying,
 and the requester marks the route certified from zero unless a copy has started. A peer can ask while the clone is
 still between its restore and the proof, so the sender waits for the proof first (`awaitOwnLogProof`).

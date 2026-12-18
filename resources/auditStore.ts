@@ -2223,9 +2223,10 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 					if (kept && kept.length !== value.nodes.length) catalogue.putSync(key, { seqId: value.seqId, nodes: kept });
 				}
 				// the snapshot is the source's database, so it holds every row the source has of its own generation
+				const seqId = positionBefore(floor);
 				catalogue.putSync([SEQ_KEY, sourceId], {
-					seqId: positionBefore(floor),
-					nodes: typeof sourceGeneration === 'string' ? [{ id: sourceId, wholeByCopy: sourceGeneration }] : [],
+					seqId,
+					nodes: typeof sourceGeneration === 'string' ? [{ id: sourceId, wholeByCopy: [sourceGeneration, seqId] }] : [],
 				});
 				for (const name of identity.nodeLocalKeys ?? [])
 					for (const { key } of catalogue.getRange(catalogueRange(Symbol.for(name)))) catalogue.removeSync(key);

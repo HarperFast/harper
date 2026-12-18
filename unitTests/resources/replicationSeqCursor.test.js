@@ -709,7 +709,8 @@ describe('replication sequence-cursor write (harper-pro#603)', () => {
 				message: 'the frame after the copies recorded its sequence id',
 			});
 			const node = (routeId, originId) => readCursor(ReplicatedTable, routeId)?.nodes?.find((n) => n.id === originId);
-			assert.equal(node(81, 81).wholeByCopy, 'gen-a');
+			// the mark carries the row's position, so a build that moves the row without it leaves it stale
+			assert.deepStrictEqual(node(81, 81).wholeByCopy, ['gen-a', readCursor(ReplicatedTable, 81).seqId]);
 			assert.equal(node(81, 81).originGeneration, 'gen-a');
 			assert.equal(node(81, 81).closedFloor, now - 10);
 			assert.equal(node(81, 81).certifiedFrom, undefined);

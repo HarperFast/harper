@@ -47,7 +47,7 @@ describe('The origins a node holds the whole history of', function () {
 		await dbis.put([COPY_BOUND, getIdOfRemoteNode('whole', T.auditStore)], {
 			[getIdOfRemoteNode('copied', T.auditStore)]: 900,
 		});
-		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { whole: 1_000 });
+		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { whole: [1_000, 'g'] });
 	});
 
 	it('include an origin whose direct route began with every row it had of itself and has stayed whole since', async () => {
@@ -67,7 +67,7 @@ describe('The origins a node holds the whole history of', function () {
 				closedFloor: 1_000,
 				originGeneration: 'g',
 				fullCoverage: true,
-				wholeByCopy: 'g',
+				wholeByCopy: ['g', 2_000],
 				...extra,
 			};
 			return dbis.put([SEQ, id], { seqId: 2_000, nodes: [node] });
@@ -78,7 +78,10 @@ describe('The origins a node holds the whole history of', function () {
 		await dbis.put([COPY_BOUND, getIdOfRemoteNode('copy-bounded', T.auditStore)], {
 			[getIdOfRemoteNode('copy-bounded', T.auditStore)]: 1_900,
 		});
-		await directRow('other-generation', { wholeByCopy: 'g0' });
+		await directRow('other-generation', { wholeByCopy: ['g0', 2_000] });
+		// a build that does not keep the mark moved the row after it was written
+		await directRow('row-moved', { wholeByCopy: ['g', 1_999] });
+		await directRow('bare-generation', { wholeByCopy: 'g' });
 		await directRow('no-floor-yet', { closedFloor: undefined, originGeneration: undefined });
 		await directRow('partial', { partialHistory: true });
 		await directRow('some-tables', { fullCoverage: false });
@@ -96,7 +99,7 @@ describe('The origins a node holds the whole history of', function () {
 					closedFloor: 1_000,
 					originGeneration: 'r',
 					fullCoverage: true,
-					wholeByCopy: 'r',
+					wholeByCopy: ['r', 2_000],
 				},
 			],
 		});
@@ -108,7 +111,10 @@ describe('The origins a node holds the whole history of', function () {
 			seqId: 2_000,
 			nodes: [{ id: elsewhere, originLogKey: 2_000, originGeneration: 'g', hole: true }],
 		});
-		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { 'copied': 1_000, 'copy-bounded': 1_000 });
+		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), {
+			'copied': [1_000, 'g'],
+			'copy-bounded': [1_000, 'g'],
+		});
 	});
 
 	it('take the higher floor when a route holds an origin both by history and by its copy', async () => {
@@ -130,7 +136,7 @@ describe('The origins a node holds the whole history of', function () {
 					closedFloor: 2_000,
 					originGeneration: 'b',
 					fullCoverage: true,
-					wholeByCopy: 'b',
+					wholeByCopy: ['b', 3_000],
 				},
 			],
 		});
@@ -147,7 +153,7 @@ describe('The origins a node holds the whole history of', function () {
 				},
 			],
 		});
-		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { both: 2_000 });
+		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { both: [2_000, 'b'] });
 	});
 
 	it('holds a requester to the generation recorded for it, or with none recorded to holding none of its writes', async () => {

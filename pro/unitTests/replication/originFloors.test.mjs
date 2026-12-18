@@ -779,15 +779,16 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			routeState.attachTo(ev);
 			return ev.originRouteStates;
 		};
-		assert.deepStrictEqual(restored({ wholeOwnGeneration: 'g1' }), [
+		assert.deepStrictEqual(restored({ wholeOwnGeneration: 'g1', tailProven: 'g1' }), [
 			[1, undefined, true, undefined, 'g1'],
 			[1, undefined, false, undefined, 'g1', undefined, undefined, 'g1'],
 		]);
-		// the sender fell back to a timestamp anchor, or names no generation: the copy proves nothing whole
-		assert.deepStrictEqual(restored({}), [
-			[1, undefined, true, undefined, 'g1'],
-			[1, undefined, false, undefined, 'g1', undefined, undefined, false],
-		]);
+		// no clean scan of the tail behind the anchor yet, or one that fell back: the copy proves nothing whole
+		for (const fields of [{ wholeOwnGeneration: 'g1' }, { wholeOwnGeneration: 'g1', tailProven: false }, {}])
+			assert.deepStrictEqual(restored(fields), [
+				[1, undefined, true, undefined, 'g1'],
+				[1, undefined, false, undefined, 'g1', undefined, undefined, false],
+			]);
 		// a copy that resumed with new tables, or over part of the tables, leaves the route partial and unmarked
 		for (const fields of [{ resumedWithWidening: true }, { fullCoverage: false }])
 			assert.deepStrictEqual(restored({ ...fields, wholeOwnGeneration: 'g1' }), [
