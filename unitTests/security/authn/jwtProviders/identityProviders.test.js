@@ -1245,6 +1245,52 @@ describe('identity providers (#5166)', function () {
 				client.socket.handlers.close?.();
 			});
 
+			it('serves a packet sent right behind a CONNECT that carries a provider token', async () => {
+				const client = await connect({ username: 'unused', password: sign(), awaitConnack: false });
+				client.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
+				await waitFor(() => client.parse().find((packet) => packet.cmd === 'pingresp'), { message: 'no PINGRESP' });
+				assert.deepStrictEqual(
+					client.parse().map((packet) => packet.cmd),
+					['connack', 'pingresp']
+				);
+				client.socket.handlers.close?.();
+			});
+
+			it('leaves no expiry timer running for a connection a connected listener closed', async () => {
+				const running = new Set();
+				const realSetTimeout = globalThis.setTimeout;
+				const realClearTimeout = globalThis.clearTimeout;
+				// the token's lifetime (7,777 s, and its clock tolerance), which no other timer in the process shares
+				globalThis.setTimeout = (callback, delay, ...rest) => {
+					const timer = realSetTimeout(callback, delay, ...rest);
+					if (delay >= 7_700_000 && delay < 7_900_000) running.add(timer);
+					return timer;
+				};
+				globalThis.clearTimeout = (timer) => {
+					running.delete(timer);
+					return realClearTimeout(timer);
+				};
+				// closes as a transport does that reports the close in the same turn
+				const closeIt = (session, socket) => {
+					session.closeConnection();
+					socket.handlers.close();
+				};
+				listener.mqtt.events.once('connected', closeIt);
+				try {
+					const client = await connect({
+						username: 'unused',
+						password: sign({}, { expiresIn: 7777 }),
+						awaitConnack: false,
+					});
+					await waitFor(() => client.socket.closes > 0, { message: 'the listener did not close the connection' });
+				} finally {
+					globalThis.setTimeout = realSetTimeout;
+					globalThis.clearTimeout = realClearTimeout;
+					listener.mqtt.events.removeListener('connected', closeIt);
+				}
+				assert.strictEqual(running.size, 0);
+			});
+
 			it('refuses a provider token that fails verification as bad credentials', async () => {
 				const client = await connect({ username: 'anything', password: sign({}, { audience: 'some-other-app' }) });
 				assert.strictEqual(client.connack.reasonCode, 0x86);
