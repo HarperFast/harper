@@ -1914,7 +1914,7 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 export function auditHistoryAbortMarked(auditStore: any, nodeId: number | undefined): boolean {
 	const history = auditStore?.abortMarkedHistory;
 	if (!history) return false;
-	const name: string = ((nodeId && auditStore.logById(nodeId)) || auditStore.log).name;
+	const name: string = ((nodeId !== undefined && auditStore.logById(nodeId)) || auditStore.log).name;
 	const sequence = history.baseline.get(name);
 	if (sequence === undefined) return true;
 	const now = performance.now();
