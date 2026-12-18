@@ -203,14 +203,14 @@ export class PreparedResult {
 	#ancestors = new Set<object>();
 	#keys: Array<string | number> = [];
 	#values: unknown[] = [];
-	#keyPath: ReadonlyArray<string | null> | undefined;
+	#keyPaths: ReadonlyArray<ReadonlyArray<string | null>>;
 
 	/**
-	 * `keyPath` locates the primary key (`null` matching any array index). Bytes at or inside it stay as stored:
+	 * `keyPaths` locate the primary key (`null` matching any array index). Bytes at or inside one stay as stored:
 	 * as base64 text they could address a different, string-keyed record.
 	 */
-	constructor(value: unknown, keyPath?: ReadonlyArray<string | null>) {
-		this.#keyPath = keyPath;
+	constructor(value: unknown, keyPaths: ReadonlyArray<ReadonlyArray<string | null>> = []) {
+		this.#keyPaths = keyPaths;
 		this.#root = this.#walkObject({ '': value }, false) as { '': unknown };
 	}
 
@@ -228,13 +228,14 @@ export class PreparedResult {
 	}
 
 	#withinKey(): boolean {
-		const keyPath = this.#keyPath;
-		if (!keyPath || this.#keys.length <= keyPath.length) return false;
-		for (let index = 0; index < keyPath.length; index++) {
-			const key = this.#keys[index + 1];
-			if (keyPath[index] === null ? typeof key !== 'number' : key !== keyPath[index]) return false;
-		}
-		return true;
+		return this.#keyPaths.some((keyPath) => {
+			if (this.#keys.length <= keyPath.length) return false;
+			for (let index = 0; index < keyPath.length; index++) {
+				const key = this.#keys[index + 1];
+				if (keyPath[index] === null ? typeof key !== 'number' : key !== keyPath[index]) return false;
+			}
+			return true;
+		});
 	}
 
 	#walk(value: unknown, key: string | number, applyToJSON: boolean): unknown {

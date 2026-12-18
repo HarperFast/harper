@@ -640,7 +640,10 @@ function makeGetHandler(toolName: string, path: string, capturedClass: ResourceC
 			const data = await ResourceClass.get!(target, buildContext(context.user));
 			context.signal?.throwIfAborted();
 			if (hasAuthoredOutputSchema(ResourceClass, 'get')) return wrapToolResult(data);
-			const prepared = new PreparedResult(data, ResourceClass.primaryKey ? [ResourceClass.primaryKey] : undefined);
+			const prepared = new PreparedResult(
+				data,
+				keyAttributes(ResourceClass).map((name) => [name])
+			);
 			const rejected = rejectArrayForSchemaBearingVerb(toolName, 'get', prepared.value, ResourceClass);
 			if (rejected) return rejected;
 			const value = await prepared.readBlobs(context.signal);
@@ -679,14 +682,19 @@ function makeSearchHandler(toolName: string, path: string, capturedClass: Resour
 			const page = hasMore ? rows.slice(0, limit) : rows;
 			const result: { rows: unknown[]; nextCursor?: string } = { rows: page };
 			if (hasMore) result.nextCursor = encodeCursor(offset + limit);
-			const keyPath = ResourceClass.primaryKey ? ['rows', null, ResourceClass.primaryKey] : undefined;
-			const value = await new PreparedResult(result, keyPath).readBlobs(context.signal);
+			const keyPaths = keyAttributes(ResourceClass).map((name) => ['rows', null, name]);
+			const value = await new PreparedResult(result, keyPaths).readBlobs(context.signal);
 			context.signal?.throwIfAborted();
 			return wrapToolResult(value);
 		} catch (err) {
 			return wrapError(toolName, err);
 		}
 	};
+}
+
+// A selected `$id` carries the stored key too.
+function keyAttributes(ResourceClass: ResourceClassLike): string[] {
+	return ResourceClass.primaryKey ? [ResourceClass.primaryKey, '$id'] : ['$id'];
 }
 
 async function collectRows(rawData: unknown, signal?: AbortSignal): Promise<unknown[]> {
