@@ -77,9 +77,9 @@ describe('analytics history store', function () {
 		);
 		const [entry] = entriesOf(store, 0, 'memory');
 		assert.strictEqual(entry.key, 1000);
-		assert.deepStrictEqual(entry.metrics.sort(), ['duration', 'memory']);
-		// only the asked-for metric is decoded
+		// only the asked-for metric is decoded, and the others are not even listed
 		assert.deepStrictEqual([...entry.blocks.keys()], ['memory']);
+		assert.deepStrictEqual(entry.metrics, []);
 		assert.deepStrictEqual(rowsOf(store, entry, 'memory'), [
 			{ metric: 'memory', heapUsed: 10, count: 2, period: 60000, time: 1000 },
 		]);

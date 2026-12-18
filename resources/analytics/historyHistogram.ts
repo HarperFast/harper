@@ -8,6 +8,8 @@ export const MIN_BUCKET_INDEX = -1024;
 export const MAX_BUCKET_INDEX = 1023;
 // (base - 1) / (base + 1): the largest relative distance from a bucket's representative value to a value in it
 export const RELATIVE_ERROR = (BASE - 1) / (BASE + 1);
+// a bucket's representative value, 2LU/(L+U), as a multiple of its lower bound L
+const MIDPOINT = (2 * BASE) / (1 + BASE);
 
 export const PERCENTILES: ReadonlyArray<readonly [string, number]> = [
 	['p1', 0.01],
@@ -30,9 +32,19 @@ export function bucketIndex(value: number): number {
 	return index < MIN_BUCKET_INDEX ? MIN_BUCKET_INDEX : index > MAX_BUCKET_INDEX ? MAX_BUCKET_INDEX : index;
 }
 
+export const PERCENTILE_FRACTIONS = PERCENTILES.map(([, fraction]) => fraction);
+
 export class Histogram {
 	zero = 0;
-	counts = new Map<number, number>();
+	// ascending, unique bucket indexes and their counts
+	indexes: number[] = [];
+	counts: number[] = [];
+
+	/** Adds the next bucket of an ascending sequence, as a decoder reads them. */
+	append(index: number, count: number): void {
+		this.indexes.push(index);
+		this.counts.push(count);
+	}
 
 	record(value: number, count = 1): void {
 		if (!Number.isFinite(value) || !(count > 0)) return;
@@ -41,44 +53,72 @@ export class Histogram {
 			return;
 		}
 		const index = bucketIndex(value);
-		this.counts.set(index, (this.counts.get(index) ?? 0) + count);
+		const { indexes } = this;
+		let low = 0;
+		let high = indexes.length;
+		while (low < high) {
+			const middle = (low + high) >>> 1;
+			if (indexes[middle] < index) low = middle + 1;
+			else high = middle;
+		}
+		if (indexes[low] === index) this.counts[low] += count;
+		else {
+			indexes.splice(low, 0, index);
+			this.counts.splice(low, 0, count);
+		}
 	}
 
 	merge(other: Histogram): void {
 		this.zero += other.zero;
-		for (const [index, count] of other.counts) this.counts.set(index, (this.counts.get(index) ?? 0) + count);
+		if (!other.indexes.length) return;
+		if (!this.indexes.length) {
+			this.indexes = other.indexes.slice();
+			this.counts = other.counts.slice();
+			return;
+		}
+		const indexes: number[] = [];
+		const counts: number[] = [];
+		const a = this.indexes;
+		const b = other.indexes;
+		let i = 0;
+		let j = 0;
+		while (i < a.length || j < b.length) {
+			if (j >= b.length || (i < a.length && a[i] < b[j])) {
+				indexes.push(a[i]);
+				counts.push(this.counts[i++]);
+			} else if (i >= a.length || b[j] < a[i]) {
+				indexes.push(b[j]);
+				counts.push(other.counts[j++]);
+			} else {
+				indexes.push(a[i]);
+				counts.push(this.counts[i++] + other.counts[j++]);
+			}
+		}
+		this.indexes = indexes;
+		this.counts = counts;
 	}
 
 	get total(): number {
 		let total = this.zero;
-		for (const count of this.counts.values()) total += count;
+		for (const count of this.counts) total += count;
 		return total;
 	}
 
-	sortedIndexes(): number[] {
-		return [...this.counts.keys()].sort((a, b) => a - b);
-	}
-
 	/** Nearest-rank quantiles, each the bucket's 2LU/(L+U), which is within RELATIVE_ERROR of every value in it. */
-	quantiles(fractions: ReadonlyArray<number>): number[] {
+	quantiles(fractions: ReadonlyArray<number> = PERCENTILE_FRACTIONS): number[] {
 		const total = this.total;
 		const results: number[] = new Array(fractions.length).fill(NaN);
 		if (!(total > 0)) return results;
-		const indexes = this.sortedIndexes();
 		let next = 0;
 		let seen = this.zero;
-		const fill = (value: number) => {
-			while (next < fractions.length && seen >= Math.max(1, Math.ceil(fractions[next] * total))) {
+		while (next < fractions.length && seen >= Math.max(1, Math.ceil(fractions[next] * total))) results[next++] = 0;
+		const { indexes, counts } = this;
+		for (let i = 0; i < indexes.length && next < fractions.length; i++) {
+			seen += counts[i];
+			if (seen < Math.ceil(fractions[next] * total)) continue;
+			const value = MIDPOINT * BASE ** indexes[i];
+			while (next < fractions.length && seen >= Math.max(1, Math.ceil(fractions[next] * total)))
 				results[next++] = value;
-			}
-		};
-		fill(0);
-		for (const index of indexes) {
-			if (next >= fractions.length) break;
-			seen += this.counts.get(index);
-			const lower = BASE ** index;
-			const upper = lower * BASE;
-			fill((2 * lower * upper) / (lower + upper));
 		}
 		return results;
 	}
