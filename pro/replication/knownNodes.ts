@@ -4,6 +4,7 @@
  */
 import { table } from '../../resources/databases.ts';
 import { contextStorage } from '../../resources/transaction.ts';
+import { decodeStrictly } from '../../resources/RecordEncoder.ts';
 import { forEachReplicatedDatabase } from './replicator.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
 import { replicationConfirmation, setReplicationConfirmationDefaults } from '../../resources/DatabaseTransaction.ts';
@@ -333,9 +334,12 @@ export function isValidNodeRecord(record: unknown): boolean {
  *
  * Returns a valid node record, or `undefined` when the hostname is genuinely unknown (not range-
  * visible and no route). `isValidNodeRecord` is retained as defense-in-depth at the call sites.
+ * `tolerant: false` (identifying a peer after admission, `identifyReplicationPeer`) skips the key-only
+ * identity, which carries no `revoked_certificates`, and throws on a read fault or a row that is not a
+ * node record, so neither can read as absence and select the socket's fallback principal.
  */
-export function readNodeForAuth(name: string, routeRecord?: any): any {
-	return resolveNodeForAuth(getHDBNodeTable().primaryStore, name, routeRecord);
+export function readNodeForAuth(name: string, routeRecord?: any, tolerant = true): any {
+	return resolveNodeForAuth(getHDBNodeTable().primaryStore, name, routeRecord, tolerant);
 }
 
 /**
@@ -343,22 +347,29 @@ export function readNodeForAuth(name: string, routeRecord?: any): any {
  * unit-tested against a real (or fake) store without standing up a server. See readNodeForAuth
  * for the full root-cause rationale (harper-pro#352).
  */
-export function resolveNodeForAuth(store: any, name: string, routeRecord?: any): any {
+export function resolveNodeForAuth(store: any, name: string, routeRecord?: any, tolerant = true): any {
 	let record: any;
+	let readError: unknown;
 	try {
 		// Synchronous point read. RocksDB get() is a MaybePromise (a Promise on a block-cache miss);
 		// an un-awaited get() would return a pending Promise that isValidNodeRecord rejects, stranding
 		// the peer. getSync forces the inline read. See selfNodeReplicates.
-		record = store.getSync(name);
-	} catch {
-		// Defensive: a read error here falls through to the range-visibility check rather than
+		// a late lookup must see a decode fault, which a lenient decode returns as null
+		record = tolerant ? store.getSync(name) : decodeStrictly(() => store.getSync(name));
+	} catch (error) {
+		// Defensive: a tolerant read falls through to the range-visibility check rather than
 		// treating the peer as unknown.
-		record = undefined;
+		readError = error;
 	}
 	if (isValidNodeRecord(record)) return record;
 	// A static-route record (from replication.routes config) is already a valid descriptor and
 	// carries fields the reconstructed minimal record cannot (e.g. revoked_certificates) — prefer it.
 	if (isValidNodeRecord(routeRecord)) return routeRecord;
+	if (!tolerant) {
+		if (readError) throw readError;
+		if (record != null) throw new Error(`hdb_nodes row ${name} is not a node record`);
+		return undefined;
+	}
 	// The point lookup yielded no valid record. If the key is RANGE-VISIBLE (the scan path reliably
 	// lists v5-era rows even while the point decode transiently misreads — harper-pro#352), this is
 	// a known peer: reconstruct its identity from the key so a cryptographically-validated peer is

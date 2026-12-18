@@ -51,7 +51,7 @@ import { hasProgressingBlobSends, drainBlobSends } from './blobSendDrain.ts';
 import { server } from '../../server/Server.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
-import { verifyCertificate } from '../../security/certificateVerification/index.ts';
+import { when } from '../../utility/when.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
 import {
 	subscribeToNodeUpdates,
@@ -60,16 +60,18 @@ import {
 	shouldReplicateFromNode,
 	getReplicationSharedStatus,
 	getNodeURL,
-	isValidNodeRecord,
-	readNodeForAuth,
 } from './knownNodes.ts';
+import {
+	identifyReplicationPeer,
+	type ReplicationPeerEvidence,
+	type ReplicationPeerIdentity,
+} from './replicationPeerIdentity.ts';
 import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
 import { isWorkerPoolActive, isWorkerPoolPending } from '../../server/threads/workerPools.ts';
 import { exportIdMapping, getIdOfRemoteNode } from '../../resources/nodeIdMapping.ts';
 import * as tls from 'node:tls';
 import { ServerError } from '../../utility/errors/hdbError.js';
 import { isMainThread } from 'worker_threads';
-import { getHostnamesFromCertificate } from '../../security/keys.js';
 import { clearThisNodeName } from '../../server/nodeName';
 
 // allow this to register operations
@@ -232,7 +234,14 @@ export async function start(options) {
 				? { ...request.user, [SHARDING_CERTIFICATE_PRINCIPAL]: certificatePrincipal }
 				: request?.user;
 		});
-		replicateOverWS(ws, options, authPromise);
+		const evidence: ReplicationPeerEvidence = {
+			authorized: request.authorized,
+			peerCertificate: request.peerCertificate,
+			ip: request.ip,
+		};
+		replicateOverWS(ws, options, authPromise, () =>
+			when(identifyReplicationPeer(evidence, options.mtls, routeByHostname, false), operationPrincipalOf)
+		);
 		ws.on('error', (error) => {
 			if (error.code !== 'ECONNREFUSED') logger.error('Error in connection to ' + this.url, error.message);
 		});
@@ -261,81 +270,63 @@ export async function start(options) {
 					);
 				}
 			}
-			const hdbNodesStore = getHDBNodeTable().primaryStore;
-			// attempt to authorize by certificate common name, this is the most common means of auth
-			if (request.authorized && request.peerCertificate.subjectaltname) {
-				const hostnames = getHostnamesFromCertificate(request.peerCertificate);
-				let node: any;
-				for (const hostname of hostnames) {
-					if (!hostname) continue;
-					// readNodeForAuth decodes the hdb_nodes row (falling back to the static route record,
-					// then to a key-reconstructed identity for a present-but-undecodable row — the
-					// harper-pro#352 in-place-upgrade case). isValidNodeRecord stays as defense-in-depth.
-					const candidate = readNodeForAuth(hostname, routeByHostname.get(hostname));
-					if (isValidNodeRecord(candidate)) {
-						node = candidate;
-						break;
-					}
-				}
-				if (node) {
-					// Perform certificate verification
-					// Pass the mtls config (which may contain certificateVerification settings)
-					const verificationResult = await verifyCertificate(request.peerCertificate, options.mtls);
-					if (!verificationResult.valid) {
-						logger.warn(
-							'Certificate verification failed:',
-							verificationResult.status,
-							'for node',
-							node.name,
-							'certificate serial number',
-							request.peerCertificate.serialNumber
-						);
-						return;
-					}
-
-					// Keep manual revocation check as a fallback
-					if (node?.revoked_certificates?.includes(request.peerCertificate.serialNumber)) {
-						logger.warn(
-							'Revoked certificate used in attempt to connect to node',
-							node.name,
-							'certificate serial number',
-							request.peerCertificate.serialNumber
-						);
-						return;
-					} else {
-						request.user = node;
-						request[SHARDING_CERTIFICATE_PRINCIPAL] = node.name;
-					}
-				} else {
+			const identity = await identifyReplicationPeer(
+				{ authorized: request.authorized, peerCertificate: request.peerCertificate, ip: request.ip },
+				options.mtls,
+				routeByHostname
+			);
+			switch (identity.outcome) {
+				case 'certificate':
+					request.user = identity.node;
+					request[SHARDING_CERTIFICATE_PRINCIPAL] = identity.node.name;
+					break;
+				case 'address':
+					request.user = identity.node;
+					break;
+				case 'unverified':
+					logger.warn(
+						'Certificate verification failed:',
+						identity.status,
+						'for node',
+						identity.node.name,
+						'certificate serial number',
+						request.peerCertificate.serialNumber
+					);
+					return;
+				case 'revoked':
+					logger.warn(
+						'Revoked certificate used in attempt to connect to node',
+						identity.node.name,
+						'certificate serial number',
+						request.peerCertificate.serialNumber
+					);
+					return;
+				case 'unknown-certificate': {
 					// technically if there are credentials, we could still allow the connection, but give a warning, because we don't usually do that
-					const certName = hostnames.find((h) => h) ?? '<unknown>';
+					const certName = identity.hostnames.find((h) => h) ?? '<unknown>';
 					(request as any)._replicationAuthRejectReason =
 						`no hdb_nodes entry for ${certName}; run add_node from this node specifying the peer URL to register it`;
 					logger.warn(
-						`No node found for certificate common name/SANs: ${hostnames}, available nodes are ${Array.from(
-							hdbNodesStore
-								.getRange({})
+						`No node found for certificate common name/SANs: ${identity.hostnames}, available nodes are ${Array.from(
+							getHDBNodeTable()
+								.primaryStore.getRange({})
 								.filter(({ value }) => value)
 								.map(({ key }) => key)
 						).join(', ')} and routes ${Array.from(routeByHostname.keys()).join(
 							', '
 						)}. Run add_node from this node specifying the peer URL to register it.`
 					);
+					break;
 				}
-			} else if (request.ip) {
-				// try by IP address (readNodeForAuth: same decode-then-reconstruct path as the cert lookup)
-				const candidate = readNodeForAuth(request.ip, routeByHostname.get(request.ip));
-				if (isValidNodeRecord(candidate)) {
-					request.user = candidate;
-				} else if (!authorizationError) {
+				case 'unknown-address':
+					if (authorizationError) break;
 					(request as any)._replicationAuthRejectReason =
 						`no hdb_nodes entry for IP ${request.ip}; run add_node from this node specifying the peer URL to register it`;
 					logger.info(
 						`No node found for IP address ${request.ip}, available nodes are ${Array.from(
-							new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])
+							new Set([...getHDBNodeTable().primaryStore.getKeys(), ...routeByHostname.keys()])
 						).join(', ')}. Run add_node from this node specifying the peer URL to register it.`
 					);
-				}
 			}
 		}
 		return nextHandler(request);
@@ -382,6 +373,20 @@ export async function start(options) {
 		for (const updateContexts of contextUpdaters) updateContexts();
 	});
 }
+function operationPrincipalOf(identity: ReplicationPeerIdentity) {
+	switch (identity.outcome) {
+		case 'certificate':
+			return { ...identity.node, [SHARDING_CERTIFICATE_PRINCIPAL]: identity.node.name };
+		case 'address':
+			return identity.node;
+		case 'unverified':
+		case 'revoked':
+			return false;
+		default:
+			return undefined;
+	}
+}
+
 export function monitorNodeCAs(listener: () => void) {
 	let lastCaCount = 0;
 	// keyed 'ca-monitor' so this watcher runs concurrently with the subscription-manager and
