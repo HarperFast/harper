@@ -19,7 +19,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { PID_DIR_PATH } = require('./perPidRoot.js');
-const { headerlessPrimaryValues } = require('./recordHeaderCheck.js');
+const { headerlessPrimaryValues, clearHeaderlessExpectations } = require('./recordHeaderCheck.js');
 
 const databasesModulePath = require.resolve('#src/resources/databases');
 const globalsModulePath = require.resolve('#src/globals');
@@ -212,6 +212,7 @@ function installPerFileDatabaseTeardown(rootSuite) {
 			} catch (error) {
 				failures.push(error);
 			}
+			clearHeaderlessExpectations();
 			try {
 				// report a database that could not be dropped once, not again after every later file
 				atStart = census();
