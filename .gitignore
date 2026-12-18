@@ -68,3 +68,9 @@ test_export_terminology_test.json
 # dev-mode boots (harper dev <fixture>) symlink node_modules/harper into the
 # fixture component dir; keep those out of commits
 integrationTests/**/node_modules/
+
+# Harper's native addon's local node-gyp build
+/native/build/
+
+# Platform archives native/scripts/pack.mts writes
+/native-pack/

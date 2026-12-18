@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Fails when the harper npm package would contain a file from pro/ (Elastic-2.0) or pro's build output
-// (dist/pro/): from `npm pack --dry-run` of the checkout (the
-// lint job), or from an extracted release archive with --packed (build.sh).
+// Fails when the harper npm package would contain a file from pro/ (Elastic-2.0), pro's build output
+// (dist/pro/), native/'s sources, or a native addon of its own (harper.node ships in the
+// @harperfast/harper-<target> platform packages): from `npm pack --dry-run` of the checkout (the lint
+// job), or from an extracted release archive with --packed (build.sh).
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -9,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 
 const forbidden = [
 	/^pro\//,
+	/^native\//,
+	/^(?!(?:.*\/)?node_modules\/).*\.node$/,
 	/^dist\/pro\//,
 	/(?:^|\/)node_modules\/@harperfast\/harper-pro(?:\/|$)/,
 	/^harperfast-harper-pro-/,
@@ -50,9 +53,9 @@ if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
 	const files = packed ? packedFiles(packed) : packFiles(repo);
 	const found = forbiddenPackFiles(files);
 	if (found.length) {
-		console.error(`The harper package must not contain pro files:\n  ${found.join('\n  ')}`);
+		console.error(`The harper package must not contain pro/ or native/ files:\n  ${found.join('\n  ')}`);
 		process.exitCode = 1;
 	} else {
-		console.log(`harper package: ${files.length} files, none from pro/`);
+		console.log(`harper package: ${files.length} files, none from pro/ or native/`);
 	}
 }

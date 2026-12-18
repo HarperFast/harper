@@ -25,6 +25,9 @@ on:
       - .github/scripts/release-*.sh
       - build-tools/build.sh
       - build-tools/check-harper-pack.mts
+      - .github/workflows/native-build.yml
+      - native/scripts/pack.mts
+      - native/scripts/targets.mts
       - pro/build-tools/build-pro.sh
       - pro/build-tools/proPackage.mts
       - pro/package.pro.json
@@ -62,7 +65,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -103,15 +106,27 @@ jobs:
             '{channel: "#development-ci", text: "\($text): \($status)", blocks: [{type: "header", text: {type: "plain_text", text: $text}},
               {type: "context", elements: [{type: "mrkdwn", text: "*Status*"}, {type: "mrkdwn", text: $status}, {type: "mrkdwn", text: $link}]}]}')
           echo "payload=$payload" >> "$GITHUB_OUTPUT"
-      - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+      - uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
           payload: ${{ steps.message.outputs.payload }}
 
+  native:
+    name: Build the native platform packages
+    needs: plan
+    if: needs.plan.outputs.prepare == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/native-build.yml
+    with:
+      upload: true
+      version: ${{ needs.plan.outputs.version }}
+      ref: ${{ needs.plan.outputs.commit }}
+
   package:
     name: Build and check the npm archives
-    needs: plan
+    needs: [plan, native]
     if: needs.plan.outputs.prepare == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -128,7 +143,7 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -144,6 +159,12 @@ jobs:
         run: |
           npm run pro:package
           mv "harperfast-harper-pro-$VERSION.tgz" release-packages/
+      - name: Add the platform packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: release-packages
+          merge-multiple: true
       - name: Check the archives
         run: .github/scripts/release-packages.sh verify release-packages "$VERSION" "$HAS_PRO"
       - name: Record their digests and commit
@@ -232,7 +253,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -257,6 +278,11 @@ jobs:
           echo "manifest=$(sha256sum release/release-packages/release-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Check the registry
         run: |
+          targets=$(.github/scripts/release-packages.sh targets)
+          for target in $targets; do
+            .github/scripts/release-npm.sh preflight "@harperfast/harper-$target" "$VERSION" \
+              "release/release-packages/harperfast-harper-$target-$VERSION.tgz"
+          done
           .github/scripts/release-npm.sh preflight harper "$VERSION" "release/release-packages/harper-$VERSION.tgz"
           .github/scripts/release-npm.sh preflight @harperfast/harper "$VERSION" "release/release-packages/harperfast-harper-$VERSION.tgz"
           if [[ "$HAS_PRO" == true ]]; then
@@ -283,7 +309,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -297,6 +323,27 @@ jobs:
           .github/scripts/release-packages.sh download "$TAG" release/release-packages "$VERSION" "$HAS_PRO"
           echo "$MANIFEST  release/release-packages/release-manifest.json" | sha256sum -c -
           .github/scripts/release-packages.sh check-manifest release/release-packages "$VERSION" "$COMMIT" "$HAS_PRO"
+      - name: Publish the platform packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          targets=$(.github/scripts/release-packages.sh targets)
+          for target in $targets; do
+            .github/scripts/release-npm.sh publish "@harperfast/harper-$target" "$VERSION" \
+              "release/release-packages/harperfast-harper-$target-$VERSION.tgz"
+          done
+      # Each main package pins all seven, and npm installs it without any it cannot resolve yet; a lockfile
+      # written then omits them, and npm ci refuses that lockfile.
+      - name: Wait for the registry to serve every platform package
+        timeout-minutes: 15
+        run: |
+          targets=$(.github/scripts/release-packages.sh targets)
+          for target in $targets; do
+            archive="release/release-packages/harperfast-harper-$target-$VERSION.tgz"
+            integrity=sha512-$(openssl dgst -sha512 -binary "$archive" | base64 -w0)
+            until [ "$(npm view "@harperfast/harper-$target@$VERSION" dist.integrity 2> /dev/null)" = "$integrity" ]; do sleep 10; done
+            echo "the registry serves @harperfast/harper-$target@$VERSION"
+          done
       - name: Publish harper
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -338,14 +385,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.commit }}
-          sparse-checkout: .github/scripts
+          # native/ and utility/ name the platform packages.
+          sparse-checkout: |
+            .github/scripts
+            native/lib
+            native/scripts
+            utility
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
           package-manager-cache: false
           registry-url: 'https://registry.npmjs.org'
+      - name: Platform packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          targets=$(.github/scripts/release-packages.sh targets)
+          for target in $targets; do
+            .github/scripts/release-npm.sh promote "@harperfast/harper-$target" "$VERSION"
+          done
       - id: harper
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -395,7 +455,7 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -624,7 +684,7 @@ jobs:
             pro/Dockerfile-gpu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           check-latest: true
@@ -745,7 +805,7 @@ jobs:
             RUN_IMAGE=harperfast/node-pointer-compression:${{ steps.default.outputs.node-version }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=harperfast/harper-pro${{ env.PUSH == 'true' && ',push-by-digest=true,name-canonical=true,push=true' || '' }}
-      - name: Check pointer compression and the rebuilt uWS before any tag names the image
+      - name: Check pointer compression and uWS before any tag names the image
         if: env.PUSH == 'true'
         env:
           IMAGE: harperfast/harper-pro@${{ steps.build.outputs.digest }}
@@ -754,13 +814,9 @@ jobs:
             if (process.config.variables.v8_enable_pointer_compression !== 1) {
               console.error("pointer compression NOT enabled"); process.exit(1);
             }
-            const uws = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/uWebSockets.js";
-            if (!require("fs").existsSync(uws + "/.pointer-compression-build")) {
-              console.error("uWS pointer-compression marker missing"); process.exit(1);
-            }
-            const app = require(uws).App();
+            require("/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/dist/native/lib/uws.js").App().close();
             console.log("pointer compression enabled, heap limit:",
-              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS loads and constructs");
+              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; uWS loads and constructs");
           '
       - name: Export digest
         if: env.PUSH == 'true'
@@ -916,7 +972,7 @@ jobs:
             blocks: [{type: "header", text: {type: "plain_text", text: $text}}, {type: "context", elements: [$ARGS.positional[] | {type: "mrkdwn", text: .}]}]}' "${lines[@]}")
           echo "payload=$payload" >> "$GITHUB_OUTPUT"
       - if: steps.message.outputs.payload != ''
-        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}

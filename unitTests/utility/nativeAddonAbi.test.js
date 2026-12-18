@@ -17,15 +17,16 @@ const { buildElf64, V8_API_SYMBOLS, NODE_API_SYMBOLS } = require('./fixtures/syn
 // Shipped for every platform in their npm packages, so they exist on every CI OS
 const MODULES = path.join(__dirname, '../../node_modules');
 const NODE_API_PREBUILD = path.join(MODULES, 'argon2/prebuilds/linux-x64/argon2.glibc.node');
-const UWS = path.join(MODULES, 'uWebSockets.js');
-const V8_API_PREBUILD = path.join(
-	UWS,
-	fs.readdirSync(UWS).find((file) => /^uws_linux_x64_\d+\.node$/.test(file))
-);
-const MACH_O_PREBUILD = path.join(
-	UWS,
-	fs.readdirSync(UWS).find((file) => /^uws_darwin_arm64_\d+\.node$/.test(file))
-);
+const PPROF_PREBUILDS = path.join(MODULES, '@datadog/pprof/prebuilds');
+function pprofPrebuild(target) {
+	const directory = path.join(PPROF_PREBUILDS, target);
+	return path.join(
+		directory,
+		fs.readdirSync(directory).find((file) => /^dd_pprof\.node\.abi\d+\.node$/.test(file))
+	);
+}
+const V8_API_PREBUILD = pprofPrebuild('linux-x64');
+const MACH_O_PREBUILD = pprofPrebuild('darwin-arm64');
 
 const V8_API_ELF = buildElf64(V8_API_SYMBOLS);
 const NODE_API_ELF = buildElf64(NODE_API_SYMBOLS);
@@ -77,7 +78,7 @@ describe('nativeAddonAbi', () => {
 			assert.deepStrictEqual(scanUndefinedV8Symbols(NODE_API_PREBUILD), { kind: 'scanned', v8SymbolCount: 0 });
 		});
 
-		it('finds the V8 C++ symbols of the real uWebSockets.js prebuild', () => {
+		it('finds the V8 C++ symbols of a real @datadog/pprof prebuild', () => {
 			const scan = scanUndefinedV8Symbols(V8_API_PREBUILD);
 			assert.strictEqual(scan.kind, 'scanned');
 			assert.ok(scan.v8SymbolCount > 0, `expected V8 C++ symbols, found ${scan.v8SymbolCount}`);

@@ -1,0 +1,380 @@
+An HTTP connection's receive deadline was fixed: 8 to 12 seconds without a request byte, and during a body
+only moved by each 160 KB received, which dropped any upload slower than 16 KiB/s, while an upload the app
+paused waited without limit. An app can now time it as Node's http.Server does with keepAliveTimeout,
+headersTimeout and requestTimeout (TemplatedApp::receiveDeadlines, in milliseconds, 0 for none): a request
+starts at the connection's open or at its first byte after the previous request's body; its headers are held
+to headersTimeout and the whole request, headers included, to requestTimeout from that start, whether the
+app reads the body or not; keepAliveTimeout runs from the end of an exchange whose output has left until the
+next request's first byte. The parser's own events record those facts (the open, bytes arriving with no
+request under way, the start of a request a read left unfinished, dispatch), and one function derives the
+deadline from them and the exchange's state, so a request dispatched from the read that ended the previous
+one, or behind a reply still queued, is timed like any other. With neither header nor request deadline, a
+PROXY app still bounds the wait for the PROXY header by 10 seconds. These deadlines are absolute
+steady-clock times: the socket timer, armed at most 15 ticks (60 seconds) ahead, only wakes the socket, which
+re-arms it for the rest unless the deadline has fallen or a send deadline is due, so a deadline fires within
+4 seconds after it falls, never before, and has no upper bound. Send deadlines and a closing connection's
+lingering read keep their tick rules, and an app that sets no deadlines behaves as before.
+
+--- a/src/App.h
++++ b/src/App.h
+@@ -152,6 +152,18 @@ public:
+         return std::move(static_cast<TemplatedApp &&>(*this));
+     }
+ 
++    /* Times each connection's receive deadline by the steady clock instead of the throughput rule, as Node's
++     * http.Server applies keepAliveTimeout, headersTimeout and requestTimeout (milliseconds, 0 for none) */
++    TemplatedApp &&receiveDeadlines(uint64_t keepAliveTimeout, uint64_t headersTimeout, uint64_t requestTimeout) {
++        HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
++        httpContextData->timedReceive = true;
++        httpContextData->keepAliveTimeout = keepAliveTimeout;
++        httpContextData->headersTimeout = headersTimeout;
++        httpContextData->requestTimeout = requestTimeout;
++
++        return std::move(static_cast<TemplatedApp &&>(*this));
++    }
++
+     TemplatedApp &&filter(MoveOnlyFunction<void(HttpResponse<SSL> *, int)> &&filterHandler) {
+         httpContext->filter(std::move(filterHandler));
+ 
+--- a/src/AsyncSocket.h
++++ b/src/AsyncSocket.h
+@@ -24,6 +24,8 @@
+  * to unsigned length for everything to/from uSockets - this would however remove the opportunity
+  * to signal error with -1 (which is how the entire UNIX syscalling is built). */
+ 
++#include <algorithm>
++#include <chrono>
+ #include <cstring>
+ #include <iostream>
+ 
+@@ -84,6 +86,13 @@ protected:
+     /* An HTTP deadline falls this many 4-second ticks ahead, as us_socket_timeout(10) does */
+     static const unsigned int DEADLINE_TICKS = 3;
+ 
++    /* A timed receive deadline wakes its socket at most this many ticks ahead, and is re-armed from there */
++    static const unsigned int RECEIVE_WAKE_TICKS = 15;
++
++    static uint64_t steadyMilliseconds() {
++        return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
+     unsigned char deadlineFromNow() {
+         unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
+         return (unsigned char) ((now + DEADLINE_TICKS) % 240);
+@@ -93,14 +102,16 @@ protected:
+         AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+         unsigned int now = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
+         unsigned int nearest = 0;
+-        for (unsigned int due : {(unsigned int) asyncSocketData->receiveDeadline, (unsigned int) asyncSocketData->sendDeadline}) {
++        unsigned int receiveHorizon = asyncSocketData->receiveDue ? RECEIVE_WAKE_TICKS : DEADLINE_TICKS;
++        for (auto [due, horizon] : {std::pair<unsigned int, unsigned int>{asyncSocketData->receiveDeadline, receiveHorizon},
++                                    std::pair<unsigned int, unsigned int>{asyncSocketData->sendDeadline, DEADLINE_TICKS}}) {
+             if (due == AsyncSocketData<SSL>::NO_DEADLINE) {
+                 continue;
+             }
+             unsigned int ticks = (due + 240 - now) % 240;
+             /* A deadline is never armed for the current tick, so one due now or past is one whose sweep
+              * has not reached this socket yet: moving it a tick on could defer it again and again */
+-            if (!ticks || ticks > DEADLINE_TICKS) {
++            if (!ticks || ticks > horizon) {
+                 us_socket_timeout_due(SSL, (us_socket_t *) this);
+                 return;
+             }
+@@ -117,6 +128,19 @@ protected:
+             return;
+         }
+         asyncSocketData->receiveDeadline = armed ? deadlineFromNow() : AsyncSocketData<SSL>::NO_DEADLINE;
++        asyncSocketData->receiveDue = 0;
++        syncDeadlines();
++    }
++
++    /* Arms the receive deadline to fall at steady-clock millisecond `due`, waking at most
++     * RECEIVE_WAKE_TICKS ahead; a wake before `due` re-arms it (HttpContext's timeout handler) */
++    void setReceiveDue(uint64_t due, uint64_t now = steadyMilliseconds()) {
++        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
++        uint64_t remaining = due > now ? due - now : 0;
++        unsigned int ticks = (unsigned int) std::min<uint64_t>(std::max<uint64_t>((remaining + 3999) / 4000, 1), RECEIVE_WAKE_TICKS);
++        unsigned int timestamp = us_socket_context_timestamp(SSL, us_socket_context(SSL, (us_socket_t *) this));
++        asyncSocketData->receiveDeadline = (unsigned char) ((timestamp + ticks) % 240);
++        asyncSocketData->receiveDue = due;
+         syncDeadlines();
+     }
+ 
+@@ -132,6 +156,7 @@ protected:
+ 
+     void refreshReceiveDeadline() {
+         getAsyncSocketData()->receiveDeadline = deadlineFromNow();
++        getAsyncSocketData()->receiveDue = 0;
+         syncDeadlines();
+     }
+ 
+--- a/src/AsyncSocketData.h
++++ b/src/AsyncSocketData.h
+@@ -80,6 +80,10 @@ struct AsyncSocketData {
+     unsigned char receiveDeadline = NO_DEADLINE;
+     unsigned char sendDeadline = NO_DEADLINE;
+ 
++    /* A timed receive deadline (TemplatedApp::receiveDeadlines) falls at this steady-clock millisecond;
++     * receiveDeadline then only wakes the socket to compare. 0 for a deadline kept in ticks */
++    uint64_t receiveDue = 0;
++
+     /* A send failed in a way every later one would */
+     bool sendFailed = false;
+ 
+--- a/src/HttpContext.h
++++ b/src/HttpContext.h
+@@ -74,7 +74,11 @@ private:
+             new (us_socket_ext(SSL, s)) HttpResponseData<SSL>;
+ 
+             /* Any connected socket should timeout until it has a request */
+-            ((AsyncSocket<SSL> *) s)->setReceiveDeadline(true);
++            if (getSocketContextDataS(s)->timedReceive) {
++                ((HttpResponse<SSL> *) s)->timedConnectionOpened();
++            } else {
++                ((AsyncSocket<SSL> *) s)->setReceiveDeadline(true);
++            }
+ 
+ #ifdef UWS_REMOTE_ADDRESS_USERSPACE
+             /* Copy remote address into per-socket cache for later retrieval */
+@@ -149,6 +153,10 @@ private:
+                 return s;
+             }
+ 
++            if (httpContextData->timedReceive) {
++                ((HttpResponse<SSL> *) s)->timedBytesArrived();
++            }
++
+             /* Cork this socket */
+             ((AsyncSocket<SSL> *) s)->cork();
+ 
+@@ -205,6 +213,9 @@ private:
+                 if (!httpResponseData->hasBodyToReceive()) {
+                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_BODY_RECEIVED;
+                 }
++                if (httpContextData->timedReceive) {
++                    ((HttpResponse<SSL> *) s)->timedHeadersComplete();
++                }
+                 ((HttpResponse<SSL> *) s)->setReceiveDeadline(false);
+                 ((HttpResponse<SSL> *) s)->settleReceiveDeadline(true);
+ 
+@@ -270,7 +281,7 @@ private:
+                         httpResponse->setReceiveDeadline(false);
+                         httpResponse->settleReceiveDeadline(true);
+                     }
+-                } else if (httpResponseData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE) {
++                } else if (httpResponseData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE && !httpContextData->timedReceive) {
+                     /* Bytes read while the deadline runs move it once enough (16kb/sec) have arrived;
+                      * bytes a paused read still delivers do not count */
+                     httpResponseData->received_bytes_per_timeout += (unsigned int) data.length();
+@@ -341,6 +352,9 @@ private:
+ 
+             /* We need to uncork in all cases, except for nullptr (closed socket, or upgraded socket) */
+             if (returnedSocket != nullptr) {
++                if (httpContextData->timedReceive) {
++                    ((HttpResponse<SSL> *) s)->timedParsed();
++                }
+                 ((AsyncSocket<SSL> *) returnedSocket)->template uncork<true>();
+ 
+                 /* Output still queued holds back the deadline for the next request */
+@@ -495,6 +509,9 @@ private:
+              * the reply leaves, bounded by the send deadline, and the connection then closes as after
+              * Connection: close */
+             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
++            if (((HttpResponse<SSL> *) s)->rearmEarlyReceiveWake()) {
++                return s;
++            }
+             if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->buffer.length() &&
+                 ((HttpResponse<SSL> *) s)->sendDeadlineAhead()) {
+                 httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_DISCARDING;
+--- a/src/HttpContextData.h
++++ b/src/HttpContextData.h
+@@ -53,6 +53,13 @@ private:
+ 
+     bool proxyProtocol = false;
+ 
++    /* Set by TemplatedApp::receiveDeadlines: the receive deadline follows these, in milliseconds (0 is
++     * none), as Node's http.Server follows keepAliveTimeout, headersTimeout and requestTimeout */
++    bool timedReceive = false;
++    uint64_t keepAliveTimeout = 0;
++    uint64_t headersTimeout = 0;
++    uint64_t requestTimeout = 0;
++
+     /* If we are main acceptor, distribute to these apps */
+     std::vector<void *> childApps;
+     unsigned int roundRobin = 0;
+--- a/src/HttpParser.h
++++ b/src/HttpParser.h
+@@ -207,6 +207,12 @@ public:
+ 
+ struct HttpParser {
+ 
++public:
++    /* Whether the start of a request that has not been dispatched yet is held */
++    bool holdsRequestBytes() {
++        return fallback.length() != 0;
++    }
++
+ private:
+     std::string fallback;
+     /* This guy really has only 30 bits since we reserve two highest bits to chunked encoding parsing state */
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -59,6 +59,10 @@ private:
+         if (us_socket_is_shut_down(SSL, (us_socket_t *) this)) {
+             return;
+         }
++        if (getHttpContextData()->timedReceive) {
++            settleTimedReceiveDeadline();
++            return;
++        }
+         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+         bool owed;
+         if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
+@@ -78,6 +82,130 @@ private:
+         Super::setReceiveDeadline(owed);
+     }
+ 
++    HttpContextData<SSL> *getHttpContextData() {
++        return (HttpContextData<SSL> *) us_socket_context_ext(SSL, us_socket_context(SSL, (us_socket_t *) this));
++    }
++
++    static const uint64_t PROXY_HEADER_TIMEOUT_MS = 10000;
++
++    /* Timed receive deadlines follow facts that the parser's own events record: when the next request's
++     * first byte came (connectionOpened, timedBytesArrived, timedParsed), when the dispatched request's
++     * budget ends (timedHeadersComplete), and when the connection fell idle. settleTimedReceiveDeadline
++     * derives the deadline from them and the exchange's state, whatever path calls it */
++    void timedConnectionOpened() {
++        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
++        HttpContextData<SSL> *httpContextData = getHttpContextData();
++        uint64_t now = Super::steadyMilliseconds();
++        httpResponseData->nextStart = now;
++        /* With neither header nor request deadline, a PROXY app still bounds the wait for the PROXY header, as
++         * Harper's Node server does */
++        if (httpContextData->proxyProtocol && !httpContextData->headersTimeout && !httpContextData->requestTimeout) {
++            httpResponseData->proxyDue = now + PROXY_HEADER_TIMEOUT_MS;
++        }
++        settleTimedReceiveDeadline();
++    }
++
++    /* Bytes arrived while no request is under way: they begin the next one */
++    void timedBytesArrived() {
++        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
++        if (!httpResponseData->nextStart && (httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
++            httpResponseData->nextStart = Super::steadyMilliseconds();
++            httpResponseData->idleDue = 0;
++        }
++    }
++
++    /* After a read is parsed: the PROXY header has been decided, or not, and the start of a request the
++     * read did not complete is held */
++    void timedParsed() {
++        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
++#ifdef UWS_WITH_PROXY
++        if (httpResponseData->proxyDue && httpResponseData->proxyParser.isDecided()) {
++            httpResponseData->proxyDue = 0;
++        }
++#endif
++        if (!httpResponseData->nextStart && (httpResponseData->state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED) &&
++            httpResponseData->holdsRequestBytes()) {
++            httpResponseData->nextStart = Super::steadyMilliseconds();
++            httpResponseData->idleDue = 0;
++        }
++    }
++
++    /* A request's headers are complete and it is dispatched: its whole budget ends requestTimeout after it began */
++    void timedHeadersComplete() {
++        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
++        HttpContextData<SSL> *httpContextData = getHttpContextData();
++        uint64_t start = httpResponseData->nextStart ? httpResponseData->nextStart : Super::steadyMilliseconds();
++        httpResponseData->bodyDue = httpContextData->requestTimeout ? start + httpContextData->requestTimeout : 0;
++        httpResponseData->nextStart = 0;
++        httpResponseData->idleDue = 0;
++        httpResponseData->proxyDue = 0;
++    }
++
++    void settleTimedReceiveDeadline() {
++        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
++        HttpContextData<SSL> *httpContextData = getHttpContextData();
++        int state = httpResponseData->state;
++        if (!(state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && Super::isPaused()) {
++            /* Only a resume the poll refused leaves a finished exchange unread: the deadline closes it */
++            Super::setReceiveDeadline(true);
++            return;
++        }
++        uint64_t due = 0;
++        if (state & HttpResponseData<SSL>::HTTP_DISCARDING) {
++            due = 0;
++        } else if (state && !(state & HttpResponseData<SSL>::HTTP_BODY_RECEIVED)) {
++            /* A dispatched request's body is owed, read or not */
++            due = httpResponseData->bodyDue;
++        } else if ((state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) ||
++                   httpResponseData->buffer.length() || (Super::isCorked() && Super::getLoopData()->corkOffset)) {
++            /* A reply is owed or still leaving (queued, or corked until the uncork that settles again): a next
++             * request that has begun, and keep-alive, are timed once it has left */
++            httpResponseData->idleDue = 0;
++            due = 0;
++        } else if (httpResponseData->nextStart) {
++            /* The next request has begun: its headers are owed */
++            uint64_t start = httpResponseData->nextStart;
++            for (uint64_t timeout : {httpContextData->headersTimeout, httpContextData->requestTimeout}) {
++                if (timeout && (!due || start + timeout < due)) {
++                    due = start + timeout;
++                }
++            }
++            if (httpResponseData->proxyDue && (!due || httpResponseData->proxyDue < due)) {
++                due = httpResponseData->proxyDue;
++            }
++        } else {
++            /* The exchange is over and its output has left: the connection is idle */
++            if (!httpResponseData->idleDue) {
++                httpResponseData->idleDue = httpContextData->keepAliveTimeout ? Super::steadyMilliseconds() + httpContextData->keepAliveTimeout : UINT64_MAX;
++            }
++            due = httpResponseData->idleDue == UINT64_MAX ? 0 : httpResponseData->idleDue;
++        }
++        if (!due) {
++            if (httpResponseData->receiveDeadline != AsyncSocketData<SSL>::NO_DEADLINE) {
++                Super::setReceiveDeadline(false);
++            }
++        } else if (httpResponseData->receiveDue != due || httpResponseData->receiveDeadline == AsyncSocketData<SSL>::NO_DEADLINE) {
++            Super::setReceiveDue(due);
++        }
++    }
++
++    /* The socket timer woke for a timed receive deadline that has not fallen yet, with no send deadline
++     * due: it is re-armed for the rest */
++    bool rearmEarlyReceiveWake() {
++        AsyncSocketData<SSL> *asyncSocketData = Super::getAsyncSocketData();
++        if (!asyncSocketData->receiveDue) {
++            return false;
++        }
++        if (asyncSocketData->sendDeadline != AsyncSocketData<SSL>::NO_DEADLINE && !Super::sendDeadlineAhead()) {
++            return false;
++        }
++        if (Super::steadyMilliseconds() >= asyncSocketData->receiveDue) {
++            return false;
++        }
++        Super::setReceiveDue(asyncSocketData->receiveDue);
++        return true;
++    }
++
+     /* Once the response is complete, read on, for the rest of the body or the next request. A
+      * connection committed to close dispatches nothing more: what still arrives is read and dropped, so
+      * that unread input does not turn the close into a reset */
+--- a/src/HttpResponseData.h
++++ b/src/HttpResponseData.h
+@@ -118,6 +118,14 @@ private:
+     /* Current state (content-length sent, status sent, write called, etc */
+     int state = 0;
+ 
++    /* With timed receive deadlines, steady-clock milliseconds (0 for none): when the next request's first
++     * byte arrived, when the dispatched request's budget ends, when an idle connection's keep-alive ends
++     * (UINT64_MAX: never), and when the wait for a PROXY header ends */
++    uint64_t nextStart = 0;
++    uint64_t bodyDue = 0;
++    uint64_t idleDue = 0;
++    uint64_t proxyDue = 0;
++
+ #ifdef UWS_WITH_PROXY
+     ProxyParser proxyParser;
+ #endif

@@ -133,8 +133,8 @@ function announceDestruction(): Promise<void> {
 async function applyAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> {
 	if (args.sourceKind === 'staged_tree') return applyStagedAndProve(args);
 	await inPhase('verify', async () => {
-		// the proof resolves blob references through the configuration this process read, which a config
-		// file edited since the server started can leave with fewer blob paths than admission counted
+		// this process read the config file itself, which an edit since the server started can leave with
+		// fewer blob paths than admission counted
 		await assertBlobSnapshotRestorable(
 			args.backupDir,
 			args.backupId!,
@@ -249,7 +249,7 @@ interface ProveOptions {
 
 async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promise<RestoreEvidence> {
 	const generation = openRestoredGeneration(args.databasePath, args.databaseName);
-	if (options.blobRoots) databasePaths.set(generation.rootStore as any, options.blobRoots);
+	databasePaths.set(generation.rootStore as any, options.blobRoots ?? args.blobRoots);
 	const staged = options.blobRoots !== undefined;
 	const source = options.source ?? (staged ? 'archive' : 'backup');
 	let evidence: RestoreEvidence;

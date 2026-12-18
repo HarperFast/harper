@@ -289,3 +289,36 @@ describe('mcp/derive — hidden attributes and unrecognized types', () => {
 		assert.deepEqual(warnings, []);
 	});
 });
+
+describe('mcp/derive — deprecated attributes', () => {
+	const attributes = [
+		{ name: 'id', type: 'ID', isPrimaryKey: true },
+		{ name: 'name', type: 'String' },
+		{
+			name: 'nick',
+			type: 'String',
+			description: 'Old name.',
+			deprecated: { reason: 'use name', sunset: '2027-06-01' },
+		},
+		{ name: 'legacyCode', type: 'Int', deprecated: {} },
+		{ name: 'owner', type: 'Owner', relationship: { from: 'ownerId' }, deprecated: { reason: 'use owners' } },
+	];
+
+	it('marks a deprecated field on the write and read schemas, with the reason in its description', () => {
+		for (const schema of [deriveUpdateSchema(attributes), deriveGetOutputSchema(attributes)]) {
+			assert.deepStrictEqual(schema.properties.nick, {
+				type: 'string',
+				description: 'Old name.\n\nDeprecated (sunset 2027-06-01): use name',
+				deprecated: true,
+			});
+			assert.deepStrictEqual(schema.properties.legacyCode, { type: 'integer', deprecated: true });
+			assert.strictEqual(schema.properties.name.deprecated, undefined);
+		}
+	});
+
+	it('marks a deprecated relationship on the read schema', () => {
+		const { owner } = deriveGetOutputSchema(attributes).properties;
+		assert.strictEqual(owner.deprecated, true);
+		assert.match(owner.description, /Deprecated: use owners$/);
+	});
+});

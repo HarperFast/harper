@@ -640,6 +640,83 @@ describe('Resuming a subscription with a retention check and no generation', fun
 			assert.strictEqual(await subscription.resumeVerified, true);
 			subscription.end();
 		});
+
+		it('with portablePositions, replays from a position that names no generation and verifies it', async () => {
+			const T = tableInOwnDatabase();
+			const positions = await writeEach(T, 3);
+			const { subscription, events } = await resumeChecked(T, positions[0], { portablePositions: true });
+			assert.strictEqual(await subscription.resumeVerified, true);
+			assert.deepStrictEqual(valuesOf(events), [1, 2]);
+			subscription.end();
+			const record = await T.subscribe({
+				id: 'r2',
+				checkRetention: true,
+				portablePositions: true,
+				startTime: positions[1],
+				listener: () => {},
+			});
+			assert.strictEqual(await record.resumeVerified, true);
+			record.end();
+		});
+
+		it('refuses portablePositions combined with reportProgress or a generation with 400', async () => {
+			const T = tableInOwnDatabase();
+			const positions = await writeEach(T, 1);
+			for (const request of [
+				{ reportProgress: true },
+				{ databaseGeneration: getDatabaseGeneration(T.auditStore).id },
+				{ rawEvents: true },
+			]) {
+				await assert.rejects(
+					resumeChecked(T, positions[0], { portablePositions: true, ...request }),
+					(error) => error instanceof ClientError && error.statusCode === 400
+				);
+			}
+		});
+
+		it('refuses portablePositions on a table that does not replicate with 400', async () => {
+			const name = `ResumeLocal${++sequence}`;
+			const T = table({
+				table: name,
+				database: `resume_${name}`,
+				audit: true,
+				replicate: false,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			const positions = await writeEach(T, 1);
+			await assert.rejects(
+				resumeChecked(T, positions[0], { portablePositions: true }),
+				(error) => error instanceof ClientError && error.statusCode === 400
+			);
+		});
+
+		it('with portablePositions, ends with the 410 when a prune reaches history the replay has not read', async () => {
+			const T = tableInOwnDatabase();
+			const positions = await writeEach(T, 250);
+			const { subscription, events } = await resumeChecked(T, positions[0], {
+				portablePositions: true,
+				onEvent: (_event, events) => {
+					if (events.length === 1) raiseAuditFloor(T.auditStore, positions[200]);
+				},
+			});
+			assert.strictEqual(await subscription.resumeVerified, false);
+			assert.ok(events.at(-1) instanceof ResumeHistoryUnavailableError, `ended with ${events.at(-1)}`);
+			assert.ok(events.length < 200, 'the replay stopped at the first check after the prune');
+		});
+
+		it('with portablePositions, ends a live subscription at a reload marker rather than re-snapshotting', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('seed', { value: 0 });
+			const events = [];
+			const subscription = await T.subscribe({
+				omitCurrent: true,
+				portablePositions: true,
+				listener: (event) => events.push(event),
+			});
+			await T.writeReloadMarker();
+			await waitFor(() => subscription.closed);
+			assert.strictEqual(events.at(-1)?.code, 'RESUME_HISTORY_UNAVAILABLE');
+		});
 		return;
 	}
 

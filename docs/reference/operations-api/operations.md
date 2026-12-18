@@ -245,7 +245,7 @@ Detailed documentation: [REST Querying Reference](../rest/querying.md)
 
 ### `insert`
 
-Inserts one or more records. If a primary key is not provided, a GUID or auto-increment value is generated.
+Inserts one or more records. If a primary key is not provided, a GUID or auto-increment value is generated. <VersionBadge type="changed" version="v5.5.0" /> The response lists the key of each inserted record in `inserted_hashes`, generated keys included, and the key of each record skipped because it already exists in `skipped_hashes`.
 
 ```json
 {
@@ -271,7 +271,7 @@ Updates one or more records. Primary key must be supplied for each record.
 
 ### `upsert`
 
-Updates existing records and inserts new ones. Matches on primary key if provided.
+Updates existing records and inserts new ones. Matches on primary key if provided. <VersionBadge type="changed" version="v5.5.0" /> The response lists the key of each record written in `upserted_hashes`, including any key generated for a record sent without one.
 
 ```json
 {
@@ -643,6 +643,9 @@ Detailed documentation: [JWT Authentication](../security/jwt-authentication.md)
 | `add_oidc_trust`               | Creates or replaces an OIDC trust policy                   | super_user             |
 | `list_oidc_trust`              | Lists all OIDC trust policies, including disabled ones     | super_user             |
 | `drop_oidc_trust`              | Deletes an OIDC trust policy                               | super_user             |
+| `add_identity_provider`        | Creates or replaces a trusted external identity provider   | super_user             |
+| `list_identity_providers`      | Lists identity providers, including disabled ones          | super_user             |
+| `drop_identity_provider`       | Deletes an identity provider                               | super_user             |
 
 ### `create_authentication_tokens`
 
@@ -682,6 +685,39 @@ Creates a new operation token from an existing refresh token.
 	"operation": "refresh_operation_token",
 	"refresh_token": "EXISTING_REFRESH_TOKEN"
 }
+```
+
+### Identity Providers
+
+<VersionBadge version="v5.5.0" />
+
+Trust JSON Web Tokens from an external identity provider, so a request carrying one is authenticated as a user built from the token, with no Harper user record. Providers live in the replicated `system.hdb_identity_provider` table. See [External Identity Providers](../security/identity-providers.md) for every field and how tokens are checked.
+
+#### `add_identity_provider`
+
+```json
+{
+	"operation": "add_identity_provider",
+	"name": "acme",
+	"issuer": "https://acme.us.auth0.com/",
+	"audience": "https://api.acme.example",
+	"algorithms": ["RS256"],
+	"roles": { "claim": "https://acme.example/roles", "map": { "admin": "acme_admin" }, "default": "acme_member" }
+}
+```
+
+Returns a `warning` when a mapped role does not exist or grants `super_user` or `cluster_user`; tokens mapped to such a role are refused.
+
+#### `list_identity_providers`
+
+```json
+{ "operation": "list_identity_providers" }
+```
+
+#### `drop_identity_provider`
+
+```json
+{ "operation": "drop_identity_provider", "name": "acme" }
 ```
 
 ### OIDC Trusted Publishing
@@ -1022,7 +1058,7 @@ Additional parameters:
 - `install_allow_scripts` — set to `true` to allow npm pre/post install scripts (disabled by default)
 - `credentials` — credentials for installing a component from a private npm registry or private git repository (see below)
 - `deployment_timeout` <VersionBadge version="v5.1.4" /> — how long, in milliseconds, a peer waits to receive the replicated deployment payload before failing (default: `120000`)
-- `ignore_replication_errors` <VersionBadge version="v5.1.4" /> — set to `true` to treat a peer that fails to receive the deploy as non-fatal instead of failing the whole operation. By default a failed peer causes `deploy_component` to return a non-2xx status; the component is still deployed (and, if requested, restarted) on the origin node.
+- `ignore_replication_errors` <VersionBadge version="v5.1.4" /> — set to `true` to treat a peer that fails to receive the deploy as non-fatal instead of failing the whole operation. By default a failed peer causes `deploy_component` to return a non-2xx status; the component is still deployed (and, if requested, restarted) on the origin node. The error lists each failed peer in `failed_peers`, as its entry in the deployment's `peer_results`. <VersionBadge type="changed" version="v5.5.0" /> A peer that answered with an error that has an HTTP status also has `statusCode`, the status that peer decided; a peer that was not reached or did not answer has none. A peer older than v5.4.2 sends only its error's text, so its entry has `statusCode` only for a `ClientError`, which reads as `400`.
 - `activate` <VersionBadge version="v5.3.0" /> — set to `false` to build and install the component without making it live. See [Staging a build and activating it later](#staging-a-build-and-activating-it-later).
 - `deployment_id` <VersionBadge version="v5.3.0" /> — make a staged build live, or return to a release a later deploy replaced. Takes no build inputs of its own. See [Going back to a previous release](#going-back-to-a-previous-release).
 
@@ -1397,7 +1433,7 @@ Three operations edit a component's `.env` file without ever returning a value. 
 
 All three take a `project` (the component directory name) and an optional `file`, which defaults to `.env`. `file` must name an env file — `.env` or `.env.<suffix>` such as `.env.local` — and is rejected otherwise. Key names must match `[A-Za-z0-9_.-]+`, the character set the `.env` parser accepts.
 
-`set_env_value` and `delete_env_value` replicate. The node that receives the request edits its own file, then sends the edit once to each peer. The response's `replicated` array has one entry per peer, naming it in `node`. A peer that could not be reached, or that answered with an error, is listed with `"status": "failed"` and a `reason`. Harper does not retry it, so that node's file may not have the edit. The request still succeeds, so check `replicated` for a `failed` entry. Once that peer is back, send the affected keys' current state again: their current values, or a delete for keys that should still be absent. A resend reaches every node, so resending the original request is safe only if no later edit changed those keys. Deleting a key that is not present is not an error.
+`set_env_value` and `delete_env_value` replicate. The node that receives the request edits its own file, then sends the edit once to each peer. The response's `replicated` array has one entry per peer, naming it in `node`. A peer that could not be reached, or that answered with an error, is listed with `"status": "failed"` and a `reason`. Harper does not retry it, so that node's file may not have the edit. The request still succeeds, so check `replicated` for a `failed` entry. <VersionBadge type="changed" version="v5.5.0" /> When the peer answered with an error that has an HTTP status, the entry also has `statusCode`, the status the peer decided; a peer that was not reached or did not answer has none. A peer older than v5.4.2 sends only its error's text, so its entry has `statusCode` only for a `ClientError`, which reads as `400`. Once that peer is back, send the affected keys' current state again: their current values, or a delete for keys that should still be absent. A resend reaches every node, so resending the original request is safe only if no later edit changed those keys. Deleting a key that is not present is not an error.
 
 An edit changes the file, not the running components. [`loadEnv`](../environment-variables/overview.md) reads a `.env` file into `process.env` when the component loads, and reads only the files its `files` option names. When a file it has already loaded changes, it does not reload the values. It flags the node as needing a restart instead, so `get_status` reports `restartRequired: true`. Until the node's worker threads restart, running code still sees the old value of a changed key, and still sees a deleted key. To apply an edit, restart the workers on every node, for example with [`restart_service`](#restart_service) using `"service": "http_workers"` and `"replicated": true`, which restarts the nodes one at a time. When `harper dev` runs an application directory, it restarts the workers on its own when the flag is set.
 
@@ -2230,7 +2266,9 @@ Values are **persisted**, stored in the `hdb_status` table in the `system` datab
 
 These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes).
 
-On Harper Fabric, the `status-check` component answers the load balancer from the `availability` record, so that record decides whether a node receives traffic. See [Load Balancing and Node Availability](/fabric/load-balancing).
+On Harper Fabric, the `status-check` component answers the load balancer from `get_status {id: 'availability'}`, so that value decides whether a node receives traffic; a component that reads the `hdb_status` record directly does not see a drain from `status.drainOnLoadFailure`. See [Load Balancing and Node Availability](/fabric/load-balancing).
+
+With [`status.drainOnLoadFailure`](../configuration/options.md#statusdrainonloadfailure) <VersionBadge version="v5.5.0" /> on, `get_status` reports `availability` as `Unavailable`, with a `message` naming the failed components, while a component has failed to load on a thread that serves requests, in both the `id` form and the `systemStatus` of the summary. An operator's `Unavailable` always wins, and the stored record is served again once the component loads.
 
 ```json
 { "operation": "set_status", "id": "primary", "status": "active" }
@@ -2795,7 +2833,7 @@ Detailed documentation: [Analytics Operations](../analytics/operations.md)
 
 ### `get_analytics`
 
-Retrieves analytics data. Supports `start_time`/`end_time` (Unix ms), `get_attributes`, and `conditions` (same format as `search_by_conditions`, including its [null and omitted value rules](../rest/querying.md#null-and-omitted-values)).
+Retrieves analytics data. Supports `start_time`/`end_time` (Unix ms), `get_attributes`, `bucket_ms` (one row per bucket for each node and series; see [Bucketing](../analytics/operations.md#bucketing)), and `conditions` (same format as `search_by_conditions`, including its [null and omitted value rules](../rest/querying.md#null-and-omitted-values)).
 
 ```json
 {
