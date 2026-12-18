@@ -119,7 +119,7 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 				await waitFor(
 					async () => {
 						await rest(`/Origin/primer-${++primer}`, 'PUT', { name: 'primer' });
-						return frames.length > 0;
+						return frames.some((frame) => String(frame.data?.id).startsWith('primer-'));
 					},
 					{ timeout: 30_000, interval: 250, message: 'the Mirror event stream never delivered' }
 				);

@@ -3991,8 +3991,9 @@ export function makeTable(options): TableResourceClass {
 					if (hasSubscribe && trackDeletes == undefined) trackDeletes = true;
 					const subscriptionOptions = {
 						// a table's writers include threads that never run this, so one thread reads its log for all of
-						// them, and nothing is applied while that thread is being replaced (DESIGN.md)
-						crossThreads: subscribesToTableLog(source) ? undefined : false,
+						// them, and nothing is applied while that thread is being replaced (DESIGN.md); a thread with
+						// no worker index is never that thread, and keeps reading its own writes
+						crossThreads: applicationWorkerIndex() != null && subscribesToTableLog(source) ? undefined : false,
 						// this is used to indicate that we want, if possible, immediate notification of writes
 						// within the process (not supported yet)
 						inTransactionUpdates: true,
@@ -18637,7 +18638,6 @@ export function subscribesToTableLog(source: any): boolean {
 			tableSubscribeStatics.has(source.getResource)
 		);
 	} catch {
-		// an accessor that throws is an override too
 		return false;
 	}
 }
