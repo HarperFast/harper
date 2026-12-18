@@ -48,3 +48,20 @@ export class SeedAuthLocation extends Resource {
 		return { seeded: id };
 	}
 }
+
+// The same record with a second file-backed blob: in-place repair pairs only single-blob rows.
+export class SeedTwoBlobAuthLocation extends Resource {
+	static loadAsInstance = false;
+
+	async get(target) {
+		target.checkPermission = false;
+		const id = Number(target.id);
+		await tables.AuthLocation.put(id, {
+			id,
+			name: 'auth location ' + id,
+			image: blobForId(id),
+			thumbnail: blobForId(id + 1000),
+		});
+		return { seeded: id };
+	}
+}

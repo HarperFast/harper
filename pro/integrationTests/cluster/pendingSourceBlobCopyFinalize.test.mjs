@@ -9,6 +9,9 @@
  * is owed O's records by its own route to O, skips it once and finishes its copy from S. Unfixed, S
  * answers 503 for good and B's copy never finalizes.
  *
+ * Suite 3, the relay's placeholder belongs to a record with two blobs: no later delivery from O would
+ * repair it in place, so B holds it as before and records the hole when the budget is spent.
+ *
  * Suite 2, the placeholder is on the record's origin, the only route that carries it: the receiver
  * holds, as before, and the harper-pro#432 budget exhausts on the copy-finalize reconnect path at the
  * configured cycle count.
@@ -91,9 +94,9 @@ const recordCount = (node, signal) =>
 		.then((r) => r.record_count ?? 0)
 		.catch(() => 0);
 
-async function seed(node, ids) {
+async function seed(node, ids, endpoint = 'SeedAuthLocation') {
 	for (const id of ids) {
-		const response = await fetchWithRetry(node.httpURL + '/SeedAuthLocation/' + id);
+		const response = await fetchWithRetry(node.httpURL + '/' + endpoint + '/' + id);
 		ok(response.ok, `seeding record ${id} failed: HTTP ${response.status}`);
 	}
 }
@@ -150,35 +153,44 @@ const receiverOptions = (host, replication) => ({
 	},
 });
 
+// O (origin), S (relay holding one of O's blobs as a placeholder) and B, which is to copy from S.
+const relayCluster = (ctx, receiverReplication) => async () => {
+	const hostO = await getNextAvailableLoopbackAddress();
+	const hostS = await getNextAvailableLoopbackAddress();
+	const hostB = await getNextAvailableLoopbackAddress();
+	const O = await startWithComponents(ctx, hostO, RECEIVER_FIXTURES, { config: sharedConfig(hostO) });
+	// the injector stamps the first blob S writes, which is one it receives from O
+	const S = await startWithComponents(ctx, hostS, SOURCE_FIXTURES, placeholderOptions(hostS));
+	const B = await startWithComponents(ctx, hostB, RECEIVER_FIXTURES, receiverOptions(hostB, receiverReplication));
+	ctx.nodes = [O, S, B];
+};
+
+// Seeds O, lets S receive it and stamp one blob, takes O down, then has B copy from S.
+async function copyFromRelayWithOriginDown(ctx, seedEndpoint) {
+	const [O, S, B] = ctx.nodes;
+	const ids = Array.from({ length: SEED_RECORDS }, (_, id) => id);
+	await seed(O, ids, seedEndpoint);
+	await holdsRecords(O, SEED_RECORDS);
+	ok(await waitForPort(O.hostname, 9933), `O never listened on ${O.hostname}:9933`);
+	await addNode(S, O);
+	await holdsRecords(S, SEED_RECORDS);
+	await stampedPlaceholder(S);
+
+	// Nothing can now complete S's placeholder, and no node B can reach holds the blob.
+	await teardownHarper({ harper: O });
+	ctx.nodes = [S, B];
+	ok(await waitForPort(S.hostname, 9933), `S never listened on ${S.hostname}:9933`);
+	await addNode(B, S);
+	return { O, S, B };
+}
+
 suite("A relay's PENDING placeholder does not hold a base copy (#5527)", { timeout: 300000 }, (ctx) => {
-	before(async () => {
-		const hostO = await getNextAvailableLoopbackAddress();
-		const hostS = await getNextAvailableLoopbackAddress();
-		const hostB = await getNextAvailableLoopbackAddress();
-		const O = await startWithComponents(ctx, hostO, RECEIVER_FIXTURES, { config: sharedConfig(hostO) });
-		// the injector stamps the first blob S writes, which is one it receives from O
-		const S = await startWithComponents(ctx, hostS, SOURCE_FIXTURES, placeholderOptions(hostS));
-		const B = await startWithComponents(ctx, hostB, RECEIVER_FIXTURES, receiverOptions(hostB));
-		ctx.nodes = [O, S, B];
-	});
+	before(relayCluster(ctx));
 
 	after(teardown(ctx));
 
 	test('the copy from the relay finalizes past the placeholder, and later writes replicate', async () => {
-		const [O, S, B] = ctx.nodes;
-		const ids = Array.from({ length: SEED_RECORDS }, (_, id) => id);
-		await seed(O, ids);
-		await holdsRecords(O, SEED_RECORDS);
-		ok(await waitForPort(O.hostname, 9933), `O never listened on ${O.hostname}:9933`);
-		await addNode(S, O);
-		await holdsRecords(S, SEED_RECORDS);
-		await stampedPlaceholder(S);
-
-		// Nothing can now complete S's placeholder, and no node B can reach holds the blob.
-		await teardownHarper({ harper: O });
-		ctx.nodes = [S, B];
-		ok(await waitForPort(S.hostname, 9933), `S never listened on ${S.hostname}:9933`);
-		await addNode(B, S);
+		const { S, B } = await copyFromRelayWithOriginDown(ctx);
 
 		const skipped = new RegExp(
 			`Blob \\S+ for record \\S+ is unrecoverable at source ${escapeRegExp(S.hostname)} [^\\n]*${escapeRegExp(NEVER_RECEIVED)}`,
@@ -205,6 +217,49 @@ suite("A relay's PENDING placeholder does not hold a base copy (#5527)", { timeo
 		ok(!bLog.includes('has a replication hole'), 'the skip recorded a replication hole');
 	});
 });
+
+suite(
+	"A relay's placeholder for a two-blob record is held, then recorded as a hole (#5527)",
+	{ timeout: 300000 },
+	(ctx) => {
+		// Cycles only, so the count asserted below is exact.
+		before(relayCluster(ctx, { blobGapEscalationCycles: ESCALATION_CYCLES, blobGapEscalationMs: 0 }));
+
+		after(teardown(ctx));
+
+		test('the copy holds the blob for the budget, records the hole, and then finalizes', async () => {
+			const { O, S, B } = await copyFromRelayWithOriginDown(ctx, 'SeedTwoBlobAuthLocation');
+
+			const escalation = await waitForCondition(
+				async () =>
+					(await readLog(B)).match(
+						/stayed transiently unavailable at source .*blob-gap escalation budget exhausted after (\d+) reconnect cycle/
+					) ?? false,
+				{ timeoutMs: 180000, description: 'B to spend the budget on the two-blob record (a skip would never get here)' }
+			);
+			equal(Number(escalation[1]), ESCALATION_CYCLES, `escalated after ${escalation[1]} cycles`);
+			const bLog = await readLog(B);
+			ok(
+				new RegExp(
+					`Blob save failed for \\S+ from ${escapeRegExp(S.hostname)} [^\\n]*${escapeRegExp(NEVER_RECEIVED)}`
+				).test(bLog),
+				'B should have held the never-received answer as a transient gap'
+			);
+			ok(!bLog.includes('is unrecoverable at source'), 'B skipped a blob no later delivery could repair in place');
+			ok(
+				new RegExp(
+					`AuthLocation from ${escapeRegExp(O.hostname)} has a replication hole on this node \\(blob its source could not send\\)`
+				).test(bLog),
+				'B recorded no replication hole for the blob it gave up on'
+			);
+
+			// The copy finalizes once the delivery is given up: a later record replicates.
+			await holdsRecords(B, SEED_RECORDS);
+			await seed(S, [100]);
+			await holdsRecords(B, SEED_RECORDS + 1);
+		});
+	}
+);
 
 suite("A PENDING placeholder on the record's origin is held, within the budget (#5527)", { timeout: 300000 }, (ctx) => {
 	before(async () => {
