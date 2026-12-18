@@ -51,7 +51,7 @@ Each element gets its own target (`elementTargetFactory`) without `checkPermissi
 
 ## Full PUT resequencing
 
-`_writeUpdate` replays every retained newer patch onto an out-of-order PUT, or skips it. A newer `invalidate` entry is a boundary: test the entry, not the `INVALIDATED` flag. An incomplete walk converges only by full copy (#1148); one with no patches still skips on an `INVALIDATED` head (#3469; `outOfOrderInvalidatedHead.test.js`).
+`_writeUpdate` replays every newer patch onto a late PUT, or skips it. A newer `invalidate` entry is a boundary: test it, not the `INVALIDATED` flag. An incomplete walk keeps head-held fields (`remainingAgainstRecord`; #1148); one with no patches skips on an `INVALIDATED` head (#3469; `outOfOrderInvalidatedHead.test.js`).
 
 ## Database generation and resumable positions
 

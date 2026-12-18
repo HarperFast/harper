@@ -232,16 +232,14 @@ describe('Resolved audit references fold once', function () {
 				const key = T.primaryStore.getEntry('local-0').version;
 				async function setHead(version, refs = []) {
 					const entry = T.primaryStore.getEntry('victim');
+					const value = { ...entry.value };
+					delete value.folded;
 					await root.transaction((native) =>
-						recordUpdater(T.primaryStore, T.tableId, T.auditStore)(
-							'victim',
-							{ ...entry.value },
-							entry,
-							version,
-							0,
-							false,
-							{ transaction: native, nodeId: 0, additionalAuditRefs: refs }
-						)
+						recordUpdater(T.primaryStore, T.tableId, T.auditStore)('victim', value, entry, version, 0, false, {
+							transaction: native,
+							nodeId: 0,
+							additionalAuditRefs: refs,
+						})
 					);
 				}
 				await setHead(key);
@@ -277,7 +275,7 @@ describe('Resolved audit references fold once', function () {
 						});
 					}
 					const resource = await T.getResource('victim', protectedContext);
-					await resource._writeUpdate('victim', { label: 'newest' }, false, {
+					await resource._writeUpdate('victim', { label: 'newest', folded: 'newest' }, false, {
 						isNotification: true,
 						nodeId: protectedOrigin,
 						version: key - 1,
@@ -336,7 +334,13 @@ describe('Resolved audit references fold once', function () {
 							},
 						};
 					};
-					await deliver(older, secondKey + 2, key - 3, { id: 'victim', label: 'older', retained: true }, true);
+					await deliver(
+						older,
+						secondKey + 2,
+						key - 3,
+						{ id: 'victim', label: 'older', retained: true, folded: 'older' },
+						true
+					);
 				} finally {
 					T.auditStore.getRange = getRange;
 				}
@@ -356,7 +360,15 @@ describe('Resolved audit references fold once', function () {
 				}
 				assert.deepStrictEqual(
 					{ ...(await T.get('victim')) },
-					{ id: 'victim', label: 'newest', middle: true, second: true, unknown: 'new', retained: true }
+					{
+						id: 'victim',
+						label: 'seed',
+						middle: true,
+						second: true,
+						unknown: 'new',
+						retained: true,
+						folded: 'newest',
+					}
 				);
 				await T.put('reset', { count: 0, omitted: true });
 				const resetSeed = T.primaryStore.getEntry('reset').version;
