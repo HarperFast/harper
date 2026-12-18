@@ -24,6 +24,11 @@ function failingPointReads(store) {
 	});
 }
 
+// the same preference as probeRawRow
+function rawReader(store) {
+	return typeof store.getBinarySync === 'function' ? store.getBinarySync : store.getBinary;
+}
+
 describe('probeNodeRow raw-byte fallback against the real hdb_nodes store', function () {
 	this.timeout(30_000);
 	const table = () => getHDBNodeTable();
@@ -34,7 +39,8 @@ describe('probeNodeRow raw-byte fallback against the real hdb_nodes store', func
 
 	it('reads raw bytes synchronously, so a cold cache cannot defer the decision', async () => {
 		const store = table().primaryStore;
-		const rawRead = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? store.getBinary : store.getBinarySync;
+		if (process.env.HARPER_STORAGE_ENGINE !== 'lmdb') assert.strictEqual(typeof store.getBinarySync, 'function');
+		const rawRead = rawReader(store);
 		assert.strictEqual(typeof rawRead, 'function');
 		await table().put({ name: NAME, url: 'wss://probe-real-store-peer:9933', replicates: true });
 		await waitFor(() => store.getSync(NAME)?.name === NAME);
@@ -55,7 +61,8 @@ describe('probeNodeRow raw-byte fallback against the real hdb_nodes store', func
 		await table().delete(NAME);
 		await waitFor(() => table().primaryStore.getSync(NAME) == null);
 		const store = failingPointReads(table().primaryStore);
-		assert.ok(store.getBinarySync?.(NAME) ?? store.getBinary?.(NAME), 'the tombstone keeps stored bytes');
+		const raw = rawReader(store).call(store, NAME);
+		assert.ok(raw && typeof raw.then !== 'function', 'the tombstone keeps stored bytes');
 		assert.strictEqual(probeNodeRow(store, NAME).outcome, 'deleted');
 		assert.strictEqual(resolveNodeForAuth(store, NAME), undefined);
 	});

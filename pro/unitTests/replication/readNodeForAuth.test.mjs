@@ -312,9 +312,6 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 		expect(isValidNodeRecord(resolved)).to.equal(true);
 	});
 
-	// Negative case against the same real-store machinery: a genuinely absent key (no row, no route)
-	// still yields undefined -> isValidNodeRecord false -> auth correctly requires credentials. The
-	// fix recovers undecodable *known* peers, it does not authorize unknown hostnames.
 	it('the point read decides an absent key and a tombstone, without the raw-byte fallback', async () => {
 		const { probeNodeRow } = await import('#src/pro/replication/knownNodes');
 		for (const store of [emptyStore, tombstoneStore]) {
@@ -332,6 +329,9 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 		}
 	});
 
+	// Negative case against the same real-store machinery: a genuinely absent key (no row, no route)
+	// still yields undefined -> isValidNodeRecord false -> auth correctly requires credentials. The
+	// fix recovers undecodable *known* peers, it does not authorize unknown hostnames.
 	it('a genuinely unknown hostname still resolves to undefined (credentials required)', () => {
 		const resolved = resolveNodeForAuth(emptyStore, 'stranger');
 		expect(resolved).to.equal(undefined);
@@ -451,11 +451,15 @@ describe('probeNodeRow outcomes for a point read that throws', () => {
 	});
 
 	it('a row whose raw read also fails is unreadable, not deleted', () => {
+		let rawReads = 0;
 		const store = throwing('IO error: read failed');
+		store.encoder = { decode: () => null };
 		store.getBinarySync = () => {
+			rawReads++;
 			throw new Error('IO error: read failed');
 		};
 		expect(probeNodeRow(store, 'ipnode4').outcome).to.equal('unreadable');
+		expect(rawReads).to.equal(1);
 	});
 
 	it('an unreadable row leaves the send-authorization watch to re-probe and keeps the peer on the scan', () => {

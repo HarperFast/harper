@@ -150,7 +150,7 @@ A removed node that missed the removal (it was down or unreachable) still lists 
 
 - a `replication.routes` entry for it on this node, which is configuration and is honored: remove the route too (see [Cluster Delete Routes](#cluster-delete-routes)) and restart, since routes are read when replication starts;
 - a credential it kept from being added with `retain_authorization`: revoke or rotate that credential;
-- a certificate that also names a current member: the certificate's common name and each DNS subject alternative name are tried in turn, and the first that names a member or route admits the connection as that member. Revoke the certificate (at its CA, or by adding its serial number to `revoked_certificates`, see [Revoking Certificates](./overview.md#revoking-certificates)), or issue each node a certificate that names only itself.
+- a certificate that also names a current member: the certificate's common name and each DNS subject alternative name are tried in turn, and the first that names a member or route admits the connection as that member. Add its serial number to that member's `revoked_certificates` (see [Revoking Certificates](./overview.md#revoking-certificates)), which is always checked. Revoking it at the CA only takes effect while CRL or OCSP checking is enabled, and issuing new certificates to the other nodes does not revoke the one the removed node still holds.
 
 **Parameters**:
 
