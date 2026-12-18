@@ -2215,14 +2215,18 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				if (existsSync(join(boundaries, nodeName))) renameSync(join(boundaries, nodeName), join(boundaries, 'local'));
 				renameSync(named, local);
 			}
-			const { sourceId, floor } = joined!;
+			const { sourceId, floor, sourceGeneration } = joined!;
 			catalogue.transactionSync(() => {
 				for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY))) {
 					// what a peer relayed back of a node's own writes is never read while they are its own
 					const kept = value?.nodes?.filter?.((node: any) => node?.id !== sourceId);
 					if (kept && kept.length !== value.nodes.length) catalogue.putSync(key, { seqId: value.seqId, nodes: kept });
 				}
-				catalogue.putSync([SEQ_KEY, sourceId], { seqId: positionBefore(floor), nodes: [] });
+				// the snapshot is the source's database, so it holds every row the source has of its own generation
+				catalogue.putSync([SEQ_KEY, sourceId], {
+					seqId: positionBefore(floor),
+					nodes: typeof sourceGeneration === 'string' ? [{ id: sourceId, wholeByCopy: sourceGeneration }] : [],
+				});
 				for (const name of identity.nodeLocalKeys ?? [])
 					for (const { key } of catalogue.getRange(catalogueRange(Symbol.for(name)))) catalogue.removeSync(key);
 			});

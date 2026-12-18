@@ -116,8 +116,12 @@ exclusion list) or by replay from the requester's own cursor for it, which a rem
 writes are left out only on positive evidence (`requesterHoldsOwnWrites`): the one generation route rows name for
 it is the one it asks under, or none is named and this node holds none of its writes (no history in its log of it,
 no copy bound naming it). A requester whose database was recreated may have lost writes this node holds. That cursor counts
-only for an origin the requester says it holds whole (`originsHeldWhole`: a route certified from the origin's first
-entry, nothing copied in), since a cursor alone says nothing about rows below it; otherwise the copy runs as before.
+only for an origin the requester says it holds whole (`originsHeldWhole`), since a cursor alone says nothing about rows
+below it; otherwise the copy runs as before. Whole is either a route certified from the origin's first entry, or a
+direct route that began with every row the origin had of itself (`wholeByCopy`, naming that generation): a completed
+copy the origin anchored on its own log's boundary (`anchoredGeneration`, never the timestamp fallback), or the
+snapshot join's source. Any other completed copy over that route clears it, and a hole, partial pass or revocation
+voids it; it is state, not history, so it never sets `certifiedFrom`. Joiners inherit it with the route rows.
 Only a log answer certifies a route from that first entry: the sender announces it (`LOG_ANSWER`) before replaying,
 and the requester marks the route certified from zero unless a copy has started. A peer can ask while the clone is
 still between its restore and the proof, so the sender waits for the proof first (`awaitOwnLogProof`).

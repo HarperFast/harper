@@ -264,14 +264,19 @@ describe('Joining a cluster from a copy of another node’s database', function 
 
 	it('starts the source at a plain position below its floor and writes no certification', async () => {
 		const copy = await sourceCopy();
-		await stampSnapshotJoin(copy.path, identity());
+		const joined = await stampSnapshotJoin(copy.path, identity());
 		await stampDatabaseDirectory(copy.path, { carriesLog: true });
 		useNodeName(JOINER);
 		const Node = openTable(copy.name);
 		const dbis = Node.auditStore.rootStore.dbisDb;
 		const sourceRow = dbis.getSync([SEQ, 0]);
 		assert.strictEqual(sourceRow.seqId, positionBefore(copy.floor));
-		assert.deepStrictEqual(sourceRow.nodes, []);
+		// the snapshot holds every row the source has of its own generation: a mark of that, not a floor or a start
+		assert.strictEqual(typeof joined.sourceGeneration, 'string');
+		assert.deepStrictEqual(
+			sourceRow.nodes.map((node) => ({ ...node })),
+			[{ id: 0, wholeByCopy: joined.sourceGeneration }]
+		);
 		assert.ok(positionBefore(copy.floor) < copy.floor);
 		// the peer's row is the source's, less what the peer relayed back of the source's own writes
 		const peerRow = dbis.getSync([SEQ, copy.peerId]);

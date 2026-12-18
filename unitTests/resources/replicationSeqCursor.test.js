@@ -660,6 +660,66 @@ describe('replication sequence-cursor write (harper-pro#603)', () => {
 		}
 	});
 
+	it('marks a route that its own origin copied whole, keeps the mark through a certificate, and clears it on a copy that proves nothing', async function () {
+		let release;
+		const held = new Promise((resolve) => (release = resolve));
+		const now = Date.now();
+		const txnStream = {};
+		let localTime = now;
+		const update = (routeId, fields) => ({
+			type: 'end_txn',
+			localTime: ++localTime,
+			timestamp: localTime,
+			remoteNodeIds: [routeId],
+			txnStream,
+			onFailure: () => false,
+			...fields,
+		});
+		const floors = (routeId, list) => {
+			const event = update(routeId, {});
+			event.onCommit = () => {
+				event.originFloors = list;
+			};
+			return event;
+		};
+		const copied = (routeId, originId, whole) =>
+			update(routeId, {
+				originRouteStates: [[originId, undefined, false, undefined, undefined, undefined, undefined, whole]],
+			});
+		const ReplicatedTable = makeReplicatedTable(
+			'SeqCursorCopiedWholeTable',
+			[
+				{ type: 'put', id: 1, value: { id: 1, name: 'first' }, timestamp: now },
+				// a copy completes before any floor names the generation, which a later certificate then does
+				copied(81, 81, 'gen-a'),
+				floors(81, [[81, now - 10, true, 'gen-a', true]]),
+				// a later copy that the origin did not anchor on its own log clears the mark
+				copied(82, 82, 'gen-a'),
+				copied(82, 82, false),
+				// only the route's own origin copies itself
+				copied(83, 31, 'gen-a'),
+				{ type: 'put', id: 2, value: { id: 2, name: 'second' }, timestamp: now + 1 },
+				update(84, { localTime: now + 1000, timestamp: now + 1000 }),
+			],
+			held
+		);
+		try {
+			await waitFor(() => readCursor(ReplicatedTable, 84)?.seqId === now + 1000, {
+				timeout: 5000,
+				message: 'the frame after the copies recorded its sequence id',
+			});
+			const node = (routeId, originId) => readCursor(ReplicatedTable, routeId)?.nodes?.find((n) => n.id === originId);
+			assert.equal(node(81, 81).wholeByCopy, 'gen-a');
+			assert.equal(node(81, 81).originGeneration, 'gen-a');
+			assert.equal(node(81, 81).closedFloor, now - 10);
+			assert.equal(node(81, 81).certifiedFrom, undefined);
+			assert.equal(node(82, 82).wholeByCopy, undefined);
+			assert.equal(node(83, 31)?.wholeByCopy, undefined);
+		} finally {
+			release();
+		}
+	});
+
 	it('repairs a scalar whose write failed, on a repeat frame whose origin cursors did not change', async function () {
 		let release;
 		const held = new Promise((resolve) => (release = resolve));

@@ -50,6 +50,106 @@ describe('The origins a node holds the whole history of', function () {
 		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { whole: 1_000 });
 	});
 
+	it('include an origin whose direct route began with every row it had of itself and has stayed whole since', async () => {
+		const T = table({
+			table: 'WholeByCopy',
+			database: 'origins_held_whole_by_copy',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const dbis = T.auditStore.rootStore.dbisDb;
+		// floor-only from after a copy, so no first-entry history: only the mark can make it whole
+		const directRow = (name, extra) => {
+			const id = getIdOfRemoteNode(name, T.auditStore);
+			const node = {
+				id,
+				originLogKey: 2_000,
+				closedFloor: 1_000,
+				originGeneration: 'g',
+				fullCoverage: true,
+				wholeByCopy: 'g',
+				...extra,
+			};
+			return dbis.put([SEQ, id], { seqId: 2_000, nodes: [node] });
+		};
+		await directRow('copied');
+		// the copy's own rows sit below its route's start; a whole state does not need that history
+		await directRow('copy-bounded', { certifiedFrom: 1_500 });
+		await dbis.put([COPY_BOUND, getIdOfRemoteNode('copy-bounded', T.auditStore)], {
+			[getIdOfRemoteNode('copy-bounded', T.auditStore)]: 1_900,
+		});
+		await directRow('other-generation', { wholeByCopy: 'g0' });
+		await directRow('no-floor-yet', { closedFloor: undefined, originGeneration: undefined });
+		await directRow('partial', { partialHistory: true });
+		await directRow('some-tables', { fullCoverage: false });
+		await directRow('holed', { hole: true });
+		await directRow('revoked', { floorRevoked: true });
+		// a relay's entry for an origin is not the origin's own copy, whatever it says
+		const relayed = getIdOfRemoteNode('relayed', T.auditStore);
+		const relay = getIdOfRemoteNode('relay-of-copy', T.auditStore);
+		await dbis.put([SEQ, relay], {
+			seqId: 2_000,
+			nodes: [
+				{
+					id: relayed,
+					originLogKey: 2_000,
+					closedFloor: 1_000,
+					originGeneration: 'r',
+					fullCoverage: true,
+					wholeByCopy: 'r',
+				},
+			],
+		});
+		// a hole any route of the generation saw voids it, even one the marked route did not see
+		const elsewhere = getIdOfRemoteNode('holed-elsewhere', T.auditStore);
+		const otherRoute = getIdOfRemoteNode('another-relay', T.auditStore);
+		await directRow('holed-elsewhere');
+		await dbis.put([SEQ, otherRoute], {
+			seqId: 2_000,
+			nodes: [{ id: elsewhere, originLogKey: 2_000, originGeneration: 'g', hole: true }],
+		});
+		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { 'copied': 1_000, 'copy-bounded': 1_000 });
+	});
+
+	it('take the higher floor when a route holds an origin both by history and by its copy', async () => {
+		const T = table({
+			table: 'WholeBoth',
+			database: 'origins_held_whole_both',
+			audit: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const dbis = T.auditStore.rootStore.dbisDb;
+		const origin = getIdOfRemoteNode('both', T.auditStore);
+		const relay = getIdOfRemoteNode('both-relay', T.auditStore);
+		await dbis.put([SEQ, origin], {
+			seqId: 3_000,
+			nodes: [
+				{
+					id: origin,
+					originLogKey: 3_000,
+					closedFloor: 2_000,
+					originGeneration: 'b',
+					fullCoverage: true,
+					wholeByCopy: 'b',
+				},
+			],
+		});
+		await dbis.put([SEQ, relay], {
+			seqId: 3_000,
+			nodes: [
+				{
+					id: origin,
+					originLogKey: 3_000,
+					closedFloor: 1_000,
+					originGeneration: 'b',
+					certifiedFrom: 0,
+					fullCoverage: true,
+				},
+			],
+		});
+		assert.deepStrictEqual(originsHeldWhole(T.auditStore, dbis), { both: 2_000 });
+	});
+
 	it('holds a requester to the generation recorded for it, or with none recorded to holding none of its writes', async () => {
 		const T = table({
 			table: 'Generations',

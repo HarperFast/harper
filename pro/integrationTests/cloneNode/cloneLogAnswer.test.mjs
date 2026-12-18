@@ -137,7 +137,7 @@ suite(
 );
 
 suite(
-	'Clone Node - a base copy after a log answer leaves no claim of the whole history (harper#5119)',
+	'Clone Node - a base copy after a log answer holds the joiner whole by the copy, not by the answer (harper#5119)',
 	{ timeout: 600_000 },
 	(ctx) => {
 		const expected = new Map();
@@ -151,7 +151,7 @@ suite(
 
 		after(() => teardownStarted(started));
 
-		test('a joiner forced to copy after its log answer is copied from again once it is removed', async () => {
+		test('a joiner forced to copy after its log answer is replayed to once it is removed, as its own copy held it whole', async () => {
 			// stands in for a log purged below the join floor: the answer is announced, then the copy follows
 			const cloneCtx = await startCloneContext(ctx, ctx.leader, {
 				namedTo: [ctx.leader, ctx.member],
@@ -182,6 +182,8 @@ suite(
 				);
 			}
 
+			// a route is held whole only through a floor its origin certified after the copy
+			await waitForFloorOf([ctx.leader, ctx.member], copied);
 			await sendOperation(ctx.leader, { operation: 'remove_node', hostname: copied.hostname });
 			await killHarper(cloneCtx);
 			const next = await startClone(ctx, ctx.leader, { namedTo: [ctx.leader, ctx.member], logLevel: 'debug' });
@@ -189,13 +191,8 @@ suite(
 			await waitForAvailable(next);
 			await assertRestoredFromSnapshot(next, ctx.leader);
 			await waitForSameRows([ctx.leader, ctx.member, next], expected, 'the next joiner and the members to agree');
-			for (const peer of [ctx.leader, ctx.member]) {
-				await waitForLogLine(
-					next,
-					copyReasonLine(peer, `the requester does not hold the whole history of ${copied.hostname}`),
-					`${next.hostname} to refuse ${peer.hostname}'s copied history of ${copied.hostname}`
-				);
-			}
+			// the copy voided the answer's claim from the first entry; the copy anchored on the joiner's own log holds it whole
+			await assertReplayedTo(next, [ctx.leader, ctx.member]);
 		});
 	}
 );
@@ -644,3 +641,92 @@ for (const [build, env, reason, copyLine] of [
 			);
 		});
 	});
+
+suite(
+	'Clone Node - a joiner replays to members that hold a removed writer by copy and replay (harper#5119)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			ctx.writer = await startSeededLeader(ctx, expected, { seeded: 0 });
+			started.push(ctx.writer);
+			await sleep(FIRST_FLOOR_MS);
+			// one member holds the writer's rows only by replay, the other by a row copy
+			ctx.replayed = await startClone(ctx, ctx.writer);
+			started.push(ctx.replayed);
+			await waitForAvailable(ctx.replayed);
+			for (let i = 0; i < 2_000; i += 500)
+				await put(
+					ctx.writer,
+					Array.from({ length: 500 }, (_, j) => record(`seed-${i + j}`, `writer-${i + j}`))
+				);
+			ctx.copied = await startClone(ctx, ctx.writer, { env: { CLONE_SKIP_SNAPSHOT: 'true' } });
+			started.push(ctx.copied);
+			await waitForAvailable(ctx.copied);
+			await waitForSameRows([ctx.writer, ctx.replayed, ctx.copied], expected, 'both members to hold the writer');
+			await waitForFloorOf([ctx.replayed, ctx.copied], ctx.writer);
+			await sendOperation(ctx.replayed, { operation: 'remove_node', hostname: ctx.writer.hostname });
+			await killHarper({ harper: ctx.writer });
+		});
+
+		after(() => teardownStarted(started));
+
+		test('a node joining after the writer left replays its log to every member', async () => {
+			const members = [ctx.replayed, ctx.copied];
+			const joiner = await startClone(ctx, ctx.replayed, { namedTo: members });
+			ctx.joiner = joiner;
+			started.push(joiner);
+			await waitForAvailable(joiner);
+			await assertRestoredFromSnapshot(joiner, ctx.replayed);
+			await put(joiner, [record('from-joiner', 'joiner')]);
+			await waitForSameRows([...members, joiner], expected, 'the joiner and both members to agree');
+			await assertReplayedTo(joiner, members);
+		});
+
+		test("a member that holds the writer only by another member's copy is copied to, and converges", async () => {
+			// joins after the writer left, so the writer never copied to it: its writer rows came from another member
+			ctx.relayCopied = await startClone(ctx, ctx.replayed, { env: { CLONE_SKIP_SNAPSHOT: 'true' } });
+			started.push(ctx.relayCopied);
+			await waitForAvailable(ctx.relayCopied);
+			const members = [ctx.replayed, ctx.copied, ctx.joiner];
+			await waitForSameRows([...members, ctx.relayCopied], expected, 'the relay-copied member to hold every row');
+			const next = await startClone(ctx, ctx.replayed, { namedTo: [...members, ctx.relayCopied] });
+			started.push(next);
+			await waitForAvailable(next);
+			// refused by whichever check sees it first: no route of its own to the writer, or no whole history of it
+			await waitForLogLine(
+				next,
+				copyReasonLine(ctx.relayCopied),
+				'the next joiner to refuse a log answer to the member whose writer rows came from another member'
+			);
+			await waitForLogLine(next, copyStartLine(ctx.relayCopied), 'the next joiner to copy to that member');
+			await put(next, [record('from-next', 'next')]);
+			await waitForSameRows([...members, ctx.relayCopied, next], expected, 'every node to agree');
+			await assertReplayedTo(next, members);
+		});
+
+		test('two nodes joining at once after the writer left replay to the marked members and to each other', async () => {
+			const members = [ctx.replayed, ctx.copied, ctx.joiner];
+			const [first, second] = await Promise.all([
+				startClone(ctx, ctx.replayed, { namedTo: [...members, ctx.relayCopied] }),
+				startClone(ctx, ctx.copied, { namedTo: [...members, ctx.relayCopied] }),
+			]);
+			started.push(first, second);
+			await Promise.all([waitForAvailable(first), waitForAvailable(second)]);
+			await assertRestoredFromSnapshot(first, ctx.replayed);
+			await assertRestoredFromSnapshot(second, ctx.copied);
+			await put(first, [record('from-first', 'first')]);
+			await put(second, [record('from-second', 'second')]);
+			await waitForSameRows(
+				[...members, ctx.relayCopied, first, second],
+				expected,
+				'both new nodes and every member to agree'
+			);
+			await assertReplayedTo(first, [...members, second]);
+			await assertReplayedTo(second, [...members, first]);
+		});
+	}
+);

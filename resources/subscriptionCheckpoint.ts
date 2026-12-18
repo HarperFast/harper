@@ -71,6 +71,8 @@ export interface OriginState {
 	partialHistory?: boolean;
 	hole?: boolean;
 	floorRevoked?: boolean;
+	/** The floor of a direct route whose rows began with every row the origin had of itself (`wholeByCopy`). */
+	wholeByCopyThrough?: number;
 }
 
 export interface MemberBoundary {
@@ -410,13 +412,15 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 	// a copy can restore this node's own lost rows too, which its own log then lacks
 	const ownBound = copyBounds.get(thisNodeId);
 	if (ownBound !== undefined) own.certifiedFrom = positionAfter(ownBound);
-	const routeCertifies = (node: any) =>
+	const checkpointGradeRoute = (node: any) =>
 		isValidFloor(node.closedFloor) &&
 		typeof node.originGeneration === 'string' &&
 		node.fullCoverage === true &&
 		node.partialHistory !== true &&
 		node.hole !== true &&
-		node.floorRevoked !== true &&
+		node.floorRevoked !== true;
+	const routeCertifies = (node: any) =>
+		checkpointGradeRoute(node) &&
 		typeof node.certifiedFrom === 'number' &&
 		!(node.certifiedFrom > node.closedFloor) &&
 		!(node.certifiedFrom <= copyBounds.get(node.id)!);
@@ -441,10 +445,17 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 		state.generation = currentGeneration(nodeId, originEntries);
 		if (state.generation === undefined) continue;
 		// only rows of the current generation speak for the origin, a route at level 1 since included
-		for (const { node } of originEntries) {
+		for (const { node, routeId } of originEntries) {
 			if ((node.originGeneration ?? node.lastGeneration) !== state.generation) continue;
 			if (node.floorRevoked === true) state.floorRevoked = true;
 			if (node.hole === true) state.hole = true;
+			if (
+				routeId === nodeId &&
+				node.wholeByCopy === state.generation &&
+				checkpointGradeRoute(node) &&
+				!(state.wholeByCopyThrough >= node.closedFloor)
+			)
+				state.wholeByCopyThrough = node.closedFloor;
 			if (!(state.floor >= node.closedFloor) && routeCertifies(node)) {
 				// the route that certified the floor is the one whose prefix below it is complete: another whole
 				// route's start says nothing about this one, since their coverage can be disjoint
@@ -458,14 +469,20 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 }
 
 /**
- * The origins whose whole history this node holds, each with the floor it holds it through: the route that
- * certified that floor did so from the origin's first entry.
+ * The origins this node holds whole, each with the floor it holds it through: every row the origin wrote at or below
+ * that floor is here, or a later version of it. Either the route that certified the floor did so from the origin's first
+ * entry, or a direct route began with every row the origin had of itself (a copy it anchored on its own log, or a
+ * snapshot of its database) and has stayed whole since. The second is state, not history: it never sets `certifiedFrom`.
  */
 export function originsHeldWhole(auditStore: any, dbisDb: any): Record<string, number> {
 	const whole: Record<string, number> = {};
+	const thisNodeId = getThisNodeId(auditStore);
 	for (const state of readOriginStates(auditStore, dbisDb).values()) {
-		if (state.nodeId !== getThisNodeId(auditStore) && qualifies(state) && state.certifiedFrom === 0)
-			whole[state.name] = state.floor!;
+		if (state.nodeId === thisNodeId) continue;
+		let through = qualifies(state) && state.certifiedFrom === 0 ? state.floor : undefined;
+		if (state.hole !== true && state.floorRevoked !== true && state.wholeByCopyThrough > (through ?? 0))
+			through = state.wholeByCopyThrough;
+		if (through !== undefined) whole[state.name] = through;
 	}
 	return whole;
 }

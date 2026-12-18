@@ -3800,11 +3800,11 @@ export function makeTable(options): TableResourceClass {
 							const originFloorRevocations: (number | [number, string?])[] | undefined = certifyingStream
 								? event.originFloorRevocations
 								: undefined;
-							// `[id, certifiedFrom, partialHistory, hole, generation?, fullCoverage?, answeredWhole?]`: a mark derived
-							// under one origin generation says nothing about another, so a generation it names must be the row's
+							// `[id, certifiedFrom, partialHistory, hole, generation?, fullCoverage?, answeredWhole?, copiedWhole?]`: a
+							// mark derived under one origin generation says nothing about another, so a generation it names must be the row's
 							const originRouteStates:
-								[number, number | undefined, boolean, boolean, string?, boolean?, boolean?][] | undefined =
-								certifyingStream ? event.originRouteStates : undefined;
+								| [number, number | undefined, boolean, boolean, string?, boolean?, boolean?, (string | false)?][]
+								| undefined = certifyingStream ? event.originRouteStates : undefined;
 							let qualifiersChanged = false;
 							// the key for tracking the sequence ids and txn times received from this node
 							const seqKey = [Symbol.for('seq'), event.remoteNodeIds[0]];
@@ -3951,6 +3951,7 @@ export function makeTable(options): TableResourceClass {
 									generation,
 									fullCoverage,
 									answeredWhole,
+									copiedWhole,
 								] of originRouteStates) {
 									// a mark for a generation the route has not certified is ignored, so it must not add the origin
 									let nodeState =
@@ -3975,6 +3976,14 @@ export function makeTable(options): TableResourceClass {
 										(nodeState?.originGeneration ?? nodeState?.lastGeneration) !== generation
 									)
 										continue;
+									// only the origin's own copy holds every row it has of itself; the mark names the generation it held
+									if (copiedWhole !== undefined && nodeId === event.remoteNodeIds[0]) {
+										const wholeByCopy = typeof copiedWhole === 'string' ? copiedWhole : undefined;
+										if (nodeState.wholeByCopy !== wholeByCopy) {
+											nodeState.wholeByCopy = wholeByCopy;
+											qualifiersChanged = true;
+										}
+									}
 									if (
 										typeof certifiedFrom === 'number' &&
 										Number.isFinite(certifiedFrom) &&

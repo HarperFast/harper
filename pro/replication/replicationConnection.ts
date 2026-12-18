@@ -3733,9 +3733,14 @@ type OriginRouteState = [
 	fullCoverage?: boolean,
 	// the origin answered with its whole log of `generation`, so a route that holds nothing of it starts there
 	answeredWhole?: boolean,
+	// a completed copy from the origin itself: the origin generation whose every row it held the copy carried, or
+	// false when the copy proves no such thing
+	copiedWhole?: string | false,
 ];
 function dropAnsweredWhole(mark: OriginRouteState): void {
-	if (mark.length > 6) mark.length = 6;
+	if (mark.length <= 6) return;
+	if (mark[7] === undefined) mark.length = 6;
+	else mark[6] = undefined;
 }
 type PendingRouteMarkEntry = {
 	mark: OriginRouteState;
@@ -3786,6 +3791,7 @@ export class PendingRouteState {
 				entry.mark[1] = undefined;
 				entry.mark[5] = undefined;
 				dropAnsweredWhole(entry.mark);
+				if (entry.mark[7] !== false) entry.mark[7] = undefined;
 			}
 		}
 		if (!this.marks) return;
@@ -3799,6 +3805,7 @@ export class PendingRouteState {
 				entry.mark[1] = undefined;
 				entry.mark[5] = undefined;
 				dropAnsweredWhole(entry.mark);
+				if (entry.mark[7] !== false) entry.mark[7] = undefined;
 				if (!isPartialTrue) entry.mark[2] = isClear ? false : undefined;
 			}
 		}
@@ -3839,6 +3846,12 @@ export class PendingRouteState {
 	hole(originId: number, generation?: string): void {
 		const entry = this.entry(originId, generation);
 		entry.mark[3] = true;
+		entry.version = ++this.nextVersion;
+	}
+	copiedWhole(originId: number, generation: string | false): void {
+		const entry = this.entry(originId, undefined);
+		if (entry.mark[7] === generation) return;
+		entry.mark[7] = generation;
 		entry.version = ++this.nextVersion;
 	}
 	fullCoverage(originId: number, generation: string): void {
@@ -4094,6 +4107,7 @@ export class PendingRouteState {
 					current.mark[2] = false;
 				}
 				if (sent.mark[3] === true) current.mark[3] = true;
+				if (current.mark[7] === undefined && sent.mark[7] !== undefined) current.mark[7] = sent.mark[7];
 				if (typeof sent.mark[1] === 'number' && current.mark[2] !== true && sent.mark[2] !== true) {
 					if (!(current.mark[1] <= sent.mark[1])) current.mark[1] = sent.mark[1];
 					if (sent.mark[6] === true && current.mark[1] === 0) current.mark[6] = true;
@@ -4365,12 +4379,16 @@ type CopyPassState = {
 	holedOrigins?: ReadonlySet<number> | ReadonlyMap<number, string | undefined>;
 	/** The `[seq, id]` row this pass's marks were written to. */
 	routeId?: number;
+	/** The sender's generation, when the sender anchored this copy on its own log's exact boundary. */
+	wholeOwnGeneration?: string;
 };
 
 /**
  * Restores `partialHistory: false` once a full base copy has both received `COPY_COMPLETE` and durably
  * reached `copyStartTime` in the current pass. Never sets `certifiedFrom`: base-copy rows are applied
  * without audit entries (`isCopyApply`), so `certifiedFrom` is earned only by a later floor-only resume.
+ * A copy the sender anchored on its own log's exact boundary marks the route as holding every row the sender has of
+ * its own (`copiedWhole`); any other completed copy clears that mark.
  */
 export function restoreCompletedCopyPass(
 	pass: CopyPassState | undefined,
@@ -4395,6 +4413,7 @@ export function restoreCompletedCopyPass(
 			}
 		}
 		partialMarked.clear();
+		if (pass.routeId !== undefined) pendingRouteState.copiedWhole(pass.routeId, pass.wholeOwnGeneration ?? false);
 	}
 	return true;
 }
@@ -9532,6 +9551,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyModeOrderVersion = message[2];
 						copyOriginAnchors = !projectionCopy && recordsOriginCursors() ? parseOriginKeyMap(message[3]) : undefined;
 						copyFromNodeId = getIdOfRemoteNode(remoteNodeName, auditStore);
+						const anchoredGeneration = message[4]?.anchoredGeneration;
+						if (
+							currentCopyPass &&
+							typeof anchoredGeneration === 'string' &&
+							copyOriginAnchors?.has(remoteNodeName) &&
+							copyFromNodeId !== undefined &&
+							currentCopyPass.routeId === copyFromNodeId
+						)
+							currentCopyPass.wholeOwnGeneration = anchoredGeneration;
 						noteCopyStall((tracker) =>
 							tracker.noteCopyStart(
 								copyStartKey(readDbisCursorSync(getDatabaseStores().dbisDB, 'copyCursor', copyFromNodeId), encode)
@@ -11780,9 +11808,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													Date.now()
 												);
 												if (closed || wsClosed) return;
+												const ownGeneration = getDatabaseGeneration(auditStore)?.id;
 												const copyStartOptions = {
 													...(sendingProjection && { shardingProjection: true }),
 													copyFence,
+													// anchored on its own log's exact boundary, a full copy holds every row this node has of its own
+													...(!sendingProjection &&
+														copyAnchors?.has(getThisNodeName()) &&
+														typeof ownGeneration === 'string' && { anchoredGeneration: ownGeneration }),
 												};
 												// Tell the follower a bulk copy is starting, its anchor, and the copy-cursor version, so it tracks
 												// a resume cursor a later leader can validate before trusting the skip or the anchor.
