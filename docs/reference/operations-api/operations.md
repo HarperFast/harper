@@ -1167,7 +1167,8 @@ When a deploy replaces the release that is live, Harper keeps the replaced one u
 - **Kept releases count against [`deployment.stagingRetention.maxCount`](../configuration/options.md#deployment)**, with staged builds. The most recently replaced ones are kept.
 - **Each kept release is a full installed copy of the component, `node_modules` included.** At the default of `5`, budget disk for up to five extra copies per component. `0` keeps no replaced release.
 - **A release is kept as it was when it was replaced**, including anything it wrote into its own directory while it was live.
-- **Not every release can be kept.** A release made live before v5.3.0, or deployed from a `file:` directory, is not kept. A release whose dependency links use absolute paths is kept but refused (`409`) when you try to activate it; on Windows, npm writes such links for `file:` and workspace dependencies.
+- **Which releases Harper keeps.** Releases already live before v5.3.0 and releases deployed from a `file:` directory are ineligible for retention.
+- **Which links work during activation.** Harper's `harper` and `harperdb` links to the running installation work during rollback and automatic canary restore, including for components loaded through a `package:` entry. For other dependency links, activation returns `409` if a link reaches outside the release or points to an absolute path within it. On Windows, npm uses absolute junctions for `file:` and workspace dependencies. If the Harper installation moved and a kept release still points to the old path, deploy the previous source or package version to rebuild the release.
 - **Each node answers for itself.** A node that never had the release, or no longer keeps it, answers `404`. `deploy_component` reports that as a failed peer.
 
 #### Retrying an activation
