@@ -1304,8 +1304,8 @@ function isSuffixEscapedParam(arg: string): boolean {
 /**
  * A component name may itself contain `_`, so the whole prefix is the name. The one exception is a component's own
  * nested port (`my-app_network_port`): it nests under the longest strict prefix that is a user component, meaning a
- * root entry with a `package` (built-in sections and plugins have none) or one whose `_package` or `_port` is
- * written alongside.
+ * root entry with a `package` (built-in sections and plugins have none), one whose `_package` or `_port` is
+ * written alongside, or one that already holds the nested settings (a payload deploy removes `package`).
  */
 function configParamPath(configParam: string, configDoc: _YAML.Document, args: object = {}): string[] {
 	const name = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;
@@ -1315,18 +1315,32 @@ function configParamPath(configParam: string, configDoc: _YAML.Document, args: o
 		const segments = name.split('_');
 		for (let length = segments.length - 1; length > 0; length--) {
 			const component = segments.slice(0, length).join('_');
+			const nestedKeys = segments.slice(length);
 			if (
 				!isReservedComponentName(component) &&
 				!isHarperConfigRoot(component) &&
+				!SET_CONFIGURATION_ONLY_PARAMS.has(component) &&
 				(configDoc.hasIn([component, 'package']) ||
 					Object.hasOwn(args, `${component}_package`) ||
-					Object.hasOwn(args, `${component}_port`))
+					Object.hasOwn(args, `${component}_port`) ||
+					isComponentSettingsMap(configDoc, component, nestedKeys))
 			) {
-				return [component, ...segments.slice(length), leaf];
+				return [component, ...nestedKeys, leaf];
 			}
 		}
 	}
 	return [name, leaf];
+}
+
+/** A map carrying `package` is a component entry an older `_` split nested (`prometheus.exporter`), not settings. */
+function isComponentSettingsMap(configDoc: _YAML.Document, component: string, nestedKeys: string[]): boolean {
+	let node = configDoc.get(component, true);
+	if (!YAML.isMap(node)) return false;
+	for (const key of nestedKeys) {
+		node = node.get(key, true);
+		if (!YAML.isMap(node) || node.has('package')) return false;
+	}
+	return true;
 }
 
 // Written only by set_configuration, as whole values: kept out of CONFIG_PARAM_MAP so a bare env var or CLI arg of
