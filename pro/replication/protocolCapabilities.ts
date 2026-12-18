@@ -98,6 +98,7 @@ export interface ResolvedPeerCapabilities {
 	shardingRecovery: number;
 	confirmationMarkers: number;
 	ownOriginRecovery: number;
+	liveBlobReuse: number;
 }
 
 /** Coerces, because the comparison it replaces did: see the kind table in DESIGN.md. */
@@ -153,6 +154,7 @@ export function resolvePeerCapabilities(
 		shardingRecovery: resolveLevel(bag?.shardingRecovery, SHARDING_RECOVERY_CAPABILITY, 0),
 		confirmationMarkers: resolveLevel(bag?.confirmationMarkers, CONFIRMATION_MARKERS_CAPABILITY, 0),
 		ownOriginRecovery: resolveLevel(bag?.ownOriginRecovery, OWN_ORIGIN_RECOVERY_CAPABILITY, 0),
+		liveBlobReuse: bag?.liveBlobReuse === 1 ? 1 : 0,
 	});
 }
 
@@ -245,6 +247,7 @@ export function buildLocalCapabilities(
 		shardingRecovery: perOriginLogs ? SHARDING_RECOVERY_CAPABILITY : 0,
 		confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 		ownOriginRecovery: perOriginLogs ? OWN_ORIGIN_RECOVERY_CAPABILITY : 0,
+		liveBlobReuse: 1,
 	});
 }
 
@@ -265,7 +268,8 @@ export function samePeerCapabilities(a: ResolvedPeerCapabilities | undefined, b:
 		a.residencySlots === b.residencySlots &&
 		a.shardingRecovery === b.shardingRecovery &&
 		a.confirmationMarkers === b.confirmationMarkers &&
-		a.ownOriginRecovery === b.ownOriginRecovery
+		a.ownOriginRecovery === b.ownOriginRecovery &&
+		a.liveBlobReuse === b.liveBlobReuse
 	);
 }
 

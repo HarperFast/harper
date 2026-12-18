@@ -3915,7 +3915,7 @@ export class DatabaseTransaction implements Transaction {
 						(commitResult) => {
 							const txnWithRetry = transaction as RocksTransactionWithRetry;
 							if (commitResult === RETRY_NOW_VALUE) {
-								(transaction as any).replicaCommitNotifications?.clear();
+								(transaction as any).postCommitNotifications?.clear();
 								this.setHandleCommitInFlight(transaction, false);
 								const retries = (txnWithRetry.retries = (txnWithRetry.retries ?? 0) + 1);
 								if (!isImmediateCommit || this.open !== TRANSACTION_STATE.OPEN) this.retries = retries;
@@ -3971,13 +3971,13 @@ export class DatabaseTransaction implements Transaction {
 							} catch (error) {
 								harperLogger.warn?.('onCommit handler failed after commit', error);
 							}
-							const notifications = (transaction as any).replicaCommitNotifications;
+							const notifications = (transaction as any).postCommitNotifications;
 							if (notifications)
 								for (const notify of notifications) {
 									try {
 										notify();
 									} catch (error) {
-										harperLogger.warn?.('Replica sweep notification failed after commit', error);
+										harperLogger.warn?.('Post-commit notification failed', error);
 									}
 								}
 							if (this.recordLocks || this.hasLeaseProtectedWrite) this.noteCommittedLockVersions(committedTransaction);
@@ -4114,7 +4114,7 @@ export class DatabaseTransaction implements Transaction {
 							// retried here, the rejection propagated out of the unawaited onCommit() handler as an
 							// unhandled rejection and the write was silently dropped — records lost mid-copy (#308).
 							if (error.code === 'ERR_BUSY' || error.code === 'ERR_TRY_AGAIN') {
-								(transaction as any).replicaCommitNotifications?.clear();
+								(transaction as any).postCommitNotifications?.clear();
 								// if the transaction failed due to concurrent changes, we need to retry. First record this as an increased risk of contention/retry
 								// for future transactions
 								const retries = (txnWithRetry.retries = (txnWithRetry.retries ?? 0) + 1);

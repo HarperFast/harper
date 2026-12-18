@@ -2,7 +2,7 @@ require('../testUtils');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table, getDatabases } = require('#src/resources/databases');
-const { removeEntry } = require('#src/resources/RecordEncoder');
+const { recordUpdater, removeEntry } = require('#src/resources/RecordEncoder');
 const { Readable, PassThrough } = require('node:stream');
 const { EventEmitter } = require('node:events');
 const { auditRetention: configuredAuditRetention, setAuditRetention } = require('#src/resources/auditStore');
@@ -811,6 +811,29 @@ describe('Blob test', () => {
 			setDeletionDelay(500); // restore the default
 			await BlobTest.delete(308).catch(() => {});
 		}
+	});
+	it('keeps the committed blob when the replacement fails during encoding', async () => {
+		setDeletionDelay(0);
+		const retained = createBlob(Buffer.alloc(20000, 1));
+		const discarded = createBlob(Buffer.alloc(20000, 2));
+		const sentinel = createBlob(Buffer.alloc(20000, 3));
+		await BlobTest.put({ id: 721, blob: retained });
+		const store = BlobTest.primaryStore;
+		await decodeFromDatabase(() => saveBlob(discarded).saving, store.rootStore);
+		await decodeFromDatabase(() => saveBlob(sentinel).saving, store.rootStore);
+		await deleteBlobAndWait(discarded);
+
+		const existing = await store.getEntry(721, { uncachedRead: true });
+		const update = recordUpdater(store, BlobTest.tableId, BlobTest.auditStore);
+		assert.throws(
+			() => update(721, { id: 721, blob: discarded }, existing, existing.version + 1),
+			/Blob was discarded/
+		);
+
+		// This later reclamation drains the queue, including any earlier erroneous deletion.
+		await deleteBlobAndWait(sentinel);
+		assert.ok(existsSync(getFilePathForBlob(retained)));
+		assert.equal((await (await BlobTest.get(721)).blob.bytes())[0], 1);
 	});
 	it('blob unlink is gated on the removal committing (#1364)', async () => {
 		// removeEntry must only unlink the old blobs once the record removal commits. An

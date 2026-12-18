@@ -25,6 +25,7 @@ import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 import './blob.ts';
 import {
 	blobsWereEncoded,
+	captureBlobReclamation,
 	decodeFromDatabase,
 	deleteBlobsInObject,
 	encodeBlobsWithFilePath,
@@ -1235,13 +1236,15 @@ export function recordUpdater(
 				extendedType |= HAS_EXPIRATION_EXTENDED_TYPE; // we need to record the expiration in the audit log
 			if (options?.originatingOperation) extendedType |= HAS_ORIGINATING_OPERATION;
 			if (options?.copyFrame) extendedType |= COPIED_RECORD;
+			let releaseBlobs: ReturnType<typeof captureBlobReclamation> | undefined;
+			let retainedFileIds: Set<string> | undefined;
 			if (existingEntry && existingEntry.value && type !== 'message' && existingEntry.metadataFlags & HAS_BLOBS) {
 				// Delete the prior row's blob files — except any the new record still references.
 				// Without the retention check, updating an unrelated attribute on a row that
 				// carries a file-backed blob unlinks the blob ~deletionDelay ms later, leaving
 				// the new (otherwise valid) row pointing at a missing file. See HarperFast/harper#641
 				// (deployment tracking) for the production repro.
-				let retainedFileIds: Set<string> | undefined;
+				releaseBlobs = captureBlobReclamation(existingEntry.value);
 				if (record) {
 					findBlobsInObject(record, (blob) => {
 						const fileId = getFileId(blob);
@@ -1250,8 +1253,22 @@ export function recordUpdater(
 				}
 				const auditFiles = retainAuditBlobs?.(id, existingEntry, retainedFileIds, options?.transaction);
 				if (auditFiles) for (const fileId of auditFiles) (retainedFileIds ??= new Set()).add(fileId);
-				deleteBlobsInObject(existingEntry.value, retainedFileIds);
 			}
+			const reclaimAfterWrite =
+				releaseBlobs &&
+				((result: Promise<void>) => {
+					// A failed encode, audit append or storage commit leaves the old row owning these files.
+					const reclaim = () => releaseBlobs(retainedFileIds);
+					if (options?.transaction) (options.transaction.postCommitNotifications ??= new Set()).add(reclaim);
+					else if (result?.then)
+						result.then(
+							(committed: unknown) => {
+								if (committed !== false) reclaim();
+							},
+							() => {}
+						);
+					else reclaim();
+				});
 			let result: Promise<void>;
 			if (record !== undefined) {
 				result = encodeBlobsWithFilePath(
@@ -1326,6 +1343,7 @@ export function recordUpdater(
 							{ transaction: options.transaction, nodeId, viaNodeId }
 						);
 						noteStagedAudit(options, extendedType);
+						reclaimAfterWrite?.(result);
 						return result;
 					}
 				}
@@ -1365,6 +1383,7 @@ export function recordUpdater(
 				recordAction(lastValueEncoding?.length ?? 1, 'db-write', options.tableToTrack, null);
 			}
 
+			reclaimAfterWrite?.(result);
 			return result;
 		} catch (error) {
 			error.message += ' id: ' + id + ' options: ' + putOptions;
