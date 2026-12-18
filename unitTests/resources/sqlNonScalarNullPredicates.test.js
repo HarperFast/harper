@@ -1,6 +1,7 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor');
 const { table } = require('#src/resources/databases');
 const { conditionDrivesIndex, scansInAttributeOrder } = require('#src/resources/search');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -64,6 +65,14 @@ const SCALAR_CASES = [
 ];
 
 const sorted = (ids) => [...ids].sort();
+
+// On a String-typed column, coerceType keeps 'true' as a string (unlike Any's autoCast), so boolean `flag` stays in NOT IN ('true', 'x') on the new engine, whereas legacy excludes `flag`
+const STRING_MIXED_CASES = MIXED_CASES.map((entry) =>
+	entry[0] === `val NOT IN ('true', 'x')`
+		? [`val NOT IN ('true', 'x')`, without(NOT_NULL, 'text', 'oneTextArray'), ['oneTextArray'], ['flag']]
+		: entry
+);
+const SCALAR_DB = 'sqlNonScalarNullScalar';
 
 describe('SQL null and negation predicates on an indexed column that can hold arrays and objects', function () {
 	this.timeout(60000);
@@ -163,7 +172,7 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 	}
 
 	async function selected(Table, where, engine) {
-		const rows = await sql(`SELECT id FROM test.${Table.tableName} WHERE ${where}`, engine);
+		const rows = await sql(`SELECT id FROM ${Table.databaseName}.${Table.tableName} WHERE ${where}`, engine);
 		return sorted(rows.map((row) => row.id));
 	}
 
@@ -371,6 +380,354 @@ describe('SQL null and negation predicates on an indexed column that can hold ar
 				),
 				['text', 'otherText']
 			);
+		});
+	});
+
+	describe('an indexed column redeclared Any -> String over mixed rows', () => {
+		const TABLE_NAME = 'SqlRedeclaredScalarString';
+
+		async function seedRedeclared() {
+			const asAny = table({
+				table: TABLE_NAME,
+				database: SCALAR_DB,
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'String' },
+					{ name: 'grp', type: 'String', indexed: true },
+					{ name: 'val', type: 'Any', indexed: true },
+					{ name: 'note', type: 'String' },
+					{ name: 'hits', type: 'Int' },
+				],
+			});
+			await waitFor(() => !asAny.indices.val?.isIndexing, 10000);
+			for (const id of Object.keys(SHAPES)) {
+				await asAny.delete(id);
+				const record = { id, grp: 'g', note: 'kept', hits: 0 };
+				if (SHAPES[id] !== undefined) record.val = SHAPES[id];
+				await asAny.put(record);
+			}
+			const asString = table({
+				table: TABLE_NAME,
+				database: SCALAR_DB,
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'String' },
+					{ name: 'grp', type: 'String', indexed: true },
+					{ name: 'val', type: 'String', indexed: true },
+					{ name: 'note', type: 'String' },
+					{ name: 'hits', type: 'Int' },
+				],
+			});
+			await waitFor(() => !asString.indices.val?.isIndexing, 10000);
+			assert.strictEqual(asString.attributes.find((a) => a.name === 'val')?.type, 'String');
+			assert.deepStrictEqual((await asString.get('emptyArray'))?.val, []);
+			assert.deepStrictEqual((await asString.get('nullArray'))?.val, [null]);
+			assert.deepStrictEqual((await asString.get('emptyObject'))?.val, {});
+			assert.deepStrictEqual((await asString.get('objectArray'))?.val, [{}]);
+			assert.deepStrictEqual((await asString.get('textArray'))?.val, ['x', 'y']);
+			return asString;
+		}
+
+		for (const engine of ['new', 'auto']) {
+			describe(`sql.engine ${engine}`, () => {
+				it('SELECT separates null from non-null rows and returns each non-null row once, matching legacy', async () => {
+					const Table = await seedRedeclared();
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NULL`, engine), NULLS);
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NULL`, 'legacy'), NULLS);
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, engine), NOT_NULL);
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, 'legacy'), NOT_NULL);
+					assert.deepStrictEqual(await selected(Table, `val IS NOT NULL`, engine), NOT_NULL);
+					assert.deepStrictEqual(await selected(Table, `val IS NOT NULL`, 'legacy'), NOT_NULL);
+					assert.deepStrictEqual(
+						sorted(
+							(
+								await sql(`SELECT id FROM ${SCALAR_DB}.${Table.tableName} WHERE val IS NOT NULL ORDER BY val`, engine)
+							).map((row) => row.id)
+						),
+						NOT_NULL
+					);
+					for (const [predicate, expected, legacyOnly, newOnly = []] of STRING_MIXED_CASES) {
+						const legacyExpected = sorted([...without(expected, ...newOnly), ...legacyOnly]);
+						assert.deepStrictEqual(await selected(Table, `grp = 'g' AND ${predicate}`, engine), expected, predicate);
+						assert.deepStrictEqual(
+							await selected(Table, `grp = 'g' AND ${predicate}`, 'legacy'),
+							legacyExpected,
+							`legacy filtered ${predicate}`
+						);
+						assert.deepStrictEqual(await selected(Table, predicate, engine), expected, `lone ${predicate}`);
+						assert.deepStrictEqual(
+							await selected(Table, predicate, 'legacy'),
+							legacyExpected,
+							`legacy lone ${predicate}`
+						);
+					}
+				});
+
+				it('UPDATE and DELETE with IS NULL touch only null and absent rows; IS NOT NULL updates each non-null row once', async () => {
+					const Table = await seedRedeclared();
+					await sql(`UPDATE ${SCALAR_DB}.${Table.tableName} SET note = 'hit' WHERE grp = 'g' AND val IS NULL`, engine);
+					const afterUpdateNull = await stored(Table, SHAPES);
+					for (const id of Object.keys(SHAPES))
+						assert.strictEqual(afterUpdateNull[id], NULLS.includes(id) ? 'hit' : 'kept', `UPDATE IS NULL ${id}`);
+
+					await sql(`UPDATE ${SCALAR_DB}.${Table.tableName} SET hits = hits + 1 WHERE val IS NOT NULL`, engine);
+					for (const id of Object.keys(SHAPES))
+						assert.strictEqual((await Table.get(id)).hits, NULLS.includes(id) ? 0 : 1, `UPDATE IS NOT NULL ${id}`);
+
+					await sql(`DELETE FROM ${SCALAR_DB}.${Table.tableName} WHERE grp = 'g' AND val IS NULL`, engine);
+					const afterDeleteNull = await stored(Table, SHAPES);
+					for (const id of Object.keys(SHAPES))
+						assert.strictEqual(afterDeleteNull[id], NULLS.includes(id) ? null : 'kept', `DELETE IS NULL ${id}`);
+				});
+
+				it('DELETE with != leaves null, absent and exact-value rows alone', async () => {
+					const Table = await seedRedeclared();
+					await sql(`DELETE FROM ${SCALAR_DB}.${Table.tableName} WHERE grp = 'g' AND val != 'x'`, engine);
+					const state = await stored(Table, SHAPES);
+					const deleted = MIXED_CASES[0][1];
+					for (const id of Object.keys(SHAPES)) assert.strictEqual(state[id], deleted.includes(id) ? null : 'kept', id);
+				});
+			});
+		}
+	});
+
+	describe('a sourcedFrom cache table with String @indexed holding mixed rows', () => {
+		let Table;
+
+		before(() => {
+			Table = table({
+				table: 'SqlSourcedScalarCache',
+				database: SCALAR_DB,
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'String' },
+					{ name: 'grp', type: 'String', indexed: true },
+					{ name: 'val', type: 'String', indexed: true },
+					{ name: 'note', type: 'String' },
+					{ name: 'hits', type: 'Int' },
+				],
+			});
+			Table.sourcedFrom({
+				get(id) {
+					const record = { id, grp: 'g', note: 'kept', hits: 0 };
+					if (SHAPES[id] !== undefined) record.val = SHAPES[id];
+					return record;
+				},
+			});
+		});
+
+		async function fillCache() {
+			for (const id of Object.keys(SHAPES)) {
+				await Table.delete(id);
+				await Table.get(id);
+			}
+			// sourcedFrom cache writes can commit after get() returns on LMDB
+			await waitFor(
+				() =>
+					Object.keys(SHAPES).every((id) => Table.primaryStore.getSync(id)?.note === 'kept') &&
+					Table.indices.grp.getValuesCount('g') === Object.keys(SHAPES).length,
+				10000
+			);
+			assert.strictEqual(Table.attributes.find((a) => a.name === 'val')?.type, 'String');
+			assert.deepStrictEqual((await Table.get('emptyArray'))?.val, []);
+			assert.deepStrictEqual((await Table.get('nullArray'))?.val, [null]);
+			assert.deepStrictEqual((await Table.get('emptyObject'))?.val, {});
+			assert.deepStrictEqual((await Table.get('objectArray'))?.val, [{}]);
+			assert.deepStrictEqual((await Table.get('textArray'))?.val, ['x', 'y']);
+		}
+
+		for (const engine of ['new', 'auto']) {
+			describe(`sql.engine ${engine}`, () => {
+				it('SELECT separates null from non-null rows and returns each non-null row once, matching legacy', async () => {
+					await fillCache();
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NULL`, engine), NULLS);
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NULL`, 'legacy'), NULLS);
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, engine), NOT_NULL);
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND val IS NOT NULL`, 'legacy'), NOT_NULL);
+					assert.deepStrictEqual(await selected(Table, `val IS NOT NULL`, engine), NOT_NULL);
+					assert.deepStrictEqual(await selected(Table, `val IS NOT NULL`, 'legacy'), NOT_NULL);
+					assert.deepStrictEqual(
+						sorted(
+							(
+								await sql(`SELECT id FROM ${SCALAR_DB}.${Table.tableName} WHERE val IS NOT NULL ORDER BY val`, engine)
+							).map((row) => row.id)
+						),
+						NOT_NULL
+					);
+					for (const [predicate, expected, legacyOnly, newOnly = []] of STRING_MIXED_CASES) {
+						const legacyExpected = sorted([...without(expected, ...newOnly), ...legacyOnly]);
+						assert.deepStrictEqual(await selected(Table, `grp = 'g' AND ${predicate}`, engine), expected, predicate);
+						assert.deepStrictEqual(
+							await selected(Table, `grp = 'g' AND ${predicate}`, 'legacy'),
+							legacyExpected,
+							`legacy filtered ${predicate}`
+						);
+						assert.deepStrictEqual(await selected(Table, predicate, engine), expected, `lone ${predicate}`);
+						assert.deepStrictEqual(
+							await selected(Table, predicate, 'legacy'),
+							legacyExpected,
+							`legacy lone ${predicate}`
+						);
+					}
+				});
+
+				it('UPDATE and DELETE with IS NULL touch only null and absent rows; IS NOT NULL updates each non-null row once', async () => {
+					await fillCache();
+					await sql(`UPDATE ${SCALAR_DB}.${Table.tableName} SET note = 'hit' WHERE grp = 'g' AND val IS NULL`, engine);
+					for (const id of Object.keys(SHAPES)) {
+						const row = Table.primaryStore.getSync(id);
+						assert.strictEqual(row?.note ?? null, NULLS.includes(id) ? 'hit' : 'kept', `UPDATE IS NULL ${id}`);
+					}
+
+					await sql(`UPDATE ${SCALAR_DB}.${Table.tableName} SET hits = hits + 1 WHERE val IS NOT NULL`, engine);
+					for (const id of Object.keys(SHAPES)) {
+						const row = Table.primaryStore.getSync(id);
+						assert.strictEqual(row?.hits, NULLS.includes(id) ? 0 : 1, `UPDATE IS NOT NULL ${id}`);
+					}
+
+					await sql(`DELETE FROM ${SCALAR_DB}.${Table.tableName} WHERE grp = 'g' AND val IS NULL`, engine);
+					for (const id of Object.keys(SHAPES)) {
+						const row = Table.primaryStore.getSync(id);
+						assert.strictEqual(row?.note ?? null, NULLS.includes(id) ? null : 'kept', `DELETE IS NULL ${id}`);
+					}
+				});
+
+				it('DELETE with != leaves null, absent and exact-value rows alone', async () => {
+					await fillCache();
+					await sql(`DELETE FROM ${SCALAR_DB}.${Table.tableName} WHERE grp = 'g' AND val != 'x'`, engine);
+					const deleted = MIXED_CASES[0][1];
+					for (const id of Object.keys(SHAPES)) {
+						const row = Table.primaryStore.getSync(id);
+						assert.strictEqual(row?.note ?? null, deleted.includes(id) ? null : 'kept', id);
+					}
+				});
+			});
+		}
+	});
+
+	describe('other scalar-declared columns (Date, Int, Boolean, BigInt)', () => {
+		const d1 = new Date('2025-01-01T00:00:00.000Z');
+		const d2 = new Date('2025-06-01T00:00:00.000Z');
+		let Table;
+
+		before(async () => {
+			Table = table({
+				table: 'SqlScalarControls',
+				database: SCALAR_DB,
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'String' },
+					{ name: 'grp', type: 'String', indexed: true },
+					{ name: 'dateVal', type: 'Date', indexed: true },
+					{ name: 'intVal', type: 'Int', indexed: true },
+					{ name: 'boolVal', type: 'Boolean', indexed: true },
+					{ name: 'bigVal', type: 'BigInt', indexed: true },
+				],
+			});
+			const rows = [
+				{ id: 'null', grp: 'g', dateVal: null, intVal: null, boolVal: null, bigVal: null },
+				{ id: 'absent', grp: 'g' },
+				{ id: 'first', grp: 'g', dateVal: d1, intVal: 1, boolVal: true, bigVal: 10n },
+				{ id: 'second', grp: 'g', dateVal: d2, intVal: 2, boolVal: false, bigVal: 9007199254740993n },
+			];
+			for (const row of rows) await Table.put(row);
+		});
+
+		const SCALAR_CONTROLS = [
+			{ type: 'Date', col: 'dateVal', neSql: `dateVal != '2025-01-01T00:00:00.000Z'` },
+			{ type: 'Int', col: 'intVal', neSql: `intVal != 1` },
+			{ type: 'Boolean', col: 'boolVal', neSql: `boolVal != true` },
+			{ type: 'BigInt', col: 'bigVal', neSql: `bigVal != 10` },
+		];
+
+		for (const { type, col, neSql } of SCALAR_CONTROLS) {
+			it(`${type}: IS NULL, IS NOT NULL and != separate null and match values correctly`, async () => {
+				for (const engine of ['new', 'auto']) {
+					assert.deepStrictEqual(
+						await selected(Table, `grp = 'g' AND ${col} IS NULL`, engine),
+						NULLS,
+						`${type} ${engine}`
+					);
+					assert.deepStrictEqual(
+						await selected(Table, `grp = 'g' AND ${col} IS NOT NULL`, engine),
+						['first', 'second'],
+						`${type} ${engine}`
+					);
+					assert.deepStrictEqual(
+						await selected(Table, `${col} IS NOT NULL`, engine),
+						['first', 'second'],
+						`${type} lone ${engine}`
+					);
+					assert.deepStrictEqual(await selected(Table, `grp = 'g' AND ${neSql}`, engine), ['second'], `${type} ne`);
+					assert.deepStrictEqual(await selected(Table, neSql, engine), ['second'], `${type} lone ne`);
+				}
+			});
+		}
+	});
+
+	describe('scalar lone IS NOT NULL ORDER BY sorts in memory (sql.maxSortRows)', () => {
+		it('enforces sql.maxSortRows on new and falls back to legacy on auto', async () => {
+			const Table = table({
+				table: 'SqlScalarMaxSortRows',
+				database: SCALAR_DB,
+				schemaDefined: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true, type: 'String' },
+					{ name: 'grp', type: 'String', indexed: true },
+					{ name: 'val', type: 'String', indexed: true },
+					{ name: 'note', type: 'String' },
+				],
+			});
+			await seed(Table, { null: null, absent: undefined, a: 'a', b: 'b', c: 'c' });
+			const originalMaxSortRows = configUtils.getConfigValue(CONFIG_PARAMS.SQL_MAXSORTROWS);
+			configUtils.updateConfigObject(CONFIG_PARAMS.SQL_MAXSORTROWS, 2);
+			try {
+				await assert.rejects(
+					sql(`SELECT id FROM ${SCALAR_DB}.${Table.tableName} WHERE val IS NOT NULL ORDER BY val LIMIT 1`, 'new'),
+					/exceeded maxSortRows/
+				);
+				const fallbackRows = await sql(
+					`SELECT id FROM ${SCALAR_DB}.${Table.tableName} WHERE val IS NOT NULL ORDER BY val LIMIT 1`,
+					'auto'
+				);
+				assert.deepStrictEqual(
+					fallbackRows.map((r) => r.id),
+					['a']
+				);
+				// On a polluted scalar table, auto fallback on maxSortRows returns legacy's NOT IN rows (including single-element arrays)
+				const Polluted = table({
+					table: 'SqlScalarMaxSortRowsPolluted',
+					database: SCALAR_DB,
+					schemaDefined: true,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true, type: 'String' },
+						{ name: 'val', type: 'Any', indexed: true },
+					],
+				});
+				await waitFor(() => !Polluted.indices.val?.isIndexing, 10000);
+				for (const [id, val] of Object.entries({ a: 'y', b: [], c: ['x'], d: 'z' })) await Polluted.put({ id, val });
+				const PollutedString = table({
+					table: 'SqlScalarMaxSortRowsPolluted',
+					database: SCALAR_DB,
+					schemaDefined: true,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true, type: 'String' },
+						{ name: 'val', type: 'String', indexed: true },
+					],
+				});
+				await waitFor(() => !PollutedString.indices.val?.isIndexing, 10000);
+				await assert.rejects(
+					sql(`SELECT id FROM ${SCALAR_DB}.${PollutedString.tableName} WHERE val NOT IN ('x') ORDER BY val`, 'new'),
+					/exceeded maxSortRows/
+				);
+				const fallbackNotIn = await sql(
+					`SELECT id FROM ${SCALAR_DB}.${PollutedString.tableName} WHERE val NOT IN ('x') ORDER BY val`,
+					'auto'
+				);
+				assert.deepStrictEqual(sorted(fallbackNotIn.map((r) => r.id)), ['a', 'b', 'c', 'd']);
+			} finally {
+				configUtils.updateConfigObject(CONFIG_PARAMS.SQL_MAXSORTROWS, originalMaxSortRows);
+			}
 		});
 	});
 

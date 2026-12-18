@@ -157,6 +157,8 @@ A record can store `null` in an attribute, or omit the attribute. Comparators tr
 
 <VersionBadge type="changed" version="v5.4.6" /> `ne=null` matches an object, and an array that holds one, on an indexed attribute too, and returns a record once however many elements its array holds. An index has no entry for an object, so on an indexed attribute whose type allows one (`Any`, `ID`, `Bytes`, a list of those, or no declared type) Harper checks `ne=null` against each record and does not read the index for it; combine it with another indexed condition on a large table. Before v5.4.6, `ne=null` skipped those records when it was the condition Harper ran first.
 
+Scalar-declared indexed attributes (`String`, `Int`, and so on) still read the index for REST `ne=null` and assume one indexed value per record: if a scalar-declared column holds non-scalar values (for example after a schema redeclaration or a `sourcedFrom` cache fill), `ne=null` returns a record holding an array once per non-null element and omits a record holding an object, an empty array, or `[null]`.
+
 For example, with this schema and data:
 
 ```graphql

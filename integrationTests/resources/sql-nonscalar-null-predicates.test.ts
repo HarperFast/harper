@@ -1,5 +1,7 @@
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
 
@@ -36,11 +38,29 @@ const TAG_VALUES: Record<string, unknown> = {
 const TAG_NOT_NULL = ['empty', 'null-element', 'one', 'two'];
 
 suite('SQL null and negation predicates on indexed columns holding arrays and objects', (ctx: ContextWithHarper) => {
+	const originRecords = new Map<string, Record<string, unknown>>();
+	let origin: http.Server;
 	let rest: (path: string, init?: RequestInit) => Promise<Response>;
 	let operation: (body: Record<string, unknown>) => Promise<any>;
 
 	before(async () => {
-		await setupHarperWithFixture(ctx, FIXTURE_PATH, { config: { threads: { count: 1 } } });
+		origin = http.createServer((req, res) => {
+			const id = decodeURIComponent(/^\/item\/(.+)$/.exec(req.url ?? '')?.[1] ?? '');
+			const record = originRecords.get(id);
+			if (!record) {
+				res.writeHead(404).end();
+				return;
+			}
+			res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(record));
+		});
+		await new Promise<void>((listening) => origin.listen(0, '127.0.0.1', listening));
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
+			config: { threads: { count: 1 } },
+			env: {
+				SCALAR_CACHE_ORIGIN_PORT: String((origin.address() as AddressInfo).port),
+				HARPER_SQL_ENGINE: 'auto',
+			},
+		});
 		const { admin, httpURL, operationsAPIURL } = ctx.harper;
 		const headers = {
 			'authorization': 'Basic ' + Buffer.from(`${admin.username}:${admin.password}`).toString('base64'),
@@ -65,7 +85,11 @@ suite('SQL null and negation predicates on indexed columns holding arrays and ob
 	});
 
 	after(async () => {
-		await teardownHarper(ctx);
+		try {
+			await teardownHarper(ctx);
+		} finally {
+			if (origin) await new Promise((closed) => origin.close(closed));
+		}
 	});
 
 	async function seed() {
@@ -197,6 +221,72 @@ suite('SQL null and negation predicates on indexed columns holding arrays and ob
 		deepStrictEqual([...deleted.deleted_hashes].sort(), ['is-null', 'is-omitted']);
 		deepStrictEqual(await labels('TaggedProduct', Object.keys(TAG_VALUES)), kept(TAG_NOT_NULL));
 		deepStrictEqual(await selected(`SELECT id FROM data.TaggedProduct WHERE category IS NOT NULL`), TAG_NOT_NULL);
+	});
+
+	test('CachedScalar.val: sourcedFrom String @indexed cache holding arrays and objects', async () => {
+		const cacheValues: Record<string, unknown> = {
+			...ANY_VALUES,
+			'two-strings': ['hello', 'world'],
+		};
+		const cacheNotNull = Object.keys(cacheValues)
+			.filter((id) => !ANY_NULL.includes(id))
+			.sort();
+		const cacheNotHello = cacheNotNull.filter((id) => id !== 'scalar' && id !== 'hello-array');
+
+		async function fillCache() {
+			for (const [id, val] of Object.entries(cacheValues)) {
+				const record: Record<string, unknown> = { id, grp: 'c1', label: 'kept' };
+				if (val !== undefined) record.val = val;
+				originRecords.set(id, record);
+				await rest(`/CachedScalar/${id}`, { method: 'DELETE' });
+				const filled = await rest(`/CachedScalar/${id}`);
+				strictEqual(filled.status, 200, `filling ${id}: ${await filled.text()}`);
+			}
+			const emptyArrRow = await (await rest('/CachedScalar/empty-array')).json();
+			deepStrictEqual(emptyArrRow.val, []);
+			const twoRow = await (await rest('/CachedScalar/two-strings')).json();
+			deepStrictEqual(twoRow.val, ['hello', 'world']);
+		}
+
+		await fillCache();
+		deepStrictEqual(await selected(`SELECT id FROM data.CachedScalar WHERE grp = 'c1' AND val IS NULL`), ANY_NULL);
+		deepStrictEqual(
+			await selected(`SELECT id FROM data.CachedScalar WHERE grp = 'c1' AND val IS NOT NULL`),
+			cacheNotNull
+		);
+		deepStrictEqual(await selected(`SELECT id FROM data.CachedScalar WHERE val IS NOT NULL`), cacheNotNull);
+		deepStrictEqual(
+			await selected(`SELECT id FROM data.CachedScalar WHERE grp = 'c1' AND val != 'hello'`),
+			cacheNotHello
+		);
+		deepStrictEqual(await selected(`SELECT id FROM data.CachedScalar WHERE val != 'hello'`), cacheNotHello);
+		deepStrictEqual(
+			await selected(`SELECT id FROM data.CachedScalar WHERE grp = 'c1' AND val NOT IN ('hello', 'foo')`),
+			cacheNotHello
+		);
+
+		const updated = await operation({
+			operation: 'sql',
+			sql: `UPDATE data.CachedScalar SET label = 'hit' WHERE grp = 'c1' AND val IS NULL`,
+		});
+		deepStrictEqual([...updated.update_hashes].sort(), ANY_NULL);
+		deepStrictEqual(await labels('CachedScalar', cacheNotNull), kept(cacheNotNull));
+
+		const deletedNull = await operation({
+			operation: 'sql',
+			sql: `DELETE FROM data.CachedScalar WHERE grp = 'c1' AND val IS NULL`,
+		});
+		deepStrictEqual([...deletedNull.deleted_hashes].sort(), ANY_NULL);
+		deepStrictEqual(await labels('CachedScalar', cacheNotNull), kept(cacheNotNull));
+
+		await fillCache();
+		const deletedNe = await operation({
+			operation: 'sql',
+			sql: `DELETE FROM data.CachedScalar WHERE grp = 'c1' AND val != 'hello'`,
+		});
+		deepStrictEqual([...deletedNe.deleted_hashes].sort(), cacheNotHello);
+		const remaining = [...ANY_NULL, 'hello-array', 'scalar'].sort();
+		deepStrictEqual(await labels('CachedScalar', remaining), kept(remaining));
 	});
 
 	test('REST ne=null returns the same rows leading and filtered', async () => {
