@@ -135,6 +135,7 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 					},
 					{ timeout: 30_000, interval: 250, message: 'the Mirror event stream never delivered' }
 				);
+				assert.strictEqual(streamFailure, undefined);
 			});
 
 			after(async () => {
@@ -208,7 +209,7 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 				assert.ok(created.status < 300, created.bytes.toString());
 				await mirrored('blob', 'one');
 				assert.ok((await file('Mirror')).bytes.equals(Buffer.alloc(FILE_BYTES, 'a')));
-				// on the main thread; the first file is removed with the row it belonged to
+				// replaced on the main thread
 				const replacement = 'b'.repeat(FILE_BYTES);
 				await operation({
 					operation: 'upsert',
