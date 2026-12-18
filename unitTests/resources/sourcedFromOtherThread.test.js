@@ -30,10 +30,10 @@ function otherThread() {
 	};
 	worker.on('error', fail);
 	worker.on('exit', (code) => fail(new Error(`fixture worker exited: ${code}`)));
-	function call(command, details = {}) {
+	function call(command, details = {}, timeout = 15000) {
 		const id = ++nextId;
 		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => pending.get(id)?.(new Error(`worker command timed out: ${command}`)), 15000);
+			const timer = setTimeout(() => pending.get(id)?.(new Error(`worker command timed out: ${command}`)), timeout);
 			pending.set(id, (error, result) => {
 				clearTimeout(timer);
 				pending.delete(id);
@@ -57,14 +57,16 @@ function otherThread() {
 }
 
 describe('a table sourced from a table that another thread writes', function () {
-	this.timeout(60000);
+	this.timeout(180000);
 	let other;
 	let pairs = 0;
 
-	before(() => {
+	before(async () => {
 		setupTestDBPath();
 		setMainIsWorker(true);
 		other = otherThread();
+		// its first open reads every database earlier suites left in the test root
+		await other.call('open', {}, 120000);
 	});
 	after(() => other?.worker.terminate());
 

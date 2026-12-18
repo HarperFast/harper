@@ -12,10 +12,16 @@ const REPLY = 'sourced-from-other-thread-reply';
 setupTestDBPath();
 onMessageByType(CONTROL, () => {});
 
+let tables;
+// opening the databases reads every one in the test root, so only a table declared since the last open does it
+function tableNamed(name) {
+	if (name && !tables?.[name]) tables = resetDatabases()[database];
+	return tables?.[name];
+}
+
 async function handle({ command, table, derived, key, record, names }) {
 	try {
-		const tables = resetDatabases()[database];
-		return await run({ command, tables, Table: tables[table], derived, key, record, names });
+		return await run({ command, Table: tableNamed(table), Derived: tableNamed(derived), key, record, names });
 	} finally {
 		// a caller holding its thread until the commits have landed is released on a failure too
 		Atomics.store(latch, 0, 1);
@@ -23,8 +29,11 @@ async function handle({ command, table, derived, key, record, names }) {
 	}
 }
 
-async function run({ command, tables, Table, derived, key, record, names }) {
+async function run({ command, Table, Derived, key, record, names }) {
 	switch (command) {
+		case 'open':
+			tables = resetDatabases()[database];
+			return {};
 		case 'put':
 			await Table.put(key, record);
 			return {};
@@ -60,7 +69,7 @@ async function run({ command, tables, Table, derived, key, record, names }) {
 			});
 			return {};
 		case 'source':
-			tables[derived].sourcedFrom(Table);
+			Derived.sourcedFrom(Table);
 			return {};
 		default:
 			throw new Error(`unknown command ${command}`);
