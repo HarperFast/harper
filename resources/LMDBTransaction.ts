@@ -44,6 +44,7 @@ export const TRANSACTION_STATE = {
 };
 
 export class LMDBTransaction extends DatabaseTransaction {
+	postCommitNotifications?: Set<() => void>;
 	stagesWriteOnSave = false;
 	#context: Context;
 	writes: TransactionWrite[] = []; // the set of writes to commit if the conditions are met
@@ -290,6 +291,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 		let committedLogPosition: number | undefined;
 		let writeIndex = 0;
 		this.writes = this.writes.filter((write) => write); // filter out removed entries
+		this.postCommitNotifications?.clear();
 		const doWrite = (write) => {
 			let completion;
 			write.stagedAudit = 'none';
@@ -392,6 +394,15 @@ export class LMDBTransaction extends DatabaseTransaction {
 		if (resolution) {
 			return resolution.then((resolution) => {
 				if (resolution) {
+					const notifications = this.postCommitNotifications;
+					this.postCommitNotifications = undefined;
+					for (const notify of notifications ?? []) {
+						try {
+							notify();
+						} catch (error) {
+							harperLogger.warn?.('Post-commit notification failed', error);
+						}
+					}
 					if (this.next) {
 						completions.push(this.next.commit({ ...options, continuation: true }));
 					}

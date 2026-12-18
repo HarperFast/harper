@@ -59,6 +59,7 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 				ownOriginRecovery: 0,
 				blobResend: 0,
 				logAnswer: 0,
+				liveBlobReuse: 0,
 			}
 		);
 	});
@@ -80,6 +81,7 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 		assert.deepStrictEqual(Object.keys(resolved).sort(), [
 			'blobResend',
 			'confirmationMarkers',
+			'liveBlobReuse',
 			'logAnswer',
 			'originCursors',
 			'originFloors',
@@ -275,6 +277,7 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
 				blobResend: BLOB_RESEND_CAPABILITY,
 				logAnswer: LOG_ANSWER_CAPABILITY,
+				liveBlobReuse: 1,
 			}
 		);
 		assert.strictEqual(Object.isFrozen(local), true);
@@ -336,6 +339,7 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
 				blobResend: BLOB_RESEND_CAPABILITY,
 				logAnswer: LOG_ANSWER_CAPABILITY,
+				liveBlobReuse: 1,
 			}
 		);
 	});
@@ -605,5 +609,16 @@ describe('Confirmation markers capability (harper-pro#1351)', () => {
 			samePeerCapabilities(resolvePeerCapabilities({}), resolvePeerCapabilities({ confirmationMarkers: 1 })),
 			false
 		);
+	});
+});
+
+describe('live blob reuse capability', () => {
+	it('requires numeric level 1 and republishes a change in this capability', () => {
+		const supportsReuse = resolvePeerCapabilities({ liveBlobReuse: 1 });
+		assert.strictEqual(supportsReuse.liveBlobReuse, 1);
+		for (const level of [undefined, '1', true, 2]) {
+			assert.strictEqual(resolvePeerCapabilities({ liveBlobReuse: level }).liveBlobReuse, 0);
+		}
+		assert.strictEqual(samePeerCapabilities(ABSENT_PEER_CAPABILITIES, supportsReuse), false);
 	});
 });
