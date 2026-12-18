@@ -43,7 +43,8 @@ describe('release-packages.sh', function () {
 	const commit = 'a'.repeat(40);
 	const nativePins = Object.fromEntries(TARGETS.map((target) => [`@harperfast/harper-${target}`, version]));
 	const platformArchives = TARGETS.map((target) => `harperfast-harper-${target}-${version}.tgz`);
-	const { repository } = platformManifest(TARGETS[0], version);
+	const platformRepository = platformManifest(TARGETS[0], version).repository;
+	const repository = { type: 'git', url: platformRepository.url };
 	function platformFiles(target, extra = {}) {
 		const [os, cpu, libc] = target.split('-');
 		return {
@@ -53,7 +54,7 @@ describe('release-packages.sh', function () {
 				os: [os],
 				cpu: [cpu],
 				...(libc ? { libc: [libc] } : {}),
-				repository,
+				repository: platformRepository,
 				gitHead: commit,
 			},
 			'harper.node': '',

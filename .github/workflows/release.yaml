@@ -324,7 +324,6 @@ jobs:
           .github/scripts/release-packages.sh download "$TAG" release/release-packages "$VERSION" "$HAS_PRO"
           echo "$MANIFEST  release/release-packages/release-manifest.json" | sha256sum -c -
           .github/scripts/release-packages.sh check-manifest release/release-packages "$VERSION" "$COMMIT" "$HAS_PRO"
-      # Token-published: trusted publishing cannot create a package, and a new target's first release does.
       - name: Publish the platform packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -346,8 +345,6 @@ jobs:
             until [ "$(npm view "@harperfast/harper-$target@$VERSION" dist.integrity 2> /dev/null)" = "$integrity" ]; do sleep 10; done
             echo "the registry serves @harperfast/harper-$target@$VERSION"
           done
-      # Trusted publishing (OIDC) only: with no token to fall back on, a misconfigured trusted publisher fails the
-      # publish rather than going unnoticed.
       - name: Publish harper
         run: .github/scripts/release-npm.sh publish harper "$VERSION" "release/release-packages/harper-$VERSION.tgz"
       - name: Publish @harperfast/harper
