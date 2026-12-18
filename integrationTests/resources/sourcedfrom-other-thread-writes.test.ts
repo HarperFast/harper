@@ -1,4 +1,3 @@
-// A table sourced from another table follows its writes whichever thread commits them (resources/DESIGN.md).
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { resolve } from 'node:path';

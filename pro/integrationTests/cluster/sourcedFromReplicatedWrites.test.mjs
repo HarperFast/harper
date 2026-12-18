@@ -1,5 +1,3 @@
-// The receiving node commits a replicated write on the thread that holds the replication connection, which loads no
-// application when the replication pool is on.
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual as equal } from 'node:assert';
 import { join } from 'node:path';

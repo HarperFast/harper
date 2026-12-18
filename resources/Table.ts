@@ -1055,14 +1055,6 @@ const RELOAD_REFUSAL =
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 /** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
 export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
-/**
- * Set on a subscribe request by a consumer that keeps a copy of each record. A publish moves a record's version
- * without changing the record, so the write before it is no longer at the current version and would be dropped
- * as superseded, though no later event carries the record: such a write is delivered.
- */
-const KEEPS_RECORD_STATE = Symbol('keepsRecordState');
-/** How many messages after a write are read to find that nothing else followed it. */
-const MESSAGES_AFTER_WRITE_LIMIT = 128;
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
@@ -2416,9 +2408,6 @@ function currentRecordEvent(id: Id, entry: any) {
 		fromScan: true,
 	};
 }
-// The newest write under a record's head that is not a message, for the hot key whose superseded writes ask in a row.
-let stateWriteMemo: { store: any; id: Id; version: number; key?: number; nodeId?: number } | undefined;
-
 function currentEntryForAudit(store: any, id: Id, auditRecord: any): Entry | undefined {
 	if (auditRecord !== memoizedEntryAuditRecord || store !== memoizedEntryStore || id !== memoizedEntryId) {
 		if (memoizedEntryAuditRecord === undefined) queueMicrotask(clearEntryMemo);
@@ -2468,7 +2457,8 @@ type SubscriberState = {
 	endsAtReload: boolean;
 	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
 	closesOnGap: boolean;
-	keepsRecordState: boolean;
+	/** A dropped event began a source transaction; the next one delivered begins it instead. */
+	owesBeginTxn: boolean;
 	queueLimit: number;
 	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
 	replaySent: number;
@@ -4002,7 +3992,7 @@ export function makeTable(options): TableResourceClass {
 					const subscriptionOptions = {
 						// a table's writers include threads that never run this, so one thread reads its log for all of
 						// them, and nothing is applied while that thread is being replaced (DESIGN.md)
-						...(subscribesToTableLog(source) ? { [KEEPS_RECORD_STATE]: true } : { crossThreads: false }),
+						crossThreads: subscribesToTableLog(source) ? undefined : false,
 						// this is used to indicate that we want, if possible, immediate notification of writes
 						// within the process (not supported yet)
 						inTransactionUpdates: true,
@@ -11477,7 +11467,7 @@ export function makeTable(options): TableResourceClass {
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
 				closesOnGap: portable,
-				keepsRecordState: (request as any)[KEEPS_RECORD_STATE] === true,
+				owesBeginTxn: false,
 				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
 				replaySent: 0,
 				pendingLag: 0,
@@ -14058,7 +14048,8 @@ export function makeTable(options): TableResourceClass {
 	}
 	registerStoreTable(primaryStore, () => isNodeLocalTable(TableResource));
 	tableSubscribeMethods.add(TableResource.prototype.subscribe);
-	tableThreadGates.add(TableResource.subscribeOnThisThread);
+	tableSubscribeStatics.add(TableResource.subscribeOnThisThread);
+	tableSubscribeStatics.add(TableResource.getResource);
 	return TableResource;
 	/**
 	 * Every subscription's live listener, one function for the table: the commit broadcast calls it with
@@ -14077,9 +14068,11 @@ export function makeTable(options): TableResourceClass {
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
 				return scheduleReloadResnapshot(state);
 			}
+			if (state.owesBeginTxn) beginTxn = true;
 			const event = this.sharesLiveEvents
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
+			state.owesBeginTxn = !event && beginTxn === true;
 			if (!event) return;
 			if (rulesMoved(state, event)) {
 				if (!this.closed) this.close();
@@ -14383,30 +14376,6 @@ export function makeTable(options): TableResourceClass {
 		auditRecord[SHARED_LIVE_EVENTS] = { store: primaryStore, id, localTime, variant, event, next: first };
 		return event;
 	}
-	/** Whether the write logged at `logKey` is still the record's state: only messages were logged for it since. */
-	function onlyMessagesFollow(id: Id, entry: Entry, logKey: number, nodeId: number | undefined): boolean {
-		let memo = stateWriteMemo;
-		if (memo?.store !== primaryStore || memo.id !== id || memo.version !== entry.version) {
-			memo = stateWriteMemo = { store: primaryStore, id, version: entry.version };
-			let key = entry.localTime;
-			let origin = entry.nodeId;
-			if (isRocksDB)
-				({ txnLogKey: key, nodeId: origin } = resolveAuditHead(id, entry.version, origin, entry.additionalAuditRefs));
-			for (let read = 0; read < MESSAGES_AFTER_WRITE_LIMIT && key > 0; read++) {
-				const logged = auditStore.getSync(key, tableId, id, origin, true);
-				if (!logged) break;
-				if (logged.type !== 'message') {
-					memo.key = key;
-					memo.nodeId = origin;
-					break;
-				}
-				({ txnLogKey: key, nodeId: origin } = isRocksDB
-					? resolveAuditHead(id, logged.previousVersion, logged.previousNodeId, logged.previousAdditionalAuditRefs)
-					: { txnLogKey: logged.previousVersion, nodeId: logged.previousNodeId });
-			}
-		}
-		return memo.key === logKey && (memo.nodeId ?? 0) === (nodeId ?? 0);
-	}
 	function eventFromAudit(
 		state: SubscriberState,
 		id: Id,
@@ -14428,8 +14397,8 @@ export function makeTable(options): TableResourceClass {
 			if (!entry) return;
 			if (entry.version !== auditRecord.version) {
 				// The newer version's event may have gone out before this write was merged into it.
-				if (live && getFullRecord && wasMergedInto(entry, localTime, auditRecord.nodeId)) version = entry.version;
-				else if (!(state.keepsRecordState && onlyMessagesFollow(id, entry, localTime, auditRecord.nodeId))) return;
+				if (!(live && getFullRecord && wasMergedInto(entry, localTime, auditRecord.nodeId))) return;
+				version = entry.version;
 			}
 			if (getFullRecord) {
 				value = entry?.value;
@@ -18651,7 +18620,7 @@ function returnTrue() {
 // Compiled from a schema @computed(from:) expression, so every thread, pool workers included, has it.
 const schemaExpressionResolvers = new WeakSet<Function>();
 const tableSubscribeMethods = new WeakSet<Function>();
-const tableThreadGates = new WeakSet<Function>();
+const tableSubscribeStatics = new WeakSet<Function>();
 /** Whether this is a table's own `subscribe`, rather than an application's override of it. */
 export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
@@ -18661,7 +18630,8 @@ export function subscribesToTableLog(source: any): boolean {
 	return (
 		source?.subscribe === Resource.subscribe &&
 		isTableSubscribe((source.Collection ?? source).prototype?.subscribe) &&
-		tableThreadGates.has(source.subscribeOnThisThread)
+		tableSubscribeStatics.has(source.subscribeOnThisThread) &&
+		tableSubscribeStatics.has(source.getResource)
 	);
 }
 /**

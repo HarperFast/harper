@@ -15,6 +15,16 @@ onMessageByType(CONTROL, () => {});
 async function handle({ command, table, derived, key, record, names }) {
 	const tables = resetDatabases()[database];
 	const Table = tables[table];
+	try {
+		return await run({ command, tables, Table, derived, key, record, names });
+	} finally {
+		// a caller holding its thread until the commits have landed is released on a failure too
+		Atomics.store(latch, 0, 1);
+		Atomics.notify(latch, 0);
+	}
+}
+
+async function run({ command, tables, Table, derived, key, record, names }) {
 	switch (command) {
 		case 'put':
 			await Table.put(key, record);
@@ -25,21 +35,25 @@ async function handle({ command, table, derived, key, record, names }) {
 		case 'publish':
 			await Table.publish(key, record);
 			return {};
-		case 'put-publish':
-			await Table.put(key, record);
-			for (const name of names) await Table.publish(key, { name });
-			break;
+		case 'both-then-put':
+			await Table.put('c', record);
+			await transaction(async () => {
+				await Table.put(key, record);
+				await Table.put('b', record);
+			});
+			await Table.put(key, { name: 'later' });
+			return {};
 		case 'put-then-both':
 			await Table.put(key, { name: 'alone' });
 			await transaction(async () => {
 				await Table.put(key, record);
 				await Table.put('b', record);
 			});
-			break;
+			return {};
 		case 'burst':
 			for (const name of names) await Table.put(key, { name });
 			await Table.delete(key);
-			break;
+			return {};
 		case 'put-both':
 			await transaction(async () => {
 				await Table.put(key, record);
@@ -52,9 +66,6 @@ async function handle({ command, table, derived, key, record, names }) {
 		default:
 			throw new Error(`unknown command ${command}`);
 	}
-	// the caller holds its thread until every commit above has landed
-	Atomics.store(latch, 0, 1);
-	Atomics.notify(latch, 0);
 	return {};
 }
 

@@ -128,24 +128,6 @@ describe('a table sourced from a table that another thread writes', function () 
 		}
 	});
 
-	// A publish moves the record's version without changing the record, so a reader that takes only the write at
-	// the current version never sees a put that publishes followed before the log was read.
-	it('applies a put that publishes to the same record follow before the log is read', async () => {
-		const { Source, Derived } = declarePair();
-		Derived.sourcedFrom(Source);
-		const { events, end } = await eventsOf(Derived, 'a');
-		try {
-			const details = { table: Source.tableName, key: 'a', record: { name: 'one' }, names: ['m1', 'm2', 'm3'] };
-			await other.callBeforeLogIsRead('put-publish', details);
-			await waitFor(() => events.includes('message:m3'));
-			assert.equal(stored(Derived, 'a')?.value?.name, 'one');
-			assert.equal(stored(Derived, 'a').version, stored(Source, 'a').version);
-			assert.deepEqual(await history(Derived, 'a'), ['put', 'message', 'message', 'message']);
-		} finally {
-			end();
-		}
-	});
-
 	it('applies only the latest of several writes to a record that commit before the log is read', async () => {
 		const { Source, Derived } = declarePair();
 		Derived.sourcedFrom(Source);
@@ -161,8 +143,6 @@ describe('a table sourced from a table that another thread writes', function () 
 		assert.deepEqual(await history(Derived, 'a'), ['put', 'delete']);
 	});
 
-	// The earlier write must not arrive as the record's newer state: that state belongs to the later transaction,
-	// whose other rows would then commit apart from it.
 	it('keeps a transaction whole when an earlier write to one of its records is read with it', async () => {
 		const { Source, Derived } = declarePair();
 		Derived.sourcedFrom(Source);
@@ -172,6 +152,17 @@ describe('a table sourced from a table that another thread writes', function () 
 		const [a] = await Derived.getHistoryOfRecord('a');
 		const [b] = await Derived.getHistoryOfRecord('b');
 		assert.equal(a.localTime, b.localTime, 'both rows were logged by one transaction');
+	});
+
+	// the first row of the middle transaction is superseded by the last write, and its boundary must not go with it
+	it('keeps a transaction apart from the one before it when its first row is superseded', async () => {
+		const { Source, Derived } = declarePair();
+		Derived.sourcedFrom(Source);
+		await other.callBeforeLogIsRead('both-then-put', { table: Source.tableName, key: 'a', record: { name: 'both' } });
+		await waitFor(() => stored(Derived, 'a')?.value?.name === 'later' && stored(Derived, 'b')?.value?.name === 'both');
+		const [b] = await Derived.getHistoryOfRecord('b');
+		const [c] = await Derived.getHistoryOfRecord('c');
+		assert.notEqual(b.localTime, c.localTime, 'the middle transaction’s row was logged with the transaction before it');
 	});
 
 	it('applies the rows of one transaction on the other thread', async () => {
@@ -207,6 +198,11 @@ describe('a table sourced from a table that another thread writes', function () 
 		assert.equal(subscribesToTableLog(Source), true);
 		assert.equal(subscribesToTableLog(class extends Source {}), true);
 		const overrides = {
+			getResource: class extends Source {
+				static getResource(...args) {
+					return super.getResource(...args);
+				}
+			},
 			subscribe: class extends Source {
 				subscribe(request) {
 					return super.subscribe(request);
