@@ -299,8 +299,10 @@ describeUnlessLmdb('restore publication', function () {
 			['offline', (fixture) => restoreBackupOffline(fixture.name, fixture.backupId)],
 			['online', (fixture) => requestRestore(fixture.name, { backup_id: fixture.backupId })],
 			['on_restart', (fixture) => requestRestore(fixture.name, { backup_id: fixture.backupId, on_restart: true })],
+			// every request route's finisher, a queued archive job's included
+			['finishing', (fixture) => finishOutstandingRestore(fixture.dir)],
 		]) {
-			it(`refuses an ${route} restore beside an LMDB file before it finishes an earlier committed restore`, async function () {
+			it(`refuses ${route === 'finishing' ? 'finishing' : `an ${route} restore`} beside an LMDB file before it publishes an earlier committed restore`, async function () {
 				const fixture = await seededDatabase();
 				await plantCommittedRestore(fixture);
 				const lmdbPath = `${fixture.dir}.mdb`;

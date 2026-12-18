@@ -50,6 +50,7 @@ import { runRestoreChild } from './restoreChildRunner.ts';
 import type { RestoreEvidence } from './restoreChildCommands.ts';
 import {
 	acquireRestoreLockFor,
+	assertRestoreTargetNotLmdb,
 	assertTargetClaimable,
 	beginRestoreForDatabase,
 	logCompatibilityWaived,
@@ -254,6 +255,9 @@ export async function finishOutstandingRestore(databaseDir: string, reload?: () 
 	try {
 		const again = readRestoreReceipt(databaseDir);
 		if (again.kind === 'valid' && again.receipt.state === 'committed') {
+			// a request publishing it beside an LMDB file would load both engines under one name; startup
+			// publishes through finishWithLock instead, with nothing to refuse
+			assertRestoreTargetNotLmdb(databaseDir, again.receipt.database);
 			publishCommittedRestore(lock, again.receipt);
 			published = again.receipt;
 		}
