@@ -1,0 +1,6 @@
+type Passage @table(audit: true, expiration: 1, eviction: 3600) @export {
+	id: ID @primaryKey
+	text: String
+	vector: [Float] @indexed(type: "HNSW", nativePlane: true, distance: "cosine")
+	textSearch: FullText @fullText(fields: [{ name: "text" }])
+}
