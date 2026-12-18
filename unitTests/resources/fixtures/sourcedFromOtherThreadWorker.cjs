@@ -73,7 +73,6 @@ async function run({ command, Table, Derived, key, record, names }) {
 		default:
 			throw new Error(`unknown command ${command}`);
 	}
-	return {};
 }
 
 parentPort.on('message', (message) => {

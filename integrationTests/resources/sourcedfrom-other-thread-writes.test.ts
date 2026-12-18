@@ -196,7 +196,7 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 				assert.ok(created.status < 300, created.bytes.toString());
 				await mirrored('blob', 'one');
 				assert.ok((await file('Mirror')).bytes.equals(Buffer.alloc(FILE_BYTES, 'a')));
-				// replaced through the Operations API, on the main thread: the first file is removed with the row it belonged to
+				// on the main thread; the first file is removed with the row it belonged to
 				const replacement = 'b'.repeat(FILE_BYTES);
 				await operation({
 					operation: 'upsert',
