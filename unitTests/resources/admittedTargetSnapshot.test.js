@@ -326,6 +326,16 @@ describe('admittedTargetSnapshot', () => {
 		assert.deepStrictEqual(cloneRequestTarget(first), cloneRequestTarget(plain()));
 	});
 
+	it('does not share a first copy whose select its holder replaced before the first share', () => {
+		const narrowed = () => target('/replaced', { select: ['a', 'b'] });
+		const first = admittedTargetSnapshot(narrowed());
+		first.select = ['a', 'b', 'secret'];
+		const second = admittedTargetSnapshot(narrowed());
+		assert.notStrictEqual(second, first);
+		assert.deepStrictEqual(second.select, ['a', 'b']);
+		assert.ok(!Object.isFrozen(first));
+	});
+
 	it('keeps only the most recently admitted targets', () => {
 		const hot = admittedTargetSnapshot(target('/hot'));
 		const first = admittedTargetSnapshot(target('/cold-0'));

@@ -1249,6 +1249,9 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 	// any other query (a plain object, a bare URLSearchParams) lacks the fields its copy's class sets, so the copy's
 	// key could never match the query's
 	if (!shareable || !(query instanceof RequestTarget)) return cloneRequestTarget(query);
+	// a resumed subscription's position is its own (admissionKey refuses it too), so skip the name scan
+	if ((query as any).startTime != null || (query as any).resume != null)
+		return cloneRequestTarget(query, undefined, AdmittedTarget);
 	const search = query.toString();
 	// a role's select is a long list of names: comparing it costs less than hashing it into the key
 	const select = query.select;
@@ -1297,6 +1300,8 @@ function verifySnapshot(admission: SharedAdmission, key: string, search: string)
 	// an own __proto__ was assigned through the setter, giving the copy a prototype deepFreeze would not reach
 	if (Object.getPrototypeOf(snapshot) !== AdmittedTarget.prototype) return false;
 	const select = snapshot.select;
+	// the names lookups compare are the array stored with it; a holder may have replaced the select since
+	if (admission.names !== undefined && select !== admission.names) return false;
 	const listed = admission.names === undefined ? undefined : select;
 	if (listed !== undefined && !isNameList(listed)) return false;
 	if (admissionKey(snapshot, search, listed as string[] | undefined) !== key) return false;
