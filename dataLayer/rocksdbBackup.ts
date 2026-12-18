@@ -1623,6 +1623,14 @@ export async function verifyBackupFiles(
 export function assertRestoreTargetNotLmdb(databaseDir: string, databaseName: string): void {
 	const lmdbPath = `${resolve(databaseDir)}.mdb`;
 	if (pathPresent(lmdbPath)) {
+		const earlier = readRestoreReceipt(databaseDir);
+		// the blob directories now hold the applied restore's blobs, so moving them would strand its records
+		if (earlier.kind === 'valid' && earlier.receipt.state === 'committed') {
+			throw new ClientError(
+				`Cannot claim database '${databaseName}': an LMDB database exists beside a restore of it that was applied but not published. Stop Harper if it is running and move only the LMDB .mdb file to a safe location, leaving the blob directories, which the applied restore uses; the next start publishes that restore`,
+				409
+			);
+		}
 		throw new ClientError(
 			`Cannot claim database '${databaseName}': an LMDB database already exists; choose a different target, or stop Harper if it is running and move the conflicting LMDB store, with this database's blob directories, to a safe location before retrying. cancel=true withdraws a restart restore if one exists; after replacement has begun, the database stays blocked`,
 			409
