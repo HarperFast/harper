@@ -33,6 +33,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: pro/.node-version
+          # pro/.node-version holds only the major; without this, setup-node uses whatever release of that major the runner has cached.
+          check-latest: true
           package-manager-cache: false
       # Type-only check: no native postinstall output is read, so skip the scripts.
       # A registry blip must not red a required check.
