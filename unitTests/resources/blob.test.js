@@ -36,6 +36,8 @@ const {
 	registerBlobReceiveInFlight,
 	unregisterBlobReceiveInFlight,
 	isBlobReceiveInFlight,
+	isPendingPlaceholderError,
+	isIdlePendingPlaceholder,
 	createPendingMarkerBarrier,
 	watchInProgressFile,
 	blockBlobSavesForRestore,
@@ -1592,6 +1594,40 @@ describe('Blob test', () => {
 			return true;
 		});
 	});
+	it('#5527: a PENDING read is marked as a placeholder and stays 503', async () => {
+		const { blob, filePath } = await makeDiskBackedBlob();
+		writePendingStub(filePath);
+		for (const read of [() => blob.bytes(), () => streamToBuffer(blob.stream())]) {
+			await assert.rejects(read(), (error) => {
+				assert.equal(error.statusCode, 503);
+				assert.equal(isPendingPlaceholderError(error), true);
+				return true;
+			});
+		}
+		assert.equal(isPendingPlaceholderError(Object.assign(new Error('busy'), { statusCode: 503 })), false);
+		assert.equal(isPendingPlaceholderError(undefined), false);
+	});
+	it('#5527: a placeholder is idle only when no writer holds its file', async () => {
+		const { blob, filePath, store } = await makeDiskBackedBlob();
+		assert.equal(isIdlePendingPlaceholder(blob), false, 'a whole file is not a placeholder');
+		writePendingStub(filePath);
+		assert.equal(isIdlePendingPlaceholder(blob), true);
+		// a repair holds this lock from its start until it has published
+		const lockKey = getFileId(blob) + ':blob';
+		assert.equal(store.tryLock(lockKey), true);
+		try {
+			assert.equal(isIdlePendingPlaceholder(blob), undefined);
+		} finally {
+			store.unlock(lockKey);
+		}
+		assert.equal(store.tryLock(lockKey), true, 'the look must leave the writer lock free');
+		store.unlock(lockKey);
+		unlinkSync(filePath);
+		assert.equal(isIdlePendingPlaceholder(blob), false, 'a missing file is not a placeholder');
+		assert.equal(store.tryLock(lockKey), true, 'a failed look must leave the writer lock free');
+		store.unlock(lockKey);
+		assert.equal(isIdlePendingPlaceholder(await createBlob(Buffer.from('small'))), false);
+	});
 	it('#481: isBlobComplete is false for a PENDING blob (repair sweep treats it as incomplete)', async () => {
 		const { blob, filePath } = await makeDiskBackedBlob();
 		writePendingStub(filePath);
@@ -2480,6 +2516,53 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 		await assert.rejects(saving, /Blob repair source size mismatch/);
 		assert.strictEqual(readFileSync(filePath)[1], 0xfe);
 		assert.strictEqual(existsSync(filePath + '.repair'), false);
+	});
+
+	it('#5527: repairBlobFile settles when its store refuses the unlock, as a closed one does', async () => {
+		const { blob, filePath, store } = await savedBlob('repair-unlock-refused', randomBytes(25000));
+		stampHeaderType(filePath, 0xfe);
+		const lockKeys = [getFileId(blob) + ':blob', filePath + '.repair:blob'];
+		const unlock = store.unlock;
+		store.unlock = () => {
+			throw new Error('Database not open');
+		};
+		try {
+			const saving = repairBlobFile(blob, Readable.from(randomBytes(25000)), () => 24999);
+			assert.ok(saving, 'repair should start');
+			let settled = false;
+			saving.then(
+				() => (settled = true),
+				() => (settled = true)
+			);
+			await waitFor(() => settled, { message: 'a repair whose unlock throws must still settle' });
+			await assert.rejects(saving, /Blob repair source size mismatch/);
+		} finally {
+			store.unlock = unlock;
+			for (const lockKey of lockKeys) store.unlock(lockKey);
+		}
+	});
+
+	it('#5527: repairBlobFile releases the target lock when the temp lock refuses its unlock', async () => {
+		const { blob, filePath, store } = await savedBlob('repair-temp-unlock-refused', randomBytes(25000));
+		stampHeaderType(filePath, 0xfe);
+		const targetLockKey = getFileId(blob) + ':blob';
+		const tempLockKey = filePath + '.repair:blob';
+		const unlock = store.unlock;
+		store.unlock = function (key) {
+			if (key === tempLockKey) throw new Error('unlock refused');
+			return unlock.call(this, key);
+		};
+		try {
+			await assert.rejects(
+				repairBlobFile(blob, Readable.from(randomBytes(25000)), () => 24999),
+				/Blob repair source size mismatch/
+			);
+		} finally {
+			store.unlock = unlock;
+			store.unlock(tempLockKey);
+		}
+		assert.ok(store.tryLock(targetLockKey), 'the target lock should be released');
+		store.unlock(targetLockKey);
 	});
 
 	it('repairBlobFile contains a throwing source-size getter and releases both locks', async () => {
