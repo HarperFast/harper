@@ -1,6 +1,17 @@
 'use strict';
 
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import {
+	accessSync,
+	closeSync,
+	constants,
+	existsSync,
+	fstatSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileLockRelease, tryFileLock } from '@harperfast/rocksdb-js';
@@ -175,35 +186,70 @@ export function readBackupPins(backupDir: string): BackupPin[] {
 	const pins: BackupPin[] = [];
 	for (const entry of readdirSync(pinsDir, { withFileTypes: true })) {
 		if (!entry.isFile() || !entry.name.endsWith(PIN_FILE_SUFFIX)) continue;
-		const pinId = entry.name.slice(0, -PIN_FILE_SUFFIX.length);
-		let parsed: any;
-		try {
-			parsed = JSON.parse(readFileSync(join(pinsDir, entry.name), 'utf8'));
-			if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-				throw new Error('pin file is not an object');
-			}
-			// A parseable record is not a usable one: `{"backup_id":"7"}` matches no requested id, so
-			// without this the claim permits exactly the delete it exists to refuse.
-			if (!Number.isInteger(parsed.backup_id) || parsed.backup_id < 1) {
-				throw new Error('pin file has no usable backup id');
-			}
-		} catch (error: any) {
-			// A released claim, unlinked between the readdir and the read. Anything else still means
-			// something claimed a backup: fail closed against every id, because a torn pin file must not
-			// become permission to delete whatever it was protecting.
-			if (error?.code === 'ENOENT') continue;
-			pins.push({ pin_id: pinId, backup_id: Number.NaN, reason: 'unreadable pin', created_at: 0 });
-			continue;
-		}
-		pins.push({
-			pin_id: pinId,
-			backup_id: parsed.backup_id,
-			reason: typeof parsed.reason === 'string' ? parsed.reason : 'unspecified',
-			created_at: parsed.created_at ?? 0,
-			database_path: typeof parsed.database_path === 'string' ? parsed.database_path : undefined,
-		});
+		const pin = readPinFile(join(pinsDir, entry.name), entry.name.slice(0, -PIN_FILE_SUFFIX.length));
+		if (pin) pins.push(pin);
 	}
 	return pins;
+}
+
+export function readBackupPin(backupDir: string, pinId: unknown): BackupPin | undefined {
+	if (typeof pinId !== 'string' || !PIN_ID_PATTERN.test(pinId)) return undefined;
+	const path = pinPath(backupDir, pinId);
+	let fd: number;
+	try {
+		// as the listing skips anything but a regular file: no-follow, and nonblocking since reading a FIFO would block
+		fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+	} catch {
+		return regularFileAt(path) ? unreadablePin(pinId) : undefined;
+	}
+	try {
+		return fstatSync(fd).isFile() ? readPinFile(fd, pinId) : undefined;
+	} catch {
+		return unreadablePin(pinId);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** Whether anything but a missing entry, a link or a special file is there; unknown counts as a file. */
+function regularFileAt(path: string): boolean {
+	try {
+		return lstatSync(path).isFile();
+	} catch (error: any) {
+		return error?.code !== 'ENOENT';
+	}
+}
+
+function readPinFile(file: string | number, pinId: string): BackupPin | undefined {
+	let parsed: any;
+	try {
+		parsed = JSON.parse(readFileSync(file, 'utf8'));
+		if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			throw new Error('pin file is not an object');
+		}
+		// A parseable record is not a usable one: `{"backup_id":"7"}` matches no requested id, so
+		// without this the claim permits exactly the delete it exists to refuse.
+		if (!Number.isInteger(parsed.backup_id) || parsed.backup_id < 1) {
+			throw new Error('pin file has no usable backup id');
+		}
+	} catch (error: any) {
+		// A released claim, unlinked between the readdir and the read. Anything else still means
+		// something claimed a backup: fail closed against every id, because a torn pin file must not
+		// become permission to delete whatever it was protecting.
+		if (error?.code === 'ENOENT') return undefined;
+		return unreadablePin(pinId);
+	}
+	return {
+		pin_id: pinId,
+		backup_id: parsed.backup_id,
+		reason: typeof parsed.reason === 'string' ? parsed.reason : 'unspecified',
+		created_at: parsed.created_at ?? 0,
+		database_path: typeof parsed.database_path === 'string' ? parsed.database_path : undefined,
+	};
+}
+
+function unreadablePin(pinId: string): BackupPin {
+	return { pin_id: pinId, backup_id: Number.NaN, reason: 'unreadable pin', created_at: 0 };
 }
 
 /**
