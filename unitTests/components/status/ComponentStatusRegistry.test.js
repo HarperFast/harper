@@ -549,7 +549,6 @@ describe('ComponentStatusRegistry', function () {
 		it('should collect and aggregate statuses', async function () {
 			// Mock the crossThreadCollector to avoid actual ITC communication
 			const { crossThreadCollector } = require('#src/components/status/crossThread');
-			const originalCollectReport = crossThreadCollector.collectReport;
 
 			// Create a fresh registry for this test
 			const testRegistry = new ComponentStatusRegistry();
@@ -586,7 +585,7 @@ describe('ComponentStatusRegistry', function () {
 				assert.equal(report.statuses.get('sharedComp')?.status, 'healthy');
 			} finally {
 				// Restore original collector
-				crossThreadCollector.collectReport = originalCollectReport;
+				delete crossThreadCollector.collectReport;
 				testRegistry.reset();
 			}
 		});

@@ -69,9 +69,6 @@ export const query = {
 		return ComponentStatusRegistry.getAggregatedFromAllThreads(componentStatusRegistry);
 	},
 
-	/**
-	 * allThreads(), and whether every thread answered
-	 */
 	async allThreadsReport() {
 		return ComponentStatusRegistry.getAggregatedReportFromAllThreads(componentStatusRegistry);
 	},

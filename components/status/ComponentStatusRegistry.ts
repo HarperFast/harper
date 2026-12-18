@@ -224,9 +224,6 @@ export class ComponentStatusRegistry {
 		return (await ComponentStatusRegistry.getAggregatedReportFromAllThreads(registry)).statuses;
 	}
 
-	/**
-	 * Like getAggregatedFromAllThreads, and also says whether every thread answered (see collectReport)
-	 */
 	public static async getAggregatedReportFromAllThreads(
 		registry: ComponentStatusRegistry
 	): Promise<{ statuses: Map<string, AggregatedComponentStatus>; complete: boolean }> {

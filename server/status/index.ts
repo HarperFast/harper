@@ -107,7 +107,7 @@ function serializeAbnormalities(
 interface AllStatusSummary {
 	systemStatus: Promise<AsyncIterable<StatusRecord>> | StatusRecord[];
 	componentStatus: AggregatedComponentStatusWithName[];
-	// False when a thread did not answer in time, so its statuses are missing from componentStatus.
+	// False when a worker did not answer in time or the request to the workers failed.
 	componentStatusComplete: boolean;
 	components?: Record<string, StatusNode>;
 	restartRequired: boolean;
