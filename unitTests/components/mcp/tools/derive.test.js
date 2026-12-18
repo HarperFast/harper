@@ -215,6 +215,29 @@ describe('mcp/tools/schemas/derive', () => {
 			// Nullable adds 'null' to the type list.
 			assert.deepEqual(schema.properties.nul.type, ['string', 'null']);
 		});
+
+		it('advertises a Bytes primary key as the plain string Table addresses it by', () => {
+			const attributes = [
+				{ name: 'id', type: 'Bytes', isPrimaryKey: true },
+				{ name: 'data', type: 'Bytes' },
+				{ name: 'meta', properties: [{ name: 'thumb', type: 'Bytes' }] },
+			];
+			const keySchemas = [
+				deriveGetSchema(attributes).properties.id,
+				deriveDeleteSchema(attributes).properties.id,
+				deriveUpdateSchema(attributes).properties.id,
+				deriveCreateSchema(attributes).properties.id,
+				deriveCreateOutputSchema(attributes).properties.id,
+				deriveGetOutputSchema(attributes).properties.id,
+			];
+			for (const schema of keySchemas) {
+				assert.equal(schema.type, 'string');
+				assert.equal(schema.contentEncoding, undefined, JSON.stringify(schema));
+			}
+			const record = deriveGetOutputSchema(attributes);
+			assert.equal(record.properties.data.contentEncoding, 'base64');
+			assert.equal(record.properties.meta.properties.thumb.contentEncoding, 'base64');
+		});
 	});
 });
 

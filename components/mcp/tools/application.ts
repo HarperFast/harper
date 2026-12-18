@@ -60,6 +60,7 @@ import { notifyPromptsListChanged, notifyResourcesListChanged, notifyToolsListCh
 import { decodeCursor, encodeCursor } from '../pagination.ts';
 import { markDeprecated, resolveAttributes, type JsonSchemaFragment } from '../../../resources/jsonSchemaTypes.ts';
 import { serializesToArray, wrapToolResult } from './results.ts';
+import { PreparedResult, compileBase64Plan, decodeBase64Arguments, type Base64Plan } from './binary.ts';
 import { isUrlElicitationRequired } from '../elicitation.ts';
 import { compileNameFilter, readNameList } from './nameFilter.ts';
 import {
@@ -627,7 +628,7 @@ function wrapError(toolName: string, err: unknown): ToolResult {
 // ─── Verb-specific handler factories ───────────────────────────────────────
 
 function makeGetHandler(toolName: string, path: string, capturedClass: ResourceClassLike) {
-	return async function (args: unknown, context: { user: AuthedUser }): Promise<ToolResult> {
+	return async function (args: unknown, context: { user: AuthedUser; signal?: AbortSignal }): Promise<ToolResult> {
 		const a = (args ?? {}) as Record<string, unknown>;
 		try {
 			const ResourceClass = liveResource(path, capturedClass);
@@ -636,7 +637,12 @@ function makeGetHandler(toolName: string, path: string, capturedClass: ResourceC
 			if (Array.isArray(a.get_attributes)) target.select = a.get_attributes as string[];
 			applyContractInputs(target, ResourceClass, a, 'get');
 			const data = await ResourceClass.get!(target, buildContext(context.user));
-			return rejectArrayForSchemaBearingVerb(toolName, 'get', data, ResourceClass) ?? wrapToolResult(data);
+			if (hasAuthoredOutputSchema(ResourceClass, 'get')) return wrapToolResult(data);
+			const prepared = new PreparedResult(data);
+			return (
+				rejectArrayForSchemaBearingVerb(toolName, 'get', prepared.value, ResourceClass) ??
+				wrapToolResult(await prepared.readBlobs(context.signal))
+			);
 		} catch (err) {
 			return wrapError(toolName, err);
 		}
@@ -644,7 +650,7 @@ function makeGetHandler(toolName: string, path: string, capturedClass: ResourceC
 }
 
 function makeSearchHandler(toolName: string, path: string, capturedClass: ResourceClassLike) {
-	return async function (args: unknown, context: { user: AuthedUser }): Promise<ToolResult> {
+	return async function (args: unknown, context: { user: AuthedUser; signal?: AbortSignal }): Promise<ToolResult> {
 		const a = (args ?? {}) as Record<string, unknown>;
 		try {
 			const ResourceClass = liveResource(path, capturedClass);
@@ -668,7 +674,7 @@ function makeSearchHandler(toolName: string, path: string, capturedClass: Resour
 			const page = hasMore ? rows.slice(0, limit) : rows;
 			const result: { rows: unknown[]; nextCursor?: string } = { rows: page };
 			if (hasMore) result.nextCursor = encodeCursor(offset + limit);
-			return wrapToolResult(result);
+			return wrapToolResult(await new PreparedResult(result).readBlobs(context.signal));
 		} catch (err) {
 			return wrapError(toolName, err);
 		}
@@ -692,10 +698,15 @@ async function collectRows(rawData: unknown): Promise<unknown[]> {
 	return [rawData];
 }
 
-function makeCreateHandler(toolName: string, path: string, capturedClass: ResourceClassLike) {
+function makeCreateHandler(
+	toolName: string,
+	path: string,
+	capturedClass: ResourceClassLike,
+	base64Plan: Base64Plan | undefined
+) {
 	return async function (args: unknown, context: { user: AuthedUser }): Promise<ToolResult> {
-		const a = (args ?? {}) as Record<string, unknown>;
 		try {
+			const a = decodeBase64Arguments((args ?? {}) as Record<string, unknown>, base64Plan);
 			const ResourceClass = liveResource(path, capturedClass);
 			const target = makeTarget();
 			// Mark the target as a collection so `Resource.post` resolves the table
@@ -725,11 +736,17 @@ function makeCreateHandler(toolName: string, path: string, capturedClass: Resour
 	};
 }
 
-function makeUpdateHandler(toolName: string, path: string, capturedClass: ResourceClassLike, verb: 'put' | 'patch') {
+function makeUpdateHandler(
+	toolName: string,
+	path: string,
+	capturedClass: ResourceClassLike,
+	verb: 'put' | 'patch',
+	base64Plan: Base64Plan | undefined
+) {
 	return async function (args: unknown, context: { user: AuthedUser }): Promise<ToolResult> {
-		const a = (args ?? {}) as Record<string, unknown>;
-		const { id, ...rest } = a;
 		try {
+			const a = decodeBase64Arguments((args ?? {}) as Record<string, unknown>, base64Plan);
+			const { id, ...rest } = a;
 			const ResourceClass = liveResource(path, capturedClass);
 			const target = makeTarget();
 			target.id = id;
@@ -960,6 +977,13 @@ function deriveVerbTools(ctx: ResourceContext): ToolDef[] {
 		ResourceClass.requestContract && verb !== 'search'
 			? contractInputSchema(ResourceClass, CONTRACT_VERB[verb])
 			: undefined;
+	// Only a derived write schema advertises base64; a contract input is the author's, validated by its own types.
+	const writeInput = (verb: Verb, derive: () => object): { inputSchema: object; base64Plan?: Base64Plan } => {
+		const contractInput = overrideInput(verb);
+		if (contractInput) return { inputSchema: contractInput };
+		const inputSchema = derive();
+		return { inputSchema, base64Plan: compileBase64Plan(inputSchema) };
+	};
 
 	if (verbs.get) {
 		const name = `get_${suffix}`;
@@ -990,44 +1014,47 @@ function deriveVerbTools(ctx: ResourceContext): ToolDef[] {
 	}
 	if (verbs.create) {
 		const name = `create_${suffix}`;
+		const { inputSchema, base64Plan } = writeInput('create', () => deriveCreateSchema(attributes, undefined));
 		definitions.push({
 			name,
 			description: verbDescription('create', ctxForVerb),
-			inputSchema: overrideInput('create') ?? deriveCreateSchema(attributes, undefined),
+			inputSchema,
 			outputSchema: overrideOutput('create') ?? deriveCreateOutputSchema(attributes, undefined),
 			profile: 'application',
 			annotations: mergeAnnotations('create', {}, ResourceClass),
 			visibleTo: makeVisibleTo(databaseName, tableName, 'insert'),
-			handler: makeCreateHandler(name, path, ResourceClass),
+			handler: makeCreateHandler(name, path, ResourceClass, base64Plan),
 		});
 	}
 	if (verbs.updatePut) {
 		const name = `update_${suffix}`;
+		const { inputSchema, base64Plan } = writeInput('update', () => deriveUpdateSchema(attributes, undefined));
 		definitions.push({
 			name,
 			description: verbDescription('update', ctxForVerb),
-			inputSchema: overrideInput('update') ?? deriveUpdateSchema(attributes, undefined),
+			inputSchema,
 			outputSchema: overrideOutput('update') ?? deriveUpdateOutputSchema(attributes, undefined),
 			profile: 'application',
 			// PUT semantics: replacing with the same payload yields the same state,
 			// so the observable outcome on repeat call is identical.
 			annotations: mergeAnnotations('update', { idempotentHint: true }, ResourceClass),
 			visibleTo: makeVisibleTo(databaseName, tableName, 'update'),
-			handler: makeUpdateHandler(name, path, ResourceClass, 'put'),
+			handler: makeUpdateHandler(name, path, ResourceClass, 'put', base64Plan),
 		});
 	} else if (verbs.updatePatch) {
 		const name = `patch_${suffix}`;
+		const { inputSchema, base64Plan } = writeInput('patch', () => deriveUpdateSchema(attributes, undefined));
 		definitions.push({
 			name,
 			description: verbDescription('patch', ctxForVerb),
-			inputSchema: overrideInput('patch') ?? deriveUpdateSchema(attributes, undefined),
+			inputSchema,
 			outputSchema: overrideOutput('patch') ?? derivePatchOutputSchema(attributes, undefined),
 			profile: 'application',
 			// patch_* idempotency depends on partial-update semantics; default
 			// omitted, opt-in via static mcp.annotations.patch.idempotentHint.
 			annotations: mergeAnnotations('patch', {}, ResourceClass),
 			visibleTo: makeVisibleTo(databaseName, tableName, 'update'),
-			handler: makeUpdateHandler(name, path, ResourceClass, 'patch'),
+			handler: makeUpdateHandler(name, path, ResourceClass, 'patch', base64Plan),
 		});
 	}
 	if (verbs.delete) {

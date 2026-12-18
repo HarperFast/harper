@@ -65,7 +65,8 @@ type Mode = 'read' | 'insert' | 'update';
 function harperTypeToJsonSchema(
 	type: string | undefined,
 	attributeName?: string,
-	isDeclaredReference = false
+	isDeclaredReference = false,
+	isPrimaryKey = false
 ): { type: string | string[] } | object {
 	// A programmatic Resource's `static properties` already speaks JSON Schema (lowercase types, no
 	// collision with Harper's capitalized GraphQL types); pass those through unchanged.
@@ -87,7 +88,8 @@ function harperTypeToJsonSchema(
 			return { type: ['string', 'number'], description: 'ISO 8601 timestamp or epoch milliseconds.' };
 		case 'Bytes':
 		case 'Blob':
-			return { type: 'string', contentEncoding: 'base64' };
+			// Table stores and addresses a key as the string it is given, and refuses a byte-view id.
+			return isPrimaryKey ? { type: 'string' } : { type: 'string', contentEncoding: 'base64' };
 		case 'Any':
 		case undefined:
 			return {};
@@ -114,7 +116,8 @@ function attributeToProperty(attr: HarperAttribute, valueConstraints = true): ob
 			harperTypeToJsonSchema(
 				type,
 				a.name,
-				Boolean(!valueConstraints || (a as HarperAttribute).relationship || (a as HarperAttribute).definition)
+				Boolean(!valueConstraints || (a as HarperAttribute).relationship || (a as HarperAttribute).definition),
+				a.isPrimaryKey === true
 			) as JsonSchemaFragment,
 	});
 }
@@ -134,7 +137,8 @@ function primaryKeySchema(pk: HarperAttribute | undefined, valueConstraints: boo
 				harperTypeToJsonSchema(
 					type,
 					a.name,
-					Boolean(!valueConstraints || (a as HarperAttribute).relationship || (a as HarperAttribute).definition)
+					Boolean(!valueConstraints || (a as HarperAttribute).relationship || (a as HarperAttribute).definition),
+					a.isPrimaryKey === true
 				) as JsonSchemaFragment,
 			ignoreHidden: true,
 		}) ?? { type: 'string' }
