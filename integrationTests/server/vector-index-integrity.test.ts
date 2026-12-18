@@ -28,8 +28,8 @@
  *     backfill updates and deletes also work.
  *
  * Vector search is exercised via the HTTP QUERY method (RFC-draft, supported by
- * Harper's REST layer) with a JSON body, which flows into Table.search() without
- * the mapCondition stripping done by search_by_conditions. The body shape is:
+ * Harper's REST layer) with a JSON body, which flows into Table.search(). The
+ * body shape is:
  *   { sort: { attribute: <attr>, target: <vector>, distance: 'cosine' } }
  * or for threshold queries:
  *   { conditions: [{ attribute: <attr>, comparator: 'le', value: <n>, target: <vector> }] }
@@ -184,10 +184,6 @@ async function queryResource(
 
 /**
  * Execute a threshold query (le/lt comparator) via the HTTP QUERY method.
- *
- * The `target` vector is carried on the condition object. Reaching Table.search()
- * directly through the QUERY body preserves it; the operations-API
- * search_by_conditions path would strip it via mapCondition.
  */
 async function vectorThresholdSearch(
 	httpURL: string,
