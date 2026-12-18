@@ -132,6 +132,9 @@ export async function addJob(jsonBody: any) {
 			if (hdbTerms.HDB_PROCESS_SERVICES[jsonBody.service] === undefined) {
 				throw handleHDBError(new Error(), 'Invalid service', HTTP_STATUS_CODES.BAD_REQUEST, undefined, undefined, true);
 			}
+			// activate_deployment restarts peers, each of which checks its own config
+			if (jsonBody.activate_deployment === undefined)
+				await (await import('../../bin/restart.ts')).assertRestartConfigLoads();
 			break;
 		// backup job validators throw ClientError (with statusCode) directly on failure
 		case hdbTerms.OPERATIONS_ENUM.CREATE_BACKUP:
