@@ -39,6 +39,9 @@ export interface WafRequestInfo {
 	path: string;
 	/** Raw query string without the leading '?', or undefined. */
 	query?: string;
+	/** Set by evaluate(); a caller that reuses this object clears both after each request. */
+	parsedQuery?: QueryViews;
+	parsedQueryOf?: string;
 	getHeader(name: string): string | string[] | undefined;
 	/**
 	 * Lower-cased header names of the request. Optional: when provided and the rule set
@@ -201,12 +204,70 @@ function removeDotSegments(path: string): string {
 	return output.join('/') || '/';
 }
 
+// the decode depth rule authors rely on (overview.md, "Decoding and path normalization")
+const MAX_DECODE_PASSES = 2;
+
+function hexDigitValue(code: number): number {
+	if (code >= 0x30 && code <= 0x39) return code - 0x30;
+	const lower = code | 0x20;
+	if (lower >= 0x61 && lower <= 0x66) return lower - 0x57;
+	return -1;
+}
+
+/**
+ * One WHATWG percent-decode: escaped bytes are read as UTF-8 (invalid sequences become U+FFFD) and a
+ * `%` without two hex digits stays literal, so one malformed escape cannot keep the rest encoded.
+ */
+function percentDecodeOnce(value: string, afterDecode: boolean): string {
+	if (value.indexOf('%') === -1) return value;
+	// a decoded `%25` leaves a bare `%`, so a later pass checks for one rather than throw on each such value
+	if (afterDecode && MALFORMED_ESCAPE.test(value)) {
+		return VALID_ESCAPE.test(value) ? percentDecodeBytes(value) : value;
+	}
+	try {
+		// the same result as the byte decoder whenever every escape is well-formed UTF-8
+		return decodeURIComponent(value);
+	} catch {
+		return VALID_ESCAPE.test(value) ? percentDecodeBytes(value) : value;
+	}
+}
+
+const MALFORMED_ESCAPE = /%(?![0-9A-Fa-f]{2})/;
+const VALID_ESCAPE = /%[0-9A-Fa-f]{2}/;
+
+function percentDecodeBytes(value: string): string {
+	const bytes = Buffer.from(value, 'utf8');
+	let length = 0;
+	for (let i = 0; i < bytes.length; i++) {
+		const byte = bytes[i];
+		if (byte === 0x25 && i + 2 < bytes.length) {
+			const high = hexDigitValue(bytes[i + 1]);
+			const low = hexDigitValue(bytes[i + 2]);
+			if (high !== -1 && low !== -1) {
+				bytes[length++] = high * 16 + low;
+				i += 2;
+				continue;
+			}
+		}
+		bytes[length++] = byte;
+	}
+	return bytes.toString('utf8', 0, length);
+}
+
+export function decodePercent(value: string): string {
+	for (let pass = 0; pass < MAX_DECODE_PASSES; pass++) {
+		const next = percentDecodeOnce(value, pass > 0);
+		if (next === value) break;
+		value = next;
+	}
+	return value;
+}
+
 /**
  * Canonicalizes a request/rule path into one normalized matching space so encoding- and
  * traversal-based evasions (/admin%2F, /./admin, //admin, /admin/../admin, double-encoding) can't
  * slip past a path rule. Steps, in order:
- *   1. bounded iterative percent-decoding — up to 2 decodeURIComponent passes, or until the string
- *      stops changing; a malformed-escape throw stops decoding and keeps the last good value.
+ *   1. decodePercent (bounded, see MAX_DECODE_PASSES).
  *   2. RFC 3986 §5.2.4 remove_dot_segments (resolve `.` and `..`, folding in duplicate-slash collapse).
  * A leading `/` is preserved. Deliberately NOT case-folded: case-sensitive paths are legitimate
  * app semantics and lowercasing would cause false matches. A future per-rule case-insensitive
@@ -218,21 +279,7 @@ export function canonicalizePath(path: string): string {
 	// matcher's allocation-free non-candidate path. A legit segment containing '/.' (e.g.
 	// '/.well-known') harmlessly takes the slow path and still canonicalizes to itself.
 	if (path.indexOf('%') === -1 && path.indexOf('//') === -1 && path.indexOf('/.') === -1) return path;
-	// 1. bounded iterative percent-decoding
-	let decoded = path;
-	for (let pass = 0; pass < 2; pass++) {
-		if (decoded.indexOf('%') === -1) break;
-		let next: string;
-		try {
-			next = decodeURIComponent(decoded);
-		} catch {
-			break; // malformed escape: keep the last successfully-decoded value, never throw out
-		}
-		if (next === decoded) break;
-		decoded = next;
-	}
-	// 2. resolve dot segments (duplicate-slash collapse is folded into this single pass)
-	return removeDotSegments(decoded);
+	return removeDotSegments(decodePercent(path));
 }
 
 /** Parses a dotted-quad IPv4 address to an unsigned 32-bit integer, or -1 when not IPv4. */
@@ -323,17 +370,26 @@ export function parseIpv6(ip: string): bigint | null {
 
 const IPV6_ALL_ONES = (1n << 128n) - 1n;
 
-/**
- * Strips an IPv4-mapped IPv6 form ("::ffff:1.2.3.4") down to the IPv4 literal.
- * Null-safe (M4): a non-string ip yields '' (parses as neither v4 nor v6 → no match).
- * TODO(M5, when XFF trust lands): only the canonical lowercase "::ffff:" form is stripped;
- * handle the full ::ffff:0:0/96 range (uppercase hex, "::ffff:0102:0304") once untrusted,
- * non-canonical client-supplied addresses can reach here.
- */
+// the spelling Node sockets report, without an IPv6 parse; mappedIpv4 folds the others
 function normalizeIp(ip: string): string {
 	if (typeof ip !== 'string') return '';
 	if (ip.startsWith('::ffff:') && ip.indexOf('.') !== -1) return ip.slice(7);
 	return ip;
+}
+
+const MAPPED_FIRST = 0xffff00000000n;
+const MAPPED_LAST = 0xffffffffffffn;
+
+// comparisons, not shifts: a native IPv6 lookup must not allocate a BigInt
+function mappedIpv4(value: bigint): number {
+	return value >= MAPPED_FIRST && value <= MAPPED_LAST ? Number(value - MAPPED_FIRST) : -1;
+}
+
+// Every spelling of a mapped address has only zero groups before its ffff group.
+const MAYBE_IPV4_MAPPED = /^[0:]*ffff:/i;
+function maybeIpv4Mapped(ip: string): boolean {
+	const first = ip.charCodeAt(0);
+	return (first === 0x3a || first === 0x30) && MAYBE_IPV4_MAPPED.test(ip);
 }
 
 function lowerBound(haystack: Float64Array, length: number, needle: number): number {
@@ -382,6 +438,12 @@ type ParsedCidr =
 /** Matches a plain base-10 non-negative integer with no sign, whitespace, or radix prefix. */
 const CANONICAL_BITS = /^[0-9]+$/;
 
+function ipv4Interval(address: number, bits: number): ParsedCidr {
+	const span = bits === 0 ? 0xffffffff : 2 ** (32 - bits) - 1;
+	const start = bits === 0 ? 0 : (address & ~span) >>> 0;
+	return { kind: 'v4', start, end: (start + span) >>> 0 };
+}
+
 export function parseCidr(cidr: string): ParsedCidr | null {
 	if (typeof cidr !== 'string') return null;
 	let address = cidr;
@@ -400,14 +462,19 @@ export function parseCidr(cidr: string): ParsedCidr | null {
 	if (v4 !== -1) {
 		if (bits === -1) bits = 32;
 		if (bits > 32) return null;
-		const span = bits === 0 ? 0xffffffff : 2 ** (32 - bits) - 1;
-		const start = bits === 0 ? 0 : (v4 & ~span) >>> 0;
-		return { kind: 'v4', start, end: (start + span) >>> 0 };
+		return ipv4Interval(v4, bits);
 	}
 	const v6 = parseIpv6(address);
 	if (v6 === null) return null;
 	if (bits === -1) bits = 128;
 	if (bits > 128) return null;
+	// a shorter prefix spans more than the mapped range, so it stays an IPv6 rule
+	const mapped = mappedIpv4(v6);
+	if (mapped !== -1 && bits >= 96) {
+		// parseIpv6 drops a zone; a zone names one host's link, never an IPv4 network
+		if (bits < 128 && address.indexOf('%') !== -1) return null;
+		return ipv4Interval(mapped, bits - 96);
+	}
 	const mask = bits === 0 ? 0n : (IPV6_ALL_ONES << BigInt(128 - bits)) & IPV6_ALL_ONES;
 	return { kind: 'v6', value: v6 & mask, mask, bits };
 }
@@ -464,58 +531,101 @@ function makeHeaderResidual(headers: WafNamedValueMatch[], errors: string[]): Re
 	};
 }
 
-/** Parses `a=1&b=2` into a Map; multiple values for a name are kept as an array. */
-export function parseQueryString(query: string): Map<string, string | string[]> {
-	const result = new Map<string, string | string[]>();
+export interface QueryViews {
+	once: Map<string, string | string[]>;
+	/** null when a second pass changes nothing */
+	twice: Map<string, string | string[]> | null;
+}
+
+/**
+ * Parses `a=1&b=2`; multiple values for a name are kept as an array. A rule's query conditions must
+ * all hold in one view, so rules written for the value an application reads keep matching, and one
+ * more encoding level cannot evade them.
+ */
+export function parseQueryViews(query: string): QueryViews {
+	const once = new Map<string, string | string[]>();
+	const twicePairs: string[] | null = query.indexOf('%') === -1 ? null : [];
+	let twiceDiffers = false;
 	for (const pair of query.split('&')) {
 		if (pair.length === 0) continue;
 		const eq = pair.indexOf('=');
-		let name: string;
-		let value: string;
-		if (eq === -1) {
-			name = pair;
-			value = '';
-		} else {
-			name = pair.slice(0, eq);
-			value = pair.slice(eq + 1);
-		}
-		// Decode name and value independently: a malformed escape in one must not leave the other in a
-		// mixed decoded/raw state. Each keeps its raw form on failure.
-		try {
-			name = decodeURIComponent(name.replaceAll('+', ' '));
-		} catch {
-			// keep the raw name when percent-decoding fails
-		}
-		try {
-			value = decodeURIComponent(value.replaceAll('+', ' '));
-		} catch {
-			// keep the raw value when percent-decoding fails
-		}
-		const existing = result.get(name);
-		if (existing === undefined) result.set(name, value);
-		else if (Array.isArray(existing)) existing.push(value);
-		else result.set(name, [existing, value]);
+		const rawName = eq === -1 ? pair : pair.slice(0, eq);
+		const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
+		// '+' is a space only in the raw form-encoded text, never after a decode
+		const spacedName = rawName.indexOf('+') === -1 ? rawName : rawName.replaceAll('+', ' ');
+		const spacedValue = rawValue.indexOf('+') === -1 ? rawValue : rawValue.replaceAll('+', ' ');
+		const name = percentDecodeOnce(spacedName, false);
+		const value = percentDecodeOnce(spacedValue, false);
+		addQueryValue(once, name, value);
+		if (twicePairs === null) continue;
+		const twiceName = name === spacedName ? name : percentDecodeOnce(name, true);
+		const twiceValue = value === spacedValue ? value : percentDecodeOnce(value, true);
+		twicePairs.push(twiceName, twiceValue);
+		if (twiceName !== name || twiceValue !== value) twiceDiffers = true;
 	}
-	return result;
+	if (twicePairs === null || !twiceDiffers) return { once, twice: null };
+	const twice = new Map<string, string | string[]>();
+	for (let i = 0; i < twicePairs.length; i += 2) addQueryValue(twice, twicePairs[i], twicePairs[i + 1]);
+	return { once, twice };
 }
 
-function makeQueryResidual(query: WafNamedValueMatch[], errors: string[]): ResidualCheck | undefined {
+export function parseQueryString(query: string): Map<string, string | string[]> {
+	return parseQueryViews(query).once;
+}
+
+function addQueryValue(result: Map<string, string | string[]>, name: string, value: string): void {
+	const existing = result.get(name);
+	if (existing === undefined) result.set(name, value);
+	else if (Array.isArray(existing)) existing.push(value);
+	else result.set(name, [existing, value]);
+}
+
+function compileQueryCheck(
+	entry: WafNamedValueMatch,
+	errors: string[]
+): { name: string; check: HeaderCheck } | undefined {
+	let regex: RegExp | undefined;
+	if (entry.op === 'regex') {
+		regex = compileRuleRegex(entry.value!, `match.query[${entry.name}]`, errors);
+		if (!regex) return undefined;
+	}
+	const value = typeof entry.value === 'string' ? entry.value : '';
+	return { name: entry.name, check: { op: entry.op, value, regex, ruleIndex: -1 } };
+}
+
+function parseRequestQuery(request: WafRequestInfo & { query: string }): QueryViews {
+	if (request.parsedQuery === undefined || request.parsedQueryOf !== request.query) {
+		request.parsedQuery = parseQueryViews(request.query);
+		request.parsedQueryOf = request.query;
+	}
+	return request.parsedQuery;
+}
+
+function allQueryChecksHold(params: Map<string, string | string[]>, checks: { name: string; check: HeaderCheck }[]) {
+	for (const { name, check } of checks) {
+		if (!checkHeaderValue(params.get(name), check)) return false;
+	}
+	return true;
+}
+
+function compileQueryChecks(
+	query: WafNamedValueMatch[],
+	errors: string[]
+): { name: string; check: HeaderCheck }[] | undefined {
 	const checks: { name: string; check: HeaderCheck }[] = [];
 	for (const entry of query) {
-		let regex: RegExp | undefined;
-		if (entry.op === 'regex') {
-			regex = compileRuleRegex(entry.value!, `match.query[${entry.name}]`, errors);
-			if (!regex) return undefined;
-		}
-		checks.push({ name: entry.name, check: { op: entry.op, value: entry.value ?? '', regex, ruleIndex: -1 } });
+		const compiled = compileQueryCheck(entry, errors);
+		if (!compiled) return undefined;
+		checks.push(compiled);
 	}
+	return checks;
+}
+
+function makeQueryResidual(checks: { name: string; check: HeaderCheck }[]): ResidualCheck {
 	return (request) => {
 		if (request.query === undefined || request.query.length === 0) return false;
-		const params = parseQueryString(request.query);
-		for (const { name, check } of checks) {
-			if (!checkHeaderValue(params.get(name), check)) return false;
-		}
-		return true;
+		const views = parseRequestQuery(request as WafRequestInfo & { query: string });
+		return allQueryChecksHold(views.once, checks) || (views.twice !== null && allQueryChecksHold(views.twice, checks));
 	};
 }
 
@@ -557,6 +667,15 @@ export interface CompileOptions {
 
 const DEFERRED_ACTIONS = new Set<string>(['challenge', 'serve', 'drop']);
 
+/** One stored row whose values validateRule cannot even format (a BigInt) must not stop every rule compiling. */
+function ruleProblems(rule: WafRule): string[] {
+	try {
+		return validateRule(rule);
+	} catch (error) {
+		return [`unreadable rule: ${(error as Error).message}`];
+	}
+}
+
 /**
  * Reasons a VALID rule is DEFERRED (compiled out, not enforced) by the v1 engine — see decision a.
  * Returns an empty array when the rule uses only v1-enforceable features. A deferred rule is never
@@ -564,8 +683,9 @@ const DEFERRED_ACTIONS = new Set<string>(['challenge', 'serve', 'drop']);
  * NOTE: scope and provenance are reserved METADATA in v1 — validated + persisted, NOT enforced, and
  * deliberately do NOT cause deferral (a rule with scope/provenance still compiles and enforces).
  */
-function deferralReasons(rule: WafRule): string[] {
+export function deferralReasons(rule: WafRule): string[] {
 	const reasons: string[] = [];
+	if (rule.phase === 'requestBody') reasons.push(`phase 'requestBody' is not enforced in this version`);
 	if (DEFERRED_ACTIONS.has(rule.action)) reasons.push(`action '${rule.action}' is not enforced in this version`);
 	const match = rule.match;
 	if (match) {
@@ -618,8 +738,8 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 	// all index building, since nothing is ever evaluated.
 	if (mode === 'off') {
 		for (const rule of rules) {
-			if (!rule || rule.enabled === false || rule.phase !== 'request') continue;
-			const problems = validateRule(rule);
+			if (!rule || rule.enabled === false) continue;
+			const problems = ruleProblems(rule);
 			if (problems.length > 0) {
 				invalidRules.set(String(rule.id), problems);
 				options.onInvalidRule?.(String(rule.id), problems);
@@ -656,8 +776,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 
 	for (const rule of rules) {
 		if (!rule || rule.enabled === false) continue;
-		if (rule.phase !== 'request') continue; // requestBody phase: future work
-		const problems = validateRule(rule);
+		const problems = ruleProblems(rule);
 		if (problems.length > 0) {
 			invalidRules.set(String(rule.id), problems);
 			options.onInvalidRule?.(String(rule.id), problems);
@@ -696,7 +815,8 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		};
 
 		// Anchor preference: ip > path.exact > path.prefix > path.regex > header > query > method.
-		// The anchor's own condition is baked into its index; everything else goes to residuals.
+		// The anchor's own condition is baked into its index; everything else goes to residuals, which for
+		// a multi-condition query anchor re-check the anchor's condition too.
 		let anchored = false;
 
 		if (match.ip != null) {
@@ -762,22 +882,15 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		}
 
 		if (!anchored && match.query != null && match.query.length > 0) {
-			// anchor on the first query condition (checked against the once-per-request parsed
-			// params); any further query conditions become a residual
-			const [first, ...rest] = match.query;
-			let regex: RegExp | undefined;
-			if (first.op === 'regex') regex = compileRuleRegex(first.value!, `match.query[${first.name}]`, errors);
-			if (first.op !== 'regex' || regex) {
-				staged.query = { name: first.name, check: { op: first.op, value: first.value ?? '', regex } };
-				if (rest.length > 0) {
-					const residual = makeQueryResidual(rest, errors);
-					if (residual) residuals.push(residual);
-				}
+			const checks = compileQueryChecks(match.query, errors);
+			if (checks) {
+				staged.query = checks[0];
+				if (checks.length > 1) residuals.push(makeQueryResidual(checks));
 				anchored = true;
 			}
 		} else if (anchored && match.query != null && match.query.length > 0) {
-			const residual = makeQueryResidual(match.query, errors);
-			if (residual) residuals.push(residual);
+			const checks = compileQueryChecks(match.query, errors);
+			if (checks) residuals.push(makeQueryResidual(checks));
 		}
 
 		if (!anchored && match.method != null && match.method.length > 0) {
@@ -915,7 +1028,16 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		const rawIp = request.ip;
 		if (typeof rawIp === 'string' && (v4Count > 0 || hasV6Rules)) {
 			const ip = normalizeIp(rawIp);
-			const v4value = parseIpv4(ip);
+			let v4value = parseIpv4(ip);
+			let v6value: bigint | null = null;
+			if (v4value === -1 && (hasV6Rules || maybeIpv4Mapped(rawIp))) {
+				v6value = parseIpv6(rawIp);
+				const mapped = v6value === null ? -1 : mappedIpv4(v6value);
+				if (mapped !== -1) {
+					v4value = mapped;
+					v6value = null;
+				}
+			}
 			if (v4value !== -1) {
 				if (v4Count > 0) {
 					let i = lowerBound(v4Starts, v4Count, v4value) - 1;
@@ -925,7 +1047,6 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 					}
 				}
 			} else if (hasV6Rules) {
-				const v6value = parseIpv6(ip);
 				if (v6value !== null) {
 					const exactList = v6Exact.get(v6value.toString());
 					if (exactList) for (const ruleIndex of exactList) candidateBuffer[candidateCount++] = ruleIndex;
@@ -991,10 +1112,13 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 
 		// --- query anchor: parse the query string once, then run every check against it ---
 		if (queryChecks.length > 0 && request.query !== undefined && request.query.length > 0) {
-			const params = parseQueryString(request.query);
+			const views = parseRequestQuery(request as WafRequestInfo & { query: string });
 			for (let i = 0; i < queryChecks.length; i++) {
 				const entry = queryChecks[i];
-				if (checkHeaderValue(params.get(entry.name), entry.check))
+				if (
+					checkHeaderValue(views.once.get(entry.name), entry.check) ||
+					(views.twice !== null && checkHeaderValue(views.twice.get(entry.name), entry.check))
+				)
 					candidateBuffer[candidateCount++] = entry.check.ruleIndex;
 			}
 		}
