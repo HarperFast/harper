@@ -436,6 +436,67 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it("keeps through at its start when a log's unread tail reads as ending before the log does", async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-short-tail-replayed', T.auditStore);
+			const tailId = getIdOfRemoteNode('whole-transactions-short-tail-unread', T.auditStore);
+			const startTime = Date.now() - 1;
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const logStore = registry.auditStore;
+			const patched = [];
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = logStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				await applyFromOrigin(T, 'high', { name: 'high' }, tailId, Date.now() + 120_000);
+				const lowKey = Date.now();
+				await applyFromOrigin(T, 'low', { name: 'low' }, tailId, lowKey);
+				// rocksdb-js ends a read at a successor segment it cannot map as it ends one at the log's end, which a
+				// test cannot produce on demand: a tail read here ends after its first entry instead
+				for (const log of logStore.logByName.values()) {
+					const query = log.query;
+					patched.push(() => delete log.query);
+					// rocksdb-js defines query read-only on the prototype, so it is shadowed rather than assigned
+					Object.defineProperty(log, 'query', {
+						configurable: true,
+						value: (options) => {
+							const read = query.call(log, options);
+							if (!options?.readUncommitted || !options.startPosition) return read;
+							let returned = 0;
+							return {
+								[Symbol.iterator]() {
+									return this;
+								},
+								next: () => (returned++ < 1 ? read.next() : { value: undefined, done: true }),
+								get position() {
+									return read.position;
+								},
+								close: () => read.close(),
+							};
+						},
+					});
+				}
+				assert.strictEqual(logStore.subscriptionLogRange.lowestUnreturnedKey(), -Infinity);
+				const events = [];
+				opened.push(
+					await T.subscribe({
+						isCollection: true,
+						wholeTransactions: true,
+						startTime,
+						listener: (event) => events.push(event),
+					})
+				);
+				assert.deepEqual(shape(events), ['peer', 'replayed']);
+				assert.strictEqual(events.at(-1).through, startTime);
+			} finally {
+				for (const restore of patched) restore();
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
 		it('keeps through below a commit that waits behind one still in flight in its log', async () => {
 			const T = freshTable();
 			const RETRY_NOW = require('../rocksdbBindings.mts').rocksdbBindings().constants.RETRY_NOW_VALUE;
