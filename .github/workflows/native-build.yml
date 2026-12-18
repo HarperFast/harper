@@ -160,7 +160,7 @@ jobs:
         if: ${{ !matrix.image }}
         run: npm run typecheck:native
 
-      - name: Test on Node.js 24
+      - name: Test on Node.js ${{ env.NATIVE_BUILD_NODE }}
         if: ${{ !matrix.image }}
         run: npm run test:native
 

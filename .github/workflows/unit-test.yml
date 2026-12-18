@@ -224,7 +224,7 @@ jobs:
         timeout-minutes: 6
         run: npm ci --ignore-scripts
       # The uWS cases in `core` load the checkout's own addon. node-gyp needs a newer Node than the
-      # 22.18.0 and 24.0.0 floors, so the addon (Node-API, one binary for every major) builds on Node 24.
+      # 22.18.0 and 24.0.0 floors, so the addon (Node-API, one binary for every major) builds on NATIVE_BUILD_NODE.
       - name: Setup Node.js ${{ env.NATIVE_BUILD_NODE }} for the native build
         if: matrix.shard == 'core'
         timeout-minutes: 3
@@ -282,8 +282,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The uWS cases the gate runs load the checkout's own addon, built on Node 24 as the release
-      # builds win32-x64; the binary is Node-API, so Node 26 loads it.
+      # The uWS cases the gate runs load the checkout's own addon, built on NATIVE_BUILD_NODE as the
+      # release builds win32-x64; the binary is Node-API, so Node 26 loads it.
       - name: Setup Node.js ${{ env.NATIVE_BUILD_NODE }} for the native build
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
