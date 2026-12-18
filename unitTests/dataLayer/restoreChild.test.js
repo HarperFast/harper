@@ -10,6 +10,7 @@ const { fileLockRelease, RocksDatabase, tryFileLock } = require('@harperfast/roc
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { releaseRestoreChildSlot } = require('../restoreChildGuard.js');
+const { expectHeaderlessValues } = require('../recordHeaderCheck');
 const { writeUnsupportedTableFormat } = require('./fixtures/backupFiles.js');
 const { closeDatabase, table } = require('#src/resources/databases');
 const { createBlob, getBlobPathsForDatabaseName, isSaving } = require('#src/resources/blob');
@@ -328,6 +329,7 @@ describeUnlessLmdb('restore child', function () {
 			for (const id of [1, 3]) await Rows.put({ id });
 			await Rows.primaryStore.rootStore.flush();
 			// the same column family, without Harper's record encoding, to store bytes no record decodes from
+			expectHeaderlessValues(Rows);
 			const raw = RocksDatabase.open(Rows.primaryStore.rootStore.path, {
 				name: Rows.primaryStore.name,
 				encoding: 'binary',

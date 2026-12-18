@@ -268,7 +268,16 @@ import {
 	derivedIndexWriteRejection,
 	hasDerivedIndexRegistration,
 	waitForFullTextClear,
+	watchDerivedIndexRegistration,
 } from './derivedIndexRegistry.ts';
+import {
+	areTablesSettled,
+	recordFilterState,
+	setRecordFilterRules,
+	stopRecordFilterExpiration,
+	type RecordFilter,
+} from './recordFilter.ts';
+import { asBinary } from './asBinary.ts';
 import {
 	decodeLockControlPayload,
 	receiveLockControlEntry,
@@ -1692,6 +1701,9 @@ interface TableResourceClass {
 	readonly residency: Readonly<ResidencyPolicy> | undefined;
 	_setResidencyPolicy(policy: ResidencyPolicy): void;
 	_adoptCatalogExpiration(expiration?: number, eviction?: number, expiryScan?: boolean): void;
+	_stopCompactionExpiry(): { graceMs: number; at: number };
+	_rewriteIfCompactionMayRemove(key: Id, record: any, version: number, expiresAt?: number): boolean;
+	_rewriteRowsCompactionMayRemove(): Promise<void>;
 	_armCleanupScan(): void;
 	getResidencySlot(id: Id, record?: object): number;
 	getRecordResidency(entry: Partial<Entry>): readonly string[] | undefined;
@@ -2667,6 +2679,12 @@ export function makeTable(options): TableResourceClass {
 	registerResidencyRoot(databaseName, tableRootStore, !!options.residency);
 	let { expirationMS: expirationMs, evictionMS: evictionMs, audit, trackDeletes } = options;
 	const isRocksDB = primaryStore instanceof RocksDatabase;
+	let compactionExpiryStop: { graceMs: number; at: number } | undefined;
+	let unwatchDerivedIndexes: (() => void) | undefined;
+	let compactionRewrite: Promise<void> | undefined;
+	const recordFilter: RecordFilter | undefined = isRocksDB
+		? (primaryStore as { recordFilter?: RecordFilter }).recordFilter
+		: undefined;
 	let residencyPolicy: Readonly<ResidencyPolicy> | undefined =
 		options.residency && normalizeResidencyPolicy(options.residency);
 	let calculateResidencySlot = residencyPolicy && compileResidencyPolicy(residencyPolicy);
@@ -3381,6 +3399,7 @@ export function makeTable(options): TableResourceClass {
 		static set fullTextFields(names: readonly string[]) {
 			declaredFullTextFields = Object.freeze([...names]);
 			fullTextFieldNames = names.length > 0 ? new Set(names) : undefined;
+			applyRecordFilterRules();
 		}
 		static assertFullTextSelection(select: unknown, sort?: any): void {
 			assertFullTextSelection(select);
@@ -3812,6 +3831,7 @@ export function makeTable(options): TableResourceClass {
 				this.source = source;
 			}
 			hasSourceGet = hasSourceGet || (source.get && (!source.get.reliesOnPrototype || source.prototype.get));
+			applyRecordFilterRules();
 			sourceLoad = sourceLoad || source.load;
 			// Revalidation down-converts incoming put/patch events to invalidate so a cache re-fetches
 			// from its source on next read. It must apply ONLY to events from the canonical caching
@@ -5018,6 +5038,104 @@ export function makeTable(options): TableResourceClass {
 				if (replicaExpirationMs) armReplicaEviction();
 			} else if (replicaEvictionArmed) armReplicaEviction();
 			armExpiryMaintenance();
+			applyRecordFilterRules();
+		}
+
+		/**
+		 * Stops RocksDB compactions removing this table's expired records, for the rest of the process.
+		 * A compaction already running can still remove a row it was told had expired: one whose expiry
+		 * plus `graceMs` was before `at`.
+		 */
+		static _stopCompactionExpiry(): { graceMs: number; at: number } {
+			if (!compactionExpiryStop) {
+				let graceMs = Infinity;
+				if (recordFilter) {
+					stopRecordFilterExpiration(recordFilter);
+					graceMs = recordFilterState(recordFilter).lowestGraceMs;
+				}
+				compactionExpiryStop = { graceMs, at: Date.now() };
+			}
+			return compactionExpiryStop;
+		}
+
+		/**
+		 * Writes a row again, unchanged, if a compaction that began before `_stopCompactionExpiry` may
+		 * still remove it. The compaction's removal is a delete at the row's own sequence number, which
+		 * the new write is above, so the row stays for the cleanup scan to evict with its index entries.
+		 * Returns false when the row is no longer the one that was read.
+		 */
+		static _rewriteIfCompactionMayRemove(key: Id, record: any, version: number, expiresAt?: number): boolean {
+			const stop = TableResource._stopCompactionExpiry();
+			if (typeof expiresAt !== 'number' || !(expiresAt >= 0) || !(expiresAt + stop.graceMs < stop.at)) return true;
+			for (let refusals = 0; ;) {
+				const transaction = new RocksTransaction(primaryStore.store);
+				let committed = false;
+				try {
+					const options = { transaction };
+					// a decoded key does not always encode back to the bytes it was read from
+					for (const candidate of new Set([record?.[primaryKey] ?? key, key])) {
+						const bytes = (primaryStore as RocksDatabase).getBinarySync(candidate, options);
+						if (
+							bytes instanceof Uint8Array &&
+							bytes.length >= 8 &&
+							new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat64(0) === version
+						) {
+							primaryStore.putSync(candidate, asBinary(bytes), options);
+							transaction.commitSync();
+							committed = true;
+							return true;
+						}
+					}
+					return false;
+				} catch (error) {
+					// another write to the key committed first, and it is above that compaction's delete too
+					if (error?.code === 'ERR_BUSY') return false;
+					if (error?.code !== 'ERR_TRY_AGAIN' || ++refusals === 10) throw error;
+				} finally {
+					if (!committed) {
+						try {
+							transaction.abort();
+						} catch {}
+					}
+				}
+			}
+		}
+
+		/**
+		 * Rewrites every row `_rewriteIfCompactionMayRemove` applies to and flushes them: afterwards no
+		 * compaction can remove a row of this table's by its expiry. The rewrites are in no transaction
+		 * log, so they are flushed before the caller writes an index entry that could outlast them.
+		 */
+		static _rewriteRowsCompactionMayRemove(): Promise<void> {
+			const closed = () => {
+				if (disposed || maintenanceClosed) throw new Error(`${tableName} closed while its rows were rewritten`);
+			};
+			return (compactionRewrite ??= (async () => {
+				if (!Number.isFinite(TableResource._stopCompactionExpiry().graceMs)) return;
+				closed();
+				let rows = 0;
+				for (const { key, value, version, expiresAt } of primaryStore.getRange({ versions: true, snapshot: false })) {
+					for (let refusals = 0; ;) {
+						try {
+							TableResource._rewriteIfCompactionMayRemove(key, value, version, expiresAt);
+							break;
+						} catch (error) {
+							if (error?.code !== 'ERR_TRY_AGAIN' || ++refusals === 100) throw error;
+							await rest();
+							closed();
+						}
+					}
+					if (++rows % 1000 === 0) {
+						await rest();
+						closed();
+					}
+				}
+				await (primaryStore as RocksDatabase).flush();
+				closed();
+			})().catch((error) => {
+				compactionRewrite = undefined;
+				throw error;
+			}));
 		}
 
 		static getResidencyRecord(id: Id) {
@@ -13436,6 +13554,7 @@ export function makeTable(options): TableResourceClass {
 			this.updatedTimeProperty = updatedTimeProperty = nextUpdatedTimeProperty;
 			assignTrackedAccessors(this, this);
 			assignTrackedAccessors(Updatable, this, true);
+			applyRecordFilterRules();
 			// updatedAttributes() re-runs on every schema reload, so rebuild these from scratch rather than
 			// accumulating stale/duplicate entries across reloads.
 			enumerableAttributeNames = [];
@@ -13912,6 +14031,7 @@ export function makeTable(options): TableResourceClass {
 			stopMaintenance();
 			deleteCallbackHandle?.remove();
 			removeStorageReclamationHandler(primaryStore.path, reclamationHandler);
+			unwatchDerivedIndexes?.();
 		}
 		static async closeMaintenance(deadline?: number): Promise<void> {
 			const startedAt = Date.now();
@@ -14017,6 +14137,15 @@ export function makeTable(options): TableResourceClass {
 
 	defaultAllowReads.add(TableResource.prototype.allowRead);
 	try {
+		if (recordFilter && auditStore) {
+			unwatchDerivedIndexes = watchDerivedIndexRegistration(auditStore, tableId, () => {
+				try {
+					applyRecordFilterRules();
+				} catch (error) {
+					logger.warn?.(`Could not update the compaction rules of ${tableName}`, error);
+				}
+			});
+		}
 		TableResource.updatedAttributes(); // on creation, update accessors as well
 		// Cold cleanup also covers replicas admitted before an index was dropped.
 		// Select the joint interval before a catalog TTL arms the first timer.
@@ -17516,6 +17645,7 @@ export function makeTable(options): TableResourceClass {
 		logger.debug?.(
 			`Starting cleanup scan for ${tableName}, evict threshold ${evictThreshold}, adjusted eviction ${adjustedEviction}ms`
 		);
+		if (cleanupForExpiry) applyRecordFilterRules(true);
 		function shouldEvict(expiresAt: number, version: number, metadataFlags: number, record: any) {
 			const evictWhen = expiresAt + adjustedEviction - Date.now();
 			if (evictWhen < 0) return true;
@@ -17935,6 +18065,43 @@ export function makeTable(options): TableResourceClass {
 				throw new ResidencyPlacementError('Shard owners changed before commit; retry the write', 409);
 		};
 		return owners;
+	}
+	/**
+	 * Tells RocksDB compactions what they may remove from this table's primary store. A compaction removes
+	 * the one key and reads no lock, so the expiration rule is on only while nothing else would have to
+	 * follow a removal: no index entry to remove with the row, and no source whose fetch the row's lock
+	 * guards. Either one stops the rule for the rest of the process, because another thread may still be
+	 * setting rules from a definition that predates it. Only the cleanup scan of a table that expires
+	 * records turns the rule on (`fromCleanupScan`), with the eviction time it is about to evict by, once
+	 * this thread has loaded its components: a table is given its source, its derived indexes and its
+	 * validated TTL after it is made.
+	 */
+	function applyRecordFilterRules(fromCleanupScan = false) {
+		if (!recordFilter) return;
+		const removalIsWholeCleanup =
+			!hasSourceGet &&
+			!hasSecondaryIndices() &&
+			// declared, though its store is attached only after the table is made
+			!TableResource.attributes.some((attribute) => attribute.indexed && !attribute.isPrimaryKey) &&
+			!fullTextFieldNames &&
+			TableResource.fullTextIndexes.length === 0 &&
+			!hasDerivedIndexRegistration(auditStore, tableId);
+		if (!removalIsWholeCleanup) stopRecordFilterExpiration(recordFilter);
+		// this also runs before a definition's TTL is validated, and audit retention can be unbounded
+		const valid = (milliseconds: unknown) =>
+			typeof milliseconds === 'number' && Number.isFinite(milliseconds) && milliseconds >= 0;
+		// Elsewhere only a rule that is already on follows the table: a longer eviction time at once.
+		const mayPublish = fromCleanupScan
+			? areTablesSettled() && ownsCleanup()
+			: recordFilterState(recordFilter).expiration !== undefined;
+		setRecordFilterRules(recordFilter, {
+			// runCleanup's own horizons
+			expiration:
+				mayPublish && removalIsWholeCleanup && expiryScanArmed() && valid(evictionMs)
+					? { graceMs: evictionMs }
+					: undefined,
+			tombstone: valid(auditRetention) ? { retentionMs: auditRetention } : undefined,
+		});
 	}
 	function hasSecondaryIndices(): boolean {
 		for (const name in indices) if (Object.hasOwn(indices, name)) return true;

@@ -6,7 +6,7 @@
 const fs = require('fs-extra');
 const assert = require('node:assert');
 const path = require('path');
-const { table } = require('#src/resources/databases');
+const { table, RECORD_HEADERS_KEY } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
@@ -47,6 +47,7 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 		await Tbl.patch('d', merge, { timestamp: now - 50 });
 		steppedBack = Tbl.primaryStore.getEntry('d');
 
+		await Tbl.primaryStore.put('e', { id: 'e', name: 'epsilon', rank: 5 });
 		targetPath = path.join(rootPath, 'rocks-migrated-prefix', 'pgtest');
 		await fs.remove(targetPath);
 		await copyDB.copyDbToRocks(Tbl.primaryStore.rootStore, 'pgtest', targetPath);
@@ -89,6 +90,46 @@ describe('migration: records carry the version/metadata prefix (#2012)', functio
 		} finally {
 			cf.close();
 			root.close();
+		}
+	});
+
+	it('gives a record the source had no version for the header, with the oldest version it can carry', function () {
+		assert.ok(!Tbl.primaryStore.getEntry('e').version, 'the source row has no version');
+		const raw = RocksDatabase.open(targetPath, { name: 'PrefixGuard/', encoding: false });
+		try {
+			const bytes = raw.getBinarySync('e');
+			assert.strictEqual(bytes.readDoubleBE(0), 2 ** 33);
+			assert.strictEqual(bytes[0], 0x42);
+			assert.strictEqual(bytes.readUInt32BE(8), 0x0e000000);
+		} finally {
+			raw.close();
+		}
+		const root = RocksDatabase.open(targetPath, {});
+		const cf = new PrimaryRocksDatabase(targetPath, {
+			name: 'PrefixGuard/',
+			encoder: { Encoder: RecordEncoder },
+			sharedStructuresKey: Symbol.for('structures'),
+		}).open();
+		cf.initStore(root);
+		try {
+			const entry = cf.getEntry('e');
+			assert.strictEqual(entry.value.name, 'epsilon');
+			assert(entry.value instanceof RecordObject);
+			assert.strictEqual(entry.version, 2 ** 33);
+			assert.ok(entry.version < sourceVersions.get('a'));
+			assert.strictEqual(entry.metadataFlags & 0xffffff, 0);
+		} finally {
+			cf.close();
+			root.close();
+		}
+	});
+
+	it('stamps its target as holding only headered primary values', function () {
+		const catalog = RocksDatabase.open(targetPath, { name: '__dbis__' });
+		try {
+			assert.strictEqual(catalog.getSync(RECORD_HEADERS_KEY), true);
+		} finally {
+			catalog.close();
 		}
 	});
 

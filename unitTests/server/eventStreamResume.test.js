@@ -2,6 +2,7 @@ const assert = require('node:assert');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils.js');
 const { waitFor } = require('../waitFor.js');
+const { expectHeaderlessValues } = require('../recordHeaderCheck.js');
 const { table, recordTableDrop } = require('#src/resources/databases');
 const { Resource } = require('#src/resources/Resource');
 const { Resources } = require('#src/resources/Resources');
@@ -132,6 +133,7 @@ async function certifiedToken(T, stream) {
 
 /** A base copy: rows stored with no audit entry, then the table's reload marker. Resolves with the marker's key. */
 async function copyInto(T, ids) {
+	expectHeaderlessValues(T);
 	for (const id of ids) await T.primaryStore.put(id, { id, value: id });
 	await T.writeReloadMarker();
 	let markerKey;
