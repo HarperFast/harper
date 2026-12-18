@@ -1,9 +1,5 @@
-/**
- * A table sourced from another table applies the writes replication delivers to the source. The receiving node
- * commits them on whichever thread holds the replication connection (a `replication` pool worker when the pool is
- * on), which loads no application, and the sourced table is not replicated, so each node's own subscription is
- * the only way a row reaches it.
- */
+// The receiving node commits a replicated write on the thread that holds the replication connection, which loads no
+// application when the replication pool is on.
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual as equal } from 'node:assert';
 import { join } from 'node:path';

@@ -193,7 +193,7 @@ The native estimator can undercount (`getRecordCountCallerImpact.test.js`); only
 
 `Table.sourcedFrom` keeps one transaction per `txnStream` token (#1162). Each origin has its own log, keeping keys unique for exact resume. `onFailure` returning true holds the stream; `originFloors` merge only from streams passing it (`sourceTxnStreams.test.js`).
 
-A source table's writer can be a thread that loads no application (main, a job, a replication pool worker), so a table source is subscribed across threads, on the application's worker 0, with `includeSuperseded`: a publish hides the put before it. Nothing is applied while that worker is replaced (`subscribesToTableLog`). **Any other source keeps `crossThreads: false`** (`sourcedFromOtherThread.test.js`).
+A source table's writer can be a thread that loads no application (main, a job, a replication pool worker), so a table source is subscribed across threads, on the application's worker 0, taking a superseded write as the record's head (`FOLLOWS_HEAD`): a publish hides the put before it. Nothing is applied while that worker is replaced (`subscribesToTableLog`). **Any other source keeps `crossThreads: false`** (`sourcedFromOtherThread.test.js`).
 
 ## Repeat writes to the same key in one transaction carry their state forward
 

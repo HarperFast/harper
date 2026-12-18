@@ -1,8 +1,4 @@
-/**
- * A table sourced from another table applies the source's writes whichever thread commits them: the main thread's
- * Operations API and SQL, a job worker's csv_data_load, and the HTTP workers' REST writes, each delivered once to a
- * live event stream on the sourced table.
- */
+// A table sourced from another table follows its writes whichever thread commits them (resources/DESIGN.md).
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { resolve } from 'node:path';
@@ -211,10 +207,11 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 					records: [{ id: 'blob', name: 'two', file: replacement }],
 				});
 				await mirrored('blob', 'two');
-				const origin = await file('Origin');
-				const read = await file('Mirror');
-				assert.strictEqual(read.status, origin.status, read.bytes.toString().slice(0, 300));
-				assert.ok(read.bytes.equals(origin.bytes));
+				for (const table of ['Origin', 'Mirror']) {
+					const read = await file(table);
+					assert.strictEqual(read.status, 200, `${table}: ${read.bytes.toString().slice(0, 300)}`);
+					assert.ok(read.bytes.equals(Buffer.from(replacement)), `${table} serves other bytes`);
+				}
 			});
 		}
 	);

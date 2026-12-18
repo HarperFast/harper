@@ -13,11 +13,12 @@ const { waitFor } = require('../waitFor');
 const DATABASE = 'sourcedFromOtherThread';
 const CONTROL = 'sourced-from-other-thread-control';
 const REPLY = 'sourced-from-other-thread-reply';
-const ATTRIBUTES = [{ name: 'id', isPrimaryKey: true }, { name: 'name' }];
+const ATTRIBUTES = [{ name: 'id', isPrimaryKey: true }, { name: 'name' }, { name: 'other' }];
 
 function otherThread() {
+	const latch = new Int32Array(new SharedArrayBuffer(4));
 	const worker = new Worker(__dirname + '/fixtures/sourcedFromOtherThreadWorker.cjs', {
-		workerData: { database: DATABASE, noServerStart: true, addPorts: [], workerIndex: 1, workerCount: 2 },
+		workerData: { database: DATABASE, latch, noServerStart: true, addPorts: [], workerIndex: 1, workerCount: 2 },
 	});
 	let nextId = 0;
 	const pending = new Map();
@@ -30,26 +31,32 @@ function otherThread() {
 	};
 	worker.on('error', fail);
 	worker.on('exit', (code) => fail(new Error(`fixture worker exited: ${code}`)));
+	function call(command, details = {}) {
+		const id = ++nextId;
+		return new Promise((resolve, reject) => {
+			const timer = setTimeout(() => pending.get(id)?.(new Error(`worker command timed out: ${command}`)), 15000);
+			pending.set(id, (error, result) => {
+				clearTimeout(timer);
+				pending.delete(id);
+				if (error) reject(error);
+				else resolve(result);
+			});
+			worker.postMessage({ type: CONTROL, id, command, ...details });
+		});
+	}
 	return {
 		worker,
-		call(command, details = {}) {
-			const id = ++nextId;
-			return new Promise((resolve, reject) => {
-				const timer = setTimeout(() => pending.get(id)?.(new Error(`worker command timed out: ${command}`)), 15000);
-				pending.set(id, (error, result) => {
-					clearTimeout(timer);
-					pending.delete(id);
-					if (error) reject(error);
-					else resolve(result);
-				});
-				worker.postMessage({ type: CONTROL, id, command, ...details });
-			});
+		call,
+		/** Runs the command while this thread, which reads the log, is held: every commit of it lands in one read. */
+		async callBeforeLogIsRead(command, details) {
+			Atomics.store(latch, 0, 0);
+			const done = call(command, details);
+			assert.notEqual(Atomics.wait(latch, 0, 0, 15000), 'timed-out', `${command} did not commit`);
+			await done;
 		},
 	};
 }
 
-// A table sourced from another table is kept current by one subscription to the source's commit log, on the
-// application's worker 0, whichever thread commits (resources/DESIGN.md).
 describe('a table sourced from a table that another thread writes', function () {
 	this.timeout(60000);
 	let other;
@@ -68,8 +75,9 @@ describe('a table sourced from a table that another thread writes', function () 
 		const Derived = table({ database: DATABASE, table: `Derived${suffix}`, audit: true, attributes: ATTRIBUTES });
 		return { Source, Derived };
 	}
-	// the stored row: a get() of a missing row would fill it from the source and hide a subscription that delivered nothing
-	const stored = (Derived, id) => Derived.primaryStore.getEntry(id, { uncachedRead: true });
+	// a get() of a missing row would fill it from the source and hide a subscription that delivered nothing
+	const stored = (Table, id) => Table.primaryStore.getEntry(id, { uncachedRead: true });
+	const history = async (Table, id) => (await Table.getHistoryOfRecord(id)).map((entry) => entry.type);
 	async function eventsOf(Derived, id) {
 		const subscription = await Derived.subscribe({ id, omitCurrent: true });
 		const events = [];
@@ -128,10 +136,7 @@ describe('a table sourced from a table that another thread writes', function () 
 		Derived.sourcedFrom(Source);
 		const { events, end } = await eventsOf(Derived, 'a');
 		try {
-			const written = other.call('put-publish', { table: Source.tableName, key: 'a', record: { name: 'one' } });
-			// this thread reads the log, so holding it until both have committed puts both in one read
-			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
-			await written;
+			await other.callBeforeLogIsRead('put-publish', { table: Source.tableName, key: 'a', record: { name: 'one' } });
 			await waitFor(() => events.includes('message:one'));
 			assert.equal(stored(Derived, 'a')?.value?.name, 'one');
 			assert.equal(stored(Derived, 'a').version, stored(Source, 'a').version);
@@ -140,20 +145,19 @@ describe('a table sourced from a table that another thread writes', function () 
 		}
 	});
 
-	it('applies every write of a burst to one record, in order', async () => {
+	it('applies the latest state once when several writes to a record commit before the log is read', async () => {
 		const { Source, Derived } = declarePair();
 		Derived.sourcedFrom(Source);
-		const { events, end } = await eventsOf(Derived, 'a');
-		try {
-			const names = Array.from({ length: 20 }, (_, index) => `n${index}`);
-			for (const name of names) await other.call('put', { table: Source.tableName, key: 'a', record: { name } });
-			await other.call('delete', { table: Source.tableName, key: 'a' });
-			await waitFor(() => events.includes('delete:'));
-			assert.deepEqual(events, [...names.map((name) => `put:${name}`), 'delete:']);
-			assert.ok(!stored(Derived, 'a').value);
-		} finally {
-			end();
-		}
+		await other.call('put', { table: Source.tableName, key: 'a', record: { name: 'first' } });
+		await waitFor(() => stored(Derived, 'a')?.value?.name === 'first');
+		const names = Array.from({ length: 20 }, (_, index) => `n${index}`);
+		await other.callBeforeLogIsRead('burst', { table: Source.tableName, key: 'a', names });
+		await waitFor(() => stored(Derived, 'a') && !stored(Derived, 'a').value);
+		assert.equal(stored(Derived, 'a').version, stored(Source, 'a').version);
+		// the sentinel: once it is applied, every event of the burst has been
+		await other.call('put', { table: Source.tableName, key: 'b', record: { name: 'after' } });
+		await waitFor(() => stored(Derived, 'b')?.value?.name === 'after');
+		assert.deepEqual(await history(Derived, 'a'), ['put', 'delete']);
 	});
 
 	it('applies the rows of one transaction on the other thread', async () => {
@@ -179,40 +183,37 @@ describe('a table sourced from a table that another thread writes', function () 
 		assert.equal(Source.subscribeOnThisThread(1, {}), false);
 	});
 
-	it('reads the commit log only through a table’s own subscribe', async () => {
+	it('reads the commit log only through a table’s own subscribe and thread choice', async () => {
 		const { Source } = declarePair();
 		assert.equal(subscribesToTableLog(Source), true);
 		assert.equal(subscribesToTableLog(class extends Source {}), true);
-		assert.equal(
-			subscribesToTableLog(
-				class extends Source {
-					subscribe(request) {
-						return super.subscribe(request);
-					}
-				}
-			),
-			false
-		);
-		assert.equal(
-			subscribesToTableLog(
-				class extends Source {
-					static subscribe(request) {
-						return super.subscribe(request);
-					}
-				}
-			),
-			false
-		);
-		class Narrowed extends Source {
-			static Collection = class extends Source {
+		const overrides = {
+			subscribe: class extends Source {
 				subscribe(request) {
 					return super.subscribe(request);
 				}
-			};
-		}
-		assert.equal(subscribesToTableLog(Narrowed), false);
-		assert.equal(subscribesToTableLog(class extends Resource {}), false);
-		assert.equal(subscribesToTableLog({ subscribe() {} }), false);
+			},
+			staticSubscribe: class extends Source {
+				static subscribe(request) {
+					return super.subscribe(request);
+				}
+			},
+			collection: class extends Source {
+				static Collection = class extends Source {
+					subscribe(request) {
+						return super.subscribe(request);
+					}
+				};
+			},
+			threadChoice: class extends Source {
+				static subscribeOnThisThread() {
+					return true;
+				}
+			},
+			resource: class extends Resource {},
+			object: { subscribe() {} },
+		};
+		for (const [name, source] of Object.entries(overrides)) assert.equal(subscribesToTableLog(source), false, name);
 	});
 
 	it('still tells any other source that each subscribing thread delivers its own writes', async () => {
@@ -227,5 +228,6 @@ describe('a table sourced from a table that another thread writes', function () 
 		);
 		await waitFor(() => received);
 		assert.strictEqual(received.crossThreads, false);
+		assert.deepEqual(Object.getOwnPropertySymbols(received).map(String), ['Symbol(unlimitedQueue)']);
 	});
 });

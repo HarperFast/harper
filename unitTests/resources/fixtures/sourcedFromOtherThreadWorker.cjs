@@ -5,42 +5,50 @@ const { resetDatabases } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
 const { onMessageByType } = require('#src/server/threads/manageThreads');
 
-const { database } = workerData;
+const { database, latch } = workerData;
 const CONTROL = 'sourced-from-other-thread-control';
 const REPLY = 'sourced-from-other-thread-reply';
 
 setupTestDBPath();
 onMessageByType(CONTROL, () => {});
 
-// A thread that opens the tables without the application that relates them, unless told to relate a pair itself.
-async function handle({ command, table, derived, key, record }) {
+async function handle({ command, table, derived, key, record, names }) {
 	const tables = resetDatabases()[database];
+	const Table = tables[table];
 	switch (command) {
 		case 'put':
-			await tables[table].put(key, record);
-			return {};
-		case 'put-publish':
-			await tables[table].put(key, record);
-			await tables[table].publish(key, record);
-			return {};
-		case 'put-both':
-			await transaction(async () => {
-				await tables[table].put(key, record);
-				await tables[table].put('b', record);
-			});
+			await Table.put(key, record);
 			return {};
 		case 'delete':
-			await tables[table].delete(key);
+			await Table.delete(key);
 			return {};
 		case 'publish':
-			await tables[table].publish(key, record);
+			await Table.publish(key, record);
+			return {};
+		case 'put-publish':
+			await Table.put(key, record);
+			await Table.publish(key, record);
+			break;
+		case 'burst':
+			for (const name of names) await Table.put(key, { name });
+			await Table.delete(key);
+			break;
+		case 'put-both':
+			await transaction(async () => {
+				await Table.put(key, record);
+				await Table.put('b', record);
+			});
 			return {};
 		case 'source':
-			tables[derived].sourcedFrom(tables[table]);
+			tables[derived].sourcedFrom(Table);
 			return {};
 		default:
 			throw new Error(`unknown command ${command}`);
 	}
+	// the caller holds its thread until every commit above has landed
+	Atomics.store(latch, 0, 1);
+	Atomics.notify(latch, 0);
+	return {};
 }
 
 parentPort.on('message', (message) => {

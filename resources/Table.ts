@@ -1055,6 +1055,12 @@ const RELOAD_REFUSAL =
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 /** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
 export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
+/**
+ * Set on a subscribe request by a consumer that keeps a copy of each record: a write a later one superseded is
+ * delivered as the record's current state instead of dropped. A publish moves a record's version without being
+ * a state event, so the write before it would otherwise never reach that consumer.
+ */
+const FOLLOWS_HEAD = Symbol('followsHead');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
@@ -2457,6 +2463,7 @@ type SubscriberState = {
 	endsAtReload: boolean;
 	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
 	closesOnGap: boolean;
+	followsHead: boolean;
 	queueLimit: number;
 	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
 	replaySent: number;
@@ -3831,6 +3838,7 @@ export function makeTable(options): TableResourceClass {
 			// as they come in, and directly writing them to this table. We use the notification option to ensure
 			// that we don't re-broadcast these as "requested" changes back to the source.
 			(async () => {
+				let followsTableLog = false;
 				let pendingApplyFailures: Promise<void> | undefined;
 				const reportDroppedWrite = (event, context, error) => {
 					const position =
@@ -3919,6 +3927,15 @@ export function makeTable(options): TableResourceClass {
 						async: true,
 					};
 					const id = event.id;
+					// the record's current state arrives once for each write to it, and only a put repeats as a no-op
+					if (
+						followsTableLog &&
+						event.type !== 'message' &&
+						Table.primaryStore.getEntry(id)?.version === event.version
+					) {
+						if (event.finished) await event.finished;
+						return;
+					}
 					if (!isSourceWriteType(event.type)) {
 						logger.error?.('Unknown operation', event.type, event.id);
 						const notification = reportDroppedWrite(event, context, new Error('Unknown source operation'));
@@ -3985,15 +4002,14 @@ export function makeTable(options): TableResourceClass {
 
 				try {
 					const hasSubscribe = source.subscribe;
+					followsTableLog = subscribesToTableLog(source);
 					// if subscriptions come in out-of-order, we need to track deletes to ensure consistency
 					if (hasSubscribe && trackDeletes == undefined) trackDeletes = true;
 					const subscriptionOptions = {
 						// A table's commits come from threads that never run this, so its log is read across threads, by the
 						// one thread subscribeOnThisThread then picks: nothing is applied while that thread is being
-						// replaced (DESIGN.md). Each write comes with its own record, since a publish moves the record's
-						// version and would hide the put before it. Any other source is told that every subscribing
-						// thread delivers its own writes.
-						...(subscribesToTableLog(source) ? { includeSuperseded: true } : { crossThreads: false }),
+						// replaced (DESIGN.md). Any other source is told that every subscribing thread delivers its own.
+						...(followsTableLog ? { [FOLLOWS_HEAD]: true } : { crossThreads: false }),
 						// this is used to indicate that we want, if possible, immediate notification of writes
 						// within the process (not supported yet)
 						inTransactionUpdates: true,
@@ -11468,6 +11484,7 @@ export function makeTable(options): TableResourceClass {
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
 				closesOnGap: portable,
+				followsHead: (request as any)[FOLLOWS_HEAD] === true,
 				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
 				replaySent: 0,
 				pendingLag: 0,
@@ -14048,6 +14065,7 @@ export function makeTable(options): TableResourceClass {
 	}
 	registerStoreTable(primaryStore, () => isNodeLocalTable(TableResource));
 	tableSubscribeMethods.add(TableResource.prototype.subscribe);
+	tableThreadGates.add(TableResource.subscribeOnThisThread);
 	return TableResource;
 	/**
 	 * Every subscription's live listener, one function for the table: the commit broadcast calls it with
@@ -14393,7 +14411,8 @@ export function makeTable(options): TableResourceClass {
 			if (!entry) return;
 			if (entry.version !== auditRecord.version) {
 				// The newer version's event may have gone out before this write was merged into it.
-				if (!(live && getFullRecord && wasMergedInto(entry, localTime, auditRecord.nodeId))) return;
+				if (!(state.followsHead || (live && getFullRecord && wasMergedInto(entry, localTime, auditRecord.nodeId))))
+					return;
 				version = entry.version;
 			}
 			if (getFullRecord) {
@@ -18616,18 +18635,21 @@ function returnTrue() {
 // Compiled from a schema @computed(from:) expression, so every thread, pool workers included, has it.
 const schemaExpressionResolvers = new WeakSet<Function>();
 const tableSubscribeMethods = new WeakSet<Function>();
+const tableThreadGates = new WeakSet<Function>();
 /** Whether this is a table's own `subscribe`, rather than an application's override of it. */
 export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
 }
 /**
- * Whether `source.subscribe()` with no id runs a table's own `subscribe`, so it reads that table's commit log.
- * An override, static or on the class a collection request dispatches to, can read anything. One assigned to
- * each instance as a field is not seen here.
+ * Whether `source.subscribe()` with no id runs a table's own `subscribe` on the thread a table picks, so it reads
+ * that table's commit log once. An override of either can read anything, on any number of threads; a `subscribe`
+ * assigned to each instance as a field is not seen here.
  */
 export function subscribesToTableLog(source: any): boolean {
 	return (
-		source?.subscribe === Resource.subscribe && isTableSubscribe((source.Collection ?? source).prototype?.subscribe)
+		source?.subscribe === Resource.subscribe &&
+		isTableSubscribe((source.Collection ?? source).prototype?.subscribe) &&
+		tableThreadGates.has(source.subscribeOnThisThread)
 	);
 }
 /**

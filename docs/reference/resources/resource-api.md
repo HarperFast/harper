@@ -509,11 +509,15 @@ A source can be another table. The sourced table then follows that table's write
 tables.Mirror.sourcedFrom(tables.Origin);
 ```
 
-<VersionBadge type="changed" version="v5.4.7" /> Every write to the source table is applied to the sourced table, whichever way it is made: REST, the Operations API, SQL, a bulk load job, or replication from another node. One worker thread reads the source table's transaction log and applies each write in order, with the record and version that write stored, so a record written several times in a row passes through each of its versions in the sourced table too. Before v5.4.7, each worker thread applied only the writes it made itself, so a write made by the Operations API, SQL, a bulk load job or a replication worker thread never reached the sourced table.
+<VersionBadge type="changed" version="v5.5.0" /> Every write to the source table reaches the sourced table, whichever way it is made: REST, the Operations API, SQL, a bulk load job, or replication from another node. Before v5.5.0, each worker thread applied only the writes it made itself, so a write made by the Operations API, SQL, a bulk load job or a replication worker thread never reached the sourced table.
 
-While that worker thread is being replaced, after a crash or during a restart of the HTTP workers, writes to the source table are not applied. A record written in that window stays as it was in the sourced table until it is written again, or until its cached copy expires and is fetched from the source. Where a restart starts the replacement before the old thread stops (a rolling restart on Linux), there is no such window, but a delete or a published message that commits while both threads run is applied twice.
+One worker thread reads the source table's transaction log and brings each written record in the sourced table to its current state in the source table. A record written several times before that thread reads the log goes straight to its latest state, as it does for any subscriber of the table. Every published message is passed on. Rows written before the upgrade, or before the application first loads, are not copied: they are fetched from the source when first read.
 
-This applies to a table used as the source directly, and to a class that extends one without replacing `subscribe`. A source that defines its own `subscribe` is called as described above.
+While that worker thread is being replaced, after a crash or during a restart of the HTTP workers, writes to the source table are not applied, and a crash also drops the writes that thread had read but not yet applied. A record written in that window stays as it was in the sourced table until it is written again, or until its cached copy expires and is fetched from the source. Where a restart starts the replacement before the old thread stops (a rolling restart on Linux), there is no such window, but a published message that commits while both threads run is passed on twice.
+
+On a cluster, every node that runs the application applies the source table's writes to its own copy of the sourced table. If the sourced table is also replicated (the default), each node receives its peers' copies of the same change as well, so the sourced table records the change, and its subscribers receive it, more than once. Declare the sourced table with `@table(replicate: false)` to keep one copy of each change per node.
+
+This applies to a table used as the source directly, and to a class that extends one without defining `subscribe` or `subscribeOnThisThread`. A source that defines either as a method is called as described above. A `subscribe` assigned to each instance as a field is not detected, and is called on one thread only.
 
 #### Write-through caching
 
