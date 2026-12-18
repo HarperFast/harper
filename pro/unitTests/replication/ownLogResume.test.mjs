@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
 	cutByCorruptFrame,
+	sequenceAfterWithheld,
+	cursorBelowWithheld,
+	cursorBelowFloor,
 	ownLogAppendAnchor,
 	ownLogFilterStart,
 	ownLogPastAnchorRange,
@@ -102,6 +105,32 @@ describe('cutByCorruptFrame', () => {
 
 	it('asks core to track cut transactions on the append-order range', () => {
 		assert.strictEqual(ownLogPastAnchorRange(T).trackCorruptTransactions, true);
+	});
+});
+
+describe('a transaction withheld because a corrupt frame cut it', () => {
+	it('puts a cursor at or past its key just below it, so no update reports it as sent', () => {
+		assert.strictEqual(sequenceAfterWithheld(T, T, T - 30), cursorBelowFloor(T));
+		assert.strictEqual(sequenceAfterWithheld(T + 200, T, T - 30), cursorBelowFloor(T), 'another log raised it past');
+		assert.strictEqual(sequenceAfterWithheld(T, T, undefined), cursorBelowFloor(T), 'nothing sent yet');
+	});
+
+	it('leaves a cursor below its key, one a sent frame carried past it, and an unset one', () => {
+		assert.strictEqual(sequenceAfterWithheld(T - 10, T, T - 30), T - 10);
+		assert.strictEqual(sequenceAfterWithheld(T + 200, T, T + 100), T + 200);
+		assert.strictEqual(sequenceAfterWithheld(Infinity, T, undefined), Infinity);
+	});
+});
+
+describe('a cursor reported while transactions are withheld', () => {
+	it('stays below the lowest withheld key a sent frame has not passed, and forgets passed ones', () => {
+		const keys = new Set([T, T + 200]);
+		assert.strictEqual(cursorBelowWithheld(T + 400, keys, T - 30), cursorBelowFloor(T));
+		assert.strictEqual(cursorBelowWithheld(T + 400, keys, T + 100), cursorBelowFloor(T + 200));
+		assert.deepStrictEqual([...keys], [T + 200]);
+		assert.strictEqual(cursorBelowWithheld(T + 400, keys, T + 300), T + 400);
+		assert.strictEqual(keys.size, 0);
+		assert.strictEqual(cursorBelowWithheld(T + 400, undefined, T - 30), T + 400);
 	});
 });
 
