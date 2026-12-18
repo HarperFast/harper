@@ -336,6 +336,21 @@ describe('admittedTargetSnapshot', () => {
 		assert.ok(!Object.isFrozen(first));
 	});
 
+	it('shares a target with a few conditions of its own, but not one whose query costs more to key than to copy', () => {
+		const condition = (index) => ({ attribute: `field_${index}`, comparator: 'equals', value: `value-${index}` });
+		const narrowed = (count) => () =>
+			target('/conditioned', { select: ['a', 'b'], conditions: Array.from({ length: count }, (_, i) => condition(i)) });
+		for (const [count, shared] of [
+			[2, true],
+			[10, false],
+		]) {
+			const admit = narrowed(count);
+			admittedTargetSnapshot(admit());
+			const second = admittedTargetSnapshot(admit());
+			assert.strictEqual(admittedTargetSnapshot(admit()) === second, shared, `${count} conditions`);
+		}
+	});
+
 	it('keeps only the most recently admitted targets', () => {
 		const hot = admittedTargetSnapshot(target('/hot'));
 		const first = admittedTargetSnapshot(target('/cold-0'));
