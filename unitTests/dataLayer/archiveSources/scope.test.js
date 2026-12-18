@@ -56,7 +56,7 @@ describe('AcquisitionScope', function () {
 		scope.track(resource({ closes: false }));
 		const started = Date.now();
 		await scope.settle();
-		assert.ok(Date.now() - started < 5000);
+		assert.ok(Date.now() - started < 2000);
 	});
 
 	it('aborts at the deadline and when idle, and not once its timers are stopped', async function () {
