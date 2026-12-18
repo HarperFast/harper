@@ -3988,9 +3988,9 @@ export function makeTable(options): TableResourceClass {
 					// if subscriptions come in out-of-order, we need to track deletes to ensure consistency
 					if (hasSubscribe && trackDeletes == undefined) trackDeletes = true;
 					const subscriptionOptions = {
-						// this is used to indicate that all threads are (presumably) making this subscription
-						// and we do not need to propagate events across threads (more efficient)
-						crossThreads: false,
+						// a table's commits come from threads that never run this (DESIGN.md), so only another kind of
+						// source is told that every subscribing thread delivers its own
+						crossThreads: subscribesToTableLog(source) ? undefined : false,
 						// this is used to indicate that we want, if possible, immediate notification of writes
 						// within the process (not supported yet)
 						inTransactionUpdates: true,
@@ -18616,6 +18616,15 @@ const tableSubscribeMethods = new WeakSet<Function>();
 /** Whether this is a table's own `subscribe`, rather than an application's override of it. */
 export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
+}
+/**
+ * Whether `source.subscribe()` with no id runs a table's own `subscribe`, so it reads that table's commit log.
+ * An override, static or on the class a collection request dispatches to, can read anything.
+ */
+export function subscribesToTableLog(source: any): boolean {
+	return (
+		source?.subscribe === Resource.subscribe && isTableSubscribe((source.Collection ?? source).prototype?.subscribe)
+	);
 }
 /**
  * Recreate a computed "from" function from a stored expression string. This is used when a table
