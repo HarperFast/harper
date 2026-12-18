@@ -3,9 +3,11 @@ const assert = require('node:assert');
 const { setTimeout: delay } = require('node:timers/promises');
 const { Readable } = require('node:stream');
 const { setupTestDBPath } = require('../testUtils');
-const { table, __setReadOnlyModeForTest } = require('#src/resources/databases');
+const { table, closeDatabase, __setReadOnlyModeForTest } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { waitFor } = require('../waitFor.js');
+const { RequestTarget } = require('#src/resources/RequestTarget');
+const { logger } = require('#src/utility/logging/logger');
 
 describe('Concurrent source misses on one key', function () {
 	this.timeout(10000);
@@ -149,6 +151,20 @@ describe('Concurrent source misses on one key', function () {
 		}
 	});
 
+	it('do not share a failure on a read-only node, where a fill shares nothing', async function () {
+		respond = () => {
+			throw sourceError(500);
+		};
+		__setReadOnlyModeForTest(true);
+		try {
+			const results = await concurrentGets(CoalescingTable, 'failing-read-only');
+			assert.equal(sourceCalls, 20);
+			assert.equal(new Set(results.map(({ reason }) => reason)).size, 20);
+		} finally {
+			__setReadOnlyModeForTest(undefined);
+		}
+	});
+
 	it('share one source call and cache the record when the source returns one', async function () {
 		respond = (id) => ({ id, name: 'cached ' + id });
 		const results = await concurrentGets(CoalescingTable, 'cached');
@@ -162,32 +178,23 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(sourceCalls, 1);
 	});
 
-	it('do not share a failed source call', async function () {
+	it('share a failed source call with the reads queued behind it', async function () {
 		respond = (id, attempt) => {
 			if (attempt === 1) throw new Error('first fill fails');
 			return { id, name: 'retried ' + id };
 		};
-		const results = outcomes(await concurrentGets(CoalescingTable, 'retried'), (record) => record?.name);
-		assert.equal(sourceCalls, 2);
-		assert.equal(results.filter((outcome) => outcome?.startsWith('first fill fails')).length, 1);
-		assert.equal(results.filter((outcome) => outcome === 'retried retried').length, 19);
-	});
-
-	it('share the retry, not the failure, when a failed call is followed by an absent record', async function () {
-		respond = (id, attempt) => {
-			if (attempt === 1) throw new Error('first fill fails');
-		};
-		const results = outcomes(await concurrentGets(CoalescingTable, 'retried-missing'));
-		assert.equal(sourceCalls, 2);
-		assert.equal(results.filter((outcome) => outcome?.startsWith('first fill fails')).length, 1);
-		assert.equal(results.filter((outcome) => outcome == null).length, 19);
+		const reasons = (await concurrentGets(CoalescingTable, 'retried')).map(({ reason }) => reason);
+		assert.equal(sourceCalls, 1);
+		assert.equal(tryLocks, 20, 'no queued read went back for the lock');
+		assert.equal(new Set(reasons).size, 1, 'every read rejects with the error the source threw');
+		assert.match(reasons[0].message, /^first fill fails while resolving record retried for SourceFillCoalescingTable$/);
 	});
 
 	class OriginError extends Error {}
 	const sourceError = (statusCode) =>
 		Object.assign(new OriginError(`origin answered ${statusCode}`), { statusCode, code: 'ORIGIN_' + statusCode });
 
-	for (const statusCode of [404, 410]) {
+	for (const statusCode of [404, 410, 500, 503, 403]) {
 		it(`share a ${statusCode} the source throws with the reads queued behind it`, async function () {
 			respond = () => {
 				throw sourceError(statusCode);
@@ -200,6 +207,173 @@ describe('Concurrent source misses on one key', function () {
 			assert.equal(reasons[0].statusCode, statusCode);
 			assert.equal(reasons[0].code, 'ORIGIN_' + statusCode);
 			assert.match(reasons[0].message, new RegExp(`^origin answered ${statusCode} while resolving record`));
+		});
+	}
+
+	it('clears a reused waiter target disposition when sharing a thrown 404', async function () {
+		respond = () => {
+			throw sourceError(404);
+		};
+		const targets = Array.from({ length: 2 }, () =>
+			Object.assign(new RequestTarget(), { id: 'thrown-disposition', loadedFromSource: true })
+		);
+		holdFirstCall('thrown-disposition', 1);
+		const results = await Promise.allSettled(targets.map((target) => CoalescingTable.get(target)));
+		assert.equal(sourceCalls, 1);
+		assert.equal(results[0].reason, results[1].reason);
+		assert.equal(results[1].reason.statusCode, 404);
+		assert.equal(targets[0].loadedFromSource, true);
+		assert.equal(targets[1].loadedFromSource, false);
+	});
+
+	for (const [retirement, outcome] of [
+		['drop', 404],
+		['drop', 410],
+		['drop', 503],
+		['drop', 'record'],
+		['cleanup', 404],
+		['cleanup', 503],
+		['drop-after-failure', 404],
+		['drop-natural-wake', 404],
+		['drop-during-close', 404],
+		['drop-during-close', 503],
+	]) {
+		it(`settles retired-table waiters after ${retirement} with source outcome ${outcome}`, async function () {
+			const name = `RetiredSourceFill_${retirement.replaceAll('-', '_')}_${outcome}`;
+			const overlappingClose = retirement === 'drop-during-close';
+			const database = overlappingClose ? `retired_fill_close_${outcome}` : 'test';
+			const RetiredTable = table({
+				table: name,
+				database,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+			});
+			let answer,
+				rejectSource,
+				parked = 0,
+				calls = 0;
+			const gate = new Promise((resolve, reject) => {
+				answer = resolve;
+				rejectSource = reject;
+			});
+			RetiredTable.sourcedFrom({
+				get() {
+					calls++;
+					return gate;
+				},
+			});
+			const store = RetiredTable.primaryStore;
+			const originalTryLock = store.tryLock;
+			const originalGetEntry = store.getEntry;
+			const originalCloseMaintenance = RetiredTable.closeMaintenance;
+			const originalGetResource = RetiredTable.getResource;
+			const originalWarn = logger.warn;
+			const warnings = [],
+				wakeups = [],
+				reads = [];
+			const nativeWaiters = new Set();
+			const nativeWakeups = new Set();
+			let wakeImmediately = retirement === 'drop-natural-wake';
+			store.tryLock = function (key, onUnlocked) {
+				const acquired = originalTryLock.call(this, key, () => {
+					if (wakeImmediately) {
+						onUnlocked();
+						nativeWakeups.add(onUnlocked);
+					} else wakeups.push(onUnlocked);
+				});
+				if (!acquired) {
+					parked++;
+					nativeWaiters.add(onUnlocked);
+				}
+				return acquired;
+			};
+			logger.warn = (...args) => warnings.push(args.join(' '));
+			const targets = Array.from({ length: 60 }, () =>
+				Object.assign(new RequestTarget(), { id: 'gone', loadedFromSource: true })
+			);
+			const failure = sourceError(outcome);
+			let dropping, closing, resumeClose;
+			let closePaused = false,
+				closedStoreReads = 0;
+			const closeGate = overlappingClose && new Promise((resolve) => (resumeClose = resolve));
+			try {
+				reads.push(RetiredTable.get(targets[0]).catch((error) => error));
+				await waitFor(() => calls === 1);
+				reads.push(...targets.slice(1).map((target) => RetiredTable.get(target).catch((error) => error)));
+				await waitFor(() => parked === 59);
+				logger.warn('unrelated source-fill warning');
+				if (overlappingClose) {
+					RetiredTable.closeMaintenance = async function (...args) {
+						if (!closePaused) {
+							closePaused = true;
+							await closeGate;
+						}
+						return originalCloseMaintenance.apply(this, args);
+					};
+					closing = closeDatabase(database);
+					closing.catch(() => {});
+					await waitFor(() => closePaused);
+				}
+				if (retirement === 'drop-after-failure') {
+					rejectSource(failure);
+					assert.equal(await reads[0], failure);
+				}
+				if (retirement === 'cleanup') RetiredTable.cleanup();
+				else {
+					dropping = RetiredTable.dropTable();
+					dropping.catch(() => {});
+					await waitFor(() => RetiredTable.getResource !== originalGetResource);
+				}
+				if (overlappingClose) {
+					await dropping;
+					const retiredResource = RetiredTable.getResource;
+					resumeClose();
+					await closing;
+					assert.equal(RetiredTable.getResource, retiredResource);
+					store.getEntry = function (...args) {
+						closedStoreReads++;
+						return originalGetEntry.apply(this, args);
+					};
+				}
+				if (outcome === 'record') answer({ id: 'gone', name: 'leader result' });
+				else rejectSource(failure);
+				const leader = await reads[0];
+				if (outcome === 'record') assert.equal(leader.name, 'leader result');
+				else assert.equal(leader, failure);
+				await dropping;
+				if (retirement === 'drop-natural-wake') {
+					assert.equal(nativeWaiters.size, targets.length - 1);
+					await waitFor(() => [...nativeWaiters].every((wake) => nativeWakeups.has(wake)), 2000);
+				}
+				assert.deepEqual(
+					warnings.filter((warning) => warning.includes(name)),
+					[]
+				);
+				wakeImmediately = true;
+				for (const wake of wakeups.splice(0)) wake();
+				const results = await Promise.all(reads);
+				for (const result of results.slice(1)) {
+					assert.equal(result.statusCode, 404);
+					assert.match(result.message, /has been dropped or unloaded on this thread/);
+					assert.notEqual(result, failure);
+				}
+				assert.ok(targets.slice(1).every((target) => target.loadedFromSource === false));
+				assert.equal(calls, 1);
+				if (overlappingClose) assert.equal(closedStoreReads, 0);
+				assert.ok(warnings.includes('unrelated source-fill warning'));
+			} finally {
+				logger.warn = originalWarn;
+				resumeClose?.();
+				RetiredTable.closeMaintenance = originalCloseMaintenance;
+				answer(undefined);
+				wakeImmediately = true;
+				store.tryLock = originalTryLock;
+				store.getEntry = originalGetEntry;
+				for (const wake of wakeups.splice(0)) wake();
+				await Promise.all(reads);
+				const ddlResults = await Promise.allSettled([closing, dropping]);
+				for (const result of ddlResults) if (result.status === 'rejected') throw result.reason;
+				if (!closing && !dropping) await RetiredTable.dropTable();
+			}
 		});
 	}
 
@@ -220,6 +394,102 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(sourceCalls, 1);
 		assert.equal(first.reason, second.reason);
 		assert.equal(first.reason.statusCode, 404);
+	});
+
+	it('keep only the failed fetch context on a nested failure that outer reads share', async function () {
+		const OuterTable = table({
+			table: 'SourceFillCoalescingContextOuterTable',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+		});
+		OuterTable.sourcedFrom({
+			get: () => CoalescingTable.get('nested-failing'),
+		});
+		respond = () => {
+			throw sourceError(500);
+		};
+		holdFirstCall('nested-failing', 2);
+		const results = await Promise.allSettled(['outer-a', 'outer-b', 'outer-c'].map((id) => OuterTable.get(id)));
+		assert.equal(sourceCalls, 1);
+		assert.equal(new Set(results.map(({ reason }) => reason)).size, 1);
+		assert.equal(
+			results[0].reason.message,
+			'origin answered 500 while resolving record nested-failing for SourceFillCoalescingTable'
+		);
+	});
+
+	it('keep only the failed fetch context when a source reads another key of its own table', async function () {
+		respond = (id) => {
+			if (id.startsWith('outer-same')) return CoalescingTable.get('inner-same');
+			throw sourceError(500);
+		};
+		holdFirstCall('inner-same', 1);
+		const results = await Promise.allSettled([
+			CoalescingTable.get('outer-same-a'),
+			CoalescingTable.get('outer-same-b'),
+		]);
+		assert.equal(sourceCalls, 3);
+		assert.equal(results[0].reason, results[1].reason);
+		assert.equal(
+			results[0].reason.message,
+			'origin answered 500 while resolving record inner-same for SourceFillCoalescingTable'
+		);
+	});
+
+	it('do not share a nested source failure that the nested source kept to its own request', async function () {
+		const OuterTable = table({
+			table: 'SourceFillCoalescingPrivateOuterTable',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+		});
+		OuterTable.sourcedFrom({
+			get: () => CoalescingTable.get('nested-private'),
+		});
+		let outerParked = 0;
+		const outerTryLock = OuterTable.primaryStore.tryLock;
+		OuterTable.primaryStore.tryLock = function (key, onUnlocked) {
+			const acquired = outerTryLock.call(this, key, onUnlocked);
+			if (!acquired) outerParked++;
+			return acquired;
+		};
+		let releaseFirst;
+		const firstHeld = new Promise((resolve) => (releaseFirst = resolve));
+		respond = async (id, attempt, context) => {
+			context.noCacheStore = true;
+			if (attempt === 1) await firstHeld;
+			throw sourceError(403);
+		};
+		try {
+			const reading = Promise.allSettled([OuterTable.get('outer'), OuterTable.get('outer')]);
+			await waitFor(() => outerParked >= 1);
+			releaseFirst();
+			const [first, second] = await reading;
+			assert.equal(sourceCalls, 2);
+			assert.equal(first.reason.statusCode, 403);
+			assert.notEqual(first.reason, second.reason);
+			assert.equal(
+				first.reason.message,
+				'origin answered 403 while resolving record nested-private for SourceFillCoalescingTable'
+			);
+		} finally {
+			OuterTable.primaryStore.tryLock = outerTryLock;
+		}
+	});
+
+	it('share a reused error once a fill that kept it private is over', async function () {
+		const reused = sourceError(404);
+		let optOut = true;
+		respond = (id, attempt, context) => {
+			if (optOut) context.noCacheStore = true;
+			throw reused;
+		};
+		await assert.rejects(CoalescingTable.get('reused-private'), (reason) => reason === reused);
+		await settle('reused-private');
+		optOut = false;
+		sourceCalls = 0;
+		const reasons = (await concurrentGets(CoalescingTable, 'reused-shared')).map(({ reason }) => reason);
+		assert.equal(sourceCalls, 1);
+		assert.ok(reasons.every((reason) => reason === reused));
 	});
 
 	it('serve a record written while the source was failing instead of the failure', async function () {
@@ -282,36 +552,106 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(sourceCalls, 2);
 	});
 
-	it('share the retry, not a transient failure the source throws with a status', async function () {
-		respond = (id, attempt) => {
-			if (attempt === 1) throw sourceError(503);
+	it('call the source again for a failure on the next burst', async function () {
+		respond = () => {
+			throw sourceError(500);
 		};
-		const results = outcomes(await concurrentGets(CoalescingTable, 'unavailable'));
+		await concurrentGets(CoalescingTable, 'failed-twice');
+		await settle('failed-twice');
+		await concurrentGets(CoalescingTable, 'failed-twice');
 		assert.equal(sourceCalls, 2);
-		assert.equal(results.filter((outcome) => outcome?.startsWith('origin answered 503')).length, 1);
-		assert.equal(results.filter((outcome) => outcome == null).length, 19);
 	});
 
-	it('do not share a thrown not-found from a source that opted out of the cache', async function () {
-		respond = (id, attempt, context) => {
-			context.noCacheStore = true;
-			throw sourceError(404);
-		};
-		const results = await concurrentGets(CoalescingTable, 'private-thrown');
-		assert.equal(sourceCalls, 20);
-		assert.equal(new Set(results.map(({ reason }) => reason)).size, 20);
-	});
+	for (const statusCode of [404, 403]) {
+		it(`do not share a thrown ${statusCode} from a source that opted out of the cache`, async function () {
+			respond = (id, attempt, context) => {
+				context.noCacheStore = true;
+				throw sourceError(statusCode);
+			};
+			const results = await concurrentGets(CoalescingTable, `private-thrown-${statusCode}`);
+			assert.equal(sourceCalls, 20);
+			assert.equal(new Set(results.map(({ reason }) => reason)).size, 20);
+		});
+	}
 
-	it('do not share a fill that failed after the source answered', async function () {
+	it('share a fill that failed after the source answered, and never its record', async function () {
 		respond = (id, attempt) => {
 			const record = { id, name: 'attempt ' + attempt };
 			// a non-extensible record cannot take the record prototype, so the first fill rejects
 			return attempt === 1 ? Object.preventExtensions(record) : record;
 		};
-		const results = outcomes(await concurrentGets(CoalescingTable, 'non-extensible'), (record) => record?.name);
-		assert.equal(sourceCalls, 2);
-		assert.equal(results.filter((outcome) => outcome === 'attempt 1').length, 0);
-		assert.equal(results.filter((outcome) => outcome === 'attempt 2').length, 19);
+		const results = await concurrentGets(CoalescingTable, 'non-extensible');
+		assert.equal(sourceCalls, 1);
+		assert.ok(results.every(({ status }) => status === 'rejected'));
+		assert.equal(new Set(results.map(({ reason }) => reason)).size, 1);
+	});
+
+	const unreachable = () => Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', statusCode: 502 });
+	const expire = (id) => CoalescingTable.put(id, { id, name: 'stale ' + id }, { expiresAt: 1 });
+
+	it('serve each queued read the stale record its own context allows for a shared failure', async function () {
+		await expire('unreachable');
+		respond = () => {
+			throw unreachable();
+		};
+		holdFirstCall('unreachable', 19);
+		const contexts = [...Array(10).fill(undefined), ...Array(10).fill({ mustRevalidate: true })];
+		const results = await Promise.allSettled(
+			contexts.map((context) => CoalescingTable.get('unreachable', context && { ...context }))
+		);
+		assert.equal(sourceCalls, 1);
+		assert.deepEqual(
+			outcomes(results, (record) => record?.name),
+			[
+				...Array(10).fill('stale unreachable'),
+				...Array(10).fill('connect ECONNREFUSED while resolving record unreachable for SourceFillCoalescingTable'),
+			]
+		);
+	});
+
+	it('serve the stale record under stale-if-error for a failure that carries its status as status', async function () {
+		await expire('unavailable-status');
+		respond = () => {
+			throw Object.assign(new Error('origin down'), { status: 503 });
+		};
+		const results = await concurrentGets(CoalescingTable, 'unavailable-status', { staleIfError: true });
+		assert.equal(sourceCalls, 1);
+		assert.deepEqual(
+			outcomes(results, (record) => record?.name),
+			Array(20).fill('stale unavailable-status')
+		);
+	});
+
+	it('pass a thrown Response through under stale-if-error, since REST serves it as the response', async function () {
+		await expire('thrown-response-stale');
+		const thrown = new Response('down', { status: 503 });
+		respond = () => {
+			throw thrown;
+		};
+		await assert.rejects(
+			CoalescingTable.get('thrown-response-stale', { staleIfError: true }),
+			(reason) => reason === thrown
+		);
+	});
+
+	it('serve the stale record to the queued reads that accept stale-if-error for a shared 503', async function () {
+		await expire('unavailable');
+		respond = () => {
+			throw sourceError(503);
+		};
+		holdFirstCall('unavailable', 19);
+		const contexts = [...Array(10).fill(undefined), ...Array(10).fill({ staleIfError: true })];
+		const results = await Promise.allSettled(
+			contexts.map((context) => CoalescingTable.get('unavailable', context && { ...context }))
+		);
+		assert.equal(sourceCalls, 1);
+		assert.deepEqual(
+			outcomes(results, (record) => record?.name ?? record),
+			[
+				...Array(10).fill('origin answered 503 while resolving record unavailable for SourceFillCoalescingTable'),
+				...Array(10).fill('stale unavailable'),
+			]
+		);
 	});
 
 	it('do not share a record whose headers a response would merge into in place', async function () {
