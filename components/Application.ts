@@ -1639,7 +1639,7 @@ async function assertOwnedArtifactTree(
 			// it will resolve to by the time somebody activates it.
 			const target = await realpath(entryPath).catch(() => undefined);
 			if (target === undefined || (target !== ownedRoot && !target.startsWith(ownedRoot + sep))) {
-				// The stored path must survive the swap. The resolved path must match even when the spelling differs.
+				// A direct target survives the swap. Similar spellings can name distinct directories.
 				if (
 					harperModule &&
 					target !== undefined &&
