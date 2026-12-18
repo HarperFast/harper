@@ -48,11 +48,16 @@ function otherThread() {
 		call,
 		/** Runs the command while this thread, which reads the log, is held: every commit of it lands in one read. */
 		async callBeforeLogIsRead(command, details) {
-			Atomics.store(latch, 0, 0);
 			const done = call(command, details);
+			const id = nextId;
 			// a wait that times out throws before the command's own failure is awaited
 			done.catch(() => {});
-			assert.notEqual(Atomics.wait(latch, 0, 0, 15000), 'timed-out', `${command} did not commit`);
+			const deadline = Date.now() + 15000;
+			// the latch names the command that finished, so an earlier one finishing late does not end this wait
+			for (let finished; (finished = Atomics.load(latch, 0)) !== id;) {
+				const outcome = Atomics.wait(latch, 0, finished, Math.max(0, deadline - Date.now()));
+				assert.notEqual(outcome, 'timed-out', `${command} did not commit`);
+			}
 			await done;
 		},
 	};

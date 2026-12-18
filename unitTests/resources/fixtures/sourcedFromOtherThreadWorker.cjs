@@ -19,12 +19,12 @@ function tableNamed(name) {
 	return tables?.[name];
 }
 
-async function handle({ command, table, derived, key, record, names }) {
+async function handle({ id, command, table, derived, key, record, names }) {
 	try {
 		return await run({ command, Table: tableNamed(table), Derived: tableNamed(derived), key, record, names });
 	} finally {
 		// a caller holding its thread until the commits have landed is released on a failure too
-		Atomics.store(latch, 0, 1);
+		Atomics.store(latch, 0, id);
 		Atomics.notify(latch, 0);
 	}
 }
