@@ -7,7 +7,8 @@
  * root `afterEach` makes Mocha skip every later test. It sees only children this thread forked; a
  * worker thread's runner keeps its own registry.
  */
-const RELEASE_GRACE_MS = 10_000;
+// a test of the guard itself shortens the grace through the environment of the mocha it spawns
+const RELEASE_GRACE_MS = Number(process.env.HARPER_TEST_RESTORE_CHILD_GRACE_MS) || 10_000;
 const KILL_WAIT_MS = 10_000;
 
 function liveChildren() {

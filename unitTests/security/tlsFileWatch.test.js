@@ -9,7 +9,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const chokidar = require('chokidar');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
-const { loadAndWatch } = require('#js/security/keys');
+const { loadAndWatch, setTlsTimingsForTests } = require('#js/security/keys');
 const { waitFor } = require('../waitFor.js');
 
 describe('TLS file watch after a cancelled renewal', () => {
@@ -22,12 +22,18 @@ describe('TLS file watch after a cancelled renewal', () => {
 	let loaded;
 	let reportedPaths;
 
+	// The waits below are multiples of the re-check delay, so they keep their meaning at any length.
+	const RECHECK_DELAY = 200;
+	let previousTlsTimings;
+
 	before(() => {
 		env.setProperty(CONFIG_PARAMS.TLS_CERTIFICATEWATCHINTERVAL, 0);
+		previousTlsTimings = setTlsTimingsForTests({ watchRecheckDelay: RECHECK_DELAY });
 	});
 
 	after(() => {
 		env.setProperty(CONFIG_PARAMS.TLS_CERTIFICATEWATCHINTERVAL, previousInterval);
+		setTlsTimingsForTests(previousTlsTimings);
 	});
 
 	beforeEach(() => {
@@ -130,7 +136,7 @@ describe('TLS file watch after a cancelled renewal', () => {
 		await watchPair();
 		await cancelRenewal(certPath, 'UNMATCHED+KEY-1');
 		// Outlasts any re-check of the restore, so only an event from this renewal can reveal it.
-		await delay(1500);
+		await delay(RECHECK_DELAY * 1.5);
 		await fsp.writeFile(certPath + '.next', 'CERT-2');
 		await fsp.rename(certPath + '.next', certPath);
 		await waitForLoaded('CERT-2+KEY-1', 3);
@@ -155,11 +161,11 @@ describe('TLS file watch after a cancelled renewal', () => {
 		await fsp.rename(certPath + '.next', certPath);
 		await waitForLoaded('UNMATCHED+KEY-1', 2);
 		// Outlasts the re-check this installation armed.
-		await delay(1500);
+		await delay(RECHECK_DELAY * 1.5);
 		const attempts = loaded.length;
 		const stopChurn = churnUnrelatedFile();
 		try {
-			await delay(2500);
+			await delay(RECHECK_DELAY * 2.5);
 		} finally {
 			await stopChurn();
 		}
@@ -171,11 +177,11 @@ describe('TLS file watch after a cancelled renewal', () => {
 		await fsp.unlink(keyPath);
 		await waitForLoaded('CERT-1+MISSING', 2);
 		// Outlasts the re-check this removal armed.
-		await delay(1500);
+		await delay(RECHECK_DELAY * 1.5);
 		const attempts = loaded.length;
 		const stopChurn = churnUnrelatedFile();
 		try {
-			await delay(2500);
+			await delay(RECHECK_DELAY * 2.5);
 		} finally {
 			await stopChurn();
 		}

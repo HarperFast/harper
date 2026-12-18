@@ -573,7 +573,7 @@ describeUnlessLmdb('restore child', function () {
 					cwd: join(__dirname, '../..'),
 					encoding: 'utf8',
 					timeout: 90000,
-					env: { ...process.env, LEAK_FIXTURE_DIR: tempDir },
+					env: { ...process.env, LEAK_FIXTURE_DIR: tempDir, HARPER_TEST_RESTORE_CHILD_GRACE_MS: '500' },
 				}
 			);
 			assert.notStrictEqual(result.status, 0, result.stdout + result.stderr);
@@ -581,7 +581,7 @@ describeUnlessLmdb('restore child', function () {
 			assert.match(result.stdout, /2 passing/);
 			assert.match(
 				result.stderr,
-				/A test passed but left a restore child running: .*starts a restore child.*: restore child \d+ was still running 10000ms after the test; killed it/
+				/A test passed but left a restore child running: .*starts a restore child.*: restore child \d+ was still running 500ms after the test; killed it/
 			);
 			assert.ok(!alive(Number(readFileSync(join(tempDir, 'leaked.pid'), 'utf8'))));
 		});

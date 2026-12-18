@@ -52,11 +52,11 @@ describe('AcquisitionScope', function () {
 	});
 
 	it('does not wait forever on a resource that never closes', async function () {
-		const scope = new AcquisitionScope({ deadline: Date.now() + 10000, idleTimeoutMs: 10000 });
+		const scope = new AcquisitionScope({ deadline: Date.now() + 10000, idleTimeoutMs: 10000, settleFallbackMs: 100 });
 		scope.track(resource({ closes: false }));
 		const started = Date.now();
 		await scope.settle();
-		assert.ok(Date.now() - started < 10000);
+		assert.ok(Date.now() - started < 5000);
 	});
 
 	it('aborts at the deadline and when idle, and not once its timers are stopped', async function () {
