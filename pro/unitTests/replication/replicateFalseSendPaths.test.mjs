@@ -314,13 +314,30 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		});
 	}
 
-	it('refuses blob repair before receiving a usable subscription decoder', async () => {
+	it("asks under this node's own table id for blob repair before receiving a usable subscription decoder", async () => {
 		const table = tables.ReplicateFalseShared;
 		const unknown = session.getRecord({ table, id: 'shared', entry: {}, blobRepairOnly: true });
 		const earlyRequest = socket.sent.find((frame) => frame[0] === GET_RECORD);
-		if (earlyRequest) socket.emit('message', encode([GET_RECORD_RESPONSE, earlyRequest[1], { error: 'test cleanup' }]));
-		await assert.rejects(unknown, /No subscription decoder/);
-		assert.equal(earlyRequest, undefined);
+		assert.ok(earlyRequest, 'the repair request must go out');
+		assert.equal(earlyRequest[2], table.tableId);
+		assert.equal(earlyRequest[4], table.tableName);
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, earlyRequest[1], { error: 'is not available for replication' }])
+		);
+		await assert.rejects(unknown, /is not available for replication/);
+	});
+
+	it("refuses a repair request locally when this node's table id already names another structure on the socket", async () => {
+		const table = tables.ReplicateFalseShared;
+		socket.emit('message', structureFrame(tables.ReplicateFalseLocal, table.tableId));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const sentBefore = socket.sent.filter((frame) => frame[0] === GET_RECORD).length;
+		await assert.rejects(
+			session.getRecord({ table, id: 'shared', entry: {}, blobRepairOnly: true }),
+			/already names another structure/
+		);
+		assert.equal(socket.sent.filter((frame) => frame[0] === GET_RECORD).length, sentBefore, 'nothing may go out');
 	});
 
 	it("uses the subscription's remote table id for blob repair and always sends the name", async () => {

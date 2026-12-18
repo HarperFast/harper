@@ -65,4 +65,12 @@ describe('createRepairInflater', () => {
 		assert.ok(emitted <= 1000, `emitted ${emitted} bytes past the bound`);
 		assert.equal(source.destroyed, true);
 	});
+
+	it("carries the receive stream's idle watchdog to the writer it feeds", () => {
+		const source = new PassThrough();
+		source.blobStreamIdleTimeoutMs = 900_000;
+		const inflater = createRepairInflater(source, 10);
+		assert.equal(inflater.blobStreamIdleTimeoutMs, 900_000);
+		source.destroy();
+	});
 });

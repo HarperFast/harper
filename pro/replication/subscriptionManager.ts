@@ -652,6 +652,19 @@ export function shouldFireStallKick(args: {
 export function hasDeadOwner(entry: { worker?: any }, replicationPool: any[]): boolean {
 	return Boolean(entry.worker) && !replicationPool.includes(entry.worker);
 }
+
+export function subscriptionOwnersOfDatabase(
+	database: string,
+	replicationPool: any[] = replicationWorkers(),
+	connectionMap: Map<string, DBReplicationStatusMap> = connectionReplicationMap
+): any[] {
+	const owners = new Set<any>();
+	for (const dbReplicationWorkers of connectionMap.values()) {
+		const entry = dbReplicationWorkers.get(database);
+		if (entry?.worker && !entry.unsubscribed && replicationPool.includes(entry.worker)) owners.add(entry.worker);
+	}
+	return [...owners];
+}
 export function findStaleNodeUrls(
 	connectionMap: Map<string, DBReplicationStatusMap>,
 	replicationPool: any[]
