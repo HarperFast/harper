@@ -15602,7 +15602,7 @@ export function makeTable(options): TableResourceClass {
 				} else return loadingFromSource; // return the promise for the resolved value
 			}
 		} else if (entry?.value) {
-			if (hasExpired(entry)) {
+			if (hasExpired(entry) && (target as any)?.includeExpired !== true) {
 				// nulling the shared cached entry would not hide the record from LMDB's weak reference
 				if (isReadOnlyMode()) return ABSENT_ENTRY;
 				// if it has expired and there is no source, we evict it and then return null, using a fake promise to indicate that this is providing the response

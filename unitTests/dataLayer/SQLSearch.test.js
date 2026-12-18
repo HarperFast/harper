@@ -1919,4 +1919,162 @@ describe('Test SQL Engine', function () {
 			expect(test_result).to.equal(initial_statement_string);
 		});
 	});
+
+	describe('legacy SQL reads over expired-but-unswept and deleted rows', function () {
+		const { table } = require('#src/resources/databases');
+		const EXP_DB = 'dev_sqlsearch_expired';
+		let Expiring;
+		let Partner;
+
+		before(function () {
+			Expiring = table({
+				table: 'expiring',
+				database: EXP_DB,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'tag', indexed: true },
+					{ name: 'secret' },
+					{ name: 'expiresAt', expiresAt: true, indexed: true },
+				],
+			});
+			Partner = table({
+				table: 'partner',
+				database: EXP_DB,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'label' }],
+			});
+		});
+
+		async function sqlRows(sql) {
+			setupTestInstance(sql);
+			const results = await test_instance.search();
+			return results.map((row) => ({ ...row }));
+		}
+
+		async function seedExpiredFixture(extraLive = false) {
+			const past = Date.now() - 10_000;
+			const future = Date.now() + 600_000;
+			await Expiring.put('exp1', { id: 'exp1', tag: 'shared', secret: 'expired-secret', expiresAt: past });
+			await Expiring.put('live1', { id: 'live1', tag: 'shared', secret: 'live-secret', expiresAt: future });
+			if (extraLive) {
+				await Expiring.put('live2', { id: 'live2', tag: 'shared', secret: 'live-secret-2', expiresAt: future });
+			} else {
+				await Expiring.delete('live2');
+			}
+			await Partner.put('exp1', { id: 'exp1', label: 'partner-exp' });
+			await Partner.put('live1', { id: 'live1', label: 'partner-live' });
+			const unsweptIds = [];
+			for await (const row of Expiring.search({ conditions: [{ attribute: 'tag', value: 'shared' }] })) {
+				unsweptIds.push(row.id);
+			}
+			const expectedUnswept = extraLive ? ['exp1', 'live1', 'live2'] : ['exp1', 'live1'];
+			assert.deepStrictEqual(unsweptIds.sort(), expectedUnswept, 'expected exp1 to remain unswept before query');
+		}
+
+		it('returns an expired-but-unswept row whose columns come from _getData, as search does', async function () {
+			await seedExpiredFixture();
+			const results = await sqlRows(
+				`SELECT id, tag, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC`
+			);
+			assert.deepStrictEqual(results, [
+				{ id: 'exp1', tag: 'shared', secret: 'expired-secret' },
+				{ id: 'live1', tag: 'shared', secret: 'live-secret' },
+			]);
+		});
+
+		it('returns the same rows whether or not the select list needs _getData', async function () {
+			await seedExpiredFixture();
+			const covered = await sqlRows(`SELECT id, tag FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC`);
+			const fetched = await sqlRows(`SELECT id, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC`);
+			assert.deepStrictEqual(
+				covered.map((row) => row.id),
+				fetched.map((row) => row.id)
+			);
+			assert.deepStrictEqual(
+				fetched.map((row) => row.id),
+				['exp1', 'live1']
+			);
+		});
+
+		it('returns an expired-but-unswept row looked up by primary key', async function () {
+			await seedExpiredFixture();
+			const results = await sqlRows(`SELECT id, secret FROM ${EXP_DB}.expiring WHERE id = 'exp1'`);
+			assert.deepStrictEqual(results, [{ id: 'exp1', secret: 'expired-secret' }]);
+		});
+
+		it('pages LIMIT and OFFSET over expired-but-unswept rows like any other row', async function () {
+			await seedExpiredFixture(true);
+			const firstPage = await sqlRows(
+				`SELECT id, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1`
+			);
+			assert.deepStrictEqual(firstPage, [{ id: 'exp1', secret: 'expired-secret' }]);
+			const secondPage = await sqlRows(
+				`SELECT id, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1 OFFSET 1`
+			);
+			assert.deepStrictEqual(secondPage, [{ id: 'live1', secret: 'live-secret' }]);
+		});
+
+		it('returns a per-write expired row on a table without configured expiration', async function () {
+			const Plain = table({
+				table: 'plain_per_write_exp',
+				database: EXP_DB,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'tag', indexed: true }, { name: 'secret' }],
+			});
+			await Plain.put('exp1', { id: 'exp1', tag: 'shared', secret: 'gone' }, { expiresAt: Date.now() - 10_000 });
+			await Plain.put('live1', { id: 'live1', tag: 'shared', secret: 'kept' });
+			const results = await sqlRows(
+				`SELECT id, secret FROM ${EXP_DB}.plain_per_write_exp WHERE tag = 'shared' ORDER BY id ASC`
+			);
+			assert.deepStrictEqual(results, [
+				{ id: 'exp1', secret: 'gone' },
+				{ id: 'live1', secret: 'kept' },
+			]);
+		});
+
+		it('joins an expired-but-unswept row in a RIGHT JOIN', async function () {
+			await seedExpiredFixture();
+			const results = await sqlRows(
+				`SELECT a.id AS aid, a.secret, b.id AS bid, b.label FROM ${EXP_DB}.expiring AS a RIGHT JOIN ${EXP_DB}.partner AS b ON a.id = b.id ORDER BY b.id ASC`
+			);
+			assert.deepStrictEqual(results, [
+				{ aid: 'exp1', secret: 'expired-secret', bid: 'exp1', label: 'partner-exp' },
+				{ aid: 'live1', secret: 'live-secret', bid: 'live1', label: 'partner-live' },
+			]);
+		});
+
+		it('skips a row deleted between pass 2 and _getData (concurrent delete)', async function () {
+			await seedExpiredFixture();
+			setupTestInstance(`SELECT id, tag, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared'`);
+
+			await test_instance._getFetchAttributeValues();
+			const joinRes = await test_instance._processJoins();
+			const pool = test_instance.data[`${EXP_DB}_expiring`].__mergedData;
+			assert.ok(pool.live1, 'expected live1 in pool before concurrent delete');
+
+			await Expiring.delete('live1');
+			await test_instance._getFinalAttributeData(joinRes.existing_attributes, joinRes.joined_length);
+			const results = await test_instance._finalSQL();
+
+			assert.deepStrictEqual(
+				results.map((row) => ({ ...row })),
+				[{ id: 'exp1', tag: 'shared', secret: 'expired-secret' }]
+			);
+		});
+
+		it('fails rather than returns a short page when a row on the cut LIMIT page is deleted between passes', async function () {
+			await seedExpiredFixture();
+			setupTestInstance(`SELECT id, tag, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1`);
+
+			await test_instance._getFetchAttributeValues();
+			const joinRes = await test_instance._processJoins();
+			const pool = test_instance.data[`${EXP_DB}_expiring`].__mergedData;
+			assert.deepStrictEqual(Object.keys(pool), ['exp1'], 'expected the cut page to hold only exp1');
+
+			await Expiring.delete('exp1');
+			// the specific cause is logged; the caller sees the generic search error
+			await assert.rejects(
+				() => test_instance._getFinalAttributeData(joinRes.existing_attributes, joinRes.joined_length),
+				/problem performing this search/
+			);
+		});
+	});
 });
