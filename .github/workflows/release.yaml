@@ -298,7 +298,6 @@ jobs:
     environment: release-npm
     permissions:
       contents: read
-      # npm trusted publishing and provenance
       id-token: write
     env:
       TAG: ${{ needs.plan.outputs.tag }}

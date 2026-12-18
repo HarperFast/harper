@@ -1061,7 +1061,6 @@ done
 				['Publish harper', 'Publish @harperfast/harper', 'Publish @harperfast/harper-pro']
 			);
 			for (const step of trusted) assert.strictEqual(token(step), '', step.name);
-			// npm creates a package, and moves a dist-tag, only for a token
 			const platform = publishing.find((step) => step.name === 'Publish the platform packages');
 			assert.strictEqual(token(platform), '${{ secrets.NPM_TOKEN }}');
 			for (const step of jobs['npm-tags'].steps.filter((step) => /release-npm\.sh promote/.test(step.run ?? ''))) {

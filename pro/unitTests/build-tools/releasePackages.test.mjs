@@ -14,6 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { TARGETS } from '../../../native/lib/addon.ts';
+import { platformManifest } from '../../../native/scripts/targets.mts';
 
 // The release flow's archive checks (.github/scripts/release-packages.sh), on archives shaped like the
 // three a merged tree releases. They live with pro's tests because their fixtures name pro's build output.
@@ -42,6 +43,7 @@ describe('release-packages.sh', function () {
 	const commit = 'a'.repeat(40);
 	const nativePins = Object.fromEntries(TARGETS.map((target) => [`@harperfast/harper-${target}`, version]));
 	const platformArchives = TARGETS.map((target) => `harperfast-harper-${target}-${version}.tgz`);
+	const { repository } = platformManifest(TARGETS[0], version);
 	function platformFiles(target, extra = {}) {
 		const [os, cpu, libc] = target.split('-');
 		return {
@@ -51,6 +53,7 @@ describe('release-packages.sh', function () {
 				os: [os],
 				cpu: [cpu],
 				...(libc ? { libc: [libc] } : {}),
+				repository,
 				gitHead: commit,
 			},
 			'harper.node': '',
@@ -74,6 +77,7 @@ describe('release-packages.sh', function () {
 	const proContract = {
 		name: '@harperfast/harper-pro',
 		version,
+		repository,
 		main: 'dist/bin/harper.js',
 		bin: { harper: 'dist/bin/harper.js', harperdb: 'dist/bin/harper.js' },
 		exports: { '.': { types: './dist/index.d.ts', default: './dist/index.js' } },
@@ -101,6 +105,7 @@ describe('release-packages.sh', function () {
 		harperFiles = {},
 		pro = proFiles(),
 		harperPins = nativePins,
+		harperRepository = repository,
 		platforms = {},
 	} = {}) {
 		const out = join(dir, 'release-packages');
@@ -112,6 +117,7 @@ describe('release-packages.sh', function () {
 			'package.json': {
 				name: 'harper',
 				version,
+				repository: harperRepository,
 				bin: { harper: './dist/bin/harper.js' },
 				optionalDependencies: harperPins,
 			},
@@ -140,9 +146,22 @@ describe('release-packages.sh', function () {
 		assert.deepStrictEqual(JSON.parse(readFileSync(join(extracted, 'package/package.json'), 'utf8')), {
 			name: '@harperfast/harper',
 			version,
+			repository,
 			bin: { harper: './dist/bin/harper.js' },
 			optionalDependencies: nativePins,
 		});
+	});
+
+	it('refuses an archive that names another repository, which npm would refuse to sign', () => {
+		for (const named of [null, { type: 'git', url: 'https://github.com/harperfast/harper.git' }]) {
+			rmSync(join(dir, 'release-packages'), { recursive: true, force: true });
+			const result = run(['verify', packages({ harperRepository: named }), version, 'true']);
+			assert.strictEqual(result.status, 1, `${JSON.stringify(named)} was accepted`);
+			assert.match(
+				result.stderr,
+				/harper-1\.2\.0\.tgz names repository '[^']*', not git\+https:\/\/github\.com\/HarperFast\/harper\.git/
+			);
+		}
 	});
 
 	it('refuses Pro and native files in the harper archive', () => {
@@ -249,6 +268,7 @@ describe('release-packages.sh', function () {
 			'package.json': {
 				name: '@harperfast/harper',
 				version,
+				repository,
 				bin: { harper: './dist/bin/harper.js' },
 				optionalDependencies: nativePins,
 			},
@@ -265,6 +285,7 @@ describe('release-packages.sh', function () {
 			'package.json': {
 				name: '@harperfast/harper',
 				version,
+				repository,
 				bin: { harper: './dist/bin/harper.js' },
 				optionalDependencies: nativePins,
 			},
