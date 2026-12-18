@@ -369,7 +369,12 @@ describe('mcp/tools/binary — PreparedResult', () => {
 		};
 		const reading = new PreparedResult({ body: blob }).readBlobs(controller.signal);
 		setImmediate(() => controller.abort());
-		await assert.rejects(reading, { name: 'AbortError' });
+		let timer;
+		const hung = new Promise((resolve) => {
+			timer = setTimeout(() => resolve('still waiting'), 2000);
+		});
+		await assert.rejects(Promise.race([reading, hung]), { name: 'AbortError' });
+		clearTimeout(timer);
 		assert.strictEqual(blob.cancelled, true);
 	});
 

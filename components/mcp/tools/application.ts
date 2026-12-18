@@ -671,6 +671,7 @@ function makeSearchHandler(toolName: string, path: string, capturedClass: Resour
 			target.limit = limit + 1;
 			target.offset = offset;
 			const rawData = await ResourceClass.search!(target, buildContext(context.user));
+			context.signal?.throwIfAborted();
 			const rows: unknown[] = await collectRows(rawData);
 			context.signal?.throwIfAborted();
 			const hasMore = rows.length > limit;

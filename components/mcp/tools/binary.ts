@@ -155,6 +155,7 @@ async function readBlob(blob: Blob, limit: number, path: string, signal: AbortSi
 		reader.cancel(signal!.reason).catch(() => {});
 	};
 	signal?.addEventListener('abort', cancelOnAbort, { once: true });
+	if (signal?.aborted) cancelOnAbort();
 	const chunks: Uint8Array[] = [];
 	let length = 0;
 	try {
