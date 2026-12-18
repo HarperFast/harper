@@ -50,6 +50,7 @@ import type {
 import type { User } from '../security/user.ts';
 import type { AssertNoDrift, AssertTrue, ExactlyEqual, MemberDrift, ParitySentinel } from './typeParity.ts';
 import type { IterableEventQueue } from './IterableEventQueue.ts';
+import type { OpenTransaction } from './RocksTransactionLogStore.ts';
 import type { Contract, SchemaClass } from './defineResource.ts';
 import lmdbProcessRows from '../dataLayer/harperBridge/lmdbBridge/lmdbUtility/lmdbProcessRows.ts';
 import { implicitPrimaryKeyPermission } from '../security/permissionsTranslator.ts';
@@ -11829,6 +11830,8 @@ export function makeTable(options): TableResourceClass {
 							includeLogName: wholeTransactions,
 						});
 						const openByLog = wholeTransactions ? new Map<string, number>() : undefined;
+						// a filtered opt-in: the logs whose open transaction it was sent an event of
+						const shownLogs = wholeTransactions && state.allowsEvent ? new Set<string>() : undefined;
 						const recordCursor = (key: number) => {
 							// live delivery finishes a transaction the bound split, so a resume must start below it
 							const open = replayRange.openTransactionFloor?.();
@@ -11875,6 +11878,7 @@ export function makeTable(options): TableResourceClass {
 								}
 								const auditRecord = next.value;
 								if (openByLog) {
+									if (shownLogs && !openByLog.has(auditRecord.logName)) shownLogs.delete(auditRecord.logName);
 									// a log fails at the refill after its last good entry, so nothing read since is delivered
 									const refusal =
 										unreadableLogRefusal(replayRange) ?? incompleteTransactionRefusal(openByLog, auditRecord);
@@ -11915,8 +11919,6 @@ export function makeTable(options): TableResourceClass {
 								) {
 									recordCursor(handledTxnLogKey);
 								}
-								// the replay sends no end_txn between transactions, so a row shown of one says nothing of the next
-								if (wholeTransactions && auditRecord.txnLogKey !== handledTxnLogKey) state.deliveredInTxn = false;
 								const id = auditRecord.recordId;
 								if (checkResume && id === undefined) {
 									checkResume(new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL));
@@ -11953,11 +11955,13 @@ export function makeTable(options): TableResourceClass {
 									if (event) {
 										if (state.reportingProgress) event[ORIGIN_ID] = auditRecord.nodeId ?? 0;
 										if (wholeTransactions) {
+											if (shownLogs) state.deliveredInTxn = false;
 											try {
 												if (!send(event)) return;
 											} catch (error) {
 												throw new ListenerFailure(error);
 											}
+											if (shownLogs && state.deliveredInTxn) shownLogs.add(auditRecord.logName);
 											// a listener can end it inside send: nothing more is read for it
 											if (!isActive()) return;
 										} else if (!send(event)) return;
@@ -12006,13 +12010,17 @@ export function makeTable(options): TableResourceClass {
 								// before the fence opens the live gate, which returns before the limit below
 								limitQueued();
 								let owed: boolean;
+								let open: OpenTransaction[];
 								try {
-									owed = fenceWholeTransactions(subscription, replayRange.openTransactions(), sendReplayed);
+									open = replayRange.openTransactions();
+									owed = fenceWholeTransactions(subscription, open, sendReplayed);
 								} catch (refusal) {
 									return void refuseReplay(subscription, tableName, refusal);
 								}
 								state.dropDuringReplay = false;
 								if (owed) {
+									// its end_txn follows an event of its own, not one of a transaction replayed before or beside it
+									if (shownLogs) state.deliveredInTxn = shownLogs.has(open[0].logName);
 									// verified when the owed replayed is sent, not if it ends first
 									settleResume = undefined;
 									subscription.settleUnverified = () => settle?.(false);

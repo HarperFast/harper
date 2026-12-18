@@ -589,9 +589,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 						for (let i = 0; i < logs.length; i++) {
 							let log = logs[i];
 							if (!latestLogs.includes(log)) {
+								observedExactStarts.delete(logNames[i]);
 								removeAt(i);
 								nextEntries?.splice(i, 1);
-								observedExactStarts.delete(log.name);
 								expectedExactStarts.splice(i--, 1);
 							}
 						}

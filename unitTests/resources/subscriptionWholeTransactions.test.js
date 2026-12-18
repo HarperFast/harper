@@ -187,7 +187,34 @@ describe('wholeTransactions subscriptions', () => {
 			});
 		}
 
-		it('sends no end_txn for a split transaction its filter hid entirely, after a replayed one it showed', async () => {
+		for (const onOtherTable of [false, true]) {
+			it(`sends no end_txn for a split transaction its filter hid entirely${onOtherTable ? ', on another table' : ''}, after a replayed one it showed`, async () => {
+				const database = ownDatabase();
+				const T = freshTable(database);
+				const Other = freshTable(database);
+				const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+				opened.push(opening);
+				const registry = opening.subscriptions.tables.envs;
+				const startTime = Date.now() - 1;
+				try {
+					registry.passYielded = registry.notifyScheduled = true;
+					await writeTransaction(T, ['seen']);
+					await writeTransaction(onOtherTable ? Other : T, ['hidden-0', 'hidden-1', 'hidden-2', 'hidden-3']);
+					const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+					for (let read = 0; read < 2;) if (broadcast.next().value.recordId?.startsWith?.('hidden')) read++;
+					const { events } = await subscribe(T, { startTime, eventFilter: hidingFilters.eventFilter });
+					assert.deepEqual(shape(events), ['seen']);
+					registry.passYielded = registry.notifyScheduled = false;
+					await writeTransaction(T, ['later']);
+					await waitFor(() => shape(events).at(-1) === 'end_txn', { message: () => JSON.stringify(shape(events)) });
+					assert.deepEqual(shape(events), ['seen', 'replayed', 'later', 'end_txn']);
+				} finally {
+					registry.passYielded = registry.notifyScheduled = false;
+				}
+			});
+		}
+
+		it('keeps the end_txn of a split transaction its filter showed', async () => {
 			const T = freshTable();
 			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
 			opened.push(opening);
@@ -195,18 +222,49 @@ describe('wholeTransactions subscriptions', () => {
 			const startTime = Date.now() - 1;
 			try {
 				registry.passYielded = registry.notifyScheduled = true;
-				await writeTransaction(T, ['seen']);
-				await writeTransaction(T, ['hidden-0', 'hidden-1', 'hidden-2', 'hidden-3']);
+				await writeTransaction(T, ['shown-0', 'hidden-1', 'hidden-2', 'hidden-3']);
 				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
-				for (let read = 0; read < 2;) if (broadcast.next().value.recordId?.startsWith?.('hidden')) read++;
+				for (let read = 0; read < 2;) if (broadcast.next().value.tableId === T.tableId) read++;
 				const { events } = await subscribe(T, { startTime, eventFilter: hidingFilters.eventFilter });
-				assert.deepEqual(shape(events), ['seen']);
+				assert.deepEqual(shape(events), ['shown-0']);
 				registry.passYielded = registry.notifyScheduled = false;
-				await writeTransaction(T, ['later']);
-				await waitFor(() => shape(events).at(-1) === 'end_txn', { message: () => JSON.stringify(shape(events)) });
-				assert.deepEqual(shape(events), ['seen', 'replayed', 'later', 'end_txn']);
+				registry.auditStore.rootStore.notify('committed');
+				await waitFor(() => shape(events).at(-1) === 'replayed', { message: () => JSON.stringify(shape(events)) });
+				assert.deepEqual(shape(events), ['shown-0', 'end_txn', 'replayed']);
 			} finally {
 				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		it('sends no end_txn for a split transaction its filter hid entirely, when another log commits a shown one inside it', async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-hidden-split', T.auditStore);
+			const startTime = Date.now() - 1;
+			const late = stageHeldTransaction(async (context) => {
+				for (let i = 0; i < 8; i++) await T.put(i, { name: 'hidden' }, context);
+			});
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			try {
+				await late.isStaged;
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				late.release();
+				await late.committed;
+				for (let read = 0; read < 4;) if (broadcast.next().value.tableId === T.tableId) read++;
+				const { events } = await subscribe(T, { startTime, rowFilter: hidingFilters.rowFilter });
+				assert.deepEqual(shape(events), ['peer']);
+				registry.passYielded = registry.notifyScheduled = false;
+				await T.put('later', { name: 'later' });
+				await waitFor(() => shape(events).at(-1) === 'end_txn', { message: () => JSON.stringify(shape(events)) });
+				assert.deepEqual(shape(events), ['peer', 'replayed', 'later', 'end_txn']);
+			} finally {
+				registry.passYielded = registry.notifyScheduled = false;
+				late.release();
+				await late.committed.catch(() => {});
 			}
 		});
 
