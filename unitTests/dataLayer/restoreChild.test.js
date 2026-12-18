@@ -37,7 +37,6 @@ const {
 } = require('#src/dataLayer/restoreChildRunner');
 
 const isPosix = process.platform !== 'win32';
-const GIB = 1024 * 1024 * 1024;
 const HEAP_LIMIT_SCRIPT = 'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))';
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
 const CHILD_START_MS = 30000;
@@ -458,16 +457,22 @@ describeUnlessLmdb('restore child', function () {
 
 		it("keeps its heap size, and the rest of NODE_OPTIONS, under a heap percentage in the parent's NODE_OPTIONS", async function () {
 			const percentage = '--max-old-space-size-percentage=90';
-			const control = spawnSync(process.execPath, ['--max-old-space-size=1024', '-e', HEAP_LIMIT_SCRIPT], {
-				env: { ...process.env, NODE_OPTIONS: percentage },
-				encoding: 'utf8',
-				timeout: CHILD_START_MS,
-			});
+			const ambient = process.env.NODE_OPTIONS ?? '';
+			// what the child's cap gives under the runner's own NODE_OPTIONS, without and with the percentage
+			const measure = (nodeOptions) =>
+				spawnSync(process.execPath, ['--max-old-space-size=1024', '-e', HEAP_LIMIT_SCRIPT], {
+					env: { ...process.env, NODE_OPTIONS: nodeOptions },
+					encoding: 'utf8',
+					timeout: CHILD_START_MS,
+				});
+			const baseline = measure(ambient);
+			assert.strictEqual(baseline.status, 0, baseline.stderr);
+			const control = measure(`${ambient} ${percentage}`);
 			// a Node release without the flag rejects it, and cannot have the defect
 			if (control.status !== 0 && control.stderr.includes('--max-old-space-size-percentage')) this.skip();
 			assert.strictEqual(control.status, 0, control.stderr);
-			// 90% of this machine's memory must be over the cap for the cap to be observable
-			if (Number(control.stdout) < 2 * GIB) this.skip();
+			// 90% of this machine's memory must be well over the cap for the cap to be observable
+			if (Number(control.stdout) < 2 * Number(baseline.stdout)) this.skip();
 			// a space in the path makes the preload reach the child only if its quoting survives
 			const preloadDir = join(tempDir, 'heap limit');
 			mkdirSync(preloadDir, { recursive: true });
@@ -478,7 +483,7 @@ describeUnlessLmdb('restore child', function () {
 				NODE_OPTIONS: process.env.NODE_OPTIONS,
 				HARPER_HEAP_LIMIT_FILE: process.env.HARPER_HEAP_LIMIT_FILE,
 			};
-			process.env.NODE_OPTIONS = `${saved.NODE_OPTIONS ?? ''} ${percentage} --require "${preload.replace(/[\\"]/g, '\\$&')}"`;
+			process.env.NODE_OPTIONS = `${ambient} ${percentage} --require "${preload.replace(/[\\"]/g, '\\$&')}"`;
 			process.env.HARPER_HEAP_LIMIT_FILE = limitFile;
 			try {
 				assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true });
@@ -489,7 +494,7 @@ describeUnlessLmdb('restore child', function () {
 				}
 			}
 			const limit = Number(readFileSync(limitFile, 'utf8'));
-			assert.ok(limit > 0 && limit < 2 * GIB, `child heap limit ${limit}, parent-flag control ${control.stdout}`);
+			assert.strictEqual(limit, Number(baseline.stdout), `percentage-flag control ${control.stdout}`);
 		});
 
 		it('starts under a parent flag whose value is the next argument', async function () {

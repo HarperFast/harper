@@ -164,7 +164,7 @@ export function childNodeOptions(nodeOptions: string | undefined): string | unde
 	return childExecArgv(splitNodeOptions(nodeOptions)).map(quoteNodeOption).join(' ');
 }
 
-/** The parent's environment with every NODE_OPTIONS the child would read filtered; Windows reads any spelling of the name. */
+/** Windows reads NODE_OPTIONS under any capitalization, so each one there is filtered. */
 export function childEnvironment(parentEnv: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform) {
 	const env = { ...parentEnv };
 	for (const key of Object.keys(env)) {
