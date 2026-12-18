@@ -37,6 +37,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: 'pro/.node-version'
+          # pro/.node-version holds only the major; without this, setup-node uses whatever release of that major the runner has cached.
+          check-latest: true
           package-manager-cache: false
 
       - name: Build release package
@@ -105,6 +107,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
+          check-latest: ${{ matrix.node == 26 }}
       - name: Derive Pro's package lock
         run: |
           mkdir -p node_modules/.cache
