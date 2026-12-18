@@ -1,5 +1,5 @@
 import { Packr } from 'msgpackr';
-import { Histogram, PERCENTILES, PERCENTILE_NAMES } from './historyHistogram.ts';
+import { Histogram, PERCENTILES, PERCENTILE_FRACTIONS, PERCENTILE_NAMES } from './historyHistogram.ts';
 import { MAX, NEWEST, PER_OBSERVATION, PER_ROW, SERIES_ATTRIBUTES, measureKind } from './metadata.ts';
 
 // The fold kinds of read.ts plus two the store keeps for itself: a row's own `ratio` (kept only while a state is one
@@ -89,16 +89,24 @@ function percentileSource(state: SeriesState): 'histogram' | 'columns' | 'none' 
 	return hasPercentileColumns(state) ? 'columns' : 'none';
 }
 
-/** Turns a histogram into the per-observation percentile columns a stored table row has, for a fold with such a row. */
-function percentilesToColumns(state: SeriesState): void {
-	if (!state.histogram) return;
-	if (!hasPercentileColumns(state)) {
-		const weight = observations(state);
-		const values = state.histogram.quantiles(PERCENTILES.map(([, fraction]) => fraction));
-		PERCENTILES.forEach(([name], i) => {
-			if (Number.isFinite(values[i])) state.numbers.set(name, { kind: PER_OBSERVATION, value: values[i], weight });
-		});
+/**
+ * Adds a histogram's percentiles as per-observation columns, as a stored table row carries them. A rolled-up entry is
+ * written with both, so a read that does not fold never decodes a histogram.
+ */
+export function addPercentileColumns(state: SeriesState): void {
+	if (!state.histogram || hasPercentileColumns(state)) return;
+	const weight = observations(state);
+	const values = state.histogram.quantiles(PERCENTILE_FRACTIONS);
+	for (let i = 0; i < PERCENTILES.length; i++) {
+		// within the bucket error already, so float32 loses nothing that matters and halves the column
+		if (Number.isFinite(values[i]))
+			state.numbers.set(PERCENTILES[i][0], { kind: PER_OBSERVATION, value: Math.fround(values[i]), weight });
 	}
+}
+
+/** For a fold with a stored table row, which has percentiles but no histogram. */
+function percentilesToColumns(state: SeriesState): void {
+	addPercentileColumns(state);
 	state.histogram = undefined;
 }
 
@@ -182,17 +190,17 @@ export function stateToRow(state: SeriesState, row: Record<string, any>, percent
 	}
 	for (const [name, value] of state.others) row[name] = value;
 	const ratio = state.numbers.get('ratio');
-	if (ratio && state.rows === 1) row.ratio = ratio.value;
-	else {
+	// one row keeps whether it was stored with a ratio; a fold recomputes it, as bucketResults does
+	if (state.rows === 1) {
+		if (ratio) row.ratio = ratio.value;
+	} else {
 		const total = state.numbers.get('total');
 		if (total && state.totalCount > 0 && Number.isFinite(total.value))
 			row.ratio = (total.value * total.weight) / state.totalCount;
 	}
 	if (percentiles && state.histogram && !hasPercentileColumns(state)) {
-		const values = state.histogram.quantiles(PERCENTILES.map(([, fraction]) => fraction));
-		PERCENTILES.forEach(([name], i) => {
-			if (Number.isFinite(values[i])) row[name] = values[i];
-		});
+		const values = state.histogram.quantiles(PERCENTILE_FRACTIONS);
+		for (let i = 0; i < PERCENTILES.length; i++) if (Number.isFinite(values[i])) row[PERCENTILES[i][0]] = values[i];
 	}
 	return row;
 }
@@ -201,7 +209,13 @@ export function stateToRow(state: SeriesState, row: Record<string, any>, percent
 
 const BLOCK_VERSION = 1;
 const INCOMPLETE = 1;
-const HAS_WEIGHTS = 1;
+// a numeric column's encoding, chosen per column from its values, and whether a weight column follows
+const F64 = 0;
+const F32 = 1;
+const UINT = 2;
+const CONSTANT = 3;
+const FORMAT = 3;
+const HAS_WEIGHTS = 4;
 // a series' `totalCount` when it differs from Σcount
 const TOTAL_COUNT_COLUMN = '#tc';
 const othersPackr = new Packr({ useRecords: false, moreTypes: false });
@@ -236,6 +250,22 @@ class Writer {
 		this.buffer.writeDoubleLE(value, this.position);
 		this.position += 8;
 	}
+	f32(value: number) {
+		this.ensure(4);
+		this.buffer.writeFloatLE(value, this.position);
+		this.position += 4;
+	}
+	numbers(values: number[]) {
+		const format = numberFormat(values);
+		if (format === CONSTANT) this.f64(values[0]);
+		else
+			for (const value of values) {
+				if (format === UINT) this.varuint(Number.isNaN(value) ? 0 : value + 1);
+				else if (format === F32) this.f32(value);
+				else this.f64(value);
+			}
+		return format;
+	}
 	bytes(bytes: Uint8Array) {
 		this.varuint(bytes.length);
 		this.ensure(bytes.length);
@@ -250,11 +280,15 @@ class Writer {
 	}
 }
 
+const decodedNames = new Map<string, string>();
+
 class Reader {
 	position = 0;
 	buffer: Uint8Array;
+	view: DataView;
 	constructor(buffer: Uint8Array) {
 		this.buffer = buffer;
+		this.view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
 	}
 	need(size: number) {
 		if (size < 0 || this.position + size > this.buffer.length)
@@ -281,11 +315,27 @@ class Reader {
 	}
 	f64(): number {
 		this.need(8);
-		const value = Buffer.from(this.buffer.buffer, this.buffer.byteOffset, this.buffer.byteLength).readDoubleLE(
-			this.position
-		);
+		const value = this.view.getFloat64(this.position, true);
 		this.position += 8;
 		return value;
+	}
+	f32(): number {
+		this.need(4);
+		const value = this.view.getFloat32(this.position, true);
+		this.position += 4;
+		return value;
+	}
+	numbers(format: number, count: number): Float64Array {
+		const values = new Float64Array(count);
+		if (format === CONSTANT) values.fill(this.f64());
+		else
+			for (let i = 0; i < count; i++) {
+				if (format === UINT) {
+					const value = this.varuint();
+					values[i] = value === 0 ? NaN : value - 1;
+				} else values[i] = format === F32 ? this.f32() : this.f64();
+			}
+		return values;
 	}
 	bytes(): Uint8Array {
 		const length = this.varuint();
@@ -295,7 +345,17 @@ class Reader {
 		return bytes;
 	}
 	string(): string {
-		return Buffer.from(this.bytes()).toString('utf8');
+		const bytes = this.bytes();
+		// measure names repeat in every block, so short ones are decoded once
+		if (bytes.length > 48) return Buffer.from(bytes).toString('utf8');
+		let key = '';
+		for (let i = 0; i < bytes.length; i++) key += String.fromCharCode(bytes[i]);
+		let name = decodedNames.get(key);
+		if (name === undefined) {
+			name = Buffer.from(bytes).toString('utf8');
+			if (decodedNames.size < 4096) decodedNames.set(key, name);
+		}
+		return name;
 	}
 	count(perItem: number): number {
 		const count = this.varuint();
@@ -308,6 +368,33 @@ class Reader {
 // what `totalCount` is when every row that carries `count` also carries `total`
 function defaultTotalCount(state: SeriesState): number {
 	return state.numbers.has('total') ? observations(state) : 0;
+}
+
+/** The smallest encoding that keeps every value exactly: one constant, small integers, float32, or float64. */
+function numberFormat(values: number[]): number {
+	let constant = values.length > 0;
+	let integer = true;
+	let float32 = true;
+	for (const value of values) {
+		if (Number.isNaN(value)) {
+			constant = false;
+			continue;
+		}
+		if (value !== values[0]) constant = false;
+		if (!(Number.isSafeInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER)) integer = false;
+		if (Math.fround(value) !== value) float32 = false;
+	}
+	return constant ? CONSTANT : integer ? UINT : float32 ? F32 : F64;
+}
+
+// A per-row measure is stored as its sum over the rows that carry it, which keeps counts and totals whole numbers at
+// every tier (a mean times its weight differs from the sum only by rounding).
+function storedValue(measure: Measure | undefined): number {
+	if (!measure) return NaN;
+	if (measure.kind !== PER_ROW) return measure.value;
+	const sum = measure.value * measure.weight;
+	const rounded = Math.round(sum);
+	return Math.abs(sum - rounded) <= Math.abs(sum) * 1e-12 ? rounded : sum;
 }
 
 function defaultWeight(state: SeriesState, kind: number): number {
@@ -343,15 +430,23 @@ export function encodeBlock(block: Block): Buffer {
 			const measure = state.numbers.get(name);
 			return measure !== undefined && measure.weight !== defaultWeight(state, kind);
 		});
-		writer.u8(weighted ? HAS_WEIGHTS : 0);
-		for (const state of states) writer.f64(state.numbers.get(name)?.value ?? NaN);
-		if (weighted) for (const state of states) writer.f64(state.numbers.get(name)?.weight ?? 0);
+		const values = states.map((state) => storedValue(state.numbers.get(name)));
+		const flagsAt = writer.position;
+		writer.u8(0);
+		const format = writer.numbers(values);
+		writer.buffer[flagsAt] = format | (weighted ? HAS_WEIGHTS : 0);
+		if (weighted) {
+			const weightsAt = writer.position;
+			writer.u8(0);
+			writer.buffer[weightsAt] = writer.numbers(states.map((state) => state.numbers.get(name)?.weight ?? 0));
+		}
 	}
 	if (needsTotalCount) {
 		writer.string(TOTAL_COUNT_COLUMN);
 		writer.u8(NEWEST);
+		const flagsAt = writer.position;
 		writer.u8(0);
-		for (const state of states) writer.f64(state.totalCount);
+		writer.buffer[flagsAt] = writer.numbers(states.map((state) => state.totalCount));
 	}
 	writer.varuint(otherNames.size);
 	for (const name of otherNames) {
@@ -365,63 +460,156 @@ export function encodeBlock(block: Block): Buffer {
 		const histogram = states[index].histogram;
 		writer.varuint(index);
 		writer.varuint(histogram.zero);
-		const indexes = histogram.sortedIndexes();
+		const { indexes, counts } = histogram;
 		writer.varuint(indexes.length);
-		let previous: number;
-		for (const bucket of indexes) {
-			if (previous === undefined) writer.varint(bucket);
-			else writer.varuint(bucket - previous - 1);
-			writer.varuint(histogram.counts.get(bucket));
-			previous = bucket;
+		for (let b = 0; b < indexes.length; b++) {
+			if (b === 0) writer.varint(indexes[0]);
+			else writer.varuint(indexes[b] - indexes[b - 1] - 1);
+			writer.varuint(counts[b]);
 		}
 	}
 	return writer.result();
 }
 
-export function decodeBlock(bytes: Uint8Array): Block {
+interface Column {
+	name: string;
+	kind: number;
+	values: Float64Array;
+	weights?: Float64Array;
+}
+
+/**
+ * A decoded block, columnar and copied out of the entry's bytes. A read builds rows straight from the columns; a fold
+ * takes `states`, built on first use.
+ */
+export class DecodedBlock {
+	incomplete: boolean;
+	ids: number[];
+	rows: Float64Array;
+	columns: Column[] = [];
+	others: { name: string; values: unknown[] }[] = [];
+	totalCounts?: Float64Array;
+	histograms?: Map<number, Histogram>;
+	#states?: SeriesState[];
+	#count?: Column;
+	#total?: Column;
+	#ratio?: Column;
+	#percentileColumns = false;
+
+	constructor(incomplete: boolean, ids: number[], rows: Float64Array) {
+		this.incomplete = incomplete;
+		this.ids = ids;
+		this.rows = rows;
+	}
+
+	addColumn(column: Column) {
+		if (column.name === TOTAL_COUNT_COLUMN) {
+			this.totalCounts = column.values;
+			return;
+		}
+		this.columns.push(column);
+		if (column.name === 'count') this.#count = column;
+		else if (column.name === 'total') this.#total = column;
+		else if (column.name === 'ratio') this.#ratio = column;
+		else if (PERCENTILE_NAMES.has(column.name)) this.#percentileColumns = true;
+	}
+
+	#weight(column: Column, index: number): number {
+		if (column.weights) return column.weights[index];
+		return column.kind === PER_OBSERVATION ? this.#observations(index) : column.kind === PER_ROW ? this.rows[index] : 1;
+	}
+
+	#observations(index: number): number {
+		const count = this.#count;
+		if (!count) return 0;
+		const value = count.values[index];
+		return Number.isNaN(value) ? 0 : value * this.#weight(count, index);
+	}
+
+	#totalCount(index: number): number {
+		if (this.totalCounts) return this.totalCounts[index];
+		return this.#total && !Number.isNaN(this.#total.values[index]) ? this.#observations(index) : 0;
+	}
+
+	/** The series at `index` as a row of today's shape, written into `row`; the same row `stateToRow` gives. */
+	row(index: number, row: Record<string, any>, percentiles = true): Record<string, any> {
+		for (const column of this.columns) {
+			const value = column.values[index];
+			if (!Number.isNaN(value) && column.kind !== RATIO) row[column.name] = value;
+		}
+		for (const { name, values } of this.others) {
+			if (values[index] !== undefined) row[name] = values[index];
+		}
+		if (this.rows[index] === 1) {
+			const ratio = this.#ratio?.values[index];
+			if (ratio !== undefined && !Number.isNaN(ratio)) row.ratio = ratio;
+		} else if (this.#total) {
+			const total = this.#total.values[index];
+			const totalCount = this.#totalCount(index);
+			if (!Number.isNaN(total) && totalCount > 0) row.ratio = (total * this.#weight(this.#total, index)) / totalCount;
+		}
+		const histogram = this.histograms?.get(index);
+		if (percentiles && histogram && !this.#hasPercentiles(index)) {
+			const values = histogram.quantiles(PERCENTILE_FRACTIONS);
+			for (let i = 0; i < PERCENTILES.length; i++) if (Number.isFinite(values[i])) row[PERCENTILES[i][0]] = values[i];
+		}
+		return row;
+	}
+
+	#hasPercentiles(index: number): boolean {
+		if (!this.#percentileColumns) return false;
+		for (const column of this.columns) {
+			if (PERCENTILE_NAMES.has(column.name) && !Number.isNaN(column.values[index])) return true;
+		}
+		return false;
+	}
+
+	get states(): SeriesState[] {
+		if (this.#states) return this.#states;
+		const states: SeriesState[] = new Array(this.ids.length);
+		for (let index = 0; index < this.ids.length; index++) {
+			const state = newState();
+			state.rows = this.rows[index];
+			for (const column of this.columns) {
+				const value = column.values[index];
+				if (!Number.isNaN(value))
+					state.numbers.set(column.name, { kind: column.kind, value, weight: this.#weight(column, index) });
+			}
+			for (const { name, values } of this.others)
+				if (values[index] !== undefined) state.others.set(name, values[index]);
+			state.totalCount = this.#totalCount(index);
+			state.cumulative = state.others.get('cumulative') === true;
+			state.histogram = this.histograms?.get(index);
+			states[index] = state;
+		}
+		return (this.#states = states);
+	}
+}
+
+/** Decodes a block; without `histograms` the histogram section is not read (stored percentile columns stand in). */
+export function decodeBlock(bytes: Uint8Array, histograms = true): DecodedBlock {
 	const reader = new Reader(bytes);
 	const version = reader.u8();
 	if (version !== BLOCK_VERSION) throw new RangeError(`Unsupported analytics history block version ${version}`);
 	const flags = reader.u8();
 	const seriesCount = reader.count(2);
 	const ids: number[] = new Array(seriesCount);
-	const states: SeriesState[] = new Array(seriesCount);
 	for (let i = 0; i < seriesCount; i++) ids[i] = reader.varuint();
-	for (let i = 0; i < seriesCount; i++) {
-		states[i] = newState();
-		states[i].rows = reader.varuint();
-	}
-	const numericCount = reader.count(3 + seriesCount * 8);
-	const weightsByColumn: { name: string; kind: number; weights?: number[] }[] = [];
-	let totalCounts: number[] | undefined;
+	const rows = new Float64Array(seriesCount);
+	for (let i = 0; i < seriesCount; i++) rows[i] = reader.varuint();
+	const block = new DecodedBlock((flags & INCOMPLETE) !== 0, ids, rows);
+	const numericCount = reader.count(4);
 	for (let column = 0; column < numericCount; column++) {
 		const name = reader.string();
 		const kind = reader.u8();
 		const columnFlags = reader.u8();
-		const values = new Array(seriesCount);
-		for (let i = 0; i < seriesCount; i++) values[i] = reader.f64();
-		let weights: number[] | undefined;
-		if (columnFlags & HAS_WEIGHTS) {
-			weights = new Array(seriesCount);
-			for (let i = 0; i < seriesCount; i++) weights[i] = reader.f64();
+		const values = reader.numbers(columnFlags & FORMAT, seriesCount);
+		const weights = columnFlags & HAS_WEIGHTS ? reader.numbers(reader.u8() & FORMAT, seriesCount) : undefined;
+		if (kind === PER_ROW) {
+			// stored as sums; a state holds the mean
+			for (let i = 0; i < seriesCount; i++) values[i] /= weights ? weights[i] : rows[i];
 		}
-		if (name === TOTAL_COUNT_COLUMN) {
-			totalCounts = values;
-			continue;
-		}
-		for (let i = 0; i < seriesCount; i++) {
-			if (!Number.isNaN(values[i])) states[i].numbers.set(name, { kind, value: values[i], weight: NaN });
-		}
-		weightsByColumn.push({ name, kind, weights });
-	}
-	// default weights depend on `count`, so they are filled once every column is read
-	for (let i = 0; i < seriesCount; i++) {
-		const state = states[i];
-		for (const { name, kind, weights } of weightsByColumn) {
-			const measure = state.numbers.get(name);
-			if (measure) measure.weight = weights ? weights[i] : defaultWeight(state, kind);
-		}
-		state.totalCount = totalCounts ? totalCounts[i] : defaultTotalCount(state);
+		block.addColumn({ name, kind, values, weights });
 	}
 	const otherCount = reader.count(2);
 	for (let column = 0; column < otherCount; column++) {
@@ -429,11 +617,11 @@ export function decodeBlock(bytes: Uint8Array): Block {
 		const values = othersPackr.unpack(reader.bytes());
 		if (!Array.isArray(values) || values.length !== seriesCount)
 			throw new RangeError('Analytics history block has a malformed column');
-		for (let i = 0; i < seriesCount; i++) {
-			if (values[i] !== undefined) states[i].others.set(name, values[i]);
-		}
+		block.others.push({ name, values });
 	}
+	if (!histograms) return block;
 	const histogramCount = reader.count(3);
+	block.histograms = new Map();
 	for (let h = 0; h < histogramCount; h++) {
 		const index = reader.varuint();
 		if (index >= seriesCount) throw new RangeError('Analytics history block has a histogram for no series');
@@ -443,10 +631,9 @@ export function decodeBlock(bytes: Uint8Array): Block {
 		let bucket: number;
 		for (let b = 0; b < buckets; b++) {
 			bucket = b === 0 ? reader.varint() : bucket + reader.varuint() + 1;
-			histogram.counts.set(bucket, reader.varuint());
+			histogram.append(bucket, reader.varuint());
 		}
-		states[index].histogram = histogram;
+		block.histograms.set(index, histogram);
 	}
-	for (const state of states) state.cumulative = state.others.get('cumulative') === true;
-	return { incomplete: (flags & INCOMPLETE) !== 0, ids, states };
+	return block;
 }
