@@ -542,6 +542,7 @@ describe('Test custom functions operations', () => {
 					.resolves({ statuses: aggregatedStatuses, complete: true });
 
 				const rawStatusResult = await serverStatus.get({});
+				expect(rawStatusResult.componentStatusComplete).to.equal(true);
 				const wireComponentStatus = JSON.parse(JSON.stringify(rawStatusResult.componentStatus));
 
 				const healthyStatusEntry = wireComponentStatus.find((c) => c.name === 'my-cool-component');
