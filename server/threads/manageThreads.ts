@@ -292,12 +292,12 @@ export {
 };
 
 (connectedPorts as any).onMessageByType = onMessageByType;
-(connectedPorts as any).sendToThread = function (threadId?: any, message?: any) {
+(connectedPorts as any).sendToThread = function (threadId?: any, message?: any, transferList?: any[]) {
 	if (!message?.type) throw new Error('A message with a type must be provided');
 	const port = connectedPorts.find((port) => port.threadId === threadId);
 	if (!port) return false;
 	try {
-		port.postMessage(message);
+		port.postMessage(message, transferList);
 		return true;
 	} catch (err) {
 		// Port may have closed between find() and postMessage() — treat as unreachable.

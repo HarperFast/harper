@@ -1296,6 +1296,26 @@
 					"type": "boolean",
 					"description": "Replicate aggregated analytics across cluster. Default: false"
 				},
+				"history": {
+					"type": "boolean",
+					"description": "Also keep analytics history in the node's own tiered store, and answer get_analytics, list_metrics and describe_metric from it. Inactive while replicate is true. Takes effect on restart. Default: false"
+				},
+				"historyTiers": {
+					"type": "array",
+					"maxItems": 3,
+					"description": "Retention of the three history tiers and the bucket length of tiers 2 and 3. Tier 1 holds one entry per aggregation period. Default: [{ retention: 48h }, { period: 600, retention: 30d }, { period: 3600, retention: 365d }]",
+					"items": {
+						"type": "object",
+						"additionalProperties": false,
+						"properties": {
+							"period": { "type": "integer", "minimum": 1, "description": "Bucket length in seconds (tiers 2 and 3)" },
+							"retention": {
+								"type": ["string", "number"],
+								"description": "How long the tier keeps entries: a duration such as '30d', or seconds"
+							}
+						}
+					}
+				},
 				"storageInterval": {
 					"type": "number",
 					"description": "Number of aggregation cycles between node storage measurements. 0 to disable. Default: 10"

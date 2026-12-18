@@ -29,6 +29,35 @@ function restorePullDuration(bounds: { min: number; max: number }) {
 	return Joi.alternatives([number.custom(check), string.custom(check)]).optional();
 }
 
+function checkHistoryRetention(value: unknown, helpers: any) {
+	const ms = hdbUtils.parseDurationMs(value);
+	return Number.isFinite(ms) && ms >= 1000 ? value : helpers.error('any.invalid');
+}
+
+// Tier 1 holds one entry per aggregation cycle, so only tiers 2 and 3 have a period, and tier 3 folds whole tier-2 buckets.
+const historyTiersConstraints = array
+	.items(
+		Joi.object({
+			period: number.integer().min(1).optional(),
+			retention: Joi.alternatives([
+				number.custom(checkHistoryRetention),
+				string.custom(checkHistoryRetention),
+			]).optional(),
+		}).unknown(false)
+	)
+	.max(3)
+	.custom((tiers: { period?: number }[], helpers: any) => {
+		if (tiers[0]?.period !== undefined)
+			return helpers.message('analytics.historyTiers[0] takes no period: tier 1 holds one entry per aggregation cycle');
+		const second = tiers[1]?.period ?? 600;
+		const third = tiers[2]?.period ?? 3600;
+		if (third <= second || third % second !== 0)
+			return helpers.message('analytics.historyTiers[2].period must be a larger whole multiple of the tier 2 period');
+		return tiers;
+	})
+	.optional()
+	.empty(null);
+
 const DEFAULT_LOG_FOLDER = 'log';
 const DEFAULT_COMPONENTS_FOLDER = 'components';
 const INVALID_SIZE_UNIT_MSG = 'Invalid logging.rotation.maxSize unit. Available units are G, M or K';
@@ -507,6 +536,8 @@ export function configValidator(configJson, skipFsValidation = false) {
 		analytics: Joi.object({
 			aggregatePeriod: number,
 			replicate: boolean.optional(),
+			history: boolean.optional(),
+			historyTiers: historyTiersConstraints,
 			fullText: Joi.object({
 				enabled: boolean.optional(),
 				intervalMilliseconds: number.integer().min(1000).max(2147483647).optional(),
