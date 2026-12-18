@@ -219,6 +219,7 @@ import {
 	type ResolvedPeerCapabilities,
 } from './protocolCapabilities.ts';
 import {
+	decodeStrictly,
 	HAS_STRUCTURE_UPDATE,
 	isMissingStructureError,
 	lastMetadata,
@@ -4620,18 +4621,56 @@ const ownMessageIdentity = (tableId: number, id: any, version: number) =>
 	`${tableId}:${version}:${toBufferKey(id).toString('latin1')}`;
 
 /**
- * The messages this node's own log holds at `txnLogKey`, from transactions read through their `endTxn` only:
- * replayLogs may not restore a torn transaction's readable prefix.
+ * Whether a logged message holds the bytes of every blob it carries. A publish stores a new blob inside the
+ * entry (`saveInRecord`), but one that reuses a stored blob logs a reference to that blob's file, which is not
+ * synced with the log, so the entry cannot vouch for it.
  */
-export function ownMessagesLoggedAt(auditStore: any, txnLogKey: number): Set<string> {
+function ownMessageHoldsItsBlobs(entry: any, primaryStoreFor: ((tableId: number) => any) | undefined): boolean {
+	let referencesFile = false;
+	let value: unknown;
+	try {
+		const primaryStore = primaryStoreFor?.(entry.tableId);
+		if (!primaryStore) return false;
+		// the callback sees every file reference the binary holds, whatever value it is nested in; inline bytes
+		// never reach it. Strictly, since the record decoder otherwise turns a failed decode into null.
+		value = decodeWithBlobCallback(
+			() => decodeStrictly(() => primaryStore.decoder.decode(entry.getBinaryValue(), { noMetadata: true })),
+			() => {
+				referencesFile = true;
+			},
+			primaryStore.rootStore
+		);
+	} catch {
+		return false;
+	}
+	return value != null && !referencesFile;
+}
+
+/**
+ * The messages this node's own log holds at `txnLogKey`, from transactions read through their `endTxn` only:
+ * replayLogs may not restore a torn transaction's readable prefix. A message with blobs counts only when its
+ * entry holds them.
+ */
+export function ownMessagesLoggedAt(
+	auditStore: any,
+	txnLogKey: number,
+	primaryStoreFor?: (tableId: number) => any
+): Set<string> {
 	const logged = new Set<string>();
+	// publishes to one topic in one transaction share an identity, so one this read cannot vouch for withdraws it
+	const unprovable = new Set<string>();
 	// several transactions can share a key
 	let unfinished: string[] = [];
 	try {
 		const range: any = auditStore.getRange({ start: txnLogKey, exactStart: true, log: 'local' });
 		for (const entry of range) {
 			if (entry.txnLogKey !== txnLogKey) break;
-			if (entry.type === 'message') unfinished.push(ownMessageIdentity(entry.tableId, entry.recordId, entry.version));
+			if (entry.type === 'message') {
+				const identity = ownMessageIdentity(entry.tableId, entry.recordId, entry.version);
+				if (!(entry.extendedType & HAS_BLOBS) || ownMessageHoldsItsBlobs(entry, primaryStoreFor))
+					unfinished.push(identity);
+				else unprovable.add(identity);
+			}
 			if (entry.endTxn) {
 				for (const identity of unfinished) logged.add(identity);
 				unfinished = [];
@@ -4645,6 +4684,7 @@ export function ownMessagesLoggedAt(auditStore: any, txnLogKey: number): Set<str
 			error
 		);
 	}
+	for (const identity of unprovable) logged.delete(identity);
 	return logged;
 }
 
@@ -12492,22 +12532,27 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						continue;
 					}
 				}
-				if (
-					localSourceNodeId === 0 &&
-					ownOriginRecoveryRequested !== undefined &&
-					!messageIsCopyFrame &&
-					!(auditRecord.extendedType & HAS_BLOBS) &&
-					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version) ||
+				if (localSourceNodeId === 0 && ownOriginRecoveryRequested !== undefined && !messageIsCopyFrame) {
+					// a record with blobs is left to core (harper-pro#1417)
+					const hasBlobs = (auditRecord.extendedType & HAS_BLOBS) !== 0;
+					if (
+						(!hasBlobs && isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version)) ||
 						(auditRecord.type === 'message' &&
 							isHeldOwnMessage(
-								(frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey)),
+								(frameOwnMessages ??= ownMessagesLoggedAt(
+									auditStore,
+									frameTxnLogKey,
+									(tableId) => tableSubscriptionToReplicator?.tableById?.[tableId]?.primaryStore
+								)),
 								tableDecoder.table?.tableId,
 								id,
 								auditRecord.version
-							)))
-				) {
-					decoder.position = start + eventLength;
-					continue;
+							))
+					) {
+						if (hasBlobs) discardRecordBlobs(auditRecord, tableDecoder);
+						decoder.position = start + eventLength;
+						continue;
+					}
 				}
 				const isCopyApply =
 					messageIsCopyFrame &&
