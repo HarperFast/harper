@@ -14,7 +14,7 @@ import {
 	mergePersistedCopyBounds,
 	parseOriginCertificates,
 	persistMergedCopyBounds,
-	readCommittedCopyBounds,
+	scanCopyBounds,
 	resolveOriginFloors,
 	settleCopyBounds,
 	restoreCompletedCopyPass,
@@ -723,7 +723,9 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			resumedWithWidening: false,
 			seqDurableAtCopyStart: true,
 			completeReceived: true,
+			finalized: true,
 			restored: false,
+			marksRoute: true,
 			originGenerations: new Map([
 				[1, 'g1'],
 				[2, 'g2'],
@@ -756,7 +758,9 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			resumedWithWidening: false,
 			seqDurableAtCopyStart: true,
 			completeReceived: true,
+			finalized: true,
 			restored: false,
+			marksRoute: true,
 			originGenerations: new Map([
 				[1, 'g1'],
 				[2, 'g2'],
@@ -786,7 +790,9 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			fullCoverage: false,
 			seqDurableAtCopyStart: true,
 			completeReceived: true,
+			finalized: true,
 			restored: false,
+			marksRoute: true,
 			originGenerations: new Map([[1, 'g1']]),
 		};
 		assert.strictEqual(restoreCompletedCopyPass(partialPass, 5, partialRouteMarked, partialRouteState), true);
@@ -894,14 +900,14 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		assert.deepStrictEqual(dbisDB.getSync([Symbol.for('copyBound'), 3, 'reserved', 0]), { 1: T + 500 });
 		// another pass's reservation, which its settle drops, never counts as committed for this one
 		await persistMergedCopyBounds(dbisDB, new Map([[2, T + 980]]), 1, rootStore, T + 7);
-		assert.strictEqual(readCommittedCopyBounds(dbisDB, 1, 0).get(2), T + 900);
-		assert.strictEqual(readCommittedCopyBounds(dbisDB, 3, 0).get(2), undefined);
+		assert.strictEqual(scanCopyBounds(dbisDB, 1, 0).committed.get(2), T + 900);
+		assert.strictEqual(scanCopyBounds(dbisDB, 3, 0).committed.get(2), undefined);
 		// a completed pass replaces only its own reservation with the exact versions it copied, in one commit
 		assert.strictEqual(await settleCopyBounds(dbisDB, new Map([[2, T + 640]]), 1, rootStore), true);
 		assert.deepStrictEqual(dbisDB.getSync([Symbol.for('copyBound'), 1]), { 2: T + 640 });
 		assert.strictEqual(dbisDB.getSync([Symbol.for('copyBound'), 1, 'reserved', 0]), undefined);
 		assert.deepStrictEqual(dbisDB.getSync([Symbol.for('copyBound'), 1, 'reserved', T + 7]), { 2: T + 980 });
-		assert.strictEqual(readCommittedCopyBounds(dbisDB, 3, 0).get(2), T + 640);
+		assert.strictEqual(scanCopyBounds(dbisDB, 3, 0).committed.get(2), T + 640);
 		// a later attempt on the same anchor settles only its own row; the earlier attempt's, which may cover rows it
 		// applied past its saved cursor, stays
 		await persistMergedCopyBounds(dbisDB, new Map([[2, T + 990]]), 1, rootStore, `${T + 7}:retry`);
@@ -1084,11 +1090,13 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		assert.strictEqual(routeState.hasPendingPartialHistory(1), true);
 		assert.strictEqual(routeState.hasPendingRevocation(3), true);
 
+		// the certification is retried with them: it was earned on this request, which no new one has replaced
 		const retryEvent = { remoteNodeIds: [1] };
 		routeState.takeInto(retryEvent);
 		assert.deepStrictEqual(retryEvent.originRouteStates, [
 			[1, undefined, true, undefined, 'g1'],
 			[2, undefined, undefined, true, 'g2'],
+			[4, 100, undefined, undefined, 'g4'],
 		]);
 		assert.deepStrictEqual(retryEvent.originFloorRevocations, [[3, 'g3']]);
 
@@ -1096,6 +1104,7 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 			{ id: 1, originGeneration: 'g1', partialHistory: true },
 			{ id: 2, originGeneration: 'g2', hole: true },
 			{ id: 3, originGeneration: 'g3', floorRevoked: true },
+			{ id: 4, originGeneration: 'g4', certifiedFrom: 100 },
 		];
 		assert.strictEqual(
 			routeState.verifyPersisted(() => persistedNodes, retryEvent),
@@ -1155,6 +1164,140 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		);
 		assert.strictEqual(routeState.hasUnverifiedBatches(), false);
 		assert.strictEqual(routeState.hasPending(), false);
+	});
+
+	it('PendingRouteState verifyPersisted still catches a lost certificate clear after a later plain partialHistory settles', async () => {
+		const routeState = new PendingRouteState(() => {});
+		const commit = async (build) => {
+			build();
+			const event = { remoteNodeIds: [1] };
+			routeState.attachTo(event);
+			await event.onCommit();
+			return event;
+		};
+		// batch 1 clears certifiedFrom (partialHistory: true) but core never persists it; batch 2 settles a plain false
+		const lostClear = await commit(() => routeState.partialHistory(1, true, 'g1'));
+		await commit(() => routeState.partialHistory(1, false, 'g1'));
+
+		// batch 1's row still holds the certifiedFrom the lost mark was meant to void
+		assert.strictEqual(
+			routeState.verifyPersisted(
+				() => [{ id: 1, originGeneration: 'g1', partialHistory: false, certifiedFrom: 50 }],
+				lostClear
+			),
+			false
+		);
+		// the retry goes out through the commit callback's filter: the clear, then the later value
+		assert.strictEqual(routeState.hasPending(), true);
+		const retryEvent = { remoteNodeIds: [1] };
+		routeState.attachTo(retryEvent);
+		await retryEvent.onCommit();
+		assert.deepStrictEqual(retryEvent.originRouteStates, [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1'],
+		]);
+		assert.strictEqual(
+			routeState.verifyPersisted(() => [{ id: 1, originGeneration: 'g1', partialHistory: false }], retryEvent),
+			true
+		);
+		assert.strictEqual(routeState.hasPending(), false);
+
+		// every origin of a failed batch is judged: a later origin's lost clear is re-sent past an earlier one's failure
+		const multi = new PendingRouteState(() => {});
+		const multiCommit = async (build) => {
+			build();
+			const event = { remoteNodeIds: [1] };
+			multi.attachTo(event);
+			await event.onCommit();
+			return event;
+		};
+		multi.hole(1, 'g1');
+		multi.partialHistory(2, true, 'g2');
+		const multiLost = await multiCommit(() => {});
+		await multiCommit(() => multi.partialHistory(2, false, 'g2'));
+		assert.strictEqual(
+			multi.verifyPersisted(
+				() => [
+					{ id: 1, originGeneration: 'g1' },
+					{ id: 2, originGeneration: 'g2', partialHistory: false, certifiedFrom: 70 },
+				],
+				multiLost
+			),
+			false
+		);
+		const multiRetry = {};
+		multi.takeInto(multiRetry);
+		assert.deepStrictEqual(
+			multiRetry.originRouteStates.filter((mark) => mark[0] === 2),
+			[
+				[2, undefined, true, undefined, 'g2'],
+				[2, undefined, false, undefined, 'g2'],
+			]
+		);
+
+		// a write that failed outright persisted no clear either
+		const failing = new PendingRouteState(() => {});
+		failing.partialHistory(1, true, 'g1');
+		const failed = { remoteNodeIds: [1] };
+		failing.attachTo(failed);
+		await failed.onCommit();
+		failing.partialHistory(1, false, 'g1');
+		const later = { remoteNodeIds: [1] };
+		failing.attachTo(later);
+		await later.onCommit();
+		failed.onFailure(new Error('failed'), 1);
+		const afterFailure = {};
+		failing.takeInto(afterFailure);
+		assert.deepStrictEqual(afterFailure.originRouteStates, [
+			[1, undefined, true, undefined, 'g1'],
+			[1, undefined, false, undefined, 'g1'],
+		]);
+
+		// an older failed batch leaves the newest settled value alone: false, true, false, then the first two fail
+		const chain = new PendingRouteState(() => {});
+		const chainEvents = [];
+		for (const value of [false, true, false]) {
+			chain.partialHistory(1, value, 'g1');
+			const event = { remoteNodeIds: [1] };
+			chain.attachTo(event);
+			await event.onCommit();
+			chainEvents.push(event);
+		}
+		chainEvents[0].onFailure(new Error('failed'), 1);
+		chainEvents[1].onFailure(new Error('failed'), 1);
+		const chainRetry = {};
+		chain.takeInto(chainRetry);
+		assert.deepStrictEqual(
+			chainRetry.originRouteStates.map((mark) => mark[2]),
+			[true, false]
+		);
+
+		// a later settled clear covers an earlier one, so it is not checked or re-sent under it
+		const laterClearState = new PendingRouteState(() => {});
+		laterClearState.partialHistory(1, true, 'g1');
+		const earlierClear = { remoteNodeIds: [1] };
+		laterClearState.takeInto(earlierClear);
+		laterClearState.partialHistory(1, true, 'g1');
+		laterClearState.takeInto({ remoteNodeIds: [1] });
+		assert.strictEqual(
+			laterClearState.verifyPersisted(
+				() => [{ id: 1, originGeneration: 'g1', partialHistory: true, certifiedFrom: 50 }],
+				earlierClear
+			),
+			true
+		);
+
+		// a clear that did land verifies, and a later plain value does not make it fail
+		const persistedState = new PendingRouteState(() => {});
+		persistedState.partialHistory(1, true, 'g1');
+		const landedClear = { remoteNodeIds: [1] };
+		persistedState.takeInto(landedClear);
+		persistedState.partialHistory(1, false, 'g1');
+		persistedState.takeInto({ remoteNodeIds: [1] });
+		assert.strictEqual(
+			persistedState.verifyPersisted(() => [{ id: 1, originGeneration: 'g1', partialHistory: false }], landedClear),
+			true
+		);
 	});
 
 	it('buildOriginCursorVector never uses floor-only resume for removed origins seeded from another row or unnamed node ids', () => {
