@@ -1,19 +1,9 @@
-/**
- * The wire form of binary attributes on the generated application verb tools. Their derived schemas
- * advertise `Bytes` and `Blob` values as `{ type: 'string', contentEncoding: 'base64' }`
- * (`schemas/derive.ts`), while Table reads a string written to such an attribute as UTF-8 text and
- * JSON serializes a Buffer as `{ type: 'Buffer', data }`. This module converts at the tool boundary:
- * arguments are decoded where the tool's input schema says base64, and binary values in read results
- * are encoded before serialization, with Blob content bounded per result.
- */
 import { ClientError, ServerError } from '../../../utility/errors/hdbError.ts';
 import harperLogger from '../../../utility/logging/harper_logger.ts';
+import { UNKNOWN_SIZE } from '../../../resources/blob.ts';
 
-/** Raw Blob bytes one tool result may carry inline, summed over every Blob in the record or page. */
+/** Summed over every Blob in one record or page. */
 export const MAX_INLINE_BLOB_BYTES = 1024 * 1024;
-
-// `FileBackedBlob`'s placeholder for a size not yet known (resources/blob.ts UNKNOWN_SIZE).
-const UNKNOWN_BLOB_SIZE = 0xffffffffffff;
 
 export interface Base64Plan {
 	base64?: boolean;
@@ -47,10 +37,7 @@ function mergePlans(into: Base64Plan | undefined, from: Base64Plan | undefined):
 	return into;
 }
 
-/**
- * The paths of `schema` whose strings are base64, or `undefined` when it has none. A union decodes a
- * string only when every member that accepts a string is a base64 one, so `String | Bytes` decodes nothing.
- */
+/** A union decodes a string only when every member that accepts a string is a base64 one. */
 export function compileBase64Plan(schema: unknown): Base64Plan | undefined {
 	if (!schema || typeof schema !== 'object') return undefined;
 	const node = schema as SchemaNode;
@@ -114,11 +101,7 @@ function decodeValue(value: unknown, plan: Base64Plan, path: string): unknown {
 	return decoded ?? value;
 }
 
-/**
- * Decode the base64 strings `plan` marks into Buffers, copying only the containers that change, so the
- * caller's `args` (also what the audit log records) is left as received.
- * @throws ClientError naming the first path that is not canonical base64.
- */
+/** Copies only the containers it changes: the received `args` is what the audit log records. */
 export function decodeBase64Arguments(
 	args: Record<string, unknown>,
 	plan: Base64Plan | undefined
@@ -132,7 +115,7 @@ function toBase64(view: Uint8Array): string {
 
 function knownSize(blob: Blob): number | undefined {
 	const size = blob.size;
-	return Number.isSafeInteger(size) && size >= 0 && size < UNKNOWN_BLOB_SIZE ? size : undefined;
+	return Number.isSafeInteger(size) && size >= 0 && size < UNKNOWN_SIZE ? size : undefined;
 }
 
 function overLimit(path: string, size: number | undefined): ClientError {
@@ -178,7 +161,7 @@ async function readBlob(blob: Blob, limit: number, path: string, signal: AbortSi
 			signal?.throwIfAborted();
 			if (chunk.done) break;
 			length += chunk.value.byteLength;
-			if (length > limit) throw overLimit(path, knownSize(blob));
+			if (length > limit) throw overLimit(path, undefined);
 			chunks.push(chunk.value);
 		}
 	} catch (error) {
@@ -201,17 +184,13 @@ class PendingBlob {
 	}
 }
 
-/**
- * A tool result made ready for `JSON.stringify`: the same traversal stringify does (a binary value is
- * recognized before its `toJSON`, `toJSON(key)` runs once and its result is used, then own enumerable
- * keys, arrays by index), with every `Uint8Array` replaced by its base64 text. Containers are copied only
- * where something changed. Each Blob is left as a placeholder until `readBlobs`.
- */
+/** Walks a result as `JSON.stringify` does, checking for binary before `toJSON`, reading each value once. */
 export class PreparedResult {
 	#root: { '': unknown };
 	#blobs: PendingBlob[] | undefined;
 	#ancestors = new Set<object>();
 	#keys: Array<string | number> = [];
+	#values: unknown[] = [];
 
 	constructor(value: unknown) {
 		this.#root = this.#walkObject({ '': value }, false) as { '': unknown };
@@ -254,53 +233,62 @@ export class PreparedResult {
 	}
 
 	#walkArray(array: unknown[], mustCopy: boolean): unknown[] {
-		let copy = mustCopy ? Array.from(array) : undefined;
+		const frame = this.#values.length;
+		let changed = mustCopy;
 		for (let index = 0; index < array.length; index++) {
 			const element = array[index];
 			this.#keys.push(index);
 			const result = this.#walk(element, index, true);
 			this.#keys.pop();
-			if (result === element) continue;
-			(copy ??= Array.from(array))[index] = result;
+			if (!Object.is(result, element)) changed = true;
+			this.#values.push(result);
+		}
+		if (!changed) {
+			this.#values.length = frame;
+			return array;
+		}
+		const copy = this.#values.slice(frame);
+		this.#values.length = frame;
+		for (let index = 0; index < copy.length; index++) {
+			const result = copy[index];
 			if (result instanceof PendingBlob) {
 				result.holder = copy;
 				result.key = index;
 			}
 		}
-		return copy ?? array;
+		return copy;
 	}
 
 	#walkObject(object: object, mustCopy: boolean): object {
 		const keys = Object.keys(object);
-		let copy: Record<string, unknown> | undefined;
-		for (let index = 0; index < keys.length; index++) {
-			const key = keys[index];
+		const frame = this.#values.length;
+		let changed = mustCopy;
+		for (const key of keys) {
 			const original = (object as Record<string, unknown>)[key];
 			this.#keys.push(key);
 			const result = this.#walk(original, key, true);
 			this.#keys.pop();
-			if (copy === undefined) {
-				if (result === original && !mustCopy) continue;
-				copy = {};
-				for (let earlier = 0; earlier < index; earlier++) {
-					const earlierValue = (object as Record<string, unknown>)[keys[earlier]];
-					if (typeof earlierValue !== 'function') setOwn(copy, keys[earlier], earlierValue);
-				}
-			}
+			if (!Object.is(result, original)) changed = true;
+			this.#values.push(result);
+		}
+		if (!changed) {
+			this.#values.length = frame;
+			return object;
+		}
+		const copy: Record<string, unknown> = {};
+		for (let index = 0; index < keys.length; index++) {
+			const result = this.#values[frame + index];
 			if (typeof result === 'function') continue;
-			setOwn(copy, key, result);
+			setOwn(copy, keys[index], result);
 			if (result instanceof PendingBlob) {
 				result.holder = copy;
-				result.key = key;
+				result.key = keys[index];
 			}
 		}
-		return copy ?? (mustCopy ? {} : object);
+		this.#values.length = frame;
+		return copy;
 	}
 
-	/**
-	 * Replace each Blob placeholder with the base64 of its content, one Blob at a time, refusing before any
-	 * read when the known sizes already pass `MAX_INLINE_BLOB_BYTES` and stopping a read that would.
-	 */
 	async readBlobs(signal?: AbortSignal): Promise<unknown> {
 		const blobs = this.#blobs;
 		if (!blobs) return this.value;
@@ -311,12 +299,15 @@ export class PreparedResult {
 		}
 		let remaining = MAX_INLINE_BLOB_BYTES;
 		for (const pending of blobs) {
+			const size = knownSize(pending.blob);
+			if (size !== undefined && size > remaining) throw overLimit(pending.path, size);
 			const bytes = await readBlob(pending.blob, remaining, pending.path, signal);
 			remaining -= bytes.length;
 			const encoded = bytes.toString('base64');
 			if (Array.isArray(pending.holder)) pending.holder[pending.key as number] = encoded;
 			else setOwn(pending.holder!, pending.key as string, encoded);
 		}
+		signal?.throwIfAborted();
 		return this.value;
 	}
 }

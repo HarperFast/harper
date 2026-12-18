@@ -12,7 +12,6 @@ function objectSchema(properties) {
 	return { type: 'object', properties };
 }
 
-// A Blob whose size is not known yet (still streaming in), with an observable stream.
 class StreamingBlob extends Blob {
 	constructor(chunks) {
 		super([]);
@@ -187,9 +186,31 @@ describe('mcp/tools/binary — PreparedResult', () => {
 	});
 
 	it('returns a result with no binary and no toJSON as the same objects', () => {
-		const record = { id: 'a', tags: ['x'], nested: { n: 1, vector: new Float32Array([1, 2]) } };
+		const record = { id: 'a', tags: ['x'], missing: NaN, nested: { n: 1, vector: new Float32Array([1, 2]) } };
 		const prepared = new PreparedResult(record);
 		assert.strictEqual(prepared.value, record);
+	});
+
+	it('reads each property once, as JSON.stringify does', () => {
+		let reads = 0;
+		const record = {
+			get counted() {
+				reads++;
+				return reads === 1 ? 'first' : Buffer.from([1]);
+			},
+			data: Buffer.from([2]),
+		};
+		const value = new PreparedResult(record).value;
+		assert.strictEqual(reads, 1);
+		assert.deepStrictEqual(value, { counted: 'first', data: 'Ag==' });
+	});
+
+	it('copies an array by index, not through its iterator', () => {
+		const list = ['a', Buffer.from([1])];
+		list[Symbol.iterator] = function* () {
+			yield* ['a', Buffer.from([1]), Buffer.from([2])];
+		};
+		assert.deepStrictEqual(new PreparedResult({ list }).value, { list: ['a', 'AQ=='] });
 	});
 
 	it('calls toJSON once, with its key, and serializes what it returned', () => {
@@ -276,7 +297,20 @@ describe('mcp/tools/binary — PreparedResult', () => {
 
 	it('trusts the bytes it reads over a declared size that is too small', async () => {
 		const blob = new CountingBlob([Buffer.alloc(MAX_INLINE_BLOB_BYTES + 1)], 1);
-		await assert.rejects(new PreparedResult({ body: blob }).readBlobs(), /inline limit at "body"/);
+		await assert.rejects(new PreparedResult({ body: blob }).readBlobs(), (error) => {
+			assert.match(error.message, /inline limit at "body"\. /);
+			return true;
+		});
+	});
+
+	it('refuses a Blob of known size that no longer fits, without reading it', async () => {
+		const streamed = new StreamingBlob([Buffer.alloc(MAX_INLINE_BLOB_BYTES - 100)]);
+		const known = new CountingBlob([Buffer.alloc(200)]);
+		await assert.rejects(
+			new PreparedResult({ rows: [{ body: streamed }, { body: known }] }).readBlobs(),
+			/inline limit at "rows\[1\]\.body" \(200 bytes\)/
+		);
+		assert.strictEqual(known.streams, 0);
 	});
 
 	it('cancels a read when the call is aborted', async () => {

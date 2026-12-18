@@ -1,5 +1,3 @@
-// Generated verb tools carry binary attributes as the base64 strings their schemas advertise, against
-// real tables: what create_* stores is the decoded bytes, and get_*/search_* return them as base64.
 const assert = require('node:assert');
 const { AjvJsonSchemaValidator } = require('@modelcontextprotocol/sdk/validation/ajv');
 const { setupTestDBPath } = require('../../../testUtils');
@@ -273,6 +271,31 @@ describe('mcp/tools/application — where binary conversion does not apply', () 
 		assert.strictEqual(result.isError, undefined, JSON.stringify(result));
 		assert.ok(Buffer.isBuffer(received.data) && received.data.equals(Buffer.from([0, 1])));
 		assert.strictEqual(received.id, undefined);
+	});
+
+	it('treats update_* id as the record address even when an attribute is named id', async () => {
+		let receivedId;
+		let received;
+		const Renamed = customResource({
+			verbs: ['put'],
+			attributes: [
+				{ name: 'key', isPrimaryKey: true, type: 'ID' },
+				{ name: 'id', type: 'Bytes' },
+				{ name: 'data', type: 'Bytes' },
+			],
+			statics: {
+				primaryKey: 'key',
+				put: async (target, body) => {
+					receivedId = target.id;
+					received = body;
+				},
+			},
+		});
+		register([['Renamed', Renamed]]);
+		const result = await call('update_Renamed', { id: 'k1', data: 'AAE=' });
+		assert.strictEqual(result.isError, undefined, JSON.stringify(result));
+		assert.strictEqual(receivedId, 'k1');
+		assert.ok(received.data.equals(Buffer.from([0, 1])));
 	});
 
 	it('leaves a get_* result alone when the author declared its outputSchema', async () => {

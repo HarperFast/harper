@@ -978,11 +978,18 @@ function deriveVerbTools(ctx: ResourceContext): ToolDef[] {
 			? contractInputSchema(ResourceClass, CONTRACT_VERB[verb])
 			: undefined;
 	// Only a derived write schema advertises base64; a contract input is the author's, validated by its own types.
-	const writeInput = (verb: Verb, derive: () => object): { inputSchema: object; base64Plan?: Base64Plan } => {
+	// Update/patch `id` addresses the record even when an attribute shares the name, and keys are never decoded.
+	const writeInput = (
+		verb: Verb,
+		derive: () => object,
+		addressedById = false
+	): { inputSchema: object; base64Plan?: Base64Plan } => {
 		const contractInput = overrideInput(verb);
 		if (contractInput) return { inputSchema: contractInput };
 		const inputSchema = derive();
-		return { inputSchema, base64Plan: compileBase64Plan(inputSchema) };
+		const base64Plan = compileBase64Plan(inputSchema);
+		if (addressedById) base64Plan?.properties?.delete('id');
+		return { inputSchema, base64Plan };
 	};
 
 	if (verbs.get) {
@@ -1028,7 +1035,7 @@ function deriveVerbTools(ctx: ResourceContext): ToolDef[] {
 	}
 	if (verbs.updatePut) {
 		const name = `update_${suffix}`;
-		const { inputSchema, base64Plan } = writeInput('update', () => deriveUpdateSchema(attributes, undefined));
+		const { inputSchema, base64Plan } = writeInput('update', () => deriveUpdateSchema(attributes, undefined), true);
 		definitions.push({
 			name,
 			description: verbDescription('update', ctxForVerb),
@@ -1043,7 +1050,7 @@ function deriveVerbTools(ctx: ResourceContext): ToolDef[] {
 		});
 	} else if (verbs.updatePatch) {
 		const name = `patch_${suffix}`;
-		const { inputSchema, base64Plan } = writeInput('patch', () => deriveUpdateSchema(attributes, undefined));
+		const { inputSchema, base64Plan } = writeInput('patch', () => deriveUpdateSchema(attributes, undefined), true);
 		definitions.push({
 			name,
 			description: verbDescription('patch', ctxForVerb),

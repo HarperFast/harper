@@ -1,9 +1,6 @@
 /**
- * MCP application profile — binary attributes travel as the base64 strings the generated tools advertise.
- *
- * The SDK client caches each tool's outputSchema at `listTools()` and validates `structuredContent`
- * against it on every later call, throwing -32602 on a mismatch, so `get_*` passing here is the
- * client-side check. What was stored is read back through a REST resource, not through MCP.
+ * The SDK client validates `structuredContent` against the outputSchema it cached at `listTools()`,
+ * throwing -32602 on a mismatch, so `listTools()` before `callTool()` is load-bearing.
  */
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual, deepStrictEqual, match } from 'node:assert';
