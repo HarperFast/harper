@@ -637,6 +637,7 @@ function makeGetHandler(toolName: string, path: string, capturedClass: ResourceC
 			if (Array.isArray(a.get_attributes)) target.select = a.get_attributes as string[];
 			applyContractInputs(target, ResourceClass, a, 'get');
 			const data = await ResourceClass.get!(target, buildContext(context.user));
+			context.signal?.throwIfAborted();
 			if (hasAuthoredOutputSchema(ResourceClass, 'get')) return wrapToolResult(data);
 			const prepared = new PreparedResult(data);
 			const rejected = rejectArrayForSchemaBearingVerb(toolName, 'get', prepared.value, ResourceClass);
@@ -671,6 +672,7 @@ function makeSearchHandler(toolName: string, path: string, capturedClass: Resour
 			target.offset = offset;
 			const rawData = await ResourceClass.search!(target, buildContext(context.user));
 			const rows: unknown[] = await collectRows(rawData);
+			context.signal?.throwIfAborted();
 			const hasMore = rows.length > limit;
 			const page = hasMore ? rows.slice(0, limit) : rows;
 			const result: { rows: unknown[]; nextCursor?: string } = { rows: page };

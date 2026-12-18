@@ -151,9 +151,8 @@ async function readBlob(blob: Blob, limit: number, path: string, signal: AbortSi
 	} catch (error) {
 		throw unreadable(path, error);
 	}
-	let cancelling: Promise<void> | undefined;
 	const cancelOnAbort = () => {
-		cancelling ??= reader.cancel(signal!.reason).catch(() => {});
+		reader.cancel(signal!.reason).catch(() => {});
 	};
 	signal?.addEventListener('abort', cancelOnAbort, { once: true });
 	const chunks: Uint8Array[] = [];
@@ -174,7 +173,8 @@ async function readBlob(blob: Blob, limit: number, path: string, signal: AbortSi
 			chunks.push(chunk.value);
 		}
 	} catch (error) {
-		await (cancelling ??= reader.cancel().catch(() => {}));
+		// An abort already cancelled the reader, and a source whose cancel never settles must not hold the call.
+		if (!signal?.aborted) await reader.cancel().catch(() => {});
 		throw error;
 	} finally {
 		signal?.removeEventListener('abort', cancelOnAbort);

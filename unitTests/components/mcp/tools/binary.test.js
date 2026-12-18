@@ -348,7 +348,7 @@ describe('mcp/tools/binary — PreparedResult', () => {
 		assert.strictEqual(known.streams, 0);
 	});
 
-	it('cancels a read when the call is aborted', async () => {
+	it('cancels a read when the call is aborted, without waiting on a cancel that never settles', async () => {
 		const controller = new AbortController();
 		const blob = new StreamingBlob([Buffer.from([1])]);
 		const stalled = blob.stream.bind(blob);
@@ -363,6 +363,7 @@ describe('mcp/tools/binary — PreparedResult', () => {
 				},
 				cancel() {
 					blob.cancelled = true;
+					return new Promise(() => {});
 				},
 			});
 		};
