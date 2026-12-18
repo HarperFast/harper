@@ -106,7 +106,6 @@ describe('a table sourced from a table that another thread writes', function () 
 		Derived.sourcedFrom(Source);
 		const { events, end } = await eventsOf(Derived, 'a');
 		try {
-			// one at a time: like any subscriber of the source, the apply skips a write a later one has superseded
 			await Source.put('a', { name: 'one' });
 			await waitFor(() => events.includes('put:one'));
 			await Source.publish('a', { name: 'said' });
@@ -120,6 +119,50 @@ describe('a table sourced from a table that another thread writes', function () 
 		} finally {
 			end();
 		}
+	});
+
+	// A publish moves the record's version without changing the record, so a reader that takes only the write at
+	// the current version never sees a put that a publish followed before the log was read.
+	it('applies a put that a publish to the same record follows before the log is read', async () => {
+		const { Source, Derived } = declarePair();
+		Derived.sourcedFrom(Source);
+		const { events, end } = await eventsOf(Derived, 'a');
+		try {
+			const written = other.call('put-publish', { table: Source.tableName, key: 'a', record: { name: 'one' } });
+			// this thread reads the log, so holding it until both have committed puts both in one read
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+			await written;
+			await waitFor(() => events.includes('message:one'));
+			assert.equal(stored(Derived, 'a')?.value?.name, 'one');
+			assert.equal(stored(Derived, 'a').version, stored(Source, 'a').version);
+		} finally {
+			end();
+		}
+	});
+
+	it('applies every write of a burst to one record, in order', async () => {
+		const { Source, Derived } = declarePair();
+		Derived.sourcedFrom(Source);
+		const { events, end } = await eventsOf(Derived, 'a');
+		try {
+			const names = Array.from({ length: 20 }, (_, index) => `n${index}`);
+			for (const name of names) await other.call('put', { table: Source.tableName, key: 'a', record: { name } });
+			await other.call('delete', { table: Source.tableName, key: 'a' });
+			await waitFor(() => events.includes('delete:'));
+			assert.deepEqual(events, [...names.map((name) => `put:${name}`), 'delete:']);
+			assert.ok(!stored(Derived, 'a').value);
+		} finally {
+			end();
+		}
+	});
+
+	it('applies the rows of one transaction on the other thread', async () => {
+		const { Source, Derived } = declarePair();
+		Derived.sourcedFrom(Source);
+		await other.call('put-both', { table: Source.tableName, key: 'a', record: { name: 'one' } });
+		await waitFor(() => stored(Derived, 'a')?.value?.name === 'one' && stored(Derived, 'b')?.value?.name === 'one');
+		assert.equal(stored(Derived, 'a').version, stored(Source, 'a').version);
+		assert.equal(stored(Derived, 'b').version, stored(Source, 'b').version);
 	});
 
 	it('subscribes only on the application’s worker 0', async () => {

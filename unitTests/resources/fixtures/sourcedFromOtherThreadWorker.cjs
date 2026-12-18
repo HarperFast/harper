@@ -2,6 +2,7 @@ require('../../testUtils');
 const { parentPort, workerData } = require('node:worker_threads');
 const { setupTestDBPath } = require('../../testUtils');
 const { resetDatabases } = require('#src/resources/databases');
+const { transaction } = require('#src/resources/transaction');
 const { onMessageByType } = require('#src/server/threads/manageThreads');
 
 const { database } = workerData;
@@ -17,6 +18,16 @@ async function handle({ command, table, derived, key, record }) {
 	switch (command) {
 		case 'put':
 			await tables[table].put(key, record);
+			return {};
+		case 'put-publish':
+			await tables[table].put(key, record);
+			await tables[table].publish(key, record);
+			return {};
+		case 'put-both':
+			await transaction(async () => {
+				await tables[table].put(key, record);
+				await tables[table].put('b', record);
+			});
 			return {};
 		case 'delete':
 			await tables[table].delete(key);

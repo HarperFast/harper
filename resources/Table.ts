@@ -3988,9 +3988,12 @@ export function makeTable(options): TableResourceClass {
 					// if subscriptions come in out-of-order, we need to track deletes to ensure consistency
 					if (hasSubscribe && trackDeletes == undefined) trackDeletes = true;
 					const subscriptionOptions = {
-						// a table's commits come from threads that never run this (DESIGN.md), so only another kind of
-						// source is told that every subscribing thread delivers its own
-						crossThreads: subscribesToTableLog(source) ? undefined : false,
+						// A table's commits come from threads that never run this, so its log is read across threads, by the
+						// one thread subscribeOnThisThread then picks: nothing is applied while that thread is being
+						// replaced (DESIGN.md). Each write comes with its own record, since a publish moves the record's
+						// version and would hide the put before it. Any other source is told that every subscribing
+						// thread delivers its own writes.
+						...(subscribesToTableLog(source) ? { includeSuperseded: true } : { crossThreads: false }),
 						// this is used to indicate that we want, if possible, immediate notification of writes
 						// within the process (not supported yet)
 						inTransactionUpdates: true,
