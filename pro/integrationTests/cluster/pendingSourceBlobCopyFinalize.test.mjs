@@ -158,12 +158,22 @@ const relayCluster = (ctx, receiverReplication) => async () => {
 	const hostO = await getNextAvailableLoopbackAddress();
 	const hostS = await getNextAvailableLoopbackAddress();
 	const hostB = await getNextAvailableLoopbackAddress();
-	const O = await startWithComponents(ctx, hostO, RECEIVER_FIXTURES, { config: sharedConfig(hostO) });
+	// tracked as each starts, so a later start that fails still tears the earlier ones down
+	ctx.nodes = [];
+	ctx.nodes.push(await startWithComponents(ctx, hostO, RECEIVER_FIXTURES, { config: sharedConfig(hostO) }));
 	// the injector stamps the first blob S writes, which is one it receives from O
-	const S = await startWithComponents(ctx, hostS, SOURCE_FIXTURES, placeholderOptions(hostS));
-	const B = await startWithComponents(ctx, hostB, RECEIVER_FIXTURES, receiverOptions(hostB, receiverReplication));
-	ctx.nodes = [O, S, B];
+	ctx.nodes.push(await startWithComponents(ctx, hostS, SOURCE_FIXTURES, placeholderOptions(hostS)));
+	ctx.nodes.push(await startWithComponents(ctx, hostB, RECEIVER_FIXTURES, receiverOptions(hostB, receiverReplication)));
 };
+
+// Long enough for a copy still held to fire its finalization watchdog again (up to 2x the threshold).
+async function copyIsNoLongerHeld(node) {
+	const firesBefore = count(await readLog(node), FINALIZE_WATCHDOG_FIRE);
+	await delay(COPY_FINALIZE_TIMEOUT_MS * 3);
+	const log = await readLog(node);
+	equal(count(log, FINALIZE_WATCHDOG_FIRE), firesBefore, 'the copy is still held open');
+	return log;
+}
 
 // Seeds O, lets S receive it and stamp one blob, takes O down, then has B copy from S.
 async function copyFromRelayWithOriginDown(ctx, seedEndpoint) {
@@ -206,11 +216,7 @@ suite("A relay's PENDING placeholder does not hold a base copy (#5527)", { timeo
 		await seed(S, [100]);
 		await holdsRecords(B, SEED_RECORDS + 1);
 
-		// Long enough for a copy still held to fire its finalization watchdog again (up to 2x the threshold).
-		const firesBefore = count(await readLog(B), FINALIZE_WATCHDOG_FIRE);
-		await delay(COPY_FINALIZE_TIMEOUT_MS * 3);
-		const bLog = await readLog(B);
-		equal(count(bLog, FINALIZE_WATCHDOG_FIRE), firesBefore, 'the copy from S is still held open');
+		const bLog = await copyIsNoLongerHeld(B);
 		equal(count(bLog, skipped), 1, 'the skip must be logged exactly once');
 		ok(!bLog.includes('stayed transiently unavailable'), 'the skip waited for the escalation budget');
 		// a skip on a route that does not carry the origin is no lost write: nothing permanent is recorded
@@ -257,6 +263,7 @@ suite(
 			await holdsRecords(B, SEED_RECORDS);
 			await seed(S, [100]);
 			await holdsRecords(B, SEED_RECORDS + 1);
+			await copyIsNoLongerHeld(B);
 		});
 	}
 );
@@ -265,15 +272,17 @@ suite("A PENDING placeholder on the record's origin is held, within the budget (
 	before(async () => {
 		const hostA = await getNextAvailableLoopbackAddress();
 		const hostB = await getNextAvailableLoopbackAddress();
-		const A = await startWithComponents(ctx, hostA, SOURCE_FIXTURES, placeholderOptions(hostA));
+		ctx.nodes = [];
+		ctx.nodes.push(await startWithComponents(ctx, hostA, SOURCE_FIXTURES, placeholderOptions(hostA)));
 		// Cycles only, so the count asserted below is exact.
-		const B = await startWithComponents(
-			ctx,
-			hostB,
-			RECEIVER_FIXTURES,
-			receiverOptions(hostB, { blobGapEscalationCycles: ESCALATION_CYCLES, blobGapEscalationMs: 0 })
+		ctx.nodes.push(
+			await startWithComponents(
+				ctx,
+				hostB,
+				RECEIVER_FIXTURES,
+				receiverOptions(hostB, { blobGapEscalationCycles: ESCALATION_CYCLES, blobGapEscalationMs: 0 })
+			)
 		);
-		ctx.nodes = [A, B];
 	});
 
 	after(teardown(ctx));
@@ -320,5 +329,6 @@ suite("A PENDING placeholder on the record's origin is held, within the budget (
 		await holdsRecords(B, SEED_RECORDS);
 		await seed(A, [100]);
 		await holdsRecords(B, SEED_RECORDS + 1);
+		await copyIsNoLongerHeld(B);
 	});
 });

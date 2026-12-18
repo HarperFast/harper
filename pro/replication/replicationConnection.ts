@@ -12613,8 +12613,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						(STORAGE_IS_ROCKSDB && auditRecord.type === 'invalidate'));
 				event = undefined; // reset before each decode attempt
 				let receivedBlobs: any[] | undefined;
-				// The decoded value of a copy row, for a failed blob save to read once the decode is done.
-				let copyRow: { value?: unknown } | undefined;
+				// Set once the decode is done, for a blob save of this copy row that fails later.
+				let copyRow: { oneBlob: boolean } | undefined;
 				// Dangling-blob repair pairing (#699): computed only for blob-carrying records in the windows
 				// where identity-tie duplicates occur — every copy frame and a resume's leading-duplicate tail —
 				// so live replication never pays the existing-entry read. A tie's re-delivered bytes stream
@@ -12717,7 +12717,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								repairTarget,
 								tableDecoder.name,
 								localSourceNodeId,
-								copyFrameIndex === undefined ? undefined : (copyRow ??= {})
+								copyFrameIndex === undefined ? undefined : (copyRow ??= { oneBlob: false })
 							);
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
@@ -12726,7 +12726,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							return localBlob;
 						}
 					);
-					if (copyRow) copyRow.value = event?.value;
+					if (copyRow) copyRow.oneBlob = hasOneBlob(event?.value);
 				} catch (error) {
 					// tableDecoder is guaranteed set here (the unknown-tableId case returns above), so the derefs
 					// below are safe without optional chaining. Every failure is counted; classifyReplicationDecodeError
@@ -13807,7 +13807,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		repairTarget?: any,
 		tableName?: string,
 		originId?: number,
-		copyRow?: { value?: unknown }
+		copyRow?: { oneBlob: boolean }
 	) {
 		// write the blob to the blob store
 		const blobId = getFileId(remoteBlob);
@@ -13969,7 +13969,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (
 							isSourceBlobNeverReceivedTagged(err) &&
 							neverReceivedBlobIsSkipped(copyFrameIndex !== undefined, originId) &&
-							hasOneBlob(copyRow?.value) &&
+							copyRow?.oneBlob === true &&
 							isIdlePendingPlaceholder(localBlob) === true
 						)
 							markSourceBlobNeverReceived(err);
