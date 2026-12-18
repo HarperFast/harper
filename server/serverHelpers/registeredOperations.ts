@@ -511,7 +511,7 @@ const STREAM_CHUNK_ITEMS = 500;
  * one chunk at a time. A cancel, a closed port (the requester exited) or no request within the execute timeout ends
  * the iterator.
  */
-function serveStreamedResult(result: any, port: MessagePort): void {
+export function serveStreamedResult(result: any, port: MessagePort): void {
 	const iterator =
 		typeof result[Symbol.asyncIterator] === 'function' ? result[Symbol.asyncIterator]() : result[Symbol.iterator]();
 	let finished = false;
@@ -534,8 +534,8 @@ function serveStreamedResult(result: any, port: MessagePort): void {
 		if (finished) return;
 		if (request?.type !== 'next') return finish();
 		clearTimeout(idle);
+		const items = [];
 		try {
-			const items = [];
 			let done = false;
 			while (items.length < STREAM_CHUNK_ITEMS) {
 				const step = await iterator.next();
@@ -550,9 +550,10 @@ function serveStreamedResult(result: any, port: MessagePort): void {
 			if (done) finish();
 			else awaitRequest();
 		} catch (error) {
+			// the rows produced before the error still reach the reader, ahead of it
 			if (!finished) {
 				try {
-					port.postMessage({ error: toWireError(error) });
+					port.postMessage({ items, error: toWireError(error) });
 				} catch {}
 			}
 			finish();
@@ -563,7 +564,7 @@ function serveStreamedResult(result: any, port: MessagePort): void {
 }
 
 /** Requester side: an async iterable that pulls the producer's chunks as it is read. */
-function readStreamedResult(port: MessagePort): AsyncIterable<any> {
+export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 	port.unref();
 	let open = true;
 	const close = (cancel: boolean) => {
@@ -603,9 +604,15 @@ function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 			let items: any[] = [];
 			let index = 0;
 			let done = false;
+			let failure: Error | undefined;
 			return {
 				async next() {
 					while (index >= items.length) {
+						if (failure) {
+							const error = failure;
+							failure = undefined;
+							throw error;
+						}
 						if (done || !open) return { done: true, value: undefined };
 						let reply;
 						try {
@@ -614,12 +621,13 @@ function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 							close(true);
 							throw error;
 						}
-						if (reply?.error) {
-							close(false);
-							throw toForwardedError(reply.error);
-						}
 						items = reply?.items ?? [];
 						index = 0;
+						if (reply?.error) {
+							close(false);
+							done = true;
+							failure = toForwardedError(reply.error);
+						}
 						if (reply?.done) {
 							done = true;
 							close(false);
