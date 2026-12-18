@@ -3,7 +3,16 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { execFileSync, fork, spawnSync } = require('node:child_process');
-const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { fileLockRelease, RocksDatabase, tryFileLock } = require('@harperfast/rocksdb-js');
@@ -28,6 +37,8 @@ const {
 } = require('#src/dataLayer/restoreChildRunner');
 
 const isPosix = process.platform !== 'win32';
+const GIB = 1024 * 1024 * 1024;
+const HEAP_LIMIT_SCRIPT = 'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))';
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
 const CHILD_START_MS = 30000;
 const HELD_CHILD_MAX_MS = 120000;
@@ -445,6 +456,40 @@ describeUnlessLmdb('restore child', function () {
 			});
 		});
 
+		it("keeps its heap size, and the rest of NODE_OPTIONS, under a heap percentage in the parent's NODE_OPTIONS", async function () {
+			const percentage = '--max-old-space-size-percentage=90';
+			const control = spawnSync(process.execPath, ['--max-old-space-size=1024', '-e', HEAP_LIMIT_SCRIPT], {
+				env: { ...process.env, NODE_OPTIONS: percentage },
+				encoding: 'utf8',
+				timeout: CHILD_START_MS,
+			});
+			assert.strictEqual(control.status, 0, control.stderr);
+			// 90% of this machine's memory must be over the cap for the cap to be observable
+			if (Number(control.stdout) < 2 * GIB) this.skip();
+			// a space in the path makes the preload reach the child only if its quoting survives
+			const preloadDir = join(tempDir, 'heap limit');
+			mkdirSync(preloadDir, { recursive: true });
+			const preload = join(preloadDir, 'heapLimitRestoreChild.cjs');
+			copyFileSync(require.resolve('./fixtures/heapLimitRestoreChild.cjs'), preload);
+			const limitFile = join(tempDir, 'child-heap-limit');
+			const saved = {
+				NODE_OPTIONS: process.env.NODE_OPTIONS,
+				HARPER_HEAP_LIMIT_FILE: process.env.HARPER_HEAP_LIMIT_FILE,
+			};
+			process.env.NODE_OPTIONS = `${saved.NODE_OPTIONS ?? ''} ${percentage} --require "${preload.replace(/[\\"]/g, '\\$&')}"`;
+			process.env.HARPER_HEAP_LIMIT_FILE = limitFile;
+			try {
+				assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true });
+			} finally {
+				for (const [name, value] of Object.entries(saved)) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+			const limit = Number(readFileSync(limitFile, 'utf8'));
+			assert.ok(limit > 0 && limit < 2 * GIB, `child heap limit ${limit}, parent-flag control ${control.stdout}`);
+		});
+
 		it('starts under a parent flag whose value is the next argument', async function () {
 			const result = await withParentExecArgv(['--inspect-publish-uid', 'stderr'], () =>
 				runRestoreChild('verify', verifyArgs())
@@ -739,8 +784,7 @@ describe('restore child exec arguments', function () {
 		]);
 		// the runner's own NODE_OPTIONS could move the limit this measures
 		const probe = { timeout: CHILD_START_MS, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } };
-		const heapLimit = 'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))';
-		const child = spawnSync(process.execPath, [...childExecArgv(parent, 300), '-e', heapLimit], probe);
+		const child = spawnSync(process.execPath, [...childExecArgv(parent, 300), '-e', HEAP_LIMIT_SCRIPT], probe);
 		assert.strictEqual(child.status, 0, child.stderr);
 		const limit = Number(child.stdout);
 		assert.ok(limit > 0 && limit < 1024 * 1024 * 1024, `heap limit ${child.stdout}`);
@@ -761,6 +805,36 @@ describe('restore child exec arguments', function () {
 				'--enable_source_maps',
 			]),
 			['--enable_source_maps']
+		);
+	});
+});
+
+describe('restore child NODE_OPTIONS', function () {
+	const { childNodeOptions } = require('#src/dataLayer/restoreChildRunner');
+
+	it('leaves an unset or empty NODE_OPTIONS as it is', function () {
+		assert.strictEqual(childNodeOptions(undefined), undefined);
+		assert.strictEqual(childNodeOptions(''), '');
+	});
+
+	it('drops what the exec arguments drop, in each spelling, and keeps the rest in order', function () {
+		assert.strictEqual(
+			childNodeOptions(
+				'--conditions=typestrip --max-old-space-size-percentage=90 --require ./a.cjs --max_old_space_size_percentage 50 ' +
+					'--inspect=9229 --inspect-port 9230 --max-old-space-size=4000 --import=./b.mjs'
+			),
+			'--conditions=typestrip --require ./a.cjs --max-old-space-size=4000 --import=./b.mjs'
+		);
+		assert.strictEqual(childNodeOptions('--max-old-space-size-percentage=90'), '');
+	});
+
+	it('splits as Node does and quotes what it keeps so Node splits it back the same way', function () {
+		// runs of spaces, quoted spaces, adjacent quoted parts, escapes inside quotes, a literal backslash outside
+		assert.strictEqual(
+			childNodeOptions(
+				'  --require   "./pre load/a.cjs" --title="x"y"z" --max-old-space-size-percentage "90" --conditions "q\\"t\\\\" --require C:\\a\\b.cjs'
+			),
+			'--require "./pre load/a.cjs" --title=xyz --conditions "q\\"t\\\\" --require C:\\a\\b.cjs'
 		);
 	});
 });

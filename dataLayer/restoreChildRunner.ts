@@ -132,6 +132,39 @@ export function childExecArgv(parentExecArgv: string[], heapMb?: number): string
 	return kept;
 }
 
+// Node's own split of NODE_OPTIONS: a space ends an argument, `"` toggles quoting, and `\` escapes the next
+// character only inside quotes.
+function splitNodeOptions(nodeOptions: string): string[] {
+	const args: string[] = [];
+	let quoted = false;
+	let startsArg = true;
+	for (let i = 0; i < nodeOptions.length; i++) {
+		let char = nodeOptions[i];
+		if (char === '\\' && quoted) char = nodeOptions[++i] ?? '';
+		else if (char === ' ' && !quoted) {
+			startsArg = true;
+			continue;
+		} else if (char === '"') {
+			quoted = !quoted;
+			continue;
+		}
+		if (startsArg) args.push(char);
+		else args[args.length - 1] += char;
+		startsArg = false;
+	}
+	return args;
+}
+
+function quoteNodeOption(arg: string): string {
+	return /[ "]/.test(arg) ? `"${arg.replace(/[\\"]/g, '\\$&')}"` : arg;
+}
+
+/** The parent's NODE_OPTIONS with what `childExecArgv` drops removed: Node applies them to every process it starts, so a heap percentage there would override the child's heap size. */
+export function childNodeOptions(nodeOptions: string | undefined): string | undefined {
+	if (!nodeOptions) return nodeOptions;
+	return childExecArgv(splitNodeOptions(nodeOptions)).map(quoteNodeOption).join(' ');
+}
+
 function childScriptPath(): string {
 	return join(RUNTIME_SRC_ROOT, 'dataLayer', `restoreChild${RUNTIME_FILE_EXT}`);
 }
@@ -197,6 +230,7 @@ export function runRestoreChild<T = any>(
 		writeBufferManagerSize: CHILD_WRITE_BUFFER_BYTES,
 	};
 	const execArgv = childExecArgv(process.execArgv, options.heapMb ?? DEFAULT_HEAP_MB);
+	const nodeOptions = childNodeOptions(process.env.NODE_OPTIONS);
 	const rootPath = getEnvCliRootPath();
 	let forked: ChildProcess | undefined;
 	const run = new Promise<T>((resolve, reject) => {
@@ -205,6 +239,7 @@ export function runRestoreChild<T = any>(
 			child = fork(childScriptPath(), [], {
 				env: {
 					...process.env,
+					...(nodeOptions === undefined ? {} : { NODE_OPTIONS: nodeOptions }),
 					// the offline CLI can name its installation in argv alone, which a fork does not inherit
 					...(rootPath ? { [CONFIG_PARAMS.ROOTPATH.toUpperCase()]: rootPath } : {}),
 					HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec),
