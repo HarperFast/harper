@@ -19,7 +19,7 @@ const {
 } = require('#src/server/mqtt');
 const { Resource } = require('#src/resources/Resource');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
-const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
+const { SubscriptionOverflowError, ClientError } = require('#src/utility/errors/hdbError');
 const {
 	PRE_VERDICT_MAX_BYTES,
 	PRE_VERDICT_MAX_FRAMES,
@@ -745,9 +745,10 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			assert.deepStrictEqual(escaped, []);
 		});
 
-		for (const [what, thrown] of [
-			['an error', new Error('data listener failed')],
-			['an object whose toString() is not a string', { toString: () => 42 }],
+		for (const [what, thrown, expectedReason] of [
+			['an error', new Error('data listener failed at /srv/app'), 'Error: Internal Server Error'],
+			['an object whose toString() is not a string', { toString: () => 42 }, 'Object: Internal Server Error'],
+			['an error written for the client', new ClientError('Bad message'), 'ClientError: Bad message'],
 		]) {
 			it(`closes with 1011, keeping the worker up, when a data listener throws ${what}`, async () => {
 				const escaped = [];
@@ -771,8 +772,128 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				}
 				assert.deepStrictEqual(escaped, []);
 				assert.strictEqual(closed.code, 1011);
+				assert.strictEqual(closed.reason, expectedReason);
 			});
 		}
+
+		for (const [what, thrown, expectedReason] of [
+			[
+				'an error that declares no status',
+				new Error('ENOENT: open /srv/app/settings.json'),
+				'Error: Internal Server Error',
+			],
+			['an error written for the client', new ClientError('No such widget'), 'ClientError: No such widget'],
+		]) {
+			it(`closes with a reason that keeps a server path out when connect() throws ${what}`, async () => {
+				const { listener } = restListener({
+					respond: () => {
+						throw thrown;
+					},
+				});
+				accept = (ws, request) => listener(ws, request, Promise.resolve());
+				const client = await connectClient();
+				const closed = await client.closed;
+				assert.strictEqual(closed.reason, expectedReason);
+			});
+		}
+
+		it('fails the connection, after rows it sent, when the subscription ends with an error', async () => {
+			const { listener } = restListener({
+				respond: () => {
+					const queue = new IterableEventQueue();
+					setImmediate(() => {
+						queue.send({ id: 1 });
+						queue.close(new ClientError('The resume position is no longer retained', 410));
+					});
+					return queue;
+				},
+			});
+			accept = (ws, request) => listener(ws, request, Promise.resolve());
+			const client = await connectClient();
+			const closed = await client.closed;
+			assert.deepStrictEqual(client.messages, [{ id: 1 }]);
+			assert.deepStrictEqual(closed, { code: 1011, reason: 'ClientError: The resume position is no longer retained' });
+		});
+
+		it('sends an Error a resource yields as a message, and keeps the connection', async () => {
+			const { listener } = restListener({
+				respond: () =>
+					(async function* () {
+						yield new Error('a value, not a failure');
+						yield { id: 2 };
+					})(),
+			});
+			accept = (ws, request) => listener(ws, request, Promise.resolve());
+			const client = await connectClient();
+			const closed = await client.closed;
+			assert.deepStrictEqual(client.messages, [{}, { id: 2 }]);
+			assert.notStrictEqual(closed.code, 1011);
+		});
+
+		/** A REST connection whose socket stays backed up; `onSend` runs after each message the server sends. */
+		async function backedUpConnection(onSend) {
+			let queue;
+			const { listener } = restListener({ respond: () => (queue = new IterableEventQueue()) });
+			const closes = [];
+			const sent = [];
+			const ws = {
+				_socket: { writableNeedDrain: true, once() {}, off() {} },
+				close(code, reason) {
+					closes.push({ code, reason: `${reason}` });
+					this.readyState = WebSocket.CLOSED;
+				},
+				send(message) {
+					sent.push(message);
+					onSend?.(queue, sent.length);
+				},
+				on: () => {},
+				removeListener: () => {},
+			};
+			const headers = { 'content-type': 'application/json' };
+			const request = {
+				method: 'GET',
+				url: '/Recorder',
+				pathname: '/Recorder',
+				ip: '127.0.0.1',
+				isWebSocket: true,
+				user: { role: { permission: { super_user: true } } },
+				headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] },
+			};
+			const handled = listener(ws, request, Promise.resolve());
+			await waitFor(() => queue);
+			return { queue, closes, sent, handled };
+		}
+		const gone = () => new ClientError('The resume position is no longer retained', 410);
+		const goneClose = { code: 1011, reason: 'ClientError: The resume position is no longer retained' };
+
+		it('fails a connection waiting for its socket to drain when the subscription ends with an error', async () => {
+			const { queue, closes, sent, handled } = await backedUpConnection();
+			queue.send({ id: 1 });
+			await waitFor(() => sent.length === 1);
+			queue.close(gone());
+			await waitFor(() => closes.length > 0, { message: 'the failure closes a connection parked on drain' });
+			assert.deepStrictEqual(closes, [goneClose]);
+			await handled;
+		});
+
+		it('fails the connection when the subscription ends with an error while a message is being sent', async () => {
+			const { queue, closes, handled } = await backedUpConnection((queue, count) => count === 1 && queue.close(gone()));
+			queue.send({ id: 1 });
+			await waitFor(() => closes.length > 0, { message: 'the failure closes the connection' });
+			assert.deepStrictEqual(closes, [goneClose]);
+			await handled;
+		});
+
+		it('fails the connection when a data listener on the subscription takes its error', async () => {
+			const { queue, closes, sent, handled } = await backedUpConnection();
+			queue.send({ id: 1 });
+			await waitFor(() => sent.length === 1);
+			queue.on('data', () => {});
+			queue.close(gone());
+			await waitFor(() => closes.length > 0, { message: 'the failure closes the connection' });
+			assert.deepStrictEqual(closes, [goneClose]);
+			await handled;
+		});
 
 		it('returns the response once when the server refuses a connection that then closes', async () => {
 			const response = countingResponse();

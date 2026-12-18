@@ -37,7 +37,7 @@ import {
 	assertNoDeferredCredentialRejection,
 	settleDeferredCredentialRejection,
 } from '../security/deferredAuthentication.ts';
-import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
+import { closeReasonForError, toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import {
 	PRE_VERDICT_LIMIT_REASON,
 	PRE_VERDICT_MAX_BYTES,
@@ -1102,7 +1102,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					// runs inside the transport's callback, where a throw is uncaught
 					harperLogger.error(errorForLog(error));
 					// a listener may already have closed it for an overflow, which keeps its slow reader
-					if (!refused && !closed) refuse(1011, toCloseReason(errorToString(error)));
+					if (!refused && !closed) refuse(1011, closeReasonForError(error));
 					return false;
 				}
 				return true;
@@ -1219,11 +1219,19 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						releaseResponse();
 						return;
 					}
-					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
+					// the error a subscription closed with, which fails the connection
+					const sourceFailure = () => {
+						const closedWith = responseStream instanceof IterableEventQueue ? responseStream.closedWith : undefined;
+						return closedWith instanceof Error && !(closedWith instanceof SubscriptionOverflowError)
+							? closedWith
+							: undefined;
+					};
+					// this loop can be waiting on 'drain' when the subscription overflows or fails, and would not read it again
 					if (responseStream instanceof IterableEventQueue) {
 						const onSourceClose = () => {
-							if (responseStream.closedWith instanceof SubscriptionOverflowError)
-								closeForOverflow(responseStream.closedWith);
+							const { closedWith } = responseStream;
+							if (closedWith instanceof SubscriptionOverflowError) closeForOverflow(closedWith);
+							else if (closedWith instanceof Error) onDrain();
 						};
 						if (responseStream.closed) onSourceClose();
 						// ahead of the resource's own listeners, so one that throws cannot skip it
@@ -1233,9 +1241,13 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					while (!closed && !refused) {
 						const result = await iterator.next();
 						if (result.done || closed || refused) break;
-						if (result.value instanceof SubscriptionOverflowError) {
-							closeForOverflow(result.value);
-							break;
+						if (result.value instanceof Error) {
+							if (result.value instanceof SubscriptionOverflowError) {
+								closeForOverflow(result.value);
+								break;
+							}
+							// a closed queue's error is its last value; an Error a resource yields is a message
+							if (result.value === sourceFailure()) throw result.value;
 						}
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;
@@ -1243,31 +1255,36 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						// a send the transport dropped closed the connection, whenever its 'close' is emitted
 						if (closed || socket?.closed) break;
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
-						if (socket?.writableNeedDrain && !closed && !refused) {
+						// a failure during the send woke no waiter, so none is installed for it
+						if (socket?.writableNeedDrain && !closed && !refused && !sourceFailure()) {
 							await new Promise<void>((resolve) => {
 								resolveDrain = resolve;
 								socket.once('drain', onDrain);
 							});
 						}
 					}
+					// a data listener beside this loop can have taken the queue's error as its last value
+					const failure = sourceFailure();
+					if (failure && !closed && !refused) throw failure;
 				}
 			} catch (error) {
 				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
-				else if (error.statusCode) {
+				else if (error?.statusCode) {
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
 				if (!refused && !closed)
 					refuse(
-						HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
+						HTTP_TO_WEBSOCKET_CLOSE_CODES[error?.statusCode] || // try to return a helpful code
 							1011, // otherwise generic internal error
-						toCloseReason(errorToString(error))
+						closeReasonForError(error)
 					);
 			}
 			if (!refused && !closed) refuse();
 		},
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
+	startedMounts.set(mountKey, httpOptions);
 }
 const WS_TRY_AGAIN_LATER = 1013;
 const HTTP_TO_WEBSOCKET_CLOSE_CODES = {
@@ -1284,7 +1301,6 @@ const HTTP_TO_WEBSOCKET_CLOSE_CODES = {
  */
 export function parseHeaderValue(value: string) {
 	return value
-	startedMounts.set(mountKey, httpOptions);
 		.trim()
 		.split(',')
 		.map((part) => {

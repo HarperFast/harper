@@ -106,6 +106,8 @@ Harper closes a WebSocket connection it will not serve, with a close code that s
 | `3000` | The credentials were rejected                                                             |
 | `3003` | The user is not allowed to connect to the resource                                        |
 
+<VersionBadge type="changed" version="v5.5.0" /> When a resource fails with an error written for the client, a `ClientError` or any error that sets `expose: true`, the close reason is the error's class name and message. For any other error, the reason is its class name and the text of its HTTP status (`statusCode`), or `Internal Server Error` when it has none, and the message is logged instead, since it can name a file path or other server detail. A subscription that fails after it started sending closes the same way.
+
 A connection's content type comes from the path extension (`.json`, `.cbor`, `.msgpack`) when there is one, otherwise from the `Content-Type` header of the upgrade request. It applies to every message, including those sent before the connection is accepted.
 
 A client may send messages as soon as the connection opens, before Harper has authenticated it. Harper holds those messages and delivers them in order once the connection is accepted. <VersionBadge type="changed" version="v5.5.0" /> It holds at most 4 MiB or 1,024 messages for a connection that is not yet accepted, and closes one that sends more with code `1009`. A client that sends large messages on open should wait for the first message from the server, or keep the first messages small.
