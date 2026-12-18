@@ -240,6 +240,18 @@ A handful of design points are non-obvious and easy to break:
   `unitTests/components/mcp/tools/operations.test.js` and
   `integrationTests/mcp/operations-iterable-results.test.ts`.
 
+- **Generated verb tools convert binary attributes themselves; Table must not.** The derived schemas advertise
+  `Bytes`/`Blob` as base64 strings, while Table reads a string written to such an attribute as UTF-8, which REST
+  clients and harper#5364's export rely on. So `tools/binary.ts` decodes only the paths `compileBase64Plan` finds in
+  the inputSchema the tool lists (a request contract's input is the author's and gets no plan), and `PreparedResult`
+  encodes `get_*`/`search_*` results by value, walking them the way `JSON.stringify` does so each `toJSON` runs once.
+  Results with no binary are walked too, accepting a walk cheaper than the serialization after it, because a schema
+  cannot say where an `Any` field or a relationship holds a Buffer.
+  Blob content is bounded by `MAX_INLINE_BLOB_BYTES` per result: known sizes are checked before any read, then each
+  Blob is read through `stream()` against the remaining budget, since `bytes()` reads a slice's whole backing file
+  and an unfinished Blob's size is unknown. A `Bytes` primary key is advertised as a plain string, because Table
+  stores a key as the string it is given and `loadRecord` refuses a byte-view id.
+
 ## Persisted resource subscription state
 
 A successful subscription POST requires an acknowledgment that its URI generation is installed on the current GET.
