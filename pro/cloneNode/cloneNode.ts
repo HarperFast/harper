@@ -1905,10 +1905,11 @@ async function openSessionForClone(): Promise<void> {
 	}
 }
 
+/** Switches to the session before saving it, so a failed save still leaves the leader's session for logout to close. */
 function adoptLeaderSession(session: OpenedLeaderSession): void {
-	saveLeaderSession(leaderSessionPath(), { leaderURL, createdAt: Date.now(), ...session });
 	leaderSessionId = session.sessionId;
 	leaderSessionExpiresAt = session.expiresAt;
+	saveLeaderSession(leaderSessionPath(), { leaderURL, createdAt: Date.now(), ...session });
 	scheduleLeaderSessionRenewal();
 }
 

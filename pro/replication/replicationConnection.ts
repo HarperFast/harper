@@ -3580,6 +3580,30 @@ export function ownLogFilterStart(ownSubscription: any): number {
 	return isValidFrameTxnLogKey(ownSubscription?.startCutoff) ? ownSubscription.startCutoff : 0;
 }
 
+/**
+ * The generation a full copy of this node's own rows proves the receiver holds whole, if any. Anchored on its own
+ * log's exact boundary, or with its own log empty, the copy holds every row this node has of its own; a projection
+ * or a start_time cutoff leaves some out.
+ */
+export function copyEarnsWholeRoute(copy: {
+	projection: boolean;
+	anchoredInLogOrder: boolean;
+	anchoredOnOwnLog: boolean;
+	ownLogEmpty: boolean;
+	filterStart: number;
+	ownGeneration: unknown;
+	peerTakesLogAnswer: boolean;
+}): string | undefined {
+	return !copy.projection &&
+		copy.anchoredInLogOrder &&
+		copy.filterStart === 0 &&
+		(copy.anchoredOnOwnLog || copy.ownLogEmpty) &&
+		typeof copy.ownGeneration === 'string' &&
+		copy.peerTakesLogAnswer
+		? copy.ownGeneration
+		: undefined;
+}
+
 export function ownLogPastAnchorRange(anchor: number) {
 	return {
 		log: 'local',
@@ -11891,17 +11915,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												);
 												if (closed || wsClosed) return;
 												const ownGeneration = getDatabaseGeneration(auditStore)?.id;
-												// anchored on its own log's exact boundary, a full copy holds every row this node has of its own
-												// or its own log was empty, so the tail reads it from its first entry
-												wholeTailOwed =
-													!sendingProjection &&
-													anchoredInLogOrder &&
-													(copyAnchors?.has(getThisNodeName()) || anchorKey === 0) &&
-													typeof ownGeneration === 'string' &&
-													peerCapabilitiesLearned &&
-													peerSupportsLogAnswer(peerCapabilities)
-														? ownGeneration
-														: undefined;
+												wholeTailOwed = copyEarnsWholeRoute({
+													projection: sendingProjection,
+													anchoredInLogOrder,
+													anchoredOnOwnLog: Boolean(copyAnchors?.has(getThisNodeName())),
+													ownLogEmpty: anchorKey === 0,
+													filterStart: ownLogFilterStart(ownSubscription),
+													ownGeneration,
+													peerTakesLogAnswer: peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities),
+												});
 												// so the first floor certified after the copy is sent again, from a scan of the tail
 												wholeTailRange = wholeTailOwed !== undefined ? auditLogIterable : undefined;
 												if (wholeTailOwed !== undefined) connectionCertifiedFloors.delete(getThisNodeName());

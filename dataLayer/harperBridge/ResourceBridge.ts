@@ -793,6 +793,11 @@ export class ResourceBridge extends BridgeMethods {
 		if (getBackupObj.gzip !== undefined) {
 			throw new ClientError(`'gzip' is a RocksDB-only option; LMDB backups are gzipped per the accept-encoding header`);
 		}
+		if (getBackupObj.snapshot_join !== undefined) {
+			throw new ClientError(
+				`'snapshot_join' is a RocksDB-only option; an LMDB database cannot be joined from a backup`
+			);
+		}
 		return lmdbGetBackup(getBackupObj);
 	}
 }

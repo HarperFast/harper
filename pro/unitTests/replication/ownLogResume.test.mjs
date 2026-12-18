@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+	copyEarnsWholeRoute,
 	cutByCorruptFrame,
 	ownLogAppendAnchor,
 	ownLogFilterStart,
@@ -180,5 +181,34 @@ describe('ownLogPastAnchorRange on a RocksDB transaction log', function () {
 			T + 10,
 			T + 5,
 		]);
+	});
+});
+
+describe('copyEarnsWholeRoute', () => {
+	const anchored = {
+		projection: false,
+		anchoredInLogOrder: true,
+		anchoredOnOwnLog: true,
+		ownLogEmpty: false,
+		filterStart: 0,
+		ownGeneration: 'g1',
+		peerTakesLogAnswer: true,
+	};
+
+	it('names the generation for a full copy anchored on its own log, or with its own log empty', () => {
+		assert.strictEqual(copyEarnsWholeRoute(anchored), 'g1');
+		assert.strictEqual(copyEarnsWholeRoute({ ...anchored, anchoredOnOwnLog: false, ownLogEmpty: true }), 'g1');
+	});
+
+	it('names nothing for a copy that can leave out rows of this node or a peer that cannot use it', () => {
+		for (const change of [
+			{ filterStart: 1_000 },
+			{ projection: true },
+			{ anchoredInLogOrder: false },
+			{ anchoredOnOwnLog: false },
+			{ ownGeneration: undefined },
+			{ peerTakesLogAnswer: false },
+		])
+			assert.strictEqual(copyEarnsWholeRoute({ ...anchored, ...change }), undefined, JSON.stringify(change));
 	});
 });
