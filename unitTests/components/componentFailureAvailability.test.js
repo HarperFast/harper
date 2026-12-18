@@ -233,25 +233,62 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		assert.strictEqual((await availability())?.status, 'Unavailable');
 	});
 
-	// The package is found by its key, so the if-installed case runs once `eu` is gone.
+	it("an application named like another's nested package does not clear that failure once a later report replaced it", async () => {
+		const parent = 'availability-kiosk';
+		const variable = 'HARPER_AVAILABILITY_DRAIN_TEST_RELABELLED';
+		const nestedDir = path.join(tempRoot, parent, 'node_modules', 'eu');
+		mkdirSync(nestedDir, { recursive: true });
+		writeFileSync(path.join(nestedDir, 'config.yaml'), `env:\n  ${variable}:\n    required: true\n`);
+		const collidingDir = path.join(tempRoot, `${parent}.eu`);
+		mkdirSync(collidingDir, { recursive: true });
+		writeFileSync(path.join(collidingDir, 'config.yaml'), `${PLUGIN_NAME}:\n  timeout: 30000\n`);
+		for (const key of loadedPaths.keys()) if (key.includes(parent)) loadedPaths.delete(key);
+		delete process.env[variable];
+
+		await loadComponent(nestedDir, resources, 'test-origin', {
+			isRoot: false,
+			appName: parent,
+			statusName: `${parent}.eu`,
+			applicationScope: new ApplicationScope(parent, resources, server, false),
+		});
+		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailed, true, 'fixture guard');
+		// any later report on the key, such as a component's own, replaces the failure's revision
+		statusForComponent(`${parent}.eu`).healthy('reported by a component');
+
+		await loadComponent(collidingDir, resources, 'test-origin', { isRoot: false, appName: `${parent}.eu` });
+		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailed, true);
+		assert.strictEqual((await availability())?.status, 'Unavailable');
+	});
+
+	// The package is found by its key, so the if-installed case runs once `eu` is gone. A control application with no
+	// colliding failure shows each case reaches its own site; the colliding load leaves the failure as it stands.
 	async function loadCollidingPackage(parent) {
-		const parentDir = path.join(tempRoot, parent);
-		mkdirSync(path.join(parentDir, 'node_modules', 'eu'), { recursive: true });
-		writeFileSync(path.join(parentDir, 'node_modules', 'eu', 'config.yaml'), '');
+		for (const application of [parent, `${parent}-control`]) {
+			const parentDir = path.join(tempRoot, application);
+			mkdirSync(path.join(parentDir, 'node_modules', 'eu'), { recursive: true });
+			writeFileSync(path.join(parentDir, 'node_modules', 'eu', 'config.yaml'), '');
+		}
+		const standing = componentStatusRegistry.getStatus(`${parent}.eu`);
 		for (const [loadComponentOption, written] of [
 			['always', /processed/],
 			['dev-only', /skipped \(dev-only\)/],
 			['if-installed', /skipped \(not installed\)/],
 		]) {
-			if (loadComponentOption === 'if-installed') rmSync(path.join(parentDir, 'node_modules'), { recursive: true });
-			writeFileSync(
-				path.join(parentDir, 'config.yaml'),
-				`eu:\n  package: eu\n  loadComponent: ${loadComponentOption}\n`
-			);
-			for (const key of loadedPaths.keys()) if (key.endsWith(parent)) loadedPaths.delete(key);
-			await loadComponent(parentDir, resources, 'test-origin', { isRoot: false, appName: parent });
+			for (const application of [parent, `${parent}-control`]) {
+				const parentDir = path.join(tempRoot, application);
+				if (loadComponentOption === 'if-installed')
+					rmSync(path.join(parentDir, 'node_modules'), { recursive: true, force: true });
+				writeFileSync(
+					path.join(parentDir, 'config.yaml'),
+					`eu:\n  package: eu\n  loadComponent: ${loadComponentOption}\n`
+				);
+				for (const key of loadedPaths.keys()) if (key.endsWith(application)) loadedPaths.delete(key);
+				await loadComponent(parentDir, resources, 'test-origin', { isRoot: false, appName: application });
+			}
+			const control = componentStatusRegistry.getStatus(`${parent}-control.eu`);
+			assert.match(String(control?.message), written, 'fixture guard: the case reaches its own site');
 			const recorded = componentStatusRegistry.getStatus(`${parent}.eu`);
-			assert.match(String(recorded?.message), written, 'fixture guard: the case reaches its own site');
+			assert.strictEqual(recorded?.lastChecked, standing.lastChecked, `after a ${loadComponentOption} package`);
 			assert.strictEqual(recorded?.loadFailed, true, `after a ${loadComponentOption} package`);
 			const result = await availability();
 			assert.strictEqual(result?.status, 'Unavailable');
@@ -276,7 +313,7 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 	// Main never loads an isolated application, so its load of that key is always another application's.
 	it("a nested package named like an isolated application does not clear that application's worker failure", async () => {
 		const parent = 'availability-depot';
-		lifecycle.workerFailed(`${parent}.eu`, new Error('synthetic dedicated worker failure'));
+		lifecycle.dedicatedWorkerFailed(`${parent}.eu`, new Error('synthetic dedicated worker failure'));
 		await loadCollidingPackage(parent);
 		assert.strictEqual(componentStatusRegistry.getStatus(`${parent}.eu`)?.loadFailedOnWorker, true);
 	});

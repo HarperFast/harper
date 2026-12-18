@@ -136,9 +136,9 @@ export class ComponentStatusRegistry {
 	/**
 	 * Mark component as successfully loaded
 	 */
-	public markLoaded(componentName: string, message?: string, keepLoadFailed = false): void {
+	public markLoaded(componentName: string, message?: string): void {
 		this.setStatus(componentName, COMPONENT_STATUS_LEVELS.HEALTHY, message || 'Component loaded successfully');
-		if (!keepLoadFailed) this.markLoadSucceeded(componentName);
+		this.markLoadSucceeded(componentName);
 		this.markLoadEnded(componentName);
 	}
 
@@ -170,13 +170,14 @@ export class ComponentStatusRegistry {
 
 	/**
 	 * Remove a component's status along with its sub-components' (`name.*`), except those under `keepUnder`: a
-	 * component whose name extends this one's (`shop.eu` under `shop`) can be another component altogether.
+	 * component whose name extends this one's (`shop.eu` under `shop`) can be another component altogether. The keys in
+	 * `keep` stay too.
 	 */
-	public retire(componentName: string, keepUnder: string[] = []): void {
-		this.statusMap.delete(componentName);
+	public retire(componentName: string, keepUnder: string[] = [], keep: string[] = []): void {
+		if (!keep.includes(componentName)) this.statusMap.delete(componentName);
 		const prefix = componentName + '.';
 		for (const key of this.statusMap.keys()) {
-			if (!key.startsWith(prefix)) continue;
+			if (!key.startsWith(prefix) || keep.includes(key)) continue;
 			if (keepUnder.some((kept) => key === kept || key.startsWith(kept + '.'))) continue;
 			this.statusMap.delete(key);
 		}
