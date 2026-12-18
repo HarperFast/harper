@@ -16703,7 +16703,7 @@ export function makeTable(options): TableResourceClass {
 		let sourceTimestamp: number;
 		let issuanceFailed = false;
 		try {
-			inheritedTimestamp = context?.timestamp || context?.transaction?.timestamp;
+			inheritedTimestamp = context?.timestamp || (isRocksDB ? undefined : context?.transaction?.timestamp);
 			fillKey = writeKeyId(id);
 			sourceTimestamp = inheritedTimestamp;
 			if (!sourceTimestamp) {
@@ -16826,7 +16826,7 @@ export function makeTable(options): TableResourceClass {
 			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
 				const start = performance.now();
-				let updatedRecord, createdTimeToAssign, sourceVersion;
+				let updatedRecord, createdTimeToAssign, sourceVersion, uncappedAtPin: number;
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
 				try {
@@ -16955,7 +16955,16 @@ export function makeTable(options): TableResourceClass {
 					const requesterPin = pinnedClock(requesterLink);
 					if (requesterPin > 0) {
 						const cap = timestampBelow(requesterPin);
-						if (sourceVersion > cap && !(existingVersion >= cap)) sourceVersion = cap;
+						if (sourceVersion > cap && !(existingVersion >= cap)) {
+							let committedVersion: number | undefined;
+							try {
+								committedVersion = committedEntry(id)?.version;
+							} catch (error) {
+								logger.debug?.(`Capping a source fill in ${tableName}: the committed version could not be read`, error);
+							}
+							if (committedVersion > requesterPin) uncappedAtPin = requesterPin;
+							else sourceVersion = cap;
+						}
 					}
 					resolved = true;
 					const resolvedVersion =
@@ -17067,6 +17076,9 @@ export function makeTable(options): TableResourceClass {
 							// The source wrote this key through its context: that write is ahead of the fill in this
 							// transaction, and LMDB's optimistic path reads existingEntry as committed, which cannot show it.
 							(!isRocksDB && followsAppliedWrite(sourceWrite)) ||
+							// An uncapped fill is stored only over a record above its requester's pin, or it would outrank
+							// that requester's own write; the record seen at resolve can be gone by now.
+							(uncappedAtPin && !(racedVersion > uncappedAtPin)) ||
 							(racedVersion !== existingVersion &&
 								// Revalidations retain exact-CAS semantics; first fills use deterministic ordering.
 								(existingVersion != null || !updatedRecord || !replacesRacedRecord))
