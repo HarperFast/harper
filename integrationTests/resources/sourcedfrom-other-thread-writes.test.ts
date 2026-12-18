@@ -163,7 +163,6 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 				await operation({ operation: 'sql', sql: `DELETE FROM data.Origin WHERE id = 'sql'` });
 				await mirrored('sql', null);
 				await assertEvents('sql', ['put:one', 'put:two', 'delete:']);
-				// after the events are counted: a GET that misses records the source's answer as a delete of its own
 				assert.strictEqual((await rest('/Mirror/sql')).status, 404);
 			});
 

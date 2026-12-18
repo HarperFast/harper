@@ -1056,11 +1056,13 @@ export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 /** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
 export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
 /**
- * Set on a subscribe request by a consumer that keeps a copy of each record: a write a later one superseded is
- * delivered as the record's current state instead of dropped. A publish moves a record's version without being
- * a state event, so the write before it would otherwise never reach that consumer.
+ * Set on a subscribe request by a consumer that keeps a copy of each record. A publish moves a record's version
+ * without changing the record, so the write before it is no longer at the current version and would be dropped
+ * as superseded, though no later event carries the record: such a write is delivered.
  */
-const FOLLOWS_HEAD = Symbol('followsHead');
+const KEEPS_RECORD_STATE = Symbol('keepsRecordState');
+/** How many messages after a write are read to find that nothing else followed it. */
+const MESSAGES_AFTER_WRITE_LIMIT = 128;
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const PORTABLE_HISTORY_REFUSAL =
 	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
@@ -2414,6 +2416,9 @@ function currentRecordEvent(id: Id, entry: any) {
 		fromScan: true,
 	};
 }
+// The newest write under a record's head that is not a message, for the hot key whose superseded writes ask in a row.
+let stateWriteMemo: { store: any; id: Id; version: number; key?: number; nodeId?: number } | undefined;
+
 function currentEntryForAudit(store: any, id: Id, auditRecord: any): Entry | undefined {
 	if (auditRecord !== memoizedEntryAuditRecord || store !== memoizedEntryStore || id !== memoizedEntryId) {
 		if (memoizedEntryAuditRecord === undefined) queueMicrotask(clearEntryMemo);
@@ -2463,7 +2468,7 @@ type SubscriberState = {
 	endsAtReload: boolean;
 	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
 	closesOnGap: boolean;
-	followsHead: boolean;
+	keepsRecordState: boolean;
 	queueLimit: number;
 	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
 	replaySent: number;
@@ -3838,7 +3843,6 @@ export function makeTable(options): TableResourceClass {
 			// as they come in, and directly writing them to this table. We use the notification option to ensure
 			// that we don't re-broadcast these as "requested" changes back to the source.
 			(async () => {
-				let followsTableLog = false;
 				let pendingApplyFailures: Promise<void> | undefined;
 				const reportDroppedWrite = (event, context, error) => {
 					const position =
@@ -3927,15 +3931,6 @@ export function makeTable(options): TableResourceClass {
 						async: true,
 					};
 					const id = event.id;
-					// the record's current state arrives once for each write to it, and only a put repeats as a no-op
-					if (
-						followsTableLog &&
-						event.type !== 'message' &&
-						Table.primaryStore.getEntry(id)?.version === event.version
-					) {
-						if (event.finished) await event.finished;
-						return;
-					}
 					if (!isSourceWriteType(event.type)) {
 						logger.error?.('Unknown operation', event.type, event.id);
 						const notification = reportDroppedWrite(event, context, new Error('Unknown source operation'));
@@ -4002,14 +3997,12 @@ export function makeTable(options): TableResourceClass {
 
 				try {
 					const hasSubscribe = source.subscribe;
-					followsTableLog = subscribesToTableLog(source);
 					// if subscriptions come in out-of-order, we need to track deletes to ensure consistency
 					if (hasSubscribe && trackDeletes == undefined) trackDeletes = true;
 					const subscriptionOptions = {
-						// A table's commits come from threads that never run this, so its log is read across threads, by the
-						// one thread subscribeOnThisThread then picks: nothing is applied while that thread is being
-						// replaced (DESIGN.md). Any other source is told that every subscribing thread delivers its own.
-						...(followsTableLog ? { [FOLLOWS_HEAD]: true } : { crossThreads: false }),
+						// a table's writers include threads that never run this, so one thread reads its log for all of
+						// them, and nothing is applied while that thread is being replaced (DESIGN.md)
+						...(subscribesToTableLog(source) ? { [KEEPS_RECORD_STATE]: true } : { crossThreads: false }),
 						// this is used to indicate that we want, if possible, immediate notification of writes
 						// within the process (not supported yet)
 						inTransactionUpdates: true,
@@ -11484,7 +11477,7 @@ export function makeTable(options): TableResourceClass {
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
 				closesOnGap: portable,
-				followsHead: (request as any)[FOLLOWS_HEAD] === true,
+				keepsRecordState: (request as any)[KEEPS_RECORD_STATE] === true,
 				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
 				replaySent: 0,
 				pendingLag: 0,
@@ -14390,6 +14383,30 @@ export function makeTable(options): TableResourceClass {
 		auditRecord[SHARED_LIVE_EVENTS] = { store: primaryStore, id, localTime, variant, event, next: first };
 		return event;
 	}
+	/** Whether the write logged at `logKey` is still the record's state: only messages were logged for it since. */
+	function onlyMessagesFollow(id: Id, entry: Entry, logKey: number, nodeId: number | undefined): boolean {
+		let memo = stateWriteMemo;
+		if (memo?.store !== primaryStore || memo.id !== id || memo.version !== entry.version) {
+			memo = stateWriteMemo = { store: primaryStore, id, version: entry.version };
+			let key = entry.localTime;
+			let origin = entry.nodeId;
+			if (isRocksDB)
+				({ txnLogKey: key, nodeId: origin } = resolveAuditHead(id, entry.version, origin, entry.additionalAuditRefs));
+			for (let read = 0; read < MESSAGES_AFTER_WRITE_LIMIT && key > 0; read++) {
+				const logged = auditStore.getSync(key, tableId, id, origin, true);
+				if (!logged) break;
+				if (logged.type !== 'message') {
+					memo.key = key;
+					memo.nodeId = origin;
+					break;
+				}
+				({ txnLogKey: key, nodeId: origin } = isRocksDB
+					? resolveAuditHead(id, logged.previousVersion, logged.previousNodeId, logged.previousAdditionalAuditRefs)
+					: { txnLogKey: logged.previousVersion, nodeId: logged.previousNodeId });
+			}
+		}
+		return memo.key === logKey && (memo.nodeId ?? 0) === (nodeId ?? 0);
+	}
 	function eventFromAudit(
 		state: SubscriberState,
 		id: Id,
@@ -14411,9 +14428,8 @@ export function makeTable(options): TableResourceClass {
 			if (!entry) return;
 			if (entry.version !== auditRecord.version) {
 				// The newer version's event may have gone out before this write was merged into it.
-				if (!(state.followsHead || (live && getFullRecord && wasMergedInto(entry, localTime, auditRecord.nodeId))))
-					return;
-				version = entry.version;
+				if (live && getFullRecord && wasMergedInto(entry, localTime, auditRecord.nodeId)) version = entry.version;
+				else if (!(state.keepsRecordState && onlyMessagesFollow(id, entry, localTime, auditRecord.nodeId))) return;
 			}
 			if (getFullRecord) {
 				value = entry?.value;
@@ -18640,11 +18656,7 @@ const tableThreadGates = new WeakSet<Function>();
 export function isTableSubscribe(method: unknown): boolean {
 	return typeof method === 'function' && tableSubscribeMethods.has(method);
 }
-/**
- * Whether `source.subscribe()` with no id runs a table's own `subscribe` on the thread a table picks, so it reads
- * that table's commit log once. An override of either can read anything, on any number of threads; a `subscribe`
- * assigned to each instance as a field is not seen here.
- */
+/** Whether `source` subscribes as a table does: no override of `subscribe` or of the thread choice that a class shows. */
 export function subscribesToTableLog(source: any): boolean {
 	return (
 		source?.subscribe === Resource.subscribe &&

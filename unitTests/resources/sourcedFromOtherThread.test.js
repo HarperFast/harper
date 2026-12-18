@@ -1,7 +1,6 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { Worker } = require('node:worker_threads');
-const { setTimeout: delay } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { Resource } = require('#src/resources/Resource');
@@ -130,22 +129,24 @@ describe('a table sourced from a table that another thread writes', function () 
 	});
 
 	// A publish moves the record's version without changing the record, so a reader that takes only the write at
-	// the current version never sees a put that a publish followed before the log was read.
-	it('applies a put that a publish to the same record follows before the log is read', async () => {
+	// the current version never sees a put that publishes followed before the log was read.
+	it('applies a put that publishes to the same record follow before the log is read', async () => {
 		const { Source, Derived } = declarePair();
 		Derived.sourcedFrom(Source);
 		const { events, end } = await eventsOf(Derived, 'a');
 		try {
-			await other.callBeforeLogIsRead('put-publish', { table: Source.tableName, key: 'a', record: { name: 'one' } });
-			await waitFor(() => events.includes('message:one'));
+			const details = { table: Source.tableName, key: 'a', record: { name: 'one' }, names: ['m1', 'm2', 'm3'] };
+			await other.callBeforeLogIsRead('put-publish', details);
+			await waitFor(() => events.includes('message:m3'));
 			assert.equal(stored(Derived, 'a')?.value?.name, 'one');
 			assert.equal(stored(Derived, 'a').version, stored(Source, 'a').version);
+			assert.deepEqual(await history(Derived, 'a'), ['put', 'message', 'message', 'message']);
 		} finally {
 			end();
 		}
 	});
 
-	it('applies the latest state once when several writes to a record commit before the log is read', async () => {
+	it('applies only the latest of several writes to a record that commit before the log is read', async () => {
 		const { Source, Derived } = declarePair();
 		Derived.sourcedFrom(Source);
 		await other.call('put', { table: Source.tableName, key: 'a', record: { name: 'first' } });
@@ -160,6 +161,19 @@ describe('a table sourced from a table that another thread writes', function () 
 		assert.deepEqual(await history(Derived, 'a'), ['put', 'delete']);
 	});
 
+	// The earlier write must not arrive as the record's newer state: that state belongs to the later transaction,
+	// whose other rows would then commit apart from it.
+	it('keeps a transaction whole when an earlier write to one of its records is read with it', async () => {
+		const { Source, Derived } = declarePair();
+		Derived.sourcedFrom(Source);
+		await other.callBeforeLogIsRead('put-then-both', { table: Source.tableName, key: 'a', record: { name: 'both' } });
+		await waitFor(() => stored(Derived, 'a')?.value?.name === 'both' && stored(Derived, 'b')?.value?.name === 'both');
+		assert.deepEqual(await history(Derived, 'a'), ['put']);
+		const [a] = await Derived.getHistoryOfRecord('a');
+		const [b] = await Derived.getHistoryOfRecord('b');
+		assert.equal(a.localTime, b.localTime, 'both rows were logged by one transaction');
+	});
+
 	it('applies the rows of one transaction on the other thread', async () => {
 		const { Source, Derived } = declarePair();
 		Derived.sourcedFrom(Source);
@@ -171,14 +185,19 @@ describe('a table sourced from a table that another thread writes', function () 
 
 	it('subscribes only on the application’s worker 0', async () => {
 		const { Source, Derived } = declarePair();
-		// only the other thread, worker 1, relates the pair
+		// the other thread, worker 1, relates the pair first, and its own write follows
 		await other.call('source', { table: Source.tableName, derived: Derived.tableName });
 		await other.call('put', { table: Source.tableName, key: 'a', record: { name: 'one' } });
-		await Source.put('b', { name: 'two' });
-		// a non-event: there is no later write to Derived to wait on
-		await delay(500);
-		assert.equal(stored(Derived, 'a'), undefined);
-		assert.equal(stored(Derived, 'b'), undefined);
+		Derived.sourcedFrom(Source);
+		await Source.put('c', { name: 'two' });
+		await waitFor(() => stored(Derived, 'c')?.value);
+		await other.call('delete', { table: Source.tableName, key: 'c' });
+		await waitFor(() => stored(Derived, 'c') && !stored(Derived, 'c').value);
+		// the sentinel: a second reader's delete of `c` would be logged before it
+		await Source.put('d', { name: 'after' });
+		await waitFor(() => stored(Derived, 'd')?.value);
+		assert.equal(stored(Derived, 'a'), undefined, 'worker 1 applied the write it made before worker 0 subscribed');
+		assert.deepEqual(await history(Derived, 'c'), ['put', 'delete']);
 		assert.equal(Source.subscribeOnThisThread(0, {}), true);
 		assert.equal(Source.subscribeOnThisThread(1, {}), false);
 	});

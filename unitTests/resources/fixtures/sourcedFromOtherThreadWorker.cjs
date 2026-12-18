@@ -27,7 +27,14 @@ async function handle({ command, table, derived, key, record, names }) {
 			return {};
 		case 'put-publish':
 			await Table.put(key, record);
-			await Table.publish(key, record);
+			for (const name of names) await Table.publish(key, { name });
+			break;
+		case 'put-then-both':
+			await Table.put(key, { name: 'alone' });
+			await transaction(async () => {
+				await Table.put(key, record);
+				await Table.put('b', record);
+			});
 			break;
 		case 'burst':
 			for (const name of names) await Table.put(key, { name });
