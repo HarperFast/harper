@@ -34,6 +34,11 @@
 			"allowedVersions": "<3.2.1"
 		},
 		{
+			"description": "Hold @datadog/pprof on 5.18.1: the pointer-compression base image (pro/build-tools/node-pointer-compression.Dockerfile) compiles it against a pointer-compressed V8, and 5.20.0+ fails that compile with `static_assert` in bindings/otel-thread-ctx.cc (DataDog/pprof-nodejs#417). 5.19.0 has never been built there. Only the post-merge drift check runs that build, so PR CI cannot catch a bump that breaks it. Drop once DataDog/pprof-nodejs#428 ships and a pointer-compression build of the new version passes.",
+			"matchPackageNames": ["@datadog/pprof"],
+			"allowedVersions": "<5.19.0"
+		},
+		{
 			"description": "typescript emits the published dist/ JS and .d.ts, so a compiler major is a runtime and public-type change: never automerge one, and gate it on the Dependency Dashboard. Diff the emitted dist/ against the current compiler before merging.",
 			"matchPackageNames": ["typescript"],
 			"matchUpdateTypes": ["major"],
