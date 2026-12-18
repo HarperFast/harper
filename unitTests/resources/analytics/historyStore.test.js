@@ -1,0 +1,321 @@
+'use strict';
+
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { RocksDatabase } = require('@harperfast/rocksdb-js');
+const {
+	HistoryStore,
+	MAX_SERIES_PER_ENTRY,
+	MAX_BUCKETS_PER_ROLLUP,
+	OVERFLOW_PATH,
+	tiersFrom,
+	nextDouble,
+} = require('#src/resources/analytics/historyStore');
+const { stateToRow } = require('#src/resources/analytics/historyBlock');
+const { RELATIVE_ERROR } = require('#src/resources/analytics/historyHistogram');
+
+const TIERS = [
+	{ name: 'tier-1', period: 0, retention: 3600000 },
+	{ name: 'tier-1000', period: 1000, retention: 3600000 },
+	{ name: 'tier-4000', period: 4000, retention: 3600000 },
+];
+
+let directory;
+const open = [];
+function openStore(tiers = TIERS) {
+	const store = new HistoryStore(directory, tiers);
+	open.push(store);
+	return store;
+}
+async function closeStore(store) {
+	open.splice(open.indexOf(store), 1);
+	await store.close();
+}
+
+/** A cycle at time `at` whose rows were minted over [at, at + 1]. */
+function cycle(at, rows, previous) {
+	return {
+		min: at,
+		max: at + 1,
+		previous,
+		rows: rows.map((row) => (Array.isArray(row) ? { row: row[0], distribution: row[1] } : { row })),
+	};
+}
+
+function entriesOf(store, tier, metric, start = 0) {
+	return [...store.entries(tier, start, metric)];
+}
+
+function rowsOf(store, entry, metric) {
+	const block = entry.blocks.get(metric);
+	return block.ids.map((id, index) => stateToRow(block.states[index], { ...store.labels(id) }));
+}
+
+describe('analytics history store', function () {
+	beforeEach(() => {
+		directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harper-history-'));
+	});
+	afterEach(async () => {
+		for (const store of open.splice(0)) await store.close();
+		fs.rmSync(directory, { recursive: true, force: true });
+	});
+
+	it('writes one wide record per cycle and reads back a single metric field', async () => {
+		const store = openStore();
+		await store.writeCycle(
+			cycle(1000, [
+				[
+					{ metric: 'duration', path: 'a', type: 'GET', count: 3, mean: 4, p90: 6, period: 60000, time: 999 },
+					[4, 5, 6],
+				],
+				{ metric: 'duration', path: 'b', count: 1, mean: 2, period: 60000, time: 999 },
+				{ metric: 'memory', heapUsed: 10, count: 2, period: 60000, time: 1000 },
+			])
+		);
+		const [entry] = entriesOf(store, 0, 'memory');
+		assert.strictEqual(entry.key, 1000);
+		assert.deepStrictEqual(entry.metrics.sort(), ['duration', 'memory']);
+		// only the asked-for metric is decoded
+		assert.deepStrictEqual([...entry.blocks.keys()], ['memory']);
+		assert.deepStrictEqual(rowsOf(store, entry, 'memory'), [
+			{ metric: 'memory', heapUsed: 10, count: 2, period: 60000, time: 1000 },
+		]);
+		const [withDuration] = entriesOf(store, 0, 'duration');
+		assert.deepStrictEqual(rowsOf(store, withDuration, 'duration'), [
+			{ metric: 'duration', path: 'a', type: 'GET', count: 3, mean: 4, p90: 6, period: 60000, time: 999 },
+			{ metric: 'duration', path: 'b', count: 1, mean: 2, period: 60000, time: 999 },
+		]);
+		assert.strictEqual(withDuration.min, 1000);
+		assert.strictEqual(withDuration.max, 1001);
+		// the record is a structon struct keyed by metric: one structure for one metric set
+		const raw = [...store.db.useLog('tier-1').query({ start: 0 })][0].data;
+		assert.ok(raw[0] >= 0x20 && raw[0] < 0x3b, `struct header, got 0x${raw[0].toString(16)}`);
+	});
+
+	it('records each tier retention with its transaction log', async () => {
+		const tiers = tiersFrom([{ retention: '12h' }, { period: 300, retention: '7d' }, { period: 1800 }]);
+		assert.deepStrictEqual(
+			tiers.map(({ name, period, retention }) => [name, period, retention]),
+			[
+				['tier-1', 0, 12 * 3600000],
+				['tier-300000', 300000, 7 * 86400000],
+				['tier-1800000', 1800000, 365 * 86400000],
+			]
+		);
+		const store = openStore(tiers);
+		await store.writeCycle(cycle(1000, [{ metric: 'm', count: 1 }]));
+		for (const tier of tiers) {
+			const { config } = store.db.useLog(tier.name).getStats();
+			assert.strictEqual(config.retentionMs, tier.retention, tier.name);
+			assert.strictEqual(config.policyRecorded, true, tier.name);
+		}
+	});
+
+	it('purges a tier past its retention although its commits write nothing to the store', async function () {
+		this.timeout(30000);
+		const tiers = [{ name: 'tier-1', period: 0, retention: 1000, maxSize: 512 }, ...TIERS.slice(1)];
+		const store = openStore(tiers);
+		const start = Date.now();
+		for (let i = 0; i < 20; i++)
+			await store.writeCycle(cycle(start + i * 10, [{ metric: 'm', path: 'p' + i, count: 1 }]));
+		await store.maintain(0);
+		assert.ok(store.db.useLog('tier-1').getStats().fileCount > 1, 'small files rotated');
+		await delay(1500);
+		await store.writeCycle(cycle(Date.now(), [{ metric: 'm', count: 1 }]));
+		await store.maintain(start + 3600000 * 2);
+		const remaining = entriesOf(store, 0, 'm');
+		assert.ok(remaining.length < 21, `purged, ${remaining.length} entries left`);
+		assert.ok(
+			remaining.every((entry) => entry.key >= start + 190),
+			'only the newest files are left'
+		);
+	});
+
+	it('rolls tier 1 up into epoch buckets with summed counts and merged histograms', async () => {
+		const store = openStore();
+		let previous;
+		for (let i = 0; i < 6; i++) {
+			const at = 10000 + i * 400;
+			await store.writeCycle(
+				cycle(
+					at,
+					[
+						[
+							{ metric: 'duration', path: 'a', count: 2, mean: i, period: 400, time: at },
+							[{ value: 10 * (i + 1), count: 2 }],
+						],
+					],
+					previous
+				)
+			);
+			previous = at + 1;
+		}
+		// cycles at 10000 … 12000: the 10000 and 11000 buckets are closed, 12000's is not
+		assert.strictEqual(await store.rollup(0), 2);
+		const [bucket] = entriesOf(store, 1, 'duration');
+		assert.strictEqual(bucket.key, 10000);
+		assert.strictEqual(bucket.min, 10000);
+		assert.strictEqual(bucket.max, 10801);
+		assert.strictEqual(bucket.continuous, true);
+		const [row] = rowsOf(store, bucket, 'duration');
+		const state = bucket.blocks.get('duration').states[0];
+		assert.strictEqual(state.rows, 3);
+		assert.strictEqual(state.numbers.get('count').value * state.numbers.get('count').weight, 6);
+		assert.strictEqual(row.mean, 1);
+		assert.strictEqual(row.count, 2);
+		assert.ok(Math.abs(row.p90 - 30) <= 30 * RELATIVE_ERROR, `p90 ${row.p90}`);
+		assert.ok(Math.abs(row.median - 20) <= 20 * RELATIVE_ERROR, `median ${row.median}`);
+	});
+
+	it('resumes rollups from the newest coarser entry after a restart, without skipping or repeating a bucket', async () => {
+		let store = openStore();
+		let previous;
+		const write = async (at) => {
+			await store.writeCycle(cycle(at, [{ metric: 'm', count: 1, period: 500 }], previous));
+			previous = at + 1;
+		};
+		for (let at = 20000; at < 23500; at += 500) await write(at);
+		assert.strictEqual(await store.rollup(0), 3);
+		await closeStore(store);
+		store = openStore();
+		previous = undefined;
+		for (let at = 23500; at < 26500; at += 500) await write(at);
+		// three more closed buckets: 23000 (with the cycles from both runs), 24000, 25000
+		assert.strictEqual(await store.rollup(0), 3);
+		assert.strictEqual(await store.rollup(0), 0);
+		const buckets = entriesOf(store, 1, 'm');
+		assert.deepStrictEqual(
+			buckets.map((entry) => [entry.key, entry.blocks.get('m').states[0].rows]),
+			[
+				[20000, 2],
+				[21000, 2],
+				[22000, 2],
+				[23000, 2],
+				[24000, 2],
+				[25000, 2],
+			]
+		);
+		// the restart broke the chain inside the 23000 bucket
+		assert.deepStrictEqual(
+			buckets.map((entry) => entry.continuous),
+			[true, true, true, false, true, true]
+		);
+		assert.strictEqual(buckets[4].previous, buckets[3].max);
+		// tier 2 into tier 3 follows the same cursor
+		assert.strictEqual(await store.rollup(1), 1);
+		const [coarse] = entriesOf(store, 2, 'm');
+		assert.strictEqual(coarse.key, 20000);
+		assert.strictEqual(coarse.blocks.get('m').states[0].rows, 8);
+		assert.strictEqual(coarse.continuous, false);
+	});
+
+	it('drains a backlog longer than one call can fold over later calls, skipping empty buckets', async () => {
+		const store = openStore();
+		let previous;
+		const buckets = MAX_BUCKETS_PER_ROLLUP + 5;
+		for (let i = 0; i <= buckets; i++) {
+			// every other bucket is empty: the node was down
+			const at = 100000 + i * 2000;
+			await store.writeCycle(cycle(at, [{ metric: 'm', count: 1 }], previous));
+			previous = at + 1;
+		}
+		assert.strictEqual(await store.rollup(0), MAX_BUCKETS_PER_ROLLUP);
+		assert.strictEqual(await store.rollup(0), buckets - MAX_BUCKETS_PER_ROLLUP);
+		assert.strictEqual(await store.rollup(0), 0);
+		const keys = entriesOf(store, 1, 'm').map((entry) => entry.key);
+		assert.strictEqual(keys.length, buckets);
+		assert.ok(keys.every((key, i) => key === 100000 + i * 2000));
+	});
+
+	it('folds series past the per-entry cap into the overflow series and marks the block incomplete', async () => {
+		const store = openStore();
+		const rows = [];
+		for (let i = 0; i < MAX_SERIES_PER_ENTRY + 10; i++) rows.push({ metric: 'wide', path: 'p' + i, count: i + 1 });
+		await store.writeCycle(cycle(5000, rows));
+		const [entry] = entriesOf(store, 0, 'wide');
+		const block = entry.blocks.get('wide');
+		assert.strictEqual(block.incomplete, true);
+		assert.strictEqual(block.ids.length, MAX_SERIES_PER_ENTRY);
+		const overflow = rowsOf(store, entry, 'wide').find((row) => row.path === OVERFLOW_PATH);
+		// the eleven lightest series, counts 1 through 11
+		assert.strictEqual(overflow.count, 6);
+		assert.strictEqual(block.states[block.ids.length - 1].rows, 11);
+		assert.ok(!rowsOf(store, entry, 'wide').some((row) => row.path === 'p0'));
+	});
+
+	it('keeps keys increasing within a tier when a cycle id is not past the newest key', async () => {
+		const store = openStore();
+		await store.writeCycle(cycle(7000, [{ metric: 'm', count: 1 }]));
+		await store.writeCycle(cycle(6000, [{ metric: 'm', count: 1 }]));
+		const keys = entriesOf(store, 0, 'm').map((entry) => entry.key);
+		assert.deepStrictEqual(keys, [7000, nextDouble(7000)]);
+	});
+
+	it('makes series definitions durable before the entry that uses them, and reloads them after a failed append', async () => {
+		const store = openStore();
+		const calls = [];
+		const { syncWal, transaction } = store.db;
+		store.db.syncWal = function () {
+			calls.push('syncWal');
+			return syncWal.call(this);
+		};
+		store.db.transaction = function (...args) {
+			calls.push('append');
+			if (calls.filter((call) => call === 'append').length === 1) return Promise.reject(new Error('disk is full'));
+			return transaction.apply(this, args);
+		};
+		await assert.rejects(store.writeCycle(cycle(8000, [{ metric: 'm', path: 'x', count: 1 }])), /disk is full/);
+		assert.deepStrictEqual(calls, ['syncWal', 'append']);
+		await store.writeCycle(
+			cycle(9000, [
+				{ metric: 'm', path: 'x', count: 1 },
+				{ metric: 'm', path: 'y', count: 1 },
+			])
+		);
+		// the second write defines only the new series, so it syncs again
+		assert.deepStrictEqual(calls, ['syncWal', 'append', 'syncWal', 'append']);
+		await closeStore(store);
+		const reopened = openStore();
+		const [entry] = entriesOf(reopened, 0, 'm');
+		assert.strictEqual(entry.key, 9000);
+		assert.deepStrictEqual(
+			rowsOf(reopened, entry, 'm').map((row) => row.path),
+			['x', 'y']
+		);
+	});
+
+	it('answers the catalog from the dictionary, including after a restart', async () => {
+		let store = openStore();
+		const now = Date.now();
+		await store.writeCycle(cycle(now, [{ metric: 'custom', path: 'p', count: 1, mean: 2, flag: true, none: null }]));
+		assert.deepStrictEqual(store.attributes('custom'), [
+			['id', 'object'],
+			['metric', 'string'],
+			['path', 'string'],
+			['count', 'number'],
+			['mean', 'number'],
+			['flag', 'boolean'],
+		]);
+		assert.strictEqual(store.lastSeen('custom'), now);
+		await closeStore(store);
+		store = openStore();
+		assert.strictEqual(store.lastSeen('custom'), now);
+		assert.deepStrictEqual([...store.metricNames()], ['custom']);
+	});
+
+	it('is not opened as a database by the database scan', async () => {
+		// the store sits one directory below the storage root, as `analytics`/history does
+		const nested = path.join(directory, '`analytics`', 'history');
+		const store = new HistoryStore(nested, TIERS);
+		open.push(store);
+		await store.writeCycle(cycle(1000, [{ metric: 'm', count: 1 }]));
+		const entry = fs.readdirSync(path.join(directory, '`analytics`'));
+		assert.deepStrictEqual(entry, ['history']);
+		assert.ok(!fs.existsSync(path.join(directory, '`analytics`', 'CURRENT')));
+		assert.ok(fs.existsSync(path.join(nested, 'CURRENT')));
+		assert.ok(RocksDatabase);
+	});
+});

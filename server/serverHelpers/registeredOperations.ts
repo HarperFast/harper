@@ -25,7 +25,7 @@ import { operationDispatchState, type LocalOperationDispatch } from './operation
  * an announced name is sent to thread 0 (#4134). A request that arrived over the bridge is
  * dispatched locally only, so the two directions cannot chain into a loop.
  */
-import { isMainThread, threadId, workerData } from 'node:worker_threads';
+import { MessageChannel, type MessagePort, isMainThread, threadId, workerData } from 'node:worker_threads';
 import { Readable } from 'node:stream';
 import * as terms from '../../utility/hdbTerms.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
@@ -52,7 +52,7 @@ const operationLog = harperLogger.loggerWithTag('operation');
 // The connected-ports array with `sendToThread` — assigned to the `threads` global by
 // manageThreads via _assignPackageExport (the same access pattern as itc/serverHandlers.js;
 // the globals.js `exports.threads` binding is reassigned after load, so it can't be imported).
-declare const threads: { sendToThread(threadId: number, message: any): boolean };
+declare const threads: { sendToThread(threadId: number, message: any, transferList?: any[]): boolean };
 
 // Fields attached to a request body by the HTTP/auth layer that must not (and often cannot)
 // cross the thread boundary via structured clone.
@@ -216,6 +216,11 @@ export function getRemoteOperationFunction(
  * A forwarding operation function for an operation that, for this request, must run on the main thread
  * though this thread has it too (a pull restore, whose job worker main spawns with its credentials).
  */
+/** Whether this thread can send an operation to the main thread: a worker main spawned can, others (a job's nested worker) cannot. */
+export function canReachMainThread(): boolean {
+	return spawnedByMain;
+}
+
 export function forwardToMainThread(name: string, bypassAuth = false): (body: any) => Promise<any> {
 	return (body: any) => {
 		if (!spawnedByMain)
@@ -228,13 +233,16 @@ function attachListeners() {
 	if (listenersAttached) return;
 	listenersAttached = true;
 	onMessageByType(terms.ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE, (event: any) => {
-		const { requestId, originator, result, error } = event.message ?? {};
+		const { requestId, originator, result, error, stream } = event.message ?? {};
 		const pending = pendingExecutions.get(requestId);
-		if (!pending) return;
 		// Defense-in-depth: only the thread the request was sent to may settle it.
-		if (originator !== pending.targetThreadId) return;
+		if (!pending || originator !== pending.targetThreadId) {
+			stream?.close();
+			return;
+		}
 		pendingExecutions.delete(requestId);
 		if (error) pending.reject(toForwardedError(error));
+		else if (stream) pending.resolve(readStreamedResult(stream));
 		else pending.resolve(result);
 	});
 	if (!isMainThread) return;
@@ -405,6 +413,7 @@ export async function operationExecuteRequestHandler(event: {
 	const { requestId, body, bypassAuth, originator, logView } = event.message;
 	if (logView) setOperationLogView(body, () => logView);
 	let response;
+	let transfer: MessagePort[] | undefined;
 	try {
 		const localDispatch = operationDispatchState.local;
 		if (!localDispatch) throw new ServerError('This worker thread cannot execute operations', 503);
@@ -417,40 +426,32 @@ export async function operationExecuteRequestHandler(event: {
 			return localDispatch.processLocalTransaction({ body }, operationFunction);
 		});
 		if (result instanceof Readable || typeof result?.pipe === 'function') {
-			// Streaming results would need MessagePort transfer plumbing — explicitly unsupported
-			// across threads for now (#1736), rather than failing opaquely.
-			// The handler already ran and the stream may hold an open fd/cursor/socket; destroy it
-			// rather than abandoning it to GC finalization.
+			// A byte stream would need its own transfer protocol — explicitly unsupported across threads for now
+			// (#1736), rather than failing opaquely. The handler already ran and the stream may hold an open
+			// fd/cursor/socket; destroy it rather than abandoning it to GC finalization.
 			result.destroy?.();
 			throw new ServerError(
 				`Operation '${body.operation}' returned a stream; streaming results are not supported for an operation that runs on another thread`,
 				501
 			);
 		}
-		response = { requestId, result };
+		if (isRowIterable(result)) {
+			// rows cannot be cloned as an iterable, and collecting them could hold a whole wide read on this thread
+			const { port1, port2 } = new MessageChannel();
+			serveStreamedResult(result, port1);
+			response = { requestId, stream: port2 };
+			transfer = [port2];
+		} else response = { requestId, result };
 	} catch (error) {
-		const responseMessage = error?.http_resp_msg;
-		const wireError: any = {
-			message: responseMessage?.error ?? responseMessage ?? error?.message,
-			statusCode: error?.statusCode,
-			code: typeof error?.code === 'string' ? error.code : undefined,
-			retryable: typeof error?.retryable === 'boolean' ? error.retryable : undefined,
-		};
-		if (error instanceof ClientError) {
-			wireError.clientError = true;
-			wireError.errorName = error.constructor.name;
-		}
-		// Only a permission report: serverErrorHandler appends `code`/`retryable` to a scalar body but
-		// sends an object body as is, so any other object body must keep forwarding as a scalar message.
-		if (responseMessage instanceof PermissionResponseObject) wireError.permissionReport = responseMessage;
-		response = { requestId, error: wireError };
+		response = { requestId, error: toWireError(error) };
 	}
 	try {
-		sendExecuteResponse(originator, response);
+		sendExecuteResponse(originator, response, transfer);
 	} catch (error) {
 		// The result itself failed to structured-clone; report that instead of leaving the requester
 		// to time out.
 		operationLog.error(`Failed to send result of operation '${body?.operation}' back to its requester`, error);
+		response.stream?.close();
 		sendExecuteResponse(originator, {
 			requestId,
 			error: {
@@ -461,11 +462,176 @@ export async function operationExecuteRequestHandler(event: {
 	}
 }
 
-function sendExecuteResponse(requestOriginator: number, message: any) {
+function sendExecuteResponse(requestOriginator: number, message: any, transfer?: MessagePort[]) {
 	// Stamp this threadId so the requester can verify the response came from the thread the
 	// request was actually sent to.
 	message.originator = threadId;
-	if (!threads.sendToThread(requestOriginator, { type: terms.ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE, message })) {
+	if (
+		!threads.sendToThread(
+			requestOriginator,
+			{ type: terms.ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE, message },
+			transfer
+		)
+	) {
 		operationLog.trace(`Dropping operation execute response for request ${message.requestId}: requester unreachable`);
+		message.stream?.close();
 	}
+}
+
+function toWireError(error: any) {
+	const responseMessage = error?.http_resp_msg;
+	const wireError: any = {
+		message: responseMessage?.error ?? responseMessage ?? error?.message,
+		statusCode: error?.statusCode,
+		code: typeof error?.code === 'string' ? error.code : undefined,
+		retryable: typeof error?.retryable === 'boolean' ? error.retryable : undefined,
+	};
+	if (error instanceof ClientError) {
+		wireError.clientError = true;
+		wireError.errorName = error.constructor.name;
+	}
+	// Only a permission report: serverErrorHandler appends `code`/`retryable` to a scalar body but
+	// sends an object body as is, so any other object body must keep forwarding as a scalar message.
+	if (responseMessage instanceof PermissionResponseObject) wireError.permissionReport = responseMessage;
+	return wireError;
+}
+
+/** A lazily produced result (an async generator, a search result), as opposed to a value structured clone copies. */
+function isRowIterable(result: any): boolean {
+	if (result === null || typeof result !== 'object') return false;
+	if (Array.isArray(result) || ArrayBuffer.isView(result) || result instanceof ArrayBuffer) return false;
+	if (result instanceof Map || result instanceof Set) return false;
+	return typeof result[Symbol.asyncIterator] === 'function' || typeof result[Symbol.iterator] === 'function';
+}
+
+const STREAM_CHUNK_ITEMS = 500;
+
+/**
+ * Producer side of a streamed result: each `next` request gets the next chunk, so this thread holds and clones at most
+ * one chunk at a time. A cancel, a closed port (the requester exited) or no request within the execute timeout ends
+ * the iterator.
+ */
+function serveStreamedResult(result: any, port: MessagePort): void {
+	const iterator =
+		typeof result[Symbol.asyncIterator] === 'function' ? result[Symbol.asyncIterator]() : result[Symbol.iterator]();
+	let finished = false;
+	let idle: NodeJS.Timeout | undefined;
+	const finish = () => {
+		if (finished) return;
+		finished = true;
+		clearTimeout(idle);
+		port.close();
+		Promise.resolve()
+			.then(() => iterator.return?.())
+			.catch(() => {});
+	};
+	const awaitRequest = () => {
+		clearTimeout(idle);
+		idle = setTimeout(finish, EXECUTE_TIMEOUT_MS);
+		idle.unref();
+	};
+	port.on('message', async (request: any) => {
+		if (finished) return;
+		if (request?.type !== 'next') return finish();
+		clearTimeout(idle);
+		try {
+			const items = [];
+			let done = false;
+			while (items.length < STREAM_CHUNK_ITEMS) {
+				const step = await iterator.next();
+				if (step.done) {
+					done = true;
+					break;
+				}
+				items.push(await step.value);
+			}
+			if (finished) return;
+			port.postMessage({ items, done });
+			if (done) finish();
+			else awaitRequest();
+		} catch (error) {
+			if (!finished) {
+				try {
+					port.postMessage({ error: toWireError(error) });
+				} catch {}
+			}
+			finish();
+		}
+	});
+	port.on('close', finish);
+	awaitRequest();
+}
+
+/** Requester side: an async iterable that pulls the producer's chunks as it is read. */
+function readStreamedResult(port: MessagePort): AsyncIterable<any> {
+	port.unref();
+	let open = true;
+	const close = (cancel: boolean) => {
+		if (!open) return;
+		open = false;
+		if (cancel) {
+			try {
+				port.postMessage({ type: 'cancel' });
+			} catch {}
+		}
+		port.close();
+	};
+	const pull = () =>
+		new Promise<any>((resolve, reject) => {
+			const onMessage = (reply: any) => {
+				clearTimeout(timer);
+				port.off('close', onClose);
+				resolve(reply);
+			};
+			const onClose = () => {
+				clearTimeout(timer);
+				port.off('message', onMessage);
+				reject(new ServerError('The thread producing an operation result stopped before it finished', 503));
+			};
+			const timer = setTimeout(() => {
+				port.off('message', onMessage);
+				port.off('close', onClose);
+				reject(new ServerError('Timed out waiting for another thread to continue an operation result', 503));
+			}, EXECUTE_TIMEOUT_MS);
+			timer.unref();
+			port.once('message', onMessage);
+			port.once('close', onClose);
+			port.postMessage({ type: 'next' });
+		});
+	return {
+		[Symbol.asyncIterator]() {
+			let items: any[] = [];
+			let index = 0;
+			let done = false;
+			return {
+				async next() {
+					while (index >= items.length) {
+						if (done || !open) return { done: true, value: undefined };
+						let reply;
+						try {
+							reply = await pull();
+						} catch (error) {
+							close(true);
+							throw error;
+						}
+						if (reply?.error) {
+							close(false);
+							throw toForwardedError(reply.error);
+						}
+						items = reply?.items ?? [];
+						index = 0;
+						if (reply?.done) {
+							done = true;
+							close(false);
+						}
+					}
+					return { done: false, value: items[index++] };
+				},
+				async return() {
+					close(!done);
+					return { done: true, value: undefined };
+				},
+			};
+		},
+	};
 }

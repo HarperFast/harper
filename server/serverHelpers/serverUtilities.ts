@@ -37,6 +37,7 @@ import { transformReq } from '../../utility/common_utils.ts';
 import { server } from '../Server.ts';
 const operationLog = harperLogger.loggerWithTag('operation');
 import * as analytics from '../../resources/analytics/read.ts';
+import { historyConfigured } from '../../resources/analytics/historyConfig.ts';
 import * as operationFunctionCaller from '../../utility/OperationFunctionCaller.ts';
 import type { OperationRequest, OperationRequestBody } from '../operationsServer.ts';
 import type { Context } from '../../resources/ResourceInterface.ts';
@@ -54,6 +55,7 @@ import * as previewOperations from '../../components/previewOperations.ts';
 import { contextStorage } from '../../resources/transaction.ts';
 import {
 	announceRegisteredOperation,
+	canReachMainThread,
 	forwardToMainThread,
 	getRemoteOperationFunction,
 	setLocalOperationDispatch,
@@ -286,6 +288,15 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 	}
 	// a pull's job worker gets its credentials from the main thread's spawn, so the job is created there
 	if (!forwarded && !isMainThread && isArchivePull(json)) return forwardToMainThread(json.operation, bypassAuth);
+	// analytics history is opened and read only on the main thread
+	if (
+		!forwarded &&
+		!isMainThread &&
+		ANALYTICS_HISTORY_OPERATIONS.has(json.operation) &&
+		historyConfigured() &&
+		canReachMainThread()
+	)
+		return forwardToMainThread(json.operation, bypassAuth);
 	let getOpResult: OperationFunctionObject;
 	try {
 		getOpResult = getOperationFunction(json);
@@ -683,6 +694,12 @@ async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResu
 	}
 	return executeJob(json);
 }
+
+const ANALYTICS_HISTORY_OPERATIONS = new Set<string>([
+	terms.OPERATIONS_ENUM.GET_ANALYTICS,
+	terms.OPERATIONS_ENUM.LIST_METRICS,
+	terms.OPERATIONS_ENUM.DESCRIBE_METRIC,
+]);
 
 // with a payload too it is refused where it is, since an upload stream cannot be forwarded
 function isArchivePull(json: OperationRequestBody): boolean {

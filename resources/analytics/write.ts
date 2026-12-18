@@ -26,6 +26,9 @@ import {
 import { getTransactionQueueDepths, setCommitLatencyRecorder } from '../DatabaseTransaction.ts';
 import { contextStorage } from '../transaction.ts';
 import { RocksDatabase, type TransactionLogStats } from '@harperfast/rocksdb-js';
+import { historyConfigured } from './historyConfig.ts';
+import { closeHistoryStore, writeHistoryCycle } from './history.ts';
+import type { Cycle } from './historyStore.ts';
 
 const log = forComponent('analytics').conditional;
 const isBun = typeof globalThis.Bun !== 'undefined';
@@ -258,6 +261,7 @@ export function flushAnalyticsForExit(): Promise<void> {
 		if (!parentPort) {
 			while (pendingRawAnalyticsWrites.size) await Promise.allSettled(pendingRawAnalyticsWrites);
 			await RawAnalyticsTable?.primaryStore.committed;
+			await closeHistoryStore(runningAggregation);
 		}
 	}));
 }
@@ -445,14 +449,21 @@ function getHostNodeId(hostname: string) {
 	return nodeId;
 }
 
-function storeMetric(table: Table, metric: Metric) {
+function storeMetric(table: Table, metric: Metric, distribution?: ArrayLike<unknown>) {
 	// Skip writes in read-only mode
 	if (isReadOnlyMode()) return;
 	const nodeId = getHostNodeId(server.hostname);
+	const time = getNextMonotonicTime();
 	const metricValue = {
-		id: [getNextMonotonicTime(), nodeId],
+		id: [time, nodeId],
 		...metric,
 	};
+	// the cycle's history entry vouches for exactly the ids minted here
+	if (historyCycle) {
+		historyCycle.rows.push({ row: { ...metric }, distribution });
+		if (!(historyCycle.min <= time)) historyCycle.min = time;
+		historyCycle.max = time;
+	}
 	log.trace?.(`storing metric ${JSON.stringify(metricValue)}`);
 	try {
 		Promise.resolve(table.put(metricValue.id, metricValue)).catch(logMetricWriteError);
@@ -1077,6 +1088,10 @@ export function findLastAggregationTime(
 }
 
 let aggregationRunning = false;
+let runningAggregation: Promise<void> | undefined;
+// The rows the running cycle stores, for its analytics history entry, and the last id the previous cycle minted.
+let historyCycle: Cycle | undefined;
+let historyPrevious: number | undefined;
 
 /** Two cycles reading the same cursor roll the same window up twice, and the scheduler does not
  * await its callback. */
@@ -1084,9 +1099,10 @@ export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
 	if (aggregationRunning) return;
 	aggregationRunning = true;
 	try {
-		await aggregation(fromPeriod, toPeriod);
+		await (runningAggregation = aggregation(fromPeriod, toPeriod));
 	} finally {
 		aggregationRunning = false;
+		runningAggregation = undefined;
 	}
 }
 
@@ -1127,6 +1143,11 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	}
 	// was the last aggregation too recent to calculate a whole period?
 	if (!aggregationBehind && lastForPeriod !== undefined && Date.now() - toPeriod < lastForPeriod) return;
+	// a cycle that failed part way still minted ids, so the next entry must not claim to follow the one before it
+	if (historyCycle?.max > 0) historyPrevious = historyCycle.max;
+	historyCycle = historyConfigured()
+		? { rows: [], min: undefined, max: undefined, previous: historyPrevious }
+		: undefined;
 	let firstForPeriod;
 	const aggregateActions = new Map();
 	const distributions = new Map();
@@ -1293,9 +1314,9 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 		Object.assign(action, { p1, p10, p25, median, p75, p90, p95, p99, p999 });
 	}
 	let hasUpdates;
-	for (const [, value] of aggregateActions) {
+	for (const [key, value] of aggregateActions) {
 		value.time = lastTime;
-		storeMetric(analyticsTable, value);
+		storeMetric(analyticsTable, value, distributions.get(key));
 		hasUpdates = true;
 	}
 	if (hasUpdates) {
@@ -1365,6 +1386,13 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 
 	// node storage metric (total HDB directory size)
 	await storeNodeStorageMetric(analyticsTable);
+
+	const cycle = historyCycle;
+	historyCycle = undefined;
+	if (cycle) {
+		if (cycle.max > 0) historyPrevious = cycle.max;
+		await writeHistoryCycle(cycle);
+	}
 }
 let lastIdle = 0;
 let lastActive = 0;
