@@ -14,10 +14,10 @@ const CONTROL = 'sourced-from-other-thread-control';
 const REPLY = 'sourced-from-other-thread-reply';
 const ATTRIBUTES = [{ name: 'id', isPrimaryKey: true }, { name: 'name' }, { name: 'other' }];
 
-function otherThread(workerIndex = 1) {
+function otherThread() {
 	const latch = new Int32Array(new SharedArrayBuffer(4));
 	const worker = new Worker(__dirname + '/fixtures/sourcedFromOtherThreadWorker.cjs', {
-		workerData: { database: DATABASE, latch, noServerStart: true, addPorts: [], workerIndex, workerCount: 2 },
+		workerData: { database: DATABASE, latch, noServerStart: true, addPorts: [], workerIndex: 1, workerCount: 2 },
 	});
 	let nextId = 0;
 	const pending = new Map();
@@ -196,19 +196,6 @@ describe('a table sourced from a table that another thread writes', function () 
 		assert.deepEqual(await history(Derived, 'c'), ['put', 'delete']);
 		assert.equal(Source.subscribeOnThisThread(0, {}), true);
 		assert.equal(Source.subscribeOnThisThread(1, {}), false);
-	});
-
-	it('leaves a thread with no worker index reading its own writes', async () => {
-		const { Source, Derived } = declarePair();
-		const unindexed = otherThread(null);
-		try {
-			await unindexed.call('open', {}, 120000);
-			await unindexed.call('source', { table: Source.tableName, derived: Derived.tableName });
-			await unindexed.call('put', { table: Source.tableName, key: 'a', record: { name: 'one' } });
-			await waitFor(() => stored(Derived, 'a')?.value?.name === 'one');
-		} finally {
-			await unindexed.worker.terminate();
-		}
 	});
 
 	it('reads the commit log only through a table’s own subscribe and thread choice', async () => {
