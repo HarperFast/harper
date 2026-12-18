@@ -24,8 +24,8 @@ export function historyStorePath(): string {
 
 /** The open store, or undefined when history is not active here: off, on a worker, or not openable in this process. */
 export function getHistoryStore(): HistoryStore | undefined {
-	if (store) return store;
 	if (unavailable || !isMainThread || !historyConfigured()) return undefined;
+	if (store) return store;
 	try {
 		store = new HistoryStore(
 			historyStorePath(),
