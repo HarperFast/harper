@@ -2518,6 +2518,30 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 		assert.strictEqual(existsSync(filePath + '.repair'), false);
 	});
 
+	it('#5527: repairBlobFile settles when its store refuses the unlock, as a closed one does', async () => {
+		const { blob, filePath, store } = await savedBlob('repair-unlock-refused', randomBytes(25000));
+		stampHeaderType(filePath, 0xfe);
+		const lockKeys = [getFileId(blob) + ':blob', filePath + '.repair:blob'];
+		const unlock = store.unlock;
+		store.unlock = () => {
+			throw new Error('Database not open');
+		};
+		try {
+			const saving = repairBlobFile(blob, Readable.from(randomBytes(25000)), () => 24999);
+			assert.ok(saving, 'repair should start');
+			let settled = false;
+			saving.then(
+				() => (settled = true),
+				() => (settled = true)
+			);
+			await waitFor(() => settled, { message: 'a repair whose unlock throws must still settle' });
+			await assert.rejects(saving, /Blob repair source size mismatch/);
+		} finally {
+			store.unlock = unlock;
+			for (const lockKey of lockKeys) store.unlock(lockKey);
+		}
+	});
+
 	it('repairBlobFile contains a throwing source-size getter and releases both locks', async () => {
 		const { blob, filePath, store } = await savedBlob('repair-source-size-error', randomBytes(25000));
 		stampHeaderType(filePath, 0xfe);

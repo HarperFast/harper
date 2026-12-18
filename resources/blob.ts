@@ -2241,9 +2241,15 @@ function writeBlobWithStream(
 		let armIdleTimer: (() => void) | undefined;
 		let idleTimeoutMs = 0;
 		let compressedStream: any;
+		// Never throws: every caller settles the repair next, and a store closed mid-repair refuses the
+		// unlock. A repair that never settled would keep its receive registration for good (harper#5527).
 		function unlockWriteLocks() {
-			if (repairTempLockKey) store.unlock(repairTempLockKey);
-			store.unlock(lockKey);
+			try {
+				if (repairTempLockKey) store.unlock(repairTempLockKey);
+				store.unlock(lockKey);
+			} catch (error) {
+				logger.debug?.('Could not release blob repair locks', error);
+			}
 		}
 		function closeWriteStreamFile() {
 			const fd = (writeStream as any)?.fd;
