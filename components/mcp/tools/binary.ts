@@ -65,14 +65,24 @@ function setOwn(target: Record<string, unknown>, key: string, value: unknown): v
 	else target[key] = value;
 }
 
+const BASE64_ALPHABET = /^[A-Za-z0-9+/]*={0,2}$/;
+
+// RFC 4648 §4 with padding, with no bits set past the last byte (`AB==` decodes like `AA==`). Checked without a
+// repeated group, which would overflow the regex backtrack stack on a multi-megabyte value.
+function isCanonicalBase64(value: string): boolean {
+	if (value.length % 4 !== 0 || !BASE64_ALPHABET.test(value)) return false;
+	if (value.endsWith('==')) return 'AQgw'.includes(value[value.length - 3]);
+	if (value.endsWith('=')) return 'AEIMQUYcgkosw048'.includes(value[value.length - 2]);
+	return true;
+}
+
 function decodeBase64(value: string, path: string): Buffer {
-	const bytes = Buffer.from(value, 'base64');
-	if (bytes.toString('base64') !== value) {
+	if (!isCanonicalBase64(value)) {
 		throw new ClientError(
 			`"${path}" is not valid base64: binary attributes take standard base64 with padding (RFC 4648)`
 		);
 	}
-	return bytes;
+	return Buffer.from(value, 'base64');
 }
 
 function decodeValue(value: unknown, plan: Base64Plan, path: string): unknown {
@@ -141,8 +151,9 @@ async function readBlob(blob: Blob, limit: number, path: string, signal: AbortSi
 	} catch (error) {
 		throw unreadable(path, error);
 	}
+	let cancelling: Promise<void> | undefined;
 	const cancelOnAbort = () => {
-		reader.cancel(signal!.reason).catch(() => {});
+		cancelling ??= reader.cancel(signal!.reason).catch(() => {});
 	};
 	signal?.addEventListener('abort', cancelOnAbort, { once: true });
 	const chunks: Uint8Array[] = [];
@@ -163,7 +174,7 @@ async function readBlob(blob: Blob, limit: number, path: string, signal: AbortSi
 			chunks.push(chunk.value);
 		}
 	} catch (error) {
-		await reader.cancel().catch(() => {});
+		await (cancelling ??= reader.cancel().catch(() => {}));
 		throw error;
 	} finally {
 		signal?.removeEventListener('abort', cancelOnAbort);
@@ -235,8 +246,9 @@ export class PreparedResult {
 
 	#walkArray(array: unknown[], mustCopy: boolean): unknown[] {
 		const frame = this.#values.length;
+		const length = array.length;
 		let changed = mustCopy;
-		for (let index = 0; index < array.length; index++) {
+		for (let index = 0; index < length; index++) {
 			const element = array[index];
 			this.#keys.push(index);
 			const result = this.#walk(element, index, true);
@@ -291,6 +303,7 @@ export class PreparedResult {
 	}
 
 	async readBlobs(signal?: AbortSignal): Promise<unknown> {
+		signal?.throwIfAborted();
 		const blobs = this.#blobs;
 		if (!blobs) return this.value;
 		let knownTotal = 0;
@@ -311,7 +324,6 @@ export class PreparedResult {
 			if (Array.isArray(pending.holder)) pending.holder[pending.key as number] = encoded;
 			else setOwn(pending.holder!, pending.key as string, encoded);
 		}
-		signal?.throwIfAborted();
 		return this.value;
 	}
 }

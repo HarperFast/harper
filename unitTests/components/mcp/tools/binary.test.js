@@ -151,6 +151,15 @@ describe('mcp/tools/binary — decodeBase64Arguments', () => {
 		});
 	}
 
+	it('checks a multi-megabyte value without exhausting the regex stack', () => {
+		const bytes = Buffer.alloc(10 * 1024 * 1024, 0xab);
+		assert.ok(decodeBase64Arguments({ data: bytes.toString('base64') }, plan).data.equals(bytes));
+		assert.throws(
+			() => decodeBase64Arguments({ data: bytes.toString('base64').slice(0, -4) + 'qx==' }, plan),
+			/"data"/
+		);
+	});
+
 	it('names an array element by its index', () => {
 		assert.throws(() => decodeBase64Arguments({ chunks: ['AA==', 'AA'] }, plan), /"chunks\[1\]" is not valid base64/);
 	});
@@ -349,7 +358,7 @@ describe('mcp/tools/binary — PreparedResult', () => {
 			return new ReadableStream({
 				async pull(streamController) {
 					const { done, value } = await reader.read();
-					if (done) return new Promise(() => {}); // stalls; only the abort ends the read
+					if (done) return new Promise(() => {});
 					streamController.enqueue(value);
 				},
 				cancel() {

@@ -1,4 +1,3 @@
-// Reads what BinaryDoc stored, as hex, so the test checks the bytes without going through MCP.
 export class BinaryDocBytes extends Resource {
 	static loadAsInstance = false;
 	async get(target) {

@@ -299,6 +299,29 @@ describe('mcp/tools/application — where binary conversion does not apply', () 
 		assert.ok(received.data.equals(Buffer.from([0, 1])));
 	});
 
+	it('passes a compound key with Bytes parts to update_* as given', async () => {
+		let receivedId;
+		let received;
+		const Compound = customResource({
+			verbs: ['put'],
+			attributes: [
+				{ name: 'id', isPrimaryKey: true, type: 'array', elements: { type: 'Bytes' } },
+				{ name: 'data', type: 'Bytes' },
+			],
+			statics: {
+				put: async (target, body) => {
+					receivedId = target.id;
+					received = body;
+				},
+			},
+		});
+		register([['Compound', Compound]]);
+		const result = await call('update_Compound', { id: ['a', 'AAE='], data: 'AAE=' });
+		assert.strictEqual(result.isError, undefined, JSON.stringify(result));
+		assert.deepStrictEqual(receivedId, ['a', 'AAE=']);
+		assert.ok(received.data.equals(Buffer.from([0, 1])));
+	});
+
 	it('leaves a get_* result alone when the author declared its outputSchema', async () => {
 		const Authored = customResource({
 			verbs: ['get'],

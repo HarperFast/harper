@@ -639,10 +639,11 @@ function makeGetHandler(toolName: string, path: string, capturedClass: ResourceC
 			const data = await ResourceClass.get!(target, buildContext(context.user));
 			if (hasAuthoredOutputSchema(ResourceClass, 'get')) return wrapToolResult(data);
 			const prepared = new PreparedResult(data);
-			return (
-				rejectArrayForSchemaBearingVerb(toolName, 'get', prepared.value, ResourceClass) ??
-				wrapToolResult(await prepared.readBlobs(context.signal))
-			);
+			const rejected = rejectArrayForSchemaBearingVerb(toolName, 'get', prepared.value, ResourceClass);
+			if (rejected) return rejected;
+			const value = await prepared.readBlobs(context.signal);
+			context.signal?.throwIfAborted();
+			return wrapToolResult(value);
 		} catch (err) {
 			return wrapError(toolName, err);
 		}
@@ -674,7 +675,9 @@ function makeSearchHandler(toolName: string, path: string, capturedClass: Resour
 			const page = hasMore ? rows.slice(0, limit) : rows;
 			const result: { rows: unknown[]; nextCursor?: string } = { rows: page };
 			if (hasMore) result.nextCursor = encodeCursor(offset + limit);
-			return wrapToolResult(await new PreparedResult(result).readBlobs(context.signal));
+			const value = await new PreparedResult(result).readBlobs(context.signal);
+			context.signal?.throwIfAborted();
+			return wrapToolResult(value);
 		} catch (err) {
 			return wrapError(toolName, err);
 		}
