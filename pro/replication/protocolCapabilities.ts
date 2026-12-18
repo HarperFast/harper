@@ -114,6 +114,7 @@ export interface ResolvedPeerCapabilities {
 	ownOriginRecovery: number;
 	blobResend: number;
 	logAnswer: number;
+	liveBlobReuse: number;
 }
 
 /** Coerces, because the comparison it replaces did: see the kind table in DESIGN.md. */
@@ -171,6 +172,7 @@ export function resolvePeerCapabilities(
 		ownOriginRecovery: resolveLevel(bag?.ownOriginRecovery, OWN_ORIGIN_RECOVERY_CAPABILITY, 0),
 		blobResend: resolveLevel(bag?.blobResend, BLOB_RESEND_CAPABILITY, 0),
 		logAnswer: resolveLevel(bag?.logAnswer, LOG_ANSWER_CAPABILITY, 0),
+		liveBlobReuse: bag?.liveBlobReuse === 1 ? 1 : 0,
 	});
 }
 
@@ -273,6 +275,7 @@ export function buildLocalCapabilities(
 		ownOriginRecovery: perOriginLogs ? OWN_ORIGIN_RECOVERY_CAPABILITY : 0,
 		blobResend: BLOB_RESEND_CAPABILITY,
 		logAnswer: perOriginLogs ? LOG_ANSWER_CAPABILITY : 0,
+		liveBlobReuse: 1,
 	});
 }
 
@@ -295,7 +298,8 @@ export function samePeerCapabilities(a: ResolvedPeerCapabilities | undefined, b:
 		a.confirmationMarkers === b.confirmationMarkers &&
 		a.ownOriginRecovery === b.ownOriginRecovery &&
 		a.blobResend === b.blobResend &&
-		a.logAnswer === b.logAnswer
+		a.logAnswer === b.logAnswer &&
+		a.liveBlobReuse === b.liveBlobReuse
 	);
 }
 

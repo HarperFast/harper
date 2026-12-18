@@ -82,6 +82,9 @@ type StorageInfo = {
 	// Slices share this state with their source, so condemning either instance invalidates every view
 	// that can still re-encode the same fileId.
 	fileState?: { discarded?: boolean };
+	// A replication transfer can supply more than one apply transaction. Its files are
+	// owned by the receive path until apply; an individual skipped write cannot discard one.
+	replicationReceive?: boolean;
 	// The file `blobFileMissingOrIncompleteAsync` last found damaged, for the locked recheck to recognize
 	probedDamage?: { fileSize: number; header: Buffer };
 };
@@ -2754,6 +2757,24 @@ export function getFileId(blob: Blob): string {
 	return storageInfoForBlob.get(blob)?.fileId;
 }
 
+export function markReplicatedBlobReceive(blob: Blob): void {
+	const storageInfo = storageInfoForBlob.get(blob);
+	if (storageInfo) storageInfo.replicationReceive = true;
+}
+
+/** Keep the decoded wire descriptor while substituting a verified local backing file. */
+export function useReplicatedBlobFile(descriptor: Blob, localBlob: Blob): Blob {
+	const local = storageInfoForBlob.get(localBlob);
+	storageInfoForBlob.set(descriptor, {
+		storageIndex: local.storageIndex,
+		fileId: local.fileId,
+		store: local.store,
+		storedCodec: local.storedCodec,
+		replicationReceive: true,
+	});
+	return descriptor;
+}
+
 export function isSaving(blob: Blob): Promise<void> {
 	return storageInfoForBlob.get(blob)?.saving;
 }
@@ -3770,7 +3791,7 @@ export function cleanupUnusedBlobs(blobs: Blob[] | undefined, retainedFileIds?: 
 	if (!blobs?.length) return;
 	for (const blob of blobs) {
 		const storageInfo = storageInfoForBlob.get(blob);
-		if (!storageInfo?.fileId || (blob as FileBackedBlob).saveInRecord) continue; // no file written, nothing to clean up
+		if (!storageInfo?.fileId || storageInfo.replicationReceive || (blob as FileBackedBlob).saveInRecord) continue;
 		if (retainedFileIds?.has(storageInfo.fileId)) continue; // the committed record still references this blob
 		// Tombstone the instance as soon as the deletion is DECIDED, not when the unlink is issued: the
 		// unlink waits for an in-flight save to settle, and a re-store in that window would otherwise
