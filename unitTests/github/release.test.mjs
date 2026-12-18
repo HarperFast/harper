@@ -425,7 +425,7 @@ if (args[0] === 'view') {
 			it('publishes an absent version under the throwaway tag only, moving no tag', () => {
 				const result = publish();
 				assert.strictEqual(result.status, 0, result.stderr);
-				assert.deepStrictEqual(writes(), [`publish ${archive} --access=public --tag=tmp-publish-5.5.0`]);
+				assert.deepStrictEqual(writes(), [`publish ${archive} --access=public --tag=tmp-publish-5.5.0 --provenance`]);
 				assert.deepStrictEqual(current().harper, {
 					versions: { '5.4.3': 'sha512-old', '5.5.0': integrity() },
 					tags: { 'latest': '5.4.3', 'tmp-publish-5.5.0': '5.5.0' },
@@ -1060,10 +1060,7 @@ done
 				trusted.map((step) => step.name),
 				['Publish harper', 'Publish @harperfast/harper', 'Publish @harperfast/harper-pro']
 			);
-			for (const step of trusted) {
-				assert.strictEqual(token(step), '', step.name);
-				assert.strictEqual(step.env.NPM_CONFIG_PROVENANCE, 'true', step.name);
-			}
+			for (const step of trusted) assert.strictEqual(token(step), undefined, step.name);
 			const platform = publishing.find((step) => step.name === 'Publish the platform packages');
 			assert.strictEqual(token(platform), '${{ secrets.NPM_TOKEN }}');
 			for (const step of jobs['npm-tags'].steps.filter((step) => /release-npm\.sh promote/.test(step.run ?? ''))) {

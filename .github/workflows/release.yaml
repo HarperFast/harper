@@ -349,20 +349,11 @@ jobs:
       # Trusted publishing (OIDC) only: with no token to fall back on, a misconfigured trusted publisher fails the
       # publish rather than going unnoticed.
       - name: Publish harper
-        env:
-          NODE_AUTH_TOKEN: ''
-          NPM_CONFIG_PROVENANCE: 'true'
         run: .github/scripts/release-npm.sh publish harper "$VERSION" "release/release-packages/harper-$VERSION.tgz"
       - name: Publish @harperfast/harper
-        env:
-          NODE_AUTH_TOKEN: ''
-          NPM_CONFIG_PROVENANCE: 'true'
         run: .github/scripts/release-npm.sh publish @harperfast/harper "$VERSION" "release/release-packages/harperfast-harper-$VERSION.tgz"
       - name: Publish @harperfast/harper-pro
         if: env.HAS_PRO == 'true'
-        env:
-          NODE_AUTH_TOKEN: ''
-          NPM_CONFIG_PROVENANCE: 'true'
         run: .github/scripts/release-npm.sh publish @harperfast/harper-pro "$VERSION" "release/release-packages/harperfast-harper-pro-$VERSION.tgz"
 
   # Floating tags move one release at a time: each writer job below is serialized across releases and decides
