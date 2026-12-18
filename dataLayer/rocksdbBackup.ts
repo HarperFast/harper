@@ -1546,13 +1546,17 @@ export async function restoreBackupOffline(
 	validateDatabaseName(databaseName);
 	if (targetDatabase !== undefined) validateDatabaseName(targetDatabase);
 	const target = targetDatabase ?? databaseName;
+	const databaseDir = resolveDatabasePath(target);
+	// before publishRestore can finish an earlier committed restore, as online and on_restart refuse:
+	// publishing it would expose two engines under one name, so startup is left to finish it
+	assertRestoreTargetNotLmdb(databaseDir, target);
 	return publishRestore({
 		route: 'offline',
 		sourceDatabase: databaseName,
 		targetDatabase: target,
 		inPlace: target === databaseName,
 		backupDir: backupDirForDatabase(databaseName),
-		databaseDir: resolveDatabasePath(target),
+		databaseDir,
 		blobRoots: getBlobPathsForDatabaseName(target),
 		requestedBackupId,
 		allowEngineOnly,

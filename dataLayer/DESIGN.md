@@ -112,8 +112,9 @@ lock blocks a claim until it has.
   `source` line (`assertTargetClaimable`), never by a pin, except a marker that predates the line
   (harper#3106). `assertRestoreTargetNotLmdb` checks for a sibling `.mdb` (`pathPresent`: a lookup fault refuses, and
   at startup costs an attempt) at admission on each managed-backup restore
-  route, before any in-place or recovery exemption (an archive's job is refused instead where its staging is
-  released); `resumableReceipt` first requires a resumable
+  route, before any in-place or recovery exemption and before finishing a committed restore, which
+  startup finishes instead: a live publication would load both engines under one name. An archive's job is
+  refused where its staging is released. `resumableReceipt` first requires a resumable
   receipt for resume, so a nonexistent resume never claims a target. An in-place RocksDB restore is
   admitted, and any repository may claim a target whose whole replaced footprint (directory, plus blob
   roots when the backup restores blobs) is empty. LMDB creation uses a different exclusion key from the

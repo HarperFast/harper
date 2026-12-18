@@ -794,7 +794,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 		try {
 			assertRestoreTargetNotLmdb(receipt.database_path, receipt.database);
 		} catch (error: any) {
-			// a fault reading the sibling path is not a refusal: the catch below spends an attempt on it
+			// a fault reading the sibling path is not a refusal
 			if (error?.syscall) throw error;
 			await failAttempt(lock, receipt, error.message, true);
 			return false;
