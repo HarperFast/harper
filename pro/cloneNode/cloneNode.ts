@@ -246,6 +246,7 @@ let restartPlanned = false;
 let leaderSessionId: string | undefined;
 let leaderSessionExpiresAt: number | undefined;
 let leaderSessionRenewal: ReturnType<typeof setTimeout> | undefined;
+let leaderSessionRenewing: Promise<void> | undefined;
 const copyFailures = new Map<string, { count: number; message: string }>();
 
 export async function cloneNode(): Promise<void> {
@@ -799,7 +800,7 @@ async function stopUnfinishedClone(reason: string, { keepAttempt = false } = {})
 	// that copy because it had lost them. Retiring the attempt costs a retry a fresh base copy, which is
 	// why a stop a restart can resume from keeps it.
 	// a kept attempt keeps its session for the restart, but does not renew it while the stopped clone sits idle
-	clearTimeout(leaderSessionRenewal);
+	await stopLeaderSessionRenewal();
 	if (!keepAttempt) {
 		clearCloneAttempt();
 		await endLeaderSession();
@@ -1919,7 +1920,19 @@ function scheduleLeaderSessionRenewal(delay?: number): void {
 	clearTimeout(leaderSessionRenewal);
 	if (!leaderSessionId || leaderSessionExpiresAt === undefined) return;
 	delay ??= Math.max(leaderSessionExpiresAt - Date.now(), 0) / 2;
-	leaderSessionRenewal = setTimeout(renewLeaderSessionNow, Math.min(delay, MAX_TIMER_DELAY_MS)).unref();
+	leaderSessionRenewal = setTimeout(
+		() => {
+			leaderSessionRenewing = renewLeaderSessionNow().finally(() => (leaderSessionRenewing = undefined));
+		},
+		Math.min(delay, MAX_TIMER_DELAY_MS)
+	).unref();
+}
+
+/** A renewal already running can adopt a new session and reschedule, so it is awaited before the timer is cleared again. */
+async function stopLeaderSessionRenewal(): Promise<void> {
+	clearTimeout(leaderSessionRenewal);
+	await leaderSessionRenewing;
+	clearTimeout(leaderSessionRenewal);
 }
 
 async function renewLeaderSessionNow(): Promise<void> {
@@ -1944,7 +1957,7 @@ async function renewLeaderSessionNow(): Promise<void> {
 
 /** The saved file outlives a failed logout, so a later start can still retire the session. */
 async function endLeaderSession(): Promise<void> {
-	clearTimeout(leaderSessionRenewal);
+	await stopLeaderSessionRenewal();
 	if (!leaderSessionId) return;
 	try {
 		await closeLeaderSession(leaderURL, leaderSessionId, !allowSelfSigned);
