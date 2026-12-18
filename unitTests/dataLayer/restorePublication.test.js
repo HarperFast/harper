@@ -311,7 +311,7 @@ describeUnlessLmdb('restore publication', function () {
 			['offline', (fixture) => restoreBackupOffline(fixture.name, fixture.backupId)],
 			['online', (fixture) => requestRestore(fixture.name, { backup_id: fixture.backupId })],
 			['on_restart', (fixture) => requestRestore(fixture.name, { backup_id: fixture.backupId, on_restart: true })],
-			// every request route's finisher, a queued archive job's included
+			// the finisher every request route reaches before its claim
 			['finishing', (fixture) => finishOutstandingRestore(fixture.dir)],
 		]) {
 			it(`refuses ${route === 'finishing' ? 'finishing' : `an ${route} restore`} beside an LMDB file before it publishes an earlier committed restore`, async function () {
@@ -322,7 +322,7 @@ describeUnlessLmdb('restore publication', function () {
 				try {
 					await assert.rejects(
 						restore(fixture),
-						(error) => error.statusCode === 409 && /LMDB database already exists/.test(error.message)
+						(error) => error.statusCode === 409 && /applied but not published.*move only the LMDB/.test(error.message)
 					);
 					assert.strictEqual(receiptOf(fixture.dir).state, 'committed', 'left for startup to finish');
 					assert.strictEqual(restoreMarkerPresent(fixture.dir), true);

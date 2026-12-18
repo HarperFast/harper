@@ -261,8 +261,8 @@ export async function finishOutstandingRestore(databaseDir: string, reload?: () 
 	try {
 		const again = readRestoreReceipt(databaseDir);
 		if (again.kind === 'valid' && again.receipt.state === 'committed') {
-			// a request publishing it beside an LMDB file would load both engines under one name; startup
-			// publishes through finishWithLock instead, with nothing to refuse
+			// published beside an LMDB file, both engines would claim the name at the next load; startup
+			// publishes through finishWithLock instead, with no request to refuse
 			assertRestoreTargetNotLmdb(databaseDir, again.receipt.database);
 			publishCommittedRestore(lock, again.receipt);
 			published = again.receipt;
