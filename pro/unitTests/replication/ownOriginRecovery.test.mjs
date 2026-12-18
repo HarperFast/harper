@@ -331,6 +331,42 @@ describe('a returned own message', () => {
 			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'mixed', entry.version), false);
 		});
 
+		it('is not held when a publish to the same topic in its transaction reuses a stored blob', async () => {
+			await Media.put('pair', { payload: await createBlob(Buffer.alloc(64 * 1024, 5)) });
+			const reused = (await Media.get('pair')).payload;
+			const inline = await createBlob(Buffer.alloc(64 * 1024, 6));
+			await transaction({}, async () => {
+				await Media.publish('pair', { payload: inline });
+				await Media.publish('pair', { payload: reused });
+			});
+			const pair = logged().filter(
+				(logEntry) => logEntry.type === 'message' && logEntry.tableId === Media.tableId && logEntry.recordId === 'pair'
+			);
+			const [first, second] = pair.slice(-2);
+			assert.ok(
+				first.txnLogKey === second.txnLogKey && first.version === second.version,
+				'premise: both publishes share a key and an identity'
+			);
+			const atKey = ownMessagesLoggedAt(auditStore, first.txnLogKey, storeFor);
+			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'pair', first.version), false);
+		});
+
+		it('is not held when the record decoder cannot read its entry', () => {
+			const flagged = {
+				txnLogKey: 5,
+				type: 'message',
+				tableId: Media.tableId,
+				recordId: 'malformed',
+				version: 5,
+				extendedType: HAS_BLOBS,
+				endTxn: true,
+				// a truncated string, which the record decoder would otherwise read as null
+				getBinaryValue: () => Buffer.from([0xd9, 0x40]),
+			};
+			const atKey = ownMessagesLoggedAt({ getRange: () => [flagged] }, 5, storeFor);
+			assert.strictEqual(isHeldOwnMessage(atKey, Media.tableId, 'malformed', 5), false);
+		});
+
 		it('is not held when its entry cannot be decoded, while a message beside it without blobs still is', () => {
 			const message = { txnLogKey: 5, type: 'message', tableId: 3, version: 5 };
 			const flagged = { ...message, recordId: 'unreadable', extendedType: HAS_BLOBS };

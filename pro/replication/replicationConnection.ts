@@ -219,6 +219,7 @@ import {
 	type ResolvedPeerCapabilities,
 } from './protocolCapabilities.ts';
 import {
+	decodeStrictly,
 	HAS_STRUCTURE_UPDATE,
 	isMissingStructureError,
 	lastMetadata,
@@ -4626,13 +4627,14 @@ const ownMessageIdentity = (tableId: number, id: any, version: number) =>
  */
 function ownMessageHoldsItsBlobs(entry: any, primaryStoreFor: ((tableId: number) => any) | undefined): boolean {
 	let referencesFile = false;
+	let value: unknown;
 	try {
 		const primaryStore = primaryStoreFor?.(entry.tableId);
 		if (!primaryStore) return false;
 		// the callback sees every file reference the binary holds, whatever value it is nested in; inline bytes
-		// never reach it
-		decodeWithBlobCallback(
-			() => primaryStore.decoder.decode(entry.getBinaryValue(), { noMetadata: true }),
+		// never reach it. Strictly, since the record decoder otherwise turns a failed decode into null.
+		value = decodeWithBlobCallback(
+			() => decodeStrictly(() => primaryStore.decoder.decode(entry.getBinaryValue(), { noMetadata: true })),
 			() => {
 				referencesFile = true;
 			},
@@ -4641,7 +4643,7 @@ function ownMessageHoldsItsBlobs(entry: any, primaryStoreFor: ((tableId: number)
 	} catch {
 		return false;
 	}
-	return !referencesFile;
+	return value != null && !referencesFile;
 }
 
 /**
@@ -4655,17 +4657,20 @@ export function ownMessagesLoggedAt(
 	primaryStoreFor?: (tableId: number) => any
 ): Set<string> {
 	const logged = new Set<string>();
+	// publishes to one topic in one transaction share an identity, so one this read cannot vouch for withdraws it
+	const unprovable = new Set<string>();
 	// several transactions can share a key
 	let unfinished: string[] = [];
 	try {
 		const range: any = auditStore.getRange({ start: txnLogKey, exactStart: true, log: 'local' });
 		for (const entry of range) {
 			if (entry.txnLogKey !== txnLogKey) break;
-			if (
-				entry.type === 'message' &&
-				(!(entry.extendedType & HAS_BLOBS) || ownMessageHoldsItsBlobs(entry, primaryStoreFor))
-			)
-				unfinished.push(ownMessageIdentity(entry.tableId, entry.recordId, entry.version));
+			if (entry.type === 'message') {
+				const identity = ownMessageIdentity(entry.tableId, entry.recordId, entry.version);
+				if (!(entry.extendedType & HAS_BLOBS) || ownMessageHoldsItsBlobs(entry, primaryStoreFor))
+					unfinished.push(identity);
+				else unprovable.add(identity);
+			}
 			if (entry.endTxn) {
 				for (const identity of unfinished) logged.add(identity);
 				unfinished = [];
@@ -4679,6 +4684,7 @@ export function ownMessagesLoggedAt(
 			error
 		);
 	}
+	for (const identity of unprovable) logged.delete(identity);
 	return logged;
 }
 
