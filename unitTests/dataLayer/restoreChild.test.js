@@ -463,6 +463,8 @@ describeUnlessLmdb('restore child', function () {
 				encoding: 'utf8',
 				timeout: CHILD_START_MS,
 			});
+			// a Node release without the flag rejects it, and cannot have the defect
+			if (control.status !== 0 && control.stderr.includes('--max-old-space-size-percentage')) this.skip();
 			assert.strictEqual(control.status, 0, control.stderr);
 			// 90% of this machine's memory must be over the cap for the cap to be observable
 			if (Number(control.stdout) < 2 * GIB) this.skip();
@@ -810,7 +812,7 @@ describe('restore child exec arguments', function () {
 });
 
 describe('restore child NODE_OPTIONS', function () {
-	const { childNodeOptions } = require('#src/dataLayer/restoreChildRunner');
+	const { childEnvironment, childNodeOptions } = require('#src/dataLayer/restoreChildRunner');
 
 	it('leaves an unset or empty NODE_OPTIONS as it is', function () {
 		assert.strictEqual(childNodeOptions(undefined), undefined);
@@ -829,12 +831,31 @@ describe('restore child NODE_OPTIONS', function () {
 	});
 
 	it('splits as Node does and quotes what it keeps so Node splits it back the same way', function () {
-		// runs of spaces, quoted spaces, adjacent quoted parts, escapes inside quotes, a literal backslash outside
 		assert.strictEqual(
 			childNodeOptions(
 				'  --require   "./pre load/a.cjs" --title="x"y"z" --max-old-space-size-percentage "90" --conditions "q\\"t\\\\" --require C:\\a\\b.cjs'
 			),
 			'--require "./pre load/a.cjs" --title=xyz --conditions "q\\"t\\\\" --require C:\\a\\b.cjs'
+		);
+	});
+
+	it('filters every spelling of NODE_OPTIONS on Windows, and only NODE_OPTIONS elsewhere', function () {
+		const parent = {
+			NODE_OPTIONS: '--max-old-space-size-percentage=90 --conditions=a',
+			node_options: '--max-old-space-size-percentage=90 --conditions=b',
+			PATH: '/bin',
+		};
+		assert.deepStrictEqual(childEnvironment(parent, 'win32'), {
+			NODE_OPTIONS: '--conditions=a',
+			node_options: '--conditions=b',
+			PATH: '/bin',
+		});
+		assert.deepStrictEqual(childEnvironment(parent, 'linux'), { ...parent, NODE_OPTIONS: '--conditions=a' });
+		assert.deepStrictEqual(childEnvironment({ PATH: '/bin' }, 'linux'), { PATH: '/bin' });
+		assert.strictEqual(
+			parent.NODE_OPTIONS,
+			'--max-old-space-size-percentage=90 --conditions=a',
+			'the parent is unchanged'
 		);
 	});
 });
