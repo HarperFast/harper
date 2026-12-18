@@ -255,9 +255,14 @@ describe('staging a build without activating it', () => {
 				validateCandidate: async (candidateDirPath) => {
 					const modules = path.join(candidateDirPath, workspaceModules);
 					await fs.mkdir(modules, { recursive: true });
-					for (const name of ['harper', 'harperdb']) {
-						await fs.symlink(PACKAGE_ROOT, path.join(modules, name), 'junction');
-					}
+					const caseVariant = PACKAGE_ROOT.replace(/[a-z]/i, (letter) =>
+						letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase()
+					);
+					const install = await fs.realpath(PACKAGE_ROOT);
+					const legacyTarget =
+						(await fs.realpath(caseVariant).catch(() => undefined)) === install ? caseVariant : PACKAGE_ROOT;
+					await fs.symlink(PACKAGE_ROOT, path.join(modules, 'harper'), 'junction');
+					await fs.symlink(legacyTarget, path.join(modules, 'harperdb'), 'junction');
 				},
 			});
 			await prepareApplication(app, { mode: 'activate', artifactId: 'a1' });
@@ -270,34 +275,35 @@ describe('staging a build without activating it', () => {
 		}
 	});
 
-	it('refuses a nested Harper module link to a different directory', async function () {
-		this.timeout(20000);
-		if (process.platform === 'win32') return this.skip();
-		const root = await newRoot('nested-loader-link');
-		await writeLive(root, 'web', 'LIVE v1\n');
-		const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'stage-nested-'));
-		const app = applicationAt(
-			root,
-			'web',
-			await makeTarball({ 'package.json': '{"name":"web","version":"2.0.0"}\n', 'index.js': 'STAGED\n' })
-		);
-
-		await assert.rejects(
-			() =>
-				prepareApplication(app, {
-					mode: 'stage',
-					artifactId: 'a1',
-					validateCandidate: async (candidateDirPath) => {
-						const nested = path.join(candidateDirPath, 'node_modules', 'dep', 'node_modules');
-						await fs.mkdir(nested, { recursive: true });
-						await fs.symlink(outside, path.join(nested, 'harper'), 'dir');
-					},
-				}),
-			/links outside the build/
-		);
-		await fs.rm(root, { recursive: true, force: true });
-		await fs.rm(outside, { recursive: true, force: true });
-	});
+	for (const relativeInstallLink of [false, true]) {
+		const targetDescription = relativeInstallLink ? 'a relative path to the install' : 'a different directory';
+		it(`refuses a nested Harper module link to ${targetDescription}`, async function () {
+			this.timeout(20000);
+			if (process.platform === 'win32') return this.skip();
+			const root = await newRoot('nested-loader-link');
+			try {
+				await assert.rejects(
+					() =>
+						stage(root, 'web', 'a1', 'STAGED\n', {
+							validateCandidate: async (candidateDirPath) => {
+								const nested = path.join(candidateDirPath, 'node_modules', 'dep', 'node_modules');
+								await fs.mkdir(nested, { recursive: true });
+								const target = relativeInstallLink ? path.relative(await fs.realpath(nested), PACKAGE_ROOT) : root;
+								const link = path.join(nested, 'harper');
+								await fs.symlink(target, link, 'dir');
+								assert.strictEqual(
+									await fs.realpath(link),
+									await fs.realpath(relativeInstallLink ? PACKAGE_ROOT : root)
+								);
+							},
+						}),
+					(error) => error.statusCode === 400 && /links outside the build/.test(error.message)
+				);
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		});
+	}
 });
 
 describe('claiming a deployment id', () => {
