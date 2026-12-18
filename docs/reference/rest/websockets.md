@@ -34,7 +34,7 @@ rest:
   subProtocol: [harper-v2, harper-v1]
 ```
 
-The handshake answers the first offered token that is listed (or that another handler on the port registered, as MQTT registers `mqtt`), and a resource reads it from its context as `webSocketProtocol`. When no offered token is listed, Harper answers the first offered token, and `webSocketProtocol` is `undefined`. See [`server.ws()` subprotocols](../http/api.md#subprotocols).
+Every application that serves the same REST route adds the tokens it lists, unless the first of them turned WebSockets off with `webSocket: false`, in which case the route serves no REST WebSockets. The handshake answers the first offered token that is listed (or that another handler on the port registered, as MQTT registers `mqtt`), and a resource reads it from its context as `webSocketProtocol`. When no offered token is listed, Harper answers the first offered token, and `webSocketProtocol` is `undefined`. See [`server.ws()` subprotocols](../http/api.md#subprotocols).
 
 ## Connecting
 

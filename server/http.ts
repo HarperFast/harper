@@ -2235,6 +2235,14 @@ function registerWebSocketProtocols(port: number | string, tokens: readonly stri
 	if (String(port) !== 'all') return;
 	for (const protocols of webSocketProtocolsByPort.values()) for (const token of tokens) protocols.add(token);
 }
+/** Adds `subProtocol`'s tokens to the ports a registration with these options serves, for a handler already there. */
+export function registerWebSocketSubProtocols(
+	options: OnWebSocketOptions,
+	subProtocol: OnWebSocketOptions['subProtocol']
+) {
+	const tokens = registeredProtocolTokens(subProtocol);
+	for (const { port } of getPorts(options)) registerWebSocketProtocols(port, tokens);
+}
 export function hasOpenWebSockets(): boolean {
 	if (uwsWebSockets.size > 0) return true;
 	for (const port in websocketServers) {
