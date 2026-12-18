@@ -497,6 +497,99 @@ describe('wholeTransactions subscriptions', () => {
 			}
 		});
 
+		it('keeps through at its start when a log grows while its unread tail is read', async () => {
+			const T = freshTable();
+			const peerId = getIdOfRemoteNode('whole-transactions-growing-tail-replayed', T.auditStore);
+			const tailId = getIdOfRemoteNode('whole-transactions-growing-tail-unread', T.auditStore);
+			const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+			opened.push(opening);
+			const registry = opening.subscriptions.tables.envs;
+			const logStore = registry.auditStore;
+			const precedes = (a, b) => a.sequence < b.sequence || (a.sequence === b.sequence && a.offset < b.offset);
+			const patched = [];
+			try {
+				registry.passYielded = registry.notifyScheduled = true;
+				await applyFromOrigin(T, 'peer', { name: 'peer' }, peerId, Date.now() + 60_000);
+				const broadcast = logStore.subscriptionLogRange[Symbol.iterator]();
+				while (!broadcast.next().done);
+				await applyFromOrigin(T, 'high', { name: 'high' }, tailId, Date.now() + 120_000);
+				const endsBefore = new Map(
+					[...logStore.logByName.values()].map((log) => [log, log.getStats().nextLogPosition])
+				);
+				await applyFromOrigin(T, 'low', { name: 'low' }, tailId, Date.now());
+				// as if 'low' were appended while its log was read: the read ends where the log ended before it, and the
+				// log reports that end until its read is over
+				for (const [log, endBefore] of endsBefore) {
+					const { query, getStats } = log;
+					let readEnded = false;
+					patched.push(() => {
+						delete log.query;
+						delete log.getStats;
+					});
+					Object.defineProperty(log, 'getStats', {
+						configurable: true,
+						value: () => {
+							const stats = getStats.call(log);
+							return readEnded ? stats : { ...stats, nextLogPosition: endBefore };
+						},
+					});
+					Object.defineProperty(log, 'query', {
+						configurable: true,
+						value: (options) => {
+							const read = query.call(log, options);
+							if (!options?.readUncommitted || !options.startPosition) return read;
+							return {
+								[Symbol.iterator]() {
+									return this;
+								},
+								next: () => {
+									if (precedes(read.position, endBefore)) return read.next();
+									readEnded = true;
+									return { value: undefined, done: true };
+								},
+								get position() {
+									return read.position;
+								},
+								close: () => read.close(),
+							};
+						},
+					});
+				}
+				assert.strictEqual(logStore.subscriptionLogRange.lowestUnreturnedKey(), -Infinity);
+			} finally {
+				for (const restore of patched) restore();
+				registry.passYielded = registry.notifyScheduled = false;
+			}
+		});
+
+		for (const peerLogExists of [true, false]) {
+			it(`returns an open transaction whole before a lower-key commit to ${peerLogExists ? 'another' : 'a new'} log made while it is read`, async () => {
+				const T = freshTable();
+				const peerId = getIdOfRemoteNode(`whole-transactions-interleave-${peerLogExists}`, T.auditStore);
+				const opening = await T.subscribe({ isCollection: true, omitCurrent: true });
+				opened.push(opening);
+				const registry = opening.subscriptions.tables.envs;
+				const merge = registry.auditStore.subscriptionLogRange[Symbol.iterator]();
+				try {
+					registry.passYielded = registry.notifyScheduled = true;
+					if (peerLogExists) await applyFromOrigin(T, 'seed', { name: 'seed' }, peerId, Date.now() - 100_000);
+					while (!merge.next().done);
+					await writeTransaction(
+						T,
+						Array.from({ length: 600 }, (_, i) => i)
+					);
+					const first = merge.next().value;
+					const lowKey = first.txnLogKey - 10_000;
+					await applyFromOrigin(T, 'low', { name: 'low' }, peerId, lowKey);
+					const keys = [first.txnLogKey];
+					for (let result = merge.next(); !result.done; result = merge.next()) keys.push(result.value.txnLogKey);
+					assert.deepStrictEqual(keys, [...Array(600).fill(first.txnLogKey), lowKey]);
+				} finally {
+					registry.passYielded = registry.notifyScheduled = false;
+				}
+			});
+		}
+
 		it('keeps through below a commit that waits behind one still in flight in its log', async () => {
 			const T = freshTable();
 			const RETRY_NOW = require('../rocksdbBindings.mts').rocksdbBindings().constants.RETRY_NOW_VALUE;

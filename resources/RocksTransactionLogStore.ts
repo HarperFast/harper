@@ -81,7 +81,7 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	/**
 	 * On a `peekAhead` range: the lowest key of an entry any log holds that this range has not returned, as of now,
 	 * committed or still in flight, or `-Infinity` once it has read `limit` of them or a log's read ended before the
-	 * end that log had when the read began. Throws when a log's unread entries cannot be read.
+	 * end that log had when the read finished. Throws when a log's unread entries cannot be read.
 	 */
 	lowestUnreturnedKey?(limit?: number): number | undefined;
 	/** On a range over every log with `includeLogName: 'range'`: the log of the entry it returned last. */
@@ -763,7 +763,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 						if (failedIterators.has(iterators[i])) continue;
 						// every unread entry, not the first: a log is in append order, so a lower key can follow it; and past
 						// the committed-read watermark, where a commit behind one still in flight waits unseen
-						const end = logs[i].getStats().nextLogPosition;
 						const unread = logs[i].query({
 							startPosition: (iterators[i].source as any).position,
 							readUncommitted: true,
@@ -773,8 +772,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 								if (++read > limit) return -Infinity;
 								if (!(lowest <= entry.timestamp)) lowest = entry.timestamp;
 							}
-							// a successor segment the read could not map ends it as quietly as the log's end does
-							if (positionPrecedes(unread.position, end)) return -Infinity;
+							// a successor segment the read could not map ends it as quietly as the log's end does; the end is read
+							// after the scan, so an append made during it counts as unread
+							if (positionPrecedes(unread.position, logs[i].getStats().nextLogPosition)) return -Infinity;
 						} finally {
 							(unread as any).close?.();
 						}
