@@ -18,6 +18,8 @@ import {
 	isSourceBlobNeverReceivedTagged,
 	tagSourceBlobNeverReceived,
 	markSourceBlobUnavailable,
+	hasOneBlob,
+	collectBlobRepairTargets,
 } from '#src/pro/replication/replicationConnection';
 
 describe('the never-received blob frame (#5527)', () => {
@@ -55,6 +57,27 @@ describe('the never-received blob frame (#5527)', () => {
 		// the exclusion set lists every direct peer, this one included: its own writes arrive only here
 		assert.equal(route({ origin: 'relay', directOrigins: ['relay'] }), false);
 		assert.equal(route({ origin: 'self', directOrigins: ['self'] }), false, 'no other route owes a node its own rows');
+	});
+
+	it('is skipped only on a row in-place repair can pair: exactly one blob', async () => {
+		const a = new Blob(['a']);
+		const b = new Blob(['b']);
+		const rows = [
+			{ value: { image: a }, one: true },
+			{ value: { nested: [{ image: a }] }, one: true },
+			{ value: { image: a, thumbnail: b }, one: false },
+			{ value: { image: a, more: [{ thumbnail: b }] }, one: false },
+			{ value: { name: 'no blob' }, one: false },
+			// a row whose decode failed has no value: hold
+			{ value: undefined, one: false },
+		];
+		for (const { value, one } of rows) {
+			assert.equal(hasOneBlob(value), one, JSON.stringify(Object.keys(value ?? {})));
+			// the repair the skip relies on must agree, or a skipped stub would stay a 503 with no hole
+			const entry = { version: 5, nodeId: 2, value };
+			const targets = await collectBlobRepairTargets({ getEntry: () => entry }, 'k', 5, 2, () => true);
+			assert.equal(targets !== null, one);
+		}
 	});
 
 	it('the tag alone holds; the decided skip is unrecoverable and keeps the local placeholder', () => {
