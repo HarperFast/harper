@@ -1059,6 +1059,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			};
 			const deliver = (body) => {
 				if (!incomingMessages.canAccept(body.length)) {
+					// before the close listeners: one that overflows the response would otherwise answer 1013, not 1009
+					refused = true;
 					try {
 						// first: uWS runs the socket's close listeners inside the close that refuse() sends
 						incomingMessages.close();

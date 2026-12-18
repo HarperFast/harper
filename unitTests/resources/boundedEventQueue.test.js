@@ -59,6 +59,10 @@ describe('BoundedEventQueue', () => {
 		assert.deepStrictEqual(iterator.next(), { value: undefined, done: true });
 	});
 
+	it('refuses the base class limit, whose count would include messages already read', () => {
+		assert.throws(() => new BoundedEventQueue(4, 1024).limitQueued(2), /bounds its unread messages itself/);
+	});
+
 	it('counts the bytes of a lone oversized message, so the next one is refused', () => {
 		const queue = new BoundedEventQueue(10, 10);
 		queue.deliver({ n: 1 }, 50);

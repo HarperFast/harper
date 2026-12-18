@@ -1,7 +1,6 @@
 // RFC 7230 token characters, the grammar of a Sec-WebSocket-Protocol value (RFC 6455 section 4.1)
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-/** Checked when registered, so a handshake can only ever answer a valid token. */
 export function registeredProtocolTokens(subProtocol: string | readonly string[] | undefined): string[] {
 	// as YAML gives an empty value
 	if (subProtocol == null) return [];

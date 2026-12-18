@@ -189,9 +189,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 			this.drainingBacklog = false;
 			try {
 				this.takeBacklog();
-			} catch {
-				// the hook's failure is the one the caller gets
-			}
+			} catch {}
 			throw error;
 		}
 		this.drainingBacklog = false;
@@ -315,6 +313,10 @@ export class BoundedEventQueue<Event extends object = any> extends IterableEvent
 		super();
 		this.maxMessages = maxMessages;
 		this.maxBytes = maxBytes;
+	}
+	limitQueued(): never {
+		// the base class's ceiling counts the slots already read before #head
+		throw new Error('A BoundedEventQueue bounds its unread messages itself');
 	}
 	get unreadCount(): number {
 		return (this.queue?.length ?? 0) - this.#head;

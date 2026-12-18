@@ -19,6 +19,7 @@ const {
 } = require('#src/server/mqtt');
 const { Resource } = require('#src/resources/Resource');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
+const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
 const {
 	PRE_VERDICT_MAX_BYTES,
 	PRE_VERDICT_MAX_FRAMES,
@@ -531,6 +532,17 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			const { client } = await admittedClient(neverResponds);
 			const padding = 'x'.repeat(MEBIBYTE);
 			for (let i = 0; i * MEBIBYTE <= PRE_VERDICT_MAX_BYTES; i++) client.send(JSON.stringify({ sequence: i, padding }));
+
+			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
+		});
+
+		it('answers 1009 when a close listener on the unread messages ends the response with an overflow', async () => {
+			const { client } = await admittedClient((connection, incomingMessages) => {
+				const response = new IterableEventQueue();
+				incomingMessages.on('close', () => response.close(new SubscriptionOverflowError()));
+				return response;
+			});
+			for (let i = 0; i <= UNREAD_MAX_FRAMES; i++) client.send(JSON.stringify({ sequence: i }));
 
 			assert.strictEqual((await client.closed).code, MESSAGE_TOO_BIG);
 		});
