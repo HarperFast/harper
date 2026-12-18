@@ -15,6 +15,7 @@ describe('Answering a request with no position from the log of a snapshot-born n
 		originCursors: undefined,
 		wholeOrigins: {},
 		generationsHeld: (name) => new Set(name === 'removed' ? ['gr'] : []),
+		copiedThrough: () => undefined,
 		plainRequest: true,
 		peerRecordsPosition: true,
 		peerAppliesLogAnswer: true,
@@ -33,6 +34,15 @@ describe('Answering a request with no position from the log of a snapshot-born n
 			heldOrigins: ['local', 'leader', 'member', 'removed'],
 			originCursors: new Map([['removed', 4]]),
 			wholeOrigins: { removed: [5, 'gr'] },
+		});
+		assert.strictEqual(logAnswerRefusal(state), undefined);
+	});
+	it('owes no copy for an origin whose copied rows all lie below the requester’s whole floor', () => {
+		const state = answerable({
+			heldOrigins: ['local', 'leader', 'member', 'removed'],
+			originCursors: new Map([['removed', 4]]),
+			wholeOrigins: { removed: [5, 'gr'] },
+			copiedThrough: (name) => (name === 'removed' ? 4 : undefined),
 		});
 		assert.strictEqual(logAnswerRefusal(state), undefined);
 	});
@@ -111,6 +121,16 @@ describe('Answering a request with no position from the log of a snapshot-born n
 				generationsHeld: () => new Set(['gr', 'g-earlier']),
 			},
 			/more than one generation of removed/,
+		],
+		[
+			'a removed origin this node holds rows of by copy at the requester’s whole floor',
+			{
+				heldOrigins: ['local', 'leader', 'member', 'removed'],
+				originCursors: new Map([['removed', 4]]),
+				wholeOrigins: { removed: [5, 'gr'] },
+				copiedThrough: (name) => (name === 'removed' ? 5 : undefined),
+			},
+			/by copy that the requester's whole history does not reach/,
 		],
 		[
 			'a removed origin whose generation this node cannot name',

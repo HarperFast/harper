@@ -887,6 +887,8 @@ export function logAnswerRefusal(state: {
 	wholeOrigins: Readonly<Record<string, readonly [number, string]>> | undefined;
 	/** Every generation of an origin this node's route rows name. */
 	generationsHeld: (name: string) => ReadonlySet<string>;
+	/** The highest version of an origin's rows a copy wrote here, which this node's log does not hold. */
+	copiedThrough: (name: string) => number | undefined;
 	plainRequest: boolean;
 	peerRecordsPosition: boolean;
 	peerAppliesLogAnswer: boolean;
@@ -919,6 +921,10 @@ export function logAnswerRefusal(state: {
 		if (!held.has(claim![1])) return `the requester holds the whole history of another generation of ${name}`;
 		// the start is exclusive and the floor's own key can be a transaction still open at the origin
 		if (start >= through) return `the requester's cursor for ${name} is not below the history it holds whole`;
+		// a replay sends no row a copy wrote, and the requester may lack the transaction at its own floor
+		const copied = state.copiedThrough(name);
+		if (copied !== undefined && copied >= through)
+			return `this node holds rows of ${name} by copy that the requester's whole history does not reach`;
 	}
 	return undefined;
 }
@@ -11197,6 +11203,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									try {
 										joined = readSnapshotJoin(auditStore);
 										const held = (auditStore.loadLogs?.() ?? []).map((log: any) => log?.name).filter(Boolean);
+										const copyBounds = mergePersistedCopyBounds(new Map(), getDatabaseStores().dbisDB);
+										const localIds = exportIdMapping(auditStore);
 										refusal = logAnswerRefusal({
 											thisNodeName: getThisNodeName(),
 											requesterName: remoteNodeName,
@@ -11211,12 +11219,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											joined,
 											ownLogWhole: ownLogProvenWhole(auditStore.rootStore),
 											recordsCopyBounds: supportsCheckpointFloors(),
-											ownRowsCopiedIn: mergePersistedCopyBounds(new Map(), getDatabaseStores().dbisDB).has(ownId),
+											ownRowsCopiedIn: copyBounds.has(ownId),
 											heldOrigins: [...held, ...Object.keys(exportIdMapping(auditStore))],
 											excluded: excludedNodes,
 											originCursors: originFloors,
 											wholeOrigins: parseWholeOrigins(ownSubscription.wholeOrigins),
 											generationsHeld: (name) => generationsNamedFor(auditStore, getDatabaseStores().dbisDB, name),
+											copiedThrough: (name) =>
+												Object.hasOwn(localIds, name) ? copyBounds.get(localIds[name]) : undefined,
 											plainRequest:
 												databaseName !== 'system' &&
 												!restrictedSendingOrigins &&
