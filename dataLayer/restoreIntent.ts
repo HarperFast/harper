@@ -808,10 +808,15 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 		releaseMembership = await acquireMembershipFence();
 		try {
 			assertRestoreTargetNotLmdb(receipt.database_path, receipt.database);
-			assertNoReplicationPeers(receipt.database);
 		} catch (error: any) {
 			// a fault reading the sibling path is not a refusal: the catch below spends an attempt on it
 			if (error?.syscall) throw error;
+			await failAttempt(lock, receipt, error.message, true);
+			return false;
+		}
+		try {
+			assertNoReplicationPeers(receipt.database);
+		} catch (error: any) {
 			await failAttempt(lock, receipt, error.message, true);
 			return false;
 		}

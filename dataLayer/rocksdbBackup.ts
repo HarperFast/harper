@@ -771,8 +771,8 @@ export function restoreTargetDir(
 	const rootStore = loaded != null && Object.keys(loaded).length > 0 ? resolveSingleRootStore(databaseName) : undefined;
 	const databaseDir = rootStore instanceof RocksDatabase ? rootStore.path : resolveDatabasePath(targetDatabase);
 	if (resume) resumableReceipt(databaseName, readRestoreReceipt(databaseDir), { archive: true });
-	// an archive's job is refused by assertRocksDestination: a pull before it connects (stagePulledArchive), a
-	// staged one where its staging is released (verifyStagedSwap, requestRestartRestore)
+	// an archive's job is refused where its staging is released: a pull before it connects (stagePulledArchive),
+	// a staged online one by verifyStagedSwap, a staged on_restart one by requestRestartRestore
 	if (!cancel && !archiveJob) assertRestoreTargetNotLmdb(databaseDir, targetDatabase);
 	if (rootStore && !(rootStore instanceof RocksDatabase))
 		requireRocksRootStore(databaseName, OPERATIONS_ENUM.RESTORE_BACKUP);

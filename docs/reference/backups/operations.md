@@ -270,7 +270,7 @@ If a restore's record on disk cannot be read, its database stays unloaded, and a
 
 A component that opens the database itself would see a database that is only partly replaced, or write to one that is about to be replaced after its pre-restore backup was taken. So Harper starts without loading any component, in restore safe mode, while any of these is true of a restart restore, or of a restore that replaced one:
 
-- it has stopped after its last attempt or an immediate refusal (replication peers or an LMDB sibling),
+- it has stopped, after its last attempt or at once on a refusal such as replication peers or an LMDB sibling,
 - it has begun replacing its database and has not published, or
 - it has taken, or begun taking, its pre-restore backup and has not published.
 
