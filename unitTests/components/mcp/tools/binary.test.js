@@ -229,6 +229,16 @@ describe('mcp/tools/binary — PreparedResult', () => {
 		assert.strictEqual(value.data, 'AQ==');
 	});
 
+	it('leaves bytes at or inside the primary key as stored', () => {
+		const key = Buffer.from([1]);
+		const rows = [{ id: ['t', key], data: Buffer.from([2]) }, { id: key }];
+		const value = new PreparedResult({ rows }, ['rows', null, 'id']).value;
+		assert.strictEqual(value.rows[0].id[1], key);
+		assert.strictEqual(value.rows[0].data, 'Ag==');
+		assert.strictEqual(value.rows[1].id, key);
+		assert.strictEqual(new PreparedResult({ id: key, other: { id: key } }, ['id']).value.other.id, 'AQ==');
+	});
+
 	it('copies an array by index, not through its iterator', () => {
 		const list = ['a', Buffer.from([1])];
 		list[Symbol.iterator] = function* () {

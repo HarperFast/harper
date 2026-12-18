@@ -203,8 +203,14 @@ export class PreparedResult {
 	#ancestors = new Set<object>();
 	#keys: Array<string | number> = [];
 	#values: unknown[] = [];
+	#keyPath: ReadonlyArray<string | null> | undefined;
 
-	constructor(value: unknown) {
+	/**
+	 * `keyPath` locates the primary key (`null` matching any array index). Bytes at or inside it stay as stored:
+	 * as base64 text they could address a different, string-keyed record.
+	 */
+	constructor(value: unknown, keyPath?: ReadonlyArray<string | null>) {
+		this.#keyPath = keyPath;
 		this.#root = this.#walkObject({ '': value }, false) as { '': unknown };
 	}
 
@@ -221,9 +227,19 @@ export class PreparedResult {
 		return path;
 	}
 
+	#withinKey(): boolean {
+		const keyPath = this.#keyPath;
+		if (!keyPath || this.#keys.length <= keyPath.length) return false;
+		for (let index = 0; index < keyPath.length; index++) {
+			const key = this.#keys[index + 1];
+			if (keyPath[index] === null ? typeof key !== 'number' : key !== keyPath[index]) return false;
+		}
+		return true;
+	}
+
 	#walk(value: unknown, key: string | number, applyToJSON: boolean): unknown {
 		if (value === null || typeof value !== 'object') return value;
-		if (value instanceof Uint8Array) return toBase64(value);
+		if (value instanceof Uint8Array) return this.#withinKey() ? value : toBase64(value);
 		if (value instanceof Blob) {
 			const pending = new PendingBlob(value, this.#path());
 			(this.#blobs ??= []).push(pending);
