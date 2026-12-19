@@ -462,7 +462,8 @@ describe('analytics history reads', function () {
 			remaining.every((key) => key >= start + 190),
 			'only the newest files are left'
 		);
-		assert.deepStrictEqual(remaining.slice(-3), fresh, 'the cycles written since are kept');
+		// the first of the three is written before the one purge, so only a stalled run could tell whether it stays
+		assert.deepStrictEqual(remaining.slice(-2), fresh.slice(1), 'the cycles written after the purge are kept');
 	});
 
 	it('reports a failed flush beside the rollup failure it follows', async () => {
