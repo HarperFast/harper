@@ -26,16 +26,23 @@ async function send(
 	onBodyProgress?: () => void
 ): Promise<void> {
 	const conditional = headers['if-none-match'] === '*';
-	const response = await azureBlobRequest(
-		spec,
-		{ method: 'PUT', query, headers, body },
-		{ scope, allowPrivateNetworks: exportPolicy().allowPrivateNetworks, onBodyProgress }
-	);
+	// a 409 or 412 is also a lease or a blob of another type, which `overwrite` would not get past
+	const exists = (status: number | undefined, code: unknown) =>
+		conditional && ((status === 412 && code === 'ConditionNotMet') || (status === 409 && code === 'BlobAlreadyExists'));
+	let response;
+	try {
+		response = await azureBlobRequest(
+			spec,
+			{ method: 'PUT', query, headers, body },
+			{ scope, allowPrivateNetworks: exportPolicy().allowPrivateNetworks, onBodyProgress }
+		);
+	} catch (error: any) {
+		// a refusal that arrived before the body was taken
+		if (exists(error?.sourceStatus, error?.sourceHeaders?.['x-ms-error-code'])) throw new HttpsGetError(ALREADY_EXISTS);
+		throw error;
+	}
 	const status = response.statusCode!;
-	// a 409 is also a lease or a blob of another type, which `overwrite` would not get past
-	const exists =
-		conditional && (status === 412 || (status === 409 && response.headers['x-ms-error-code'] === 'BlobAlreadyExists'));
-	if (exists) {
+	if (exists(status, response.headers['x-ms-error-code'])) {
 		response.destroy();
 		throw new HttpsGetError(ALREADY_EXISTS);
 	}

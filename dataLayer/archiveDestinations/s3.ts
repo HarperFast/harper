@@ -79,7 +79,7 @@ export const s3Destination: ArchiveDestinationAdapter<S3DestinationSpec> = {
 				if (status === undefined || status >= 500 || status === 429) throw error;
 				throw scrubbed(
 					new ClientError(
-						`Could not check whether ${describeS3Location(spec)} already exists (HTTP ${status}), and a store other than Amazon S3 may replace it all the same; send 'overwrite': true in the destination, or credentials that can read the object`
+						`Could not check whether ${describeS3Location(spec)} already exists (HTTP ${status}), and a store other than Amazon S3 may replace it all the same; send 'overwrite': true in the destination, or credentials that can read the object (and, where the store answers 403 for a missing object, list the bucket)`
 					)
 				);
 			}
@@ -105,10 +105,10 @@ export const s3Destination: ArchiveDestinationAdapter<S3DestinationSpec> = {
 				if (typeof sent.ETag !== 'string') throw new HttpsGetError('STORE_ERROR');
 				parts[partNumber - 1] = { PartNumber: partNumber, ETag: sent.ETag };
 			},
+			// again: an export can take hours, and the object may have been written since
+			prepareComplete: mustLook ? refuseExisting : undefined,
 			async complete() {
 				transport.onBodyProgress = undefined;
-				// again: an export can take hours, and the object may have been written since
-				if (mustLook) await refuseExisting();
 				if (!spec.overwrite) {
 					// an SDK that predates conditional writes would drop the header and replace the object
 					transport.inspect = (request) => {

@@ -141,11 +141,14 @@ export function redactUrl(url: string): string {
 export class HttpsGetError extends Error {
 	transportCode?: string;
 	sourceStatus?: number;
-	constructor(transportCode: string | undefined, sourceStatus?: number) {
+	/** Only when the response itself could not be returned, as for a refusal that cut the request body short. */
+	sourceHeaders?: IncomingHttpHeaders;
+	constructor(transportCode: string | undefined, sourceStatus?: number, sourceHeaders?: IncomingHttpHeaders) {
 		super(transportCode ?? `HTTP ${sourceStatus}`);
 		this.name = 'HttpsGetError';
 		this.transportCode = transportCode;
 		this.sourceStatus = sourceStatus;
+		this.sourceHeaders = sourceHeaders;
 	}
 }
 
@@ -287,7 +290,8 @@ const BODY_SLICE_BYTES = 256 * 1024;
 
 /**
  * Writes `body` a slice at a time, each only once the socket took the last, so progress is the peer's.
- * Resolves false when the request closed before all of it was handed over.
+ * Resolves once the request finished, or false when it closed first: bytes Node still queues point into
+ * `body`, which the caller reuses.
  */
 async function writeBody(request: ClientRequest, body: Buffer, onProgress?: (bytes: number) => void): Promise<boolean> {
 	for (let offset = 0; offset < body.length && !request.destroyed; offset += BODY_SLICE_BYTES) {
@@ -308,8 +312,17 @@ async function writeBody(request: ClientRequest, body: Buffer, onProgress?: (byt
 		onProgress?.(slice.length);
 	}
 	if (request.destroyed) return false;
-	request.end();
-	return true;
+	await new Promise<void>((resolve) => {
+		const done = () => {
+			request.off('finish', done);
+			request.off('close', done);
+			resolve();
+		};
+		request.once('finish', done);
+		request.once('close', done);
+		request.end();
+	});
+	return request.writableFinished;
 }
 
 /**
@@ -357,13 +370,13 @@ export async function httpsSend(target: HttpsSendTarget, options: HttpsGetOption
 			scope.signal
 		);
 		scope.track(response);
-		if (writing !== undefined && !request.writableEnded) {
+		if (writing !== undefined && !request.writableFinished) {
 			// answered before it took the body: a refusal ends the write, and a success without it is not one
 			const status = response.statusCode!;
 			const refused = status < 200 || status > 299;
 			if (refused) request.destroy();
 			const written = await abortable(writing, scope.signal);
-			if (refused) throw new HttpsGetError(undefined, status);
+			if (refused) throw new HttpsGetError(undefined, status, response.headers);
 			if (!written) throw new HttpsGetError('BODY_NOT_SENT');
 		}
 		return response;
@@ -413,6 +426,24 @@ export async function readBoundedBody(body: Readable, limit = MAX_ERROR_BODY_BYT
 		}
 	} catch {
 		// a body that breaks while being discarded changes nothing about the status
+	} finally {
+		body.destroy();
+	}
+	return Buffer.concat(chunks);
+}
+
+/** Reads a store's receipt whole. One over `limit`, or cut short, is not a receipt: STORE_ERROR. */
+export async function readReceipt(body: Readable, limit = MAX_ERROR_BODY_BYTES): Promise<Buffer> {
+	const chunks: Buffer[] = [];
+	let total = 0;
+	try {
+		for await (const chunk of body) {
+			total += chunk.length;
+			if (total > limit) throw new HttpsGetError('STORE_ERROR');
+			chunks.push(chunk);
+		}
+	} catch {
+		throw new HttpsGetError('STORE_ERROR');
 	} finally {
 		body.destroy();
 	}

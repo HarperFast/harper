@@ -356,7 +356,8 @@ function redactCredentials(req: any): any {
 	for (const [key, value] of Object.entries(req)) {
 		if (SECRET_FIELDS.has(key) && value) redacted[key] = '***';
 		else if (key === 'target') redacted[key] = redactTargetUrl(value);
-		else if (key === 'source' || key === 'destination') redacted[key] = redactSource(value);
+		else if (key === 'source' || key === 'destination' || key === 'archive_destination')
+			redacted[key] = redactSource(value);
 		else redacted[key] = value;
 	}
 	return redacted;

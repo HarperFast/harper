@@ -534,6 +534,14 @@ describe('archive destinations', function () {
 		assert.strictEqual(late.statusCode, 409);
 		assert.strictEqual(store.state.uploads.size, 0, 'the upload was discarded');
 
+		// a look that fails before completion published nothing, and says so
+		store.state.objects.clear();
+		let looks = 0;
+		store.state.intercept = (req) => (req.method === 'HEAD' && ++looks === 2 ? 503 : undefined);
+		const unseen = await failureOf(send(destinations.s3(), randomBytes(2000)));
+		assert.match(unseen.message, /failed: HTTP 503$/);
+		assert.strictEqual(store.state.objects.size, 0);
+
 		// write-only credentials cannot look: refused, unless the caller accepts a replacement
 		store.state.objects.clear();
 		store.state.intercept = (req) => (req.method === 'HEAD' ? 403 : undefined);
@@ -567,6 +575,10 @@ describe('archive destinations', function () {
 		store.state.intercept = blockList([409, 'LeaseIdMissing']);
 		const leased = await failureOf(send(destinations.azure(), randomBytes(1000)));
 		assert.match(leased.message, /^Sending the archive to azure:\/\/acct\/backups\/.* failed: HTTP 409$/);
+
+		store.state.intercept = blockList([412, 'LeaseIdMissing']);
+		const leasedBlob = await failureOf(send(destinations.azure(), randomBytes(1000)));
+		assert.match(leasedBlob.message, /failed: HTTP 412$/);
 
 		// with overwrite there is no condition to have failed
 		store.state.intercept = blockList([412, 'ConditionNotMet']);

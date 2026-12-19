@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { assertAwsSdkInstalled, requireAwsSdk } from '../../utility/AWS/awsSdkLoader.ts';
-import { httpsSend, HttpsGetError, readBoundedBody, type HttpsGetScope } from '../../utility/httpsGet.ts';
+import { httpsSend, HttpsGetError, readReceipt, type HttpsGetScope } from '../../utility/httpsGet.ts';
 import { pullPolicy, refuseStatus } from './feed.ts';
 import { assertOnlyFields, requireObject, requireString } from './spec.ts';
 import type { ArchiveSourceAdapter } from './types.ts';
@@ -177,8 +177,8 @@ function s3RequestHandler(transport: S3Transport) {
 			for (const [name, value] of Object.entries(response.headers)) {
 				if (value !== undefined) headers[name] = Array.isArray(value) ? value.join(', ') : value;
 			}
-			// only a GET answers with the archive; any other success is a receipt, read to a bound
-			const body = request.method === 'GET' ? response : Readable.from([await readBoundedBody(response)]);
+			// only a GET answers with the archive; any other success is a receipt, taken whole or not at all
+			const body = request.method === 'GET' ? response : Readable.from([await readReceipt(response)]);
 			return { response: { statusCode: status, headers, body } };
 		},
 		destroy() {},

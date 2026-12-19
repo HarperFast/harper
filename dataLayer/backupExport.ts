@@ -122,6 +122,20 @@ export async function sendBackupArchive(
 	credential: TransientDestination | undefined = spawnedArchiveCredential() as TransientDestination | undefined,
 	jobId: string | undefined = currentJobId()
 ): Promise<Record<string, unknown>> {
+	try {
+		return await sendArchive(request, credential, jobId);
+	} finally {
+		// before the job's terminal write, however it ended: a caller that sees the job settled is admitted for the next
+		const { reportJobWorkDone } = await import('../server/jobs/jobRunner.ts');
+		await reportJobWorkDone();
+	}
+}
+
+async function sendArchive(
+	request: any,
+	credential: TransientDestination | undefined,
+	jobId: string | undefined
+): Promise<Record<string, unknown>> {
 	const { archive_destination: persisted, ...rest } = request;
 	const adapter = destinationAdapterFor(persisted, 'archive_destination');
 	if (!credential?.destination) {
@@ -155,8 +169,5 @@ export async function sendBackupArchive(
 	} finally {
 		// a progress write must not land after the job's terminal one
 		await progress.settled();
-		// before that terminal write: a caller that sees this job settled is admitted for the next
-		const { reportJobWorkDone } = await import('../server/jobs/jobRunner.ts');
-		await reportJobWorkDone();
 	}
 }

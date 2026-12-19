@@ -12,6 +12,8 @@ export interface TransientDestination {
 export interface ArchiveUpload {
 	/** Idempotent for a part number: a failed part is sent again with the same bytes. */
 	putPart(partNumber: number, body: Buffer): Promise<void>;
+	/** A check the store needs before `complete`. Its failure means nothing was published. */
+	prepareComplete?(): Promise<void>;
 	complete(): Promise<void>;
 	/** Discards what was sent, under `scope`: the upload's own may be what failed. A store with nothing to discard resolves. */
 	abort(scope: AcquisitionScope): Promise<void>;

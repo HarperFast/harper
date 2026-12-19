@@ -210,6 +210,11 @@ export async function uploadArchive<Spec>(
 		if (bytes === 0) throw scrubbed(new ClientError(`The archive was empty; nothing was written to ${description}`));
 		if (buffer !== undefined && filled > 0 && filled < buffer.length) await sendPart(buffer.subarray(0, filled));
 
+		try {
+			await toStore(async () => upload!.prepareComplete?.());
+		} catch (error) {
+			throw failureFacts(error).code === ALREADY_EXISTS ? alreadyExists(description) : failureOf(error);
+		}
 		// a completion is one request the store may take minutes to answer, so it has its own bound
 		const commitTimer = setTimeout(
 			() => scope.fail(new HttpsGetError('COMMIT_TIMEOUT')),

@@ -551,7 +551,7 @@ By default an export does not replace an object. The store refuses the final ste
 
 With `"overwrite": true` in the destination, the export replaces whatever is at the key.
 
-On S3 the refusal is a conditional write (`If-None-Match: *` on the completion), which Amazon S3 enforces. An S3-compatible store may not implement conditional writes, and would replace the object. So when the destination has an `endpoint`, Harper also looks for the object itself (a `HEAD` request) before the upload starts and again just before completing it. An object found at the start is refused before anything is uploaded. Those credentials must therefore be able to read the object; when they cannot, the export is refused and names `overwrite`. With `"overwrite": true` Harper does not look.
+On S3 the refusal is a conditional write (`If-None-Match: *` on the completion), which Amazon S3 enforces. An S3-compatible store may not implement conditional writes, and would replace the object. So when the destination has an `endpoint`, Harper also looks for the object itself (a `HEAD` request) before the upload starts and again just before completing it. An object found at the start is refused before anything is uploaded. Those credentials must therefore be able to read the object; when they cannot, the export is refused and names `overwrite`. A store that follows AWS permissions answers 403 rather than 404 for a missing object unless the credential can also list the bucket (`s3:ListBucket`), so grant that too. With `"overwrite": true` Harper does not look. The look narrows the gap but cannot close it: on a store that ignores the conditional write, an object another writer creates between the last look and the completion is replaced.
 
 ### The credentials an export needs
 
