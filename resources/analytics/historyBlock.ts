@@ -21,12 +21,13 @@ export interface SeriesState {
 	others: Map<string, unknown>;
 	histogram?: Histogram;
 	cumulative: boolean;
-	// Σcount over the rows that carry `total`, the denominator of `ratio`
+	// `ratio` is totalSum / totalCount over the rows that carry `total` and a positive `count`, as bucketResults takes it
 	totalCount: number;
+	totalSum: number;
 }
 
 export function newState(): SeriesState {
-	return { rows: 0, numbers: new Map(), others: new Map(), cumulative: false, totalCount: 0 };
+	return { rows: 0, numbers: new Map(), others: new Map(), cumulative: false, totalCount: 0, totalSum: 0 };
 }
 
 /** A stored row (a cycle's `hdb_analytics` row, or one read back from the table) as one-row state. */
@@ -44,7 +45,10 @@ export function stateFromRow(row: Record<string, any>, distribution?: ArrayLike<
 		} else state.others.set(attribute, value);
 	}
 	state.cumulative = row.cumulative === true;
-	if (count > 0 && Number.isFinite(row.total)) state.totalCount = count;
+	if (count > 0 && Number.isFinite(row.total)) {
+		state.totalCount = count;
+		state.totalSum = row.total;
+	}
 	if (distribution?.length) {
 		const histogram = new Histogram();
 		for (let i = 0; i < distribution.length; i++) {
@@ -164,6 +168,7 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 	for (const [name, value] of source.others) target.others.set(name, value);
 	target.rows += source.rows;
 	target.totalCount += source.totalCount;
+	target.totalSum += source.totalSum;
 	target.histogram = histogram;
 	if (target.rows > 1) target.numbers.delete('ratio');
 	return target;
@@ -195,9 +200,8 @@ export function mergeSeries(target: SeriesState, source: SeriesState, periods?: 
 		if (measure?.kind === PER_ROW && weight > 0) Object.assign(measure, { value: total / weight, weight });
 	}
 	target.numbers.delete('ratio');
-	const total = target.numbers.get('total');
-	if (rows === 1 && total && target.totalCount > 0)
-		target.numbers.set('ratio', { kind: RATIO, value: total.value / target.totalCount, weight: 1 });
+	if (rows === 1 && target.totalCount > 0)
+		target.numbers.set('ratio', { kind: RATIO, value: target.totalSum / target.totalCount, weight: 1 });
 	return target;
 }
 
@@ -223,11 +227,8 @@ export function stateToRow(
 	}
 	for (const [name, value] of state.others) row[name] = value;
 	const ratio = state.numbers.get('ratio');
-	const total = state.numbers.get('total');
 	const computed =
-		total && state.totalCount > 0 && Number.isFinite(total.value)
-			? (total.value * total.weight) / state.totalCount
-			: undefined;
+		state.totalCount > 0 && Number.isFinite(state.totalSum) ? state.totalSum / state.totalCount : undefined;
 	// one row keeps whether it was stored with a ratio; a fold recomputes it, as bucketResults does
 	if (state.rows === 1 && (!bucket || computed === undefined)) {
 		if (ratio) row.ratio = ratio.value;
@@ -250,6 +251,8 @@ const HAS_WEIGHTS = 4;
 // a series' `totalCount` when it differs from Σcount
 // a NUL keeps it apart from any measure a row can carry
 const TOTAL_COUNT_COLUMN = '\u0000totalCount';
+// a series' `totalSum` when it differs from the sum its `total` column holds
+const TOTAL_SUM_COLUMN = '\u0000totalSum';
 const othersPackr = new Packr({ useRecords: false, moreTypes: false });
 
 class Writer {
@@ -402,6 +405,16 @@ function defaultTotalCount(state: SeriesState): number {
 	return state.numbers.has('total') ? observations(state) : 0;
 }
 
+// what `totalSum` is when every row that carries `total` has a positive `count`: the sum the `total` column holds
+function defaultTotalSum(state: SeriesState): number {
+	const total = state.numbers.get('total');
+	return total ? storedValue(total) : 0;
+}
+
+function differs(value: number, from: number): boolean {
+	return Math.abs(value - from) > Math.abs(value) * 1e-12;
+}
+
 /** The smallest encoding that keeps every value exactly: one constant, small integers, float32, or float64. */
 function numberFormat(values: number[]): number {
 	let constant = values.length > 0;
@@ -452,7 +465,8 @@ export function encodeBlock(block: Block): Buffer {
 		for (const name of state.others.keys()) otherNames.add(name);
 	}
 	const needsTotalCount = states.some((state) => state.totalCount !== defaultTotalCount(state));
-	writer.varuint(numericNames.size + (needsTotalCount ? 1 : 0));
+	const needsTotalSum = states.some((state) => differs(state.totalSum, defaultTotalSum(state)));
+	writer.varuint(numericNames.size + (needsTotalCount ? 1 : 0) + (needsTotalSum ? 1 : 0));
 	for (const [name, kind] of numericNames) {
 		writer.string(name);
 		writer.u8(kind);
@@ -480,6 +494,14 @@ export function encodeBlock(block: Block): Buffer {
 		writer.u8(0);
 		const totalCountFormat = writer.numbers(states.map((state) => state.totalCount));
 		writer.buffer[flagsAt] = totalCountFormat;
+	}
+	if (needsTotalSum) {
+		writer.string(TOTAL_SUM_COLUMN);
+		writer.u8(NEWEST);
+		const flagsAt = writer.position;
+		writer.u8(0);
+		const totalSumFormat = writer.numbers(states.map((state) => state.totalSum));
+		writer.buffer[flagsAt] = totalSumFormat;
 	}
 	writer.varuint(otherNames.size);
 	for (const name of otherNames) {
@@ -534,6 +556,7 @@ export class DecodedBlock {
 	columns: Column[] = [];
 	others: { name: string; values: unknown[] }[] = [];
 	totalCounts?: Float64Array;
+	totalSums?: Float64Array;
 	histograms?: Map<number, Histogram>;
 	#states?: SeriesState[];
 	#count?: Column;
@@ -549,6 +572,10 @@ export class DecodedBlock {
 	addColumn(column: Column) {
 		if (column.name === TOTAL_COUNT_COLUMN) {
 			this.totalCounts = column.values;
+			return;
+		}
+		if (column.name === TOTAL_SUM_COLUMN) {
+			this.totalSums = column.values;
 			return;
 		}
 		this.columns.push(column);
@@ -575,6 +602,12 @@ export class DecodedBlock {
 		return this.#total && !Number.isNaN(this.#total.values[index]) ? this.#observations(index) : 0;
 	}
 
+	#totalSum(index: number): number {
+		if (this.totalSums) return this.totalSums[index];
+		const total = this.#total?.values[index];
+		return total === undefined || Number.isNaN(total) ? 0 : total * this.#weight(this.#total, index);
+	}
+
 	/** The series at `index` as a row written into `row`: the row `stateToRow` gives, without building a state. */
 	row(index: number, row: Record<string, any>, percentiles = true): Record<string, any> {
 		for (const column of this.columns) {
@@ -587,10 +620,9 @@ export class DecodedBlock {
 		if (this.rows[index] === 1) {
 			const ratio = this.#ratio?.values[index];
 			if (ratio !== undefined && !Number.isNaN(ratio)) row.ratio = ratio;
-		} else if (this.#total) {
-			const total = this.#total.values[index];
+		} else {
 			const totalCount = this.#totalCount(index);
-			if (!Number.isNaN(total) && totalCount > 0) row.ratio = (total * this.#weight(this.#total, index)) / totalCount;
+			if (totalCount > 0) row.ratio = this.#totalSum(index) / totalCount;
 		}
 		const histogram = this.histograms?.get(index);
 		if (percentiles && histogram && !this.#hasPercentiles(index)) {
@@ -608,25 +640,32 @@ export class DecodedBlock {
 		return false;
 	}
 
+	/** One series as a state, without building the others: a filtered read folds only some. */
+	state(index: number): SeriesState {
+		return this.#states?.[index] ?? this.#buildState(index);
+	}
+
 	get states(): SeriesState[] {
 		if (this.#states) return this.#states;
 		const states: SeriesState[] = new Array(this.ids.length);
-		for (let index = 0; index < this.ids.length; index++) {
-			const state = newState();
-			state.rows = this.rows[index];
-			for (const column of this.columns) {
-				const value = column.values[index];
-				if (!Number.isNaN(value))
-					state.numbers.set(column.name, { kind: column.kind, value, weight: this.#weight(column, index) });
-			}
-			for (const { name, values } of this.others)
-				if (values[index] !== undefined) state.others.set(name, values[index]);
-			state.totalCount = this.#totalCount(index);
-			state.cumulative = state.others.get('cumulative') === true;
-			state.histogram = this.histograms?.get(index);
-			states[index] = state;
-		}
+		for (let index = 0; index < this.ids.length; index++) states[index] = this.#buildState(index);
 		return (this.#states = states);
+	}
+
+	#buildState(index: number): SeriesState {
+		const state = newState();
+		state.rows = this.rows[index];
+		for (const column of this.columns) {
+			const value = column.values[index];
+			if (!Number.isNaN(value))
+				state.numbers.set(column.name, { kind: column.kind, value, weight: this.#weight(column, index) });
+		}
+		for (const { name, values } of this.others) if (values[index] !== undefined) state.others.set(name, values[index]);
+		state.totalCount = this.#totalCount(index);
+		state.totalSum = this.#totalSum(index);
+		state.cumulative = state.others.get('cumulative') === true;
+		state.histogram = this.histograms?.get(index);
+		return state;
 	}
 }
 

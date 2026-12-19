@@ -75,7 +75,7 @@ export function chooseTier(
  * `start_time` divides is answered from the coarsest tier that fits in a bucket and does, each entry in the bucket its
  * timestamp falls in.
  */
-export function tiersFor(
+function tiersFor(
 	store: HistoryStore,
 	startTime: number | undefined,
 	bucketMs: number | undefined,
@@ -213,7 +213,7 @@ export async function* readHistory(
 						bucket,
 						JSON.stringify([seriesKey(labels), node]),
 						() => ({ id: bucket, ...labels, node }),
-						block.states[i]
+						block.state(i)
 					);
 				}
 			}
@@ -274,8 +274,9 @@ async function* plan(
 				const until = Math.min(piece.entry.key, tableTo);
 				if (tableFrom < until) yield { from: tableFrom, to: until };
 				tableFrom = until;
-				if (store.closing) throw closingError();
 			}
+			// a piece held across the reader's await is not handed on once the store has started closing
+			if (store.closing) throw closingError();
 			yield piece;
 		}
 	}
