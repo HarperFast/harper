@@ -5,8 +5,8 @@ import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
 import { getServerItcHandlers, sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
 
-// A synchronous throw (a failed first load of the handlers) becomes a rejection, so it is handled
-// where the leg's other failures are.
+// start() runs synchronously, as a direct call would, so the local handler starts in the caller's
+// turn; only its synchronous throw is turned into a rejection.
 function settleable(start: () => unknown): Promise<unknown> {
 	try {
 		return Promise.resolve(start());
@@ -58,7 +58,9 @@ export async function signalSchemaChange(
 			throw err;
 		}
 		// The caller was told the change propagated, so a local failure still waits for the peers.
-		await peerLeg?.catch(() => {});
+		await peerLeg?.catch((peerError) => {
+			if (peerError !== err) hdbLogger.error(peerError);
+		});
 	}
 }
 

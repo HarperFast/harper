@@ -12,7 +12,14 @@ import {
 let broadcastWithAcknowledgement = _broadcastWithAcknowledgement;
 const broadcastWithStrictAcknowledgement = _broadcastWithStrictAcknowledgement;
 
-export { sendItcEvent, sendItcEventStrict, validateEvent, SchemaEventMsg, getServerItcHandlers };
+export {
+	sendItcEvent,
+	sendItcEventStrict,
+	validateEvent,
+	SchemaEventMsg,
+	getServerItcHandlers,
+	SERVER_HANDLED_EVENT_TYPES,
+};
 import { loadRuntimeModule } from '../../utility/packageUtils.js';
 import hdbLogger from '../../utility/logging/harper_logger.ts';
 let serverItcHandlersModule;
@@ -21,15 +28,24 @@ let serverItcHandlersModule;
 function getServerItcHandlers() {
 	return (serverItcHandlersModule ??= loadRuntimeModule('server/itc/serverHandlers'));
 }
+// The handler table's keys, so a message it does not handle (a shutdown arriving while a worker's
+// preload still runs) never loads it; unitTests/server/threads/itcHandledEventTypes.test.js keeps
+// the two in step.
+const SERVER_HANDLED_EVENT_TYPES = new Set<string>([
+	hdbTerms.ITC_EVENT_TYPES.DRAIN_MQTT_WILLS,
+	hdbTerms.ITC_EVENT_TYPES.SCHEMA,
+	hdbTerms.ITC_EVENT_TYPES.COMPONENT_STATUS_REQUEST,
+	hdbTerms.ITC_EVENT_TYPES.RESOURCE_OPENAPI_REQUEST,
+	hdbTerms.ITC_EVENT_TYPES.MIDDLEWARE_CHAINS_REQUEST,
+	hdbTerms.ITC_EVENT_TYPES.OPERATION_REGISTERED,
+	hdbTerms.ITC_EVENT_TYPES.OPERATION_EXECUTE_REQUEST,
+]);
 const RESTORE_CLOSE_ACK_TIMEOUT_MS = 30000;
 onMessageFromWorkers(async (event, sender) => {
 	let error;
 	try {
 		validateEvent(event);
-		const serverItcHandlers = getServerItcHandlers().default;
-		if (serverItcHandlers[event.type]) {
-			await serverItcHandlers[event.type](event);
-		}
+		if (SERVER_HANDLED_EVENT_TYPES.has(event.type)) await getServerItcHandlers().default[event.type](event);
 	} catch (caught) {
 		hdbLogger.error('ITC event handler failed', caught);
 		error = {
