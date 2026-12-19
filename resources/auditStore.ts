@@ -2275,6 +2275,10 @@ export function ownLogProvenWhole(rootStore: any): boolean {
 	const proof = ownLogProof(rootStore);
 	return proof !== undefined && Atomics.load(proof, 0) === OWN_LOG_PROVEN;
 }
+export function ownLogRevoked(rootStore: any): boolean {
+	const proof = ownLogProof(rootStore);
+	return proof !== undefined && Atomics.load(proof, 0) === OWN_LOG_REVOKED;
+}
 /** Waits, up to `timeoutMs` or until `stop()`, for a clone still restoring in this process to prove or revoke the own log. */
 export async function awaitOwnLogProof(rootStore: any, timeoutMs: number, stop?: () => boolean): Promise<boolean> {
 	const proof = ownLogProof(rootStore);

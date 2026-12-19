@@ -111,7 +111,7 @@ raises the issuance ceiling to the floor, so it mints nothing at or below it. Th
 whose rows or retained history carry this node's id or an id with no name (`joinedOriginIdCheck`). And
 `proveOwnLogWhole` records, in process memory only, that every table was audited at the join; building an
 unaudited table class revokes it (`revokeOwnLogWhole`), and a restart loses it, since an older build could have
-written in between; only a retried clone setup, which restored the database itself, records it again. Every other origin the node holds must reach the requester directly (the request's
+written in between; only a retried clone setup, which restored the database itself, records it again. While that holds, an inbound copy reserves its start for every origin but this node's own (`reserveCopyStartBounds`): the stamp refused unless the source held no row of this node's name, so a row of its origin that a copy brings is a write its log holds. Rows of an earlier node of the same name that a peer holds and the source never received are not covered; a replication name carrying the instance id rules them out. Every other origin the node holds must reach the requester directly (the request's
 exclusion list) or by replay from the requester's own cursor for it, which a removed node has. The requester's own
 writes are left out only on positive evidence (`requesterHoldsOwnWrites`): the one generation route rows name for
 it is the one it asks under, or none is named and this node holds none of its writes (no history in its log of it,

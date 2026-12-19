@@ -106,6 +106,7 @@ import {
 	getLogPurgeTrackedFrom,
 	awaitOwnLogProof,
 	ownLogProvenWhole,
+	ownLogRevoked,
 	readSnapshotJoin,
 	type SnapshotJoin,
 } from '../../resources/auditStore.ts';
@@ -3515,6 +3516,8 @@ export function collectLastTxnTimes(seqEntries: Iterable<{ value: any }>): Map<a
 export const ORIGIN_CURSOR_OVERLAP_MS = 60_000;
 /** How long a node still cloning holds a peer's request for the proof that follows its restore. */
 const OWN_LOG_PROOF_WAIT_MS = Number(process.env.HARPER_TEST_OWN_LOG_PROOF_WAIT_MS) || 60_000;
+// Test-only: holds a peer's request for this node's log, so an inbound copy can start before it is answered.
+const LOG_ANSWER_DELAY_MS_FOR_TEST = Number(process.env.HARPER_TEST_LOG_ANSWER_DELAY_MS) || 0;
 
 /**
  * How often a sender certifies floors to one peer: the idle wake of its subscription loop and the minimum interval
@@ -8426,14 +8429,22 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	/**
 	 * A copy-applied row's frame key is below the copy start, so reserving the start for every known origin covers the
 	 * pass with one commit, the origins it carries no rows for included. A row no committed bound covers waits for it.
+	 * A node joining by snapshot in this process leaves its own id out: its join was refused unless the source held no
+	 * row of its name, so a row of its origin that a copy brings is one of its own writes, which its log holds. After a
+	 * restart, or once a write skips its log, it reserves as any node does.
 	 */
 	function reserveCopyStartBounds(copyStart: number, fence: number): void {
 		if (!(copyStart > 0)) return;
 		if (fence > passFence) passFence = fence;
 		const store = auditStore ?? getDatabaseStores().auditStore;
 		const ids = [0, ...Object.values(store ? exportIdMapping(store) : {})];
+		const joinedHere =
+			store &&
+			readSnapshotJoin(store)?.node === getThisNodeName() &&
+			(ownLogProvenWhole(store.rootStore) || (cloneMayProveJoinedDatabases() && !ownLogRevoked(store.rootStore)));
+		const ownId = joinedHere ? getThisNodeId(store) : undefined;
 		for (const originId of ids) {
-			if (typeof originId !== 'number') continue;
+			if (typeof originId !== 'number' || originId === ownId) continue;
 			if (!(passReservedBounds.get(originId)! >= copyStart)) passReservedBounds.set(originId, copyStart);
 			if (!(maxCopiedVersionByOrigin.get(originId)! >= copyStart)) {
 				maxCopiedVersionByOrigin.set(originId, copyStart);
@@ -11210,6 +11221,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											OWN_LOG_PROOF_WAIT_MS,
 											() => closed || wsClosed || connectionSuperseded()
 										);
+										if (closed || wsClosed || connectionSuperseded()) return;
+									}
+									if (LOG_ANSWER_DELAY_MS_FOR_TEST > 0) {
+										await delay(LOG_ANSWER_DELAY_MS_FOR_TEST);
 										if (closed || wsClosed || connectionSuperseded()) return;
 									}
 									try {

@@ -571,6 +571,55 @@ suite(
 	}
 );
 
+suite(
+	'Clone Node - a joiner that is copied to at its join still replays its log to the members (harper#5119)',
+	{ timeout: 900_000 },
+	(ctx) => {
+		const expected = new Map();
+		const record = recorder(expected);
+		const started = [];
+
+		before(async () => {
+			Object.assign(ctx, await startClusterWithMember(ctx, expected));
+			started.push(ctx.leader, ctx.member);
+		});
+
+		after(() => teardownStarted(started));
+
+		test('a copy arriving from a sibling joiner does not turn its answers to the members into copies', async () => {
+			const members = [ctx.leader, ctx.member];
+			const [joinerName, siblingName] = [
+				await getNextAvailableLoopbackAddress(),
+				await getNextAvailableLoopbackAddress(),
+			];
+			for (const hostname of [joinerName, siblingName]) await nameToMembers(hostname, members);
+			const joinerCtx = { name: ctx.name, harper: { hostname: joinerName } };
+			const siblingCtx = { name: ctx.name, harper: { hostname: siblingName } };
+			// the members' requests wait until the sibling's copy into the joiner has started, and it stays open
+			const joinerOptions = await cloneOptions(ctx.leader, joinerName, {
+				env: {
+					HARPER_TEST_LOG_ANSWER_DELAY_MS: '10000',
+					HARPER_TEST_COPY_COMMIT_DELAY_ONCE_DB: DATABASE,
+					HARPER_TEST_COPY_COMMIT_DELAY_MS: '45000',
+				},
+			});
+			// stands in for any reason a peer copies to the joiner, such as a writer that left before this build
+			const siblingOptions = await cloneOptions(ctx.leader, siblingName, {
+				env: { HARPER_TEST_FORCE_RETENTION_COPY_DATABASES: DATABASE },
+			});
+			await Promise.all([startHarper(joinerCtx, joinerOptions), startHarper(siblingCtx, siblingOptions)]);
+			started.push(joinerCtx, siblingCtx);
+			const [joiner, sibling] = [joinerCtx.harper, siblingCtx.harper];
+			await Promise.all([waitForAvailable(joiner), waitForAvailable(sibling)]);
+			await assertRestoredFromSnapshot(joiner, ctx.leader);
+			await waitForLogLine(sibling, copyStartLine(joiner), `${sibling.hostname} to copy to ${joiner.hostname}`);
+			await put(joiner, [record('from-joiner', 'joiner')]);
+			await waitForSameRows([...members, joiner, sibling], expected, 'the joiners and the members to agree');
+			await assertReplayedTo(joiner, members, 120_000);
+		});
+	}
+);
+
 for (const [build, env, reason, copyLine] of [
 	[
 		'a build that certifies floors but predates log answers (simulated by omitting the capability)',
