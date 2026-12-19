@@ -35,12 +35,10 @@ async function closeStore(store) {
 	await store.close();
 }
 
-/** A cycle at time `at` whose rows were minted over [at, at + 1]. */
-function cycle(at, rows, previous) {
+/** A cycle whose first hdb_analytics id is `at`. */
+function cycle(at, rows) {
 	return {
 		min: at,
-		max: at + 1,
-		previous,
 		rows: rows.map((row) => (Array.isArray(row) ? { row: row[0], distribution: row[1] } : { row })),
 	};
 }
@@ -88,8 +86,11 @@ describe('analytics history store', function () {
 			{ metric: 'duration', path: 'a', type: 'GET', count: 3, mean: 4, p90: 6, period: 60000, time: 999 },
 			{ metric: 'duration', path: 'b', count: 1, mean: 2, period: 60000, time: 999 },
 		]);
-		assert.strictEqual(withDuration.min, 1000);
-		assert.strictEqual(withDuration.max, 1001);
+		assert.strictEqual(withDuration.key, 1000);
+		// the first entry's key is the cutover reads splice the table at, kept across restarts
+		assert.strictEqual(store.firstKey, 1000);
+		await store.writeCycle(cycle(2000, [{ metric: 'memory', heapUsed: 12, count: 1 }]));
+		assert.strictEqual(store.firstKey, 1000);
 		// the record is a structon struct keyed by metric: one structure for one metric set
 		const raw = [...store.db.useLog('tier-1').query({ start: 0 })][0].data;
 		assert.ok(raw[0] >= 0x20 && raw[0] < 0x3b, `struct header, got 0x${raw[0].toString(16)}`);
@@ -136,30 +137,21 @@ describe('analytics history store', function () {
 
 	it('rolls tier 1 up into epoch buckets with summed counts and merged histograms', async () => {
 		const store = openStore();
-		let previous;
 		for (let i = 0; i < 6; i++) {
 			const at = 10000 + i * 400;
 			await store.writeCycle(
-				cycle(
-					at,
+				cycle(at, [
 					[
-						[
-							{ metric: 'duration', path: 'a', count: 2, mean: i, period: 400, time: at },
-							[{ value: 10 * (i + 1), count: 2 }],
-						],
+						{ metric: 'duration', path: 'a', count: 2, mean: i, period: 400, time: at },
+						[{ value: 10 * (i + 1), count: 2 }],
 					],
-					previous
-				)
+				])
 			);
-			previous = at + 1;
 		}
 		// cycles at 10000 … 12000: the 10000 and 11000 buckets are closed, 12000's is not
 		assert.strictEqual(await store.rollup(0), 2);
 		const [bucket] = entriesOf(store, 1, 'duration');
 		assert.strictEqual(bucket.key, 10000);
-		assert.strictEqual(bucket.min, 10000);
-		assert.strictEqual(bucket.max, 10801);
-		assert.strictEqual(bucket.continuous, true);
 		const [row] = rowsOf(store, bucket, 'duration');
 		const state = bucket.blocks.get('duration').states[0];
 		assert.strictEqual(state.rows, 3);
@@ -172,16 +164,11 @@ describe('analytics history store', function () {
 
 	it('resumes rollups from the newest coarser entry after a restart, without skipping or repeating a bucket', async () => {
 		let store = openStore();
-		let previous;
-		const write = async (at) => {
-			await store.writeCycle(cycle(at, [{ metric: 'm', count: 1, period: 500 }], previous));
-			previous = at + 1;
-		};
+		const write = (at) => store.writeCycle(cycle(at, [{ metric: 'm', count: 1, period: 500 }]));
 		for (let at = 20000; at < 23500; at += 500) await write(at);
 		assert.strictEqual(await store.rollup(0), 3);
 		await closeStore(store);
 		store = openStore();
-		previous = undefined;
 		for (let at = 23500; at < 26500; at += 500) await write(at);
 		// three more closed buckets: 23000 (with the cycles from both runs), 24000, 25000
 		assert.strictEqual(await store.rollup(0), 3);
@@ -198,29 +185,19 @@ describe('analytics history store', function () {
 				[25000, 2],
 			]
 		);
-		// the restart broke the chain inside the 23000 bucket
-		assert.deepStrictEqual(
-			buckets.map((entry) => entry.continuous),
-			[true, true, true, false, true, true]
-		);
-		assert.strictEqual(buckets[4].previous, buckets[3].max);
 		// tier 2 into tier 3 follows the same cursor
 		assert.strictEqual(await store.rollup(1), 1);
 		const [coarse] = entriesOf(store, 2, 'm');
 		assert.strictEqual(coarse.key, 20000);
 		assert.strictEqual(coarse.blocks.get('m').states[0].rows, 8);
-		assert.strictEqual(coarse.continuous, false);
 	});
 
 	it('drains a backlog longer than one call can fold over later calls, skipping empty buckets', async () => {
 		const store = openStore();
-		let previous;
 		const buckets = MAX_BUCKETS_PER_ROLLUP + 5;
 		for (let i = 0; i <= buckets; i++) {
 			// every other bucket is empty: the node was down
-			const at = 100000 + i * 2000;
-			await store.writeCycle(cycle(at, [{ metric: 'm', count: 1 }], previous));
-			previous = at + 1;
+			await store.writeCycle(cycle(100000 + i * 2000, [{ metric: 'm', count: 1 }]));
 		}
 		assert.strictEqual(await store.rollup(0), MAX_BUCKETS_PER_ROLLUP);
 		assert.strictEqual(await store.rollup(0), buckets - MAX_BUCKETS_PER_ROLLUP);
@@ -230,19 +207,18 @@ describe('analytics history store', function () {
 		assert.ok(keys.every((key, i) => key === 100000 + i * 2000));
 	});
 
-	it('folds series past the per-entry cap into the overflow series and marks the block incomplete', async () => {
+	it('folds series past the per-entry cap into the overflow series', async () => {
 		const store = openStore();
 		const rows = [];
 		for (let i = 0; i < MAX_SERIES_PER_ENTRY + 10; i++) rows.push({ metric: 'wide', path: 'p' + i, count: i + 1 });
 		await store.writeCycle(cycle(5000, rows));
 		const [entry] = entriesOf(store, 0, 'wide');
 		const block = entry.blocks.get('wide');
-		assert.strictEqual(block.incomplete, true);
 		assert.strictEqual(block.ids.length, MAX_SERIES_PER_ENTRY);
 		const overflow = rowsOf(store, entry, 'wide').find((row) => row.path === OVERFLOW_PATH);
-		// the eleven lightest series, counts 1 through 11
-		assert.strictEqual(overflow.count, 6);
-		assert.strictEqual(block.states[block.ids.length - 1].rows, 11);
+		// the eleven lightest series, counts 1 through 11, summed into one series of the cycle
+		assert.strictEqual(overflow.count, 66);
+		assert.strictEqual(block.states[block.ids.length - 1].rows, 1);
 		assert.ok(!rowsOf(store, entry, 'wide').some((row) => row.path === 'p0'));
 	});
 

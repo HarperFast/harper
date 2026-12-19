@@ -178,17 +178,9 @@ describe('analytics history store against hdb_analytics', function () {
 			const store = new HistoryStore(directory, DEFAULT_TIERS);
 			try {
 				// tier 1: one entry per aggregation cycle, through the cycle writer
-				let previous;
 				const tier1Start = performance.now();
-				for (let at = now - 2 * DAY; at < now; at += MINUTE) {
-					await store.writeCycle({
-						min: at,
-						max: at + 1,
-						previous,
-						rows: series.map((labels) => rowFor(labels, at)),
-					});
-					previous = at + 1;
-				}
+				for (let at = now - 2 * DAY; at < now; at += MINUTE)
+					await store.writeCycle({ min: at, rows: series.map((labels) => rowFor(labels, at)) });
 				const tier1PerCycle = (performance.now() - tier1Start) / (2 * 24 * 60);
 				// tiers 2 and 3: folded entries through the rollup's writer
 				for (const [tierIndex, span, rowsPerEntry] of [
@@ -199,15 +191,14 @@ describe('analytics history store against hdb_analytics', function () {
 					const templates = series.map((labels) => ({ labels, state: foldedState(labels, rowsPerEntry) }));
 					const byMetric = new Map();
 					for (const item of templates) {
-						if (!byMetric.has(item.labels.metric)) byMetric.set(item.labels.metric, { series: [] });
-						byMetric.get(item.labels.metric).series.push(item);
+						if (!byMetric.has(item.labels.metric)) byMetric.set(item.labels.metric, []);
+						byMetric.get(item.labels.metric).push(item);
 					}
-					let last = -1;
-					for (let bucket = now - span; bucket < now; bucket += period) {
-						await store.writeFolded(tierIndex, bucket, bucket + 1, bucket + period - 1, last, true, byMetric);
-						last = bucket + period - 1;
-					}
+					for (let bucket = now - span; bucket < now; bucket += period)
+						await store.writeFolded(tierIndex, bucket, byMetric);
 				}
+				// a store that has been running for the year, so no part of a window is the table's
+				store.firstKey = now - 365 * DAY;
 				await store.db.flush();
 				const diskBytes = directorySize(directory);
 				const options = (startTime) => ({

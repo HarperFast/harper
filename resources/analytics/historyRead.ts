@@ -2,16 +2,12 @@ import type { Metric } from './write.ts';
 import type { Conditions } from '../ResourceInterface.ts';
 import { compileConditions } from '../search.ts';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
-import { get as envGet } from '../../utility/environment/environmentManager.ts';
-import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { PERCENTILE_NAMES } from './historyHistogram.ts';
 import { type SeriesState, foldState, newState, stateFromRow, stateToRow } from './historyBlock.ts';
 import { type Entry, type HistoryStore, nextDouble, seriesKey } from './historyStore.ts';
 import { getHistoryStore } from './history.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
 
-// A cycle mints its rows over the time it takes to run; entries overlapping a window are searched from this far back.
-const CYCLE_SPAN_ALLOWANCE = 3600000;
 const LABEL_ATTRIBUTES = new Set([...SERIES_ATTRIBUTES, 'node']);
 const CONDITION_TABLE = Object.freeze({ attributes: [], indices: {}, primaryKey: null, propertyResolvers: null });
 
@@ -22,7 +18,7 @@ export interface HistoryReadOptions {
 	bucketMs?: number;
 	conditions: Conditions;
 	hostname: () => Promise<string | number>;
-	// today's read of hdb_analytics, for the intervals the store does not vouch for
+	// today's read of hdb_analytics, for the time before the store's first entry
 	tableRead: (startTime: number, endTime: number | undefined, withNode: boolean) => Promise<AsyncIterable<Metric>>;
 }
 
@@ -38,7 +34,7 @@ function selectsAll(getAttributes: string[] | undefined): boolean {
 	return !getAttributes?.length || getAttributes.includes('*');
 }
 
-/** Only conditions on what names a series can be answered from folded entries; any other goes to the table. */
+/** Whether every condition names only what identifies a series, so one evaluation per series answers it. */
 function labelsOnly(conditions: Conditions): boolean {
 	for (const condition of conditions as any[]) {
 		if (condition?.conditions) {
@@ -73,16 +69,20 @@ export function chooseTier(
 }
 
 /**
- * The store's answer for `metric`, or undefined when it cannot give one (the caller reads the table instead): history
- * off, not on the main thread, a metric the store has never held, or a condition on a measure.
+ * The store's answer for `metric`, or undefined when the table answers the whole read: history off, not on the main
+ * thread, a store that has written nothing yet, or a window that ends before the store's first entry.
  */
 export function historyRead(metric: string, options: HistoryReadOptions): AsyncIterable<Metric> | undefined {
 	const store = getHistoryStore();
-	if (!store || !store.hasMetric(metric) || !labelsOnly(options.conditions)) return undefined;
+	const cutover = store?.firstKey;
+	if (cutover === undefined || (options.endTime != null && options.endTime <= cutover)) return undefined;
 	return readHistory(store, metric, options);
 }
 
-/** The store's rows for `metric`, with `options.tableRead` asked for every interval the store does not vouch for. */
+/**
+ * Rows for `metric`: the store's for every time from its first entry on, and `options.tableRead`'s for the time before.
+ * An entry is in the window, and in a bucket, by its timestamp; a cycle the store does not hold is a gap.
+ */
 export async function* readHistory(
 	store: HistoryStore,
 	metric: string,
@@ -92,16 +92,15 @@ export async function* readHistory(
 	const start = options.startTime ?? 0;
 	const end = options.endTime ?? Infinity;
 	const usable = usableTiers(store, bucketMs);
-	const startIndex = chooseTier(store, usable, options.startTime, bucketMs);
-	const retention = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATERETENTIONMS) ?? 31536000000;
-	// below this the table holds no rows, so the store answers with what it has
-	const tableFloor = retention > 0 ? Date.now() - retention : -Infinity;
 	const filter = options.conditions.length
 		? compileConditions(options.conditions, 'and', CONDITION_TABLE, undefined, undefined)
 		: undefined;
+	// a condition on a measure is checked on each row the store produces; the table checks its own rows
+	const rowFilter = filter && !labelsOnly(options.conditions) ? filter : undefined;
 	const node = await options.hostname();
 	const matches = new Map<number, boolean>();
 	const passes = (id: number, labels: Record<string, any>) => {
+		if (rowFilter) return true;
 		let pass = matches.get(id);
 		if (pass === undefined) {
 			pass = !filter || Boolean(filter({ ...labels, node }, undefined));
@@ -117,10 +116,23 @@ export async function* readHistory(
 		}
 		return row;
 	};
-	const context = { store, metric, start, end, bucketMs, usable, tableFloor };
+	const context: PlanContext = {
+		store,
+		metric,
+		usable,
+		// a fold needs the histograms; a row of one entry takes the percentiles stored with it
+		histograms: bucketMs !== undefined,
+	};
+	const sources = plan(
+		context,
+		start,
+		end,
+		chooseTier(store, usable, options.startTime, bucketMs),
+		new EventLoopBudget()
+	);
 	const budget = new EventLoopBudget();
 	if (!bucketMs) {
-		for await (const piece of plan(context, start, end, startIndex, budget)) {
+		for await (const piece of sources) {
 			if (piece.entry) {
 				const block = piece.entry.blocks.get(metric);
 				if (!block) continue;
@@ -128,30 +140,35 @@ export async function* readHistory(
 					const labels = store.labels(block.ids[i]);
 					if (!labels || !passes(block.ids[i], labels)) continue;
 					const row: Metric = { id: piece.entry.key, ...labels };
-					block.row(i, row, percentiles);
+					block.row(i, row, percentiles || rowFilter !== undefined);
 					if (piece.tier > 0) row.bucketRows = block.rows[i];
 					row.node = node;
+					if (rowFilter && !rowFilter(row, undefined)) continue;
 					yield project(row);
 				}
 			} else {
-				for await (const row of await options.tableRead(piece.from, finite(piece.to), false)) yield row;
+				for await (const row of await options.tableRead(piece.from, piece.to, false)) yield row;
 			}
 			const pause = budget.pause();
 			if (pause) await pause;
 		}
 		return;
 	}
-	// One fold per (bucket, series) over every piece, store states and table rows alike.
+	// One fold per (bucket, series) over both sources; pieces arrive in time order, so a bucket is emitted once a later
+	// one starts.
 	const open = new Map<number, Map<string, { base: Metric; state: SeriesState }>>();
-	const emitBefore = function* (limit: number) {
-		for (const bucket of [...open.keys()].sort((a, b) => a - b)) {
-			if (bucket >= limit) break;
-			for (const { base, state } of open.get(bucket).values()) {
+	let current = -Infinity;
+	const advance = function* (bucket: number) {
+		if (bucket <= current) return;
+		current = bucket;
+		for (const openBucket of [...open.keys()].sort((a, b) => a - b)) {
+			if (openBucket >= bucket) break;
+			for (const { base, state } of open.get(openBucket).values()) {
 				const row = stateToRow(state, base, percentiles);
 				row.bucketRows = state.rows;
 				yield project(row);
 			}
-			open.delete(bucket);
+			open.delete(openBucket);
 		}
 	};
 	const fold = (bucket: number, key: string, base: () => Metric, state: SeriesState) => {
@@ -161,15 +178,17 @@ export async function* readHistory(
 		if (!accumulator) series.set(key, (accumulator = { base: base(), state: newState() }));
 		foldState(accumulator.state, state);
 	};
-	for await (const piece of plan(context, start, end, startIndex, budget)) {
+	for await (const piece of sources) {
 		if (piece.entry) {
-			yield* emitBefore(Math.floor(piece.entry.min / bucketMs) * bucketMs);
+			const bucket = Math.floor(piece.entry.key / bucketMs) * bucketMs;
+			yield* advance(bucket);
 			const block = piece.entry.blocks.get(metric);
 			if (block) {
-				const bucket = Math.floor(piece.entry.key / bucketMs) * bucketMs;
 				for (let i = 0; i < block.ids.length; i++) {
 					const labels = store.labels(block.ids[i]);
 					if (!labels || !passes(block.ids[i], labels)) continue;
+					if (rowFilter && !rowFilter(block.row(i, { id: piece.entry.key, ...labels, node }, true), undefined))
+						continue;
 					fold(
 						bucket,
 						JSON.stringify([seriesKey(labels), node]),
@@ -179,19 +198,18 @@ export async function* readHistory(
 				}
 			}
 		} else {
-			yield* emitBefore(Math.floor(piece.from / bucketMs) * bucketMs);
-			for await (const row of await options.tableRead(piece.from, finite(piece.to), true)) {
+			for await (const row of await options.tableRead(piece.from, piece.to, true)) {
 				const time = typeof row.id === 'number' ? row.id : NaN;
 				if (!Number.isFinite(time)) continue;
 				const bucket = Math.floor(time / bucketMs) * bucketMs;
+				yield* advance(bucket);
 				const labels = {};
 				for (const attribute of SERIES_ATTRIBUTES) if (row[attribute] !== undefined) labels[attribute] = row[attribute];
-				const state = stateFromRow(row);
 				fold(
 					bucket,
 					JSON.stringify([seriesKey(labels), row.node]),
 					() => ({ id: bucket, ...labels, node: row.node }),
-					state
+					stateFromRow(row)
 				);
 				const pause = budget.pause();
 				if (pause) await pause;
@@ -200,78 +218,73 @@ export async function* readHistory(
 		const pause = budget.pause();
 		if (pause) await pause;
 	}
-	yield* emitBefore(Infinity);
-}
-
-function finite(value: number): number | undefined {
-	return Number.isFinite(value) ? value : undefined;
+	yield* advance(Infinity);
 }
 
 interface PlanContext {
 	store: HistoryStore;
 	metric: string;
-	bucketMs?: number;
 	usable: number[];
-	tableFloor: number;
-}
-
-/** The store vouches for an entry inside the window (and one bucket) that is complete and folded without a break. */
-function servable(context: PlanContext, entry: Entry, from: number, to: number): boolean {
-	if (!(entry.min >= from && entry.max < to)) return false;
-	const { bucketMs } = context;
-	if (bucketMs && Math.floor(entry.min / bucketMs) !== Math.floor(entry.max / bucketMs)) return false;
-	// the table holds nothing below its floor, so there an entry is the best answer there is
-	if (entry.max < context.tableFloor) return true;
-	if (!entry.continuous) return false;
-	const block = entry.blocks.get(context.metric);
-	if (entry.blocks.has(context.metric) && !block) return false;
-	return !block?.incomplete;
+	histograms: boolean;
 }
 
 /**
- * Splits [from, to) of table-id time into store entries and table intervals so that each cycle is answered once: an
- * interval the tier cannot vouch for goes to the next finer tier, and below tier 1 to the table. Two consecutive
- * served entries need no table read between them only when the later names the earlier as the cycle before it.
+ * The window's sources in time order: the table for [start, cutover), and the store's entries with timestamps in
+ * [start, end). A coarse bucket that began before the cutover holds only cycles from it on, so the table interval is
+ * split at that entry rather than clipped.
  */
 async function* plan(
+	context: PlanContext,
+	start: number,
+	end: number,
+	usableIndex: number,
+	budget: EventLoopBudget
+): AsyncGenerator<Piece> {
+	const { store } = context;
+	let tableFrom = start;
+	const tableTo = Math.min(end, store.firstKey ?? Infinity);
+	if (store.hasMetric(context.metric)) {
+		for await (const piece of storeEntries(context, start, end, usableIndex, budget)) {
+			if (tableFrom < tableTo) {
+				const until = Math.min(piece.entry.key, tableTo);
+				if (tableFrom < until) yield { from: tableFrom, to: until };
+				tableFrom = until;
+			}
+			yield piece;
+		}
+	}
+	if (tableFrom < tableTo) yield { from: tableFrom, to: tableTo };
+}
+
+/**
+ * A tier's entries in [from, to), then the next finer usable tier's from the end of the last bucket read, down to
+ * tier 1: the rollup has not yet folded the newest cycles into the coarser tiers.
+ */
+async function* storeEntries(
 	context: PlanContext,
 	from: number,
 	to: number,
 	usableIndex: number,
 	budget: EventLoopBudget
 ): AsyncGenerator<Piece> {
-	if (!(from < to)) return;
-	if (usableIndex < 0) {
-		const clipped = Math.max(from, context.tableFloor);
-		if (clipped < to) yield { from: clipped, to };
-		return;
-	}
 	const { store, metric } = context;
 	const tierIndex = context.usable[usableIndex];
-	const tier = store.tiers[tierIndex];
+	const period = store.tiers[tierIndex].period;
 	let cursor = from;
-	let previous: Entry | undefined;
-	let skipped = false;
-	// a fold needs the histograms; a row of one entry takes the percentiles stored with it
-	const histograms = context.bucketMs !== undefined;
-	for (const entry of store.entries(tierIndex, from - tier.period - CYCLE_SPAN_ALLOWANCE, metric, histograms)) {
+	for (const entry of store.entries(tierIndex, from, metric, context.histograms)) {
 		if (store.closing) throw new Error('Analytics history is closing');
+		// keys strictly increase within a tier
 		if (entry.key >= to) break;
-		if (entry.max < from) continue;
-		if (!servable(context, entry, from, to)) {
-			skipped = true;
-		} else {
-			const follows = previous !== undefined && !skipped && entry.previous === previous.max;
-			if (!follows && cursor < entry.min) yield* plan(context, cursor, entry.min, usableIndex - 1, budget);
-			yield { entry, tier: tierIndex };
-			cursor = nextDouble(entry.max);
-			previous = entry;
-			skipped = false;
-		}
+		yield { entry, tier: tierIndex };
+		cursor = period ? entry.key + period : nextDouble(entry.key);
 		const pause = budget.pause();
 		if (pause) await pause;
 	}
-	if (cursor < to) yield* plan(context, cursor, to, usableIndex - 1, budget);
+	if (usableIndex > 0 && cursor < to) yield* storeEntries(context, cursor, to, usableIndex - 1, budget);
+}
+
+function finite(value: number): number | undefined {
+	return Number.isFinite(value) ? value : undefined;
 }
 
 /** Custom metrics the store saw within the window; undefined when history is not active here. */

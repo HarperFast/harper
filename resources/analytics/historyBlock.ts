@@ -174,6 +174,37 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 	return target;
 }
 
+/**
+ * Adds `source`, another series of the same entry, into `target` (mutated): the `(other)` series of a capped metric.
+ * Per-row measures sum per row instead of averaging, and the state keeps the rows of one series, so `(other)` reads as
+ * one series carrying the others' counts; the rest fold as `foldState` folds them.
+ */
+export function mergeSeries(target: SeriesState, source: SeriesState): SeriesState {
+	if (target.rows === 0) return Object.assign(target, cloneState(source));
+	const rows = Math.max(target.rows, source.rows);
+	const sums = new Map<string, { total: number; weight: number }>();
+	for (const state of [target, source]) {
+		for (const [name, measure] of state.numbers) {
+			if (measure.kind !== PER_ROW) continue;
+			const sum = sums.get(name) ?? { total: 0, weight: 0 };
+			sum.total += measure.value * measure.weight;
+			sum.weight = Math.max(sum.weight, measure.weight);
+			sums.set(name, sum);
+		}
+	}
+	foldState(target, source);
+	target.rows = rows;
+	for (const [name, { total, weight }] of sums) {
+		const measure = target.numbers.get(name);
+		if (measure?.kind === PER_ROW && weight > 0) Object.assign(measure, { value: total / weight, weight });
+	}
+	target.numbers.delete('ratio');
+	const total = target.numbers.get('total');
+	if (rows === 1 && total && target.totalCount > 0)
+		target.numbers.set('ratio', { kind: RATIO, value: total.value / target.totalCount, weight: 1 });
+	return target;
+}
+
 function withoutPercentiles(numbers: Map<string, Measure>): Map<string, Measure> {
 	const copy = new Map(numbers);
 	for (const name of PERCENTILE_NAMES) copy.delete(name);
@@ -208,7 +239,6 @@ export function stateToRow(state: SeriesState, row: Record<string, any>, percent
 // ---- the binary block: one metric's series in one entry ----
 
 const BLOCK_VERSION = 1;
-const INCOMPLETE = 1;
 // a numeric column's encoding, chosen per column from its values, and whether a weight column follows
 const F64 = 0;
 const F32 = 1;
@@ -402,7 +432,6 @@ function defaultWeight(state: SeriesState, kind: number): number {
 }
 
 export interface Block {
-	incomplete: boolean;
 	ids: number[];
 	states: SeriesState[];
 }
@@ -411,7 +440,6 @@ export function encodeBlock(block: Block): Buffer {
 	const { ids, states } = block;
 	const writer = new Writer();
 	writer.u8(BLOCK_VERSION);
-	writer.u8(block.incomplete ? INCOMPLETE : 0);
 	writer.varuint(ids.length);
 	for (const id of ids) writer.varuint(id);
 	for (const state of states) writer.varuint(state.rows);
@@ -483,7 +511,6 @@ interface Column {
  * takes `states`, built on first use.
  */
 export class DecodedBlock {
-	incomplete: boolean;
 	ids: number[];
 	rows: Float64Array;
 	columns: Column[] = [];
@@ -496,8 +523,7 @@ export class DecodedBlock {
 	#ratio?: Column;
 	#percentileColumns = false;
 
-	constructor(incomplete: boolean, ids: number[], rows: Float64Array) {
-		this.incomplete = incomplete;
+	constructor(ids: number[], rows: Float64Array) {
 		this.ids = ids;
 		this.rows = rows;
 	}
@@ -591,13 +617,12 @@ export function decodeBlock(bytes: Uint8Array, histograms = true): DecodedBlock 
 	const reader = new Reader(bytes);
 	const version = reader.u8();
 	if (version !== BLOCK_VERSION) throw new RangeError(`Unsupported analytics history block version ${version}`);
-	const flags = reader.u8();
 	const seriesCount = reader.count(2);
 	const ids: number[] = new Array(seriesCount);
 	for (let i = 0; i < seriesCount; i++) ids[i] = reader.varuint();
 	const rows = new Float64Array(seriesCount);
 	for (let i = 0; i < seriesCount; i++) rows[i] = reader.varuint();
-	const block = new DecodedBlock((flags & INCOMPLETE) !== 0, ids, rows);
+	const block = new DecodedBlock(ids, rows);
 	const numericCount = reader.count(4);
 	for (let column = 0; column < numericCount; column++) {
 		const name = reader.string();
