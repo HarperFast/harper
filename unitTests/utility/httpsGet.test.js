@@ -380,6 +380,45 @@ describe('httpsGet', function () {
 			assert.ok(response.statusCode === 403 || response instanceof HttpsGetError, String(response));
 		});
 
+		it('returns a success only once the whole body was handed over, however early the peer answers', async function () {
+			const body = Buffer.alloc(8 * 1024 * 1024, 'e');
+			// answers on the headers, then reads the body slowly
+			routes.set('/early', (req, res) => {
+				res.writeHead(201);
+				res.flushHeaders();
+				req.on('data', () => {
+					req.pause();
+					setTimeout(() => req.resume(), 1);
+				});
+				req.on('end', () => res.end());
+			});
+			const scope = newScope();
+			let written = 0;
+			const response = await httpsSend(
+				{ hostname: 'archive.test.invalid', port: double.port, path: '/early', method: 'PUT', body },
+				{ scope, allowPrivateNetworks: false, onBodyProgress: (bytes) => (written += bytes) }
+			);
+			assert.strictEqual(response.statusCode, 201);
+			assert.strictEqual(written, body.length, 'the caller may reuse its buffer now');
+			response.resume();
+			await scope.settle();
+
+			// answers a success and hangs up without reading: not a success
+			routes.set('/early-close', (req, res) => {
+				res.writeHead(201, { connection: 'close' });
+				res.end(() => req.socket.destroy());
+			});
+			const closed = newScope();
+			const code = await codeOf(
+				httpsSend(
+					{ hostname: 'archive.test.invalid', port: double.port, path: '/early-close', method: 'PUT', body },
+					{ scope: closed, allowPrivateNetworks: false }
+				)
+			);
+			await closed.settle();
+			assert.doesNotMatch(code, /^status/, code);
+		});
+
 		it('reads at most 64 KiB of an endless error body', async function () {
 			routes.set('/endless', (req, res) => {
 				res.writeHead(500);

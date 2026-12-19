@@ -10,7 +10,7 @@ import { BACKUP_EXPORT_TIMEOUTS, CONFIG_PARAMS } from '../../utility/hdbTerms.ts
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { HttpsGetError } from '../../utility/httpsGet.ts';
 import logger from '../../utility/logging/harper_logger.ts';
-import { configuredDuration, failureFacts, scrubbed, storeFailure } from '../archiveSources/feed.ts';
+import { configuredDuration, failureFacts, scrubbed, storeFailure, wasScrubbed } from '../archiveSources/feed.ts';
 import { AcquisitionScope, wasSettled } from '../archiveSources/scope.ts';
 import type { ArchiveDestinationAdapter, ArchiveUpload } from './types.ts';
 
@@ -51,7 +51,7 @@ const RETRYABLE_CODES = new Set([
 	'ETIMEDOUT',
 	'ERR_STREAM_PREMATURE_CLOSE',
 ]);
-/** What an adapter's `complete` fails with when the destination holds an object it was told not to replace. */
+/** What an adapter fails with when the destination holds an object it was told not to replace. */
 export const ALREADY_EXISTS = 'ALREADY_EXISTS';
 const ignore = () => {};
 
@@ -62,7 +62,7 @@ export function requireOverwrite(value: unknown): boolean {
 	return value === true;
 }
 
-export interface ExportPolicy {
+interface ExportPolicy {
 	allowPrivateNetworks: boolean;
 	timeoutMs: number;
 	idleTimeoutMs: number;
@@ -84,13 +84,14 @@ export interface UploadProgress {
 	parts: number;
 }
 
-export interface UploadOptions {
+interface UploadOptions {
 	timeoutMs: number;
 	idleTimeoutMs: number;
 	onProgress?: (progress: UploadProgress) => void;
-	/** Tests only: the part size schedule and the first retry's delay. */
+	/** Tests only: the part size schedule, the first retry's delay and the completion's bound. */
 	partSize?: (partNumber: number) => number | undefined;
 	retryBaseMs?: number;
+	commitTimeoutMs?: number;
 }
 
 function retryable(error: unknown): boolean {
@@ -156,7 +157,7 @@ export async function uploadArchive<Spec>(
 		try {
 			upload = await toStore(() => adapter.begin(spec, scope));
 		} catch (error) {
-			throw failureOf(error);
+			throw failureFacts(error).code === ALREADY_EXISTS ? alreadyExists(description) : failureOf(error);
 		}
 		const hash = createHash('sha256');
 		let bytes = 0;
@@ -210,7 +211,10 @@ export async function uploadArchive<Spec>(
 		if (buffer !== undefined && filled > 0 && filled < buffer.length) await sendPart(buffer.subarray(0, filled));
 
 		// a completion is one request the store may take minutes to answer, so it has its own bound
-		const commitTimer = setTimeout(() => scope.fail(new HttpsGetError('COMMIT_TIMEOUT')), COMMIT_TIMEOUT_MS);
+		const commitTimer = setTimeout(
+			() => scope.fail(new HttpsGetError('COMMIT_TIMEOUT')),
+			options.commitTimeoutMs ?? COMMIT_TIMEOUT_MS
+		);
 		try {
 			await upload.complete();
 		} catch (error) {
@@ -220,7 +224,9 @@ export async function uploadArchive<Spec>(
 		}
 		return { bytes, sha256: hash.digest('hex'), parts: partNumber };
 	} catch (error: any) {
-		const failure = scope.signal.aborted && !wasSettled(scope.signal.reason) ? failureOf(error) : error;
+		// a failure already written here says more than the abort that caused it, as a completion's does
+		const failure =
+			scope.signal.aborted && !wasSettled(scope.signal.reason) && !wasScrubbed(error) ? failureOf(error) : error;
 		scope.signal.removeEventListener('abort', onAbort);
 		archive.destroy();
 		// its requests are closed before the discard goes out, so the store sees them in that order
@@ -233,20 +239,22 @@ export async function uploadArchive<Spec>(
 	}
 }
 
+function alreadyExists(description: string): Error {
+	return scrubbed(
+		new ClientError(
+			`${description} already exists, so the archive was not written; send 'overwrite': true in the destination to replace it`,
+			409
+		)
+	);
+}
+
 /**
  * A completion the store refused is a failure like any other. One whose answer never arrived, or was the
  * store's own fault, may have published the object all the same, and the caller is told so.
  */
 function commitFailure(error: unknown, description: string): Error {
 	const { status, code } = failureFacts(error);
-	if (code === ALREADY_EXISTS) {
-		return scrubbed(
-			new ClientError(
-				`${description} already exists, so the archive was not written; send 'overwrite': true in the destination to replace it`,
-				409
-			)
-		);
-	}
+	if (code === ALREADY_EXISTS) return alreadyExists(description);
 	const refused = status !== undefined && status >= 400 && status < 500 && status !== 429;
 	return storeFailure(
 		SENDING,

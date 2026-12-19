@@ -634,25 +634,16 @@ export function prepareDeployByRef(req: any): void {
 	process.stderr.write(`Deploying "${req.project}" by reference: ${req.package}\n`);
 }
 
-// what `destination=<uri>` folds into the destination object, so none is also sent as a request field
-const DESTINATION_ARGUMENTS = [
-	'region',
-	'endpoint',
-	'endpoint_suffix',
-	'overwrite',
-	'server_side_encryption',
-	'kms_key_id',
-];
-
 const PREPARE_OPERATION: any = {
 	export_backup_archive: async (req) => {
-		const { destinationFromCli } = await import('../dataLayer/archiveDestinations/index.ts');
+		const { destinationFromCli, DESTINATION_CLI_ARGUMENTS } = await import('../dataLayer/archiveDestinations/index.ts');
 		const destination =
 			typeof req.destination === 'string' ? destinationFromCli(req.destination, req, process.env) : undefined;
 		if (!destination) {
 			throw new Error('destination= must be s3://<bucket>/<key> or azure://<account>/<container>/<blob>');
 		}
-		for (const consumed of DESTINATION_ARGUMENTS) delete req[consumed];
+		// folded into the destination object, so none is also sent as a request field
+		for (const consumed of DESTINATION_CLI_ARGUMENTS) delete req[consumed];
 		req.destination = destination;
 	},
 	restore_backup: async (req) => {

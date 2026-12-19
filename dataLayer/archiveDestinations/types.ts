@@ -28,6 +28,8 @@ export interface ArchiveDestinationAdapter<Spec> {
 	describe(spec: Spec): string;
 	/** Every request it and the upload it returns make goes out under `scope`. */
 	begin(spec: Spec, scope: AcquisitionScope): Promise<ArchiveUpload>;
+	/** The CLI arguments `fromCli` folds into the destination; any other destination argument is refused. */
+	readonly cliArguments: readonly string[];
 	/** The `destination` object for a CLI `destination=<uri>`, its credentials from `env`; undefined when the URI is not this type's. */
 	fromCli(
 		uri: string,

@@ -28,7 +28,7 @@ const etagOf = (body) => `"${createHash('md5').update(body).digest('hex')}"`;
  * by a Shared Key signature when it carries one, else by `sas` in its query). `state.objects` holds what
  * was completed, keyed by request path; `state.uploads` the S3 uploads still open; `state.blocks` Azure's
  * uncommitted blocks. `state.intercept(req, body)` may answer a request itself by returning a status code
- * (or `'destroy'` to drop the connection).
+ * (or `[status, errorCode]`, `'empty'` for a 200 with no body, or `'destroy'` to drop the connection).
  */
 function objectStoreHandler({ s3, azure }) {
 	const state = {
@@ -38,12 +38,14 @@ function objectStoreHandler({ s3, azure }) {
 		aborted: [],
 		rejected: [],
 		intercept: undefined,
+		// an S3-compatible store that predates conditional writes
+		ignoresPreconditions: false,
 		nextUploadId: 1,
 	};
 	const reject = (req, res, status, reason) => {
 		state.rejected.push(`${req.method} ${req.url}: ${reason}`);
 		// a body that echoes a secret-shaped string: no failure may repeat it
-		res.writeHead(status, { 'content-type': 'application/xml' });
+		res.writeHead(status, { 'content-type': 'application/xml', 'x-ms-error-code': reason });
 		res.end(`<Error><Code>${reason}</Code><Message>STORE-ERROR-BODY-never-reported ${req.url}</Message></Error>`);
 	};
 
@@ -56,11 +58,15 @@ function objectStoreHandler({ s3, azure }) {
 		}
 		const { path, query } = splitTarget(req.url);
 		const uploadId = query.get('uploadId');
-		if (req.method === 'GET') {
+		if (req.method === 'GET' || req.method === 'HEAD') {
 			const object = state.objects.get(path);
-			if (!object) return reject(req, res, 404, 'NoSuchKey');
+			if (!object) {
+				// an absent object is an answer, not a refused request
+				res.writeHead(404, { 'content-type': 'application/xml' });
+				return res.end(req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined);
+			}
 			res.writeHead(200, { 'content-length': object.body.length });
-			return res.end(object.body);
+			return res.end(req.method === 'GET' ? object.body : undefined);
 		}
 		if (req.method === 'POST' && query.has('uploads')) {
 			const id = `upload-${state.nextUploadId++}`;
@@ -93,7 +99,7 @@ function objectStoreHandler({ s3, azure }) {
 				parts.push(part);
 			}
 			if (parts.length !== upload.parts.size) return reject(req, res, 400, 'InvalidPart');
-			if (req.headers['if-none-match'] === '*' && state.objects.has(path)) {
+			if (req.headers['if-none-match'] === '*' && state.objects.has(path) && !state.ignoresPreconditions) {
 				return reject(req, res, 412, 'PreconditionFailed');
 			}
 			state.uploads.delete(uploadId);
@@ -150,6 +156,8 @@ function objectStoreHandler({ s3, azure }) {
 			const intercepted = await state.intercept?.(req, body);
 			if (intercepted === 'destroy') return req.socket.destroy();
 			if (typeof intercepted === 'number') return reject(req, res, intercepted, 'Intercepted');
+			if (Array.isArray(intercepted)) return reject(req, res, ...intercepted);
+			if (intercepted === 'empty' || intercepted === 'found') return res.writeHead(200).end();
 			const host = String(req.headers.host);
 			if (host.startsWith(`${azure.account}.blob.`)) return await handleAzure(req, res, body);
 			return await handleS3(req, res, body);

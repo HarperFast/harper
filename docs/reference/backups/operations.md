@@ -522,7 +522,7 @@ harper export_backup_archive database=data destination=azure://acct/backups/nigh
 harper export_backup_archive database=data destination=s3://backups/data.tar.gz region=us-east-1 target=https://node-2.example.com:9925
 ```
 
-The command prints the `job_id`; follow the job with `harper get_job id=<job_id>`. The server must be running: there is no offline form. The `HARPER_SOURCE_*` variables a pull reads are never used for an export.
+The command prints the `job_id`; follow the job with `harper get_job id=<job_id>`. An argument the destination's type does not take, such as `server_side_encryption=` with `azure://`, is refused, and so is a `?` or `#` in `destination=`: an object whose name holds one is exported through the operations API. The server must be running: there is no offline form. The `HARPER_SOURCE_*` variables a pull reads are never used for an export.
 
 ### Progress
 
@@ -551,11 +551,11 @@ By default an export does not replace an object. The store refuses the final ste
 
 With `"overwrite": true` in the destination, the export replaces whatever is at the key.
 
-On S3 the refusal is a conditional write (`If-None-Match: *` on the completion), which Amazon S3 enforces. An S3-compatible store that does not implement conditional writes may ignore it and replace the object; check the store's documentation before relying on the default there.
+On S3 the refusal is a conditional write (`If-None-Match: *` on the completion), which Amazon S3 enforces. An S3-compatible store may not implement conditional writes, and would replace the object. So when the destination has an `endpoint`, Harper also looks for the object itself (a `HEAD` request) before the upload starts and again just before completing it. An object found at the start is refused before anything is uploaded. Those credentials must therefore be able to read the object; when they cannot, the export is refused and names `overwrite`. With `"overwrite": true` Harper does not look.
 
 ### The credentials an export needs
 
-Write access to the one key is enough. Harper never reads from or lists the destination.
+Write access to the one key is enough on Amazon S3 and Azure, where Harper never reads from or lists the destination. An S3-compatible store (a destination with an `endpoint`) also needs read access to the object unless `overwrite` is `true`, as described above; Harper asks only for the object's headers, never its content.
 
 - **S3**: `s3:PutObject` on the object, and `s3:AbortMultipartUpload` so a failed upload can be discarded. With `aws:kms`, the key policy must also allow `kms:GenerateDataKey` and `kms:Decrypt`, which S3 needs for a multipart upload.
 - **Azure**: a SAS with create and write permission (`sp=cw`) on the blob or its container, or an account key.

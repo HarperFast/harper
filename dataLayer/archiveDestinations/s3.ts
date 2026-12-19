@@ -67,6 +67,25 @@ export const s3Destination: ArchiveDestinationAdapter<S3DestinationSpec> = {
 			responseChecksumValidation: 'WHEN_REQUIRED',
 		});
 		const object = { Bucket: spec.bucket, Key: spec.key };
+		// Amazon S3 enforces the completion's precondition. Another store may ignore it and replace the
+		// object, so there Harper looks for itself, and refuses when the credential cannot look.
+		const mustLook = !spec.overwrite && spec.endpoint !== undefined;
+		const refuseExisting = async () => {
+			try {
+				await client.send(new sdk.HeadObjectCommand(object));
+			} catch (error) {
+				const { status } = failureFacts(error);
+				if (status === 404) return;
+				if (status === undefined || status >= 500 || status === 429) throw error;
+				throw scrubbed(
+					new ClientError(
+						`Could not check whether ${describeS3Location(spec)} already exists (HTTP ${status}), and a store other than Amazon S3 may replace it all the same; send 'overwrite': true in the destination, or credentials that can read the object`
+					)
+				);
+			}
+			throw new HttpsGetError(ALREADY_EXISTS);
+		};
+		if (mustLook) await refuseExisting();
 		const created = await client.send(
 			new sdk.CreateMultipartUploadCommand({
 				...object,
@@ -88,6 +107,8 @@ export const s3Destination: ArchiveDestinationAdapter<S3DestinationSpec> = {
 			},
 			async complete() {
 				transport.onBodyProgress = undefined;
+				// again: an export can take hours, and the object may have been written since
+				if (mustLook) await refuseExisting();
 				if (!spec.overwrite) {
 					// an SDK that predates conditional writes would drop the header and replace the object
 					transport.inspect = (request) => {
@@ -105,7 +126,7 @@ export const s3Destination: ArchiveDestinationAdapter<S3DestinationSpec> = {
 					};
 				}
 				try {
-					await client.send(
+					const completed = await client.send(
 						new sdk.CompleteMultipartUploadCommand({
 							...object,
 							UploadId: uploadId,
@@ -113,6 +134,10 @@ export const s3Destination: ArchiveDestinationAdapter<S3DestinationSpec> = {
 							...(spec.overwrite ? {} : { IfNoneMatch: '*' }),
 						})
 					);
+					// an empty 200 names no object, so it confirms none
+					if (typeof completed?.ETag !== 'string' || completed.ETag.length === 0) {
+						throw new HttpsGetError('STORE_ERROR');
+					}
 				} catch (error) {
 					if (!spec.overwrite && failureFacts(error).status === 412) throw new HttpsGetError(ALREADY_EXISTS);
 					throw error;
@@ -134,6 +159,7 @@ export const s3Destination: ArchiveDestinationAdapter<S3DestinationSpec> = {
 			},
 		};
 	},
+	cliArguments: ['region', 'endpoint', ...OWN_FIELDS],
 	fromCli(uri, args, env) {
 		const destination = s3LocationFromCli(uri, args, env, 'destination', 'HARPER_DESTINATION');
 		if (destination) for (const field of OWN_FIELDS) if (args[field] !== undefined) destination[field] = args[field];

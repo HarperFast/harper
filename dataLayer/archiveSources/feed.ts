@@ -79,6 +79,10 @@ export function scrubbed<T extends Error>(failure: T): T {
 	return failure;
 }
 
+export function wasScrubbed(error: any): boolean {
+	return error?.[SCRUBBED] === true;
+}
+
 export function sourceFailure(description: string, error: any): Error {
 	return storeFailure('Fetching the archive from', description, error);
 }

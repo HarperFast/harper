@@ -206,14 +206,38 @@ function startJobWorker(jobId: any, transient?: unknown, onWorkDone?: () => void
 
 const workDoneListeners = new WeakMap<object, () => void>();
 
-/** In a job worker: tells the main thread the operation is over, ahead of the job row's terminal write. */
-function reportJobWorkDone() {
-	parentPort?.postMessage({ type: hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE });
+const WORK_DONE_ACK_TIMEOUT_MS = 5000;
+
+/**
+ * In a job worker: tells the main thread the operation is over, and resolves once main has acted on it,
+ * so the job row's terminal write cannot be seen first. A main thread that does not answer in time is
+ * not waited for: the worker's exit releases the same thing.
+ */
+function reportJobWorkDone(): Promise<void> {
+	if (!parentPort) return Promise.resolve();
+	const port = parentPort;
+	const type = hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE;
+	return new Promise((resolve) => {
+		const finish = () => {
+			clearTimeout(timer);
+			port.off('message', onMessage);
+			resolve();
+		};
+		const onMessage = (message: any) => {
+			if (message?.type === type) finish();
+		};
+		const timer = setTimeout(finish, WORK_DONE_ACK_TIMEOUT_MS);
+		port.on('message', onMessage);
+		port.postMessage({ type });
+	});
 }
 
 if (isMainThread) {
 	// keyed by the worker the message arrived from, so one job cannot report another's work done
-	onMessageByType(hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE, (message, worker) => workDoneListeners.get(worker)?.());
+	onMessageByType(hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE, (message, worker) => {
+		workDoneListeners.get(worker)?.();
+		worker?.postMessage({ type: hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE });
+	});
 	onMessageByType(hdbTerms.ITC_EVENT_TYPES.START_JOB, async (message) => {
 		try {
 			startJobWorker(message.jobId);

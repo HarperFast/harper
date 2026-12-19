@@ -85,7 +85,7 @@ describe('uploadArchive', function () {
 						calls.parts[partNumber - 1] = Buffer.from(body);
 					},
 					async complete() {
-						await hooks.complete?.();
+						await hooks.complete?.(scope);
 						calls.completed++;
 					},
 					async abort() {
@@ -284,6 +284,17 @@ describe('uploadArchive', function () {
 			assert.match(unknownFailure.message, /the store may have completed the archive all the same/);
 			assert.strictEqual(unknownFailure.statusCode, 503);
 		}
+
+		// a completion the bound cut off is as unknown as one the store dropped
+		const stalled = fakeDestination({
+			complete: (scope) =>
+				new Promise((resolve, reject) => scope.signal.addEventListener('abort', () => reject(scope.signal.reason))),
+		});
+		const stalledFailure = await failureOf(
+			uploadArchive(stalled.adapter, {}, Readable.from([randomBytes(5)]), { ...OPTIONS, commitTimeoutMs: 20 })
+		);
+		assert.match(stalledFailure.message, /failed: COMMIT_TIMEOUT; the store may have completed the archive/);
+		assert.strictEqual(stalled.calls.aborted, 1);
 	});
 
 	it('keeps the upload failure when the discard fails too, and fails before sending when begin is refused', async function () {
@@ -365,6 +376,7 @@ describe('archive destinations', function () {
 		state.aborted.length = 0;
 		state.rejected.length = 0;
 		state.intercept = undefined;
+		state.ignoresPreconditions = false;
 		double.state.requests.length = 0;
 		restoreTransport = installTestTransport({ ports: [double.port] });
 	});
@@ -496,6 +508,72 @@ describe('archive destinations', function () {
 		}
 	});
 
+	it('looks for the object itself on a store that may ignore the precondition, and refuses when it cannot look', async function () {
+		const first = randomBytes(1000);
+		await send(destinations.s3(), first);
+		store.state.ignoresPreconditions = true;
+		double.state.requests.length = 0;
+		const failure = await failureOf(send(destinations.s3(), randomBytes(2000)));
+		assert.strictEqual(failure.statusCode, 409);
+		assert.match(failure.message, /already exists, so the archive was not written/);
+		assert.deepStrictEqual(
+			double.state.requests.map((request) => request.method),
+			['HEAD'],
+			'refused before anything was uploaded'
+		);
+		assert.ok(onlyObject().body.equals(first));
+
+		// written while the upload ran
+		store.state.objects.clear();
+		store.state.intercept = (req) => {
+			if (req.method === 'PUT') store.state.objects.set('/backups/late', { body: first, parts: 1, headers: {} });
+			if (req.method === 'HEAD' && store.state.objects.size > 0) return 'found';
+			return undefined;
+		};
+		const late = await failureOf(send(destinations.s3(), randomBytes(2000)));
+		assert.strictEqual(late.statusCode, 409);
+		assert.strictEqual(store.state.uploads.size, 0, 'the upload was discarded');
+
+		// write-only credentials cannot look: refused, unless the caller accepts a replacement
+		store.state.objects.clear();
+		store.state.intercept = (req) => (req.method === 'HEAD' ? 403 : undefined);
+		const blind = await failureOf(send(destinations.s3(), randomBytes(2000)));
+		assert.strictEqual(blind.statusCode, 400);
+		assert.match(
+			blind.message,
+			/Could not check whether s3:\/\/backups\/.* already exists \(HTTP 403\).*'overwrite': true/
+		);
+		assert.strictEqual(store.state.uploads.size, 0);
+		double.state.requests.length = 0;
+		await send(destinations.s3({ overwrite: true }), first);
+		assert.ok(!double.state.requests.some((request) => request.method === 'HEAD'));
+		assert.ok(onlyObject().body.equals(first));
+	});
+
+	it('takes only a completion the store answered with the object as published', async function () {
+		store.state.intercept = (req) => (req.method === 'POST' && req.url.includes('uploadId=') ? 'empty' : undefined);
+		const failure = await failureOf(send(destinations.s3(), randomBytes(1000)));
+		assert.match(failure.message, /the store may have completed the archive all the same/);
+		assert.strictEqual(store.state.objects.size, 0);
+	});
+
+	it('reads an Azure precondition failure as an existing blob, and no other conflict', async function () {
+		const blockList = (answer) => (req) => (req.url.includes('comp=blocklist') ? answer : undefined);
+		store.state.intercept = blockList([412, 'ConditionNotMet']);
+		const exists = await failureOf(send(destinations.azure(), randomBytes(1000)));
+		assert.strictEqual(exists.statusCode, 409);
+		assert.match(exists.message, /already exists, so the archive was not written/);
+
+		store.state.intercept = blockList([409, 'LeaseIdMissing']);
+		const leased = await failureOf(send(destinations.azure(), randomBytes(1000)));
+		assert.match(leased.message, /^Sending the archive to azure:\/\/acct\/backups\/.* failed: HTTP 409$/);
+
+		// with overwrite there is no condition to have failed
+		store.state.intercept = blockList([412, 'ConditionNotMet']);
+		const unconditional = await failureOf(send(destinations.azure({ overwrite: true }), randomBytes(1000)));
+		assert.match(unconditional.message, /failed: HTTP 412$/);
+	});
+
 	it('asks S3 for the encryption the destination names, and discards the upload it started', async function () {
 		await send(destinations.s3({ server_side_encryption: 'aws:kms', kms_key_id: 'alias/backups' }), randomBytes(50));
 		const { headers } = onlyObject();
@@ -586,6 +664,28 @@ describe('archive destinations', function () {
 				server_side_encryption: 'AES256',
 			}
 		);
+		// an argument the destination's type does not take is refused, as the operation refuses the field
+		assert.throws(() => destinationFromCli('s3://b/k', { region: 'us-east-1', endpoint_suffix: 'x.example' }, s3Env), {
+			statusCode: 400,
+			message: 'endpoint_suffix= does not apply to an s3 destination',
+		});
+		assert.throws(
+			() =>
+				destinationFromCli(
+					'azure://acct/c/b',
+					{ server_side_encryption: 'AES256' },
+					{ HARPER_DESTINATION_SAS: 'sv=1' }
+				),
+			{ statusCode: 400, message: 'server_side_encryption= does not apply to an azure destination' }
+		);
+		// a query would be recorded as part of the object's name
+		for (const uri of ['s3://b/k.tar.gz?X-Amz-Signature=SECRET', 'azure://acct/c/b.tar.gz?sig=SECRET', 's3://b/k#x']) {
+			assert.throws(
+				() => destinationFromCli(uri, { region: 'us-east-1' }, { ...s3Env, HARPER_DESTINATION_SAS: 'sv=1' }),
+				(error) =>
+					error.statusCode === 400 && !error.message.includes('SECRET') && /no query or fragment/.test(error.message)
+			);
+		}
 		// the pull's variables are another credential: an export never reads them
 		assert.throws(
 			() =>

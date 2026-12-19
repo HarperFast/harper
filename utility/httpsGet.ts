@@ -285,8 +285,11 @@ async function admittedAddress(
 
 const BODY_SLICE_BYTES = 256 * 1024;
 
-/** Writes `body` a slice at a time, each only once the socket took the last, so progress is the peer's. */
-async function writeBody(request: ClientRequest, body: Buffer, onProgress?: (bytes: number) => void): Promise<void> {
+/**
+ * Writes `body` a slice at a time, each only once the socket took the last, so progress is the peer's.
+ * Resolves false when the request closed before all of it was handed over.
+ */
+async function writeBody(request: ClientRequest, body: Buffer, onProgress?: (bytes: number) => void): Promise<boolean> {
 	for (let offset = 0; offset < body.length && !request.destroyed; offset += BODY_SLICE_BYTES) {
 		const slice = body.subarray(offset, offset + BODY_SLICE_BYTES);
 		if (!request.write(slice)) {
@@ -300,16 +303,18 @@ async function writeBody(request: ClientRequest, body: Buffer, onProgress?: (byt
 				request.once('drain', done);
 				request.once('close', done);
 			});
-			if (request.destroyed) return;
+			if (request.destroyed) return false;
 		}
 		onProgress?.(slice.length);
 	}
-	if (!request.destroyed) request.end();
+	if (request.destroyed) return false;
+	request.end();
+	return true;
 }
 
 /**
  * Sends one request under the address policy and returns the response, whatever its status. No redirect
- * is followed.
+ * is followed. A response never returns while `body` is still being written: the caller may reuse it.
  */
 export async function httpsSend(target: HttpsSendTarget, options: HttpsGetOptions): Promise<IncomingMessage> {
 	const { scope } = options;
@@ -341,18 +346,29 @@ export async function httpsSend(target: HttpsSendTarget, options: HttpsGetOption
 	scope.track(request);
 	request.once('close', () => agent.destroy());
 	try {
+		let writing: Promise<boolean> | undefined;
 		const response = await abortable(
 			new Promise<IncomingMessage>((resolve, reject) => {
 				request.once('response', resolve);
 				request.once('error', reject);
 				if (body === undefined || body.length === 0) request.end();
-				else writeBody(request, body, options.onBodyProgress).catch(reject);
+				else (writing = writeBody(request, body, options.onBodyProgress)).catch(reject);
 			}),
 			scope.signal
 		);
 		scope.track(response);
+		if (writing !== undefined && !request.writableEnded) {
+			// answered before it took the body: a refusal ends the write, and a success without it is not one
+			const status = response.statusCode!;
+			const refused = status < 200 || status > 299;
+			if (refused) request.destroy();
+			const written = await abortable(writing, scope.signal);
+			if (refused) throw new HttpsGetError(undefined, status);
+			if (!written) throw new HttpsGetError('BODY_NOT_SENT');
+		}
 		return response;
 	} catch (error) {
+		if (error instanceof HttpsGetError && error.sourceStatus !== undefined) throw error;
 		request.destroy();
 		if (scope.signal.aborted) throw scope.signal.reason;
 		throw new HttpsGetError(transportCodeOf(error));

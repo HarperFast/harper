@@ -157,6 +157,6 @@ export async function sendBackupArchive(
 		await progress.settled();
 		// before that terminal write: a caller that sees this job settled is admitted for the next
 		const { reportJobWorkDone } = await import('../server/jobs/jobRunner.ts');
-		reportJobWorkDone();
+		await reportJobWorkDone();
 	}
 }

@@ -25,12 +25,21 @@ async function send(
 	headers: Record<string, string> = {},
 	onBodyProgress?: () => void
 ): Promise<void> {
+	const conditional = headers['if-none-match'] === '*';
 	const response = await azureBlobRequest(
 		spec,
 		{ method: 'PUT', query, headers, body },
 		{ scope, allowPrivateNetworks: exportPolicy().allowPrivateNetworks, onBodyProgress }
 	);
-	if (response.statusCode !== 201) await refuseStatus(response.statusCode!, response);
+	const status = response.statusCode!;
+	// a 409 is also a lease or a blob of another type, which `overwrite` would not get past
+	const exists =
+		conditional && (status === 412 || (status === 409 && response.headers['x-ms-error-code'] === 'BlobAlreadyExists'));
+	if (exists) {
+		response.destroy();
+		throw new HttpsGetError(ALREADY_EXISTS);
+	}
+	if (status !== 201) await refuseStatus(status, response);
 	await readBoundedBody(response);
 }
 
@@ -71,19 +80,13 @@ export const azureDestination: ArchiveDestinationAdapter<AzureDestinationSpec> =
 					.join('')}</BlockList>`;
 				const headers: Record<string, string> = { 'content-type': 'application/xml' };
 				if (!spec.overwrite) headers['if-none-match'] = '*';
-				try {
-					await send(spec, scope, { comp: 'blocklist' }, Buffer.from(list), headers);
-				} catch (error) {
-					if (!spec.overwrite && error instanceof HttpsGetError && error.sourceStatus === 409) {
-						throw new HttpsGetError(ALREADY_EXISTS);
-					}
-					throw error;
-				}
+				await send(spec, scope, { comp: 'blocklist' }, Buffer.from(list), headers);
 			},
 			// uncommitted blocks are never readable, and the service removes them a week after the last one
 			async abort() {},
 		};
 	},
+	cliArguments: ['endpoint_suffix', 'overwrite'],
 	fromCli(uri, args, env) {
 		const destination = azureLocationFromCli(uri, args, env, 'destination', 'HARPER_DESTINATION');
 		if (destination && args.overwrite !== undefined) destination.overwrite = args.overwrite;

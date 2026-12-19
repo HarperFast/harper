@@ -23,6 +23,11 @@ export function destinationAdapterFor(destination: unknown, field = 'destination
 	return adapter;
 }
 
+/** Every argument `destination=<uri>` can fold into the destination object. */
+export const DESTINATION_CLI_ARGUMENTS = [
+	...new Set([...ADAPTERS.values()].flatMap((adapter) => adapter.cliArguments)),
+];
+
 export function destinationFromCli(
 	uri: string,
 	args: Record<string, unknown>,
@@ -30,7 +35,18 @@ export function destinationFromCli(
 ): Record<string, unknown> | undefined {
 	for (const adapter of ADAPTERS.values()) {
 		const destination = adapter.fromCli(uri, args, env);
-		if (destination) return destination;
+		if (!destination) continue;
+		// a `?` would become part of the object's name, which is recorded: a SAS pasted there must not be
+		if (/[?#]/.test(uri)) {
+			throw new ClientError(
+				`destination= takes no query or fragment; credentials come from HARPER_DESTINATION_* environment variables`
+			);
+		}
+		const unused = DESTINATION_CLI_ARGUMENTS.find(
+			(name) => args[name] !== undefined && !adapter.cliArguments.includes(name)
+		);
+		if (unused) throw new ClientError(`${unused}= does not apply to an ${adapter.type} destination`);
+		return destination;
 	}
 	return undefined;
 }

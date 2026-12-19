@@ -310,15 +310,20 @@ route: `exportBackupToDestination` builds the row from `DURABLE_FIELDS` and `per
   ends, so it goes up as an S3 multipart upload or Azure staged blocks, neither readable at the key.
   `uploadArchive` calls the adapter's `complete()` only after the snapshot stream ended without error
   and every part was confirmed; any failure before that discards the upload and never completes it. A
-  snapshot that fails mid-way therefore cannot be published short. An empty archive is refused, not published.
+  snapshot that fails mid-way therefore cannot be published short. An empty archive is refused, not
+  published. `httpsSend` returns a part's success only once the whole body was handed to the socket: the
+  driver reuses the part buffer, and a store that answers early must not be sent the next part's bytes.
 - **Not replacing is the store's check, at completion** (`If-None-Match: *`), since a write-only
   credential cannot look first and a look would not cover the upload's duration. The S3 adapter
-  refuses to complete if the SDK dropped the header, which an old SDK would do silently.
+  refuses to complete if the SDK dropped the header, which an old SDK would do silently. A custom
+  `endpoint` may ignore the precondition, so there the adapter also sends `HEAD` at `begin` and before
+  completing, and refuses a credential that cannot look rather than replace an object unasked.
 - **Azure block ids carry a per-attempt random prefix.** Uncommitted blocks belong to the blob, not
   to an upload, so two exports to one blob could otherwise commit each other's blocks.
 - **One export per instance, held by the main thread until the job's worker says it is done or
   exits** (`startJobWorker`'s `onWorkDone`), never by scanning job rows: a row can outlive its worker.
-  The worker reports before its terminal row write, so a caller that saw the job settle is admitted.
+  The worker awaits main's answer to its report (`reportJobWorkDone`) before its terminal row write,
+  so a caller that saw the job settle is admitted.
 - **A failure says only what Harper knows:** `storeFailure` builds it from the description and a
   status or fixed code. A completion with no answer, or a 5xx, is reported as possibly published.
 
