@@ -86,6 +86,7 @@ const {
 	writeRestoreReceipt,
 } = require('#src/dataLayer/restoreReceipt');
 const { recoverRestoresAtStartup, resetStartupRecoveryForTesting } = require('#src/dataLayer/restorePublication');
+const { getDatabaseGeneration } = require('#src/resources/auditStore');
 const { DeferredJobCompletion } = require('#src/server/jobs/deferredJobCompletion');
 const { reconcileInterruptedJobs, settleAbandonedJob } = require('#src/server/jobs/jobOwnership');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
@@ -432,6 +433,36 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				false,
 				'no repository was needed'
 			);
+		});
+
+		it('begins the restored generation after every write the replaced one took, which a resume position could name', async function () {
+			const fixture = await seededDatabase();
+			let staged;
+			let lateWrite;
+			const restoreRunner = replaceExport(
+				restoreChildRunnerModule,
+				'runRestoreChild',
+				async (command, args, options) => {
+					const result = await runRestoreChild(command, args, options);
+					if (command === 'prove-staged') {
+						staged = result.generation;
+						const Items = table(definition(fixture.name));
+						await Items.put({ id: 'after-stamp', label: 'live' });
+						// the audit log key, which a portable SSE position carries
+						lateWrite = (await Items.getHistoryOfRecord('after-stamp')).at(-1).localTime;
+					}
+					return result;
+				}
+			);
+			try {
+				await uploadAndRun(fixture.name, fixture.archive);
+			} finally {
+				restoreRunner();
+			}
+			assert.ok(lateWrite > staged.epoch, `precondition: the write's log key ${lateWrite} follows the staged stamp`);
+			const restored = getDatabaseGeneration(loadedItems(fixture.name).auditStore);
+			assert.strictEqual(restored.id, staged.id, 'the generation the staged proof stamped');
+			assert.ok(restored.epoch > lateWrite, `epoch ${restored.epoch} must follow the write at ${lateWrite}`);
 		});
 
 		it('restores into a database that does not exist yet', async function () {
