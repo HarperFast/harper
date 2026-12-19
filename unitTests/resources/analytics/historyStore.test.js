@@ -125,7 +125,8 @@ describe('analytics history store', function () {
 		await store.maintain(0);
 		assert.ok(store.db.useLog('tier-1').getStats().fileCount > 1, 'small files rotated');
 		await delay(1500);
-		await store.writeCycle(cycle(Date.now(), [{ metric: 'm', count: 1 }]));
+		const fresh = Date.now();
+		await store.writeCycle(cycle(fresh, [{ metric: 'm', count: 1 }]));
 		await store.maintain(start + 3600000 * 2);
 		const remaining = entriesOf(store, 0, 'm');
 		assert.ok(remaining.length < 21, `purged, ${remaining.length} entries left`);
@@ -133,6 +134,7 @@ describe('analytics history store', function () {
 			remaining.every((entry) => entry.key >= start + 190),
 			'only the newest files are left'
 		);
+		assert.strictEqual(remaining.at(-1)?.key, fresh, 'the cycle written since is kept');
 	});
 
 	it('rolls tier 1 up into epoch buckets with summed counts and merged histograms', async () => {
