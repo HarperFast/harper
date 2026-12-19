@@ -66,8 +66,6 @@ describe('Test signalling module', () => {
 		);
 	});
 
-	// Each case needs a local handler that never settles or fails to load, so it replaces the loader the
-	// way this file already replaces sendItcEvent.
 	async function withLocalHandlers(getServerItcHandlers, run) {
 		const real = itc_utils.getServerItcHandlers;
 		itc_utils.getServerItcHandlers = getServerItcHandlers;
@@ -83,13 +81,15 @@ describe('Test signalling module', () => {
 			() => ({ default: { schema: () => new Promise(() => {}) } }),
 			async () => {
 				send_itc_event_stub.rejects(new Error('restore barrier timed out'));
+				let deadline;
 				const outcome = await Promise.race([
 					signalling.signalSchemaChange({ operation: 'restore_backup', restorePhase: 'close' }).then(
 						() => 'resolved',
 						(error) => error.message
 					),
-					new Promise((resolve) => setTimeout(resolve, 2000, 'still waiting on the local drain')),
+					new Promise((resolve) => (deadline = setTimeout(resolve, 2000, 'still waiting on the local drain'))),
 				]);
+				clearTimeout(deadline);
 				assert.strictEqual(outcome, 'restore barrier timed out');
 			}
 		);

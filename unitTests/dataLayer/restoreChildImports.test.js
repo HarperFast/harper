@@ -7,7 +7,11 @@ const path = require('node:path');
 function serverModulesLoadedBy(specifier) {
 	const result = spawnSync(
 		process.execPath,
-		[...process.execArgv, path.join(__dirname, 'fixtures', 'restoreChildImports-fixture.cjs'), specifier],
+		[
+			...process.execArgv.filter((arg) => !arg.startsWith('--inspect')),
+			path.join(__dirname, 'fixtures', 'restoreChildImports-fixture.cjs'),
+			specifier,
+		],
 		{ encoding: 'utf8', timeout: 110000 }
 	);
 	assert.strictEqual(result.status, 0, `${result.error ?? result.signal ?? ''}\n${result.stderr}`);

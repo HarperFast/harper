@@ -5,8 +5,8 @@ import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
 import { getServerItcHandlers, sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
 
-// Promise.all attaches its handlers only once both legs exist: a synchronous throw while starting
-// the second would leave the first leg's rejection unhandled.
+// Each leg starts even if the other throws synchronously, and Promise.all then holds a handler for
+// both rejections.
 function settleable(start: () => unknown): Promise<unknown> {
 	try {
 		return Promise.resolve(start());
@@ -18,11 +18,11 @@ function settleable(start: () => unknown): Promise<unknown> {
 // Await BOTH the local handler and the cross-worker broadcast. The local handler is what
 // rebuilds THIS thread's cache; firing it un-awaited let the originating worker return success
 // before its own cache caught up, so the next request it served observed stale state even though
-// the op awaited propagation to the other workers — the originator half of #1497. A strict
-// broadcast's failure (the restore close barrier) is raised without waiting for a stalled local
-// drain. Destructive abort/completion can order peers
-// first so the local admission fence remains in place until remote workers have processed the
-// same transition.
+// the op awaited propagation to the other workers — the originator half of #1497. On the
+// concurrent path, a strict broadcast's failure (the restore close barrier, which the catch below
+// rethrows) is raised without waiting for a stalled local drain. Destructive abort/completion can
+// order peers first so the local admission fence remains in place until remote workers have
+// processed the same transition; a local failure there still lets the later peer rounds run.
 export async function signalSchemaChange(
 	message: any,
 	{
@@ -36,11 +36,15 @@ export async function signalSchemaChange(
 		const itcEventSchema = new ITCEventObject(hdbTerms.ITC_EVENT_TYPES.SCHEMA, message);
 		if (peersFirst) {
 			await sendItcEvent(itcEventSchema, includeJobWorkers);
-			await getServerItcHandlers().default.schema(itcEventSchema);
+			const localFailure = await settleable(() => getServerItcHandlers().default.schema(itcEventSchema)).then(
+				() => undefined,
+				(error) => ({ error })
+			);
 			for (let round = 1; round < peerRounds; round++) {
 				await new Promise(setImmediate);
 				await sendItcEvent(itcEventSchema, includeJobWorkers);
 			}
+			if (localFailure) throw localFailure.error;
 		} else
 			await Promise.all([
 				settleable(() => getServerItcHandlers().default.schema(itcEventSchema)),
