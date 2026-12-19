@@ -309,7 +309,10 @@ export async function cloneNode(): Promise<void> {
 		await settleFinishedCloneStatus();
 		// a clone that stopped between marking itself cloned and logging out
 		const saved = readSavedLeaderSession(leaderSessionPath());
-		if (saved && noteUnclosedSession(saved)) removeSavedLeaderSession(leaderSessionPath());
+		if (saved) {
+			noteUnclosedSession(saved);
+			removeSavedLeaderSession(leaderSessionPath());
+		}
 		void closeUnclosedSessions();
 		return;
 	}
@@ -322,7 +325,9 @@ export async function cloneNode(): Promise<void> {
 	// a forced clone, or one now pointed at another leader, opens a new session: the old one is closed later
 	const savedForAnyLeader = readSavedLeaderSession(leaderSessionPath());
 	if (savedForAnyLeader && (forceClone || savedForAnyLeader.leaderURL !== leaderURL)) {
-		if (noteUnclosedSession(savedForAnyLeader)) removeSavedLeaderSession(leaderSessionPath());
+		// out of the active file even when the list cannot be written: it is being logged out, so never reused
+		noteUnclosedSession(savedForAnyLeader);
+		removeSavedLeaderSession(leaderSessionPath());
 		void closeUnclosedSessions();
 	}
 	let resumeMarker = forceClone ? undefined : readSyncStartedMarker();
@@ -816,7 +821,10 @@ async function stopUnfinishedClone(reason: string, { keepAttempt = false } = {})
 		await endLeaderSession();
 	}
 	// a restart the restore asked for stops setup the same way, and is not a failure to report
-	if (!restartPlanned) cloneStatus?.update({ status: 'Failed', message: reason });
+	if (!restartPlanned) {
+		for (const entry of Object.values(cloneStatus?.record.databases ?? {})) delete entry.restoreStep;
+		cloneStatus?.update({ status: 'Failed', message: reason });
+	}
 	await cloneStatus?.flush();
 	log(`${reason}; node is running but Unavailable${unmarked ? ' and not marked as cloned' : ''}`, 'error');
 }
@@ -1949,20 +1957,20 @@ async function openSessionForClone(): Promise<void> {
  */
 async function adoptLeaderSession(session: OpenedLeaderSession): Promise<boolean> {
 	const record = { leaderURL, createdAt: Date.now(), ...session };
+	// the session being replaced is recorded first, so no moment leaves it without a handle on disk
+	const replaced =
+		leaderSessionId && leaderSessionId !== session.sessionId
+			? { leaderURL, sessionId: leaderSessionId, createdAt: Date.now(), expiresAt: leaderSessionExpiresAt }
+			: undefined;
+	if (replaced) noteUnclosedSession(replaced);
 	try {
 		saveLeaderSession(leaderSessionPath(), record);
 	} catch (error) {
 		log(`Could not save the leader session (${error}); not using it`, 'error');
+		if (replaced) forgetUnclosedSession(replaced.sessionId);
 		await closeOrRecord(record);
 		return false;
 	}
-	if (leaderSessionId && leaderSessionId !== session.sessionId)
-		noteUnclosedSession({
-			leaderURL,
-			sessionId: leaderSessionId,
-			createdAt: Date.now(),
-			expiresAt: leaderSessionExpiresAt,
-		});
 	leaderSessionId = session.sessionId;
 	leaderSessionExpiresAt = session.expiresAt;
 	scheduleLeaderSessionRenewal();
@@ -1989,11 +1997,21 @@ function noteUnclosedSession(session: SavedLeaderSession): boolean {
 	}
 }
 
+/** Recorded before the logout is sent, so a stop during the exchange still leaves the session to close. */
 async function closeOrRecord(session: SavedLeaderSession): Promise<void> {
+	noteUnclosedSession(session);
 	try {
 		await closeLeaderSession(session.leaderURL, session.sessionId, !allowSelfSigned);
-	} catch {
-		noteUnclosedSession(session);
+		forgetUnclosedSession(session.sessionId);
+	} catch {}
+}
+
+function forgetUnclosedSession(sessionId: string): void {
+	unclosedSessions = (unclosedSessions ?? []).filter((session) => session.sessionId !== sessionId);
+	try {
+		saveUnclosedLeaderSessions(unclosedSessionsPath(), unclosedSessions);
+	} catch (error) {
+		log(`Could not update the leader sessions left to close (${error})`, 'error');
 	}
 }
 

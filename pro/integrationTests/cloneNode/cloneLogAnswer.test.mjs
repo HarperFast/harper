@@ -636,10 +636,15 @@ suite(
 			const log = await readLog(joiner);
 			const copyOpen = log.indexOf(`[test] delaying first base-copy commit by 45000ms for db "${DATABASE}"`);
 			ok(copyOpen >= 0, `the sibling's copy into ${joiner.hostname} never reached its first commit`);
-			const heldUntil = lineTime(log, copyOpen) + 45_000;
+			const openedAt = lineTime(log, copyOpen);
+			const heldUntil = openedAt + 45_000;
 			for (const member of members) {
 				const answered = log.indexOf(replayLine(member));
-				ok(answered > copyOpen, `${joiner.hostname} answered ${member.hostname} before the sibling's copy was open`);
+				// file order alone could pass a line another thread stamped earlier and wrote later
+				ok(
+					answered > copyOpen && lineTime(log, answered) >= openedAt,
+					`${joiner.hostname} answered ${member.hostname} before the sibling's copy was open`
+				);
 				ok(
 					lineTime(log, answered) < heldUntil,
 					`${joiner.hostname} answered ${member.hostname} only after the sibling's copy could have settled`
