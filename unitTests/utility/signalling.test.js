@@ -66,30 +66,46 @@ describe('Test signalling module', () => {
 		);
 	});
 
-	it('raises a restore close barrier failure while the local drain is still pending', async () => {
-		const handlers = sinon
-			.stub(itc_utils, 'getServerItcHandlers')
-			.returns({ default: { schema: () => new Promise(() => {}) } });
+	// Each case needs a local handler that never settles or fails to load, so it replaces the loader the
+	// way this file already replaces sendItcEvent.
+	async function withLocalHandlers(getServerItcHandlers, run) {
+		const real = itc_utils.getServerItcHandlers;
+		itc_utils.getServerItcHandlers = getServerItcHandlers;
 		try {
-			send_itc_event_stub.rejects(new Error('restore barrier timed out'));
-			await assert.rejects(
-				signalling.signalSchemaChange({ operation: 'restore_backup', restorePhase: 'close' }),
-				/restore barrier timed out/
-			);
+			await run();
 		} finally {
-			handlers.restore();
+			itc_utils.getServerItcHandlers = real;
 		}
+	}
+
+	it('raises a restore close barrier failure while the local drain is still pending', async () => {
+		await withLocalHandlers(
+			() => ({ default: { schema: () => new Promise(() => {}) } }),
+			async () => {
+				send_itc_event_stub.rejects(new Error('restore barrier timed out'));
+				const outcome = await Promise.race([
+					signalling.signalSchemaChange({ operation: 'restore_backup', restorePhase: 'close' }).then(
+						() => 'resolved',
+						(error) => error.message
+					),
+					new Promise((resolve) => setTimeout(resolve, 2000, 'still waiting on the local drain')),
+				]);
+				assert.strictEqual(outcome, 'restore barrier timed out');
+			}
+		);
 	});
 
 	it('still broadcasts when the local handlers fail to load', async () => {
-		const handlers = sinon.stub(itc_utils, 'getServerItcHandlers').throws(new Error('handlers failed to load'));
-		try {
-			await signalling.signalSchemaChange({ operation: 'create_schema', schema: 'unit_test' });
-			expect(send_itc_event_stub).to.have.been.calledOnce;
-			expect(log_error_stub.lastCall.args[0].message).to.equal('handlers failed to load');
-		} finally {
-			handlers.restore();
-		}
+		await withLocalHandlers(
+			() => {
+				throw new Error('handlers failed to load');
+			},
+			async () => {
+				await signalling.signalSchemaChange({ operation: 'create_schema', schema: 'unit_test' });
+				assert.strictEqual(send_itc_event_stub.callCount, 1);
+				assert.strictEqual(log_error_stub.lastCall.args[0].message, 'handlers failed to load');
+			}
+		);
 	});
 
 	it('broadcasts a peer-first schema completion twice when requested', async () => {

@@ -5,7 +5,8 @@ import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
 import { getServerItcHandlers, sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
 
-// A synchronous throw becomes a rejection, so Promise.all below holds a handler for both legs.
+// Promise.all attaches its handlers only once both legs exist: a synchronous throw while starting
+// the second would leave the first leg's rejection unhandled.
 function settleable(start: () => unknown): Promise<unknown> {
 	try {
 		return Promise.resolve(start());
@@ -17,9 +18,9 @@ function settleable(start: () => unknown): Promise<unknown> {
 // Await BOTH the local handler and the cross-worker broadcast. The local handler is what
 // rebuilds THIS thread's cache; firing it un-awaited let the originating worker return success
 // before its own cache caught up, so the next request it served observed stale state even though
-// the op awaited propagation to the other workers — the originator half of #1497. Either leg's
-// failure is raised as soon as it happens: a strict broadcast's failure (the restore close
-// barrier) must not wait for a stalled local drain. Destructive abort/completion can order peers
+// the op awaited propagation to the other workers — the originator half of #1497. A strict
+// broadcast's failure (the restore close barrier) is raised without waiting for a stalled local
+// drain. Destructive abort/completion can order peers
 // first so the local admission fence remains in place until remote workers have processed the
 // same transition.
 export async function signalSchemaChange(

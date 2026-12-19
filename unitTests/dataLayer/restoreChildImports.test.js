@@ -11,7 +11,9 @@ function serverModulesLoadedBy(specifier) {
 		{ encoding: 'utf8', timeout: 110000 }
 	);
 	assert.strictEqual(result.status, 0, `${result.error ?? result.signal ?? ''}\n${result.stderr}`);
-	return JSON.parse(result.stdout.match(/^loaded:(.*)$/m)[1]);
+	const reported = result.stdout.match(/^loaded:(.*)$/m);
+	assert.ok(reported, `no loaded: line\n${result.stdout}\n${result.stderr}`);
+	return JSON.parse(reported[1]);
 }
 
 describe('restore child imports', function () {
