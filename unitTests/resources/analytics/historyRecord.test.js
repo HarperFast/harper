@@ -271,6 +271,26 @@ describe('analytics history fold rules', () => {
 		assertWithinBucketError(row.p90, 6, 'p90');
 	});
 
+	it('takes the ratio over the rows that carry a count, as bucketResults does, and keeps it through the codec', async () => {
+		const rows = [
+			{ metric: 'm', count: 0, total: 100 },
+			{ metric: 'm', count: 1, total: 10 },
+		];
+		const state = fold(rows);
+		const [expected] = await collect(
+			bucketResults(
+				rows.map((row, i) => ({ ...row, id: i + 1 })),
+				1000,
+				true
+			)
+		);
+		assert.strictEqual(expected.ratio, 10);
+		assert.strictEqual(stateToRow(state, {}, true, true).ratio, 10);
+		const decoded = decodeBlock(encodeBlock({ ids: [1], states: [state] }));
+		assert.strictEqual(decoded.row(0, {}).ratio, 10);
+		assert.strictEqual(stateToRow(decoded.state(0), {}, true, true).ratio, 10);
+	});
+
 	it('takes the newest cumulative row whole', () => {
 		const older = stateFromRow({ cumulative: true, sampledAt: 1, requests: '100', count: 1 });
 		const newer = stateFromRow({ cumulative: true, sampledAt: 2, requests: '150', count: 1 });

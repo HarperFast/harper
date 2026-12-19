@@ -138,6 +138,8 @@ export class HistoryStore {
 	readonly tiers: Tier[];
 	readonly db: RocksDatabase;
 	closing = false;
+	// shutdown has begun: no new rollup slice starts, though the cycle in flight still writes its entry
+	stopping = false;
 	firstKey: number | undefined;
 	#seriesById = new Map<number, Labels>();
 	#seriesIdByKey = new Map<string, number>();
@@ -387,8 +389,11 @@ export class HistoryStore {
 		}
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
+		let periods = 1;
+		for (const { series } of byMetric.values())
+			for (const { state } of series.values()) if (state.rows > periods) periods = state.rows;
 		for (const [metric, { series, rows }] of byMetric) {
-			const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, rows);
+			const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, periods, rows);
 			if (block) fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();
 			if (pause) await pause;
@@ -402,6 +407,7 @@ export class HistoryStore {
 		staged: Staged,
 		time: number,
 		budget: EventLoopBudget,
+		periods: number,
 		rows?: CycleRow[]
 	): Promise<Block | undefined> {
 		let info = this.#metrics.get(metric) ?? staged.metrics.get(metric);
@@ -414,9 +420,6 @@ export class HistoryStore {
 			staged.metrics.set(metric, info);
 		}
 		let entries = [...series];
-		// what `(other)` is a mean over: the periods the entry covers, as many as its busiest series folded
-		let periods = 1;
-		for (const { state } of entries) if (state.rows > periods) periods = state.rows;
 		let overflow: SeriesState | undefined;
 		if (entries.length > MAX_SERIES_PER_ENTRY) {
 			entries.sort((a, b) => observationsOf(b.state) - observationsOf(a.state));
@@ -457,7 +460,7 @@ export class HistoryStore {
 				states.push(overflow);
 			}
 		}
-		if (rows) this.#stageCatalog(metric, info, rows, time, staged);
+		if (rows) await this.#stageCatalog(metric, info, rows, time, staged, budget);
 		// every block carries its percentiles, so a read that does not fold never decodes a histogram
 		for (const state of states) addPercentileColumns(state);
 		return { ids, states };
@@ -471,8 +474,15 @@ export class HistoryStore {
 		return id;
 	}
 
-	#stageCatalog(metric: string, info: MetricInfo, rows: CycleRow[], time: number, staged: Staged) {
-		// the attributes describe_metric reports: today it describes a stored row, whose id is an array
+	async #stageCatalog(
+		metric: string,
+		info: MetricInfo,
+		rows: CycleRow[],
+		time: number,
+		staged: Staged,
+		budget: EventLoopBudget
+	) {
+		// the attributes describe_metric reports, as it describes a stored row, whose id is an array
 		const attributes: [string, string][] = [...info.attributes];
 		const known = new Set(attributes.map(([name]) => name));
 		const add = (name: string, type: string) => {
@@ -486,6 +496,8 @@ export class HistoryStore {
 			for (const name in row) {
 				if (row[name] != null && name !== 'distribution') add(name, typeof row[name]);
 			}
+			const pause = budget.pause();
+			if (pause) await pause;
 		}
 		const attributeKey = JSON.stringify(attributes);
 		const lastSeenDue = time - info.persistedLastSeen >= LAST_SEEN_PERSIST_INTERVAL;
@@ -576,7 +588,7 @@ export class HistoryStore {
 		const period = this.tiers[tierIndex + 1].period;
 		const budget = new EventLoopBudget();
 		let folded = 0;
-		while (folded < MAX_BUCKETS_PER_ROLLUP && !this.closing) {
+		while (folded < MAX_BUCKETS_PER_ROLLUP && !this.closing && !this.stopping) {
 			const newest = this.newestKey(tierIndex + 1);
 			let bucketStart: number | undefined;
 			for (const entry of this.#readEntries(tierIndex, newest === undefined ? 0 : newest + period, KEYS)) {
@@ -630,8 +642,12 @@ export class HistoryStore {
 		const budget = new EventLoopBudget();
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
+		// what `(other)` is a mean over: the periods the entry covers, as many as its busiest series of any metric folded
+		let periods = 1;
+		for (const series of byMetric.values())
+			for (const { state } of series) if (state.rows > periods) periods = state.rows;
 		for (const [metric, series] of byMetric) {
-			const block = await this.#prepareBlock(metric, series, staged, key, budget);
+			const block = await this.#prepareBlock(metric, series, staged, key, budget, periods);
 			if (!block) continue;
 			fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();

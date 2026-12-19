@@ -15,6 +15,7 @@ const { get, getOp, listMetrics, describeMetric } = require('#src/resources/anal
 const {
 	getHistoryStore,
 	closeHistoryStore,
+	writeHistoryCycle,
 	historyStorePath,
 	resetHistoryForTests,
 	HISTORY_DIR,
@@ -394,6 +395,19 @@ describe('analytics history reads', function () {
 			fs.rmSync(container, { force: true });
 			resetHistoryForTests(TIERS);
 		}
+	});
+
+	it('writes the entry of a cycle that was running when shutdown began', async () => {
+		const at = Date.now();
+		assert.ok(getHistoryStore());
+		const running = (async () => {
+			await delay(50);
+			await writeHistoryCycle({ min: at, rows: [{ row: { metric: 'history-shutdown', path: 'p', count: 1 } }] });
+		})();
+		await closeHistoryStore(running);
+		resetHistoryForTests(TIERS);
+		const [entry] = [...getHistoryStore().entries(0, at, 'history-shutdown')];
+		assert.strictEqual(entry?.key, at);
 	});
 
 	it('creates no store and reads the table when the setting is off', async () => {
