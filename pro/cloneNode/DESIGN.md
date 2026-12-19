@@ -86,7 +86,7 @@ replicates, the database is not sharded and does not exist here, and no route or
 replicates (`routesRestrictReplication`). The restored database keeps the leader's
 node ids and takes a new one for this node (`stampSnapshotJoin`), so this node resumes from the leader below
 the leader's origin-closed floor instead of copying. The stamp writes a plain position and no certification
-mark; a route earns those by receiving. A refusal under 500 leaves the database to the base copy, except 408 and 429; anything else
+mark; a route earns those by receiving. A refusal under 500 leaves the database to the base copy, except 401, which stops setup, and 408 and 429; anything else
 (a source still receiving a base copy, a fault, a lost connection) takes a later snapshot until
 `SNAPSHOT_WAIT_LIMIT_MS`, then stops setup (`snapshotRestoreRetries`). A failure that leaves the destination
 reserved (`SnapshotJoinBlocked`) also stops setup before `setNode`, so the next start finishes that restore.

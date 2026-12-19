@@ -1617,7 +1617,12 @@ async function cloneSnapshots(
 			snapshotJoinIdentity(leaderName, getThisNodeName())
 		);
 		log(`Finished the interrupted restore of database '${dbName}' from the leader's snapshot`);
-		cloneStatus?.database(dbName, { method: 'snapshot', state: 'restored', finishedAt: Date.now() });
+		cloneStatus?.database(dbName, {
+			method: 'snapshot',
+			state: 'restored',
+			restoreStep: undefined,
+			finishedAt: Date.now(),
+		});
 		if (!restart) await proveRestored(dbName);
 		await finish(dbName, restart);
 	}
@@ -1666,13 +1671,13 @@ async function cloneSnapshots(
 		const joined = loaded?.auditStore && readSnapshotJoin(loaded.auditStore);
 		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) {
 			log(`Database '${dbName}' was already restored from the leader's snapshot`);
-			cloneStatus?.database(dbName, { method: 'snapshot', state: 'restored' });
+			cloneStatus?.database(dbName, { method: 'snapshot', state: 'restored', restoreStep: undefined });
 			await proveRestored(dbName);
 			continue;
 		}
 		if (refusal) {
 			log(`Database '${dbName}' is not restored from a snapshot: ${refusal}`);
-			cloneStatus?.database(dbName, { method: 'copy', state: 'copying', reason: refusal });
+			cloneStatus?.database(dbName, { method: 'copy', state: 'copying', reason: refusal, restoreStep: undefined });
 			continue;
 		}
 		const started = Date.now();
@@ -1733,7 +1738,10 @@ async function cloneSnapshots(
 				if (!restart) await proveRestored(dbName);
 				break;
 			} catch (err) {
-				if (err instanceof SnapshotJoinBlocked) throw err;
+				if (err instanceof SnapshotJoinBlocked) {
+					cloneStatus?.database(dbName, { restoreStep: undefined });
+					throw err;
+				}
 				if (await replaceRefusedLeaderSession(err)) continue;
 				throwIfLeaderAuthFailure(err);
 				if (!snapshotRestoreRetries(err)) {
@@ -2028,13 +2036,13 @@ async function retireSavedLeaderSession(path = leaderSessionPath()): Promise<boo
 
 /** A forced clone replaces the saved session; one the leader could not be told to close is kept aside to retry. */
 async function setAsideSavedLeaderSession(): Promise<void> {
-	await retireSavedLeaderSession(retiredLeaderSessionPath());
 	if (await retireSavedLeaderSession()) return;
+	// one slot: an older unclosed session already kept there is not overwritten
+	if (!(await retireSavedLeaderSession(retiredLeaderSessionPath()))) return;
 	try {
 		renameSync(leaderSessionPath(), retiredLeaderSessionPath());
 	} catch (error) {
 		log(`Could not keep the unclosed leader session aside (${error})`, 'error');
-		removeSavedLeaderSession(leaderSessionPath());
 	}
 }
 
@@ -2107,7 +2115,14 @@ async function requestApplicationPackage(project: string, withNodeModules: boole
 	const operation = { operation: OPERATIONS_ENUM.PACKAGE_COMPONENT, project, skip_node_modules: !withNodeModules };
 	if (!withNodeModules) return (await leaderRequest(operation, LEADER_PACKAGE_DEADLINE_MS)).payload;
 	// Bounded by socket inactivity, not a total: an archive that keeps arriving may legitimately take a long time.
-	return readPackageResponse(await postToLeader(leaderHTTPTarget(), { ...operation, stream: true }));
+	const fetchPackage = async () =>
+		readPackageResponse(await postToLeader(leaderHTTPTarget(), { ...operation, stream: true }));
+	try {
+		return await fetchPackage();
+	} catch (error) {
+		if (!(await replaceRefusedLeaderSession(error))) throw error;
+		return fetchPackage();
+	}
 }
 
 let probedLeaderVersion: string | undefined;
