@@ -62,7 +62,8 @@ export function historyStoreForRead(): HistoryStore | undefined {
 }
 
 export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
-	const history = getHistoryStore();
+	// a cycle already running when shutdown begins still writes its own entry, so the store has no gap the table lacks
+	const history = store && !store.closing ? store : getHistoryStore();
 	if (!history || history.closing) return;
 	try {
 		await history.writeCycle(cycle);
@@ -70,8 +71,8 @@ export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 		log.warn('Writing analytics history failed; this aggregation period is missing from it', error);
 	}
 	try {
-		for (let tier = 0; tier < history.tiers.length - 1 && !history.closing; tier++) await history.rollup(tier);
-		if (!history.closing) await history.maintain();
+		for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping; tier++) await history.rollup(tier);
+		if (!history.stopping) await history.maintain();
 	} catch (error) {
 		if (!history.closing) log.warn('Rolling up analytics history failed', error);
 	}
@@ -82,10 +83,11 @@ export async function closeHistoryStore(running?: Promise<unknown>): Promise<voi
 	unavailable = true;
 	const closing = store;
 	if (!closing) return;
-	closing.closing = true;
+	// rollups stop at their next slice; the running cycle's entry is still written, then the store closes
+	closing.stopping = true;
 	await running?.catch(() => {});
 	store = undefined;
-	await closing.close();
+	closing.close();
 }
 
 export function resetHistoryForTests(tiers?: Tier[]): void {
