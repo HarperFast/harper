@@ -72,7 +72,7 @@ describe('analytics history reads', function () {
 		await closeHistoryStore();
 		fs.rmSync(historyStorePath(), { recursive: true, force: true });
 		resetHistoryForTests();
-		SETTINGS.forEach((name, i) => setProperty(name, saved[i]));
+		if (saved) SETTINGS.forEach((name, i) => setProperty(name, saved[i]));
 	});
 
 	/**

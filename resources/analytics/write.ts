@@ -1088,7 +1088,6 @@ export function findLastAggregationTime(
 
 let aggregationRunning = false;
 let runningAggregation: Promise<void> | undefined;
-// The rows the running cycle stores, for its analytics history entry.
 let historyCycle: Cycle | undefined;
 
 /** Two cycles reading the same cursor roll the same window up twice, and the scheduler does not
@@ -1101,6 +1100,7 @@ export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
 	} finally {
 		aggregationRunning = false;
 		runningAggregation = undefined;
+		historyCycle = undefined;
 	}
 }
 
