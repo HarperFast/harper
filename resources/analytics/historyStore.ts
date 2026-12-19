@@ -161,9 +161,7 @@ export class HistoryStore {
 		for (const tier of tiers)
 			transactionLogOptions[tier.name] = { retention: tier.retention, maxSize: tier.maxSize ?? LOG_MAX_SIZE };
 		mkdirSync(dirname(path), { recursive: true });
-		// '0ms' keeps each log's recorded retention but deletes nothing by age, at open or on a bare purgeLogs(): a tier is
-		// purged only through maintain(), never past what the next tier has rolled up
-		this.db = RocksDatabase.open(path, { transactionLogRetention: '0ms', transactionLogOptions } as any);
+		this.db = RocksDatabase.open(path, { transactionLogOptions } as any);
 		try {
 			this.#load();
 			this.#rebuildLastSeen();
@@ -661,39 +659,10 @@ export class HistoryStore {
 	async maintain(now = Date.now()): Promise<void> {
 		await this.db.flush();
 		if (now - this.#lastPurge >= PURGE_INTERVAL) {
-			this.tiers.forEach((tier, index) => {
-				const before = this.purgeBefore(index, now);
-				const next = this.tiers[index + 1];
-				// the next tier's rollups vouch for what is purged only once they are flushed
-				if (before > 0 && (!next || this.#flushedThroughCommitted(next.name)))
-					this.db.purgeLogs({ name: tier.name, before });
-			});
-			// a tier whose period changed left its old log behind; it ages out on the retention recorded with it
-			const current = new Set(this.tiers.map((tier) => tier.name));
-			for (const name of this.db.listLogs()) {
-				if (current.has(name) || !name.startsWith('tier-')) continue;
-				const retention = this.db.useLog(name).getStats().config?.retentionMs;
-				if (retention > 0) this.db.purgeLogs({ name, before: now - retention });
-			}
+			// each log's recorded retention, a retired tier's log included; a tier expires by age whatever its rollup did
+			this.db.purgeLogs();
 			this.#lastPurge = now;
 		}
-	}
-
-	#flushedThroughCommitted(logName: string): boolean {
-		const log = this.db.useLog(logName);
-		const end = log.getLastCommitted?.()?.endPosition;
-		const flushed = log.getStats().lastFlushedPosition;
-		if (!end || !flushed) return false;
-		return flushed.sequence > end.sequence || (flushed.sequence === end.sequence && flushed.offset >= end.offset);
-	}
-
-	/** A tier keeps its retention, and every entry the next tier has not rolled up yet, whatever its age. */
-	purgeBefore(tierIndex: number, now = Date.now()): number {
-		const byAge = now - this.tiers[tierIndex].retention;
-		const next = this.tiers[tierIndex + 1];
-		if (!next) return byAge;
-		const newest = this.newestKey(tierIndex + 1);
-		return newest === undefined ? 0 : Math.min(byAge, newest + next.period);
 	}
 
 	#warnOnce(key: string, message: string) {

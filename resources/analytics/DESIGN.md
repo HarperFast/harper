@@ -81,10 +81,13 @@ written without touching them:
 - **The rollup cursor is the data.** `rollup` folds tier n into tier n+1 from the bucket after the newest tier-(n+1)
   entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
   bucket. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first key past the
-  window: `log.query({ end })` filters rather than stops. The store opens with `transactionLogRetention: '0ms'` and
-  purges a tier only up to the end of the next tier's newest bucket, once that tier is flushed through it
-  (`purgeBefore`): `purgeLogs({ before })` goes by file time, and an entry's key is not after its write time unless
-  the wall clock stepped back.
+  window: `log.query({ end })` filters rather than stops.
+- **Tiers expire by age alone.** Each tier's log deletes its files by its own recorded retention
+  (`transactionLogOptions`, applied at open and by the hourly `purgeLogs()`), whatever the rollup did, so a tier's disk
+  is bounded by its retention even with a stalled rollup. Known limit, accepted: after downtime longer than a tier's
+  retention, the tail of one coarser bucket that was not rolled up yet is lost (at most one tier-2 bucket of tier-1
+  cycles, 10 minutes by default). The validator keeps each retention at least twice the next tier's period, so a
+  running node always rolls a bucket up before its cycles expire.
 - **Definitions before references.** New series ids, catalog rows and structon structures are `putSync` and
   `syncWal()`ed before the entry that uses them is appended (`#append`); a failed write reloads the in-memory
   dictionary and encoder from the store. The entry's transaction writes nothing else, so `maintain` flushes after
