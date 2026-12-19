@@ -1,0 +1,31 @@
+'use strict';
+
+const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+
+function serverModulesLoadedBy(specifier) {
+	const result = spawnSync(
+		process.execPath,
+		[...process.execArgv, path.join(__dirname, 'fixtures', 'restoreChildImports-fixture.cjs'), specifier],
+		{ encoding: 'utf8', timeout: 110000 }
+	);
+	assert.strictEqual(result.status, 0, result.stderr);
+	return JSON.parse(result.stdout.slice(result.stdout.lastIndexOf('[')));
+}
+
+describe('restore child imports', function () {
+	this.timeout(120000);
+
+	it('do not load the HTTP server', function () {
+		assert.deepStrictEqual(serverModulesLoadedBy('#src/dataLayer/restoreChildCommands'), []);
+	});
+
+	it('would report the HTTP server loaded', function () {
+		assert.deepStrictEqual(serverModulesLoadedBy('#src/server/itc/serverHandlers'), [
+			'server/itc/serverHandlers',
+			'server/http',
+			'components/componentLoader',
+		]);
+	});
+});

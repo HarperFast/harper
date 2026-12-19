@@ -13,14 +13,15 @@ let broadcastWithAcknowledgement = _broadcastWithAcknowledgement;
 const broadcastWithStrictAcknowledgement = _broadcastWithStrictAcknowledgement;
 
 export { sendItcEvent, sendItcEventStrict, validateEvent, SchemaEventMsg };
-import * as serverItcHandlersModule from '../itc/serverHandlers.ts';
+import { loadRuntimeModule } from '../../utility/packageUtils.js';
 import hdbLogger from '../../utility/logging/harper_logger.ts';
 let serverItcHandlers;
 const RESTORE_CLOSE_ACK_TIMEOUT_MS = 30000;
 onMessageFromWorkers(async (event, sender) => {
-	serverItcHandlers = serverItcHandlers || serverItcHandlersModule.default;
 	let error;
 	try {
+		// Loaded on first use: a static import would make the storage layer load the HTTP server.
+		serverItcHandlers ??= loadRuntimeModule('server/itc/serverHandlers').default;
 		validateEvent(event);
 		if (serverItcHandlers[event.type]) {
 			await serverItcHandlers[event.type](event);
