@@ -266,7 +266,8 @@ async function* plan(
 /**
  * A tier's entries in [from, to), with what its buckets do not cover inside the window from the next finer usable
  * tier: the part of the window before its first bucket, a bucket it lacks, the bucket that runs past `to`, and the
- * newest cycles, which the rollup has not folded yet. Tier 1 holds every cycle.
+ * newest cycles, which the rollup has not folded yet. Tier 1 holds every cycle. A bucket that runs past `to` is still
+ * in the window by its key, so it stands in when the finer tiers no longer hold its part.
  */
 async function* storeEntries(
 	context: PlanContext,
@@ -285,8 +286,16 @@ async function* storeEntries(
 		// keys strictly increase within a tier
 		if (entry.key >= to) break;
 		const entryEnd = period ? entry.key + period : nextDouble(entry.key);
-		if (finer && entryEnd > to) break;
 		if (finer && entry.key > cursor) yield* storeEntries(context, cursor, entry.key, usableIndex - 1, budget);
+		if (finer && entryEnd > to) {
+			let answered = false;
+			for await (const piece of storeEntries(context, entry.key, to, usableIndex - 1, budget)) {
+				answered = true;
+				yield piece;
+			}
+			if (!answered) yield { entry, tier: tierIndex };
+			return;
+		}
 		yield { entry, tier: tierIndex };
 		cursor = entryEnd;
 		const pause = budget.pause();
