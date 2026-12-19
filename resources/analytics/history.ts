@@ -72,9 +72,15 @@ export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 	}
 	try {
 		for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping; tier++) await history.rollup(tier);
-		if (!history.stopping) await history.maintain();
 	} catch (error) {
 		if (!history.closing) log.warn('Rolling up analytics history failed', error);
+	}
+	// not inside the rollup's try: a tier expires by age whether or not its rollup works
+	if (history.stopping || history.closing) return;
+	try {
+		await history.maintain();
+	} catch (error) {
+		if (!history.closing) log.warn('Flushing or purging analytics history failed', error);
 	}
 }
 

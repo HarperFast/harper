@@ -84,10 +84,11 @@ written without touching them:
   window: `log.query({ end })` filters rather than stops.
 - **Tiers expire by age alone.** Each tier's log deletes its files by its own recorded retention
   (`transactionLogOptions`, applied at open and by the hourly `purgeLogs()`), whatever the rollup did, so a tier's disk
-  is bounded by its retention even with a stalled rollup. Known limit, accepted: after downtime longer than a tier's
-  retention, the tail of one coarser bucket that was not rolled up yet is lost (at most one tier-2 bucket of tier-1
-  cycles, 10 minutes by default). The validator keeps each retention at least twice the next tier's period, so a
-  running node always rolls a bucket up before its cycles expire.
+  is bounded by its retention even with a stalled rollup: `writeHistoryCycle` calls `maintain` outside the rollup's
+  `try`. Known limit, accepted: after downtime longer than a tier's retention, the tail of one coarser bucket that was
+  not rolled up yet is lost (at most one tier-2 bucket of tier-1 cycles, 10 minutes by default). The validator keeps
+  each retention at least twice the next tier's period, so a running node always rolls a bucket up before its cycles
+  expire.
 - **Definitions before references.** New series ids, catalog rows and structon structures are `putSync` and
   `syncWal()`ed before the entry that uses them is appended (`#append`); a failed write reloads the in-memory
   dictionary and encoder from the store. The entry's transaction writes nothing else, so `maintain` flushes after
