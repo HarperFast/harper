@@ -226,9 +226,15 @@ function reportJobWorkDone(): Promise<void> {
 		const onMessage = (message: any) => {
 			if (message?.type === type) finish();
 		};
+		// referenced: it is what keeps the worker alive until main answers
 		const timer = setTimeout(finish, WORK_DONE_ACK_TIMEOUT_MS);
 		port.on('message', onMessage);
-		port.postMessage({ type });
+		try {
+			port.postMessage({ type });
+		} catch {
+			// a port already closing: the worker's exit releases the same thing
+			finish();
+		}
 	});
 }
 

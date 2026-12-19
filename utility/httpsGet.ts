@@ -379,6 +379,8 @@ export async function httpsSend(target: HttpsSendTarget, options: HttpsGetOption
 			if (refused) throw new HttpsGetError(undefined, status, response.headers);
 			if (!written) throw new HttpsGetError('BODY_NOT_SENT');
 		}
+		// tracking a response under an aborted scope destroys it: not an answer to act on
+		if (scope.signal.aborted) throw scope.signal.reason;
 		return response;
 	} catch (error) {
 		if (error instanceof HttpsGetError && error.sourceStatus !== undefined) throw error;

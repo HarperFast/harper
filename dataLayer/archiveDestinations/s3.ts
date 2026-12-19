@@ -102,7 +102,7 @@ export const s3Destination: ArchiveDestinationAdapter<S3DestinationSpec> = {
 				const sent = await client.send(
 					new sdk.UploadPartCommand({ ...object, UploadId: uploadId, PartNumber: partNumber, Body: body })
 				);
-				if (typeof sent.ETag !== 'string') throw new HttpsGetError('STORE_ERROR');
+				if (typeof sent.ETag !== 'string' || sent.ETag.length === 0) throw new HttpsGetError('STORE_ERROR');
 				parts[partNumber - 1] = { PartNumber: partNumber, ETag: sent.ETag };
 			},
 			// again: an export can take hours, and the object may have been written since
