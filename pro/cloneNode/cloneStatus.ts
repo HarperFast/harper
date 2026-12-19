@@ -134,7 +134,10 @@ export function createCloneStatus(options: {
 	if (priorOmitted) record.databasesOmitted = priorOmitted;
 	// The URL as configured can hold userinfo no pattern would recognize, such as a password with a space, and
 	// URLs derived from it (the replication one) carry the same userinfo with another scheme or port.
-	const userinfos = [options.leader, ...(options.otherURLs ?? [])].map(configuredUserinfo).filter(Boolean) as string[];
+	// longest first: one configured userinfo can end with another, and removing the shorter would break the longer
+	const userinfos = (
+		[options.leader, ...(options.otherURLs ?? [])].map(configuredUserinfo).filter(Boolean) as string[]
+	).sort((a, b) => b.length - a.length);
 	const scrub = (text: unknown) => {
 		if (text === undefined || text === null || !options.leader) return safeStatusText(text);
 		let line = String(text).replaceAll(options.leader, leader ?? 'the leader');

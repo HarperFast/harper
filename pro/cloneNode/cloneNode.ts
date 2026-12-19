@@ -1962,7 +1962,10 @@ async function adoptLeaderSession(session: OpenedLeaderSession): Promise<boolean
 		leaderSessionId && leaderSessionId !== session.sessionId
 			? { leaderURL, sessionId: leaderSessionId, createdAt: Date.now(), expiresAt: leaderSessionExpiresAt }
 			: undefined;
-	if (replaced && !noteUnclosedSession(replaced)) {
+	// so is any saved session whose retirement could not be recorded, which is not the one in use
+	const onDisk = readSavedLeaderSession(leaderSessionPath());
+	const retiring = onDisk && onDisk.sessionId !== leaderSessionId ? onDisk : undefined;
+	if ((replaced && !noteUnclosedSession(replaced)) || (retiring && !noteUnclosedSession(retiring))) {
 		log('Could not record the leader session being replaced; keeping it and closing the new one', 'error');
 		await closeOrRecord(record);
 		return false;

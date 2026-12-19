@@ -162,6 +162,17 @@ describe('cloneStatus', () => {
 		assert.equal(status.record.message, 'could not reach wss://leader.example:9933');
 	});
 
+	it('removes a replication userinfo that ends with the leader userinfo', () => {
+		const status = createCloneStatus({
+			write() {},
+			leader: 'https://admin:pw@leader.example:9925',
+			otherURLs: ['wss://pre fix@admin:pw@leader.example:9933'],
+			startedAt: 1,
+		});
+		status.update({ message: 'could not reach wss://pre fix@admin:pw@leader.example:9933' });
+		assert.equal(status.record.message, 'could not reach wss://leader.example:9933');
+	});
+
 	it('removes userinfo from derived URLs when the configured leader host has capitals', () => {
 		const leader = 'https://admin:two words@Leader.Example:9925';
 		const status = createCloneStatus({ write() {}, leader, startedAt: 1 });
