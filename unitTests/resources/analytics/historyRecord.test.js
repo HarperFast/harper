@@ -291,6 +291,17 @@ describe('analytics history fold rules', () => {
 		assert.strictEqual(stateToRow(decoded.state(0), {}, true, true).ratio, 10);
 	});
 
+	it('sums cumulative series into (other), exact counters included', () => {
+		const other = newState();
+		mergeSeries(other, stateFromRow({ cumulative: true, count: 10, requests: '9007199254740993', maxDepth: 3 }), 1);
+		mergeSeries(other, stateFromRow({ cumulative: true, count: 30, requests: '7', maxDepth: 5 }), 1);
+		const row = stateToRow(other, {});
+		assert.strictEqual(row.count, 40);
+		assert.strictEqual(row.requests, '9007199254741000');
+		assert.strictEqual(row.maxDepth, 5);
+		assert.strictEqual(other.rows, 1);
+	});
+
 	it('takes the newest cumulative row whole', () => {
 		const older = stateFromRow({ cumulative: true, sampledAt: 1, requests: '100', count: 1 });
 		const newer = stateFromRow({ cumulative: true, sampledAt: 2, requests: '150', count: 1 });

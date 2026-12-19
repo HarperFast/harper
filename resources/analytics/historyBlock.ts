@@ -182,6 +182,7 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 export function mergeSeries(target: SeriesState, source: SeriesState, periods?: number): SeriesState {
 	if (target.rows === 0 && periods === undefined) return Object.assign(target, cloneState(source));
 	const rows = periods ?? Math.max(target.rows, source.rows);
+	if (target.rows > 0 && target.cumulative && source.cumulative) return mergeCumulative(target, source, rows);
 	const sums = new Map<string, { total: number; weight: number }>();
 	for (const state of [target, source]) {
 		for (const [name, measure] of state.numbers) {
@@ -202,6 +203,46 @@ export function mergeSeries(target: SeriesState, source: SeriesState, periods?: 
 	target.numbers.delete('ratio');
 	if (rows === 1 && target.totalCount > 0)
 		target.numbers.set('ratio', { kind: RATIO, value: target.totalSum / target.totalCount, weight: 1 });
+	return target;
+}
+
+const DECIMAL_COUNTER = /^-?\d+$/;
+
+/**
+ * Two cumulative series of one period: each holds counters since its start, so `(other)` carries their sum, exact
+ * counters (decimal strings) included; the peak of a peak, the newest of anything else.
+ */
+function mergeCumulative(target: SeriesState, source: SeriesState, rows: number): SeriesState {
+	for (const [name, measure] of source.numbers) {
+		const existing = target.numbers.get(name);
+		if (!existing) target.numbers.set(name, { ...measure });
+		else if (measure.kind === MAX) existing.value = Math.max(existing.value, measure.value);
+		else if (measure.kind === NEWEST || measure.kind === RATIO) existing.value = measure.value;
+		else existing.value += measure.value;
+	}
+	for (const [name, value] of source.others) {
+		const existing = target.others.get(name);
+		target.others.set(
+			name,
+			typeof value === 'string' &&
+				typeof existing === 'string' &&
+				DECIMAL_COUNTER.test(value) &&
+				DECIMAL_COUNTER.test(existing)
+				? String(BigInt(existing) + BigInt(value))
+				: value
+		);
+	}
+	if (source.histogram) {
+		if (target.histogram) target.histogram.merge(source.histogram);
+		else {
+			target.histogram = new Histogram();
+			target.histogram.merge(source.histogram);
+		}
+	}
+	target.totalCount += source.totalCount;
+	target.totalSum += source.totalSum;
+	target.rows = rows;
+	target.numbers.delete('ratio');
 	return target;
 }
 
