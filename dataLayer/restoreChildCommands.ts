@@ -556,8 +556,8 @@ async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvid
 			// resumed after the engine part was installed
 			rechecked = await prove(args, { source: 'archive', engineOnly: true, recheck: true, resumed: true });
 		}
-		// The epoch must follow the old writer's last key, or its portable positions pass the restore fence; the id
-		// must stay the staged proof's, which a retry checks. Log keys carry fractional milliseconds.
+		// A wall-clock epoch after the swap is past every key the old writer issued while its keys stayed behind the
+		// wall clock; the id must stay the staged proof's, which a retry checks. Keys carry fractional milliseconds.
 		await stampDatabaseDirectory(args.databasePath, {
 			carriesLog: true,
 			generation: { id: opened!.id, epoch: Math.max(opened!.epoch, Date.now() + 1) },
