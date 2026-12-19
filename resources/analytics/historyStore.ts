@@ -6,6 +6,7 @@ import { createStructon } from 'structon';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { parseDurationMs } from '../../utility/common_utils.ts';
+import { ServerError } from '../../utility/errors/hdbError.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
 import {
 	type Block,
@@ -110,6 +111,11 @@ interface MetricInfo {
 	attributes: [string, string][];
 	attributeKey: string;
 	seriesCount: number;
+}
+
+/** A read cut off by shutdown, which the caller may retry against the restarted node. */
+export function closingError(): ServerError {
+	return new ServerError('Analytics history is closing; try again shortly', 503);
 }
 
 export function seriesKey(labels: Labels): string {
@@ -274,13 +280,13 @@ export class HistoryStore {
 		histograms = true,
 		end = Infinity
 	): Generator<Entry> {
-		if (this.closing) throw new Error('Analytics history is closing');
+		if (this.closing) throw closingError();
 		const iterator = this.db.useLog(this.tiers[tierIndex].name).query({ start });
 		this.#iterators.add(iterator);
 		try {
 			for (;;) {
 				// a reader can resume after close() has ended its iterator
-				if (this.closing) throw new Error('Analytics history is closing');
+				if (this.closing) throw closingError();
 				const step = iterator.next();
 				if (step.done) break;
 				const { timestamp, data } = step.value as { timestamp: number; data: Buffer };
@@ -643,6 +649,13 @@ export class HistoryStore {
 				const before = this.purgeBefore(index, now);
 				if (before > 0) this.db.purgeLogs({ name: tier.name, before });
 			});
+			// a tier whose period changed left its old log behind; it ages out on the retention recorded with it
+			const current = new Set(this.tiers.map((tier) => tier.name));
+			for (const name of this.db.listLogs()) {
+				if (current.has(name) || !name.startsWith('tier-')) continue;
+				const retention = this.db.useLog(name).getStats().config?.retentionMs;
+				if (retention > 0) this.db.purgeLogs({ name, before: now - retention });
+			}
 			this.#lastPurge = now;
 		}
 	}

@@ -4,7 +4,7 @@ import { compileConditions } from '../search.ts';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { PERCENTILE_NAMES } from './historyHistogram.ts';
 import { type SeriesState, foldState, newState, stateFromRow, stateToRow } from './historyBlock.ts';
-import { type Entry, type HistoryStore, nextDouble, seriesKey } from './historyStore.ts';
+import { type Entry, type HistoryStore, closingError, nextDouble, seriesKey } from './historyStore.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
 
 const LABEL_ATTRIBUTES = new Set([...SERIES_ATTRIBUTES, 'node']);
@@ -176,6 +176,7 @@ export async function* readHistory(
 	// One fold per (bucket, series) over both sources; pieces arrive in time order, so a bucket is emitted once a later
 	// one starts.
 	const open = new Map<number, Map<string, { base: Metric; state: SeriesState }>>();
+	const holdOpenFrom = store.firstKey - Math.max(...usable.map((tier) => store.tiers[tier].period));
 	let current = -Infinity;
 	const advance = function* (bucket: number) {
 		if (bucket <= current) return;
@@ -221,7 +222,8 @@ export async function* readHistory(
 				const time = typeof row.id === 'number' ? row.id : NaN;
 				if (!Number.isFinite(time)) continue;
 				const bucket = Math.floor(time / bucketMs) * bucketMs;
-				yield* advance(bucket);
+				// a coarse entry keyed up to one period before the cutover is still to come, so its bucket stays open
+				yield* advance(Math.floor(Math.min(time, holdOpenFrom) / bucketMs) * bucketMs);
 				const labels = {};
 				for (const attribute of SERIES_ATTRIBUTES) if (row[attribute] !== undefined) labels[attribute] = row[attribute];
 				fold(
@@ -272,7 +274,7 @@ async function* plan(
 				const until = Math.min(piece.entry.key, tableTo);
 				if (tableFrom < until) yield { from: tableFrom, to: until };
 				tableFrom = until;
-				if (store.closing) throw new Error('Analytics history is closing');
+				if (store.closing) throw closingError();
 			}
 			yield piece;
 		}
@@ -302,7 +304,7 @@ async function* storeEntries(
 		const entryEnd = period ? entry.key + period : nextDouble(entry.key);
 		if (finer && entry.key > cursor) yield* storeEntries(context, cursor, entry.key, usableIndex - 1, budget);
 		// a held entry is not handed on once the store has started closing during a delegation
-		if (store.closing) throw new Error('Analytics history is closing');
+		if (store.closing) throw closingError();
 		if (finer && entryEnd > to) {
 			const finerTiers = context.usable.slice(0, usableIndex);
 			if (finerTiers.some((finerTier) => store.holds(finerTier, entry.key, entryEnd)))
