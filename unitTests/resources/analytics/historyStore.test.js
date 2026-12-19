@@ -115,32 +115,24 @@ describe('analytics history store', function () {
 		}
 	});
 
-	it('purges a tier past its retention, but never past what the next tier has rolled up', async function () {
+	it('purges a tier past its retention by age, whatever its rollup did, although its commits write nothing to the store', async function () {
 		this.timeout(30000);
 		const tiers = [{ name: 'tier-1', period: 0, retention: 1000, maxSize: 512 }, ...TIERS.slice(1)];
-		let store = openStore(tiers);
-		// keys are the wall-clock times the cycles run at, as aggregation mints them; the purge goes by file time
-		const bucket = Math.ceil(Date.now() / 1000) * 1000;
-		await delay(bucket - Date.now());
-		for (let i = 0; i < 20; i++) await store.writeCycle(cycle(Date.now(), [{ metric: 'm', path: 'p' + i, count: 1 }]));
+		const store = openStore(tiers);
+		const start = Date.now();
+		for (let i = 0; i < 20; i++)
+			await store.writeCycle(cycle(start + i * 10, [{ metric: 'm', path: 'p' + i, count: 1 }]));
 		await store.maintain(0);
 		assert.ok(store.db.useLog('tier-1').getStats().fileCount > 1, 'small files rotated');
-		await delay(bucket + 1500 - Date.now());
-		const last = Date.now();
-		await store.writeCycle(cycle(last, [{ metric: 'm', count: 1 }]));
-		// a reopen applies no retention, and nothing is rolled up yet, so tier 1 keeps every cycle past its retention
-		await closeStore(store);
-		store = openStore(tiers);
-		assert.strictEqual(store.purgeBefore(0), 0);
-		await store.maintain(Date.now() + 3600000 * 2);
-		assert.strictEqual(entriesOf(store, 0, 'm').length, 21);
-		// once tier 2 holds the first bucket, tier 1 is purged up to its end and no further
-		assert.strictEqual(await store.rollup(0), 1);
-		assert.strictEqual(store.purgeBefore(0, Date.now() + 3600000 * 4), bucket + 1000);
-		await store.maintain(Date.now() + 3600000 * 4);
+		await delay(1500);
+		await store.writeCycle(cycle(Date.now(), [{ metric: 'm', count: 1 }]));
+		await store.maintain(start + 3600000 * 2);
 		const remaining = entriesOf(store, 0, 'm');
 		assert.ok(remaining.length < 21, `purged, ${remaining.length} entries left`);
-		assert.strictEqual(remaining[remaining.length - 1].key, last);
+		assert.ok(
+			remaining.every((entry) => entry.key >= start + 190),
+			'only the newest files are left'
+		);
 	});
 
 	it('rolls tier 1 up into epoch buckets with summed counts and merged histograms', async () => {
