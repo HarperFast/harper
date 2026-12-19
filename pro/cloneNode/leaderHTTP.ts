@@ -112,3 +112,24 @@ export async function readPackageResponse(response: IncomingMessage): Promise<st
 	if (statusCode >= 200 && statusCode < 300 && /\bgzip\b/.test(response.headers['content-type'] ?? '')) return response;
 	return (await readLeaderResponse(response)).payload;
 }
+
+/**
+ * The leader URL with a ws(s) scheme and the given port, changing only the host's port: a userinfo or IPv6 host
+ * holding `:digits` is left as written. A URL without a port keeps none.
+ */
+export function withReplicationPort(url: string, port: number | string): string {
+	const scheme = url.replace(/^http:\/\//, 'ws://').replace(/^https:\/\//, 'wss://');
+	const authorityStart = scheme.indexOf('://') + 3;
+	if (authorityStart < 3) return scheme;
+	const rest = scheme.slice(authorityStart);
+	const authorityEnd = rest.search(/[/\\?#]/);
+	const authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
+	const hostStart = authority.lastIndexOf('@') + 1;
+	const hostPort = authority.slice(hostStart).replace(/:(\d+)$/, `:${port}`);
+	return (
+		scheme.slice(0, authorityStart) +
+		authority.slice(0, hostStart) +
+		hostPort +
+		(authorityEnd < 0 ? '' : rest.slice(authorityEnd))
+	);
+}

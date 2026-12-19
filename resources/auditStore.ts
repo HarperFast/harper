@@ -2150,6 +2150,11 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				}
 				for (const { key } of catalogue.getRange(catalogueRange(COPY_FENCE_KEY))) {
 					if (!Array.isArray(key)) continue;
+					// a fence is read for its peer, so one naming no numeric peer cannot be adopted
+					if (typeof key[1] !== 'number')
+						throw new SnapshotJoinRefused(
+							`The copy holds a copy fence for peer ${String(key[1])}, which is not a node id`
+						);
 					unnamed(key[1]);
 					if (mintedId !== undefined && key[1] === mintedId)
 						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);

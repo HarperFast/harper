@@ -95,6 +95,8 @@ export interface CloneStatus {
 	database(name: string, fields: Partial<CloneDatabaseStatus>): void;
 	/** Byte progress: written at most every few seconds, never on its own schedule ahead of a transition. */
 	progress(name: string, bytesReceived: number, restoreStep?: string): void;
+	/** Every database the leader lists has been reported: the omitted count is now this attempt's own. */
+	listedEveryDatabase(): void;
 	/** Waits, up to `timeoutMs`, for the latest record to be written: before a restart or a terminal state. */
 	flush(timeoutMs?: number): Promise<void>;
 }
@@ -188,14 +190,19 @@ export function createCloneStatus(options: {
 			let entry = record.databases[name];
 			if (!entry) {
 				if (Object.keys(record.databases).length >= MAX_DATABASES) {
-					// an attempt that enumerates re-adds every earlier name, so its own count replaces the prior one
-					record.databasesOmitted = omitted.add(name).size;
+					// until this attempt has listed every database, an earlier attempt's count still stands
+					record.databasesOmitted = Math.max(priorOmitted, omitted.add(name).size);
 					return changed(true);
 				}
 				entry = record.databases[name] = { method: 'copy', state: 'copying' };
 			}
 			Object.assign(entry, fields);
 			if ('reason' in fields) entry.reason = scrub(fields.reason);
+			changed(true);
+		},
+		listedEveryDatabase() {
+			if (omitted.size) record.databasesOmitted = omitted.size;
+			else delete record.databasesOmitted;
 			changed(true);
 		},
 		progress(name, bytesReceived, restoreStep) {

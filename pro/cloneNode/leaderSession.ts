@@ -4,7 +4,7 @@ import type { IncomingMessage } from 'node:http';
 import { sessionCookiePrefix } from '../../security/sessionCookie.ts';
 import { postToLeader, readLeaderResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
 
-type SavedLeaderSession = { leaderURL: string; sessionId: string; createdAt: number; expiresAt?: number };
+export type SavedLeaderSession = { leaderURL: string; sessionId: string; createdAt: number; expiresAt?: number };
 export type OpenedLeaderSession = { sessionId: string; expiresAt: number | undefined };
 
 /** Too short to renew before it lapses: the clone stays on its bearer token. */
@@ -102,4 +102,29 @@ export function saveLeaderSession(path: string, session: SavedLeaderSession): vo
 
 export function removeSavedLeaderSession(path: string): void {
 	rmSync(path, { force: true });
+}
+
+/** Sessions this node opened and the leader has not yet confirmed closed, live ones only. */
+export function readUnclosedLeaderSessions(path: string, now = Date.now()): SavedLeaderSession[] {
+	let saved: unknown;
+	try {
+		saved = JSON.parse(readFileSync(path, 'utf8'));
+	} catch {
+		return [];
+	}
+	return (Array.isArray(saved) ? saved : []).filter(
+		(session: any) =>
+			typeof session?.leaderURL === 'string' &&
+			typeof session.sessionId === 'string' &&
+			session.sessionId &&
+			!(typeof session.expiresAt === 'number' && session.expiresAt <= now)
+	);
+}
+
+export function saveUnclosedLeaderSessions(path: string, sessions: SavedLeaderSession[]): void {
+	if (sessions.length === 0) return rmSync(path, { force: true });
+	mkdirSync(dirname(path), { recursive: true });
+	const temporary = `${path}.${process.pid}.tmp`;
+	writeFileSync(temporary, JSON.stringify(sessions), { mode: 0o600 });
+	renameSync(temporary, path);
 }

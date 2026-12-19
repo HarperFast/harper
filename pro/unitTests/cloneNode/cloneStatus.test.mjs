@@ -170,6 +170,18 @@ describe('cloneStatus', () => {
 		assert.equal(resumed.record.databasesOmitted, 6, 'an attempt that enumerates counts its own omissions');
 	});
 
+	it('keeps the prior omitted count through a partial report, and replaces it once every database is listed', () => {
+		const databases = Object.fromEntries(
+			Array.from({ length: 200 }, (_, index) => [`db${index}`, { method: 'copy', state: 'copying' }])
+		);
+		const prior = { status: 'Cloning', leader: 'http://l:9925', databases, databasesOmitted: 5 };
+		const resumed = createCloneStatus({ write() {}, leader: 'http://l:9925', startedAt: 1, prior });
+		resumed.database('extra', { state: 'copying' });
+		assert.equal(resumed.record.databasesOmitted, 5);
+		resumed.listedEveryDatabase();
+		assert.equal(resumed.record.databasesOmitted, 1);
+	});
+
 	it('settles a finished clone: copies done when verified, unvisited entries dropped, no restore step left', () => {
 		const databases = {
 			a: { method: 'copy', state: 'copying' },

@@ -3,7 +3,12 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { encode as cborEncode } from 'cbor-x';
-import { postToLeader, readLeaderResponse, readPackageResponse } from '#src/pro/cloneNode/leaderHTTP';
+import {
+	postToLeader,
+	readLeaderResponse,
+	readPackageResponse,
+	withReplicationPort,
+} from '#src/pro/cloneNode/leaderHTTP';
 
 describe('leaderHTTP', () => {
 	let server;
@@ -116,5 +121,22 @@ describe('leaderHTTP', () => {
 		await assert.rejects(postToLeader(target, { operation: 'get_status' }, IDLE_MS), {
 			message: `get_status to the leader sent nothing for ${IDLE_MS}ms`,
 		});
+	});
+});
+
+describe('withReplicationPort', () => {
+	it('changes only the host port', () => {
+		assert.equal(withReplicationPort('https://leader:9925', 9933), 'wss://leader:9933');
+		assert.equal(withReplicationPort('http://leader:9925/', 9933), 'ws://leader:9933/');
+		assert.equal(withReplicationPort('http://leader', 9933), 'ws://leader');
+	});
+
+	it('leaves a userinfo holding :digits as written', () => {
+		assert.equal(withReplicationPort('https://admin:123 x@leader:9925', 9933), 'wss://admin:123 x@leader:9933');
+	});
+
+	it('changes the port of an IPv6 host, not part of its address', () => {
+		assert.equal(withReplicationPort('http://[::1]:9925', 9933), 'ws://[::1]:9933');
+		assert.equal(withReplicationPort('http://[::1]', 9933), 'ws://[::1]');
 	});
 });

@@ -44,17 +44,21 @@ import {
 	LeaderAuthenticationError,
 	postToLeader,
 	readPackageResponse,
+	withReplicationPort,
 	type LeaderHTTPTarget,
 } from './leaderHTTP.ts';
 import {
 	closeLeaderSession,
 	openLeaderSession,
 	readSavedLeaderSession,
+	readUnclosedLeaderSessions,
 	removeSavedLeaderSession,
 	renewLeaderSession,
 	saveLeaderSession,
+	saveUnclosedLeaderSessions,
 	sessionCookieFor,
 	type OpenedLeaderSession,
+	type SavedLeaderSession,
 } from './leaderSession.ts';
 import {
 	leaderSnapshotJoins,
@@ -269,10 +273,7 @@ export async function cloneNode(): Promise<void> {
 	// the replication port as TLS only (e.g. Harper v4 default, which binds `securePort: 9933`
 	// with no plain WS sibling). For credential/token auth we refine it below once we've fetched
 	// the leader's config via HTTP; cert-auth has no other choice but to use this heuristic.
-	leaderReplicationURL = leaderURL
-		.replace('http://', 'ws://')
-		.replace('https://', 'wss://')
-		.replace(/:(\d+)/, `:${replicationPort || DEFAULT_REPLICATION_PORT}`);
+	leaderReplicationURL = withReplicationPort(leaderURL, replicationPort || DEFAULT_REPLICATION_PORT);
 
 	// Check to see if there is an existing config file to read additional config from
 	const cfgPath: string = join(rootPath, HARPER_CONFIG_FILE);
@@ -307,7 +308,9 @@ export async function cloneNode(): Promise<void> {
 		await main();
 		await settleFinishedCloneStatus();
 		// a clone that stopped between marking itself cloned and logging out
-		void retireSavedLeaderSession().then(() => retireSavedLeaderSession(retiredLeaderSessionPath()));
+		const saved = readSavedLeaderSession(leaderSessionPath());
+		if (saved && noteUnclosedSession(saved)) removeSavedLeaderSession(leaderSessionPath());
+		void closeUnclosedSessions();
 		return;
 	}
 	startCloneAttempt();
@@ -315,9 +318,12 @@ export async function cloneNode(): Promise<void> {
 	// A marker means a previous start completed setup and began the sync wait; setup must not be
 	// repeated (full app re-install, worker restart under resumed replication). forceClone overrides,
 	// and a marker written against a different leader is discarded rather than resumed.
-	if (forceClone) {
-		clearSyncStartedMarker();
-		await setAsideSavedLeaderSession();
+	if (forceClone) clearSyncStartedMarker();
+	// a forced clone, or one now pointed at another leader, opens a new session: the old one is closed later
+	const savedForAnyLeader = readSavedLeaderSession(leaderSessionPath());
+	if (savedForAnyLeader && (forceClone || savedForAnyLeader.leaderURL !== leaderURL)) {
+		if (noteUnclosedSession(savedForAnyLeader)) removeSavedLeaderSession(leaderSessionPath());
+		void closeUnclosedSessions();
 	}
 	let resumeMarker = forceClone ? undefined : readSyncStartedMarker();
 	if (resumeMarker && resumeMarker.leaderURL !== leaderURL) {
@@ -1677,7 +1683,13 @@ async function cloneSnapshots(
 		}
 		if (refusal) {
 			log(`Database '${dbName}' is not restored from a snapshot: ${refusal}`);
-			cloneStatus?.database(dbName, { method: 'copy', state: 'copying', reason: refusal, restoreStep: undefined });
+			cloneStatus?.database(dbName, {
+				method: 'copy',
+				state: 'copying',
+				reason: refusal,
+				bytesReceived: undefined,
+				restoreStep: undefined,
+			});
 			continue;
 		}
 		const started = Date.now();
@@ -1693,6 +1705,7 @@ async function cloneSnapshots(
 		for (;;) {
 			const progress: { archiveBytes: number; step?: string; stepDone?: number } = { archiveBytes: 0 };
 			const attemptStarted = Date.now();
+			const sentSessionId = leaderSessionId;
 			cloneStatus?.database(dbName, {
 				method: 'snapshot',
 				state: 'restoring',
@@ -1742,7 +1755,7 @@ async function cloneSnapshots(
 					cloneStatus?.database(dbName, { restoreStep: undefined });
 					throw err;
 				}
-				if (await replaceRefusedLeaderSession(err)) continue;
+				if (await replaceRefusedLeaderSession(err, sentSessionId)) continue;
 				throwIfLeaderAuthFailure(err);
 				if (!snapshotRestoreRetries(err)) {
 					log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
@@ -1773,6 +1786,7 @@ async function cloneSnapshots(
 		}
 		await finish(dbName, restart);
 	}
+	cloneStatus?.listedEveryDatabase();
 }
 
 /**
@@ -1920,7 +1934,7 @@ async function openSessionForClone(): Promise<void> {
 			log(`Using the leader token for every leader request (${opened.reason}); a clone that outlasts it will fail`);
 			return;
 		}
-		adoptLeaderSession(opened);
+		if (!(await adoptLeaderSession(opened))) return;
 		log(
 			`Opened a leader session for the rest of the clone${opened.expiresAt ? `, renewed before it expires at ${new Date(opened.expiresAt).toISOString()}` : ''}`
 		);
@@ -1929,18 +1943,75 @@ async function openSessionForClone(): Promise<void> {
 	}
 }
 
-/** Switches to the session before saving it, so a failed save still leaves the leader's session for logout to close. */
-function adoptLeaderSession(session: OpenedLeaderSession): void {
+/**
+ * Saves a session before using it, so every session this node uses can be closed after a restart. One that cannot be
+ * saved is closed at once and not used; the session it would replace stays recorded until the end.
+ */
+async function adoptLeaderSession(session: OpenedLeaderSession): Promise<boolean> {
+	const record = { leaderURL, createdAt: Date.now(), ...session };
+	try {
+		saveLeaderSession(leaderSessionPath(), record);
+	} catch (error) {
+		log(`Could not save the leader session (${error}); not using it`, 'error');
+		await closeOrRecord(record);
+		return false;
+	}
+	if (leaderSessionId && leaderSessionId !== session.sessionId)
+		noteUnclosedSession({
+			leaderURL,
+			sessionId: leaderSessionId,
+			createdAt: Date.now(),
+			expiresAt: leaderSessionExpiresAt,
+		});
 	leaderSessionId = session.sessionId;
 	leaderSessionExpiresAt = session.expiresAt;
 	scheduleLeaderSessionRenewal();
+	return true;
+}
+
+function unclosedSessionsPath(): string {
+	return join(rootPath, 'tmp', 'clone-leader-sessions-unclosed.json');
+}
+
+// kept in memory too, so a session is still closed at the end when its record could not be written
+let unclosedSessions: SavedLeaderSession[] | undefined;
+
+/** True when the record is on disk. */
+function noteUnclosedSession(session: SavedLeaderSession): boolean {
+	unclosedSessions ??= readUnclosedLeaderSessions(unclosedSessionsPath());
+	if (!unclosedSessions.some(({ sessionId }) => sessionId === session.sessionId)) unclosedSessions.push(session);
 	try {
-		saveLeaderSession(leaderSessionPath(), { leaderURL, createdAt: Date.now(), ...session });
+		saveUnclosedLeaderSessions(unclosedSessionsPath(), unclosedSessions);
+		return true;
 	} catch (error) {
-		log(
-			`Could not save the leader session (${error}); a restart before the clone finishes uses the leader token`,
-			'error'
-		);
+		log(`Could not record a leader session to close (${error})`, 'error');
+		return false;
+	}
+}
+
+async function closeOrRecord(session: SavedLeaderSession): Promise<void> {
+	try {
+		await closeLeaderSession(session.leaderURL, session.sessionId, !allowSelfSigned);
+	} catch {
+		noteUnclosedSession(session);
+	}
+}
+
+/** Closes every recorded session the leader has not confirmed closed; a failure stays recorded for the next start. */
+async function closeUnclosedSessions(): Promise<void> {
+	unclosedSessions ??= readUnclosedLeaderSessions(unclosedSessionsPath());
+	for (const session of unclosedSessions) {
+		try {
+			await closeLeaderSession(session.leaderURL, session.sessionId, !allowSelfSigned);
+			unclosedSessions = unclosedSessions.filter(({ sessionId }) => sessionId !== session.sessionId);
+		} catch (error) {
+			log(`Could not close an earlier leader session (${error}); a later start retries`, 'error');
+		}
+	}
+	try {
+		saveUnclosedLeaderSessions(unclosedSessionsPath(), unclosedSessions);
+	} catch (error) {
+		log(`Could not update the leader sessions left to close (${error})`, 'error');
 	}
 }
 
@@ -1986,12 +2057,10 @@ async function renewLeaderSessionNow(): Promise<void> {
 	try {
 		const renewed = await renewLeaderSession(leaderURL, leaderSessionId, !allowSelfSigned);
 		if ('reason' in renewed) throw new Error(renewed.reason);
-		if (generation !== leaderSessionGeneration) {
-			await closeLeaderSession(leaderURL, renewed.sessionId, !allowSelfSigned).catch(() => {});
-			return;
-		}
-		// The old session is left to expire: requests and replication streams it authenticated keep running.
-		adoptLeaderSession(renewed);
+		if (generation !== leaderSessionGeneration)
+			return void (await closeOrRecord({ leaderURL, createdAt: Date.now(), ...renewed }));
+		// The old session stays open until the clone ends: requests and replication streams it authenticated keep running.
+		if (!(await adoptLeaderSession(renewed))) throw new Error('the renewed session could not be saved');
 		log(
 			`Renewed the leader session until ${renewed.expiresAt ? new Date(renewed.expiresAt).toISOString() : 'it is closed'}`
 		);
@@ -2003,47 +2072,22 @@ async function renewLeaderSessionNow(): Promise<void> {
 	}
 }
 
-/** The saved file outlives a failed logout, so a later start can still retire the session. */
+/** Closes the session in use and, in the background, every earlier one; any the leader does not confirm stays recorded. */
 async function endLeaderSession(): Promise<void> {
 	await stopLeaderSessionRenewal();
-	await retireSavedLeaderSession(retiredLeaderSessionPath());
-	if (!leaderSessionId) return;
-	try {
-		await closeLeaderSession(leaderURL, leaderSessionId, !allowSelfSigned);
-		removeSavedLeaderSession(leaderSessionPath());
-	} catch (error) {
-		log(`Could not close the leader session (${error}); a later start retries`, 'error');
+	if (leaderSessionId) {
+		const current = { leaderURL, sessionId: leaderSessionId, createdAt: Date.now(), expiresAt: leaderSessionExpiresAt };
+		try {
+			await closeLeaderSession(leaderURL, leaderSessionId, !allowSelfSigned);
+			removeSavedLeaderSession(leaderSessionPath());
+		} catch (error) {
+			log(`Could not close the leader session (${error}); a later start retries`, 'error');
+			if (noteUnclosedSession(current)) removeSavedLeaderSession(leaderSessionPath());
+		}
+		leaderSessionId = undefined;
 	}
-	leaderSessionId = undefined;
-}
-
-function retiredLeaderSessionPath(): string {
-	return join(rootPath, 'tmp', 'clone-leader-session.retired.json');
-}
-
-/** True once no saved session at `path` is left to close. */
-async function retireSavedLeaderSession(path = leaderSessionPath()): Promise<boolean> {
-	const saved = readSavedLeaderSession(path);
-	try {
-		if (saved) await closeLeaderSession(saved.leaderURL, saved.sessionId, !allowSelfSigned);
-		removeSavedLeaderSession(path);
-		return true;
-	} catch (error) {
-		log(`Could not close the saved leader session (${error}); a later start retries`, 'error');
-		return false;
-	}
-}
-
-/** A forced clone replaces the saved session; one the leader could not be told to close is kept aside to retry. */
-async function setAsideSavedLeaderSession(): Promise<void> {
-	if (await retireSavedLeaderSession()) return;
-	// one slot: an older unclosed session already kept there is not overwritten
-	if (!(await retireSavedLeaderSession(retiredLeaderSessionPath()))) return;
-	try {
-		renameSync(leaderSessionPath(), retiredLeaderSessionPath());
-	} catch (error) {
-		log(`Could not keep the unclosed leader session aside (${error})`, 'error');
-	}
+	// an earlier leader that answers slowly must not hold up completion
+	void closeUnclosedSessions();
 }
 
 /**
@@ -2051,8 +2095,11 @@ async function setAsideSavedLeaderSession(): Promise<void> {
  * revoked after an inconclusive startup probe. Not before install, where a saved session file would mark the root
  * as pre-existing.
  */
-async function replaceRefusedLeaderSession(error: unknown): Promise<boolean> {
-	if (!leaderSessionReplaceable || !leaderSessionId || !leaderToken || !isLeaderAuthFailure(error)) return false;
+async function replaceRefusedLeaderSession(error: unknown, sentSessionId: string | undefined): Promise<boolean> {
+	if (!leaderSessionId || !isLeaderAuthFailure(error)) return false;
+	// a renewal replaced the session the request carried: the current one is tried, and the allowance kept
+	if (sentSessionId !== leaderSessionId) return true;
+	if (!leaderSessionReplaceable || !leaderToken) return false;
 	leaderSessionReplaceable = false;
 	log(`The leader refused the leader session (${error}); opening a new one with the leader token`);
 	await stopLeaderSessionRenewal();
@@ -2087,10 +2134,11 @@ async function leaderRequest(
 			operation,
 			deadlineMs
 		);
+	const sentSessionId = leaderSessionId;
 	try {
 		return await send();
 	} catch (error) {
-		if (!(await replaceRefusedLeaderSession(error))) throw error;
+		if (!(await replaceRefusedLeaderSession(error, sentSessionId))) throw error;
 		return send();
 	}
 }
@@ -2117,10 +2165,11 @@ async function requestApplicationPackage(project: string, withNodeModules: boole
 	// Bounded by socket inactivity, not a total: an archive that keeps arriving may legitimately take a long time.
 	const fetchPackage = async () =>
 		readPackageResponse(await postToLeader(leaderHTTPTarget(), { ...operation, stream: true }));
+	const sentSessionId = leaderSessionId;
 	try {
 		return await fetchPackage();
 	} catch (error) {
-		if (!(await replaceRefusedLeaderSession(error))) throw error;
+		if (!(await replaceRefusedLeaderSession(error, sentSessionId))) throw error;
 		return fetchPackage();
 	}
 }

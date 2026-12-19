@@ -161,3 +161,14 @@ message passes `safeStatusText`, because `stopUnfinishedClone`'s reasons interpo
 can carry credentials. A resumed attempt reuses the per-database entries of a `Cloning` record for the
 same leader; `settleFinishedCloneStatus` closes one left `Cloning` by a stop after the node was marked
 cloned. Tests: `unitTests/cloneNode/cloneStatus.test.mjs`.
+
+## Every leader session a clone opens stays recorded until the leader confirms it closed
+
+A leader session authenticates as the leader's admin user, and the leader's sessions do not expire by
+default, so one the clone forgets stays valid. `adoptLeaderSession` saves a session before the clone
+uses it, and closes one it cannot save instead of using it. A session the clone stops using (a
+renewal's predecessor, a forced re-clone's or a changed leader's saved session, a late renewal, a final
+logout that failed) goes on the list `noteUnclosedSession` keeps on disk and in memory; it leaves only
+when `closeUnclosedSessions` gets the leader's logout, at completion and on later starts, off the path
+that publishes completion. Tests: `unitTests/cloneNode/leaderSession.test.mjs`,
+`integrationTests/cloneNode/cloneSession.test.mjs`.

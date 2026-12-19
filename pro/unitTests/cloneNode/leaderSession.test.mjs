@@ -1,7 +1,7 @@
 import assert from 'node:assert';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isLeaderAuthFailure, postToLeader, readLeaderResponse } from '#src/pro/cloneNode/leaderHTTP';
@@ -11,9 +11,11 @@ import {
 	openLeaderSession,
 	parseSessionCookie,
 	readSavedLeaderSession,
+	readUnclosedLeaderSessions,
 	removeSavedLeaderSession,
 	renewLeaderSession,
 	saveLeaderSession,
+	saveUnclosedLeaderSessions,
 	sessionCookieFor,
 } from '#src/pro/cloneNode/leaderSession';
 
@@ -195,5 +197,28 @@ describe('leaderSession', () => {
 			});
 			assert.strictEqual(readSavedLeaderSession(file, 'http://a:9925').sessionId, 's');
 		});
+	});
+});
+
+describe('the sessions left to close', () => {
+	let directory;
+	beforeEach(() => (directory = mkdtempSync(join(tmpdir(), 'clone-unclosed-'))));
+	afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+	it('reads back what it saved, dropping expired and malformed entries', () => {
+		const path = join(directory, 'tmp', 'unclosed.json');
+		const live = { leaderURL: 'https://a:9925', sessionId: 'live', createdAt: 1 };
+		const expired = { leaderURL: 'https://a:9925', sessionId: 'old', createdAt: 1, expiresAt: 10 };
+		saveUnclosedLeaderSessions(path, [live, expired, { sessionId: 'no-url' }]);
+		assert.deepEqual(readUnclosedLeaderSessions(path, 100), [live]);
+		assert.equal(statSync(path).mode & 0o777, 0o600);
+	});
+
+	it('removes the file once nothing is left to close', () => {
+		const path = join(directory, 'unclosed.json');
+		saveUnclosedLeaderSessions(path, [{ leaderURL: 'https://a:9925', sessionId: 's', createdAt: 1 }]);
+		saveUnclosedLeaderSessions(path, []);
+		assert.equal(existsSync(path), false);
+		assert.deepEqual(readUnclosedLeaderSessions(path), []);
 	});
 });
