@@ -81,19 +81,21 @@ written without touching them:
 - **The rollup cursor is the data.** `rollup` folds tier n into tier n+1 from the bucket after the newest tier-(n+1)
   entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
   bucket. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first key past the
-  window: `log.query({ end })` filters rather than stops.
+  window: `log.query({ end })` filters rather than stops. The store opens with `transactionLogRetention: '0ms'` and
+  purges a tier only up to the end of the next tier's newest bucket (`purgeBefore`): `purgeLogs({ before })` goes by
+  file time, and an entry's key is never after the time it is written.
 - **Definitions before references.** New series ids, catalog rows and structon structures are `putSync` and
   `syncWal()`ed before the entry that uses them is appended (`#append`); a failed write reloads the in-memory
   dictionary and encoder from the store. The entry's transaction writes nothing else, so `maintain` flushes after
-  each cycle (a log-only log's flushed position moves only on a flush) and purges hourly (retention runs only at open
-  and on `purgeLogs()`).
+  each cycle (a log-only log's flushed position moves only on a flush) and purges hourly.
 
 Per-measure presentation follows `bucketResults`, so a rolled-up or bucketed row means what a bucketed table row
 means (`foldState`): the store cannot tell a per-period delta from a gauge, so no sum over periods is ever presented. Stored
 percentiles ride with every block (`addPercentileColumns`) so a read that does not fold never decodes a histogram.
 The store is opened and read only on the main thread (`getHistoryStore`); `chooseOperation` forwards the three read
-operations from a worker, and the bridge streams an iterable result back over a transferred port
-(`serveStreamedResult`, `readStreamedResult`). It stands aside while `hdb_analytics` replicates
+operations from a worker, and the bridge streams `get_analytics` rows back over a transferred port
+(`STREAMED_RESULT_OPERATIONS`; the rows are pulled after the request context exits). With history configured, a store
+that cannot be consulted is a 503, never the table (`historyStoreForRead`). It stands aside while `hdb_analytics` replicates
 (`historyConfigured`), and its directory is nested under `` `analytics` `` so no database scan opens it. Pinned by
 `historyRead.test.js`, `historyStore.test.js` and `historyRecord.test.js`.
 

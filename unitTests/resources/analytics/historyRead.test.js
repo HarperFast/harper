@@ -259,6 +259,15 @@ describe('analytics history reads', function () {
 			ids,
 			[...ids].sort((a, b) => a - b)
 		);
+
+		// a bucket_ms no tier reaching start_time divides: tier 2's entries, each in the bucket its key falls in
+		const uneven = await collect(getOp({ metric, start_time: base, end_time: base + 6000, bucket_ms: 1500 }));
+		assert.ok(uneven.length >= 3, `${uneven.length} buckets`);
+		assert.ok(uneven.every((row) => row.id % 1500 === 0));
+		assert.strictEqual(
+			uneven.reduce((sum, row) => sum + row.bucketRows, 0),
+			inWindow(base, base + 6000)
+		);
 	});
 
 	it('lets a coarse bucket that runs past end_time stand in when the finer tiers no longer hold its part', async () => {
@@ -367,6 +376,24 @@ describe('analytics history reads', function () {
 		const { id: _tableId, ...tableRow } = tableRows.find((row) => row.metric === 'history-e2e');
 		const { id: _id, node: _node, ...historyRow } = fromHistory;
 		assert.deepStrictEqual(historyRow, tableRow);
+	});
+
+	it('answers 503 rather than the table while a configured store cannot be opened', async () => {
+		await closeHistoryStore();
+		const container = path.dirname(historyStorePath());
+		fs.rmSync(container, { recursive: true, force: true });
+		// a file where the store's directory goes makes the open fail
+		fs.writeFileSync(container, '');
+		try {
+			resetHistoryForTests(TIERS);
+			await assert.rejects(collect(get('history-unavailable', { startTime: 0 })), (error) => error.statusCode === 503);
+			await assert.rejects(listMetrics(['custom']), (error) => error.statusCode === 503);
+			await assert.rejects(describeMetric('history-unavailable'), (error) => error.statusCode === 503);
+			assert.ok((await listMetrics(['builtin'])).length > 0, 'built-in names need no store');
+		} finally {
+			fs.rmSync(container, { force: true });
+			resetHistoryForTests(TIERS);
+		}
 	});
 
 	it('creates no store and reads the table when the setting is off', async () => {
