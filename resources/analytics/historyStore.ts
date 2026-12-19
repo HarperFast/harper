@@ -1,0 +1,708 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { RocksDatabase } from '@harperfast/rocksdb-js';
+import { Packr } from 'msgpackr';
+import { createStructon } from 'structon';
+import harperLogger from '../../utility/logging/harper_logger.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+import { parseDurationMs } from '../../utility/common_utils.ts';
+import { ServerError } from '../../utility/errors/hdbError.ts';
+import { SERIES_ATTRIBUTES } from './metadata.ts';
+import {
+	type Block,
+	type DecodedBlock,
+	type SeriesState,
+	addPercentileColumns,
+	decodeBlock,
+	encodeBlock,
+	foldState,
+	mergeSeries,
+	newState,
+	stateFromRow,
+} from './historyBlock.ts';
+
+const log = harperLogger.forComponent('analytics').conditional;
+
+const HOUR = 3600000;
+const DAY = 24 * HOUR;
+
+export interface Tier {
+	name: string;
+	// epoch bucket length in ms; 0 for tier 1, which holds one entry per aggregation cycle
+	period: number;
+	retention: number;
+	// target size of the tier's log files
+	maxSize?: number;
+}
+
+export const DEFAULT_TIERS: Tier[] = [
+	{ name: 'tier-1', period: 0, retention: 48 * HOUR },
+	{ name: 'tier-600000', period: 600000, retention: 30 * DAY },
+	{ name: 'tier-3600000', period: HOUR, retention: 365 * DAY },
+];
+
+export function tiersFrom(config: unknown): Tier[] {
+	const tiers = DEFAULT_TIERS.map((tier) => ({ ...tier }));
+	if (!Array.isArray(config)) return tiers;
+	config.slice(0, tiers.length).forEach((entry, index) => {
+		if (!entry || typeof entry !== 'object') return;
+		if (index > 0 && Number.isFinite(entry.period) && entry.period > 0) {
+			tiers[index].period = entry.period * 1000;
+			tiers[index].name = 'tier-' + tiers[index].period;
+		}
+		// RocksDB takes whole milliseconds
+		const retention = Math.round(parseDurationMs(entry.retention));
+		if (retention > 0) tiers[index].retention = retention;
+	});
+	// a tier keeps a bucket's cycles until the next tier has rolled the bucket up, as the config validator requires
+	for (let index = 0; index < tiers.length - 1; index++)
+		tiers[index].retention = Math.max(tiers[index].retention, 2 * tiers[index + 1].period);
+	return tiers;
+}
+
+// Per metric, per entry; the rest fold into the metric's overflow series
+export const MAX_SERIES_PER_ENTRY = 1000;
+// Over the store's life; ids are never reclaimed in this release
+const MAX_SERIES_PER_METRIC = 10000;
+const MAX_METRICS = 4096;
+export const OVERFLOW_PATH = '(other)';
+const LOG_MAX_SIZE = 4 * 1024 * 1024;
+// a rollup call folds at most this many buckets; the rest continue on the next cycle
+export const MAX_BUCKETS_PER_ROLLUP = 64;
+const LAST_SEEN_PERSIST_INTERVAL = HOUR;
+const PURGE_INTERVAL = HOUR;
+const ALL = Symbol('all blocks');
+const NONE = Symbol('no blocks');
+// the keys alone: the record is not decoded at all
+const KEYS = Symbol('keys');
+
+// every key is an array whose first element says what it is: ['s', id], ['m', metric], ['x', name]
+const STRUCTURES_KEY = ['x', 'structures'];
+const META_KEY = ['x', 'meta'];
+const METRIC_KEY_PREFIX = 'm:';
+
+const Structon = createStructon(Packr) as unknown as typeof Packr;
+const structuresPackr = new Packr({ useRecords: false, moreTypes: false });
+
+type Labels = Record<string, any>;
+
+export interface Entry {
+	// a tier-1 entry: its cycle's first hdb_analytics id; a rollup entry: its bucket's start
+	key: number;
+	metrics: string[];
+	// decoded while the entry's bytes are current; undefined for a metric whose block could not be decoded
+	blocks: Map<string, DecodedBlock | undefined>;
+}
+
+interface CycleRow {
+	row: Record<string, any>;
+	distribution?: ArrayLike<any>;
+}
+
+export interface Cycle {
+	rows: CycleRow[];
+	// the first hdb_analytics id the cycle minted
+	min: number;
+}
+
+interface MetricInfo {
+	lastSeen: number;
+	persistedLastSeen: number;
+	attributes: [string, string][];
+	attributeKey: string;
+	seriesCount: number;
+}
+
+/** A read cut off by shutdown, which the caller may retry against the restarted node. */
+export function closingError(): ServerError {
+	return new ServerError('Analytics history is closing; try again shortly', 503);
+}
+
+export function seriesKey(labels: Labels): string {
+	const parts = [];
+	for (const attribute of SERIES_ATTRIBUTES) {
+		const value = labels[attribute];
+		parts.push(typeof value === 'bigint' ? { bigint: String(value) } : (value ?? null));
+	}
+	return JSON.stringify(parts);
+}
+
+function labelsOf(row: Record<string, any>): Labels {
+	const labels: Labels = {};
+	for (const attribute of SERIES_ATTRIBUTES) if (row[attribute] !== undefined) labels[attribute] = row[attribute];
+	return labels;
+}
+
+export class HistoryStore {
+	readonly path: string;
+	readonly tiers: Tier[];
+	readonly db: RocksDatabase;
+	closing = false;
+	// shutdown has begun: no new rollup slice starts, though the cycle in flight still writes its entry
+	stopping = false;
+	firstKey: number | undefined;
+	#seriesById = new Map<number, Labels>();
+	#seriesIdByKey = new Map<string, number>();
+	#nextSeriesId = 1;
+	#metrics = new Map<string, MetricInfo>();
+	#encoder: any;
+	#newest: (number | undefined)[] = [];
+	#newestKnown: boolean[] = [];
+	#lastPurge = 0;
+	#warnedCap = new Set<string>();
+	#iterators = new Set<any>();
+	// definitions (series, catalog rows, encoder structures) written but not yet synced; an entry that follows syncs them
+	#syncOwed = false;
+
+	constructor(path: string, tiers: Tier[] = DEFAULT_TIERS) {
+		this.path = path;
+		this.tiers = tiers;
+		const transactionLogOptions = {};
+		for (const tier of tiers)
+			transactionLogOptions[tier.name] = { retention: tier.retention, maxSize: tier.maxSize ?? LOG_MAX_SIZE };
+		mkdirSync(dirname(path), { recursive: true });
+		this.db = RocksDatabase.open(path, { transactionLogOptions } as any);
+		try {
+			this.#load();
+			this.#rebuildLastSeen();
+		} catch (error) {
+			this.db.close();
+			throw error;
+		}
+	}
+
+	#load() {
+		this.#seriesById.clear();
+		this.#seriesIdByKey.clear();
+		this.#metrics.clear();
+		let maxId = 0;
+		for (const { key, value } of this.db.getRange({ start: ['s'], end: ['t'] })) {
+			if (!Array.isArray(key) || key[0] !== 's') continue;
+			const id = key[1];
+			this.#seriesById.set(id, value);
+			this.#seriesIdByKey.set(seriesKey(value), id);
+			if (id > maxId) maxId = id;
+		}
+		this.#nextSeriesId = maxId + 1;
+		for (const { key, value } of this.db.getRange({ start: ['m'], end: ['n'] })) {
+			if (!Array.isArray(key) || key[0] !== 'm') continue;
+			const attributes = value?.attributes ?? [];
+			this.#metrics.set(key[1], {
+				lastSeen: value?.lastSeen ?? 0,
+				persistedLastSeen: value?.lastSeen ?? 0,
+				attributes,
+				attributeKey: JSON.stringify(attributes),
+				seriesCount: 0,
+			});
+		}
+		for (const labels of this.#seriesById.values()) {
+			const info = this.#metrics.get(labels.metric);
+			if (info) info.seriesCount++;
+		}
+		this.#encoder = this.#newEncoder();
+		this.firstKey = this.db.getSync(META_KEY)?.firstKey ?? this.#recordFirstKey();
+	}
+
+	/**
+	 * The cutover, once tier 1 holds an entry: reads take hdb_analytics rows below it and the store from it on. It is
+	 * written after its entry commits, so it always names one; a crash between the two is repaired from tier 1 here.
+	 */
+	#recordFirstKey(): number | undefined {
+		let first: number | undefined;
+		const iterator = this.db.useLog(this.tiers[0].name).query({ start: 0 });
+		try {
+			const step = iterator.next();
+			if (!step.done) first = step.value.timestamp;
+		} finally {
+			iterator.close();
+		}
+		if (first !== undefined) this.db.putSync(META_KEY, { firstKey: first });
+		return first;
+	}
+
+	#newEncoder() {
+		const db = this.db;
+		return new Structon({
+			structures: [],
+			useRecords: false,
+			maxOwnStructures: 1024,
+			saveStructures: (structures) => {
+				db.putSync(STRUCTURES_KEY, structuresPackr.pack(structures));
+				this.#syncOwed = true;
+				return true;
+			},
+			getStructures() {
+				const saved = db.getSync(STRUCTURES_KEY);
+				return saved ? structuresPackr.unpack(saved) : undefined;
+			},
+		} as any);
+	}
+
+	// a restart must not drop a metric from a short `list_metrics` window, and `lastSeen` is persisted only hourly
+	#rebuildLastSeen() {
+		const since = (this.newestKey(0) ?? Date.now()) - LAST_SEEN_PERSIST_INTERVAL * 2;
+		for (const entry of this.#readEntries(0, since, NONE)) {
+			for (const metric of entry.metrics) {
+				const info = this.#metrics.get(metric);
+				if (info && entry.key > info.lastSeen) info.lastSeen = entry.key;
+			}
+		}
+	}
+
+	labels(id: number): Labels | undefined {
+		return this.#seriesById.get(id);
+	}
+
+	hasMetric(metric: string): boolean {
+		return this.#metrics.has(metric);
+	}
+
+	metricNames(): IterableIterator<string> {
+		return this.#metrics.keys();
+	}
+
+	lastSeen(metric: string): number | undefined {
+		return this.#metrics.get(metric)?.lastSeen;
+	}
+
+	attributes(metric: string): [string, string][] | undefined {
+		return this.#metrics.get(metric)?.attributes;
+	}
+
+	/**
+	 * Entries of a tier with key ≥ start, in key order (keys strictly increase within a tier). The blocks asked for are
+	 * decoded before the iterator moves on, so nothing holds the log's bytes past that.
+	 */
+	*#readEntries(
+		tierIndex: number,
+		start: number,
+		decode: string | typeof ALL | typeof NONE | typeof KEYS,
+		histograms = true,
+		end = Infinity
+	): Generator<Entry> {
+		if (this.closing) throw closingError();
+		const iterator = this.db.useLog(this.tiers[tierIndex].name).query({ start });
+		this.#iterators.add(iterator);
+		try {
+			for (;;) {
+				// a reader can resume after close() has ended its iterator
+				if (this.closing) throw closingError();
+				const step = iterator.next();
+				if (step.done) break;
+				const { timestamp, data } = step.value as { timestamp: number; data: Buffer };
+				// keys strictly increase within a tier, so nothing past `end` is decoded
+				if (timestamp >= end) break;
+				if (decode === KEYS) {
+					yield { key: timestamp, metrics: [], blocks: new Map() };
+					continue;
+				}
+				let record;
+				try {
+					record = this.#encoder.decode(data);
+				} catch (error) {
+					log.warn?.(`Skipping an analytics history entry that could not be decoded`, error);
+					continue;
+				}
+				// a read of one metric never lists the others
+				const metrics = [];
+				if (typeof decode !== 'string') {
+					for (const field of Object.keys(record)) {
+						if (field.startsWith(METRIC_KEY_PREFIX)) metrics.push(field.slice(METRIC_KEY_PREFIX.length));
+					}
+				}
+				const blocks = new Map<string, DecodedBlock | undefined>();
+				for (const metric of decode === ALL ? metrics : decode === NONE ? [] : [decode]) {
+					const bytes = record[METRIC_KEY_PREFIX + metric];
+					if (!bytes) continue;
+					try {
+						blocks.set(metric, decodeBlock(bytes, histograms));
+					} catch (error) {
+						log.warn?.(`Analytics history block for '${metric}' could not be decoded`, error);
+						blocks.set(metric, undefined);
+					}
+				}
+				yield { key: timestamp, metrics, blocks };
+			}
+		} finally {
+			if (this.#iterators.delete(iterator)) iterator.close();
+		}
+	}
+
+	entries(tierIndex: number, start: number, metric: string, histograms = true, end = Infinity): Generator<Entry> {
+		return this.#readEntries(tierIndex, start, metric, histograms, end);
+	}
+
+	/** Whether a tier holds an entry keyed in [from, to); nothing is decoded. */
+	holds(tierIndex: number, from: number, to: number): boolean {
+		for (const entry of this.#readEntries(tierIndex, from, KEYS)) return entry.key < to;
+		return false;
+	}
+
+	newestKey(tierIndex: number): number | undefined {
+		if (this.#newestKnown[tierIndex]) return this.#newest[tierIndex];
+		const committed = this.db.useLog(this.tiers[tierIndex].name).getLastCommitted?.();
+		let newest: number | undefined = committed?.transaction?.timestamp;
+		if (newest === undefined) {
+			const tier = this.tiers[tierIndex];
+			// probe back from now in growing windows, so a restart does not read a whole tier forward
+			const now = Date.now();
+			for (let window = Math.max(tier.period, 60000) * 4; ; window *= 4) {
+				const start = window >= tier.retention * 2 ? 0 : now - window;
+				const iterator = this.db.useLog(tier.name).query({ start });
+				try {
+					for (const { timestamp } of iterator as Iterable<{ timestamp: number }>) newest = timestamp;
+				} finally {
+					(iterator as any).close?.();
+				}
+				if (newest !== undefined || start === 0) break;
+			}
+		}
+		this.#newest[tierIndex] = newest;
+		this.#newestKnown[tierIndex] = true;
+		return newest;
+	}
+
+	async writeCycle(cycle: Cycle): Promise<void> {
+		if (!cycle.rows.length || !(cycle.min > 0)) return;
+		const budget = new EventLoopBudget();
+		const byMetric = new Map<
+			string,
+			{ series: Map<string, { labels: Labels; state: SeriesState }>; rows: CycleRow[] }
+		>();
+		for (const cycleRow of cycle.rows) {
+			const { row, distribution } = cycleRow;
+			const metric = row.metric;
+			if (typeof metric !== 'string') continue;
+			let forMetric = byMetric.get(metric);
+			if (!forMetric) byMetric.set(metric, (forMetric = { series: new Map(), rows: [] }));
+			forMetric.rows.push(cycleRow);
+			const labels = labelsOf(row);
+			const key = seriesKey(labels);
+			const state = stateFromRow(row, distribution);
+			const existing = forMetric.series.get(key);
+			if (existing) foldState(existing.state, state);
+			else forMetric.series.set(key, { labels, state });
+			const pause = budget.pause();
+			if (pause) await pause;
+		}
+		const staged = new Staged();
+		const fields: Record<string, any> = {};
+		let periods = 1;
+		for (const { series } of byMetric.values())
+			for (const { state } of series.values()) if (state.rows > periods) periods = state.rows;
+		for (const [metric, { series, rows }] of byMetric) {
+			const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, periods, rows);
+			if (block) fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
+			const pause = budget.pause();
+			if (pause) await pause;
+		}
+		await this.#append(0, cycle.min, fields, staged);
+	}
+
+	async #prepareBlock(
+		metric: string,
+		series: Iterable<{ labels: Labels; state: SeriesState }>,
+		staged: Staged,
+		time: number,
+		budget: EventLoopBudget,
+		periods: number,
+		rows?: CycleRow[]
+	): Promise<Block | undefined> {
+		let info = this.#metrics.get(metric) ?? staged.metrics.get(metric);
+		if (!info) {
+			if (this.#metrics.size + staged.metrics.size >= MAX_METRICS) {
+				this.#warnOnce(`metrics`, `Analytics history keeps at most ${MAX_METRICS} metrics; '${metric}' is left out`);
+				return undefined;
+			}
+			info = { lastSeen: 0, persistedLastSeen: 0, attributes: [], attributeKey: '[]', seriesCount: 0 };
+			staged.metrics.set(metric, info);
+		}
+		let entries = [...series];
+		let overflow: SeriesState | undefined;
+		if (entries.length > MAX_SERIES_PER_ENTRY) {
+			entries.sort((a, b) => observationsOf(b.state) - observationsOf(a.state));
+			overflow = newState();
+			for (const extra of entries.slice(MAX_SERIES_PER_ENTRY - 1)) {
+				mergeSeries(overflow, extra.state, periods);
+				const pause = budget.pause();
+				if (pause) await pause;
+			}
+			entries = entries.slice(0, MAX_SERIES_PER_ENTRY - 1);
+		}
+		const ids: number[] = [];
+		const states: SeriesState[] = [];
+		for (const { labels, state } of entries) {
+			let id = this.#seriesIdByKey.get(seriesKey(labels)) ?? staged.seriesIdByKey.get(seriesKey(labels));
+			if (id === undefined) {
+				if (info.seriesCount + staged.seriesCountFor(metric) >= MAX_SERIES_PER_METRIC) {
+					this.#warnOnce(
+						`series:${metric}`,
+						`Analytics history keeps at most ${MAX_SERIES_PER_METRIC} series of '${metric}'; new ones are counted in '${OVERFLOW_PATH}'`
+					);
+					overflow = mergeSeries(overflow ?? newState(), state, periods);
+					continue;
+				}
+				id = this.#stageSeries(labels, staged);
+			}
+			ids.push(id);
+			states.push(state);
+		}
+		if (overflow) {
+			const labels = { metric, path: OVERFLOW_PATH };
+			const key = seriesKey(labels);
+			const id = this.#seriesIdByKey.get(key) ?? staged.seriesIdByKey.get(key) ?? this.#stageSeries(labels, staged);
+			const index = ids.indexOf(id);
+			if (index >= 0) mergeSeries(states[index], overflow, periods);
+			else {
+				ids.push(id);
+				states.push(overflow);
+			}
+		}
+		if (rows) await this.#stageCatalog(metric, info, rows, time, staged, budget);
+		// every block carries its percentiles, so a read that does not fold never decodes a histogram
+		for (const state of states) addPercentileColumns(state);
+		return { ids, states };
+	}
+
+	#stageSeries(labels: Labels, staged: Staged): number {
+		const id = this.#nextSeriesId + staged.series.size;
+		staged.series.set(id, labels);
+		staged.seriesIdByKey.set(seriesKey(labels), id);
+		staged.seriesCounts.set(labels.metric, staged.seriesCountFor(labels.metric) + 1);
+		return id;
+	}
+
+	async #stageCatalog(
+		metric: string,
+		info: MetricInfo,
+		rows: CycleRow[],
+		time: number,
+		staged: Staged,
+		budget: EventLoopBudget
+	) {
+		// the attributes describe_metric reports, as it describes a stored row, whose id is an array
+		const attributes: [string, string][] = [...info.attributes];
+		const known = new Set(attributes.map(([name]) => name));
+		const add = (name: string, type: string) => {
+			if (!known.has(name)) {
+				known.add(name);
+				attributes.push([name, type]);
+			}
+		};
+		if (!known.has('id')) add('id', 'object');
+		for (const { row } of rows) {
+			for (const name in row) {
+				if (row[name] != null && name !== 'distribution') add(name, typeof row[name]);
+			}
+			const pause = budget.pause();
+			if (pause) await pause;
+		}
+		const attributeKey = JSON.stringify(attributes);
+		const lastSeenDue = time - info.persistedLastSeen >= LAST_SEEN_PERSIST_INTERVAL;
+		staged.catalog.set(metric, {
+			info,
+			lastSeen: time,
+			attributes,
+			attributeKey,
+			persist: attributeKey !== info.attributeKey || lastSeenDue || !this.#metrics.has(metric),
+		});
+	}
+
+	/**
+	 * Definitions first, synced, then the entry: a log entry readable after a crash never references a series or a
+	 * structure that was not durable before it was appended.
+	 */
+	async #append(tierIndex: number, key: number, fields: Record<string, any>, staged: Staged): Promise<number> {
+		const newest = this.newestKey(tierIndex);
+		if (newest !== undefined && key <= newest) {
+			// keys strictly increase within a tier, so a reader can stop at the first one past its window
+			key = nextDouble(newest);
+		}
+		const record: Record<string, any> = {};
+		for (const field of Object.keys(fields).sort()) record[field] = fields[field];
+		try {
+			// owed from the first put: whatever this attempt defines stays in the memtable if it fails, and #load() reads
+			// it back, so the next append must sync it even when it defines nothing new
+			for (const [id, labels] of staged.series) {
+				this.#syncOwed = true;
+				this.db.putSync(['s', id], labels);
+			}
+			// the catalog is what tells a read the store holds a metric, so it is durable before the entry too
+			for (const [metric, change] of staged.catalog) {
+				if (!change.persist) continue;
+				this.#syncOwed = true;
+				this.db.putSync(['m', metric], { lastSeen: change.lastSeen, attributes: change.attributes });
+			}
+			// the encoder reuses its output buffer
+			const encoded = Buffer.from(this.#encoder.encode(record));
+			if (this.#syncOwed) {
+				await this.db.syncWal();
+				this.#syncOwed = false;
+			}
+			this.#applyStaged(staged);
+			await this.db.transaction(async (transaction: any, attempt: number) => {
+				if (attempt > 1 && transaction.logWritten?.()) return;
+				transaction.setTimestamp(key);
+				transaction.useLog(this.tiers[tierIndex].name).addEntry(encoded);
+			});
+		} catch (error) {
+			// in-memory ids and structures may now be ahead of what is durable; take both from the store again
+			this.#load();
+			this.#rebuildLastSeen();
+			throw error;
+		}
+		this.#newest[tierIndex] = key;
+		this.#newestKnown[tierIndex] = true;
+		if (tierIndex === 0 && this.firstKey === undefined) this.firstKey = this.#recordFirstKey();
+		return key;
+	}
+
+	#applyStaged(staged: Staged) {
+		for (const [id, labels] of staged.series) {
+			this.#seriesById.set(id, labels);
+			this.#seriesIdByKey.set(seriesKey(labels), id);
+			if (id >= this.#nextSeriesId) this.#nextSeriesId = id + 1;
+		}
+		for (const [metric, info] of staged.metrics) this.#metrics.set(metric, info);
+		for (const [, labels] of staged.series) {
+			const info = this.#metrics.get(labels.metric);
+			if (info) info.seriesCount++;
+		}
+		for (const [, change] of staged.catalog) {
+			const { info } = change;
+			if (change.lastSeen > info.lastSeen) info.lastSeen = change.lastSeen;
+			info.attributes = change.attributes;
+			info.attributeKey = change.attributeKey;
+			if (change.persist) info.persistedLastSeen = change.lastSeen;
+		}
+	}
+
+	/**
+	 * Folds tier n into tier n+1. The next bucket follows the newest tier-(n+1) entry, so a restart neither skips a
+	 * bucket nor folds one twice; a bucket is folded, and its entries decoded, only once tier n holds an entry at or past
+	 * its end.
+	 */
+	async rollup(tierIndex: number): Promise<number> {
+		const period = this.tiers[tierIndex + 1].period;
+		const budget = new EventLoopBudget();
+		let folded = 0;
+		while (folded < MAX_BUCKETS_PER_ROLLUP && !this.closing && !this.stopping) {
+			const newest = this.newestKey(tierIndex + 1);
+			let bucketStart: number | undefined;
+			for (const entry of this.#readEntries(tierIndex, newest === undefined ? 0 : newest + period, KEYS)) {
+				bucketStart = Math.floor(entry.key / period) * period;
+				break;
+			}
+			if (bucketStart === undefined || !(this.newestKey(tierIndex) >= bucketStart + period)) break;
+			// folded as read, so a bucket's decoded entries are not all held at once
+			const byMetric = new Map<string, Map<number, SeriesState>>();
+			for (const entry of this.#readEntries(tierIndex, bucketStart, ALL, true, bucketStart + period)) {
+				for (const [metric, block] of entry.blocks) {
+					if (!block) continue;
+					let folding = byMetric.get(metric);
+					if (!folding) byMetric.set(metric, (folding = new Map()));
+					block.ids.forEach((id, index) => {
+						const existing = folding.get(id);
+						if (existing) foldState(existing, block.states[index]);
+						else folding.set(id, block.states[index]);
+					});
+				}
+				const pause = budget.pause();
+				if (pause) await pause;
+			}
+			await this.#writeRollup(tierIndex + 1, bucketStart, byMetric);
+			folded++;
+		}
+		return folded;
+	}
+
+	// A missing source cycle is a gap in the bucket, as a missing row is in a table fold; a block that could not be
+	// decoded was logged when it was read and is left out the same way.
+	async #writeRollup(tierIndex: number, bucketStart: number, byMetric: Map<string, Map<number, SeriesState>>) {
+		const folded = new Map<string, { labels: Labels; state: SeriesState }[]>();
+		for (const [metric, folding] of byMetric) {
+			const series = [];
+			for (const [id, state] of folding) {
+				const labels = this.#seriesById.get(id);
+				if (labels) series.push({ labels, state });
+			}
+			folded.set(metric, series);
+		}
+		// written even when nothing folded, so the cursor moves past the bucket
+		await this.writeFolded(tierIndex, bucketStart, folded);
+	}
+
+	async writeFolded(
+		tierIndex: number,
+		key: number,
+		byMetric: Map<string, { labels: Labels; state: SeriesState }[]>
+	): Promise<void> {
+		const budget = new EventLoopBudget();
+		const staged = new Staged();
+		const fields: Record<string, any> = {};
+		// what `(other)` is a mean over: the periods the entry covers, as many as its busiest series of any metric folded
+		let periods = 1;
+		for (const series of byMetric.values())
+			for (const { state } of series) if (state.rows > periods) periods = state.rows;
+		for (const [metric, series] of byMetric) {
+			const block = await this.#prepareBlock(metric, series, staged, key, budget, periods);
+			if (!block) continue;
+			fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
+			const pause = budget.pause();
+			if (pause) await pause;
+		}
+		await this.#append(tierIndex, key, fields, staged);
+	}
+
+	/** After each cycle: a flush moves every log's flushed position (log-only commits leave nothing to flush otherwise),
+	 * and retention runs only on open and on purgeLogs(). */
+	async maintain(now = Date.now()): Promise<void> {
+		await this.db.flush();
+		if (now - this.#lastPurge >= PURGE_INTERVAL) {
+			// each log's recorded retention, a retired tier's log included; a tier expires by age whatever its rollup did
+			this.db.purgeLogs();
+			this.#lastPurge = now;
+		}
+	}
+
+	#warnOnce(key: string, message: string) {
+		if (this.#warnedCap.has(key)) return;
+		this.#warnedCap.add(key);
+		harperLogger.forComponent('analytics').warn(message);
+	}
+
+	close(): void {
+		this.closing = true;
+		// a read suspended between entries must not step a log iterator of a closed database
+		for (const iterator of this.#iterators) iterator.close();
+		this.#iterators.clear();
+		this.db.close();
+	}
+}
+
+class Staged {
+	series = new Map<number, Labels>();
+	seriesIdByKey = new Map<string, number>();
+	metrics = new Map<string, MetricInfo>();
+	catalog = new Map<
+		string,
+		{ info: MetricInfo; lastSeen: number; attributes: [string, string][]; attributeKey: string; persist: boolean }
+	>();
+	seriesCounts = new Map<string, number>();
+	seriesCountFor(metric: string): number {
+		return this.seriesCounts.get(metric) ?? 0;
+	}
+}
+
+function observationsOf(state: SeriesState): number {
+	const count = state.numbers.get('count');
+	return count ? count.value * count.weight : 0;
+}
+
+const doubleView = new Float64Array(1);
+const bitsView = new BigUint64Array(doubleView.buffer);
+export function nextDouble(value: number): number {
+	doubleView[0] = value;
+	bitsView[0] += 1n;
+	return doubleView[0];
+}

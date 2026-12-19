@@ -517,6 +517,37 @@ Default: `false`
 
 When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Raw per-thread entries (`hdb_raw_analytics`) are always node-local. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics.
 
+### `analytics.history`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `boolean`
+
+Default: `false`
+
+Also keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate. `hdb_analytics` and `hdb_raw_analytics` are still written. The setting takes effect on restart and is ignored unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source). On the default tiers the store takes about 60 MB a year at 76 series per aggregation period, and about 540 MB at 764.
+
+### `analytics.historyTiers`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `array`
+
+Default: `[{ retention: '48h' }, { period: 600, retention: '30d' }, { period: 3600, retention: '365d' }]`
+
+Retention of the three history tiers, and the bucket length of tiers 2 and 3 in seconds. Tier 1 holds one record per aggregation period and takes no `period`; tier 3's `period` must be a larger whole multiple of tier 2's, and tiers 1 and 2 must each keep at least twice the next tier's `period`. A tier's records expire by age alone, so its disk use stays within its retention; a node that was down longer than a tier's retention loses the part of one coarser bucket that tier had not rolled up yet (at most 10 minutes of tier-1 records, on the default tiers). `retention` is a duration (`'30d'`, `'12h'`) or a number of seconds. Changing a tier's `period` starts that tier empty; until it fills, a read that would use it reads the finer tiers, which reach back only as far as their own retention.
+
+```yaml
+analytics:
+  history: true
+  historyTiers:
+    - retention: 72h
+    - period: 300
+      retention: 14d
+    - period: 3600
+      retention: 180d
+```
+
 ### `analytics.profiling`
 
 <VersionBadge type="changed" version="v5.4.0" />

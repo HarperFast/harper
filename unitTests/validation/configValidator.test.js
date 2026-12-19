@@ -216,6 +216,36 @@ describe('Test configValidator module', () => {
 			}
 		});
 
+		it('analytics.historyTiers accepts a tier layout that rolls up and refuses one that cannot', () => {
+			const accepted = [
+				null,
+				[],
+				[{ retention: '72h' }, { period: 300, retention: '14d' }, { period: 3600, retention: '180d' }],
+				[{}, { period: 600 }],
+			];
+			for (const historyTiers of accepted) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, history: true, historyTiers };
+				assert.strictEqual(configValidator(config).error, undefined, `${JSON.stringify(historyTiers)} is accepted`);
+			}
+			const refused = [
+				[{ period: 60 }],
+				[{}, { period: 600 }, { period: 900 }],
+				[{}, { period: 600 }, { period: 300 }],
+				// shorter than twice the next tier's period, so cycles would expire before their bucket rolls up
+				[{ retention: '15m' }],
+				[{}, { retention: '90m' }],
+				[{ retention: '500ms' }],
+				[{ retention: 'soon' }],
+				[{}, {}, {}, {}],
+			];
+			for (const historyTiers of refused) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, history: true, historyTiers };
+				assert.ok(configValidator(config).error, `${JSON.stringify(historyTiers)} is refused`);
+			}
+		});
+
 		it('storage.recordCacheSize accepts an integer from 4 to 16777215 and rejects anything else', () => {
 			for (const value of [4, 32768, 65536, 16777215]) {
 				const config = testUtils.deepClone(FAKE_CONFIG);

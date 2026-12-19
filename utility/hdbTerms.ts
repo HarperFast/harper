@@ -565,6 +565,8 @@ export const CONFIG_PARAMS = {
 	ANALYTICS_FULL_TEXT_HISTOGRAMS: 'analytics_fullText_histograms',
 	ANALYTICS_FULL_TEXT_SNAPSHOT_BYTES: 'analytics_fullText_snapshotBytes',
 	ANALYTICS_AGGREGATERETENTIONMS: 'analytics_aggregateRetentionMs',
+	ANALYTICS_HISTORY: 'analytics_history',
+	ANALYTICS_HISTORYTIERS: 'analytics_historyTiers',
 	ANALYTICS_RAWRETENTIONMS: 'analytics_rawRetentionMs',
 	ANALYTICS_REPLICATE: 'analytics_replicate',
 	ANALYTICS_STORAGEINTERVAL: 'analytics_storageInterval',

@@ -1,0 +1,98 @@
+import { isMainThread } from 'node:worker_threads';
+import { join } from 'node:path';
+import harperLogger from '../../utility/logging/harper_logger.ts';
+import { get as envGet } from '../../utility/environment/environmentManager.ts';
+import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
+import { resolveDatabaseStorageRoot } from '../databases.ts';
+import { HistoryStore, tiersFrom, type Cycle, type Tier } from './historyStore.ts';
+import { historyConfigured } from './historyConfig.ts';
+import { ServerError } from '../../utility/errors/hdbError.ts';
+
+const log = harperLogger.forComponent('analytics');
+
+// Backticks keep the name from ever being a database's (schemaRegex excludes them), and the store sits one directory
+// down, so no database scan, this release's or an older one's, takes it for a database: they open only a directory
+// that itself holds CURRENT and MANIFEST files.
+export const HISTORY_DIR = '`analytics`';
+
+// an open that failed is retried after this long; one that might be transient does not disable history for good
+const REOPEN_DELAY = 60000;
+
+let store: HistoryStore | undefined;
+let unavailable = false;
+let retryOpenAt = 0;
+let tiersOverride: Tier[] | undefined;
+
+export function historyStorePath(): string {
+	return join(resolveDatabaseStorageRoot(HISTORY_DIR), HISTORY_DIR, 'history');
+}
+
+/** The open store, or undefined when history is not active here: off, on a worker, or not openable in this process. */
+export function getHistoryStore(): HistoryStore | undefined {
+	if (!historyActive()) return undefined;
+	if (store) return store;
+	if (Date.now() < retryOpenAt) return undefined;
+	try {
+		store = new HistoryStore(
+			historyStorePath(),
+			tiersOverride ?? tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS))
+		);
+	} catch (error) {
+		retryOpenAt = Date.now() + REOPEN_DELAY;
+		log.error('Analytics history could not be opened; it is tried again in a minute', error);
+	}
+	return store;
+}
+
+/** Whether this thread keeps and reads history: on the main thread, with the setting on, and not shut down. */
+export function historyActive(): boolean {
+	return !unavailable && isMainThread && historyConfigured();
+}
+
+/**
+ * The store an analytics read uses: undefined when history is off, so the read is the table's. With history on, the
+ * table no longer answers the time from the store's first entry on, so a store that cannot be consulted (an open that
+ * failed, shutdown, a thread that is not main) is a retryable error rather than a table answer.
+ */
+export function historyStoreForRead(): HistoryStore | undefined {
+	if (!historyConfigured()) return undefined;
+	const opened = getHistoryStore();
+	if (!opened) throw new ServerError('Analytics history is not available right now; try again shortly', 503);
+	return opened;
+}
+
+export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
+	// a cycle already running when shutdown begins still writes its own entry, so the store has no gap the table lacks
+	const history = store && !store.closing ? store : getHistoryStore();
+	if (!history || history.closing) return;
+	try {
+		await history.writeCycle(cycle);
+	} catch (error) {
+		log.warn('Writing analytics history failed; this aggregation period is missing from it', error);
+	}
+	try {
+		for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping; tier++) await history.rollup(tier);
+		if (!history.stopping) await history.maintain();
+	} catch (error) {
+		if (!history.closing) log.warn('Rolling up analytics history failed', error);
+	}
+}
+
+/** Shutdown: no new cycle starts; the running one (whose rollup stops at a slice boundary) finishes first. */
+export async function closeHistoryStore(running?: Promise<unknown>): Promise<void> {
+	unavailable = true;
+	const closing = store;
+	if (!closing) return;
+	// rollups stop at their next slice; the running cycle's entry is still written, then the store closes
+	closing.stopping = true;
+	await running?.catch(() => {});
+	store = undefined;
+	closing.close();
+}
+
+export function resetHistoryForTests(tiers?: Tier[]): void {
+	tiersOverride = tiers;
+	unavailable = false;
+	retryOpenAt = 0;
+	store = undefined;
+}

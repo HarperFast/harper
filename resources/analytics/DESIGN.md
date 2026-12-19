@@ -36,10 +36,11 @@ double every count in it.
 other errors are warned, and the sample is dropped without retry. The wedged-commit regression in
 `noAbortAfterTxnLog.test.js` keeps rejected metrics from escaping the collector or leaking rejections.
 
-Still open: restart markers come from the newest stored analytics record, which can skip backlog;
-aggregate writes are not joined before advancing the cursor, so failed rows are lost. Synchronous
-refusals now drop a row instead of aborting a partially written cycle. Durable replay needs a cursor
-persisted with the rows.
+Still open for `hdb_analytics`: restart markers come from the newest stored analytics record, which can
+skip backlog; aggregate writes are not joined before advancing the cursor, so failed rows are lost.
+Synchronous refusals now drop a row instead of aborting a partially written cycle. The history store's
+rollups do not share this (their cursor is the data, below); its tier 1 is written by the same cycle, so
+it follows the same `rawCursor`, which `analytics.history` leaves alone.
 
 **Retention cleanup keeps a cursor of its own.** `cleanupExpiredAnalytics` (`cleanup.ts`, used by
 `hdb_raw_analytics`, `hdb_analytics` and the model-call writer) deletes keys below `now - retention`
@@ -59,6 +60,48 @@ compaction is exclusive in rocksdb-js, so automatic compaction of the whole data
 runs, and the three tables' compactions, uncoordinated, can queue back to back. Raw and aggregate
 cleanup run only on the main thread; the model-call writer's timer runs on every worker that loads it,
 so only the worker that owns store maintenance (`ownsStoreMaintenance`) cleans that table.
+
+### Analytics history reads the store alone from its first entry on (`resources/analytics/history*.ts`)
+
+With `analytics.history`, every cycle is also one tier-1 entry of the store (`HistoryStore.writeCycle`), keyed by the
+first `hdb_analytics` id the cycle minted. Reads splice the two sources at one point, so the table can stop being
+written without touching them:
+
+- **One cutover.** `firstKey`, the first tier-1 entry's key, written to the store's meta after that entry commits and
+  repaired from tier 1 at open (`#recordFirstKey`), so it always names a committed entry. A read takes table rows below
+  it and store entries from it on (`plan` in `historyRead.ts`); the first cycle's rows are all at or past it. A cycle the store missed (a failed write, the setting off for a while) is a gap, logged when the write
+  fails and never patched from the table.
+- **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id; a
+  coarse bucket is used only whole inside the window, and `storeEntries` asks the next finer tier for the window's
+  edges and the buckets a tier lacks (a bucket past `end_time` stands in when no finer tier holds any of it). A coarse bucket that began before the cutover holds only cycles from it on, so
+  `plan` splits the table interval at that entry; rows stay in time order and each bucket is emitted once.
+- **Overflow is a series.** Series past the per-entry or lifetime caps merge into `path: '(other)'` (`mergeSeries`:
+  per-row measures sum, the rest fold as usual), which the store serves like any series. Conditions on measures are
+  checked on the store's rows, so no read needs the table for time the store covers.
+- **The rollup cursor is the data.** `rollup` folds tier n into tier n+1 from the bucket after the newest tier-(n+1)
+  entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
+  bucket. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first key past the
+  window: `log.query({ end })` filters rather than stops.
+- **Tiers expire by age alone.** Each tier's log deletes its files by its own recorded retention
+  (`transactionLogOptions`, applied at open and by the hourly `purgeLogs()`), whatever the rollup did, so a tier's disk
+  is bounded by its retention even with a stalled rollup. Known limit, accepted: after downtime longer than a tier's
+  retention, the tail of one coarser bucket that was not rolled up yet is lost (at most one tier-2 bucket of tier-1
+  cycles, 10 minutes by default). The validator keeps each retention at least twice the next tier's period, so a
+  running node always rolls a bucket up before its cycles expire.
+- **Definitions before references.** New series ids, catalog rows and structon structures are `putSync` and
+  `syncWal()`ed before the entry that uses them is appended (`#append`); a failed write reloads the in-memory
+  dictionary and encoder from the store. The entry's transaction writes nothing else, so `maintain` flushes after
+  each cycle (a log-only log's flushed position moves only on a flush) and purges hourly.
+
+Per-measure presentation follows `bucketResults`, so a rolled-up or bucketed row means what a bucketed table row
+means (`foldState`): the store cannot tell a per-period delta from a gauge, so no sum over periods is ever presented. Stored
+percentiles ride with every block (`addPercentileColumns`) so a read that does not fold never decodes a histogram.
+The store is opened and read only on the main thread (`getHistoryStore`); `chooseOperation` forwards the three read
+operations from a worker, and the bridge streams `get_analytics` rows back over a transferred port
+(`STREAMED_RESULT_OPERATIONS`; the rows are pulled after the request context exits). With history configured, a store
+that cannot be consulted is a 503, never the table (`historyStoreForRead`). It stands aside while `hdb_analytics` replicates
+(`historyConfigured`), and its directory is nested under `` `analytics` `` so no database scan opens it. Pinned by
+`historyRead.test.js`, `historyStore.test.js` and `historyRecord.test.js`.
 
 ## A reset ends the window that was being flushed too (`resources/analytics/write.ts`)
 
