@@ -138,9 +138,7 @@ export class HistoryStore {
 	#lastPurge = 0;
 	#warnedCap = new Set<string>();
 	#iterators = new Set<any>();
-	// set when the encoder saves a new structure, which must be synced before an entry uses it
-	#structuresSaved = false;
-	// a failed syncWal() leaves earlier definitions unsynced, so the next append syncs whatever it defines
+	// definitions (series, catalog rows, encoder structures) written but not yet synced; an entry that follows syncs them
 	#syncOwed = false;
 
 	constructor(path: string, tiers: Tier[] = DEFAULT_TIERS) {
@@ -217,7 +215,7 @@ export class HistoryStore {
 			maxOwnStructures: 1024,
 			saveStructures: (structures) => {
 				db.putSync(STRUCTURES_KEY, structuresPackr.pack(structures));
-				this.#structuresSaved = true;
+				this.#syncOwed = true;
 				return true;
 			},
 			getStructures() {
@@ -476,23 +474,22 @@ export class HistoryStore {
 		}
 		const record: Record<string, any> = {};
 		for (const field of Object.keys(fields).sort()) record[field] = fields[field];
-		let defined = this.#syncOwed;
 		try {
+			// owed from the first put: whatever this attempt defines stays in the memtable if it fails, and #load() reads
+			// it back, so the next append must sync it even when it defines nothing new
 			for (const [id, labels] of staged.series) {
+				this.#syncOwed = true;
 				this.db.putSync(['s', id], labels);
-				defined = true;
 			}
+			// the catalog is what tells a read the store holds a metric, so it is durable before the entry too
 			for (const [metric, change] of staged.catalog) {
 				if (!change.persist) continue;
+				this.#syncOwed = true;
 				this.db.putSync(['m', metric], { lastSeen: change.lastSeen, attributes: change.attributes });
-				defined = true;
 			}
-			this.#structuresSaved = false;
 			// the encoder reuses its output buffer
 			const encoded = Buffer.from(this.#encoder.encode(record));
-			if (this.#structuresSaved) defined = true;
-			if (defined) {
-				this.#syncOwed = true;
+			if (this.#syncOwed) {
 				await this.db.syncWal();
 				this.#syncOwed = false;
 			}
