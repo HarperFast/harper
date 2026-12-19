@@ -58,7 +58,7 @@ describe('analytics history store', function () {
 	});
 	afterEach(async () => {
 		for (const store of open.splice(0)) await store.close();
-		fs.rmSync(directory, { recursive: true, force: true });
+		if (directory) fs.rmSync(directory, { recursive: true, force: true });
 	});
 
 	it('writes one wide record per cycle and reads back a single metric field', async () => {
@@ -245,6 +245,8 @@ describe('analytics history store', function () {
 		};
 		await assert.rejects(store.writeCycle(cycle(8000, [{ metric: 'm', path: 'x', count: 1 }])), /disk is full/);
 		assert.deepStrictEqual(calls, ['syncWal', 'append']);
+		// the cutover was synced with the definitions, so the failed first cycle is a gap rather than table rows
+		assert.strictEqual(store.firstKey, 8000);
 		await store.writeCycle(
 			cycle(9000, [
 				{ metric: 'm', path: 'x', count: 1 },
@@ -255,12 +257,23 @@ describe('analytics history store', function () {
 		assert.deepStrictEqual(calls, ['syncWal', 'append', 'syncWal', 'append']);
 		await closeStore(store);
 		const reopened = openStore();
+		assert.strictEqual(reopened.firstKey, 8000);
 		const [entry] = entriesOf(reopened, 0, 'm');
 		assert.strictEqual(entry.key, 9000);
 		assert.deepStrictEqual(
 			rowsOf(reopened, entry, 'm').map((row) => row.path),
 			['x', 'y']
 		);
+	});
+
+	it('ends a read suspended between entries when the store closes, without stepping the closed log', async () => {
+		const store = openStore();
+		for (let at = 1000; at < 4000; at += 1000) await store.writeCycle(cycle(at, [{ metric: 'm', count: 1 }]));
+		const reading = store.entries(0, 0, 'm');
+		assert.strictEqual(reading.next().value.key, 1000);
+		await closeStore(store);
+		assert.throws(() => reading.next(), /closing/);
+		assert.throws(() => store.entries(0, 0, 'm').next(), /closing/);
 	});
 
 	it('answers the catalog from the dictionary, including after a restart', async () => {

@@ -2,9 +2,8 @@ import { Packr } from 'msgpackr';
 import { Histogram, PERCENTILES, PERCENTILE_FRACTIONS, PERCENTILE_NAMES } from './historyHistogram.ts';
 import { MAX, NEWEST, PER_OBSERVATION, PER_ROW, SERIES_ATTRIBUTES, measureKind } from './metadata.ts';
 
-// The fold kinds of read.ts plus two the store keeps for itself: a row's own `ratio` (kept only while a state is one
-// row, since a fold recomputes it) and nothing else.
-export const RATIO = 4;
+// Besides the fold kinds of read.ts: a row's own `ratio`, kept only while a state is one row, since a fold recomputes it
+const RATIO = 4;
 const SERIES_ATTRIBUTE_SET = new Set(SERIES_ATTRIBUTES);
 const NOT_A_MEASURE = new Set(['id', 'node', 'bucketRows', 'distribution']);
 
@@ -28,10 +27,6 @@ export interface SeriesState {
 
 export function newState(): SeriesState {
 	return { rows: 0, numbers: new Map(), others: new Map(), cumulative: false, totalCount: 0 };
-}
-
-export function isLabel(attribute: string): boolean {
-	return SERIES_ATTRIBUTE_SET.has(attribute);
 }
 
 /** A stored row (a cycle's `hdb_analytics` row, or one read back from the table) as one-row state. */
@@ -185,7 +180,8 @@ export function mergeSeries(target: SeriesState, source: SeriesState): SeriesSta
 	const sums = new Map<string, { total: number; weight: number }>();
 	for (const state of [target, source]) {
 		for (const [name, measure] of state.numbers) {
-			if (measure.kind !== PER_ROW) continue;
+			// a row's period is a length, not an amount
+			if (measure.kind !== PER_ROW || name === 'period') continue;
 			const sum = sums.get(name) ?? { total: 0, weight: 0 };
 			sum.total += measure.value * measure.weight;
 			sum.weight = Math.max(sum.weight, measure.weight);
@@ -213,22 +209,29 @@ function withoutPercentiles(numbers: Map<string, Measure>): Map<string, Measure>
 
 /**
  * A state as a flat row of today's shape. A one-row state is the row it was made from; a fold is the mean row of
- * what it folded, with `ratio` recomputed and percentiles from the merged histogram.
+ * what it folded, with `ratio` recomputed and percentiles from the merged histogram. A `bucket` row computes its ratio
+ * even from one row, as `finishBucket` does.
  */
-export function stateToRow(state: SeriesState, row: Record<string, any>, percentiles = true): Record<string, any> {
+export function stateToRow(
+	state: SeriesState,
+	row: Record<string, any>,
+	percentiles = true,
+	bucket = false
+): Record<string, any> {
 	for (const [name, measure] of state.numbers) {
 		if (measure.kind !== RATIO) row[name] = measure.value;
 	}
 	for (const [name, value] of state.others) row[name] = value;
 	const ratio = state.numbers.get('ratio');
+	const total = state.numbers.get('total');
+	const computed =
+		total && state.totalCount > 0 && Number.isFinite(total.value)
+			? (total.value * total.weight) / state.totalCount
+			: undefined;
 	// one row keeps whether it was stored with a ratio; a fold recomputes it, as bucketResults does
-	if (state.rows === 1) {
+	if (state.rows === 1 && (!bucket || computed === undefined)) {
 		if (ratio) row.ratio = ratio.value;
-	} else {
-		const total = state.numbers.get('total');
-		if (total && state.totalCount > 0 && Number.isFinite(total.value))
-			row.ratio = (total.value * total.weight) / state.totalCount;
-	}
+	} else if (computed !== undefined) row.ratio = computed;
 	if (percentiles && state.histogram && !hasPercentileColumns(state)) {
 		const values = state.histogram.quantiles(PERCENTILE_FRACTIONS);
 		for (let i = 0; i < PERCENTILES.length; i++) if (Number.isFinite(values[i])) row[PERCENTILES[i][0]] = values[i];
@@ -466,7 +469,9 @@ export function encodeBlock(block: Block): Buffer {
 		if (weighted) {
 			const weightsAt = writer.position;
 			writer.u8(0);
-			writer.buffer[weightsAt] = writer.numbers(states.map((state) => state.numbers.get(name)?.weight ?? 0));
+			// numbers() may replace the buffer, so it runs before the buffer is read
+			const weightsFormat = writer.numbers(states.map((state) => state.numbers.get(name)?.weight ?? 0));
+			writer.buffer[weightsAt] = weightsFormat;
 		}
 	}
 	if (needsTotalCount) {
@@ -474,7 +479,8 @@ export function encodeBlock(block: Block): Buffer {
 		writer.u8(NEWEST);
 		const flagsAt = writer.position;
 		writer.u8(0);
-		writer.buffer[flagsAt] = writer.numbers(states.map((state) => state.totalCount));
+		const totalCountFormat = writer.numbers(states.map((state) => state.totalCount));
+		writer.buffer[flagsAt] = totalCountFormat;
 	}
 	writer.varuint(otherNames.size);
 	for (const name of otherNames) {

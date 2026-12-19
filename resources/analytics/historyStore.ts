@@ -49,7 +49,8 @@ export function tiersFrom(config: unknown): Tier[] {
 			tiers[index].period = entry.period * 1000;
 			tiers[index].name = 'tier-' + tiers[index].period;
 		}
-		const retention = parseDurationMs(entry.retention);
+		// RocksDB takes whole milliseconds
+		const retention = Math.round(parseDurationMs(entry.retention));
 		if (retention > 0) tiers[index].retention = retention;
 	});
 	return tiers;
@@ -58,8 +59,8 @@ export function tiersFrom(config: unknown): Tier[] {
 // Per metric, per entry; the rest fold into the metric's overflow series
 export const MAX_SERIES_PER_ENTRY = 1000;
 // Over the store's life; ids are never reclaimed in this release
-export const MAX_SERIES_PER_METRIC = 10000;
-export const MAX_METRICS = 4096;
+const MAX_SERIES_PER_METRIC = 10000;
+const MAX_METRICS = 4096;
 export const OVERFLOW_PATH = '(other)';
 const LOG_MAX_SIZE = 4 * 1024 * 1024;
 // a rollup call folds at most this many buckets; the rest continue on the next cycle
@@ -136,6 +137,11 @@ export class HistoryStore {
 	#newestKnown: boolean[] = [];
 	#lastPurge = 0;
 	#warnedCap = new Set<string>();
+	#iterators = new Set<any>();
+	// set when the encoder saves a new structure, which must be synced before an entry uses it
+	#structuresSaved = false;
+	// a failed syncWal() leaves earlier definitions unsynced, so the next append syncs whatever it defines
+	#syncOwed = false;
 
 	constructor(path: string, tiers: Tier[] = DEFAULT_TIERS) {
 		this.path = path;
@@ -145,8 +151,13 @@ export class HistoryStore {
 			transactionLogOptions[tier.name] = { retention: tier.retention, maxSize: tier.maxSize ?? LOG_MAX_SIZE };
 		mkdirSync(dirname(path), { recursive: true });
 		this.db = RocksDatabase.open(path, { transactionLogOptions } as any);
-		this.#load();
-		this.#rebuildLastSeen();
+		try {
+			this.#load();
+			this.#rebuildLastSeen();
+		} catch (error) {
+			this.db.close();
+			throw error;
+		}
 	}
 
 	#load() {
@@ -187,8 +198,9 @@ export class HistoryStore {
 			structures: [],
 			useRecords: false,
 			maxOwnStructures: 1024,
-			saveStructures(structures) {
+			saveStructures: (structures) => {
 				db.putSync(STRUCTURES_KEY, structuresPackr.pack(structures));
+				this.#structuresSaved = true;
 				return true;
 			},
 			getStructures() {
@@ -200,7 +212,7 @@ export class HistoryStore {
 
 	// a restart must not drop a metric from a short `list_metrics` window, and `lastSeen` is persisted only hourly
 	#rebuildLastSeen() {
-		const since = Date.now() - LAST_SEEN_PERSIST_INTERVAL * 2;
+		const since = (this.newestKey(0) ?? Date.now()) - LAST_SEEN_PERSIST_INTERVAL * 2;
 		for (const entry of this.#readEntries(0, since, NONE)) {
 			for (const metric of entry.metrics) {
 				const info = this.#metrics.get(metric);
@@ -239,9 +251,16 @@ export class HistoryStore {
 		decode: string | typeof ALL | typeof NONE,
 		histograms = true
 	): Generator<Entry> {
+		if (this.closing) throw new Error('Analytics history is closing');
 		const iterator = this.db.useLog(this.tiers[tierIndex].name).query({ start });
+		this.#iterators.add(iterator);
 		try {
-			for (const { timestamp, data } of iterator as Iterable<{ timestamp: number; data: Buffer }>) {
+			for (;;) {
+				// a reader can resume after close() has ended its iterator
+				if (this.closing) throw new Error('Analytics history is closing');
+				const step = iterator.next();
+				if (step.done) break;
+				const { timestamp, data } = step.value as { timestamp: number; data: Buffer };
 				let record;
 				try {
 					record = this.#encoder.decode(data);
@@ -270,11 +289,10 @@ export class HistoryStore {
 				yield { key: timestamp, metrics, blocks };
 			}
 		} finally {
-			(iterator as any).close?.();
+			if (this.#iterators.delete(iterator)) iterator.close();
 		}
 	}
 
-	/** Entries of a tier from `start`, with `metric`'s block decoded (its histograms only if asked for). */
 	entries(tierIndex: number, start: number, metric: string, histograms = true): Generator<Entry> {
 		return this.#readEntries(tierIndex, start, metric, histograms);
 	}
@@ -303,40 +321,38 @@ export class HistoryStore {
 		return newest;
 	}
 
-	/** Writes one aggregation cycle as a tier-1 entry. */
 	async writeCycle(cycle: Cycle): Promise<void> {
 		if (!cycle.rows.length || !(cycle.min > 0)) return;
 		const budget = new EventLoopBudget();
-		const byMetric = new Map<string, Map<string, { labels: Labels; state: SeriesState }>>();
-		for (const { row, distribution } of cycle.rows) {
+		const byMetric = new Map<
+			string,
+			{ series: Map<string, { labels: Labels; state: SeriesState }>; rows: CycleRow[] }
+		>();
+		for (const cycleRow of cycle.rows) {
+			const { row, distribution } = cycleRow;
 			const metric = row.metric;
 			if (typeof metric !== 'string') continue;
-			let series = byMetric.get(metric);
-			if (!series) byMetric.set(metric, (series = new Map()));
+			let forMetric = byMetric.get(metric);
+			if (!forMetric) byMetric.set(metric, (forMetric = { series: new Map(), rows: [] }));
+			forMetric.rows.push(cycleRow);
 			const labels = labelsOf(row);
 			const key = seriesKey(labels);
 			const state = stateFromRow(row, distribution);
-			const existing = series.get(key);
+			const existing = forMetric.series.get(key);
 			if (existing) foldState(existing.state, state);
-			else series.set(key, { labels, state });
+			else forMetric.series.set(key, { labels, state });
 		}
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
-		for (const [metric, series] of byMetric) {
-			const block = this.#prepareBlock(metric, series.values(), staged, cycle.min, cycle.rows);
+		for (const [metric, { series, rows }] of byMetric) {
+			const block = this.#prepareBlock(metric, series.values(), staged, cycle.min, rows);
 			if (block) fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();
 			if (pause) await pause;
 		}
-		const key = await this.#append(0, cycle.min, fields, staged);
-		if (this.firstKey === undefined) {
-			// the cutover: reads take hdb_analytics rows below it and the store from it on
-			this.db.putSync(META_KEY, { firstKey: key });
-			this.firstKey = key;
-		}
+		await this.#append(0, cycle.min, fields, staged);
 	}
 
-	/** Series states of one metric for one entry: ids for new series, the caps, the catalog. */
 	#prepareBlock(
 		metric: string,
 		series: Iterable<{ labels: Labels; state: SeriesState }>,
@@ -400,6 +416,7 @@ export class HistoryStore {
 		const id = this.#nextSeriesId + staged.series.size;
 		staged.series.set(id, labels);
 		staged.seriesIdByKey.set(seriesKey(labels), id);
+		staged.seriesCounts.set(labels.metric, staged.seriesCountFor(labels.metric) + 1);
 		return id;
 	}
 
@@ -415,7 +432,6 @@ export class HistoryStore {
 		};
 		if (!known.has('id')) add('id', 'object');
 		for (const { row } of rows) {
-			if (row.metric !== metric) continue;
 			for (const name in row) {
 				if (row[name] != null && name !== 'distribution') add(name, typeof row[name]);
 			}
@@ -443,8 +459,14 @@ export class HistoryStore {
 		}
 		const record: Record<string, any> = {};
 		for (const field of Object.keys(fields).sort()) record[field] = fields[field];
-		let defined = false;
+		let defined = this.#syncOwed;
 		try {
+			if (tierIndex === 0 && this.firstKey === undefined) {
+				// the cutover, durable before its entry: reads take hdb_analytics rows below it and the store from it on
+				this.db.putSync(META_KEY, { firstKey: key });
+				this.firstKey = key;
+				defined = true;
+			}
 			for (const [id, labels] of staged.series) {
 				this.db.putSync(['s', id], labels);
 				defined = true;
@@ -454,11 +476,15 @@ export class HistoryStore {
 				this.db.putSync(['m', metric], { lastSeen: change.lastSeen, attributes: change.attributes });
 				defined = true;
 			}
-			const structuresBefore = this.#encoder.typedStructs?.length ?? 0;
+			this.#structuresSaved = false;
 			// the encoder reuses its output buffer
 			const encoded = Buffer.from(this.#encoder.encode(record));
-			if ((this.#encoder.typedStructs?.length ?? 0) !== structuresBefore) defined = true;
-			if (defined) await this.db.syncWal();
+			if (this.#structuresSaved) defined = true;
+			if (defined) {
+				this.#syncOwed = true;
+				await this.db.syncWal();
+				this.#syncOwed = false;
+			}
 			this.#applyStaged(staged);
 			await this.db.transaction(async (transaction: any, attempt: number) => {
 				if (attempt > 1 && transaction.logWritten?.()) return;
@@ -468,6 +494,7 @@ export class HistoryStore {
 		} catch (error) {
 			// in-memory ids and structures may now be ahead of what is durable; take both from the store again
 			this.#load();
+			this.#rebuildLastSeen();
 			throw error;
 		}
 		this.#newest[tierIndex] = key;
@@ -497,28 +524,28 @@ export class HistoryStore {
 
 	/**
 	 * Folds tier n into tier n+1. The next bucket follows the newest tier-(n+1) entry, so a restart neither skips a
-	 * bucket nor folds one twice; a bucket is folded only once tier n holds an entry at or past its end.
+	 * bucket nor folds one twice; a bucket is folded, and its entries decoded, only once tier n holds an entry at or past
+	 * its end.
 	 */
 	async rollup(tierIndex: number): Promise<number> {
-		const target = this.tiers[tierIndex + 1];
-		const period = target.period;
+		const period = this.tiers[tierIndex + 1].period;
 		const budget = new EventLoopBudget();
 		let folded = 0;
 		while (folded < MAX_BUCKETS_PER_ROLLUP && !this.closing) {
 			const newest = this.newestKey(tierIndex + 1);
-			const from = newest === undefined ? 0 : newest + period;
 			let bucketStart: number | undefined;
-			let closed = false;
-			const sources: Entry[] = [];
-			for (const entry of this.#readEntries(tierIndex, from, ALL)) {
-				if (bucketStart === undefined) bucketStart = Math.floor(entry.key / period) * period;
-				if (entry.key >= bucketStart + period) {
-					closed = true;
-					break;
-				}
-				sources.push(entry);
+			for (const entry of this.#readEntries(tierIndex, newest === undefined ? 0 : newest + period, NONE)) {
+				bucketStart = Math.floor(entry.key / period) * period;
+				break;
 			}
-			if (!closed || !sources.length) break;
+			if (bucketStart === undefined || !(this.newestKey(tierIndex) >= bucketStart + period)) break;
+			const sources: Entry[] = [];
+			for (const entry of this.#readEntries(tierIndex, bucketStart, ALL)) {
+				if (entry.key >= bucketStart + period) break;
+				sources.push(entry);
+				const pause = budget.pause();
+				if (pause) await pause;
+			}
 			await this.#writeRollup(tierIndex + 1, bucketStart, sources, budget);
 			folded++;
 		}
@@ -556,7 +583,6 @@ export class HistoryStore {
 		await this.writeFolded(tierIndex, bucketStart, folded);
 	}
 
-	/** Writes an entry of already folded series, as the rollup does. */
 	async writeFolded(
 		tierIndex: number,
 		key: number,
@@ -580,8 +606,8 @@ export class HistoryStore {
 	async maintain(now = Date.now()): Promise<void> {
 		await this.db.flush();
 		if (now - this.#lastPurge >= PURGE_INTERVAL) {
-			this.#lastPurge = now;
 			this.db.purgeLogs();
+			this.#lastPurge = now;
 		}
 	}
 
@@ -591,9 +617,12 @@ export class HistoryStore {
 		harperLogger.forComponent('analytics').warn(message);
 	}
 
-	close(): Promise<void> | void {
+	close(): void {
 		this.closing = true;
-		return this.db.close();
+		// a read suspended between entries must not step a log iterator of a closed database
+		for (const iterator of this.#iterators) iterator.close();
+		this.#iterators.clear();
+		this.db.close();
 	}
 }
 
@@ -605,10 +634,9 @@ class Staged {
 		string,
 		{ info: MetricInfo; lastSeen: number; attributes: [string, string][]; attributeKey: string; persist: boolean }
 	>();
+	seriesCounts = new Map<string, number>();
 	seriesCountFor(metric: string): number {
-		let count = 0;
-		for (const labels of this.series.values()) if (labels.metric === metric) count++;
-		return count;
+		return this.seriesCounts.get(metric) ?? 0;
 	}
 }
 
@@ -619,7 +647,6 @@ function observationsOf(state: SeriesState): number {
 
 const doubleView = new Float64Array(1);
 const bitsView = new BigUint64Array(doubleView.buffer);
-/** The next representable double above a positive value: the first id after a cycle's last one. */
 export function nextDouble(value: number): number {
 	doubleView[0] = value;
 	bitsView[0] += 1n;

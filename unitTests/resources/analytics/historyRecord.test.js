@@ -12,6 +12,7 @@ const {
 	decodeBlock,
 } = require('#src/resources/analytics/historyBlock');
 const { bucketResults } = require('#src/resources/analytics/read');
+const { PER_ROW } = require('#src/resources/analytics/metadata');
 
 async function collect(iterable) {
 	const rows = [];
@@ -153,11 +154,34 @@ describe('analytics history blocks', () => {
 		for (const length of [0, 1, 3, bytes.length - 1]) {
 			assert.throws(() => decodeBlock(bytes.subarray(0, length)), RangeError);
 		}
+		// the series count, right after the version byte
 		const corrupt = Buffer.from(bytes);
+		corrupt[1] = 0xff;
 		corrupt[2] = 0xff;
-		corrupt[3] = 0xff;
-		corrupt[4] = 0x7f;
+		corrupt[3] = 0x7f;
 		assert.throws(() => decodeBlock(corrupt), RangeError);
+	});
+
+	it('keeps weight and total-count columns intact wherever the encoder grows its buffer', () => {
+		// integer weights and counts take the compact UINT format, which a lost format byte would read as F64; the value
+		// column is constant, so for some n the growth lands inside the weight or total-count column
+		for (let n = 60; n < 700; n += 9) {
+			const states = [];
+			for (let i = 0; i < n; i++) {
+				const state = newState();
+				state.rows = 1;
+				state.numbers.set('requests', { kind: PER_ROW, value: 5, weight: 2 + i });
+				state.totalCount = 3 + i * 1000;
+				states.push(state);
+			}
+			const decoded = decodeBlock(encodeBlock({ ids: states.map((_, i) => i + 1), states }));
+			decoded.states.forEach((state, i) => {
+				const requests = state.numbers.get('requests');
+				assert.strictEqual(requests.weight, 2 + i, `n ${n}, series ${i} weight`);
+				assert.ok(Math.abs(requests.value - 5) < 1e-9, `n ${n}, series ${i} value ${requests.value}`);
+				assert.strictEqual(state.totalCount, 3 + i * 1000, `n ${n}, series ${i} total count`);
+			});
+		}
 	});
 
 	it('keeps counts above 2^31 and up to 2^53 exact', () => {
