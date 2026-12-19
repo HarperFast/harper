@@ -82,8 +82,9 @@ written without touching them:
   entry, and only once tier n holds an entry at or past the bucket's end, so a restart neither skips nor repeats a
   bucket. Keys strictly increase within a tier (`#append` clamps them), so readers stop at the first key past the
   window: `log.query({ end })` filters rather than stops. The store opens with `transactionLogRetention: '0ms'` and
-  purges a tier only up to the end of the next tier's newest bucket (`purgeBefore`): `purgeLogs({ before })` goes by
-  file time, and an entry's key is never after the time it is written.
+  purges a tier only up to the end of the next tier's newest bucket, once that tier is flushed through it
+  (`purgeBefore`): `purgeLogs({ before })` goes by file time, and an entry's key is not after its write time unless
+  the wall clock stepped back.
 - **Definitions before references.** New series ids, catalog rows and structon structures are `putSync` and
   `syncWal()`ed before the entry that uses them is appended (`#append`); a failed write reloads the in-memory
   dictionary and encoder from the store. The entry's transaction writes nothing else, so `maintain` flushes after
