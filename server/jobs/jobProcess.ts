@@ -24,6 +24,8 @@ import { getEnvBuiltInComponents } from './../../components/Application.ts';
 import { PACKAGE_ROOT } from '../../utility/packageUtils.js';
 import * as env from '../../utility/environment/environmentManager.ts';
 import { runStartup } from '../../utility/lifecycle.ts';
+// Its imports register onStartup callbacks that runStartup() below must find already registered.
+import '../itc/serverHandlers.ts';
 import { flushAnalyticsForExit } from '../../resources/analytics/write.ts';
 const JOB_NAME = process.env[(hdbTerms as any).PROCESS_NAME_ENV_PROP] as string;
 const JOB_ID = JOB_NAME.substring(4);
