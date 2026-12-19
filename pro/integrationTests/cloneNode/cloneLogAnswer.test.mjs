@@ -607,8 +607,15 @@ suite(
 			const siblingOptions = await cloneOptions(ctx.leader, siblingName, {
 				env: { HARPER_TEST_FORCE_RETENTION_COPY_DATABASES: DATABASE },
 			});
-			await Promise.all([startHarper(joinerCtx, joinerOptions), startHarper(siblingCtx, siblingOptions)]);
-			started.push(joinerCtx, siblingCtx);
+			const starts = await Promise.allSettled([
+				startHarper(joinerCtx, joinerOptions),
+				startHarper(siblingCtx, siblingOptions),
+			]);
+			// a node whose start failed is still torn down if the other one started
+			for (const [index, outcome] of starts.entries()) {
+				if (outcome.status === 'fulfilled') started.push([joinerCtx, siblingCtx][index]);
+			}
+			for (const outcome of starts) if (outcome.status === 'rejected') throw outcome.reason;
 			const [joiner, sibling] = [joinerCtx.harper, siblingCtx.harper];
 			await Promise.all([waitForAvailable(joiner), waitForAvailable(sibling)]);
 			await assertRestoredFromSnapshot(joiner, ctx.leader);
@@ -616,6 +623,16 @@ suite(
 			await put(joiner, [record('from-joiner', 'joiner')]);
 			await waitForSameRows([...members, joiner, sibling], expected, 'the joiners and the members to agree');
 			await assertReplayedTo(joiner, members, 120_000);
+			// the old code answered these too when the copy started late, so the order is what the test checks
+			const log = await readLog(joiner);
+			const copyOpen = log.indexOf(`[test] delaying first base-copy commit by 45000ms for db "${DATABASE}"`);
+			ok(copyOpen >= 0, `the sibling's copy into ${joiner.hostname} never reached its first commit`);
+			for (const member of members) {
+				ok(
+					log.indexOf(replayLine(member)) > copyOpen,
+					`${joiner.hostname} answered ${member.hostname} before the sibling's copy was open`
+				);
+			}
 		});
 	}
 );

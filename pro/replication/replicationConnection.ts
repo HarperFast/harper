@@ -8438,9 +8438,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (fence > passFence) passFence = fence;
 		const store = auditStore ?? getDatabaseStores().auditStore;
 		const ids = [0, ...Object.values(store ? exportIdMapping(store) : {})];
+		let joined: ReturnType<typeof readSnapshotJoin>;
+		try {
+			joined = store && readSnapshotJoin(store);
+		} catch {
+			// an unreadable stamp leaves every origin reserved, as for a node that never joined
+		}
 		const joinedHere =
-			store &&
-			readSnapshotJoin(store)?.node === getThisNodeName() &&
+			joined?.node === getThisNodeName() &&
 			(ownLogProvenWhole(store.rootStore) || (cloneMayProveJoinedDatabases() && !ownLogRevoked(store.rootStore)));
 		const ownId = joinedHere ? getThisNodeId(store) : undefined;
 		for (const originId of ids) {

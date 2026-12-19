@@ -146,6 +146,13 @@ describe('cloneStatus', () => {
 		assert.equal(status.record.message, 'no certificate for wss://leader.example:9933');
 	});
 
+	it('removes userinfo from derived URLs when the configured leader host has capitals', () => {
+		const leader = 'https://admin:two words@Leader.Example:9925';
+		const status = createCloneStatus({ write() {}, leader, startedAt: 1 });
+		status.update({ message: 'no certificate for wss://admin:two words@Leader.Example:9933' });
+		assert.equal(status.record.message, 'no certificate for wss://Leader.Example:9933');
+	});
+
 	it('keeps an @ in a query out of the userinfo it strips', () => {
 		assert.equal(safeStatusText('to https://leader:9925?user=a@b now'), 'to https://leader:9925 now');
 	});

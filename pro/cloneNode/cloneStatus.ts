@@ -54,7 +54,9 @@ function configuredUserinfo(url: string | undefined): string | undefined {
 	try {
 		const { host } = new URL(url);
 		const schemeEnd = url.indexOf('://') + 3;
-		const at = url.lastIndexOf(`@${host}`);
+		// the parser lowercases the host; a non-ASCII URL would change length, and its host is punycode anyway
+		const lowered = url.toLowerCase();
+		const at = lowered.length === url.length ? lowered.lastIndexOf(`@${host}`) : url.lastIndexOf(`@${host}`);
 		return schemeEnd >= 3 && at > schemeEnd ? url.slice(schemeEnd, at) : undefined;
 	} catch {
 		return undefined;

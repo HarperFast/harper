@@ -147,6 +147,11 @@ describe('requestLeaderSnapshot', () => {
 		});
 	});
 
+	it('retries a leader that is briefly overloaded or slow to answer, as for any other transient failure', () => {
+		for (const statusCode of [408, 429]) assert.strictEqual(snapshotRestoreRetries({ statusCode }), true);
+		for (const statusCode of [400, 401, 404, 409]) assert.strictEqual(snapshotRestoreRetries({ statusCode }), false);
+	});
+
 	it('rejects with a status that asks for a later snapshot when the leader is still receiving a base copy', async () => {
 		answer = (response) => {
 			response.writeHead(503, { 'Content-Type': 'application/cbor' });

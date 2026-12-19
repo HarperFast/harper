@@ -129,5 +129,6 @@ export async function requestLeaderSnapshot(target: LeaderHTTPTarget, database: 
  */
 export function snapshotRestoreRetries(error: unknown): boolean {
 	const statusCode = (error as { statusCode?: unknown } | undefined)?.statusCode;
+	if (statusCode === 408 || statusCode === 429) return true;
 	return !(typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500);
 }
