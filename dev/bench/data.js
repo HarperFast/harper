@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797664446702,
+  "lastUpdate": 1797664450749,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -26718,6 +26718,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 109.99,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Chris Barber",
+            "username": "cb1kenobi",
+            "email": "chris@harperdb.io"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "acee7a8bfea56fa9257332f15d80b263676a37f8",
+          "message": "Keep the restore process's heap cap when NODE_OPTIONS sets a heap percentage (#5554)\n\n* Keep the restore child's heap cap under a heap percentage in NODE_OPTIONS\n\nThe restore and backup-verification child caps its heap with an explicit\n--max-old-space-size, but inherited the parent's NODE_OPTIONS, where\n--max-old-space-size-percentage overrides that cap. Filter NODE_OPTIONS\nthrough the same childExecArgv filter the exec arguments use, keeping the\nrest (--conditions, --import/--require preloads).\n\nFixes #5404\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Filter every NODE_OPTIONS spelling Windows reads, and skip the heap test on Node without the flag\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Compare the child's heap limit with a baseline under the runner's NODE_OPTIONS, and scope the release note to the processes that have the cap\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T01:28:00Z",
+          "url": "https://github.com/HarperFast/harper/commit/acee7a8bfea56fa9257332f15d80b263676a37f8"
+        },
+        "date": 1797664449863,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 9.18,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 10.12,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 13.91,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 12.44,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 22.53,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 13.51,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 28.49,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 9.92,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 13.28,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 150.19,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 112.86,
             "unit": "ms"
           }
         ]
