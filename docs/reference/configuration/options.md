@@ -367,6 +367,10 @@ storage:
 - `path` — Database files directory; _Default_: `<rootPath>/database`
 - `backupPath` — Directory for managed database backups (created by [`create_backup`](../backups/operations.md#create_backup)), one subdirectory per database; _Default_: `<rootPath>/backup` (Added in: v5.2.0)
 - `blobPaths` — Blob storage directory or directories; _Default_: `<rootPath>/blobs` (Added in: v4.5.0)
+- `backupExport` <VersionBadge version="v5.5.0" /> — How [`export_backup_archive`](../backups/operations.md#export_backup_archive) sends an archive to a store. Sub-options:
+  - `allowPrivateNetworks` — Send to private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`); loopback, link-local and metadata addresses stay refused; _Default_: `false`
+  - `timeout` — The whole export, from `1s` to `7d`; _Default_: `24h`
+  - `idleTimeout` — How long a request to the store may make no progress, from `1s` to `1h`; _Default_: `60s`
 - `restorePull` <VersionBadge version="v5.5.0" /> — How a [restore pulls an archive from a source](../backups/operations.md#from-a-url-s3-or-azure). Sub-options:
   - `allowPrivateNetworks` — Fetch from private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`); loopback, link-local and metadata addresses stay refused; _Default_: `false`
   - `timeout` — The whole fetch, from `1s` to `7d`; _Default_: `6h`

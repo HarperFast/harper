@@ -11,19 +11,20 @@ Operations for backing up and restoring databases. For how the backup system wor
 
 All backup operations require a `super_user` role when invoked through a running server; run offline (from the CLI with the server stopped), they are governed by filesystem permissions instead. All accept a `database` parameter that defaults to `data`. The engine badge on each operation indicates which storage engines support it: the managed-backup operations require RocksDB, while `get_backup` works with both RocksDB and LMDB.
 
-| Operation                           | Description                                                               | Role Required |
-| ----------------------------------- | ------------------------------------------------------------------------- | ------------- |
-| [`create_backup`](#create_backup)   | Creates a managed, incremental directory backup of a database (job)       | super_user    |
-| [`list_backups`](#list_backups)     | Lists the managed backups for a database                                  | super_user    |
-| [`verify_backup`](#verify_backup)   | Verifies a managed backup's integrity (job)                               | super_user    |
-| [`delete_backup`](#delete_backup)   | Deletes a single managed backup                                           | super_user    |
-| [`purge_backups`](#purge_backups)   | Deletes all but the newest `keep_count` managed backups                   | super_user    |
-| [`restore_backup`](#restore_backup) | Restores a database from a managed backup or a `get_backup` archive (job) | super_user    |
-| [`get_backup`](#get_backup)         | Streams a full snapshot of a database in the response for download        | super_user    |
+| Operation                                         | Description                                                                  | Role Required |
+| ------------------------------------------------- | ---------------------------------------------------------------------------- | ------------- |
+| [`create_backup`](#create_backup)                 | Creates a managed, incremental directory backup of a database (job)          | super_user    |
+| [`list_backups`](#list_backups)                   | Lists the managed backups for a database                                     | super_user    |
+| [`verify_backup`](#verify_backup)                 | Verifies a managed backup's integrity (job)                                  | super_user    |
+| [`delete_backup`](#delete_backup)                 | Deletes a single managed backup                                              | super_user    |
+| [`purge_backups`](#purge_backups)                 | Deletes all but the newest `keep_count` managed backups                      | super_user    |
+| [`restore_backup`](#restore_backup)               | Restores a database from a managed backup or a `get_backup` archive (job)    | super_user    |
+| [`get_backup`](#get_backup)                       | Streams a full snapshot of a database in the response for download           | super_user    |
+| [`export_backup_archive`](#export_backup_archive) | Sends a full snapshot of a database to Amazon S3 or Azure Blob Storage (job) | super_user    |
 
 ## Running backup operations from the CLI
 
-Every operation on this page can be run from the CLI under its operation name, for example `harper create_backup database=data`. When Harper is running, the CLI forwards the operation to the server; when it is stopped, the command operates directly on the database and backup files. `get_backup` is the exception — it streams from a running server and has no offline form.
+Every operation on this page can be run from the CLI under its operation name, for example `harper create_backup database=data`. When Harper is running, the CLI forwards the operation to the server; when it is stopped, the command operates directly on the database and backup files. `get_backup` and `export_backup_archive` are the exceptions — they stream from a running server and have no offline form.
 
 Like any [CLI operation](../cli/operations-api-commands.md), backup commands also accept a remote `target=<url>` to run against another instance instead of the local one (see [Remote Operations](../cli/overview.md#remote-operations)). With a remote target the operation is always forwarded — there is no offline path.
 
@@ -461,3 +462,129 @@ From the CLI, pass `out=<path>` to choose the output file (defaults to a name de
 harper get_backup database=data out=./data.tar.gz
 harper get_backup database=data target=https://node-2.example.com:9925 out=./data.tar.gz
 ```
+
+## `export_backup_archive`
+
+<VersionBadge version="v5.5.0" />
+
+<EngineBadge engines="RocksDB" />
+
+Sends the archive [`get_backup`](#get_backup) would stream to an object in Amazon S3 (or an S3-compatible store) or Azure Blob Storage, as a background [job](../operations-api/operations.md#jobs). Harper streams the snapshot straight to the store in parts: nothing is written to the node's disk, and the archive never passes through the caller. The object is the same archive `get_backup` produces, so [`restore_backup_archive`](#from-a-url-s3-or-azure) restores it from the same place.
+
+```json
+{ "operation": "export_backup_archive", "database": "data",
+  "destination": { "type": "s3", "bucket": "backups", "key": "nightly/data.tar.gz", "region": "us-east-1",
+    "credentials": { "access_key_id": "...", "secret_access_key": "...", "session_token": "..." } } }
+
+{ "operation": "export_backup_archive", "database": "data",
+  "destination": { "type": "azure", "account": "acct", "container": "backups", "blob": "nightly/data.tar.gz",
+    "sas": "sv=...&sp=cw&sig=..." } }
+```
+
+`database` defaults to `data`. `gzip` (default `true`) and `exclude_blobs` (default `false`) mean what they mean for `get_backup`; an archive made with `exclude_blobs` restores only with [`allow_engine_only`](#an-archive-made-with-exclude_blobs). The archive is always the whole database: `table` and `tables` are refused, and so is the `system` database.
+
+The `destination` names the object. The caller chooses its key; Harper adds nothing to it.
+
+| `type`  | Fields                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `s3`    | `bucket`, `key`, `region`, `credentials` and the optional `endpoint`, as for an [`s3` source](#from-a-url-s3-or-azure). `server_side_encryption`, optional, is `AES256` or `aws:kms`, and `kms_key_id` names the key for `aws:kms`; without them the bucket's default encryption applies. `overwrite`, optional, is described [below](#an-object-that-already-exists). Needs the [AWS SDK](#needs-the-aws-sdk). |
+| `azure` | `account`, `container`, `blob`, one of `credentials` with `account_key` or `sas`, and the optional `endpoint_suffix`, as for an [`azure` source](#from-a-url-s3-or-azure). `overwrite`, optional. The container must exist.                                                                                                                                                                                     |
+
+A `url` destination, such as a presigned upload URL, is not supported: one signed request cannot carry an archive whose length is not known when it starts.
+
+Only a super user can send one, and a worker thread's [`server.operation()`](../http/api.md#serveroperationoperation-context-authorize) call is run on the main thread. The request is checked before the job is queued, and the response carries the `job_id` and `exporting_to`, the destination's description. When the job completes, its `result` holds what a restore needs:
+
+```json
+{
+	"database": "data",
+	"destination": "s3://backups/nightly/data.tar.gz",
+	"bytes": 52428800,
+	"sha256": "9f2c...",
+	"gzip": true,
+	"blobs": true
+}
+```
+
+`sha256` is the SHA-256 of the bytes Harper sent. Pass it as `sha256` to `restore_backup_archive` to have the restore refuse anything else.
+
+From the CLI, `destination=` takes a URI and the credentials come from environment variables, so they stay out of the shell history and the process list:
+
+```bash
+# HARPER_DESTINATION_ACCESS_KEY_ID, HARPER_DESTINATION_SECRET_ACCESS_KEY and, optionally, HARPER_DESTINATION_SESSION_TOKEN
+harper export_backup_archive database=data destination=s3://backups/nightly/data.tar.gz region=us-east-1
+# endpoint= for an S3-compatible store; overwrite=true to replace an object
+harper export_backup_archive database=data destination=s3://backups/data.tar.gz region=auto endpoint=https://acct.r2.cloudflarestorage.com overwrite=true
+# server-side encryption with a KMS key
+harper export_backup_archive database=data destination=s3://backups/data.tar.gz region=us-east-1 server_side_encryption=aws:kms kms_key_id=alias/backups
+# HARPER_DESTINATION_ACCOUNT_KEY, or HARPER_DESTINATION_SAS
+harper export_backup_archive database=data destination=azure://acct/backups/nightly/data.tar.gz
+# against a remote server
+harper export_backup_archive database=data destination=s3://backups/data.tar.gz region=us-east-1 target=https://node-2.example.com:9925
+```
+
+The command prints the `job_id`; follow the job with `harper get_job id=<job_id>`. The server must be running: there is no offline form. The `HARPER_SOURCE_*` variables a pull reads are never used for an export.
+
+### Progress
+
+While the job runs, `get_job` shows how far the upload has got, updated every few seconds:
+
+```json
+{ "status": "IN_PROGRESS", "progress": { "bytes_written": 33554432, "parts": 2 } }
+```
+
+`bytes_written` counts bytes the store has confirmed. The archive's final size is not known until the snapshot ends, so there is no percentage.
+
+### Nothing partial is ever readable
+
+The archive is written as an S3 multipart upload or as staged blocks of an Azure block blob. Either way the object does not exist at its key until the last step, which Harper takes only after every byte of the snapshot has been confirmed by the store. A job that fails, a node that stops mid-upload, or a credential that expires leaves no object that could be mistaken for a backup.
+
+What a failed upload can leave is the parts already sent, which are not readable as an object but are stored until removed:
+
+- **S3**: Harper aborts the multipart upload when the job fails. If the node itself stops, or the abort is refused, the parts stay, and S3 bills for them. Add a lifecycle rule with `AbortIncompleteMultipartUpload` to the bucket to remove them after a number of days.
+- **Azure**: uncommitted blocks are discarded by the service a week after the last one was staged. There is nothing to abort.
+
+If the final step's answer is lost, or the store answers it with an error of its own (a 5xx), the object may exist all the same. The job ends in `ERROR` and its message says so; look for the object before exporting again.
+
+### An object that already exists
+
+By default an export does not replace an object. The store refuses the final step when the key is already taken, the job ends in `ERROR` naming `overwrite`, and the existing object is untouched. The check is made by the store at the end, atomically, rather than by Harper at the start: a credential that can only write cannot look, and a look at the start would not cover an object created during the upload. So the refusal arrives after the archive has been uploaded.
+
+With `"overwrite": true` in the destination, the export replaces whatever is at the key.
+
+On S3 the refusal is a conditional write (`If-None-Match: *` on the completion), which Amazon S3 enforces. An S3-compatible store that does not implement conditional writes may ignore it and replace the object; check the store's documentation before relying on the default there.
+
+### The credentials an export needs
+
+Write access to the one key is enough. Harper never reads from or lists the destination.
+
+- **S3**: `s3:PutObject` on the object, and `s3:AbortMultipartUpload` so a failed upload can be discarded. With `aws:kms`, the key policy must also allow `kms:GenerateDataKey` and `kms:Decrypt`, which S3 needs for a multipart upload.
+- **Azure**: a SAS with create and write permission (`sp=cw`) on the blob or its container, or an account key.
+
+The credentials are sent with the request and used for that one job. They are never written to the job record, the job's result or message, the log, or the CLI's output; Harper records the destination only as its description (`s3://<bucket>/<key>`, `azure://<account>/<container>/<blob>`, with `at <endpoint>` when one is set). They reach the job's one thread only, so a job whose thread is lost cannot be run again: it ends in `ERROR`, and the export must be sent again. A failure reports the description and the store's HTTP status or a fixed code, never the store's own message.
+
+### Size, memory and time
+
+The archive is sent one part at a time, and one part is held in memory. Parts are 16 MiB up to part 2,000, 64 MiB up to part 5,000 and 128 MiB up to part 10,000, the most parts S3 accepts. An archive up to 32,000 MiB therefore needs 16 MiB of memory, and the largest archive an export can send is 864,000 MiB (about 843 GiB). A larger one fails when it passes that size, with nothing written; split the data across databases, or use `exclude_blobs` and back the blobs up separately.
+
+A part that fails with a 5xx answer, a 429 or a dropped connection is sent again, up to three attempts. The job as a whole is not retried.
+
+Only one export runs on an instance at a time. A second request is refused with status code 409 until the first job has finished.
+
+The upload uses the same [network rules](#the-network) as a pull: `https:` only, with the store's certificate verified, and only to public addresses unless allowed. Its limits are its own:
+
+```yaml
+storage:
+  backupExport:
+    allowPrivateNetworks: false # true to send to a store on a private network
+    timeout: 24h # the whole export, from 1s to 7d
+    idleTimeout: 60s # a request to the store making no progress, from 1s to 1h
+```
+
+The export fails at `timeout`, counted from when the job starts reading the snapshot, or when a request to the store makes no progress for `idleTimeout`. Time spent reading the snapshot from disk between parts does not count as idle. A change takes effect after a restart.
+
+### What an export does not do
+
+- It does not schedule itself or expire old archives. Run it from a scheduler, and expire objects with the store's lifecycle rules.
+- It does not encrypt the archive itself. Use the store's server-side encryption.
+- It runs on the node that receives the request and sends that node's copy of the database.
+- Amazon S3, Azure Blob Storage and S3-compatible stores that implement multipart uploads are supported. Google Cloud Storage is reachable only through its S3-compatible endpoint, which has not been tested.

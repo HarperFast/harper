@@ -2615,16 +2615,17 @@ Operations for backing up and restoring databases. Managed backups <VersionBadge
 
 Detailed documentation: [Backup Operations](../backups/operations.md)
 
-| Operation                | Description                                                               | Role Required |
-| ------------------------ | ------------------------------------------------------------------------- | ------------- |
-| `create_backup`          | Creates a managed, incremental directory backup of a database (job)       | super_user    |
-| `list_backups`           | Lists the managed backups for a database                                  | super_user    |
-| `verify_backup`          | Verifies a managed backup's integrity (job)                               | super_user    |
-| `delete_backup`          | Deletes a single managed backup                                           | super_user    |
-| `purge_backups`          | Deletes all but the newest `keep_count` managed backups                   | super_user    |
-| `restore_backup`         | Restores a database from a managed backup or a `get_backup` archive (job) | super_user    |
-| `restore_backup_archive` | Restores a database from an uploaded `get_backup` archive (job)           | super_user    |
-| `get_backup`             | Streams a full snapshot of a database in the response for download        | super_user    |
+| Operation                | Description                                                                  | Role Required |
+| ------------------------ | ---------------------------------------------------------------------------- | ------------- |
+| `create_backup`          | Creates a managed, incremental directory backup of a database (job)          | super_user    |
+| `list_backups`           | Lists the managed backups for a database                                     | super_user    |
+| `verify_backup`          | Verifies a managed backup's integrity (job)                                  | super_user    |
+| `delete_backup`          | Deletes a single managed backup                                              | super_user    |
+| `purge_backups`          | Deletes all but the newest `keep_count` managed backups                      | super_user    |
+| `restore_backup`         | Restores a database from a managed backup or a `get_backup` archive (job)    | super_user    |
+| `restore_backup_archive` | Restores a database from an uploaded `get_backup` archive (job)              | super_user    |
+| `get_backup`             | Streams a full snapshot of a database in the response for download           | super_user    |
+| `export_backup_archive`  | Sends a full snapshot of a database to Amazon S3 or Azure Blob Storage (job) | super_user    |
 
 ### `create_backup`
 
@@ -2692,6 +2693,26 @@ Streams a full snapshot of the specified database in the HTTP response for downl
 
 ```json
 { "operation": "get_backup", "database": "dev" }
+```
+
+### `export_backup_archive`
+
+<VersionBadge version="v5.5.0" />
+
+Sends the archive `get_backup` would stream to an object in Amazon S3, an S3-compatible store or Azure Blob Storage, as a background [job](#jobs), without writing it to the node's disk. The job's `result` reports the object's size and SHA-256, and [`restore_backup_archive`](../backups/operations.md#from-a-url-s3-or-azure) restores from the same object. The destination's credentials are used for the one job and never stored. RocksDB only. See [`export_backup_archive`](../backups/operations.md#export_backup_archive).
+
+```json
+{
+	"operation": "export_backup_archive",
+	"database": "dev",
+	"destination": {
+		"type": "s3",
+		"bucket": "backups",
+		"key": "nightly/dev.tar.gz",
+		"region": "us-east-1",
+		"credentials": { "access_key_id": "...", "secret_access_key": "..." }
+	}
+}
 ```
 
 ---
