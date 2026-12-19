@@ -11,14 +11,14 @@ import { SERIES_ATTRIBUTES } from './metadata.ts';
 const LABEL_ATTRIBUTES = new Set([...SERIES_ATTRIBUTES, 'node']);
 const CONDITION_TABLE = Object.freeze({ attributes: [], indices: {}, primaryKey: null, propertyResolvers: null });
 
-export interface HistoryReadOptions {
+interface HistoryReadOptions {
 	getAttributes?: string[];
 	startTime?: number;
 	endTime?: number;
 	bucketMs?: number;
 	conditions: Conditions;
 	hostname: () => Promise<string | number>;
-	// today's read of hdb_analytics, for the time before the store's first entry
+	// hdb_analytics, for the time before the store's first entry
 	tableRead: (startTime: number, endTime: number | undefined, withNode: boolean) => Promise<AsyncIterable<Metric>>;
 }
 
@@ -256,6 +256,7 @@ async function* plan(
 				const until = Math.min(piece.entry.key, tableTo);
 				if (tableFrom < until) yield { from: tableFrom, to: until };
 				tableFrom = until;
+				if (store.closing) throw new Error('Analytics history is closing');
 			}
 			yield piece;
 		}
@@ -281,12 +282,11 @@ async function* storeEntries(
 	const period = store.tiers[tierIndex].period;
 	const finer = usableIndex > 0;
 	let cursor = from;
-	for (const entry of store.entries(tierIndex, from, metric, context.folds)) {
-		if (store.closing) throw new Error('Analytics history is closing');
-		// keys strictly increase within a tier
-		if (entry.key >= to) break;
+	for (const entry of store.entries(tierIndex, from, metric, context.folds, to)) {
 		const entryEnd = period ? entry.key + period : nextDouble(entry.key);
 		if (finer && entry.key > cursor) yield* storeEntries(context, cursor, entry.key, usableIndex - 1, budget);
+		// a held entry is not handed on once the store has started closing during a delegation
+		if (store.closing) throw new Error('Analytics history is closing');
 		if (finer && entryEnd > to) {
 			const finerTiers = context.usable.slice(0, usableIndex);
 			if (finerTiers.some((finerTier) => store.holds(finerTier, entry.key, entryEnd)))

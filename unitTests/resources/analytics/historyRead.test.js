@@ -132,7 +132,7 @@ describe('analytics history reads', function () {
 			other.map((row) => [row.count, row.src, row.id]),
 			[[12, 'store', base + 5000]]
 		);
-		// a store row has today's shape
+		// a store row has the table row's shape
 		const storeRow = result.find((row) => row.src === 'store' && row.path === 'a');
 		assert.deepStrictEqual(Object.keys(storeRow).sort(), Object.keys(result[0]).sort());
 

@@ -26,8 +26,7 @@ import {
 import { getTransactionQueueDepths, setCommitLatencyRecorder } from '../DatabaseTransaction.ts';
 import { contextStorage } from '../transaction.ts';
 import { RocksDatabase, type TransactionLogStats } from '@harperfast/rocksdb-js';
-import { historyConfigured } from './historyConfig.ts';
-import { closeHistoryStore, writeHistoryCycle } from './history.ts';
+import { closeHistoryStore, historyActive, writeHistoryCycle } from './history.ts';
 import type { Cycle } from './historyStore.ts';
 
 const log = forComponent('analytics').conditional;
@@ -1141,7 +1140,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	}
 	// was the last aggregation too recent to calculate a whole period?
 	if (!aggregationBehind && lastForPeriod !== undefined && Date.now() - toPeriod < lastForPeriod) return;
-	historyCycle = historyConfigured() ? { rows: [], min: undefined } : undefined;
+	historyCycle = historyActive() ? { rows: [], min: undefined } : undefined;
 	let firstForPeriod;
 	const aggregateActions = new Map();
 	const distributions = new Map();

@@ -29,9 +29,11 @@ function restorePullDuration(bounds: { min: number; max: number }) {
 	return Joi.alternatives([number.custom(check), string.custom(check)]).optional();
 }
 
+// a century: past it a retention is a typo, and its milliseconds would leave the integer range RocksDB takes
+const MAX_HISTORY_RETENTION_MS = 100 * 365 * 86400000;
 function checkHistoryRetention(value: unknown, helpers: any) {
 	const ms = hdbUtils.parseDurationMs(value);
-	return Number.isFinite(ms) && ms >= 1000 ? value : helpers.error('any.invalid');
+	return Number.isFinite(ms) && ms >= 1000 && ms <= MAX_HISTORY_RETENTION_MS ? value : helpers.error('any.invalid');
 }
 
 // Tier 1 holds one entry per aggregation cycle, so only tiers 2 and 3 have a period, and tier 3 folds whole tier-2 buckets.

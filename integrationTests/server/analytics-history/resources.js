@@ -1,6 +1,5 @@
 import { isMainThread } from 'node:worker_threads';
 
-// Records a known set of values on a worker, under two paths in the same aggregation period.
 export class HistoryProbe extends Resource {
 	static loadAsInstance = false;
 	async post(_target, body) {
@@ -13,7 +12,6 @@ export class HistoryProbe extends Resource {
 	}
 }
 
-// get_analytics asked of a worker, as a component would ask it.
 export class HistoryRead extends Resource {
 	static loadAsInstance = false;
 	async post(_target, body) {

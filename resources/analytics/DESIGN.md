@@ -73,7 +73,7 @@ written without touching them:
   fails and never patched from the table.
 - **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id; a
   coarse bucket is used only whole inside the window, and `storeEntries` asks the next finer tier for the window's
-  edges and the buckets a tier lacks. A coarse bucket that began before the cutover holds only cycles from it on, so
+  edges and the buckets a tier lacks (a bucket past `end_time` stands in when no finer tier holds any of it). A coarse bucket that began before the cutover holds only cycles from it on, so
   `plan` splits the table interval at that entry; rows stay in time order and each bucket is emitted once.
 - **Overflow is a series.** Series past the per-entry or lifetime caps merge into `path: '(other)'` (`mergeSeries`:
   per-row measures sum, the rest fold as usual), which the store serves like any series. Conditions on measures are

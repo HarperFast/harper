@@ -118,15 +118,16 @@ async function measure(read) {
 	setImmediate(tick);
 	const start = performance.now();
 	let rows = 0;
+	let elapsed;
 	try {
 		for await (const _row of await read()) rows++;
+		elapsed = performance.now() - start;
+		await new Promise((resolve) => setImmediate(resolve));
+		collections.push(...observer.takeRecords());
 	} finally {
 		running = false;
+		observer.disconnect();
 	}
-	const elapsed = performance.now() - start;
-	await new Promise((resolve) => setImmediate(resolve));
-	collections.push(...observer.takeRecords());
-	observer.disconnect();
 	let longest = 0;
 	let longestWithoutGc = 0;
 	for (const [from, to] of slices) {
@@ -180,11 +181,16 @@ describe('analytics history store against hdb_analytics', function () {
 			const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harper-history-bench-'));
 			const store = new HistoryStore(directory, DEFAULT_TIERS);
 			try {
-				// tier 1: one entry per aggregation cycle, through the cycle writer
-				const tier1Start = performance.now();
-				for (let at = now - 2 * DAY; at < now; at += MINUTE)
-					await store.writeCycle({ min: at, rows: series.map((labels) => rowFor(labels, at)) });
-				const tier1PerCycle = (performance.now() - tier1Start) / (2 * 24 * 60);
+				// tier 1: one entry per aggregation cycle, through the cycle writer; timed is the entry write alone, not the
+				// rows' generation, nor the rollup and flush a running node does after it
+				let tier1Writing = 0;
+				for (let at = now - 2 * DAY; at < now; at += MINUTE) {
+					const rows = series.map((labels) => rowFor(labels, at));
+					const writeStart = performance.now();
+					await store.writeCycle({ min: at, rows });
+					tier1Writing += performance.now() - writeStart;
+				}
+				const tier1PerCycle = tier1Writing / (2 * 24 * 60);
 				// tiers 2 and 3: folded entries through the rollup's writer
 				for (const [tierIndex, span, rowsPerEntry] of [
 					[1, 30 * DAY, 10],
@@ -246,7 +252,7 @@ describe('analytics history store against hdb_analytics', function () {
 					scale,
 					store: {
 						diskMB: mb(diskBytes),
-						tier1WritePerCycleMs: ms(tier1PerCycle),
+						tier1EntryWriteMs: ms(tier1PerCycle),
 						query24h: { elapsed: ms(query24h.elapsed), rows: query24h.rows },
 						query30d: { elapsed: ms(query30d.elapsed), rows: query30d.rows },
 						query1y: { elapsed: ms(query1y.elapsed), rows: query1y.rows },
