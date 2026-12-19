@@ -7,7 +7,7 @@ const RATIO = 4;
 const SERIES_ATTRIBUTE_SET = new Set(SERIES_ATTRIBUTES);
 const NOT_A_MEASURE = new Set(['id', 'node', 'bucketRows', 'distribution']);
 
-export interface Measure {
+interface Measure {
 	kind: number;
 	value: number;
 	weight: number;
@@ -171,20 +171,20 @@ export function foldState(target: SeriesState, source: SeriesState): SeriesState
 
 /**
  * Adds `source`, another series of the same entry, into `target` (mutated): the `(other)` series of a capped metric.
- * Per-row measures sum per row instead of averaging, and the state keeps the rows of one series, so `(other)` reads as
- * one series carrying the others' counts; the rest fold as `foldState` folds them.
+ * Per-row measures are summed and taken per period over the entry's `periods`, so `(other)` reads as one series
+ * carrying the others' amounts; the rest fold as `foldState` folds them.
  */
-export function mergeSeries(target: SeriesState, source: SeriesState): SeriesState {
-	if (target.rows === 0) return Object.assign(target, cloneState(source));
-	const rows = Math.max(target.rows, source.rows);
+export function mergeSeries(target: SeriesState, source: SeriesState, periods?: number): SeriesState {
+	if (target.rows === 0 && periods === undefined) return Object.assign(target, cloneState(source));
+	const rows = periods ?? Math.max(target.rows, source.rows);
 	const sums = new Map<string, { total: number; weight: number }>();
 	for (const state of [target, source]) {
 		for (const [name, measure] of state.numbers) {
 			// a row's period is a length, not an amount
 			if (measure.kind !== PER_ROW || name === 'period') continue;
-			const sum = sums.get(name) ?? { total: 0, weight: 0 };
+			const sum = sums.get(name) ?? { total: 0, weight: periods ?? 0 };
 			sum.total += measure.value * measure.weight;
-			sum.weight = Math.max(sum.weight, measure.weight);
+			if (periods === undefined) sum.weight = Math.max(sum.weight, measure.weight);
 			sums.set(name, sum);
 		}
 	}
@@ -208,7 +208,7 @@ function withoutPercentiles(numbers: Map<string, Measure>): Map<string, Measure>
 }
 
 /**
- * A state as a flat row of today's shape. A one-row state is the row it was made from; a fold is the mean row of
+ * A state as a flat row, the shape hdb_analytics rows have. A one-row state is the row it was made from; a fold is the mean row of
  * what it folded, with `ratio` recomputed and percentiles from the merged histogram. A `bucket` row computes its ratio
  * even from one row, as `finishBucket` does.
  */
@@ -238,8 +238,6 @@ export function stateToRow(
 	}
 	return row;
 }
-
-// ---- the binary block: one metric's series in one entry ----
 
 const BLOCK_VERSION = 1;
 // a numeric column's encoding, chosen per column from its values, and whether a weight column follows
@@ -577,7 +575,7 @@ export class DecodedBlock {
 		return this.#total && !Number.isNaN(this.#total.values[index]) ? this.#observations(index) : 0;
 	}
 
-	/** The series at `index` as a row of today's shape, written into `row`; the same row `stateToRow` gives. */
+	/** The series at `index` as a row written into `row`: the row `stateToRow` gives, without building a state. */
 	row(index: number, row: Record<string, any>, percentiles = true): Record<string, any> {
 		for (const column of this.columns) {
 			const value = column.values[index];

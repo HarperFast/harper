@@ -133,18 +133,19 @@ export class Histogram {
 		if (!(total > 0)) return results;
 		let next = 0;
 		let seen = 0;
-		const take = (count: number, value: number) => {
+		// sign 0 is the zero bucket; a bucket's value is worked out only when it answers a rank
+		const take = (count: number, sign: number, index: number) => {
 			seen += count;
 			while (next < fractions.length && seen >= Math.max(1, Math.ceil(fractions[next] * total)))
-				results[next++] = value;
+				results[next++] = sign && sign * MIDPOINT * BASE ** index;
 		};
 		// ascending values: the largest negative magnitudes first
 		const { negative, positive } = this;
 		for (let i = negative.indexes.length - 1; i >= 0 && next < fractions.length; i--)
-			take(negative.counts[i], -MIDPOINT * BASE ** negative.indexes[i]);
-		take(this.zero, 0);
+			take(negative.counts[i], -1, negative.indexes[i]);
+		take(this.zero, 0, 0);
 		for (let i = 0; i < positive.indexes.length && next < fractions.length; i++)
-			take(positive.counts[i], MIDPOINT * BASE ** positive.indexes[i]);
+			take(positive.counts[i], 1, positive.indexes[i]);
 		return results;
 	}
 }
