@@ -100,6 +100,56 @@ describe('IterableEventQueue', () => {
 		assert.deepEqual(await next, { value: undefined, done: true }, 'a waiting consumer is released');
 	});
 
+	it('tells each event close discards that it was dropped, once the queue is closed, and no delivered one', async () => {
+		const q = new IterableEventQueue();
+		const dropped = [];
+		const event = (n) => ({ n, onDropped: () => dropped.push([n, q.closed, q.send({ late: n })]) });
+		q.send(event(1));
+		q.send(event(2));
+		q.send({ n: 3 });
+		const iterator = q[Symbol.asyncIterator]();
+		assert.equal((await iterator.next()).value.n, 1);
+		q.close();
+		assert.deepEqual(dropped, [[2, true, false]]);
+		q.close();
+		assert.equal(dropped.length, 1, 'a second close drops nothing');
+	});
+
+	it('tells every dropped event even when one callback throws, then rethrows that error', () => {
+		const q = new IterableEventQueue();
+		const told = [];
+		const failure = new Error('callback failed');
+		q.send({
+			onDropped: () => {
+				told.push(1);
+				throw failure;
+			},
+		});
+		q.send({ onDropped: 'not a function' });
+		q.send({ onDropped: () => told.push(3) });
+		assert.throws(() => q.close(), failure);
+		assert.deepEqual(told, [1, 3]);
+		assert.equal(q.closed, true);
+	});
+
+	it('rethrows the close’s own failure, not a dropped-event callback’s, when both throw', () => {
+		const q = new IterableEventQueue();
+		const told = [];
+		q.send({
+			onDropped: () => {
+				told.push('dropped');
+				throw new Error('callback failed');
+			},
+		});
+		const closeFailure = new Error('close listener failed');
+		q.on('close', () => {
+			throw closeFailure;
+		});
+		assert.throws(() => q.close(), closeFailure);
+		assert.deepEqual(told, ['dropped']);
+		assert.equal(q.closed, true);
+	});
+
 	it('close can deliver one terminal error before completing iteration', async () => {
 		const q = new IterableEventQueue();
 		const error = new Error('policy failed');

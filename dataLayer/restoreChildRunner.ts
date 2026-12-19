@@ -52,6 +52,7 @@ export type ParentToChild =
 export type ChildToParent =
 	| { type: 'ready'; pid: number }
 	| { type: 'destroying' }
+	| { type: 'step'; step: string; done?: number }
 	| { type: 'refused'; reason: 'busy' | 'target-busy' }
 	| { type: 'result'; result: any }
 	| { type: 'error'; name?: string; message: string; statusCode?: number; phase?: string; cause?: string };
@@ -62,6 +63,8 @@ export interface RestoreChildOptions {
 	/** When set, the child re-reads the receipt and proceeds only if it still names this attempt. */
 	receipt?: ReceiptAuthorization;
 	timeoutMs?: number;
+	/** The step the child is on, and how many items of it are done where it counts them. */
+	onStep?: (step: string, done?: number) => void;
 	/** How long a child that has reported may take to exit before it is killed. */
 	exitGraceMs?: number;
 	heapMb?: number;
@@ -265,6 +268,7 @@ export function runRestoreChild<T = any>(
 			}, grace);
 		};
 		child.on('message', (message: ChildToParent) => {
+			if (message?.type === 'step') return void options.onStep?.(message.step, message.done);
 			// after a timeout or failure the claim may already be released; after a report there is nothing left to grant
 			if (settled || timedOut || failure || outcome) {
 				if (message?.type === 'ready' || message?.type === 'destroying') kill();

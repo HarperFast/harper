@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import { RocksDatabase, Transaction as RocksTransaction } from '@harperfast/rocksdb-js';
 import { getThisNodeName } from '../server/nodeName.ts';
 import { ClientError, ResumeHistoryUnavailableError } from '../utility/errors/hdbError.ts';
-import { getAuditResumeFloor, getDatabaseGeneration } from './auditStore.ts';
+import { getAuditResumeFloor, getDatabaseGeneration, logHoldsHistoryOf } from './auditStore.ts';
 import { commitTrackedRocksTransaction } from './DatabaseTransaction.ts';
 import { RecordObject } from './RecordEncoder.ts';
-import { getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
+import { exportIdMapping, getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
 import { getOriginClosedFloor, isValidFloor, originFloorsDurable } from './originClosedFloor.ts';
 
 /**
@@ -71,6 +71,8 @@ export interface OriginState {
 	partialHistory?: boolean;
 	hole?: boolean;
 	floorRevoked?: boolean;
+	/** The floor of a direct route whose rows began with every row the origin had of itself (`wholeByCopy`). */
+	wholeByCopyThrough?: number;
 }
 
 export interface MemberBoundary {
@@ -141,6 +143,29 @@ function mergeCopyBoundRow(bounds: Map<number, number>, row: any): void {
 		if (!isCopyBound(bound)) throw unreadableCopyBound();
 		if (!(bounds.get(originId)! >= bound)) bounds.set(originId, bound);
 	}
+}
+
+/**
+ * The lock a thread holds on a database's root store for a base copy pass it receives, from before the pass's
+ * reservation is written until no row of the pass can still commit. Locks live in the process, so after a
+ * restart every reservation is a dead pass's.
+ */
+export function copyPassLockKey(pass: string | number): unknown[] {
+	return ['copy-pass', pass];
+}
+
+/** Each base copy pass reservation (`[copyBound, peerId, 'reserved', pass]`) and whether its pass is still live. */
+export function copyReservations(rootStore: any): { peerId: number; pass: string | number; live: boolean }[] {
+	const reservations: { peerId: number; pass: string | number; live: boolean }[] = [];
+	for (const { key } of rootStore.dbisDb.getRange({
+		start: COPY_BOUND_KEY,
+		end: [COPY_BOUND_KEY, Buffer.from([0xff])],
+	})) {
+		if (!Array.isArray(key) || key[2] !== 'reserved') continue;
+		const [, peerId, , pass] = key;
+		reservations.push({ peerId, pass, live: rootStore.hasLock(copyPassLockKey(pass)) });
+	}
+	return reservations;
 }
 
 export interface CopyBoundChange {
@@ -369,7 +394,7 @@ function unreadableCopyBound(): ResumeHistoryUnavailableError {
 /** Reads every `[seq, peerId]` row and merges the checkpoint-grade state of each origin it names. */
 function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState> {
 	const states = new Map<number, OriginState>();
-	const entries = new Map<number, { node: any; routeId: number }[]>();
+	const entries = new Map<number, { node: any; routeId: number; seqId: unknown }[]>();
 	const generation = getDatabaseGeneration(auditStore)?.id;
 	const thisNodeId = getThisNodeId(auditStore);
 	const own: OriginState = {
@@ -387,13 +412,15 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 	// a copy can restore this node's own lost rows too, which its own log then lacks
 	const ownBound = copyBounds.get(thisNodeId);
 	if (ownBound !== undefined) own.certifiedFrom = positionAfter(ownBound);
-	const routeCertifies = (node: any) =>
+	const checkpointGradeRoute = (node: any) =>
 		isValidFloor(node.closedFloor) &&
 		typeof node.originGeneration === 'string' &&
 		node.fullCoverage === true &&
 		node.partialHistory !== true &&
 		node.hole !== true &&
-		node.floorRevoked !== true &&
+		node.floorRevoked !== true;
+	const routeCertifies = (node: any) =>
+		checkpointGradeRoute(node) &&
 		typeof node.certifiedFrom === 'number' &&
 		!(node.certifiedFrom > node.closedFloor) &&
 		!(node.certifiedFrom <= copyBounds.get(node.id)!);
@@ -410,7 +437,7 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 				states.set(node.id, { nodeId: node.id, name });
 				entries.set(node.id, (originEntries = []));
 			}
-			originEntries.push({ node, routeId });
+			originEntries.push({ node, routeId, seqId: value.seqId });
 		}
 	}
 	for (const [nodeId, originEntries] of entries) {
@@ -418,10 +445,17 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 		state.generation = currentGeneration(nodeId, originEntries);
 		if (state.generation === undefined) continue;
 		// only rows of the current generation speak for the origin, a route at level 1 since included
-		for (const { node } of originEntries) {
+		for (const { node, routeId, seqId } of originEntries) {
 			if ((node.originGeneration ?? node.lastGeneration) !== state.generation) continue;
 			if (node.floorRevoked === true) state.floorRevoked = true;
 			if (node.hole === true) state.hole = true;
+			if (
+				routeId === nodeId &&
+				wholeByCopyCurrent(node.wholeByCopy, seqId) === state.generation &&
+				checkpointGradeRoute(node) &&
+				!(state.wholeByCopyThrough >= node.closedFloor)
+			)
+				state.wholeByCopyThrough = node.closedFloor;
 			if (!(state.floor >= node.closedFloor) && routeCertifies(node)) {
 				// the route that certified the floor is the one whose prefix below it is complete: another whole
 				// route's start says nothing about this one, since their coverage can be disjoint
@@ -432,6 +466,103 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 		}
 	}
 	return states;
+}
+
+/**
+ * The generation a route's copy mark names, while the row has not moved since a build that keeps the mark wrote it:
+ * an earlier build rewrites the row, and can run a copy over it, without updating a field it does not know.
+ */
+export function wholeByCopyCurrent(mark: unknown, rowSeqId: unknown): string | undefined {
+	return Array.isArray(mark) && typeof mark[0] === 'string' && mark[1] === rowSeqId ? mark[0] : undefined;
+}
+
+/**
+ * Removes every route's copy mark from a database's sequence rows, returning how many rows changed. Run when data last
+ * ran on a build without the mark, which could have repeated a copy without moving the row's sequence id.
+ */
+export function clearWholeByCopyMarks(dbisDb: any): number {
+	const rewrites: { key: unknown; value: any }[] = [];
+	for (const { key, value } of dbisDb.getRange({ start: SEQ_KEY, end: [SEQ_KEY, Buffer.from([0xff])] })) {
+		const nodes = value?.nodes;
+		if (!Array.isArray(nodes) || !nodes.some((node) => node?.wholeByCopy !== undefined)) continue;
+		const cleared = nodes.map((node) => {
+			if (node?.wholeByCopy === undefined) return node;
+			const copy = { ...node };
+			delete copy.wholeByCopy;
+			return copy;
+		});
+		rewrites.push({ key, value: { ...value, nodes: cleared } });
+	}
+	for (const { key, value } of rewrites) dbisDb.putSync(key, value);
+	return rewrites.length;
+}
+
+/**
+ * The origins this node holds whole, each with the floor it holds it through and the generation it holds: every row the origin wrote at or below
+ * that floor is here, or a later version of it. Either the route that certified the floor did so from the origin's first
+ * entry, or a direct route began with every row the origin had of itself (a copy it anchored on its own log, or a
+ * snapshot of its database) and has stayed whole since. The second is state, not history: it never sets `certifiedFrom`.
+ */
+export function originsHeldWhole(auditStore: any, dbisDb: any): Record<string, [number, string]> {
+	const whole: Record<string, [number, string]> = {};
+	const thisNodeId = getThisNodeId(auditStore);
+	for (const state of readOriginStates(auditStore, dbisDb).values()) {
+		if (state.nodeId === thisNodeId) continue;
+		let through = qualifies(state) && state.certifiedFrom === 0 ? state.floor : undefined;
+		if (state.hole !== true && state.floorRevoked !== true && state.wholeByCopyThrough > (through ?? 0))
+			through = state.wholeByCopyThrough;
+		if (through !== undefined && typeof state.generation === 'string') whole[state.name] = [through, state.generation];
+	}
+	return whole;
+}
+
+/**
+ * Whether a requester asking under database `generation` still holds the writes of its own that this node holds:
+ * the one generation route rows name for it is that one, or this node holds none of its writes, by its log of it and
+ * the copy bounds. The source of a snapshot join is named by the generation that wrote the log it handed over.
+ * An unaudited table applies received writes without logging them, so with one present the log proves nothing.
+ */
+export function requesterHoldsOwnWrites(
+	auditStore: any,
+	dbisDb: any,
+	name: string,
+	generation: unknown,
+	joined?: { source: string; sourceGeneration?: string },
+	everyTableAudited = true
+): boolean {
+	const mapping = exportIdMapping(auditStore);
+	const named =
+		Object.hasOwn(mapping, name) && typeof mapping[name] === 'number'
+			? generationsNamed(dbisDb, mapping[name])
+			: new Set<string>();
+	if (joined?.source === name && typeof joined.sourceGeneration === 'string') named.add(joined.sourceGeneration);
+	if (named.size > 0) return named.size === 1 && typeof generation === 'string' && named.has(generation);
+	// a row under an id with no name is refused at join, so an unmapped requester's writes are not here
+	if (!Object.hasOwn(mapping, name)) return true;
+	return everyTableAudited && !logHoldsHistoryOf(auditStore, name) && !readCopyBounds(dbisDb).has(mapping[name]);
+}
+
+/** Every generation of the named origin that this node's route rows name, the ones a route saw it leave included. */
+export function generationsNamedFor(auditStore: any, dbisDb: any, name: string): Set<string> {
+	const mapping = exportIdMapping(auditStore);
+	return Object.hasOwn(mapping, name) && typeof mapping[name] === 'number'
+		? generationsNamed(dbisDb, mapping[name])
+		: new Set<string>();
+}
+
+/** Every generation of an origin that a route row names, the ones a route saw it leave included. */
+function generationsNamed(dbisDb: any, nodeId: number): Set<string> {
+	const generations = new Set<string>();
+	for (const { value } of dbisDb.getRange({ start: SEQ_KEY, end: [SEQ_KEY, Buffer.from([0xff])] })) {
+		if (!Array.isArray(value?.nodes)) continue;
+		for (const node of value.nodes) {
+			if (node?.id !== nodeId) continue;
+			const replaced = Array.isArray(node.replacedGenerations) ? node.replacedGenerations : [];
+			for (const generation of [node.originGeneration, node.lastGeneration, ...replaced])
+				if (typeof generation === 'string') generations.add(generation);
+		}
+	}
+	return generations;
 }
 
 /**
