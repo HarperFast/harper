@@ -5,6 +5,7 @@ const { Histogram, RELATIVE_ERROR, PERCENTILES } = require('#src/resources/analy
 const {
 	stateFromRow,
 	foldState,
+	mergeSeries,
 	newState,
 	stateToRow,
 	encodeBlock,
@@ -108,9 +109,8 @@ describe('analytics history blocks', () => {
 			stateFromRow({ metric: 'duration', path: 'b', count: 2, mean: 3, period: 60000, time: 2000 }),
 			stateFromRow({ metric: 'duration', path: 'b', count: 6, mean: 1, total: 2, period: 60000, time: 3000 })
 		);
-		const bytes = encodeBlock({ incomplete: true, ids: [7, 2 ** 40], states: [first, second] });
+		const bytes = encodeBlock({ ids: [7, 2 ** 40], states: [first, second] });
 		const decoded = decodeBlock(bytes);
-		assert.strictEqual(decoded.incomplete, true);
 		assert.deepStrictEqual(decoded.ids, [7, 2 ** 40]);
 		assert.deepStrictEqual(stateToRow(decoded.states[0], {}), stateToRow(first, {}));
 		assert.deepStrictEqual(stateToRow(decoded.states[1], {}), stateToRow(second, {}));
@@ -138,7 +138,7 @@ describe('analytics history blocks', () => {
 			if (i % 5 === 0) state = foldState(state, stateFromRow({ count: 2, mean: 9, extra: i, period: 30000 }, [9, 10]));
 			states.push(state);
 		}
-		const bytes = encodeBlock({ incomplete: false, ids: states.map((_, i) => i + 1), states });
+		const bytes = encodeBlock({ ids: states.map((_, i) => i + 1), states });
 		for (const histograms of [true, false]) {
 			const block = decodeBlock(bytes, histograms);
 			const fresh = decodeBlock(bytes, histograms);
@@ -149,7 +149,7 @@ describe('analytics history blocks', () => {
 	});
 
 	it('refuses a truncated block instead of allocating from a corrupt count', () => {
-		const bytes = encodeBlock({ incomplete: false, ids: [1], states: [stateFromRow({ count: 3, mean: 1 })] });
+		const bytes = encodeBlock({ ids: [1], states: [stateFromRow({ count: 3, mean: 1 })] });
 		for (const length of [0, 1, 3, bytes.length - 1]) {
 			assert.throws(() => decodeBlock(bytes.subarray(0, length)), RangeError);
 		}
@@ -165,7 +165,7 @@ describe('analytics history blocks', () => {
 		histogram.record(5, 2 ** 53 - 1);
 		const state = stateFromRow({ count: 2 ** 40 + 3, mean: 1 });
 		state.histogram = histogram;
-		const decoded = decodeBlock(encodeBlock({ incomplete: false, ids: [1], states: [state] }));
+		const decoded = decodeBlock(encodeBlock({ ids: [1], states: [state] }));
 		assert.strictEqual(decoded.states[0].histogram.total, 2 ** 53 - 1);
 		assert.strictEqual(decoded.states[0].numbers.get('count').value, 2 ** 40 + 3);
 	});
@@ -218,6 +218,22 @@ describe('analytics history fold rules', () => {
 		assert.ok(Math.abs(row.p90 - 25) < 25 * RELATIVE_ERROR, `p90 ${row.p90}`);
 		// `count` is a mean per row, as bucketResults reports it
 		assert.strictEqual(row.count, 8 / 3);
+	});
+
+	it('merges other series of one period into one series: counts sum, means weigh by count, max takes the max', () => {
+		const other = newState();
+		mergeSeries(other, stateFromRow({ count: 3, mean: 2, maxBytes: 5, total: 3, ratio: 1 }, [{ value: 2, count: 3 }]));
+		mergeSeries(other, stateFromRow({ count: 1, mean: 6, maxBytes: 9, total: 0, ratio: 0 }, [{ value: 6, count: 1 }]));
+		const row = stateToRow(other, {});
+		assert.strictEqual(other.rows, 1);
+		assert.strictEqual(row.count, 4);
+		assert.strictEqual(row.mean, 3);
+		assert.strictEqual(row.maxBytes, 9);
+		assert.strictEqual(row.total, 3);
+		assert.strictEqual(row.ratio, 3 / 4);
+		// three observations at 2 and one at 6
+		assertWithinBucketError(row.median, 2, 'median');
+		assertWithinBucketError(row.p90, 6, 'p90');
 	});
 
 	it('takes the newest cumulative row whole', () => {

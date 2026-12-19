@@ -44,7 +44,7 @@ export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 	try {
 		await history.writeCycle(cycle);
 	} catch (error) {
-		log.warn('Writing analytics history failed; that period is read from hdb_analytics', error);
+		log.warn('Writing analytics history failed; this aggregation period is missing from it', error);
 	}
 	try {
 		for (let tier = 0; tier < history.tiers.length - 1 && !history.closing; tier++) await history.rollup(tier);

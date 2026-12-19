@@ -458,11 +458,10 @@ function storeMetric(table: Table, metric: Metric, distribution?: ArrayLike<unkn
 		id: [time, nodeId],
 		...metric,
 	};
-	// the cycle's history entry vouches for exactly the ids minted here
+	// the cycle's history entry is keyed by the first id minted here, so the store's cutover splices exactly
 	if (historyCycle) {
 		historyCycle.rows.push({ row: { ...metric }, distribution });
 		if (!(historyCycle.min <= time)) historyCycle.min = time;
-		historyCycle.max = time;
 	}
 	log.trace?.(`storing metric ${JSON.stringify(metricValue)}`);
 	try {
@@ -1089,9 +1088,8 @@ export function findLastAggregationTime(
 
 let aggregationRunning = false;
 let runningAggregation: Promise<void> | undefined;
-// The rows the running cycle stores, for its analytics history entry, and the last id the previous cycle minted.
+// The rows the running cycle stores, for its analytics history entry.
 let historyCycle: Cycle | undefined;
-let historyPrevious: number | undefined;
 
 /** Two cycles reading the same cursor roll the same window up twice, and the scheduler does not
  * await its callback. */
@@ -1143,11 +1141,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	}
 	// was the last aggregation too recent to calculate a whole period?
 	if (!aggregationBehind && lastForPeriod !== undefined && Date.now() - toPeriod < lastForPeriod) return;
-	// a cycle that failed part way still minted ids, so the next entry must not claim to follow the one before it
-	if (historyCycle?.max > 0) historyPrevious = historyCycle.max;
-	historyCycle = historyConfigured()
-		? { rows: [], min: undefined, max: undefined, previous: historyPrevious }
-		: undefined;
+	historyCycle = historyConfigured() ? { rows: [], min: undefined } : undefined;
 	let firstForPeriod;
 	const aggregateActions = new Map();
 	const distributions = new Map();
@@ -1389,10 +1383,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 
 	const cycle = historyCycle;
 	historyCycle = undefined;
-	if (cycle) {
-		if (cycle.max > 0) historyPrevious = cycle.max;
-		await writeHistoryCycle(cycle);
-	}
+	if (cycle) await writeHistoryCycle(cycle);
 }
 let lastIdle = 0;
 let lastActive = 0;

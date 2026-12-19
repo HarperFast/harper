@@ -77,9 +77,9 @@ describe('analytics history reads', function () {
 
 	/**
 	 * One aggregation cycle at `at`: its rows go to hdb_analytics (tagged `table`) and, unless the store write
-	 * "failed", to the store (tagged `store`), with the ids the table rows got. Returns the cycle's last id.
+	 * "failed", to the store (tagged `store`), keyed by the first id the table rows got.
 	 */
-	async function cycle(at, rows, { previous, table = true, history = true } = {}) {
+	async function cycle(at, rows, { table = true, history = true } = {}) {
 		const ids = rows.map((_, i) => at + i * 0.01);
 		if (table)
 			await Promise.all(
@@ -88,68 +88,92 @@ describe('analytics history reads', function () {
 		if (history)
 			await getHistoryStore().writeCycle({
 				min: ids[0],
-				max: ids[ids.length - 1],
-				previous,
 				rows: rows.map((row) => ({ row: { ...row, src: 'store' }, distribution: row.distribution })),
 			});
-		return ids[ids.length - 1];
 	}
 
 	function rows(metric, path, count) {
 		return [{ metric, path, count, mean: count * 2, period: 1000, time: count }];
 	}
 
-	it('answers each cycle once: from the store where its chain vouches for it, from the table elsewhere', async () => {
+	it('reads the table before the store’s first entry and the store alone from it on', async () => {
 		const metric = 'history-mix';
 		const base = Math.floor(Date.now() / 1000) * 1000 - 20000;
 		await cycle(base, rows(metric, 'a', 1), { history: false }); // before the store existed
-		let previous = await cycle(base + 1000, rows(metric, 'a', 2));
-		previous = await cycle(base + 2000, rows(metric, 'a', 3), { previous });
-		previous = await cycle(base + 3000, rows(metric, 'a', 4), { previous, history: false }); // its write failed
-		previous = await cycle(base + 4000, rows(metric, 'a', 5), { previous });
+		await cycle(base + 500, rows(metric, 'a', 9), { history: false });
+		await cycle(base + 1000, rows(metric, 'a', 2)); // the cutover
+		await cycle(base + 2000, rows(metric, 'a', 3));
+		await cycle(base + 3000, rows(metric, 'a', 4), { history: false }); // its write failed: a gap
+		await cycle(base + 4000, rows(metric, 'a', 5));
 		const wide = [];
 		for (let i = 0; i <= MAX_SERIES_PER_ENTRY; i++) wide.push({ metric, path: 'w' + i, count: 6 });
-		previous = await cycle(base + 5000, wide, { previous }); // overflowed into (other)
-		previous = await cycle(base + 6000, rows(metric, 'a', 7), { previous });
+		await cycle(base + 5000, wide); // two series fold into (other)
+		await cycle(base + 6000, rows(metric, 'a', 7));
+		await cycle(base + 6500, rows(metric, 'a', 8), { table: false });
+		assert.strictEqual(getHistoryStore().firstKey, base + 1000);
 
 		const result = await collect(get(metric, { startTime: base - 1, endTime: base + 7000 }));
-		const sources = result
-			.filter((row) => row.path === 'a' || row.path === 'w0' || row.path === '(other)')
-			.map((row) => [row.count, row.src]);
-		assert.deepStrictEqual(sources, [
-			[1, 'table'],
-			[2, 'store'],
-			[3, 'store'],
-			[4, 'table'],
-			[5, 'store'],
-			[6, 'table'],
-			[7, 'store'],
-		]);
-		assert.strictEqual(result.filter((row) => row.count === 6).length, MAX_SERIES_PER_ENTRY + 1);
-		assert.ok(!result.some((row) => row.path === '(other)'), 'an incomplete block is never served');
+		assert.deepStrictEqual(
+			result.filter((row) => row.path === 'a').map((row) => [row.count, row.src]),
+			[
+				[1, 'table'],
+				[9, 'table'],
+				[2, 'store'],
+				[3, 'store'],
+				[5, 'store'],
+				[7, 'store'],
+				[8, 'store'],
+			]
+		);
+		assert.strictEqual(result.filter((row) => row.count === 6).length, MAX_SERIES_PER_ENTRY - 1);
+		const other = result.filter((row) => row.path === '(other)');
+		assert.deepStrictEqual(
+			other.map((row) => [row.count, row.src, row.id]),
+			[[12, 'store', base + 5000]]
+		);
 		// a store row has today's shape
-		const storeRow = result.find((row) => row.src === 'store');
+		const storeRow = result.find((row) => row.src === 'store' && row.path === 'a');
 		assert.deepStrictEqual(Object.keys(storeRow).sort(), Object.keys(result[0]).sort());
 
-		// a window that starts inside a cycle's ids reads that cycle's rows in the window from the table
+		// an entry is in a window by its timestamp, and the gap is not filled from the table
 		const clipped = await collect(get(metric, { startTime: base + 2000.005, endTime: base + 4500 }));
 		assert.deepStrictEqual(
 			clipped.map((row) => [row.count, row.src]),
+			[[5, 'store']]
+		);
+
+		// a condition on a measure is checked on the store's rows, not sent to the table
+		const busy = await collect(
+			get(metric, {
+				startTime: base - 1,
+				endTime: base + 7000,
+				additionalConditions: [{ attribute: 'count', comparator: 'greater_than', value: 4 }],
+			})
+		);
+		assert.deepStrictEqual(
+			busy.filter((row) => row.path === 'a').map((row) => [row.count, row.src]),
 			[
-				[4, 'table'],
+				[9, 'table'],
 				[5, 'store'],
+				[7, 'store'],
+				[8, 'store'],
 			]
 		);
+		assert.ok(busy.some((row) => row.path === '(other)'));
 	});
 
 	it('folds a bucket from both sources into one row per series, as bucket_ms does over the table', async () => {
 		const metric = 'history-buckets';
 		const base = Math.floor(Date.now() / 4000) * 4000 - 16000;
 		await cycle(base + 100, rows(metric, 'a', 1), { history: false });
-		let previous = await cycle(base + 1100, rows(metric, 'a', 2));
-		previous = await cycle(base + 2100, rows(metric, 'a', 3), { previous, history: false });
-		previous = await cycle(base + 3100, rows(metric, 'a', 4), { previous });
-		previous = await cycle(base + 4100, rows(metric, 'a', 8), { previous });
+		await cycle(base + 1100, rows(metric, 'a', 2));
+		await cycle(base + 2100, rows(metric, 'a', 3));
+		await cycle(base + 3100, rows(metric, 'a', 4));
+		await cycle(base + 4100, rows(metric, 'a', 8));
+		// tier 2's first bucket starts before the cutover at base + 1100 and holds only the cycle after it
+		const store = getHistoryStore();
+		assert.strictEqual(await store.rollup(0), 3);
+		assert.strictEqual([...store.entries(1, 0, metric)][0].key, base + 1000);
 		const request = { metric, start_time: base, end_time: base + 8000, bucket_ms: 4000 };
 		const fromHistory = await collect(getOp(request));
 		setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, false);
@@ -167,6 +191,12 @@ describe('analytics history reads', function () {
 				[base, 2.5, 4],
 				[base + 4000, 8, 1],
 			]
+		);
+		// a window that ends before the cutover is the table's alone
+		const before = await collect(get(metric, { startTime: base, endTime: base + 1000 }));
+		assert.deepStrictEqual(
+			before.map((row) => [row.count, row.src]),
+			[[1, 'table']]
 		);
 	});
 
@@ -187,14 +217,11 @@ describe('analytics history reads', function () {
 		const metric = 'history-tiers';
 		// older than tier 1's retention, so a read of this range starts from tier 2
 		const base = Math.floor((now - 300000) / 4000) * 4000;
-		let previous;
 		for (let i = 0; i < 25; i++) {
 			const at = base + 100 + i * 250;
-			previous = await cycle(
-				at,
-				[{ metric, path: 'p', count: 2, mean: i, period: 250, time: at, distribution: [{ value: i + 1, count: 2 }] }],
-				{ previous }
-			);
+			await cycle(at, [
+				{ metric, path: 'p', count: 2, mean: i, period: 250, time: at, distribution: [{ value: i + 1, count: 2 }] },
+			]);
 		}
 		assert.ok((await store.rollup(0)) >= 6);
 		const result = await collect(get(metric, { startTime: base, endTime: base + 7000 }));
@@ -274,19 +301,19 @@ describe('analytics history reads', function () {
 			},
 			{ timeout: 30000, message: 'the cycle wrote its tier-1 entry' }
 		);
+		// the entry is keyed by the first id the cycle minted, so its table row is at or after it
 		const tableRows = [];
 		for (const { key, value } of databases.system.hdb_analytics.primaryStore.getRange({
-			start: entry.min,
-			end: Infinity,
+			start: [entry.key],
+			end: [entry.key + 60000],
 		})) {
-			if (key[0] > entry.max) break;
-			tableRows.push(value);
+			if (key[0] >= entry.key) tableRows.push(value);
 		}
 		assert.ok(
 			tableRows.some((row) => row.metric === 'history-e2e'),
-			'the table row was minted inside the entry span'
+			'the cycle minted its table row at or after the entry key'
 		);
-		const [fromHistory] = await collect(get('history-e2e', { startTime: entry.min, endTime: entry.max + 1 }));
+		const [fromHistory] = await collect(get('history-e2e', { startTime: entry.key, endTime: entry.key + 1 }));
 		const { id: _tableId, ...tableRow } = tableRows.find((row) => row.metric === 'history-e2e');
 		const { id: _id, node: _node, ...historyRow } = fromHistory;
 		assert.deepStrictEqual(historyRow, tableRow);
@@ -321,8 +348,7 @@ describe('analytics history reads', function () {
 		const base = Math.floor(Date.now() / 1000) * 1000 - 40000;
 		const many = [];
 		for (let s = 0; s < 300; s++) many.push({ metric, path: 's' + s, count: s + 1, mean: 1, period: 100 });
-		let previous;
-		for (let i = 0; i < 120; i++) previous = await cycle(base + i * 100, many, { previous, table: false });
+		for (let i = 0; i < 120; i++) await cycle(base + i * 100, many, { table: false });
 		const measure = async (work) => {
 			let ticks = 0;
 			let longest = 0;
