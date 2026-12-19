@@ -255,6 +255,8 @@ suite('Clone from a leader whose sessions expire', (ctx) => {
 		ok(log.includes(`Restored database '${SECOND}' from the leader's snapshot`), 'the second database restores too');
 		ok(!log.includes('copying instead'), 'no database may fall back to a row copy');
 		await waitForSameRows([clone], expected, 'the clone to hold every leader row');
+		// Available is published before the clone logs out of the leader
+		await waitForCloneStatus(clone, (status) => status.status === 'Complete', 'complete');
 		equal(existsSync(sessionFile(clone)), false, 'the finished clone removes its session file');
 	});
 });

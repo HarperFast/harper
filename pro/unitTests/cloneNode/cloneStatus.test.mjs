@@ -1,6 +1,11 @@
 import assert from 'node:assert';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createCloneStatus, leaderOrigin, safeStatusText } from '#src/pro/cloneNode/cloneStatus';
+import {
+	createCloneStatus,
+	leaderOrigin,
+	safeStatusText,
+	settleFinishedDatabases,
+} from '#src/pro/cloneNode/cloneStatus';
 
 const settle = () => sleep(5);
 
@@ -161,8 +166,38 @@ describe('cloneStatus', () => {
 		const prior = { status: 'Cloning', leader: 'http://l:9925', databases: {}, databasesOmitted: 5 };
 		const resumed = createCloneStatus({ write() {}, leader: 'http://l:9925', startedAt: 1, prior });
 		assert.equal(resumed.record.databasesOmitted, 5);
-		for (let index = 0; index < 201; index++) resumed.database(`db${index}`, { state: 'copying' });
-		assert.equal(resumed.record.databasesOmitted, 5);
+		for (let index = 0; index < 206; index++) resumed.database(`db${index}`, { state: 'copying' });
+		assert.equal(resumed.record.databasesOmitted, 6, 'an attempt that enumerates counts its own omissions');
+	});
+
+	it('settles a finished clone: copies done when verified, unvisited entries dropped, no restore step left', () => {
+		const databases = {
+			a: { method: 'copy', state: 'copying' },
+			b: { method: 'snapshot', state: 'waiting', reason: 'busy' },
+			c: { method: 'snapshot', state: 'restored', restoreStep: 'checking every row' },
+			d: { method: 'snapshot', state: 'restoring' },
+		};
+		settleFinishedDatabases(databases, true, 9);
+		assert.deepEqual(Object.keys(databases).sort(), ['a', 'c']);
+		assert.equal(databases.a.state, 'copied');
+		assert.equal(databases.a.finishedAt, 9);
+		assert.equal(databases.c.restoreStep, undefined);
+		const unverified = { a: { method: 'copy', state: 'copying' } };
+		settleFinishedDatabases(unverified, false, 9);
+		assert.equal(unverified.a.state, 'copying');
+	});
+
+	it('strips userinfo whose host the URL parser rewrites', () => {
+		for (const leader of [
+			'https://admin:pä ss@[::1]:9925',
+			'https://admin:İx@Leader.Example:9925',
+			'https://u:p@bücher.example:9925',
+		]) {
+			const status = createCloneStatus({ write() {}, leader, startedAt: 1 });
+			const userinfo = leader.slice(8, leader.lastIndexOf('@'));
+			status.update({ message: `cannot reach ${leader.replace('https:', 'wss:').replace('9925', '9933')}/x` });
+			assert.ok(!status.record.message.includes(userinfo), `${leader} → ${status.record.message}`);
+		}
 	});
 
 	it('releases the writer when the warning callback throws, and writes again', async () => {

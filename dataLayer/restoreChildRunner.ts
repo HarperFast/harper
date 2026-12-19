@@ -268,13 +268,17 @@ export function runRestoreChild<T = any>(
 			}, grace);
 		};
 		child.on('message', (message: ChildToParent) => {
-			if (message?.type === 'step') return void options.onStep?.(message.step, message.done);
 			// after a timeout or failure the claim may already be released; after a report there is nothing left to grant
 			if (settled || timedOut || failure || outcome) {
 				if (message?.type === 'ready' || message?.type === 'destroying') kill();
 				return;
 			}
-			if (message?.type === 'ready') {
+			if (message?.type === 'step') {
+				// progress is advisory: an observer that fails must not touch the restore
+				try {
+					Promise.resolve(options.onStep?.(message.step, message.done)).catch(() => {});
+				} catch {}
+			} else if (message?.type === 'ready') {
 				const authorize: ParentToChild = { type: 'authorize', command, args, receipt: options.receipt };
 				child.send(authorize);
 			} else if (message?.type === 'destroying') {

@@ -125,7 +125,8 @@ export async function requestLeaderSnapshot(target: LeaderHTTPTarget, database: 
 
 /**
  * Whether a failed snapshot restore is worth another snapshot later: a refusal under 500 says this database's
- * snapshot cannot join, while a busy source, a server fault or a lost connection may clear.
+ * snapshot cannot join, except a timeout or rate limit (408, 429), which may clear like a busy source, a server
+ * fault or a lost connection. A rejected credential (401) stops setup before this is asked.
  */
 export function snapshotRestoreRetries(error: unknown): boolean {
 	const statusCode = (error as { statusCode?: unknown } | undefined)?.statusCode;

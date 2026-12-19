@@ -51,16 +51,14 @@ export function leaderOrigin(url: string | undefined): string | undefined {
 /** The userinfo of a configured URL exactly as written, which a URL parser would percent-encode. */
 function configuredUserinfo(url: string | undefined): string | undefined {
 	if (!url) return undefined;
-	try {
-		const { host } = new URL(url);
-		const schemeEnd = url.indexOf('://') + 3;
-		// the parser lowercases the host; a non-ASCII URL would change length, and its host is punycode anyway
-		const lowered = url.toLowerCase();
-		const at = lowered.length === url.length ? lowered.lastIndexOf(`@${host}`) : url.lastIndexOf(`@${host}`);
-		return schemeEnd >= 3 && at > schemeEnd ? url.slice(schemeEnd, at) : undefined;
-	} catch {
-		return undefined;
-	}
+	const schemeEnd = url.indexOf('://');
+	if (schemeEnd < 0) return undefined;
+	// read from the raw authority: the parser lowercases or punycodes the host, which can change its length
+	const rest = url.slice(schemeEnd + 3);
+	const authorityEnd = rest.search(/[/\\?#]/);
+	const authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
+	const at = authority.lastIndexOf('@');
+	return at > 0 ? authority.slice(0, at) : undefined;
 }
 
 /** One bounded line with the credentials and query of any URL in it removed. */
@@ -72,6 +70,23 @@ export function safeStatusText(text: unknown): string | undefined {
 		.replace(/\s+/g, ' ')
 		.trim();
 	return line.length > MAX_TEXT_LENGTH ? `${line.slice(0, MAX_TEXT_LENGTH - 1)}…` : line;
+}
+
+/**
+ * Settles the per-database entries of a finished clone: a copy is marked done only when the sync was verified,
+ * and an earlier attempt's entry for a database this attempt never visited is dropped.
+ */
+export function settleFinishedDatabases(
+	databases: Record<string, CloneDatabaseStatus>,
+	syncVerified: boolean,
+	completedAt: number
+): void {
+	for (const [name, entry] of Object.entries(databases)) {
+		if (entry.state === 'waiting' || entry.state === 'restoring') delete databases[name];
+		else if (syncVerified && entry.state === 'copying')
+			Object.assign(entry, { state: 'copied', finishedAt: completedAt });
+		delete entry.restoreStep;
+	}
 }
 
 export interface CloneStatus {
@@ -173,8 +188,8 @@ export function createCloneStatus(options: {
 			let entry = record.databases[name];
 			if (!entry) {
 				if (Object.keys(record.databases).length >= MAX_DATABASES) {
-					// a resumed attempt that enumerates again re-adds the earlier names, one that does not keeps their count
-					record.databasesOmitted = Math.max(priorOmitted, omitted.add(name).size);
+					// an attempt that enumerates re-adds every earlier name, so its own count replaces the prior one
+					record.databasesOmitted = omitted.add(name).size;
 					return changed(true);
 				}
 				entry = record.databases[name] = { method: 'copy', state: 'copying' };

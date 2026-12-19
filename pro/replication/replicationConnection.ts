@@ -3600,17 +3600,18 @@ export function copyEarnsWholeRoute(copy: {
 	anchoredOnOwnLog: boolean;
 	ownLogEmpty: boolean;
 	filterStart: number;
-	sendsEveryTable: boolean;
+	/** Walks the catalog, so it is asked only once every cheaper condition holds. */
+	sendsEveryTable: boolean | (() => boolean);
 	ownGeneration: unknown;
 	peerTakesLogAnswer: boolean;
 }): string | undefined {
 	return !copy.projection &&
-		copy.sendsEveryTable &&
 		copy.anchoredInLogOrder &&
 		copy.filterStart === 0 &&
 		(copy.anchoredOnOwnLog || copy.ownLogEmpty) &&
 		typeof copy.ownGeneration === 'string' &&
-		copy.peerTakesLogAnswer
+		copy.peerTakesLogAnswer &&
+		(typeof copy.sendsEveryTable === 'function' ? copy.sendsEveryTable() : copy.sendsEveryTable)
 		? copy.ownGeneration
 		: undefined;
 }
@@ -11215,7 +11216,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									let joined: SnapshotJoin | undefined;
 									const ownId = getThisNodeId(auditStore);
 									// a peer can ask while this process is still between the restore and its proof
-									if (cloneMayProveJoinedDatabases() && readSnapshotJoin(auditStore)?.node === getThisNodeName()) {
+									let stampedHere = false;
+									if (cloneMayProveJoinedDatabases()) {
+										try {
+											stampedHere = readSnapshotJoin(auditStore)?.node === getThisNodeName();
+										} catch {
+											// an unreadable stamp is read again below, where it refuses the log answer
+										}
+									}
+									if (stampedHere) {
 										if (!ownLogProvenWhole(auditStore.rootStore))
 											logger.debug?.(
 												connectionId,
@@ -11966,7 +11975,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													anchoredOnOwnLog: Boolean(copyAnchors?.has(getThisNodeName())),
 													ownLogEmpty: anchorKey === 0,
 													filterStart: ownLogFilterStart(ownSubscription),
-													sendsEveryTable: sentTableSet() === replicatingTableSet(),
+													sendsEveryTable: () => sentTableSet() === replicatingTableSet(),
 													ownGeneration,
 													peerTakesLogAnswer: peerCapabilitiesLearned && peerSupportsLogAnswer(peerCapabilities),
 												});

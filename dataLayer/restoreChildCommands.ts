@@ -368,6 +368,7 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 			blobIntegrity === 'failed'
 				? { blob_integrity: 'unverified', waived: true, ...assessment }
 				: { blob_integrity: blobIntegrity, ...assessment };
+		if (options.scanEveryStore) reportStep('checking the remaining stores');
 		const storesRead = options.scanEveryStore ? scanRemainingStores(args, generation, staged) : undefined;
 		await (generation.rootStore as any).flush?.();
 		evidence = {

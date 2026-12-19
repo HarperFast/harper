@@ -70,6 +70,14 @@ async function startClusterWithMember(ctx, expected) {
 	return { leader, member };
 }
 
+/** The time a log line was written, from its leading ISO timestamp. */
+function lineTime(log, index) {
+	const start = log.lastIndexOf('\n', index) + 1;
+	const time = Date.parse(log.slice(start, start + 24));
+	ok(Number.isFinite(time), `no timestamp on log line: ${log.slice(start, start + 120)}`);
+	return time;
+}
+
 suite(
 	'Clone Node - nodes that joined by snapshot replay their log as the cluster changes (harper#5119)',
 	{ timeout: 900_000 },
@@ -611,7 +619,7 @@ suite(
 				startHarper(joinerCtx, joinerOptions),
 				startHarper(siblingCtx, siblingOptions),
 			]);
-			// a node whose start failed is still torn down if the other one started
+			// only a node whose start succeeded is torn down; a failed start reports its own error
 			for (const [index, outcome] of starts.entries()) {
 				if (outcome.status === 'fulfilled') started.push([joinerCtx, siblingCtx][index]);
 			}
@@ -623,14 +631,18 @@ suite(
 			await put(joiner, [record('from-joiner', 'joiner')]);
 			await waitForSameRows([...members, joiner, sibling], expected, 'the joiners and the members to agree');
 			await assertReplayedTo(joiner, members, 120_000);
-			// the old code answered these too when the copy started late, so the order is what the test checks
+			// an answer sent before the copy opened, or after it settled, would pass without the fix: each must fall
+			// inside the 45 s the first commit is held
 			const log = await readLog(joiner);
 			const copyOpen = log.indexOf(`[test] delaying first base-copy commit by 45000ms for db "${DATABASE}"`);
 			ok(copyOpen >= 0, `the sibling's copy into ${joiner.hostname} never reached its first commit`);
+			const heldUntil = lineTime(log, copyOpen) + 45_000;
 			for (const member of members) {
+				const answered = log.indexOf(replayLine(member));
+				ok(answered > copyOpen, `${joiner.hostname} answered ${member.hostname} before the sibling's copy was open`);
 				ok(
-					log.indexOf(replayLine(member)) > copyOpen,
-					`${joiner.hostname} answered ${member.hostname} before the sibling's copy was open`
+					lineTime(log, answered) < heldUntil,
+					`${joiner.hostname} answered ${member.hostname} only after the sibling's copy could have settled`
 				);
 			}
 		});
@@ -674,7 +686,7 @@ for (const [build, env, reason, copyLine] of [
 
 		after(() => teardownStarted(started));
 
-		test('a node joining by snapshot copies to it, replays to the leader, and every node agrees', async () => {
+		test('a node joining by snapshot starts a copy to it, replays to the leader, and every node agrees', async () => {
 			const members = [ctx.leader, ctx.older];
 			const joinerCtx = await whileWriting(members, expected, async () => {
 				const cloneCtx = await startCloneContext(ctx, ctx.leader, { namedTo: members });
