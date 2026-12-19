@@ -439,8 +439,12 @@ describe('analytics history reads', function () {
 		const originalWarn = analyticsLogger.warn;
 		const warnings = [];
 		analyticsLogger.warn = (...args) => warnings.push(args);
+		const fresh = [];
 		try {
-			for (let i = 0; i < 3; i++) await writeHistoryCycle(cycleAt(Date.now(), 20 + i));
+			for (let i = 0; i < 3; i++) {
+				fresh.push(Math.max(Date.now(), (fresh.at(-1) ?? 0) + 1));
+				await writeHistoryCycle(cycleAt(fresh[i], 20 + i));
+			}
 		} finally {
 			analyticsLogger.warn = originalWarn;
 		}
@@ -452,12 +456,13 @@ describe('analytics history reads', function () {
 		);
 		assert.strictEqual(calls.flush, 3, 'a flush on every cycle');
 		assert.strictEqual(calls.purgeLogs, 1, 'one purge within the hour');
-		const remaining = [...store.entries(0, 0, metric)];
+		const remaining = [...store.entries(0, 0, metric)].map((entry) => entry.key);
 		assert.ok(remaining.length < 23, `purged, ${remaining.length} entries left`);
 		assert.ok(
-			remaining.every((entry) => entry.key >= start + 190),
+			remaining.every((key) => key >= start + 190),
 			'only the newest files are left'
 		);
+		assert.deepStrictEqual(remaining.slice(-3), fresh, 'the cycles written since are kept');
 	});
 
 	it('reports a failed flush beside the rollup failure it follows', async () => {
