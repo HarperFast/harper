@@ -370,7 +370,7 @@ storage:
 - `backupExport` <VersionBadge version="v5.5.0" /> — How [`export_backup_archive`](../backups/operations.md#export_backup_archive) sends an archive to a store. Sub-options:
   - `allowPrivateNetworks` — Send to private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`); loopback, link-local and metadata addresses stay refused; _Default_: `false`
   - `timeout` — The whole export, from `1s` to `7d`; _Default_: `24h`
-  - `idleTimeout` — How long a request that sends a part may make no progress, from `1s` to `1h`; the final request that completes the archive is instead given up to 15 minutes; _Default_: `60s`
+  - `idleTimeout` — How long a request to the store may make no progress, from `1s` to `1h`; the one request that completes the archive is instead given up to 15 minutes; _Default_: `60s`
 - `restorePull` <VersionBadge version="v5.5.0" /> — How a [restore pulls an archive from a source](../backups/operations.md#from-a-url-s3-or-azure). Sub-options:
   - `allowPrivateNetworks` — Fetch from private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`); loopback, link-local and metadata addresses stay refused; _Default_: `false`
   - `timeout` — The whole fetch, from `1s` to `7d`; _Default_: `6h`

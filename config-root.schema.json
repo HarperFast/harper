@@ -896,7 +896,7 @@
 						},
 						"idleTimeout": {
 							"type": ["string", "number"],
-							"description": "The longest an export may wait on the store while a request that sends a part makes no progress; the request that completes the archive has its own 15 minute bound. A string accepts ms, s, m, h or d; a number is seconds. Between 1s and 1h. Default: '60s'"
+							"description": "The longest an export may wait on the store while a request to it makes no progress; the one request that completes the archive has its own 15 minute bound instead. A string accepts ms, s, m, h or d; a number is seconds. Between 1s and 1h. Default: '60s'"
 						}
 					}
 				},

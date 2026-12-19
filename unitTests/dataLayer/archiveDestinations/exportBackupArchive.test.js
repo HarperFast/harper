@@ -424,9 +424,12 @@ describe('archive destinations', function () {
 				await send(destinations[name](), first);
 				const failure = await failureOf(send(destinations[name](), second));
 				assert.strictEqual(failure.statusCode, 409);
+				// the S3 double has a custom endpoint, so Harper looks first; Azure refuses the block list
 				assert.match(
 					failure.message,
-					/already exists, so (the archive was not written|the store refused to complete the archive)/
+					name === 's3'
+						? /already exists, so the archive was not written/
+						: /already exists, so the store refused to complete the archive/
 				);
 				assert.ok(onlyObject().body.equals(first));
 				assert.strictEqual(store.state.uploads.size, 0, 'the refused upload was discarded');

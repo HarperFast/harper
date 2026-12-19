@@ -580,7 +580,7 @@ storage:
     idleTimeout: 60s # a request to the store making no progress, from 1s to 1h
 ```
 
-The export fails at `timeout`, counted from when the job starts reading the snapshot, or when a request that sends a part makes no progress for `idleTimeout`. The final request, which completes the archive, is given up to 15 minutes, since a store can take that long to assemble a large object. Time spent reading the snapshot from disk between parts does not count as idle. A change takes effect after a restart.
+The export fails at `timeout`, counted from when the job starts reading the snapshot, or when a request to the store makes no progress for `idleTimeout`. The one exception is the final request, which completes the archive: it is given up to 15 minutes, since a store can take that long to assemble a large object. Time spent reading the snapshot from disk between parts does not count as idle. A change takes effect after a restart.
 
 ### What an export does not do
 

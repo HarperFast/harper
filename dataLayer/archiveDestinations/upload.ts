@@ -263,7 +263,7 @@ function commitFailure(error: unknown, description: string): Error {
 		// not `alreadyExists`: a completion an intermediary sent twice is refused the second time
 		return scrubbed(
 			new ClientError(
-				`${description} already exists, so the store refused to complete the archive; send 'overwrite': true in the destination to replace it, and check the object first if this export was retried on the way`,
+				`${description} already exists, so the store refused to complete the archive; send 'overwrite': true in the destination to replace it. If no object was expected there, compare its size with this archive's: a completion whose answer was lost is refused when it is sent again`,
 				409
 			)
 		);
