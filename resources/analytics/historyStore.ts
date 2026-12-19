@@ -15,6 +15,7 @@ import {
 	decodeBlock,
 	encodeBlock,
 	foldState,
+	mergeSeries,
 	newState,
 	stateFromRow,
 } from './historyBlock.ts';
@@ -54,7 +55,7 @@ export function tiersFrom(config: unknown): Tier[] {
 	return tiers;
 }
 
-// Per metric, per entry; the rest fold into the metric's overflow series, which marks the block incomplete
+// Per metric, per entry; the rest fold into the metric's overflow series
 export const MAX_SERIES_PER_ENTRY = 1000;
 // Over the store's life; ids are never reclaimed in this release
 export const MAX_SERIES_PER_METRIC = 10000;
@@ -65,7 +66,6 @@ const LOG_MAX_SIZE = 4 * 1024 * 1024;
 export const MAX_BUCKETS_PER_ROLLUP = 64;
 const LAST_SEEN_PERSIST_INTERVAL = HOUR;
 const PURGE_INTERVAL = HOUR;
-const NO_PREVIOUS = -1;
 const ALL = Symbol('all blocks');
 const NONE = Symbol('no blocks');
 
@@ -73,10 +73,6 @@ const NONE = Symbol('no blocks');
 const STRUCTURES_KEY = ['x', 'structures'];
 const META_KEY = ['x', 'meta'];
 const METRIC_KEY_PREFIX = 'm:';
-const MIN_FIELD = '#min';
-const MAX_FIELD = '#max';
-const PREVIOUS_FIELD = '#prev';
-const CONTINUOUS_FIELD = '#cont';
 
 const Structon = createStructon(Packr) as unknown as typeof Packr;
 const structuresPackr = new Packr({ useRecords: false, moreTypes: false });
@@ -84,14 +80,8 @@ const structuresPackr = new Packr({ useRecords: false, moreTypes: false });
 export type Labels = Record<string, any>;
 
 export interface Entry {
+	// a tier-1 entry: its cycle's first hdb_analytics id; a rollup entry: its bucket's start
 	key: number;
-	// the lowest and highest hdb_analytics id the entry's cycles minted
-	min: number;
-	max: number;
-	// the max id of the cycle that ran before the entry's first cycle, in the same process; NO_PREVIOUS after a start
-	previous: number;
-	// every source cycle followed the one before it
-	continuous: boolean;
 	metrics: string[];
 	// decoded while the entry's bytes are current; undefined for a metric whose block could not be decoded
 	blocks: Map<string, DecodedBlock | undefined>;
@@ -104,9 +94,8 @@ export interface CycleRow {
 
 export interface Cycle {
 	rows: CycleRow[];
+	// the first hdb_analytics id the cycle minted
 	min: number;
-	max: number;
-	previous: number | undefined;
 }
 
 interface MetricInfo {
@@ -278,15 +267,7 @@ export class HistoryStore {
 						blocks.set(metric, undefined);
 					}
 				}
-				yield {
-					key: timestamp,
-					min: record[MIN_FIELD],
-					max: record[MAX_FIELD],
-					previous: record[PREVIOUS_FIELD],
-					continuous: record[CONTINUOUS_FIELD] === 1,
-					metrics,
-					blocks,
-				};
+				yield { key: timestamp, metrics, blocks };
 			}
 		} finally {
 			(iterator as any).close?.();
@@ -347,11 +328,11 @@ export class HistoryStore {
 			const pause = budget.pause();
 			if (pause) await pause;
 		}
-		const previous = cycle.previous ?? NO_PREVIOUS;
-		await this.#append(0, cycle.min, cycle.min, cycle.max, previous, true, fields, staged);
+		const key = await this.#append(0, cycle.min, fields, staged);
 		if (this.firstKey === undefined) {
-			this.firstKey = cycle.min;
-			this.db.putSync(META_KEY, { firstKey: cycle.min });
+			// the cutover: reads take hdb_analytics rows below it and the store from it on
+			this.db.putSync(META_KEY, { firstKey: key });
+			this.firstKey = key;
 		}
 	}
 
@@ -372,15 +353,13 @@ export class HistoryStore {
 			info = { lastSeen: 0, persistedLastSeen: 0, attributes: [], attributeKey: '[]', seriesCount: 0 };
 			staged.metrics.set(metric, info);
 		}
-		let incomplete = false;
 		let entries = [...series];
 		let overflow: SeriesState | undefined;
 		if (entries.length > MAX_SERIES_PER_ENTRY) {
 			entries.sort((a, b) => observationsOf(b.state) - observationsOf(a.state));
 			overflow = newState();
-			for (const extra of entries.slice(MAX_SERIES_PER_ENTRY - 1)) foldState(overflow, extra.state);
+			for (const extra of entries.slice(MAX_SERIES_PER_ENTRY - 1)) mergeSeries(overflow, extra.state);
 			entries = entries.slice(0, MAX_SERIES_PER_ENTRY - 1);
-			incomplete = true;
 		}
 		const ids: number[] = [];
 		const states: SeriesState[] = [];
@@ -392,8 +371,7 @@ export class HistoryStore {
 						`series:${metric}`,
 						`Analytics history keeps at most ${MAX_SERIES_PER_METRIC} series of '${metric}'; new ones are counted in '${OVERFLOW_PATH}'`
 					);
-					overflow = overflow ? foldState(overflow, state) : foldState(newState(), state);
-					incomplete = true;
+					overflow = mergeSeries(overflow ?? newState(), state);
 					continue;
 				}
 				id = this.#stageSeries(labels, staged);
@@ -406,7 +384,7 @@ export class HistoryStore {
 			const key = seriesKey(labels);
 			const id = this.#seriesIdByKey.get(key) ?? staged.seriesIdByKey.get(key) ?? this.#stageSeries(labels, staged);
 			const index = ids.indexOf(id);
-			if (index >= 0) foldState(states[index], overflow);
+			if (index >= 0) mergeSeries(states[index], overflow);
 			else {
 				ids.push(id);
 				states.push(overflow);
@@ -415,7 +393,7 @@ export class HistoryStore {
 		if (rows) this.#stageCatalog(metric, info, rows, time, staged);
 		// every block carries its percentiles, so a read that does not fold never decodes a histogram
 		for (const state of states) addPercentileColumns(state);
-		return { incomplete, ids, states };
+		return { ids, states };
 	}
 
 	#stageSeries(labels: Labels, staged: Staged): number {
@@ -457,26 +435,13 @@ export class HistoryStore {
 	 * Definitions first, synced, then the entry: a log entry readable after a crash never references a series or a
 	 * structure that was not durable before it was appended.
 	 */
-	async #append(
-		tierIndex: number,
-		key: number,
-		min: number,
-		max: number,
-		previous: number,
-		continuous: boolean,
-		fields: Record<string, any>,
-		staged: Staged
-	): Promise<void> {
+	async #append(tierIndex: number, key: number, fields: Record<string, any>, staged: Staged): Promise<number> {
 		const newest = this.newestKey(tierIndex);
 		if (newest !== undefined && key <= newest) {
 			// keys strictly increase within a tier, so a reader can stop at the first one past its window
 			key = nextDouble(newest);
 		}
 		const record: Record<string, any> = {};
-		record[MIN_FIELD] = min;
-		record[MAX_FIELD] = max;
-		record[PREVIOUS_FIELD] = previous;
-		record[CONTINUOUS_FIELD] = continuous ? 1 : 0;
 		for (const field of Object.keys(fields).sort()) record[field] = fields[field];
 		let defined = false;
 		try {
@@ -507,6 +472,7 @@ export class HistoryStore {
 		}
 		this.#newest[tierIndex] = key;
 		this.#newestKnown[tierIndex] = true;
+		return key;
 	}
 
 	#applyStaged(staged: Staged) {
@@ -559,65 +525,54 @@ export class HistoryStore {
 		return folded;
 	}
 
+	// A missing source cycle is a gap in the bucket, as a missing row is in a table fold; a block that could not be
+	// decoded was logged when it was read and is left out the same way.
 	async #writeRollup(tierIndex: number, bucketStart: number, sources: Entry[], budget: EventLoopBudget) {
-		const byMetric = new Map<string, { incomplete: boolean; series: Map<number, SeriesState> }>();
-		let continuous = sources[0].continuous;
-		for (let i = 0; i < sources.length; i++) {
-			const source = sources[i];
-			if (i > 0 && (!source.continuous || source.previous !== sources[i - 1].max)) continuous = false;
+		const byMetric = new Map<string, Map<number, SeriesState>>();
+		for (const source of sources) {
 			for (const [metric, block] of source.blocks) {
-				if (!block) {
-					// a source block that cannot be read is not folded, so the bucket cannot vouch for that cycle
-					continuous = false;
-					continue;
-				}
+				if (!block) continue;
 				let folding = byMetric.get(metric);
-				if (!folding) byMetric.set(metric, (folding = { incomplete: false, series: new Map() }));
-				if (block.incomplete) folding.incomplete = true;
+				if (!folding) byMetric.set(metric, (folding = new Map()));
 				block.ids.forEach((id, index) => {
-					const existing = folding.series.get(id);
+					const existing = folding.get(id);
 					if (existing) foldState(existing, block.states[index]);
-					else folding.series.set(id, block.states[index]);
+					else folding.set(id, block.states[index]);
 				});
 				const pause = budget.pause();
 				if (pause) await pause;
 			}
 		}
-		const folded = new Map<string, { incomplete: boolean; series: { labels: Labels; state: SeriesState }[] }>();
+		const folded = new Map<string, { labels: Labels; state: SeriesState }[]>();
 		for (const [metric, folding] of byMetric) {
 			const series = [];
-			for (const [id, state] of folding.series) {
+			for (const [id, state] of folding) {
 				const labels = this.#seriesById.get(id);
 				if (labels) series.push({ labels, state });
 			}
-			folded.set(metric, { incomplete: folding.incomplete, series });
+			folded.set(metric, series);
 		}
-		const last = sources[sources.length - 1];
-		await this.writeFolded(tierIndex, bucketStart, sources[0].min, last.max, sources[0].previous, continuous, folded);
+		// written even when nothing folded, so the cursor moves past the bucket
+		await this.writeFolded(tierIndex, bucketStart, folded);
 	}
 
 	/** Writes an entry of already folded series, as the rollup does. */
 	async writeFolded(
 		tierIndex: number,
 		key: number,
-		min: number,
-		max: number,
-		previous: number,
-		continuous: boolean,
-		byMetric: Map<string, { incomplete?: boolean; series: { labels: Labels; state: SeriesState }[] }>
+		byMetric: Map<string, { labels: Labels; state: SeriesState }[]>
 	): Promise<void> {
 		const budget = new EventLoopBudget();
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
-		for (const [metric, folding] of byMetric) {
-			const block = this.#prepareBlock(metric, folding.series, staged, key);
+		for (const [metric, series] of byMetric) {
+			const block = this.#prepareBlock(metric, series, staged, key);
 			if (!block) continue;
-			if (folding.incomplete) block.incomplete = true;
 			fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();
 			if (pause) await pause;
 		}
-		await this.#append(tierIndex, key, min, max, previous, continuous, fields, staged);
+		await this.#append(tierIndex, key, fields, staged);
 	}
 
 	/** After each cycle: a flush moves every log's flushed position (log-only commits leave nothing to flush otherwise),

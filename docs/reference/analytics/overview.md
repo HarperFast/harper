@@ -535,7 +535,7 @@ Type: `array`
 
 Default: `[{ retention: '48h' }, { period: 600, retention: '30d' }, { period: 3600, retention: '365d' }]`
 
-Retention of the three history tiers, and the bucket length of tiers 2 and 3 in seconds. Tier 1 holds one record per aggregation period and takes no `period`; tier 3's `period` must be a larger whole multiple of tier 2's. `retention` is a duration (`'30d'`, `'12h'`) or a number of seconds. Changing a tier's `period` starts that tier empty; its older history is then read from the other tiers and from `hdb_analytics`.
+Retention of the three history tiers, and the bucket length of tiers 2 and 3 in seconds. Tier 1 holds one record per aggregation period and takes no `period`; tier 3's `period` must be a larger whole multiple of tier 2's. `retention` is a duration (`'30d'`, `'12h'`) or a number of seconds. Changing a tier's `period` starts that tier empty; until it fills, a read that would use it reads the finer tiers, which reach back only as far as their own retention.
 
 ```yaml
 analytics:
