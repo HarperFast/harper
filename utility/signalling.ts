@@ -5,8 +5,8 @@ import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
 import { getServerItcHandlers, sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
 
-// start() runs synchronously, as a direct call would, so the local handler starts in the caller's
-// turn; only its synchronous throw is turned into a rejection.
+// Starts the leg in the caller's turn, as a direct call would; a synchronous throw (a failed first
+// load of the handlers) must not stop the other leg from starting.
 function settleable(start: () => unknown): Promise<unknown> {
 	try {
 		return Promise.resolve(start());
@@ -15,15 +15,16 @@ function settleable(start: () => unknown): Promise<unknown> {
 	}
 }
 
-// Await BOTH the local handler and the cross-worker broadcast. The local handler is what
-// rebuilds THIS thread's cache; firing it un-awaited let the originating worker return success
-// before its own cache caught up, so the next request it served observed stale state even though
-// the op awaited propagation to the other workers — the originator half of #1497. On the
-// concurrent path, a strict broadcast's failure (the restore close barrier, which the catch below
-// rethrows) is raised without waiting for a stalled local drain. Destructive abort/completion can
-// order peers first so the local admission fence remains in place until remote workers have
-// processed the same transition; later rounds reach a worker that joined during the first one,
-// which would otherwise keep its inherited fence, so they run even if the local handler failed.
+// On success, await BOTH the local handler and the cross-worker broadcast. The local handler is
+// what rebuilds THIS thread's cache; firing it un-awaited let the originating worker return
+// success before its own cache caught up, so the next request it served observed stale state even
+// though the op awaited propagation to the other workers — the originator half of #1497. On the
+// concurrent path, a restore close failure from either leg is raised at once (the catch below
+// rethrows it), without waiting for the other; any other failure waits for the peers first.
+// Destructive abort/completion can order peers first so the local admission fence remains in
+// place until remote workers have processed the same transition; later rounds reach a worker that
+// joined during the first one, which would otherwise keep its inherited fence, so they run even if
+// the local handler failed.
 export async function signalSchemaChange(
 	message: any,
 	{
