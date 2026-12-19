@@ -214,6 +214,14 @@ describe('the sessions left to close', () => {
 		assert.equal(statSync(path).mode & 0o777, 0o600);
 	});
 
+	it('stops retrying a session 30 days after it was recorded', () => {
+		const path = join(directory, 'unclosed.json');
+		const day = 24 * 60 * 60 * 1000;
+		const recent = { leaderURL: 'https://a:9925', sessionId: 'recent', createdAt: 25 * day };
+		saveUnclosedLeaderSessions(path, [{ leaderURL: 'https://a:9925', sessionId: 'stale', createdAt: 1 }, recent]);
+		assert.deepEqual(readUnclosedLeaderSessions(path, 31 * day), [recent]);
+	});
+
 	it('removes the file once nothing is left to close', () => {
 		const path = join(directory, 'unclosed.json');
 		saveUnclosedLeaderSessions(path, [{ leaderURL: 'https://a:9925', sessionId: 's', createdAt: 1 }]);

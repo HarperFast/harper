@@ -104,7 +104,10 @@ export function removeSavedLeaderSession(path: string): void {
 	rmSync(path, { force: true });
 }
 
-/** Sessions this node opened and the leader has not yet confirmed closed, live ones only. */
+// a leader that never answers a logout, such as one retired after a repoint, would otherwise keep an entry forever
+const UNCLOSED_SESSION_RETRY_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Sessions this node opened and the leader has not yet confirmed closed, live ones only, for at most 30 days. */
 export function readUnclosedLeaderSessions(path: string, now = Date.now()): SavedLeaderSession[] {
 	let saved: unknown;
 	try {
@@ -117,7 +120,8 @@ export function readUnclosedLeaderSessions(path: string, now = Date.now()): Save
 			typeof session?.leaderURL === 'string' &&
 			typeof session.sessionId === 'string' &&
 			session.sessionId &&
-			!(typeof session.expiresAt === 'number' && session.expiresAt <= now)
+			!(typeof session.expiresAt === 'number' && session.expiresAt <= now) &&
+			!(typeof session.createdAt === 'number' && now - session.createdAt > UNCLOSED_SESSION_RETRY_MS)
 	);
 }
 

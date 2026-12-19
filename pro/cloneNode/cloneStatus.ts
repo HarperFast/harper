@@ -108,6 +108,8 @@ export interface CloneStatus {
 export function createCloneStatus(options: {
 	write: (record: CloneStatusRecord) => unknown;
 	leader?: string;
+	/** Other configured URLs, such as an explicit replication one, whose userinfo is scrubbed too. */
+	otherURLs?: (string | undefined)[];
 	startedAt: number;
 	/** The record an unfinished attempt left, whose per-database entries a resumed one keeps. */
 	prior?: Partial<CloneStatusRecord> | null;
@@ -132,11 +134,11 @@ export function createCloneStatus(options: {
 	if (priorOmitted) record.databasesOmitted = priorOmitted;
 	// The URL as configured can hold userinfo no pattern would recognize, such as a password with a space, and
 	// URLs derived from it (the replication one) carry the same userinfo with another scheme or port.
-	const userinfo = configuredUserinfo(options.leader);
+	const userinfos = [options.leader, ...(options.otherURLs ?? [])].map(configuredUserinfo).filter(Boolean) as string[];
 	const scrub = (text: unknown) => {
 		if (text === undefined || text === null || !options.leader) return safeStatusText(text);
 		let line = String(text).replaceAll(options.leader, leader ?? 'the leader');
-		if (userinfo) line = line.replaceAll(`${userinfo}@`, '');
+		for (const userinfo of userinfos) line = line.replaceAll(`${userinfo}@`, '');
 		return safeStatusText(line);
 	};
 	const omitted = new Set<string>();

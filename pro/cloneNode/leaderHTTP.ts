@@ -118,7 +118,7 @@ export async function readPackageResponse(response: IncomingMessage): Promise<st
  * holding `:digits` is left as written. A URL without a port keeps none.
  */
 export function withReplicationPort(url: string, port: number | string): string {
-	const scheme = url.replace(/^http:\/\//, 'ws://').replace(/^https:\/\//, 'wss://');
+	const scheme = url.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
 	const authorityStart = scheme.indexOf('://') + 3;
 	if (authorityStart < 3) return scheme;
 	const rest = scheme.slice(authorityStart);

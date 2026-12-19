@@ -129,6 +129,7 @@ describe('withReplicationPort', () => {
 		assert.equal(withReplicationPort('https://leader:9925', 9933), 'wss://leader:9933');
 		assert.equal(withReplicationPort('http://leader:9925/', 9933), 'ws://leader:9933/');
 		assert.equal(withReplicationPort('http://leader', 9933), 'ws://leader');
+		assert.equal(withReplicationPort('HTTPS://leader:9925', 9933), 'wss://leader:9933');
 	});
 
 	it('leaves a userinfo holding :digits as written', () => {

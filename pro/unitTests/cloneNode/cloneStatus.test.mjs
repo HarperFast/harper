@@ -151,6 +151,17 @@ describe('cloneStatus', () => {
 		assert.equal(status.record.message, 'no certificate for wss://leader.example:9933');
 	});
 
+	it('removes the userinfo of an explicitly configured replication URL', () => {
+		const status = createCloneStatus({
+			write() {},
+			leader: 'https://leader.example:9925',
+			otherURLs: ['wss://repl:other secret@leader.example:9933', undefined],
+			startedAt: 1,
+		});
+		status.update({ message: 'could not reach wss://repl:other secret@leader.example:9933' });
+		assert.equal(status.record.message, 'could not reach wss://leader.example:9933');
+	});
+
 	it('removes userinfo from derived URLs when the configured leader host has capitals', () => {
 		const leader = 'https://admin:two words@Leader.Example:9925';
 		const status = createCloneStatus({ write() {}, leader, startedAt: 1 });
