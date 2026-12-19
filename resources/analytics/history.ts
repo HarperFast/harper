@@ -6,6 +6,7 @@ import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { resolveDatabaseStorageRoot } from '../databases.ts';
 import { HistoryStore, tiersFrom, type Cycle, type Tier } from './historyStore.ts';
 import { historyConfigured } from './historyConfig.ts';
+import { ServerError } from '../../utility/errors/hdbError.ts';
 
 const log = harperLogger.forComponent('analytics');
 
@@ -46,6 +47,18 @@ export function getHistoryStore(): HistoryStore | undefined {
 /** Whether this thread keeps and reads history: on the main thread, with the setting on, and not shut down. */
 export function historyActive(): boolean {
 	return !unavailable && isMainThread && historyConfigured();
+}
+
+/**
+ * The store an analytics read uses: undefined when history is off, so the read is the table's. With history on, the
+ * table no longer answers the time from the store's first entry on, so a store that cannot be consulted (an open that
+ * failed, shutdown, a thread that is not main) is a retryable error rather than a table answer.
+ */
+export function historyStoreForRead(): HistoryStore | undefined {
+	if (!historyConfigured()) return undefined;
+	const opened = getHistoryStore();
+	if (!opened) throw new ServerError('Analytics history is not available right now; try again shortly', 503);
+	return opened;
 }
 
 export async function writeHistoryCycle(cycle: Cycle): Promise<void> {

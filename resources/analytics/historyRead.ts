@@ -5,7 +5,6 @@ import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { PERCENTILE_NAMES } from './historyHistogram.ts';
 import { type SeriesState, foldState, newState, stateFromRow, stateToRow } from './historyBlock.ts';
 import { type Entry, type HistoryStore, nextDouble, seriesKey } from './historyStore.ts';
-import { getHistoryStore } from './history.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
 
 const LABEL_ATTRIBUTES = new Set([...SERIES_ATTRIBUTES, 'node']);
@@ -72,12 +71,35 @@ export function chooseTier(
 }
 
 /**
- * The store's answer for `metric`, or undefined when the table answers the whole read: history off, not on the main
- * thread, a store that has written nothing yet, or a window that ends before the store's first entry.
+ * The tiers a read may use, coarsest last, and the one it starts from. A `bucket_ms` that no tier keeping data back to
+ * `start_time` divides is answered from the coarsest tier that fits in a bucket and does, each entry in the bucket its
+ * timestamp falls in.
  */
-export function historyRead(metric: string, options: HistoryReadOptions): AsyncIterable<Metric> | undefined {
-	const store = getHistoryStore();
-	const cutover = store?.firstKey;
+export function tiersFor(
+	store: HistoryStore,
+	startTime: number | undefined,
+	bucketMs: number | undefined,
+	now = Date.now()
+): { usable: number[]; startIndex: number } {
+	const dividing = usableTiers(store, bucketMs);
+	const startIndex = chooseTier(store, dividing, startTime, bucketMs, now);
+	if (!bucketMs || startTime == null || startTime >= now - store.tiers[dividing[startIndex]].retention)
+		return { usable: dividing, startIndex };
+	const fitting = [];
+	store.tiers.forEach((tier, index) => (index === 0 || tier.period <= bucketMs) && fitting.push(index));
+	return { usable: fitting, startIndex: chooseTier(store, fitting, startTime, bucketMs, now) };
+}
+
+/**
+ * The store's answer for `metric`, or undefined when the table answers the whole read: a store that has written nothing
+ * yet, or a window that ends before the store's first entry.
+ */
+export function historyRead(
+	store: HistoryStore,
+	metric: string,
+	options: HistoryReadOptions
+): AsyncIterable<Metric> | undefined {
+	const cutover = store.firstKey;
 	if (cutover === undefined || (options.endTime != null && options.endTime <= cutover)) return undefined;
 	return readHistory(store, metric, options);
 }
@@ -94,7 +116,7 @@ export async function* readHistory(
 	const { bucketMs, getAttributes } = options;
 	const start = options.startTime ?? 0;
 	const end = options.endTime ?? Infinity;
-	const usable = usableTiers(store, bucketMs);
+	const { usable, startIndex } = tiersFor(store, options.startTime, bucketMs);
 	const filter = options.conditions.length
 		? compileConditions(options.conditions, 'and', CONDITION_TABLE, undefined, undefined)
 		: undefined;
@@ -126,13 +148,7 @@ export async function* readHistory(
 		// a fold needs the histograms; a row of one entry takes the percentiles stored with it
 		folds: bucketMs !== undefined,
 	};
-	const sources = plan(
-		context,
-		start,
-		end,
-		chooseTier(store, usable, options.startTime, bucketMs),
-		new EventLoopBudget()
-	);
+	const sources = plan(context, start, end, startIndex, new EventLoopBudget());
 	const budget = new EventLoopBudget();
 	if (!bucketMs) {
 		for await (const piece of sources) {
@@ -308,11 +324,10 @@ function finite(value: number): number | undefined {
 
 /** Custom metrics the store saw within the window; undefined when history is not active here. */
 export function historyMetricNames(
+	store: HistoryStore,
 	builtins: Set<string>,
 	window: number
-): { names: string[]; tableSince?: number; tableUntil?: number } | undefined {
-	const store = getHistoryStore();
-	if (!store) return undefined;
+): { names: string[]; tableSince?: number; tableUntil?: number } {
 	const since = Date.now() - window;
 	const names = [];
 	for (const name of store.metricNames()) {
@@ -324,8 +339,11 @@ export function historyMetricNames(
 }
 
 /** describe_metric from the store's catalog; undefined when the store does not hold the metric. */
-export function historyDescribe(metric: string): { attributes: { name: string; type: string }[] } | undefined {
-	const attributes = getHistoryStore()?.attributes(metric);
+export function historyDescribe(
+	store: HistoryStore,
+	metric: string
+): { attributes: { name: string; type: string }[] } | undefined {
+	const attributes = store.attributes(metric);
 	if (!attributes) return undefined;
 	return { attributes: [{ name: 'node', type: 'string' }, ...attributes.map(([name, type]) => ({ name, type }))] };
 }

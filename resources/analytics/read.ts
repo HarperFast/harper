@@ -18,7 +18,7 @@ import { validateGetAnalytics } from '../../validation/analyticsValidator.ts';
 import { handleHDBError, hdbErrors } from '../../utility/errors/hdbError.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
 import { historyDescribe, historyMetricNames, historyRead } from './historyRead.ts';
-import { historyActive } from './history.ts';
+import { historyStoreForRead } from './history.ts';
 
 // default to one week time window for finding custom metrics
 const defaultCustomMetricWindow = 1000 * 60 * 60 * 24 * 7;
@@ -343,7 +343,10 @@ function conformCondition(condition: Condition): Condition {
 	};
 }
 
-async function* coalesceResults(results: Metric[], window: number): AsyncGenerator<Metric> {
+async function* coalesceResults(
+	results: Iterable<Metric> | AsyncIterable<Metric>,
+	window: number
+): AsyncGenerator<Metric> {
 	let coalesceId: any;
 	for await (const result of results) {
 		const id = result.id;
@@ -371,12 +374,13 @@ interface GetAnalyticsOpts {
 }
 
 export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetAnalyticsResponse> {
-	if (!historyActive()) return tableGet(metric, opts);
+	const store = historyStoreForRead();
+	if (!store) return tableGet(metric, opts);
 	const { getAttributes, additionalConditions, log: logName } = opts ?? {};
 	const conditions: Conditions = [];
 	if (logName !== undefined) conditions.push({ attribute: 'log', comparator: 'equals', value: logName });
 	if (additionalConditions) conditions.push(...additionalConditions.map(conformCondition));
-	const history = historyRead(metric, {
+	const history = historyRead(store, metric, {
 		getAttributes,
 		startTime: opts?.startTime,
 		endTime: opts?.endTime,
@@ -389,13 +393,17 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 				startTime,
 				endTime,
 				bucketMs: undefined,
-				// a bucketed table read does not coalesce, so the rows this fold buckets are not coalesced either
-				coalesceTime: withNode ? undefined : opts?.coalesceTime,
+				// coalesced once, below, over both sources
+				coalesceTime: undefined,
 				getAttributes:
 					withNode && !selectsAll(getAttributes) ? [...withBucketInputs(getAttributes), 'node'] : getAttributes,
 			})) as AsyncIterable<Metric>,
 	});
-	return history ?? tableGet(metric, opts);
+	if (!history) return tableGet(metric, opts);
+	// a bucketed read does not coalesce, as today's table path does not
+	if (opts?.coalesceTime && !opts.bucketMs)
+		return coalesceResults(history, envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000);
+	return history;
 }
 
 async function tableGet(metric: string, opts?: GetAnalyticsOpts): Promise<GetAnalyticsResponse> {
@@ -516,7 +524,8 @@ export async function listMetrics(
 	}
 
 	if (metricTypes.includes('custom')) {
-		const fromHistory = historyActive() ? historyMetricNames(new Set<string>(builtins), customWindow) : undefined;
+		const store = historyStoreForRead();
+		const fromHistory = store ? historyMetricNames(store, new Set<string>(builtins), customWindow) : undefined;
 		if (fromHistory && fromHistory.tableSince === undefined) {
 			metrics.push(...fromHistory.names);
 			return metrics;
@@ -574,7 +583,8 @@ export function describeMetricOp(req: DescribeMetricRequest): Promise<DescribeMe
 }
 
 export async function describeMetric(metric: string): Promise<DescribeMetricResponse> {
-	const described = historyDescribe(metric);
+	const store = historyStoreForRead();
+	const described = store ? historyDescribe(store, metric) : undefined;
 	if (described) return described;
 	const lastEntrySearch: any = {
 		conditions: [{ attribute: 'metric', comparator: 'equals', value: metric }],
