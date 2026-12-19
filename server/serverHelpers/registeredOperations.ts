@@ -573,6 +573,9 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 	port.unref();
 	let open = true;
+	// the producer closes the port when it gives up waiting, which a pull must not then wait out
+	let peerClosed = false;
+	port.once('close', () => (peerClosed = true));
 	const close = (cancel: boolean) => {
 		if (!open) return;
 		open = false;
@@ -585,6 +588,8 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 	};
 	const pull = () =>
 		new Promise<any>((resolve, reject) => {
+			if (peerClosed)
+				return reject(new ServerError('The thread producing an operation result stopped before it finished', 503));
 			const onMessage = (reply: any) => {
 				clearTimeout(timer);
 				port.off('close', onClose);
