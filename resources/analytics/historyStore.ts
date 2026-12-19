@@ -53,6 +53,9 @@ export function tiersFrom(config: unknown): Tier[] {
 		const retention = Math.round(parseDurationMs(entry.retention));
 		if (retention > 0) tiers[index].retention = retention;
 	});
+	// a tier keeps a bucket's cycles until the next tier has rolled the bucket up, as the config validator requires
+	for (let index = 0; index < tiers.length - 1; index++)
+		tiers[index].retention = Math.max(tiers[index].retention, 2 * tiers[index + 1].period);
 	return tiers;
 }
 

@@ -539,6 +539,7 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 			let done = false;
 			while (items.length < STREAM_CHUNK_ITEMS && !finished) {
 				const step = await iterator.next();
+				if (finished) return;
 				if (step.done) {
 					done = true;
 					break;
@@ -659,12 +660,18 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 					turn = result.catch(() => {});
 					return result;
 				},
-				async return() {
-					close(!done);
-					done = true;
-					items = [];
-					index = 0;
-					return { done: true, value: undefined };
+				// after the calls before it, as an async generator's return() is
+				return() {
+					const result = turn.then(() => {
+						close(!done);
+						done = true;
+						items = [];
+						index = 0;
+						failure = undefined;
+						return { done: true, value: undefined };
+					});
+					turn = result.catch(() => {});
+					return result;
 				},
 			});
 		},
