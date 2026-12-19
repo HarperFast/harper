@@ -19,7 +19,8 @@ const {
 	resetHistoryForTests,
 	HISTORY_DIR,
 } = require('#src/resources/analytics/history');
-const { chooseTier } = require('#src/resources/analytics/historyRead');
+const { chooseTier, readHistory } = require('#src/resources/analytics/historyRead');
+const { stateFromRow } = require('#src/resources/analytics/historyBlock');
 const { MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore');
 const { RELATIVE_ERROR } = require('#src/resources/analytics/historyHistogram');
 const analytics = require('#src/resources/analytics/write');
@@ -257,6 +258,32 @@ describe('analytics history reads', function () {
 		assert.deepStrictEqual(
 			ids,
 			[...ids].sort((a, b) => a - b)
+		);
+	});
+
+	it('lets a coarse bucket that runs past end_time stand in when the finer tiers no longer hold its part', async () => {
+		const store = getHistoryStore();
+		const metric = 'history-edge';
+		// older than tier 1's retention, so the read starts from tier 2, and tier 1 holds none of it
+		const base = Math.floor((Date.now() - 200000) / 1000) * 1000;
+		const series = [
+			{ labels: { metric, path: 'p' }, state: stateFromRow({ metric, path: 'p', count: 3, period: 250 }) },
+		];
+		for (let key = base; key < base + 5000; key += 1000) await store.writeFolded(1, key, new Map([[metric, series]]));
+		store.firstKey = base - 60000;
+		const rows = await collect(
+			readHistory(store, metric, {
+				startTime: base + 500,
+				endTime: base + 3500,
+				conditions: [],
+				hostname: async () => server.hostname,
+				tableRead: async () => [],
+			})
+		);
+		// the bucket that starts before start_time is out by its key; the one that ends after end_time stands in
+		assert.deepStrictEqual(
+			rows.map((row) => row.id),
+			[base + 1000, base + 2000, base + 3000]
 		);
 	});
 

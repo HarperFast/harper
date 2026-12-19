@@ -46,13 +46,22 @@ const historyTiersConstraints = array
 		}).unknown(false)
 	)
 	.max(3)
-	.custom((tiers: { period?: number }[], helpers: any) => {
+	.custom((tiers: { period?: number; retention?: number | string }[], helpers: any) => {
 		if (tiers[0]?.period !== undefined)
 			return helpers.message('analytics.historyTiers[0] takes no period: tier 1 holds one entry per aggregation cycle');
 		const second = tiers[1]?.period ?? 600;
 		const third = tiers[2]?.period ?? 3600;
 		if (third <= second || third % second !== 0)
 			return helpers.message('analytics.historyTiers[2].period must be a larger whole multiple of the tier 2 period');
+		// a tier must keep a bucket's cycles until the next tier has rolled the bucket up
+		const retentions = [0, 1].map((i) => hdbUtils.parseDurationMs(tiers[i]?.retention ?? ['48h', '30d'][i]));
+		const periods = [second * 1000, third * 1000];
+		for (const i of [0, 1]) {
+			if (retentions[i] < 2 * periods[i])
+				return helpers.message(
+					`analytics.historyTiers[${i}].retention must be at least twice the tier ${i + 2} period`
+				);
+		}
 		return tiers;
 	})
 	.optional()
