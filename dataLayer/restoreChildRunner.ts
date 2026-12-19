@@ -132,6 +132,48 @@ export function childExecArgv(parentExecArgv: string[], heapMb?: number): string
 	return kept;
 }
 
+// Node's own NODE_OPTIONS tokenizer, not a shell's.
+function splitNodeOptions(nodeOptions: string): string[] {
+	const args: string[] = [];
+	let quoted = false;
+	let startsArg = true;
+	for (let i = 0; i < nodeOptions.length; i++) {
+		let char = nodeOptions[i];
+		if (char === '\\' && quoted) char = nodeOptions[++i] ?? '';
+		else if (char === ' ' && !quoted) {
+			startsArg = true;
+			continue;
+		} else if (char === '"') {
+			quoted = !quoted;
+			continue;
+		}
+		if (startsArg) args.push(char);
+		else args[args.length - 1] += char;
+		startsArg = false;
+	}
+	return args;
+}
+
+function quoteNodeOption(arg: string): string {
+	return /[ "]/.test(arg) ? `"${arg.replace(/[\\"]/g, '\\$&')}"` : arg;
+}
+
+/** Node applies NODE_OPTIONS to every process it starts, so a heap percentage there would override the child's heap size. */
+export function childNodeOptions(nodeOptions: string | undefined): string | undefined {
+	if (!nodeOptions) return nodeOptions;
+	return childExecArgv(splitNodeOptions(nodeOptions)).map(quoteNodeOption).join(' ');
+}
+
+/** Windows reads NODE_OPTIONS under any capitalization, so each one there is filtered. */
+export function childEnvironment(parentEnv: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform) {
+	const env = { ...parentEnv };
+	for (const key of Object.keys(env)) {
+		if (key === 'NODE_OPTIONS' || (platform === 'win32' && key.toUpperCase() === 'NODE_OPTIONS'))
+			env[key] = childNodeOptions(env[key]);
+	}
+	return env;
+}
+
 function childScriptPath(): string {
 	return join(RUNTIME_SRC_ROOT, 'dataLayer', `restoreChild${RUNTIME_FILE_EXT}`);
 }
@@ -204,7 +246,7 @@ export function runRestoreChild<T = any>(
 		try {
 			child = fork(childScriptPath(), [], {
 				env: {
-					...process.env,
+					...childEnvironment(process.env),
 					// the offline CLI can name its installation in argv alone, which a fork does not inherit
 					...(rootPath ? { [CONFIG_PARAMS.ROOTPATH.toUpperCase()]: rootPath } : {}),
 					HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec),
