@@ -51,6 +51,9 @@ struct ResSlot {
 	// The Content-Length a short tryEnd sent. uWebSockets completes the response only once tryEnd
 	// writes exactly that many bytes, so until then nothing else may write or end it.
 	uintmax_t partialTotal = 0;
+	// The response completed while its request's body was still arriving: until the body ends, its handle
+	// still pauses, resumes and closes the connection's read, and does nothing else.
+	bool completed = false;
 };
 struct WsSlot {
 	Ws *ws = nullptr;
@@ -147,6 +150,7 @@ void freeRes(uint32_t slot) {
 	s.res = nullptr;
 	s.upgradeContext = nullptr;
 	s.partialTotal = 0;
+	s.completed = false;
 	if (s.gen == GEN_MASK) return;
 	s.gen++;
 	S->resFree.push_back(slot);
@@ -462,14 +466,23 @@ inline void readFlagOption(napi_env env, napi_value value, bool &flag) {
 constexpr const char *RESPONSE_GONE =
 	"uWS.HttpResponse must not be accessed after uWS.HttpResponse.onAborted callback, or after a successful response.";
 
-Res *resFromHandle(napi_env env, napi_value h, uint32_t *slotOut = nullptr) {
+// readOnly accepts a completed response whose body is still arriving (ResSlot::completed).
+Res *resFromHandle(napi_env env, napi_value h, uint32_t *slotOut = nullptr, bool readOnly = false) {
 	uint32_t slot, gen;
-	if (!unpackHandle(env, h, slot, gen) || slot >= S->res.size() || S->res[slot].gen != gen || !S->res[slot].res) {
+	if (!unpackHandle(env, h, slot, gen) || slot >= S->res.size() || S->res[slot].gen != gen || !S->res[slot].res ||
+		(S->res[slot].completed && !readOnly)) {
 		throwError(env, RESPONSE_GONE);
 		return nullptr;
 	}
 	if (slotOut) *slotOut = slot;
 	return S->res[slot].res;
+}
+
+// A response is completing: its handle retires, unless its request's body is still arriving, whose read it
+// keeps controlling until the body ends.
+void completeRes(uint32_t slot, Res *res) {
+	if (res->isReceivingBody()) S->res[slot].completed = true;
+	else freeRes(slot);
 }
 
 Ws *wsFromHandle(napi_env env, napi_value h) {
@@ -651,6 +664,11 @@ void addContext(uint32_t appId, us_socket_context_t *context) {
 	if (std::find(contexts.begin(), contexts.end(), context) == contexts.end()) contexts.push_back(context);
 }
 
+// A connection's setConnectionData value is a reference it holds until it closes or upgrades.
+void releaseConnectionValue(void *value) {
+	if (S) napi_delete_reference(S->env, (napi_ref)value);
+}
+
 napi_value AppCreate(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
 	bool proxyProtocol = getBool(env, a[0]);
@@ -665,7 +683,24 @@ napi_value AppCreate(napi_env env, napi_callback_info info) {
 		S->apps[id] = std::make_unique<uWS::App>();
 	}
 	if (proxyProtocol) S->apps[id]->acceptProxyProtocol();
+	S->apps[id]->onConnectionDataRelease(releaseConnectionValue);
 	return num(env, (double)id);
+}
+
+bool readInteger(napi_env env, napi_value value, const char *name, double min, double max, double &out);
+
+napi_value AppReceiveDeadlines(napi_env env, napi_callback_info info) {
+	Args<4> a(env, info);
+	uint32_t appId;
+	uWS::App *app = appFromId(env, a[0], appId);
+	if (!app) return nullptr;
+	double keepAlive, headers, request;
+	if (!readInteger(env, a[1], "keepAliveTimeout", 0, MAX_SAFE_INTEGER, keepAlive) ||
+		!readInteger(env, a[2], "headersTimeout", 0, MAX_SAFE_INTEGER, headers) ||
+		!readInteger(env, a[3], "requestTimeout", 0, MAX_SAFE_INTEGER, request))
+		return nullptr;
+	app->receiveDeadlines((uint64_t)keepAlive, (uint64_t)headers, (uint64_t)request);
+	return nullptr;
 }
 
 napi_value AppRoute(napi_env env, napi_callback_info info) {
@@ -1093,6 +1128,18 @@ napi_value ResWriteStatus(napi_env env, napi_callback_info info) {
 	return nullptr;
 }
 
+napi_value ResWriteEarlyHints(napi_env env, napi_callback_info info) {
+	Args<2> a(env, info);
+	Res *res = resFromHandle(env, a[0]);
+	if (!res) return nullptr;
+	ScratchScope scope;
+	Bytes lines = readBytes(env, a[1]);
+	if (!lines.ok) return nullptr;
+	napi_value result;
+	napi_get_boolean(env, res->writeEarlyHints(lines.view), &result);
+	return result;
+}
+
 napi_value ResWriteHeader(napi_env env, napi_callback_info info) {
 	Args<3> a(env, info);
 	uint32_t slot;
@@ -1127,7 +1174,7 @@ napi_value ResEnd(napi_env env, napi_callback_info info) {
 	Bytes d = readBytes(env, a[1]);
 	if (!d.ok || rejectAfterPartial(env, slot)) return nullptr;
 	bool closeConnection = a.argc >= 3 && getBool(env, a[2]);
-	freeRes(slot);
+	completeRes(slot, res);
 	res->end(d.view, closeConnection);
 	return nullptr;
 }
@@ -1147,7 +1194,7 @@ napi_value ResEndWithoutBody(napi_env env, napi_callback_info info) {
 	}
 	if (rejectAfterPartial(env, slot)) return nullptr;
 	bool closeConnection = a.argc >= 3 && getBool(env, a[2]);
-	freeRes(slot);
+	completeRes(slot, res);
 	res->endWithoutBody(reported, closeConnection);
 	return nullptr;
 }
@@ -1181,7 +1228,7 @@ napi_value ResTryEnd(napi_env env, napi_callback_info info) {
 	}
 	auto [ok, responded] = res->tryEnd(d.view, total);
 	if (responded)
-		freeRes(slot);
+		completeRes(slot, res);
 	else
 		S->res[slot].partialTotal = total;
 	napi_value arr;
@@ -1212,7 +1259,7 @@ napi_value ResRespond(napi_env env, napi_callback_info info) {
 	Bytes body = readBytes(env, a[2]);
 	if (!body.ok || rejectAfterPartial(env, slot)) return nullptr;
 	bool closeConnection = a.argc >= 4 && getBool(env, a[3]);
-	freeRes(slot);
+	completeRes(slot, res);
 	// One pointer fits MoveOnlyFunction's inline storage, so corking allocates nothing.
 	struct {
 		Res *res;
@@ -1294,7 +1341,7 @@ napi_value ResRespondHeaders(napi_env env, napi_callback_info info) {
 		}
 		if (rejectAfterPartial(env, slot)) return nullptr;
 	}
-	freeRes(slot);
+	completeRes(slot, res);
 	struct {
 		Res *res;
 		std::string_view status, body;
@@ -1316,7 +1363,7 @@ napi_value ResRespondHeaders(napi_env env, napi_callback_info info) {
 napi_value ResClose(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
 	uint32_t slot;
-	Res *res = resFromHandle(env, a[0], &slot);
+	Res *res = resFromHandle(env, a[0], &slot, true);
 	if (!res) return nullptr;
 	// The abort handler (still installed while the response is pending) frees the slot and calls JS.
 	res->close();
@@ -1336,6 +1383,37 @@ napi_value ResGetProxyHeader(napi_env env, napi_callback_info info) {
 	return res ? proxyHeader(env, res) : nullptr;
 }
 
+napi_value ResGetConnectionData(napi_env env, napi_callback_info info) {
+	Args<1> a(env, info);
+	Res *res = resFromHandle(env, a[0]);
+	if (!res) return nullptr;
+	void *value = res->getConnectionData();
+	if (!value) return undef(env);
+	napi_value out = nullptr;
+	napi_get_reference_value(env, (napi_ref)value, &out);
+	return out;
+}
+
+napi_value ResSetConnectionData(napi_env env, napi_callback_info info) {
+	Args<2> a(env, info);
+	Res *res = resFromHandle(env, a[0]);
+	if (!res) return nullptr;
+	napi_valuetype type = napi_undefined;
+	if (a[1]) napi_typeof(env, a[1], &type);
+	if (type == napi_undefined) {
+		res->setConnectionData(nullptr);
+		return nullptr;
+	}
+	if (type != napi_object && type != napi_function) {
+		napi_throw_type_error(env, nullptr, "setConnectionData takes an object, a function or undefined");
+		return nullptr;
+	}
+	napi_ref ref = nullptr;
+	if (napi_create_reference(env, a[1], 1, &ref) != napi_ok) return nullptr;
+	res->setConnectionData(ref);
+	return nullptr;
+}
+
 napi_value ResGetWriteOffset(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
 	Res *res = resFromHandle(env, a[0]);
@@ -1344,14 +1422,14 @@ napi_value ResGetWriteOffset(napi_env env, napi_callback_info info) {
 
 napi_value ResPause(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
-	Res *res = resFromHandle(env, a[0]);
+	Res *res = resFromHandle(env, a[0], nullptr, true);
 	if (res) res->pause();
 	return nullptr;
 }
 
 napi_value ResResume(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
-	Res *res = resFromHandle(env, a[0]);
+	Res *res = resFromHandle(env, a[0], nullptr, true);
 	if (res) res->resume();
 	return nullptr;
 }
@@ -1376,6 +1454,14 @@ napi_value ResOnData(napi_env env, napi_callback_info info) {
 		// the response is retired before fn hears, so fn cannot reach a closed socket through it.
 		if (aborted && selfSlot < S->res.size() && S->res[selfSlot].gen == selfGen && S->res[selfSlot].res)
 			freeRes(selfSlot);
+		// A response that completed before its body ended retires once fn has had the last chunk.
+		struct RetireAfterBody {
+			uint32_t slot, gen;
+			bool last;
+			~RetireAfterBody() {
+				if (last && slot < S->res.size() && S->res[slot].gen == gen && S->res[slot].completed) freeRes(slot);
+			}
+		} retireAfterBody{selfSlot, selfGen, remaining == 0};
 		if (S->tearingDown) return;
 		napi_env env = S->env;
 		napi_handle_scope scope;
@@ -1574,6 +1660,7 @@ napi_value InitUws(napi_env env, napi_value exports) {
 #define FN(name, fn) {name, nullptr, fn, nullptr, nullptr, nullptr, napi_default, nullptr}
 		FN("init", Init),
 		FN("appCreate", AppCreate),
+		FN("appReceiveDeadlines", AppReceiveDeadlines),
 		FN("appRoute", AppRoute),
 		FN("appWs", AppWs),
 		FN("appListen", AppListen),
@@ -1592,6 +1679,7 @@ napi_value InitUws(napi_env env, napi_value exports) {
 		FN("reqHeaders", ReqHeaders),
 		FN("reqGetProxyHeader", ReqGetProxyHeader),
 		FN("resWriteStatus", ResWriteStatus),
+		FN("resWriteEarlyHints", ResWriteEarlyHints),
 		FN("resWriteHeader", ResWriteHeader),
 		FN("resWrite", ResWrite),
 		FN("resEnd", ResEnd),
@@ -1603,6 +1691,8 @@ napi_value InitUws(napi_env env, napi_value exports) {
 		FN("resClose", ResClose),
 		FN("resGetRemoteAddress", ResGetRemoteAddress),
 		FN("resGetProxyHeader", ResGetProxyHeader),
+		FN("resGetConnectionData", ResGetConnectionData),
+		FN("resSetConnectionData", ResSetConnectionData),
 		FN("resGetWriteOffset", ResGetWriteOffset),
 		FN("resPause", ResPause),
 		FN("resResume", ResResume),
@@ -1618,5 +1708,6 @@ napi_value InitUws(napi_env env, napi_value exports) {
 #undef FN
 	};
 	napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);
+	napi_set_named_property(env, exports, "readOutlivesResponse", boolean(env, true));
 	return exports;
 }

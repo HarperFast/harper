@@ -23,9 +23,10 @@ no longer exists, and the published path is never absent between an unlink and a
   before any worker binds.
 - The operations API's primary domain socket keeps the direct bind on purpose: `bin/cliOperations.ts`
   reads that file's presence as "Harper is running", so its unlink on close is load-bearing.
-- The uWS mirror (`HARPER_UWS_UDS`) keeps its direct bind: as `threadServerListenOnPorts.test.js` checks,
-  `app.close()` never unlinks a `listen_unix` path, so it is not exposed. Bun restarts are
-  non-overlapping, so the Bun mirror is not exposed either.
+- The uWS mirror (`listenOnUwsServer`) binds the same temp name and renames it: `app.close()` never
+  unlinks a `listen_unix` path, but binding directly first unlinks the published path, which leaves
+  it absent while the replacement binds. Bun restarts are non-overlapping, so the Bun mirror binds
+  directly.
 - A mirror's `.yaml` is published only by the worker whose bind is the socket on disk.
   `restartWorkers()` never pre-starts an isolated application's worker, so on a certified (rolling
   or full-restart) redeploy its replacement is held: it loads beside its predecessor and binds only

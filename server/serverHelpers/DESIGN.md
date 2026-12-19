@@ -151,9 +151,19 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   Closes an MQTT session makes (`closeSocket`: a refused CONNECT, a takeover, a DISCONNECT) and the
   shutdown close in `server/http.ts` stay bare, so a peer that ignores those is read until `ws`'s
   own close timeout.
-- A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
-  a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
-  (`parseFailed`).
+- After admission REST's `BoundedEventQueue` bounds what the resource leaves unread and closes with
+  1009 past it. A message handed to a waiting reader or `data` listener is never counted, and a lone
+  message is held whatever its size (the transport's `maxPayload` bounds it), so a busy resource
+  still gets a large one. `deliver` checks `canAccept` before decoding, so nothing past the bound is
+  decoded. Node's `ws` emits every message of one read before a `for await` reader resumes, so the
+  bound, `UNREAD_MAX_FRAMES`, is sized above what one turn can deliver (see its comment); 1,024 closed
+  a reader that keeps up. The queue drains by head index (`getNextMessage`), since `shift()` past about
+  16,000 entries copies the array per call. The queue closes before `refuse()`, whose uWS close
+  runs the socket's close listeners synchronously, and a throw from a resource's close listener is
+  caught so the refusal runs.
+- A REST frame that fails to decode closes its connection with 1007 and a fixed reason, and a throw
+  from the resource's `data` listener with 1011: `deliver` catches it, since it runs inside the
+  transport's callback. MQTT parse failures terminate (`parseFailed`).
 
 On uWS, `close()` ends the server's side at once and delivers no further message, so the helper
 arms nothing there; uWS itself drops a peer that keeps writing, after its shutdown timeout (about

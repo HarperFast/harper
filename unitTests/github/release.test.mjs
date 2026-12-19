@@ -425,7 +425,7 @@ if (args[0] === 'view') {
 			it('publishes an absent version under the throwaway tag only, moving no tag', () => {
 				const result = publish();
 				assert.strictEqual(result.status, 0, result.stderr);
-				assert.deepStrictEqual(writes(), [`publish ${archive} --access=public --tag=tmp-publish-5.5.0`]);
+				assert.deepStrictEqual(writes(), [`publish ${archive} --access=public --tag=tmp-publish-5.5.0 --provenance`]);
 				assert.deepStrictEqual(current().harper, {
 					versions: { '5.4.3': 'sha512-old', '5.5.0': integrity() },
 					tags: { 'latest': '5.4.3', 'tmp-publish-5.5.0': '5.5.0' },
@@ -1041,10 +1041,30 @@ done
 				const expected =
 					name === 'draft'
 						? { contents: 'write' }
-						: ['announce', 'report', 'certify-openshift'].includes(name)
-							? {}
-							: { contents: 'read' };
+						: name === 'npm'
+							? { 'contents': 'read', 'id-token': 'write' }
+							: ['announce', 'report', 'certify-openshift'].includes(name)
+								? {}
+								: { contents: 'read' };
 				assert.deepStrictEqual(job.permissions, expected, name);
+			}
+		});
+
+		it('publishes harper, its alias and Pro through trusted publishing alone, and the rest with the token', () => {
+			const token = (step) => step.env?.NODE_AUTH_TOKEN;
+			const publishing = jobs.npm.steps.filter((step) => /release-npm\.sh publish/.test(step.run ?? ''));
+			const trusted = publishing.filter((step) =>
+				/publish (harper|@harperfast\/harper|@harperfast\/harper-pro) /.test(step.run)
+			);
+			assert.deepStrictEqual(
+				trusted.map((step) => step.name),
+				['Publish harper', 'Publish @harperfast/harper', 'Publish @harperfast/harper-pro']
+			);
+			for (const step of trusted) assert.strictEqual(token(step), undefined, step.name);
+			const platform = publishing.find((step) => step.name === 'Publish the platform packages');
+			assert.strictEqual(token(platform), '${{ secrets.NPM_TOKEN }}');
+			for (const step of jobs['npm-tags'].steps.filter((step) => /release-npm\.sh promote/.test(step.run ?? ''))) {
+				assert.strictEqual(token(step), '${{ secrets.NPM_TOKEN }}', step.id ?? step.name);
 			}
 		});
 

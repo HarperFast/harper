@@ -41,6 +41,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
 
         /* We are done with this request */
         state &= ~HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+        deferring = false;
     }
 
     /* Caller of onWritable. It is possible onWritable calls markDone so we need to borrow it.
@@ -102,7 +103,8 @@ private:
         HTTP_RESPONSE_PENDING = 8, // used
         HTTP_CONNECTION_CLOSE = 16, // used
         HTTP_BODY_RECEIVED = 32, // the request's body, if any, has all arrived
-        HTTP_DISCARDING = 64 // committed to close: input is read and dropped, and nothing more dispatched
+        HTTP_DISCARDING = 64, // committed to close: input is read and dropped, and nothing more dispatched
+        HTTP_READ_HELD = 128 // the application paused reading a body still arriving: completing the response keeps it paused
     };
 
     /* Per socket event handlers */
@@ -118,9 +120,24 @@ private:
     /* Current state (content-length sent, status sent, write called, etc */
     int state = 0;
 
+    /* With timed receive deadlines, steady-clock milliseconds (0 for none): when the next request's first
+     * byte arrived, when the dispatched request's budget ends, when an idle connection's keep-alive ends
+     * (UINT64_MAX: never), and when the wait for a PROXY header ends */
+    uint64_t nextStart = 0;
+    uint64_t bodyDue = 0;
+    uint64_t idleDue = 0;
+    uint64_t proxyDue = 0;
+
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;
 #endif
+
+    /* Whether the connection waits in HttpContext's queue to parse its deferred bytes */
+    bool replayQueued = false;
+
+    /* The application's value for this connection (HttpResponse::setConnectionData), released through its
+     * context's releaseConnectionData when the connection closes or upgrades */
+    void *connectionData = nullptr;
 };
 
 }

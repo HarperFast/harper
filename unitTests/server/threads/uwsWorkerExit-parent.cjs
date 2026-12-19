@@ -27,7 +27,7 @@ async function main() {
 	const worker = startWorker(path.join(__dirname, 'uwsWorkerExit-worker.cjs'), {
 		autoRestart: false,
 		name: FIXTURE_NAME,
-		env: { ...process.env, HARPER_UWS_UDS: '1', UWS_EXIT_SOCKET: socketPath },
+		env: { ...process.env, UWS_EXIT_SOCKET: socketPath },
 	});
 	await nextMessage(worker, 'fixture-ready');
 	if (mode === 'in-flight' || mode === 'main-exit') {

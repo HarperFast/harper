@@ -13,6 +13,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+packageRepository='git+https://github.com/HarperFast/harper.git'
 fail() {
 	echo "::error::$*" >&2
 	exit 1
@@ -149,6 +150,9 @@ case "$command" in
 			packageVersion=$(jq -r .version "$extracted/package.json")
 			[[ "$name" == "$(packageName "$archive")" ]] || fail "$archive is $name, not $(packageName "$archive")"
 			[[ "$packageVersion" == "$version" ]] || fail "$archive is version $packageVersion, not $version"
+			# npm rejects a provenance-signed publish whose package.json names another repository than the one that built it
+			repository=$(jq -r '.repository.url? // ""' "$extracted/package.json")
+			[[ "$repository" == "$packageRepository" ]] || fail "$archive names repository '$repository', not $packageRepository"
 		done
 		for target in $(targets); do checkPlatform "$work/harperfast-harper-$target-$version" "$target"; done
 		node "$root/build-tools/check-harper-pack.mts" --packed "$work/harper-$version"

@@ -520,10 +520,8 @@ suite('http.maxRequestBodySize on the MCP application endpoint', (ctx: ContextWi
 				method,
 				'POST'
 			);
-			// uWS does not hand a GET body to the handler, so that request is refused as a sessionless GET instead
-			const expected = USE_UWS && method === 'GET' ? 400 : 413;
-			strictEqual(r1.status, expected, `${method} with an oversize body: ${r1.status} ${r1.body.slice(0, 120)}`);
-			if (expected === 413) strictEqual(JSON.parse(r1.body).error, 'payload_too_large');
+			strictEqual(r1.status, 413, `${method} with an oversize body: ${r1.status} ${r1.body.slice(0, 120)}`);
+			strictEqual(JSON.parse(r1.body).error, 'payload_too_large');
 			strictEqual(r2.status, 200, `follow-up POST on the same socket: ${r2.status} ${r2.body.slice(0, 200)}`);
 			strictEqual(JSON.parse(r2.body).id, 11, `the follow-up is answered as itself: ${r2.body.slice(0, 200)}`);
 		});

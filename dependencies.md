@@ -69,7 +69,7 @@ This is the inverse of the entries below — a dependency we took deliberate ste
 
 ## @harperfast/harper-\* platform packages (optional dependencies of the published packages)
 
-- Need for usage: Harper's native addon, `harper.node`, built in this repository from `native/` (below). Its only part today is the uWS HTTP/WebSocket backend (#914), off by default behind HARPER_UWS_UDS (plaintext UDS behind symphony) and HARPER_UWS_HTTP (direct plaintext TCP), and loaded only when one is set; Harper serves with Node's server where it does not load.
+- Need for usage: Harper's native addon, `harper.node`, built in this repository from `native/` (below). Its only part today is the uWS HTTP/WebSocket backend (#914): it serves the per-worker Unix domain sockets (plaintext UDS behind a TLS-terminating proxy) by default (`http.domainSocketServer`), and a direct plaintext TCP port behind HARPER_UWS_HTTP. It is loaded only when `tls.unixDomainSockets` or HARPER_UWS_HTTP is set; Harper serves with Node's server where it does not load.
 - Size/memory cost: One platform package per install: 0.1–0.5 MB to download, 0.3–1.3 MB installed. The JavaScript ships in Harper's own package.
 - Security: First-party Apache-2.0 packages published by Harper's own release, at Harper's version, from the release's commit. The release manifest pins all seven exactly; they are absent from the source `package.json` and lockfile, since a version is published only by its release (`build-tools/bundleDependencies.ts` adds them when it stages the published manifest).
 - Transitive dependencies: None.

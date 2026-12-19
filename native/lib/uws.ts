@@ -58,6 +58,19 @@ export interface AppOptions {
 	 * reaches it can claim any client.
 	 */
 	proxyProtocol?: boolean;
+	/**
+	 * Given any of these three, in milliseconds, the app times what it waits for from a client as Node's
+	 * `http.Server` does with the options of the same names, in place of uWebSockets' deadline (8 to 12 seconds
+	 * without a request byte, and a minimum upload rate of 16 KiB/s): `headersTimeout` and `requestTimeout`
+	 * from a request's start (the connection's open, or its first byte after the previous exchange) until its
+	 * headers, and its whole body, have arrived, whether the app reads that body or not; `keepAliveTimeout`
+	 * from an exchange's end until the next request begins. 0 is none. An omitted one takes Node's default:
+	 * 5000, `Math.min(60000, requestTimeout)` and 300000. A connection closes within 4 seconds after its
+	 * deadline, never before it.
+	 */
+	keepAliveTimeout?: number;
+	headersTimeout?: number;
+	requestTimeout?: number;
 }
 
 type HttpMethodName = 'get' | 'post' | 'options' | 'del' | 'patch' | 'put' | 'head' | 'connect' | 'trace' | 'any';
@@ -105,6 +118,7 @@ interface NativeHooks {
 interface NativeBinding {
 	init(hooks: NativeHooks): void;
 	appCreate(proxyProtocol: boolean): number;
+	appReceiveDeadlines(appId: number, keepAliveTimeout: number, headersTimeout: number, requestTimeout: number): void;
 	appRoute(
 		appId: number,
 		method: number,
@@ -148,6 +162,7 @@ interface NativeBinding {
 	reqHeaders(): string[];
 	reqGetProxyHeader(): ArrayBuffer | undefined;
 	resWriteStatus(h: Handle, status: RecognizedString): void;
+	resWriteEarlyHints(h: Handle, headerLines: RecognizedString): boolean;
 	resWriteHeader(h: Handle, key: RecognizedString, value: RecognizedString): void;
 	resWrite(h: Handle, data: RecognizedString): boolean;
 	resEnd(h: Handle, data: RecognizedString | undefined, closeConnection: boolean): void;
@@ -170,6 +185,8 @@ interface NativeBinding {
 	resClose(h: Handle): void;
 	resGetRemoteAddress(h: Handle): ArrayBuffer;
 	resGetProxyHeader(h: Handle): ArrayBuffer | undefined;
+	resGetConnectionData(h: Handle): object | undefined;
+	resSetConnectionData(h: Handle, value: object | undefined): void;
 	resGetWriteOffset(h: Handle): number;
 	resPause(h: Handle): void;
 	resResume(h: Handle): void;
@@ -188,9 +205,15 @@ interface NativeBinding {
 	wsPing(h: Handle, message?: RecognizedString): number;
 	wsGetBufferedAmount(h: Handle): number;
 	wsGetRemoteAddress(h: Handle): ArrayBuffer;
+	readOutlivesResponse?: boolean;
 }
 
 const native = loadAddon().uws as NativeBinding;
+
+// A response whose request body is still arriving keeps pause(), resume() and close() after it completes, until
+// the body ends, and completing it leaves a paused read paused. An older addon resumes reading at completion
+// and retires the handle, so there pause and resume do nothing once the response is released.
+const readOutlivesResponse = native.readOutlivesResponse === true;
 
 const SLOT = 0x1000000;
 const RESPONSE_GONE =
@@ -351,6 +374,15 @@ export class HttpResponse {
 		native.resWriteStatus(this.#handle, status);
 		return this;
 	}
+	/**
+	 * Sends a 103 Early Hints response ahead of the status, with header lines each ending in CRLF, which the
+	 * caller has validated. Returns false, sending nothing, once the status has been written.
+	 */
+	writeEarlyHints(headerLines: RecognizedString): boolean {
+		// an addon built before this existed sends no hints, which a client may always go without
+		if (typeof native.resWriteEarlyHints !== 'function') return false;
+		return native.resWriteEarlyHints(this.#handle, headerLines);
+	}
 	writeHeader(key: RecognizedString, value: RecognizedString): HttpResponse {
 		native.resWriteHeader(this.#handle, key, value);
 		return this;
@@ -382,7 +414,7 @@ export class HttpResponse {
 		return this;
 	}
 	close(): HttpResponse {
-		native.resClose(this.#handle);
+		if (readOutlivesResponse || liveResponses[this.#handle % SLOT] === this) native.resClose(this.#handle);
 		this.#release();
 		return this;
 	}
@@ -414,15 +446,34 @@ export class HttpResponse {
 	getProxyHeader(): ArrayBuffer | undefined {
 		return native.resGetProxyHeader(this.#handle);
 	}
+	/**
+	 * The value `setConnectionData` stored for the connection this response is on, or undefined. Every request
+	 * on the connection, and its upgrade request, sees the same value.
+	 */
+	getConnectionData(): object | undefined {
+		return native.resGetConnectionData(this.#handle);
+	}
+	/**
+	 * Keeps an object (or function) for the connection this response is on, until the connection closes or
+	 * upgrades, or another value or undefined replaces it.
+	 */
+	setConnectionData(value: object | undefined): HttpResponse {
+		native.resSetConnectionData(this.#handle, value);
+		return this;
+	}
 	getWriteOffset(): number {
 		return native.resGetWriteOffset(this.#handle);
 	}
+	/**
+	 * Stops reading the request body; queued output keeps draining. After the response completes, it still
+	 * pauses and resumes the body until the body ends, and completing the response leaves a paused read paused.
+	 */
 	pause(): HttpResponse {
-		native.resPause(this.#handle);
+		if (readOutlivesResponse || liveResponses[this.#handle % SLOT] === this) native.resPause(this.#handle);
 		return this;
 	}
 	resume(): HttpResponse {
-		native.resResume(this.#handle);
+		if (readOutlivesResponse || liveResponses[this.#handle % SLOT] === this) native.resResume(this.#handle);
 		return this;
 	}
 	upgrade<UserData>(
@@ -684,10 +735,46 @@ const ROUTE_MODE_PLAIN = 0;
 const ROUTE_MODE_BATCH_HEADER_ARRAY = 1;
 const ROUTE_MODE_BATCH_HEADER_BLOCK = 2;
 
+/** The app's [keepAliveTimeout, headersTimeout, requestTimeout] when it sets any, checked as Node checks them. */
+function receiveDeadlines(options: AppOptions | undefined): [number, number, number] | undefined {
+	if (!options) return undefined;
+	const { keepAliveTimeout = 5000, requestTimeout = 300000 } = options;
+	if (
+		options.keepAliveTimeout === undefined &&
+		options.headersTimeout === undefined &&
+		options.requestTimeout === undefined
+	) {
+		return undefined;
+	}
+	const headersTimeout = options.headersTimeout ?? Math.min(60000, requestTimeout);
+	for (const [name, value] of [
+		['keepAliveTimeout', keepAliveTimeout],
+		['headersTimeout', headersTimeout],
+		['requestTimeout', requestTimeout],
+	] as const) {
+		if (!Number.isSafeInteger(value) || value < 0) {
+			throw new RangeError(`${name} must be a non-negative integer number of milliseconds`);
+		}
+	}
+	if (headersTimeout > 0 && requestTimeout > 0 && headersTimeout > requestTimeout) {
+		throw new RangeError('headersTimeout must not be greater than requestTimeout');
+	}
+	return [keepAliveTimeout, headersTimeout, requestTimeout];
+}
+
 /** Creates a plain-HTTP app. TLS is not built: pass the TLS options to fail loudly. */
 export function App(options?: AppOptions): TemplatedApp {
 	if (options?.key_file_name || options?.cert_file_name) {
 		throw new Error("Harper's uWS binding is built without TLS; terminate TLS in front of it");
+	}
+	const deadlines = receiveDeadlines(options);
+	// an addon built before these options existed (a checkout's stale build) would ignore them
+	if (
+		(deadlines && typeof native.appReceiveDeadlines !== 'function') ||
+		(options?.proxyProtocol &&
+			(typeof native.resSetConnectionData !== 'function' || typeof native.resGetConnectionData !== 'function'))
+	) {
+		throw new Error("Harper's native addon predates these App options; rebuild it with npm run build:native");
 	}
 	const lease: AppLease = {
 		id: native.appCreate(options?.proxyProtocol === true),
@@ -696,6 +783,7 @@ export function App(options?: AppOptions): TemplatedApp {
 		listeners: new Set(),
 		slots: [],
 	};
+	if (deadlines) native.appReceiveDeadlines(lease.id, ...deadlines);
 	const owned: unknown[] = [];
 	// Native close runs abort and close callbacks while it walks the app's sockets and contexts; a
 	// change made from one would be undone when close returns, or would reallocate what it walks.

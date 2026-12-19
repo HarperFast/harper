@@ -83,9 +83,10 @@ export async function startHTTPThreads(threadCount = 2, dynamicThreads?: boolean
 	// determine database storage path" before main() ever runs.
 	if (isMainThread && !sweptSocketsDirectory) {
 		sweptSocketsDirectory = true;
-		const { cleanupSocketsDirectory } = await import('../http.ts');
+		const { cleanupSocketsDirectory, prepareUwsDomainSockets } = await import('../http.ts');
 		if (isProcessShuttingDown()) return [];
 		cleanupSocketsDirectory();
+		prepareUwsDomainSockets();
 	}
 	recordHostname().catch((err) => harperLogger.error?.('Error recording hostname for analytics:', err));
 	// Drive transaction-log cooling from the main thread (the registry is a

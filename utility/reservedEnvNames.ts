@@ -65,6 +65,7 @@ const RESERVED_NAMES = new Map<string, string>([
 		'CONFIRM_DOWNGRADE',
 		'GENERATE_CERTS',
 		'PROCESS_NAME',
+		'UWS_HTTP_MAX_HEADERS_SIZE',
 	].map((name) => [name, 'Harper'] as const),
 	...['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'PWD', 'USER', 'USERNAME', 'LOGNAME', 'LNAME', 'SUDO_USER'].map(
 		(name) => [name, 'the operating system'] as const
