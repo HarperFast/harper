@@ -87,8 +87,9 @@ What keeps that safe:
 - **The child stamps a new generation before proving it** (`stampDatabaseDirectory`,
   [database generation](../resources/DESIGN.md#database-generation-and-resumable-positions)). A staged
   archive is stamped while the target still serves, so `applyStagedAndProve` stamps it again after the
-  swap: same id, which a retry matches against `staged.json`, and an epoch past the old writer's last
-  wall-clock key, or a portable position from that window resumes (harper#5484).
+  swap: same id, which a retry matches against `staged.json`, and a wall-clock epoch, or a portable
+  position from that window resumes (harper#5484). It fences the window only while the old writer's log
+  keys stay behind that wall clock: a record-lock claim or a backward clock step can put them ahead.
 - **Drop and restore share the lock.** `dropDatabase` takes the restore lock for every root and
   publishes a `.dropping` marker (blob identity and pinned blob paths under a digest) before deleting
   any, removed once every root and blob path is gone. Scans and opens reject a marked root's whole

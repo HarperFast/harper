@@ -448,8 +448,8 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 						staged = result.generation;
 						const Items = table(definition(fixture.name));
 						await Items.put({ id: 'after-stamp', label: 'live' });
-						// the log key, which a portable SSE position carries, not the record version
-						lateWrite = Items.primaryStore.getEntry('after-stamp').localTime;
+						// the audit log key, which a portable SSE position carries
+						lateWrite = (await Items.getHistoryOfRecord('after-stamp')).at(-1).localTime;
 					}
 					return result;
 				}
