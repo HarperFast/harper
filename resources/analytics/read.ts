@@ -387,6 +387,8 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 				startTime,
 				endTime,
 				bucketMs: undefined,
+				// a bucketed table read does not coalesce, so the rows this fold buckets are not coalesced either
+				coalesceTime: withNode ? undefined : opts?.coalesceTime,
 				getAttributes:
 					withNode && !selectsAll(getAttributes) ? [...withBucketInputs(getAttributes), 'node'] : getAttributes,
 			})) as AsyncIterable<Metric>,

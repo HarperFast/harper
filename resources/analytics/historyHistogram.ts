@@ -4,8 +4,8 @@
  */
 const SCALE_FACTOR = 16;
 const BASE = 2 ** (1 / SCALE_FACTOR);
-export const MIN_BUCKET_INDEX = -1024;
-export const MAX_BUCKET_INDEX = 1023;
+const MIN_BUCKET_INDEX = -1024;
+const MAX_BUCKET_INDEX = 1023;
 // (base - 1) / (base + 1): the largest relative distance from a bucket's representative value to a value in it
 export const RELATIVE_ERROR = (BASE - 1) / (BASE + 1);
 // a bucket's representative value, 2LU/(L+U), as a multiple of its lower bound L
@@ -24,7 +24,7 @@ export const PERCENTILES: ReadonlyArray<readonly [string, number]> = [
 ];
 export const PERCENTILE_NAMES = new Set(PERCENTILES.map(([name]) => name));
 
-export function bucketIndex(value: number): number {
+function bucketIndex(value: number): number {
 	let index = Math.ceil(Math.log2(value) * SCALE_FACTOR) - 1;
 	// log2 can land a power of the base one bucket off; the bounds decide
 	if (BASE ** index >= value) index--;
@@ -47,7 +47,8 @@ export class Histogram {
 	}
 
 	record(value: number, count = 1): void {
-		if (!Number.isFinite(value) || !(count > 0)) return;
+		// a count that is not finite would never finish encoding
+		if (!Number.isFinite(value) || !(count > 0) || !Number.isFinite(count)) return;
 		if (value <= 0) {
 			this.zero += count;
 			return;

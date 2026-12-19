@@ -212,7 +212,6 @@ describe('analytics history store against hdb_analytics', function () {
 				// tier 2 keeps exactly 30 days, so a window reaching back the full 30 would be answered from tier 3
 				const query30d = await best(() => readHistory(store, LATENCY_METRIC, options(now - 29 * DAY)));
 				const query1y = await best(() => readHistory(store, LATENCY_METRIC, options(now - 364 * DAY)));
-				const rollupStart = performance.now();
 				const latency = series.filter((labels) => labels.metric === LATENCY_METRIC).length;
 				assert.ok(query24h.rows >= 23 * 60 * latency, `24 h rows ${query24h.rows}`);
 
@@ -252,7 +251,6 @@ describe('analytics history store against hdb_analytics', function () {
 						longestReadSliceWithoutGc: ms(
 							Math.max(query24h.longestWithoutGc, query30d.longestWithoutGc, query1y.longestWithoutGc)
 						),
-						measuredIn: ms(performance.now() - rollupStart),
 					},
 					table: {
 						hoursWritten: TABLE_HOURS,

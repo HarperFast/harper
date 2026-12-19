@@ -121,7 +121,7 @@ export async function* readHistory(
 		metric,
 		usable,
 		// a fold needs the histograms; a row of one entry takes the percentiles stored with it
-		histograms: bucketMs !== undefined,
+		folds: bucketMs !== undefined,
 	};
 	const sources = plan(
 		context,
@@ -164,7 +164,7 @@ export async function* readHistory(
 		for (const openBucket of [...open.keys()].sort((a, b) => a - b)) {
 			if (openBucket >= bucket) break;
 			for (const { base, state } of open.get(openBucket).values()) {
-				const row = stateToRow(state, base, percentiles);
+				const row = stateToRow(state, base, percentiles, true);
 				row.bucketRows = state.rows;
 				yield project(row);
 			}
@@ -225,13 +225,13 @@ interface PlanContext {
 	store: HistoryStore;
 	metric: string;
 	usable: number[];
-	histograms: boolean;
+	folds: boolean;
 }
 
 /**
- * The window's sources in time order: the table for [start, cutover), and the store's entries with timestamps in
- * [start, end). A coarse bucket that began before the cutover holds only cycles from it on, so the table interval is
- * split at that entry rather than clipped.
+ * The window's sources: the table for [start, cutover), and the store's entries with timestamps in [start, end). A
+ * coarse bucket that began before the cutover holds only cycles from it on. Rows go out in id order, so the table
+ * interval is split at that entry; a fold takes the table first, so the store's newer cycles win the newest values.
  */
 async function* plan(
 	context: PlanContext,
@@ -243,6 +243,10 @@ async function* plan(
 	const { store } = context;
 	let tableFrom = start;
 	const tableTo = Math.min(end, store.firstKey ?? Infinity);
+	if (context.folds && tableFrom < tableTo) {
+		yield { from: tableFrom, to: tableTo };
+		tableFrom = tableTo;
+	}
 	if (store.hasMetric(context.metric)) {
 		for await (const piece of storeEntries(context, start, end, usableIndex, budget)) {
 			if (tableFrom < tableTo) {
@@ -271,7 +275,7 @@ async function* storeEntries(
 	const tierIndex = context.usable[usableIndex];
 	const period = store.tiers[tierIndex].period;
 	let cursor = from;
-	for (const entry of store.entries(tierIndex, from, metric, context.histograms)) {
+	for (const entry of store.entries(tierIndex, from, metric, context.folds)) {
 		if (store.closing) throw new Error('Analytics history is closing');
 		// keys strictly increase within a tier
 		if (entry.key >= to) break;

@@ -65,7 +65,6 @@ export async function closeHistoryStore(running?: Promise<unknown>): Promise<voi
 	await closing.close();
 }
 
-/** Tests and the benchmark: shorter tiers, or a fresh start after closing. */
 export function resetHistoryForTests(tiers?: Tier[]): void {
 	tiersOverride = tiers;
 	unavailable = false;

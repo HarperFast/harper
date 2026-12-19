@@ -212,15 +212,15 @@ export function getRemoteOperationFunction(
 	return (body: any) => executeMainThreadOperation(name, body, bypassAuth);
 }
 
-/**
- * A forwarding operation function for an operation that, for this request, must run on the main thread
- * though this thread has it too (a pull restore, whose job worker main spawns with its credentials).
- */
-/** Whether this thread can send an operation to the main thread: a worker main spawned can, others (a job's nested worker) cannot. */
+/** Whether this thread can send an operation to the main thread: a worker main spawned can, a job's nested worker cannot. */
 export function canReachMainThread(): boolean {
 	return spawnedByMain;
 }
 
+/**
+ * A forwarding operation function for an operation that, for this request, must run on the main thread
+ * though this thread has it too (a pull restore, whose job worker main spawns with its credentials).
+ */
 export function forwardToMainThread(name: string, bypassAuth = false): (body: any) => Promise<any> {
 	return (body: any) => {
 		if (!spawnedByMain)
@@ -537,7 +537,7 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 		const items = [];
 		try {
 			let done = false;
-			while (items.length < STREAM_CHUNK_ITEMS) {
+			while (items.length < STREAM_CHUNK_ITEMS && !finished) {
 				const step = await iterator.next();
 				if (step.done) {
 					done = true;
@@ -560,6 +560,7 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 		}
 	});
 	port.on('close', finish);
+	port.unref();
 	awaitRequest();
 }
 
@@ -605,35 +606,42 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 			let index = 0;
 			let done = false;
 			let failure: Error | undefined;
-			return {
-				async next() {
-					while (index >= items.length) {
-						if (failure) {
-							const error = failure;
-							failure = undefined;
-							throw error;
-						}
-						if (done || !open) return { done: true, value: undefined };
-						let reply;
-						try {
-							reply = await pull();
-						} catch (error) {
-							close(true);
-							throw error;
-						}
-						items = reply?.items ?? [];
-						index = 0;
-						if (reply?.error) {
-							close(false);
-							done = true;
-							failure = toForwardedError(reply.error);
-						}
-						if (reply?.done) {
-							done = true;
-							close(false);
-						}
+			// overlapping calls take turns, so no two of them read the same reply
+			let turn: Promise<unknown> = Promise.resolve();
+			const step = async () => {
+				while (index >= items.length) {
+					if (failure) {
+						const error = failure;
+						failure = undefined;
+						throw error;
 					}
-					return { done: false, value: items[index++] };
+					if (done || !open) return { done: true, value: undefined };
+					let reply;
+					try {
+						reply = await pull();
+					} catch (error) {
+						close(true);
+						throw error;
+					}
+					items = reply?.items ?? [];
+					index = 0;
+					if (reply?.error) {
+						close(false);
+						done = true;
+						failure = toForwardedError(reply.error);
+					}
+					if (reply?.done) {
+						done = true;
+						close(false);
+					}
+				}
+				return { done: false, value: items[index++] };
+			};
+			return {
+				next() {
+					const result = turn.then(step);
+					turn = result.catch(() => {});
+					return result;
 				},
 				async return() {
 					close(!done);
