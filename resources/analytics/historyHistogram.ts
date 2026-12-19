@@ -34,12 +34,22 @@ export const PERCENTILES: ReadonlyArray<readonly [string, number]> = [
 ];
 export const PERCENTILE_NAMES = new Set(PERCENTILES.map(([name]) => name));
 
-/** The bucket of a positive magnitude. Magnitudes outside (2^-64, 2^64] share the first and last buckets. */
-export function bucketIndex(value: number): number {
-	let index = Math.ceil(Math.log2(value) * SCALE_FACTOR) - 1;
-	// log2 can land a bound one bucket off; the bounds decide
-	if (lowerBound(index) >= value) index--;
-	else if (lowerBound(index + 1) < value) index++;
+/**
+ * The bucket of a positive magnitude. Magnitudes outside (2^-64, 2^64] share the first and last buckets. Scale -1 groups
+ * 32 adjacent scale-4 buckets; its base is 4, used directly so powers of four are exact.
+ */
+export function bucketIndex(value: number, scale: 4 | -1 = 4): number {
+	let index: number;
+	if (scale === 4) {
+		index = Math.ceil(Math.log2(value) * SCALE_FACTOR) - 1;
+		// log2 can land a bound one bucket off; the bounds decide
+		if (lowerBound(index) >= value) index--;
+		else if (lowerBound(index + 1) < value) index++;
+	} else {
+		index = Math.ceil(Math.log2(value) * 0.5) - 1;
+		if (4 ** index >= value) index--;
+		else if (4 ** (index + 1) < value) index++;
+	}
 	return index < MIN_BUCKET_INDEX ? MIN_BUCKET_INDEX : index > MAX_BUCKET_INDEX ? MAX_BUCKET_INDEX : index;
 }
 

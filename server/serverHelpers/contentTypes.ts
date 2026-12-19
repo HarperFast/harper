@@ -413,6 +413,55 @@ function tryJSONParse(input) {
 		return input;
 	}
 }
+
+// These versioned streams are valid only for analytics. Registering them as general serializers
+// would let an ordinary REST response select OpenMetrics, and text/plain already means toString().
+const metricsTypes = [
+	{ type: 'application/openmetrics-text', version: '1.0.0', format: 'openmetrics' },
+	{ type: 'text/plain', version: '0.0.4', format: 'prometheus' },
+] as const;
+
+export function metricsContentType(accept = '*/*') {
+	let best: (typeof metricsTypes)[number];
+	let quality = 0;
+	let bestSpecificity = -1;
+	const ranges = accept
+		.toLowerCase()
+		.split(',')
+		.map((range) => range.trim().split(/\s*;\s*/));
+	for (const candidate of metricsTypes) {
+		let specificity = -1;
+		let q = 0;
+		for (const [type, ...params] of ranges) {
+			let rank =
+				type === candidate.type ? 2 : type === candidate.type.split('/')[0] + '/*' ? 1 : type === '*/*' ? 0 : -1;
+			if (rank < 0) continue;
+			let weight = 1;
+			let version;
+			for (const param of params) {
+				const [name, value] = param.split(/\s*=\s*/);
+				if (name === 'version') version = value?.replace(/^"|"$/g, '');
+				if (name === 'q') weight = Number(value);
+			}
+			if (version !== undefined) {
+				if (version !== candidate.version) continue;
+				rank++;
+			}
+			if (rank > specificity || (rank === specificity && weight > q)) {
+				specificity = rank;
+				q = weight;
+			}
+		}
+		if (q > 0 && q <= 1 && (q > quality || (q === quality && specificity > bestSpecificity))) {
+			best = candidate;
+			quality = q;
+			bestSpecificity = specificity;
+		}
+	}
+	if (!best) throw new ClientError('Expected OpenMetrics 1.0.0 or Prometheus text 0.0.4', 406);
+	return { format: best.format, contentType: best.type + '; version=' + best.version + '; charset=utf-8' };
+}
+
 export function registerContentHandlers(app) {
 	app.register(registerFastifySerializers, {
 		serializers: [

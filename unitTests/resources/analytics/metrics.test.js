@@ -1,0 +1,242 @@
+'use strict';
+
+const assert = require('node:assert');
+const { execFileSync } = require('node:child_process');
+const { parse, samples, value } = require('promtext');
+const { Metrics, MAX_METRIC_SERIES, MAX_SCRAPE_SERIES } = require('#src/resources/analytics/metrics');
+const { MAX_METRICS } = require('#src/resources/analytics/metadata');
+const { metricsContentType } = require('#src/server/serverHelpers/contentTypes');
+
+async function scrape(metrics, format = 'openmetrics') {
+	let text = '';
+	for await (const chunk of metrics.scrape(format)) text += chunk;
+	return text;
+}
+const live = () => false;
+
+describe('native metrics', () => {
+	let metrics;
+	beforeEach(() => {
+		metrics = new Metrics((name) => name === 'describe_all');
+	});
+
+	it('allocates totals on the first scrape only and keeps them across window resets', () => {
+		// Arming the process is irreversible, so keep the rest of this suite on the default path.
+		execFileSync(
+			process.execPath,
+			[
+				...process.execArgv.filter((arg) => arg.startsWith('--conditions=')),
+				'-e',
+				[
+					"const assert = require('node:assert');",
+					"const writer = require('#src/resources/analytics/write');",
+					'writer.setAnalyticsEnabled(true);',
+					"writer.recordAction(true, 'before');",
+					'assert.strictEqual(writer.activeMetrics, undefined);',
+					"writer.scrapeMetrics('openmetrics', () => true);",
+					'const first = writer.activeMetrics;',
+					'assert.ok(first);',
+					'writer.setAnalyticsEnabled(false);',
+					"writer.scrapeMetrics('prometheus', () => true);",
+					'assert.strictEqual(writer.activeMetrics, first);',
+					'process.exit(0);',
+				].join('\n'),
+			],
+			{ timeout: 20000 }
+		);
+	});
+
+	it('adds counts and totals once across reports, repeated reads and a replacement worker', async () => {
+		const event = {
+			metric: 'a.b-c/9',
+			count: 5,
+			total: 3,
+			path: 'a"\\\n,b',
+			method: 'GET',
+			type: 'http',
+			node: 'private',
+			cluster: 'private',
+			hostname: 'private',
+		};
+		const labels = { path: event.path, method: 'GET', type: 'http' };
+		await metrics.report(1, [event], live);
+		await metrics.report(2, [event], live);
+		metrics.removeThread(1);
+		const text = await scrape(metrics);
+		assert.strictEqual(text, await scrape(metrics));
+		assert(text.endsWith('# EOF\n'));
+		assert.match(text, /# TYPE harper_a_b_c_9 counter\n/);
+		assert.match(text, /# TYPE harper_build info\nharper_build_info\{schema_version="1",harper_version="[^"]+"\} 1/);
+		assert.doesNotMatch(text, /(?:node|cluster|hostname|customer|thread)=|private/);
+		const families = parse(text);
+		assert.strictEqual(families[0].unit, 'seconds');
+		assert.strictEqual(value(families, 'harper_a_b_c_9_total', labels), 10);
+		assert.strictEqual(value(families, 'harper_a_b_c_9_sum_total', labels), 6);
+		await metrics.report(3, [event, { ...event, count: -4, total: -10 }], live);
+		const legacy = await scrape(metrics, 'prometheus');
+		assert.doesNotMatch(legacy, /# EOF|# UNIT/);
+		assert.match(legacy, /# TYPE harper_a_b_c_9_total counter/);
+		assert.strictEqual(value(parse(legacy), 'harper_a_b_c_9_total', labels), 15);
+	});
+
+	it('keeps the latest gauges and replaces live byThread contributions, including a missing zero', async () => {
+		const gauge = { metric: 'mqtt-connections', byThread: true, connections: 4 };
+		const read = async () => value(parse(await scrape(metrics)), 'harper_mqtt_connections_connections');
+		await metrics.report(1, [gauge], live);
+		await metrics.report(2, [gauge], live);
+		assert.strictEqual(await read(), 8);
+		await metrics.report(1, [{ ...gauge, connections: 1 }], live);
+		assert.strictEqual(await read(), 5);
+		await metrics.report(2, [], live);
+		assert.strictEqual(await read(), 1);
+		metrics.removeThread(1);
+		await metrics.report(1, [gauge, { metric: 'sent', count: 1 }], () => true);
+		assert.strictEqual(await read(), 0);
+		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_sent_total'), 1);
+	});
+
+	it('keeps database paths distinct and adds only the delta fields of main-only rows', async () => {
+		const row = { metric: 'rocksdb-stats', database: 'one', bytesRead: 7, blockCacheUsage: 15 };
+		metrics.collect(row, ['bytesRead']);
+		metrics.collect({ ...row, database: 'two' }, ['bytesRead']);
+		metrics.collect({ ...row, blockCacheUsage: 1 }, ['bytesRead']);
+		const families = parse(await scrape(metrics));
+		assert.strictEqual(value(families, 'harper_rocksdb_stats_bytesRead_total', { path: 'one' }), 14);
+		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'one' }), 1);
+		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'two' }), 15);
+	});
+
+	it('projects weighted summaries at inclusive powers of four, with an exact sum from the mean', async () => {
+		const row = {
+			metric: 'duration',
+			distribution: [0, 1 / 64, { value: 4, count: 3 }, 4.01, 2 ** 20, 2 ** 21],
+			mean: 400000,
+			count: 8,
+		};
+		for (const multiple of [1, 2]) {
+			await metrics.report(multiple, [row, { ...row, mean: Infinity }, { ...row, distribution: [NaN] }], live);
+			const families = parse(await scrape(metrics));
+			const family = families.find((family) => family.name === 'harper_duration');
+			assert.strictEqual(family.type, 'histogram');
+			const buckets = family.samples.filter((sample) => sample.name.endsWith('_bucket'));
+			assert.deepStrictEqual(
+				buckets.map((sample) => sample.labels.get('le')),
+				[
+					'0.015625',
+					'0.0625',
+					'0.25',
+					'1.0',
+					'4.0',
+					'16.0',
+					'64.0',
+					'256.0',
+					'1024.0',
+					'4096.0',
+					'16384.0',
+					'65536.0',
+					'262144.0',
+					'1048576.0',
+					'+Inf',
+				]
+			);
+			assert.deepStrictEqual(
+				buckets.map((sample) => sample.value),
+				[2, 2, 2, 2, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 8].map((count) => count * multiple)
+			);
+			assert.strictEqual(value(families, 'harper_duration_count'), buckets.at(-1).value);
+			assert.strictEqual(value(families, 'harper_duration_sum'), row.mean * row.count * multiple);
+		}
+	});
+
+	it('pins series and never moves old counts or buckets into or out of (other)', async () => {
+		const rows = Array.from({ length: MAX_METRIC_SERIES }, (_, i) => ({
+			metric: 'count',
+			path: String(i),
+			count: 1,
+		}));
+		await metrics.report(1, rows, live);
+		await metrics.report(
+			1,
+			rows.map(({ path }) => ({ metric: 'cost', path, count: 1, mean: 1, distribution: [1] })),
+			live
+		);
+		const late = { metric: 'count', path: 'late', method: 'GET', count: 50 };
+		const elapsed = { metric: 'cost', path: 'late', count: 1, mean: 1, distribution: [1] };
+		for (const multiple of [1, 2]) {
+			await metrics.report(1, [late, rows[0], elapsed], live);
+			const families = parse(await scrape(metrics));
+			assert.strictEqual(value(families, 'harper_count_total', { path: '0' }), 1 + multiple);
+			assert.strictEqual(value(families, 'harper_count_total', { path: '(other)' }), 50 * multiple);
+			assert.strictEqual(value(families, 'harper_cost_bucket', { path: '(other)', le: '1.0' }), multiple);
+			assert.strictEqual(
+				samples(families).filter((s) => s.name === 'harper_count_total').length,
+				MAX_METRIC_SERIES + 1
+			);
+		}
+	});
+
+	it('charges each measure to the process limit and keeps collecting known and overflow points', async () => {
+		const rows = Array.from({ length: MAX_SCRAPE_SERIES / 2 }, (_, i) => ({
+			metric: 'hit' + Math.floor(i / MAX_METRIC_SERIES),
+			path: String(i),
+			count: 1,
+			total: 1,
+		}));
+		await metrics.report(1, rows, live);
+		const late = { ...rows.at(-1), path: 'late' };
+		for (const multiple of [1, 2]) {
+			await metrics.report(2, [rows[0], late, { metric: 'new', count: 3 }], live);
+			const families = parse(await scrape(metrics));
+			assert.strictEqual(value(families, 'harper_hit0_total', { path: '0' }), 1 + multiple);
+			assert.strictEqual(value(families, 'harper_' + late.metric + '_sum_total', { path: '(other)' }), multiple);
+			assert.strictEqual(value(families, 'harper_new_total', { path: '(other)' }), 3 * multiple);
+			assert.strictEqual(value(families, 'harper_metrics_dropped_total'), 0);
+		}
+	});
+
+	it('counts rejected measurements after the family limit without losing existing counters', async () => {
+		const rows = Array.from({ length: MAX_METRICS }, (_, i) => ({ metric: 'action' + i, count: 1 }));
+		await metrics.report(1, rows, live);
+		for (const multiple of [1, 2]) {
+			await metrics.report(2, [rows[0], { metric: 'late', count: 5 }], live);
+			const text = await scrape(metrics, multiple === 1 ? 'prometheus' : 'openmetrics');
+			assert.doesNotMatch(text, /harper_late/);
+			assert.match(text, new RegExp('\nharper_metrics_dropped_total ' + multiple + '\n'));
+			assert.match(text, new RegExp('\nharper_action0_total ' + (1 + multiple) + '\n'));
+		}
+	});
+
+	it('bounds unknown operations and emits unique families even after sanitization and suffix expansion', async () => {
+		await metrics.report(
+			1,
+			[
+				{ metric: 'one.two', count: 3, path: 'unknown', type: 'operation' },
+				{ metric: 'one.two', count: 1, path: 'describe_all', type: 'operation' },
+				{ metric: 'one-two', count: 20 },
+				{ metric: 'one_two_total', count: 20 },
+				{ metric: 'build', count: 20 },
+			],
+			live
+		);
+		const text = await scrape(metrics);
+		assert.doesNotMatch(text, /unknown| 20\n/);
+		assert.strictEqual(value(parse(text), 'harper_one_two_total', { path: '(other)' }), 3);
+		assert.strictEqual(value(parse(text), 'harper_one_two_total', { path: 'describe_all', type: 'operation' }), 1);
+	});
+
+	it('negotiates the two versioned text formats using quality and specificity', () => {
+		assert.strictEqual(metricsContentType().format, 'openmetrics');
+		assert.strictEqual(metricsContentType('text/*').format, 'prometheus');
+		assert.strictEqual(metricsContentType('text/plain, */*').format, 'prometheus');
+		assert.strictEqual(metricsContentType('application/openmetrics-text;q=0, */*').format, 'prometheus');
+		assert.strictEqual(
+			metricsContentType('application/openmetrics-text;version=0.0.1, text/plain; version=0.0.4').format,
+			'prometheus'
+		);
+		assert.strictEqual(
+			metricsContentType('text/plain;q=0.6,application/openmetrics-text;version=1.0.0;q=0.8,*/*;q=0.1').format,
+			'openmetrics'
+		);
+		assert.throws(() => metricsContentType('application/json,text/plain;q=0'), { statusCode: 406 });
+	});
+});

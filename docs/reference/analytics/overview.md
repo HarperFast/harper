@@ -13,6 +13,52 @@ sidebar_label: 'Overview'
 
 Harper collects real-time telemetry and statistics across all operations, URL endpoints, and messaging topics. This data can be used to monitor server health, understand traffic and usage patterns, identify resource-intensive queries, and inform scaling decisions.
 
+## Scraping metrics
+
+<VersionBadge version="v5.5.0" />
+
+Send `GET /metrics` to the operations server with the same credentials and permissions you use for `get_analytics`.
+Choose a format with the HTTP `Accept` header.
+
+| Accept                                        | Response                                             |
+| --------------------------------------------- | ---------------------------------------------------- |
+| `application/openmetrics-text; version=1.0.0` | OpenMetrics, ending in `# EOF`. This is the default. |
+| `text/plain; version=0.0.4`                   | Prometheus text                                      |
+
+The first authorized scrape starts the running totals. Leave the collector running to capture activity from then on.
+Every collector sees the same totals. Scrapes never clear them. A worker restart keeps them, and a process restart clears them.
+Use `rate()` or `increase()` for changes between scrapes. `harper_process_start_time_seconds` gives the process start time in Unix seconds.
+`harper_build_info` has value 1 and labels `schema_version="1"` and `harper_version`.
+
+The endpoint uses incoming reports and the main thread's existing measurements. It needs no history setting and reads no tables.
+Activity usually appears after the next one-second report. Database and process measurements follow the aggregation schedule.
+With analytics disabled or the node in read-only mode from startup, only start time, build information and the dropped measurement counter are available.
+
+### Names and labels
+
+Harper prefixes analytics names with `harper_` and replaces each character outside `[a-zA-Z0-9_]` with `_`.
+A named measure adds its name after an underscore. Values keep their recorded units, such as milliseconds for `duration` and bytes for `bytes-sent`.
+
+- Counts become counters ending in `_total`. For a Boolean metric, `harper_success_total` counts reports of success or failure and `harper_success_sum_total` counts the true results.
+- Numeric gauges such as `harper_memory_heapUsed` show the latest reading. For gauges marked `byThread`, Harper sums each live thread's latest report. A missing contribution counts as zero.
+- Period deltas for resource usage and RocksDB counters accumulate. Use `get_analytics` for nonnumeric fields, including the full-text collector's exact decimal strings.
+- If names collide after sanitizing or adding suffixes, the first family keeps the name. Harper reserves the fixed names and keeps up to 4,096 analytics families. Each measurement rejected at that limit increments `harper_metrics_dropped_total`.
+
+Analytics labels are `path`, `method` and `type` when present. Add host and cluster labels in the scraper.
+For database measurements, `path` is the database name followed by the table or log name when present, separated by a dot.
+Harper admits up to 1,000 label combinations per metric and 4,096 series across the process. Each named measure counts separately toward the process limit. A histogram counts once, including all its buckets.
+Admitted series keep their labels for the life of the process. Additional series share one extra `path="(other)"` per family.
+Unknown operations and sets of labels longer than 256 bytes after escaping also go there.
+
+### Histogram buckets
+
+For example, `harper_duration_bucket{le="64.0"}` counts observations up to and including 64 milliseconds for a series.
+The fixed upper bounds are 0.015625, 0.0625, 0.25, 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576 and `+Inf`.
+The last bucket equals `harper_duration_count`. `harper_duration_sum` uses the reported mean times the count.
+
+Bucket counts are approximate. Each thread reports up to ten representative values per period, with the largest value in each group representing the whole group.
+This can place observations in a higher bucket. Use the buckets for approximate quantiles and the count and sum for averages.
+
 ## Storage Tables
 
 Analytics data is stored in one system table in the `system` database:

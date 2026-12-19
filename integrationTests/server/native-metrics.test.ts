@@ -1,0 +1,106 @@
+import { suite, test, before, after } from 'node:test';
+import { ok, strictEqual, match, doesNotMatch } from 'node:assert';
+import { resolve } from 'node:path';
+import { parse, value } from 'promtext';
+import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
+import { waitFor } from '../../unitTests/waitFor.js';
+// @ts-expect-error utils/client.mjs has no type declarations
+import { createApiClient } from '../apiTests/utils/client.mjs';
+
+suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) => {
+	let url: string;
+	let probe: string;
+	let authorization: string;
+	const open = 'application/openmetrics-text; version=1.0.0';
+	const plain = 'text/plain; version=0.0.4';
+	const poll = { timeout: 60_000, interval: 200 };
+
+	before(async () => {
+		await setupHarperWithFixture(ctx, resolve(import.meta.dirname, 'native-metrics'), {
+			config: { threads: { count: 1 }, analytics: { aggregatePeriod: 1, history: false } },
+			env: {
+				AUTHENTICATION_AUTHORIZELOCAL: 'false',
+				METRICS_DISPATCH: resolve(import.meta.dirname, '../../dist/server/serverHelpers/serverUtilities.js'),
+			},
+		});
+		const client = createApiClient(ctx.harper);
+		url = new URL('/metrics', client.operationsURL).href;
+		probe = new URL('/MetricsProbe/', client.restURL).href;
+		authorization = client.headers.Authorization;
+	});
+	after(async () => teardownHarper(ctx));
+
+	async function operation(body: object) {
+		const response = await createApiClient(ctx.harper).req().send(body);
+		strictEqual(response.status, 200, response.text);
+		return response.body;
+	}
+
+	async function scrape(accept = open) {
+		const response = await fetch(url, { headers: { authorization, accept } });
+		const text = await response.text();
+		strictEqual(response.status, 200, text.slice(0, 200));
+		ok(response.headers.get('content-type')?.startsWith(accept), response.headers.get('content-type'));
+		return text;
+	}
+
+	async function worker(method: string) {
+		const response = await fetch(probe, { method, headers: { authorization } });
+		const text = await response.text();
+		strictEqual(response.status, 200, text.slice(0, 200));
+		return JSON.parse(text);
+	}
+
+	test('refuses anonymous callers and enforces the get_analytics role allowlist', async () => {
+		for (const accept of [open, plain]) {
+			const response = await fetch(url, { headers: { accept } });
+			strictEqual(response.status, 401, await response.text());
+		}
+		const role = 'metrics_disallowed';
+		await operation({ operation: 'add_role', role, permission: { operations: ['describe_all'] } });
+		const password = 'Scrape-probe-123!';
+		await operation({ operation: 'add_user', role, username: role, password, active: true });
+		const denied = 'Basic ' + Buffer.from(role + ':' + password).toString('base64');
+		const response = await fetch(url, { headers: { authorization: denied, accept: open } });
+		strictEqual(response.status, 403, await response.text());
+	});
+
+	test('negotiates both formats and keeps the scrape variant off the POST body', async () => {
+		const unsupported = await fetch(url, { headers: { authorization, accept: 'application/json' } });
+		strictEqual(unsupported.status, 406, await unsupported.text());
+		const post = await createApiClient(ctx.harper)
+			.req()
+			.send({ operation: 'get_analytics', metricsFormat: 'openmetrics' });
+		strictEqual(post.status, 400, post.text);
+		const first = await scrape();
+		match(first, /# EOF\n$/);
+		ok(value(parse(first), 'harper_process_start_time_seconds') > 0);
+		const legacy = await scrape(plain);
+		doesNotMatch(legacy, /# EOF/);
+		match(legacy, /# TYPE harper_build_info gauge/);
+	});
+
+	test('worker scrapes share main totals across traffic and a worker replacement', async () => {
+		const count = (text: string) => value(parse(text), 'harper_probe_event_total', { path: 'p' }) ?? 0;
+		const first = await worker('GET');
+		strictEqual(first.isMainThread, false);
+		strictEqual(count(first.text), 0);
+		await worker('POST');
+		await waitFor(async () => count((await worker('GET')).text) === 1, poll);
+		strictEqual(count(await scrape(plain)), 1);
+		const { job_id } = await operation({ operation: 'restart_service', service: 'http_workers' });
+		await waitFor(async () => {
+			const [job] = await operation({ operation: 'get_job', id: job_id });
+			ok(job?.status !== 'ERROR', JSON.stringify(job));
+			return job?.status === 'COMPLETE';
+		}, poll);
+		const replacement = await worker('GET');
+		ok(replacement.threadId !== first.threadId);
+		strictEqual(count(replacement.text), 1);
+		await worker('POST');
+		await waitFor(async () => count((await worker('GET')).text) === 2, poll);
+		const direct = await scrape();
+		strictEqual(count(direct), 2);
+		strictEqual(value(parse(direct), 'harper_probe_time_count', { path: 'p' }), 2);
+	});
+});
