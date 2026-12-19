@@ -81,7 +81,7 @@ const METRIC_KEY_PREFIX = 'm:';
 const Structon = createStructon(Packr) as unknown as typeof Packr;
 const structuresPackr = new Packr({ useRecords: false, moreTypes: false });
 
-export type Labels = Record<string, any>;
+type Labels = Record<string, any>;
 
 export interface Entry {
 	// a tier-1 entry: its cycle's first hdb_analytics id; a rollup entry: its bucket's start
@@ -91,7 +91,7 @@ export interface Entry {
 	blocks: Map<string, DecodedBlock | undefined>;
 }
 
-export interface CycleRow {
+interface CycleRow {
 	row: Record<string, any>;
 	distribution?: ArrayLike<any>;
 }
@@ -267,7 +267,8 @@ export class HistoryStore {
 		tierIndex: number,
 		start: number,
 		decode: string | typeof ALL | typeof NONE,
-		histograms = true
+		histograms = true,
+		end = Infinity
 	): Generator<Entry> {
 		if (this.closing) throw new Error('Analytics history is closing');
 		const iterator = this.db.useLog(this.tiers[tierIndex].name).query({ start });
@@ -279,6 +280,8 @@ export class HistoryStore {
 				const step = iterator.next();
 				if (step.done) break;
 				const { timestamp, data } = step.value as { timestamp: number; data: Buffer };
+				// keys strictly increase within a tier, so nothing past `end` is decoded
+				if (timestamp >= end) break;
 				let record;
 				try {
 					record = this.#encoder.decode(data);
@@ -311,8 +314,8 @@ export class HistoryStore {
 		}
 	}
 
-	entries(tierIndex: number, start: number, metric: string, histograms = true): Generator<Entry> {
-		return this.#readEntries(tierIndex, start, metric, histograms);
+	entries(tierIndex: number, start: number, metric: string, histograms = true, end = Infinity): Generator<Entry> {
+		return this.#readEntries(tierIndex, start, metric, histograms, end);
 	}
 
 	/** Whether a tier holds an entry keyed in [from, to); nothing is decoded. */
@@ -365,6 +368,8 @@ export class HistoryStore {
 			const existing = forMetric.series.get(key);
 			if (existing) foldState(existing.state, state);
 			else forMetric.series.set(key, { labels, state });
+			const pause = budget.pause();
+			if (pause) await pause;
 		}
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
@@ -394,11 +399,14 @@ export class HistoryStore {
 			staged.metrics.set(metric, info);
 		}
 		let entries = [...series];
+		// the periods the entry covers, as many as its busiest series folded: what `(other)` is a mean over
+		let periods = 1;
+		for (const { state } of entries) if (state.rows > periods) periods = state.rows;
 		let overflow: SeriesState | undefined;
 		if (entries.length > MAX_SERIES_PER_ENTRY) {
 			entries.sort((a, b) => observationsOf(b.state) - observationsOf(a.state));
 			overflow = newState();
-			for (const extra of entries.slice(MAX_SERIES_PER_ENTRY - 1)) mergeSeries(overflow, extra.state);
+			for (const extra of entries.slice(MAX_SERIES_PER_ENTRY - 1)) mergeSeries(overflow, extra.state, periods);
 			entries = entries.slice(0, MAX_SERIES_PER_ENTRY - 1);
 		}
 		const ids: number[] = [];
@@ -411,7 +419,7 @@ export class HistoryStore {
 						`series:${metric}`,
 						`Analytics history keeps at most ${MAX_SERIES_PER_METRIC} series of '${metric}'; new ones are counted in '${OVERFLOW_PATH}'`
 					);
-					overflow = mergeSeries(overflow ?? newState(), state);
+					overflow = mergeSeries(overflow ?? newState(), state, periods);
 					continue;
 				}
 				id = this.#stageSeries(labels, staged);
@@ -424,7 +432,7 @@ export class HistoryStore {
 			const key = seriesKey(labels);
 			const id = this.#seriesIdByKey.get(key) ?? staged.seriesIdByKey.get(key) ?? this.#stageSeries(labels, staged);
 			const index = ids.indexOf(id);
-			if (index >= 0) mergeSeries(states[index], overflow);
+			if (index >= 0) mergeSeries(states[index], overflow, periods);
 			else {
 				ids.push(id);
 				states.push(overflow);
@@ -557,14 +565,23 @@ export class HistoryStore {
 				break;
 			}
 			if (bucketStart === undefined || !(this.newestKey(tierIndex) >= bucketStart + period)) break;
-			const sources: Entry[] = [];
-			for (const entry of this.#readEntries(tierIndex, bucketStart, ALL)) {
-				if (entry.key >= bucketStart + period) break;
-				sources.push(entry);
+			// folded as read, so a bucket's decoded entries are not all held at once
+			const byMetric = new Map<string, Map<number, SeriesState>>();
+			for (const entry of this.#readEntries(tierIndex, bucketStart, ALL, true, bucketStart + period)) {
+				for (const [metric, block] of entry.blocks) {
+					if (!block) continue;
+					let folding = byMetric.get(metric);
+					if (!folding) byMetric.set(metric, (folding = new Map()));
+					block.ids.forEach((id, index) => {
+						const existing = folding.get(id);
+						if (existing) foldState(existing, block.states[index]);
+						else folding.set(id, block.states[index]);
+					});
+				}
 				const pause = budget.pause();
 				if (pause) await pause;
 			}
-			await this.#writeRollup(tierIndex + 1, bucketStart, sources, budget);
+			await this.#writeRollup(tierIndex + 1, bucketStart, byMetric);
 			folded++;
 		}
 		return folded;
@@ -572,22 +589,7 @@ export class HistoryStore {
 
 	// A missing source cycle is a gap in the bucket, as a missing row is in a table fold; a block that could not be
 	// decoded was logged when it was read and is left out the same way.
-	async #writeRollup(tierIndex: number, bucketStart: number, sources: Entry[], budget: EventLoopBudget) {
-		const byMetric = new Map<string, Map<number, SeriesState>>();
-		for (const source of sources) {
-			for (const [metric, block] of source.blocks) {
-				if (!block) continue;
-				let folding = byMetric.get(metric);
-				if (!folding) byMetric.set(metric, (folding = new Map()));
-				block.ids.forEach((id, index) => {
-					const existing = folding.get(id);
-					if (existing) foldState(existing, block.states[index]);
-					else folding.set(id, block.states[index]);
-				});
-				const pause = budget.pause();
-				if (pause) await pause;
-			}
-		}
+	async #writeRollup(tierIndex: number, bucketStart: number, byMetric: Map<string, Map<number, SeriesState>>) {
 		const folded = new Map<string, { labels: Labels; state: SeriesState }[]>();
 		for (const [metric, folding] of byMetric) {
 			const series = [];

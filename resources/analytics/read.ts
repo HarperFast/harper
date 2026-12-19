@@ -18,6 +18,7 @@ import { validateGetAnalytics } from '../../validation/analyticsValidator.ts';
 import { handleHDBError, hdbErrors } from '../../utility/errors/hdbError.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
 import { historyDescribe, historyMetricNames, historyRead } from './historyRead.ts';
+import { historyActive } from './history.ts';
 
 // default to one week time window for finding custom metrics
 const defaultCustomMetricWindow = 1000 * 60 * 60 * 24 * 7;
@@ -370,6 +371,7 @@ interface GetAnalyticsOpts {
 }
 
 export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetAnalyticsResponse> {
+	if (!historyActive()) return tableGet(metric, opts);
 	const { getAttributes, additionalConditions, log: logName } = opts ?? {};
 	const conditions: Conditions = [];
 	if (logName !== undefined) conditions.push({ attribute: 'log', comparator: 'equals', value: logName });
@@ -514,7 +516,7 @@ export async function listMetrics(
 	}
 
 	if (metricTypes.includes('custom')) {
-		const fromHistory = historyMetricNames(new Set<string>(builtins), customWindow);
+		const fromHistory = historyActive() ? historyMetricNames(new Set<string>(builtins), customWindow) : undefined;
 		if (fromHistory && fromHistory.tableSince === undefined) {
 			metrics.push(...fromHistory.names);
 			return metrics;

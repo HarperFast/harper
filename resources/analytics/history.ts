@@ -14,8 +14,12 @@ const log = harperLogger.forComponent('analytics');
 // that itself holds CURRENT and MANIFEST files.
 export const HISTORY_DIR = '`analytics`';
 
+// an open that failed is retried after this long; one that might be transient does not disable history for good
+const REOPEN_DELAY = 60000;
+
 let store: HistoryStore | undefined;
 let unavailable = false;
+let retryOpenAt = 0;
 let tiersOverride: Tier[] | undefined;
 
 export function historyStorePath(): string {
@@ -24,18 +28,24 @@ export function historyStorePath(): string {
 
 /** The open store, or undefined when history is not active here: off, on a worker, or not openable in this process. */
 export function getHistoryStore(): HistoryStore | undefined {
-	if (unavailable || !isMainThread || !historyConfigured()) return undefined;
+	if (!historyActive()) return undefined;
 	if (store) return store;
+	if (Date.now() < retryOpenAt) return undefined;
 	try {
 		store = new HistoryStore(
 			historyStorePath(),
 			tiersOverride ?? tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS))
 		);
 	} catch (error) {
-		unavailable = true;
-		log.error('Analytics history could not be opened; analytics keeps using hdb_analytics', error);
+		retryOpenAt = Date.now() + REOPEN_DELAY;
+		log.error('Analytics history could not be opened; it is tried again in a minute', error);
 	}
 	return store;
+}
+
+/** Whether this thread keeps and reads history: on the main thread, with the setting on, and not shut down. */
+export function historyActive(): boolean {
+	return !unavailable && isMainThread && historyConfigured();
 }
 
 export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
@@ -68,5 +78,6 @@ export async function closeHistoryStore(running?: Promise<unknown>): Promise<voi
 export function resetHistoryForTests(tiers?: Tier[]): void {
 	tiersOverride = tiers;
 	unavailable = false;
+	retryOpenAt = 0;
 	store = undefined;
 }
