@@ -242,6 +242,22 @@ describe('analytics history reads', function () {
 		assert.ok(result.some((row) => !row.bucketRows && row.src === 'store'));
 		const counted = result.reduce((sum, row) => sum + (row.bucketRows ?? 1), 0);
 		assert.strictEqual(counted, 25, 'every cycle in the window once');
+
+		// a window off the tier's bucket edges takes its edges and any bucket the tier lacks from the finer tiers
+		const cycleKeys = Array.from({ length: 25 }, (_, i) => base + 100 + i * 250);
+		const inWindow = (from, to) => cycleKeys.filter((key) => key >= from && key < to).length;
+		const unaligned = await collect(get(metric, { startTime: base + 1300, endTime: base + 5600 }));
+		assert.strictEqual(
+			unaligned.reduce((sum, row) => sum + (row.bucketRows ?? 1), 0),
+			inWindow(base + 1300, base + 5600)
+		);
+		assert.ok(unaligned.some((row) => row.bucketRows === 4));
+		assert.ok(unaligned.every((row) => row.id >= base + 1300 && row.id < base + 5600));
+		const ids = unaligned.map((row) => row.id);
+		assert.deepStrictEqual(
+			ids,
+			[...ids].sort((a, b) => a - b)
+		);
 	});
 
 	it('lists and describes metrics from the catalog, and asks the table only about the time before the store', async () => {

@@ -39,9 +39,8 @@ function add(a: number, b: number): number {
 	return Math.min(a + b, Number.MAX_SAFE_INTEGER);
 }
 
-export class Histogram {
-	zero = 0;
-	// ascending, unique bucket indexes and their counts
+/** One side of a histogram: ascending, unique bucket indexes of magnitudes, and their counts. */
+export class Buckets {
 	indexes: number[] = [];
 	counts: number[] = [];
 
@@ -51,14 +50,7 @@ export class Histogram {
 		this.counts.push(count);
 	}
 
-	record(value: number, count = 1): void {
-		// the encoder writes counts as integers of at most 53 bits
-		if (!Number.isFinite(value) || !(count > 0) || !Number.isSafeInteger(count)) return;
-		if (value <= 0) {
-			this.zero = add(this.zero, count);
-			return;
-		}
-		const index = bucketIndex(value);
+	record(index: number, count: number): void {
 		const { indexes } = this;
 		let low = 0;
 		let high = indexes.length;
@@ -74,8 +66,7 @@ export class Histogram {
 		}
 	}
 
-	merge(other: Histogram): void {
-		this.zero = add(this.zero, other.zero);
+	merge(other: Buckets): void {
 		if (!other.indexes.length) return;
 		if (!this.indexes.length) {
 			this.indexes = other.indexes.slice();
@@ -105,9 +96,34 @@ export class Histogram {
 	}
 
 	get total(): number {
-		let total = this.zero;
+		let total = 0;
 		for (const count of this.counts) total += count;
 		return total;
+	}
+}
+
+/** Positive values by bucket, exact zeros, and negative values by the bucket of their magnitude, as OpenTelemetry has. */
+export class Histogram {
+	zero = 0;
+	positive = new Buckets();
+	negative = new Buckets();
+
+	record(value: number, count = 1): void {
+		// the encoder writes counts as integers of at most 53 bits
+		if (!Number.isFinite(value) || !(count > 0) || !Number.isSafeInteger(count)) return;
+		if (value === 0) this.zero = add(this.zero, count);
+		else if (value > 0) this.positive.record(bucketIndex(value), count);
+		else this.negative.record(bucketIndex(-value), count);
+	}
+
+	merge(other: Histogram): void {
+		this.zero = add(this.zero, other.zero);
+		this.positive.merge(other.positive);
+		this.negative.merge(other.negative);
+	}
+
+	get total(): number {
+		return this.zero + this.positive.total + this.negative.total;
 	}
 
 	/** Nearest-rank quantiles, each the bucket's 2LU/(L+U), which is within RELATIVE_ERROR of every value in it. */
@@ -116,16 +132,19 @@ export class Histogram {
 		const results: number[] = new Array(fractions.length).fill(NaN);
 		if (!(total > 0)) return results;
 		let next = 0;
-		let seen = this.zero;
-		while (next < fractions.length && seen >= Math.max(1, Math.ceil(fractions[next] * total))) results[next++] = 0;
-		const { indexes, counts } = this;
-		for (let i = 0; i < indexes.length && next < fractions.length; i++) {
-			seen += counts[i];
-			if (seen < Math.ceil(fractions[next] * total)) continue;
-			const value = MIDPOINT * BASE ** indexes[i];
+		let seen = 0;
+		const take = (count: number, value: number) => {
+			seen += count;
 			while (next < fractions.length && seen >= Math.max(1, Math.ceil(fractions[next] * total)))
 				results[next++] = value;
-		}
+		};
+		// ascending values: the largest negative magnitudes first
+		const { negative, positive } = this;
+		for (let i = negative.indexes.length - 1; i >= 0 && next < fractions.length; i--)
+			take(negative.counts[i], -MIDPOINT * BASE ** negative.indexes[i]);
+		take(this.zero, 0);
+		for (let i = 0; i < positive.indexes.length && next < fractions.length; i++)
+			take(positive.counts[i], MIDPOINT * BASE ** positive.indexes[i]);
 		return results;
 	}
 }

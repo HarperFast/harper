@@ -1,5 +1,5 @@
 import { Packr } from 'msgpackr';
-import { Histogram, PERCENTILES, PERCENTILE_FRACTIONS, PERCENTILE_NAMES } from './historyHistogram.ts';
+import { type Buckets, Histogram, PERCENTILES, PERCENTILE_FRACTIONS, PERCENTILE_NAMES } from './historyHistogram.ts';
 import { MAX, NEWEST, PER_OBSERVATION, PER_ROW, SERIES_ATTRIBUTES, measureKind } from './metadata.ts';
 
 // Besides the fold kinds of read.ts: a row's own `ratio`, kept only while a state is one row, since a fold recomputes it
@@ -250,7 +250,8 @@ const CONSTANT = 3;
 const FORMAT = 3;
 const HAS_WEIGHTS = 4;
 // a series' `totalCount` when it differs from Σcount
-const TOTAL_COUNT_COLUMN = '#tc';
+// a NUL keeps it apart from any measure a row can carry
+const TOTAL_COUNT_COLUMN = '\u0000totalCount';
 const othersPackr = new Packr({ useRecords: false, moreTypes: false });
 
 class Writer {
@@ -494,15 +495,28 @@ export function encodeBlock(block: Block): Buffer {
 		const histogram = states[index].histogram;
 		writer.varuint(index);
 		writer.varuint(histogram.zero);
-		const { indexes, counts } = histogram;
-		writer.varuint(indexes.length);
-		for (let b = 0; b < indexes.length; b++) {
-			if (b === 0) writer.varint(indexes[0]);
-			else writer.varuint(indexes[b] - indexes[b - 1] - 1);
-			writer.varuint(counts[b]);
-		}
+		writeBuckets(writer, histogram.positive);
+		writeBuckets(writer, histogram.negative);
 	}
 	return writer.result();
+}
+
+function writeBuckets(writer: Writer, { indexes, counts }: Buckets) {
+	writer.varuint(indexes.length);
+	for (let b = 0; b < indexes.length; b++) {
+		if (b === 0) writer.varint(indexes[0]);
+		else writer.varuint(indexes[b] - indexes[b - 1] - 1);
+		writer.varuint(counts[b]);
+	}
+}
+
+function readBuckets(reader: Reader, into: Buckets) {
+	const buckets = reader.count(2);
+	let bucket: number;
+	for (let b = 0; b < buckets; b++) {
+		bucket = b === 0 ? reader.varint() : bucket + reader.varuint() + 1;
+		into.append(bucket, reader.varuint());
+	}
 }
 
 interface Column {
@@ -658,12 +672,8 @@ export function decodeBlock(bytes: Uint8Array, histograms = true): DecodedBlock 
 		if (index >= seriesCount) throw new RangeError('Analytics history block has a histogram for no series');
 		const histogram = new Histogram();
 		histogram.zero = reader.varuint();
-		const buckets = reader.count(2);
-		let bucket: number;
-		for (let b = 0; b < buckets; b++) {
-			bucket = b === 0 ? reader.varint() : bucket + reader.varuint() + 1;
-			histogram.append(bucket, reader.varuint());
-		}
+		readBuckets(reader, histogram.positive);
+		readBuckets(reader, histogram.negative);
 		block.histograms.set(index, histogram);
 	}
 	return block;

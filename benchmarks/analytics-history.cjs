@@ -118,9 +118,12 @@ async function measure(read) {
 	setImmediate(tick);
 	const start = performance.now();
 	let rows = 0;
-	for await (const _row of await read()) rows++;
+	try {
+		for await (const _row of await read()) rows++;
+	} finally {
+		running = false;
+	}
 	const elapsed = performance.now() - start;
-	running = false;
 	await new Promise((resolve) => setImmediate(resolve));
 	collections.push(...observer.takeRecords());
 	observer.disconnect();

@@ -71,9 +71,10 @@ written without touching them:
   repaired from tier 1 at open (`#recordFirstKey`), so it always names a committed entry. A read takes table rows below
   it and store entries from it on (`plan` in `historyRead.ts`); the first cycle's rows are all at or past it. A cycle the store missed (a failed write, the setting off for a while) is a gap, logged when the write
   fails and never patched from the table.
-- **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id. A
-  coarse bucket that began before the cutover holds only cycles from it on, so `plan` splits the table interval at
-  that entry instead of clipping either side; rows stay in time order and each bucket is emitted once.
+- **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id; a
+  coarse bucket is used only whole inside the window, and `storeEntries` asks the next finer tier for the window's
+  edges and the buckets a tier lacks. A coarse bucket that began before the cutover holds only cycles from it on, so
+  `plan` splits the table interval at that entry; rows stay in time order and each bucket is emitted once.
 - **Overflow is a series.** Series past the per-entry or lifetime caps merge into `path: '(other)'` (`mergeSeries`:
   per-row measures sum, the rest fold as usual), which the store serves like any series. Conditions on measures are
   checked on the store's rows, so no read needs the table for time the store covers.
