@@ -5,8 +5,8 @@ import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
 import { getServerItcHandlers, sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
 
-// Each leg starts even if the other throws synchronously, and Promise.all then holds a handler for
-// both rejections.
+// A synchronous throw (a failed first load of the handlers) becomes a rejection, so it is handled
+// where the leg's other failures are.
 function settleable(start: () => unknown): Promise<unknown> {
 	try {
 		return Promise.resolve(start());
@@ -22,7 +22,8 @@ function settleable(start: () => unknown): Promise<unknown> {
 // concurrent path, a strict broadcast's failure (the restore close barrier, which the catch below
 // rethrows) is raised without waiting for a stalled local drain. Destructive abort/completion can
 // order peers first so the local admission fence remains in place until remote workers have
-// processed the same transition; a local failure there still lets the later peer rounds run.
+// processed the same transition; later rounds reach a worker that joined during the first one,
+// which would otherwise keep its inherited fence, so they run even if the local handler failed.
 export async function signalSchemaChange(
 	message: any,
 	{
@@ -31,6 +32,7 @@ export async function signalSchemaChange(
 		peerRounds = 1,
 	}: { peersFirst?: boolean; includeJobWorkers?: boolean | 'active'; peerRounds?: number } = {}
 ) {
+	let peerLeg: Promise<unknown> | undefined;
 	try {
 		hdbLogger.debug('signalSchemaChange called with message:', message);
 		const itcEventSchema = new ITCEventObject(hdbTerms.ITC_EVENT_TYPES.SCHEMA, message);
@@ -45,16 +47,18 @@ export async function signalSchemaChange(
 				await sendItcEvent(itcEventSchema, includeJobWorkers);
 			}
 			if (localFailure) throw localFailure.error;
-		} else
-			await Promise.all([
-				settleable(() => getServerItcHandlers().default.schema(itcEventSchema)),
-				settleable(() => sendItcEvent(itcEventSchema, includeJobWorkers)),
-			]);
+		} else {
+			const localLeg = settleable(() => getServerItcHandlers().default.schema(itcEventSchema));
+			peerLeg = settleable(() => sendItcEvent(itcEventSchema, includeJobWorkers));
+			await Promise.all([localLeg, peerLeg]);
+		}
 	} catch (err) {
 		hdbLogger.error(err);
 		if (message?.operation === hdbTerms.OPERATIONS_ENUM.RESTORE_BACKUP && message.restorePhase === 'close') {
 			throw err;
 		}
+		// The caller was told the change propagated, so a local failure still waits for the peers.
+		await peerLeg?.catch(() => {});
 	}
 }
 

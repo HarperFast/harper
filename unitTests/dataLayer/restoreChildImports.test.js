@@ -3,12 +3,13 @@
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
+const { childExecArgv } = require('#src/dataLayer/restoreChildRunner');
 
 function serverModulesLoadedBy(specifier) {
 	const result = spawnSync(
 		process.execPath,
 		[
-			...process.execArgv.filter((arg) => !arg.startsWith('--inspect')),
+			...childExecArgv(process.execArgv),
 			path.join(__dirname, 'fixtures', 'restoreChildImports-fixture.cjs'),
 			specifier,
 		],
