@@ -53,7 +53,10 @@ function usableTiers(store: HistoryStore, bucketMs: number | undefined): number[
 	return usable;
 }
 
-/** The tier a read starts from, as an index into `usable`. */
+/**
+ * The tier a read starts from, as an index into `usable`: without `bucket_ms` the finest whose retention reaches
+ * `startTime`, with it the coarsest; the coarsest when none reaches.
+ */
 export function chooseTier(
 	store: HistoryStore,
 	usable: number[],
