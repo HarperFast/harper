@@ -72,6 +72,8 @@ const LAST_SEEN_PERSIST_INTERVAL = HOUR;
 const PURGE_INTERVAL = HOUR;
 const ALL = Symbol('all blocks');
 const NONE = Symbol('no blocks');
+// the keys alone: the record is not decoded at all
+const KEYS = Symbol('keys');
 
 // every key is an array whose first element says what it is: ['s', id], ['m', metric], ['x', name]
 const STRUCTURES_KEY = ['x', 'structures'];
@@ -268,7 +270,7 @@ export class HistoryStore {
 	*#readEntries(
 		tierIndex: number,
 		start: number,
-		decode: string | typeof ALL | typeof NONE,
+		decode: string | typeof ALL | typeof NONE | typeof KEYS,
 		histograms = true,
 		end = Infinity
 	): Generator<Entry> {
@@ -284,6 +286,10 @@ export class HistoryStore {
 				const { timestamp, data } = step.value as { timestamp: number; data: Buffer };
 				// keys strictly increase within a tier, so nothing past `end` is decoded
 				if (timestamp >= end) break;
+				if (decode === KEYS) {
+					yield { key: timestamp, metrics: [], blocks: new Map() };
+					continue;
+				}
 				let record;
 				try {
 					record = this.#encoder.decode(data);
@@ -322,7 +328,7 @@ export class HistoryStore {
 
 	/** Whether a tier holds an entry keyed in [from, to); nothing is decoded. */
 	holds(tierIndex: number, from: number, to: number): boolean {
-		for (const entry of this.#readEntries(tierIndex, from, NONE)) return entry.key < to;
+		for (const entry of this.#readEntries(tierIndex, from, KEYS)) return entry.key < to;
 		return false;
 	}
 
@@ -376,7 +382,7 @@ export class HistoryStore {
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
 		for (const [metric, { series, rows }] of byMetric) {
-			const block = this.#prepareBlock(metric, series.values(), staged, cycle.min, rows);
+			const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, rows);
 			if (block) fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();
 			if (pause) await pause;
@@ -384,13 +390,14 @@ export class HistoryStore {
 		await this.#append(0, cycle.min, fields, staged);
 	}
 
-	#prepareBlock(
+	async #prepareBlock(
 		metric: string,
 		series: Iterable<{ labels: Labels; state: SeriesState }>,
 		staged: Staged,
 		time: number,
+		budget: EventLoopBudget,
 		rows?: CycleRow[]
-	): Block | undefined {
+	): Promise<Block | undefined> {
 		let info = this.#metrics.get(metric) ?? staged.metrics.get(metric);
 		if (!info) {
 			if (this.#metrics.size + staged.metrics.size >= MAX_METRICS) {
@@ -401,14 +408,18 @@ export class HistoryStore {
 			staged.metrics.set(metric, info);
 		}
 		let entries = [...series];
-		// the periods the entry covers, as many as its busiest series folded: what `(other)` is a mean over
+		// what `(other)` is a mean over: the periods the entry covers, as many as its busiest series folded
 		let periods = 1;
 		for (const { state } of entries) if (state.rows > periods) periods = state.rows;
 		let overflow: SeriesState | undefined;
 		if (entries.length > MAX_SERIES_PER_ENTRY) {
 			entries.sort((a, b) => observationsOf(b.state) - observationsOf(a.state));
 			overflow = newState();
-			for (const extra of entries.slice(MAX_SERIES_PER_ENTRY - 1)) mergeSeries(overflow, extra.state, periods);
+			for (const extra of entries.slice(MAX_SERIES_PER_ENTRY - 1)) {
+				mergeSeries(overflow, extra.state, periods);
+				const pause = budget.pause();
+				if (pause) await pause;
+			}
 			entries = entries.slice(0, MAX_SERIES_PER_ENTRY - 1);
 		}
 		const ids: number[] = [];
@@ -562,7 +573,7 @@ export class HistoryStore {
 		while (folded < MAX_BUCKETS_PER_ROLLUP && !this.closing) {
 			const newest = this.newestKey(tierIndex + 1);
 			let bucketStart: number | undefined;
-			for (const entry of this.#readEntries(tierIndex, newest === undefined ? 0 : newest + period, NONE)) {
+			for (const entry of this.#readEntries(tierIndex, newest === undefined ? 0 : newest + period, KEYS)) {
 				bucketStart = Math.floor(entry.key / period) * period;
 				break;
 			}
@@ -614,7 +625,7 @@ export class HistoryStore {
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
 		for (const [metric, series] of byMetric) {
-			const block = this.#prepareBlock(metric, series, staged, key);
+			const block = await this.#prepareBlock(metric, series, staged, key, budget);
 			if (!block) continue;
 			fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();
