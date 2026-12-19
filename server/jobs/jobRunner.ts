@@ -16,8 +16,7 @@ import { parentPort, isMainThread } from 'node:worker_threads';
 import { onMessageByType } from '../threads/manageThreads.ts';
 import { join } from 'node:path';
 
-// dataLayer/restorePull.ts reads it under the same name; not imported, since that module loads only on a pull
-const ARCHIVE_CREDENTIAL_WORKER_DATA = 'archiveCredential';
+import { ARCHIVE_CREDENTIAL_WORKER_DATA } from '../../dataLayer/archiveCredential.ts';
 import { RUNTIME_SRC_ROOT, RUNTIME_FILE_EXT } from '../../utility/packageUtils.js';
 
 class RunnerMessage {
@@ -25,10 +24,12 @@ class RunnerMessage {
 	json: any;
 	/** For the job's first worker only; see `startJobWorker`. */
 	transient: unknown;
-	constructor(jobObject, messageJson, transient?: unknown) {
+	onWorkDone: (() => void) | undefined;
+	constructor(jobObject, messageJson, transient?: unknown, onWorkDone?: () => void) {
 		this.job = jobObject;
 		this.json = messageJson;
 		this.transient = transient;
+		this.onWorkDone = onWorkDone;
 	}
 }
 
@@ -95,6 +96,9 @@ async function parseMessage(runnerMessage: any) {
 		case hdbTerms.JOB_TYPE_ENUM.restore_backup:
 			await runJob(runnerMessage, rocksdbBackup.restoreBackup);
 			break;
+		case hdbTerms.JOB_TYPE_ENUM.export_backup_archive:
+			await runJob(runnerMessage, rocksdbBackup.exportBackupArchive);
+			break;
 		case hdbTerms.JOB_TYPE_ENUM.restart_service:
 			await runJob(runnerMessage, restart.restartService);
 			return `Restarting ${runnerMessage.json.service}`;
@@ -116,7 +120,7 @@ async function runJob(runnerMessage: any, operation: any) {
 		// Update with "IN PROGRESS"
 		await jobs.updateJob(runnerMessage.job);
 		// Run the operation.
-		await launchJobThread(runnerMessage.job.id, runnerMessage.transient);
+		await launchJobThread(runnerMessage.job.id, runnerMessage.transient, runnerMessage.onWorkDone);
 	} catch (e) {
 		let errMessage = e.message !== undefined ? e.message : e;
 		if (typeof errMessage === 'string') {
@@ -146,10 +150,10 @@ async function runJob(runnerMessage: any, operation: any) {
  * @param job_id
  * @returns {Promise<void>}
  */
-async function launchJobThread(job_id: any, transient?: unknown) {
+async function launchJobThread(job_id: any, transient?: unknown, onWorkDone?: () => void) {
 	log.trace('launching job thread:', job_id);
 	if (isMainThread) {
-		startJobWorker(job_id, transient);
+		startJobWorker(job_id, transient, onWorkDone);
 	} else {
 		// it would have to cross a port, and a worker spawning the job could not scope it to that one spawn
 		if (transient !== undefined)
@@ -177,9 +181,11 @@ function jobWorkerOptions(jobId: any) {
  * With `transient`, the worker is one-shot (`replaceable: false`: a managed restart leaves it to finish
  * rather than re-running the job without it), and `transient` reaches it as `workerData.archiveCredential`
  * through a provider registered for this one synchronous spawn and matched to its options object, so it
- * never enters the options a restart or `startCopy()` would reuse.
+ * never enters the options a restart or `startCopy()` would reuse. Being one-shot, the worker is the
+ * whole of the job's work: `onWorkDone` runs when it says so (`reportJobWorkDone`) and when it exits,
+ * so it is called at least once however the worker ends, and possibly twice.
  */
-function startJobWorker(jobId: any, transient?: unknown) {
+function startJobWorker(jobId: any, transient?: unknown, onWorkDone?: () => void) {
 	const path = join(RUNTIME_SRC_ROOT, `server/jobs/jobProcess${RUNTIME_FILE_EXT}`);
 	if (transient === undefined) return threadsStart.startWorker(path, jobWorkerOptions(jobId));
 	const options = { ...jobWorkerOptions(jobId), replaceable: false };
@@ -187,13 +193,27 @@ function startJobWorker(jobId: any, transient?: unknown) {
 		spawnOptions === options ? transient : undefined
 	);
 	try {
-		return threadsStart.startWorker(path, options);
+		const worker = threadsStart.startWorker(path, options);
+		if (onWorkDone) {
+			workDoneListeners.set(worker, onWorkDone);
+			worker.once('exit', onWorkDone);
+		}
+		return worker;
 	} finally {
 		unregister();
 	}
 }
 
+const workDoneListeners = new WeakMap<object, () => void>();
+
+/** In a job worker: tells the main thread the operation is over, ahead of the job row's terminal write. */
+function reportJobWorkDone() {
+	parentPort?.postMessage({ type: hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE });
+}
+
 if (isMainThread) {
+	// keyed by the worker the message arrived from, so one job cannot report another's work done
+	onMessageByType(hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE, (message, worker) => workDoneListeners.get(worker)?.());
 	onMessageByType(hdbTerms.ITC_EVENT_TYPES.START_JOB, async (message) => {
 		try {
 			startJobWorker(message.jobId);
@@ -213,4 +233,4 @@ if (isMainThread) {
 	});
 }
 
-export { parseMessage, RunnerMessage, jobWorkerOptions, startJobWorker };
+export { parseMessage, RunnerMessage, jobWorkerOptions, startJobWorker, reportJobWorkDone };

@@ -21,7 +21,7 @@ import * as validator from './validationWrapper.ts';
 import { MAX_RECORD_CACHE_SIZE, MIN_RECORD_CACHE_SIZE } from '../utility/rocksMemoryConfig.ts';
 
 /** A duration (`'30s'`, `'6h'`, or a number of seconds) within `bounds`, in ms. */
-function restorePullDuration(bounds: { min: number; max: number }) {
+function boundedDuration(bounds: { min: number; max: number }) {
 	const check = (value: unknown, helpers: any) => {
 		const ms = hdbUtils.parseDurationMs(value);
 		return Number.isFinite(ms) && ms >= bounds.min && ms <= bounds.max ? value : helpers.error('any.invalid');
@@ -739,8 +739,15 @@ export function configValidator(configJson, skipFsValidation = false) {
 			noReadAhead: boolean.optional(),
 			restorePull: Joi.object({
 				allowPrivateNetworks: boolean.strict().optional(),
-				timeout: restorePullDuration(hdbTerms.RESTORE_PULL_TIMEOUTS.timeout),
-				idleTimeout: restorePullDuration(hdbTerms.RESTORE_PULL_TIMEOUTS.idleTimeout),
+				timeout: boundedDuration(hdbTerms.RESTORE_PULL_TIMEOUTS.timeout),
+				idleTimeout: boundedDuration(hdbTerms.RESTORE_PULL_TIMEOUTS.idleTimeout),
+			})
+				.unknown(false)
+				.optional(),
+			backupExport: Joi.object({
+				allowPrivateNetworks: boolean.strict().optional(),
+				timeout: boundedDuration(hdbTerms.BACKUP_EXPORT_TIMEOUTS.timeout),
+				idleTimeout: boundedDuration(hdbTerms.BACKUP_EXPORT_TIMEOUTS.idleTimeout),
 			})
 				.unknown(false)
 				.optional(),

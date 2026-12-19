@@ -29,6 +29,12 @@ const DEFERRED_PACKAGES = [
 	'harper:dataLayer/archiveSources/feed',
 	'harper:dataLayer/archiveSources/scope',
 	'harper:utility/httpsGet',
+	// and an export's, loaded by the request that names a destination
+	'harper:dataLayer/backupExport',
+	'harper:dataLayer/archiveDestinations/index',
+	'harper:dataLayer/archiveDestinations/upload',
+	'harper:dataLayer/archiveDestinations/s3',
+	'harper:dataLayer/archiveDestinations/azure',
 	'@aws-sdk/client-s3',
 ];
 
@@ -52,15 +58,18 @@ describe('startup dependencies', function () {
 		);
 	});
 
-	it('would report a pull module loaded eagerly', function () {
+	it('would report a pull or export module loaded eagerly', function () {
 		// .ts sources load as ES modules, which require.cache does not list: the detection is compiled-only
 		if (require.resolve('#src/dataLayer/restorePull').endsWith('.ts')) this.skip();
-		const loaded = loadedAtStartup('#src/dataLayer/restorePull');
+		const loaded = loadedAtStartup('#src/dataLayer/restorePull', '#src/dataLayer/backupExport');
 		for (const name of [
 			'harper:dataLayer/restorePull',
 			'harper:dataLayer/archiveSources/index',
 			'harper:dataLayer/archiveSources/feed',
 			'harper:utility/httpsGet',
+			'harper:dataLayer/backupExport',
+			'harper:dataLayer/archiveDestinations/index',
+			'harper:dataLayer/archiveDestinations/upload',
 		])
 			assert.ok(loaded.includes(name), `${name} is not detected`);
 	});

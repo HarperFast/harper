@@ -13,4 +13,8 @@ parentPort.postMessage({
 });
 parentPort.on('message', (message) => {
 	if (message === 'exit') process.exit(0);
+	// what jobRunner's reportJobWorkDone posts
+	if (message?.type === 'reportJobWorkDone') {
+		parentPort.postMessage({ type: require('#src/utility/hdbTerms').ITC_EVENT_TYPES.JOB_WORK_DONE });
+	}
 });

@@ -1233,6 +1233,37 @@ describe('Test configValidator module', () => {
 		});
 	});
 
+	describe('storage.backupExport', () => {
+		const validated = (backupExport) => {
+			const config = testUtils.deepClone(FAKE_CONFIG);
+			config.storage.backupExport = backupExport;
+			return configValidator(config, true);
+		};
+
+		it('accepts durations within their bounds and a boolean allowPrivateNetworks', () => {
+			for (const backupExport of [
+				{},
+				{ allowPrivateNetworks: true, timeout: '7d', idleTimeout: '1h' },
+				{ timeout: 3600, idleTimeout: '1s' },
+			]) {
+				assert.strictEqual(validated(backupExport).error, undefined, JSON.stringify(backupExport));
+			}
+		});
+
+		it('rejects a duration out of bounds, a non-boolean, and an unknown key', () => {
+			for (const backupExport of [
+				{ timeout: '8d' },
+				{ timeout: '500ms' },
+				{ idleTimeout: '2h' },
+				{ idleTimeout: 'soon' },
+				{ allowPrivateNetworks: 'true' },
+				{ partSize: '64MB' },
+			]) {
+				assert.ok(validated(backupExport).error, JSON.stringify(backupExport));
+			}
+		});
+	});
+
 	// #629 (Phase 2 of #510): models config block.
 	describe('models config', () => {
 		function baseConfig() {

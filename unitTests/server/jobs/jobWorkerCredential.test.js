@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const { join } = require('node:path');
 const manageThreads = require('#js/server/threads/manageThreads');
 const { startJobWorker } = require('#js/server/jobs/jobRunner');
+const { waitFor } = require('../../waitFor.js');
 
 const FIXTURE = join(__dirname, 'fixtures', 'reportWorkerData.cjs');
 
@@ -60,6 +61,22 @@ describe('a job worker started with transient credentials', function () {
 		}
 		assert.strictEqual(first.replaceable, false);
 		assert.strictEqual(plain.replaceable, true);
+	});
+
+	it('tells the caller when the worker reports its own work done, and when it exits', async function () {
+		const done = { f: 0, g: 0 };
+		const first = startJobWorker('job-f', { destination: { type: 's3', key: 'SECRET-F' } }, () => done.f++);
+		const second = startJobWorker('job-g', { destination: { type: 's3', key: 'SECRET-G' } }, () => done.g++);
+		assert.deepStrictEqual((await report(first)).archiveCredential, { destination: { type: 's3', key: 'SECRET-F' } });
+		await report(second);
+		assert.deepStrictEqual(done, { f: 0, g: 0 });
+		second.postMessage({ type: 'reportJobWorkDone' });
+		await waitFor(() => done.g === 1);
+		assert.strictEqual(done.f, 0, "one job's report is not another's");
+		await first.terminate();
+		assert.strictEqual(done.f, 1);
+		await second.terminate();
+		assert.strictEqual(done.g, 2);
 	});
 
 	it('gives a copy of the worker no credential', async function () {

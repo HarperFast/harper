@@ -647,6 +647,12 @@ export async function verifyBackup(request: any) {
 	});
 }
 
+/** The job side of `export_backup_archive`; named here so its permission is keyed like the other backup jobs'. */
+export async function exportBackupArchive(request: any) {
+	const { sendBackupArchive } = await import('./backupExport.ts');
+	return sendBackupArchive(request);
+}
+
 export async function validateRestoreBackup(request: any) {
 	requireSuperUser(request, OPERATIONS_ENUM.RESTORE_BACKUP);
 	// only the archive routes set `staging_id` or `archive_source`, after refusing any a client sent; neither names a repository
@@ -775,7 +781,7 @@ function restoreTargetDir(databaseName: string, targetDatabase: string): string 
 }
 
 /** The id of the job this thread is running, or undefined outside a job worker. */
-function currentJobId(): string | undefined {
+export function currentJobId(): string | undefined {
 	const processName = process.env[PROCESS_NAME_ENV_PROP];
 	return processName?.startsWith('JOB-') ? processName.slice(4) : undefined;
 }

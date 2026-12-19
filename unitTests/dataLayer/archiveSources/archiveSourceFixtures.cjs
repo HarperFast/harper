@@ -198,7 +198,12 @@ function verifySharedKey(request, { account, accountKey }) {
 		.join('');
 	const queryIndex = request.url.indexOf('?');
 	const path = queryIndex === -1 ? request.url : request.url.slice(0, queryIndex);
-	const stringToSign = `${request.method}\n${standard.join('\n')}\n${msHeaders}/${account}${path}`;
+	const query = [...new URLSearchParams(queryIndex === -1 ? '' : request.url.slice(queryIndex + 1))]
+		.map(([name, value]) => [name.toLowerCase(), value])
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+		.map(([name, value]) => `\n${name}:${value}`)
+		.join('');
+	const stringToSign = `${request.method}\n${standard.join('\n')}\n${msHeaders}/${account}${path}${query}`;
 	const expected = createHmac('sha256', Buffer.from(accountKey, 'base64'))
 		.update(stringToSign, 'utf8')
 		.digest('base64');

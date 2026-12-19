@@ -1,13 +1,13 @@
 /**
- * One HTTPS GET for a server-side fetch of an operator-supplied location. The location is untrusted in
- * two ways: it may name an address the operator could not otherwise reach, and its path, query or
- * headers may be a bearer credential. So every hop connects only to an address the policy admitted, and
- * no URL leaves this module except as `redactUrl`.
+ * One HTTPS request for a server-side fetch from, or upload to, an operator-supplied location. The
+ * location is untrusted in two ways: it may name an address the operator could not otherwise reach, and
+ * its path, query or headers may be a bearer credential. So every hop connects only to an address the
+ * policy admitted, and no URL leaves this module except as `redactUrl`.
  */
 import { createHash } from 'node:crypto';
 // the module object, not a bound name, so a test's patched `lookup` is seen in every load mode
 import dnsPromises from 'node:dns/promises';
-import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
+import type { ClientRequest, IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { Agent, request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import type { Readable } from 'node:stream';
@@ -181,6 +181,12 @@ export interface HttpsGetTarget {
 	headers?: Record<string, string>;
 }
 
+/** A request with a method and, for an upload, the whole body: its length is sent, never chunked. */
+export interface HttpsSendTarget extends HttpsGetTarget {
+	method?: string;
+	body?: Buffer;
+}
+
 /** What owns the request's lifetime: aborting `signal` fails it, and `track` takes every resource it opens. */
 export interface HttpsGetScope {
 	readonly signal: AbortSignal;
@@ -192,6 +198,8 @@ export interface HttpsGetOptions {
 	allowPrivateNetworks: boolean;
 	/** Only for a request that carries no credential header; a signed request treats a redirect as a failure. */
 	followRedirects?: boolean;
+	/** Called as each slice of a request body is handed to the socket, with the slice's length. */
+	onBodyProgress?: (bytes: number) => void;
 }
 
 const URL_TARGET = /^https:\/\/([^/?#]*)([^#]*)/i;
@@ -275,7 +283,35 @@ async function admittedAddress(
 	return { ...addresses[0], port };
 }
 
-async function sendOnce(target: HttpsGetTarget, options: HttpsGetOptions): Promise<IncomingMessage> {
+const BODY_SLICE_BYTES = 256 * 1024;
+
+/** Writes `body` a slice at a time, each only once the socket took the last, so progress is the peer's. */
+async function writeBody(request: ClientRequest, body: Buffer, onProgress?: (bytes: number) => void): Promise<void> {
+	for (let offset = 0; offset < body.length && !request.destroyed; offset += BODY_SLICE_BYTES) {
+		const slice = body.subarray(offset, offset + BODY_SLICE_BYTES);
+		if (!request.write(slice)) {
+			// `close` too: a request the store refused early never drains
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					request.off('drain', done);
+					request.off('close', done);
+					resolve();
+				};
+				request.once('drain', done);
+				request.once('close', done);
+			});
+			if (request.destroyed) return;
+		}
+		onProgress?.(slice.length);
+	}
+	if (!request.destroyed) request.end();
+}
+
+/**
+ * Sends one request under the address policy and returns the response, whatever its status. No redirect
+ * is followed.
+ */
+export async function httpsSend(target: HttpsSendTarget, options: HttpsGetOptions): Promise<IncomingMessage> {
 	const { scope } = options;
 	if (scope.signal.aborted) throw scope.signal.reason;
 	const port = target.port ?? 443;
@@ -285,6 +321,8 @@ async function sendOnce(target: HttpsGetTarget, options: HttpsGetOptions): Promi
 		(family === 6 && isIP(target.hostname) ? `[${target.hostname}]` : target.hostname) +
 		(port === 443 ? '' : `:${port}`);
 	const headers: Record<string, string> = { 'host': hostHeader, 'accept-encoding': 'identity', 'user-agent': 'Harper' };
+	const { body } = target;
+	if (body !== undefined) headers['content-length'] = String(body.length);
 	for (const [name, value] of Object.entries(target.headers ?? {})) headers[name.toLowerCase()] = value;
 	// a fresh agent: no pooled socket, and none of the server's own TLS identity
 	const agent = new Agent({ keepAlive: false, maxSockets: 1, ca: testTransport()?.ca });
@@ -294,7 +332,7 @@ async function sendOnce(target: HttpsGetTarget, options: HttpsGetOptions): Promi
 		family,
 		port: dialPort,
 		path: target.path,
-		method: 'GET',
+		method: target.method ?? 'GET',
 		headers,
 		// checked against the name, though the connection goes to the admitted address
 		servername: isIP(target.hostname) ? undefined : target.hostname,
@@ -307,7 +345,8 @@ async function sendOnce(target: HttpsGetTarget, options: HttpsGetOptions): Promi
 			new Promise<IncomingMessage>((resolve, reject) => {
 				request.once('response', resolve);
 				request.once('error', reject);
-				request.end();
+				if (body === undefined || body.length === 0) request.end();
+				else writeBody(request, body, options.onBodyProgress).catch(reject);
 			}),
 			scope.signal
 		);
@@ -328,7 +367,7 @@ async function sendOnce(target: HttpsGetTarget, options: HttpsGetOptions): Promi
 export async function httpsGet(target: HttpsGetTarget, options: HttpsGetOptions): Promise<IncomingMessage> {
 	let current = target;
 	for (let hop = 0; ; hop++) {
-		const response = await sendOnce(current, options);
+		const response = await httpsSend(current, options);
 		if (!options.followRedirects || !REDIRECT_STATUSES.has(response.statusCode!)) return response;
 		response.destroy();
 		const location = response.headers.location;
