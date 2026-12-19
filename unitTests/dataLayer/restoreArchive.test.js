@@ -446,10 +446,10 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					const result = await runRestoreChild(command, args, options);
 					if (command === 'prove-staged') {
 						staged = result.generation;
-						// the target still serves after the staged proof stamps its copy
 						const Items = table(definition(fixture.name));
 						await Items.put({ id: 'after-stamp', label: 'live' });
-						lateWrite = Items.primaryStore.getEntry('after-stamp').version;
+						// the log key, which a portable SSE position carries, not the record version
+						lateWrite = Items.primaryStore.getEntry('after-stamp').localTime;
 					}
 					return result;
 				}
@@ -459,7 +459,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			} finally {
 				restoreRunner();
 			}
-			assert.ok(lateWrite > staged.epoch, 'precondition: the write came after the staged stamp');
+			assert.ok(lateWrite > staged.epoch, `precondition: the write's log key ${lateWrite} follows the staged stamp`);
 			const restored = getDatabaseGeneration(loadedItems(fixture.name).auditStore);
 			assert.strictEqual(restored.id, staged.id, 'the generation the staged proof stamped');
 			assert.ok(restored.epoch > lateWrite, `epoch ${restored.epoch} must follow the write at ${lateWrite}`);

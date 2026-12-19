@@ -85,7 +85,10 @@ What keeps that safe:
 - **Job workers close their handles on exit** (`closeLoadedDatabases` in `jobProcess`), or every
   restore after a `create_backup` job would fail its closure check.
 - **The child stamps a new generation before proving it** (`stampDatabaseDirectory`,
-  [database generation](../resources/DESIGN.md#database-generation-and-resumable-positions)).
+  [database generation](../resources/DESIGN.md#database-generation-and-resumable-positions)). A staged
+  archive is stamped while the target still serves, so `applyStagedAndProve` stamps it again after the
+  swap: same id, which a retry matches against `staged.json`, and an epoch past the old writer's last
+  wall-clock key, or a portable position from that window resumes (harper#5484).
 - **Drop and restore share the lock.** `dropDatabase` takes the restore lock for every root and
   publishes a `.dropping` marker (blob identity and pinned blob paths under a digest) before deleting
   any, removed once every root and blob path is gone. Scans and opens reject a marked root's whole
