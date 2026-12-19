@@ -354,9 +354,11 @@ function redactSource(source: unknown): unknown {
 function redactCredentials(req: any): any {
 	const redacted: any = {};
 	for (const [key, value] of Object.entries(req)) {
-		if (SECRET_FIELDS.has(key) && value) redacted[key] = '***';
-		else if (key === 'target') redacted[key] = redactTargetUrl(value);
-		else if (key === 'source' || key === 'destination' || key === 'archive_destination')
+		// by lowercased name: a mistyped `DESTINATION=` is refused by the server, but logged here first
+		const name = key.toLowerCase();
+		if (SECRET_FIELDS.has(name) && value) redacted[key] = '***';
+		else if (name === 'target') redacted[key] = redactTargetUrl(value);
+		else if (name === 'source' || name === 'destination' || name === 'archive_destination')
 			redacted[key] = redactSource(value);
 		else redacted[key] = value;
 	}

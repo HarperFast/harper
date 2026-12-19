@@ -259,7 +259,15 @@ function alreadyExists(description: string): Error {
  */
 function commitFailure(error: unknown, description: string): Error {
 	const { status, code } = failureFacts(error);
-	if (code === ALREADY_EXISTS) return alreadyExists(description);
+	if (code === ALREADY_EXISTS) {
+		// not `alreadyExists`: a completion an intermediary sent twice is refused the second time
+		return scrubbed(
+			new ClientError(
+				`${description} already exists, so the store refused to complete the archive; send 'overwrite': true in the destination to replace it, and check the object first if this export was retried on the way`,
+				409
+			)
+		);
+	}
 	const refused = status !== undefined && status >= 400 && status < 500 && status !== 429;
 	return storeFailure(
 		SENDING,

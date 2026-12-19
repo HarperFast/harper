@@ -238,6 +238,9 @@ function reportJobWorkDone(): Promise<void> {
 	});
 }
 
+// main's answer is read off the port by `reportJobWorkDone`; this keeps the typed dispatch from queuing it
+if (!isMainThread) onMessageByType(hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE, () => {});
+
 if (isMainThread) {
 	// keyed by the worker the message arrived from, so one job cannot report another's work done
 	onMessageByType(hdbTerms.ITC_EVENT_TYPES.JOB_WORK_DONE, (message, worker) => {

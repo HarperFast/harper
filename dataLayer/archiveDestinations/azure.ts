@@ -48,6 +48,8 @@ async function send(
 	}
 	if (status !== 201) await refuseStatus(status, response);
 	await readBoundedBody(response);
+	// a drain the scope cut short reads as a clean end
+	if (scope.signal.aborted) throw scope.signal.reason;
 }
 
 /**

@@ -424,7 +424,10 @@ describe('archive destinations', function () {
 				await send(destinations[name](), first);
 				const failure = await failureOf(send(destinations[name](), second));
 				assert.strictEqual(failure.statusCode, 409);
-				assert.match(failure.message, /already exists, so the archive was not written/);
+				assert.match(
+					failure.message,
+					/already exists, so (the archive was not written|the store refused to complete the archive)/
+				);
 				assert.ok(onlyObject().body.equals(first));
 				assert.strictEqual(store.state.uploads.size, 0, 'the refused upload was discarded');
 				await send(destinations[name]({ overwrite: true }), second);
@@ -570,7 +573,7 @@ describe('archive destinations', function () {
 		store.state.intercept = blockList([412, 'ConditionNotMet']);
 		const exists = await failureOf(send(destinations.azure(), randomBytes(1000)));
 		assert.strictEqual(exists.statusCode, 409);
-		assert.match(exists.message, /already exists, so the archive was not written/);
+		assert.match(exists.message, /already exists, so the store refused to complete the archive/);
 
 		store.state.intercept = blockList([409, 'LeaseIdMissing']);
 		const leased = await failureOf(send(destinations.azure(), randomBytes(1000)));
