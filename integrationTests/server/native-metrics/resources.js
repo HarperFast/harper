@@ -3,6 +3,14 @@ import { threadId, isMainThread } from 'node:worker_threads';
 
 const { getMetrics } = createRequire(import.meta.url)(process.env.METRICS_DISPATCH);
 
+server.registerOperation({
+	name: 'worker_metrics_probe',
+	execute: async function workerMetricsProbe() {
+		server.recordAnalytics(true, 'probe-operation', 'worker_metrics_probe', undefined, 'operation');
+		return { threadId };
+	},
+});
+
 export class MetricsProbe extends Resource {
 	static loadAsInstance = false;
 	async post() {

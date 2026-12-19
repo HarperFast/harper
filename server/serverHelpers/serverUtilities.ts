@@ -555,7 +555,11 @@ export function chooseOperation(
 	}
 	// GET shares get_analytics authorization. Only the trusted dispatch envelope selects the live source.
 	if (scrape)
-		return () => scrapeMetrics(metricsFormat, (name) => OPERATION_FUNCTION_MAP.has(name as OperationFunctionName));
+		return () =>
+			scrapeMetrics(
+				metricsFormat,
+				(name) => OPERATION_FUNCTION_MAP.has(name as OperationFunctionName) || !!getRemoteOperationFunction(name)
+			);
 	return fenceMembershipChange(json, operation_function);
 }
 

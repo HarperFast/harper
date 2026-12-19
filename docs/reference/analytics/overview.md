@@ -18,6 +18,7 @@ Harper collects real-time telemetry and statistics across all operations, URL en
 <VersionBadge version="v5.5.0" />
 
 Send `GET /metrics` to the operations server with the same credentials and permissions you use for `get_analytics`.
+The GET checks the authenticated user directly. POST impersonation headers do not apply.
 Choose a format with the HTTP `Accept` header.
 
 | Accept                                        | Response                                             |
@@ -25,7 +26,8 @@ Choose a format with the HTTP `Accept` header.
 | `application/openmetrics-text; version=1.0.0` | OpenMetrics, ending in `# EOF`. This is the default. |
 | `text/plain; version=0.0.4`                   | Prometheus text                                      |
 
-The first authorized scrape starts the running totals. Leave the collector running to capture activity from then on.
+The first authorized scrape starts the running totals. Harper includes each report received after that point in full.
+The first reporting window can include earlier activity, especially for process and database counters. Use the first reading as a baseline.
 Every collector sees the same totals. Scrapes never clear them. A worker restart keeps them, and a process restart clears them.
 Use `rate()` or `increase()` for changes between scrapes. `harper_process_start_time_seconds` gives the process start time in Unix seconds.
 `harper_build_info` has value 1 and labels `schema_version="1"` and `harper_version`.
@@ -40,15 +42,20 @@ Harper prefixes analytics names with `harper_` and replaces each character outsi
 A named measure adds its name after an underscore. Values keep their recorded units, such as milliseconds for `duration` and bytes for `bytes-sent`.
 
 - Counts become counters ending in `_total`. For a Boolean metric, `harper_success_total` counts reports of success or failure and `harper_success_sum_total` counts the true results.
-- Numeric gauges such as `harper_memory_heapUsed` show the latest reading. For gauges marked `byThread`, Harper sums each live thread's latest report. A missing contribution counts as zero.
+- Numeric gauges show the latest reading. For `byThread` gauges such as `harper_memory_heapUsed`, Harper sums the latest reports from live threads. Process RSS is a single reading. For `perThread` gauges and worker utilization, Harper takes the largest reported peak (fields like `maxDelay`) and averages other values across reporting threads.
 - Period deltas for resource usage and RocksDB counters accumulate. Use `get_analytics` for nonnumeric fields, including the full-text collector's exact decimal strings.
 - If names collide after sanitizing or adding suffixes, the first family keeps the name. Harper reserves the fixed names and keeps up to 4,096 analytics families. Each measurement rejected at that limit increments `harper_metrics_dropped_total`.
 
 Analytics labels are `path`, `method` and `type` when present. Add host and cluster labels in the scraper.
-For database measurements, `path` is the database name followed by the table or log name when present, separated by a dot.
+For database measurements, `path` is the database name followed by the table or log name when present, separated by a dot. Within names, Harper encodes `%` as `%25` and `.` as `%2E`.
 Harper admits up to 1,000 label combinations per metric and 4,096 series across the process. Each named measure counts separately toward the process limit. A histogram counts once, including all its buckets.
 Admitted series keep their labels for the life of the process. Additional series share one extra `path="(other)"` per family.
-Unknown operations and sets of labels longer than 256 bytes after escaping also go there.
+Unknown operations, unrecognized HTTP methods and sets of labels longer than 256 bytes after escaping also go there.
+An overflow gauge shows the highest reading among grouped identities in the latest collection or across the latest live thread reports.
+
+If the main thread falls behind, Harper limits pending work to 65,536 rows including the active report. An idle accumulator always accepts the next report.
+When another report would exceed that budget, Harper skips it for this endpoint and adds its row count to `harper_metrics_dropped_total`.
+An addition that would make a running sum infinite also increments that counter and leaves the previous value in place. Stored analytics are unaffected.
 
 ### Histogram buckets
 
@@ -58,6 +65,7 @@ The last bucket equals `harper_duration_count`. `harper_duration_sum` uses the r
 
 Bucket counts are approximate. Each thread reports up to ten representative values per period, with the largest value in each group representing the whole group.
 This can place observations in a higher bucket. Use the buckets for approximate quantiles and the count and sum for averages.
+These estimates are part of metrics schema version 1. Switching to exact bucket counts requires a new `schema_version` so you can recheck alert thresholds.
 
 ## Storage Tables
 

@@ -1346,6 +1346,7 @@ export function waitingAnalytics(): { periods: number; rows: number; droppedRepo
 }
 
 async function aggregation(fromPeriod, toPeriod = 60000) {
+	activeMetrics?.beginCollection();
 	const analyticsTable = getAnalyticsTable();
 	const taskQueueLatency = (async () => {
 		const start = performance.now();
@@ -1574,8 +1575,11 @@ export function stopScheduledAggregationForTests(): void {
 let totalBytesProcessed = 0;
 const lastUtilizations = new Map();
 const LOG_ANALYTICS = false; // TODO: Make this a config option if we really want this
-export let activeMetrics: Metrics | undefined;
-let folding: Promise<void> | undefined;
+let activeMetrics: Metrics | undefined;
+
+export function metricsArmedForTests() {
+	return activeMetrics !== undefined;
+}
 
 export function scrapeMetrics(format: MetricsFormat, knownOperation: (name: string) => boolean) {
 	if (!activeMetrics) {
@@ -1583,14 +1587,6 @@ export function scrapeMetrics(format: MetricsFormat, knownOperation: (name: stri
 		onThreadExit((id: number) => activeMetrics.removeThread(id));
 	}
 	return activeMetrics.scrape(format);
-}
-
-// A wide report can yield. Preserve arrival order without holding up the raw write or the next report's id.
-function foldReport(report: { threadId: number; metrics: Metric[] }) {
-	const fold = () => activeMetrics.report(report.threadId, report.metrics, hasThreadExited);
-	folding = (folding ? folding.then(fold) : fold()).catch((error) =>
-		log.warn?.('Unable to update scrape metrics', error)
-	);
 }
 
 function recordAnalytics(message, worker?) {
@@ -1621,7 +1617,10 @@ function recordAnalytics(message, worker?) {
 		lastUtilizations.set(worker, worker.performance.eventLoopUtilization());
 	}
 	addAnalyticsReport(report);
-	if (activeMetrics) foldReport(report);
+	if (activeMetrics)
+		void activeMetrics
+			.report(report.threadId, report.metrics, hasThreadExited)
+			.catch((error) => log.warn?.('Unable to update scrape metrics', error));
 	if (LOG_ANALYTICS) lastAppend = logAnalytics(report);
 }
 

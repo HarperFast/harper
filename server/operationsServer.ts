@@ -259,9 +259,15 @@ function buildServer(isHttps: boolean, resources: Resources): FastifyInstance {
 		},
 		async (request, reply) => {
 			const { format, contentType } = metricsContentType(request.headers.accept);
-			const stream = await getMetrics(request.hdb_user, format);
+			const source = await getMetrics(request.hdb_user, format);
+			if (reply.raw.destroyed) {
+				await source[Symbol.asyncIterator]().return?.();
+				return;
+			}
+			const stream = Readable.from(source, { objectMode: false });
+			reply.raw.once('close', () => stream.destroy());
 			reply.header('Vary', 'Accept').header('Cache-Control', 'no-store').type(contentType);
-			return Readable.from(stream);
+			return stream;
 		}
 	);
 

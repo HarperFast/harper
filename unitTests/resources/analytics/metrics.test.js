@@ -3,7 +3,7 @@
 const assert = require('node:assert');
 const { execFileSync } = require('node:child_process');
 const { parse, samples, value } = require('promtext');
-const { Metrics, MAX_METRIC_SERIES, MAX_SCRAPE_SERIES } = require('#src/resources/analytics/metrics');
+const { Metrics, MAX_METRIC_SERIES, MAX_SCRAPE_SERIES, MAX_PENDING_ROWS } = require('#src/resources/analytics/metrics');
 const { MAX_METRICS } = require('#src/resources/analytics/metadata');
 const { metricsContentType } = require('#src/server/serverHelpers/contentTypes');
 
@@ -32,13 +32,12 @@ describe('native metrics', () => {
 					"const writer = require('#src/resources/analytics/write');",
 					'writer.setAnalyticsEnabled(true);',
 					"writer.recordAction(true, 'before');",
-					'assert.strictEqual(writer.activeMetrics, undefined);',
+					'assert.strictEqual(writer.metricsArmedForTests(), false);',
 					"writer.scrapeMetrics('openmetrics', () => true);",
-					'const first = writer.activeMetrics;',
-					'assert.ok(first);',
+					'assert.ok(writer.metricsArmedForTests());',
 					'writer.setAnalyticsEnabled(false);',
 					"writer.scrapeMetrics('prometheus', () => true);",
-					'assert.strictEqual(writer.activeMetrics, first);',
+					'assert.ok(writer.metricsArmedForTests());',
 					'process.exit(0);',
 				].join('\n'),
 			],
@@ -95,15 +94,59 @@ describe('native metrics', () => {
 		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_sent_total'), 1);
 	});
 
+	it('reduces live peaks and means, counts process RSS once and removes even a large gauge exactly', async () => {
+		const report = (id, delay, heapUsed) =>
+			metrics.report(
+				id,
+				[
+					{ metric: 'event-loop-delay', perThread: true, maxDelay: delay, mean: delay },
+					{ metric: 'utilization', utilization: delay / 1000 },
+					{ metric: 'memory', byThread: true, heapUsed, rss: 500 },
+				],
+				live
+			);
+		await report(1, 500, 1e16);
+		await report(2, 2, 1);
+		const all = parse(await scrape(metrics));
+		assert.strictEqual(value(all, 'harper_event_loop_delay_maxDelay'), 500);
+		assert.strictEqual(value(all, 'harper_event_loop_delay_mean'), 251);
+		assert.strictEqual(value(all, 'harper_utilization_utilization'), 0.251);
+		assert.strictEqual(value(all, 'harper_memory_rss'), 500);
+		metrics.removeThread(1);
+		const survivor = parse(await scrape(metrics));
+		assert.strictEqual(value(survivor, 'harper_event_loop_delay_maxDelay'), 2);
+		assert.strictEqual(value(survivor, 'harper_memory_heapUsed'), 1);
+	});
+
+	it('accounts for excess queued rows, resumes after draining and keeps accumulated values finite', async () => {
+		const row = { metric: 'burst', count: 1, total: Number.MAX_VALUE };
+		const first = metrics.report(1, [row], live);
+		const second = metrics.report(2, new Array(MAX_PENDING_ROWS).fill(row), live);
+		await Promise.all([first, second]);
+		await metrics.report(3, [row], live);
+		const histogram = { metric: 'duration', count: 1, mean: Number.MAX_VALUE, distribution: [1] };
+		await metrics.report(1, [histogram, histogram], live);
+		const text = await scrape(metrics);
+		assert.doesNotMatch(text, / Infinity/);
+		const families = parse(text);
+		assert.strictEqual(value(families, 'harper_burst_total'), 2);
+		assert.strictEqual(value(families, 'harper_duration_count'), 1);
+		assert.strictEqual(value(families, 'harper_metrics_dropped_total'), MAX_PENDING_ROWS + 2);
+	});
+
 	it('keeps database paths distinct and adds only the delta fields of main-only rows', async () => {
 		const row = { metric: 'rocksdb-stats', database: 'one', bytesRead: 7, blockCacheUsage: 15 };
 		metrics.collect(row, ['bytesRead']);
 		metrics.collect({ ...row, database: 'two' }, ['bytesRead']);
 		metrics.collect({ ...row, blockCacheUsage: 1 }, ['bytesRead']);
+		metrics.collect({ ...row, database: 'a.b', table: 'c', blockCacheUsage: 2 });
+		metrics.collect({ ...row, database: 'a', table: 'b.c', blockCacheUsage: 3 });
 		const families = parse(await scrape(metrics));
 		assert.strictEqual(value(families, 'harper_rocksdb_stats_bytesRead_total', { path: 'one' }), 14);
 		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'one' }), 1);
 		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'two' }), 15);
+		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'a%2Eb.c' }), 2);
+		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'a.b%2Ec' }), 3);
 	});
 
 	it('projects weighted summaries at inclusive powers of four, with an exact sum from the mean', async () => {
@@ -185,8 +228,12 @@ describe('native metrics', () => {
 		await metrics.report(1, rows, live);
 		const late = { ...rows.at(-1), path: 'late' };
 		for (const multiple of [1, 2]) {
+			metrics.beginCollection();
+			metrics.collect({ metric: 'database-size', database: 'a', size: 20 / multiple });
+			metrics.collect({ metric: 'database-size', database: 'b', size: 1 });
 			await metrics.report(2, [rows[0], late, { metric: 'new', count: 3 }], live);
 			const families = parse(await scrape(metrics));
+			assert.strictEqual(value(families, 'harper_database_size_size', { path: '(other)' }), 20 / multiple);
 			assert.strictEqual(value(families, 'harper_hit0_total', { path: '0' }), 1 + multiple);
 			assert.strictEqual(value(families, 'harper_' + late.metric + '_sum_total', { path: '(other)' }), multiple);
 			assert.strictEqual(value(families, 'harper_new_total', { path: '(other)' }), 3 * multiple);
@@ -215,6 +262,8 @@ describe('native metrics', () => {
 				{ metric: 'one-two', count: 20 },
 				{ metric: 'one_two_total', count: 20 },
 				{ metric: 'build', count: 20 },
+				{ metric: 'success', count: 3, path: 'p', method: 'UNSUPPORTED' },
+				{ metric: 'success', count: 4, path: 'p', method: 'GET' },
 			],
 			live
 		);
@@ -222,10 +271,13 @@ describe('native metrics', () => {
 		assert.doesNotMatch(text, /unknown| 20\n/);
 		assert.strictEqual(value(parse(text), 'harper_one_two_total', { path: '(other)' }), 3);
 		assert.strictEqual(value(parse(text), 'harper_one_two_total', { path: 'describe_all', type: 'operation' }), 1);
+		assert.strictEqual(value(parse(text), 'harper_success_total', { path: '(other)' }), 3);
+		assert.strictEqual(value(parse(text), 'harper_success_total', { path: 'p', method: 'GET' }), 4);
 	});
 
 	it('negotiates the two versioned text formats using quality and specificity', () => {
 		assert.strictEqual(metricsContentType().format, 'openmetrics');
+		assert.strictEqual(metricsContentType(' ').format, 'openmetrics');
 		assert.strictEqual(metricsContentType('text/*').format, 'prometheus');
 		assert.strictEqual(metricsContentType('text/plain, */*').format, 'prometheus');
 		assert.strictEqual(metricsContentType('application/openmetrics-text;q=0, */*').format, 'prometheus');

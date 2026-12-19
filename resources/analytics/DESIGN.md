@@ -176,7 +176,9 @@ that may hold a cutover, and creates none, and its directory is nested under `` 
 
 `scrapeMetrics` arms one main-thread accumulator after `chooseOperation` authorizes `get_analytics`.
 Only the internal dispatch argument and ITC envelope select that iterable. The HTTP body cannot select it.
-`recordAnalytics` folds accepted reports once in arrival order, even when a fold yields.
+`recordAnalytics` offers each new report once, including a period that straddles activation.
+The accumulator folds reports in arrival order even when a fold yields. The first report can always
+run. A busy fold refuses work past 65,536 pending rows and counts the skipped rows without delaying storage.
 `storeCollectedMetric` adds the main thread's own measurements. The raw rollup calls `storeMetric`
 directly because its observations already reached the accumulator, or predate the first scrape.
 
@@ -184,7 +186,8 @@ A lifetime counter cannot move between paths. `Metrics` uses the history diction
 rule without the saved entry's popularity ranking. The live limits are 1,000 keys per metric and 4,096
 points overall, charging each field separately. An extra overflow point per family can still grow
 after both limits. Rejected measurements at the family limit increment one fixed counter.
-Only gauges lose a worker's contribution on exit.
+Only gauges lose a worker's contribution on exit. Recompute them from live snapshots to avoid
+subtraction error. An overflow gauge peaks over the latest reports or the latest collection.
 A scrape can span reports, but `formatSample` reads a histogram's buckets, count and sum without yielding.
 Pinned by `metrics.test.js` and `native-metrics.test.ts`.
 

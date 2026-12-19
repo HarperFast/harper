@@ -85,6 +85,8 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		const first = await worker('GET');
 		strictEqual(first.isMainThread, false);
 		strictEqual(count(first.text), 0);
+		const registered = await operation({ operation: 'worker_metrics_probe' });
+		strictEqual(registered.threadId, first.threadId);
 		await worker('POST');
 		await waitFor(async () => count((await worker('GET')).text) === 1, poll);
 		strictEqual(count(await scrape(plain)), 1);
@@ -101,6 +103,10 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		await waitFor(async () => count((await worker('GET')).text) === 2, poll);
 		const direct = await scrape();
 		strictEqual(count(direct), 2);
+		strictEqual(
+			value(parse(direct), 'harper_probe_operation_total', { path: 'worker_metrics_probe', type: 'operation' }),
+			1
+		);
 		strictEqual(value(parse(direct), 'harper_probe_time_count', { path: 'p' }), 2);
 	});
 });

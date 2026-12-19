@@ -1,7 +1,15 @@
+import { METHODS } from 'node:http';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { packageJson } from '../../utility/packageUtils.js';
 import { bucketIndex, Buckets } from './historyHistogram.ts';
-import { MAX_METRICS, METRIC, OVERFLOW_PATH, SERIES_ATTRIBUTES, seriesOverflows } from './metadata.ts';
+import {
+	MAX_MEASURE_NAME,
+	MAX_METRICS,
+	METRIC,
+	OVERFLOW_PATH,
+	SERIES_ATTRIBUTES,
+	seriesOverflows,
+} from './metadata.ts';
 import type { Metric } from './write.ts';
 
 export type MetricsFormat = 'openmetrics' | 'prometheus';
@@ -9,6 +17,8 @@ type Kind = 'counter' | 'gauge' | 'histogram';
 interface Point {
 	value: number;
 	buckets?: Buckets;
+	threads?: 'sum' | 'max' | 'mean';
+	overflowCycle?: number;
 }
 interface Family {
 	metric: string;
@@ -36,15 +46,26 @@ const NON_MEASURES = new Set([
 	'total',
 ]);
 const LABELS = ['path', 'method', 'type'];
+const HTTP_METRICS = new Set(['duration', 'request-time', 'success', 'transfer', 'bytes-sent', 'bytes-received']);
+const HTTP_METHODS = new Set(METHODS);
 const MAX_LABEL_LENGTH = 256;
 export const MAX_METRIC_SERIES = 1000;
 export const MAX_SCRAPE_SERIES = 4096;
+// At most sixteen full sets of points waiting behind a fold that yielded.
+export const MAX_PENDING_ROWS = 16 * MAX_SCRAPE_SERIES;
 
 function escapeLabel(value: string): string {
 	return value.toWellFormed().replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n');
 }
 
 function labelsFor(row: Metric, knownOperation: (name: string) => boolean): string {
+	if (
+		row.method &&
+		(!row.type || row.type === 'cache-hit' || row.type === 'cache-miss') &&
+		(HTTP_METRICS.has(row.metric) || row.metric.startsWith('response_')) &&
+		!HTTP_METHODS.has(row.method)
+	)
+		return OTHER;
 	const labels = [];
 	for (const key of LABELS) {
 		const value = row[key];
@@ -104,7 +125,7 @@ function fixedMetrics(open: boolean, dropped: number): string {
 		`harper_process_start_time_seconds ${performance.timeOrigin / 1000}\n` +
 		`# HELP ${info} Harper and metrics schema versions.\n# TYPE ${info} ${open ? 'info' : 'gauge'}\n` +
 		`harper_build_info{schema_version="1",harper_version="${escapeLabel(packageJson.version)}"} 1\n` +
-		`# HELP ${loss} Measurements dropped at the analytics family limit.\n# TYPE ${loss} counter\n` +
+		`# HELP ${loss} Analytics measurements discarded at capacity.\n# TYPE ${loss} counter\n` +
 		`harper_metrics_dropped_total ${dropped}\n`
 	);
 }
@@ -122,6 +143,10 @@ export class Metrics {
 	]);
 	#admitted = 0;
 	#dropped = 0;
+	#folding?: Promise<void>;
+	#foldBudget: EventLoopBudget;
+	#pending = 0;
+	#cycle = 0;
 	#threadGauges = new Map<number, Map<Point, number>>();
 	#knownOperation: (name: string) => boolean;
 
@@ -150,8 +175,7 @@ export class Metrics {
 		} else if (family.metric !== metric || family.field !== field || family.kind !== kind) return;
 		const existing = family.points.get(labels);
 		if (existing) return existing;
-		// Charge every output point, including separate fields on a single input row. Overflow
-		// has its own reserved slot per family and must keep accumulating after either cap.
+		// Overflow has its own slot per family and must keep accumulating after either cap.
 		if (labels !== OTHER) {
 			let series = this.#series.get(metric);
 			if (
@@ -166,7 +190,11 @@ export class Metrics {
 			}
 		}
 		let point = family.points.get(labels);
-		if (!point) family.points.set(labels, (point = { value: 0 }));
+		if (!point) {
+			point = { value: 0 };
+			if (kind === 'gauge' && labels === OTHER) point.overflowCycle = -1;
+			family.points.set(labels, point);
+		}
 		return point;
 	}
 
@@ -193,6 +221,10 @@ export class Metrics {
 			if (observations !== count) return;
 			const point = this.#point(metric, '', 'histogram', labels);
 			if (!point) return;
+			if (!Number.isFinite(point.value + sum)) {
+				this.#dropped++;
+				return;
+			}
 			const buckets = (point.buckets ??= new Buckets());
 			for (const entry of distribution) {
 				const value = typeof entry === 'number' ? entry : entry.value;
@@ -205,7 +237,9 @@ export class Metrics {
 		const add = (field: string, value: number) => {
 			if (!Number.isFinite(value) || value < 0) return;
 			const point = this.#point(metric, field, 'counter', labels);
-			if (point) point.value += value;
+			if (!point) return;
+			if (Number.isFinite(point.value + value)) point.value += value;
+			else this.#dropped++;
 		};
 		add('', count);
 		add('sum', total);
@@ -217,35 +251,81 @@ export class Metrics {
 			}
 			const point = this.#point(metric, field, 'gauge', labels);
 			if (!point) continue;
-			if (row.byThread && gauges) gauges.set(point, (gauges.get(point) ?? 0) + value);
-			else point.value = value;
+			if (point.overflowCycle !== undefined) {
+				// The latest peak across overflow identities is independent of their enumeration order.
+				if (gauges) {
+					point.threads = 'max';
+					gauges.set(point, Math.max(gauges.get(point) ?? -Infinity, value));
+				} else {
+					point.value = point.overflowCycle === this.#cycle ? Math.max(point.value, value) : value;
+					point.overflowCycle = this.#cycle;
+				}
+			} else if (metric === 'memory' && field === 'rss') {
+				// RSS is process-wide even when process.memoryUsage() is called from a worker.
+				point.value = value;
+			} else if (gauges && (row.byThread || row.perThread || metric === METRIC.UTILIZATION)) {
+				point.threads = row.byThread ? 'sum' : MAX_MEASURE_NAME.test(field) ? 'max' : 'mean';
+				gauges.set(point, value);
+			} else point.value = value;
 		}
 	}
 
 	removeThread(threadId: number) {
-		const previous = this.#threadGauges.get(threadId);
-		if (!previous) return;
-		for (const [point, value] of previous) point.value -= value;
 		this.#threadGauges.delete(threadId);
 	}
 
-	async report(threadId: number, rows: Metric[], exited: (id: number) => boolean) {
-		const budget = new EventLoopBudget();
+	#liveGauge(point: Point): number {
+		let result = point.threads === 'max' ? -Infinity : 0;
+		let count = 0;
+		for (const gauges of this.#threadGauges.values()) {
+			const value = gauges.get(point);
+			if (value === undefined) continue;
+			result = point.threads === 'max' ? Math.max(result, value) : result + value;
+			count++;
+		}
+		return !count ? 0 : point.threads === 'mean' ? result / count : result;
+	}
+
+	// Keep arrival order across yields. Never delay a raw write to drain a slow scrape accumulator.
+	report(threadId: number, rows: Metric[], exited: (id: number) => boolean): Promise<void> {
+		const previous = this.#folding;
+		const cost = Math.max(1, rows.length);
+		if (previous && this.#pending + cost > MAX_PENDING_ROWS) {
+			this.#dropped += rows.length;
+			return Promise.resolve();
+		}
+		this.#pending += cost;
+		if (!previous) this.#foldBudget = new EventLoopBudget();
+		const fold = () => this.#fold(threadId, rows, exited);
+		const next = previous ? previous.then(fold, fold) : fold();
+		this.#folding = next;
+		const settled = () => {
+			this.#pending -= cost;
+			if (this.#folding === next) this.#folding = undefined;
+		};
+		void next.then(settled, settled);
+		return next;
+	}
+
+	async #fold(threadId: number, rows: Metric[], exited: (id: number) => boolean) {
 		const gauges = new Map<Point, number>();
 		for (const row of rows) {
-			const pause = budget.pause();
+			const pause = this.#foldBudget.pause();
 			if (pause) await pause;
 			this.#record(row, gauges);
 		}
-		this.removeThread(threadId);
-		if (!exited(threadId)) {
-			this.#threadGauges.set(threadId, gauges);
-			for (const [point, value] of gauges) point.value += value;
-		}
+		if (threadId >= 0 && !exited(threadId)) this.#threadGauges.set(threadId, gauges);
+	}
+
+	beginCollection() {
+		this.#cycle++;
 	}
 
 	collect(row: Metric, counters?: readonly string[]) {
-		const path = [row.database, row.table, row.log].filter((part) => part != null).join('.');
+		const path = [row.database, row.table, row.log]
+			.filter((part) => part != null)
+			.map((part) => String(part).replaceAll('%', '%25').replaceAll('.', '%2E'))
+			.join('.');
 		this.#record({ ...row, path }, undefined, counters);
 	}
 
@@ -258,6 +338,7 @@ export class Metrics {
 			for (const [labels, point] of family.points) {
 				const pause = budget.pause();
 				if (pause) await pause;
+				if (point.threads) point.value = this.#liveGauge(point);
 				yield prefix + formatSample(name, labels, point, family.kind, open);
 				prefix = '';
 			}

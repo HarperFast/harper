@@ -1,6 +1,6 @@
 # resources/ — map
 
-Read [DESIGN.md](DESIGN.md) before changing code it names. List symbols with `npm run outline -- <file>` or an LSP lookup.
+Read [DESIGN.md](DESIGN.md) before changing code it names. List symbols with `npm run outline -- <file>` or LSP. For sections, `grep -n '#section:' resources/Table.ts`.
 
 ## Files
 

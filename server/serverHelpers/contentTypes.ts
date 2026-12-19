@@ -425,7 +425,7 @@ export function metricsContentType(accept = '*/*') {
 	let best: (typeof metricsTypes)[number];
 	let quality = 0;
 	let bestSpecificity = -1;
-	const ranges = accept
+	const ranges = (accept.trim() || '*/*')
 		.toLowerCase()
 		.split(',')
 		.map((range) => range.trim().split(/\s*;\s*/));
