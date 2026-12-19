@@ -245,8 +245,8 @@ describe('analytics history store', function () {
 		};
 		await assert.rejects(store.writeCycle(cycle(8000, [{ metric: 'm', path: 'x', count: 1 }])), /disk is full/);
 		assert.deepStrictEqual(calls, ['syncWal', 'append']);
-		// the cutover was synced with the definitions, so the failed first cycle is a gap rather than table rows
-		assert.strictEqual(store.firstKey, 8000);
+		// the cutover names a committed entry, so the failed first cycle is still the table's
+		assert.strictEqual(store.firstKey, undefined);
 		await store.writeCycle(
 			cycle(9000, [
 				{ metric: 'm', path: 'x', count: 1 },
@@ -255,9 +255,12 @@ describe('analytics history store', function () {
 		);
 		// the second write defines only the new series, so it syncs again
 		assert.deepStrictEqual(calls, ['syncWal', 'append', 'syncWal', 'append']);
+		assert.strictEqual(store.firstKey, 9000);
+		// a crash between the entry and its cutover record is repaired from tier 1
+		store.db.removeSync(['x', 'meta']);
 		await closeStore(store);
 		const reopened = openStore();
-		assert.strictEqual(reopened.firstKey, 8000);
+		assert.strictEqual(reopened.firstKey, 9000);
 		const [entry] = entriesOf(reopened, 0, 'm');
 		assert.strictEqual(entry.key, 9000);
 		assert.deepStrictEqual(

@@ -34,6 +34,11 @@ function bucketIndex(value: number): number {
 
 export const PERCENTILE_FRACTIONS = PERCENTILES.map(([, fraction]) => fraction);
 
+// sums stop at the largest count the encoder keeps exact
+function add(a: number, b: number): number {
+	return Math.min(a + b, Number.MAX_SAFE_INTEGER);
+}
+
 export class Histogram {
 	zero = 0;
 	// ascending, unique bucket indexes and their counts
@@ -47,10 +52,10 @@ export class Histogram {
 	}
 
 	record(value: number, count = 1): void {
-		// a count that is not finite would never finish encoding
-		if (!Number.isFinite(value) || !(count > 0) || !Number.isFinite(count)) return;
+		// the encoder writes counts as integers of at most 53 bits
+		if (!Number.isFinite(value) || !(count > 0) || !Number.isSafeInteger(count)) return;
 		if (value <= 0) {
-			this.zero += count;
+			this.zero = add(this.zero, count);
 			return;
 		}
 		const index = bucketIndex(value);
@@ -62,7 +67,7 @@ export class Histogram {
 			if (indexes[middle] < index) low = middle + 1;
 			else high = middle;
 		}
-		if (indexes[low] === index) this.counts[low] += count;
+		if (indexes[low] === index) this.counts[low] = add(this.counts[low], count);
 		else {
 			indexes.splice(low, 0, index);
 			this.counts.splice(low, 0, count);
@@ -70,7 +75,7 @@ export class Histogram {
 	}
 
 	merge(other: Histogram): void {
-		this.zero += other.zero;
+		this.zero = add(this.zero, other.zero);
 		if (!other.indexes.length) return;
 		if (!this.indexes.length) {
 			this.indexes = other.indexes.slice();
@@ -92,7 +97,7 @@ export class Histogram {
 				counts.push(other.counts[j++]);
 			} else {
 				indexes.push(a[i]);
-				counts.push(this.counts[i++] + other.counts[j++]);
+				counts.push(add(this.counts[i++], other.counts[j++]));
 			}
 		}
 		this.indexes = indexes;

@@ -550,11 +550,15 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 			if (done) finish();
 			else awaitRequest();
 		} catch (error) {
-			// the rows produced before the error still reach the reader, ahead of it
+			// the rows produced before the error still reach the reader, ahead of it, unless they are what failed to clone
 			if (!finished) {
 				try {
 					port.postMessage({ items, error: toWireError(error) });
-				} catch {}
+				} catch (cloneError) {
+					try {
+						port.postMessage({ items: [], error: toWireError(cloneError) });
+					} catch {}
+				}
 			}
 			finish();
 		}
@@ -598,7 +602,14 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 			timer.unref();
 			port.once('message', onMessage);
 			port.once('close', onClose);
-			port.postMessage({ type: 'next' });
+			try {
+				port.postMessage({ type: 'next' });
+			} catch (error) {
+				clearTimeout(timer);
+				port.off('message', onMessage);
+				port.off('close', onClose);
+				reject(error);
+			}
 		});
 	return {
 		[Symbol.asyncIterator]() {
@@ -645,6 +656,9 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 				},
 				async return() {
 					close(!done);
+					done = true;
+					items = [];
+					index = 0;
 					return { done: true, value: undefined };
 				},
 			};
