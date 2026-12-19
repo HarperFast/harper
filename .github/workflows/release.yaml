@@ -298,6 +298,7 @@ jobs:
     environment: release-npm
     permissions:
       contents: read
+      id-token: write
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -345,17 +346,11 @@ jobs:
             echo "the registry serves @harperfast/harper-$target@$VERSION"
           done
       - name: Publish harper
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish harper "$VERSION" "release/release-packages/harper-$VERSION.tgz"
       - name: Publish @harperfast/harper
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish @harperfast/harper "$VERSION" "release/release-packages/harperfast-harper-$VERSION.tgz"
       - name: Publish @harperfast/harper-pro
         if: env.HAS_PRO == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish @harperfast/harper-pro "$VERSION" "release/release-packages/harperfast-harper-pro-$VERSION.tgz"
 
   # Floating tags move one release at a time: each writer job below is serialized across releases and decides
