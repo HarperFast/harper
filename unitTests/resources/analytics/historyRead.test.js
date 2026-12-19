@@ -271,19 +271,26 @@ describe('analytics history reads', function () {
 		];
 		for (let key = base; key < base + 5000; key += 1000) await store.writeFolded(1, key, new Map([[metric, series]]));
 		store.firstKey = base - 60000;
-		const rows = await collect(
-			readHistory(store, metric, {
-				startTime: base + 500,
-				endTime: base + 3500,
-				conditions: [],
-				hostname: async () => server.hostname,
-				tableRead: async () => [],
-			})
-		);
+		const read = () =>
+			collect(
+				readHistory(store, metric, {
+					startTime: base + 500,
+					endTime: base + 3500,
+					conditions: [],
+					hostname: async () => server.hostname,
+					tableRead: async () => [],
+				})
+			);
 		// the bucket that starts before start_time is out by its key; the one that ends after end_time stands in
 		assert.deepStrictEqual(
-			rows.map((row) => row.id),
+			(await read()).map((row) => row.id),
 			[base + 1000, base + 2000, base + 3000]
+		);
+		// once tier 1 holds some of that bucket, tier 1 answers its part of the window, here none of it
+		await store.writeCycle({ min: base + 3700, rows: [{ row: { metric, path: 'p', count: 1, period: 250 } }] });
+		assert.deepStrictEqual(
+			(await read()).map((row) => row.id),
+			[base + 1000, base + 2000]
 		);
 	});
 

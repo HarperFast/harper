@@ -315,6 +315,12 @@ export class HistoryStore {
 		return this.#readEntries(tierIndex, start, metric, histograms);
 	}
 
+	/** Whether a tier holds an entry keyed in [from, to); nothing is decoded. */
+	holds(tierIndex: number, from: number, to: number): boolean {
+		for (const entry of this.#readEntries(tierIndex, from, NONE)) return entry.key < to;
+		return false;
+	}
+
 	newestKey(tierIndex: number): number | undefined {
 		if (this.#newestKnown[tierIndex]) return this.#newest[tierIndex];
 		const committed = this.db.useLog(this.tiers[tierIndex].name).getLastCommitted?.();
