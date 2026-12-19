@@ -188,8 +188,25 @@ export class HistoryStore {
 			const info = this.#metrics.get(labels.metric);
 			if (info) info.seriesCount++;
 		}
-		this.firstKey = this.db.getSync(META_KEY)?.firstKey;
 		this.#encoder = this.#newEncoder();
+		this.firstKey = this.db.getSync(META_KEY)?.firstKey ?? this.#recordFirstKey();
+	}
+
+	/**
+	 * The cutover, once tier 1 holds an entry: reads take hdb_analytics rows below it and the store from it on. It is
+	 * written after its entry commits, so it always names one; a crash between the two is repaired from tier 1 here.
+	 */
+	#recordFirstKey(): number | undefined {
+		let first: number | undefined;
+		const iterator = this.db.useLog(this.tiers[0].name).query({ start: 0 });
+		try {
+			const step = iterator.next();
+			if (!step.done) first = step.value.timestamp;
+		} finally {
+			iterator.close();
+		}
+		if (first !== undefined) this.db.putSync(META_KEY, { firstKey: first });
+		return first;
 	}
 
 	#newEncoder() {
@@ -461,12 +478,6 @@ export class HistoryStore {
 		for (const field of Object.keys(fields).sort()) record[field] = fields[field];
 		let defined = this.#syncOwed;
 		try {
-			if (tierIndex === 0 && this.firstKey === undefined) {
-				// the cutover, durable before its entry: reads take hdb_analytics rows below it and the store from it on
-				this.db.putSync(META_KEY, { firstKey: key });
-				this.firstKey = key;
-				defined = true;
-			}
 			for (const [id, labels] of staged.series) {
 				this.db.putSync(['s', id], labels);
 				defined = true;
@@ -499,6 +510,7 @@ export class HistoryStore {
 		}
 		this.#newest[tierIndex] = key;
 		this.#newestKnown[tierIndex] = true;
+		if (tierIndex === 0 && this.firstKey === undefined) this.firstKey = this.#recordFirstKey();
 		return key;
 	}
 

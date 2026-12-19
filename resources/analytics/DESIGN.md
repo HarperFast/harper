@@ -67,9 +67,9 @@ With `analytics.history`, every cycle is also one tier-1 entry of the store (`Hi
 first `hdb_analytics` id the cycle minted. Reads splice the two sources at one point, so the table can stop being
 written without touching them:
 
-- **One cutover.** `firstKey`, the first tier-1 entry's key, kept in the store's meta. A read takes table rows below it
-  and store entries from it on (`plan` in `historyRead.ts`); the first cycle's rows are all at or past it, so nothing
-  is read twice. A cycle the store missed (a failed write, the setting off for a while) is a gap, logged when the write
+- **One cutover.** `firstKey`, the first tier-1 entry's key, written to the store's meta after that entry commits and
+  repaired from tier 1 at open (`#recordFirstKey`), so it always names a committed entry. A read takes table rows below
+  it and store entries from it on (`plan` in `historyRead.ts`); the first cycle's rows are all at or past it. A cycle the store missed (a failed write, the setting off for a while) is a gap, logged when the write
   fails and never patched from the table.
 - **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id. A
   coarse bucket that began before the cutover holds only cycles from it on, so `plan` splits the table interval at

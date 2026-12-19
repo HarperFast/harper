@@ -50,7 +50,7 @@ export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 		for (let tier = 0; tier < history.tiers.length - 1 && !history.closing; tier++) await history.rollup(tier);
 		if (!history.closing) await history.maintain();
 	} catch (error) {
-		log.warn('Rolling up analytics history failed', error);
+		if (!history.closing) log.warn('Rolling up analytics history failed', error);
 	}
 }
 
