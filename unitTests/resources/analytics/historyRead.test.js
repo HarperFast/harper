@@ -10,6 +10,7 @@ const { setProperty, get: envGet } = require('#src/utility/environment/environme
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { databases, getDatabases, resetDatabases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
+const { forComponent } = require('#src/utility/logging/harper_logger');
 const { stableNodeId } = require('#src/resources/analytics/hostnames');
 const { get, getOp, listMetrics, describeMetric } = require('#src/resources/analytics/read');
 const {
@@ -408,6 +409,83 @@ describe('analytics history reads', function () {
 		resetHistoryForTests(TIERS);
 		const [entry] = [...getHistoryStore().entries(0, at, 'history-shutdown')];
 		assert.strictEqual(entry?.key, at);
+	});
+
+	it('flushes every cycle and purges hourly although every rollup throws', async function () {
+		this.timeout(30000);
+		const metric = 'history-rollup-fails';
+		const cycleAt = (at, i) => ({ min: at, rows: [{ row: { metric, path: 'p' + i, count: 1 } }] });
+		resetHistoryForTests([{ name: 'tier-1', period: 0, retention: 1000, maxSize: 512 }, ...TIERS.slice(1)]);
+		const store = getHistoryStore();
+		const start = Date.now();
+		// written to the store directly, so nothing is flushed or purged before the failing cycles
+		for (let i = 0; i < 20; i++) await store.writeCycle(cycleAt(start + i * 10, i));
+		await delay(1500);
+
+		const failure = new Error('rollup failed');
+		store.rollup = async () => {
+			throw failure;
+		};
+		const { db } = store;
+		const calls = { flush: 0, purgeLogs: 0 };
+		for (const name of Object.keys(calls)) {
+			const original = db[name];
+			db[name] = function (...args) {
+				calls[name]++;
+				return original.apply(this, args);
+			};
+		}
+		const analyticsLogger = forComponent('analytics');
+		const originalWarn = analyticsLogger.warn;
+		const warnings = [];
+		analyticsLogger.warn = (...args) => warnings.push(args);
+		try {
+			for (let i = 0; i < 3; i++) await writeHistoryCycle(cycleAt(Date.now(), 20 + i));
+		} finally {
+			analyticsLogger.warn = originalWarn;
+		}
+
+		assert.deepStrictEqual(
+			warnings.map(([message, error]) => [message, error]),
+			Array(3).fill(['Rolling up analytics history failed', failure]),
+			'each rollup failure is reported, and nothing else is'
+		);
+		assert.strictEqual(calls.flush, 3, 'a flush on every cycle');
+		assert.strictEqual(calls.purgeLogs, 1, 'one purge within the hour');
+		const remaining = [...store.entries(0, 0, metric)];
+		assert.ok(remaining.length < 23, `purged, ${remaining.length} entries left`);
+		assert.ok(
+			remaining.every((entry) => entry.key >= start + 190),
+			'only the newest files are left'
+		);
+	});
+
+	it('reports a failed flush beside the rollup failure it follows', async () => {
+		const store = getHistoryStore();
+		const rollupFailure = new Error('rollup failed');
+		const flushFailure = new Error('flush failed');
+		store.rollup = async () => {
+			throw rollupFailure;
+		};
+		store.maintain = async () => {
+			throw flushFailure;
+		};
+		const analyticsLogger = forComponent('analytics');
+		const originalWarn = analyticsLogger.warn;
+		const warnings = [];
+		analyticsLogger.warn = (...args) => warnings.push(args);
+		try {
+			await writeHistoryCycle({
+				min: Date.now(),
+				rows: [{ row: { metric: 'history-both-fail', path: 'p', count: 1 } }],
+			});
+		} finally {
+			analyticsLogger.warn = originalWarn;
+		}
+		assert.deepStrictEqual(
+			warnings.map(([, error]) => error),
+			[rollupFailure, flushFailure]
+		);
 	});
 
 	it('creates no store and reads the table when the setting is off', async () => {
