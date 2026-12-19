@@ -133,6 +133,7 @@ jobs:
             resources/LMDBTransaction.ts
             resources/RocksIndexStore.ts
             resources/RocksTransactionLogStore.ts
+            resources/analytics/historyStore.ts
             resources/analytics/write.ts
             resources/auditStore.ts
             resources/blob.ts
