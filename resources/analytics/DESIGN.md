@@ -61,7 +61,7 @@ runs, and the three tables' compactions, uncoordinated, can queue back to back. 
 cleanup run only on the main thread; the model-call writer's timer runs on every worker that loads it,
 so only the worker that owns store maintenance (`ownsStoreMaintenance`) cleans that table.
 
-## Analytics history reads the store alone from its first entry on (`resources/analytics/history*.ts`)
+### Analytics history reads the store alone from its first entry on (`resources/analytics/history*.ts`)
 
 With `analytics.history`, every cycle is also one tier-1 entry of the store (`HistoryStore.writeCycle`), keyed by the
 first `hdb_analytics` id the cycle minted. Reads splice the two sources at one point, so the table can stop being
