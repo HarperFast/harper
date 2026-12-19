@@ -66,6 +66,32 @@ describe('Test signalling module', () => {
 		);
 	});
 
+	it('raises a restore close barrier failure while the local drain is still pending', async () => {
+		const handlers = sinon
+			.stub(itc_utils, 'getServerItcHandlers')
+			.returns({ default: { schema: () => new Promise(() => {}) } });
+		try {
+			send_itc_event_stub.rejects(new Error('restore barrier timed out'));
+			await assert.rejects(
+				signalling.signalSchemaChange({ operation: 'restore_backup', restorePhase: 'close' }),
+				/restore barrier timed out/
+			);
+		} finally {
+			handlers.restore();
+		}
+	});
+
+	it('still broadcasts when the local handlers fail to load', async () => {
+		const handlers = sinon.stub(itc_utils, 'getServerItcHandlers').throws(new Error('handlers failed to load'));
+		try {
+			await signalling.signalSchemaChange({ operation: 'create_schema', schema: 'unit_test' });
+			expect(send_itc_event_stub).to.have.been.calledOnce;
+			expect(log_error_stub.lastCall.args[0].message).to.equal('handlers failed to load');
+		} finally {
+			handlers.restore();
+		}
+	});
+
 	it('broadcasts a peer-first schema completion twice when requested', async () => {
 		const message = {
 			operation: 'drop_schema',

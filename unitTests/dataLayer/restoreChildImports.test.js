@@ -10,8 +10,8 @@ function serverModulesLoadedBy(specifier) {
 		[...process.execArgv, path.join(__dirname, 'fixtures', 'restoreChildImports-fixture.cjs'), specifier],
 		{ encoding: 'utf8', timeout: 110000 }
 	);
-	assert.strictEqual(result.status, 0, result.stderr);
-	return JSON.parse(result.stdout.slice(result.stdout.lastIndexOf('[')));
+	assert.strictEqual(result.status, 0, `${result.error ?? result.signal ?? ''}\n${result.stderr}`);
+	return JSON.parse(result.stdout.match(/^loaded:(.*)$/m)[1]);
 }
 
 describe('restore child imports', function () {

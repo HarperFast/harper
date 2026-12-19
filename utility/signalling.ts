@@ -3,19 +3,12 @@
 import * as hdbTerms from './hdbTerms.ts';
 import hdbLogger from '../utility/logging/harper_logger.ts';
 import ITCEventObject from '../server/itc/utility/ITCEventObject.js';
-import { sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
-import { loadRuntimeModule } from './packageUtils.js';
+import { getServerItcHandlers, sendItcEvent, sendItcEventStrict } from '../server/threads/itc.ts';
 
-let serverItcHandlersModule;
-// Loaded on first use: a static import would make the storage layer load the HTTP server.
-function getServerItcHandlersModule() {
-	return (serverItcHandlersModule ??= loadRuntimeModule('server/itc/serverHandlers'));
-}
-
-// A failed first load rejects this leg only, so the peer broadcast beside it still goes out.
-function applySchemaLocally(itcEventSchema: any): Promise<unknown> {
+// A synchronous throw becomes a rejection, so Promise.all below holds a handler for both legs.
+function settleable(start: () => unknown): Promise<unknown> {
 	try {
-		return Promise.resolve(getServerItcHandlersModule().default.schema(itcEventSchema));
+		return Promise.resolve(start());
 	} catch (error) {
 		return Promise.reject(error);
 	}
@@ -24,10 +17,11 @@ function applySchemaLocally(itcEventSchema: any): Promise<unknown> {
 // Await BOTH the local handler and the cross-worker broadcast. The local handler is what
 // rebuilds THIS thread's cache; firing it un-awaited let the originating worker return success
 // before its own cache caught up, so the next request it served observed stale state even though
-// the op awaited propagation to the other workers — the originator half of #1497. Both legs are
-// awaited before either failure is raised, so a failed first load of the local handlers still lets
-// the peers hear about the change; a strict broadcast's failure (the restore close barrier) is raised. Destructive abort/completion can order peers first so the local
-// admission fence remains in place until remote workers have processed the same transition.
+// the op awaited propagation to the other workers — the originator half of #1497. Either leg's
+// failure is raised as soon as it happens: a strict broadcast's failure (the restore close
+// barrier) must not wait for a stalled local drain. Destructive abort/completion can order peers
+// first so the local admission fence remains in place until remote workers have processed the
+// same transition.
 export async function signalSchemaChange(
 	message: any,
 	{
@@ -41,23 +35,16 @@ export async function signalSchemaChange(
 		const itcEventSchema = new ITCEventObject(hdbTerms.ITC_EVENT_TYPES.SCHEMA, message);
 		if (peersFirst) {
 			await sendItcEvent(itcEventSchema, includeJobWorkers);
-			const local = await applySchemaLocally(itcEventSchema).then(
-				() => undefined,
-				(error) => ({ error })
-			);
+			await getServerItcHandlers().default.schema(itcEventSchema);
 			for (let round = 1; round < peerRounds; round++) {
 				await new Promise(setImmediate);
 				await sendItcEvent(itcEventSchema, includeJobWorkers);
 			}
-			if (local) throw local.error;
-		} else {
-			const settled = await Promise.allSettled([
-				applySchemaLocally(itcEventSchema),
-				sendItcEvent(itcEventSchema, includeJobWorkers),
+		} else
+			await Promise.all([
+				settleable(() => getServerItcHandlers().default.schema(itcEventSchema)),
+				settleable(() => sendItcEvent(itcEventSchema, includeJobWorkers)),
 			]);
-			const failed = settled.find((leg) => leg.status === 'rejected');
-			if (failed) throw failed.reason;
-		}
 	} catch (err) {
 		hdbLogger.error(err);
 		if (message?.operation === hdbTerms.OPERATIONS_ENUM.RESTORE_BACKUP && message.restorePhase === 'close') {
@@ -87,7 +74,7 @@ export async function signalSchemaChangeToPeers(message: any): Promise<void> {
  */
 export function signalResourcesRegistered() {
 	try {
-		getServerItcHandlersModule().resourceHandler();
+		getServerItcHandlers().resourceHandler();
 	} catch (err) {
 		hdbLogger.error(err);
 	}

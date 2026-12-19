@@ -12,17 +12,21 @@ import {
 let broadcastWithAcknowledgement = _broadcastWithAcknowledgement;
 const broadcastWithStrictAcknowledgement = _broadcastWithStrictAcknowledgement;
 
-export { sendItcEvent, sendItcEventStrict, validateEvent, SchemaEventMsg };
+export { sendItcEvent, sendItcEventStrict, validateEvent, SchemaEventMsg, getServerItcHandlers };
 import { loadRuntimeModule } from '../../utility/packageUtils.js';
 import hdbLogger from '../../utility/logging/harper_logger.ts';
-let serverItcHandlers;
+let serverItcHandlersModule;
+// Loaded on first use: a static import here or in utility/signalling.ts puts the whole HTTP server in
+// the storage layer's import graph, and every restore child would load it.
+function getServerItcHandlers() {
+	return (serverItcHandlersModule ??= loadRuntimeModule('server/itc/serverHandlers'));
+}
 const RESTORE_CLOSE_ACK_TIMEOUT_MS = 30000;
 onMessageFromWorkers(async (event, sender) => {
 	let error;
 	try {
-		// Loaded on first use: a static import would make the storage layer load the HTTP server.
-		serverItcHandlers ??= loadRuntimeModule('server/itc/serverHandlers').default;
 		validateEvent(event);
+		const serverItcHandlers = getServerItcHandlers().default;
 		if (serverItcHandlers[event.type]) {
 			await serverItcHandlers[event.type](event);
 		}

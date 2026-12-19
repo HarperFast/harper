@@ -1,7 +1,6 @@
 'use strict';
 
-// Runs in a fresh process and reports which server modules loading the given module pulls in. A resolve
-// hook sees both require() and ES module imports, so this works for compiled and type-stripped runs alike.
+// require.cache does not list type-stripped ES modules; a resolve hook sees both kinds of load.
 const { registerHooks } = require('node:module');
 const resolved = new Set();
 registerHooks({
@@ -16,4 +15,4 @@ const SERVER_MODULES = ['server/itc/serverHandlers', 'server/http', 'components/
 const loaded = SERVER_MODULES.filter((name) =>
 	[...resolved].some((url) => /\.[jt]s$/.test(url) && url.replace(/\.[jt]s$/, '').endsWith(`/${name}`))
 );
-process.stdout.write(JSON.stringify(loaded));
+process.stdout.write(`\nloaded:${JSON.stringify(loaded)}\n`, () => process.exit(0));
