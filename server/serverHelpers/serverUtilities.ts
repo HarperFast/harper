@@ -56,7 +56,6 @@ import * as previewOperations from '../../components/previewOperations.ts';
 import { contextStorage } from '../../resources/transaction.ts';
 import {
 	announceRegisteredOperation,
-	canReachMainThread,
 	forwardToMainThread,
 	getRemoteOperationFunction,
 	setLocalOperationDispatch,
@@ -295,14 +294,9 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 		(isArchivePull(json) || json.operation === terms.OPERATIONS_ENUM.ACTIVATE_FEATURES)
 	)
 		return forwardToMainThread(json.operation, bypassAuth);
-	// analytics history is opened and read only on the main thread
-	if (
-		!forwarded &&
-		!isMainThread &&
-		ANALYTICS_HISTORY_OPERATIONS.has(json.operation) &&
-		historyConfigured() &&
-		canReachMainThread()
-	)
+	// analytics history is opened and read only on the main thread; a thread that cannot reach it gets a 503, since the
+	// table it could read instead no longer holds the store's time
+	if (!forwarded && !isMainThread && ANALYTICS_HISTORY_OPERATIONS.has(json.operation) && historyConfigured())
 		return forwardToMainThread(json.operation, bypassAuth);
 	let getOpResult: OperationFunctionObject;
 	try {

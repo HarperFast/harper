@@ -212,11 +212,6 @@ export function getRemoteOperationFunction(
 	return (body: any) => executeMainThreadOperation(name, body, bypassAuth);
 }
 
-/** Whether this thread can send an operation to the main thread: a worker main spawned can, a job's nested worker cannot. */
-export function canReachMainThread(): boolean {
-	return spawnedByMain;
-}
-
 /**
  * A forwarding operation function for an operation that, for this request, must run on the main thread
  * though this thread has it too (a pull restore, whose job worker main spawns with its credentials).
@@ -435,7 +430,7 @@ export async function operationExecuteRequestHandler(event: {
 				501
 			);
 		}
-		if (isRowIterable(result)) {
+		if (STREAMED_RESULT_OPERATIONS.has(body.operation) && isRowIterable(result)) {
 			// rows cannot be cloned as an iterable, and collecting them could hold a whole wide read on this thread
 			const { port1, port2 } = new MessageChannel();
 			serveStreamedResult(result, port1);
@@ -505,6 +500,10 @@ function isRowIterable(result: any): boolean {
 }
 
 const STREAM_CHUNK_ITEMS = 500;
+// Operations whose iterable result streams back over a port. The rows are pulled after the operation's own request
+// context has exited, so only an operation whose rows read no context belongs here; any other iterable result fails to
+// clone as before.
+const STREAMED_RESULT_OPERATIONS = new Set<string>([terms.OPERATIONS_ENUM.GET_ANALYTICS]);
 
 /**
  * Producer side of a streamed result: each `next` request gets the next chunk, so this thread holds and clones at most
@@ -640,6 +639,8 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 					try {
 						reply = await pull();
 					} catch (error) {
+						// return() closes the port under a pull it does not wait for
+						if (done) return { done: true, value: undefined };
 						close(true);
 						throw error;
 					}
@@ -665,18 +666,14 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 					turn = result.catch(() => {});
 					return result;
 				},
-				// after the calls before it, as an async generator's return() is
-				return() {
-					const result = turn.then(() => {
-						close(!done);
-						done = true;
-						items = [];
-						index = 0;
-						failure = undefined;
-						return { done: true, value: undefined };
-					});
-					turn = result.catch(() => {});
-					return result;
+				// cancels at once, so a stalled pull does not keep the producer running; a pending next() then ends done
+				async return() {
+					close(!done);
+					done = true;
+					items = [];
+					index = 0;
+					failure = undefined;
+					return { done: true, value: undefined };
 				},
 			});
 		},

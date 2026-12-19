@@ -151,7 +151,9 @@ export class HistoryStore {
 		for (const tier of tiers)
 			transactionLogOptions[tier.name] = { retention: tier.retention, maxSize: tier.maxSize ?? LOG_MAX_SIZE };
 		mkdirSync(dirname(path), { recursive: true });
-		this.db = RocksDatabase.open(path, { transactionLogOptions } as any);
+		// '0ms' keeps each log's recorded retention but deletes nothing by age, at open or on a bare purgeLogs(): a tier is
+		// purged only through maintain(), never past what the next tier has rolled up
+		this.db = RocksDatabase.open(path, { transactionLogRetention: '0ms', transactionLogOptions } as any);
 		try {
 			this.#load();
 			this.#rebuildLastSeen();
@@ -626,9 +628,21 @@ export class HistoryStore {
 	async maintain(now = Date.now()): Promise<void> {
 		await this.db.flush();
 		if (now - this.#lastPurge >= PURGE_INTERVAL) {
-			this.db.purgeLogs();
+			this.tiers.forEach((tier, index) => {
+				const before = this.purgeBefore(index, now);
+				if (before > 0) this.db.purgeLogs({ name: tier.name, before });
+			});
 			this.#lastPurge = now;
 		}
+	}
+
+	/** A tier keeps its retention, and every entry the next tier has not rolled up yet, whatever its age. */
+	purgeBefore(tierIndex: number, now = Date.now()): number {
+		const byAge = now - this.tiers[tierIndex].retention;
+		const next = this.tiers[tierIndex + 1];
+		if (!next) return byAge;
+		const newest = this.newestKey(tierIndex + 1);
+		return newest === undefined ? 0 : Math.min(byAge, newest + next.period);
 	}
 
 	#warnOnce(key: string, message: string) {
