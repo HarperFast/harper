@@ -71,19 +71,30 @@ describe('analytics history histograms', () => {
 		);
 	});
 
-	it('counts zero and negative values in the zero bucket and skips values that are not finite', () => {
+	it('keeps negative values by magnitude, zeros apart, and skips values and counts that cannot be encoded', () => {
 		const histogram = new Histogram();
 		histogram.record(0);
-		histogram.record(-3);
+		histogram.record(-3, 2);
+		histogram.record(-40);
 		histogram.record(NaN);
 		histogram.record(Infinity);
+		histogram.record(5, Infinity);
+		histogram.record(5, 2 ** 60);
 		histogram.record(5);
-		assert.strictEqual(histogram.zero, 2);
-		assert.strictEqual(histogram.total, 3);
-		assert.deepStrictEqual(
-			histogram.quantiles([0.1, 0.9]).map((value) => value === 0),
-			[true, false]
-		);
+		assert.strictEqual(histogram.zero, 1);
+		assert.strictEqual(histogram.total, 5);
+		const [lowest, second, middle, top] = histogram.quantiles([0.2, 0.4, 0.8, 1]);
+		assertWithinBucketError(-lowest, 40, 'lowest');
+		assertWithinBucketError(-second, 3, 'second');
+		assert.strictEqual(middle, 0);
+		assertWithinBucketError(top, 5, 'top');
+		// a block keeps both sides, and a merge sums them
+		const state = stateFromRow({ count: 5, mean: -8 });
+		state.histogram = histogram;
+		const decoded = decodeBlock(encodeBlock({ ids: [1], states: [state] })).states[0].histogram;
+		decoded.merge(histogram);
+		assert.strictEqual(decoded.total, 10);
+		assert.deepStrictEqual(decoded.quantiles([0.2, 0.8]), histogram.quantiles([0.2, 0.8]));
 	});
 });
 

@@ -264,8 +264,9 @@ async function* plan(
 }
 
 /**
- * A tier's entries in [from, to), then the next finer usable tier's from the end of the last bucket read, down to
- * tier 1: the rollup has not yet folded the newest cycles into the coarser tiers.
+ * A tier's entries in [from, to), with what its buckets do not cover inside the window from the next finer usable
+ * tier: the part of the window before its first bucket, a bucket it lacks, the bucket that runs past `to`, and the
+ * newest cycles, which the rollup has not folded yet. Tier 1 holds every cycle.
  */
 async function* storeEntries(
 	context: PlanContext,
@@ -277,17 +278,21 @@ async function* storeEntries(
 	const { store, metric } = context;
 	const tierIndex = context.usable[usableIndex];
 	const period = store.tiers[tierIndex].period;
+	const finer = usableIndex > 0;
 	let cursor = from;
 	for (const entry of store.entries(tierIndex, from, metric, context.folds)) {
 		if (store.closing) throw new Error('Analytics history is closing');
 		// keys strictly increase within a tier
 		if (entry.key >= to) break;
+		const entryEnd = period ? entry.key + period : nextDouble(entry.key);
+		if (finer && entryEnd > to) break;
+		if (finer && entry.key > cursor) yield* storeEntries(context, cursor, entry.key, usableIndex - 1, budget);
 		yield { entry, tier: tierIndex };
-		cursor = period ? entry.key + period : nextDouble(entry.key);
+		cursor = entryEnd;
 		const pause = budget.pause();
 		if (pause) await pause;
 	}
-	if (usableIndex > 0 && cursor < to) yield* storeEntries(context, cursor, to, usableIndex - 1, budget);
+	if (finer && cursor < to) yield* storeEntries(context, cursor, to, usableIndex - 1, budget);
 }
 
 function finite(value: number): number | undefined {

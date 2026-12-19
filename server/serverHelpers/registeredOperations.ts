@@ -611,8 +611,11 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 				reject(error);
 			}
 		});
+	let iterator: AsyncIterator<any> | undefined;
 	return {
+		// one port carries one sequence, so every iteration shares one reader
 		[Symbol.asyncIterator]() {
+			if (iterator) return iterator;
 			let items: any[] = [];
 			let index = 0;
 			let done = false;
@@ -634,6 +637,8 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 						close(true);
 						throw error;
 					}
+					// return() may have ended the read while this pull was in flight
+					if (done) return { done: true, value: undefined };
 					items = reply?.items ?? [];
 					index = 0;
 					if (reply?.error) {
@@ -648,7 +653,7 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 				}
 				return { done: false, value: items[index++] };
 			};
-			return {
+			return (iterator = {
 				next() {
 					const result = turn.then(step);
 					turn = result.catch(() => {});
@@ -661,7 +666,7 @@ export function readStreamedResult(port: MessagePort): AsyncIterable<any> {
 					index = 0;
 					return { done: true, value: undefined };
 				},
-			};
+			});
 		},
 	};
 }
