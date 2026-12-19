@@ -308,6 +308,7 @@ export async function restoreStagedArchive<T>(
 		stagingId: string;
 		acceptUnverifiedBlobs: boolean;
 		join?: SnapshotJoinIdentity;
+		onStep?: (step: string, done?: number) => void;
 	},
 	publish: (staged: StagedRestoreSource) => Promise<T>
 ): Promise<T> {
@@ -316,12 +317,16 @@ export async function restoreStagedArchive<T>(
 	try {
 		record = readStagedRecord(stagingDir, target.databaseName);
 		if (record.state !== 'proven') {
-			await runRestoreChild('prove-staged', {
-				stagingDir,
-				databaseName: target.databaseName,
-				acceptUnverifiedBlobs: target.acceptUnverifiedBlobs,
-				join: target.join,
-			});
+			await runRestoreChild(
+				'prove-staged',
+				{
+					stagingDir,
+					databaseName: target.databaseName,
+					acceptUnverifiedBlobs: target.acceptUnverifiedBlobs,
+					join: target.join,
+				},
+				{ onStep: target.onStep }
+			);
 		}
 		return await publish({
 			stagingDir,
@@ -463,7 +468,7 @@ export async function restoreJoinSnapshot(
 	databaseName: string,
 	archive: () => Readable | Promise<Readable>,
 	identity: SnapshotJoinIdentity,
-	progress?: { archiveBytes: number }
+	progress?: { archiveBytes: number; step?: string; stepDone?: number }
 ): Promise<{ adopted: boolean; restart?: () => void }> {
 	const { databaseDir, blobRoots } = archiveTarget(databaseName);
 	const { restoreStagedOnline } = await import('./rocksdbBackup.ts');
@@ -526,7 +531,14 @@ export async function restoreJoinSnapshot(
 			progress,
 		});
 		const restart = await restoreStagedArchive(
-			{ databaseName, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false, join: identity },
+			{
+				databaseName,
+				databaseDir,
+				stagingId: basename(stagingDir),
+				acceptUnverifiedBlobs: false,
+				join: identity,
+				onStep: progress && ((step, done) => Object.assign(progress, { step, stepDone: done })),
+			},
 			(staged) => publish({ ...staged, newDatabaseOnly: true })
 		);
 		return { adopted: false, restart };

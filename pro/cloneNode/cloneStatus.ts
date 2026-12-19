@@ -15,6 +15,8 @@ export interface CloneDatabaseStatus {
 	reason?: string;
 	/** Archive bytes read so far in the current restore. */
 	bytesReceived?: number;
+	/** What the restore is doing once the archive is received, such as checking every row. */
+	restoreStep?: string;
 	startedAt?: number;
 	finishedAt?: number;
 }
@@ -75,7 +77,7 @@ export interface CloneStatus {
 	update(fields: Partial<Omit<CloneStatusRecord, 'databases'>>): void;
 	database(name: string, fields: Partial<CloneDatabaseStatus>): void;
 	/** Byte progress: written at most every few seconds, never on its own schedule ahead of a transition. */
-	progress(name: string, bytesReceived: number): void;
+	progress(name: string, bytesReceived: number, restoreStep?: string): void;
 	/** Waits, up to `timeoutMs`, for the latest record to be written: before a restart or a terminal state. */
 	flush(timeoutMs?: number): Promise<void>;
 }
@@ -179,10 +181,11 @@ export function createCloneStatus(options: {
 			if ('reason' in fields) entry.reason = scrub(fields.reason);
 			changed(true);
 		},
-		progress(name, bytesReceived) {
+		progress(name, bytesReceived, restoreStep) {
 			const entry = record.databases[name];
-			if (!entry || entry.bytesReceived === bytesReceived) return;
+			if (!entry || (entry.bytesReceived === bytesReceived && entry.restoreStep === restoreStep)) return;
 			entry.bytesReceived = bytesReceived;
+			entry.restoreStep = restoreStep;
 			changed(false);
 		},
 		async flush(timeoutMs = 5000) {

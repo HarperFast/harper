@@ -1676,7 +1676,7 @@ async function cloneSnapshots(
 			budgetMs: waitLimitMs,
 		});
 		for (;;) {
-			const progress = { archiveBytes: 0 };
+			const progress: { archiveBytes: number; step?: string; stepDone?: number } = { archiveBytes: 0 };
 			const attemptStarted = Date.now();
 			cloneStatus?.database(dbName, {
 				method: 'snapshot',
@@ -1687,11 +1687,12 @@ async function cloneSnapshots(
 			});
 			let lastLogged = attemptStarted;
 			const sample = setInterval(() => {
-				cloneStatus?.progress(dbName, progress.archiveBytes);
+				const step = progress.step && `${progress.step}${progress.stepDone ? ` (${progress.stepDone} done)` : ''}`;
+				cloneStatus?.progress(dbName, progress.archiveBytes, step);
 				if (Date.now() - lastLogged < SNAPSHOT_PROGRESS_LOG_INTERVAL_MS || progress.archiveBytes === 0) return;
 				lastLogged = Date.now();
 				log(
-					`Restoring database '${dbName}' from the leader's snapshot: ${(progress.archiveBytes / 1e6).toFixed(1)} MB received in ${Math.round((lastLogged - attemptStarted) / 1000)}s`
+					`Restoring database '${dbName}' from the leader's snapshot: ${(progress.archiveBytes / 1e6).toFixed(1)} MB received${step ? `, now ${step}` : ''}, ${Math.round((lastLogged - attemptStarted) / 1000)}s in`
 				);
 			}, SNAPSHOT_PROGRESS_SAMPLE_MS).unref();
 			try {

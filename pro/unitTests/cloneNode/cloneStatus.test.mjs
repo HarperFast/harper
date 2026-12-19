@@ -86,6 +86,18 @@ describe('cloneStatus', () => {
 		assert.equal(written.at(-1).databases.data.bytesReceived, 200);
 	});
 
+	it('carries the restore step with byte progress, and clears it when the step ends', async () => {
+		const written = [];
+		const status = createCloneStatus({ write: (record) => written.push(record), startedAt: 1 });
+		status.database('data', { method: 'snapshot', state: 'restoring' });
+		status.progress('data', 300, 'checking every row (1000000 done)');
+		await status.flush();
+		assert.equal(written.at(-1).databases.data.restoreStep, 'checking every row (1000000 done)');
+		status.progress('data', 300, undefined);
+		await status.flush();
+		assert.equal(written.at(-1).databases.data.restoreStep, undefined);
+	});
+
 	it('survives a writer that throws, rejects or never settles', async () => {
 		const warnings = [];
 		for (const write of [

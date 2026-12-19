@@ -36,6 +36,7 @@ import type { StagedRecord } from './archiveStaging.ts';
 import type { BackupManifest } from './backupManifest.ts';
 import { readRestoreReceipt } from './restoreReceipt.ts';
 import { RESTORE_META_DIR } from './restoreMarker.ts';
+import logger from '../utility/logging/harper_logger.ts';
 import type { ReceiptAuthorization, RestoreChildCommand, RestoreChildSpec } from './restoreChildRunner.ts';
 import {
 	assertBackupReadable,
@@ -110,6 +111,27 @@ async function probeEngineLock(databaseName: string, databasePath: string): Prom
 
 /** Where an apply-and-prove failed: only `verify` and `probe` leave the target untouched. */
 type RestorePhase = 'verify' | 'probe' | 'apply' | 'prove';
+
+const STEP_REPORT_EVERY_ROWS = 1_000_000;
+let currentStep: { name: string; startedAt: number } | undefined;
+
+/** Tells the parent which step this child is on, and logs how long the step before it took. */
+function reportStep(name: string | undefined, done?: number): void {
+	const now = performance.now();
+	if (currentStep?.name !== name) {
+		if (currentStep)
+			logger.notify?.(`Restore step '${currentStep.name}' took ${Math.round(now - currentStep.startedAt)}ms`);
+		currentStep = name === undefined ? undefined : { name, startedAt: now };
+	}
+	if (name !== undefined) process.send?.({ type: 'step', step: name, ...(done !== undefined && { done }) });
+}
+
+function rowCounter(step: string): () => void {
+	let rows = 0;
+	return () => {
+		if (++rows % STEP_REPORT_EVERY_ROWS === 0) reportStep(step, rows);
+	};
+}
 
 async function inPhase<T>(phase: RestorePhase, run: () => Promise<T>): Promise<T> {
 	try {
@@ -266,6 +288,7 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 	let evidence: RestoreEvidence;
 	try {
 		assertTablesLoaded(generation, provenDatabase(args.databaseName, staged), source);
+		reportStep('replaying the transaction logs');
 		const replay = (await replayLogs(generation.rootStore, generation.tables, { policy: 'restore' })) as ReplaySummary;
 		// the scan is also the strict read of every record, so the waiver relaxes only the blob verdict
 		// an archive's file IDs are its own choice, so a reference outside its roots is refused, never waived
@@ -278,10 +301,13 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 		const checkRefs = (refs?: Array<{ nodeId: number }>) => {
 			if (refs) for (const ref of refs) checkOrigin!(ref.nodeId);
 		};
+		reportStep('checking every row');
+		const countRow = rowCounter('checking every row');
 		const { blobIntegrity, ...assessment } = await assessBlobReferences(generation.tables, {
 			inspect:
 				checkOrigin &&
 				((entry) => {
+					countRow();
 					checkOrigin(entry.nodeId);
 					checkRefs(entry.additionalAuditRefs);
 					checkRefs(entry.receivedIdentityRefs);
@@ -318,6 +344,8 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 		// first proof (before the database closes) or an engine-only restore reads that history for the floor.
 		const auditStore = (generation.rootStore as any).auditStore;
 		const readHistory = !options.recheck && (staged || options.engineOnly);
+		if (readHistory) reportStep('checking the retained history');
+		const countHistory = rowCounter('checking the retained history');
 		await raiseBlobFileIdFloor(
 			auditStore,
 			Math.max(
@@ -327,6 +355,7 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 							auditStore,
 							checkOrigin &&
 								((auditRecord) => {
+									countHistory();
 									checkOrigin(auditRecord.nodeId);
 									checkRefs(auditRecord.previousAdditionalAuditRefs);
 								})
@@ -508,9 +537,11 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
 	if (!existsSync(join(databasePath, 'CURRENT'))) {
 		throw new ClientError('The archive holds no Harper database (it has no RocksDB CURRENT file)');
 	}
+	reportStep('checking the transaction logs');
 	await validateTransactionLogs(databasePath);
 	let joined: SnapshotJoin | undefined;
 	if (args.join) {
+		reportStep('stamping the join');
 		try {
 			const dead = record.manifest?.dead_copy_reservations;
 			joined = await stampSnapshotJoin(databasePath, {
@@ -538,6 +569,7 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
 	const evidence = isEngineOnly(record)
 		? await proveAgainstLiveBlobs(proveArgs, args.stagingDir, getBlobPathsForDatabaseName(args.databaseName), true)
 		: await proveStagedBlobs(proveArgs, record);
+	reportStep('syncing to disk');
 	for (const part of record.parts) {
 		// through the reserved directory's parent, whose entry for it may be as new as this restore
 		const through = reservedDirectoryParent(part.staged);
@@ -553,6 +585,7 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
 		proven_at: Date.now(),
 	};
 	writeStagedRecord(args.stagingDir, proven);
+	reportStep(undefined);
 	return { generation, evidence: proven.evidence };
 }
 
