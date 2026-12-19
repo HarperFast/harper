@@ -647,7 +647,10 @@ export class HistoryStore {
 		if (now - this.#lastPurge >= PURGE_INTERVAL) {
 			this.tiers.forEach((tier, index) => {
 				const before = this.purgeBefore(index, now);
-				if (before > 0) this.db.purgeLogs({ name: tier.name, before });
+				const next = this.tiers[index + 1];
+				// the next tier's rollups vouch for what is purged only once they are flushed
+				if (before > 0 && (!next || this.#flushedThroughCommitted(next.name)))
+					this.db.purgeLogs({ name: tier.name, before });
 			});
 			// a tier whose period changed left its old log behind; it ages out on the retention recorded with it
 			const current = new Set(this.tiers.map((tier) => tier.name));
@@ -658,6 +661,14 @@ export class HistoryStore {
 			}
 			this.#lastPurge = now;
 		}
+	}
+
+	#flushedThroughCommitted(logName: string): boolean {
+		const log = this.db.useLog(logName);
+		const end = log.getLastCommitted?.()?.endPosition;
+		const flushed = log.getStats().lastFlushedPosition;
+		if (!end || !flushed) return false;
+		return flushed.sequence > end.sequence || (flushed.sequence === end.sequence && flushed.offset >= end.offset);
 	}
 
 	/** A tier keeps its retention, and every entry the next tier has not rolled up yet, whatever its age. */
