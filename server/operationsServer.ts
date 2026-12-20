@@ -247,29 +247,33 @@ function buildServer(isHttps: boolean, resources: Resources): FastifyInstance {
 		app.get('/', (req, res) => res.sendFile('running.html'));
 	}
 
-	app.get(
-		'/metrics',
-		{
-			onRequest: (request, _reply, done) => {
-				// An authentication or negotiation error uses the ordinary operations error body.
-				request.raw.requestedContentType = 'application/json';
-				done();
+	// The compressor installs its onRoute hook when its plugin runs.
+	app.register(async function metricsRoute(instance) {
+		instance.get(
+			'/metrics',
+			{
+				compress: { customTypes: /^(?:application\/openmetrics-text|text\/plain)\b/ },
+				onRequest: (request, _reply, done) => {
+					// An authentication or negotiation error uses the ordinary operations error body.
+					request.raw.requestedContentType = 'application/json';
+					done();
+				},
+				preValidation: [authAndEnsureUserOnRequest],
 			},
-			preValidation: [authAndEnsureUserOnRequest],
-		},
-		async (request, reply) => {
-			const { format, contentType } = metricsContentType(request.headers.accept);
-			const source = await getMetrics(request.hdb_user, format);
-			if (reply.raw.destroyed) {
-				await source[Symbol.asyncIterator]().return?.();
-				return;
+			async (request, reply) => {
+				const { format, contentType } = metricsContentType(request.headers.accept);
+				const source = await getMetrics(request.hdb_user, format);
+				if (reply.raw.destroyed) {
+					await source[Symbol.asyncIterator]().return?.();
+					return;
+				}
+				const stream = Readable.from(source, { objectMode: false });
+				reply.raw.once('close', () => stream.destroy());
+				reply.header('Vary', 'Accept').header('Cache-Control', 'no-store').type(contentType);
+				return stream;
 			}
-			const stream = Readable.from(source, { objectMode: false });
-			reply.raw.once('close', () => stream.destroy());
-			reply.header('Vary', 'Accept').header('Cache-Control', 'no-store').type(contentType);
-			return stream;
-		}
-	);
+		);
+	});
 
 	// Describe the APIs.
 	app.get('/api/openapi/rest', { preValidation: [authAndEnsureUserOnRequest] }, restOpenAPIHandler(resources));

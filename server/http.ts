@@ -1378,7 +1378,7 @@ export function makeUwsHandler(
 				if (universalHeaders.length > 0) applyUniversalHeaders(respHeaders);
 				logHttpRequest(request, injectResult.statusCode, requestId, performance.now() - startTime);
 				const responseStream = injectResult.stream();
-				if (streamInjectedResponse(injectResult, responseStream, request.signal)) {
+				if (streamInjectedResponse(injectResult, responseStream, request)) {
 					return { status: injectResult.statusCode, headers: respHeaders, body: responseStream };
 				}
 				const chunks: Buffer[] = [];
@@ -1929,10 +1929,11 @@ function injectToFastify(
 
 // A cancelled injected stream must close the synthetic reply too. Otherwise Fastify keeps
 // pulling the scrape or leaves the event-stream subscription alive after its client has gone.
-function streamInjectedResponse(result: any, stream: Readable, signal?: AbortSignal) {
+function streamInjectedResponse(result: any, stream: Readable, request: { signal?: AbortSignal }) {
 	const type = String(result.headers['content-type'] ?? '');
 	const metrics = type.startsWith('application/openmetrics-text;') || type.startsWith('text/plain; version=0.0.4');
 	if (!metrics && !type.includes('text/event-stream')) return false;
+	const signal = metrics ? request.signal : undefined;
 	const cancel = () => stream.destroy();
 	stream.once('close', () => {
 		signal?.removeEventListener('abort', cancel);
@@ -1984,7 +1985,7 @@ export async function bunDelegateToNodeServer(
 			mergeChainHeadersIntoFallback(chainHeaders, webHeaders);
 			if (universalHeaders.length > 0) applyUniversalHeaders(webHeaders);
 			const responseStream = injectResult.stream();
-			if (streamInjectedResponse(injectResult, responseStream, webRequest.signal)) {
+			if (streamInjectedResponse(injectResult, responseStream, webRequest)) {
 				return new Response(Readable.toWeb(responseStream) as unknown as BodyInit, {
 					status: injectResult.statusCode,
 					headers: webHeaders,

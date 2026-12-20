@@ -74,6 +74,9 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		strictEqual(post.status, 400, post.text);
 		const first = await scrape();
 		match(first, /# EOF\n$/);
+		const compressed = await fetch(url, { headers: { authorization, 'accept': open, 'accept-encoding': 'gzip' } });
+		match(await compressed.text(), /# EOF\n$/);
+		strictEqual(compressed.headers.get('content-encoding'), 'gzip');
 		ok(value(parse(first), 'harper_process_start_time_seconds') > 0);
 		const legacy = await scrape(plain);
 		doesNotMatch(legacy, /# EOF/);

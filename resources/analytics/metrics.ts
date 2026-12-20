@@ -19,6 +19,7 @@ interface Point {
 	buckets?: Buckets;
 	threads?: 'sum' | 'max' | 'mean';
 	overflowCycle?: number;
+	storageCycle?: number;
 }
 interface Family {
 	metric: string;
@@ -27,7 +28,7 @@ interface Family {
 	points: Map<string, Point>;
 }
 
-// Bucket i ends at 4^(i+1). The edge buckets include everything below 1/64 and above 1 MiB.
+// Bucket i ends at 4^(i+1). Fold values below 1/64 and above 1048576 into the edge buckets.
 const FIRST = -4;
 const LAST = 9;
 const OTHER = 'path="' + OVERFLOW_PATH + '"';
@@ -51,7 +52,6 @@ const HTTP_METHODS = new Set(METHODS);
 const MAX_LABEL_LENGTH = 256;
 export const MAX_METRIC_SERIES = 1000;
 export const MAX_SCRAPE_SERIES = 4096;
-// At most sixteen full sets of points waiting behind a fold that yielded.
 export const MAX_PENDING_ROWS = 16 * MAX_SCRAPE_SERIES;
 
 function escapeLabel(value: string): string {
@@ -147,6 +147,8 @@ export class Metrics {
 	#foldBudget: EventLoopBudget;
 	#pending = 0;
 	#cycle = 0;
+	#completedCycle = 0;
+	#sparse = new Map<number, Map<Point, number>>();
 	#threadGauges = new Map<number, Map<Point, number>>();
 	#knownOperation: (name: string) => boolean;
 
@@ -162,7 +164,6 @@ export class Metrics {
 				this.#dropped++;
 				return;
 			}
-			// A second family cannot claim an existing sample name, including a histogram's derived names.
 			const suffixes =
 				kind === 'histogram'
 					? ['', '_bucket', '_count', '_sum', '_created']
@@ -201,7 +202,7 @@ export class Metrics {
 	#record(row: Metric, gauges?: Map<Point, number>, counters?: readonly string[]) {
 		const { metric, distribution, count, total } = row;
 		if (typeof metric !== 'string' || !metric || metric.length > MAX_LABEL_LENGTH) return;
-		const labels = labelsFor(row, this.#knownOperation);
+		let labels = labelsFor(row, this.#knownOperation);
 
 		if (Array.isArray(distribution)) {
 			if (!Number.isFinite(row.mean) || !Number.isSafeInteger(count) || count <= 0) return;
@@ -234,6 +235,14 @@ export class Metrics {
 			point.value += sum;
 			return;
 		}
+		// A boolean's numerator and denominator must keep the same labels at the last slot.
+		if (
+			this.#admitted === MAX_SCRAPE_SERIES - 1 &&
+			Number.isFinite(count) &&
+			Number.isFinite(total) &&
+			!this.#series.get(metric)?.has(labels)
+		)
+			labels = OTHER;
 		const add = (field: string, value: number) => {
 			if (!Number.isFinite(value) || value < 0) return;
 			const point = this.#point(metric, field, 'counter', labels);
@@ -251,8 +260,8 @@ export class Metrics {
 			}
 			const point = this.#point(metric, field, 'gauge', labels);
 			if (!point) continue;
+			if (!gauges && row.database != null) point.storageCycle = this.#cycle;
 			if (point.overflowCycle !== undefined) {
-				// The latest peak across overflow identities is independent of their enumeration order.
 				if (gauges) {
 					point.threads = 'max';
 					gauges.set(point, Math.max(gauges.get(point) ?? -Infinity, value));
@@ -272,12 +281,13 @@ export class Metrics {
 
 	removeThread(threadId: number) {
 		this.#threadGauges.delete(threadId);
+		this.#sparse.delete(threadId);
 	}
 
-	#liveGauge(point: Point): number {
+	#liveGauge(point: Point, snapshots: Map<number, Map<Point, number>>): number {
 		let result = point.threads === 'max' ? -Infinity : 0;
 		let count = 0;
-		for (const gauges of this.#threadGauges.values()) {
+		for (const gauges of snapshots.values()) {
 			const value = gauges.get(point);
 			if (value === undefined) continue;
 			result = point.threads === 'max' ? Math.max(result, value) : result + value;
@@ -296,7 +306,8 @@ export class Metrics {
 		}
 		this.#pending += cost;
 		if (!previous) this.#foldBudget = new EventLoopBudget();
-		const fold = () => this.#fold(threadId, rows, exited);
+		const sparse = this.#sparse;
+		const fold = () => this.#fold(threadId, rows, exited, sparse);
 		const next = previous ? previous.then(fold, fold) : fold();
 		this.#folding = next;
 		const settled = () => {
@@ -307,18 +318,39 @@ export class Metrics {
 		return next;
 	}
 
-	async #fold(threadId: number, rows: Metric[], exited: (id: number) => boolean) {
+	async #fold(
+		threadId: number,
+		rows: Metric[],
+		exited: (id: number) => boolean,
+		sparse: Map<number, Map<Point, number>>
+	) {
 		const gauges = new Map<Point, number>();
+		let updates: Map<Point, number> | undefined;
 		for (const row of rows) {
 			const pause = this.#foldBudget.pause();
 			if (pause) await pause;
-			this.#record(row, gauges);
+			this.#record(row, row.metric === METRIC.FULL_TEXT ? (updates ??= new Map()) : gauges);
 		}
-		if (threadId >= 0 && !exited(threadId)) this.#threadGauges.set(threadId, gauges);
+		if (threadId < 0 || exited(threadId)) return;
+		this.#threadGauges.set(threadId, gauges);
+		// A full-text report is incremental. A window without that index says nothing about its gauges.
+		if (updates) {
+			const readings = sparse.get(threadId);
+			if (!readings) sparse.set(threadId, updates);
+			else for (const [point, value] of updates) readings.set(point, value);
+		}
+	}
+
+	clearFullText() {
+		this.#sparse = new Map();
 	}
 
 	beginCollection() {
 		this.#cycle++;
+	}
+
+	endCollection() {
+		this.#completedCycle = this.#cycle;
 	}
 
 	collect(row: Metric, counters?: readonly string[]) {
@@ -338,8 +370,11 @@ export class Metrics {
 			for (const [labels, point] of family.points) {
 				const pause = budget.pause();
 				if (pause) await pause;
-				if (point.threads) point.value = this.#liveGauge(point);
-				yield prefix + formatSample(name, labels, point, family.kind, open);
+				if (point.storageCycle !== undefined && point.storageCycle < this.#completedCycle) continue;
+				const reading = point.threads
+					? { value: this.#liveGauge(point, family.metric === METRIC.FULL_TEXT ? this.#sparse : this.#threadGauges) }
+					: point;
+				yield prefix + formatSample(name, labels, reading, family.kind, open);
 				prefix = '';
 			}
 		}

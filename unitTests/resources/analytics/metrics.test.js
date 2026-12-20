@@ -20,7 +20,7 @@ describe('native metrics', () => {
 		metrics = new Metrics((name) => name === 'describe_all');
 	});
 
-	it('allocates totals on the first scrape only and keeps them across window resets', () => {
+	it('arms the accumulator on the first scrape and stays armed across window resets', () => {
 		// Arming the process is irreversible, so keep the rest of this suite on the default path.
 		execFileSync(
 			process.execPath,
@@ -134,6 +134,35 @@ describe('native metrics', () => {
 		assert.strictEqual(value(families, 'harper_metrics_dropped_total'), MAX_PENDING_ROWS + 2);
 	});
 
+	it('retains sparse full-text readings until an update, exit or telemetry disable', async () => {
+		const row = { metric: 'fulltext', perThread: true, cumulative: true, activeHandles: 1 };
+		const read = async () => value(parse(await scrape(metrics)), 'harper_fulltext_activeHandles');
+		await metrics.report(1, [row], live);
+		await metrics.report(1, [], live);
+		assert.strictEqual(await read(), 1);
+		await metrics.report(1, [{ ...row, activeHandles: 0 }], live);
+		assert.strictEqual(await read(), 0);
+		await metrics.report(2, [row], live);
+		metrics.removeThread(2);
+		assert.strictEqual(await read(), 0);
+		const queued = Promise.all([metrics.report(1, [row], live), metrics.report(2, [row], live)]);
+		metrics.clearFullText();
+		await queued;
+		assert.strictEqual(await read(), 0);
+	});
+
+	it('retires absent storage gauges after the collection completes and keeps their counters', async () => {
+		metrics.beginCollection();
+		metrics.collect({ metric: 'disk', database: 'old', size: 2, writes: 4 }, ['writes']);
+		metrics.endCollection();
+		metrics.beginCollection();
+		assert.match(await scrape(metrics), /harper_disk_size\{path="old"\} 2/);
+		metrics.endCollection();
+		const text = await scrape(metrics);
+		assert.doesNotMatch(text, /harper_disk_size/);
+		assert.match(text, /harper_disk_writes_total\{path="old"\} 4/);
+	});
+
 	it('keeps database paths distinct and adds only the delta fields of main-only rows', async () => {
 		const row = { metric: 'rocksdb-stats', database: 'one', bytesRead: 7, blockCacheUsage: 15 };
 		metrics.collect(row, ['bytesRead']);
@@ -239,6 +268,20 @@ describe('native metrics', () => {
 			assert.strictEqual(value(families, 'harper_new_total', { path: '(other)' }), 3 * multiple);
 			assert.strictEqual(value(families, 'harper_metrics_dropped_total'), 0);
 		}
+	});
+
+	it('keeps paired counters together with one point left', async () => {
+		const rows = Array.from({ length: MAX_SCRAPE_SERIES - 1 }, (_, i) => ({
+			metric: 'metric' + Math.floor(i / MAX_METRIC_SERIES),
+			path: String(i),
+			count: 1,
+		}));
+		await metrics.report(1, rows, live);
+		const event = { metric: 'success', path: 'p', count: 4, total: 3 };
+		await metrics.report(2, [event, rows[0], event], live);
+		const result = parse(await scrape(metrics));
+		assert.strictEqual(value(result, 'harper_success_total', { path: '(other)' }), 8);
+		assert.strictEqual(value(result, 'harper_success_sum_total', { path: '(other)' }), 6);
 	});
 
 	it('counts rejected measurements after the family limit without losing existing counters', async () => {

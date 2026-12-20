@@ -1456,6 +1456,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	// rocksdb engine stats (only for RocksDB-backed databases)
 	const rocksDBPeriod = lastRocksDBStatsTime ? now - lastRocksDBStatsTime : undefined;
 	storeRocksDBStatsMetrics(analyticsTable, databases, now, rocksDBPeriod);
+	activeMetrics?.endCollection();
 	pruneRocksDBStatsCache(databases);
 	lastRocksDBStatsTime = now;
 
@@ -1579,6 +1580,10 @@ let activeMetrics: Metrics | undefined;
 
 export function metricsArmedForTests() {
 	return activeMetrics !== undefined;
+}
+
+export function clearFullTextMetrics() {
+	activeMetrics?.clearFullText();
 }
 
 export function scrapeMetrics(format: MetricsFormat, knownOperation: (name: string) => boolean) {

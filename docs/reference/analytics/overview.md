@@ -18,7 +18,7 @@ Harper collects real-time telemetry and statistics across all operations, URL en
 <VersionBadge version="v5.5.0" />
 
 Send `GET /metrics` to the operations server with the same credentials and permissions you use for `get_analytics`.
-The GET checks the authenticated user directly. POST impersonation headers do not apply.
+The GET checks the authenticated user directly. The POST body's `impersonate` field does not apply.
 Choose a format with the HTTP `Accept` header.
 
 | Accept                                        | Response                                             |
@@ -43,6 +43,7 @@ A named measure adds its name after an underscore. Values keep their recorded un
 
 - Counts become counters ending in `_total`. For a Boolean metric, `harper_success_total` counts reports of success or failure and `harper_success_sum_total` counts the true results.
 - Numeric gauges show the latest reading. For `byThread` gauges such as `harper_memory_heapUsed`, Harper sums the latest reports from live threads. Process RSS is a single reading. For `perThread` gauges and worker utilization, Harper takes the largest reported peak (fields like `maxDelay`) and averages other values across reporting threads.
+- Full-text gauges keep their last reading between full-text samples. Database, table and log gauges disappear when the next completed storage collection omits them. Their counters stay available.
 - Period deltas for resource usage and RocksDB counters accumulate. Use `get_analytics` for nonnumeric fields, including the full-text collector's exact decimal strings.
 - If names collide after sanitizing or adding suffixes, the first family keeps the name. Harper reserves the fixed names and keeps up to 4,096 analytics families. Each measurement rejected at that limit increments `harper_metrics_dropped_total`.
 
@@ -50,6 +51,7 @@ Analytics labels are `path`, `method` and `type` when present. Add host and clus
 For database measurements, `path` is the database name followed by the table or log name when present, separated by a dot. Within names, Harper encodes `%` as `%25` and `.` as `%2E`.
 Harper admits up to 1,000 label combinations per metric and 4,096 series across the process. Each named measure counts separately toward the process limit. A histogram counts once, including all its buckets.
 Admitted series keep their labels for the life of the process. Additional series share one extra `path="(other)"` per family.
+Harper admits the count and sum of a Boolean metric together. If only one slot remains, both go to overflow. Traffic can fill the budget before the first storage collection, so check for `(other)` before relying on individual database gauges.
 Unknown operations, unrecognized HTTP methods and sets of labels longer than 256 bytes after escaping also go there.
 An overflow gauge shows the highest reading among grouped identities in the latest collection or across the latest live thread reports.
 
