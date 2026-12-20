@@ -35,12 +35,12 @@ Some features write data that the previous minor cannot read. Once such a featur
 
 Each node keeps one value, its _activated version_: the newest `major.minor` whose features are on by default.
 
-| Node                                          | Activated version                                            |
-| --------------------------------------------- | ------------------------------------------------------------ |
-| New install                                   | The installed version. Nothing waits                         |
-| New install that could not record its version | Unknown. See [The Activation Record](#the-activation-record) |
-| Upgraded from a version before v5.5.0         | The version it was upgraded from                             |
-| Upgraded again, or rolled back and upgraded   | Unchanged. Only `activate_features` raises the value         |
+| Node                                          | Activated version                                                                                              |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| New install                                   | The installed version. Nothing waits                                                                           |
+| New install that could not record its version | The installed version until Harper restarts, then unknown. See [The Activation Record](#the-activation-record) |
+| Upgraded from a version before v5.5.0         | The version it was upgraded from                                                                               |
+| Upgraded again, or rolled back and upgraded   | Unchanged. Only `activate_features` raises the value                                                           |
 
 ### Activating
 
