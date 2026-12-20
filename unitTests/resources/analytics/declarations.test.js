@@ -301,7 +301,9 @@ describe('analytics metric declarations', () => {
 				{ metric: 'duration', seconds: 5 },
 				histogram('lag_seconds', [1]),
 				histogram('job', [3]),
+				// the status label does not count toward the label limit
 				{ metric: 'response_200', path: 'x'.repeat(245), count: 1, total: 1 },
+				{ metric: 'response_200', path: 'x'.repeat(250), count: 1, total: 1 },
 			],
 			live
 		);
@@ -325,6 +327,7 @@ describe('analytics metric declarations', () => {
 		// a custom declaration reserves nothing: lag_seconds was admitted first
 		assert.strictEqual(value(families, 'harper_lag_seconds_sum'), 1);
 		assert.strictEqual(value(families, 'harper_response_total', { path: '(other)', status: '200' }), 1);
+		assert.strictEqual(value(families, 'harper_response_total', { path: 'x'.repeat(245), status: '200' }), 1);
 		assert.doesNotMatch(
 			text,
 			/harper_job_(sum_seconds|total)|harper_response_total\{status="500"|harper_duration_seconds \d/

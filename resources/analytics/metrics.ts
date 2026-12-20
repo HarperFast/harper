@@ -114,8 +114,8 @@ function labelsFor(row: Metric, shape: Shape): string {
 		if (labels) labels += ',';
 		labels += shape.labelNames[i] + '="' + escapeLabel(text) + '"';
 	}
-	if (shape.status) labels = labels ? labels + shape.status : shape.status.slice(1);
-	return Buffer.byteLength(labels) > MAX_LABEL_LENGTH ? shape.overflow : labels;
+	if (Buffer.byteLength(labels) > MAX_LABEL_LENGTH) return shape.overflow;
+	return shape.status ? (labels ? labels + shape.status : shape.status.slice(1)) : labels;
 }
 
 /** The metric's unit for its observations and the sum of a count/total row, a built-in measure's own, never a count's. */

@@ -73,7 +73,10 @@ Returns the structure and available attributes for a specific metric. <VersionBa
 		{ "name": "userCPUTime", "type": "number" },
 		{ "name": "systemCPUTime", "type": "number" },
 		{ "name": "node", "type": "string" }
-	]
+	],
+	"declaration": {
+		"measures": { "userCPUTime": "milliseconds", "systemCPUTime": "milliseconds" }
+	}
 }
 ```
 
