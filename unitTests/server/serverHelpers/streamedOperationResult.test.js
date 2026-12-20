@@ -50,6 +50,24 @@ describe('an operation result streamed between threads', () => {
 		assert.strictEqual(received, 100);
 	});
 
+	it('carries a text chunk that would cross the limit into the next message', async () => {
+		const { port1, port2 } = new MessageChannel();
+		serveStreamedResult([200, 100, 300, 10].map((kilo) => 'x'.repeat(kilo * 1024)).values(), port1);
+		const messages = [];
+		try {
+			for (;;) {
+				const message = new Promise((resolve) => port2.once('message', resolve));
+				port2.postMessage({ type: 'next' });
+				const { items, done } = await message;
+				messages.push(items.map((item) => item.length / 1024));
+				if (done) break;
+			}
+		} finally {
+			port2.close();
+		}
+		assert.deepStrictEqual(messages, [[200], [100], [300], [10]]);
+	});
+
 	it('resolves rows that are promises, as a search result yields them', async () => {
 		const received = [];
 		for await (const row of streamed([Promise.resolve({ a: 1 }), { a: 2 }].values())) received.push(row);

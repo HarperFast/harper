@@ -29,8 +29,8 @@ export interface MetricsListenerOptions {
 	headersTimeout?: number;
 	requestTimeout?: number;
 	/**
-	 * Socket inactivity. Node re-arms an expiry while a pending write has progressed since the last one, so a reader that
-	 * stops reading is closed after at least twice this; `responseTimeout` bounds it.
+	 * Socket inactivity. Node re-arms an expiry while a pending write is still draining, so a reader that stops reading
+	 * is closed after one or more of these; `responseTimeout` bounds it.
 	 */
 	idleTimeout?: number;
 	responseTimeout?: number;
