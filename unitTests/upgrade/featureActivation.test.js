@@ -15,6 +15,7 @@ const {
 	FEATURE_ACTIVATION_FILE,
 	registerGatedFeature,
 	seedNewInstall,
+	confirmNewInstall,
 	adoptExistingRoot,
 	activateFeatures,
 	getFeatureActivationStatus,
@@ -70,18 +71,30 @@ describe('upgrade activation gate', () => {
 
 			seedNewInstall(ROOT);
 
-			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5', installing: true });
 			assert.strictEqual(atInstalled.enabled(), true, 'a restart-bound feature asked before the seed takes it');
+			confirmNewInstall(ROOT);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
 			assert.strictEqual(future.enabled(), false);
 			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.5');
 			assert.strictEqual(statusOf('atInstalled').state, 'active');
 		});
 
-		it('the installer replaces a file left by an install that never created a store', () => {
-			startProcess('5.5.0', { activatedVersion: '5.6' });
+		it('a seed whose install never created a store is not a record: an earlier release installed there adopts', () => {
+			startProcess('5.5.0');
 			seedNewInstall(ROOT);
-			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
-			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.5');
+			// the install stops here; 5.4 installs on the root, ignoring the file, and is later upgraded
+			restartProcess('5.5.0');
+			const feature = register({ name: 'from55', version: '5.5', restartRequired: true });
+			assert.strictEqual(feature.enabled(), false, 'off from the first read, before the history is readable');
+			adoptExistingRoot(['5.4.6']);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.4' });
+			assert.strictEqual(feature.enabled(), false);
+
+			startProcess('5.5.0', { activatedVersion: '5.6', installing: true });
+			seedNewInstall(ROOT);
+			confirmNewInstall(ROOT);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' }, 'a new install replaces a stale seed');
 		});
 
 		it('an in-place upgrade from a version without the value records the version it came from, and the new feature is off', () => {

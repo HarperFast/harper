@@ -128,24 +128,29 @@ function readStateFile(root: string): StateFileRead {
 		harperLogger.error(`Could not read ${filePath}; version-gated features stay off`, error);
 		return { activated: 0, reason: 'unreadable', readFailed: true };
 	}
-	const activated = parseStateFile(content);
+	const { activated, installing } = parseStateFile(content);
+	// The seed of an install that stopped before it created a store says nothing about this root: an
+	// earlier release may have installed here since, and would have left the file where it was.
+	if (activated && installing) return { activated: 0, reason: 'missing' };
 	if (activated) return { activated };
 	harperLogger.error(`${filePath} does not hold an activated version; version-gated features stay off`);
 	return { activated: 0, reason: 'unreadable' };
 }
 
-function parseStateFile(content: string): number {
+function parseStateFile(content: string): { activated: number; installing: boolean } {
 	try {
-		return packMajorMinor(JSON.parse(content)?.activatedVersion);
+		const parsed = JSON.parse(content);
+		return { activated: packMajorMinor(parsed?.activatedVersion), installing: parsed?.installing === true };
 	} catch {
-		return 0;
+		return { activated: 0, installing: false };
 	}
 }
 
-function writeStateFile(root: string, activated: number): void {
-	atomicWriteFile(join(root, FEATURE_ACTIVATION_FILE), `${JSON.stringify({ activatedVersion: unpack(activated) })}\n`, {
-		durable: true,
-	});
+function writeStateFile(root: string, activated: number, installing = false): void {
+	const content = installing
+		? { activatedVersion: unpack(activated), installing }
+		: { activatedVersion: unpack(activated) };
+	atomicWriteFile(join(root, FEATURE_ACTIVATION_FILE), `${JSON.stringify(content)}\n`, { durable: true });
 }
 
 function setActivated(activated: number): void {
@@ -251,16 +256,21 @@ export function registerGatedFeature(definition: GatedFeatureDefinition): GatedF
 
 /**
  * The installer's seed, once it has established that no store exists: the installed version, before
- * the first database of the process opens. A file found there was left by an install that never
- * created a store, possibly of another release, and is replaced.
+ * the first database of the process opens. It is marked as an install in progress, which only this
+ * process honors, until {@link confirmNewInstall}.
  */
 export function seedNewInstall(root: string): void {
-	writeStateFile(root, running);
+	writeStateFile(root, running, true);
 	stateRoot = root;
 	startup = running;
 	setActivated(running);
 	// nothing resolved before the root existed was resolved against this node's state
 	forgetResolved();
+}
+
+/** The store the seed was written for now exists, so the record stands for this root. */
+export function confirmNewInstall(root: string): void {
+	if (stateRoot === root && readStateFile(root).reason === 'missing') writeStateFile(root, running);
 }
 
 /**
