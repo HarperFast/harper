@@ -64,7 +64,7 @@ async function restart() {
 // analytics.aggregatePeriod is 0 in this root: no cycle will run, so a report is passed on and not kept.
 function aggregationOff() {
 	const received = [];
-	analytics.onAnalyticsReport((report) => received.push(report));
+	analytics.onAnalyticsReport((threadId, metrics) => received.push(metrics));
 	for (let i = 0; i < 3; i++) analytics.addAnalyticsReport(report('aggregation-off'));
 	assert.strictEqual(received.length, 3);
 	assert.deepStrictEqual(analytics.waitingAnalytics(), { periods: 0, rows: 0, droppedReports: 0 });

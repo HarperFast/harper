@@ -21,7 +21,9 @@ describe('CRUD operations with the Resource API', () => {
 	before(async function () {
 		setupTestDBPath();
 		setMainIsWorker(true);
-		stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
+		stopReceiving = analytics.onAnalyticsReport((threadId, metrics) =>
+			receivedReports.push({ time: Date.now(), metrics })
+		);
 		let relationship_attribute = {
 			name: 'related',
 			type: 'CRUDRelatedTable',

@@ -25,8 +25,8 @@ describe('5.4.0 directive: system-table attributes added after the table was cre
 	it('adds nothing to a table the analytics writer has declared since the catalog was made', async () => {
 		const metric = `schema-attributes-${process.pid}`;
 		let recorded = false;
-		const stopReceiving = onAnalyticsReport((report) => {
-			if (report.metrics.some((entry) => entry.metric === metric)) recorded = true;
+		const stopReceiving = onAnalyticsReport((threadId, metrics) => {
+			if (metrics.some((entry) => entry.metric === metric)) recorded = true;
 		});
 		try {
 			recordAction(1, metric);

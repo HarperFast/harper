@@ -1,6 +1,6 @@
 import { parentPort, threadId } from 'node:worker_threads';
 import { onStartup } from '../../utility/lifecycle.ts';
-import { onMessageByType } from '../../server/threads/manageThreads.ts';
+import { hasThreadExited, onMessageByType } from '../../server/threads/manageThreads.ts';
 import { getDatabases, table, isReadOnlyMode } from '../databases.ts';
 import type { Databases, Table, Tables } from '../databases.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
@@ -234,7 +234,7 @@ export const analyticsDelay = 1000;
 const ANALYTICS_REPORT_TYPE = 'analytics-report';
 const analyticsListeners = [];
 const analyticsAggregateListeners = [];
-const analyticsReportListeners = [];
+const analyticsReportListeners: ReportListener[] = [];
 
 export function addAnalyticsListener(callback) {
 	analyticsListeners.push(callback);
@@ -1566,7 +1566,10 @@ function recordAnalytics(message, worker?) {
 }
 
 /** Takes a report into the period that is open at `time`, its arrival. Exported for tests, which choose the time. */
-export function addAnalyticsReport(report: { threadId?: number; metrics?: Metric[] }, time = getNextMonotonicTime()) {
+export function addAnalyticsReport(
+	report: { threadId?: number; metrics?: Metric[]; time?: number; period?: number },
+	time = getNextMonotonicTime()
+) {
 	if (!scheduledTasksRunning) startScheduledTasks();
 	try {
 		// With aggregation off no cycle would ever take a period, so nothing is kept for one.
@@ -1577,11 +1580,16 @@ export function addAnalyticsReport(report: { threadId?: number; metrics?: Metric
 	// After the fold, so a listener cannot change what was aggregated.
 	for (const listener of analyticsReportListeners) {
 		try {
-			listener(report);
+			const pending = listener(report.threadId, report.metrics ?? [], hasThreadExited, report) as
+				Promise<unknown> | undefined;
+			if (typeof pending?.then === 'function') pending.then(undefined, logReportListenerError);
 		} catch (error) {
-			log.warn?.('An analytics report listener failed', error);
+			logReportListenerError(error);
 		}
 	}
+}
+function logReportListenerError(error) {
+	log.warn?.('An analytics report listener failed', error);
 }
 let lastAppend;
 let analyticsLog;
@@ -1608,11 +1616,20 @@ async function logAnalytics(report) {
 	await analyticsLog.write(JSON.stringify(report) + '\n', position);
 }
 
+type ReportListener = (
+	threadId: number,
+	metrics: Metric[],
+	hasThreadExited: (threadId: number) => boolean,
+	report: { time?: number; period?: number }
+) => void | Promise<unknown>;
+
 /**
- * Main thread only: each thread's report as the main thread recorded it, about once a second per
- * thread, after its own filtering and additions. Internal; a report names every path and operation.
+ * Main thread only: the rows of each thread's report as the main thread recorded them, about once a
+ * second per thread, after its own filtering and additions, and last the report they came in. Internal:
+ * the rows name every path and operation. A listener that needs more than a turn returns its promise,
+ * and limits its own backlog.
  */
-export function onAnalyticsReport(callback: (report: { threadId?: number; metrics?: Metric[] }) => void): () => void {
+export function onAnalyticsReport(callback: ReportListener): () => void {
 	analyticsReportListeners.push(callback);
 	return () => {
 		const index = analyticsReportListeners.indexOf(callback);

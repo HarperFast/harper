@@ -10,7 +10,7 @@ const { runStartup } = require('#src/utility/lifecycle');
 runStartup()
 	.then(async () => {
 		const recorded = [];
-		analytics.onAnalyticsReport((report) => recorded.push(...report.metrics));
+		analytics.onAnalyticsReport((threadId, metrics) => recorded.push(...metrics));
 		const recordedOnce = (metric) => recorded.filter((entry) => entry.metric === metric && entry.count === 1).length;
 		if (process.argv[2] === 'worker-write') {
 			const { startWorker } = require('#src/server/threads/manageThreads');

@@ -562,7 +562,9 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 		}
 		// Every report the main thread recorded, after its own full-text policy filtered it.
 		const receivedReports = [];
-		const stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
+		const stopReceiving = analytics.onAnalyticsReport((threadId, metrics) =>
+			receivedReports.push({ threadId, metrics })
+		);
 		function rows() {
 			const found = [];
 			for (const report of receivedReports)
