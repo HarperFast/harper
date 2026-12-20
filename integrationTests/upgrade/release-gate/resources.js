@@ -1,6 +1,5 @@
 import { isMainThread } from 'node:worker_threads';
 
-// activate_features asked of a worker thread, as a component would ask it.
 export class ActivateFromWorker extends Resource {
 	static loadAsInstance = false;
 
