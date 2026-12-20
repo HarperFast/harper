@@ -416,7 +416,8 @@ analytics:
   replicate: false
 ```
 
-- `aggregatePeriod` — Aggregation interval (seconds); _Default_: `60` (Added in: v4.5.0)
+- `aggregatePeriod` — Aggregation interval (seconds); `0` collects analytics without aggregating or storing them; _Default_: `60` (Added in: v4.5.0)
+- `rawRetentionMs` <VersionBadge type="changed" version="v5.5.0" /> — Ignored: per-thread reports are no longer stored. See [Per-thread reports](../analytics/overview.md#per-thread-reports)
 - `storageInterval` — Aggregation cycles between storage-volume measurements (`0` disables); _Default_: `10`
 - `replicate` — Replicate analytics data across cluster; _Default_: `false`
 - `history` <VersionBadge version="v5.5.0" /> — Keep analytics history in the node's own tiered store and answer the analytics read operations from it. See [`analytics.history`](../analytics/overview.md#analyticshistory); _Default_: `false`
