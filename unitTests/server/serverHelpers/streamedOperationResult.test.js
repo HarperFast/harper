@@ -56,9 +56,13 @@ describe('an operation result streamed between threads', () => {
 		const messages = [];
 		try {
 			for (;;) {
-				const message = new Promise((resolve) => port2.once('message', resolve));
+				const message = new Promise((resolve, reject) => {
+					port2.once('message', resolve);
+					port2.once('close', () => reject(new Error('the producer closed the port')));
+				});
 				port2.postMessage({ type: 'next' });
-				const { items, done } = await message;
+				const { items, done, error } = await message;
+				assert.strictEqual(error, undefined);
 				messages.push(items.map((item) => item.length / 1024));
 				if (done) break;
 			}
@@ -66,6 +70,28 @@ describe('an operation result streamed between threads', () => {
 			port2.close();
 		}
 		assert.deepStrictEqual(messages, [[200], [100], [300], [10]]);
+	});
+
+	it('sends a message that reached the limit without waiting for the next item', async () => {
+		let release;
+		const gate = new Promise((resolve) => (release = resolve));
+		async function* chunks() {
+			for (let i = 0; i < 16; i++) yield 'x'.repeat(16 * 1024);
+			await gate;
+			yield 'y';
+		}
+		const iterator = streamed(chunks())[Symbol.asyncIterator]();
+		let timer;
+		const first = await Promise.race([
+			iterator.next(),
+			new Promise((resolve, reject) => (timer = setTimeout(() => reject(new Error('no message')), 2000))),
+		]);
+		clearTimeout(timer);
+		assert.strictEqual(first.value.length, 16 * 1024);
+		release();
+		let rest = 0;
+		for (let step = await iterator.next(); !step.done; step = await iterator.next()) rest++;
+		assert.strictEqual(rest, 16);
 	});
 
 	it('resolves rows that are promises, as a search result yields them', async () => {

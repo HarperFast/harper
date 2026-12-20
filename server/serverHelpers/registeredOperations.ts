@@ -563,7 +563,7 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 		let text = 0;
 		try {
 			let done = false;
-			while (items.length < STREAM_CHUNK_ITEMS && !finished) {
+			while (items.length < STREAM_CHUNK_ITEMS && text < STREAM_CHUNK_CHARACTERS && !finished) {
 				let item;
 				if (carried) {
 					item = carried.item;

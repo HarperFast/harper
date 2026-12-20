@@ -399,15 +399,18 @@ describe('metrics listener', function () {
 			pipelined.on('error', () => {});
 			pipelined.pause();
 			const requests = [];
+			const observed = (request) => {
+				request.catch(() => {});
+				requests.push(request);
+				return request;
+			};
 			try {
 				await waitFor(() => endless.state.nextCalls > 0);
-				const holding = send(port);
-				requests.push(holding);
+				const holding = observed(send(port));
 				await waitFor(() => held.held.length === 1);
 				pipelined.destroy();
 				await waitFor(() => endless.state.returned === 1);
-				const after = send(port);
-				requests.push(after);
+				const after = observed(send(port));
 				await waitFor(() => held.held.length === 2);
 				held.held[1].release();
 				assert.strictEqual((await after).status, 200);
