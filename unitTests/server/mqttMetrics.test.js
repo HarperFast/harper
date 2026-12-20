@@ -17,7 +17,12 @@ const {
 	MAX_BYTES_BEFORE_CONNECT,
 } = require('#src/server/mqtt');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { addAnalyticsListener, checkAnalyticsEnabled, setAnalyticsEnabled } = require('#src/resources/analytics/write');
+const {
+	addAnalyticsListener,
+	checkAnalyticsEnabled,
+	recordAction,
+	setAnalyticsEnabled,
+} = require('#src/resources/analytics/write');
 const {
 	MQTT_REASON,
 	markClose,
@@ -210,11 +215,18 @@ describe('MQTT lifecycle analytics over TCP', function () {
 				if (entry.metric === metric && entry.path === path && entry.method === method) total += entry.count;
 		return total;
 	}
-	/** The thread reports once a second; a delta must settle at exactly `expected`, so wait one more report after it does. */
+	/** A thread reports only while it has something recorded, so each of the two later reports is asked for. */
+	async function laterReports() {
+		for (let asked = 0; asked < 2; asked++) {
+			const reported = reports.length;
+			recordAction(1, 'mqtt-metrics-test-report');
+			await waitFor(() => reports.length > reported, 10_000);
+		}
+	}
+	/** A delta must settle at exactly `expected`, so wait for later reports after it does. */
 	async function assertCount(since, expected, metric, path, method) {
 		await waitFor(() => counted(since, metric, path, method) >= expected, 10_000);
-		const settledAt = reports.length;
-		await waitFor(() => reports.length > settledAt + 1, 10_000);
+		await laterReports();
 		assert.strictEqual(counted(since, metric, path, method), expected, `${metric} ${path} ${method ?? ''}`);
 	}
 
@@ -265,8 +277,7 @@ describe('MQTT lifecycle analytics over TCP', function () {
 				.filter((entry) => entry.metric === 'mqtt-delivery-latency')
 				.reduce((sum, entry) => sum + entry.mean * entry.count, 0);
 		await waitFor(() => summed() >= age, 10_000);
-		const settledAt = reports.length;
-		await waitFor(() => reports.length > settledAt + 1, 10_000);
+		await laterReports();
 		// one sample of that age, not two
 		assert.ok(summed() < 2 * age, `summed latency ${summed()}`);
 	});
