@@ -90,8 +90,13 @@ function packReleaseVersion(version: unknown): number {
 }
 
 function recordIdentity(root: string): string | undefined {
-	const stats = statSync(join(root, FEATURE_ACTIVATION_FILE), { throwIfNoEntry: false });
-	return stats && `${stats.ino}:${stats.mtimeMs}:${stats.size}`;
+	try {
+		const stats = statSync(join(root, FEATURE_ACTIVATION_FILE), { bigint: true, throwIfNoEntry: false });
+		return stats && `${stats.dev}:${stats.ino}:${stats.mtimeNs}:${stats.size}`;
+	} catch {
+		// unknown is never equal to a confirmed record, so the next repeat syncs again
+		return undefined;
+	}
 }
 
 function unpack(packed: number): string {
