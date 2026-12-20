@@ -5,6 +5,7 @@ import {
 	type Server,
 	type ServerResponse,
 } from 'node:http';
+import type { Socket } from 'node:net';
 import { Readable, pipeline } from 'node:stream';
 import { createGzip } from 'node:zlib';
 import * as env from '../utility/environment/environmentManager.ts';
@@ -27,7 +28,7 @@ export interface MetricsListenerOptions {
 	/** Node only closes a connection whose headers are late when this is below `requestTimeout`. */
 	headersTimeout?: number;
 	requestTimeout?: number;
-	/** Socket inactivity, which also ends a response whose client stopped reading. */
+	/** Socket inactivity. Node skips the first expiry while a write is pending, so a stalled reader lasts twice this. */
 	idleTimeout?: number;
 	responseTimeout?: number;
 	connectionsCheckingInterval?: number;
@@ -39,6 +40,8 @@ export interface MetricsListenerOptions {
  */
 export function createMetricsListener(options: MetricsListenerOptions): Server {
 	let scrapes = 0;
+	// Connections with a scrape whose response has not settled: a pipelined GET would otherwise take a second slot.
+	const scraping = new WeakSet<Socket>();
 	const responseTimeout = options.responseTimeout ?? 60_000;
 	const server = createServer(
 		{
@@ -81,7 +84,9 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 			response.writeHead(200, headers);
 			return response.end();
 		}
-		if (scrapes >= MAX_CONCURRENT_SCRAPES) return refuse(response, 503, { 'Retry-After': RETRY_AFTER_SECONDS });
+		const socket = request.socket;
+		if (scrapes >= MAX_CONCURRENT_SCRAPES || scraping.has(socket))
+			return refuse(response, 503, { 'Retry-After': RETRY_AFTER_SECONDS });
 		let source: Readable;
 		try {
 			source = Readable.from(options.scrape(negotiated.format), { objectMode: false });
@@ -90,8 +95,8 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 			return refuse(response, 500);
 		}
 		scrapes++;
+		scraping.add(socket);
 		response.writeHead(200, headers);
-		const socket = request.socket;
 		// A response pipelined behind another has no socket yet, so neither its closing nor destroy() can be relied on
 		// to stop the render: the source is destroyed directly.
 		const abandon = () => source.destroy();
@@ -114,6 +119,7 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 		source.once('close', release);
 		const settled = (error: NodeJS.ErrnoException | null) => {
 			clearTimeout(deadline);
+			scraping.delete(socket);
 			release();
 			if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') log.warn?.('Metrics scrape failed', error);
 		};

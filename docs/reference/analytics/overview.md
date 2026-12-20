@@ -53,7 +53,7 @@ analytics:
 - It serves `GET /metrics` with the same formats, `Accept` handling, totals and headers as the operations server. The only compression it offers is gzip, when the collector accepts it.
 - `HEAD /metrics` returns the headers only. It does not run a scrape, so it does not start the totals.
 - Harper checks the path first, then the method, then the body. Any other path gets an empty 404, `/metrics` with another method an empty 405, and a `GET` with a body an empty 413. It closes the connection after refusing a body instead of reading it.
-- It runs at most two scrapes at a time. A third gets `503` with `Retry-After: 1`. It closes connections that are slow to send their headers or stop reading, and ends any response still running after 60 seconds.
+- It runs at most two scrapes at a time, and one per connection. A third scrape, or a `GET` pipelined behind a scrape on the same connection, gets `503` with `Retry-After: 1`. It closes connections that are slow to send their headers, and ends any response still running after 60 seconds. A collector that stops reading, or reads slowly, holds its scrape until then.
 - Harper reads both settings at startup, so restart after changing them. Harper opens the listener after its own ports, so a `metricsPort` that is already in use, by Harper or anything else, is the one refused: Harper logs an error and runs without the listener.
 
 The listener checks no `Authorization` header, cookie or client certificate, and attaches no Harper user. It is not affected by [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) and does not need the `get_analytics` permission. Which port a request arrives on is the only access control.

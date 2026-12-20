@@ -334,12 +334,63 @@ describe('metrics listener', function () {
 			}
 		});
 
-		it('frees the slots of pipelined scrapes when their connection closes', async () => {
+		it('lets a connection that pipelines scrapes and never reads hold only one slot', async () => {
+			const endless = endlessScrape();
+			const recording = recordingScrape();
+			let stalling = true;
+			const server = createMetricsListener({
+				scrape: (format) => (stalling ? endless.scrape(format) : recording.scrape(format)),
+			});
+			let requests = 0;
+			server.on('request', () => requests++);
+			const port = await listen(server);
+			const pipelined = connect(port, '127.0.0.1', () =>
+				pipelined.write('GET /metrics HTTP/1.1\r\nHost: m\r\n\r\n'.repeat(MAX_CONCURRENT_SCRAPES))
+			);
+			pipelined.on('error', () => {});
+			pipelined.pause();
+			try {
+				await waitFor(() => requests === MAX_CONCURRENT_SCRAPES);
+				stalling = false;
+				const other = await send(port);
+				assert.strictEqual(other.status, 200);
+				assert.strictEqual(recording.calls.length, 1);
+			} finally {
+				pipelined.destroy();
+				await close(server);
+			}
+		});
+
+		it('answers a GET pipelined behind a scrape with 503 after the scrape', async () => {
+			const held = heldScrape();
+			const server = createMetricsListener({ scrape: held.scrape });
+			const port = await listen(server);
+			try {
+				const received = exchange(
+					port,
+					'GET /metrics HTTP/1.1\r\nHost: m\r\n\r\nGET /metrics HTTP/1.1\r\nHost: m\r\nConnection: close\r\n\r\n'
+				);
+				await waitFor(() => held.held.length === 1 && held.held[0].nextCalls > 1);
+				held.held[0].release();
+				const responses = (await received).split(/(?=HTTP\/1\.1 )/);
+				assert.deepStrictEqual(
+					responses.map((response) => response.slice(0, 12)),
+					['HTTP/1.1 200', 'HTTP/1.1 503']
+				);
+				assert.match(responses[1], /\r\nRetry-After: 1\r\n/i);
+				assert.strictEqual(held.held.length, 1);
+			} finally {
+				for (const state of held.held) state.release();
+				await close(server);
+			}
+		});
+
+		it('frees the slot of a pipelined scrape when its connection closes', async () => {
 			const endless = endlessScrape();
 			const held = heldScrape();
 			let calls = 0;
 			const server = createMetricsListener({
-				scrape: (format) => (calls++ < MAX_CONCURRENT_SCRAPES ? endless.scrape(format) : held.scrape(format)),
+				scrape: (format) => (calls++ === 0 ? endless.scrape(format) : held.scrape(format)),
 			});
 			const port = await listen(server);
 			try {
@@ -348,7 +399,7 @@ describe('metrics listener', function () {
 				);
 				pipelined.on('error', () => {});
 				pipelined.once('data', () => pipelined.destroy());
-				await waitFor(() => endless.state.returned === MAX_CONCURRENT_SCRAPES);
+				await waitFor(() => endless.state.returned === 1);
 				const after = send(port);
 				await waitFor(() => held.held.length === 1);
 				held.held[0].release();
