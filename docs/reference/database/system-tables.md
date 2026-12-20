@@ -22,7 +22,7 @@ System tables are prefixed with `hdb_` and reside in the `system` database.
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-No longer written. Before v5.5.0 this table held one record per second per active thread, kept for an hour, which the aggregation read back. From v5.5.0 the main thread aggregates the threads' reports in memory (see [Per-thread reports](../analytics/overview.md#per-thread-reports)). The table is still present so that it stays a local, non-replicated table beside nodes on earlier versions; Harper removes the records an earlier version left in it when the main thread receives its first analytics report after a start (so not on a node with analytics disabled), and nothing adds to it. Query `hdb_analytics` instead.
+No longer written. Before v5.5.0 this table held one record per second per active thread, kept for an hour, which the aggregation read back. From v5.5.0 the main thread aggregates the threads' reports in memory (see [Per-thread reports](../analytics/overview.md#per-thread-reports)). The table is still present so that it stays a local, non-replicated table beside nodes on earlier versions; Harper removes the records an earlier version left in it when the main thread receives its first analytics report after a start (so not on a node with analytics disabled or in read-only mode; a removal that fails is tried again at the next start), and nothing adds to it. Query `hdb_analytics` instead.
 
 ### `hdb_analytics`
 

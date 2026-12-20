@@ -203,7 +203,6 @@ describe('analytics aggregation cycle', () => {
 	// Every rollup a cycle published, as the rows it stored.
 	const rollups = [];
 	let stopReceiving;
-	// Set by a test to have the next rollup's listener return a rejected promise.
 	let rejectAggregate = false;
 
 	before(async function () {
@@ -901,6 +900,34 @@ describe('analytics aggregation cycle', () => {
 		const aggregated = aggregatedWritePaths().filter((path) => path.startsWith('AggWindowStalled'));
 		assert.strictEqual(aggregated.length, analytics.MAX_WAITING_PERIODS + 1, 'each kept period was rolled up once');
 		for (let period = 0; period < 4; period++) assert.ok(!aggregated.includes(`AggWindowStalled${period}`));
+	});
+
+	it('counts the period of a cycle that fails while it stores its rows, and aggregates the next', async function () {
+		this.timeout(30000);
+		await drainLiveReports();
+		const { conditional } = require('#src/utility/logging/harper_logger').forComponent('analytics');
+		const { trace } = conditional;
+		const before = analytics.waitingAnalytics().droppedReports;
+		const first = getNextMonotonicTime();
+		const unstorable = rawReport(first, 'AggWindowUnstorable');
+		// with trace logging on, each row is serialized for the log, which refuses a BigInt
+		unstorable.metrics[0].size = 1n;
+		conditional.trace = () => {};
+		try {
+			seedReports([unstorable, rawReport(first + 1, 'AggWindowUnstorable')]);
+			await nextPeriod();
+			await assert.rejects(runCycle(), (error) => /BigInt/.test(error.message));
+		} finally {
+			conditional.trace = trace;
+		}
+		assert.deepStrictEqual(
+			{ ...analytics.waitingAnalytics(), droppedReports: analytics.waitingAnalytics().droppedReports - before },
+			{ periods: 0, rows: 0, droppedReports: 2 }
+		);
+		seedReports([rawReport(getNextMonotonicTime(), 'AggWindowAfterFailedCycle')]);
+		await runCycle();
+		await aggregatedWritePath('AggWindowAfterFailedCycle');
+		assert.ok(!aggregatedWritePaths().includes('AggWindowUnstorable'));
 	});
 
 	it('folds a report and hands it to the other listeners when one arrival listener throws or rejects', async function () {

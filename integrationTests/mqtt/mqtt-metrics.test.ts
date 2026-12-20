@@ -127,12 +127,15 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 			if (row.path === path && row.method === method) total += row.count;
 		return total;
 	}
-	/** A time from which aggregate rows hold only later activity: a row is stored at its cycle, after what it counts. */
+	/**
+	 * A time from which aggregate rows hold only later activity. A row is stored at its cycle, after what it counts,
+	 * and a cycle takes one period, so this waits for more cycles than periods can be waiting here.
+	 */
 	async function quietSince(): Promise<number> {
 		const reported = Date.now() + 2_000 * AGGREGATE_PERIOD_SECONDS;
 		ok(
-			await waitFor(async () => (await rowsSince(reported, 'resource-usage')).length > 0),
-			'no aggregation cycle took the earlier activity'
+			await waitFor(async () => (await rowsSince(reported, 'resource-usage')).length >= 3),
+			'no aggregation cycles took the earlier activity'
 		);
 		return Date.now();
 	}
