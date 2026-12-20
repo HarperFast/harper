@@ -35,6 +35,7 @@ import {
 	metricDeclarations,
 	normalizeDeclaration,
 	type AnalyticsDeclaration,
+	type BuiltInShape,
 	type MetricDeclaration,
 } from './declarations.ts';
 
@@ -1550,15 +1551,22 @@ const DESCRIBE_ANALYTICS_TYPE = 'analytics-describe';
  * declared differently first, or `/metrics` already reported it.
  */
 export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void {
-	declareMetric(metric, declaration, false);
+	declareMetric(metric, declaration);
 }
 
-/** `describeAnalytics` for a metric Harper records, whose unit-suffixed names are then reserved like core built-ins'. */
-export function describeBuiltInAnalytics(metric: string, declaration: AnalyticsDeclaration): void {
-	declareMetric(metric, declaration, true);
+/**
+ * `describeAnalytics` for a metric Harper records in `shape`, whose unit-suffixed names are then reserved like core
+ * built-ins'.
+ */
+export function describeBuiltInAnalytics(
+	metric: string,
+	declaration: AnalyticsDeclaration,
+	shape: BuiltInShape = 'histogram'
+): void {
+	declareMetric(metric, declaration, shape);
 }
 
-function declareMetric(metric: string, declaration: AnalyticsDeclaration, builtIn: boolean) {
+function declareMetric(metric: string, declaration: AnalyticsDeclaration, builtIn?: BuiltInShape) {
 	const normalized = normalizeDeclaration(metric, declaration);
 	if (!parentPort) declareOnMain(metric, normalized, builtIn);
 	// on the port analytics reports use, so it reaches main before this thread's next report
@@ -1571,7 +1579,7 @@ function declareMetric(metric: string, declaration: AnalyticsDeclaration, builtI
 }
 let unreachableLogged = false;
 
-function declareOnMain(metric: string, declaration: MetricDeclaration, builtIn: boolean) {
+function declareOnMain(metric: string, declaration: MetricDeclaration, builtIn?: BuiltInShape) {
 	metricDeclarations.declare(metric, declaration, activeMetrics, builtIn);
 }
 
@@ -1579,7 +1587,11 @@ if (!parentPort) {
 	onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
 	onMessageByType(DESCRIBE_ANALYTICS_TYPE, ({ metric, declaration, builtIn }) => {
 		try {
-			declareOnMain(metric, normalizeDeclaration(metric, declaration), builtIn === true);
+			declareOnMain(
+				metric,
+				normalizeDeclaration(metric, declaration),
+				builtIn === 'histogram' || builtIn === 'sum' ? builtIn : undefined
+			);
 		} catch (error) {
 			log.warn?.(`Analytics metric '${metric}' could not be declared:`, error);
 		}

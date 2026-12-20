@@ -213,6 +213,9 @@ const BUILT_IN: Record<string, [AnalyticsDeclaration, Record<string, Unit>?]> = 
 	],
 };
 
+/** What a built-in records under its unit: observations, rendered as a histogram, or a count and total. */
+export type BuiltInShape = 'histogram' | 'sum';
+
 /**
  * The process's metric declarations, which the main thread's `/metrics` renderer and `describe_metric` read. A metric
  * keeps its first declaration, and a declaration that arrives after the metric's first admission is refused, so a
@@ -223,14 +226,17 @@ export class MetricDeclarations {
 	// built-in families' unit-suffixed sample names by the metric and field that own them, so another metric admitted
 	// first cannot take one
 	#owners = new Map<string, string>();
+	#shapes = new Map<string, BuiltInShape>();
 	#warned = new Set<string>();
+	#capacityWarned = false;
 	#warn: (message: string) => void;
 
 	constructor(warn = (message: string) => harperLogger.forComponent('analytics').warn(message)) {
 		this.#warn = warn;
 		for (const name of FIXED_NAMES) this.#owners.set(name, '');
+		// every core built-in with a unit records numbers
 		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN))
-			this.#set(metric, normalizeDeclaration(metric, declaration, measures), true);
+			this.declare(metric, normalizeDeclaration(metric, declaration, measures), undefined, 'histogram');
 	}
 
 	/** The `metric` and `field`, joined by a NUL, whose unit-suffixed family writes the sample `name`. */
@@ -238,13 +244,15 @@ export class MetricDeclarations {
 		return this.#owners.get(name);
 	}
 
-	// A unit names only the histogram and the sum counter; a measure is a counter or a gauge, whose names a counter's cover.
-	*#ownedNames(metric: string, { unit, measures }: MetricDeclaration): Iterable<[string, string]> {
+	/** What the built-in `metric` records under its unit; `/metrics` refuses rows of the other shape. */
+	shapeOf(metric: string): BuiltInShape | undefined {
+		return this.#shapes.get(metric);
+	}
+
+	// A measure is a counter or a gauge only per row, so it reserves the counter's names, which cover the gauge's.
+	*#ownedNames(metric: string, { unit, measures }: MetricDeclaration, shape: BuiltInShape): Iterable<[string, string]> {
 		const families: [string, Unit, readonly string[]][] = unit
-			? [
-					['', unit, SUFFIXES.histogram],
-					['sum', unit, SUFFIXES.counter],
-				]
+			? [shape === 'sum' ? ['sum', unit, SUFFIXES.counter] : ['', unit, SUFFIXES.histogram]]
 			: [];
 		for (const field in measures) families.push([field, measures[field], SUFFIXES.counter]);
 		for (const [field, fieldUnit, suffixes] of families) {
@@ -253,13 +261,8 @@ export class MetricDeclarations {
 		}
 	}
 
-	#set(metric: string, declared: MetricDeclaration, builtIn: boolean) {
-		this.#declarations.set(metric, declared);
-		if (builtIn) this.#reserve(metric, declared);
-	}
-
-	#reserve(metric: string, declared: MetricDeclaration) {
-		for (const [name, owner] of this.#ownedNames(metric, declared))
+	#reserve(metric: string, declared: MetricDeclaration, shape: BuiltInShape) {
+		for (const [name, owner] of this.#ownedNames(metric, declared, shape))
 			if (!this.#owners.has(name)) this.#owners.set(name, owner);
 	}
 
@@ -269,13 +272,16 @@ export class MetricDeclarations {
 
 	/**
 	 * Whether `declaration` is the one in effect for `metric` afterwards. A `builtIn` declaration, for a metric Harper
-	 * itself records, also reserves its unit-suffixed names.
+	 * itself records in that shape, also reserves the unit-suffixed names of the declaration in effect.
 	 */
-	declare(metric: string, declaration: MetricDeclaration, reported?: Reported, builtIn = false): boolean {
+	declare(metric: string, declaration: MetricDeclaration, reported?: Reported, builtIn?: BuiltInShape): boolean {
 		const existing = this.#declarations.get(metric);
-		if (existing) {
+		if (builtIn) {
+			if (declaration.unit && !reported?.admitted(metric)) this.#shapes.set(metric, builtIn);
 			// a component may have declared the metric before the module that records the built-in loaded
-			if (builtIn) this.#reserve(metric, declaration);
+			this.#reserve(metric, existing ?? declaration, builtIn);
+		}
+		if (existing) {
 			if (existing.key === declaration.key) return true;
 			this.#warnOnce(metric, `Analytics metric '${metric}' keeps its first declaration; a different one was ignored`);
 			return false;
@@ -288,23 +294,31 @@ export class MetricDeclarations {
 			return false;
 		}
 		if (this.#declarations.size >= MAX_DECLARATIONS + Object.keys(BUILT_IN).length) {
-			this.#warnOnce(
-				'',
-				`Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' and any declared after it were ignored`
-			);
+			if (!this.#capacityWarned) {
+				this.#capacityWarned = true;
+				this.#warn(
+					`Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' and any declared after it were ignored`
+				);
+			}
 			return false;
 		}
-		this.#set(metric, declaration, builtIn);
+		this.#declarations.set(metric, declaration);
 		return true;
 	}
 
-	/** Logs once that `/metrics` leaves out `metric`'s `family`, since another family already writes the sample `name`. */
 	collided(metric: string, family: string, name: string) {
 		const key = metric + '\0' + family;
 		if (this.#warned.has(key)) return;
 		this.#warnOnce(
 			key,
 			`Analytics metric '${metric}' has no ${family} on /metrics: another metric already writes ${name}`
+		);
+	}
+
+	misshapen(metric: string, shape: BuiltInShape) {
+		this.#warnOnce(
+			'\0\0' + metric,
+			`Analytics metric '${metric}' is a Harper metric recorded as a ${shape}; /metrics leaves out rows of another shape`
 		);
 	}
 

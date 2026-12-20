@@ -30,7 +30,7 @@ let profilerStarted = false;
 export const PROFILER_SAMPLING_METRIC = 'profiler-sampling';
 describeBuiltInAnalytics('cpu-usage', { unit: 'seconds' });
 describeBuiltInAnalytics('gpu-usage', { unit: 'seconds' });
-describeBuiltInAnalytics(PROFILER_SAMPLING_METRIC, { unit: 'milliseconds' });
+describeBuiltInAnalytics(PROFILER_SAMPLING_METRIC, { unit: 'milliseconds' }, 'sum');
 let samplingSince: number | undefined;
 let unreportedSamplingMs = 0;
 // @datadog/pprof prebuilds link the raw V8 ABI and segfault under V8 pointer compression. The

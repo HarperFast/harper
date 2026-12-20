@@ -217,8 +217,9 @@ rendering (`formatSample`): folding stays in recorded units, and `le` strings ar
 four (`shiftDecimal`), never float quotients, so alert rules can match them. Each `response_<status>` keeps its own
 dictionary and cap and feeds the reserved `harper_response` family; a response histogram row is ignored, since a family
 has one kind. Built-in families' unit-suffixed names (core's `BUILT_IN`, Pro's `describeBuiltInAnalytics`) are reserved
-(`ownerOf`): a unit's histogram and sum-counter names, and each measure's counter names, which cover its gauge's, since
-whether a measure is a counter is known only from its rows. A custom declaration reserves nothing, so between custom
+(`ownerOf`): the histogram's or the sum counter's names, as the built-in records (`shapeOf`, whose other shape is refused,
+so a component's row cannot fix a built-in's kind), and each measure's counter names, which cover its gauge's, since a
+measure's kind is known only from its rows. A custom declaration reserves nothing, so between custom
 metrics the first admitted keeps a name and the other's family is left out with a warning (`collided`). Pinned by `declarations.test.js`.
 
 ### A credential-free scrape is granted by its listener, never by an address

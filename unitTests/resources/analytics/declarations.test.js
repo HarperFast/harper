@@ -143,7 +143,7 @@ describe('analytics metric declarations', () => {
 		assert.doesNotMatch(text, /harper_memory_heapUsed_bytes|harper_process_start_time_seconds_(count|bucket)/);
 
 		// a built-in declared at run time, as Harper Pro's are, reserves its names too
-		declarations.declare('cpu-usage', normalizeDeclaration('cpu-usage', { unit: 'seconds' }), metrics, true);
+		declarations.declare('cpu-usage', normalizeDeclaration('cpu-usage', { unit: 'seconds' }), metrics, 'histogram');
 		await metrics.report(1, [histogram('cpu_usage_seconds', [1]), histogram('cpu-usage', [2])], live);
 		const reserved = parse(await scrape(metrics));
 		assert.strictEqual(value(reserved, 'harper_cpu_usage_seconds_sum'), 2);
@@ -152,21 +152,24 @@ describe('analytics metric declarations', () => {
 		// a component's identical declaration made first does not keep the built-in from reserving its names
 		const gpu = normalizeDeclaration('gpu-usage', { unit: 'seconds' });
 		assert.strictEqual(declarations.declare('gpu-usage', gpu, metrics), true);
-		assert.strictEqual(declarations.declare('gpu-usage', gpu, metrics, true), true);
+		assert.strictEqual(declarations.declare('gpu-usage', gpu, metrics, 'histogram'), true);
 		await metrics.report(1, [histogram('gpu_usage_seconds', [1])], live);
 		assert.doesNotMatch(await scrape(metrics), /harper_gpu_usage_seconds_bucket/);
 		assert.match(warnings.pop(), /'gpu_usage_seconds' .* writes harper_gpu_usage_seconds/);
-		// and a different one made first stays in effect, but the built-in's names are still reserved
-		assert.strictEqual(
-			declarations.declare('replication-latency', normalizeDeclaration('replication-latency', {}), metrics),
-			true
-		);
-		const latency = normalizeDeclaration('replication-latency', { unit: 'milliseconds' });
-		assert.strictEqual(declarations.declare('replication-latency', latency, metrics, true), false);
-		assert.match(warnings.pop(), /'replication-latency' keeps its first declaration/);
-		await metrics.report(1, [histogram('replication_latency_seconds', [1])], live);
-		assert.doesNotMatch(await scrape(metrics), /harper_replication_latency_seconds_bucket/);
-		assert.match(warnings.pop(), /'replication_latency_seconds' .* writes harper_replication_latency_seconds/);
+		// a different one made first stays in effect, and the built-in reserves the names it gives
+		for (const [metric, first, reserves] of [
+			['replication-latency', { unit: 'seconds' }, true],
+			['decode-latency', { labels: { path: 'node' } }, false],
+		]) {
+			assert.strictEqual(declarations.declare(metric, normalizeDeclaration(metric, first), metrics), true);
+			const builtIn = normalizeDeclaration(metric, { unit: 'milliseconds' });
+			assert.strictEqual(declarations.declare(metric, builtIn, metrics, 'histogram'), false);
+			assert.match(warnings.pop(), /keeps its first declaration/);
+			const custom = metric.replace('-', '_') + '_seconds';
+			await metrics.report(1, [histogram(custom, [1])], live);
+			assert.strictEqual(/harper_\w+_latency_seconds_bucket/.test(await scrape(metrics)), !reserves, metric);
+			if (reserves) assert.match(warnings.pop(), new RegExp(`'${custom}' .* writes harper_${custom}`));
+		}
 
 		// only the family that collides is left out, and the warning names it
 		await metrics.report(1, [{ metric: 'process-start-time_seconds', count: 2, total: 1 }], live);
@@ -180,6 +183,36 @@ describe('analytics metric declarations', () => {
 			1
 		);
 		assert.strictEqual(warnings.length, colliding.length);
+	});
+
+	it('leaves out rows of a built-in reported in a shape Harper does not record it in', async () => {
+		const warnings = [];
+		const declarations = declared({}, (message) => warnings.push(message));
+		declarations.declare('sampled', normalizeDeclaration('sampled', { unit: 'milliseconds' }), undefined, 'sum');
+		const metrics = new Metrics(live, declarations);
+		await metrics.report(
+			1,
+			[
+				{ metric: 'duration', path: 'a', count: 1, total: 1 },
+				histogram('sampled', [5]),
+				histogram('sampled_seconds', [5]),
+			],
+			live
+		);
+		await metrics.report(1, [histogram('duration', [2000]), { metric: 'sampled', count: 1, total: 1500 }], live);
+		const text = await scrape(metrics);
+		assert.strictEqual(value(parse(text), 'harper_duration_seconds_sum'), 2);
+		assert.strictEqual(value(parse(text), 'harper_sampled_sum_seconds_total'), 1.5);
+		// a sum built-in reserves no histogram names
+		assert.strictEqual(value(parse(text), 'harper_sampled_seconds_count'), 1);
+		assert.doesNotMatch(text, /harper_duration_total|harper_sampled_seconds_bucket\{le="0.004"/);
+		assert.deepStrictEqual(
+			warnings.map((warning) => warning.match(/'(\w+)' is a Harper metric recorded as a (\w+)/).slice(1)),
+			[
+				['duration', 'histogram'],
+				['sampled', 'sum'],
+			]
+		);
 	});
 
 	it('keeps a callback gauge named sum in recorded units, and gives the connections snapshot no sum', async () => {

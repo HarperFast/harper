@@ -129,7 +129,6 @@ function unitOf(declaration: MetricDeclaration | undefined, field: string, kind:
 	return unit && UNITS[unit];
 }
 
-/** `value` as an exact decimal with the point moved `places` to the left */
 function shiftDecimal(value: string, places: number): string {
 	const [whole, fraction = ''] = value.split('.');
 	let digits = whole + fraction;
@@ -338,6 +337,9 @@ export class Metrics {
 			(pending ??= []).push({ field, value, family, name });
 		};
 
+		const builtInShape = this.#declarations.shapeOf(metric);
+		if (builtInShape && builtInShape !== (Array.isArray(distribution) ? 'histogram' : 'sum'))
+			return this.#declarations.misshapen(metric, builtInShape);
 		if (Array.isArray(distribution)) {
 			if (!Number.isFinite(row.mean) || !Number.isSafeInteger(count) || count <= 0) return;
 			const sum = row.mean * count;
