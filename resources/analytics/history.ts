@@ -27,11 +27,15 @@ export function historyStorePath(): string {
 	return join(resolveDatabaseStorageRoot(HISTORY_DIR), HISTORY_DIR, 'history');
 }
 
-/** The open store, or undefined when history is not active here: off, on a worker, or not openable in this process. */
-export function getHistoryStore(): HistoryStore | undefined {
+/**
+ * The open store, or undefined when history is not active here: off, on a worker, or not openable in this process.
+ * `retryNow` is the cycle's: it has one period to store and nowhere else to put it, so it does not wait out the delay
+ * that keeps reads from trying a failed open on every request.
+ */
+export function getHistoryStore(retryNow = false): HistoryStore | undefined {
 	if (!historyActive()) return undefined;
 	if (store) return store;
-	if (Date.now() < retryOpenAt) return undefined;
+	if (!retryNow && Date.now() < retryOpenAt) return undefined;
 	try {
 		store = new HistoryStore(
 			historyStorePath(),
@@ -39,7 +43,7 @@ export function getHistoryStore(): HistoryStore | undefined {
 		);
 	} catch (error) {
 		retryOpenAt = Date.now() + REOPEN_DELAY;
-		log.error('Analytics history could not be opened; it is tried again in a minute', error);
+		log.error('Analytics history could not be opened; it is tried again within a minute', error);
 	}
 	return store;
 }
@@ -76,7 +80,7 @@ export function newestHistoryCycleTime(): number | undefined {
 
 export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 	// a cycle already running when shutdown begins still writes its own entry: nothing else stores it
-	const history = store && !store.closing ? store : getHistoryStore();
+	const history = store && !store.closing ? store : getHistoryStore(true);
 	if (!history || history.closing) return;
 	try {
 		await history.writeCycle(cycle);
@@ -102,7 +106,6 @@ export async function closeHistoryStore(running?: Promise<unknown>): Promise<voi
 	unavailable = true;
 	const closing = store;
 	if (!closing) return;
-	// rollups stop at their next slice; the running cycle's entry is still written, then the store closes
 	closing.stopping = true;
 	await running?.catch(() => {});
 	store = undefined;

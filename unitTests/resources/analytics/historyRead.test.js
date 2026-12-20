@@ -425,7 +425,7 @@ describe('analytics history reads', function () {
 		assert.deepStrictEqual(shapeOf(entry.blocks.get('history-e2e').states[0].histogram), exactShape(values));
 	});
 
-	it('answers 503 rather than the table while a configured store cannot be opened', async () => {
+	it('answers 503, and writes no table row, while a configured store cannot be opened', async () => {
 		await closeHistoryStore();
 		const container = path.dirname(historyStorePath());
 		fs.rmSync(container, { recursive: true, force: true });
@@ -437,8 +437,51 @@ describe('analytics history reads', function () {
 			await assert.rejects(listMetrics(['custom']), (error) => error.statusCode === 503);
 			await assert.rejects(describeMetric('history-unavailable'), (error) => error.statusCode === 503);
 			assert.ok((await listMetrics(['builtin'])).length > 0, 'built-in names need no store');
-		} finally {
+
+			// a cycle in that state reaches its listeners and is stored nowhere, the table included
+			const before = getNextMonotonicTime();
+			const heard = [];
+			let listening = true;
+			analytics.onAnalyticsAggregate((rows) => listening && heard.push(...[...rows].map((row) => row.path)));
+			const cycleOf = async (reportPath) => {
+				analytics.addAnalyticsReport({
+					threadId: 1,
+					metrics: [{ metric: 'history-unavailable', path: reportPath, count: 1, total: 1 }],
+				});
+				await waitFor(
+					async () => {
+						await analytics.runAggregationCycle(300, 300);
+						return heard.includes(reportPath) || (await delay(350), false);
+					},
+					{ timeout: 30000, message: `the cycle with ${reportPath} ran` }
+				);
+			};
+			await cycleOf('lost');
+			const marker = getNextMonotonicTime();
+			await databases.system.hdb_analytics.put([marker, nodeId], { metric: 'history-unavailable-marker' });
+			const written = [];
+			for (const { value } of databases.system.hdb_analytics.primaryStore.getRange({
+				start: [before],
+				end: [Infinity],
+			}))
+				written.push(value.metric);
+			await databases.system.hdb_analytics.delete([marker, nodeId]);
+			assert.deepStrictEqual(written, ['history-unavailable-marker'], 'no fallback row in hdb_analytics');
+
+			// the store can open again: a read still waits out its retry delay, the next cycle does not
 			fs.rmSync(container, { force: true });
+			await assert.rejects(collect(get('history-unavailable', { startTime: 0 })), (error) => error.statusCode === 503);
+			await cycleOf('kept');
+			listening = false;
+			const kept = await collect(get('history-unavailable', { startTime: before }));
+			assert.deepStrictEqual(
+				kept.map((row) => row.path),
+				['kept'],
+				'the period that found no store is a gap; the next one is stored'
+			);
+		} finally {
+			await closeHistoryStore();
+			if (fs.statSync(container, { throwIfNoEntry: false })?.isFile()) fs.rmSync(container);
 			resetHistoryForTests(TIERS);
 		}
 	});

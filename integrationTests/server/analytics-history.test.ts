@@ -109,7 +109,6 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 			});
 		const before = await search([{ search_attribute: 'id', search_type: 'less_than', search_value: [enabledAt] }]);
 		ok(before.length >= 2, `${before.length} rows from before the restart`);
-		// the periods the store already serves, system gauges included, left nothing in the table
 		const since = await search([
 			{ search_attribute: 'id', search_type: 'greater_than_equal', search_value: [enabledAt] },
 		]);
