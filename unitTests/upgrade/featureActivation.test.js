@@ -71,7 +71,7 @@ describe('upgrade activation gate', () => {
 
 			seedNewInstall(ROOT);
 
-			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5', installing: true });
+			assert.strictEqual(fs.existsSync(STATE_FILE), false, 'nothing is recorded while the install can still fail');
 			assert.strictEqual(atInstalled.enabled(), true, 'a restart-bound feature asked before the seed takes it');
 			confirmNewInstall(ROOT);
 			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
@@ -80,10 +80,10 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(statusOf('atInstalled').state, 'active');
 		});
 
-		it('a seed whose install never created a store is not a record: an earlier release installed there adopts', () => {
+		it('an install that stops before it is confirmed leaves no record for a later upgrade to trust', () => {
 			startProcess('5.5.0');
 			seedNewInstall(ROOT);
-			// the install stops here; 5.4 installs on the root, ignoring the file, and is later upgraded
+			// the install stops here; 5.4 installs on the root and is later upgraded
 			restartProcess('5.5.0');
 			const feature = register({ name: 'from55', version: '5.5', restartRequired: true });
 			assert.strictEqual(feature.enabled(), false, 'off from the first read, before the history is readable');
@@ -91,10 +91,8 @@ describe('upgrade activation gate', () => {
 			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.4' });
 			assert.strictEqual(feature.enabled(), false);
 
-			startProcess('5.5.0', { activatedVersion: '5.6', installing: true });
-			seedNewInstall(ROOT);
 			confirmNewInstall(ROOT);
-			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' }, 'a new install replaces a stale seed');
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.4' }, 'only the process that seeded confirms');
 		});
 
 		it('an in-place upgrade from a version without the value records the version it came from, and the new feature is off', () => {

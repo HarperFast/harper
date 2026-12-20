@@ -103,6 +103,7 @@ const live = new Int32Array(inherited?.live ?? new SharedArrayBuffer(Int32Array.
 let startup: number | undefined = inherited?.startup;
 // The root `startup` and `live` were read from, which is also the only one this process writes.
 let stateRoot: string | undefined;
+let seededRoot: string | undefined;
 let unknownReason: UnknownReason | undefined = inherited?.unknownReason;
 let inheritedResolved: Record<string, boolean> = inherited?.resolved ?? {};
 const features = new Map<string, FeatureEntry>();
@@ -128,29 +129,24 @@ function readStateFile(root: string): StateFileRead {
 		harperLogger.error(`Could not read ${filePath}; version-gated features stay off`, error);
 		return { activated: 0, reason: 'unreadable', readFailed: true };
 	}
-	const { activated, installing } = parseStateFile(content);
-	// The seed of an install that stopped before it created a store says nothing about this root: an
-	// earlier release may have installed here since, and would have left the file where it was.
-	if (activated && installing) return { activated: 0, reason: 'missing' };
+	const activated = parseStateFile(content);
 	if (activated) return { activated };
 	harperLogger.error(`${filePath} does not hold an activated version; version-gated features stay off`);
 	return { activated: 0, reason: 'unreadable' };
 }
 
-function parseStateFile(content: string): { activated: number; installing: boolean } {
+function parseStateFile(content: string): number {
 	try {
-		const parsed = JSON.parse(content);
-		return { activated: packMajorMinor(parsed?.activatedVersion), installing: parsed?.installing === true };
+		return packMajorMinor(JSON.parse(content)?.activatedVersion);
 	} catch {
-		return { activated: 0, installing: false };
+		return 0;
 	}
 }
 
-function writeStateFile(root: string, activated: number, installing = false): void {
-	const content = installing
-		? { activatedVersion: unpack(activated), installing }
-		: { activatedVersion: unpack(activated) };
-	atomicWriteFile(join(root, FEATURE_ACTIVATION_FILE), `${JSON.stringify(content)}\n`, { durable: true });
+function writeStateFile(root: string, activated: number): void {
+	atomicWriteFile(join(root, FEATURE_ACTIVATION_FILE), `${JSON.stringify({ activatedVersion: unpack(activated) })}\n`, {
+		durable: true,
+	});
 }
 
 function setActivated(activated: number): void {
@@ -255,12 +251,13 @@ export function registerGatedFeature(definition: GatedFeatureDefinition): GatedF
 }
 
 /**
- * The installer's seed, once it has established that no store exists: the installed version, before
- * the first database of the process opens. It is marked as an install in progress, which only this
- * process honors, until {@link confirmNewInstall}.
+ * The installer's decision, once it has established that no store exists: this process runs with
+ * the installed version activated, from before its first database opens. Nothing is written until
+ * {@link confirmNewInstall}, so an install that stops early leaves no record an earlier release
+ * could install over and a later upgrade mistake for the node's own.
  */
 export function seedNewInstall(root: string): void {
-	writeStateFile(root, running, true);
+	seededRoot = root;
 	stateRoot = root;
 	startup = running;
 	setActivated(running);
@@ -268,9 +265,11 @@ export function seedNewInstall(root: string): void {
 	forgetResolved();
 }
 
-/** The store the seed was written for now exists, so the record stands for this root. */
+/** Records the seeded version, once the install is past every step that can still roll it back. */
 export function confirmNewInstall(root: string): void {
-	if (stateRoot === root && readStateFile(root).reason === 'missing') writeStateFile(root, running);
+	if (seededRoot !== root) return;
+	seededRoot = undefined;
+	writeStateFile(root, running);
 }
 
 /**
@@ -453,6 +452,7 @@ export function resetFeatureActivationForTests(asVersion: string = packageJson.v
 	running = packReleaseVersion(asVersion);
 	startup = undefined;
 	stateRoot = undefined;
+	seededRoot = undefined;
 	unknownReason = undefined;
 	inheritedResolved = {};
 	Atomics.store(live, 0, 0);

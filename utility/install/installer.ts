@@ -429,7 +429,6 @@ async function install() {
 				// store: one that was already there keeps whatever its own history says.
 				if (!installFoundExistingStore(configFromFile, stagedJson)) seedNewInstall(hdbRoot);
 			});
-			confirmNewInstall(hdbRoot);
 			await createBootPropertiesFile();
 		} catch (error) {
 			if (rootTemplate) {
@@ -450,6 +449,9 @@ async function install() {
 		preExistingSystemDbPaths = null;
 		systemStoreExistedBeforeInstall = false;
 	}
+
+	// Past the last step that rolls the install back, and before the version stamp.
+	confirmNewInstall(hdbRoot);
 
 	// At this point there should be config and Harper folders so re-init log settings to update
 	hdbLogger.initLogSettings(true);
