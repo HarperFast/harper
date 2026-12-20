@@ -43,13 +43,7 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 		const response = await fetch(ctx.harper.operationsAPIURL, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				operation: 'search_by_conditions',
-				database: 'system',
-				table: 'hdb_raw_analytics',
-				conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
-				get_attributes: ['id', 'metrics'],
-			}),
+			body: JSON.stringify({ operation: 'get_analytics', metric: 'cpu-usage', start_time: start }),
 		});
 		if (!response.ok) return [];
 		const data = await response.json();
@@ -78,12 +72,9 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 		let harperUsageRecorded = false;
 		for (let i = 0; i < MAX_WAIT_RETRIES; i++) {
 			await delay(1000);
-			const records = await queryAnalytics(start);
-			for (const { metrics = [] } of records) {
-				for (const { metric, path } of metrics) {
-					if (metric === 'cpu-usage' && path === 'user') userUsageRecorded = true;
-					if (metric === 'cpu-usage' && path === 'harper') harperUsageRecorded = true;
-				}
+			for (const { path } of await queryAnalytics(start)) {
+				if (path === 'user') userUsageRecorded = true;
+				if (path === 'harper') harperUsageRecorded = true;
 			}
 			if (userUsageRecorded && harperUsageRecorded) break;
 		}
@@ -99,14 +90,9 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 		let childProcessTime = 0;
 		for (let i = 0; i < MAX_WAIT_RETRIES; i++) {
 			await delay(1000);
-			const records = await queryAnalytics(start);
 			childProcessTime = 0;
-			for (const { metrics = [] } of records) {
-				for (const { metric, method, mean } of metrics) {
-					if (metric === 'cpu-usage' && method === 'child-processes') {
-						childProcessTime += mean;
-					}
-				}
+			for (const { method, mean } of await queryAnalytics(start)) {
+				if (method === 'child-processes') childProcessTime += mean;
 			}
 			if (childProcessTime > 0) break;
 		}

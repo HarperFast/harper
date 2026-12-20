@@ -139,25 +139,6 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 			strictEqual(row.p1, VALUES[0], 'the smallest value, exactly');
 			strictEqual(row.p999, VALUES[VALUES.length - 1], 'the largest value, exactly');
 		}
-		const raw: any[] = await sendOperation(ctx.harper, {
-			operation: 'search_by_conditions',
-			database: 'system',
-			table: 'hdb_raw_analytics',
-			conditions: [{ search_attribute: 'id', search_type: 'between', search_value: [enabledAt, Date.now() + 60_000] }],
-		});
-		const reported = raw
-			.flatMap((report) => report.metrics ?? [])
-			.find((entry) => entry.metric === METRIC && entry.path === 'p');
-		ok(reported, 'the probe is in a raw report');
-		const { histogram } = reported;
-		strictEqual(histogram.min, VALUES[0]);
-		strictEqual(histogram.max, VALUES[VALUES.length - 1]);
-		strictEqual(
-			histogram.total,
-			VALUES.reduce((sum, value) => sum + value, 0)
-		);
-		const counted = histogram.buckets.flatMap((run: number[]) => run.slice(1)).reduce((sum, count) => sum + count, 0);
-		strictEqual(counted, VALUES.length, 'every value is in a bucket');
 	});
 
 	test('serves a wide window, and the part of it before the store from the table', async () => {
