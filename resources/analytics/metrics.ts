@@ -191,7 +191,15 @@ export class Metrics {
 				labels = OTHER;
 		}
 
-		// A refused field must never own a name or any of its derived suffixes.
+		// A final snapshot can omit native fields. Retire the entire named contribution,
+		// even when all that is left of this index is the handle count.
+		if (known && metric === METRIC.FULL_TEXT && row.activeHandles === 0 && gauges) {
+			for (const family of series.fields.values()) {
+				const point = family.points.get(labels);
+				if (point?.threads) gauges.set(point, -Infinity);
+			}
+		}
+
 		let pending: Candidate[] | undefined;
 		let reserved: Set<string> | undefined;
 		let families = this.#families.size;
@@ -435,6 +443,7 @@ export class Metrics {
 		const open = format === 'openmetrics';
 		const budget = new EventLoopBudget();
 		yield fixedMetrics(open, this.#dropped);
+		if (state.cancelled) return;
 		for (const [name, family] of this.#families) {
 			let prefix = header(name, family, open);
 			for (const [labels, point] of family.points) {
@@ -448,6 +457,7 @@ export class Metrics {
 					? { value: this.#liveGauge(point, family.metric === METRIC.FULL_TEXT ? this.#sparse : this.#threadGauges) }
 					: point;
 				yield prefix + formatSample(name, labels, reading, family.kind, open);
+				if (state.cancelled) return;
 				prefix = '';
 			}
 		}

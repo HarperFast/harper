@@ -107,6 +107,7 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		strictEqual(count(replacement.text), 1);
 		await worker('POST');
 		await waitFor(async () => count((await worker('GET')).text) === 2, poll);
+		await waitFor(async () => /\nharper_resource_usage_userCPUTime_total [0-9]/.test(await scrape()), poll);
 		const direct = await scrape();
 		strictEqual(count(direct), 2);
 		strictEqual(

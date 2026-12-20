@@ -67,7 +67,7 @@ For example, `harper_duration_bucket{le="64.0"}` counts observations up to and i
 The fixed upper bounds are 0.015625, 0.0625, 0.25, 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576 and `+Inf`.
 The last bucket equals `harper_duration_count`. `harper_duration_sum` uses the reported mean times the count.
 
-Use nonnegative observations for histograms. The endpoint skips a histogram row with a negative sum and places nonpositive values in the first bucket of any row it accepts. For signed custom observations, use `get_analytics` to avoid losing measurements when the reporting window changes.
+Use nonnegative observations for histograms. The endpoint skips a histogram row with a negative sum and places nonpositive values in the first bucket of any row it accepts. Skipped histogram rows do not count as capacity losses. For signed custom observations, use `get_analytics` to avoid losing measurements when the reporting window changes.
 
 Bucket counts are approximate. Each thread reports up to ten representative values per period, with the largest value in each group representing the whole group.
 This can place observations in a higher bucket. Use the buckets for approximate quantiles and the count and sum for averages.

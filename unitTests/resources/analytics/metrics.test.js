@@ -136,12 +136,14 @@ describe('native metrics', () => {
 	});
 
 	it('retains sparse full-text readings until an update, exit or telemetry disable', async () => {
-		const row = { metric: 'fulltext', perThread: true, cumulative: true, activeHandles: 1 };
+		const row = { metric: 'fulltext', perThread: true, cumulative: true, activeHandles: 1, native_apiVersion: 1 };
 		const read = async () => value(parse(await scrape(metrics)), 'harper_fulltext_activeHandles');
 		await metrics.report(1, [row], live);
 		await metrics.report(1, [], live);
 		assert.strictEqual(await read(), 1);
-		await metrics.report(1, [{ ...row, activeHandles: 0, closingHandles: 1 }], live);
+		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_native_apiVersion'), 1);
+		await metrics.report(1, [{ metric: 'fulltext', perThread: true, activeHandles: 0, closingHandles: 1 }], live);
+		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_native_apiVersion'), 0);
 		assert.strictEqual(await read(), 0);
 		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_closingHandles'), 0);
 		await metrics.report(2, [row], live);
@@ -462,8 +464,11 @@ describe('native metrics', () => {
 		await metrics.report(1, [{ metric: 'served', count: 4 }], live);
 		const cancelled = metrics.scrape('openmetrics')[Symbol.asyncIterator]();
 		const other = scrape(metrics);
-		assert.strictEqual((await cancelled.next()).done, false);
+		const first = cancelled.next();
+		const queued = cancelled.next();
 		await cancelled.return();
+		assert.strictEqual((await first).done, false);
+		assert.strictEqual((await queued).done, true);
 		assert.strictEqual((await cancelled.next()).done, true);
 		assert.match(await other, /harper_served_total 4\n# EOF\n$/);
 	});
