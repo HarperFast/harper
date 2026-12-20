@@ -181,11 +181,11 @@ export class Metrics {
 		const known = series?.keys.has(labels) ?? false;
 		const remaining = MAX_SCRAPE_SERIES - this.#admitted;
 		if (!known && labels !== OTHER) {
-			// A worker can unregister between sending a report and the main thread folding it.
 			if (
 				!remaining ||
 				series?.closed ||
-				seriesOverflows(known, series?.keys.size ?? 0, MAX_METRIC_SERIES) ||
+				seriesOverflows(series?.keys.size ?? 0, MAX_METRIC_SERIES) ||
+				// A worker can unregister between sending a report and the main thread folding it.
 				(row.type === 'operation' && row.path != null && row.path !== '' && !this.#knownOperation(String(row.path)))
 			)
 				labels = OTHER;

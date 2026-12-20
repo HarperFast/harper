@@ -62,6 +62,6 @@ export const MAX_SERIES_PER_METRIC = 10000;
 export const MAX_METRICS = 4096;
 export const OVERFLOW_PATH = '(other)';
 
-export function seriesOverflows(known: boolean, seriesCount: number, limit = MAX_SERIES_PER_METRIC): boolean {
-	return !known && seriesCount >= limit;
+export function seriesOverflows(seriesCount: number, limit = MAX_SERIES_PER_METRIC): boolean {
+	return seriesCount >= limit;
 }

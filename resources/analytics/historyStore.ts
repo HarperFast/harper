@@ -494,7 +494,7 @@ export class HistoryStore {
 			let id = this.#seriesIdByKey.get(seriesKey(labels)) ?? staged.seriesIdByKey.get(seriesKey(labels));
 			if (id === undefined) {
 				const full =
-					seriesOverflows(false, info.seriesCount + staged.seriesCountFor(metric))
+					seriesOverflows(info.seriesCount + staged.seriesCountFor(metric))
 						? `series:${metric}`
 						: this.#seriesById.size + staged.series.size >= MAX_SERIES
 							? 'series'

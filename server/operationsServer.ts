@@ -247,7 +247,7 @@ function buildServer(isHttps: boolean, resources: Resources): FastifyInstance {
 		app.get('/', (req, res) => res.sendFile('running.html'));
 	}
 
-	// The compressor installs its onRoute hook when its plugin runs.
+	// Register after the compression plugin so its onRoute hook sees the scrape route.
 	app.register(async function metricsRoute(instance) {
 		instance.get(
 			'/metrics',

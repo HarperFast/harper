@@ -434,7 +434,7 @@ export function metricsContentType(accept = '*/*') {
 		let q = 0;
 		for (const [type, ...params] of ranges) {
 			let rank =
-				type === candidate.type ? 2 : type === candidate.type.split('/')[0] + '/*' ? 1 : type === '*/*' ? 0 : -1;
+				type === candidate.type ? 4 : type === candidate.type.split('/')[0] + '/*' ? 2 : type === '*/*' ? 0 : -1;
 			if (rank < 0) continue;
 			let weight = 1;
 			let version;

@@ -998,7 +998,12 @@ function getHTTPServer(port: number, secure: boolean, options: ServerOptions) {
 			let requestId = 0;
 			try {
 				const request = new Request(nodeRequest, nodeResponse);
-				if (isOperationsServer) request.isOperationsServer = true;
+				if (isOperationsServer) {
+					request.isOperationsServer = true;
+					// A credential refusal can precede Fastify. Metrics formats only apply to successful scrapes.
+					if (request.method === 'GET' && request.pathname === '/metrics')
+						request.requestedContentType = 'application/json';
+				}
 				if (httpOptions.logging?.id) request.requestId = requestId = getRequestId();
 				// assign a more WHATWG compliant headers object, this is our real standard interface
 				let response = isolatedApplicationUnavailable(request, isOperationsServer) ?? (await httpChain[port](request));

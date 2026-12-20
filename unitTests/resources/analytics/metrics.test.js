@@ -441,6 +441,10 @@ describe('native metrics', () => {
 		assert.strictEqual(metricsContentType().format, 'openmetrics');
 		assert.strictEqual(metricsContentType(' ').format, 'openmetrics');
 		assert.strictEqual(metricsContentType('text/*').format, 'prometheus');
+		assert.strictEqual(
+			metricsContentType('text/plain;q=0, text/*;version=0.0.4;q=1, application/openmetrics-text;q=0.1').format,
+			'openmetrics'
+		);
 		assert.strictEqual(metricsContentType('text/plain, */*').format, 'prometheus');
 		assert.strictEqual(metricsContentType('application/openmetrics-text;q=0, */*').format, 'prometheus');
 		assert.strictEqual(
