@@ -2265,7 +2265,7 @@ Manage application status values. The status types are fixed — `primary`, `mai
 
 Values are **persisted**, stored in the `hdb_status` table in the `system` database, so they survive a restart. That table is declared `replicate: false`, so a status set on one node stays on that node and does not propagate to peers — which is what makes these values usable as node-local coordination markers.
 
-These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes).
+These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes) and, from v5.5.0, features that wait for a restart after [`activate_features`](#activate_features).
 
 On Harper Fabric, the `status-check` component answers the load balancer from `get_status {id: 'availability'}`, so that value decides whether a node receives traffic; a component that reads the `hdb_status` record directly does not see a drain from `status.drainOnLoadFailure`. See [Load Balancing and Node Availability](/fabric/load-balancing).
 
@@ -2381,7 +2381,7 @@ A node where a key ends has `status`, `message` (the entry's `latestMessage`), `
 
 <VersionBadge version="v5.5.0" />
 
-Raises this node's activated version to the version it is running, which turns on the features that have been waiting since an in-place upgrade. Until it is run, an upgraded node writes nothing the previous minor cannot read. It takes no parameters, acts only on the node that receives it, and can be repeated safely. It needs a `super_user`: a role's `operations` list cannot grant it.
+Raises this node's activated version to the version it is running, which turns on the features that have been waiting since an in-place upgrade. Until it is run, a feature released behind the activation gate writes nothing, so those features do not stand in the way of going back one minor. It takes no parameters, acts only on the node that receives it, and can be repeated safely. It needs a `super_user`: a role's `operations` list cannot grant it.
 
 ```json
 { "operation": "activate_features" }

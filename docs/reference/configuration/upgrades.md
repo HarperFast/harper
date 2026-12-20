@@ -27,9 +27,9 @@ Before rolling back, read the upgrade notes of the release you are leaving. They
 
 <VersionBadge version="v5.5.0" />
 
-Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back. Harper does not turn these features on because the software was upgraded. It keeps them off until you activate them, so the upgrade and the point of no return are two separate steps:
+Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back. A feature released behind the activation gate does not turn on because the software was upgraded. Harper keeps it off until you activate, so the upgrade and the point of no return are two separate steps:
 
-1. Upgrade. The node runs the new version and keeps writing only what the version it came from can read.
+1. Upgrade. The node runs the new version with its gated features off.
 2. Run it for as long as you need to trust it. Rolling back is still possible.
 3. Activate. The features that were waiting turn on. For those features, this is the step that cannot be undone.
 
@@ -115,10 +115,10 @@ A feature's own configuration setting always wins over activation, in both direc
 
 ### What Is Guaranteed
 
-A node upgraded in place writes nothing that the minor it came from cannot read, until you run `activate_features` or turn a feature on in the configuration.
+After an in-place upgrade, no feature released behind the gate writes anything until you run `activate_features` or turn that feature on in the configuration.
 
+- **Features released behind the gate, and only those.** The gate does not cover a change that ships without it. v5.5.0 has one: local replicas now store a deadline that earlier versions misread, so [drain a node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) before taking it back to 5.4. No feature of v5.5.0 is behind the gate yet. The upgrade notes of each release list what the gate does not cover.
 - **One minor back.** The guarantee is from a minor to the one before it. A node that skipped minors, such as 5.3 to 5.5, has no guarantee for the version it started from.
-- **Features released behind the gate.** A change that was already on by default before v5.5.0 is not behind it. The upgrade notes of each release list those.
 - **Minor releases only.** A patch release does not add a feature that waits for activation.
 - **Per node.** Each node has its own activated version. A new node that joins a cluster is a new install and has every feature on, whatever the other nodes have activated. Features whose data replicates between nodes will state their own rule for mixed clusters when they ship.
 
@@ -126,4 +126,9 @@ A node upgraded in place writes nothing that the minor it came from cannot read,
 
 The activated version is stored in `feature-activation.json` in the root directory. An older Harper ignores the file. Keep it with the root when you move or restore a node: a database backup does not include it.
 
-If the file is missing on a node that has already run v5.5.0 or later, or cannot be read, Harper does not guess. The activated version is reported as `null` with an `unknownReason` of `missing` or `unreadable`, every gated feature stays off unless its configuration turns it on, and the node logs an error at each start while a feature is waiting. Run `activate_features` to set the value to the running version.
+If the file is missing on a node that has already run v5.5.0 or later, or cannot be read, Harper does not guess. The activated version is reported as `null` with an `unknownReason` of `missing` or `unreadable`, every gated feature stays off unless its configuration turns it on, and the node logs an error at each start while a feature is waiting. There are two ways out:
+
+- Put the file back, from a copy of the root or by writing it again, and restart. Its whole content is one line, such as `{ "activatedVersion": "5.4" }`, naming the version whose features should be on. This keeps the rollback open.
+- Run `activate_features`, which sets the value to the running version and turns the waiting features on.
+
+On the first start after an upgrade from a version before v5.5.0, Harper has to record the version the node came from. If it cannot write the file, it stops instead of starting without that record. Make the root directory writable and start it again.

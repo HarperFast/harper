@@ -204,8 +204,9 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 	);
 
 	// The component flag is cleared by a restart of every worker, which leaves a restart-bound feature
-	// as its process started it, so that half is derived on every call.
-	const restartRequired = restartNeeded() || featureActivationNeedsRestart();
+	// as its process started it, so that half is derived, from the snapshot the response carries.
+	const featureActivation = getFeatureActivationStatus();
+	const restartRequired = restartNeeded() || featureActivationNeedsRestart(featureActivation);
 	const failureMessage = collection?.message;
 
 	const summary: AllStatusSummary = {
@@ -215,7 +216,7 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 		componentStatus: componentStatusArray,
 		componentStatusComplete: complete,
 		restartRequired,
-		featureActivation: getFeatureActivationStatus(),
+		featureActivation,
 	};
 	if (components === true) summary.components = buildHierarchy(aggregatedStatuses);
 	if (middleware === true) summary.middlewareChains = await getMiddlewareChains();

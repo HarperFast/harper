@@ -808,35 +808,73 @@ describe('install storage.engine resolution', () => {
 		assert.strictEqual(env_manager.getConfigOverrides()?.storage_engine, undefined);
 	});
 
-	it('records the installed version as activated before it opens the first database', async () => {
+	describe('the activated feature version', () => {
 		const {
 			FEATURE_ACTIVATION_FILE,
 			registerGatedFeature,
+			getFeatureActivationStatus,
 			resetFeatureActivationForTests,
 		} = require('#js/upgrade/featureActivation');
+		const { databaseEventsEmitter } = require('#js/resources/databases');
 		const { packageJson } = require('#js/utility/packageUtils');
 		const installedMinor = packageJson.version.split('.').slice(0, 2).join('.');
-		resetFeatureActivationForTests();
-		const openTimeFeature = registerGatedFeature({
-			name: 'installerOpenTimeFeature',
-			version: installedMinor,
-			description: 'resolves once, as a database-open default does',
-			restartRequired: true,
+		let openTimeFeature;
+
+		beforeEach(() => {
+			resetFeatureActivationForTests();
+			openTimeFeature = registerGatedFeature({
+				name: 'installerOpenTimeFeature',
+				version: installedMinor,
+				description: 'resolves once, as a database-open default does',
+				restartRequired: true,
+			});
 		});
-		try {
-			const rootPath = await runInstall();
-			const stateFile = path.join(rootPath, FEATURE_ACTIVATION_FILE);
-			assert.deepStrictEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { activatedVersion: installedMinor });
-			assert.strictEqual(openTimeFeature.enabled(), true, 'the installing process serves with the feature on');
-			const firstOpen = fs.statSync(path.join(rootPath, 'database', 'system', 'CURRENT')).birthtimeMs;
-			assert.ok(
-				fs.statSync(stateFile).mtimeMs <= firstOpen,
-				'the activated version must be on disk before the system database is created'
-			);
-		} finally {
+
+		afterEach(() => {
 			openTimeFeature.unregister();
 			resetFeatureActivationForTests();
-		}
+		});
+
+		it('is the installed version, recorded before the install creates its first table', async () => {
+			const stateFile = path.join(tempBaseDir, 'hdb', FEATURE_ACTIVATION_FILE);
+			const seenAtTableCreation = [];
+			const onTable = () =>
+				seenAtTableCreation.push({ recorded: fs.existsSync(stateFile), enabled: openTimeFeature.enabled() });
+			databaseEventsEmitter.on('updateTable', onTable);
+			try {
+				await runInstall();
+			} finally {
+				databaseEventsEmitter.off('updateTable', onTable);
+			}
+			assert.ok(seenAtTableCreation.length > 0, 'the install must have created tables while this listened');
+			assert.deepStrictEqual(
+				seenAtTableCreation.filter(({ recorded, enabled }) => !recorded || !enabled),
+				[],
+				'every table was created with the activated version on disk and the feature already on'
+			);
+			assert.deepStrictEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { activatedVersion: installedMinor });
+			assert.strictEqual(openTimeFeature.enabled(), true, 'the installing process serves with the feature on');
+		});
+
+		it('is not seeded when the install finds a store an earlier release left behind', async () => {
+			const leftBehind = path.join(tempBaseDir, 'hdb', 'database', 'data');
+			fs.mkdirSync(leftBehind, { recursive: true });
+			fs.writeFileSync(path.join(leftBehind, 'CURRENT'), 'MANIFEST-000001\n');
+
+			const rootPath = await runInstall();
+
+			assert.strictEqual(fs.existsSync(path.join(rootPath, FEATURE_ACTIVATION_FILE)), false);
+			assert.strictEqual(openTimeFeature.enabled(), false);
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, null);
+		});
+
+		it("is seeded over an empty directory in the storage path, such as a volume's lost+found", async () => {
+			fs.mkdirSync(path.join(tempBaseDir, 'hdb', 'database', 'lost+found'), { recursive: true });
+			const rootPath = await runInstall();
+			assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(rootPath, FEATURE_ACTIVATION_FILE), 'utf8')), {
+				activatedVersion: installedMinor,
+			});
+		});
 	});
 
 	it('honours HARPER_SET_CONFIG={"storage":{"engine":"lmdb"}} during install', async () => {

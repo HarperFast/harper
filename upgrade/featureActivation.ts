@@ -14,10 +14,10 @@ import { CONFIG_PARAMS, OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
 
 export const FEATURE_ACTIVATION_FILE = 'feature-activation.json';
 /** The first release with the gate. A root whose history reaches it without a state file is not a first adoption. */
-export const FIRST_GATED_VERSION = '5.5';
+const FIRST_GATED_VERSION = '5.5';
 
-export type UnknownReason = 'missing' | 'unreadable';
-export type FeatureState = 'active' | 'waiting' | 'restart-pending' | 'configured';
+type UnknownReason = 'missing' | 'unreadable';
+type FeatureState = 'active' | 'waiting' | 'restart-pending' | 'configured';
 
 export interface GatedFeatureDefinition {
 	/** Unique across the process. */
@@ -37,7 +37,7 @@ export interface GatedFeature extends Readonly<GatedFeatureDefinition> {
 	unregister(): void;
 }
 
-export interface FeatureStatus {
+interface FeatureStatus {
 	name: string;
 	version: string;
 	description: string;
@@ -56,6 +56,7 @@ export interface FeatureActivationStatus {
 interface FeatureEntry extends GatedFeatureDefinition {
 	packedVersion: number;
 	resolved?: boolean;
+	invalidSettingReported?: boolean;
 }
 
 interface InheritedState {
@@ -65,6 +66,7 @@ interface InheritedState {
 	resolved: Record<string, boolean>;
 }
 
+const FEATURE_NAME = /^[A-Za-z][A-Za-z0-9]*$/;
 const MAJOR_MINOR = /^(\d{1,5})\.(\d{1,5})$/;
 const LEADING_MAJOR_MINOR = /^(\d{1,5})\.(\d{1,5})(?:\.|$)/;
 
@@ -98,8 +100,9 @@ let running = packReleaseVersion(runningVersion);
 const inherited: InheritedState | undefined = workerData?.featureActivation;
 // One word shared by every thread of the process: the activated version, 0 while it is unknown.
 const live = new Int32Array(inherited?.live ?? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-// What the process started with; undefined until this thread has read it.
 let startup: number | undefined = inherited?.startup;
+// The root `startup` and `live` were read from, which is also the only one this process writes.
+let stateRoot: string | undefined;
 let unknownReason: UnknownReason | undefined = inherited?.unknownReason;
 let inheritedResolved: Record<string, boolean> = inherited?.resolved ?? {};
 const features = new Map<string, FeatureEntry>();
@@ -118,15 +121,18 @@ function readStateFile(root: string): { activated: number; reason?: UnknownReaso
 		harperLogger.error(`Could not read ${filePath}; version-gated features stay off`, error);
 		return { activated: 0, reason: 'unreadable' };
 	}
-	let activated = 0;
-	try {
-		activated = packMajorMinor(JSON.parse(content)?.activatedVersion);
-	} catch {
-		// reported below with every other malformed content
-	}
+	const activated = parseStateFile(content);
 	if (activated) return { activated };
 	harperLogger.error(`${filePath} does not hold an activated version; version-gated features stay off`);
 	return { activated: 0, reason: 'unreadable' };
+}
+
+function parseStateFile(content: string): number {
+	try {
+		return packMajorMinor(JSON.parse(content)?.activatedVersion);
+	} catch {
+		return 0;
+	}
 }
 
 function writeStateFile(root: string, activated: number): void {
@@ -152,17 +158,34 @@ function load(): void {
 	const root = rootPath();
 	if (!root) return;
 	const { activated, reason } = readStateFile(root);
+	stateRoot = root;
 	startup = activated;
 	unknownReason = reason;
 	Atomics.store(live, 0, activated);
 }
 
+function forgetResolved(): void {
+	for (const entry of features.values()) entry.resolved = undefined;
+}
+
+/**
+ * The feature's explicit setting, or undefined when it has none. A setting that throws or is not a
+ * boolean counts as none, so a mistyped value can leave a default in force but can never turn a
+ * feature on ahead of activation, or take down the status and startup paths that read it.
+ */
 function configuredValue(entry: FeatureEntry): boolean | undefined {
-	const configured = entry.configured?.();
+	let configured: unknown;
+	try {
+		configured = entry.configured?.();
+	} catch (error) {
+		configured = error;
+	}
 	if (configured === true || configured === false) return configured;
-	if (configured !== undefined && configured !== null) {
-		throw new TypeError(
-			`The configured() of gated feature '${entry.name}' must return true, false or undefined, not ${typeof configured}`
+	if (configured !== undefined && configured !== null && !entry.invalidSettingReported) {
+		entry.invalidSettingReported = true;
+		harperLogger.error(
+			`The setting of gated feature '${entry.name}' is ${configured instanceof Error ? 'unreadable' : `a ${typeof configured}`}, not true or false, so it is ignored and the feature follows activation`,
+			...(configured instanceof Error ? [configured] : [])
 		);
 	}
 }
@@ -171,7 +194,9 @@ function isEnabled(entry: FeatureEntry): boolean {
 	load();
 	if (!entry.restartRequired) return configuredValue(entry) ?? Atomics.load(live, 0) >= entry.packedVersion;
 	if (entry.resolved !== undefined) return entry.resolved;
-	const resolved = inheritedResolved[entry.name] ?? configuredValue(entry) ?? (startup ?? 0) >= entry.packedVersion;
+	const resolved = Object.hasOwn(inheritedResolved, entry.name)
+		? inheritedResolved[entry.name]
+		: (configuredValue(entry) ?? (startup ?? 0) >= entry.packedVersion);
 	if (startup !== undefined) entry.resolved = resolved;
 	return resolved;
 }
@@ -183,7 +208,9 @@ function isEnabled(entry: FeatureEntry): boolean {
  */
 export function registerGatedFeature(definition: GatedFeatureDefinition): GatedFeature {
 	const { name, version, description, restartRequired, configured } = definition;
-	if (typeof name !== 'string' || !name) throw new TypeError('A gated feature needs a name');
+	if (typeof name !== 'string' || !FEATURE_NAME.test(name)) {
+		throw new TypeError(`A gated feature needs a name of letters and digits, not '${name}'`);
+	}
 	if (features.has(name)) throw new Error(`Gated feature '${name}' is already registered`);
 	const packedVersion = packMajorMinor(version);
 	if (packedVersion < FIRST_GATED) {
@@ -221,10 +248,11 @@ export function registerGatedFeature(definition: GatedFeatureDefinition): GatedF
 export function seedNewInstall(root: string): void {
 	if (readStateFile(root).reason !== 'missing') return;
 	writeStateFile(root, running);
+	stateRoot = root;
 	startup = running;
 	setActivated(running);
 	// nothing resolved before the root existed was resolved against this node's state
-	for (const entry of features.values()) entry.resolved = undefined;
+	forgetResolved();
 }
 
 /**
@@ -234,20 +262,24 @@ export function seedNewInstall(root: string): void {
  * say whether the operator had activated.
  */
 export function adoptExistingRoot(recordedVersions: unknown[]): void {
+	if (isMainThread && stateRoot !== rootPath()) {
+		// this runs once the root is settled; anything read earlier was read from somewhere else
+		startup = undefined;
+		forgetResolved();
+	}
 	load();
-	const root = rootPath();
-	if (!root || startup === undefined || unknownReason !== 'missing' || Atomics.load(live, 0) !== 0) return;
+	if (!stateRoot || unknownReason !== 'missing' || Atomics.load(live, 0) !== 0) return;
 	const packedVersions = recordedVersions.map(packReleaseVersion);
 	const upgradingFrom = packedVersions.at(-1);
 	if (!upgradingFrom || packedVersions.some((packed) => packed === 0 || packed >= FIRST_GATED)) return;
 	try {
-		writeStateFile(root, upgradingFrom);
+		writeStateFile(stateRoot, upgradingFrom);
 	} catch (error) {
-		harperLogger.error(
-			`Could not record the activated feature version in ${FEATURE_ACTIVATION_FILE}; version-gated features stay off`,
-			error
-		);
-		return;
+		// The caller stamps the running version next. Stamped without this record, the root could never
+		// be told from one that lost its file, and the only way out of that state closes the rollback.
+		(error as Error).message =
+			`Could not record the version this node is upgrading from in ${FEATURE_ACTIVATION_FILE}: ${(error as Error).message}`;
+		throw error;
 	}
 	startup = upgradingFrom;
 	setActivated(upgradingFrom);
@@ -258,12 +290,7 @@ export function getFeatureActivationWorkerData(): InheritedState {
 	load();
 	const resolved = { ...inheritedResolved };
 	for (const entry of features.values()) {
-		if (!entry.restartRequired) continue;
-		try {
-			resolved[entry.name] = isEnabled(entry);
-		} catch (error) {
-			harperLogger.error(`Could not resolve gated feature '${entry.name}' for a new thread`, error);
-		}
+		if (entry.restartRequired) resolved[entry.name] = isEnabled(entry);
 	}
 	return { startup: startup ?? 0, live: live.buffer as SharedArrayBuffer, unknownReason, resolved };
 }
@@ -271,10 +298,9 @@ export function getFeatureActivationWorkerData(): InheritedState {
 function describeFeature(entry: FeatureEntry, activated: number): FeatureStatus {
 	const enabled = isEnabled(entry);
 	const configured = configuredValue(entry);
-	// what a process started now would answer
-	const afterRestart = configured ?? activated >= entry.packedVersion;
+	const enabledAfterRestart = configured ?? activated >= entry.packedVersion;
 	let state: FeatureState;
-	if (afterRestart !== enabled) state = 'restart-pending';
+	if (enabledAfterRestart !== enabled) state = 'restart-pending';
 	else if (configured !== undefined) state = 'configured';
 	else state = enabled ? 'active' : 'waiting';
 	return {
@@ -299,12 +325,10 @@ export function getFeatureActivationStatus(): FeatureActivationStatus {
 	return status;
 }
 
-/** Whether some feature's answer in this process differs from the one a restarted process would give. */
-export function featureActivationNeedsRestart(): boolean {
-	return getFeatureActivationStatus().features.some(({ state }) => state === 'restart-pending');
+export function featureActivationNeedsRestart(status = getFeatureActivationStatus()): boolean {
+	return status.features.some(({ state }) => state === 'restart-pending');
 }
 
-/** The main thread's one line after startup, written only when a feature is waiting. */
 export function logWaitingFeatures(): void {
 	const { activatedVersion, unknownReason: reason, features: statuses } = getFeatureActivationStatus();
 	const waiting = statuses.filter(({ state }) => state === 'waiting').map(({ name }) => name);
@@ -333,18 +357,20 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 		);
 	}
 	load();
-	const root = rootPath();
-	if (!root || startup === undefined || !running) {
+	if (!stateRoot || !running) {
 		throw new ServerError(`${OPERATIONS_ENUM.ACTIVATE_FEATURES} needs an installed root and a release version`);
 	}
 	const previous = Atomics.load(live, 0);
 	if (previous < running) {
 		try {
-			writeStateFile(root, running);
+			writeStateFile(stateRoot, running);
 		} catch (error) {
 			harperLogger.error(`Could not write ${FEATURE_ACTIVATION_FILE}`, error);
+			// The rename can land before the directory sync that fails, so the file decides what happened.
 			throw new ServerError(
-				`The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+				readStateFile(stateRoot).activated === running
+					? `The activated version was written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+					: `The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
 		setActivated(running);
@@ -355,7 +381,8 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 	const activated = Math.max(previous, running);
 	const raised = Array.from(features.values())
 		.filter((entry) => entry.packedVersion > previous && entry.packedVersion <= running)
-		.map((entry) => describeFeature(entry, activated));
+		.map((entry) => describeFeature(entry, activated))
+		.filter(({ state }) => state !== 'configured');
 	return {
 		message:
 			previous >= running
@@ -377,8 +404,12 @@ export function resetFeatureActivationForTests(asVersion: string = packageJson.v
 	runningVersion = asVersion;
 	running = packReleaseVersion(asVersion);
 	startup = undefined;
+	stateRoot = undefined;
 	unknownReason = undefined;
 	inheritedResolved = {};
 	Atomics.store(live, 0, 0);
-	for (const entry of features.values()) entry.resolved = undefined;
+	for (const entry of features.values()) {
+		entry.resolved = undefined;
+		entry.invalidSettingReported = undefined;
+	}
 }
