@@ -10,7 +10,7 @@ Harper no longer stores each thread's per-second analytics report. The main thre
 
 Also changed:
 
-- Stopping or restarting Harper loses the reports of the aggregation period in progress, at most one period (a minute by default), and any finished periods that were still waiting to be written.
+- Stopping or restarting Harper loses the reports not yet written: the aggregation period in progress and a finished period still waiting for its aggregation, together up to about one and a half periods (a minute and a half by default), and any other finished periods that were waiting.
 - If aggregation falls behind, finished periods wait in memory. Once more than ten wait, or they hold more than 50,000 rows between them, the oldest is dropped, with a warning that counts the reports dropped. The period in progress and the newest finished period are never dropped.
 - `analytics.aggregatePeriod: 0` now stores nothing. Before, it still wrote every report to `hdb_raw_analytics`.
 - `analytics.rawRetentionMs` is accepted and ignored.
