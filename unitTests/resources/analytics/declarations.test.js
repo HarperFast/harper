@@ -179,11 +179,22 @@ describe('analytics metric declarations', () => {
 	});
 
 	it('keeps built-in unit names and a metric kind, and writes non-finite readings as OpenMetrics values', async () => {
-		const metrics = new Metrics(live, declared({ job: { unit: 'milliseconds' } }));
-		await metrics.report(1, [{ metric: 'duration_seconds', count: 2, total: 1 }, histogram('job', [3])], live);
+		const metrics = new Metrics(live, declared({ job: { unit: 'milliseconds' }, lag: { unit: 'milliseconds' } }));
 		await metrics.report(
 			1,
 			[
+				{ metric: 'duration_seconds', count: 2, total: 1 },
+				{ metric: 'duration', seconds: 5 },
+				histogram('lag_seconds', [1]),
+				histogram('job', [3]),
+				{ metric: 'response_200', path: 'x'.repeat(245), count: 1, total: 1 },
+			],
+			live
+		);
+		await metrics.report(
+			1,
+			[
+				histogram('lag', [2]),
 				histogram('duration', [8]),
 				{ metric: 'job', count: 4, total: 4 },
 				{ metric: 'response_500', count: 5, total: 0 },
@@ -197,7 +208,12 @@ describe('analytics metric declarations', () => {
 		assert.strictEqual(value(families, 'harper_duration_seconds_sum'), 0.008);
 		assert.strictEqual(value(families, 'harper_duration_seconds_count'), 1);
 		assert.strictEqual(value(families, 'harper_job_seconds_count'), 1);
-		assert.doesNotMatch(text, /harper_job_(sum_seconds|total)|harper_response/);
+		assert.strictEqual(value(families, 'harper_lag_seconds_sum'), 0.002);
+		assert.strictEqual(value(families, 'harper_response_total', { path: '(other)', status: '200' }), 1);
+		assert.doesNotMatch(
+			text,
+			/harper_job_(sum_seconds|total)|harper_response_total\{status="500"|harper_duration_seconds \d/
+		);
 		assert.match(text, /\nharper_memory_heapUsed_bytes \+Inf\n/);
 	});
 
@@ -258,7 +274,6 @@ describe('analytics metric declarations', () => {
 				return worker.terminate();
 			});
 		};
-		// a worker main did not start has no answer to wait for
 		assert.strictEqual(await outcome(new Worker(fixture, { workerData: {} })), false);
 		assert.strictEqual(metricDeclarations.get('worker-declared'), undefined);
 

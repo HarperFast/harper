@@ -618,7 +618,6 @@ interface MetricDescription {
 
 interface DescribeMetricResponse {
 	attributes?: MetricDescription[];
-	// a built-in metric's units for its named measures
 	declaration?: AnalyticsDeclaration & { measures?: Readonly<Record<string, string>> };
 }
 

@@ -4,6 +4,7 @@ import { packageJson } from '../../utility/packageUtils.js';
 import { bucketIndex, Buckets } from './historyHistogram.ts';
 import {
 	DEFAULT_LABEL_NAMES,
+	familyName,
 	isResponseMetric,
 	MetricDeclarations,
 	SLOTS,
@@ -29,11 +30,9 @@ interface Point {
 	overflowCycle?: number;
 	storageCycle?: number;
 }
-// What a metric's first admission fixes: its label names and overflow label set.
 interface Shape {
 	labelNames: readonly [string, string, string];
 	overflow: string;
-	// `,status="<code>"` for a response_<status> metric
 	status?: string;
 	declaration?: MetricDeclaration;
 }
@@ -89,6 +88,7 @@ const MAX_LABEL_LENGTH = 256;
 export const MAX_METRIC_SERIES = 1000;
 export const MAX_SCRAPE_SERIES = 4096;
 export const MAX_PENDING_ROWS = 16 * MAX_SCRAPE_SERIES;
+const CHUNK_LENGTH = 16 * 1024;
 
 function escapeLabel(value: string): string {
 	if (value.isWellFormed() && !/["\\\n]/.test(value)) return value;
@@ -115,13 +115,8 @@ function labelsFor(row: Metric, shape: Shape): string {
 		if (labels) labels += ',';
 		labels += shape.labelNames[i] + '="' + escapeLabel(text) + '"';
 	}
-	if (Buffer.byteLength(labels) > MAX_LABEL_LENGTH) return shape.overflow;
-	return shape.status ? (labels ? labels + shape.status : shape.status.slice(1)) : labels;
-}
-
-function familyName(metric: string, field: string, unit?: { suffix: string }): string {
-	const name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
-	return unit ? name + '_' + unit.suffix : name;
+	if (shape.status) labels = labels ? labels + shape.status : shape.status.slice(1);
+	return Buffer.byteLength(labels) > MAX_LABEL_LENGTH ? shape.overflow : labels;
 }
 
 /** The metric's unit for its observations and the sum of a count/total row, a built-in measure's own, never a count's. */
@@ -146,7 +141,6 @@ function shiftDecimal(value: string, places: number): string {
 }
 
 const boundsByScale = new Map<string, string[]>();
-// Bucket i ends at 4^(i+1) of the recorded unit; written in the base unit as exact decimals
 function bucketBounds(divisor: number, open: boolean): string[] {
 	const key = divisor + (open ? 'o' : 'p');
 	let bounds = boundsByScale.get(key);
@@ -236,19 +230,11 @@ export class Metrics {
 	#declarations: MetricDeclarations;
 	// All response_<status> metrics share this family; each keeps its own dictionary and cap.
 	#response?: Family;
-	// Unit-suffixed names of built-in families, by owning metric, so a custom family admitted first cannot take one.
-	#builtInNames = new Map<string, string>();
 
 	constructor(knownOperation: (name: string) => boolean, declarations = new MetricDeclarations()) {
 		this.#knownOperation = knownOperation;
 		this.#declarations = declarations;
 		for (const suffix of SUFFIXES.counter) this.#reserved.add(RESPONSE_FAMILY + suffix);
-		const suffixes = new Set([...SUFFIXES.histogram, ...SUFFIXES.counter]);
-		for (const [metric, { unit, measures }] of declarations.builtIns()) {
-			const names = unit ? [familyName(metric, '', UNITS[unit]), familyName(metric, 'sum', UNITS[unit])] : [];
-			for (const field in measures) names.push(familyName(metric, field, UNITS[measures[field]]));
-			for (const name of names) for (const suffix of suffixes) this.#builtInNames.set(name + suffix, metric);
-		}
 	}
 
 	/** Whether /metrics already reports `metric`, which fixes its label names until a restart. */
@@ -334,8 +320,9 @@ export class Metrics {
 				const unit = unitOf(shape.declaration, field, kind);
 				name = familyName(metric, field, unit);
 				for (const suffix of SUFFIXES[kind]) {
-					const owner = this.#builtInNames.get(name + suffix);
-					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix) || (owner && owner !== metric)) return;
+					const owner = this.#declarations.ownerOf(name + suffix);
+					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix)) return;
+					if (owner !== undefined && owner !== metric + '\0' + field) return;
 				}
 				if (families >= MAX_METRICS) {
 					familyOverflow = true;
@@ -539,7 +526,6 @@ export class Metrics {
 	}
 
 	collect(row: Metric, counters?: readonly string[]) {
-		// Storage rows name database, table and log, which the built-in declarations label as such.
 		const { database, table, log } = row;
 		this.#record({ ...row, path: database, method: table, type: log }, undefined, counters);
 	}
@@ -566,11 +552,17 @@ export class Metrics {
 		const budget = new EventLoopBudget();
 		yield fixedMetrics(open, this.#dropped);
 		if (state.cancelled) return;
+		let chunk = '';
 		for (const [name, family] of this.#families) {
 			let prefix = header(name, family, open);
 			for (const [labels, point] of family.points) {
 				const pause = budget.pause();
 				if (pause) {
+					if (chunk) {
+						yield chunk;
+						chunk = '';
+						if (state.cancelled) return;
+					}
 					await pause;
 					if (state.cancelled) return;
 				}
@@ -578,11 +570,16 @@ export class Metrics {
 				const reading = point.threads
 					? { value: this.#liveGauge(point, family.metric === METRIC.FULL_TEXT ? this.#sparse : this.#threadGauges) }
 					: point;
-				yield prefix + formatSample(name, labels, reading, family, open);
-				if (state.cancelled) return;
+				chunk += prefix + formatSample(name, labels, reading, family, open);
 				prefix = '';
+				if (chunk.length >= CHUNK_LENGTH) {
+					yield chunk;
+					chunk = '';
+					if (state.cancelled) return;
+				}
 			}
 		}
-		if (open) yield '# EOF\n';
+		if (open) chunk += '# EOF\n';
+		if (chunk) yield chunk;
 	}
 }

@@ -1,7 +1,7 @@
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { METRIC } from './metadata.ts';
 
-export type MetricUnit = 'seconds' | 'milliseconds' | 'bytes' | 'ratio';
+type MetricUnit = 'seconds' | 'milliseconds' | 'bytes' | 'ratio';
 type Unit = MetricUnit | 'microseconds';
 type LabelSlot = 'path' | 'method' | 'type';
 
@@ -17,7 +17,6 @@ export interface MetricDeclaration {
 	readonly labelNames: readonly [string, string, string];
 	readonly unit?: Unit;
 	readonly description?: string;
-	/** Units of a built-in metric's named measures. */
 	readonly measures?: Readonly<Record<string, Unit>>;
 	readonly key: string;
 }
@@ -31,12 +30,19 @@ export const UNITS: Readonly<Record<Unit, { suffix: string; divisor: number }>> 
 };
 
 export const SLOTS: readonly LabelSlot[] = ['path', 'method', 'type'];
+// every sample suffix a counter or histogram family writes
+const SAMPLE_SUFFIXES = ['', '_bucket', '_count', '_sum', '_created', '_total'];
+
+export function familyName(metric: string, field: string, unit?: { suffix: string }): string {
+	const name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
+	return unit ? name + '_' + unit.suffix : name;
+}
 export const DEFAULT_LABEL_NAMES = SLOTS as unknown as readonly [string, string, string];
 const PUBLIC_UNITS = new Set<string>(['seconds', 'milliseconds', 'bytes', 'ratio']);
 const LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/;
 const MAX_METRIC_NAME = 256;
 const MAX_DESCRIPTION = 1000;
-// One HELP line: no control characters (C0, DEL, C1) or Unicode line and paragraph separators.
+// what could end or corrupt a HELP line
 // eslint-disable-next-line no-control-regex -- deliberate: reject control characters
 const LINE_BREAKING = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const MAX_DECLARATIONS = 4096;
@@ -197,21 +203,40 @@ const BUILT_IN: Record<string, [AnalyticsDeclaration, Record<string, Unit>?]> = 
  */
 export class MetricDeclarations {
 	#declarations = new Map<string, MetricDeclaration>();
+	// unit-suffixed sample names by the metric and field that own them, so a family admitted first cannot take one
+	#owners = new Map<string, string>();
 	#warned = new Set<string>();
 	#warn: (message: string) => void;
 
 	constructor(warn = (message: string) => harperLogger.forComponent('analytics').warn(message)) {
 		this.#warn = warn;
 		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN))
-			this.#declarations.set(metric, normalizeDeclaration(metric, declaration, measures));
+			this.#set(metric, normalizeDeclaration(metric, declaration, measures));
+	}
+
+	/** The `metric` and `field`, joined by a NUL, whose unit-suffixed family writes the sample `name`. */
+	ownerOf(name: string): string | undefined {
+		return this.#owners.get(name);
+	}
+
+	#set(metric: string, declared: MetricDeclaration) {
+		this.#declarations.set(metric, declared);
+		const { unit, measures } = declared;
+		const fields: [string, Unit][] = unit
+			? [
+					['', unit],
+					['sum', unit],
+				]
+			: [];
+		for (const field in measures) fields.push([field, measures[field]]);
+		for (const [field, fieldUnit] of fields) {
+			const name = familyName(metric, field, UNITS[fieldUnit]);
+			for (const suffix of SAMPLE_SUFFIXES) this.#owners.set(name + suffix, metric + '\0' + field);
+		}
 	}
 
 	get(metric: string): MetricDeclaration | undefined {
 		return this.#declarations.get(metric);
-	}
-
-	*builtIns(): Iterable<[string, MetricDeclaration]> {
-		for (const metric in BUILT_IN) yield [metric, this.#declarations.get(metric)];
 	}
 
 	/** Whether `declaration` is the one in effect for `metric` afterwards. `admitted`: /metrics already reports it. */
@@ -233,7 +258,7 @@ export class MetricDeclarations {
 			this.#warnOnce('', `Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' was ignored`);
 			return false;
 		}
-		this.#declarations.set(metric, declaration);
+		this.#set(metric, declaration);
 		return true;
 	}
 

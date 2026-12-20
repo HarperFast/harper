@@ -210,12 +210,14 @@ export function getRemoteOperationFunction(
 	name: string,
 	bypassAuth = false
 ): ((body: any) => Promise<any>) | undefined {
-	if (isMainThread) {
-		if (!registeredByWorker.has(name)) return undefined;
-		return (body: any) => executeRemoteOperation(name, body, bypassAuth);
-	}
-	if (!mainThreadOperations.has(name)) return undefined;
+	if (!isRemoteOperation(name)) return undefined;
+	if (isMainThread) return (body: any) => executeRemoteOperation(name, body, bypassAuth);
 	return (body: any) => executeMainThreadOperation(name, body, bypassAuth);
+}
+
+/** Whether the other side of the bridge registered `name`. */
+export function isRemoteOperation(name: string): boolean {
+	return isMainThread ? registeredByWorker.has(name) : mainThreadOperations.has(name);
 }
 
 /**

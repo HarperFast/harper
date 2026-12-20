@@ -61,6 +61,7 @@ import {
 	forwardToMainThread,
 	mainThreadReachable,
 	getRemoteOperationFunction,
+	isRemoteOperation,
 	setLocalOperationDispatch,
 } from './registeredOperations.ts';
 import { runWithOperationAuthorizationBypass } from './operationAuthorizationState.ts';
@@ -562,7 +563,7 @@ export function chooseOperation(
 }
 
 function isRegisteredOperation(name: string) {
-	return OPERATION_FUNCTION_MAP.has(name as OperationFunctionName) || !!getRemoteOperationFunction(name);
+	return OPERATION_FUNCTION_MAP.has(name as OperationFunctionName) || isRemoteOperation(name);
 }
 
 /**

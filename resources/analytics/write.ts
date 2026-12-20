@@ -1554,13 +1554,14 @@ const DESCRIBE_ANALYTICS_TIMEOUT = 30_000;
 /**
  * Declares a metric's label names, unit and description for `/metrics` and `describe_metric`. Throws a `TypeError` for
  * an invalid declaration. Resolves to whether it is in effect: false when the metric was declared differently first,
- * when `/metrics` already reported it, or when the main thread cannot be reached.
+ * when `/metrics` already reported it, or when the main thread cannot be reached. False after the main thread did not
+ * answer within 30 seconds is not a refusal: the declaration can still take effect.
  */
 export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): Promise<boolean> {
 	const normalized = normalizeDeclaration(metric, declaration);
 	if (!parentPort) return Promise.resolve(declareOnMain(metric, normalized));
 	if (!mainThreadReachable()) return Promise.resolve(false);
-	// Sent on the port analytics reports use, so it reaches main before this thread's next report.
+	// the port analytics reports use, so it reaches main before this thread's next report
 	return requestFromMainThread(
 		DESCRIBE_ANALYTICS_TYPE,
 		{ metric, declaration: normalized.declaration },
