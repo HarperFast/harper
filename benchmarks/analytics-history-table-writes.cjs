@@ -3,8 +3,8 @@
  * Analytics history (harper#5438): what the system database gains per aggregation cycle with `analytics.history` off
  * and on. Each mode runs the real cycle (`runAggregationCycle`) over one report per cycle, so the rows take the path
  * a node's take: `hdb_analytics` with the setting off, the history store alone with it on. Sizes are directory sizes
- * after a flush, so the system database's figure includes its transaction log, and the one marker record each
- * measurement writes and deletes to wait for the cycles' writes (a fixed cost, which is all the history-on figure is). The cycles run back to back, so the
+ * after a flush, so the system database's figure includes its transaction log; with the setting off it also holds
+ * the one marker record written and deleted to wait for the cycles' writes. The cases share one root, in sequence. The cycles run back to back, so the
  * store's figure is tier-1 entries as written, before any rollup or expiry, and `cycleMs` is what the caller awaits:
  * with the setting off the table writes are still queued when it ends, with it on the entry is committed.
  *
@@ -114,11 +114,13 @@ describe('system database growth from analytics aggregates, analytics.history of
 				resetHistoryForTests();
 				const table = databases.system.hdb_analytics;
 				const systemDirectory = table.primaryStore.path;
-				const settle = async () => {
-					// a cycle does not await its table writes; this one is issued after them
+				// a cycle does not await its table writes; this one is issued after them
+				const afterTableWrites = async () => {
 					const marker = [getNextMonotonicTime(), 0];
 					await table.put(marker, { metric: 'bench-marker' });
 					await table.delete(marker);
+				};
+				const flush = async () => {
 					await table.primaryStore.flush?.();
 					await getHistoryStore()?.db.flush();
 				};
@@ -137,13 +139,19 @@ describe('system database growth from analytics aggregates, analytics.history of
 				};
 				// the first cycles open the store and define its series; steady state is what a node repeats
 				for (let i = 0; i < 5; i++) await cycle();
-				await settle();
+				await afterTableWrites();
+				await flush();
 				const systemBefore = directorySize(systemDirectory);
 				const storeBefore = directorySize(historyStorePath());
 				const measuredFrom = getNextMonotonicTime();
 				let elapsed = 0;
 				for (let i = 0; i < CYCLES; i++) elapsed += await cycle();
-				await settle();
+				// with history on the marker is written after the sizes are read, so the window holds only what cycles wrote
+				if (!history) await afterTableWrites();
+				await flush();
+				const systemBytes = directorySize(systemDirectory) - systemBefore;
+				const storeBytes = directorySize(historyStorePath()) - storeBefore;
+				if (history) await afterTableWrites();
 				const rowsPerCycle = tableRowsSince(measuredFrom) / CYCLES;
 				if (history) {
 					assert.strictEqual(rowsPerCycle, 0, 'history on writes no hdb_analytics row');
@@ -157,8 +165,8 @@ describe('system database growth from analytics aggregates, analytics.history of
 					systemDirectory: path.basename(systemDirectory),
 					cycles: CYCLES,
 					tableRowsPerCycle: Math.round(rowsPerCycle * 10) / 10,
-					systemKBPerHour: kb(((directorySize(systemDirectory) - systemBefore) / CYCLES) * CYCLES_PER_HOUR),
-					storeKBPerHour: kb(((directorySize(historyStorePath()) - storeBefore) / CYCLES) * CYCLES_PER_HOUR),
+					systemKBPerHour: kb((systemBytes / CYCLES) * CYCLES_PER_HOUR),
+					storeKBPerHour: kb((storeBytes / CYCLES) * CYCLES_PER_HOUR),
 					cycleMs: Math.round((elapsed / CYCLES) * 100) / 100,
 				});
 			});

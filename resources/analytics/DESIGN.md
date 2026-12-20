@@ -35,7 +35,7 @@ produce the same rows, and keep it bounded:
 - **The table stays declared.** `hdb_raw_analytics` remains in `json/systemSchema.json` and
   `NON_REPLICATING_SYSTEM_TABLES`: the flag is applied at catalog load to tables that exist, and a 5.4 node (a peer,
   or this node after a downgrade) writes the table, so an undeclared one could come up replicating.
-  `clearStoredReports` empties it once per process, on the first report, when it holds a row; a failure is logged
+  `clearStoredReports` empties it once per process, on the first report received before exit begins, when it holds a row; a failure is logged
   and left to the next start.
 
 `lastAggregationTime` is a pure cadence marker, stamped `now` at the end of every completed cycle, so an idle node
