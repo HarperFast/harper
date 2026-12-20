@@ -59,14 +59,11 @@ function exchange(port, raw) {
 	});
 }
 
-function freePort() {
+async function freePort() {
 	const probe = createServer();
-	return new Promise((resolve) =>
-		probe.listen(0, '127.0.0.1', () => {
-			const { port } = probe.address();
-			probe.close(() => resolve(port));
-		})
-	);
+	const port = await listen(probe);
+	await new Promise((resolve) => probe.close(resolve));
+	return port;
 }
 
 function recordingScrape() {
