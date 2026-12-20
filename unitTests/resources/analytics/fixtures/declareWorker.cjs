@@ -9,4 +9,5 @@ describeAnalytics('worker-declared', {
 	labels: { path: 'queue' },
 	unit: 'milliseconds',
 	description: 'Declared on a worker.',
-}).then((accepted) => parentPort.postMessage({ accepted }));
+});
+parentPort.postMessage({ described: true });

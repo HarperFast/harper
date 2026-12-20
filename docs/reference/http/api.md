@@ -484,10 +484,10 @@ server.describeAnalytics(metric: string, declaration: {
 	labels?: { path?: string; method?: string; type?: string };
 	unit?: 'seconds' | 'milliseconds' | 'bytes' | 'ratio';
 	description?: string;
-}): Promise<boolean>
+}): void
 ```
 
-Call it once per metric when your component loads, before recording. It throws a `TypeError` for an invalid declaration and resolves to whether the declaration is in effect: `false` when the metric was declared differently first, when `/metrics` has already reported it, or when its unit-suffixed name belongs to another metric, and also when the main thread did not answer within 30 seconds, in which case the declaration can still take effect. The recorded values and `get_analytics` rows do not change.
+Call it once per metric when your component loads, before recording. It throws a `TypeError` for an invalid declaration. Harper ignores a declaration, with a logged warning, when the metric was declared differently first, when `/metrics` has already reported it, or when its unit-suffixed name belongs to another metric; `describe_metric` shows the declaration in effect. The recorded values and `get_analytics` rows do not change.
 
 The description becomes the metric's `# HELP` text on every `/metrics` route, including the [credential-free listener](../analytics/overview.md#scraping-without-credentials), so keep it static and free of secrets.
 

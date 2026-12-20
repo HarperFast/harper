@@ -3480,7 +3480,7 @@ export const DECODE_DROP_METRIC = 'decode-drop';
 export const DECODE_HOLD_METRIC = 'decode-hold';
 export const FAILED_FRAME_SKIP_METRIC = 'failed-frame-skip';
 const REPLICATION_LATENCY_METRIC = 'replication-latency';
-void describeAnalytics(REPLICATION_LATENCY_METRIC, { unit: 'milliseconds' });
+describeAnalytics(REPLICATION_LATENCY_METRIC, { unit: 'milliseconds' });
 
 /**
  * Classify a decode error thrown while applying a received copy/audit record, choosing how loudly to

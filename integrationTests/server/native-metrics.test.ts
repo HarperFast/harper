@@ -132,7 +132,6 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 	});
 
 	test('a component declaration names labels, unit and help in both formats; status codes share one family', async () => {
-		strictEqual((await worker('GET')).declared, true);
 		await worker('POST');
 		const help = '# HELP harper_probe_time_seconds Time the probe resource records.\n';
 		await waitFor(async () => (await scrape()).includes(help), poll);

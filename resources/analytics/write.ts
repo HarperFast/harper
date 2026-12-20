@@ -1,12 +1,6 @@
 import { parentPort, threadId } from 'node:worker_threads';
 import { onStartup } from '../../utility/lifecycle.ts';
-import {
-	answerMainThreadRequests,
-	hasThreadExited,
-	onMessageByType,
-	onThreadExit,
-	requestFromMainThread,
-} from '../../server/threads/manageThreads.ts';
+import { hasThreadExited, onMessageByType, onThreadExit } from '../../server/threads/manageThreads.ts';
 import { mainThreadReachable } from '../../server/serverHelpers/registeredOperations.ts';
 import { getDatabases, table, isReadOnlyMode } from '../databases.ts';
 import type { Databases, Table, Tables } from '../databases.ts';
@@ -1549,42 +1543,33 @@ function getAnalyticsTable() {
 }
 
 const DESCRIBE_ANALYTICS_TYPE = 'analytics-describe';
-const DESCRIBE_ANALYTICS_TIMEOUT = 30_000;
 
 /**
  * Declares a metric's label names, unit and description for `/metrics` and `describe_metric`. Throws a `TypeError` for
- * an invalid declaration. Resolves to whether it is in effect: false when the metric was declared differently first,
- * when `/metrics` already reported it, when its unit-suffixed name belongs to another metric, or when the main thread
- * cannot be reached. False after the main thread did not
- * answer within 30 seconds is not a refusal: the declaration can still take effect.
+ * an invalid declaration. The main thread decides, and logs a warning for a declaration it refuses: the metric was
+ * declared differently first, `/metrics` already reported it, or its unit-suffixed name belongs to another metric.
  */
-export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): Promise<boolean> {
+export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void {
 	const normalized = normalizeDeclaration(metric, declaration);
-	if (!parentPort) return Promise.resolve(declareOnMain(metric, normalized));
-	if (!mainThreadReachable()) return Promise.resolve(false);
+	if (!parentPort) declareOnMain(metric, normalized);
 	// on the port analytics reports use, so it reaches main before this thread's next report
-	return requestFromMainThread(
-		DESCRIBE_ANALYTICS_TYPE,
-		{ metric, declaration: normalized.declaration },
-		DESCRIBE_ANALYTICS_TIMEOUT
-	).then(
-		(accepted) => accepted === true,
-		(error) => {
-			log.warn?.(`Analytics metric '${metric}' could not be declared:`, error);
-			return false;
-		}
-	);
+	else if (mainThreadReachable())
+		parentPort.postMessage({ type: DESCRIBE_ANALYTICS_TYPE, metric, declaration: normalized.declaration });
 }
 
-function declareOnMain(metric: string, declaration: MetricDeclaration): boolean {
-	return metricDeclarations.declare(metric, declaration, activeMetrics);
+function declareOnMain(metric: string, declaration: MetricDeclaration) {
+	metricDeclarations.declare(metric, declaration, activeMetrics);
 }
 
 if (!parentPort) {
 	onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
-	answerMainThreadRequests(DESCRIBE_ANALYTICS_TYPE, ({ metric, declaration }) =>
-		declareOnMain(metric, normalizeDeclaration(metric, declaration))
-	);
+	onMessageByType(DESCRIBE_ANALYTICS_TYPE, ({ metric, declaration }) => {
+		try {
+			declareOnMain(metric, normalizeDeclaration(metric, declaration));
+		} catch (error) {
+			log.warn?.(`Analytics metric '${metric}' could not be declared:`, error);
+		}
+	});
 }
 let scheduledTasksRunning;
 let aggregationTimer: ReturnType<typeof setInterval> | undefined;

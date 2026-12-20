@@ -361,7 +361,7 @@ describe('describeMetric declarations', () => {
 
 	it('returns the declaration beside the recorded attributes, and alone before any row', async () => {
 		const declaration = { labels: { path: 'route' }, unit: 'milliseconds', description: 'Declared for describe.' };
-		assert.strictEqual(await describeAnalytics('describe-declared', declaration), true);
+		describeAnalytics('describe-declared', declaration);
 		rows = [];
 		assert.deepStrictEqual(await describeMetric('describe-declared'), { declaration });
 		rows = [{ id: [1, 1], metric: 'describe-declared', path: '/x', method: 'GET', count: 1 }];
@@ -373,7 +373,7 @@ describe('describeMetric declarations', () => {
 		});
 		rows = [];
 		assert.deepStrictEqual(await describeMetric('describe-undeclared'), {});
-		assert.strictEqual(await describeAnalytics('describe-defaults', { labels: { path: 'path' } }), true);
+		describeAnalytics('describe-defaults', { labels: { path: 'path' } });
 		assert.deepStrictEqual(await describeMetric('describe-defaults'), { declaration: {} });
 		const { measures } = (await describeMetric('memory')).declaration;
 		assert.strictEqual(measures.heapUsed, 'bytes');

@@ -121,11 +121,10 @@ export interface Server {
 	recordAnalytics(value: Value, metric: string, path?: string, method?: string, type?: string): void;
 	/**
 	 * Name a metric's label slots, give its unit and describe it, for `/metrics` and `describe_metric`. Throws a
-	 * `TypeError` for an invalid declaration; resolves to whether it is in effect (the first declaration of a metric wins; one whose unit-suffixed name belongs
-	 * to another metric is refused).
-	 * After 30 seconds without the main thread's answer it resolves false, and the declaration can still take effect.
+	 * `TypeError` for an invalid declaration. The first declaration of a metric wins; the main thread logs a warning for
+	 * one it refuses, including one whose unit-suffixed name belongs to another metric.
 	 */
-	describeAnalytics(metric: string, declaration: AnalyticsDeclaration): Promise<boolean>;
+	describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void;
 	nodes: Node[];
 	shards: Map<number, string[]>;
 	hostname: string;

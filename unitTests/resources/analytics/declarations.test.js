@@ -12,6 +12,7 @@ const {
 } = require('#src/resources/analytics/declarations');
 const { describeAnalytics } = require('#src/resources/analytics/write');
 const { startWorker } = require('#src/server/threads/manageThreads');
+const { waitFor } = require('../../waitFor.js');
 
 async function scrape(metrics, format = 'openmetrics') {
 	let text = '';
@@ -268,14 +269,14 @@ describe('analytics metric declarations', () => {
 		}
 	});
 
-	it('honours a declaration a worker thread makes, and resolves false where main cannot answer', async () => {
+	it('honours a declaration a worker thread makes, and sends none where main is not listening', async () => {
 		const fixture = join(__dirname, 'fixtures/declareWorker.cjs');
-		const outcome = (worker) => {
+		const described = (worker) => {
 			let timer;
 			return new Promise((resolve, reject) => {
 				timer = setTimeout(() => reject(new Error('the worker did not report its declaration')), 20_000);
 				worker.on('message', (message) => {
-					if (message && 'accepted' in message) resolve(message.accepted);
+					if (message?.described) resolve();
 				});
 				worker.once('error', reject);
 				worker.once('exit', (code) => reject(new Error(`the worker exited (${code}) before reporting`)));
@@ -284,10 +285,15 @@ describe('analytics metric declarations', () => {
 				return worker.terminate();
 			});
 		};
-		assert.strictEqual(await outcome(new Worker(fixture, { workerData: {} })), false);
+		const unlistened = new Worker(fixture, { workerData: {} });
+		const unexpected = [];
+		unlistened.on('message', (message) => message?.type && unexpected.push(message.type));
+		await described(unlistened);
+		assert.deepStrictEqual(unexpected, []);
 		assert.strictEqual(metricDeclarations.get('worker-declared'), undefined);
 
-		assert.strictEqual(await outcome(startWorker(fixture, { name: 'http', autoRestart: false })), true);
+		await described(startWorker(fixture, { name: 'http', autoRestart: false }));
+		await waitFor(() => metricDeclarations.get('worker-declared') !== undefined);
 		assert.deepStrictEqual(metricDeclarations.get('worker-declared').declaration, {
 			labels: { path: 'queue' },
 			unit: 'milliseconds',
