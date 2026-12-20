@@ -196,18 +196,15 @@ function installFoundExistingStore(...configSources: Array<Record<string, any> |
 				return fs
 					.readdirSync(entryPath)
 					.some((child) => (child === 'CURRENT' || child.endsWith('.mdb')) && isFile(path.join(entryPath, child)));
-			} catch {
-				// not a directory, a dangling link, or one this process may not list
-				return false;
+			} catch (error) {
+				// neither a directory nor a link to one; anything else could be a store this process cannot list
+				return !['ENOTDIR', 'ENOENT'].includes((error as NodeJS.ErrnoException).code!);
 			}
 		});
 	try {
-		if (
-			candidateSystemDbPaths?.some(
-				(storePath) => preExistingSystemDbPaths?.has(storePath) && isOccupiedStore(storePath)
-			)
-		)
-			return true;
+		const systemStoreOccupied = (storePath: string) =>
+			!storePath.endsWith('-lock') && preExistingSystemDbPaths?.has(storePath) && isOccupiedStore(storePath);
+		if (candidateSystemDbPaths?.some(systemStoreOccupied)) return true;
 		for (const fileName of [hdbTerms.HARPER_CONFIG_FILE, hdbTerms.HDB_CONFIG_FILE]) {
 			const rootConfigPath = path.join(hdbRoot, fileName);
 			if (fs.existsSync(rootConfigPath)) configSources.push(YAML.parse(fs.readFileSync(rootConfigPath, 'utf8')));
@@ -217,7 +214,8 @@ function installFoundExistingStore(...configSources: Array<Record<string, any> |
 			const dirPath = resolveConfiguredPath(configuredPath as string, hdbRoot);
 			if (dirPath && fs.existsSync(dirPath)) storeDirs.add(dirPath);
 		};
-		addStoreDir(process.env.SCHEMAS_DATA_PATH);
+		// the loader takes this one as given, relative to the working directory
+		if (process.env.SCHEMAS_DATA_PATH) storeDirs.add(path.resolve(process.env.SCHEMAS_DATA_PATH));
 		for (const cfg of configSources) {
 			for (const database of Object.values<any>(cfg?.databases ?? {})) {
 				addStoreDir(database?.path);
@@ -225,7 +223,7 @@ function installFoundExistingStore(...configSources: Array<Record<string, any> |
 			}
 		}
 		for (const dirPath of storeDirs) {
-			if (holdsStore(dirPath)) return true;
+			if (fs.existsSync(dirPath) && holdsStore(dirPath)) return true;
 		}
 		return false;
 	} catch (error) {
@@ -450,8 +448,16 @@ async function install() {
 		systemStoreExistedBeforeInstall = false;
 	}
 
-	// Past the last step that rolls the install back, and before the version stamp.
-	confirmNewInstall(hdbRoot);
+	// Past the last step that rolls the install back, and before the version stamp. Without the record
+	// the node is still installed: its gated features stay off until the operation records one.
+	try {
+		confirmNewInstall(hdbRoot);
+	} catch (error) {
+		hdbLogger.error(
+			`Could not record the activated feature version, so version-gated features stay off after this process until ${hdbTerms.OPERATIONS_ENUM.ACTIVATE_FEATURES} is run`,
+			error
+		);
+	}
 
 	// At this point there should be config and Harper folders so re-init log settings to update
 	hdbLogger.initLogSettings(true);

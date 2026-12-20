@@ -268,8 +268,8 @@ export function seedNewInstall(root: string): void {
 /** Records the seeded version, once the install is past every step that can still roll it back. */
 export function confirmNewInstall(root: string): void {
 	if (seededRoot !== root) return;
-	seededRoot = undefined;
 	writeStateFile(root, running);
+	seededRoot = undefined;
 }
 
 /**
@@ -415,7 +415,7 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 			throw new ServerError(
 				left.activated === recorded.activated &&
 					left.reason === recorded.reason &&
-					left.reason !== 'unreadable' &&
+					left.activated > 0 &&
 					left.activated < running
 					? `The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
