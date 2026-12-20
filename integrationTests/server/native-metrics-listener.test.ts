@@ -81,14 +81,16 @@ suite('metrics listener without credentials', (ctx: ContextWithHarper) => {
 		const anonymous = await scrape();
 		match(anonymous, /# EOF\n$/);
 		ok(value(parse(anonymous), 'harper_process_start_time_seconds') > 0);
-		const forged = await scrape({
+		const wrongCredentials = {
 			authorization: 'Basic ' + Buffer.from('nobody:wrong').toString('base64'),
 			cookie: 'hdb-session=forged',
-		});
+		};
+		const forged = await scrape(wrongCredentials);
 		match(forged, /# EOF\n$/);
-		const legacy = await scrape({}, plain);
-		doesNotMatch(legacy, /# EOF/);
-		match(legacy, /# TYPE harper_build_info gauge/);
+		for (const legacy of [await scrape({}, plain), await scrape(wrongCredentials, plain)]) {
+			doesNotMatch(legacy, /# EOF/);
+			match(legacy, /# TYPE harper_build_info gauge/);
+		}
 		const compressed = await fetch(metricsURL, { headers: { 'accept': open, 'accept-encoding': 'gzip' } });
 		strictEqual(compressed.headers.get('content-encoding'), 'gzip');
 		match(await compressed.text(), /# EOF\n$/);
