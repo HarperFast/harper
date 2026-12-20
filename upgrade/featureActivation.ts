@@ -2,7 +2,7 @@
  * The upgrade activation gate: one activated feature version per node, the registry of features
  * that wait on it, and the operation that raises it. dataLayer/DESIGN.md states the rules.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { isMainThread, workerData } from 'node:worker_threads';
 import * as env from '../utility/environment/environmentManager.ts';
@@ -175,17 +175,18 @@ function forgetResolved(): void {
  */
 function configuredValue(entry: FeatureEntry): boolean | undefined {
 	let configured: unknown;
+	let problem: string | undefined;
 	try {
 		configured = entry.configured?.();
-	} catch (error) {
-		configured = error;
+		if (configured === true || configured === false) return configured;
+		if (configured !== undefined && configured !== null) problem = `is a ${typeof configured}, not true or false`;
+	} catch {
+		problem = 'could not be read';
 	}
-	if (configured === true || configured === false) return configured;
-	if (configured !== undefined && configured !== null && !entry.invalidSettingReported) {
+	if (problem && !entry.invalidSettingReported) {
 		entry.invalidSettingReported = true;
 		harperLogger.error(
-			`The setting of gated feature '${entry.name}' is ${configured instanceof Error ? 'unreadable' : `a ${typeof configured}`}, not true or false, so it is ignored and the feature follows activation`,
-			...(configured instanceof Error ? [configured] : [])
+			`The setting of gated feature '${entry.name}' ${problem}, so it is ignored and the feature follows activation`
 		);
 	}
 }
@@ -277,6 +278,8 @@ export function adoptExistingRoot(recordedVersions: unknown[]): void {
 	} catch (error) {
 		// The caller stamps the running version next. Stamped without this record, the root could never
 		// be told from one that lost its file, and the only way out of that state closes the rollback.
+		// A rename that landed without its directory sync is removed, so the next start writes it again.
+		rmSync(join(stateRoot, FEATURE_ACTIVATION_FILE), { force: true });
 		(error as Error).message =
 			`Could not record the version this node is upgrading from in ${FEATURE_ACTIVATION_FILE}: ${(error as Error).message}`;
 		throw error;
@@ -285,7 +288,6 @@ export function adoptExistingRoot(recordedVersions: unknown[]): void {
 	setActivated(upgradingFrom);
 }
 
-/** `workerData.featureActivation` for a worker this thread spawns. */
 export function getFeatureActivationWorkerData(): InheritedState {
 	load();
 	const resolved = { ...inheritedResolved };
@@ -296,9 +298,10 @@ export function getFeatureActivationWorkerData(): InheritedState {
 }
 
 function describeFeature(entry: FeatureEntry, activated: number): FeatureStatus {
-	const enabled = isEnabled(entry);
 	const configured = configuredValue(entry);
 	const enabledAfterRestart = configured ?? activated >= entry.packedVersion;
+	// a live feature is judged against the one value this report captured
+	const enabled = entry.restartRequired ? isEnabled(entry) : enabledAfterRestart;
 	let state: FeatureState;
 	if (enabledAfterRestart !== enabled) state = 'restart-pending';
 	else if (configured !== undefined) state = 'configured';
@@ -362,15 +365,24 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 	}
 	const previous = Atomics.load(live, 0);
 	if (previous < running) {
+		const recorded = readStateFile(stateRoot).activated;
+		if (recorded > running) {
+			throw new ServerError(
+				`${FEATURE_ACTIVATION_FILE} records ${unpack(recorded)}, above the version this process read and the version it runs, so nothing was changed; restart ${runningVersion} to read it`,
+				409
+			);
+		}
 		try {
 			writeStateFile(stateRoot, running);
 		} catch (error) {
 			harperLogger.error(`Could not write ${FEATURE_ACTIVATION_FILE}`, error);
-			// The rename can land before the directory sync that fails, so the file decides what happened.
+			// The rename can land before the directory sync that fails, so only reading the earlier value
+			// back shows that nothing changed.
+			const left = readStateFile(stateRoot).activated;
 			throw new ServerError(
-				readStateFile(stateRoot).activated === running
-					? `The activated version was written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
-					: `The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+				left === recorded && left < running
+					? `The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
 		setActivated(running);
@@ -380,9 +392,11 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 	}
 	const activated = Math.max(previous, running);
 	const raised = Array.from(features.values())
-		.filter((entry) => entry.packedVersion > previous && entry.packedVersion <= running)
-		.map((entry) => describeFeature(entry, activated))
-		.filter(({ state }) => state !== 'configured');
+		.filter(
+			(entry) =>
+				entry.packedVersion > previous && entry.packedVersion <= running && configuredValue(entry) === undefined
+		)
+		.map((entry) => describeFeature(entry, activated));
 	return {
 		message:
 			previous >= running
@@ -396,10 +410,7 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 	};
 }
 
-/**
- * Between tests only: forgets what this thread loaded, resolved and inherited, so the next use
- * reads the root again, optionally as another release.
- */
+/** Between tests only: the next use reads the root again, optionally as another release. */
 export function resetFeatureActivationForTests(asVersion: string = packageJson.version): void {
 	runningVersion = asVersion;
 	running = packReleaseVersion(asVersion);

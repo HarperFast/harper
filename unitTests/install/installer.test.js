@@ -868,8 +868,22 @@ describe('install storage.engine resolution', () => {
 			assert.strictEqual(getFeatureActivationStatus().activatedVersion, null);
 		});
 
-		it("is seeded over an empty directory in the storage path, such as a volume's lost+found", async () => {
-			fs.mkdirSync(path.join(tempBaseDir, 'hdb', 'database', 'lost+found'), { recursive: true });
+		it('is not seeded when a configured database path already holds a store', async () => {
+			const elsewhere = path.join(tempBaseDir, 'analytics-volume');
+			fs.mkdirSync(path.join(elsewhere, 'analytics'), { recursive: true });
+			fs.writeFileSync(path.join(elsewhere, 'analytics', 'CURRENT'), 'MANIFEST-000001\n');
+			process.env.HARPER_SET_CONFIG = JSON.stringify({ databases: { analytics: { path: elsewhere } } });
+
+			const rootPath = await runInstall();
+
+			assert.strictEqual(fs.existsSync(path.join(rootPath, FEATURE_ACTIVATION_FILE)), false);
+			assert.strictEqual(openTimeFeature.enabled(), false);
+		});
+
+		it('is seeded over what is not a store: an empty directory such as lost+found, a placeholder file', async () => {
+			const storageDir = path.join(tempBaseDir, 'hdb', 'database');
+			fs.mkdirSync(path.join(storageDir, 'lost+found'), { recursive: true });
+			fs.writeFileSync(path.join(storageDir, '.keep'), '');
 			const rootPath = await runInstall();
 			assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(rootPath, FEATURE_ACTIVATION_FILE), 'utf8')), {
 				activatedVersion: installedMinor,

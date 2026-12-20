@@ -232,6 +232,15 @@ describe('upgrade activation gate', () => {
 				restartRequired: false,
 				configured: () => false,
 			});
+			let editedSetting;
+			const editedSinceStart = register({
+				name: 'editedSinceStart',
+				version: '5.5',
+				restartRequired: true,
+				configured: () => editedSetting,
+			});
+			assert.strictEqual(editedSinceStart.enabled(), false);
+			editedSetting = true;
 			assert.strictEqual(liveFeature.enabled(), false);
 			assert.strictEqual(restartFeature.enabled(), false);
 
@@ -252,7 +261,12 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(liveFeature.enabled(), true, 'a live feature turns on with the activation');
 			assert.strictEqual(restartFeature.enabled(), false, 'a restart-bound feature keeps its answer');
 			assert.strictEqual(nextMinor.enabled(), false, 'activation stops at the running version');
-			assert.strictEqual(configuredOff.enabled(), false, 'a feature configured off is not in the activated list');
+			assert.strictEqual(configuredOff.enabled(), false, 'a feature with a setting is not in the activated list');
+			assert.strictEqual(
+				statusOf('editedSinceStart').state,
+				'restart-pending',
+				'pending on its setting, not on this call'
+			);
 			assert.strictEqual(featureActivationNeedsRestart(), true);
 
 			const written = fs.statSync(STATE_FILE).mtimeMs;
@@ -318,7 +332,7 @@ describe('upgrade activation gate', () => {
 			fs.writeFileSync(STATE_FILE, JSON.stringify({ activatedVersion: '5.5' }));
 			fs.chmodSync(ROOT, 0o555);
 			try {
-				assert.throws(() => activateFeatures(SUPER_USER), /written but could not be confirmed on disk/);
+				assert.throws(() => activateFeatures(SUPER_USER), /may have been written but could not be confirmed on disk/);
 				assert.strictEqual(feature.enabled(), false, 'nothing is published on an unsettled write');
 			} finally {
 				fs.chmodSync(ROOT, 0o755);
@@ -330,6 +344,18 @@ describe('upgrade activation gate', () => {
 				['from55']
 			);
 			assert.strictEqual(feature.enabled(), true);
+		});
+
+		it('refuses to write below a value the file gained after this process read it', () => {
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4');
+			fs.writeFileSync(STATE_FILE, JSON.stringify({ activatedVersion: '5.6' }));
+			assert.throws(
+				() => activateFeatures(SUPER_USER),
+				(error) => error.statusCode === 409 && /records 5\.6/.test(error.message)
+			);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.6' });
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4', 'nothing is published');
 		});
 
 		it('stops the start when the version the node came from cannot be recorded', function () {
@@ -429,7 +455,8 @@ describe('upgrade activation gate', () => {
 				version: '5.5',
 				restartRequired: true,
 				configured: () => {
-					throw new Error('configuration is not readable');
+					// a thrown value is never a setting, whatever it is
+					throw true;
 				},
 			});
 			const valid = register({ name: 'valid', version: '5.5', restartRequired: false, configured: () => true });
