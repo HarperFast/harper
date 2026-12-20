@@ -1290,7 +1290,7 @@
 				},
 				"aggregatePeriod": {
 					"type": "number",
-					"description": "Seconds between aggregation of raw analytics. Default: 60"
+					"description": "Seconds in one analytics aggregation period. 0 records no aggregate analytics. Default: 60"
 				},
 				"replicate": {
 					"type": "boolean",
@@ -1323,7 +1323,7 @@
 				"rawRetentionMs": {
 					"type": "number",
 					"minimum": 0,
-					"description": "Milliseconds to retain raw (pre-aggregation) analytics. Clamped to at least aggregatePeriod to prevent data loss. Default: 3600000 (1 hour)"
+					"description": "Ignored since 5.5: per-thread reports are aggregated in memory and no longer stored. Accepted so an existing configuration still loads."
 				},
 				"aggregateRetentionMs": {
 					"type": "number",

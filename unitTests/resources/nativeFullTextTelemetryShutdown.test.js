@@ -22,19 +22,17 @@ const { randomUUID } = require('node:crypto');
 const { jobWorkerOptions } = require('#src/server/jobs/jobRunner');
 const { JOB_STATUS_ENUM, SYSTEM_TABLE_NAMES } = require('#src/utility/hdbTerms');
 
-function persistedClosedMetric(workerId, label) {
-	for (const { value } of getDatabases().system.hdb_raw_analytics.primaryStore.getRange({
-		start: false,
-		end: Infinity,
-	})) {
-		if (value.threadId !== workerId) continue;
-		const row = value.metrics.find((row) => row.path === label && row.native_state === 'closed');
+// The closed-state row of a worker among the reports the main thread recorded.
+function recordedClosedMetric(reports, workerId, label) {
+	for (const report of reports) {
+		if (report.threadId !== workerId) continue;
+		const row = report.metrics.find((row) => row.path === label && row.native_state === 'closed');
 		if (row) return row;
 	}
 }
 
 for (const source of ['main-thread', 'worker'])
-	it(`commits ${source} final analytics before exit and reopens the real store`, async function () {
+	it(`takes ${source} final analytics into the period before exit and stores no report`, async function () {
 		this.timeout(60_000);
 		const { execFile } = require('node:child_process');
 		const { promisify } = require('node:util');
@@ -124,7 +122,7 @@ it('waits for an in-flight analytics window before delivering exactly one final 
 	}
 });
 
-it('flushes actual job-worker analytics before cleanup acknowledgement and persists native counters', async function () {
+it('flushes actual job-worker analytics before cleanup acknowledgement and records native counters', async function () {
 	this.timeout(60_000);
 	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb' || !(await supportsPublishedFullTextBinding())) this.skip();
 	await ensureSystemTables();
@@ -134,6 +132,8 @@ it('flushes actual job-worker analytics before cleanup acknowledgement and persi
 	const jobs = getDatabases().system[SYSTEM_TABLE_NAMES.JOB_TABLE_NAME];
 	const savedConfig = readFileSync(getConfigFilePath(), 'utf8');
 	const wasEnabled = analytics.checkAnalyticsEnabled(false);
+	const receivedReports = [];
+	const stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
 	let worker;
 	try {
 		initializeFullTextTelemetry();
@@ -179,10 +179,11 @@ it('flushes actual job-worker analytics before cleanup acknowledgement and persi
 		assert.ok(ackIndex > finalIndex, 'terminal analytics must finish before job cleanup acknowledgement');
 		const finalReportIndex = messages.findLastIndex((message) => message.type === 'analytics-report');
 		assert.ok(finalReportIndex > finalIndex && finalReportIndex < ackIndex);
-		const persisted = () => persistedClosedMetric(workerId, label);
-		await waitFor(persisted, 5000);
-		assert.strictEqual(persisted().native_operations_close_completed, '1');
+		const recorded = () => recordedClosedMetric(receivedReports, workerId, label);
+		await waitFor(recorded, 5000);
+		assert.strictEqual(recorded().native_operations_close_completed, '1');
 	} finally {
+		stopReceiving();
 		try {
 			if (worker && worker.threadId !== -1) await worker.terminate();
 			await jobs.delete(id);
@@ -207,6 +208,8 @@ it('delivers final native telemetry after deferred scope close and before worker
 	const label = `shutdown-${process.pid}`;
 	const savedConfig = readFileSync(getConfigFilePath(), 'utf8');
 	const wasEnabled = analytics.checkAnalyticsEnabled(false);
+	const receivedReports = [];
+	const stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
 	let worker;
 	try {
 		initializeFullTextTelemetry();
@@ -262,10 +265,11 @@ it('delivers final native telemetry after deferred scope close and before worker
 			.flatMap((message) => message.report?.metrics ?? [])
 			.find((row) => row.path === label + '-previous');
 		assert.strictEqual(pending?.native_state, 'closed', 'shutdown must preserve an already pending closed-handle row');
-		const persisted = () => persistedClosedMetric(workerId, label);
-		await waitFor(persisted, 5000);
-		assert.strictEqual(persisted().native_operations_close_completed, '1');
+		const recorded = () => recordedClosedMetric(receivedReports, workerId, label);
+		await waitFor(recorded, 5000);
+		assert.strictEqual(recorded().native_operations_close_completed, '1');
 	} finally {
+		stopReceiving();
 		try {
 			if (worker && worker.threadId !== -1) await worker.terminate();
 		} finally {

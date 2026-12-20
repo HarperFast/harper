@@ -27,6 +27,7 @@ const { MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore'
 const { Histogram, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
 const analytics = require('#src/resources/analytics/write');
 const { samples, exactShape, shapeOf } = require('./histogramSamples.cjs');
+const { storedReportsTable, watchStore } = require('./storedReports.cjs');
 const { getNextMonotonicTime } = require('#src/utility/lmdb/commonUtility');
 
 const TIERS = [
@@ -343,24 +344,33 @@ describe('analytics history reads', function () {
 		const reportOf = (threadId, part) => {
 			const id = getNextMonotonicTime();
 			const total = part.reduce((sum, value) => sum + value, 0);
-			return databases.system.hdb_raw_analytics?.primaryStore.put(id, {
-				id,
-				time: id,
-				period: 300,
-				threadId,
-				metrics: [
-					{
-						metric: 'history-e2e',
-						path: 'p',
-						count: part.length,
-						mean: total / part.length,
-						histogram: binValues(Float32Array.from(part), total),
-					},
-				],
-			});
+			analytics.addAnalyticsReport(
+				{
+					time: id,
+					period: 300,
+					threadId,
+					metrics: [
+						{
+							metric: 'history-e2e',
+							path: 'p',
+							count: part.length,
+							mean: total / part.length,
+							histogram: binValues(Float32Array.from(part), total),
+						},
+					],
+				},
+				id
+			);
 		};
-		await reportOf(1, values.slice(0, 100));
-		await reportOf(2, values.slice(100));
+		// a report an upgrade left in the table releases before 5.5 stored reports in
+		const leftover = storedReportsTable();
+		await leftover.primaryStore.put(1, {
+			id: 1,
+			metrics: [{ metric: 'history-e2e', path: 'stored', count: 1, mean: 1 }],
+		});
+		const watched = watchStore(leftover.primaryStore);
+		reportOf(1, values.slice(0, 100));
+		reportOf(2, values.slice(100));
 		const stored = () => {
 			for (const entry of getHistoryStore().entries(0, 0, 'history-e2e')) {
 				if (entry.blocks.get('history-e2e')) return entry;
@@ -373,6 +383,14 @@ describe('analytics history reads', function () {
 			},
 			{ timeout: 30000, message: 'the cycle wrote its tier-1 entry' }
 		);
+		watched.restore();
+		assert.deepStrictEqual(
+			watched.calls,
+			[],
+			'with history on, a cycle neither writes nor reads the stored-report table'
+		);
+		assert.strictEqual(entry.blocks.get('history-e2e').states.length, 1, 'the stored report is in no series');
+		await leftover.primaryStore.remove(1);
 		// the entry is keyed by the first id the cycle minted, so its table row is at or after it
 		const tableRows = [];
 		for (const { key, value } of databases.system.hdb_analytics.primaryStore.getRange({

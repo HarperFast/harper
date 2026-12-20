@@ -7,7 +7,7 @@ const { monitorEventLoopDelay, performance } = require('node:perf_hooks');
 const { setupTestDBPath, ensureSystemTables } = require('../unitTests/testUtils');
 const { setRootConfigEntry, readRootConfig } = require('../unitTests/rootConfigFixture');
 const { getConfigFilePath } = require('#src/config/configUtils');
-const { table, getDatabases } = require('#src/resources/databases');
+const { table } = require('#src/resources/databases');
 const { fullTextDerivedIndexReadiness } = require('#src/resources/derivedIndexes');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { loadFullTextNativeBinding } = require('#src/resources/indexes/fullTextNativeBinding');
@@ -32,7 +32,7 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 	const path = getConfigFilePath();
 	const savedConfig = readFileSync(path, 'utf8');
 	const products = [];
-	let removeListener, rssTimer, eventLoop;
+	let removeListener, stopReceiving, rssTimer, eventLoop;
 	let measuring = false;
 	let exportedRows = 0;
 	const observedSamples = new Map();
@@ -146,6 +146,11 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 			},
 		});
 		await waitFor(() => fullTextTelemetryCollector.collecting === (configuration.profile === 'enabled'));
+		let receivedFullTextRows = 0;
+		stopReceiving = analytics.onAnalyticsReport((report) => {
+			if (!measuring) return;
+			for (const row of report.metrics ?? []) if (row.metric === 'fulltext') receivedFullTextRows++;
+		});
 		removeListener = analytics.addAnalyticsListener((metrics) => {
 			if (!measuring) return;
 			for (const row of metrics)
@@ -170,12 +175,10 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 		const utilizationStart = performance.eventLoopUtilization();
 		const cpuStart = process.cpuUsage();
 		const started = performance.now();
-		const startedWall = Date.now();
 		measuring = true;
 		const counts = await load(configuration.duration, latencies);
 		measuring = false;
 		const elapsedMilliseconds = performance.now() - started;
-		const endedWall = Date.now();
 		const cpu = process.cpuUsage(cpuStart);
 		const utilization = performance.eventLoopUtilization(utilizationStart);
 		const rssEnd = process.memoryUsage().rss;
@@ -189,18 +192,10 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 		const sufficient = configuration.duration >= Math.max(60_000, configuration.interval + 1000);
 		if (configuration.profile === 'enabled' && sufficient)
 			assert.ok(exportedRows > 0, 'enabled profile must traverse existing analytics flush/export');
-		const persistedRows = () => {
-			let count = 0;
-			const store = getDatabases().system?.hdb_raw_analytics?.primaryStore;
-			if (store)
-				for (const { value } of store.getRange({ start: false, end: Infinity }))
-					if (value.time >= startedWall && value.time <= endedWall)
-						count += value.metrics.filter((row) => row.metric === 'fulltext').length;
-			return count;
-		};
-		if (configuration.profile === 'enabled' && sufficient) await waitFor(() => persistedRows() > 0, 5000);
-		const persistedFullTextRawRows = persistedRows();
-		if (configuration.profile === 'disabled') assert.strictEqual(persistedFullTextRawRows, 0);
+		// The rows the main thread took into the aggregate period: the collector's flush reached the recorder.
+		if (configuration.profile === 'enabled' && sufficient)
+			assert.ok(receivedFullTextRows > 0, 'enabled profile must reach the analytics recorder');
+		if (configuration.profile === 'disabled') assert.strictEqual(receivedFullTextRows, 0);
 		result = {
 			profile: configuration.profile,
 			pair: configuration.pair,
@@ -239,7 +234,7 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 			rssBytes: { start: rssStart, end: rssEnd, peak: rssPeak },
 			fullTextRowsExported: exportedRows,
 			distinctObservedSamples,
-			persistedFullTextRawRows,
+			receivedFullTextRows,
 			rssSamplingIntervalMilliseconds: 100,
 			qualificationSufficient: sufficient,
 			scope: sufficient
@@ -271,6 +266,7 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 		clearInterval(rssTimer);
 		eventLoop?.disable();
 		removeListener?.();
+		stopReceiving?.();
 		const settlements = await Promise.allSettled(
 			products.map(async (Product) => {
 				const runtime = Product.derivedIndexRuntime;

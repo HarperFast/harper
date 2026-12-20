@@ -232,9 +232,9 @@ let analyticsStart = 0;
 let lastFlushAt = 0;
 export const analyticsDelay = 1000;
 const ANALYTICS_REPORT_TYPE = 'analytics-report';
-const pendingRawAnalyticsWrites = new Set<Promise<unknown>>();
 const analyticsListeners = [];
 const analyticsAggregateListeners = [];
+const analyticsReportListeners = [];
 
 export function addAnalyticsListener(callback) {
 	analyticsListeners.push(callback);
@@ -258,11 +258,7 @@ export function flushAnalyticsForExit(): Promise<void> {
 		await runningAnalyticsFlush?.catch(() => {});
 		if (checkAnalyticsEnabled(false)) await flushAnalytics(true);
 		else for (const listener of [...analyticsListeners]) listener([], true);
-		if (!parentPort) {
-			while (pendingRawAnalyticsWrites.size) await Promise.allSettled(pendingRawAnalyticsWrites);
-			await RawAnalyticsTable?.primaryStore.committed;
-			await closeHistoryStore(runningAggregation);
-		}
+		if (!parentPort) await closeHistoryStore(runningAggregation);
 	}));
 }
 
@@ -388,7 +384,7 @@ async function collectAnalytics(final: boolean) {
 			type: ANALYTICS_REPORT_TYPE,
 			report,
 		});
-	else await recordAnalytics({ report });
+	else recordAnalytics({ report });
 }
 
 export async function recordHostname() {
@@ -1030,11 +1026,8 @@ async function storeNodeStorageMetric(analyticsTable: Table) {
 const MAX_LAST_AGGREGATION_SCAN = 1000;
 // Time of this node's last completed aggregation, tracked in O(1) across cycles within a process.
 let lastAggregationTime: number | undefined;
-// Resume point into the raw analytics table: it moves only over records a cycle read, so it is not
-// a clock and never passes an unread report.
-let rawCursor: number | undefined;
-// A cycle stopped at its window edge with raw records still behind it, so the next one skips the
-// cadence guard and drains the next window.
+// A cycle took a period that later reports had already closed, so the next one skips the cadence
+// guard and takes the period after it.
 let aggregationBehind = false;
 
 /**
@@ -1043,8 +1036,8 @@ let aggregationBehind = false;
  * sits near the top — e.g. legacy scalar ids carried across an upgrade, or a node that has never
  * completed an aggregation — an unbounded reverse scan would decode the entire table with msgpackr
  * on the main thread, starving TLS handshakes and other main-thread work. Returns `undefined` when
- * no match is found within the bound, so the caller falls back to aggregating recent raw data
- * rather than scanning to EOF. Exported for testing. See #1538.
+ * no match is found within the bound, so the caller aggregates now rather than scanning to EOF.
+ * Exported for testing. See #1538.
  */
 export function findLastAggregationTime(
 	primaryStore: { getRange(options: object): Iterable<{ value?: any }> },
@@ -1064,11 +1057,12 @@ let aggregationRunning = false;
 let runningAggregation: Promise<void> | undefined;
 let historyCycle: Cycle | undefined;
 
-/** Two cycles reading the same cursor roll the same window up twice, and the scheduler does not
- * await its callback. */
+/** The scheduler does not await its callback, and a cycle that started inside another would take
+ * the next period before the cadence marker moved. */
 export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
 	if (aggregationRunning) return;
 	aggregationRunning = true;
+	cyclePeriod = toPeriod;
 	try {
 		await (runningAggregation = aggregation(fromPeriod, toPeriod));
 	} finally {
@@ -1080,8 +1074,8 @@ export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
 
 const PER_THREAD_METRICS = new Map<string, string>([['duration', METRIC.DURATION_BY_THREAD]]);
 
-/** Takes each report as the object a thread sent, so a caller need not have stored it first. */
-class PeriodAggregate {
+/** One period's rows, added up from each report as the object a thread sent. */
+export class PeriodAggregate {
 	actions = new Map<string, any>();
 	period: number;
 	#histogramSums = new Map<string, HistogramSum>();
@@ -1174,7 +1168,6 @@ class PeriodAggregate {
 		} else {
 			action = { period: this.period, ...entry };
 			delete action.histogram;
-			delete action.distribution;
 			delete action.threadId;
 			this.actions.set(key, action);
 			if (perThread) {
@@ -1186,10 +1179,8 @@ class PeriodAggregate {
 				this.#threadsToAverage.push(action);
 			}
 		}
-		// The count and mean of a report fold whether or not its buckets can be added: a report from before 5.5, left in
-		// the table by an upgrade, carries percentile points instead, and a damaged one is refused whole. Percentiles
-		// over the period's other reports would not cover that count, so the series gets none.
-		if (entry.distribution) this.#unbinned.add(key);
+		// The count and mean of a report fold whether or not its buckets can be added: a damaged histogram is refused
+		// whole, and percentiles over the period's other reports would not cover that count, so the series gets none.
 		if (histogram) {
 			let sum = this.#histogramSums.get(key);
 			if (!sum) this.#histogramSums.set(key, (sum = new HistogramSum()));
@@ -1235,8 +1226,100 @@ class PeriodAggregate {
 	}
 }
 
+export const MAX_WAITING_PERIODS = 10;
+export const MAX_WAITING_ROWS = 50000;
+
+interface ReportedPeriod {
+	aggregate: PeriodAggregate;
+	first: number;
+	last: number;
+	reports: number;
+	sealed: boolean;
+}
+
+/**
+ * The reports no cycle has taken yet, added up as they arrive: one running aggregate per period, so
+ * what waits grows with the series reported and not with the reports. See DESIGN.md.
+ */
+export class WaitingPeriods {
+	droppedReports = 0;
+	#sealed: ReportedPeriod[] = [];
+	#sealedRows = 0;
+	#open: ReportedPeriod | undefined;
+	#warn: (message: string) => void;
+
+	constructor(warn = (message: string) => log.warn?.(message)) {
+		this.#warn = warn;
+	}
+
+	/** `time` is the report's arrival, which never goes back; `period` is the length of a period that opens now. */
+	add(report: { metrics?: Metric[]; threadId?: number }, time: number, period: number): void {
+		let open = this.#open;
+		if (open && time > open.first + open.aggregate.period) {
+			this.#seal(open);
+			open = undefined;
+		}
+		open ??= this.#open = {
+			aggregate: new PeriodAggregate(period),
+			first: time,
+			last: time,
+			reports: 0,
+			sealed: false,
+		};
+		open.aggregate.add(report);
+		open.last = time;
+		open.reports++;
+	}
+
+	/** The oldest period that waits. A sealed one has a later report behind it. */
+	take(): ReportedPeriod | undefined {
+		const taken = this.#sealed.shift();
+		if (taken) {
+			this.#sealedRows -= taken.aggregate.actions.size;
+			return taken;
+		}
+		const open = this.#open;
+		this.#open = undefined;
+		return open;
+	}
+
+	get periods(): number {
+		return this.#sealed.length + (this.#open ? 1 : 0);
+	}
+
+	get rows(): number {
+		return this.#sealedRows + (this.#open?.aggregate.actions.size ?? 0);
+	}
+
+	#seal(period: ReportedPeriod): void {
+		period.sealed = true;
+		this.#sealed.push(period);
+		this.#sealedRows += period.aggregate.actions.size;
+		// The newest sealed period stays whatever its size: a cycle always built one period's rows in memory.
+		while (
+			this.#sealed.length > MAX_WAITING_PERIODS ||
+			(this.#sealedRows > MAX_WAITING_ROWS && this.#sealed.length > 1)
+		) {
+			const dropped = this.#sealed.shift();
+			this.#sealedRows -= dropped.aggregate.actions.size;
+			this.droppedReports += dropped.reports;
+			this.#warn(
+				`Analytics aggregation is behind: dropped the ${dropped.reports} reports received from ${new Date(dropped.first).toISOString()} to ${new Date(dropped.last).toISOString()} (${this.droppedReports} dropped since start)`
+			);
+		}
+	}
+}
+
+const waitingPeriods = new WaitingPeriods();
+// The length of a period of reports: that of the cycles that take them, which the scheduler never varies.
+let cyclePeriod: number | undefined;
+
+/** Reports received and not yet taken by a cycle, and those dropped because no cycle took them in time. */
+export function waitingAnalytics(): { periods: number; rows: number; droppedReports: number } {
+	return { periods: waitingPeriods.periods, rows: waitingPeriods.rows, droppedReports: waitingPeriods.droppedReports };
+}
+
 async function aggregation(fromPeriod, toPeriod = 60000) {
-	const rawAnalyticsTable = getRawAnalyticsTable();
 	const analyticsTable = getAnalyticsTable();
 	const taskQueueLatency = (async () => {
 		const start = performance.now();
@@ -1263,45 +1346,31 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	let lastForPeriod = lastAggregationTime;
 	if (lastForPeriod === undefined) {
 		lastForPeriod = findLastAggregationTime(analyticsTable.primaryStore, localNodeId);
-		if (lastForPeriod !== undefined) {
-			lastAggregationTime = lastForPeriod;
-			rawCursor ??= lastForPeriod;
-		}
+		if (lastForPeriod !== undefined) lastAggregationTime = lastForPeriod;
 	}
 	// was the last aggregation too recent to calculate a whole period?
 	if (!aggregationBehind && lastForPeriod !== undefined && Date.now() - toPeriod < lastForPeriod) return;
 	historyCycle = historyActive() ? { rows: [], min: undefined } : undefined;
-	let firstForPeriod;
-	const aggregate = new PeriodAggregate(toPeriod);
-	let lastTime: number | undefined;
-	let stoppedAtWindowEdge = false;
-	for (const { key, value } of rawAnalyticsTable.primaryStore.getRange({
-		start: rawCursor || false,
-		exclusiveStart: true,
-		end: Infinity,
-	})) {
-		if (!value) continue;
-		if (firstForPeriod) {
-			if (key > firstForPeriod + toPeriod) {
-				stoppedAtWindowEdge = true;
-				break; // outside the period of interest
+	// Taken once: a cycle that fails after this does not see the period again, so its rows are never stored twice.
+	const reported = waitingPeriods.take();
+	aggregationBehind = Boolean(reported?.sealed);
+	let hasUpdates = false;
+	if (reported) {
+		const histograms = reported.aggregate.finish();
+		const aggregateActions = reported.aggregate.actions;
+		for (const [key, value] of aggregateActions) {
+			value.time = reported.last;
+			storeMetric(analyticsTable, value, histograms.get(key));
+			hasUpdates = true;
+		}
+		if (hasUpdates) {
+			for (const listener of analyticsAggregateListeners) {
+				try {
+					listener(aggregateActions.values());
+				} catch (error) {
+					log.warn?.('An analytics aggregate listener failed', error);
+				}
 			}
-		} else firstForPeriod = key;
-		lastTime = key;
-		aggregate.add(value);
-		await rest();
-	}
-	const histograms = aggregate.finish();
-	const aggregateActions = aggregate.actions;
-	let hasUpdates;
-	for (const [key, value] of aggregateActions) {
-		value.time = lastTime;
-		storeMetric(analyticsTable, value, histograms.get(key));
-		hasUpdates = true;
-	}
-	if (hasUpdates) {
-		for (const listener of analyticsAggregateListeners) {
-			listener(aggregateActions.values());
 		}
 	}
 	const now = Date.now();
@@ -1341,11 +1410,6 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	};
 	storeMetric(analyticsTable, cruMetric);
 	lastResourceUsage = resourceUsage;
-	// The cursor may only pass records this cycle read, and nothing reads below it again: the scan
-	// covers one `toPeriod` window, and a raw report whose `put` has not committed is invisible to
-	// it however recent its key is. An empty scan therefore leaves the cursor where it was.
-	if (lastTime !== undefined) rawCursor = lastTime;
-	aggregationBehind = stoppedAtWindowEdge;
 	lastAggregationTime = now;
 
 	// `system` is set as non-enumerable on the object returned by getDatabases() so most
@@ -1388,32 +1452,24 @@ async function cleanupTable(kind: string, cleanup: () => Promise<void>): Promise
 	}
 }
 
-const RAW_EXPIRATION = 3600000;
 const AGGREGATE_EXPIRATION = 31536000000; // one year
 
-let RawAnalyticsTable: Table;
-function getRawAnalyticsTable() {
-	return (
-		RawAnalyticsTable ||
-		(RawAnalyticsTable = table({
-			table: 'hdb_raw_analytics',
-			database: 'system',
-			audit: false,
-			trackDeletes: false,
-			attributes: [
-				{
-					name: 'id',
-					isPrimaryKey: true,
-				},
-				{
-					name: 'action',
-				},
-				{
-					name: 'metrics',
-				},
-			],
-		}))
-	);
+/**
+ * Releases before 5.5 stored every report in this system table and read it back each cycle. Nothing
+ * reads it now, so the first report a process receives clears what an upgrade left. The table itself
+ * stays declared (json/systemSchema.json), which is what keeps it from replicating.
+ */
+async function clearStoredReports(): Promise<void> {
+	try {
+		const stored = getDatabases().system?.hdb_raw_analytics;
+		if (!stored) return;
+		for (const _key of stored.primaryStore.getKeys({ limit: 1 })) {
+			await stored.clear();
+			log.info?.('Cleared the analytics reports an earlier release stored in hdb_raw_analytics');
+		}
+	} catch (error) {
+		log.warn?.('Unable to clear the analytics reports an earlier release stored in hdb_raw_analytics', error);
+	}
 }
 
 let AnalyticsTable: Table;
@@ -1453,10 +1509,9 @@ function startScheduledTasks() {
 	scheduledTasksRunning = true;
 	nodeStorageInterval = envGet(CONFIG_PARAMS.ANALYTICS_STORAGEINTERVAL) ?? DEFAULT_STORAGE_INTERVAL;
 	const AGGREGATE_PERIOD = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000;
+	cyclePeriod = AGGREGATE_PERIOD;
+	void clearStoredReports();
 	if (AGGREGATE_PERIOD > 0) {
-		// Clamp raw retention to at least one full aggregation period so raw records
-		// are never deleted before they can be rolled up.
-		const rawRetentionMs = Math.max(envGet(CONFIG_PARAMS.ANALYTICS_RAWRETENTIONMS) ?? RAW_EXPIRATION, AGGREGATE_PERIOD);
 		const aggregateRetentionMs = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATERETENTIONMS) ?? AGGREGATE_EXPIRATION;
 		setInterval(
 			async () => {
@@ -1466,7 +1521,6 @@ function startScheduledTasks() {
 					log.warn?.('Analytics aggregation failed', error);
 					return;
 				}
-				await cleanupTable('raw', () => cleanupExpiredAnalytics(getRawAnalyticsTable(), rawRetentionMs));
 				// 0 means "keep forever" — skip aggregate cleanup, matching storageInterval: 0 convention
 				if (aggregateRetentionMs) {
 					await cleanupTable('aggregate', () => cleanupExpiredAnalytics(getAnalyticsTable(), aggregateRetentionMs));
@@ -1507,24 +1561,27 @@ function recordAnalytics(message, worker?) {
 		});
 		lastUtilizations.set(worker, worker.performance.eventLoopUtilization());
 	}
-	report.id = getNextMonotonicTime();
-	let written;
-	try {
-		written = Promise.resolve(getRawAnalyticsTable().put(report, {})).catch(logRawAnalyticsWriteError);
-		pendingRawAnalyticsWrites.add(written);
-		written.then(
-			() => pendingRawAnalyticsWrites.delete(written),
-			() => pendingRawAnalyticsWrites.delete(written)
-		);
-	} catch (error) {
-		logRawAnalyticsWriteError(error);
-	}
-	if (!scheduledTasksRunning) startScheduledTasks();
+	addAnalyticsReport(report);
 	if (LOG_ANALYTICS) lastAppend = logAnalytics(report);
-	return written;
 }
-function logRawAnalyticsWriteError(error) {
-	log[error?.statusCode === 503 ? 'debug' : 'warn']?.('Unable to save raw analytics report', error);
+
+/** Takes a report into the period that is open at `time`, its arrival. Exported for tests, which choose the time. */
+export function addAnalyticsReport(report: { threadId?: number; metrics?: Metric[] }, time = getNextMonotonicTime()) {
+	if (!scheduledTasksRunning) startScheduledTasks();
+	try {
+		// With aggregation off no cycle would ever take a period, so nothing is kept for one.
+		if (cyclePeriod > 0) waitingPeriods.add(report, time, cyclePeriod);
+	} catch (error) {
+		log.warn?.('Unable to aggregate an analytics report', error);
+	}
+	// After the fold, so a listener cannot change what was aggregated.
+	for (const listener of analyticsReportListeners) {
+		try {
+			listener(report);
+		} catch (error) {
+			log.warn?.('An analytics report listener failed', error);
+		}
+	}
 }
 let lastAppend;
 let analyticsLog;
@@ -1549,6 +1606,18 @@ async function logAnalytics(report) {
 		position = contents.length;
 	}
 	await analyticsLog.write(JSON.stringify(report) + '\n', position);
+}
+
+/**
+ * Main thread only: each thread's report as the main thread recorded it, about once a second per
+ * thread, after its own filtering and additions. Internal; a report names every path and operation.
+ */
+export function onAnalyticsReport(callback: (report: { threadId?: number; metrics?: Metric[] }) => void): () => void {
+	analyticsReportListeners.push(callback);
+	return () => {
+		const index = analyticsReportListeners.indexOf(callback);
+		if (index >= 0) analyticsReportListeners.splice(index, 1);
+	};
 }
 
 export function onAnalyticsAggregate(callback) {

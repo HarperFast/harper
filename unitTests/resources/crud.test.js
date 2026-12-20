@@ -1,7 +1,7 @@
 require('../testUtils');
 const assert = require('assert');
 const { setupTestDBPath } = require('../testUtils');
-const { table, databases } = require('#src/resources/databases');
+const { table } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { RequestTarget } = require('#src/resources/RequestTarget');
@@ -14,10 +14,14 @@ describe('CRUD operations with the Resource API', () => {
 	const PUBLISHED_MESSAGE_BYTES = 2048;
 	const FLUSH_RACE_BYTES = 987654;
 	let publishIteration = 0;
+	// Every report the main thread recorded, in arrival order.
+	const receivedReports = [];
+	let stopReceiving;
 
 	before(async function () {
 		setupTestDBPath();
 		setMainIsWorker(true);
+		stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
 		let relationship_attribute = {
 			name: 'related',
 			type: 'CRUDRelatedTable',
@@ -179,15 +183,11 @@ describe('CRUD operations with the Resource API', () => {
 		const observed = [];
 		try {
 			return await waitFor(
-				async () => {
-					if (!databases.system?.hdb_raw_analytics) return undefined;
-					const analyticsResults = await databases.system.hdb_raw_analytics.search({
-						conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
-					});
+				() => {
 					const recorded = new Set();
 					observed.length = 0;
-					for await (let { metrics } of analyticsResults) {
-						if (!Array.isArray(metrics)) continue;
+					for (const { time, metrics } of receivedReports) {
+						if (!(time >= start) || !Array.isArray(metrics)) continue;
 						for (const entry of metrics) {
 							if (entry?.path !== 'CRUDTable' || !metricNames.includes(entry.metric)) continue;
 							const largest = largestRecordedValue(entry);
@@ -358,6 +358,7 @@ describe('CRUD operations with the Resource API', () => {
 		});
 	}
 	after(() => {
+		stopReceiving?.();
 		analytics.setAnalyticsEnabled(false); // restore to normal unit test behavior
 	});
 });
