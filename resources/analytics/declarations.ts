@@ -255,7 +255,10 @@ export class MetricDeclarations {
 
 	#set(metric: string, declared: MetricDeclaration, builtIn: boolean) {
 		this.#declarations.set(metric, declared);
-		if (!builtIn) return;
+		if (builtIn) this.#reserve(metric, declared);
+	}
+
+	#reserve(metric: string, declared: MetricDeclaration) {
 		for (const [name, owner] of this.#ownedNames(metric, declared))
 			if (!this.#owners.has(name)) this.#owners.set(name, owner);
 	}
@@ -271,11 +274,9 @@ export class MetricDeclarations {
 	declare(metric: string, declaration: MetricDeclaration, reported?: Reported, builtIn = false): boolean {
 		const existing = this.#declarations.get(metric);
 		if (existing) {
-			if (existing.key === declaration.key) {
-				// a component may have made the same declaration before the module that records the built-in loaded
-				if (builtIn) this.#set(metric, existing, true);
-				return true;
-			}
+			// a component may have declared the metric before the module that records the built-in loaded
+			if (builtIn) this.#reserve(metric, declaration);
+			if (existing.key === declaration.key) return true;
 			this.#warnOnce(metric, `Analytics metric '${metric}' keeps its first declaration; a different one was ignored`);
 			return false;
 		}

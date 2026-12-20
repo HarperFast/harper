@@ -148,15 +148,17 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		}
 		match(open, /\n# UNIT harper_probe_time_seconds seconds\n/);
 		doesNotMatch(legacy, /# UNIT/);
+		const declaration = JSON.stringify({
+			labels: { path: 'route' },
+			unit: 'milliseconds',
+			description: 'Time the probe resource records.',
+		});
 		const described = await operation({ operation: 'describe_metric', metric: 'probe-time' });
-		strictEqual(
-			JSON.stringify(described.declaration),
-			JSON.stringify({
-				labels: { path: 'route' },
-				unit: 'milliseconds',
-				description: 'Time the probe resource records.',
-			})
-		);
+		strictEqual(JSON.stringify(described.declaration), declaration);
+		// a worker holds no component declarations, so its describe_metric is answered on main
+		const fromWorker = await worker('GET');
+		strictEqual(fromWorker.isMainThread, false);
+		strictEqual(JSON.stringify(fromWorker.declaration), declaration);
 		await waitFor(async () => {
 			const rows = await operation({ operation: 'get_analytics', metric: 'probe-time' });
 			return rows.some((row: { path?: string; route?: string }) => row.path === 'p' && row.route === undefined);

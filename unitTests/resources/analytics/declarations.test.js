@@ -156,6 +156,17 @@ describe('analytics metric declarations', () => {
 		await metrics.report(1, [histogram('gpu_usage_seconds', [1])], live);
 		assert.doesNotMatch(await scrape(metrics), /harper_gpu_usage_seconds_bucket/);
 		assert.match(warnings.pop(), /'gpu_usage_seconds' .* writes harper_gpu_usage_seconds/);
+		// and a different one made first stays in effect, but the built-in's names are still reserved
+		assert.strictEqual(
+			declarations.declare('replication-latency', normalizeDeclaration('replication-latency', {}), metrics),
+			true
+		);
+		const latency = normalizeDeclaration('replication-latency', { unit: 'milliseconds' });
+		assert.strictEqual(declarations.declare('replication-latency', latency, metrics, true), false);
+		assert.match(warnings.pop(), /'replication-latency' keeps its first declaration/);
+		await metrics.report(1, [histogram('replication_latency_seconds', [1])], live);
+		assert.doesNotMatch(await scrape(metrics), /harper_replication_latency_seconds_bucket/);
+		assert.match(warnings.pop(), /'replication_latency_seconds' .* writes harper_replication_latency_seconds/);
 
 		// only the family that collides is left out, and the warning names it
 		await metrics.report(1, [{ metric: 'process-start-time_seconds', count: 2, total: 1 }], live);

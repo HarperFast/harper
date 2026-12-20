@@ -28,6 +28,8 @@ export class MetricsProbe extends Resource {
 		const result = await getMetrics(this.getContext().user, 'openmetrics');
 		let text = '';
 		for await (const chunk of result) text += chunk;
-		return { isMainThread, threadId, text };
+		const context = this.getContext();
+		const described = await server.operation({ operation: 'describe_metric', metric: 'probe-time' }, context, true);
+		return { isMainThread, threadId, text, declaration: described.declaration };
 	}
 }
