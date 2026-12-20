@@ -188,31 +188,45 @@ describe('analytics metric declarations', () => {
 	it('leaves out rows of a built-in reported in a shape Harper does not record it in', async () => {
 		const warnings = [];
 		const declarations = declared({}, (message) => warnings.push(message));
-		declarations.declare('sampled', normalizeDeclaration('sampled', { unit: 'milliseconds' }), undefined, 'sum');
+		const sampled = normalizeDeclaration('sampled-time', { unit: 'milliseconds' });
+		declarations.declare('sampled-time', sampled, undefined, 'sum');
 		const metrics = new Metrics(live, declarations);
 		await metrics.report(
 			1,
 			[
 				{ metric: 'duration', path: 'a', count: 1, total: 1 },
-				histogram('sampled', [5]),
-				histogram('sampled_seconds', [5]),
+				histogram('sampled-time', [5]),
+				{ metric: 'sampled-time', sum: 3 },
+				histogram('sampled_time_seconds', [5]),
+				// a sum built-in also reserves its count
+				{ metric: 'sampled_time', count: 9, total: 9 },
 			],
 			live
 		);
-		await metrics.report(1, [histogram('duration', [2000]), { metric: 'sampled', count: 1, total: 1500 }], live);
+		await metrics.report(1, [histogram('duration', [2000]), { metric: 'sampled-time', count: 1, total: 1500 }], live);
 		const text = await scrape(metrics);
 		assert.strictEqual(value(parse(text), 'harper_duration_seconds_sum'), 2);
-		assert.strictEqual(value(parse(text), 'harper_sampled_sum_seconds_total'), 1.5);
+		assert.strictEqual(value(parse(text), 'harper_sampled_time_total'), 1);
+		assert.strictEqual(value(parse(text), 'harper_sampled_time_sum_seconds_total'), 1.5);
 		// a sum built-in reserves no histogram names
-		assert.strictEqual(value(parse(text), 'harper_sampled_seconds_count'), 1);
-		assert.doesNotMatch(text, /harper_duration_total|harper_sampled_seconds_bucket\{le="0.004"/);
-		assert.deepStrictEqual(
-			warnings.map((warning) => warning.match(/'(\w+)' is a Harper metric recorded as a (\w+)/).slice(1)),
-			[
-				['duration', 'histogram'],
-				['sampled', 'sum'],
-			]
+		assert.strictEqual(value(parse(text), 'harper_sampled_time_seconds_count'), 1);
+		assert.doesNotMatch(
+			text,
+			/harper_duration_total|harper_sampled_time_seconds_bucket\{le="0.004"|harper_sampled_time_sum \d/
 		);
+		assert.deepStrictEqual(
+			warnings.map((warning) => warning.match(/^Analytics metric '([\w-]+)'/)[1]),
+			['duration', 'sampled-time', 'sampled_time']
+		);
+
+		// a built-in declared after /metrics reported the metric reserves nothing and fixes no shape
+		await metrics.report(1, [{ metric: 'late-time', count: 1, total: 1 }], live);
+		const late = normalizeDeclaration('late-time', { unit: 'seconds' });
+		assert.strictEqual(declarations.declare('late-time', late, metrics, 'histogram'), false);
+		await metrics.report(1, [{ metric: 'late-time', count: 1, total: 1 }, histogram('late_time_seconds', [1])], live);
+		const after = parse(await scrape(metrics));
+		assert.strictEqual(value(after, 'harper_late_time_total'), 2);
+		assert.strictEqual(value(after, 'harper_late_time_seconds_count'), 1);
 	});
 
 	it('keeps a callback gauge named sum in recorded units, and gives the connections snapshot no sum', async () => {

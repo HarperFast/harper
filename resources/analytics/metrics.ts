@@ -338,7 +338,15 @@ export class Metrics {
 		};
 
 		const builtInShape = this.#declarations.shapeOf(metric);
-		if (builtInShape && builtInShape !== (Array.isArray(distribution) ? 'histogram' : 'sum'))
+		if (
+			builtInShape &&
+			builtInShape !==
+				(Array.isArray(distribution)
+					? 'histogram'
+					: Number.isFinite(count) && Number.isFinite(total)
+						? 'sum'
+						: undefined)
+		)
 			return this.#declarations.misshapen(metric, builtInShape);
 		if (Array.isArray(distribution)) {
 			if (!Number.isFinite(row.mean) || !Number.isSafeInteger(count) || count <= 0) return;

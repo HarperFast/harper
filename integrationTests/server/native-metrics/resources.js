@@ -24,6 +24,11 @@ export class MetricsProbe extends Resource {
 		return { threadId };
 	}
 
+	async put() {
+		server.recordAnalytics(true, 'probe-armed', 'p');
+		return { threadId };
+	}
+
 	async get() {
 		const result = await getMetrics(this.getContext().user, 'openmetrics');
 		let text = '';

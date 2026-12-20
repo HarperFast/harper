@@ -251,12 +251,12 @@ export class MetricDeclarations {
 
 	// A measure is a counter or a gauge only per row, so it reserves the counter's names, which cover the gauge's.
 	*#ownedNames(metric: string, { unit, measures }: MetricDeclaration, shape: BuiltInShape): Iterable<[string, string]> {
-		const families: [string, Unit, readonly string[]][] = unit
-			? [shape === 'sum' ? ['sum', unit, SUFFIXES.counter] : ['', unit, SUFFIXES.histogram]]
-			: [];
+		const families: [string, Unit | undefined, readonly string[]][] = [];
+		if (shape === 'sum') families.push(['', undefined, SUFFIXES.counter], ['sum', unit, SUFFIXES.counter]);
+		else if (unit) families.push(['', unit, SUFFIXES.histogram]);
 		for (const field in measures) families.push([field, measures[field], SUFFIXES.counter]);
 		for (const [field, fieldUnit, suffixes] of families) {
-			const name = familyName(metric, field, UNITS[fieldUnit]);
+			const name = familyName(metric, field, fieldUnit && UNITS[fieldUnit]);
 			for (const suffix of suffixes) yield [name + suffix, metric + '\0' + field];
 		}
 	}
@@ -272,15 +272,12 @@ export class MetricDeclarations {
 
 	/**
 	 * Whether `declaration` is the one in effect for `metric` afterwards. A `builtIn` declaration, for a metric Harper
-	 * itself records in that shape, also reserves the unit-suffixed names of the declaration in effect.
+	 * itself records in that shape, also reserves the names the declaration in effect gives it.
 	 */
 	declare(metric: string, declaration: MetricDeclaration, reported?: Reported, builtIn?: BuiltInShape): boolean {
 		const existing = this.#declarations.get(metric);
-		if (builtIn) {
-			if (declaration.unit && !reported?.admitted(metric)) this.#shapes.set(metric, builtIn);
-			// a component may have declared the metric before the module that records the built-in loaded
-			this.#reserve(metric, existing ?? declaration, builtIn);
-		}
+		// a component may have declared the metric before the module that records the built-in loaded
+		if (existing && builtIn) this.#builtIn(metric, existing, declaration, builtIn, reported);
 		if (existing) {
 			if (existing.key === declaration.key) return true;
 			this.#warnOnce(metric, `Analytics metric '${metric}' keeps its first declaration; a different one was ignored`);
@@ -303,7 +300,21 @@ export class MetricDeclarations {
 			return false;
 		}
 		this.#declarations.set(metric, declaration);
+		if (builtIn) this.#builtIn(metric, declaration, declaration, builtIn, reported);
 		return true;
+	}
+
+	// Names /metrics already writes for an admitted metric stay as they are.
+	#builtIn(
+		metric: string,
+		effective: MetricDeclaration,
+		declared: MetricDeclaration,
+		shape: BuiltInShape,
+		reported?: Reported
+	) {
+		if (reported?.admitted(metric)) return;
+		if (declared.unit) this.#shapes.set(metric, shape);
+		this.#reserve(metric, effective, shape);
 	}
 
 	collided(metric: string, family: string, name: string) {

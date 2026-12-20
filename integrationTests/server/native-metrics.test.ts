@@ -91,8 +91,15 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		const head = await fetch(url, { method: 'HEAD', headers: { authorization, accept: open } });
 		strictEqual(head.status, 200);
 		ok(head.headers.get('content-type')?.startsWith(open), head.headers.get('content-type'));
+		// HEAD was the first authorized scrape, so it started the totals: a report main receives after it is counted
+		await worker('PUT');
+		await waitFor(
+			async () => (await operation({ operation: 'get_analytics', metric: 'probe-armed' })).length > 0,
+			poll
+		);
 		const first = await scrape();
 		match(first, /# EOF\n$/);
+		strictEqual(value(parse(first), 'harper_probe_armed_total', { path: 'p' }), 1);
 		const compressed = await fetch(url, { headers: { authorization, 'accept': open, 'accept-encoding': 'gzip' } });
 		match(await compressed.text(), /# EOF\n$/);
 		strictEqual(compressed.headers.get('content-encoding'), 'gzip');
