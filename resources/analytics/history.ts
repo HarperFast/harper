@@ -43,7 +43,10 @@ export function getHistoryStore(retryNow = false): HistoryStore | undefined {
 		);
 	} catch (error) {
 		retryOpenAt = Date.now() + REOPEN_DELAY;
-		log.error('Analytics history could not be opened; it is tried again within a minute', error);
+		log.error(
+			'Analytics history could not be opened; the next aggregation, or a read a minute from now, tries again',
+			error
+		);
 	}
 	return store;
 }
@@ -79,7 +82,7 @@ export function newestHistoryCycleTime(): number | undefined {
 }
 
 export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
-	// a cycle already running when shutdown begins still writes its own entry: nothing else stores it
+	// a cycle already running when shutdown begins still writes its entry to a store that is open: nothing else holds it
 	const history = store && !store.closing ? store : getHistoryStore(true);
 	if (!history || history.closing) return;
 	try {
@@ -101,7 +104,10 @@ export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
 	}
 }
 
-/** Shutdown: no new cycle starts; the running one (whose rollup stops at a slice boundary) finishes first. */
+/**
+ * Shutdown: no new cycle starts; the running one (whose rollup stops at a slice boundary) finishes first. With no
+ * store open there is nothing to wait for, and a running cycle's period is a gap: nothing opens the store after this.
+ */
 export async function closeHistoryStore(running?: Promise<unknown>): Promise<void> {
 	unavailable = true;
 	const closing = store;
