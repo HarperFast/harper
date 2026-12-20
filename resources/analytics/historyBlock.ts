@@ -448,6 +448,8 @@ function defaultTotalSum(state: SeriesState): number {
 }
 
 function differs(value: number, from: number): boolean {
+	if (Object.is(value, from)) return false;
+	if (!Number.isFinite(value) || !Number.isFinite(from)) return true;
 	return Math.abs(value - from) > Math.abs(value) * 1e-12;
 }
 

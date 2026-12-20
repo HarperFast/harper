@@ -31,7 +31,7 @@ Each thread reports its activity to the main thread about once per second, when 
 
 Before v5.5.0, every report was written to the `hdb_raw_analytics` table, kept for an hour, and read back by the aggregation. From v5.5.0:
 
-- **`hdb_raw_analytics` is no longer written.** The table is still present in the `system` database. Harper removes the entries an earlier version left in it when the main thread receives its first analytics report after a start, so a node with analytics disabled, or in read-only mode, keeps them, as does a node that stops before any thread has reported; if the removal fails it is logged and tried again at the next start. Once the entries are removed a query against the table returns no rows, and anything that polls it for new entries sees none. Read analytics with [`get_analytics`](./operations.md#get_analytics) or from `hdb_analytics`; for values at a finer resolution than a minute, lower `analytics.aggregatePeriod`.
+- **`hdb_raw_analytics` is no longer written.** The table is still present in the `system` database. Harper removes the entries an earlier version left in it when the main thread receives its first analytics report after a start, if that is before it begins to shut down, so a node with analytics disabled, or in read-only mode, keeps them, as does a node that stops before any thread has reported; if the removal fails it is logged and tried again at the next start. Once the entries are removed a query against the table returns no rows, and anything that polls it for new entries sees none. Read analytics with [`get_analytics`](./operations.md#get_analytics) or from `hdb_analytics`; for values at a finer resolution than a minute, lower `analytics.aggregatePeriod`.
 - **Periods not yet written are held in memory only.** Stopping or restarting Harper loses the reports not yet written: the period in progress, and a finished period still waiting for its aggregation. Together that is up to about one and a half aggregation periods, a minute and a half by default. If aggregation had fallen behind, it also loses the other finished periods that were waiting, up to ten.
 - **Memory follows the number of series, not the request rate.** A period holds one row for each series, however many reports arrive. If aggregation falls behind, finished periods wait in memory to be written. Once more than ten wait, or they hold more than 50,000 rows between them, the main thread drops the oldest and logs a warning with the number of reports dropped. It never drops the period in progress or the newest finished period, whatever their size.
 - **`analytics.aggregatePeriod: 0` stores nothing.** Threads still report, but no period is aggregated and no row is written. Before v5.5.0 that setting still wrote every report to `hdb_raw_analytics`.
@@ -101,29 +101,29 @@ Harper automatically tracks the following metrics for all services. Applications
 
 ### HTTP Metrics
 
-| `metric`             | `path`        | `method`       | `type`                      | Unit  | Description                                                                                                                   |
-| -------------------- | ------------- | -------------- | --------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `duration`           | resource path | request method | `cache-hit` or `cache-miss` | ms    | Duration of request handler                                                                                                   |
-| `duration`           | route path    | request method | `fastify-route`             | ms    | Duration of Fastify route handler                                                                                             |
-| `duration`           | operation     |                | `operation`                 | ms    | Duration of Operations API operation                                                                                          |
-| `request-time`       | resource path | request method | `cache-hit` or `cache-miss` | ms    | Time from dispatch to response ready, request queue wait included (see [`request-time`](#request-time))                       |
-| `request-time`       | route path    | request method | `fastify-route`             | ms    |                                                                                                                               |
-| `request-time`       | operation     |                | `operation`                 | ms    |                                                                                                                               |
-| `duration-by-thread` |               |                |                             | ms    | `duration` per worker thread across all its requests, in `hdb_analytics` only (see [per-thread metrics](#per-thread-metrics)) |
-| `success`            | resource path | request method |                             | %     | Percentage of successful requests                                                                                             |
-| `success`            | route path    | request method | `fastify-route`             | %     |                                                                                                                               |
-| `success`            | operation     |                | `operation`                 | %     |                                                                                                                               |
-| `bytes-sent`         | resource path | request method |                             | bytes | Response bytes sent                                                                                                           |
-| `bytes-sent`         | route path    | request method | `fastify-route`             | bytes |                                                                                                                               |
-| `bytes-sent`         | operation     |                | `operation`                 | bytes |                                                                                                                               |
-| `transfer`           | resource path | request method | `operation`                 | ms    | Duration of response transfer                                                                                                 |
-| `transfer`           | route path    | request method | `fastify-route`             | ms    |                                                                                                                               |
-| `transfer`           | operation     |                | `operation`                 | ms    |                                                                                                                               |
-| `socket-routed`      |               |                |                             | %     | Percentage of sockets immediately routed                                                                                      |
-| `tls-handshake`      |               |                |                             | ms    | TLS handshake duration                                                                                                        |
-| `tls-reused`         |               |                |                             | %     | Percentage of TLS sessions reused                                                                                             |
-| `cache-hit`          | table name    |                |                             | %     | Percentage of cache hits                                                                                                      |
-| `cache-resolution`   | table name    |                |                             | ms    | Duration of resolving uncached entries                                                                                        |
+| `metric`             | `path`        | `method`       | `type`                      | Unit  | Description                                                                                                                  |
+| -------------------- | ------------- | -------------- | --------------------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `duration`           | resource path | request method | `cache-hit` or `cache-miss` | ms    | Duration of request handler                                                                                                  |
+| `duration`           | route path    | request method | `fastify-route`             | ms    | Duration of Fastify route handler                                                                                            |
+| `duration`           | operation     |                | `operation`                 | ms    | Duration of Operations API operation                                                                                         |
+| `request-time`       | resource path | request method | `cache-hit` or `cache-miss` | ms    | Time from dispatch to response ready, request queue wait included (see [`request-time`](#request-time))                      |
+| `request-time`       | route path    | request method | `fastify-route`             | ms    |                                                                                                                              |
+| `request-time`       | operation     |                | `operation`                 | ms    |                                                                                                                              |
+| `duration-by-thread` |               |                |                             | ms    | `duration` per worker thread across all its requests, in aggregate rows only (see [per-thread metrics](#per-thread-metrics)) |
+| `success`            | resource path | request method |                             | %     | Percentage of successful requests                                                                                            |
+| `success`            | route path    | request method | `fastify-route`             | %     |                                                                                                                              |
+| `success`            | operation     |                | `operation`                 | %     |                                                                                                                              |
+| `bytes-sent`         | resource path | request method |                             | bytes | Response bytes sent                                                                                                          |
+| `bytes-sent`         | route path    | request method | `fastify-route`             | bytes |                                                                                                                              |
+| `bytes-sent`         | operation     |                | `operation`                 | bytes |                                                                                                                              |
+| `transfer`           | resource path | request method | `operation`                 | ms    | Duration of response transfer                                                                                                |
+| `transfer`           | route path    | request method | `fastify-route`             | ms    |                                                                                                                              |
+| `transfer`           | operation     |                | `operation`                 | ms    |                                                                                                                              |
+| `socket-routed`      |               |                |                             | %     | Percentage of sockets immediately routed                                                                                     |
+| `tls-handshake`      |               |                |                             | ms    | TLS handshake duration                                                                                                       |
+| `tls-reused`         |               |                |                             | %     | Percentage of TLS sessions reused                                                                                            |
+| `cache-hit`          | table name    |                |                             | %     | Percentage of cache hits                                                                                                     |
+| `cache-resolution`   | table name    |                |                             | ms    | Duration of resolving uncached entries                                                                                       |
 
 #### `request-time`
 
@@ -285,16 +285,16 @@ signal when the guard trips. Tune the threshold against a baseline for your work
 
 <VersionBadge version="v5.4.0" />
 
-| `metric`             | Key attributes              | Other    | Unit | Description                                                                                |
-| -------------------- | --------------------------- | -------- | ---- | ------------------------------------------------------------------------------------------ |
-| `event-loop-delay`   | `mean`, `maxDelay`, `count` | `thread` | ms   | How late the thread's event loop ran a 20 ms timer, on average and at worst                |
-| `duration-by-thread` | `mean`, `count`             | `thread` | ms   | Handler `duration` across every request one worker thread handled, in `hdb_analytics` only |
+| `metric`             | Key attributes              | Other    | Unit | Description                                                                               |
+| -------------------- | --------------------------- | -------- | ---- | ----------------------------------------------------------------------------------------- |
+| `event-loop-delay`   | `mean`, `maxDelay`, `count` | `thread` | ms   | How late the thread's event loop ran a 20 ms timer, on average and at worst               |
+| `duration-by-thread` | `mean`, `count`             | `thread` | ms   | Handler `duration` across every request one worker thread handled, in aggregate rows only |
 
 Each `hdb_analytics` row names its thread in `thread`, the thread's `worker_threads` `threadId`, which changes when a worker is replaced.
 
 `event-loop-delay` comes from Node's [`monitorEventLoopDelay`](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions), which fires a timer every 20 ms. `mean` and `maxDelay` are the milliseconds by which it fired late, so an idle thread reads about 0, and `count` is the number of timer firings, not requests. A thread reports an entry only in a second in which it recorded other analytics. The measurement restarts with each report, and again when activity resumes after a quiet gap of more than a second, so a stall during that gap is not reported. A stall that begins in the same loop turn as that restart, or as a report's flush, is not measured either. An `hdb_analytics` row carries the count-weighted `mean`, the largest `maxDelay` in the period, and the summed `count`, with no percentiles. It is not recorded on Bun.
 
-`duration-by-thread` exists only in `hdb_analytics`: aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread is not kept (before v5.5.0 it was in `hdb_raw_analytics`). The `duration` rows are unchanged, so do not add the two together.
+`duration-by-thread` exists only as an aggregate row (in `hdb_analytics`, or in the history store with [`analytics.history`](#analyticshistory) in effect): aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread is not kept (before v5.5.0 it was in `hdb_raw_analytics`). The `duration` rows are unchanged, so do not add the two together.
 
 ### Resource Usage Metrics
 
@@ -454,7 +454,7 @@ Type: `number` (seconds)
 
 Default: `60`
 
-The length of one aggregation period: how often Harper writes what the threads reported to the `hdb_analytics` summary table. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics`. With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
+The length of one aggregation period: how often Harper writes what the threads reported, to the `hdb_analytics` summary table or, with [`analytics.history`](#analyticshistory) in effect, to the history store. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics` (or more records in the store). With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
 
 ### `analytics.storageInterval`
 

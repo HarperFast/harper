@@ -3,7 +3,8 @@
  * Analytics history (harper#5438): what the system database gains per aggregation cycle with `analytics.history` off
  * and on. Each mode runs the real cycle (`runAggregationCycle`) over one report per cycle, so the rows take the path
  * a node's take: `hdb_analytics` with the setting off, the history store alone with it on. Sizes are directory sizes
- * after a flush, so the system database's figure includes its transaction log. The cycles run back to back, so the
+ * after a flush, so the system database's figure includes its transaction log, and the one marker record each
+ * measurement writes and deletes to wait for the cycles' writes (a fixed cost, which is all the history-on figure is). The cycles run back to back, so the
  * store's figure is tier-1 entries as written, before any rollup or expiry, and `cycleMs` is what the caller awaits:
  * with the setting off the table writes are still queued when it ends, with it on the entry is committed.
  *

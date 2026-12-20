@@ -238,6 +238,15 @@ describe('analytics history fold rules', () => {
 		assert.strictEqual(row.ratio, 14 / 40);
 	});
 
+	it('keeps the ratio of a fold in which one row’s total is not a number', () => {
+		const state = foldState(stateFromRow({ count: 5, total: 10 }), stateFromRow({ count: 5, total: NaN }));
+		const folded = stateToRow(state, {});
+		const decoded = decodeBlock(encodeBlock({ ids: [1], states: [state] }));
+		assert.strictEqual(folded.ratio, 2);
+		assert.strictEqual(stateToRow(decoded.states[0], {}).ratio, 2);
+		assert.strictEqual(decoded.row(0, {}).ratio, 2);
+	});
+
 	it('keeps a single row as it was stored, ratio and stored percentiles included', () => {
 		const stored = { count: 3, mean: 2, total: 1, ratio: 1 / 3, p90: 7, median: 2, period: 60000, time: 5 };
 		const state = stateFromRow({ metric: 'm', ...stored }, histogramOf([{ value: 1, count: 2 }, 9]));
