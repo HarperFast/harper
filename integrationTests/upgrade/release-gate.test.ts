@@ -10,8 +10,7 @@
  * missing target a failure instead of a skip. The cross-version suite skips under Bun and on
  * Windows (`skipCrossVersion`); the new-install suite runs everywhere.
  *
- * `release-gate/gatedFeature.js` registers the test-only feature in this build's process; nothing
- * on `main` is registered yet.
+ * `release-gate/gatedFeature.js` registers the test-only feature in this build's process.
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';

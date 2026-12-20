@@ -187,15 +187,16 @@ function isOccupiedStore(storePath: string): boolean {
  * read at all is not evidence of a new install.
  */
 function installFoundExistingStore(...configSources: Array<Record<string, any> | undefined>): boolean {
+	const isLmdbFile = (name: string) => name.toLowerCase().endsWith('.mdb');
 	const isFile = (filePath: string) => fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() === true;
 	const holdsStore = (dirPath: string) =>
 		fs.readdirSync(dirPath).some((name) => {
 			const entryPath = path.join(dirPath, name);
-			if (name.endsWith('.mdb')) return isFile(entryPath);
+			if (isLmdbFile(name)) return isFile(entryPath);
 			try {
 				return fs
 					.readdirSync(entryPath)
-					.some((child) => (child === 'CURRENT' || child.endsWith('.mdb')) && isFile(path.join(entryPath, child)));
+					.some((child) => (child === 'CURRENT' || isLmdbFile(child)) && isFile(path.join(entryPath, child)));
 			} catch (error) {
 				// neither a directory nor a link to one; anything else could be a store this process cannot list
 				return !['ENOTDIR', 'ENOENT'].includes((error as NodeJS.ErrnoException).code!);
@@ -210,10 +211,15 @@ function installFoundExistingStore(...configSources: Array<Record<string, any> |
 			if (fs.existsSync(rootConfigPath)) configSources.push(YAML.parse(fs.readFileSync(rootConfigPath, 'utf8')));
 		}
 		const storeDirs = new Set(preExistingStorageDirEntries?.keys());
+		// the installer resolves a configured path against the root, the loader against the working directory
 		const addStoreDir = (configuredPath: unknown) => {
-			const dirPath = resolveConfiguredPath(configuredPath as string, hdbRoot);
-			if (dirPath && fs.existsSync(dirPath)) storeDirs.add(dirPath);
+			if (typeof configuredPath !== 'string' || !configuredPath) return;
+			storeDirs.add(path.resolve(configuredPath));
+			const underRoot = resolveConfiguredPath(configuredPath, hdbRoot);
+			if (underRoot) storeDirs.add(underRoot);
 		};
+		storeDirs.add(path.join(hdbRoot, hdbTerms.LEGACY_DATABASES_DIR_NAME));
+		addStoreDir(process.env.STORAGE_PATH);
 		// the loader takes this one as given, relative to the working directory
 		if (process.env.SCHEMAS_DATA_PATH) storeDirs.add(path.resolve(process.env.SCHEMAS_DATA_PATH));
 		for (const cfg of configSources) {
