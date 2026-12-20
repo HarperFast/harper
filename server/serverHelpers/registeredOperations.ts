@@ -523,8 +523,6 @@ function isRowIterable(result: any): boolean {
 }
 
 const STREAM_CHUNK_ITEMS = 500;
-// a scrape streams text chunks, so a message is bounded by characters too, unless one chunk alone exceeds it
-const STREAM_CHUNK_CHARACTERS = 256 * 1024;
 // Operations whose iterable result streams back over a port. The rows are pulled after the operation's own request
 // context has exited, so only an operation whose rows read no context belongs here; any other iterable result fails to
 // clone as before.
@@ -540,7 +538,6 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 		typeof result[Symbol.asyncIterator] === 'function' ? result[Symbol.asyncIterator]() : result[Symbol.iterator]();
 	let finished = false;
 	let idle: NodeJS.Timeout | undefined;
-	let carried: { item: any } | undefined;
 	const finish = () => {
 		if (finished) return;
 		finished = true;
@@ -560,30 +557,16 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 		if (request?.type !== 'next') return finish();
 		clearTimeout(idle);
 		const items = [];
-		let text = 0;
 		try {
 			let done = false;
-			while (items.length < STREAM_CHUNK_ITEMS && text < STREAM_CHUNK_CHARACTERS && !finished) {
-				let item;
-				if (carried) {
-					item = carried.item;
-					carried = undefined;
-				} else {
-					const step = await iterator.next();
-					if (finished) return;
-					if (step.done) {
-						done = true;
-						break;
-					}
-					item = await step.value;
-				}
-				const length = typeof item === 'string' ? item.length : 0;
-				if (items.length > 0 && text + length > STREAM_CHUNK_CHARACTERS) {
-					carried = { item };
+			while (items.length < STREAM_CHUNK_ITEMS && !finished) {
+				const step = await iterator.next();
+				if (finished) return;
+				if (step.done) {
+					done = true;
 					break;
 				}
-				items.push(item);
-				text += length;
+				items.push(await step.value);
 			}
 			if (finished) return;
 			port.postMessage({ items, done });
