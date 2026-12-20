@@ -179,6 +179,17 @@ function isOccupiedStore(storePath: string): boolean {
 	}
 }
 
+/** A resumed clone reaches install() over stores an earlier release wrote, with or without `system`. */
+function installFoundExistingStore(): boolean {
+	if (systemStoreExistedBeforeInstall) return true;
+	for (const [dirPath, entries] of preExistingStorageDirEntries ?? []) {
+		for (const entry of entries) {
+			if (isOccupiedStore(path.join(dirPath, entry))) return true;
+		}
+	}
+	return false;
+}
+
 function getInstallSystemStorePaths(rootDir: string): string[] {
 	const paths = new Set(getCandidateSystemDbPaths(rootDir));
 	const addStore = (parent: string, name: string) => {
@@ -367,9 +378,9 @@ async function install() {
 					if (!rootTemplate) rollbackInstall(configErr);
 					throw configErr;
 				}
-				// Before the first database of the process opens, and only for a store this install creates:
-				// a store that was already there keeps whatever its own history says.
-				if (!systemStoreExistedBeforeInstall) seedNewInstall(hdbRoot);
+				// Before the first database of the process opens, and only when this install creates every
+				// store: one that was already there keeps whatever its own history says.
+				if (!installFoundExistingStore()) seedNewInstall(hdbRoot);
 			});
 			await createBootPropertiesFile();
 		} catch (error) {

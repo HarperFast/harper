@@ -37,7 +37,6 @@ function startProcess(runningVersion, fileContent) {
 	resetFeatureActivationForTests(runningVersion);
 }
 
-/** The same root after a process restart on `runningVersion`. */
 const restartProcess = (runningVersion) => resetFeatureActivationForTests(runningVersion);
 
 describe('upgrade activation gate', () => {
@@ -227,6 +226,12 @@ describe('upgrade activation gate', () => {
 			const liveFeature = register({ name: 'liveFeature', version: '5.5', restartRequired: false });
 			const restartFeature = register({ name: 'restartFeature', version: '5.5', restartRequired: true });
 			const nextMinor = register({ name: 'nextMinor', version: '5.6', restartRequired: false });
+			const configuredOff = register({
+				name: 'configuredOff',
+				version: '5.5',
+				restartRequired: false,
+				configured: () => false,
+			});
 			assert.strictEqual(liveFeature.enabled(), false);
 			assert.strictEqual(restartFeature.enabled(), false);
 
@@ -247,6 +252,7 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(liveFeature.enabled(), true, 'a live feature turns on with the activation');
 			assert.strictEqual(restartFeature.enabled(), false, 'a restart-bound feature keeps its answer');
 			assert.strictEqual(nextMinor.enabled(), false, 'activation stops at the running version');
+			assert.strictEqual(configuredOff.enabled(), false, 'a feature configured off is not in the activated list');
 			assert.strictEqual(featureActivationNeedsRestart(), true);
 
 			const written = fs.statSync(STATE_FILE).mtimeMs;
@@ -299,6 +305,74 @@ describe('upgrade activation gate', () => {
 		});
 	});
 
+	describe('a write that fails', () => {
+		// a directory the process cannot create a temporary file in
+		const cannotDenyWrites = process.platform === 'win32' || process.getuid?.() === 0;
+
+		it('says the outcome is not settled when the file already holds the running version', function () {
+			if (cannotDenyWrites) this.skip();
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+			assert.strictEqual(feature.enabled(), false);
+			// the state a rename leaves when the directory sync after it fails
+			fs.writeFileSync(STATE_FILE, JSON.stringify({ activatedVersion: '5.5' }));
+			fs.chmodSync(ROOT, 0o555);
+			try {
+				assert.throws(() => activateFeatures(SUPER_USER), /written but could not be confirmed on disk/);
+				assert.strictEqual(feature.enabled(), false, 'nothing is published on an unsettled write');
+			} finally {
+				fs.chmodSync(ROOT, 0o755);
+			}
+			const retry = activateFeatures(SUPER_USER);
+			assert.strictEqual(retry.previousActivatedVersion, '5.4', 'the retry reports the transition');
+			assert.deepStrictEqual(
+				retry.activated.map(({ name }) => name),
+				['from55']
+			);
+			assert.strictEqual(feature.enabled(), true);
+		});
+
+		it('stops the start when the version the node came from cannot be recorded', function () {
+			if (cannotDenyWrites) this.skip();
+			startProcess('5.5.0');
+			fs.chmodSync(ROOT, 0o555);
+			try {
+				assert.throws(
+					() => adoptExistingRoot(['5.4.6']),
+					/Could not record the version this node is upgrading from in feature-activation\.json/
+				);
+			} finally {
+				fs.chmodSync(ROOT, 0o755);
+			}
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, null);
+			adoptExistingRoot(['5.4.6']);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.4' }, 'the next start adopts');
+		});
+
+		it('writes only under the root the state was read from', () => {
+			startProcess('5.5.0', { activatedVersion: '5.6' });
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.6');
+			const movedRoot = fs.mkdtempSync(path.join(ROOT, 'moved-root-'));
+			env.setProperty(CONFIG_PARAMS.ROOTPATH, movedRoot);
+			try {
+				assert.strictEqual(activateFeatures(SUPER_USER).activatedVersion, '5.6', 'still the root that was loaded');
+				assert.strictEqual(fs.existsSync(path.join(movedRoot, FEATURE_ACTIVATION_FILE)), false);
+
+				adoptExistingRoot(['5.4.6']);
+				assert.deepStrictEqual(
+					JSON.parse(fs.readFileSync(path.join(movedRoot, FEATURE_ACTIVATION_FILE), 'utf8')),
+					{ activatedVersion: '5.4' },
+					'the version check reads the root that is current when it runs'
+				);
+				assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4');
+				assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.6' }, 'the first root is untouched');
+			} finally {
+				env.setProperty(CONFIG_PARAMS.ROOTPATH, ROOT);
+				fs.rmSync(movedRoot, { recursive: true, force: true });
+			}
+		});
+	});
+
 	describe('explicit configuration', () => {
 		it('wins over the gate in both directions', () => {
 			startProcess('5.5.0', { activatedVersion: '5.4' });
@@ -347,10 +421,37 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(featureActivationNeedsRestart(), false);
 		});
 
-		it('rejects a setting that is not a boolean', () => {
-			startProcess('5.5.0', { activatedVersion: '5.5' });
-			const feature = register({ name: 'codec', version: '5.5', restartRequired: false, configured: () => 'zstd' });
-			assert.throws(() => feature.enabled(), /must return true, false or undefined, not string/);
+		it('ignores a setting that is not a boolean, or that throws, and the feature follows activation', () => {
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			const mistyped = register({ name: 'mistyped', version: '5.5', restartRequired: false, configured: () => 'true' });
+			const throwing = register({
+				name: 'throwing',
+				version: '5.5',
+				restartRequired: true,
+				configured: () => {
+					throw new Error('configuration is not readable');
+				},
+			});
+			const valid = register({ name: 'valid', version: '5.5', restartRequired: false, configured: () => true });
+
+			assert.strictEqual(mistyped.enabled(), false, 'a mistyped "true" must not turn a feature on before activation');
+			assert.strictEqual(throwing.enabled(), false);
+			assert.strictEqual(valid.enabled(), true, 'control: a boolean setting is honored');
+			assert.deepStrictEqual(
+				getFeatureActivationStatus().features.map(({ name, state }) => [name, state]),
+				[
+					['mistyped', 'waiting'],
+					['throwing', 'waiting'],
+					['valid', 'configured'],
+				],
+				'status answers for every feature'
+			);
+			const response = activateFeatures(SUPER_USER);
+			assert.deepStrictEqual(
+				response.activated.map(({ name }) => name),
+				['mistyped', 'throwing']
+			);
+			assert.strictEqual(mistyped.enabled(), true);
 		});
 	});
 
@@ -367,6 +468,8 @@ describe('upgrade activation gate', () => {
 				{ ...valid, name: 'noRestartFlag', restartRequired: undefined },
 				{ ...valid, name: 'configuredValue', configured: true },
 				{ ...valid, name: '' },
+				{ ...valid, name: '__proto__' },
+				{ ...valid, name: 'two words' },
 			];
 			for (const definition of invalid) {
 				assert.throws(() => registerGatedFeature(definition), /Gated feature|gated feature/, definition.name);
@@ -376,6 +479,22 @@ describe('upgrade activation gate', () => {
 				['valid'],
 				'a rejected definition is not registered'
 			);
+		});
+
+		it('answers a feature named like an Object.prototype member from the gate', () => {
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			const named = ['constructor', 'toString', 'hasOwnProperty'].map((name) =>
+				register({ name, version: '5.5', restartRequired: true })
+			);
+			assert.deepStrictEqual(
+				named.map((feature) => feature.enabled()),
+				[false, false, false]
+			);
+			assert.deepStrictEqual(Object.keys(getFeatureActivationWorkerData().resolved).sort(), [
+				'constructor',
+				'hasOwnProperty',
+				'toString',
+			]);
 		});
 
 		it('compares versions as numbers', () => {
@@ -534,9 +653,9 @@ describe('upgrade activation gate', () => {
 			startProcess('5.5.0', { activatedVersion: '5.5' });
 			register({ name: 'restartBound', version: '5.5', restartRequired: true });
 			register({ name: 'liveOnly', version: '5.5', restartRequired: false });
-			register({ name: 'broken', version: '5.5', restartRequired: true, configured: () => 'yes' });
+			register({ name: 'configuredOff', version: '5.5', restartRequired: true, configured: () => false });
 			const data = getFeatureActivationWorkerData();
-			assert.deepStrictEqual(data.resolved, { restartBound: true }, 'a feature that cannot be resolved is left out');
+			assert.deepStrictEqual(data.resolved, { restartBound: true, configuredOff: false }, 'restart-bound answers only');
 			assert.ok(data.live instanceof SharedArrayBuffer);
 			assert.strictEqual(new Int32Array(structuredClone(data).live)[0], 5 * 0x10000 + 5);
 		});

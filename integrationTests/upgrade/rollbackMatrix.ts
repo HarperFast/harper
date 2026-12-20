@@ -145,7 +145,6 @@ export function rollbackMatrix(ctx: ContextWithHarper) {
 		);
 	}
 
-	/** On the previous minor, freshly installed: the shared fixtures and the first Gadget rows. */
 	async function seedOnTarget(phase: string) {
 		await seedMinorFixtures(ctx.harper);
 		track('things', seededThings());
@@ -158,7 +157,6 @@ export function rollbackMatrix(ctx: ContextWithHarper) {
 		await assertEveryRow(phase);
 	}
 
-	/** On the current build: new rows, overwrites, an attribute and a table. */
 	async function writeAsCurrentBuild() {
 		await write(
 			'things',
@@ -196,7 +194,6 @@ export function rollbackMatrix(ctx: ContextWithHarper) {
 		]);
 	}
 
-	/** Back on the previous minor: writes to every table it could already read. */
 	async function writeAsTarget() {
 		await write('things', [
 			{ id: 't-21', label: 'thing-21-target', count: 21, extra: 'x-target' },

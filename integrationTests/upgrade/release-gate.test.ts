@@ -6,8 +6,9 @@
  * activation, or a default-on change that leaves data the previous minor cannot read, fails here.
  *
  * The target is the HARPER_PREVIOUS_MINOR_PATH install (see minorVersionFixtures.ts) one minor
- * below `package.json`. HARPER_TEST_REQUIRE_PREVIOUS_MINOR=1 (set in CI) makes a missing target a
- * failure instead of a skip.
+ * below `package.json`. HARPER_TEST_REQUIRE_PREVIOUS_MINOR=1, set on the Linux Node job, makes a
+ * missing target a failure instead of a skip. The cross-version suite skips under Bun and on
+ * Windows (`skipCrossVersion`); the new-install suite runs everywhere.
  *
  * `release-gate/gatedFeature.js` registers the test-only feature in this build's process; nothing
  * on `main` is registered yet.
