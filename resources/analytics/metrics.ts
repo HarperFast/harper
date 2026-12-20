@@ -235,7 +235,6 @@ export class Metrics {
 		return this.#series.has(metric);
 	}
 
-	/** Whether a family already writes the sample `name`. */
 	published(name: string): boolean {
 		return this.#reserved.has(name);
 	}

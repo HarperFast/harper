@@ -215,7 +215,6 @@ export function getRemoteOperationFunction(
 	return (body: any) => executeMainThreadOperation(name, body, bypassAuth);
 }
 
-/** Whether the other side of the bridge registered `name`. */
 export function isRemoteOperation(name: string): boolean {
 	return isMainThread ? registeredByWorker.has(name) : mainThreadOperations.has(name);
 }
@@ -525,8 +524,8 @@ function isRowIterable(result: any): boolean {
 }
 
 const STREAM_CHUNK_ITEMS = 500;
-// a scrape streams text chunks of about 16 KB, so a message is bounded by length too
-const STREAM_CHUNK_TEXT = 256 * 1024;
+// a scrape streams text chunks of about 16K characters, so a message is bounded by characters too
+const STREAM_CHUNK_CHARACTERS = 256 * 1024;
 // Operations whose iterable result streams back over a port. The rows are pulled after the operation's own request
 // context has exited, so only an operation whose rows read no context belongs here; any other iterable result fails to
 // clone as before.
@@ -564,7 +563,7 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 		let text = 0;
 		try {
 			let done = false;
-			while (items.length < STREAM_CHUNK_ITEMS && text < STREAM_CHUNK_TEXT && !finished) {
+			while (items.length < STREAM_CHUNK_ITEMS && text < STREAM_CHUNK_CHARACTERS && !finished) {
 				const step = await iterator.next();
 				if (finished) return;
 				if (step.done) {

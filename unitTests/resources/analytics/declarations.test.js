@@ -107,7 +107,6 @@ describe('analytics metric declarations', () => {
 		assert.strictEqual(declarations.declare('late', late, metrics), false);
 		assert.strictEqual(warnings.length, 3);
 		assert.match(warnings[2], /after a restart/);
-		// a declaration whose unit-suffixed names another metric writes, or a fixed family, is refused
 		await metrics.report(1, [histogram('lag_seconds', [1])], live);
 		for (const [metric, declaration] of [
 			['memory_heapUsed', { unit: 'bytes' }],
