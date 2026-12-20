@@ -133,11 +133,10 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 		await waitFor(() => packetsSentTo(newer).some((packet) => packet.cmd === 'suback'));
 
 		// What earlier connections on this thread ended with has been reported by then. A thread reports only while it
-		// has something recorded, so each of the two reports is asked for.
-		for (let asked = 0; asked < 2; asked++) {
-			const reported = reports.length;
-			recordAction(1, 'mqtt-shutdown-test-report');
-			await waitFor(() => reports.length > reported, 10_000);
+		// has something recorded, so each of the two reports is asked for by name.
+		for (const marker of ['report-1', 'report-2']) {
+			recordAction(1, 'mqtt-shutdown-test', marker);
+			await waitFor(() => reports.some((metrics) => metrics.some((entry) => entry.path === marker)), 10_000);
 		}
 		const takeovers = disconnectsCounted('takeover');
 		const shutdowns = disconnectsCounted('shutdown');

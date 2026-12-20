@@ -194,8 +194,7 @@ describe('analytics history store against hdb_analytics', function () {
 			try {
 				store = new HistoryStore(directory, DEFAULT_TIERS);
 				const emptyStoreBytes = directorySize(directory);
-				// tier 1: one entry per aggregation cycle, through the cycle writer; timed is the entry write alone, not the
-				// rows' generation, nor the rollup and flush a running node does after it
+				// timed is the entry write alone, not the rows' generation, nor the rollup and flush a running node does after it
 				let tier1Writing = 0;
 				for (let at = now - 2 * DAY; at < now; at += MINUTE) {
 					const rows = series.map((labels) => rowFor(labels, at));
@@ -239,7 +238,6 @@ describe('analytics history store against hdb_analytics', function () {
 				const latency = series.filter((labels) => labels.metric === LATENCY_METRIC).length;
 				assert.ok(query24h.rows >= 23 * 60 * latency, `24 h rows ${query24h.rows}`);
 
-				// hdb_analytics: the same rows through Table.put, as storeMetric writes them
 				const table = databases.system.hdb_analytics;
 				const nodeId = stableNodeId(server.hostname);
 				// inside hdb_analytics' one-year retention, or its cleanup deletes the rows mid-run; a day apart per scale

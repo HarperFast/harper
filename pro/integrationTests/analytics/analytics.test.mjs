@@ -75,8 +75,9 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 		let harperUsageRecorded = false;
 		for (let i = 0; i < MAX_WAIT_RETRIES; i++) {
 			await delay(1000);
-			for (const { path } of await queryAnalytics()) {
-				if (path === 'user') userUsageRecorded = true;
+			for (const { path, method } of await queryAnalytics()) {
+				// child-process time is recorded under the same path
+				if (path === 'user' && method !== 'child-processes') userUsageRecorded = true;
 				if (path === 'harper') harperUsageRecorded = true;
 			}
 			if (userUsageRecorded && harperUsageRecorded) break;
