@@ -104,6 +104,8 @@ let startup: number | undefined = inherited?.startup;
 // The root `startup` and `live` were read from, which is also the only one this process writes.
 let stateRoot: string | undefined;
 let seededRoot: string | undefined;
+// the record this process has put on storage, which a repeat activation need not sync again
+let confirmedOnDisk = 0;
 let unknownReason: UnknownReason | undefined = inherited?.unknownReason;
 let inheritedResolved: Record<string, boolean> = inherited?.resolved ?? {};
 const features = new Map<string, FeatureEntry>();
@@ -409,8 +411,8 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 			409
 		);
 	}
-	// never below what this process already runs with
 	const target = Math.max(previous, running);
+	const alreadyOn = `Features are already activated through ${unpack(previous)}, but the record could not be confirmed on disk; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`;
 	if (recorded.activated < target) {
 		if (recorded.reason === 'inaccessible') {
 			throw new ServerError(
@@ -425,6 +427,7 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 			// The rename can land before the directory sync that fails, so only reading the earlier value
 			// back shows that nothing changed.
 			const left = readStateFile(stateRoot);
+			if (previous >= running) throw new ServerError(alreadyOn);
 			throw new ServerError(
 				left.activated === recorded.activated &&
 					left.reason === recorded.reason &&
@@ -434,7 +437,8 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
-	} else {
+		confirmedOnDisk = target;
+	} else if (confirmedOnDisk !== recorded.activated) {
 		// the record may be a rename an earlier attempt or the install never synced
 		try {
 			syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
@@ -442,10 +446,11 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 			harperLogger.error(`Could not sync ${FEATURE_ACTIVATION_FILE}`, error);
 			throw new ServerError(
 				previous >= running
-					? `Features are already activated through ${unpack(previous)}, but the record could not be confirmed on disk; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+					? alreadyOn
 					: `The activated version is written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
+		confirmedOnDisk = recorded.activated;
 	}
 	if (previous < running) {
 		setActivated(running);
@@ -480,6 +485,7 @@ export function resetFeatureActivationForTests(asVersion: string = packageJson.v
 	startup = undefined;
 	stateRoot = undefined;
 	seededRoot = undefined;
+	confirmedOnDisk = 0;
 	unknownReason = undefined;
 	inheritedResolved = {};
 	Atomics.store(live, 0, 0);

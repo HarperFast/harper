@@ -1,8 +1,6 @@
 /**
- * The rows, reads and writes the minor-version rollback suites share: one expected-state model per
- * suite, checked through the operations API, SQL, REST, indexed searches and the audit log after
- * every change of binary. The fixture application must declare the exported `Gadget` table
- * (see `minor-downgrade/schema.graphql`).
+ * Shared by the minor-version rollback suites. The fixture application must declare the exported
+ * `Gadget` table (see `minor-downgrade/schema.graphql`).
  */
 import { deepStrictEqual, strictEqual } from 'node:assert';
 import { sendOperation, type ContextWithHarper } from '@harperfast/integration-testing';

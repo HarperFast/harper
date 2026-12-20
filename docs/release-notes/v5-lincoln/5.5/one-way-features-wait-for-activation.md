@@ -5,7 +5,7 @@ order: 20
 
 ### One-Way Features Wait for Activation After an Upgrade
 
-From this release, a feature that writes data the previous minor cannot read can be released behind an activation gate. A node upgraded in place keeps such features off, so none of them writes anything, until a `super_user` runs the new `activate_features` operation on it. Upgrading and giving up the rollback are now two separate steps, and the second is yours to take. A new install has every feature on from the start.
+From this release, a feature that writes data the previous minor cannot read can be released behind an activation gate. A node upgraded in place keeps such features off, so none of them writes anything, until a `super_user` runs the new `activate_features` operation on it. Upgrading and giving up the rollback are now two separate steps, and the second is yours to take. A new install has every feature on from the start. If it cannot write its activation record, it logs an error, and from the next start those features are off until `activate_features` is run.
 
 `get_status` with no `id` now returns `featureActivation`: the running version, the node's activated version and each gated feature with its state. A node with features waiting says so in one log line at every start. `activate_features` acts on the node that receives it, never runs on a timer, and lists what it turned on and what needs a restart of the Harper process. A feature's own configuration setting still wins over activation in both directions.
 

@@ -123,6 +123,19 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.3');
 		});
 
+		it('refuses the start when a record it finds cannot be confirmed on disk', function () {
+			if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
+			startProcess('5.5.0', { activatedVersion: '5.3' });
+			// readable, but its directory cannot be opened to sync the entry naming it
+			fs.chmodSync(ROOT, 0o111);
+			try {
+				assert.throws(() => adoptExistingRoot(['5.3.1', '5.4.6']), /feature-activation\.json/);
+			} finally {
+				fs.chmodSync(ROOT, 0o755);
+			}
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.3' }, 'the record it found is left in place');
+		});
+
 		it('records an install whose confirmation failed when activate_features is run', () => {
 			startProcess('5.5.0');
 			seedNewInstall(ROOT);
@@ -383,13 +396,44 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(feature.enabled(), true);
 		});
 
-		it('says the features are already on when a repeat call cannot confirm the record', function () {
+		// the record stays readable, but its directory cannot be opened to sync the entry naming it
+		const unsyncableRoot = (run) => {
+			fs.chmodSync(ROOT, 0o111);
+			try {
+				run();
+			} finally {
+				fs.chmodSync(ROOT, 0o755);
+			}
+		};
+
+		it('says the features are already on when it cannot confirm a record it did not write', function () {
+			if (cannotDenyWrites) this.skip();
+			startProcess('5.5.0', { activatedVersion: '5.5' });
+			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+			unsyncableRoot(() =>
+				assert.throws(
+					() => activateFeatures(SUPER_USER),
+					(error) => error.statusCode === 500 && /already activated through 5\.5/.test(error.message)
+				)
+			);
+			assert.strictEqual(feature.enabled(), true);
+		});
+
+		it('activates nothing and succeeds when it repeats over a record it already confirmed', function () {
 			if (cannotDenyWrites) this.skip();
 			startProcess('5.5.0', { activatedVersion: '5.4' });
-			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+			register({ name: 'from55', version: '5.5', restartRequired: false });
 			activateFeatures(SUPER_USER);
-			// the record stays readable, but its directory cannot be opened to sync the entry naming it
-			fs.chmodSync(ROOT, 0o111);
+			unsyncableRoot(() => assert.deepStrictEqual(activateFeatures(SUPER_USER).activated, []));
+		});
+
+		it('says the features are already on when a running node cannot rewrite a record it lost', function () {
+			if (cannotDenyWrites) this.skip();
+			startProcess('5.5.0', { activatedVersion: '5.5' });
+			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+			assert.strictEqual(feature.enabled(), true);
+			fs.rmSync(STATE_FILE);
+			fs.chmodSync(ROOT, 0o555);
 			try {
 				assert.throws(
 					() => activateFeatures(SUPER_USER),

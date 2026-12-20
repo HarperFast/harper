@@ -65,7 +65,6 @@ function gate(ctx: ContextWithHarper) {
 		ok(fixture, `${FEATURE_NAME} must be registered, or the checks on registered features pass on nothing`);
 		return fixture;
 	};
-	/** Through a Resource on a worker thread, which has to hand the operation to the main thread. */
 	async function activateFromWorker(username = ctx.harper.admin.username, password = ctx.harper.admin.password) {
 		const response = await fetch(`${ctx.harper.httpURL}/ActivateFromWorker/`, {
 			method: 'POST',
