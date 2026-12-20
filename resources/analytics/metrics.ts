@@ -208,14 +208,14 @@ export class Metrics {
 					return;
 				}
 			} else {
+				name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
+				for (const suffix of SUFFIXES[kind]) {
+					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix)) return;
+				}
 				if (families >= MAX_METRICS) {
 					familyOverflow = true;
 					this.#dropped++;
 					return;
-				}
-				name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
-				for (const suffix of SUFFIXES[kind]) {
-					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix)) return;
 				}
 				reserved ??= new Set();
 				for (const suffix of SUFFIXES[kind]) reserved.add(name + suffix);
@@ -256,7 +256,7 @@ export class Metrics {
 
 		if (!pending) return;
 		if (familyOverflow || (known && pending.length > remaining)) {
-			// Keep an admitted count and sum together even at the last family slot.
+			// Never split a group of additions across named and overflow labels or publish a partial group at capacity.
 			this.#dropped += pending.length;
 			return;
 		}

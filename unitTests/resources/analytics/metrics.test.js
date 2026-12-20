@@ -335,10 +335,10 @@ describe('native metrics', () => {
 		const rows = Array.from({ length: MAX_METRICS - 1 }, (_, i) => ({ metric: 'used' + i, count: 1 }));
 		await metrics.report(1, rows, live);
 		const pair = { metric: 'success', path: 'p', count: 4, total: 3 };
-		await metrics.report(1, [pair, pair, { metric: 'single', count: 1 }, rows[0]], live);
+		await metrics.report(1, [pair, pair, { 'metric': 'single', 'a.b': 5, 'a-b': 3 }, rows[0]], live);
 		const text = await scrape(metrics);
 		assert.doesNotMatch(text, /harper_success/);
-		assert.match(text, /harper_single_total 1\n/);
+		assert.match(text, /harper_single_a_b 5\n/);
 		assert.match(text, /harper_used0_total 2\n/);
 		assert.match(text, /harper_metrics_dropped_total 4\n/);
 	});
