@@ -179,12 +179,31 @@ function isOccupiedStore(storePath: string): boolean {
 	}
 }
 
-/** A resumed clone reaches install() over stores an earlier release wrote, with or without `system`. */
-function installFoundExistingStore(): boolean {
+/**
+ * A resumed clone reaches install() over stores an earlier release wrote, with or without `system`.
+ * Only what a store leaves counts (an LMDB file, a directory with content), so a volume's `lost+found`
+ * or a placeholder file does not turn a new install into an unknown one.
+ */
+function installFoundExistingStore(...configSources: Array<Record<string, any> | undefined>): boolean {
 	if (systemStoreExistedBeforeInstall) return true;
-	for (const [dirPath, entries] of preExistingStorageDirEntries ?? []) {
+	const holdsStore = (dirPath: string, entries: Iterable<string>) => {
 		for (const entry of entries) {
-			if (isOccupiedStore(path.join(dirPath, entry))) return true;
+			const entryPath = path.join(dirPath, entry);
+			if (entry.endsWith('.mdb') || (fs.statSync(entryPath).isDirectory() && fs.readdirSync(entryPath).length > 0))
+				return true;
+		}
+		return false;
+	};
+	for (const [dirPath, entries] of preExistingStorageDirEntries ?? []) {
+		if (holdsStore(dirPath, entries)) return true;
+	}
+	for (const cfg of configSources) {
+		for (const database of Object.values<any>(cfg?.databases ?? {})) {
+			const storePaths = [database?.path, ...Object.values<any>(database?.tables ?? {}).map((table) => table?.path)];
+			for (const storePath of storePaths) {
+				const dirPath = resolveConfiguredPath(storePath, hdbRoot);
+				if (dirPath && fs.existsSync(dirPath) && holdsStore(dirPath, fs.readdirSync(dirPath))) return true;
+			}
 		}
 	}
 	return false;
@@ -380,7 +399,7 @@ async function install() {
 				}
 				// Before the first database of the process opens, and only when this install creates every
 				// store: one that was already there keeps whatever its own history says.
-				if (!installFoundExistingStore()) seedNewInstall(hdbRoot);
+				if (!installFoundExistingStore(configFromFile, stagedJson)) seedNewInstall(hdbRoot);
 			});
 			await createBootPropertiesFile();
 		} catch (error) {

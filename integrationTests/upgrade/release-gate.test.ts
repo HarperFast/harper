@@ -15,7 +15,7 @@
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
 	killHarper,
@@ -84,7 +84,9 @@ function gate(ctx: ContextWithHarper) {
 	}
 	const written = () => existsSync(join(ctx.harper.dataRootDir, WRITTEN_FILE));
 	const stateFile = () => JSON.parse(readFileSync(join(ctx.harper.dataRootDir, STATE_FILE), 'utf8'));
-	return { status, fixtureOf, activateFromWorker, written, stateFile };
+	const writeStateFile = (content: { activatedVersion: string }) =>
+		writeFileSync(join(ctx.harper.dataRootDir, STATE_FILE), JSON.stringify(content));
+	return { status, fixtureOf, activateFromWorker, written, stateFile, writeStateFile };
 }
 
 const target = previousMinorInstalls.find(({ version }) => {
@@ -102,12 +104,12 @@ if (!target) {
 	const previousMinor = minorOf(target.version);
 
 	suite(
-		`release gate ${v} → current (${CURRENT_VERSION}), not activated → ${v}, then activated`,
+		`release gate ${v} → current (${CURRENT_VERSION}), not activated → ${v} → activated`,
 		{ skip: skipCrossVersion, timeout: SUITE_TIMEOUT_MS },
 		(ctx: ContextWithHarper) => {
 			const { expectedRows, write, readAll, assertEveryRow, seedOnTarget, writeAsCurrentBuild, writeAsTarget } =
 				rollbackMatrix(ctx);
-			const { status, fixtureOf, activateFromWorker, written, stateFile } = gate(ctx);
+			const { status, fixtureOf, activateFromWorker, written, stateFile, writeStateFile } = gate(ctx);
 			const startCurrent = () => startHarper(ctx, { config: {}, env: WITH_FIXTURE_FEATURE });
 			const startTarget = () =>
 				startHarper(ctx, { config: {}, env: { CONFIRM_DOWNGRADE: 'yes' }, harperBinPath: target.binPath });
@@ -174,6 +176,21 @@ if (!target) {
 				deepStrictEqual(await readAll(NEW_TABLE), expectedRows(NEW_TABLE), `${v}: ${NEW_TABLE} after writing`);
 			});
 
+			// Written by hand, so this holds whatever a later gated feature writes once it is on.
+			test(`${v} starts cleanly when ${STATE_FILE} names the running version`, async () => {
+				await killHarper(ctx);
+				writeStateFile({ activatedVersion: RUNNING_MINOR });
+				try {
+					await startTarget();
+					await assertEveryRow(`${v} over an activated ${STATE_FILE}`);
+					deepStrictEqual(stateFile(), { activatedVersion: RUNNING_MINOR }, `${v} leaves the file alone`);
+					await killHarper(ctx);
+				} finally {
+					writeStateFile({ activatedVersion: previousMinor });
+				}
+				await startTarget();
+			});
+
 			test('re-upgrade: the activated version survives the round trip and nothing has turned on', async () => {
 				await killHarper(ctx);
 				await startCurrent();
@@ -222,13 +239,6 @@ if (!target) {
 				strictEqual(current.restartRequired, false);
 				strictEqual(written(), true, 'the fixture feature writes once it is on');
 				await assertEveryRow('current build, activated');
-			});
-
-			test(`${v} starts cleanly on a root that carries an activated ${STATE_FILE}`, async () => {
-				await killHarper(ctx);
-				await startTarget();
-				await assertEveryRow(`${v} on the activated root`);
-				deepStrictEqual(stateFile(), { activatedVersion: RUNNING_MINOR }, `${v} leaves the file alone`);
 			});
 		}
 	);

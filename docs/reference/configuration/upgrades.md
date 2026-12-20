@@ -21,7 +21,7 @@ Starting an older minor on data that a newer minor has run needs confirmation, b
 
 Starting an older patch of the same minor needs no confirmation. Harper refuses to start on data from a newer major version.
 
-Before rolling back, read the upgrade notes of the release you are leaving. They list what that release changed that an older version cannot read.
+Before rolling back, read the upgrade notes of the release you are leaving. They list what that release changed that an older version cannot read, and what to do first. Going from v5.5.0 back to 5.4, [drain the node's replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) first: 5.5 stores a deadline with each local replica that 5.4 misreads.
 
 ## Feature Activation
 
@@ -30,7 +30,7 @@ Before rolling back, read the upgrade notes of the release you are leaving. They
 Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back. A feature released behind the activation gate does not turn on because the software was upgraded. Harper keeps it off until you activate, so the upgrade and the point of no return are two separate steps:
 
 1. Upgrade. The node runs the new version with its gated features off.
-2. Run it for as long as you need to trust it. Rolling back is still possible.
+2. Run it for as long as you need to trust it. No gated feature has written, so none of them stands in the way of [rolling back](#rolling-back-one-minor). What the release changed outside the gate still applies.
 3. Activate. The features that were waiting turn on. For those features, this is the step that cannot be undone.
 
 Each node keeps one value, its _activated version_: the newest `major.minor` whose features are on by default.
@@ -128,7 +128,7 @@ The activated version is stored in `feature-activation.json` in the root directo
 
 If the file is missing on a node that has already run v5.5.0 or later, or cannot be read, Harper does not guess. The activated version is reported as `null` with an `unknownReason` of `missing` or `unreadable`, every gated feature stays off unless its configuration turns it on, and the node logs an error at each start while a feature is waiting. There are two ways out:
 
-- Put the file back, from a copy of the root or by writing it again, and restart. Its whole content is one line, such as `{ "activatedVersion": "5.4" }`, naming the version whose features should be on. This keeps the rollback open.
+- Put the node's own file back from a copy of its root, and restart. If you have no copy and know the node was never activated, write the file again: its whole content is one line, such as `{ "activatedVersion": "5.4" }`, naming the version the node was upgraded from. Either keeps the rollback as open as it was. It cannot reopen it: a node that had activated has already written what the previous minor cannot read.
 - Run `activate_features`, which sets the value to the running version and turns the waiting features on.
 
 On the first start after an upgrade from a version before v5.5.0, Harper has to record the version the node came from. If it cannot write the file, it stops instead of starting without that record. Make the root directory writable and start it again.
