@@ -2,7 +2,7 @@
  * The upgrade activation gate: one activated feature version per node, the registry of features
  * that wait on it, and the operation that raises it. dataLayer/DESIGN.md states the rules.
  */
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { isMainThread, workerData } from 'node:worker_threads';
 import * as env from '../utility/environment/environmentManager.ts';
@@ -89,6 +89,11 @@ function packReleaseVersion(version: unknown): number {
 		: 0;
 }
 
+function recordIdentity(root: string): string | undefined {
+	const stats = statSync(join(root, FEATURE_ACTIVATION_FILE), { throwIfNoEntry: false });
+	return stats && `${stats.ino}:${stats.mtimeMs}:${stats.size}`;
+}
+
 function unpack(packed: number): string {
 	return `${packed >>> 16}.${packed & 0xffff}`;
 }
@@ -104,8 +109,8 @@ let startup: number | undefined = inherited?.startup;
 // The root `startup` and `live` were read from, which is also the only one this process writes.
 let stateRoot: string | undefined;
 let seededRoot: string | undefined;
-// the record this process has put on storage, which a repeat activation need not sync again
-let confirmedOnDisk = 0;
+// the file this process has put on storage, which a repeat activation need not sync again
+let confirmedRecord: string | undefined;
 let unknownReason: UnknownReason | undefined = inherited?.unknownReason;
 let inheritedResolved: Record<string, boolean> = inherited?.resolved ?? {};
 const features = new Map<string, FeatureEntry>();
@@ -275,6 +280,7 @@ export function seedNewInstall(root: string): void {
 export function confirmNewInstall(root: string): void {
 	if (seededRoot !== root) return;
 	writeStateFile(root, running);
+	confirmedRecord = recordIdentity(root);
 	seededRoot = undefined;
 }
 
@@ -317,6 +323,7 @@ export function adoptExistingRoot(recordedVersions: unknown[]): void {
 			`Could not record the version this node is upgrading from in ${FEATURE_ACTIVATION_FILE}: ${(error as Error).message}`;
 		throw error;
 	}
+	confirmedRecord = recordIdentity(stateRoot);
 	if (recorded) return;
 	startup = upgradingFrom;
 	setActivated(upgradingFrom);
@@ -437,8 +444,8 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
-		confirmedOnDisk = target;
-	} else if (confirmedOnDisk !== recorded.activated) {
+		confirmedRecord = recordIdentity(stateRoot);
+	} else if (!confirmedRecord || confirmedRecord !== recordIdentity(stateRoot)) {
 		// the record may be a rename an earlier attempt or the install never synced
 		try {
 			syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
@@ -450,7 +457,7 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 					: `The activated version is written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
-		confirmedOnDisk = recorded.activated;
+		confirmedRecord = recordIdentity(stateRoot);
 	}
 	if (previous < running) {
 		setActivated(running);
@@ -485,7 +492,7 @@ export function resetFeatureActivationForTests(asVersion: string = packageJson.v
 	startup = undefined;
 	stateRoot = undefined;
 	seededRoot = undefined;
-	confirmedOnDisk = 0;
+	confirmedRecord = undefined;
 	unknownReason = undefined;
 	inheritedResolved = {};
 	Atomics.store(live, 0, 0);

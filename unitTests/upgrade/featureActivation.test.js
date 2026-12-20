@@ -425,6 +425,16 @@ describe('upgrade activation gate', () => {
 			register({ name: 'from55', version: '5.5', restartRequired: false });
 			activateFeatures(SUPER_USER);
 			unsyncableRoot(() => assert.deepStrictEqual(activateFeatures(SUPER_USER).activated, []));
+
+			// the same version in a file this process did not put on storage
+			fs.rmSync(STATE_FILE);
+			fs.writeFileSync(STATE_FILE, JSON.stringify({ activatedVersion: '5.5' }));
+			unsyncableRoot(() =>
+				assert.throws(
+					() => activateFeatures(SUPER_USER),
+					(error) => error.statusCode === 500 && /already activated through 5\.5/.test(error.message)
+				)
+			);
 		});
 
 		it('says the features are already on when a running node cannot rewrite a record it lost', function () {

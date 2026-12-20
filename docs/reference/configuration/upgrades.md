@@ -35,12 +35,12 @@ Some features write data that the previous minor cannot read. Once such a featur
 
 Each node keeps one value, its _activated version_: the newest `major.minor` whose features are on by default.
 
-| Node                                          | Activated version                                                                                              |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| New install                                   | The installed version. Nothing waits                                                                           |
-| New install that could not record its version | The installed version until Harper restarts, then unknown. See [The Activation Record](#the-activation-record) |
-| Upgraded from a version before v5.5.0         | The version it was upgraded from                                                                               |
-| Upgraded again, or rolled back and upgraded   | Unchanged. Only `activate_features` raises the value                                                           |
+| Node                                          | Activated version                                                                                                                                              |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| New install                                   | The installed version. Nothing waits                                                                                                                           |
+| New install that could not record its version | The installed version while that process runs. Unknown from the next start if the record is still missing. See [The Activation Record](#the-activation-record) |
+| Upgraded from a version before v5.5.0         | The version it was upgraded from                                                                                                                               |
+| Upgraded again, or rolled back and upgraded   | Unchanged. Only `activate_features` raises the value                                                                                                           |
 
 ### Activating
 
@@ -78,7 +78,7 @@ The operation acts on the node that receives it. In a cluster, run it on each no
 
 ### Checking What Is Waiting
 
-[`get_status`](../operations-api/operations.md#set_status--get_status--clear_status) with no `id` reports the running version, the activated version and every gated feature:
+[`get_status`](../operations-api/operations.md#set_status--get_status--clear_status) with no `id` reports the running version, the activated version and Harper's gated features. A feature that a component registers only on its worker threads is not listed:
 
 ```json
 {

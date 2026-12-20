@@ -182,9 +182,8 @@ function isOccupiedStore(storePath: string): boolean {
 /**
  * A resumed clone reaches install() over stores an earlier release wrote, with or without `system`.
  * Only what a store leaves counts: an LMDB file, or a directory holding one or RocksDB's `CURRENT`.
- * A volume's `lost+found`, which a non-root process cannot list, a log directory or an empty
- * `system` directory does not turn a new install into an unknown one. A storage path that cannot be
- * read at all is not evidence of a new install.
+ * A volume's `lost+found`, a log directory or an empty `system` directory does not turn a new install
+ * into an unknown one. A path or child directory that cannot be read is not evidence of a new install.
  */
 function installFoundExistingStore(...configSources: Array<Record<string, any> | undefined>): boolean {
 	const isLmdbFile = (name: string) => name.toLowerCase().endsWith('.mdb');
