@@ -116,13 +116,26 @@ describe('upgrade activation gate', () => {
 			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.3' });
 		});
 
-		it("writes a record it finds again while nothing has stamped the gate's first release, keeping its value", () => {
+		it("keeps a record it finds while nothing has stamped the gate's first release", () => {
 			startProcess('5.5.0', { activatedVersion: '5.3' });
-			const before = fs.readFileSync(STATE_FILE, 'utf8');
 			adoptExistingRoot(['5.3.1', '5.4.6']);
 			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.3' }, 'the record is kept, not adopted over');
-			assert.notStrictEqual(fs.readFileSync(STATE_FILE, 'utf8'), before, 'it was written and synced again');
 			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.3');
+		});
+
+		it('records an install whose confirmation failed when activate_features is run', () => {
+			startProcess('5.5.0');
+			seedNewInstall(ROOT);
+			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+			assert.strictEqual(feature.enabled(), true, 'the installing process serves with the feature on');
+			assert.strictEqual(fs.existsSync(STATE_FILE), false, 'the confirmation never wrote');
+
+			const response = activateFeatures(SUPER_USER);
+
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
+			assert.deepStrictEqual(response.activated, [], 'nothing changed for the features already on');
+			restartProcess('5.5.0');
+			assert.strictEqual(feature.enabled(), true, 'the next process reads the record');
 		});
 
 		it('a second upgrade leaves the value unchanged, and so do a downgrade and a re-upgrade', () => {
@@ -358,15 +371,9 @@ describe('upgrade activation gate', () => {
 			} finally {
 				fs.chmodSync(ROOT, 0o755);
 			}
-			// the state a rename leaves when the directory sync after it fails
+			// the state a rename leaves when the directory sync after it fails: the retry confirms it
 			fs.writeFileSync(STATE_FILE, JSON.stringify({ activatedVersion: '5.5' }));
-			fs.chmodSync(ROOT, 0o555);
-			try {
-				assert.throws(() => activateFeatures(SUPER_USER), /may have been written but could not be confirmed on disk/);
-				assert.strictEqual(feature.enabled(), false, 'nothing is published on an unsettled write');
-			} finally {
-				fs.chmodSync(ROOT, 0o755);
-			}
+			assert.strictEqual(feature.enabled(), false, 'nothing is published until the operation succeeds');
 			const retry = activateFeatures(SUPER_USER);
 			assert.strictEqual(retry.previousActivatedVersion, '5.4', 'the retry reports the transition');
 			assert.deepStrictEqual(

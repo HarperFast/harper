@@ -6,7 +6,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { isMainThread, workerData } from 'node:worker_threads';
 import * as env from '../utility/environment/environmentManager.ts';
-import { atomicWriteFile } from '../config/configUtils.ts';
+import { atomicWriteFile, syncFileToStorageSync } from '../config/configUtils.ts';
 import { packageJson } from '../utility/packageUtils.js';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { ServerError } from '../utility/errors/hdbError.ts';
@@ -290,11 +290,12 @@ export function adoptExistingRoot(recordedVersions: unknown[]): void {
 	const upgradingFrom = packedVersions.at(-1);
 	if (!upgradingFrom || packedVersions.some((packed) => packed === 0 || packed >= FIRST_GATED)) return;
 	// Nothing has stamped the gate's first release yet. A record found here may be a rename an earlier
-	// start never synced, so it is written again, and an absent one is written for the first time.
+	// start never synced, so it is synced, and an absent one is written.
 	const recorded = Atomics.load(live, 0);
 	if (recorded === 0 && unknownReason !== 'missing') return;
 	try {
-		writeStateFile(stateRoot, recorded || upgradingFrom);
+		if (recorded) syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
+		else writeStateFile(stateRoot, upgradingFrom);
 	} catch (error) {
 		// The caller stamps the running version next. Stamped without this record, the root could never
 		// be told from one that lost its file, and the only way out of that state closes the rollback.
@@ -391,18 +392,20 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 		throw new ServerError(`${OPERATIONS_ENUM.ACTIVATE_FEATURES} needs an installed root and a release version`);
 	}
 	const previous = Atomics.load(live, 0);
-	if (previous < running) {
-		const recorded = readStateFile(stateRoot);
+	// The file, not this process's value, decides whether there is something to write: an install whose
+	// record could not be written serves as activated with nothing on disk.
+	const recorded = readStateFile(stateRoot);
+	if (recorded.activated > Math.max(previous, running)) {
+		throw new ServerError(
+			`${FEATURE_ACTIVATION_FILE} records ${unpack(recorded.activated)}, above the version this process read and the version it runs, so nothing was changed; restart ${runningVersion} to read it`,
+			409
+		);
+	}
+	if (recorded.activated < running) {
 		if (recorded.readFailed) {
 			throw new ServerError(
 				`${FEATURE_ACTIVATION_FILE} could not be read, so it may record a later version and nothing was changed; see the log`,
 				503
-			);
-		}
-		if (recorded.activated > running) {
-			throw new ServerError(
-				`${FEATURE_ACTIVATION_FILE} records ${unpack(recorded.activated)}, above the version this process read and the version it runs, so nothing was changed; restart ${runningVersion} to read it`,
-				409
 			);
 		}
 		try {
@@ -421,6 +424,11 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
+	} else if (previous < running) {
+		// an earlier attempt's rename landed; make it durable before anything is turned on
+		syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
+	}
+	if (previous < running) {
 		setActivated(running);
 		harperLogger.notify(
 			`Features activated through ${unpack(running)} by ${request.hdb_user?.username ?? 'an internal caller'} (was ${previous ? unpack(previous) : 'unknown'})`
