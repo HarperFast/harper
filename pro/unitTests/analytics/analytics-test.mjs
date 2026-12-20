@@ -13,7 +13,9 @@ describe('Analytics profiling user code', () => {
 
 	before(async () => {
 		await setupTestApp();
-		stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
+		stopReceiving = analytics.onAnalyticsReport((threadId, metrics) =>
+			receivedReports.push({ time: Date.now(), metrics })
+		);
 		analytics.setAnalyticsEnabled(true);
 		analytics.analyticsDelay = 50; // let's make this fast
 		userCodeFolders.push(new URL('../testApp/', import.meta.url).toString());

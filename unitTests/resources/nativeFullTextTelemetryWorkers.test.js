@@ -29,7 +29,7 @@ it('records an actual managed-worker sample produced before main applies the sam
 	const label = `worker-telemetry-${process.pid}`;
 	// Every report the main thread recorded, after its own full-text policy filtered it.
 	const receivedReports = [];
-	const stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
+	const stopReceiving = analytics.onAnalyticsReport((threadId, metrics) => receivedReports.push({ threadId, metrics }));
 	const pending = new Map();
 	let sequence = 0;
 	let worker;

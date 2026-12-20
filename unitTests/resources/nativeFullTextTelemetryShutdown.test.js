@@ -133,7 +133,7 @@ it('flushes actual job-worker analytics before cleanup acknowledgement and recor
 	const savedConfig = readFileSync(getConfigFilePath(), 'utf8');
 	const wasEnabled = analytics.checkAnalyticsEnabled(false);
 	const receivedReports = [];
-	const stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
+	const stopReceiving = analytics.onAnalyticsReport((threadId, metrics) => receivedReports.push({ threadId, metrics }));
 	let worker;
 	try {
 		initializeFullTextTelemetry();
@@ -209,7 +209,7 @@ it('delivers final native telemetry after deferred scope close and before worker
 	const savedConfig = readFileSync(getConfigFilePath(), 'utf8');
 	const wasEnabled = analytics.checkAnalyticsEnabled(false);
 	const receivedReports = [];
-	const stopReceiving = analytics.onAnalyticsReport((report) => receivedReports.push(report));
+	const stopReceiving = analytics.onAnalyticsReport((threadId, metrics) => receivedReports.push({ threadId, metrics }));
 	let worker;
 	try {
 		initializeFullTextTelemetry();

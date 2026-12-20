@@ -218,7 +218,9 @@ describe('analytics aggregation cycle', () => {
 			rollups.push(rows);
 			for (const action of rows) if (action.path === 'AggWindowConcurrent') concurrentRollups.add(action);
 		});
-		stopReceiving = analytics.onAnalyticsReport((report) => received.push(report));
+		stopReceiving = analytics.onAnalyticsReport((threadId, metrics, hasThreadExited, report) =>
+			received.push({ threadId, metrics, period: report.period })
+		);
 		analytics.recordAction(1, 'db-write', 'Bootstrap');
 		await waitFor(() => receivedReport((entry) => entry.path === 'Bootstrap'), {
 			timeout: 10000,
@@ -894,20 +896,30 @@ describe('analytics aggregation cycle', () => {
 		for (let period = 0; period < 4; period++) assert.ok(!aggregated.includes(`AggWindowStalled${period}`));
 	});
 
-	it('folds a report and hands it to the other listeners when one arrival listener throws', async function () {
+	it('folds a report and hands it to the other listeners when one arrival listener throws or rejects', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
 		const seen = [];
 		const stopThrowing = analytics.onAnalyticsReport(() => {
 			throw new Error('arrival listener failure');
 		});
-		const stopSeeing = analytics.onAnalyticsReport((report) => seen.push(report));
+		const stopRejecting = analytics.onAnalyticsReport(() => Promise.reject(new Error('arrival listener rejection')));
+		// the main thread's own reports arrive here too
+		const stopSeeing = analytics.onAnalyticsReport((...received) => {
+			if (received[1].some((entry) => entry.path === 'AggWindowListenerThrows')) seen.push(received);
+		});
 		try {
 			const report = rawReport(getNextMonotonicTime(), 'AggWindowListenerThrows');
 			seedReports([report]);
-			assert.deepStrictEqual(seen, [report]);
+			// what the scrape fold of harper#5585 takes: the thread, its rows, and a check that a thread has exited
+			assert.strictEqual(seen.length, 1);
+			const [threadId, metrics, hasThreadExited] = seen[0];
+			assert.strictEqual(threadId, report.threadId);
+			assert.strictEqual(metrics, report.metrics);
+			assert.strictEqual(hasThreadExited, require('#src/server/threads/manageThreads').hasThreadExited);
 		} finally {
 			stopThrowing();
+			stopRejecting();
 			stopSeeing();
 		}
 		await nextPeriod();

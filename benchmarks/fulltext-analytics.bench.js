@@ -147,9 +147,9 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 		});
 		await waitFor(() => fullTextTelemetryCollector.collecting === (configuration.profile === 'enabled'));
 		let receivedFullTextRows = 0;
-		stopReceiving = analytics.onAnalyticsReport((report) => {
+		stopReceiving = analytics.onAnalyticsReport((threadId, metrics) => {
 			if (!measuring) return;
-			for (const row of report.metrics ?? []) if (row.metric === 'fulltext') receivedFullTextRows++;
+			for (const row of metrics) if (row.metric === 'fulltext') receivedFullTextRows++;
 		});
 		removeListener = analytics.addAnalyticsListener((metrics) => {
 			if (!measuring) return;
