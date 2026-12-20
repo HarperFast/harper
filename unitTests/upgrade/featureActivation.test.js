@@ -105,6 +105,15 @@ describe('upgrade activation gate', () => {
 			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.3' });
 		});
 
+		it("writes a record it finds again while nothing has stamped the gate's first release, keeping its value", () => {
+			startProcess('5.5.0', { activatedVersion: '5.3' });
+			const before = fs.readFileSync(STATE_FILE, 'utf8');
+			adoptExistingRoot(['5.3.1', '5.4.6']);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.3' }, 'the record is kept, not adopted over');
+			assert.notStrictEqual(fs.readFileSync(STATE_FILE, 'utf8'), before, 'it was written and synced again');
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.3');
+		});
+
 		it('a second upgrade leaves the value unchanged, and so do a downgrade and a re-upgrade', () => {
 			startProcess('5.5.0');
 			adoptExistingRoot(['5.4.6']);

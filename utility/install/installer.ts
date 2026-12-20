@@ -181,32 +181,41 @@ function isOccupiedStore(storePath: string): boolean {
 
 /**
  * A resumed clone reaches install() over stores an earlier release wrote, with or without `system`.
- * Only what a store leaves counts (an LMDB file, a directory with content), so a volume's `lost+found`
- * or a placeholder file does not turn a new install into an unknown one.
+ * Only what a store leaves counts (an LMDB file, a directory holding one or RocksDB's `CURRENT`), so
+ * a volume's `lost+found` or a log directory does not turn a new install into an unknown one. A
+ * path that cannot be read is not evidence of a new install.
  */
 function installFoundExistingStore(...configSources: Array<Record<string, any> | undefined>): boolean {
 	if (systemStoreExistedBeforeInstall) return true;
-	const holdsStore = (dirPath: string, entries: Iterable<string>) => {
-		for (const entry of entries) {
-			const entryPath = path.join(dirPath, entry);
-			if (entry.endsWith('.mdb') || (fs.statSync(entryPath).isDirectory() && fs.readdirSync(entryPath).length > 0))
-				return true;
+	const isStoreEntry = (name: string) => name === 'CURRENT' || name.endsWith('.mdb');
+	const holdsStore = (dirPath: string) =>
+		fs.readdirSync(dirPath, { withFileTypes: true }).some((entry) => {
+			if (isStoreEntry(entry.name)) return true;
+			return entry.isDirectory() && fs.readdirSync(path.join(dirPath, entry.name)).some(isStoreEntry);
+		});
+	try {
+		for (const fileName of [hdbTerms.HARPER_CONFIG_FILE, hdbTerms.HDB_CONFIG_FILE]) {
+			const rootConfigPath = path.join(hdbRoot, fileName);
+			if (fs.existsSync(rootConfigPath)) configSources.push(YAML.parse(fs.readFileSync(rootConfigPath, 'utf8')));
 		}
-		return false;
-	};
-	for (const [dirPath, entries] of preExistingStorageDirEntries ?? []) {
-		if (holdsStore(dirPath, entries)) return true;
-	}
-	for (const cfg of configSources) {
-		for (const database of Object.values<any>(cfg?.databases ?? {})) {
-			const storePaths = [database?.path, ...Object.values<any>(database?.tables ?? {}).map((table) => table?.path)];
-			for (const storePath of storePaths) {
-				const dirPath = resolveConfiguredPath(storePath, hdbRoot);
-				if (dirPath && fs.existsSync(dirPath) && holdsStore(dirPath, fs.readdirSync(dirPath))) return true;
+		const storeDirs = new Set(preExistingStorageDirEntries?.keys());
+		for (const cfg of configSources) {
+			for (const database of Object.values<any>(cfg?.databases ?? {})) {
+				const storePaths = [database?.path, ...Object.values<any>(database?.tables ?? {}).map((table) => table?.path)];
+				for (const storePath of storePaths) {
+					const dirPath = resolveConfiguredPath(storePath, hdbRoot);
+					if (dirPath && fs.existsSync(dirPath)) storeDirs.add(dirPath);
+				}
 			}
 		}
+		for (const dirPath of storeDirs) {
+			if (holdsStore(dirPath)) return true;
+		}
+		return false;
+	} catch (error) {
+		hdbLogger.warn('Could not tell whether this install found an existing store, so it is treated as one', error);
+		return true;
 	}
-	return false;
 }
 
 function getInstallSystemStorePaths(rootDir: string): string[] {
