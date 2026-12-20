@@ -109,14 +109,14 @@ describe('native metrics', () => {
 		await report(1, 500, 1e16);
 		await report(2, 2, 1);
 		const all = parse(await scrape(metrics));
-		assert.strictEqual(value(all, 'harper_event_loop_delay_maxDelay'), 500);
-		assert.strictEqual(value(all, 'harper_event_loop_delay_mean'), 251);
-		assert.strictEqual(value(all, 'harper_utilization_utilization'), 0.251);
-		assert.strictEqual(value(all, 'harper_memory_rss'), 500);
+		assert.strictEqual(value(all, 'harper_event_loop_delay_maxDelay_seconds'), 0.5);
+		assert.strictEqual(value(all, 'harper_event_loop_delay_mean_seconds'), 0.251);
+		assert.strictEqual(value(all, 'harper_utilization_utilization_ratio'), 0.251);
+		assert.strictEqual(value(all, 'harper_memory_rss_bytes'), 500);
 		metrics.removeThread(1);
 		const survivor = parse(await scrape(metrics));
-		assert.strictEqual(value(survivor, 'harper_event_loop_delay_maxDelay'), 2);
-		assert.strictEqual(value(survivor, 'harper_memory_heapUsed'), 1);
+		assert.strictEqual(value(survivor, 'harper_event_loop_delay_maxDelay_seconds'), 0.002);
+		assert.strictEqual(value(survivor, 'harper_memory_heapUsed_bytes'), 1);
 	});
 
 	it('accounts for excess queued rows, resumes after draining and keeps accumulated values finite', async () => {
@@ -131,7 +131,7 @@ describe('native metrics', () => {
 		assert.doesNotMatch(text, / Infinity/);
 		const families = parse(text);
 		assert.strictEqual(value(families, 'harper_burst_total'), 2);
-		assert.strictEqual(value(families, 'harper_duration_count'), 1);
+		assert.strictEqual(value(families, 'harper_duration_seconds_count'), 1);
 		assert.strictEqual(value(families, 'harper_metrics_dropped_total'), MAX_PENDING_ROWS + 2);
 	});
 
@@ -161,7 +161,7 @@ describe('native metrics', () => {
 		const closed = { ...index, activeHandles: 0, path: 'y'.repeat(257) };
 		for (const rows of [[index, closed], [closed, index], [closed]]) {
 			await metrics.report(1, rows, live);
-			assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_activeHandles', { path: '(other)' }), 4);
+			assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_activeHandles', { index: '(other)' }), 4);
 		}
 	});
 
@@ -185,14 +185,15 @@ describe('native metrics', () => {
 		metrics.collect({ ...row, database: 'a.b', table: 'c', blockCacheUsage: 2 });
 		metrics.collect({ ...row, database: 'a', table: 'b.c', blockCacheUsage: 3 });
 		const families = parse(await scrape(metrics));
-		assert.strictEqual(value(families, 'harper_rocksdb_stats_bytesRead_total', { path: 'one' }), 14);
-		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'one' }), 1);
-		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'two' }), 15);
-		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'a%2Eb.c' }), 2);
-		assert.strictEqual(value(families, 'harper_rocksdb_stats_blockCacheUsage', { path: 'a.b%2Ec' }), 3);
+		const cache = 'harper_rocksdb_stats_blockCacheUsage_bytes';
+		assert.strictEqual(value(families, 'harper_rocksdb_stats_bytesRead_bytes_total', { database: 'one' }), 14);
+		assert.strictEqual(value(families, cache, { database: 'one' }), 1);
+		assert.strictEqual(value(families, cache, { database: 'two' }), 15);
+		assert.strictEqual(value(families, cache, { database: 'a.b', table: 'c' }), 2);
+		assert.strictEqual(value(families, cache, { database: 'a', table: 'b.c' }), 3);
 	});
 
-	it('projects weighted summaries at inclusive powers of four, with an exact sum from the mean', async () => {
+	it('projects weighted millisecond summaries at inclusive powers of four, in exact seconds', async () => {
 		const row = {
 			metric: 'duration',
 			distribution: [0, 1 / 64, { value: 4, count: 3 }, 4.01, 2 ** 20, 2 ** 21],
@@ -202,26 +203,27 @@ describe('native metrics', () => {
 		for (const multiple of [1, 2]) {
 			await metrics.report(multiple, [row, { ...row, mean: Infinity }, { ...row, distribution: [NaN] }], live);
 			const families = parse(await scrape(metrics));
-			const family = families.find((family) => family.name === 'harper_duration');
+			const family = families.find((family) => family.name === 'harper_duration_seconds');
 			assert.strictEqual(family.type, 'histogram');
+			assert.strictEqual(family.unit, 'seconds');
 			const buckets = family.samples.filter((sample) => sample.name.endsWith('_bucket'));
 			assert.deepStrictEqual(
 				buckets.map((sample) => sample.labels.get('le')),
 				[
-					'0.015625',
-					'0.0625',
-					'0.25',
-					'1.0',
-					'4.0',
-					'16.0',
-					'64.0',
-					'256.0',
-					'1024.0',
-					'4096.0',
-					'16384.0',
-					'65536.0',
-					'262144.0',
-					'1048576.0',
+					'0.000015625',
+					'0.0000625',
+					'0.00025',
+					'0.001',
+					'0.004',
+					'0.016',
+					'0.064',
+					'0.256',
+					'1.024',
+					'4.096',
+					'16.384',
+					'65.536',
+					'262.144',
+					'1048.576',
 					'+Inf',
 				]
 			);
@@ -229,8 +231,8 @@ describe('native metrics', () => {
 				buckets.map((sample) => sample.value),
 				[2, 2, 2, 2, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 8].map((count) => count * multiple)
 			);
-			assert.strictEqual(value(families, 'harper_duration_count'), buckets.at(-1).value);
-			assert.strictEqual(value(families, 'harper_duration_sum'), row.mean * row.count * multiple);
+			assert.strictEqual(value(families, 'harper_duration_seconds_count'), buckets.at(-1).value);
+			assert.strictEqual(value(families, 'harper_duration_seconds_sum'), (row.mean * row.count * multiple) / 1000);
 		}
 	});
 
@@ -276,7 +278,7 @@ describe('native metrics', () => {
 			metrics.collect({ metric: 'database-size', database: 'b', size: 1 });
 			await metrics.report(2, [rows[0], late, { metric: 'new', count: 3 }], live);
 			const families = parse(await scrape(metrics));
-			assert.strictEqual(value(families, 'harper_database_size_size', { path: '(other)' }), 20 / multiple);
+			assert.strictEqual(value(families, 'harper_database_size_size_bytes', { database: '(other)' }), 20 / multiple);
 			assert.strictEqual(value(families, 'harper_hit0_total', { path: '0' }), 1 + multiple);
 			assert.strictEqual(value(families, 'harper_' + late.metric + '_sum_total', { path: '(other)' }), multiple);
 			assert.strictEqual(value(families, 'harper_new_total', { path: '(other)' }), 3 * multiple);

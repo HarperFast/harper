@@ -204,6 +204,19 @@ measurement can mean a failed read as well as removal. The next successful readi
 A scrape can span reports, but `formatSample` reads a histogram's buckets, count and sum without yielding.
 Pinned by `metrics.test.js` and `native-metrics.test.ts`.
 
+### A metric's exported names are fixed at its first admission
+
+A collector identifies a series by its name and labels, so they cannot change within a process. `Metrics` reads a
+metric's declaration (`MetricDeclarations`) only until its first row creates its dictionary, which then keeps the label
+names, the overflow label (`Shape`), the unit and the help text. `declare()` refuses any declaration that differs from
+the first, and one for a metric `admitted()` already. A worker's declaration travels by `requestFromMainThread` on the
+port its reports use, so declaring before recording reaches main before the first report folds; a worker main did not
+spawn (`mainThreadReachable`) resolves false instead of waiting on a parent that never answers. Units convert only when
+rendering (`formatSample`): folding stays in recorded units, and `le` strings are exact decimal shifts of the powers of
+four (`shiftDecimal`), never float quotients, so alert rules can match them. Each `response_<status>` keeps its own
+dictionary and cap and feeds the reserved `harper_response` family; a response histogram row is ignored, since a family
+has one kind. Pinned by `declarations.test.js`.
+
 ### A credential-free scrape is granted by its listener, never by an address
 
 `analytics.metricsPort` opens `server/metricsListener.ts`, a main-thread `node:http` server that calls

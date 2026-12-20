@@ -120,13 +120,44 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		strictEqual(count(replacement.text), 1);
 		await worker('POST');
 		await waitFor(async () => count((await worker('GET')).text) === 2, poll);
-		await waitFor(async () => /\nharper_resource_usage_userCPUTime_total [0-9]/.test(await scrape()), poll);
+		await waitFor(async () => /\nharper_resource_usage_userCPUTime_seconds_total [0-9]/.test(await scrape()), poll);
 		const direct = await scrape();
 		strictEqual(count(direct), 2);
 		strictEqual(
 			value(parse(direct), 'harper_probe_operation_total', { path: 'worker_metrics_probe', type: 'operation' }),
 			1
 		);
-		strictEqual(value(parse(direct), 'harper_probe_time_count', { path: 'p' }), 2);
+		strictEqual(value(parse(direct), 'harper_probe_time_seconds_count', { route: 'p' }), 2);
+		strictEqual(value(parse(direct), 'harper_probe_time_seconds_sum', { route: 'p' }), 0.008);
+	});
+
+	test('a component declaration names labels, unit and help in both formats; status codes share one family', async () => {
+		strictEqual((await worker('GET')).declared, true);
+		await worker('POST');
+		const help = '# HELP harper_probe_time_seconds Time the probe resource records.\n';
+		await waitFor(async () => (await scrape()).includes(help), poll);
+		const open = await scrape();
+		const legacy = await scrape(plain);
+		for (const text of [open, legacy]) {
+			ok(text.includes(help), text);
+			ok(value(parse(text), 'harper_probe_time_seconds_count', { route: 'p' }) >= 1);
+			ok(value(parse(text), 'harper_response_total', { status: '200' }) >= 1);
+			doesNotMatch(text, /harper_response_200|harper_probe_time_(count|sum|bucket)/);
+		}
+		match(open, /\n# UNIT harper_probe_time_seconds seconds\n/);
+		doesNotMatch(legacy, /# UNIT/);
+		const described = await operation({ operation: 'describe_metric', metric: 'probe-time' });
+		strictEqual(
+			JSON.stringify(described.declaration),
+			JSON.stringify({
+				labels: { path: 'route' },
+				unit: 'milliseconds',
+				description: 'Time the probe resource records.',
+			})
+		);
+		await waitFor(async () => {
+			const rows = await operation({ operation: 'get_analytics', metric: 'probe-time' });
+			return rows.some((row: { path?: string; route?: string }) => row.path === 'p' && row.route === undefined);
+		}, poll);
 	});
 });

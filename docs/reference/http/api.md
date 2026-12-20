@@ -473,6 +473,24 @@ Metrics are aggregated and available via the [analytics API](../analytics/overvi
 
 ---
 
+## `server.describeAnalytics(metric, declaration)`
+
+<VersionBadge version="v5.5.0" />
+
+Name a metric's label slots, give its unit and describe it, for [`GET /metrics`](../analytics/overview.md#declaring-a-metric) and `describe_metric`.
+
+```ts
+server.describeAnalytics(metric: string, declaration: {
+	labels?: { path?: string; method?: string; type?: string };
+	unit?: 'seconds' | 'milliseconds' | 'bytes' | 'ratio';
+	description?: string;
+}): Promise<boolean>
+```
+
+Call it once per metric when your component loads, before recording. It throws a `TypeError` for an invalid declaration and resolves to whether the declaration is in effect: `false` when the metric was declared differently first or `/metrics` has already reported it. The recorded values and `get_analytics` rows do not change.
+
+---
+
 ## `server.config`
 
 The parsed `harper-config.yaml` configuration object. Read-only access to Harper's current runtime configuration.

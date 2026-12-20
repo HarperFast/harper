@@ -19,6 +19,7 @@ import { handleHDBError, hdbErrors } from '../../utility/errors/hdbError.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
 import { historyDescribe, historyMetricNames, historyRead, rowFilterFor } from './historyRead.ts';
 import { historyStoreForRead } from './history.ts';
+import { metricDeclarations, type AnalyticsDeclaration } from './declarations.ts';
 
 // default to one week time window for finding custom metrics
 const defaultCustomMetricWindow = 1000 * 60 * 60 * 24 * 7;
@@ -617,6 +618,7 @@ interface MetricDescription {
 
 interface DescribeMetricResponse {
 	attributes?: MetricDescription[];
+	declaration?: AnalyticsDeclaration;
 }
 
 export function describeMetricOp(req: DescribeMetricRequest): Promise<DescribeMetricResponse> {
@@ -624,6 +626,13 @@ export function describeMetricOp(req: DescribeMetricRequest): Promise<DescribeMe
 }
 
 export async function describeMetric(metric: string): Promise<DescribeMetricResponse> {
+	const described = await describeRecorded(metric);
+	const { declaration } = metricDeclarations.get(metric) ?? {};
+	if (declaration && Object.keys(declaration).length) described.declaration = declaration;
+	return described;
+}
+
+async function describeRecorded(metric: string): Promise<DescribeMetricResponse> {
 	const store = historyStoreForRead();
 	const described = store ? historyDescribe(store, metric) : undefined;
 	if (described) return described;
@@ -642,7 +651,7 @@ export async function describeMetric(metric: string): Promise<DescribeMetricResp
 		for (const attr in result) {
 			if (result[attr] != null) attributes.push({ name: attr, type: typeof result[attr] });
 		}
-		const desc = {
+		const desc: DescribeMetricResponse = {
 			attributes,
 		};
 		log.trace?.('describe_metric result:', JSON.stringify(desc));

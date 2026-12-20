@@ -45,7 +45,7 @@ Returns the list of available metric names that can be queried with `get_analyti
 
 ## `describe_metric`
 
-Returns the structure and available attributes for a specific metric.
+Returns the structure and available attributes for a specific metric. <VersionBadge type="changed" version="v5.5.0" /> For a [declared metric](./overview.md#declaring-a-metric), including built-in metrics with named labels or a unit, it also returns the `declaration`, even before any value is recorded.
 
 ### Parameters
 
@@ -74,6 +74,19 @@ Returns the structure and available attributes for a specific metric.
 		{ "name": "systemCPUTime", "type": "number" },
 		{ "name": "node", "type": "string" }
 	]
+}
+```
+
+A declared metric adds its declaration:
+
+```json
+{
+	"attributes": [{ "name": "node", "type": "string" }],
+	"declaration": {
+		"labels": { "path": "route", "method": "region" },
+		"unit": "milliseconds",
+		"description": "Time to place an order."
+	}
 }
 ```
 

@@ -59,24 +59,38 @@ analytics:
 The listener checks no `Authorization` header, cookie or client certificate, and attaches no Harper user. It is not affected by [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) and does not need the `get_analytics` permission. Which port a request arrives on is the only access control.
 
 :::warning
-Anyone who can connect to this port can read every metric, including `path`, `method` and `type` labels that name your databases, tables, resources and operations. Bind it to an address only your collector can reach, such as the container's own address on a private network. Do not publish the port, forward it through a reverse proxy, or bind it to a public interface.
+Anyone who can connect to this port can read every metric, including labels that name your databases, tables, resources and operations, and the descriptions of [declared metrics](#declaring-a-metric). Bind it to an address only your collector can reach, such as the container's own address on a private network. Do not publish the port, forward it through a reverse proxy, or bind it to a public interface.
 :::
 
 ### Names and labels
 
 Harper prefixes analytics names with `harper_` and replaces each character outside `[a-zA-Z0-9_]` with `_`.
-A named measure adds its name after an underscore. Values keep their recorded units, such as milliseconds for `duration` and bytes for `bytes-sent`.
+A named measure adds its name after an underscore, and a known [unit](#units) follows it.
 
 - Counts become counters ending in `_total`. For a Boolean metric, `harper_success_total` counts reports of success or failure and `harper_success_sum_total` counts the true results.
-- Numeric gauges show the latest reading. For `byThread` gauges such as `harper_memory_heapUsed`, Harper sums the latest reports from live threads. Process RSS is a single reading. For `perThread` gauges and worker utilization, Harper takes the largest reported peak (fields like `maxDelay`) and averages other values across reporting threads.
+- Numeric gauges show the latest reading. For `byThread` gauges such as `harper_memory_heapUsed_bytes`, Harper sums the latest reports from live threads. Process RSS is a single reading. For `perThread` gauges and worker utilization, Harper takes the largest reported peak (fields like `maxDelay`) and averages other values across reporting threads.
 - Full-text gauges keep their last reading between samples. When a worker closes its last handle for a named index, Harper removes that worker from the reading. The gauge becomes zero if no workers remain. Database, table and log gauges disappear when the next completed storage collection omits them. This can happen after a failed read. Their counters stay available.
 - Period deltas for resource usage and RocksDB counters accumulate. Use `get_analytics` for nonnumeric fields, including the full-text collector's exact decimal strings.
-- If names collide after sanitizing or adding suffixes, the first family keeps the name. Harper reserves the fixed names and keeps up to 4,096 analytics families. If a report needs more families than remain, Harper refuses its new points together. Each measurement rejected at that limit increments `harper_metrics_dropped_total`. Name collisions and changes of metric kind are ignored and do not count as capacity losses. If a custom name conflicts with the generated sum, the count can appear without the sum.
+- If names collide after sanitizing or adding suffixes, the first family keeps the name. Harper reserves the fixed names and keeps up to 4,096 analytics families. If a report needs more families than remain, Harper refuses its new points together. Each measurement rejected at that limit increments `harper_metrics_dropped_total`. Name collisions and changes of metric kind are ignored and do not count as capacity losses. If a custom name conflicts with the generated sum, the count can appear without the sum. `harper_response` is reserved for [HTTP responses](#http-responses).
 
-Analytics labels are `path`, `method` and `type` when present. Add host and cluster labels in the scraper.
-For storage measurements collected on the main thread, `path` is the database name followed by the table or log name when present, separated by a dot. Within names, Harper encodes `%` as `%25` and `.` as `%2E`. Paths already joined by a recorder, including replication paths, retain their original spelling.
+Analytics labels are the `path`, `method` and `type` a metric was recorded with, when present. A [declaration](#declaring-a-metric) can give these slots other names. Add host and cluster labels in the scraper.
+Built-in metrics name a slot where it always holds the same kind of value:
+
+| Metric                                                                                   | Labels                                   |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `tls-handshake`, `tls-reused`, `service-unavailable`                                     | `port`                                   |
+| `cache-hit`, `db-read`, `db-write`, `db-message`                                         | `table`                                  |
+| `cache-resolution`                                                                       | `table`, and `outcome` for `type`        |
+| `model-calibrate`                                                                        | `outcome` for `method`                   |
+| `connection`                                                                             | `protocol`, `event`                      |
+| `subscription-overflow`                                                                  | `transport`                              |
+| `mqtt-refused`                                                                           | `reason`, `action`                       |
+| `mqtt-disconnect`                                                                        | `cause`                                  |
+| `fulltext`                                                                               | `index`, `role`                          |
+| `table-size`, `database-size`, `storage-volume`, `rocksdb-stats`, `rocksdb-txnlog-stats` | `database`, `table` and `log` as present |
+
 Harper admits up to 1,000 label combinations per metric and 4,096 series across the process. Each named measure counts separately toward the process limit. A histogram counts once, including all its buckets.
-Admitted series keep their labels for the life of the process. Additional series share one extra `path="(other)"` per family.
+Admitted series keep their labels for the life of the process. Additional series share one extra `(other)` series per family, in the first label: `path="(other)"`, or the name a declaration gives that slot, such as `database="(other)"`.
 Harper admits the measures of a new row together. If only one slot remains, a new Boolean metric's count and sum both go to overflow. That metric keeps sending new labels to overflow, even if a later report has fewer measures. Existing series keep their labels. If new fields on an existing series cannot all fit, Harper refuses the group and increments `harper_metrics_dropped_total` once per refused field. Traffic can fill the budget before the first storage collection, so check for `(other)` before relying on individual database gauges.
 Unregistered operations without an admitted label, unrecognized HTTP methods and sets of labels longer than 256 bytes after escaping also go there.
 An overflow gauge shows the highest reading among grouped identities in the latest collection or across the latest live thread reports.
@@ -87,11 +101,40 @@ If the main thread falls behind, Harper limits pending work to 65,536 rows inclu
 When another report would exceed that budget, Harper skips it for this endpoint and adds its row count to `harper_metrics_dropped_total`.
 An addition that would make a running sum infinite also increments that counter and leaves the previous value in place. Stored analytics are unaffected.
 
+### Units
+
+Metrics use base units, as Prometheus expects. A family whose unit Harper knows ends in that unit: `_seconds` for times, `_bytes` for sizes and `_ratio` for fractions from 0 to 1. `cpuUtilization`, which exceeds 1 when several cores are busy, has no unit. A counter keeps `_total` after the unit, as in `harper_resource_usage_userCPUTime_seconds_total`. OpenMetrics output adds a `# UNIT` line to each such family; Prometheus text has none.
+
+Harper converts when it writes the response. A value recorded in milliseconds or microseconds is written in seconds, in histogram buckets, `_sum` and gauges alike. Counts are never converted. A family with no known unit keeps its recorded values and has no unit suffix. `get_analytics` and the analytics tables keep the recorded units.
+
+| Metric                                                                                                                                             | Measures                                                       | Unit                             |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------- |
+| `duration`, `request-time`, `transfer`, `transaction-commit-time`, `mqtt-delivery-latency`, `tls-handshake`, `cache-resolution`, `model-calibrate` | observations                                                   | milliseconds, written as seconds |
+| `bytes-sent`, `bytes-received`                                                                                                                     | observations                                                   | bytes                            |
+| `memory`, `main-thread-utilization`                                                                                                                | `rss`, `heapTotal`, `heapUsed`, `external`, `arrayBuffers`     | bytes                            |
+| `main-thread-utilization`, `utilization`                                                                                                           | `idle`, `active`, `taskQueueLatency`                           | milliseconds, written as seconds |
+| `utilization`                                                                                                                                      | `utilization`                                                  | ratio                            |
+| `resource-usage`                                                                                                                                   | `userCPUTime`, `systemCPUTime`                                 | milliseconds, written as seconds |
+| `event-loop-delay`                                                                                                                                 | `mean`, `maxDelay`                                             | milliseconds, written as seconds |
+| `node-storage`, `table-size`, `database-size`, `storage-volume`                                                                                    | `size`, `used`, `free`, `audit`, `transactionLog`, `available` | bytes                            |
+| `rocksdb-stats`                                                                                                                                    | the byte and cache-size measures                               | bytes                            |
+| `rocksdb-stats`                                                                                                                                    | `stallMicros`                                                  | microseconds, written as seconds |
+| `rocksdb-txnlog-stats`                                                                                                                             | the size and byte measures                                     | bytes                            |
+| `rocksdb-txnlog-stats`, `fulltext`                                                                                                                 | `purgeOldestFileAgeMs`, `observationAgeMilliseconds`           | milliseconds, written as seconds |
+| Harper Pro `cpu-usage`, `gpu-usage`                                                                                                                | observations                                                   | seconds                          |
+| Harper Pro `replication-latency`, `profiler-sampling`                                                                                              | observations, `profiler-sampling`'s sum                        | milliseconds, written as seconds |
+
+A measure whose name already says its unit still gets the suffix: `stallMicros` becomes `harper_rocksdb_stats_stallMicros_seconds_total`.
+
+### HTTP responses
+
+Harper counts HTTP responses in one family, `harper_response_total`, with a `status` label beside the others, such as `harper_response_total{path="Product",method="GET",status="200"}`. `get_analytics` still returns them as `response_200`, `response_404` and so on. Each status keeps its own limit of 1,000 label combinations, and its overflow series keeps its status: `harper_response_total{path="(other)",status="500"}`.
+
 ### Histogram buckets
 
-For example, `harper_duration_bucket{le="64.0"}` counts observations up to and including 64 milliseconds for a series.
-The fixed upper bounds are 0.015625, 0.0625, 0.25, 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576 and `+Inf`.
-The last bucket equals `harper_duration_count`. `harper_duration_sum` uses the reported mean times the count.
+For example, `harper_duration_seconds_bucket{le="0.064"}` counts observations up to and including 64 milliseconds for a series.
+The fixed upper bounds are powers of four in the recorded unit: 0.015625, 0.0625, 0.25, 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576 and `+Inf`. For a metric recorded in milliseconds, Harper writes them in seconds as exact decimals, from 0.000015625 to 1048.576. OpenMetrics writes a whole-number bound with `.0`, such as `le="4.0"`.
+The last bucket equals `harper_duration_seconds_count`. `harper_duration_seconds_sum` uses the reported mean times the count, in seconds.
 
 Use nonnegative observations for histograms. The endpoint skips a histogram row with a negative sum and places nonpositive values in the first bucket of any row it accepts. Skipped histogram rows do not count as capacity losses. For signed custom observations, use `get_analytics` to avoid losing measurements when the reporting window changes.
 
@@ -519,6 +562,30 @@ A `logicalBatches_completed` count describes wrapper batches; `logicalBatches_en
 ## Custom Metrics
 
 Applications can record custom metrics using the `server.recordAnalytics()` API. See [HTTP API](../http/api.md) for details.
+
+### Declaring a metric
+
+<VersionBadge version="v5.5.0" />
+
+Declare a custom metric once, when your component loads and before it records, to name its labels, give its unit and describe it for `/metrics`:
+
+```js
+server.describeAnalytics('order-latency', {
+	labels: { path: 'route', method: 'region' },
+	unit: 'milliseconds',
+	description: 'Time to place an order.',
+});
+
+server.recordAnalytics(elapsedMilliseconds, 'order-latency', '/orders', 'eu-west');
+```
+
+`/metrics` then reports `harper_order_latency_seconds_bucket{route="/orders",region="eu-west",le="0.064"}` and the rest of the histogram in seconds, with the description as its `# HELP` text. [`describe_metric`](./operations.md#describe_metric) returns the declaration. `get_analytics` rows do not change: they keep `path`, `method` and `type` and the recorded milliseconds.
+
+- `labels` names the `path`, `method` and `type` slots. A name matches `[a-zA-Z_][a-zA-Z0-9_]*`, has at most 32 characters and differs from the other two slots' names. `le`, `quantile` and names starting with `__` are reserved. A slot you do not name keeps its default name.
+- `unit` is `seconds`, `milliseconds`, `bytes` or `ratio` (a fraction from 0 to 1). Harper writes milliseconds as seconds. It applies to recorded numbers and to the sum of a count-and-total metric, never to a count. Leave it out for a value without a unit.
+- `description` is one line of 1 to 1,000 characters.
+
+An invalid declaration throws a `TypeError`. The call returns a promise that resolves to whether the declaration is in effect. A declaration applies to the whole process from any thread, and lasts until the process restarts; Harper does not store it. The first declaration of a metric wins: a different one later, including one for a built-in metric, logs one warning and changes nothing. Once `/metrics` has reported a metric, its names stay fixed until a restart, so a declaration arriving after that resolves to `false` with a warning.
 
 ## Analytics Configuration
 

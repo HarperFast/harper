@@ -100,6 +100,11 @@ if (isMainThread) {
 	for (const [name, grantable] of workerData.mainThreadOperations) recordMainThreadOperation(name, grantable);
 }
 
+/** Whether this thread can send the main thread a request and get an answer. */
+export function mainThreadReachable(): boolean {
+	return isMainThread || spawnedByMain;
+}
+
 function recordMainThreadOperation(name: string, grantable: boolean) {
 	if (!isMainThread && !spawnedByMain) return;
 	mainThreadOperations.set(name, grantable);

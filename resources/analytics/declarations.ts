@@ -1,0 +1,245 @@
+import harperLogger from '../../utility/logging/harper_logger.ts';
+import { METRIC } from './metadata.ts';
+
+export type MetricUnit = 'seconds' | 'milliseconds' | 'bytes' | 'ratio';
+type Unit = MetricUnit | 'microseconds';
+export type LabelSlot = 'path' | 'method' | 'type';
+
+/** The argument of `server.describeAnalytics()`, and what `describe_metric` returns. */
+export interface AnalyticsDeclaration {
+	labels?: { path?: string; method?: string; type?: string };
+	unit?: MetricUnit;
+	description?: string;
+}
+
+export interface MetricDeclaration {
+	readonly declaration: Readonly<AnalyticsDeclaration>;
+	/** Emitted names of the path, method and type slots, in that order. */
+	readonly labelNames: readonly [string, string, string];
+	readonly unit?: Unit;
+	readonly description?: string;
+	/** Units of a built-in metric's named measures. */
+	readonly measures?: Readonly<Record<string, Unit>>;
+	readonly key: string;
+}
+
+export const UNITS: Readonly<Record<Unit, { suffix: string; divisor: number }>> = {
+	seconds: { suffix: 'seconds', divisor: 1 },
+	milliseconds: { suffix: 'seconds', divisor: 1000 },
+	microseconds: { suffix: 'seconds', divisor: 1e6 },
+	bytes: { suffix: 'bytes', divisor: 1 },
+	ratio: { suffix: 'ratio', divisor: 1 },
+};
+
+export const SLOTS: readonly LabelSlot[] = ['path', 'method', 'type'];
+export const DEFAULT_LABEL_NAMES = SLOTS as unknown as readonly [string, string, string];
+const PUBLIC_UNITS = new Set<string>(['seconds', 'milliseconds', 'bytes', 'ratio']);
+const LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/;
+const MAX_METRIC_NAME = 256;
+const MAX_DESCRIPTION = 1000;
+// One HELP line: no control characters (C0, DEL, C1) or Unicode line and paragraph separators.
+// eslint-disable-next-line no-control-regex -- deliberate: reject control characters
+const LINE_BREAKING = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+export const MAX_DECLARATIONS = 4096;
+
+/** `response_<status>`: the built-in HTTP status counters, rendered as one family. */
+export function isResponseMetric(metric: string): boolean {
+	if (metric.length !== 12 || !metric.startsWith('response_')) return false;
+	for (let i = 9; i < 12; i++) {
+		const code = metric.charCodeAt(i);
+		if (code < 48 || code > 57) return false;
+	}
+	return true;
+}
+
+function fail(metric: unknown, problem: string): never {
+	throw new TypeError(`describeAnalytics(${JSON.stringify(String(metric).slice(0, 64))}): ${problem}`);
+}
+
+/**
+ * Validates and normalizes a declaration; throws `TypeError`. Labels equal to their slot's default name are dropped, so
+ * equivalent declarations compare equal.
+ */
+export function normalizeDeclaration(
+	metric: unknown,
+	input: unknown,
+	measures?: Record<string, Unit>
+): MetricDeclaration {
+	if (typeof metric !== 'string' || !metric || metric.length > MAX_METRIC_NAME)
+		fail(metric, `metric must be a string of 1 to ${MAX_METRIC_NAME} characters`);
+	if (isResponseMetric(metric)) fail(metric, 'response_<status> metrics are built in');
+	if (input === null || typeof input !== 'object' || Array.isArray(input))
+		fail(metric, 'the declaration must be an object');
+	for (const key of Object.keys(input)) {
+		if (key !== 'labels' && key !== 'unit' && key !== 'description') fail(metric, `unknown property '${key}'`);
+	}
+	const { labels, unit, description } = input as AnalyticsDeclaration;
+	const labelNames: [string, string, string] = [...DEFAULT_LABEL_NAMES];
+	let declaredLabels: AnalyticsDeclaration['labels'];
+	if (labels !== undefined) {
+		if (labels === null || typeof labels !== 'object' || Array.isArray(labels))
+			fail(metric, 'labels must be an object');
+		for (const [slot, name] of Object.entries(labels)) {
+			const index = SLOTS.indexOf(slot as LabelSlot);
+			if (index < 0) fail(metric, `labels can only name the path, method and type slots, not '${slot}'`);
+			if (name === undefined) continue;
+			if (typeof name !== 'string' || !LABEL_NAME.test(name))
+				fail(metric, `the ${slot} label name must match [a-zA-Z_][a-zA-Z0-9_]* and be at most 32 characters`);
+			if (name === 'le' || name === 'quantile' || name.startsWith('__'))
+				fail(metric, `the ${slot} label name '${name}' is reserved`);
+			labelNames[index] = name;
+			if (name !== slot) (declaredLabels ??= {})[slot] = name;
+		}
+		if (new Set(labelNames).size < labelNames.length)
+			fail(metric, `label names must be distinct: ${labelNames.join(', ')}`);
+	}
+	if (unit !== undefined && !PUBLIC_UNITS.has(unit as string))
+		fail(metric, "unit must be 'seconds', 'milliseconds', 'bytes' or 'ratio'");
+	if (
+		description !== undefined &&
+		(typeof description !== 'string' ||
+			!description ||
+			description.length > MAX_DESCRIPTION ||
+			!description.isWellFormed() ||
+			LINE_BREAKING.test(description))
+	)
+		fail(metric, `description must be one line of 1 to ${MAX_DESCRIPTION} characters`);
+	const declaration: AnalyticsDeclaration = {};
+	if (declaredLabels) declaration.labels = Object.freeze(declaredLabels);
+	if (unit !== undefined) declaration.unit = unit;
+	if (description !== undefined) declaration.description = description;
+	return Object.freeze({
+		declaration: Object.freeze(declaration),
+		labelNames: Object.freeze(labelNames),
+		unit,
+		description,
+		measures: measures && Object.freeze(measures),
+		key: JSON.stringify([labelNames, unit ?? null, description ?? null]),
+	});
+}
+
+const ms = 'milliseconds';
+const bytes = (...fields: string[]): Record<string, Unit> =>
+	Object.fromEntries(fields.map((field) => [field, 'bytes']));
+const MEMORY = bytes('rss', 'heapTotal', 'heapUsed', 'external', 'arrayBuffers');
+// main-thread collect() puts database, table and log in the path, method and type slots
+const STORAGE_LABELS = { path: 'database', method: 'table', type: 'log' };
+
+// Built-in metrics whose unit is known, and slots that always hold one kind of thing. Harper Pro declares its own.
+const BUILT_IN: Record<string, [AnalyticsDeclaration, Record<string, Unit>?]> = {
+	'duration': [{ unit: ms }],
+	[METRIC.REQUEST_TIME]: [{ unit: ms }],
+	'transfer': [{ unit: ms }],
+	[METRIC.TRANSACTION_COMMIT_TIME]: [{ unit: ms }],
+	'mqtt-delivery-latency': [{ unit: ms }],
+	'bytes-sent': [{ unit: 'bytes' }],
+	'bytes-received': [{ unit: 'bytes' }],
+	'tls-handshake': [{ unit: ms, labels: { path: 'port' } }],
+	'tls-reused': [{ labels: { path: 'port' } }],
+	'service-unavailable': [{ labels: { path: 'port' } }],
+	'cache-hit': [{ labels: { path: 'table' } }],
+	'cache-resolution': [{ unit: ms, labels: { path: 'table', type: 'outcome' } }],
+	'db-read': [{ labels: { path: 'table' } }],
+	'db-write': [{ labels: { path: 'table' } }],
+	'db-message': [{ labels: { path: 'table' } }],
+	'model-calibrate': [{ unit: ms, labels: { method: 'outcome' } }],
+	'connection': [{ labels: { path: 'protocol', method: 'event' } }],
+	[METRIC.SUBSCRIPTION_OVERFLOW]: [{ labels: { path: 'transport' } }],
+	'mqtt-refused': [{ labels: { path: 'reason', method: 'action' } }],
+	'mqtt-disconnect': [{ labels: { path: 'cause' } }],
+	[METRIC.FULL_TEXT]: [{ labels: { path: 'index', method: 'role' } }, { observationAgeMilliseconds: ms }],
+	'memory': [{}, MEMORY],
+	[METRIC.MAIN_THREAD_UTILIZATION]: [{}, { idle: ms, active: ms, taskQueueLatency: ms, ...MEMORY }],
+	[METRIC.UTILIZATION]: [{}, { idle: ms, active: ms, utilization: 'ratio' }],
+	// cpuUtilization is CPU time over wall time for the process, above 1 with several cores busy, so not a ratio
+	[METRIC.RESOURCE_USAGE]: [{}, { userCPUTime: ms, systemCPUTime: ms }],
+	[METRIC.EVENT_LOOP_DELAY]: [{}, { mean: ms, maxDelay: ms }],
+	[METRIC.NODE_STORAGE]: [{}, bytes('size')],
+	[METRIC.TABLE_SIZE]: [{ labels: STORAGE_LABELS }, bytes('size')],
+	[METRIC.DATABASE_SIZE]: [{ labels: STORAGE_LABELS }, bytes('size', 'used', 'free', 'audit', 'transactionLog')],
+	[METRIC.STORAGE_VOLUME]: [{ labels: STORAGE_LABELS }, bytes('available', 'free', 'size')],
+	[METRIC.ROCKSDB_STATS]: [
+		{ labels: STORAGE_LABELS },
+		{
+			...bytes(
+				'bytesRead',
+				'bytesWritten',
+				'txnlogBytesWritten',
+				'blockCacheUsage',
+				'blockCacheCapacity',
+				'txnlogTotalSizeBytes',
+				'txnlogMappedBytes',
+				'txnlogOverlayBytes',
+				'txnlogReplayGapBytes'
+			),
+			stallMicros: 'microseconds',
+		},
+	],
+	[METRIC.ROCKSDB_TXNLOG_STATS]: [
+		{ labels: STORAGE_LABELS },
+		{
+			...bytes(
+				'totalSizeBytes',
+				'currentFileSize',
+				'replayGapBytes',
+				'memoryMappedBytes',
+				'memoryOverlayBytes',
+				'totalsBytesWritten'
+			),
+			purgeOldestFileAgeMs: ms,
+		},
+	],
+};
+
+/**
+ * The process's metric declarations, which the main thread's `/metrics` renderer and `describe_metric` read. A metric
+ * keeps its first declaration, and a declaration that arrives after the metric's first admission is refused, so a
+ * family's names never change within a process.
+ */
+export class MetricDeclarations {
+	#declarations = new Map<string, MetricDeclaration>();
+	#warned = new Set<string>();
+	#warn: (message: string) => void;
+
+	constructor(warn = (message: string) => harperLogger.forComponent('analytics').warn(message)) {
+		this.#warn = warn;
+		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN))
+			this.#declarations.set(metric, normalizeDeclaration(metric, declaration, measures));
+	}
+
+	get(metric: string): MetricDeclaration | undefined {
+		return this.#declarations.get(metric);
+	}
+
+	/** Whether `declaration` is the one in effect for `metric` afterwards. `admitted`: /metrics already reports it. */
+	declare(metric: string, declaration: MetricDeclaration, admitted: boolean): boolean {
+		const existing = this.#declarations.get(metric);
+		if (existing) {
+			if (existing.key === declaration.key) return true;
+			this.#warnOnce(metric, `Analytics metric '${metric}' keeps its first declaration; a different one was ignored`);
+			return false;
+		}
+		if (admitted) {
+			this.#warnOnce(
+				metric,
+				`Analytics metric '${metric}' was declared after /metrics began reporting it; the declaration takes effect after a restart`
+			);
+			return false;
+		}
+		if (this.#declarations.size >= MAX_DECLARATIONS + Object.keys(BUILT_IN).length) {
+			this.#warnOnce('', `Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' was ignored`);
+			return false;
+		}
+		this.#declarations.set(metric, declaration);
+		return true;
+	}
+
+	#warnOnce(key: string, message: string) {
+		if (this.#warned.has(key) || this.#warned.size >= MAX_DECLARATIONS) return;
+		this.#warned.add(key);
+		this.#warn(message);
+	}
+}
+
+/** This thread's declarations. Only the main thread's hold what components declare; workers send theirs there. */
+export const metricDeclarations = new MetricDeclarations();

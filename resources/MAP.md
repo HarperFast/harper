@@ -72,5 +72,5 @@ Read [DESIGN.md](DESIGN.md) before changing code it names. List symbols with `np
 - a vector sort by text → `embedSortTexts`, `#searchAfterEmbedding` in Table.ts; `embedQueryTexts` in models/embedHook.ts
 - a vector threshold that filters rather than leads → `vectorDistanceFilter` in search.ts; `thresholdFilter` in indexes/HierarchicalNavigableSmallWorld.ts
 - HNSW connectivity after a delete → `repairSeveredNeighbors` in indexes/HierarchicalNavigableSmallWorld.ts
-- process metrics → `scrapeMetrics` in analytics/write.ts; series admission, gauges and text output in analytics/metrics.ts
+- `/metrics` → `scrapeMetrics`, `describeAnalytics` in analytics/write.ts; series in analytics/metrics.ts; units in analytics/declarations.ts
 - tests → `unitTests/resources/`

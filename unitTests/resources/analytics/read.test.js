@@ -13,6 +13,7 @@ const {
 } = require('#src/resources/analytics/read');
 const { getThisNodeName } = require('#src/server/nodeName');
 const hostnames = require('#src/resources/analytics/hostnames');
+const { describeAnalytics } = require('#src/resources/analytics/write');
 
 // Mimics the Harper search iterable: array-like with a lazy async `.map`, which is
 // what resources/analytics/read.ts `get()` consumes.
@@ -334,6 +335,45 @@ describe('describeMetric', () => {
 		} catch (error) {
 			expect(error.message).to.equal('Database error');
 		}
+	});
+});
+
+describe('describeMetric declarations', () => {
+	let originalDatabases;
+	let rows = [];
+	before(() => {
+		originalDatabases = global.databases;
+		global.databases = {
+			system: {
+				hdb_analytics: {
+					search: () => ({
+						async *[Symbol.asyncIterator]() {
+							yield* rows;
+						},
+					}),
+				},
+			},
+		};
+	});
+	after(() => {
+		global.databases = originalDatabases;
+	});
+
+	it('returns the declaration beside the recorded attributes, and alone before any row', async () => {
+		const declaration = { labels: { path: 'route' }, unit: 'milliseconds', description: 'Declared for describe.' };
+		assert.strictEqual(await describeAnalytics('describe-declared', declaration), true);
+		rows = [];
+		assert.deepStrictEqual(await describeMetric('describe-declared'), { declaration });
+		rows = [{ id: [1, 1], metric: 'describe-declared', path: '/x', method: 'GET', count: 1 }];
+		const described = await describeMetric('describe-declared');
+		assert.deepStrictEqual(described.declaration, declaration);
+		assert.ok(described.attributes.some((attribute) => attribute.name === 'path'));
+		assert.deepStrictEqual((await describeMetric('connection')).declaration, {
+			labels: { path: 'protocol', method: 'event' },
+		});
+		rows = [];
+		assert.deepStrictEqual(await describeMetric('describe-undeclared'), {});
+		assert.deepStrictEqual(await describeMetric('memory'), {});
 	});
 });
 

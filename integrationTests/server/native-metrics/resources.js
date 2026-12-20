@@ -2,6 +2,11 @@ import { createRequire } from 'node:module';
 import { threadId, isMainThread } from 'node:worker_threads';
 
 const { getMetrics } = createRequire(import.meta.url)(process.env.METRICS_DISPATCH);
+const declared = server.describeAnalytics('probe-time', {
+	labels: { path: 'route' },
+	unit: 'milliseconds',
+	description: 'Time the probe resource records.',
+});
 
 server.registerOperation({
 	name: 'worker_metrics_probe',
@@ -23,6 +28,6 @@ export class MetricsProbe extends Resource {
 		const result = await getMetrics(this.getContext().user, 'openmetrics');
 		let text = '';
 		for await (const chunk of result) text += chunk;
-		return { isMainThread, threadId, text };
+		return { isMainThread, threadId, text, declared: await declared };
 	}
 }

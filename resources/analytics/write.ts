@@ -1,6 +1,13 @@
 import { parentPort, threadId } from 'node:worker_threads';
 import { onStartup } from '../../utility/lifecycle.ts';
-import { hasThreadExited, onMessageByType, onThreadExit } from '../../server/threads/manageThreads.ts';
+import {
+	answerMainThreadRequests,
+	hasThreadExited,
+	onMessageByType,
+	onThreadExit,
+	requestFromMainThread,
+} from '../../server/threads/manageThreads.ts';
+import { mainThreadReachable } from '../../server/serverHelpers/registeredOperations.ts';
 import { getDatabases, table, isReadOnlyMode } from '../databases.ts';
 import type { Databases, Table, Tables } from '../databases.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
@@ -30,6 +37,12 @@ import { closeHistoryStore, historyTakesCycle, newestHistoryCycleTime, writeHist
 import type { Cycle } from './historyStore.ts';
 import { type Histogram, HistogramSum, PERCENTILES, PERCENTILE_FRACTIONS, binValues } from './historyHistogram.ts';
 import { Metrics, type MetricsFormat } from './metrics.ts';
+import {
+	metricDeclarations,
+	normalizeDeclaration,
+	type AnalyticsDeclaration,
+	type MetricDeclaration,
+} from './declarations.ts';
 
 const log = forComponent('analytics').conditional;
 const isBun = typeof globalThis.Bun !== 'undefined';
@@ -1535,7 +1548,42 @@ function getAnalyticsTable() {
 	);
 }
 
-if (!parentPort) onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
+const DESCRIBE_ANALYTICS_TYPE = 'analytics-describe';
+const DESCRIBE_ANALYTICS_TIMEOUT = 30_000;
+
+/**
+ * Declares a metric's label names, unit and description for `/metrics` and `describe_metric`. Throws a `TypeError` for
+ * an invalid declaration. Resolves to whether it is in effect: false when the metric was declared differently first,
+ * when `/metrics` already reported it, or when the main thread cannot be reached.
+ */
+export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): Promise<boolean> {
+	const normalized = normalizeDeclaration(metric, declaration);
+	if (!parentPort) return Promise.resolve(declareOnMain(metric, normalized));
+	if (!mainThreadReachable()) return Promise.resolve(false);
+	// Sent on the port analytics reports use, so it reaches main before this thread's next report.
+	return requestFromMainThread(
+		DESCRIBE_ANALYTICS_TYPE,
+		{ metric, declaration: normalized.declaration },
+		DESCRIBE_ANALYTICS_TIMEOUT
+	).then(
+		(accepted) => accepted === true,
+		(error) => {
+			log.warn?.(`Analytics metric '${metric}' could not be declared:`, error);
+			return false;
+		}
+	);
+}
+
+function declareOnMain(metric: string, declaration: MetricDeclaration): boolean {
+	return metricDeclarations.declare(metric, declaration, activeMetrics?.admitted(metric) ?? false);
+}
+
+if (!parentPort) {
+	onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
+	answerMainThreadRequests(DESCRIBE_ANALYTICS_TYPE, ({ metric, declaration }) =>
+		declareOnMain(metric, normalizeDeclaration(metric, declaration))
+	);
+}
 let scheduledTasksRunning;
 let aggregationTimer: ReturnType<typeof setInterval> | undefined;
 function startScheduledTasks() {
@@ -1588,7 +1636,7 @@ export function clearFullTextMetrics() {
 
 export function scrapeMetrics(format: MetricsFormat, knownOperation: (name: string) => boolean) {
 	if (!activeMetrics) {
-		activeMetrics = new Metrics(knownOperation);
+		activeMetrics = new Metrics(knownOperation, metricDeclarations);
 		onThreadExit((id: number) => activeMetrics.removeThread(id));
 	}
 	return activeMetrics.scrape(format);
@@ -1789,3 +1837,4 @@ function rebalance({ counts, values, totalCount }, resetCounts: boolean) {
 */
 
 server.recordAnalytics = recordAction;
+server.describeAnalytics = describeAnalytics;

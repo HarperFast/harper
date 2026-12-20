@@ -3,6 +3,14 @@ import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { packageJson } from '../../utility/packageUtils.js';
 import { bucketIndex, Buckets } from './historyHistogram.ts';
 import {
+	DEFAULT_LABEL_NAMES,
+	isResponseMetric,
+	MetricDeclarations,
+	SLOTS,
+	UNITS,
+	type MetricDeclaration,
+} from './declarations.ts';
+import {
 	MAX_MEASURE_NAME,
 	MAX_METRICS,
 	METRIC,
@@ -21,15 +29,26 @@ interface Point {
 	overflowCycle?: number;
 	storageCycle?: number;
 }
+// What a metric's first admission fixes: its label names and overflow label set.
+interface Shape {
+	labelNames: readonly [string, string, string];
+	overflow: string;
+	// `,status="<code>"` for a response_<status> metric
+	status?: string;
+	declaration?: MetricDeclaration;
+}
 interface Dictionary {
 	keys: Set<string>;
 	fields: Map<string, Family>;
 	closed: boolean;
+	shape: Shape;
 }
 interface Family {
 	metric: string;
 	kind: Kind;
 	points: Map<string, Point>;
+	help: string;
+	unit?: { suffix: string; divisor: number };
 }
 
 interface Candidate {
@@ -49,6 +68,7 @@ const SUFFIXES = {
 const FIRST = -4;
 const LAST = 9;
 const OTHER = 'path="' + OVERFLOW_PATH + '"';
+const RESPONSE_FAMILY = 'harper_response';
 const NON_MEASURES = new Set([
 	...SERIES_ATTRIBUTES,
 	'id',
@@ -63,7 +83,6 @@ const NON_MEASURES = new Set([
 	'count',
 	'total',
 ]);
-const LABELS = ['path', 'method', 'type'];
 const HTTP_METRICS = new Set(['duration', 'request-time', 'success', 'transfer', 'bytes-sent', 'bytes-received']);
 const HTTP_METHODS = new Set(METHODS);
 const MAX_LABEL_LENGTH = 256;
@@ -76,60 +95,96 @@ function escapeLabel(value: string): string {
 	return value.toWellFormed().replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n');
 }
 
-function labelsFor(row: Metric): string {
+const DEFAULT_SHAPE: Shape = { labelNames: DEFAULT_LABEL_NAMES, overflow: OTHER };
+
+function labelsFor(row: Metric, shape: Shape): string {
 	if (
 		row.method &&
 		(!row.type || row.type === 'cache-hit' || row.type === 'cache-miss') &&
-		(HTTP_METRICS.has(row.metric) || row.metric.startsWith('response_')) &&
+		(HTTP_METRICS.has(row.metric) || shape.status) &&
 		!HTTP_METHODS.has(row.method)
 	)
-		return OTHER;
+		return shape.overflow;
 	let labels = '';
-	for (const key of LABELS) {
-		const value = row[key];
+	for (let i = 0; i < SLOTS.length; i++) {
+		const value = row[SLOTS[i]];
 		if (value == null || value === '') continue;
-		if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return OTHER;
+		if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return shape.overflow;
 		const text = String(value);
-		if (text.length > MAX_LABEL_LENGTH) return OTHER;
+		if (text.length > MAX_LABEL_LENGTH) return shape.overflow;
 		if (labels) labels += ',';
-		labels += key + '="' + escapeLabel(text) + '"';
+		labels += shape.labelNames[i] + '="' + escapeLabel(text) + '"';
 	}
-	return Buffer.byteLength(labels) > MAX_LABEL_LENGTH ? OTHER : labels;
+	if (Buffer.byteLength(labels) > MAX_LABEL_LENGTH) return shape.overflow;
+	return shape.status ? (labels ? labels + shape.status : shape.status.slice(1)) : labels;
+}
+
+/** The metric's unit for its observations and the sum of a count/total row, a built-in measure's own, never a count's. */
+function unitOf(declaration: MetricDeclaration | undefined, field: string, kind: Kind) {
+	const unit =
+		kind === 'histogram' || field === 'sum' ? declaration?.unit : field ? declaration?.measures?.[field] : undefined;
+	return unit && UNITS[unit];
+}
+
+/** `value` as an exact decimal with the point moved `places` to the left */
+function shiftDecimal(value: string, places: number): string {
+	const [whole, fraction = ''] = value.split('.');
+	let digits = whole + fraction;
+	let point = whole.length - places;
+	if (point < 1) {
+		digits = '0'.repeat(1 - point) + digits;
+		point = 1;
+	}
+	const integer = digits.slice(0, point).replace(/^0+(?=\d)/, '');
+	const decimals = digits.slice(point).replace(/0+$/, '');
+	return decimals ? integer + '.' + decimals : integer;
+}
+
+const boundsByScale = new Map<string, string[]>();
+// Bucket i ends at 4^(i+1) of the recorded unit; written in the base unit as exact decimals
+function bucketBounds(divisor: number, open: boolean): string[] {
+	const key = divisor + (open ? 'o' : 'p');
+	let bounds = boundsByScale.get(key);
+	if (!bounds) {
+		bounds = [];
+		const places = Math.round(Math.log10(divisor));
+		for (let i = FIRST; i <= LAST; i++) {
+			const text = shiftDecimal(String(4 ** (i + 1)), places);
+			bounds.push(open && !text.includes('.') ? text + '.0' : text);
+		}
+		bounds.push('+Inf');
+		boundsByScale.set(key, bounds);
+	}
+	return bounds;
 }
 
 function header(name: string, family: Family, open: boolean): string {
-	const { metric, kind } = family;
-	let unit = '';
-	if (kind === 'histogram') {
-		if (metric === 'bytes-sent' || metric === 'bytes-received') unit = ' in bytes';
-		if (
-			metric === 'duration' ||
-			metric === 'transfer' ||
-			metric === METRIC.REQUEST_TIME ||
-			metric === METRIC.TRANSACTION_COMMIT_TIME
-		)
-			unit = ' in milliseconds';
-	}
+	const { kind, unit } = family;
 	const sample = !open && kind === 'counter' ? name + '_total' : name;
-	return `# HELP ${sample} Harper analytics ${kind} for ${name.slice(7)}${unit}.\n# TYPE ${sample} ${kind}\n`;
+	let help = family.help.replaceAll('\\', '\\\\');
+	if (open) help = help.replaceAll('"', '\\"');
+	return (
+		`# HELP ${sample} ${help}\n# TYPE ${sample} ${kind}\n` + (open && unit ? `# UNIT ${name} ${unit.suffix}\n` : '')
+	);
 }
 
-function formatSample(name: string, labels: string, point: Point, kind: Kind, open: boolean): string {
+function formatSample(name: string, labels: string, point: Point, family: Family, open: boolean): string {
 	const dimensions = labels ? '{' + labels + '}' : '';
-	if (!point.buckets) return name + (kind === 'counter' ? '_total' : '') + dimensions + ' ' + point.value + '\n';
+	const divisor = family.unit?.divisor ?? 1;
+	const value = divisor === 1 ? point.value : point.value / divisor;
+	if (!point.buckets) return name + (family.kind === 'counter' ? '_total' : '') + dimensions + ' ' + value + '\n';
 
 	const { indexes, counts } = point.buckets;
+	const bounds = bucketBounds(divisor, open);
 	const prefix = name + '_bucket{' + (labels ? labels + ',' : '') + 'le="';
 	let output = '';
 	let cumulative = 0;
 	let next = 0;
 	for (let i = FIRST; i <= LAST + 1; i++) {
 		if (indexes[next] === i) cumulative += counts[next++];
-		const bound = 4 ** (i + 1);
-		const le = i > LAST ? '+Inf' : open && bound >= 1 ? bound.toFixed(1) : String(bound);
-		output += prefix + le + '"} ' + cumulative + '\n';
+		output += prefix + bounds[i - FIRST] + '"} ' + cumulative + '\n';
 	}
-	return output + `${name}_count${dimensions} ${cumulative}\n${name}_sum${dimensions} ${point.value}\n`;
+	return output + `${name}_count${dimensions} ${cumulative}\n${name}_sum${dimensions} ${value}\n`;
 }
 
 function fixedMetrics(open: boolean, dropped: number): string {
@@ -168,19 +223,44 @@ export class Metrics {
 	#sparse = new Map<number, Map<Point, number>>();
 	#threadGauges = new Map<number, Map<Point, number>>();
 	#knownOperation: (name: string) => boolean;
+	#declarations: MetricDeclarations;
+	// All response_<status> metrics share this family; each keeps its own dictionary and cap.
+	#response?: Family;
 
-	constructor(knownOperation: (name: string) => boolean) {
+	constructor(knownOperation: (name: string) => boolean, declarations = new MetricDeclarations()) {
 		this.#knownOperation = knownOperation;
+		this.#declarations = declarations;
+		for (const suffix of SUFFIXES.counter) this.#reserved.add(RESPONSE_FAMILY + suffix);
+	}
+
+	/** Whether /metrics already reports `metric`, which fixes its label names until a restart. */
+	admitted(metric: string): boolean {
+		return this.#series.has(metric);
+	}
+
+	#shapeFor(metric: string): Shape {
+		if (isResponseMetric(metric)) {
+			const status = ',status="' + metric.slice(9) + '"';
+			return { labelNames: DEFAULT_LABEL_NAMES, overflow: OTHER + status, status };
+		}
+		const declaration = this.#declarations.get(metric);
+		if (!declaration) return DEFAULT_SHAPE;
+		const { labelNames } = declaration;
+		return { labelNames, overflow: labelNames[0] + '="' + OVERFLOW_PATH + '"', declaration };
 	}
 
 	#record(row: Metric, gauges?: Map<Point, number>, counters?: readonly string[]) {
 		const { metric, distribution, count, total } = row;
 		if (typeof metric !== 'string' || !metric || metric.length > MAX_LABEL_LENGTH) return;
 		let series = this.#series.get(metric);
-		let labels = labelsFor(row);
+		const shape = series?.shape ?? this.#shapeFor(metric);
+		// A response family point is a count; a response_<status> histogram has no family to join.
+		if (shape.status && Array.isArray(distribution)) return;
+		const { overflow } = shape;
+		let labels = labelsFor(row, shape);
 		const known = series?.keys.has(labels) ?? false;
 		const remaining = MAX_SCRAPE_SERIES - this.#admitted;
-		if (!known && labels !== OTHER) {
+		if (!known && labels !== overflow) {
 			if (
 				!remaining ||
 				series?.closed ||
@@ -188,7 +268,7 @@ export class Metrics {
 				// Only registered operations can claim new labels. Already pinned names survive a worker restart.
 				(row.type === 'operation' && row.path != null && row.path !== '' && !this.#knownOperation(String(row.path)))
 			)
-				labels = OTHER;
+				labels = overflow;
 		}
 
 		// A final snapshot can omit native fields. Retire the entire named contribution,
@@ -215,8 +295,27 @@ export class Metrics {
 					this.#update(point, row, field, kind, value, gauges);
 					return;
 				}
+			} else if (shape.status) {
+				family = this.#response;
+				if (!family) {
+					if (families >= MAX_METRICS) {
+						familyOverflow = true;
+						this.#dropped++;
+						return;
+					}
+					family = {
+						metric: 'response',
+						kind,
+						points: new Map(),
+						help: 'Harper HTTP responses by status code.',
+					};
+					name = RESPONSE_FAMILY;
+					families++;
+				}
 			} else {
+				const unit = unitOf(shape.declaration, field, kind);
 				name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
+				if (unit) name += '_' + unit.suffix;
 				for (const suffix of SUFFIXES[kind]) {
 					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix)) return;
 				}
@@ -227,7 +326,8 @@ export class Metrics {
 				}
 				reserved ??= new Set();
 				for (const suffix of SUFFIXES[kind]) reserved.add(name + suffix);
-				family = { metric, kind, points: new Map() };
+				const help = shape.declaration?.description ?? `Harper analytics ${kind} for ${name.slice(7)}.`;
+				family = { metric, kind, points: new Map(), help, unit };
 				families++;
 			}
 			(pending ??= []).push({ field, value, family, name });
@@ -250,6 +350,8 @@ export class Metrics {
 			}
 			if (observations !== count) return;
 			add('', 'histogram', sum);
+		} else if (shape.status) {
+			add('', 'counter', count);
 		} else {
 			add('', 'counter', count);
 			add('sum', 'counter', total);
@@ -268,12 +370,12 @@ export class Metrics {
 			this.#dropped += pending.length;
 			return;
 		}
-		if (!series) this.#series.set(metric, (series = { keys: new Set(), fields: new Map(), closed: false }));
-		if (labels !== OTHER) {
+		if (!series) this.#series.set(metric, (series = { keys: new Set(), fields: new Map(), closed: false, shape }));
+		if (labels !== overflow) {
 			if (pending.length > remaining) {
 				// A smaller future report must not reclaim a label already sent to overflow.
 				series.closed = true;
-				labels = OTHER;
+				labels = overflow;
 			} else {
 				series.keys.add(labels);
 				this.#admitted += pending.length;
@@ -283,12 +385,13 @@ export class Metrics {
 		for (const { field, value, family, name } of pending) {
 			if (name) {
 				this.#families.set(name, family);
-				series.fields.set(field, family);
+				if (name === RESPONSE_FAMILY) this.#response = family;
 			}
+			if (series.fields.get(field) !== family) series.fields.set(field, family);
 			let point = family.points.get(labels);
 			if (!point) {
 				point = { value: 0 };
-				if (family.kind === 'gauge' && labels === OTHER) point.overflowCycle = -1;
+				if (family.kind === 'gauge' && labels === overflow) point.overflowCycle = -1;
 				family.points.set(labels, point);
 			}
 			this.#update(point, row, field, family.kind, value, gauges);
@@ -415,11 +518,9 @@ export class Metrics {
 	}
 
 	collect(row: Metric, counters?: readonly string[]) {
-		const path = [row.database, row.table, row.log]
-			.filter((part) => part != null)
-			.map((part) => String(part).replaceAll('%', '%25').replaceAll('.', '%2E'))
-			.join('.');
-		this.#record({ ...row, path }, undefined, counters);
+		// Storage rows name database, table and log, which the built-in declarations label as such.
+		const { database, table, log } = row;
+		this.#record({ ...row, path: database, method: table, type: log }, undefined, counters);
 	}
 
 	scrape(format: MetricsFormat): AsyncIterable<string> {
@@ -456,7 +557,7 @@ export class Metrics {
 				const reading = point.threads
 					? { value: this.#liveGauge(point, family.metric === METRIC.FULL_TEXT ? this.#sparse : this.#threadGauges) }
 					: point;
-				yield prefix + formatSample(name, labels, reading, family.kind, open);
+				yield prefix + formatSample(name, labels, reading, family, open);
 				if (state.cancelled) return;
 				prefix = '';
 			}
