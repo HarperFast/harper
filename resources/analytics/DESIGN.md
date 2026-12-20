@@ -174,7 +174,8 @@ that may hold a cutover, and creates none, and its directory is nested under `` 
 
 ### Process metrics outlive worker windows
 
-`scrapeMetrics` arms one main-thread accumulator after `chooseOperation` authorizes `get_analytics`.
+`scrapeMetrics` arms one main-thread accumulator on the first scrape: after `chooseOperation` authorizes
+`get_analytics`, or on a `GET` to the metrics listener, which authorizes nothing.
 Only the internal dispatch argument and ITC envelope select that iterable. The HTTP body cannot select it.
 `recordAnalytics` offers each new report once, including a period that straddles activation.
 The accumulator folds reports in arrival order even when a fold yields. The first report can always
@@ -208,10 +209,10 @@ Pinned by `metrics.test.js` and `native-metrics.test.ts`.
 `scrapeRegisteredMetrics` directly. The socket a request arrived on is its only access control. A collector
 outside the container is not a loopback peer, and a same-host TCP proxy makes any client look local, so an
 address rule (`isLocalPeerAddress`, an allow-list) would fail open (harper#1879). The listener reads no
-credentials, attaches no user and serves only `/metrics`. `main()` starts it after `startHTTPThreads` returns,
-so every Harper listener, pool-owned ones included, wins a port collision. It closes through a shutdown drain,
-since `closeServers` never sees it. A scrape slot (`MAX_CONCURRENT_SCRAPES`) frees in the `pipeline` callback,
-after the iterator's `return()` settles. Pinned by `metricsListener.test.js` and `native-metrics-listener.test.ts`.
+credentials, attaches no user and serves only `/metrics`. `main()` starts it, unawaited, after `startHTTPThreads`
+returns, so every Harper listener, pool-owned ones included, wins a port collision. It closes through a shutdown
+drain, since `closeServers` never sees it. A scrape slot (`MAX_CONCURRENT_SCRAPES`) frees in the `pipeline`
+callback, after the iterator's `return()` settles, and a response deadline bounds how long a slow reader holds one. Pinned by `metricsListener.test.js` and `native-metrics-listener.test.ts`.
 
 ## A reset ends the window that was being flushed too (`resources/analytics/write.ts`)
 

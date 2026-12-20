@@ -3,7 +3,7 @@
 require('../testUtils.js').preTestPrep();
 const assert = require('node:assert');
 const { request } = require('node:http');
-const { connect } = require('node:net');
+const { connect, createServer } = require('node:net');
 const { gunzipSync } = require('node:zlib');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
@@ -42,7 +42,27 @@ function send(port, { method = 'GET', path = '/metrics', headers = {}, body } = 
 	});
 }
 
-/** A scrape whose every call is recorded, yielding the given lines for each format. */
+function exchange(port, raw) {
+	return new Promise((resolve, reject) => {
+		const socket = connect(port, '127.0.0.1', () => socket.write(raw));
+		let received = '';
+		socket.setEncoding('latin1');
+		socket.on('data', (chunk) => (received += chunk));
+		socket.on('close', () => resolve(received));
+		socket.on('error', reject);
+	});
+}
+
+function freePort() {
+	const probe = createServer();
+	return new Promise((resolve) =>
+		probe.listen(0, '127.0.0.1', () => {
+			const { port } = probe.address();
+			probe.close(() => resolve(port));
+		})
+	);
+}
+
 function recordingScrape() {
 	const calls = [];
 	return {
@@ -58,7 +78,6 @@ function recordingScrape() {
 	};
 }
 
-/** A scrape that yields one line and then waits until released; records whether it was cancelled. */
 function heldScrape() {
 	const held = [];
 	return {
@@ -90,7 +109,6 @@ function heldScrape() {
 	};
 }
 
-/** A scrape that never ends on its own, yielding a large chunk every turn of the event loop. */
 function endlessScrape() {
 	const state = { returned: 0, nextCalls: 0 };
 	return {
@@ -194,17 +212,30 @@ describe('metrics listener', function () {
 
 		it('closes rather than reads a request body', async () => {
 			const operation = JSON.stringify({ operation: 'describe_all' });
-			const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(operation) };
-			const post = await send(port, { method: 'POST', path: '/', headers, body: operation });
-			assert.strictEqual(post.status, 404);
-			assert.strictEqual(post.headers['connection'], 'close');
-			assert.strictEqual(post.body.length, 0);
-			const get = await send(port, { headers: { 'content-length': 4 }, body: 'body' });
-			assert.strictEqual(get.status, 413);
-			assert.strictEqual(get.headers['connection'], 'close');
-			const chunked = await send(port, { headers: { 'transfer-encoding': 'chunked' }, body: 'body' });
-			assert.strictEqual(chunked.status, 413);
+			// HTTP/1.1 keeps these connections open unless the server is the one closing them.
+			const post = await exchange(
+				port,
+				`POST / HTTP/1.1\r\nHost: m\r\nContent-Type: application/json\r\nContent-Length: ${operation.length}\r\n\r\n${operation}`
+			);
+			assert.match(post, /^HTTP\/1\.1 404 /);
+			assert.match(post, /\r\nConnection: close\r\n/i);
+			assert.match(post, /\r\n\r\n$/);
+			const get = await exchange(port, 'GET /metrics HTTP/1.1\r\nHost: m\r\nContent-Length: 4\r\n\r\nbody');
+			assert.match(get, /^HTTP\/1\.1 413 /);
+			assert.match(get, /\r\nConnection: close\r\n/i);
+			const chunked = await exchange(
+				port,
+				'GET /metrics HTTP/1.1\r\nHost: m\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n'
+			);
+			assert.match(chunked, /^HTTP\/1\.1 413 /);
+			const expecting = await exchange(
+				port,
+				'GET /metrics HTTP/1.1\r\nHost: m\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n'
+			);
+			assert.match(expecting, /^HTTP\/1\.1 413 /, 'no interim 100 Continue invites the body');
 			assert.strictEqual(source.calls.length, 0);
+			const zero = await send(port, { headers: { 'content-length': '00' } });
+			assert.strictEqual(zero.status, 200);
 		});
 	});
 
@@ -281,6 +312,23 @@ describe('metrics listener', function () {
 			}
 		});
 
+		it('ends a scrape that outlives its deadline and frees its slot', async () => {
+			const endless = endlessScrape();
+			const server = createMetricsListener({ scrape: endless.scrape, responseTimeout: 300 });
+			const port = await listen(server);
+			try {
+				const reading = connect(port, '127.0.0.1', () => reading.write('GET /metrics HTTP/1.1\r\nHost: m\r\n\r\n'));
+				reading.resume();
+				await new Promise((resolve) => reading.on('close', resolve));
+				await waitFor(() => endless.state.returned === 1);
+				const nextCalls = endless.state.nextCalls;
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				assert.strictEqual(endless.state.nextCalls, nextCalls, 'the render stopped');
+			} finally {
+				await close(server);
+			}
+		});
+
 		it('closes silent, slow-header and stalled connections', async () => {
 			const endless = endlessScrape();
 			const server = createMetricsListener({
@@ -298,7 +346,7 @@ describe('metrics listener', function () {
 				const slow = connect(port, '127.0.0.1', () => slow.write('GET /metrics HTTP/1.1\r\nHost: metrics\r\n'));
 				let slowResponse = '';
 				slow.on('data', (chunk) => (slowResponse += chunk));
-				// writes the request and then never reads, so the response backs up
+				// never reads, so the response backs up
 				const stalled = connect(port, '127.0.0.1', () =>
 					stalled.write('GET /metrics HTTP/1.1\r\nHost: metrics\r\n\r\n')
 				);
@@ -333,15 +381,27 @@ describe('metrics listener', function () {
 			assert.strictEqual(listeningServers(), before);
 		});
 
-		it('binds loopback by default and a configured host when given one', async () => {
-			env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, 0);
-			env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSHOST, undefined);
-			const loopback = await startMetricsListener();
-			try {
-				assert.strictEqual(loopback.address().address, '127.0.0.1');
-			} finally {
-				await close(loopback);
+		it('opens no socket for a blank or out-of-range port', async () => {
+			const before = listeningServers();
+			for (const port of ['', ' ', 0, -1, 65536, 9927.5, 'metrics']) {
+				env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, port);
+				assert.strictEqual(await startMetricsListener(), undefined, JSON.stringify(port));
 			}
+			assert.strictEqual(listeningServers(), before);
+		});
+
+		it('binds loopback by default, for a blank host, and a configured host when given one', async () => {
+			for (const host of [undefined, '', '  ']) {
+				env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, await freePort());
+				env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSHOST, host);
+				const loopback = await startMetricsListener();
+				try {
+					assert.strictEqual(loopback.address().address, '127.0.0.1', JSON.stringify(host));
+				} finally {
+					await close(loopback);
+				}
+			}
+			env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, String(await freePort()));
 			env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSHOST, 'localhost');
 			const named = await startMetricsListener();
 			try {

@@ -17,7 +17,6 @@ import { createApiClient } from '../apiTests/utils/client.mjs';
 
 const METRICS_PORT = 9927;
 
-/** Resolves with the connection error code, or 'connected'. */
 function probe(host: string, port: number) {
 	return new Promise<string>((resolve) => {
 		const socket = connect(port, host);
@@ -63,6 +62,8 @@ suite('metrics listener without credentials', (ctx: ContextWithHarper) => {
 		operationsMetricsURL = new URL('/metrics', client.operationsURL).href;
 		probeURL = new URL('/MetricsProbe/', client.restURL).href;
 		authorization = client.headers.Authorization;
+		// startup does not wait for this listener to bind
+		await waitFor(async () => (await probe(hostname, METRICS_PORT)) === 'connected', poll);
 	});
 	after(async () => teardownHarper(ctx));
 

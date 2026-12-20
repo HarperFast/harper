@@ -152,6 +152,7 @@ const portConstraints = Joi.alternatives([number.min(0), string])
 // node.hostname / replication.hostname must be a bare host, not a URL (utility/nodeIdentity.ts).
 // `Joi.any` (not `string`) so validateBareHost reports a non-string with its own reason.
 const bareHostConstraints = Joi.any().custom(validateBareHost).optional().empty(null);
+const bindHostConstraints = Joi.any().custom(validateBindHost).optional().empty(null);
 const nodeUrlConstraints = string.custom(validateNodeUrl).optional().empty(null);
 // Peers identify a TLS dialer by its certificate; a plain-ws dialer by its source address, which a private
 // network changes. The URL reaches hdb_nodes and cluster_status, so it must not carry credentials (userinfo or a query).
@@ -551,7 +552,7 @@ export function configValidator(configJson, skipFsValidation = false) {
 			history: boolean.optional(),
 			historyTiers: historyTiersConstraints,
 			metricsPort: number.integer().min(1).max(65535).optional().empty(null),
-			metricsHost: string.optional().empty(null),
+			metricsHost: bindHostConstraints,
 			fullText: Joi.object({
 				enabled: boolean.optional(),
 				intervalMilliseconds: number.integer().min(1000).max(2147483647).optional(),
@@ -835,6 +836,14 @@ function validateBareHost(value, helpers) {
 			`{{#label}} ${violation}; it must be a bare hostname or IP literal (no scheme, port, or path) because it is this node's identity`
 		);
 	}
+	return value;
+}
+
+// An empty listen() address binds every interface, so a bind host refuses one rather than treating it as unset.
+function validateBindHost(value, helpers) {
+	const violation = value === '' ? 'must not be empty' : bareHostViolation(value);
+	if (violation)
+		return helpers.message(`{{#label}} ${violation}; it must be a bare hostname or IP address to listen on`);
 	return value;
 }
 

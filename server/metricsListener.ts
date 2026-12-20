@@ -17,7 +17,7 @@ import type { MetricsFormat } from '../resources/analytics/metrics.ts';
 
 const log = loggerWithTag('metrics');
 
-export const DEFAULT_METRICS_HOST = '127.0.0.1';
+const DEFAULT_METRICS_HOST = '127.0.0.1';
 export const MAX_CONCURRENT_SCRAPES = 2;
 const RETRY_AFTER_SECONDS = '1';
 
@@ -28,6 +28,8 @@ export interface MetricsListenerOptions {
 	requestTimeout?: number;
 	/** Socket inactivity, which also ends a response whose client stopped reading. */
 	idleTimeout?: number;
+	/** How long one scrape may hold its slot, so a client that reads slowly cannot keep it. */
+	responseTimeout?: number;
 	connectionsCheckingInterval?: number;
 }
 
@@ -37,6 +39,7 @@ export interface MetricsListenerOptions {
  */
 export function createMetricsListener(options: MetricsListenerOptions): Server {
 	let scrapes = 0;
+	const responseTimeout = options.responseTimeout ?? 60_000;
 	const server = createServer(
 		{
 			headersTimeout: options.headersTimeout ?? 10_000,
@@ -44,60 +47,66 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 			keepAliveTimeout: 5_000,
 			connectionsCheckingInterval: options.connectionsCheckingInterval ?? 1_000,
 		},
-		(request, response) => {
-			// Closing, rather than letting Node drain a body nothing here reads.
-			const close: OutgoingHttpHeaders = carriesBody(request) ? { Connection: 'close' } : {};
-			const target = request.url ?? '';
-			const queryStart = target.indexOf('?');
-			if ((queryStart < 0 ? target : target.slice(0, queryStart)) !== '/metrics') return refuse(response, 404, close);
-			if (request.method !== 'GET' && request.method !== 'HEAD')
-				return refuse(response, 405, { ...close, Allow: 'GET, HEAD' });
-			if (close.Connection) return refuse(response, 413, close);
-			let negotiated: ReturnType<typeof metricsContentType>;
-			try {
-				negotiated = metricsContentType(request.headers.accept);
-			} catch {
-				return refuse(response, 406, { Vary: 'Accept' });
-			}
-			const gzip = acceptsGzip(request.headers['accept-encoding']);
-			// The same headers the operations route sends, where @fastify/compress adds accept-encoding only when it compresses.
-			const headers: OutgoingHttpHeaders = {
-				'Content-Type': negotiated.contentType,
-				'Vary': gzip ? 'Accept, accept-encoding' : 'Accept',
-				'Cache-Control': 'no-store',
-			};
-			if (gzip) headers['Content-Encoding'] = 'gzip';
-			if (request.method === 'HEAD') {
-				response.writeHead(200, headers);
-				return response.end();
-			}
-			if (scrapes >= MAX_CONCURRENT_SCRAPES) return refuse(response, 503, { 'Retry-After': RETRY_AFTER_SECONDS });
-			let source: Readable;
-			try {
-				source = Readable.from(options.scrape(negotiated.format), { objectMode: false });
-			} catch (error) {
-				log.error?.('Unable to start a metrics scrape', error);
-				return refuse(response, 500);
-			}
-			scrapes++;
-			response.writeHead(200, headers);
-			// pipeline calls back only after the source's iterator return() settles, so a client that disconnects keeps
-			// its slot until the render has actually stopped.
-			const settled = (error: NodeJS.ErrnoException | null) => {
-				scrapes--;
-				if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') log.warn?.('Metrics scrape failed', error);
-			};
-			if (gzip) pipeline(source, createGzip(), response, settled);
-			else pipeline(source, response, settled);
-		}
+		handle
 	);
+	// With a listener here Node sends no interim 100 Continue, so a client waiting on one sends no body.
+	server.on('checkContinue', handle);
 	server.timeout = options.idleTimeout ?? 30_000;
 	return server;
+
+	function handle(request: IncomingMessage, response: ServerResponse) {
+		// Closing, rather than letting Node drain a body nothing here reads.
+		const close: OutgoingHttpHeaders = carriesBody(request) ? { Connection: 'close' } : {};
+		const target = request.url ?? '';
+		const queryStart = target.indexOf('?');
+		if ((queryStart < 0 ? target : target.slice(0, queryStart)) !== '/metrics') return refuse(response, 404, close);
+		if (request.method !== 'GET' && request.method !== 'HEAD')
+			return refuse(response, 405, { ...close, Allow: 'GET, HEAD' });
+		if (close.Connection) return refuse(response, 413, close);
+		let negotiated: ReturnType<typeof metricsContentType>;
+		try {
+			negotiated = metricsContentType(request.headers.accept);
+		} catch {
+			return refuse(response, 406, { Vary: 'Accept' });
+		}
+		const gzip = acceptsGzip(request.headers['accept-encoding']);
+		// The same headers the operations route sends, where @fastify/compress adds accept-encoding only when it compresses.
+		const headers: OutgoingHttpHeaders = {
+			'Content-Type': negotiated.contentType,
+			'Vary': gzip ? 'Accept, accept-encoding' : 'Accept',
+			'Cache-Control': 'no-store',
+		};
+		if (gzip) headers['Content-Encoding'] = 'gzip';
+		if (request.method === 'HEAD') {
+			response.writeHead(200, headers);
+			return response.end();
+		}
+		if (scrapes >= MAX_CONCURRENT_SCRAPES) return refuse(response, 503, { 'Retry-After': RETRY_AFTER_SECONDS });
+		let source: Readable;
+		try {
+			source = Readable.from(options.scrape(negotiated.format), { objectMode: false });
+		} catch (error) {
+			log.error?.('Unable to start a metrics scrape', error);
+			return refuse(response, 500);
+		}
+		scrapes++;
+		response.writeHead(200, headers);
+		const deadline = setTimeout(() => response.destroy(), responseTimeout);
+		// pipeline calls back only after the source's iterator return() settles, so a client that disconnects keeps
+		// its slot until the render has actually stopped.
+		const settled = (error: NodeJS.ErrnoException | null) => {
+			clearTimeout(deadline);
+			scrapes--;
+			if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') log.warn?.('Metrics scrape failed', error);
+		};
+		if (gzip) pipeline(source, createGzip(), response, settled);
+		else pipeline(source, response, settled);
+	}
 }
 
 function carriesBody(request: IncomingMessage) {
 	const length = request.headers['content-length'];
-	return request.headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
+	return request.headers['transfer-encoding'] !== undefined || (length !== undefined && Number(length) !== 0);
 }
 
 function refuse(response: ServerResponse, status: number, headers: OutgoingHttpHeaders = {}) {
@@ -105,7 +114,6 @@ function refuse(response: ServerResponse, status: number, headers: OutgoingHttpH
 	response.end();
 }
 
-/** Whether the client takes gzip: listed (or `x-gzip`), or covered by `*`, with a nonzero weight. */
 export function acceptsGzip(acceptEncoding: string | undefined) {
 	if (!acceptEncoding) return false;
 	let gzipWeight: number | undefined;
@@ -123,39 +131,46 @@ export function acceptsGzip(acceptEncoding: string | undefined) {
 	return (gzipWeight ?? wildcardWeight) > 0;
 }
 
-/**
- * Open the listener `analytics.metricsPort` asks for, on `analytics.metricsHost`. Called once on the main thread after
- * every worker has bound its own ports, so a colliding metrics port is the one that fails. A failure is logged, never
- * thrown: metrics must not stop a node from serving.
- */
+/** A failure is logged, never thrown: metrics must not stop a node from serving. */
 export async function startMetricsListener(): Promise<Server | undefined> {
 	const configuredPort = env.get(CONFIG_PARAMS.ANALYTICS_METRICSPORT);
-	if (configuredPort == null) return;
+	if (configuredPort == null || String(configuredPort).trim() === '') return;
 	const port = Number(configuredPort);
-	const host = env.get(CONFIG_PARAMS.ANALYTICS_METRICSHOST) ?? DEFAULT_METRICS_HOST;
+	if (!Number.isInteger(port) || port < 1 || port > 65535) {
+		log.error?.('Not serving metrics: analytics.metricsPort must be a TCP port from 1 to 65535');
+		return;
+	}
+	const configuredHost = env.get(CONFIG_PARAMS.ANALYTICS_METRICSHOST);
+	// A blank host would make listen() bind every interface.
+	const host =
+		typeof configuredHost === 'string' && configuredHost.trim() ? configuredHost.trim() : DEFAULT_METRICS_HOST;
 	const { scrapeRegisteredMetrics } = await import('./serverHelpers/serverUtilities.ts');
 	if (isProcessShuttingDown()) return;
 	const server = createMetricsListener({ scrape: scrapeRegisteredMetrics });
-	// Main's shutdown runs drains before it closes its servers, scopes and analytics; this listener is not in SERVERS.
+	// Main's shutdown runs drains before it closes its servers; this listener is not in SERVERS.
 	const unregister = registerShutdownDrain({ hasWork: () => false, drain: () => closeListener(server) });
 	server.once('close', unregister);
-	try {
-		await new Promise<void>((resolve, reject) => {
-			server.once('error', reject);
-			server.listen(port, host, () => {
-				server.off('error', reject);
-				resolve();
-			});
+	const listening = await new Promise<boolean>((resolve) => {
+		const refused = (error: Error) => {
+			server.off('close', drained);
+			unregister();
+			log.error?.(`Unable to serve metrics on ${host}:${port}`, error);
+			resolve(false);
+		};
+		// A drain during the host lookup closes the server before it listens, so the listen callback never runs.
+		const drained = () => {
+			server.off('error', refused);
+			resolve(false);
+		};
+		server.once('error', refused);
+		server.once('close', drained);
+		server.listen(port, host, () => {
+			server.off('error', refused);
+			server.off('close', drained);
+			resolve(true);
 		});
-	} catch (error) {
-		unregister();
-		log.error?.(`Unable to serve metrics on ${host}:${port}`, error);
-		return;
-	}
-	if (isProcessShuttingDown()) {
-		await closeListener(server);
-		return;
-	}
+	});
+	if (!listening) return;
 	server.on('error', (error) => log.error?.('Metrics listener error', error));
 	log.info?.(`Serving GET /metrics without authentication on ${host}:${port}`);
 	return server;

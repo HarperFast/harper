@@ -274,8 +274,9 @@ async function main(calledByInstall = false) {
 		await startHTTPThreads(configuredHttpThreadCount());
 		logRollbackHold();
 		// After every worker has bound its ports, so a metrics port that collides with one of them is the one refused.
+		// Not awaited: resolving metricsHost must not hold up startup.
 		if (env.get(CONFIG_PARAMS.ANALYTICS_METRICSPORT) != null) {
-			await import('../server/metricsListener.ts')
+			void import('../server/metricsListener.ts')
 				.then(({ startMetricsListener }) => startMetricsListener())
 				.catch((error) => hdbLogger.error('Unable to start the metrics listener', error));
 		}

@@ -248,7 +248,7 @@ describe('Test configValidator module', () => {
 			}
 		});
 
-		it('analytics.metricsPort accepts a TCP port or nothing, and metricsHost a host name', () => {
+		it('analytics.metricsPort accepts a TCP port or nothing, and metricsHost a bare host to listen on', () => {
 			for (const metricsPort of [undefined, null, 1, 9927, 65535]) {
 				const config = testUtils.deepClone(FAKE_CONFIG);
 				config.analytics = { aggregatePeriod: 60, metricsPort, metricsHost: '10.0.0.5' };
@@ -259,10 +259,19 @@ describe('Test configValidator module', () => {
 				config.analytics = { aggregatePeriod: 60, metricsPort };
 				assert.ok(configValidator(config).error, `${metricsPort} is refused`);
 			}
-			for (const metricsHost of ['', 9927, true]) {
+			for (const metricsHost of [null, 'localhost', '::1', 'metrics.internal']) {
 				const config = testUtils.deepClone(FAKE_CONFIG);
 				config.analytics = { aggregatePeriod: 60, metricsPort: 9927, metricsHost };
-				assert.ok(configValidator(config).error, `${metricsHost} is refused`);
+				assert.strictEqual(configValidator(config).error, undefined, `${metricsHost} is accepted`);
+			}
+			for (const metricsHost of ['', ' ', 'http://10.0.0.5', '10.0.0.5:9927', '[fd00::5]', 9927, true]) {
+				const config = testUtils.deepClone(FAKE_CONFIG);
+				config.analytics = { aggregatePeriod: 60, metricsPort: 9927, metricsHost };
+				const { error } = configValidator(config);
+				assert.ok(error, `${metricsHost} is refused`);
+				if (typeof metricsHost === 'string' && metricsHost.trim()) {
+					assert.ok(!error.message.includes(metricsHost), `the refusal does not echo ${metricsHost}`);
+				}
 			}
 		});
 

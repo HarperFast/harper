@@ -40,7 +40,9 @@ With analytics disabled or the node in read-only mode from startup, only start t
 
 <VersionBadge version="v5.5.0" />
 
-A collector that cannot hold Harper credentials can scrape a separate listener instead. Set `analytics.metricsPort`, and Harper's main thread opens a plain HTTP listener (no TLS) on that port at `analytics.metricsHost`, which defaults to `127.0.0.1`. Leave `metricsPort` unset and no listener is opened.
+A collector that cannot hold Harper credentials can scrape a separate listener instead. Set `analytics.metricsPort`, and Harper's main thread opens a plain HTTP listener (no TLS) on that port at `analytics.metricsHost`. Leave `metricsPort` unset and no listener is opened.
+
+The default host is `127.0.0.1`, the IPv4 loopback address only. A collector on the same machine must connect to `127.0.0.1`; `localhost` can resolve to `::1`, where nothing listens.
 
 ```yaml
 analytics:
@@ -48,9 +50,10 @@ analytics:
   metricsHost: 10.0.0.5 # an address only your collector can reach
 ```
 
-- It serves `GET /metrics` with the same formats, `Accept` handling, totals and headers as the operations server. It compresses with gzip when the collector asks for it. `HEAD /metrics` returns the headers only.
-- Every other path gets an empty 404, other methods an empty 405, and a request with a body an empty 413.
-- It runs at most two scrapes at a time. A third gets `503` with `Retry-After: 1`. It closes connections that are slow to send their headers or stop reading the response.
+- It serves `GET /metrics` with the same formats, `Accept` handling, totals and headers as the operations server. The only compression it offers is gzip, when the collector accepts it.
+- `HEAD /metrics` returns the headers only. It does not run a scrape, so it does not start the totals.
+- Harper checks the path first, then the method, then the body. Any other path gets an empty 404, `/metrics` with another method an empty 405, and a `GET` with a body an empty 413. It closes the connection after refusing a body instead of reading it.
+- It runs at most two scrapes at a time. A third gets `503` with `Retry-After: 1`. It closes connections that are slow to send their headers or stop reading, and ends any response still running after 60 seconds.
 - Harper reads both settings at startup, so restart after changing them. If the port cannot be bound, Harper logs an error and runs without the listener.
 
 The listener checks no `Authorization` header, cookie or client certificate, and attaches no Harper user. It is not affected by [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) and does not need the `get_analytics` permission. Which port a request arrives on is the only access control.
