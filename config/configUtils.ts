@@ -1151,14 +1151,12 @@ function validateConfig(configDoc, skipFsValidation = false) {
 	// silently claimed by whichever binds first (the operations server), leaving the http server — and its WebSocket
 	// upgrade handler — unable to bind. That presents as secure-port WebSocket upgrades hanging. Fail loudly here rather
 	// than letting the collision go undetected. (mqtt websocket intentionally shares http.port and replication defaults
-	// to the operations port, so only the http, operationsApi and analytics.metricsPort ports are checked against each
-	// other.) See issue #1412.
+	// to the operations port, so only the http/operationsApi pairing is checked.) See issue #1412.
 	const configuredPorts = [
 		['http.port', configJson.http?.port],
 		['http.securePort', configJson.http?.securePort],
 		['operationsApi.network.port', configJson.operationsApi?.network?.port],
 		['operationsApi.network.securePort', configJson.operationsApi?.network?.securePort],
-		['analytics.metricsPort', configJson.analytics?.metricsPort],
 	];
 	const portLabels = new Map();
 	for (const [label, value] of configuredPorts) {

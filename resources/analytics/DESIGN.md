@@ -176,7 +176,8 @@ that may hold a cutover, and creates none, and its directory is nested under `` 
 
 `scrapeMetrics` arms one main-thread accumulator on the first scrape: after `chooseOperation` authorizes
 `get_analytics`, or on a `GET` to the metrics listener, which authorizes nothing.
-Only the internal dispatch argument and ITC envelope select that iterable. The HTTP body cannot select it.
+On the operations path, only the internal dispatch argument and ITC envelope select that iterable; the HTTP body
+cannot select it.
 `recordAnalytics` offers each new report once, including a period that straddles activation.
 The accumulator folds reports in arrival order even when a fold yields. The first report can always
 run. A busy fold refuses work past 65,536 pending rows and counts the skipped rows without delaying storage.

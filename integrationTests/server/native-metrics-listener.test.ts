@@ -1,12 +1,13 @@
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual, match, doesNotMatch } from 'node:assert';
-import { cp, mkdtemp } from 'node:fs/promises';
+import { cp, mkdtemp, readFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse, value } from 'promtext';
 import {
 	getNextAvailableLoopbackAddress,
+	OPERATIONS_API_PORT,
 	startHarper,
 	teardownHarper,
 	type ContextWithHarper,
@@ -15,7 +16,7 @@ import { waitFor } from '../../unitTests/waitFor.js';
 // @ts-expect-error utils/client.mjs has no type declarations
 import { createApiClient } from '../apiTests/utils/client.mjs';
 
-const METRICS_PORT = 9927;
+const METRICS_PORT = 9929;
 
 function probe(host: string, port: number) {
 	return new Promise<string>((resolve) => {
@@ -131,5 +132,36 @@ suite('metrics listener without credentials', (ctx: ContextWithHarper) => {
 		if (hostname === '127.0.0.1') return t.skip('the instance address is the default loopback address');
 		strictEqual(await probe(hostname, METRICS_PORT), 'connected');
 		strictEqual(await probe('127.0.0.1', METRICS_PORT), 'ECONNREFUSED');
+	});
+});
+
+suite('metrics listener on a port Harper already serves', (ctx: ContextWithHarper) => {
+	before(async () => {
+		const hostname = await getNextAvailableLoopbackAddress();
+		const dataRootDir = await mkdtemp(
+			join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-metrics-listener-collision-')
+		);
+		ctx.harper = { dataRootDir, hostname } as ContextWithHarper['harper'];
+		await startHarper(ctx, {
+			config: { threads: { count: 1 }, analytics: { metricsPort: OPERATIONS_API_PORT, metricsHost: hostname } },
+			env: { AUTHENTICATION_AUTHORIZELOCAL: 'false' },
+		});
+	});
+	after(async () => teardownHarper(ctx));
+
+	test('starts, logs the refused bind and leaves the port to the operations API', async () => {
+		const log = join(ctx.harper.logDir ?? join(ctx.harper.dataRootDir, 'log'), 'hdb.log');
+		await waitFor(async () => (await readFile(log, 'utf8').catch(() => '')).includes('Unable to serve metrics'), {
+			timeout: 30_000,
+			interval: 200,
+		});
+		const metricsURL = new URL('/metrics', ctx.harper.operationsAPIURL).href;
+		const anonymous = await fetch(metricsURL, { headers: { accept: 'application/openmetrics-text; version=1.0.0' } });
+		strictEqual(anonymous.status, 401, await anonymous.text());
+		const { headers } = createApiClient(ctx.harper);
+		const authorized = await fetch(metricsURL, {
+			headers: { authorization: headers.Authorization, accept: 'application/openmetrics-text; version=1.0.0' },
+		});
+		strictEqual(authorized.status, 200, await authorized.text());
 	});
 });

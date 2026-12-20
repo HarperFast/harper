@@ -212,7 +212,7 @@ describe('metrics listener', function () {
 
 		it('closes rather than reads a request body', async () => {
 			const operation = JSON.stringify({ operation: 'describe_all' });
-			// HTTP/1.1 keeps these connections open unless the server is the one closing them.
+			// Raw sockets, since Node's client would ask for Connection: close itself.
 			const post = await exchange(
 				port,
 				`POST / HTTP/1.1\r\nHost: m\r\nContent-Type: application/json\r\nContent-Length: ${operation.length}\r\n\r\n${operation}`
@@ -241,9 +241,28 @@ describe('metrics listener', function () {
 
 	describe('accept-encoding', () => {
 		it('takes gzip only when the client gives it a nonzero weight', () => {
-			for (const header of ['gzip', 'GZIP', 'x-gzip', '*', 'deflate, gzip;q=0.5', 'gzip;q=0, gzip;q=1'])
+			for (const header of [
+				'gzip',
+				'GZIP',
+				'x-gzip',
+				'*',
+				'deflate, gzip;q=0.5',
+				'gzip;q=0, gzip;q=1',
+				'gzip;q=0.5, gzip;q=bad',
+				'*, *;q=0',
+			])
 				assert.strictEqual(acceptsGzip(header), true, header);
-			for (const header of [undefined, '', 'br', 'identity', 'gzip;q=0', 'gzip;q=0, *', '*;q=0', 'gzip;q=bad'])
+			for (const header of [
+				undefined,
+				'',
+				'br',
+				'identity',
+				'gzip;q=0',
+				'gzip;q=0, *',
+				'*;q=0',
+				'gzip;q=bad',
+				'gzip;q=2',
+			])
 				assert.strictEqual(acceptsGzip(header), false, String(header));
 		});
 	});
@@ -306,6 +325,31 @@ describe('metrics listener', function () {
 				held.held[0].release();
 				assert.strictEqual((await after).status, 200);
 				assert.strictEqual(endless.state.nextCalls, nextCalls, 'no render continued after its client left');
+			} finally {
+				for (const state of held.held) state.release();
+				await close(server);
+			}
+		});
+
+		it('frees the slots of pipelined scrapes when their connection closes', async () => {
+			const endless = endlessScrape();
+			const held = heldScrape();
+			let calls = 0;
+			const server = createMetricsListener({
+				scrape: (format) => (calls++ < MAX_CONCURRENT_SCRAPES ? endless.scrape(format) : held.scrape(format)),
+			});
+			const port = await listen(server);
+			try {
+				const pipelined = connect(port, '127.0.0.1', () =>
+					pipelined.write('GET /metrics HTTP/1.1\r\nHost: m\r\n\r\n'.repeat(MAX_CONCURRENT_SCRAPES))
+				);
+				pipelined.on('error', () => {});
+				pipelined.once('data', () => pipelined.destroy());
+				await waitFor(() => endless.state.returned === MAX_CONCURRENT_SCRAPES);
+				const after = send(port);
+				await waitFor(() => held.held.length === 1);
+				held.held[0].release();
+				assert.strictEqual((await after).status, 200);
 			} finally {
 				for (const state of held.held) state.release();
 				await close(server);
@@ -383,9 +427,19 @@ describe('metrics listener', function () {
 
 		it('opens no socket for a blank or out-of-range port', async () => {
 			const before = listeningServers();
-			for (const port of ['', ' ', 0, -1, 65536, 9927.5, 'metrics']) {
+			for (const port of ['', ' ', 0, -1, 65536, 9927.5, '9927.0', '1e3', 'metrics', true]) {
 				env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, port);
 				assert.strictEqual(await startMetricsListener(), undefined, JSON.stringify(port));
+			}
+			assert.strictEqual(listeningServers(), before);
+		});
+
+		it('opens no socket for a host that is not a bare host name or address', async () => {
+			env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, await freePort());
+			const before = listeningServers();
+			for (const host of ['http://user:secret@10.0.0.5', '10.0.0.5:9929', '[::1]']) {
+				env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSHOST, host);
+				assert.strictEqual(await startMetricsListener(), undefined, host);
 			}
 			assert.strictEqual(listeningServers(), before);
 		});

@@ -54,7 +54,7 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 
 	test('opens no metrics listener while analytics.metricsPort is unset', async () => {
 		const code = await new Promise<string>((done) => {
-			const socket = connect(9927, ctx.harper.hostname);
+			const socket = connect(9929, ctx.harper.hostname);
 			socket.once('connect', () => {
 				socket.destroy();
 				done('connected');

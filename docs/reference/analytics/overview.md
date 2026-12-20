@@ -26,7 +26,7 @@ Choose a format with the HTTP `Accept` header.
 | `application/openmetrics-text; version=1.0.0` | OpenMetrics, ending in `# EOF`. This is the default. |
 | `text/plain; version=0.0.4`                   | Prometheus text                                      |
 
-The first scrape starts the running totals, whether it is authorized on the operations server or arrives on the [metrics listener](#scraping-without-credentials). Harper includes each report received after that point in full.
+The first scrape starts the running totals, whether it is authorized on the operations server or arrives on the [metrics listener](#scraping-without-credentials). A `HEAD /metrics` on the operations server counts as a scrape; one on the metrics listener does not. Harper includes each report received after that point in full.
 The first reporting window can include earlier activity, especially for process and database counters. Use the first reading as a baseline.
 Every collector sees the same totals. Scrapes never clear them. A worker restart keeps them, and a process restart clears them.
 Use `rate()` or `increase()` for changes between scrapes. `harper_process_start_time_seconds` gives the process start time in Unix seconds.
@@ -46,7 +46,7 @@ The default host is `127.0.0.1`, the IPv4 loopback address only. A collector on 
 
 ```yaml
 analytics:
-  metricsPort: 9927
+  metricsPort: 9929
   metricsHost: 10.0.0.5 # an address only your collector can reach
 ```
 
@@ -54,7 +54,7 @@ analytics:
 - `HEAD /metrics` returns the headers only. It does not run a scrape, so it does not start the totals.
 - Harper checks the path first, then the method, then the body. Any other path gets an empty 404, `/metrics` with another method an empty 405, and a `GET` with a body an empty 413. It closes the connection after refusing a body instead of reading it.
 - It runs at most two scrapes at a time. A third gets `503` with `Retry-After: 1`. It closes connections that are slow to send their headers or stop reading, and ends any response still running after 60 seconds.
-- Harper reads both settings at startup, so restart after changing them. If the port cannot be bound, Harper logs an error and runs without the listener.
+- Harper reads both settings at startup, so restart after changing them. Harper opens the listener after its own ports, so a `metricsPort` that is already in use, by Harper or anything else, is the one refused: Harper logs an error and runs without the listener.
 
 The listener checks no `Authorization` header, cookie or client certificate, and attaches no Harper user. It is not affected by [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) and does not need the `get_analytics` permission. Which port a request arrives on is the only access control.
 

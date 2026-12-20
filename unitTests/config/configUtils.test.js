@@ -931,28 +931,6 @@ describe('Test configUtils module', () => {
 			);
 		});
 
-		it('Test error is thrown if analytics.metricsPort collides with the operations port', () => {
-			const fake_config_doc = {
-				toJSON: () => ({
-					http: { port: 9926 },
-					operationsApi: { network: { port: 9925 } },
-					analytics: { metricsPort: 9925 },
-				}),
-				setIn: () => {},
-			};
-
-			let error;
-			try {
-				validate_config(fake_config_doc);
-			} catch (err) {
-				error = err;
-			}
-
-			expect(error?.message, `Error was: ${error}`).to.equal(
-				'Harper config file validation error: operationsApi.network.port and analytics.metricsPort cannot be the same value (9925)'
-			);
-		});
-
 		it('Test collision is detected when one port is a string and the other a number', () => {
 			const fake_config_doc = {
 				toJSON: () => ({

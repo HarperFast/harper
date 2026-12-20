@@ -9,6 +9,7 @@ import { Readable, pipeline } from 'node:stream';
 import { createGzip } from 'node:zlib';
 import * as env from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
+import { bareHostViolation } from '../utility/nodeIdentity.ts';
 import { loggerWithTag } from '../utility/logging/harper_logger.ts';
 import { registerShutdownDrain } from '../components/shutdownDrain.ts';
 import { isProcessShuttingDown } from './threads/manageThreads.ts';
@@ -28,7 +29,6 @@ export interface MetricsListenerOptions {
 	requestTimeout?: number;
 	/** Socket inactivity, which also ends a response whose client stopped reading. */
 	idleTimeout?: number;
-	/** How long one scrape may hold its slot, so a client that reads slowly cannot keep it. */
 	responseTimeout?: number;
 	connectionsCheckingInterval?: number;
 }
@@ -91,12 +91,27 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 		}
 		scrapes++;
 		response.writeHead(200, headers);
-		const deadline = setTimeout(() => response.destroy(), responseTimeout);
-		// pipeline calls back only after the source's iterator return() settles, so a client that disconnects keeps
-		// its slot until the render has actually stopped.
-		const settled = (error: NodeJS.ErrnoException | null) => {
+		const socket = request.socket;
+		// A response pipelined behind another has no socket yet, so neither its closing nor destroy() can be relied on
+		// to stop the render: the source is destroyed directly.
+		const abandon = () => source.destroy();
+		const deadline = setTimeout(() => {
+			abandon();
+			response.destroy();
+		}, responseTimeout);
+		socket?.once('close', abandon);
+		let released = false;
+		// The source closes only after the iterator's return() settles, so a slot frees once its render has stopped.
+		const release = () => {
+			if (released) return;
+			released = true;
 			clearTimeout(deadline);
+			socket?.off('close', abandon);
 			scrapes--;
+		};
+		source.once('close', release);
+		const settled = (error: NodeJS.ErrnoException | null) => {
+			release();
 			if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') log.warn?.('Metrics scrape failed', error);
 		};
 		if (gzip) pipeline(source, createGzip(), response, settled);
@@ -125,18 +140,20 @@ export function acceptsGzip(acceptEncoding: string | undefined) {
 			const [name, value] = param.split(/\s*=\s*/);
 			if (name === 'q') weight = Number(value);
 		}
+		if (!(weight >= 0 && weight <= 1)) weight = 0;
 		if (coding === 'gzip' || coding === 'x-gzip') gzipWeight = Math.max(gzipWeight ?? 0, weight);
-		else if (coding === '*') wildcardWeight = weight;
+		else if (coding === '*') wildcardWeight = Math.max(wildcardWeight, weight);
 	}
 	return (gzipWeight ?? wildcardWeight) > 0;
 }
 
 /** A failure is logged, never thrown: metrics must not stop a node from serving. */
 export async function startMetricsListener(): Promise<Server | undefined> {
+	// Config validation sees only the documented spelling; a key differing in case reaches these settings unchecked.
 	const configuredPort = env.get(CONFIG_PARAMS.ANALYTICS_METRICSPORT);
 	if (configuredPort == null || String(configuredPort).trim() === '') return;
-	const port = Number(configuredPort);
-	if (!Number.isInteger(port) || port < 1 || port > 65535) {
+	const port = /^\d+$/.test(String(configuredPort).trim()) ? Number(configuredPort) : NaN;
+	if (!(port >= 1 && port <= 65535)) {
 		log.error?.('Not serving metrics: analytics.metricsPort must be a TCP port from 1 to 65535');
 		return;
 	}
@@ -144,6 +161,11 @@ export async function startMetricsListener(): Promise<Server | undefined> {
 	// A blank host would make listen() bind every interface.
 	const host =
 		typeof configuredHost === 'string' && configuredHost.trim() ? configuredHost.trim() : DEFAULT_METRICS_HOST;
+	const violation = bareHostViolation(host);
+	if (violation) {
+		log.error?.(`Not serving metrics: analytics.metricsHost ${violation}`);
+		return;
+	}
 	const { scrapeRegisteredMetrics } = await import('./serverHelpers/serverUtilities.ts');
 	if (isProcessShuttingDown()) return;
 	const server = createMetricsListener({ scrape: scrapeRegisteredMetrics });
@@ -158,10 +180,8 @@ export async function startMetricsListener(): Promise<Server | undefined> {
 			resolve(false);
 		};
 		// A drain during the host lookup closes the server before it listens, so the listen callback never runs.
-		const drained = () => {
-			server.off('error', refused);
-			resolve(false);
-		};
+		// `refused` stays attached in case the lookup still reports an error.
+		const drained = () => resolve(false);
 		server.once('error', refused);
 		server.once('close', drained);
 		server.listen(port, host, () => {
@@ -171,6 +191,10 @@ export async function startMetricsListener(): Promise<Server | undefined> {
 		});
 	});
 	if (!listening) return;
+	if (isProcessShuttingDown()) {
+		await closeListener(server);
+		return;
+	}
 	server.on('error', (error) => log.error?.('Metrics listener error', error));
 	log.info?.(`Serving GET /metrics without authentication on ${host}:${port}`);
 	return server;
