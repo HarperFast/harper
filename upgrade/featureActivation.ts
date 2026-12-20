@@ -269,21 +269,26 @@ export function adoptExistingRoot(recordedVersions: unknown[]): void {
 		forgetResolved();
 	}
 	load();
-	if (!stateRoot || unknownReason !== 'missing' || Atomics.load(live, 0) !== 0) return;
+	if (!stateRoot) return;
 	const packedVersions = recordedVersions.map(packReleaseVersion);
 	const upgradingFrom = packedVersions.at(-1);
 	if (!upgradingFrom || packedVersions.some((packed) => packed === 0 || packed >= FIRST_GATED)) return;
+	// Nothing has stamped the gate's first release yet. A record found here may be a rename an earlier
+	// start never synced, so it is written again, and an absent one is written for the first time.
+	const recorded = Atomics.load(live, 0);
+	if (recorded === 0 && unknownReason !== 'missing') return;
 	try {
-		writeStateFile(stateRoot, upgradingFrom);
+		writeStateFile(stateRoot, recorded || upgradingFrom);
 	} catch (error) {
 		// The caller stamps the running version next. Stamped without this record, the root could never
 		// be told from one that lost its file, and the only way out of that state closes the rollback.
-		// A rename that landed without its directory sync is removed, so the next start writes it again.
-		rmSync(join(stateRoot, FEATURE_ACTIVATION_FILE), { force: true });
+		// A first write that landed without its directory sync is removed, so the next start repeats it.
+		if (!recorded) rmSync(join(stateRoot, FEATURE_ACTIVATION_FILE), { force: true });
 		(error as Error).message =
 			`Could not record the version this node is upgrading from in ${FEATURE_ACTIVATION_FILE}: ${(error as Error).message}`;
 		throw error;
 	}
+	if (recorded) return;
 	startup = upgradingFrom;
 	setActivated(upgradingFrom);
 }
@@ -365,10 +370,10 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 	}
 	const previous = Atomics.load(live, 0);
 	if (previous < running) {
-		const recorded = readStateFile(stateRoot).activated;
-		if (recorded > running) {
+		const recorded = readStateFile(stateRoot);
+		if (recorded.activated > running) {
 			throw new ServerError(
-				`${FEATURE_ACTIVATION_FILE} records ${unpack(recorded)}, above the version this process read and the version it runs, so nothing was changed; restart ${runningVersion} to read it`,
+				`${FEATURE_ACTIVATION_FILE} records ${unpack(recorded.activated)}, above the version this process read and the version it runs, so nothing was changed; restart ${runningVersion} to read it`,
 				409
 			);
 		}
@@ -378,9 +383,9 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 			harperLogger.error(`Could not write ${FEATURE_ACTIVATION_FILE}`, error);
 			// The rename can land before the directory sync that fails, so only reading the earlier value
 			// back shows that nothing changed.
-			const left = readStateFile(stateRoot).activated;
+			const left = readStateFile(stateRoot);
 			throw new ServerError(
-				left === recorded && left < running
+				left.activated === recorded.activated && left.reason === recorded.reason && left.activated < running
 					? `The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);

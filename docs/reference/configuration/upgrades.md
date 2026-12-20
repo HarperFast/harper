@@ -71,7 +71,7 @@ Each node keeps one value, its _activated version_: the newest `major.minor` who
 
 `activated` lists the features this call turned on. `restartRequired` names the ones that take effect only when the Harper process next starts: run [`restart`](../operations-api/operations.md#restart), or restart the service or container. [`restart_service`](../operations-api/operations.md#restart_service) restarts worker threads inside the same process and is not enough.
 
-Calling it again is safe. When nothing is waiting the response has empty lists and the node is unchanged. There is no way to lower the activated version, to activate one feature and not another, or to activate on a timer.
+Calling it again is safe: once the activated version is the running version, the response has empty lists and nothing changes. On a node with no feature waiting, the first call still raises the activated version, and its lists are empty. There is no way to lower the activated version, to activate one feature and not another, or to activate on a timer.
 
 The operation acts on the node that receives it. In a cluster, run it on each node.
 

@@ -176,9 +176,12 @@ if (!target) {
 				deepStrictEqual(await readAll(NEW_TABLE), expectedRows(NEW_TABLE), `${v}: ${NEW_TABLE} after writing`);
 			});
 
-			// Written by hand, so this holds whatever a later gated feature writes once it is on.
+			// The file is written here rather than by activating, so the step does not depend on what an
+			// activated feature goes on to write.
 			test(`${v} starts cleanly when ${STATE_FILE} names the running version`, async () => {
 				await killHarper(ctx);
+				const afterRollback = stateFile();
+				deepStrictEqual(afterRollback, { activatedVersion: previousMinor }, `${v} left the file as it found it`);
 				writeStateFile({ activatedVersion: RUNNING_MINOR });
 				try {
 					await startTarget();
@@ -186,7 +189,7 @@ if (!target) {
 					deepStrictEqual(stateFile(), { activatedVersion: RUNNING_MINOR }, `${v} leaves the file alone`);
 					await killHarper(ctx);
 				} finally {
-					writeStateFile({ activatedVersion: previousMinor });
+					writeStateFile(afterRollback);
 				}
 				await startTarget();
 			});
