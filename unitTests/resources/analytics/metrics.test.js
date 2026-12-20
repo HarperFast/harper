@@ -145,12 +145,25 @@ describe('native metrics', () => {
 		assert.strictEqual(await read(), 0);
 		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_closingHandles'), 0);
 		await metrics.report(2, [row], live);
+		assert.strictEqual(await read(), 1);
 		metrics.removeThread(2);
 		assert.strictEqual(await read(), 0);
 		const queued = Promise.all([metrics.report(1, [row], live), metrics.report(2, [row], live)]);
 		metrics.clearFullText();
 		await queued;
 		assert.strictEqual(await read(), 0);
+	});
+
+	it('keeps a live overflow reading when another full-text index closes', async () => {
+		const index = { metric: 'fulltext', perThread: true, activeHandles: 4, path: 'x'.repeat(257) };
+		const closed = { ...index, activeHandles: 0, path: 'y'.repeat(257) };
+		for (const rows of [
+			[index, closed],
+			[closed, index],
+		]) {
+			await metrics.report(1, rows, live);
+			assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_activeHandles', { path: '(other)' }), 4);
+		}
 	});
 
 	it('retires absent storage gauges after the collection completes and keeps their counters', async () => {
@@ -281,7 +294,8 @@ describe('native metrics', () => {
 		await metrics.report(1, rows, live);
 		const event = { metric: 'success', path: 'p', count: 4, total: 3 };
 		metrics.collect({ metric: 'disk', database: 'db', size: 100, logSize: 20 });
-		await metrics.report(2, [event, rows[0], event], live);
+		await metrics.report(2, [event, rows[0], event, { metric: 'success', path: 'p', count: 2 }], live);
+		await metrics.report(2, [{ ...rows[0], newA: 1, newB: 1 }], live);
 		await metrics.report(
 			2,
 			[
@@ -294,8 +308,9 @@ describe('native metrics', () => {
 		assert.strictEqual(value(result, 'harper_disk_size', { path: '(other)' }), 100);
 		assert.strictEqual(value(result, 'harper_disk_logSize', { path: '(other)' }), 20);
 		assert.strictEqual(value(result, 'harper_final_total'), 2);
-		assert.strictEqual(value(result, 'harper_metrics_dropped_total'), 1);
-		assert.strictEqual(value(result, 'harper_success_total', { path: '(other)' }), 8);
+		assert.strictEqual(value(result, 'harper_metrics_dropped_total'), 3);
+		assert.strictEqual(value(result, 'harper_metric0_total', { path: '0' }), 3);
+		assert.strictEqual(value(result, 'harper_success_total', { path: '(other)' }), 10);
 		assert.strictEqual(value(result, 'harper_success_sum_total', { path: '(other)' }), 6);
 	});
 

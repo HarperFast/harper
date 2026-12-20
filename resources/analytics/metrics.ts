@@ -21,9 +21,13 @@ interface Point {
 	overflowCycle?: number;
 	storageCycle?: number;
 }
+interface Dictionary {
+	keys: Set<string>;
+	fields: Map<string, Family>;
+	closed: boolean;
+}
 interface Family {
 	metric: string;
-	field: string;
 	kind: Kind;
 	points: Map<string, Point>;
 }
@@ -55,6 +59,7 @@ export const MAX_SCRAPE_SERIES = 4096;
 export const MAX_PENDING_ROWS = 16 * MAX_SCRAPE_SERIES;
 
 function escapeLabel(value: string): string {
+	if (value.isWellFormed() && !/["\\\n]/.test(value)) return value;
 	return value.toWellFormed().replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n');
 }
 
@@ -66,7 +71,7 @@ function labelsFor(row: Metric, knownOperation: (name: string) => boolean): stri
 		!HTTP_METHODS.has(row.method)
 	)
 		return OTHER;
-	const labels = [];
+	let labels = '';
 	for (const key of LABELS) {
 		const value = row[key];
 		if (value == null || value === '') continue;
@@ -74,10 +79,10 @@ function labelsFor(row: Metric, knownOperation: (name: string) => boolean): stri
 		const text = String(value);
 		if (text.length > MAX_LABEL_LENGTH || (key === 'path' && row.type === 'operation' && !knownOperation(text)))
 			return OTHER;
-		labels.push(key + '="' + escapeLabel(text) + '"');
+		if (labels) labels += ',';
+		labels += key + '="' + escapeLabel(text) + '"';
 	}
-	const key = labels.join(',');
-	return Buffer.byteLength(key) > MAX_LABEL_LENGTH ? OTHER : key;
+	return Buffer.byteLength(labels) > MAX_LABEL_LENGTH ? OTHER : labels;
 }
 
 function header(name: string, family: Family, open: boolean): string {
@@ -131,7 +136,7 @@ function fixedMetrics(open: boolean, dropped: number): string {
 }
 
 export class Metrics {
-	#series = new Map<string, Set<string>>();
+	#series = new Map<string, Dictionary>();
 	#families = new Map<string, Family>();
 	#reserved = new Set([
 		'harper_build',
@@ -157,13 +162,14 @@ export class Metrics {
 	}
 
 	#point(metric: string, field: string, kind: Kind, labels: string): Point | undefined {
-		const name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
-		let family = this.#families.get(name);
+		const series = this.#series.get(metric)!;
+		let family = series.fields.get(field);
 		if (!family) {
 			if (this.#families.size >= MAX_METRICS) {
 				this.#dropped++;
 				return;
 			}
+			const name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
 			const suffixes =
 				kind === 'histogram'
 					? ['', '_bucket', '_count', '_sum', '_created']
@@ -172,26 +178,23 @@ export class Metrics {
 						: [''];
 			if (suffixes.some((suffix) => this.#reserved.has(name + suffix))) return;
 			for (const suffix of suffixes) this.#reserved.add(name + suffix);
-			this.#families.set(name, (family = { metric, field, kind, points: new Map() }));
-		} else if (family.metric !== metric || family.field !== field || family.kind !== kind) return;
+			this.#families.set(name, (family = { metric, kind, points: new Map() }));
+			series.fields.set(field, family);
+		} else if (family.kind !== kind) return;
 		const existing = family.points.get(labels);
 		if (existing) return existing;
 		// Overflow has its own slot per family and must keep accumulating after either cap.
 		if (labels !== OTHER) {
-			let series = this.#series.get(metric);
-			if (this.#admitted >= MAX_SCRAPE_SERIES && series?.has(labels)) {
+			const full = series.closed || this.#admitted >= MAX_SCRAPE_SERIES;
+			const known = series.keys.has(labels);
+			if (full && known) {
 				// A new field cannot move an already pinned identity into another series.
 				this.#dropped++;
 				return;
 			}
-			if (
-				this.#admitted >= MAX_SCRAPE_SERIES ||
-				seriesOverflows(series?.has(labels) ?? false, series?.size ?? 0, MAX_METRIC_SERIES)
-			)
-				labels = OTHER;
+			if (full || seriesOverflows(known, series.keys.size, MAX_METRIC_SERIES)) labels = OTHER;
 			else {
-				if (!series) this.#series.set(metric, (series = new Set()));
-				series.add(labels);
+				series.keys.add(labels);
 				this.#admitted++;
 			}
 		}
@@ -207,7 +210,15 @@ export class Metrics {
 	#record(row: Metric, gauges?: Map<Point, number>, counters?: readonly string[]) {
 		const { metric, distribution, count, total } = row;
 		if (typeof metric !== 'string' || !metric || metric.length > MAX_LABEL_LENGTH) return;
-		let labels = labelsFor(row, this.#knownOperation);
+		let series = this.#series.get(metric);
+		if (!series) {
+			if (this.#series.size >= MAX_METRICS) {
+				this.#dropped++;
+				return;
+			}
+			this.#series.set(metric, (series = { keys: new Set(), fields: new Map(), closed: false }));
+		}
+		const labels = labelsFor(row, this.#knownOperation);
 
 		if (Array.isArray(distribution)) {
 			if (!Number.isFinite(row.mean) || !Number.isSafeInteger(count) || count <= 0) return;
@@ -240,15 +251,24 @@ export class Metrics {
 			point.value += sum;
 			return;
 		}
-		const entries = Object.entries(row);
-		// Keep a new row's measures together. Only count them when the whole row might not fit.
+		// Never reopen the last few slots to a smaller version of a row already sent to overflow.
 		const remaining = MAX_SCRAPE_SERIES - this.#admitted;
-		if (entries.length > remaining && !this.#series.get(metric)?.has(labels)) {
-			let needed = Number(Number.isFinite(count)) + Number(Number.isFinite(total));
-			for (const [field, value] of entries) {
-				if (!NON_MEASURES.has(field) && Number.isFinite(value)) needed++;
+		if (remaining && !series.closed && labels !== OTHER) {
+			let needed = 0;
+			for (const field in row) {
+				if (!Object.hasOwn(row, field) || !Number.isFinite(row[field])) continue;
+				if (
+					field !== 'count' &&
+					field !== 'total' &&
+					(NON_MEASURES.has(field) || !field || field.length > MAX_LABEL_LENGTH)
+				)
+					continue;
+				const key = field === 'count' ? '' : field === 'total' ? 'sum' : field;
+				if (!series.fields.get(key)?.points.has(labels) && ++needed > remaining) {
+					series.closed = true;
+					break;
+				}
 			}
-			if (needed > remaining) labels = OTHER;
 		}
 		const add = (field: string, value: number) => {
 			if (!Number.isFinite(value) || value < 0) return;
@@ -259,7 +279,9 @@ export class Metrics {
 		};
 		add('', count);
 		add('sum', total);
-		for (const [field, value] of entries) {
+		for (const field in row) {
+			if (!Object.hasOwn(row, field)) continue;
+			const value = row[field];
 			if (NON_MEASURES.has(field) || !Number.isFinite(value) || !field || field.length > MAX_LABEL_LENGTH) continue;
 			if (counters?.includes(field) || (metric === METRIC.RESOURCE_USAGE && field !== 'cpuUtilization')) {
 				add(field, value);
@@ -269,8 +291,8 @@ export class Metrics {
 			if (!point) continue;
 			// The last publication can still include the closing handle's own snapshot.
 			if (metric === METRIC.FULL_TEXT && row.activeHandles === 0 && gauges) {
-				point.threads = 'mean';
-				gauges.set(point, 0);
+				point.threads ??= point.overflowCycle === undefined ? 'mean' : 'max';
+				if (point.overflowCycle === undefined || !gauges.has(point)) gauges.set(point, -Infinity);
 				continue;
 			}
 			if (!gauges && row.database != null) point.storageCycle = this.#cycle;
@@ -302,7 +324,7 @@ export class Metrics {
 		let count = 0;
 		for (const gauges of snapshots.values()) {
 			const value = gauges.get(point);
-			if (value === undefined) continue;
+			if (value === undefined || value === -Infinity) continue;
 			result = point.threads === 'max' ? Math.max(result, value) : result + value;
 			count++;
 		}
@@ -348,9 +370,12 @@ export class Metrics {
 		this.#threadGauges.set(threadId, gauges);
 		// A full-text report is incremental. A window without that index says nothing about its gauges.
 		if (updates) {
-			const readings = sparse.get(threadId);
-			if (!readings) sparse.set(threadId, updates);
-			else for (const [point, value] of updates) readings.set(point, value);
+			const live = sparse.get(threadId) ?? new Map<Point, number>();
+			for (const [point, value] of updates) {
+				if (value === -Infinity) live.delete(point);
+				else live.set(point, value);
+			}
+			sparse.set(threadId, live);
 		}
 	}
 

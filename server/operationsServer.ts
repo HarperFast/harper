@@ -254,7 +254,7 @@ function buildServer(isHttps: boolean, resources: Resources): FastifyInstance {
 			{
 				compress: { customTypes: /^(?:application\/openmetrics-text|text\/plain)\b/ },
 				onRequest: (request, _reply, done) => {
-					// An authentication or negotiation error uses the ordinary operations error body.
+					// Otherwise a metrics-only Accept header masks a 401 with a 406.
 					request.raw.requestedContentType = 'application/json';
 					done();
 				},

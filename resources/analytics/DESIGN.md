@@ -185,7 +185,9 @@ directly because its observations already reached the accumulator, or predate th
 A lifetime counter cannot move between paths. `Metrics` uses the history dictionary's `seriesOverflows`
 rule without the saved entry's popularity ranking. The live limits are 1,000 keys per metric and 4,096
 points overall, charging each field separately. An extra overflow point per family can still grow
-after both limits. Rejected measurements at the family limit increment one fixed counter.
+after both limits. When a row's new measures cannot all fit, that metric stops admitting points.
+New identities stay in overflow even if a later report has fewer fields. Pinned identities keep their
+points. The drop counter counts new fields rejected on those identities and losses at the family limit.
 Only gauges lose a worker's contribution on exit. Recompute them from live snapshots to avoid
 subtraction error. An overflow gauge peaks over the latest reports or the latest collection.
 Worker snapshots replace ordinary gauges on each report. Sparse full-text readings survive
