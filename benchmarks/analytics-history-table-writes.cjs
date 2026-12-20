@@ -3,7 +3,9 @@
  * Analytics history (harper#5438): what the system database gains per aggregation cycle with `analytics.history` off
  * and on. Each mode runs the real cycle (`runAggregationCycle`) over one report per cycle, so the rows take the path
  * a node's take: `hdb_analytics` with the setting off, the history store alone with it on. Sizes are directory sizes
- * after a flush, so the system database's figure includes its transaction log.
+ * after a flush, so the system database's figure includes its transaction log. The cycles run back to back, so the
+ * store's figure is tier-1 entries as written, before any rollup or expiry, and `cycleMs` is what the caller awaits:
+ * with the setting off the table writes are still queued when it ends, with it on the entry is committed.
  *
  *   npm run build && npx mocha benchmarks/analytics-history-table-writes.cjs
  *   ANALYTICS_HISTORY_BENCH_SCALES=76 ANALYTICS_HISTORY_BENCH_CYCLES=60 npx mocha benchmarks/analytics-history-table-writes.cjs
@@ -142,8 +144,12 @@ describe('system database growth from analytics aggregates, analytics.history of
 				for (let i = 0; i < CYCLES; i++) elapsed += await cycle();
 				await settle();
 				const rowsPerCycle = tableRowsSince(measuredFrom) / CYCLES;
-				if (history) assert.strictEqual(rowsPerCycle, 0, 'history on writes no hdb_analytics row');
-				else assert.ok(rowsPerCycle >= scale, `history off writes its rows (${rowsPerCycle} per cycle)`);
+				if (history) {
+					assert.strictEqual(rowsPerCycle, 0, 'history on writes no hdb_analytics row');
+					let entries = 0;
+					for (const _entry of getHistoryStore().entries(0, measuredFrom, `bench-on-duration`, false)) entries++;
+					assert.strictEqual(entries, CYCLES, 'every cycle is a tier-1 entry');
+				} else assert.ok(rowsPerCycle >= scale, `history off writes its rows (${rowsPerCycle} per cycle)`);
 				results.push({
 					scale,
 					history,
