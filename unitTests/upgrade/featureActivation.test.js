@@ -427,8 +427,9 @@ describe('upgrade activation gate', () => {
 			unsyncableRoot(() => assert.deepStrictEqual(activateFeatures(SUPER_USER).activated, []));
 
 			// the same version in a file this process did not put on storage
+			const sameBytes = fs.readFileSync(STATE_FILE);
 			fs.rmSync(STATE_FILE);
-			fs.writeFileSync(STATE_FILE, JSON.stringify({ activatedVersion: '5.5' }));
+			fs.writeFileSync(STATE_FILE, sameBytes);
 			unsyncableRoot(() =>
 				assert.throws(
 					() => activateFeatures(SUPER_USER),
