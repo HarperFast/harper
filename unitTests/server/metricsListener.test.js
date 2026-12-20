@@ -19,7 +19,13 @@ const OPEN = 'application/openmetrics-text; version=1.0.0';
 const PLAIN = 'text/plain; version=0.0.4';
 
 function listen(server) {
-	return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+	return new Promise((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(0, '127.0.0.1', () => {
+			server.off('error', reject);
+			resolve(server.address().port);
+		});
+	});
 }
 
 function close(server) {
@@ -427,7 +433,21 @@ describe('metrics listener', function () {
 
 		it('opens no socket for a blank or out-of-range port', async () => {
 			const before = listeningServers();
-			for (const port of ['', ' ', 0, -1, 65536, 9927.5, '9927.0', '1e3', 'metrics', true, [9929]]) {
+			for (const port of [
+				'',
+				' ',
+				0,
+				-1,
+				65536,
+				9927.5,
+				'9927.0',
+				'1e3',
+				'metrics',
+				true,
+				[9929],
+				[],
+				Object.create(null),
+			]) {
 				env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, port);
 				assert.strictEqual(await startMetricsListener(), undefined, JSON.stringify(port));
 			}

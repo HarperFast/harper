@@ -95,9 +95,11 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 		// A response pipelined behind another has no socket yet, so neither its closing nor destroy() can be relied on
 		// to stop the render: the source is destroyed directly.
 		const abandon = () => source.destroy();
+		// Closing the connection too, since a response queued behind another would otherwise still be sent later.
 		const deadline = setTimeout(() => {
 			abandon();
 			response.destroy();
+			socket?.destroy();
 		}, responseTimeout);
 		socket?.once('close', abandon);
 		let released = false;
@@ -106,12 +108,12 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 		const release = () => {
 			if (released) return;
 			released = true;
+			socket?.off('close', abandon);
 			scrapes--;
 		};
 		source.once('close', release);
 		const settled = (error: NodeJS.ErrnoException | null) => {
 			clearTimeout(deadline);
-			socket?.off('close', abandon);
 			release();
 			if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') log.warn?.('Metrics scrape failed', error);
 		};
@@ -152,13 +154,10 @@ export function acceptsGzip(acceptEncoding: string | undefined) {
 export async function startMetricsListener(): Promise<Server | undefined> {
 	// Config validation sees only the documented spelling; a key differing in case reaches these settings unchecked.
 	const configuredPort = env.get(CONFIG_PARAMS.ANALYTICS_METRICSPORT);
-	if (configuredPort == null || String(configuredPort).trim() === '') return;
+	if (configuredPort == null || (typeof configuredPort === 'string' && configuredPort.trim() === '')) return;
 	const port =
-		(typeof configuredPort === 'number' || typeof configuredPort === 'string') &&
-		/^\d+$/.test(String(configuredPort).trim())
-			? Number(configuredPort)
-			: NaN;
-	if (!(port >= 1 && port <= 65535)) {
+		typeof configuredPort === 'string' && /^\d+$/.test(configuredPort.trim()) ? Number(configuredPort) : configuredPort;
+	if (!(Number.isInteger(port) && port >= 1 && port <= 65535)) {
 		log.error?.('Not serving metrics: analytics.metricsPort must be a TCP port from 1 to 65535');
 		return;
 	}
