@@ -119,6 +119,11 @@ function labelsFor(row: Metric, shape: Shape): string {
 	return shape.status ? (labels ? labels + shape.status : shape.status.slice(1)) : labels;
 }
 
+function familyName(metric: string, field: string, unit?: { suffix: string }): string {
+	const name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
+	return unit ? name + '_' + unit.suffix : name;
+}
+
 /** The metric's unit for its observations and the sum of a count/total row, a built-in measure's own, never a count's. */
 function unitOf(declaration: MetricDeclaration | undefined, field: string, kind: Kind) {
 	const unit =
@@ -168,10 +173,15 @@ function header(name: string, family: Family, open: boolean): string {
 	);
 }
 
+function formatValue(value: number): string {
+	if (Number.isFinite(value)) return String(value);
+	return Number.isNaN(value) ? 'NaN' : value > 0 ? '+Inf' : '-Inf';
+}
+
 function formatSample(name: string, labels: string, point: Point, family: Family, open: boolean): string {
 	const dimensions = labels ? '{' + labels + '}' : '';
 	const divisor = family.unit?.divisor ?? 1;
-	const value = divisor === 1 ? point.value : point.value / divisor;
+	const value = formatValue(divisor === 1 ? point.value : point.value / divisor);
 	if (!point.buckets) return name + (family.kind === 'counter' ? '_total' : '') + dimensions + ' ' + value + '\n';
 
 	const { indexes, counts } = point.buckets;
@@ -226,11 +236,19 @@ export class Metrics {
 	#declarations: MetricDeclarations;
 	// All response_<status> metrics share this family; each keeps its own dictionary and cap.
 	#response?: Family;
+	// Unit-suffixed names of built-in families, by owning metric, so a custom family admitted first cannot take one.
+	#builtInNames = new Map<string, string>();
 
 	constructor(knownOperation: (name: string) => boolean, declarations = new MetricDeclarations()) {
 		this.#knownOperation = knownOperation;
 		this.#declarations = declarations;
 		for (const suffix of SUFFIXES.counter) this.#reserved.add(RESPONSE_FAMILY + suffix);
+		const suffixes = new Set([...SUFFIXES.histogram, ...SUFFIXES.counter]);
+		for (const [metric, { unit, measures }] of declarations.builtIns()) {
+			const names = unit ? [familyName(metric, '', UNITS[unit]), familyName(metric, 'sum', UNITS[unit])] : [];
+			for (const field in measures) names.push(familyName(metric, field, UNITS[measures[field]]));
+			for (const name of names) for (const suffix of suffixes) this.#builtInNames.set(name + suffix, metric);
+		}
 	}
 
 	/** Whether /metrics already reports `metric`, which fixes its label names until a restart. */
@@ -314,10 +332,10 @@ export class Metrics {
 				}
 			} else {
 				const unit = unitOf(shape.declaration, field, kind);
-				name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
-				if (unit) name += '_' + unit.suffix;
+				name = familyName(metric, field, unit);
 				for (const suffix of SUFFIXES[kind]) {
-					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix)) return;
+					const owner = this.#builtInNames.get(name + suffix);
+					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix) || (owner && owner !== metric)) return;
 				}
 				if (families >= MAX_METRICS) {
 					familyOverflow = true;
@@ -351,8 +369,11 @@ export class Metrics {
 			if (observations !== count) return;
 			add('', 'histogram', sum);
 		} else if (shape.status) {
-			add('', 'counter', count);
+			// Harper records each response as true; any other row under this name is not a response count.
+			if (total === count) add('', 'counter', count);
 		} else {
+			// A count/total row for a histogram metric changes its kind; refuse its sum along with its count.
+			if (series?.fields.get('')?.kind === 'histogram') return;
 			add('', 'counter', count);
 			add('sum', 'counter', total);
 			for (const field in row) {

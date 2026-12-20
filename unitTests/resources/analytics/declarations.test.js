@@ -178,6 +178,29 @@ describe('analytics metric declarations', () => {
 		assert.match(open, /\n# HELP harper_plain Harper analytics histogram for plain\.\n/);
 	});
 
+	it('keeps built-in unit names and a metric kind, and writes non-finite readings as OpenMetrics values', async () => {
+		const metrics = new Metrics(live, declared({ job: { unit: 'milliseconds' } }));
+		await metrics.report(1, [{ metric: 'duration_seconds', count: 2, total: 1 }, histogram('job', [3])], live);
+		await metrics.report(
+			1,
+			[
+				histogram('duration', [8]),
+				{ metric: 'job', count: 4, total: 4 },
+				{ metric: 'response_500', count: 5, total: 0 },
+				{ metric: 'memory', byThread: true, heapUsed: Number.MAX_VALUE },
+			],
+			live
+		);
+		await metrics.report(2, [{ metric: 'memory', byThread: true, heapUsed: Number.MAX_VALUE }], live);
+		const text = await scrape(metrics);
+		const families = parse(text);
+		assert.strictEqual(value(families, 'harper_duration_seconds_sum'), 0.008);
+		assert.strictEqual(value(families, 'harper_duration_seconds_count'), 1);
+		assert.strictEqual(value(families, 'harper_job_seconds_count'), 1);
+		assert.doesNotMatch(text, /harper_job_(sum_seconds|total)|harper_response/);
+		assert.match(text, /\nharper_memory_heapUsed_bytes \+Inf\n/);
+	});
+
 	it('folds every response status into one family with a status label and a cap per status', async () => {
 		const metrics = new Metrics(live, new MetricDeclarations(() => {}));
 		const rows = Array.from({ length: MAX_METRIC_SERIES }, (_, i) => ({
@@ -221,13 +244,20 @@ describe('analytics metric declarations', () => {
 
 	it('honours a declaration a worker thread makes, and resolves false where main cannot answer', async () => {
 		const fixture = join(__dirname, 'fixtures/declareWorker.cjs');
-		const outcome = (worker) =>
-			new Promise((resolve, reject) => {
+		const outcome = (worker) => {
+			let timer;
+			return new Promise((resolve, reject) => {
+				timer = setTimeout(() => reject(new Error('the worker did not report its declaration')), 20_000);
 				worker.on('message', (message) => {
 					if (message && 'accepted' in message) resolve(message.accepted);
 				});
 				worker.once('error', reject);
-			}).finally(() => worker.terminate());
+				worker.once('exit', (code) => reject(new Error(`the worker exited (${code}) before reporting`)));
+			}).finally(() => {
+				clearTimeout(timer);
+				return worker.terminate();
+			});
+		};
 		// a worker main did not start has no answer to wait for
 		assert.strictEqual(await outcome(new Worker(fixture, { workerData: {} })), false);
 		assert.strictEqual(metricDeclarations.get('worker-declared'), undefined);

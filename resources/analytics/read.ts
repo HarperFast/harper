@@ -618,7 +618,8 @@ interface MetricDescription {
 
 interface DescribeMetricResponse {
 	attributes?: MetricDescription[];
-	declaration?: AnalyticsDeclaration;
+	// a built-in metric's units for its named measures
+	declaration?: AnalyticsDeclaration & { measures?: Readonly<Record<string, string>> };
 }
 
 export function describeMetricOp(req: DescribeMetricRequest): Promise<DescribeMetricResponse> {
@@ -627,8 +628,11 @@ export function describeMetricOp(req: DescribeMetricRequest): Promise<DescribeMe
 
 export async function describeMetric(metric: string): Promise<DescribeMetricResponse> {
 	const described = await describeRecorded(metric);
-	const { declaration } = metricDeclarations.get(metric) ?? {};
-	if (declaration && Object.keys(declaration).length) described.declaration = declaration;
+	const declared = metricDeclarations.get(metric);
+	if (declared)
+		described.declaration = declared.measures
+			? { ...declared.declaration, measures: declared.measures }
+			: declared.declaration;
 	return described;
 }
 

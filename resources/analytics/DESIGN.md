@@ -190,7 +190,8 @@ points overall, charging each field separately. An extra overflow point per fami
 after both limits. Only accepted samples reserve families and names. Group missing points after
 validation, suffix collisions and the per-metric overflow check. If a new identity cannot fit as a
 group, that metric stops admitting new identities so narrower reports cannot leave overflow.
-Registration is checked only for unseen labels, so worker turnover cannot reroute a pinned counter.
+Registration is checked only for unseen labels, so worker turnover cannot reroute a pinned counter; counts an
+operation reports before it registers stay in `(other)`, and its own series starts at registration.
 A pinned identity keeps its points. Reject a whole group of additions if the family budget runs
 out or the group cannot fit on a pinned identity.
 The drop counter counts those refusals and losses at the family limit.

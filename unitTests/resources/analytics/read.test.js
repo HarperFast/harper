@@ -373,7 +373,11 @@ describe('describeMetric declarations', () => {
 		});
 		rows = [];
 		assert.deepStrictEqual(await describeMetric('describe-undeclared'), {});
-		assert.deepStrictEqual(await describeMetric('memory'), {});
+		assert.strictEqual(await describeAnalytics('describe-defaults', { labels: { path: 'path' } }), true);
+		assert.deepStrictEqual(await describeMetric('describe-defaults'), { declaration: {} });
+		const { measures } = (await describeMetric('memory')).declaration;
+		assert.strictEqual(measures.heapUsed, 'bytes');
+		assert.strictEqual((await describeMetric('rocksdb-stats')).declaration.measures.stallMicros, 'microseconds');
 	});
 });
 

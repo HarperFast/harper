@@ -129,7 +129,6 @@ suite('metrics listener without credentials', (ctx: ContextWithHarper) => {
 		strictEqual(authenticated.status, 200);
 		const routed = await authenticated.text();
 		strictEqual(count(routed), 1);
-		// the component's declaration reaches this listener as it reaches the operations route
 		const declared =
 			'\n# HELP harper_probe_time_seconds Time the probe resource records.\n# TYPE harper_probe_time_seconds histogram\n# UNIT harper_probe_time_seconds seconds\n';
 		for (const text of [await scrape(), routed]) {

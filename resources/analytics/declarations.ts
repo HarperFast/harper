@@ -3,9 +3,8 @@ import { METRIC } from './metadata.ts';
 
 export type MetricUnit = 'seconds' | 'milliseconds' | 'bytes' | 'ratio';
 type Unit = MetricUnit | 'microseconds';
-export type LabelSlot = 'path' | 'method' | 'type';
+type LabelSlot = 'path' | 'method' | 'type';
 
-/** The argument of `server.describeAnalytics()`, and what `describe_metric` returns. */
 export interface AnalyticsDeclaration {
 	labels?: { path?: string; method?: string; type?: string };
 	unit?: MetricUnit;
@@ -40,7 +39,7 @@ const MAX_DESCRIPTION = 1000;
 // One HELP line: no control characters (C0, DEL, C1) or Unicode line and paragraph separators.
 // eslint-disable-next-line no-control-regex -- deliberate: reject control characters
 const LINE_BREAKING = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
-export const MAX_DECLARATIONS = 4096;
+const MAX_DECLARATIONS = 4096;
 
 /** `response_<status>`: the built-in HTTP status counters, rendered as one family. */
 export function isResponseMetric(metric: string): boolean {
@@ -209,6 +208,10 @@ export class MetricDeclarations {
 
 	get(metric: string): MetricDeclaration | undefined {
 		return this.#declarations.get(metric);
+	}
+
+	*builtIns(): Iterable<[string, MetricDeclaration]> {
+		for (const metric in BUILT_IN) yield [metric, this.#declarations.get(metric)];
 	}
 
 	/** Whether `declaration` is the one in effect for `metric` afterwards. `admitted`: /metrics already reports it. */
