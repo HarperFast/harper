@@ -30,8 +30,25 @@ export const UNITS: Readonly<Record<Unit, { suffix: string; divisor: number }>> 
 };
 
 export const SLOTS: readonly LabelSlot[] = ['path', 'method', 'type'];
-// every sample suffix a counter or histogram family writes
 const SAMPLE_SUFFIXES = ['', '_bucket', '_count', '_sum', '_created', '_total'];
+/** Names `/metrics` writes outside any declaration: the fixed families and the shared HTTP response family. */
+export const FIXED_NAMES = [
+	'harper_build',
+	'harper_build_info',
+	'harper_process_start_time_seconds',
+	'harper_metrics_dropped',
+	'harper_metrics_dropped_total',
+	'harper_metrics_dropped_created',
+	'harper_response',
+	'harper_response_total',
+	'harper_response_created',
+];
+
+/** What the main thread's `/metrics` accumulator already holds. */
+interface Reported {
+	admitted(metric: string): boolean;
+	published(name: string): boolean;
+}
 
 export function familyName(metric: string, field: string, unit?: { suffix: string }): string {
 	const name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
@@ -42,7 +59,6 @@ const PUBLIC_UNITS = new Set<string>(['seconds', 'milliseconds', 'bytes', 'ratio
 const LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/;
 const MAX_METRIC_NAME = 256;
 const MAX_DESCRIPTION = 1000;
-// what could end or corrupt a HELP line
 // eslint-disable-next-line no-control-regex -- deliberate: reject control characters
 const LINE_BREAKING = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const MAX_DECLARATIONS = 4096;
@@ -210,6 +226,7 @@ export class MetricDeclarations {
 
 	constructor(warn = (message: string) => harperLogger.forComponent('analytics').warn(message)) {
 		this.#warn = warn;
+		for (const name of FIXED_NAMES) this.#owners.set(name, '');
 		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN))
 			this.#set(metric, normalizeDeclaration(metric, declaration, measures));
 	}
@@ -219,9 +236,7 @@ export class MetricDeclarations {
 		return this.#owners.get(name);
 	}
 
-	#set(metric: string, declared: MetricDeclaration) {
-		this.#declarations.set(metric, declared);
-		const { unit, measures } = declared;
+	*#ownedNames(metric: string, { unit, measures }: MetricDeclaration): Iterable<[string, string]> {
 		const fields: [string, Unit][] = unit
 			? [
 					['', unit],
@@ -231,28 +246,40 @@ export class MetricDeclarations {
 		for (const field in measures) fields.push([field, measures[field]]);
 		for (const [field, fieldUnit] of fields) {
 			const name = familyName(metric, field, UNITS[fieldUnit]);
-			for (const suffix of SAMPLE_SUFFIXES) this.#owners.set(name + suffix, metric + '\0' + field);
+			for (const suffix of SAMPLE_SUFFIXES) yield [name + suffix, metric + '\0' + field];
 		}
+	}
+
+	#set(metric: string, declared: MetricDeclaration) {
+		this.#declarations.set(metric, declared);
+		for (const [name, owner] of this.#ownedNames(metric, declared)) this.#owners.set(name, owner);
 	}
 
 	get(metric: string): MetricDeclaration | undefined {
 		return this.#declarations.get(metric);
 	}
 
-	/** Whether `declaration` is the one in effect for `metric` afterwards. `admitted`: /metrics already reports it. */
-	declare(metric: string, declaration: MetricDeclaration, admitted: boolean): boolean {
+	/** Whether `declaration` is the one in effect for `metric` afterwards. */
+	declare(metric: string, declaration: MetricDeclaration, reported?: Reported): boolean {
 		const existing = this.#declarations.get(metric);
 		if (existing) {
 			if (existing.key === declaration.key) return true;
 			this.#warnOnce(metric, `Analytics metric '${metric}' keeps its first declaration; a different one was ignored`);
 			return false;
 		}
-		if (admitted) {
+		if (reported?.admitted(metric)) {
 			this.#warnOnce(
 				metric,
 				`Analytics metric '${metric}' was declared after /metrics began reporting it; the declaration takes effect after a restart`
 			);
 			return false;
+		}
+		for (const [name, owner] of this.#ownedNames(metric, declaration)) {
+			const existingOwner = this.#owners.get(name);
+			if ((existingOwner !== undefined && existingOwner !== owner) || reported?.published(name)) {
+				this.#warnOnce(metric, `Analytics metric '${metric}' was not declared: another metric already writes ${name}`);
+				return false;
+			}
 		}
 		if (this.#declarations.size >= MAX_DECLARATIONS + Object.keys(BUILT_IN).length) {
 			this.#warnOnce('', `Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' was ignored`);

@@ -525,6 +525,8 @@ function isRowIterable(result: any): boolean {
 }
 
 const STREAM_CHUNK_ITEMS = 500;
+// a scrape streams text chunks of about 16 KB, so a message is bounded by length too
+const STREAM_CHUNK_TEXT = 256 * 1024;
 // Operations whose iterable result streams back over a port. The rows are pulled after the operation's own request
 // context has exited, so only an operation whose rows read no context belongs here; any other iterable result fails to
 // clone as before.
@@ -559,16 +561,19 @@ export function serveStreamedResult(result: any, port: MessagePort): void {
 		if (request?.type !== 'next') return finish();
 		clearTimeout(idle);
 		const items = [];
+		let text = 0;
 		try {
 			let done = false;
-			while (items.length < STREAM_CHUNK_ITEMS && !finished) {
+			while (items.length < STREAM_CHUNK_ITEMS && text < STREAM_CHUNK_TEXT && !finished) {
 				const step = await iterator.next();
 				if (finished) return;
 				if (step.done) {
 					done = true;
 					break;
 				}
-				items.push(await step.value);
+				const item = await step.value;
+				items.push(item);
+				if (typeof item === 'string') text += item.length;
 			}
 			if (finished) return;
 			port.postMessage({ items, done });

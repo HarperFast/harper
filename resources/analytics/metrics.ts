@@ -5,6 +5,7 @@ import { bucketIndex, Buckets } from './historyHistogram.ts';
 import {
 	DEFAULT_LABEL_NAMES,
 	familyName,
+	FIXED_NAMES,
 	isResponseMetric,
 	MetricDeclarations,
 	SLOTS,
@@ -209,14 +210,7 @@ function fixedMetrics(open: boolean, dropped: number): string {
 export class Metrics {
 	#series = new Map<string, Dictionary>();
 	#families = new Map<string, Family>();
-	#reserved = new Set([
-		'harper_build',
-		'harper_build_info',
-		'harper_process_start_time_seconds',
-		'harper_metrics_dropped',
-		'harper_metrics_dropped_total',
-		'harper_metrics_dropped_created',
-	]);
+	#reserved = new Set(FIXED_NAMES);
 	#admitted = 0;
 	#dropped = 0;
 	#folding?: Promise<void>;
@@ -234,12 +228,16 @@ export class Metrics {
 	constructor(knownOperation: (name: string) => boolean, declarations = new MetricDeclarations()) {
 		this.#knownOperation = knownOperation;
 		this.#declarations = declarations;
-		for (const suffix of SUFFIXES.counter) this.#reserved.add(RESPONSE_FAMILY + suffix);
 	}
 
 	/** Whether /metrics already reports `metric`, which fixes its label names until a restart. */
 	admitted(metric: string): boolean {
 		return this.#series.has(metric);
+	}
+
+	/** Whether a family already writes the sample `name`. */
+	published(name: string): boolean {
+		return this.#reserved.has(name);
 	}
 
 	#shapeFor(metric: string): Shape {

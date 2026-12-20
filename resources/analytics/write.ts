@@ -1561,7 +1561,7 @@ export function describeAnalytics(metric: string, declaration: AnalyticsDeclarat
 	const normalized = normalizeDeclaration(metric, declaration);
 	if (!parentPort) return Promise.resolve(declareOnMain(metric, normalized));
 	if (!mainThreadReachable()) return Promise.resolve(false);
-	// the port analytics reports use, so it reaches main before this thread's next report
+	// on the port analytics reports use, so it reaches main before this thread's next report
 	return requestFromMainThread(
 		DESCRIBE_ANALYTICS_TYPE,
 		{ metric, declaration: normalized.declaration },
@@ -1576,7 +1576,7 @@ export function describeAnalytics(metric: string, declaration: AnalyticsDeclarat
 }
 
 function declareOnMain(metric: string, declaration: MetricDeclaration): boolean {
-	return metricDeclarations.declare(metric, declaration, activeMetrics?.admitted(metric) ?? false);
+	return metricDeclarations.declare(metric, declaration, activeMetrics);
 }
 
 if (!parentPort) {

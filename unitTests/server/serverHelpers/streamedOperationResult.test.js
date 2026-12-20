@@ -33,6 +33,23 @@ describe('an operation result streamed between threads', () => {
 		assert.deepStrictEqual(received[1233], { id: 1233, value: 2466 });
 	});
 
+	it('bounds a message of text chunks by length, as a scrape streams them', async () => {
+		let produced = 0;
+		function* chunks() {
+			for (let i = 0; i < 100; i++) {
+				produced++;
+				yield 'x'.repeat(16 * 1024);
+			}
+		}
+		let received = 0;
+		for await (const chunk of streamed(chunks())) {
+			received++;
+			assert.strictEqual(chunk.length, 16 * 1024);
+			assert.ok(produced - received <= 16, `${produced} produced, ${received} read`);
+		}
+		assert.strictEqual(received, 100);
+	});
+
 	it('resolves rows that are promises, as a search result yields them', async () => {
 		const received = [];
 		for await (const row of streamed([Promise.resolve({ a: 1 }), { a: 2 }].values())) received.push(row);

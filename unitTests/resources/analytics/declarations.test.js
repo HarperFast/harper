@@ -41,7 +41,7 @@ const histogram = (metric, values, labels) => ({
 function declared(entries, warn = () => {}) {
 	const declarations = new MetricDeclarations(warn);
 	for (const [metric, declaration] of Object.entries(entries))
-		assert.strictEqual(declarations.declare(metric, normalizeDeclaration(metric, declaration), false), true);
+		assert.strictEqual(declarations.declare(metric, normalizeDeclaration(metric, declaration)), true);
 	return declarations;
 }
 
@@ -94,22 +94,33 @@ describe('analytics metric declarations', () => {
 		const metrics = new Metrics(live, declarations);
 		await metrics.report(1, [histogram('job', [4], { path: 'q' }), { metric: 'late', path: 'a', count: 1 }], live);
 
-		assert.strictEqual(declarations.declare('job', normalizeDeclaration('job', { ...job }), true), true);
+		assert.strictEqual(declarations.declare('job', normalizeDeclaration('job', { ...job }), metrics), true);
 		const conflict = normalizeDeclaration('job', { labels: { path: 'lane' } });
-		assert.strictEqual(declarations.declare('job', conflict, false), false);
-		assert.strictEqual(declarations.declare('job', conflict, false), false);
+		assert.strictEqual(declarations.declare('job', conflict), false);
+		assert.strictEqual(declarations.declare('job', conflict), false);
 		assert.strictEqual(warnings.length, 1);
-		assert.strictEqual(
-			declarations.declare('duration', normalizeDeclaration('duration', { unit: 'seconds' }), false),
-			false
-		);
+		assert.strictEqual(declarations.declare('duration', normalizeDeclaration('duration', { unit: 'seconds' })), false);
 		assert.strictEqual(warnings.length, 2);
 		const late = normalizeDeclaration('late', { labels: { path: 'lane' } });
 		assert.strictEqual(metrics.admitted('late'), true);
-		assert.strictEqual(declarations.declare('late', late, metrics.admitted('late')), false);
-		assert.strictEqual(declarations.declare('late', late, metrics.admitted('late')), false);
+		assert.strictEqual(declarations.declare('late', late, metrics), false);
+		assert.strictEqual(declarations.declare('late', late, metrics), false);
 		assert.strictEqual(warnings.length, 3);
 		assert.match(warnings[2], /after a restart/);
+		// a declaration whose unit-suffixed names another metric writes, or a fixed family, is refused
+		await metrics.report(1, [histogram('lag_seconds', [1])], live);
+		for (const [metric, declaration] of [
+			['memory_heapUsed', { unit: 'bytes' }],
+			['process-start-time', { unit: 'seconds' }],
+			['lag', { unit: 'milliseconds' }],
+		])
+			assert.strictEqual(
+				declarations.declare(metric, normalizeDeclaration(metric, declaration), metrics),
+				false,
+				metric
+			);
+		assert.strictEqual(warnings.length, 6);
+		assert.match(warnings[5], /another metric already writes harper_lag_seconds/);
 
 		await metrics.report(1, [histogram('job', [4], { path: 'q' }), { metric: 'late', path: 'a', count: 1 }], live);
 		const families = parse(await scrape(metrics));
