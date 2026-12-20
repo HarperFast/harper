@@ -401,7 +401,9 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 			409
 		);
 	}
-	if (recorded.activated < running) {
+	// never below what this process already runs with
+	const target = Math.max(previous, running);
+	if (recorded.activated < target) {
 		if (recorded.readFailed) {
 			throw new ServerError(
 				`${FEATURE_ACTIVATION_FILE} could not be read, so it may record a later version and nothing was changed; see the log`,
@@ -409,7 +411,7 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 			);
 		}
 		try {
-			writeStateFile(stateRoot, running);
+			writeStateFile(stateRoot, target);
 		} catch (error) {
 			harperLogger.error(`Could not write ${FEATURE_ACTIVATION_FILE}`, error);
 			// The rename can land before the directory sync that fails, so only reading the earlier value
@@ -419,14 +421,21 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 				left.activated === recorded.activated &&
 					left.reason === recorded.reason &&
 					left.activated > 0 &&
-					left.activated < running
+					left.activated < target
 					? `The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
 	} else if (previous < running) {
 		// an earlier attempt's rename landed; make it durable before anything is turned on
-		syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
+		try {
+			syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
+		} catch (error) {
+			harperLogger.error(`Could not sync ${FEATURE_ACTIVATION_FILE}`, error);
+			throw new ServerError(
+				`The activated version is written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+			);
+		}
 	}
 	if (previous < running) {
 		setActivated(running);

@@ -383,6 +383,14 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(feature.enabled(), true);
 		});
 
+		it('never records less than the process already runs with', () => {
+			startProcess('5.5.0', { activatedVersion: '5.6' });
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.6');
+			fs.rmSync(STATE_FILE);
+			activateFeatures(SUPER_USER);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.6' });
+		});
+
 		it('refuses to write below a value the file gained after this process read it', () => {
 			startProcess('5.5.0', { activatedVersion: '5.4' });
 			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4');
