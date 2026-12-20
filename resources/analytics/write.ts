@@ -1080,15 +1080,12 @@ export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
 
 const PER_THREAD_METRICS = new Map<string, string>([['duration', METRIC.DURATION_BY_THREAD]]);
 
-/**
- * One aggregation period being built. A report goes in as the object a thread sent, wherever the caller got it from,
- * and the period's rows come out.
- */
+/** Takes each report as the object a thread sent, so a caller need not have stored it first. */
 class PeriodAggregate {
-	/** the period's rows so far, by series */
 	actions = new Map<string, any>();
 	period: number;
 	#histogramSums = new Map<string, HistogramSum>();
+	#unbinned = new Set<string>();
 	#threadsToAverage = [];
 	// A measure's weight is the count of only the samples that carried it, per action or thread record.
 	#measureCounts = new Map<object, Record<string, number>>();
@@ -1176,7 +1173,6 @@ class PeriodAggregate {
 		} else {
 			action = { period: this.period, ...entry };
 			delete action.histogram;
-			// the percentile points a report from before 5.5 carries: its count and mean fold, its points are not buckets
 			delete action.distribution;
 			delete action.threadId;
 			this.actions.set(key, action);
@@ -1189,6 +1185,9 @@ class PeriodAggregate {
 				this.#threadsToAverage.push(action);
 			}
 		}
+		// A report from before 5.5, left in the table by an upgrade, carries percentile points, which are not buckets.
+		// Its count and mean fold; percentiles over the rest of the period's reports would not cover that count.
+		if (entry.distribution) this.#unbinned.add(key);
 		if (histogram) {
 			let sum = this.#histogramSums.get(key);
 			if (!sum) this.#histogramSums.set(key, (sum = new HistogramSum()));
@@ -1223,7 +1222,7 @@ class PeriodAggregate {
 		const histograms = new Map<string, Histogram>();
 		for (const [key, sum] of this.#histogramSums) {
 			const histogram = sum.histogram();
-			if (!histogram) continue;
+			if (!histogram || this.#unbinned.has(key)) continue;
 			histograms.set(key, histogram);
 			const action = this.actions.get(key);
 			// ranked over the values the buckets hold, which leaves out any that were not finite

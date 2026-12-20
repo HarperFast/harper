@@ -147,6 +147,10 @@ describe('analytics bucket reports', () => {
 			{ ...good, buckets: [[3, 0.5]] },
 			{ ...good, buckets: [[3, 2 ** 53]] },
 			{ ...good, buckets: [[3, NaN]] },
+			// extremes, and no value they could be the extremes of
+			{ total: 1, min: 1, max: 2 },
+			{ total: 1, min: 1, max: 1, buckets: [[0, 0]] },
+			{ total: 0, min: 0, max: 0, zero: 0 },
 			// out of order, and overlapping
 			{
 				...good,

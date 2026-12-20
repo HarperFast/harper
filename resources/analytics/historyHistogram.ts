@@ -282,7 +282,6 @@ function takeRuns(slots: Uint32Array, low: number, high: number): number[][] {
 	return runs;
 }
 
-/** Counts by bucket over the span of indexes seen so far. */
 class Window {
 	first = 0;
 	counts: number[] = [];
@@ -313,21 +312,28 @@ class Window {
 	}
 }
 
-/** Whether `runs` are what `binValues` writes: ascending, apart, inside the index range, with whole counts. */
-function validRuns(runs: unknown): runs is number[][] {
-	if (!Array.isArray(runs)) return false;
+/**
+ * The number of values in `runs`, or -1 unless they are what `binValues` writes: ascending, apart, inside the index
+ * range, with whole counts.
+ */
+function countRuns(runs: unknown): number {
+	if (runs === undefined) return 0;
+	if (!Array.isArray(runs)) return -1;
 	let next = MIN_BUCKET_INDEX;
+	let population = 0;
 	for (const run of runs) {
-		if (!Array.isArray(run) || run.length < 2) return false;
+		if (!Array.isArray(run) || run.length < 2) return -1;
 		const start = run[0];
-		if (!Number.isInteger(start) || start < next || start + run.length - 2 > MAX_BUCKET_INDEX) return false;
-		for (let i = 1; i < run.length; i++) if (!Number.isSafeInteger(run[i]) || run[i] < 0) return false;
+		if (!Number.isInteger(start) || start < next || start + run.length - 2 > MAX_BUCKET_INDEX) return -1;
+		for (let i = 1; i < run.length; i++) {
+			if (!Number.isSafeInteger(run[i]) || run[i] < 0) return -1;
+			population += run[i];
+		}
 		next = start + run.length - 1;
 	}
-	return true;
+	return population;
 }
 
-/** One series' reported histograms of a period, added up. */
 export class HistogramSum {
 	total = 0;
 	min = Infinity;
@@ -345,8 +351,10 @@ export class HistogramSum {
 		const { total, min, max, zero = 0, buckets, negative } = reported;
 		if (typeof total !== 'number' || !Number.isFinite(min) || !Number.isFinite(max) || !(min <= max)) return false;
 		if (!Number.isSafeInteger(zero) || zero < 0) return false;
-		if ((buckets !== undefined && !validRuns(buckets)) || (negative !== undefined && !validRuns(negative)))
-			return false;
+		const positives = countRuns(buckets);
+		const negatives = countRuns(negative);
+		// extremes with no value behind them would be ranked as an empty population
+		if (positives < 0 || negatives < 0 || !(zero + positives + negatives > 0)) return false;
 		this.total += total;
 		if (min < this.min) this.min = min;
 		if (max > this.max) this.max = max;
