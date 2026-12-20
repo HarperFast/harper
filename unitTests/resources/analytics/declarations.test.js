@@ -142,6 +142,14 @@ describe('analytics metric declarations', () => {
 		assert.strictEqual(value(parse(text), 'harper_lag_seconds_count'), 3);
 		assert.doesNotMatch(text, /harper_memory_heapUsed_bytes|harper_process_start_time_seconds_(count|bucket)/);
 
+		// a built-in declared at run time, as Harper Pro's are, reserves its names too
+		declarations.declare('cpu-usage', normalizeDeclaration('cpu-usage', { unit: 'seconds' }), metrics, true);
+		await metrics.report(1, [histogram('cpu_usage_seconds', [1]), histogram('cpu-usage', [2])], live);
+		const reserved = parse(await scrape(metrics));
+		assert.strictEqual(value(reserved, 'harper_cpu_usage_seconds_sum'), 2);
+		assert.match(warnings.at(-1), /'cpu_usage_seconds' .* writes harper_cpu_usage_seconds/);
+		warnings.pop();
+
 		// a built-in measure is a counter or a gauge, so it reserves none of a histogram's sample names
 		await metrics.report(1, [{ metric: 'memory_heapUsed_bytes_count', path: 'a', count: 1 }], live);
 		assert.strictEqual(

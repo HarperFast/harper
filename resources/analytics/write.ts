@@ -1550,22 +1550,31 @@ const DESCRIBE_ANALYTICS_TYPE = 'analytics-describe';
  * declared differently first, or `/metrics` already reported it.
  */
 export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void {
-	const normalized = normalizeDeclaration(metric, declaration);
-	if (!parentPort) declareOnMain(metric, normalized);
-	// on the port analytics reports use, so it reaches main before this thread's next report
-	else if (mainThreadReachable())
-		parentPort.postMessage({ type: DESCRIBE_ANALYTICS_TYPE, metric, declaration: normalized.declaration });
+	declareMetric(metric, declaration, false);
 }
 
-function declareOnMain(metric: string, declaration: MetricDeclaration) {
-	metricDeclarations.declare(metric, declaration, activeMetrics);
+/** `describeAnalytics` for a metric Harper records, whose unit-suffixed names are then reserved like core built-ins'. */
+export function describeBuiltInAnalytics(metric: string, declaration: AnalyticsDeclaration): void {
+	declareMetric(metric, declaration, true);
+}
+
+function declareMetric(metric: string, declaration: AnalyticsDeclaration, builtIn: boolean) {
+	const normalized = normalizeDeclaration(metric, declaration);
+	if (!parentPort) declareOnMain(metric, normalized, builtIn);
+	// on the port analytics reports use, so it reaches main before this thread's next report
+	else if (mainThreadReachable())
+		parentPort.postMessage({ type: DESCRIBE_ANALYTICS_TYPE, metric, declaration: normalized.declaration, builtIn });
+}
+
+function declareOnMain(metric: string, declaration: MetricDeclaration, builtIn: boolean) {
+	metricDeclarations.declare(metric, declaration, activeMetrics, builtIn);
 }
 
 if (!parentPort) {
 	onMessageByType(ANALYTICS_REPORT_TYPE, recordAnalytics);
-	onMessageByType(DESCRIBE_ANALYTICS_TYPE, ({ metric, declaration }) => {
+	onMessageByType(DESCRIBE_ANALYTICS_TYPE, ({ metric, declaration, builtIn }) => {
 		try {
-			declareOnMain(metric, normalizeDeclaration(metric, declaration));
+			declareOnMain(metric, normalizeDeclaration(metric, declaration), builtIn === true);
 		} catch (error) {
 			log.warn?.(`Analytics metric '${metric}' could not be declared:`, error);
 		}

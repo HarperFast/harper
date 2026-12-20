@@ -232,11 +232,8 @@ export class MetricDeclarations {
 	constructor(warn = (message: string) => harperLogger.forComponent('analytics').warn(message)) {
 		this.#warn = warn;
 		for (const name of FIXED_NAMES) this.#owners.set(name, '');
-		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN)) {
-			const declared = normalizeDeclaration(metric, declaration, measures);
-			this.#declarations.set(metric, declared);
-			for (const [name, owner] of this.#ownedNames(metric, declared)) this.#owners.set(name, owner);
-		}
+		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN))
+			this.#set(metric, normalizeDeclaration(metric, declaration, measures), true);
 	}
 
 	/** The `metric` and `field`, joined by a NUL, whose unit-suffixed family writes the sample `name`. */
@@ -259,12 +256,22 @@ export class MetricDeclarations {
 		}
 	}
 
+	#set(metric: string, declared: MetricDeclaration, builtIn: boolean) {
+		this.#declarations.set(metric, declared);
+		if (!builtIn) return;
+		for (const [name, owner] of this.#ownedNames(metric, declared))
+			if (!this.#owners.has(name)) this.#owners.set(name, owner);
+	}
+
 	get(metric: string): MetricDeclaration | undefined {
 		return this.#declarations.get(metric);
 	}
 
-	/** Whether `declaration` is the one in effect for `metric` afterwards. */
-	declare(metric: string, declaration: MetricDeclaration, reported?: Reported): boolean {
+	/**
+	 * Whether `declaration` is the one in effect for `metric` afterwards. A `builtIn` declaration, for a metric Harper
+	 * itself records, also reserves its unit-suffixed names.
+	 */
+	declare(metric: string, declaration: MetricDeclaration, reported?: Reported, builtIn = false): boolean {
 		const existing = this.#declarations.get(metric);
 		if (existing) {
 			if (existing.key === declaration.key) return true;
@@ -282,7 +289,7 @@ export class MetricDeclarations {
 			this.#warnOnce('', `Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' was ignored`);
 			return false;
 		}
-		this.#declarations.set(metric, declaration);
+		this.#set(metric, declaration, builtIn);
 		return true;
 	}
 
