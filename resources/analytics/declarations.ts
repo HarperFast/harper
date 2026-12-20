@@ -271,7 +271,11 @@ export class MetricDeclarations {
 	declare(metric: string, declaration: MetricDeclaration, reported?: Reported, builtIn = false): boolean {
 		const existing = this.#declarations.get(metric);
 		if (existing) {
-			if (existing.key === declaration.key) return true;
+			if (existing.key === declaration.key) {
+				// a component may have made the same declaration before the module that records the built-in loaded
+				if (builtIn) this.#set(metric, existing, true);
+				return true;
+			}
 			this.#warnOnce(metric, `Analytics metric '${metric}' keeps its first declaration; a different one was ignored`);
 			return false;
 		}

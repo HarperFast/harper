@@ -149,6 +149,13 @@ describe('analytics metric declarations', () => {
 		assert.strictEqual(value(reserved, 'harper_cpu_usage_seconds_sum'), 2);
 		assert.match(warnings.at(-1), /'cpu_usage_seconds' .* writes harper_cpu_usage_seconds/);
 		warnings.pop();
+		// a component's identical declaration made first does not keep the built-in from reserving its names
+		const gpu = normalizeDeclaration('gpu-usage', { unit: 'seconds' });
+		assert.strictEqual(declarations.declare('gpu-usage', gpu, metrics), true);
+		assert.strictEqual(declarations.declare('gpu-usage', gpu, metrics, true), true);
+		await metrics.report(1, [histogram('gpu_usage_seconds', [1])], live);
+		assert.doesNotMatch(await scrape(metrics), /harper_gpu_usage_seconds_bucket/);
+		assert.match(warnings.pop(), /'gpu_usage_seconds' .* writes harper_gpu_usage_seconds/);
 
 		// only the family that collides is left out, and the warning names it
 		await metrics.report(1, [{ metric: 'process-start-time_seconds', count: 2, total: 1 }], live);
