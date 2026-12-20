@@ -364,7 +364,7 @@ jobs:
     if: ${{ !cancelled() && needs.npm.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     # The registry wait below, then a read-back for each of the ten packages after it.
-    timeout-minutes: 75
+    timeout-minutes: 90
     environment: release-npm
     permissions:
       contents: read

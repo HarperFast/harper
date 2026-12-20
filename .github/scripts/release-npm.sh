@@ -94,31 +94,32 @@ readVersions() {
 
 # Prints whether versions lists <version>; npm prints a package's only version as a bare string.
 listsVersion() {
-	jq -r --arg version "$2" '(if type == "array" then . else [.] end) | index($version) != null' <<< "$versions" ||
-		fail "unreadable versions of $1: $versions"
+	jq -r --arg version "$1" '(if type == "array" then . else [.] end) | index($version) != null' <<< "$versions" 2> /dev/null
 }
 
 # A failed read is no evidence either way, so it is waited through. Every call reads at least once.
 awaitVersion() {
-	local name=$1 version=$2 deadline=${RELEASE_NPM_SERVE_DEADLINE:-$(($(date +%s) + 1800))} listed lastRead remaining
+	local name=$1 version=$2 deadline=${RELEASE_NPM_SERVE_DEADLINE:-$(($(date +%s) + 1800))} listed lastRead remaining reads=0
 	seconds RELEASE_NPM_SERVE_DEADLINE "$deadline"
 	seconds RELEASE_NPM_POLL_SECONDS "$pollSeconds"
-	# A name reached after a shared deadline still gets a few reads, so one failed read cannot fail it.
-	deadline=$((deadline > $(date +%s) + 3 * pollSeconds ? deadline : $(date +%s) + 3 * pollSeconds))
 	while true; do
+		reads=$((reads + 1))
+		lastRead='its last read failed'
 		if viewPackage "$name" versions "${waitedRead[@]}"; then
 			versions=${viewed:-'[]'}
-			listed=$(listsVersion "$name" "$version") || exit 1
-			if [[ "$listed" == true ]]; then return; fi
-			lastRead="its last read lists no $version"
-		else
-			lastRead='its last read failed'
+			if listed=$(listsVersion "$version"); then
+				if [[ "$listed" == true ]]; then return; fi
+				lastRead="its last read lists no $version"
+			else
+				lastRead="its last read was unreadable: $versions"
+			fi
 		fi
 		remaining=$((deadline - $(date +%s)))
-		if ((remaining <= 0)); then
+		# A name reached after a shared deadline still gets three reads, so one failed read cannot fail it.
+		if ((remaining <= 0 && reads >= 3)); then
 			fail "the registry does not serve $name@$version by the deadline for this job ($lastRead); npm publish returns before the registry lists a version, so re-run this job once \`npm view $name@$version version\` prints it"
 		fi
-		sleep $((pollSeconds < remaining ? pollSeconds : remaining))
+		sleep $((remaining > 0 && remaining < pollSeconds ? remaining : pollSeconds))
 	done
 }
 
@@ -169,7 +170,7 @@ selectTag() {
 readState() {
 	local name=$1 version=$2 archive=$3 listed remote localIntegrity
 	readVersions "$name"
-	listed=$(listsVersion "$name" "$version") || exit 1
+	listed=$(listsVersion "$version") || fail "unreadable versions of $name: $versions"
 	if [[ "$listed" != true ]]; then
 		registryState=absent
 		return
@@ -220,8 +221,7 @@ dropThrowawayTag() {
 	fi
 }
 
-# Sets current. A read that ours advances (an older version, none, or nothing readable) may be the registry
-# serving this run's write late, so it is read again.
+# Sets current. The registry serves a tag write late, so a read ours still advances is read again.
 readBack() {
 	local name=$1 version=$2 tag=$3 delay started=$SECONDS elapsed lastRead valueRead=
 	seconds RELEASE_NPM_READBACK_SECONDS "$readBackSeconds"
@@ -230,7 +230,8 @@ readBack() {
 		lastRead='its last read failed'
 		if viewPackage "$name" dist-tags "${waitedRead[@]}"; then
 			distTags=${viewed:-'{}'}
-			if current=$(jq -er --arg tag "$tag" '.[$tag] // "" | strings' <<< "$distTags" 2> /dev/null); then
+			if current=$(jq -er --arg tag "$tag" 'if has($tag) then .[$tag] else "" end | strings |
+				select(. == "" or test("^[0-9]+\\.[0-9]+\\.[0-9]+"))' <<< "$distTags" 2> /dev/null); then
 				if [[ "$current" == "$version" ]] || ! advances "$version" "$current"; then return; fi
 				valueRead="it read ${current:-no version}"
 				lastRead=$valueRead

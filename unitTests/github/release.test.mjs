@@ -359,7 +359,7 @@ if (args[0] === 'view') {
 		}
 		const current = () => JSON.parse(readFileSync(state, 'utf8')).packages;
 		const calls = () => (existsSync(`${state}.log`) ? readFileSync(`${state}.log`, 'utf8') : '');
-		// No sleeps, and a serve deadline already past, which still allows the first read.
+		// No sleeps, and a serve deadline already past.
 		const quick = {
 			RELEASE_NPM_POLL_SECONDS: '0',
 			RELEASE_NPM_READBACK_DELAYS: '0 0 0',
@@ -593,7 +593,7 @@ if (args[0] === 'view') {
 				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.0' });
 			});
 
-			it('fails naming the version when the registry does not serve it by the deadline, writing nothing', () => {
+			it('fails naming the version when the registry does not serve it by the deadline, after three reads, writing nothing', () => {
 				publishedUnder({ latest: '5.4.3' }, { served: beforePublish({ latest: '5.4.3' }), staleReads: 1000 });
 				const result = promote();
 				assert.strictEqual(result.status, 1);
@@ -601,13 +601,13 @@ if (args[0] === 'view') {
 					result.stderr,
 					/the registry does not serve harper@5\.5\.0 by the deadline for this job \(its last read lists no 5\.5\.0\)/
 				);
-				assert.deepStrictEqual(calls().trim().split('\n'), [
-					'view harper versions --fetch-timeout=30000 --fetch-retries=1 --json',
-				]);
+				assert.deepStrictEqual(
+					calls().trim().split('\n'),
+					Array(3).fill('view harper versions --fetch-timeout=30000 --fetch-retries=1 --json')
+				);
 			});
 
 			it('reads its write again while the registry still serves the tag without it', () => {
-				// The tag it sets is absent before.
 				publishedUnder({}, { lag: 2 });
 				const result = promote();
 				assert.strictEqual(result.status, 0, result.stderr);
@@ -1323,13 +1323,15 @@ done
 			const [, deadline] = readFileSync(env, 'utf8').match(/^RELEASE_NPM_SERVE_DEADLINE=(\d+)$/m);
 			const wait = Number(deadline) - before;
 			assert.ok(wait >= 1800 && wait <= 1802, `${wait}`);
-			// After the deadline, each of the seven platform packages and three main ones can still take a full
-			// read-back, overrun by one capped read, plus a minute for its other reads and writes.
+			// After the deadline, each of the seven platform packages and three main ones can still take a capped
+			// read to find its version, a full read-back overrun by one capped read, and a minute for its other
+			// reads and writes; the last can instead spend its three reads failing.
 			const script = readFileSync(join(scripts, 'release-npm.sh'), 'utf8');
 			const readBack = Number(script.match(/RELEASE_NPM_READBACK_SECONDS:-(\d+)\}/)[1]);
 			const [, fetchTimeout, retries] = script.match(/--fetch-timeout=(\d+) --fetch-retries=(\d+)/).map(Number);
 			const read = ((retries + 1) * fetchTimeout) / 1000 + 10;
-			assert.ok(jobs['npm-tags']['timeout-minutes'] * 60 >= wait + 10 * (readBack + read + 60));
+			const budget = wait + 10 * (read + readBack + read + 60) + 3 * read;
+			assert.ok(jobs['npm-tags']['timeout-minutes'] * 60 >= budget, `${budget} s`);
 		});
 
 		it('keeps each image variant to its own digests', () => {
