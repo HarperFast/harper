@@ -28,8 +28,12 @@ runStartup()
 			analytics.setAnalyticsEnabled(true);
 			analytics.recordAction(true, 'final-commit-probe');
 			await analytics.flushAnalyticsForExit();
-			assert.strictEqual(recordedOnce('final-commit-probe'), 1, 'the final window reached the period before exit');
-			assert.ok(analytics.waitingAnalytics().rows > 0, 'the final window waits in memory for a cycle');
+			assert.strictEqual(recordedOnce('final-commit-probe'), 1, 'the final window reached its listeners before exit');
+			assert.deepStrictEqual(
+				analytics.waitingAnalytics(),
+				{ periods: 0, rows: 0, droppedReports: 0 },
+				'a report first received at exit is kept for no cycle'
+			);
 		} else {
 			// A report is kept in memory until its cycle, so one the process took before it exited is in no table.
 			const stored = getDatabases().system?.hdb_raw_analytics;

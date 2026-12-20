@@ -147,8 +147,9 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 		});
 		await waitFor(() => fullTextTelemetryCollector.collecting === (configuration.profile === 'enabled'));
 		let receivedFullTextRows = 0;
+		let receiving = false;
 		stopReceiving = analytics.onAnalyticsReport((threadId, metrics) => {
-			if (!measuring) return;
+			if (!receiving) return;
 			for (const row of metrics) if (row.metric === 'fulltext') receivedFullTextRows++;
 		});
 		removeListener = analytics.addAnalyticsListener((metrics) => {
@@ -175,7 +176,7 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 		const utilizationStart = performance.eventLoopUtilization();
 		const cpuStart = process.cpuUsage();
 		const started = performance.now();
-		measuring = true;
+		measuring = receiving = true;
 		const counts = await load(configuration.duration, latencies);
 		measuring = false;
 		const elapsedMilliseconds = performance.now() - started;
@@ -192,9 +193,13 @@ it(`qualifies actual Harper fulltext analytics (${configuration.profile})`, asyn
 		const sufficient = configuration.duration >= Math.max(60_000, configuration.interval + 1000);
 		if (configuration.profile === 'enabled' && sufficient)
 			assert.ok(exportedRows > 0, 'enabled profile must traverse existing analytics flush/export');
-		// The rows the main thread took into the aggregate period: the collector's flush reached the recorder.
+		// a flush sent in the load's last second arrives after it
 		if (configuration.profile === 'enabled' && sufficient)
-			assert.ok(receivedFullTextRows > 0, 'enabled profile must reach the analytics recorder');
+			await waitFor(() => receivedFullTextRows > 0, {
+				timeout: 5000,
+				message: 'enabled profile must reach the analytics recorder',
+			});
+		receiving = false;
 		if (configuration.profile === 'disabled') assert.strictEqual(receivedFullTextRows, 0);
 		result = {
 			profile: configuration.profile,

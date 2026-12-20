@@ -127,6 +127,15 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 			if (row.path === path && row.method === method) total += row.count;
 		return total;
 	}
+	/** A time from which aggregate rows hold only later activity: a row is stored at its cycle, after what it counts. */
+	async function quietSince(): Promise<number> {
+		const reported = Date.now() + 2_000 * AGGREGATE_PERIOD_SECONDS;
+		ok(
+			await waitFor(async () => (await rowsSince(reported, 'resource-usage')).length > 0),
+			'no aggregation cycle took the earlier activity'
+		);
+		return Date.now();
+	}
 	/** Waits for the count to reach `expected`, then for a period aggregated wholly after that, so a late duplicate would be seen. */
 	async function assertCount(since: number, expected: number, metric: string, path?: string, method?: string) {
 		await waitFor(async () => (await counted(since, metric, path, method)) >= expected);
@@ -207,7 +216,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 	});
 
 	test('each refused connection counts once under its own reason', async () => {
-		const since = Date.now();
+		const since = await quietSince();
 		await refused({ ...untrusted });
 		const wrongPassword = await refused({ username: ctx.harper.admin.username, password: 'wrong password' });
 		strictEqual(wrongPassword.code, 0x86);
@@ -224,7 +233,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 	});
 
 	test('a client that stops sending is disconnected as a keepalive timeout', async () => {
-		const since = Date.now();
+		const since = await quietSince();
 		const quiet = await rawConnect('quiet', { keepalive: 1 });
 		ok(await waitFor(() => quiet.closed, 6_000), 'the server kept a client that sent nothing past 1.5 keepalives');
 		await assertCount(since, 1, 'mqtt-disconnect', 'keepalive-timeout');
@@ -232,7 +241,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 	});
 
 	test('a consumer that stops reading raises the backpressure count and the backlog gauge', async () => {
-		const since = Date.now();
+		const since = await quietSince();
 		const slow = await rawConnect('slow-consumer', { clean: false });
 		slow.socket.write(
 			mqttPacket.generate({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'MetricsFeed/big', qos: 1 }] })
@@ -263,7 +272,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 
 	test('a worker restart counts each live connection as a shutdown disconnect', async () => {
 		await closeAll();
-		const since = Date.now();
+		const since = await quietSince();
 		await rawConnect('shutdown-a');
 		await rawConnect('shutdown-b');
 		await client.req().send({ operation: 'restart_service', service: 'http_workers' }).expect(200);

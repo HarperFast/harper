@@ -203,6 +203,8 @@ describe('analytics aggregation cycle', () => {
 	// Every rollup a cycle published, as the rows it stored.
 	const rollups = [];
 	let stopReceiving;
+	// Set by a test to have the next rollup's listener return a rejected promise.
+	let rejectAggregate = false;
 
 	before(async function () {
 		this.timeout(30000);
@@ -217,6 +219,11 @@ describe('analytics aggregation cycle', () => {
 			const rows = [...actions];
 			rollups.push(rows);
 			for (const action of rows) if (action.path === 'AggWindowConcurrent') concurrentRollups.add(action);
+		});
+		analytics.onAnalyticsAggregate(() => {
+			if (!rejectAggregate) return;
+			rejectAggregate = false;
+			return Promise.reject(new Error('aggregate listener rejection'));
 		});
 		stopReceiving = analytics.onAnalyticsReport((threadId, metrics, hasThreadExited, report) =>
 			received.push({ threadId, metrics, period: report.period })
@@ -904,6 +911,7 @@ describe('analytics aggregation cycle', () => {
 			throw new Error('arrival listener failure');
 		});
 		const stopRejecting = analytics.onAnalyticsReport(() => Promise.reject(new Error('arrival listener rejection')));
+		const stopItself = analytics.onAnalyticsReport(() => stopItself());
 		// the main thread's own reports arrive here too
 		const stopSeeing = analytics.onAnalyticsReport((...received) => {
 			if (received[1].some((entry) => entry.path === 'AggWindowListenerThrows')) seen.push(received);
@@ -920,11 +928,25 @@ describe('analytics aggregation cycle', () => {
 		} finally {
 			stopThrowing();
 			stopRejecting();
+			stopItself();
 			stopSeeing();
 		}
-		await nextPeriod();
-		await runCycle();
-		await aggregatedWritePath('AggWindowListenerThrows');
+		const unhandled = [];
+		const onUnhandled = (error) => unhandled.push(error);
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			rejectAggregate = true;
+			await nextPeriod();
+			await runCycle();
+			await aggregatedWritePath('AggWindowListenerThrows');
+			assert.strictEqual(rejectAggregate, false, 'the rejecting aggregate listener ran');
+			// a rejection nothing handled is reported a macrotask after it settles
+			await delay(20);
+			assert.deepStrictEqual(unhandled, []);
+		} finally {
+			rejectAggregate = false;
+			process.off('unhandledRejection', onUnhandled);
+		}
 	});
 
 	it('reports the event loop delay of the reporting thread with every flush', async function () {
@@ -1131,7 +1153,7 @@ describe('analytics periods waiting for a cycle', () => {
 	it('closes a period at the first report more than a period after its first, as the stored cursor did', () => {
 		const waiting = new WaitingPeriods();
 		for (const time of [100, 400, 401, 402, 702, 703]) waiting.add(report(1, ['p']), time, 300);
-		// 400 is 300 after 100, so it is inside; 401 opens the next period, which 702 closes
+		// the edge is inclusive: 400 is 300 after 100 and stays in its period
 		const taken = [waiting.take(), waiting.take(), waiting.take(), waiting.take()];
 		assert.deepStrictEqual(
 			taken.map((period) => period && [period.first, period.last, period.reports, period.sealed]),
@@ -1155,6 +1177,63 @@ describe('analytics periods waiting for a cycle', () => {
 		);
 		assert.match(warnings[2], /\(15 dropped since start\)/);
 		assert.ok(waiting.take().aggregate.actions.has('db-write-period-3'), 'the oldest period kept is the fourth');
+	});
+
+	it('counts a period whose cycle failed, with a warning of its own', () => {
+		const warnings = [];
+		const waiting = new WaitingPeriods((message) => warnings.push(message));
+		for (const time of [5, 6, 7]) waiting.add(report(1, ['p']), time, 500);
+		waiting.drop(waiting.take(), 'An analytics aggregation cycle failed');
+		assert.strictEqual(waiting.droppedReports, 3);
+		assert.deepStrictEqual(warnings, [
+			'An analytics aggregation cycle failed: dropped the 3 reports received from 1970-01-01T00:00:00.005Z to 1970-01-01T00:00:00.007Z (3 dropped since start)',
+		]);
+	});
+
+	it('covers the rows of a report that fails partway through its fold', () => {
+		const waiting = new WaitingPeriods();
+		waiting.add(report(1, ['whole']), 10, 500);
+		const broken = { threadId: 1, metrics: [...report(1, ['partial']).metrics, null] };
+		assert.throws(() => waiting.add(broken, 20, 500), TypeError);
+		const taken = waiting.take();
+		assert.deepStrictEqual([taken.first, taken.last, taken.reports], [10, 20, 2]);
+		assert.ok(taken.aggregate.actions.has('db-write-partial'));
+	});
+
+	it('gives no percentiles to a series one report sent a null histogram for', () => {
+		const aggregate = new analytics.PeriodAggregate(500);
+		const binned = (path, values) => {
+			const total = values.reduce((sum, value) => sum + value, 0);
+			return {
+				metric: 'bucket-skew',
+				path,
+				count: values.length,
+				mean: total / values.length,
+				histogram: binValues(Float32Array.from(values), total),
+			};
+		};
+		aggregate.add({ threadId: 1, metrics: [binned('nulled', [4, 4]), binned('whole', [4, 4])] });
+		aggregate.add({ threadId: 2, metrics: [{ ...binned('nulled', [8]), histogram: null }] });
+		const histograms = aggregate.finish();
+		assert.deepStrictEqual([...histograms.keys()], ['bucket-skew-whole']);
+		const nulled = aggregate.actions.get('bucket-skew-nulled');
+		assert.strictEqual(nulled.count, 3);
+		assert.strictEqual(nulled.median, undefined);
+		assert.strictEqual(aggregate.actions.get('bucket-skew-whole').median, 4);
+	});
+
+	it('keeps the percentile points of a pre-5.5 report shape out of a row', () => {
+		const aggregate = new analytics.PeriodAggregate(500);
+		const distribution = [1, 2, 3];
+		aggregate.add({
+			threadId: 1,
+			metrics: [
+				{ metric: 'db-write', path: 'p', count: 3, mean: 2, distribution },
+				{ metric: 'index-size', path: 'p', cumulative: true, sampledAt: 1, value: 9, distribution },
+			],
+		});
+		aggregate.finish();
+		for (const row of aggregate.actions.values()) assert.ok(!('distribution' in row), row.metric);
 	});
 
 	it('drops waiting periods past the row budget, down to the newest', () => {

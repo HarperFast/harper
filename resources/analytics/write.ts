@@ -234,7 +234,8 @@ export const analyticsDelay = 1000;
 const ANALYTICS_REPORT_TYPE = 'analytics-report';
 const analyticsListeners = [];
 const analyticsAggregateListeners = [];
-const analyticsReportListeners: ReportListener[] = [];
+// Replaced, never changed in place: a listener may stop itself while a report is being handed on.
+let analyticsReportListeners: ReportListener[] = [];
 
 export function addAnalyticsListener(callback) {
 	analyticsListeners.push(callback);
@@ -1126,6 +1127,7 @@ export class PeriodAggregate {
 				delete latest.perThread;
 				delete latest.threadId;
 				delete latest.histogram;
+				delete latest.distribution;
 				this.actions.set(key, latest);
 			}
 			return;
@@ -1168,6 +1170,7 @@ export class PeriodAggregate {
 		} else {
 			action = { period: this.period, ...entry };
 			delete action.histogram;
+			delete action.distribution;
 			delete action.threadId;
 			this.actions.set(key, action);
 			if (perThread) {
@@ -1181,7 +1184,7 @@ export class PeriodAggregate {
 		}
 		// The count and mean of a report fold whether or not its buckets can be added: a damaged histogram is refused
 		// whole, and percentiles over the period's other reports would not cover that count, so the series gets none.
-		if (histogram) {
+		if (histogram !== undefined) {
 			let sum = this.#histogramSums.get(key);
 			if (!sum) this.#histogramSums.set(key, (sum = new HistogramSum()));
 			if (!sum.add(histogram)) this.#unbinned.add(key);
@@ -1266,12 +1269,13 @@ export class WaitingPeriods {
 			reports: 0,
 			sealed: false,
 		};
-		open.aggregate.add(report);
+		// Before the fold: a report that throws partway leaves rows behind, which this time and count then cover.
 		open.last = time;
 		open.reports++;
+		open.aggregate.add(report);
 	}
 
-	/** The oldest period that waits. A sealed one has a later report behind it. */
+	/** A sealed period has a later report behind it. */
 	take(): ReportedPeriod | undefined {
 		const taken = this.#sealed.shift();
 		if (taken) {
@@ -1302,11 +1306,16 @@ export class WaitingPeriods {
 		) {
 			const dropped = this.#sealed.shift();
 			this.#sealedRows -= dropped.aggregate.actions.size;
-			this.droppedReports += dropped.reports;
-			this.#warn(
-				`Analytics aggregation is behind: dropped the ${dropped.reports} reports received from ${new Date(dropped.first).toISOString()} to ${new Date(dropped.last).toISOString()} (${this.droppedReports} dropped since start)`
-			);
+			this.drop(dropped, 'Analytics aggregation is behind');
 		}
+	}
+
+	/** Counts a period no row was stored from, once taken or pushed out. */
+	drop(period: ReportedPeriod, why: string): void {
+		this.droppedReports += period.reports;
+		this.#warn(
+			`${why}: dropped the ${period.reports} reports received from ${new Date(period.first).toISOString()} to ${new Date(period.last).toISOString()} (${this.droppedReports} dropped since start)`
+		);
 	}
 }
 
@@ -1356,7 +1365,13 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	aggregationBehind = Boolean(reported?.sealed);
 	let hasUpdates = false;
 	if (reported) {
-		const histograms = reported.aggregate.finish();
+		let histograms: Map<string, Histogram>;
+		try {
+			histograms = reported.aggregate.finish();
+		} catch (error) {
+			waitingPeriods.drop(reported, 'An analytics aggregation cycle failed');
+			throw error;
+		}
 		const aggregateActions = reported.aggregate.actions;
 		for (const [key, value] of aggregateActions) {
 			value.time = reported.last;
@@ -1364,13 +1379,8 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 			hasUpdates = true;
 		}
 		if (hasUpdates) {
-			for (const listener of analyticsAggregateListeners) {
-				try {
-					listener(aggregateActions.values());
-				} catch (error) {
-					log.warn?.('An analytics aggregate listener failed', error);
-				}
-			}
+			for (const listener of analyticsAggregateListeners)
+				callListener(listener, 'aggregate', aggregateActions.values());
 		}
 	}
 	const now = Date.now();
@@ -1570,7 +1580,8 @@ export function addAnalyticsReport(
 	report: { threadId?: number; metrics?: Metric[]; time?: number; period?: number },
 	time = getNextMonotonicTime()
 ) {
-	if (!scheduledTasksRunning) startScheduledTasks();
+	// The exit flush's report is handed on below and kept for no cycle: none will run.
+	if (!scheduledTasksRunning && !analyticsExiting) startScheduledTasks();
 	try {
 		// With aggregation off no cycle would ever take a period, so nothing is kept for one.
 		if (cyclePeriod > 0) waitingPeriods.add(report, time, cyclePeriod);
@@ -1578,18 +1589,19 @@ export function addAnalyticsReport(
 		log.warn?.('Unable to aggregate an analytics report', error);
 	}
 	// After the fold, so a listener cannot change what was aggregated.
-	for (const listener of analyticsReportListeners) {
-		try {
-			const pending = listener(report.threadId, report.metrics ?? [], hasThreadExited, report) as
-				Promise<unknown> | undefined;
-			if (typeof pending?.then === 'function') pending.then(undefined, logReportListenerError);
-		} catch (error) {
-			logReportListenerError(error);
-		}
-	}
+	for (const listener of analyticsReportListeners)
+		callListener(listener, 'report', report.threadId, report.metrics ?? [], hasThreadExited, report);
 }
-function logReportListenerError(error) {
-	log.warn?.('An analytics report listener failed', error);
+
+/** A listener's throw or rejection is its own: the next listener and the caller carry on. */
+function callListener(listener: (...args: any[]) => unknown, kind: string, ...args: unknown[]): void {
+	const failed = (error: unknown) => log.warn?.(`An analytics ${kind} listener failed`, error);
+	try {
+		const pending = listener(...args) as Promise<unknown> | undefined;
+		if (typeof pending?.then === 'function') pending.then(undefined, failed);
+	} catch (error) {
+		failed(error);
+	}
 }
 let lastAppend;
 let analyticsLog;
@@ -1630,10 +1642,10 @@ type ReportListener = (
  * and limits its own backlog.
  */
 export function onAnalyticsReport(callback: ReportListener): () => void {
-	analyticsReportListeners.push(callback);
+	analyticsReportListeners = [...analyticsReportListeners, callback];
 	return () => {
 		const index = analyticsReportListeners.indexOf(callback);
-		if (index >= 0) analyticsReportListeners.splice(index, 1);
+		if (index >= 0) analyticsReportListeners = analyticsReportListeners.filter((_, at) => at !== index);
 	};
 }
 

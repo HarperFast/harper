@@ -18,20 +18,26 @@ produce the same rows, and keep it bounded:
 - **A period closes on a report's arrival time, not on a clock.** The first report later than the period's first
   report plus its length seals the period and opens the next, which is where the stored cursor stopped reading. A
   period keeps the length it opened with. `aggregationCycle.test.js` compares the rows with that path's.
-- **A period is taken once.** A cycle that fails after `take()` loses that period's rows. Keeping it would store rows
-  twice, since `storeMetric` does not await its writes and some may have landed.
+- **A period is taken once.** A cycle that fails after `take()` loses that period's rows, and one whose `finish()`
+  throws is counted as dropped. Keeping it would store rows twice, since `storeMetric` does not await its writes and
+  some may have landed.
+- **The fold is synchronous, in the message handler.** A report costs the main thread its rows once, on arrival
+  (`PeriodAggregate.add`), instead of a write then and a read and a fold at the cycle. A report that throws partway
+  leaves the rows it had folded, which the period's `last` and `reports` already cover.
 - **What waits is bounded, and what is dropped is counted.** A period holds a row per series, not per report. At
   most `MAX_WAITING_PERIODS` sealed periods and `MAX_WAITING_ROWS` rows across them wait; past either, the oldest
   sealed period is dropped with one warning and its reports are added to `droppedReports`. The open period and the
   newest sealed one are kept whatever their size.
 - **Arrival listeners run after the fold.** `onAnalyticsReport` hands each report on in its own `try`, so a listener
   neither changes what is aggregated nor waits for the period.
-- **A restart loses the period in progress.** The cadence marker is seeded from `hdb_analytics`
+- **A restart loses what waits:** the open period and any sealed ones. The exit flush's reports reach the arrival
+  listeners; a first report at exit starts no scheduler. The cadence marker is seeded from `hdb_analytics`
   (`findLastAggregationTime`), never from reports. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
 - **The table stays declared.** `hdb_raw_analytics` remains in `json/systemSchema.json` and
   `NON_REPLICATING_SYSTEM_TABLES`: the flag is applied at catalog load to tables that exist, and a 5.4 node (a peer,
   or this node after a downgrade) writes the table, so an undeclared one could come up replicating.
-  `clearStoredReports` empties it once per process, on the first report, when it holds a row.
+  `clearStoredReports` empties it once per process, on the first report, when it holds a row; a failure is logged
+  and left to the next start.
 
 `lastAggregationTime` is a pure cadence marker, stamped `now` at the end of every completed cycle, so an idle node
 still aggregates once per period (#1538). A cycle that took a sealed period sets `aggregationBehind`, which lets the
@@ -153,7 +159,7 @@ cases in `../../unitTests/resources/analytics/aggregationCycle.test.js`.
 
 ## Per-thread rows carry a `thread` attribute under their own metric name (`resources/analytics/write.ts`)
 
-A raw entry marked `perThread: true` is rolled up per `(metric, path, method, type, threadId)` and stored as one row per thread with `thread` set, the way `path`, `method` and `type` are dimensions. `event-loop-delay` is recorded that way by every thread that has `perf_hooks.monitorEventLoopDelay` (Bun does not): a histogram at 20 ms (`server/eventLoopDelay.ts`). The flush reads and resets it before its first yield. A window that opens after an idle gap, more than `analyticsDelay` since the last flush, or at boot, resets it again, so a report's delay covers its own window and a stall during the gap is not reported (`server/DESIGN.md`); a window that opens sooner keeps the histogram, so under sustained load only the flush resets it. A reset discards the interval up to the next firing, so a stall that begins in the same loop turn as a reset is not measured, and if it runs past the deadline the report has no `event-loop-delay` entry. The flush reads one timer turn after its deadline, so a stall that began after the sampler's last firing and ran past the deadline is in that report. The sampled metrics in `PER_THREAD_METRICS` are additionally rolled up once per thread, across all their keys, under a second name (`duration` as `duration-by-thread`, with its `count` and count-weighted `mean`), never as extra rows of their own metric: a consumer that sums every `duration` row would double count. One row per thread per period keeps the cost bounded by the thread count rather than by the number of paths, methods and operation names, so there is no switch; the per-path detail for each thread stays in the raw reports for the raw retention. Rows stay flat scalars because the Grafana datasource's Go backend has no case for an object-valued attribute and panics on one.
+A reported entry marked `perThread: true` is rolled up per `(metric, path, method, type, threadId)` and stored as one row per thread with `thread` set, the way `path`, `method` and `type` are dimensions. `event-loop-delay` is recorded that way by every thread that has `perf_hooks.monitorEventLoopDelay` (Bun does not): a histogram at 20 ms (`server/eventLoopDelay.ts`). The flush reads and resets it before its first yield. A window that opens after an idle gap, more than `analyticsDelay` since the last flush, or at boot, resets it again, so a report's delay covers its own window and a stall during the gap is not reported (`server/DESIGN.md`); a window that opens sooner keeps the histogram, so under sustained load only the flush resets it. A reset discards the interval up to the next firing, so a stall that begins in the same loop turn as a reset is not measured, and if it runs past the deadline the report has no `event-loop-delay` entry. The flush reads one timer turn after its deadline, so a stall that began after the sampler's last firing and ran past the deadline is in that report. The sampled metrics in `PER_THREAD_METRICS` are additionally rolled up once per thread, across all their keys, under a second name (`duration` as `duration-by-thread`, with its `count` and count-weighted `mean`), never as extra rows of their own metric: a consumer that sums every `duration` row would double count. One row per thread per period keeps the cost bounded by the thread count rather than by the number of paths, methods and operation names, so there is no switch; the per-path detail for each thread is not kept. Rows stay flat scalars because the Grafana datasource's Go backend has no case for an object-valued attribute and panics on one.
 
 `byThread` gauges still fold into one row (sum across threads, peaks per thread). The fold sums the measures the thread records carry and leaves `period` alone, so the row keeps the aggregation window instead of a zeroed `period`, and thread records are built without `threadId`, so the row carries no summed thread id.
 
