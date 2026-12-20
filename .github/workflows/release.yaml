@@ -276,7 +276,7 @@ jobs:
           .github/scripts/release-packages.sh check-manifest release/release-packages "$VERSION" "$COMMIT" "$HAS_PRO"
           .github/scripts/release-packages.sh verify release/release-packages "$VERSION" "$HAS_PRO"
           echo "manifest=$(sha256sum release/release-packages/release-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      # npm-tags needs it after every name is published, and a re-run there gets the same npm.
+      # npm-tags needs it, after every name is published: stop the release before that instead.
       - name: Check that npm moves dist-tags through trusted publishing
         run: .github/scripts/release-npm.sh check-npm
       - name: Check the registry
@@ -364,7 +364,7 @@ jobs:
     if: ${{ !cancelled() && needs.npm.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     # The registry wait below, then a read-back for each of the ten packages after it.
-    timeout-minutes: 60
+    timeout-minutes: 75
     environment: release-npm
     permissions:
       contents: read

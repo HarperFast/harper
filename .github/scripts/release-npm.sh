@@ -103,6 +103,8 @@ awaitVersion() {
 	local name=$1 version=$2 deadline=${RELEASE_NPM_SERVE_DEADLINE:-$(($(date +%s) + 1800))} listed lastRead remaining
 	seconds RELEASE_NPM_SERVE_DEADLINE "$deadline"
 	seconds RELEASE_NPM_POLL_SECONDS "$pollSeconds"
+	# A name reached after a shared deadline still gets a few reads, so one failed read cannot fail it.
+	deadline=$((deadline > $(date +%s) + 3 * pollSeconds ? deadline : $(date +%s) + 3 * pollSeconds))
 	while true; do
 		if viewPackage "$name" versions "${waitedRead[@]}"; then
 			versions=${viewed:-'[]'}
@@ -189,14 +191,14 @@ distTag() {
 	return "$status"
 }
 
-# Only npmjs.com can grant a refused credential.
 failDistTag() {
 	local what=$1 name=$2 code
 	code=$(grep -oE 'code E40[13]' <<< "$distTagErrors" | head -1) || true
 	code=${code#code }
 	if [[ -z "$code" ]]; then
 		fail "could not $what"
-	elif [[ -z "${NODE_AUTH_TOKEN+set}" ]]; then
+	# Older setup-node releases export this placeholder when a step is given no token.
+	elif [[ -z "${NODE_AUTH_TOKEN+set}" || "$NODE_AUTH_TOKEN" == XXXXX-XXXXX-XXXXX-XXXXX ]]; then
 		fail "npm refused to $what ($code). This step authenticates through trusted publishing: on npmjs.com, $name needs a trusted publisher for HarperFast/harper, workflow release.yaml, environment release-npm, with Allow npm dist-tag. Fix that there, then re-run this job."
 	elif [[ -z "$NODE_AUTH_TOKEN" ]]; then
 		fail "npm refused to $what ($code). This step authenticates with NPM_TOKEN, which is empty: set it in the release-npm environment, then re-run this job."
@@ -228,7 +230,7 @@ readBack() {
 		lastRead='its last read failed'
 		if viewPackage "$name" dist-tags "${waitedRead[@]}"; then
 			distTags=${viewed:-'{}'}
-			if current=$(jq -r --arg tag "$tag" '.[$tag] // ""' <<< "$distTags" 2> /dev/null); then
+			if current=$(jq -er --arg tag "$tag" '.[$tag] // "" | strings' <<< "$distTags" 2> /dev/null); then
 				if [[ "$current" == "$version" ]] || ! advances "$version" "$current"; then return; fi
 				valueRead="it read ${current:-no version}"
 				lastRead=$valueRead
@@ -327,10 +329,10 @@ case "$command" in
 	check-npm)
 		[[ $# -eq 1 ]] || fail 'usage: release-npm.sh check-npm'
 		npmVersion=$(npm --version) || fail 'could not run npm --version'
+		[[ "$npmVersion" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-.*)?$ ]] || fail "npm --version printed no version: '$npmVersion'"
 		IFS=. read -r major minor _ <<< "$npmVersion"
 		# npm/cli#10038: npm exchanges the job's OIDC token for `npm dist-tag` from 11.21.0 and 12.2.0.
-		if [[ "$npmVersion" == *-* ]] || ! [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] ||
-			! ((major == 11 && minor >= 21 || major == 12 && minor >= 2 || major > 12)); then
+		if [[ "$npmVersion" == *-* ]] || ! ((major == 11 && minor >= 21 || major == 12 && minor >= 2 || major > 12)); then
 			fail "npm $npmVersion cannot move dist-tags through trusted publishing, which needs npm ^11.21.0 or >=12.2.0"
 		fi
 		echo "npm $npmVersion moves dist-tags through trusted publishing"

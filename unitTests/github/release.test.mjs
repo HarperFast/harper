@@ -607,7 +607,7 @@ if (args[0] === 'view') {
 			});
 
 			it('reads its write again while the registry still serves the tag without it', () => {
-				// v5.5.0-alpha.1's platform packages had no `next` before.
+				// The tag it sets is absent before.
 				publishedUnder({}, { lag: 2 });
 				const result = promote();
 				assert.strictEqual(result.status, 0, result.stderr);
@@ -684,6 +684,13 @@ if (args[0] === 'view') {
 						'remove dist-tag tmp-publish-5\\.5\\.0 from harper',
 						'',
 						'authenticates with NPM_TOKEN, which is empty',
+					],
+					[
+						'dist-tag add',
+						'E403',
+						'point dist-tag latest of harper at 5\\.5\\.0',
+						'XXXXX-XXXXX-XXXXX-XXXXX',
+						'authenticates through trusted publishing',
 					],
 				]) {
 					publishedUnder({ latest: '5.4.3' }, { refuse: { command, code } });
@@ -1292,6 +1299,7 @@ done
 				['12.2.0', true],
 				['13.0.0', true],
 				['12.2.0-pre.0', false],
+				['12.2', false],
 				['', false],
 			]) {
 				stub('npm', `#!/bin/sh\necho ${npmVersion}\n`);
@@ -1316,10 +1324,12 @@ done
 			const wait = Number(deadline) - before;
 			assert.ok(wait >= 1800 && wait <= 1802, `${wait}`);
 			// After the deadline, each of the seven platform packages and three main ones can still take a full
-			// read-back, plus a minute for its other reads and writes.
+			// read-back, overrun by one capped read, plus a minute for its other reads and writes.
 			const script = readFileSync(join(scripts, 'release-npm.sh'), 'utf8');
 			const readBack = Number(script.match(/RELEASE_NPM_READBACK_SECONDS:-(\d+)\}/)[1]);
-			assert.ok(jobs['npm-tags']['timeout-minutes'] * 60 >= wait + 10 * (readBack + 60));
+			const [, fetchTimeout, retries] = script.match(/--fetch-timeout=(\d+) --fetch-retries=(\d+)/).map(Number);
+			const read = ((retries + 1) * fetchTimeout) / 1000 + 10;
+			assert.ok(jobs['npm-tags']['timeout-minutes'] * 60 >= wait + 10 * (readBack + read + 60));
 		});
 
 		it('keeps each image variant to its own digests', () => {
