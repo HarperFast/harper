@@ -111,7 +111,14 @@ function rootPath(): string | undefined {
 	return env.get(CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath();
 }
 
-function readStateFile(root: string): { activated: number; reason?: UnknownReason } {
+interface StateFileRead {
+	activated: number;
+	reason?: UnknownReason;
+	/** The file is there and could not be read, so what it holds is not known. */
+	readFailed?: boolean;
+}
+
+function readStateFile(root: string): StateFileRead {
 	const filePath = join(root, FEATURE_ACTIVATION_FILE);
 	let content: string;
 	try {
@@ -119,7 +126,7 @@ function readStateFile(root: string): { activated: number; reason?: UnknownReaso
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { activated: 0, reason: 'missing' };
 		harperLogger.error(`Could not read ${filePath}; version-gated features stay off`, error);
-		return { activated: 0, reason: 'unreadable' };
+		return { activated: 0, reason: 'unreadable', readFailed: true };
 	}
 	const activated = parseStateFile(content);
 	if (activated) return { activated };
@@ -243,11 +250,11 @@ export function registerGatedFeature(definition: GatedFeatureDefinition): GatedF
 }
 
 /**
- * The installer's seed for a store it is about to create: the installed version, before the first
- * database of the process opens. An existing file is kept.
+ * The installer's seed, once it has established that no store exists: the installed version, before
+ * the first database of the process opens. A file found there was left by an install that never
+ * created a store, possibly of another release, and is replaced.
  */
 export function seedNewInstall(root: string): void {
-	if (readStateFile(root).reason !== 'missing') return;
 	writeStateFile(root, running);
 	stateRoot = root;
 	startup = running;
@@ -283,7 +290,13 @@ export function adoptExistingRoot(recordedVersions: unknown[]): void {
 		// The caller stamps the running version next. Stamped without this record, the root could never
 		// be told from one that lost its file, and the only way out of that state closes the rollback.
 		// A first write that landed without its directory sync is removed, so the next start repeats it.
-		if (!recorded) rmSync(join(stateRoot, FEATURE_ACTIVATION_FILE), { force: true });
+		if (!recorded) {
+			try {
+				rmSync(join(stateRoot, FEATURE_ACTIVATION_FILE), { force: true });
+			} catch {
+				// the write's own error is the one to report
+			}
+		}
 		(error as Error).message =
 			`Could not record the version this node is upgrading from in ${FEATURE_ACTIVATION_FILE}: ${(error as Error).message}`;
 		throw error;
@@ -371,6 +384,12 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 	const previous = Atomics.load(live, 0);
 	if (previous < running) {
 		const recorded = readStateFile(stateRoot);
+		if (recorded.readFailed) {
+			throw new ServerError(
+				`${FEATURE_ACTIVATION_FILE} could not be read, so it may record a later version and nothing was changed; see the log`,
+				503
+			);
+		}
 		if (recorded.activated > running) {
 			throw new ServerError(
 				`${FEATURE_ACTIVATION_FILE} records ${unpack(recorded.activated)}, above the version this process read and the version it runs, so nothing was changed; restart ${runningVersion} to read it`,
@@ -385,7 +404,10 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 			// back shows that nothing changed.
 			const left = readStateFile(stateRoot);
 			throw new ServerError(
-				left.activated === recorded.activated && left.reason === recorded.reason && left.activated < running
+				left.activated === recorded.activated &&
+					left.reason === recorded.reason &&
+					left.reason !== 'unreadable' &&
+					left.activated < running
 					? `The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);

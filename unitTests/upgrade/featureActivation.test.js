@@ -77,8 +77,8 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(statusOf('atInstalled').state, 'active');
 		});
 
-		it('the installer keeps a state file that is already there', () => {
-			startProcess('5.6.0', { activatedVersion: '5.5' });
+		it('the installer replaces a file left by an install that never created a store', () => {
+			startProcess('5.5.0', { activatedVersion: '5.6' });
 			seedNewInstall(ROOT);
 			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
 			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.5');
@@ -303,7 +303,7 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(fs.statSync(STATE_FILE).mtimeMs, written);
 		});
 
-		it('activates nothing when the value cannot be recorded, and a retry succeeds', () => {
+		it('changes nothing when the file cannot be read, since it may record a later version, and a retry succeeds', () => {
 			startProcess('5.5.0', { activatedVersion: '5.4' });
 			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
 			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4');
@@ -313,7 +313,7 @@ describe('upgrade activation gate', () => {
 				assert.throws(
 					() => activateFeatures(SUPER_USER),
 					(error) => {
-						assert.strictEqual(error.statusCode, 500);
+						assert.strictEqual(error.statusCode, 503);
 						assert.ok(!error.message.includes(ROOT), 'the response must not carry the root path');
 						return true;
 					}
@@ -332,11 +332,21 @@ describe('upgrade activation gate', () => {
 		// a directory the process cannot create a temporary file in
 		const cannotDenyWrites = process.platform === 'win32' || process.getuid?.() === 0;
 
-		it('says the outcome is not settled when the file already holds the running version', function () {
+		it('says nothing was activated only when it read the earlier value back', function () {
 			if (cannotDenyWrites) this.skip();
 			startProcess('5.5.0', { activatedVersion: '5.4' });
 			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
 			assert.strictEqual(feature.enabled(), false);
+			fs.chmodSync(ROOT, 0o555);
+			try {
+				assert.throws(
+					() => activateFeatures(SUPER_USER),
+					(error) => error.statusCode === 500 && /so nothing was activated/.test(error.message),
+					'the earlier value read back: nothing changed'
+				);
+			} finally {
+				fs.chmodSync(ROOT, 0o755);
+			}
 			// the state a rename leaves when the directory sync after it fails
 			fs.writeFileSync(STATE_FILE, JSON.stringify({ activatedVersion: '5.5' }));
 			fs.chmodSync(ROOT, 0o555);

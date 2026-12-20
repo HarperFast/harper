@@ -880,10 +880,27 @@ describe('install storage.engine resolution', () => {
 			assert.strictEqual(openTimeFeature.enabled(), false);
 		});
 
-		it('is seeded over what is not a store: an empty directory such as lost+found, a placeholder file', async () => {
+		it('is not seeded when a database directory is a link to a store', async function () {
+			if (process.platform === 'win32') this.skip();
+			const linked = path.join(tempBaseDir, 'linked-store');
+			fs.mkdirSync(linked, { recursive: true });
+			fs.writeFileSync(path.join(linked, 'CURRENT'), 'MANIFEST-000001\n');
+			const storageDir = path.join(tempBaseDir, 'hdb', 'database');
+			fs.mkdirSync(storageDir, { recursive: true });
+			fs.symlinkSync(linked, path.join(storageDir, 'data'));
+
+			const rootPath = await runInstall();
+
+			assert.strictEqual(fs.existsSync(path.join(rootPath, FEATURE_ACTIVATION_FILE)), false);
+		});
+
+		it('is seeded over what is not a store: lost+found, a placeholder file, an empty system directory', async () => {
 			const storageDir = path.join(tempBaseDir, 'hdb', 'database');
 			fs.mkdirSync(path.join(storageDir, 'lost+found'), { recursive: true });
 			fs.writeFileSync(path.join(storageDir, '.keep'), '');
+			fs.mkdirSync(path.join(storageDir, 'system'));
+			fs.mkdirSync(path.join(storageDir, 'logs'));
+			fs.writeFileSync(path.join(storageDir, 'logs', 'app.log'), 'not a store');
 			const rootPath = await runInstall();
 			assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(rootPath, FEATURE_ACTIVATION_FILE), 'utf8')), {
 				activatedVersion: installedMinor,

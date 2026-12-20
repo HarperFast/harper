@@ -1,7 +1,5 @@
 'use strict';
 
-// Worker for featureActivation.test.js: registers the test's features as a module that loads at
-// startup would, and reports what this thread answers, once at load and again whenever asked.
 const { parentPort } = require('node:worker_threads');
 const { registerGatedFeature, getFeatureActivationStatus } = require('#src/upgrade/featureActivation');
 
