@@ -255,7 +255,8 @@ esac
 		// `fail` naming a command that errors and `publishFails` ('before' or 'after' the version is committed).
 		// A registry that serves writes late: after each write, `lag` views still read `served`, the packages as
 		// they were before it; `served` with `staleReads` starts in that state. The next `failViews` views fail
-		// (`failViewsAfterWrite`: from the first write), and `refuse` ({ command, code }) refuses a dist-tag command.
+		// (`failViewsAfterWrite: [passing, failing]` after the first write), views after a write take
+		// `slowViewsAfterWrite` seconds, and `refuse` ({ command, code }) refuses a dist-tag command.
 		function registry(packages, extra = {}) {
 			state = join(dir, 'registry.json');
 			writeFileSync(state, JSON.stringify({ packages, ...extra }));
@@ -279,15 +280,20 @@ const write = () => {
 		registry.staleReads = registry.lag;
 	}
 	if (registry.failViewsAfterWrite) {
-		registry.failViews = registry.failViewsAfterWrite;
+		[registry.passViews, registry.failViews] = registry.failViewsAfterWrite;
 		delete registry.failViewsAfterWrite;
 	}
+	registry.slowViews = registry.slowViewsAfterWrite;
 };
 if (registry.fail === args[0] + ' ' + args.at(-1) || registry.fail === args[0]) {
 	console.error('npm error code E500');
 	process.exit(1);
 }
-if (args[0] === 'view' && registry.failViews > 0) {
+if (args[0] === 'view' && registry.slowViews) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, registry.slowViews * 1000);
+if (args[0] === 'view' && registry.passViews > 0) {
+	registry.passViews--;
+	save();
+} else if (args[0] === 'view' && registry.failViews > 0) {
 	registry.failViews--;
 	save();
 	console.error('npm error code E503');
@@ -478,7 +484,6 @@ if (args[0] === 'view') {
 				const after = log.slice(log.findIndex((call) => call.startsWith('dist-tag add')) + 1);
 				return after.filter((call) => call.startsWith('view harper dist-tags')).length - 1;
 			};
-			// The registry as it was before this version's publish.
 			const beforePublish = (tags) => ({ harper: { versions: published(tags), tags } });
 
 			it('publishes an absent version under the throwaway tag only, moving no tag', () => {
@@ -562,7 +567,7 @@ if (args[0] === 'view') {
 				assert.strictEqual(result.status, 1);
 				assert.match(
 					result.stderr,
-					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it reads 5\.4\.3\)/
+					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it read 5\.4\.3\)/
 				);
 				assert.strictEqual(readBacks(), 4);
 				assert.ok(!('tmp-publish-5.5.0' in current().harper.tags));
@@ -573,7 +578,7 @@ if (args[0] === 'view') {
 				const result = promote(waiting());
 				assert.strictEqual(result.status, 0, result.stderr);
 				assert.deepStrictEqual(calls().split('\n').slice(0, 5), [
-					...Array(4).fill('view harper versions --json'),
+					...Array(4).fill('view harper versions --fetch-timeout=30000 --fetch-retries=1 --json'),
 					'view harper dist-tags --json',
 				]);
 				assert.deepStrictEqual(writes(), ['dist-tag add harper@5.5.0 latest', 'dist-tag rm harper tmp-publish-5.5.0']);
@@ -596,7 +601,9 @@ if (args[0] === 'view') {
 					result.stderr,
 					/the registry does not serve harper@5\.5\.0 by the deadline for this job \(its last read lists no 5\.5\.0\)/
 				);
-				assert.deepStrictEqual(calls().trim().split('\n'), ['view harper versions --json']);
+				assert.deepStrictEqual(calls().trim().split('\n'), [
+					'view harper versions --fetch-timeout=30000 --fetch-retries=1 --json',
+				]);
 			});
 
 			it('reads its write again while the registry still serves the tag without it', () => {
@@ -625,7 +632,7 @@ if (args[0] === 'view') {
 				assert.strictEqual(result.status, 1);
 				assert.match(
 					result.stderr,
-					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it reads 5\.4\.3\)/
+					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it read 5\.4\.3\)/
 				);
 				assert.strictEqual(readBacks(), 4);
 				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.0' });
@@ -638,11 +645,21 @@ if (args[0] === 'view') {
 				assert.strictEqual(readBacks(), 1);
 			});
 
-			it('reports the last read when the registry stops answering during the re-reads', () => {
-				publishedUnder({ latest: '5.4.3' }, { racingWriter: '5.4.3', failViewsAfterWrite: 10 });
+			it('counts the time a read takes against its time limit', () => {
+				publishedUnder({ latest: '5.4.3' }, { lag: 100, slowViewsAfterWrite: 1.2 });
+				const result = promote({ RELEASE_NPM_READBACK_SECONDS: '1' });
+				assert.strictEqual(result.status, 1);
+				assert.strictEqual(readBacks(), 1);
+			});
+
+			it('reports what it last read when the registry stops answering during the re-reads', () => {
+				publishedUnder({ latest: '5.4.3' }, { racingWriter: '5.4.3', failViewsAfterWrite: [1, 10] });
 				const result = promote();
 				assert.strictEqual(result.status, 1);
-				assert.match(result.stderr, /is not at 5\.5\.0 or newer \d+ s after this run set it \(its last read failed\)/);
+				assert.match(
+					result.stderr,
+					/is not at 5\.5\.0 or newer \d+ s after this run set it \(its last read failed; before that, it read 5\.4\.3\)/
+				);
 			});
 
 			it('says which npmjs.com setting to fix for the credential the step has when the registry refuses a write', () => {
@@ -651,7 +668,7 @@ if (args[0] === 'view') {
 						'dist-tag add',
 						'E401',
 						'point dist-tag latest of harper at 5\\.5\\.0',
-						'',
+						undefined,
 						'authenticates through trusted publishing: on npmjs\\.com, harper needs a trusted publisher .*Allow npm dist-tag',
 					],
 					[
@@ -660,6 +677,13 @@ if (args[0] === 'view') {
 						'remove dist-tag tmp-publish-5\\.5\\.0 from harper',
 						'npm-token',
 						'authenticates with NPM_TOKEN: on npmjs\\.com, it must be a valid token that harper',
+					],
+					[
+						'dist-tag rm',
+						'E401',
+						'remove dist-tag tmp-publish-5\\.5\\.0 from harper',
+						'',
+						'authenticates with NPM_TOKEN, which is empty',
 					],
 				]) {
 					publishedUnder({ latest: '5.4.3' }, { refuse: { command, code } });
@@ -1267,6 +1291,7 @@ done
 				['12.1.0', false],
 				['12.2.0', true],
 				['13.0.0', true],
+				['12.2.0-pre.0', false],
 				['', false],
 			]) {
 				stub('npm', `#!/bin/sh\necho ${npmVersion}\n`);
