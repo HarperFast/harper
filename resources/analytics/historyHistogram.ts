@@ -145,13 +145,19 @@ export class Histogram {
 		const total = this.total;
 		const results: number[] = new Array(fractions.length).fill(NaN);
 		if (!(total > 0)) return results;
+		const rank = (fraction: number) => Math.max(1, Math.ceil(fraction * total));
 		let next = 0;
+		let target = rank(fractions[0]);
 		let seen = 0;
-		// sign 0 is the zero bucket; a bucket's value is worked out only when it answers a rank
+		// sign 0 is the zero bucket; a bucket's value is worked out once, and only when it answers a rank
 		const take = (count: number, sign: number, index: number) => {
 			seen += count;
-			while (next < fractions.length && seen >= Math.max(1, Math.ceil(fractions[next] * total)))
-				results[next++] = Math.min(max, Math.max(min, sign && sign * MIDPOINT * lowerBound(index)));
+			let value: number | undefined;
+			while (next < fractions.length && seen >= target) {
+				value ??= Math.min(max, Math.max(min, sign && sign * MIDPOINT * lowerBound(index)));
+				results[next++] = value;
+				target = rank(fractions[next]);
+			}
 		};
 		// ascending values: the largest negative magnitudes first
 		const { negative, positive } = this;
@@ -353,8 +359,9 @@ export class HistogramSum {
 		if (!Number.isSafeInteger(zero) || zero < 0) return false;
 		const positives = countRuns(buckets);
 		const negatives = countRuns(negative);
-		// extremes with no value behind them would be ranked as an empty population
-		if (positives < 0 || negatives < 0 || !(zero + positives + negatives > 0)) return false;
+		const population = zero + positives + negatives;
+		// extremes with no value behind them would be ranked as an empty population, and ranks stay exact only for whole counts
+		if (positives < 0 || negatives < 0 || !(population > 0) || population > Number.MAX_SAFE_INTEGER) return false;
 		this.total += total;
 		if (min < this.min) this.min = min;
 		if (max > this.max) this.max = max;
