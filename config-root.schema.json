@@ -1298,7 +1298,7 @@
 				},
 				"history": {
 					"type": "boolean",
-					"description": "Also keep analytics history in the node's own tiered store, and answer get_analytics, list_metrics and describe_metric from it. Inactive while replicate is true. Takes effect on restart. Default: false"
+					"description": "Keep analytics history in the node's own tiered store, in place of new hdb_analytics rows, and answer get_analytics, list_metrics and describe_metric from it. Inactive while replicate is true. Takes effect on restart. Default: false"
 				},
 				"historyTiers": {
 					"type": "array",

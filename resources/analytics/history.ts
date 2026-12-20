@@ -61,8 +61,21 @@ export function historyStoreForRead(): HistoryStore | undefined {
 	return opened;
 }
 
+/**
+ * When this node last ran an aggregation cycle, as far as the store knows: its newest tier-1 key, the cycle's first
+ * minted time. Never later than the clock, which a key can be after the clock stepped back.
+ */
+export function newestHistoryCycleTime(): number | undefined {
+	try {
+		const newest = getHistoryStore()?.newestKey(0);
+		return newest === undefined ? undefined : Math.min(newest, Date.now());
+	} catch (error) {
+		log.warn('Unable to read the newest analytics history entry', error);
+	}
+}
+
 export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
-	// a cycle already running when shutdown begins still writes its own entry, so the store has no gap the table lacks
+	// a cycle already running when shutdown begins still writes its own entry: nothing else stores it
 	const history = store && !store.closing ? store : getHistoryStore();
 	if (!history || history.closing) return;
 	try {

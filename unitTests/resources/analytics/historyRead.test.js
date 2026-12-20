@@ -338,7 +338,7 @@ describe('analytics history reads', function () {
 		assert.ok(fromTable.attributes.some(({ name }) => name === 'count'));
 	});
 
-	it('writes tier 1 from the aggregation cycle with the rows it stores in hdb_analytics', async () => {
+	it('stores an aggregation cycle in tier 1 alone, with the rows its listeners get', async () => {
 		// two threads' reports of one period, as each thread bins what it recorded
 		const values = samples('lognormal', 900, 21, 8);
 		const reportOf = (threadId, part) => {
@@ -371,6 +371,10 @@ describe('analytics history reads', function () {
 			metrics: [{ metric: 'history-e2e', path: 'stored', count: 1, mean: 1 }],
 		});
 		const watched = watchStore(leftover.primaryStore);
+		const before = getNextMonotonicTime();
+		const heard = [];
+		let listening = true;
+		analytics.onAnalyticsAggregate((rows) => listening && heard.push([...rows].map((row) => ({ ...row }))));
 		reportOf(1, values.slice(0, 100));
 		reportOf(2, values.slice(100));
 		const stored = () => {
@@ -385,6 +389,10 @@ describe('analytics history reads', function () {
 			},
 			{ timeout: 30000, message: 'the cycle wrote its tier-1 entry' }
 		);
+		// one more cycle, with none of these reports: it stores its gauges
+		await delay(350);
+		await analytics.runAggregationCycle(300, 300);
+		listening = false;
 		watched.restore();
 		assert.deepStrictEqual(
 			watched.calls,
@@ -393,23 +401,26 @@ describe('analytics history reads', function () {
 		);
 		assert.strictEqual(entry.blocks.get('history-e2e').states.length, 1, 'the stored report is in no series');
 		await leftover.primaryStore.remove(1);
-		// the entry is keyed by the first id the cycle minted, so its table row is at or after it
-		const tableRows = [];
-		for (const { key, value } of databases.system.hdb_analytics.primaryStore.getRange({
-			start: [entry.key],
-			end: [entry.key + 60000],
-		})) {
-			if (key[0] >= entry.key) tableRows.push(value);
-		}
-		assert.ok(
-			tableRows.some((row) => row.metric === 'history-e2e'),
-			'the cycle minted its table row at or after the entry key'
-		);
+		// A cycle does not await its table writes; this one is issued after them, so they would have committed by now.
+		const marker = getNextMonotonicTime();
+		await databases.system.hdb_analytics.put([marker, nodeId], { metric: 'history-e2e-marker' });
+		const written = [];
+		for (const { value } of databases.system.hdb_analytics.primaryStore.getRange({ start: [before], end: [Infinity] }))
+			written.push(value.metric);
+		assert.deepStrictEqual(written, ['history-e2e-marker'], 'no cycle wrote a row to hdb_analytics');
+		await databases.system.hdb_analytics.delete([marker, nodeId]);
+		assert.ok(entry.key > before && entry.key < marker, 'the entry is keyed by a time its cycle minted');
+		assert.ok([...getHistoryStore().entries(0, 0, 'resource-usage')].length >= 2, 'the later cycle is stored too');
+
+		const heardRows = heard.flat().filter((row) => row.metric === 'history-e2e');
+		assert.strictEqual(heardRows.length, 1, 'aggregate listeners get the period once');
+		const [heardRow] = heardRows;
 		const [fromHistory] = await collect(get('history-e2e', { startTime: entry.key, endTime: entry.key + 1 }));
-		const { id: _tableId, ...tableRow } = tableRows.find((row) => row.metric === 'history-e2e');
 		const { id: _id, node: _node, ...historyRow } = fromHistory;
-		assert.deepStrictEqual(historyRow, tableRow);
-		assert.strictEqual(tableRow.count, values.length);
+		assert.deepStrictEqual(historyRow, heardRow);
+		assert.strictEqual(heardRow.count, values.length);
+		assert.ok((await listMetrics(['custom'])).includes('history-e2e'));
+		assert.ok((await describeMetric('history-e2e')).attributes.some(({ name }) => name === 'p99'));
 		// tier 1 holds the bucket counts of the period's values, not a summary of them
 		assert.deepStrictEqual(shapeOf(entry.blocks.get('history-e2e').states[0].histogram), exactShape(values));
 	});
@@ -528,7 +539,7 @@ describe('analytics history reads', function () {
 		);
 	});
 
-	it('creates no store and reads the table when the setting is off', async () => {
+	it('creates no store and writes and reads the table when the setting is off', async () => {
 		await closeHistoryStore();
 		const container = path.dirname(historyStorePath());
 		fs.rmSync(container, { recursive: true, force: true });
@@ -536,13 +547,37 @@ describe('analytics history reads', function () {
 		try {
 			resetHistoryForTests(TIERS);
 			assert.strictEqual(getHistoryStore(), undefined);
-			await analytics.runAggregationCycle(300, 300);
-			await collect(get('history-off', { startTime: 0 }));
+			const before = getNextMonotonicTime();
+			analytics.addAnalyticsReport({
+				threadId: 1,
+				metrics: [{ metric: 'history-off', path: 'p', count: 2, total: 2 }],
+			});
+			const fromTable = await waitFor(
+				async () => {
+					await analytics.runAggregationCycle(300, 300);
+					const found = await collect(get('history-off', { startTime: before }));
+					return found.length ? found : (await delay(350), undefined);
+				},
+				{ timeout: 30000, message: 'the cycle wrote its rows to hdb_analytics' }
+			);
+			assert.strictEqual(fromTable[0].count, 2);
 			assert.ok(!fs.existsSync(historyStorePath()));
 			assert.ok(!fs.existsSync(container));
 		} finally {
 			setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, true);
 		}
+	});
+
+	it('keeps the request id counter in the table’s shared buffer, which needs no row', async () => {
+		const { getRequestId } = require('#src/server/http');
+		const first = getRequestId();
+		// what any other thread of the process gets: the same buffer, whatever the table holds
+		const shared = new BigInt64Array(
+			databases.system.hdb_analytics.primaryStore.getUserSharedBuffer('next-request-id', new BigInt64Array([1n]).buffer)
+		);
+		assert.strictEqual(Number(shared[0]), first + 1);
+		assert.strictEqual(getRequestId(), first + 1);
+		assert.strictEqual(Number(shared[0]), first + 2);
 	});
 
 	it('is never loaded as a database', async () => {
