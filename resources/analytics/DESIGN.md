@@ -202,6 +202,17 @@ measurement can mean a failed read as well as removal. The next successful readi
 A scrape can span reports, but `formatSample` reads a histogram's buckets, count and sum without yielding.
 Pinned by `metrics.test.js` and `native-metrics.test.ts`.
 
+### A credential-free scrape is granted by its listener, never by an address
+
+`analytics.metricsPort` opens `server/metricsListener.ts`, a main-thread `node:http` server that calls
+`scrapeRegisteredMetrics` directly. The socket a request arrived on is its only access control. A collector
+outside the container is not a loopback peer, and a same-host TCP proxy makes any client look local, so an
+address rule (`isLocalPeerAddress`, an allow-list) would fail open (harper#1879). The listener reads no
+credentials, attaches no user and serves only `/metrics`. `main()` starts it after `startHTTPThreads` returns,
+so every Harper listener, pool-owned ones included, wins a port collision. It closes through a shutdown drain,
+since `closeServers` never sees it. A scrape slot (`MAX_CONCURRENT_SCRAPES`) frees in the `pipeline` callback,
+after the iterator's `return()` settles. Pinned by `metricsListener.test.js` and `native-metrics-listener.test.ts`.
+
 ## A reset ends the window that was being flushed too (`resources/analytics/write.ts`)
 
 After `setAnalyticsEnabled()` returns, no listener or sink on that thread receives a sample recorded on

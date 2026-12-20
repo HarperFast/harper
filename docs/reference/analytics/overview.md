@@ -26,7 +26,7 @@ Choose a format with the HTTP `Accept` header.
 | `application/openmetrics-text; version=1.0.0` | OpenMetrics, ending in `# EOF`. This is the default. |
 | `text/plain; version=0.0.4`                   | Prometheus text                                      |
 
-The first authorized scrape starts the running totals. Harper includes each report received after that point in full.
+The first scrape starts the running totals, whether it is authorized on the operations server or arrives on the [metrics listener](#scraping-without-credentials). Harper includes each report received after that point in full.
 The first reporting window can include earlier activity, especially for process and database counters. Use the first reading as a baseline.
 Every collector sees the same totals. Scrapes never clear them. A worker restart keeps them, and a process restart clears them.
 Use `rate()` or `increase()` for changes between scrapes. `harper_process_start_time_seconds` gives the process start time in Unix seconds.
@@ -35,6 +35,29 @@ Use `rate()` or `increase()` for changes between scrapes. `harper_process_start_
 The endpoint uses incoming reports and the main thread's existing measurements. It needs no history setting and reads no tables.
 Activity usually appears after the next one-second report. Database and process measurements follow the aggregation schedule.
 With analytics disabled or the node in read-only mode from startup, only start time, build information and the dropped measurement counter are available.
+
+### Scraping without credentials
+
+<VersionBadge version="v5.5.0" />
+
+A collector that cannot hold Harper credentials can scrape a separate listener instead. Set `analytics.metricsPort`, and Harper's main thread opens a plain HTTP listener (no TLS) on that port at `analytics.metricsHost`, which defaults to `127.0.0.1`. Leave `metricsPort` unset and no listener is opened.
+
+```yaml
+analytics:
+  metricsPort: 9927
+  metricsHost: 10.0.0.5 # an address only your collector can reach
+```
+
+- It serves `GET /metrics` with the same formats, `Accept` handling, totals and headers as the operations server. It compresses with gzip when the collector asks for it. `HEAD /metrics` returns the headers only.
+- Every other path gets an empty 404, other methods an empty 405, and a request with a body an empty 413.
+- It runs at most two scrapes at a time. A third gets `503` with `Retry-After: 1`. It closes connections that are slow to send their headers or stop reading the response.
+- Harper reads both settings at startup, so restart after changing them. If the port cannot be bound, Harper logs an error and runs without the listener.
+
+The listener checks no `Authorization` header, cookie or client certificate, and attaches no Harper user. It is not affected by [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) and does not need the `get_analytics` permission. Which port a request arrives on is the only access control.
+
+:::warning
+Anyone who can connect to this port can read every metric, including `path`, `method` and `type` labels that name your databases, tables, resources and operations. Bind it to an address only your collector can reach, such as the container's own address on a private network. Do not publish the port, forward it through a reverse proxy, or bind it to a public interface.
+:::
 
 ### Names and labels
 

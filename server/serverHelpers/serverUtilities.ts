@@ -553,13 +553,21 @@ export function chooseOperation(
 	} catch (err) {
 		throw handleHDBError(err, `There was an error when trying to choose an operation path`, 500);
 	}
-	if (scrape)
-		return () =>
-			scrapeMetrics(
-				metricsFormat,
-				(name) => OPERATION_FUNCTION_MAP.has(name as OperationFunctionName) || !!getRemoteOperationFunction(name)
-			);
+	if (scrape) return () => scrapeRegisteredMetrics(metricsFormat);
 	return fenceMembershipChange(json, operation_function);
+}
+
+function isRegisteredOperation(name: string) {
+	return OPERATION_FUNCTION_MAP.has(name as OperationFunctionName) || !!getRemoteOperationFunction(name);
+}
+
+/**
+ * The main thread's scrape. It authorizes nothing: the operations route checks `get_analytics` first, and the metrics
+ * listener's socket is its own access control. The first caller arms the accumulator with this predicate, so both
+ * share it.
+ */
+export function scrapeRegisteredMetrics(format: MetricsFormat): AsyncIterable<string> {
+	return scrapeMetrics(format, isRegisteredOperation);
 }
 
 export function getOperationFunction(json: OperationRequestBody): OperationFunctionObject {

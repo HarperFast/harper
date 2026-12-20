@@ -273,6 +273,12 @@ async function main(calledByInstall = false) {
 
 		await startHTTPThreads(configuredHttpThreadCount());
 		logRollbackHold();
+		// After every worker has bound its ports, so a metrics port that collides with one of them is the one refused.
+		if (env.get(CONFIG_PARAMS.ANALYTICS_METRICSPORT) != null) {
+			await import('../server/metricsListener.ts')
+				.then(({ startMetricsListener }) => startMetricsListener())
+				.catch((error) => hdbLogger.error('Unable to start the metrics listener', error));
+		}
 		// after main settled interrupted deploys and every pool worker reported what it loaded
 		import('../components/operations.ts').then(
 			({ retryPendingBranchRemovals }) => retryPendingBranchRemovals(),

@@ -550,6 +550,8 @@ export function configValidator(configJson, skipFsValidation = false) {
 			replicate: boolean.optional(),
 			history: boolean.optional(),
 			historyTiers: historyTiersConstraints,
+			metricsPort: number.integer().min(1).max(65535).optional().empty(null),
+			metricsHost: string.optional().empty(null),
 			fullText: Joi.object({
 				enabled: boolean.optional(),
 				intervalMilliseconds: number.integer().min(1000).max(2147483647).optional(),

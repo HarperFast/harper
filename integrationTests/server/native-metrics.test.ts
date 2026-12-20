@@ -1,5 +1,6 @@
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual, match, doesNotMatch } from 'node:assert';
+import { connect } from 'node:net';
 import { resolve } from 'node:path';
 import { parse, value } from 'promtext';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
@@ -50,6 +51,18 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 		strictEqual(response.status, 200, text.slice(0, 200));
 		return JSON.parse(text);
 	}
+
+	test('opens no metrics listener while analytics.metricsPort is unset', async () => {
+		const code = await new Promise<string>((done) => {
+			const socket = connect(9927, ctx.harper.hostname);
+			socket.once('connect', () => {
+				socket.destroy();
+				done('connected');
+			});
+			socket.once('error', (error: NodeJS.ErrnoException) => done(error.code ?? error.message));
+		});
+		strictEqual(code, 'ECONNREFUSED');
+	});
 
 	test('refuses anonymous callers and enforces the get_analytics role allowlist', async () => {
 		for (const accept of [open, plain]) {
