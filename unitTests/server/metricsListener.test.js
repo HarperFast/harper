@@ -398,12 +398,18 @@ describe('metrics listener', function () {
 					pipelined.write('GET /metrics HTTP/1.1\r\nHost: m\r\n\r\n'.repeat(MAX_CONCURRENT_SCRAPES))
 				);
 				pipelined.on('error', () => {});
-				pipelined.once('data', () => pipelined.destroy());
+				pipelined.pause();
+				await waitFor(() => endless.state.nextCalls > 0);
+				const holding = send(port);
+				await waitFor(() => held.held.length === 1);
+				pipelined.destroy();
 				await waitFor(() => endless.state.returned === 1);
 				const after = send(port);
-				await waitFor(() => held.held.length === 1);
-				held.held[0].release();
+				await waitFor(() => held.held.length === 2);
+				held.held[1].release();
 				assert.strictEqual((await after).status, 200);
+				held.held[0].release();
+				assert.strictEqual((await holding).status, 200);
 			} finally {
 				for (const state of held.held) state.release();
 				await close(server);

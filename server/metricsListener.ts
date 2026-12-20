@@ -28,7 +28,10 @@ export interface MetricsListenerOptions {
 	/** Node only closes a connection whose headers are late when this is below `requestTimeout`. */
 	headersTimeout?: number;
 	requestTimeout?: number;
-	/** Socket inactivity. Node skips the first expiry while a write is pending, so a stalled reader lasts twice this. */
+	/**
+	 * Socket inactivity. Node re-arms an expiry while a pending write has progressed since the last one, so a reader that
+	 * stops reading is closed after at least twice this; `responseTimeout` bounds it.
+	 */
 	idleTimeout?: number;
 	responseTimeout?: number;
 	connectionsCheckingInterval?: number;
