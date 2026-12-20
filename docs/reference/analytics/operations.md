@@ -11,7 +11,7 @@ sidebar_label: 'Operations'
 
 Operations for querying Harper analytics data. All operations require `superuser` permission.
 
-Analytics data can also be queried directly via `search_by_conditions` on the `hdb_raw_analytics` and `hdb_analytics` tables in the `system` database — see [Analytics Overview](./overview) for details on the table structure.
+Analytics data can also be queried directly via `search_by_conditions` on the `hdb_analytics` table in the `system` database — see [Analytics Overview](./overview) for details on the table structure. The `hdb_raw_analytics` table is no longer written from v5.5.0 (see [Per-thread reports](./overview#per-thread-reports)).
 
 ---
 

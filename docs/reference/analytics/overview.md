@@ -15,91 +15,33 @@ Harper collects real-time telemetry and statistics across all operations, URL en
 
 ## Storage Tables
 
-Analytics data is stored in two system tables in the `system` database:
+Analytics data is stored in one system table in the `system` database:
 
-| Table               | Description                                                                                 |
-| ------------------- | ------------------------------------------------------------------------------------------- |
-| `hdb_raw_analytics` | Per-second raw entries recorded by each thread. One record per second per active thread.    |
-| `hdb_analytics`     | Aggregate entries recorded once per minute, summarizing all per-second data across threads. |
+| Table           | Description                                                                                                                 |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `hdb_analytics` | Aggregate entries recorded once per aggregation period (a minute by default), summarizing what every thread reported in it. |
 
-Both tables require `superuser` permission to query.
+The table requires `superuser` permission to query. Before v5.5.0 a second table, `hdb_raw_analytics`, held per-second entries; see [Per-thread reports](#per-thread-reports).
 
-## Raw Analytics (`hdb_raw_analytics`)
-
-Raw entries are recorded once per second (when there is activity) by each thread. Each record captures all activity in the last second along with system resource information. Records use the timestamp in milliseconds since epoch as the primary key.
-
-Query raw analytics using `search_by_conditions` on the `hdb_raw_analytics` table. The example below fetches 10 seconds of raw entries:
-
-```http
-POST http://localhost:9925
-Content-Type: application/json
-
-{
-    "operation": "search_by_conditions",
-    "schema": "system",
-    "table": "hdb_raw_analytics",
-    "conditions": [{
-        "search_attribute": "id",
-        "search_type": "between",
-        "search_value": [1688594000000, 1688594010000]
-    }]
-}
-```
-
-Example raw entry:
-
-```json
-{
-	"time": 1688594390708,
-	"period": 1000.8336279988289,
-	"metrics": [
-		{
-			"metric": "bytes-sent",
-			"path": "search_by_conditions",
-			"type": "operation",
-			"mean": 201,
-			"count": 4,
-			"histogram": { "total": 804, "min": 198, "max": 202, "buckets": [[122, 4]] }
-		},
-		{
-			"metric": "memory",
-			"threadId": 2,
-			"rss": 1492664320,
-			"heapTotal": 124596224,
-			"heapUsed": 119563120,
-			"external": 3469790,
-			"arrayBuffers": 798721
-		},
-		{
-			"metric": "utilization",
-			"idle": 138227.52767700003,
-			"active": 70.5066209952347,
-			"utilization": 0.0005098165086230495
-		}
-	],
-	"threadId": 2,
-	"totalBytesProcessed": 12182820,
-	"id": 1688594390708.6853
-}
-```
+## Per-Thread Reports
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Metrics that record sampled values (a duration, a size) carry `mean`, `count` and `histogram`, the second's samples counted into fixed buckets:
+Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report to the current aggregation period in memory, and when the period ends it writes the period's rows to `hdb_analytics`. The reports themselves are not stored, so the finest stored resolution is one row per series per [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
 
-- `total` is the sum of the samples, and `min` and `max` are the smallest and largest, exactly.
-- `buckets` is a list of runs of neighboring buckets, in ascending order. A run is a bucket index followed by the count of that bucket and of each bucket after it: `[122, 4]` is four samples in bucket 122, and `[122, 3, 0, 0, 1]` is three in bucket 122 and one in bucket 125. Bucket `i` holds the samples greater than 2<sup>i/16</sup> and at most 2<sup>(i+1)/16</sup>, so there are 16 buckets for each doubling.
-- `negative` holds the samples below zero in the same form, by magnitude, and `zero` is the number of samples equal to 0. Each of the three is left out when it would be empty.
+Before v5.5.0, every report was written to the `hdb_raw_analytics` table, kept for an hour, and read back by the aggregation. From v5.5.0:
 
-Bucket counts add: the counts of several entries, summed bucket by bucket, are exactly the counts of all their samples taken together. The aggregate table's percentile fields are read from those sums (see [percentile accuracy](#percentile-accuracy)).
+- **`hdb_raw_analytics` is no longer written.** The table is still present in the `system` database, and Harper removes the entries an earlier version left in it the first time it starts. A query against it returns no rows, and anything that polls it for new entries sees none. Read analytics with [`get_analytics`](./operations.md#get_analytics) or from `hdb_analytics`; for values at a finer resolution than a minute, lower `analytics.aggregatePeriod`.
+- **The period in progress is held in memory only.** Stopping or restarting Harper loses the reports of that period: at most one aggregation period, a minute by default.
+- **Memory is bounded.** A period holds one row for each series, however many reports arrive. If aggregation falls behind, the main thread keeps up to ten finished periods, and at most 50,000 rows across them, waiting to be written. Past either limit it drops the oldest waiting period and logs a warning with the number of reports dropped.
+- **`analytics.aggregatePeriod: 0` records nothing.** No period is aggregated, so reports are discarded. Before v5.5.0 that setting still wrote every report to `hdb_raw_analytics`.
+- **`analytics.rawRetentionMs` is ignored.** The setting is still accepted, so an existing configuration loads.
 
-Indexes run from -1024 to 1023, covering magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>; a smaller or larger magnitude is counted in the first or last bucket. A sample that is not a finite number is counted in `count` and `total` and in no bucket. An entry holds at most 2,048 buckets for each sign, and no more than it has samples: in Harper's own measurement, 1,000 samples spread over three decades filled about 130.
-
-Before v5.5.0, a sampled entry carried a `distribution` of at most ten points in place of `histogram`.
+A thread reports the samples of a sampled metric (a duration, a size) as counts in fixed buckets, with their exact sum and their smallest and largest value. Bucket `i` holds the samples greater than 2<sup>i/16</sup> and at most 2<sup>(i+1)/16</sup>, so there are 16 buckets for each doubling, covering magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>; a smaller or larger magnitude is counted in the first or last bucket, and a sample that is not a finite number is counted in `count` and the sum and in no bucket. Bucket counts add: the counts of several reports, summed bucket by bucket, are exactly the counts of all their samples taken together. The percentile fields of an aggregate row are read from those sums (see [percentile accuracy](#percentile-accuracy)).
 
 ## Aggregate Analytics (`hdb_analytics`)
 
-Aggregate entries are recorded once per minute, combining per-second raw entries from all threads into a single summary record. Use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
+Aggregate entries are recorded once per minute, combining what all threads reported in the period into one row for each series. Use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
 
 ```http
 POST http://localhost:9925
@@ -143,13 +85,13 @@ Example aggregate entry:
 
 <VersionBadge type="changed" version="v5.4.0" />
 
-Gauges that each thread reports and aggregation sums across threads (`memory`, `read-transaction-queue-depth`, `write-transaction-queue-depth`, `mqtt-connections`, and `ws-connections`) carry the aggregation `period` on their aggregate rows; before v5.4.0 it read `0`. Aggregate `memory` and queue-depth rows also no longer carry `threadId`, which held the sum of the reporting threads' ids. Raw entries keep their `threadId`.
+Gauges that each thread reports and aggregation sums across threads (`memory`, `read-transaction-queue-depth`, `write-transaction-queue-depth`, `mqtt-connections`, and `ws-connections`) carry the aggregation `period` on their aggregate rows; before v5.4.0 it read `0`. Aggregate `memory` and queue-depth rows also no longer carry `threadId`, which held the sum of the reporting threads' ids.
 
 ### Percentile accuracy
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-The percentile fields of an aggregate row (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`) are read from the summed [bucket counts](#raw-analytics-hdb_raw_analytics) of every sample that all threads recorded in the period. Each one is the value of the bucket that holds the sample at that rank, kept within the period's smallest and largest sample, so it is within 2.17% of that sample. A series whose samples are all equal reads that value at every percentile. The bound holds for magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>, and the ranks are taken over the finite samples.
+The percentile fields of an aggregate row (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`) are read from the summed [bucket counts](#per-thread-reports) of every sample that all threads recorded in the period. Each one is the value of the bucket that holds the sample at that rank, kept within the period's smallest and largest sample, so it is within 2.17% of that sample. A series whose samples are all equal reads that value at every percentile. The bound holds for magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>, and the ranks are taken over the finite samples.
 
 Before v5.5.0, each thread reported at most ten points a second and the aggregate interpolated between the points of all reports, which read high: by 10% to 40% at most percentiles in Harper's own measurements of skewed series, and by more at `p1` and at the tail of a heavy-tailed one. The percentile values of an unchanged workload are therefore different from v5.5.0 on, and mostly lower. `mean`, `count` and the field names are unchanged.
 
@@ -309,11 +251,9 @@ emitted for LMDB-backed databases, and not for the synchronous `commitSync()` pa
 transaction-log replay. Each sample covers one commit attempt, not one logical write transaction — a
 sample is recorded whether the attempt succeeds or fails, and a transient-conflict retry records its
 own sample, so `count` can exceed the number of logical writes. A sample is only recorded once an
-attempt settles, so a commit that is still outstanding contributes nothing yet. Raw entries
-(`hdb_raw_analytics`) carry `mean`,
-`histogram`, and `count`; percentiles (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`,
-`p999`) are only available on the aggregate (`hdb_analytics`) once raw entries are rolled up. Query
-the aggregate table for percentile-based alerting. With the default
+attempt settles, so a commit that is still outstanding contributes nothing yet. Its percentiles
+(`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`) are on the `hdb_analytics` rows,
+written once per aggregation period. With the default
 [`analytics.aggregatePeriod`](#analyticsaggregateperiod) of 60 seconds, those alerts can observe new
 aggregate values no more than once per minute.
 
@@ -350,11 +290,11 @@ signal when the guard trips. Tune the threshold against a baseline for your work
 | `event-loop-delay`   | `mean`, `maxDelay`, `count` | `thread` | ms   | How late the thread's event loop ran a 20 ms timer, on average and at worst                |
 | `duration-by-thread` | `mean`, `count`             | `thread` | ms   | Handler `duration` across every request one worker thread handled, in `hdb_analytics` only |
 
-Each `hdb_analytics` row names its thread in `thread`, the thread's `worker_threads` `threadId`, which changes when a worker is replaced. In `hdb_raw_analytics` the same id is the entry's `threadId`.
+Each `hdb_analytics` row names its thread in `thread`, the thread's `worker_threads` `threadId`, which changes when a worker is replaced.
 
-`event-loop-delay` comes from Node's [`monitorEventLoopDelay`](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions), which fires a timer every 20 ms. `mean` and `maxDelay` are the milliseconds by which it fired late, so an idle thread reads about 0, and `count` is the number of timer firings, not requests. A thread writes an entry only in a second in which it recorded other analytics. The measurement restarts with each report, and again when activity resumes after a quiet gap of more than a second, so a stall during that gap is not reported. A stall that begins in the same loop turn as that restart, or as a report's flush, is not measured either. An `hdb_analytics` row carries the count-weighted `mean`, the largest `maxDelay` in the period, and the summed `count`, with no percentiles. It is not recorded on Bun.
+`event-loop-delay` comes from Node's [`monitorEventLoopDelay`](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions), which fires a timer every 20 ms. `mean` and `maxDelay` are the milliseconds by which it fired late, so an idle thread reads about 0, and `count` is the number of timer firings, not requests. A thread reports an entry only in a second in which it recorded other analytics. The measurement restarts with each report, and again when activity resumes after a quiet gap of more than a second, so a stall during that gap is not reported. A stall that begins in the same loop turn as that restart, or as a report's flush, is not measured either. An `hdb_analytics` row carries the count-weighted `mean`, the largest `maxDelay` in the period, and the summed `count`, with no percentiles. It is not recorded on Bun.
 
-`duration-by-thread` exists only in `hdb_analytics`: aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread stays in `hdb_raw_analytics`, whose raw entries carry their `threadId`. The `duration` rows are unchanged, so do not add the two together.
+`duration-by-thread` exists only in `hdb_analytics`: aggregation combines every `duration` entry a thread recorded in the period into one row for that thread, with the total `count` and the count-weighted `mean`, and keeps no percentiles. The per-path detail for each thread is not kept (before v5.5.0 it was in `hdb_raw_analytics`). The `duration` rows are unchanged, so do not add the two together.
 
 ### Resource Usage Metrics
 
@@ -418,15 +358,16 @@ thread with no recordable activity in a given second emits no row at all rather 
 `depth: 0`. Absence of a sample is not the same as a healthy reading, particularly for
 `read-transaction-queue-depth` on an otherwise-quiet thread holding a single long-lived read.
 
-The raw per-thread entries in `hdb_raw_analytics` retain each thread's true instantaneous `depth` and
-per-period `maxDepth`; treat those as the reliable source for spike detection. The aggregate
-`hdb_analytics` table is not a sum of per-thread peaks — each thread's `maxDepth` is first averaged
-across its raw samples for the period, then those per-thread averages are summed — so a brief
-single-thread spike is diluted rather than preserved. Always alert on the `maxDepth` field of each
-queue-depth entry in an `hdb_raw_analytics` record's `metrics` array (or lower the
-sampling/aggregation period) rather than relying on the aggregate table to catch short spikes. Tune
-the concrete alert threshold against a baseline for your workload, since absolute depth scales with
-worker-thread count and per-transaction size.
+<VersionBadge type="changed" version="v5.5.0" />
+
+An `hdb_analytics` row sums, across threads, each thread's highest `maxDepth` in the period and each
+thread's mean `depth`. The per-thread peaks need not have happened at the same moment, so the summed
+`maxDepth` is an upper bound on the node's concurrent depth, and one thread's brief spike shows as that
+thread's share of it. For a finer view, lower [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+Before v5.5.0 the per-second, per-thread values could be read from `hdb_raw_analytics`, which is no
+longer written (see [Per-thread reports](#per-thread-reports)). Tune the concrete alert threshold
+against a baseline for your workload, since absolute depth scales with worker-thread count and
+per-transaction size.
 
 #### `resource-usage` Metric
 
@@ -444,7 +385,7 @@ Includes everything returned by Node.js [`process.resourceUsage()`](https://node
 
 Harper Pro's CPU profiler (see [`analytics.profiling`](#analyticsprofiling)) samples a worker's stack with a timer signal, and while it runs the worker's event-loop idle time is under-counted, so `utilization` reads high: an idle worker can report 70%. The profiler captures one and two `aggregatePeriod`s after application load and then every thousand periods, about 16.7 hours at the default 60 seconds. It now samples only for one period before each capture: from application load until the second capture, and then for one period in every thousand.
 
-A `hdb_raw_analytics` entry whose `metrics` include `profiler-sampling` is one whose `utilization` sample overlapped sampling. Its `total` is the milliseconds sampled since that worker's previous entry, and its `count` is 1. In `hdb_analytics`, the period's `total` is summed over the node's workers, and `count` is the number of entries that overlapped sampling. When using `utilization` as a load signal, set the flagged raw entries aside. An aggregate `utilization` row already includes them, so discard a period whose `profiler-sampling` row has a `count` above 0, or set `analytics.profiling: false`.
+A worker's report carries a `profiler-sampling` entry when its `utilization` sample overlapped sampling. In `hdb_analytics`, the period's `profiler-sampling` row has the milliseconds sampled, summed over the node's workers, in `total`, and the number of reports that overlapped sampling in `count`. An aggregate `utilization` row includes those reports, so when using `utilization` as a load signal, discard a period whose `profiler-sampling` row has a `count` above 0, or set `analytics.profiling: false`. Before v5.5.0 the flagged per-second entries could be set aside one by one in `hdb_raw_analytics`.
 
 ## Full-text Analytics
 
@@ -452,7 +393,7 @@ A `hdb_raw_analytics` entry whose `metrics` include `profiler-sampling` is one w
 
 The optional `fulltext` metric reports native search/indexing operations, queues and phases, wrapper logical batches and preparation failures, and cached reader observations. [Configure `analytics.fullText`](../configuration/options.md#analyticsfulltext) to enable it. The omitted block creates no polling timer or full-text export; native accounting still accumulates. Operator collection and persistence also require Harper analytics to be enabled on a writable node: `analytics.aggregatePeriod: -1` disables analytics, and read-only mode (`storage.readOnly`, `HARPER_READONLY` or the `--readonly` flag) disables it. Collection uses already-open handles and never opens a cold index.
 
-The implied cadence is 60 seconds per handle, staggered across writers and readers. Rows use the existing raw/aggregate analytics pipeline, retention and protected [analytics operations](./operations.md). Synchronous snapshots and export have measurable cost; qualify your index count and cadence before enabling them broadly. No production overhead bound is implied.
+The implied cadence is 60 seconds per handle, staggered across writers and readers. Rows use the existing analytics pipeline, retention and protected [analytics operations](./operations.md). Synchronous snapshots and export have measurable cost; qualify your index count and cadence before enabling them broadly. No production overhead bound is implied.
 
 Read the metric with:
 
@@ -513,7 +454,7 @@ Type: `number` (seconds)
 
 Default: `60`
 
-How frequently Harper aggregates raw per-second entries into the `hdb_analytics` summary table. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics`.
+The length of one aggregation period: how often Harper writes what the threads reported to the `hdb_analytics` summary table. Lowering this gives higher-resolution aggregate data at the cost of more frequent aggregation work and more rows in `hdb_analytics`. With `0`, analytics are collected and never aggregated or stored; `-1` disables analytics.
 
 ### `analytics.storageInterval`
 
@@ -529,7 +470,7 @@ Type: `boolean`
 
 Default: `false`
 
-When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Raw per-thread entries (`hdb_raw_analytics`) are always node-local. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics.
+When enabled, aggregate analytics entries are replicated across the cluster so a single peer can answer aggregate queries for the whole topology. Enable when running a centralized analytics consumer; leave disabled in large clusters to avoid replication overhead for high-cardinality metrics.
 
 ### `analytics.history`
 
@@ -539,7 +480,7 @@ Type: `boolean`
 
 Default: `false`
 
-Also keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate. `hdb_analytics` and `hdb_raw_analytics` are still written. The setting takes effect on restart and is ignored unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source). On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
+Also keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate. `hdb_analytics` is still written. The setting takes effect on restart and is ignored unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source). On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
 
 ### `analytics.historyTiers`
 

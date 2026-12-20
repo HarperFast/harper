@@ -20,67 +20,13 @@ System tables are prefixed with `hdb_` and reside in the `system` database.
 
 ### `hdb_raw_analytics`
 
-Stores per-second, per-thread performance metrics. Records are written once per second (when there is activity) and include metrics for all operations, URL endpoints, and messaging topics, plus system resource information such as memory and CPU utilization.
+<VersionBadge type="changed" version="v5.5.0" />
 
-Records have a primary key equal to the timestamp in milliseconds since Unix epoch.
-
-Query with `search_by_conditions` (requires `superuser` permission):
-
-```json
-{
-	"operation": "search_by_conditions",
-	"schema": "system",
-	"table": "hdb_raw_analytics",
-	"conditions": [
-		{
-			"search_attribute": "id",
-			"search_type": "between",
-			"search_value": [1688594000000, 1688594010000]
-		}
-	]
-}
-```
-
-A typical record:
-
-```json
-{
-	"time": 1688594390708,
-	"period": 1000.8336279988289,
-	"metrics": [
-		{
-			"metric": "bytes-sent",
-			"path": "search_by_conditions",
-			"type": "operation",
-			"mean": 201,
-			"count": 4,
-			"histogram": { "total": 804, "min": 198, "max": 202, "buckets": [[122, 4]] }
-		},
-		{
-			"metric": "memory",
-			"threadId": 2,
-			"rss": 1492664320,
-			"heapTotal": 124596224,
-			"heapUsed": 119563120,
-			"external": 3469790,
-			"arrayBuffers": 798721
-		},
-		{
-			"metric": "utilization",
-			"idle": 138227.52767700003,
-			"active": 70.5066209952347,
-			"utilization": 0.0005098165086230495
-		}
-	],
-	"threadId": 2,
-	"totalBytesProcessed": 12182820,
-	"id": 1688594390708.6853
-}
-```
+No longer written. Before v5.5.0 this table held one record per second per active thread, kept for an hour, which the aggregation read back. From v5.5.0 the main thread aggregates the threads' reports in memory (see [Per-thread reports](../analytics/overview.md#per-thread-reports)). The table is still present so that it stays a local, non-replicated table beside nodes on earlier versions; Harper removes the records an earlier version left in it the first time it starts, and nothing adds to it. Query `hdb_analytics` instead.
 
 ### `hdb_analytics`
 
-Stores per-minute aggregate analytics. Once per minute, Harper aggregates all per-second raw entries from all threads into summary records in this table. Query it for longer-term performance trends.
+Stores per-minute aggregate analytics. Once per minute, Harper writes what all threads reported in that minute as summary records in this table. Query it for longer-term performance trends.
 
 ```json
 {
@@ -166,7 +112,7 @@ Stores TLS certificates used in replication. Can be queried to inspect the certi
 
 ## Related Documentation
 
-- [Analytics](../analytics/overview.md) — Full reference for analytics metrics tracked in `hdb_analytics` and `hdb_raw_analytics`
+- [Analytics](../analytics/overview.md) — Full reference for analytics metrics tracked in `hdb_analytics`
 - [Data Loader](./data-loader.md) — Component that writes to `hdb_dataloader_hash`
 - [Replication](../replication/overview.md) — Clustering and replication system that uses `hdb_nodes` and `hdb_certificate`
 - [Operations API](../operations-api/overview.md) — Querying system tables using `search_by_conditions`
