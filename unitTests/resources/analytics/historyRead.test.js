@@ -362,6 +362,8 @@ describe('analytics history reads', function () {
 				id
 			);
 		};
+		// the first report a process receives clears that table, which is not a cycle's doing
+		analytics.addAnalyticsReport({ threadId: 1, metrics: [] });
 		// a report an upgrade left in the table releases before 5.5 stored reports in
 		const leftover = storedReportsTable();
 		await leftover.primaryStore.put(1, {

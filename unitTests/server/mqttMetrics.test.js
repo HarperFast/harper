@@ -215,12 +215,13 @@ describe('MQTT lifecycle analytics over TCP', function () {
 				if (entry.metric === metric && entry.path === path && entry.method === method) total += entry.count;
 		return total;
 	}
-	/** A thread reports only while it has something recorded, so each of the two later reports is asked for. */
+	let markers = 0;
+	/** A thread reports only while it has something recorded, so each of the two later reports is asked for by name. */
 	async function laterReports() {
 		for (let asked = 0; asked < 2; asked++) {
-			const reported = reports.length;
-			recordAction(1, 'mqtt-metrics-test-report');
-			await waitFor(() => reports.length > reported, 10_000);
+			const marker = `report-${++markers}`;
+			recordAction(1, 'mqtt-metrics-test', marker);
+			await waitFor(() => reports.some((metrics) => metrics.some((entry) => entry.path === marker)), 10_000);
 		}
 	}
 	/** A delta must settle at exactly `expected`, so wait for later reports after it does. */
