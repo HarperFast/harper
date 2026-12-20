@@ -31,7 +31,7 @@ produce the same rows, and keep it bounded:
   neither changes what is aggregated nor waits for the period.
 - **A restart loses what waits:** the open period and any sealed ones. The exit flush's reports reach the arrival
   listeners; a first report at exit starts no scheduler, and a tick after exit began runs no cycle. The cadence marker is seeded from `hdb_analytics`
-  (`findLastAggregationTime`), never from reports. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
+  (`findLastAggregationTime`) or, with history on, the store's newest tier-1 key, never from reports. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
 - **The table stays declared.** `hdb_raw_analytics` remains in `json/systemSchema.json` and
   `NON_REPLICATING_SYSTEM_TABLES`: the flag is applied at catalog load to tables that exist, and a 5.4 node (a peer,
   or this node after a downgrade) writes the table, so an undeclared one could come up replicating.
@@ -50,8 +50,8 @@ other errors are warned, and the sample is dropped without retry. The wedged-com
 `noAbortAfterTxnLog.test.js` keeps rejected metrics from escaping the collector or leaking rejections.
 
 Still open for `hdb_analytics`: aggregate writes are not joined before the cycle ends, so failed rows are lost.
-The history store's rollups do not share this (their cursor is the data, below); its tier 1 is written by the same
-cycle, from the same period.
+The history store's rollups do not share this (their cursor is the data, below); with history on, the cycle's one
+tier-1 entry is its only write, and it is awaited.
 
 **Retention cleanup keeps a cursor of its own.** `cleanupExpiredAnalytics` (`cleanup.ts`, used by
 `hdb_analytics` and the model-call writer) deletes keys below `now - retention`
@@ -100,9 +100,19 @@ a report carried ten points and every later stage interpolated, which read high 
 
 ### Analytics history reads the store alone from its first entry on (`resources/analytics/history*.ts`)
 
-With `analytics.history`, every cycle is also one tier-1 entry of the store (`HistoryStore.writeCycle`), keyed by the
-first `hdb_analytics` id the cycle minted. Reads splice the two sources at one point, so the table can stop being
-written without touching them:
+With `analytics.history`, a cycle is one tier-1 entry of the store (`HistoryStore.writeCycle`) and nothing in
+`hdb_analytics`: `storeMetric` returns once the cycle's collector (`historyCycle`) has the row. Reads splice the two
+sources at one point:
+
+- **One sink per cycle, chosen before its first row.** `historyCycle` is set from `historyActive()`, which does not
+  ask whether the store opened, so a cycle whose entry the store then refuses (a failed open or write) is a gap and
+  is never put in the table: a row there is unreadable from the cutover on, and before the first entry it would sit
+  below a later cutover as a second, partial source. The entry's key is one `getNextMonotonicTime()`, minted for the
+  cycle's first row. What else needed a written row: the restart cadence marker, now also seeded from
+  `newestHistoryCycleTime` (the newest tier-1 key, capped at the clock; a few milliseconds before the stamp a row
+  carried, since the fold and aggregate listeners run between them); `http.logging.id`'s counter, which is a shared
+  buffer on the table's store and needs the table open, not rows. With the setting off again reads are the table's,
+  so the time the store covers reads empty until it is back on.
 
 - **One cutover.** `firstKey`, the first tier-1 entry's key, written to the store's meta after that entry commits and
   repaired from tier 1 at open (`#recordFirstKey`), so it always names a committed entry. A read takes table rows below

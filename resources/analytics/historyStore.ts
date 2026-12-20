@@ -88,7 +88,7 @@ const structuresPackr = new Packr({ useRecords: false, moreTypes: false });
 type Labels = Record<string, any>;
 
 export interface Entry {
-	// a tier-1 entry: its cycle's first hdb_analytics id; a rollup entry: its bucket's start
+	// a tier-1 entry: the first time its cycle minted; a rollup entry: its bucket's start
 	key: number;
 	metrics: string[];
 	// decoded while the entry's bytes are current; undefined for a metric whose block could not be decoded
@@ -103,7 +103,7 @@ interface CycleRow {
 
 export interface Cycle {
 	rows: CycleRow[];
-	// the first hdb_analytics id the cycle minted
+	// the time minted for the cycle's first row, which keys its entry
 	min: number;
 }
 

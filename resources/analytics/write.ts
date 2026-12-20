@@ -26,7 +26,7 @@ import {
 import { getTransactionQueueDepths, setCommitLatencyRecorder } from '../DatabaseTransaction.ts';
 import { contextStorage } from '../transaction.ts';
 import { RocksDatabase, type TransactionLogStats } from '@harperfast/rocksdb-js';
-import { closeHistoryStore, historyActive, writeHistoryCycle } from './history.ts';
+import { closeHistoryStore, historyActive, newestHistoryCycleTime, writeHistoryCycle } from './history.ts';
 import type { Cycle } from './historyStore.ts';
 import { type Histogram, HistogramSum, PERCENTILES, PERCENTILE_FRACTIONS, binValues } from './historyHistogram.ts';
 
@@ -423,17 +423,18 @@ function getHostNodeId(hostname: string) {
 function storeMetric(table: Table, metric: Metric, histogram?: Histogram) {
 	// Skip writes in read-only mode
 	if (isReadOnlyMode()) return;
+	// A cycle that collects for history stores nothing in the table, whether or not the store then takes its entry:
+	// reads never look in the table from the store's first entry on.
+	if (historyCycle) {
+		historyCycle.min ??= getNextMonotonicTime();
+		historyCycle.rows.push({ row: { ...metric }, histogram });
+		return;
+	}
 	const nodeId = getHostNodeId(server.hostname);
-	const time = getNextMonotonicTime();
 	const metricValue = {
-		id: [time, nodeId],
+		id: [getNextMonotonicTime(), nodeId],
 		...metric,
 	};
-	// the cycle's history entry is keyed by the first id minted here, so the store's cutover splices exactly
-	if (historyCycle) {
-		historyCycle.rows.push({ row: { ...metric }, histogram });
-		if (!(historyCycle.min <= time)) historyCycle.min = time;
-	}
 	log.trace?.(`storing metric ${JSON.stringify(metricValue)}`);
 	try {
 		Promise.resolve(table.put(metricValue.id, metricValue)).catch(logMetricWriteError);
@@ -1355,6 +1356,9 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	let lastForPeriod = lastAggregationTime;
 	if (lastForPeriod === undefined) {
 		lastForPeriod = findLastAggregationTime(analyticsTable.primaryStore, localNodeId);
+		// with history on no row is written, so the newest cycle is the store's newest tier-1 entry
+		const stored = newestHistoryCycleTime();
+		if (stored !== undefined && !(lastForPeriod >= stored)) lastForPeriod = stored;
 		if (lastForPeriod !== undefined) lastAggregationTime = lastForPeriod;
 	}
 	// was the last aggregation too recent to calculate a whole period?

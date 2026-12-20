@@ -7,6 +7,7 @@ const env = require('#src/utility/environment/environmentManager');
 env.initSync();
 const { getDatabases } = require('#src/resources/databases');
 const analytics = require('#src/resources/analytics/write');
+const { get } = require('#src/resources/analytics/read');
 const { runStartup } = require('#src/utility/lifecycle');
 const { getNextMonotonicTime } = require('#src/utility/lmdb/commonUtility');
 const { storedReportsTable, watchStore } = require('../analytics/storedReports.cjs');
@@ -15,6 +16,7 @@ const { waitFor } = require('../../waitFor');
 const [, , mode, variant] = process.argv;
 const report = (path) => ({ threadId: 1, metrics: [{ metric: 'restart-probe', path, count: 1, total: 1 }] });
 const keys = (store) => [...store.getKeys({ start: false, end: Infinity })];
+const aggregateKeys = () => keys(getDatabases().system.hdb_analytics.primaryStore);
 
 async function seed() {
 	const stored = storedReportsTable();
@@ -24,6 +26,7 @@ async function seed() {
 	const ids = [getNextMonotonicTime(), getNextMonotonicTime(), getNextMonotonicTime()];
 	for (const id of ids) await stored.put(id, { id, ...report('stored-before-restart') });
 	if (variant === 'empty') for (const id of ids) await stored.delete(id);
+	if (variant === 'history') assert.deepStrictEqual(aggregateKeys(), [], 'with history on a cycle writes no row');
 }
 
 async function restart() {
@@ -48,7 +51,8 @@ async function restart() {
 	if (variant === 'empty') await new Promise(setImmediate);
 
 	const cycles = watchStore(stored.primaryStore);
-	// The earlier process aggregated under an hour ago, which this one knows only from hdb_analytics.
+	// The earlier process aggregated under an hour ago, which this one knows only from hdb_analytics, or with history
+	// on, where that table has no row, from the store's newest entry.
 	await analytics.runAggregationCycle(1000, 3_600_000);
 	assert.deepStrictEqual(rollups, [], 'a cycle inside the period the earlier process ended does not aggregate');
 	assert.strictEqual(analytics.waitingAnalytics().periods, 1, 'the report still waits for its cycle');
@@ -59,6 +63,14 @@ async function restart() {
 	assert.deepStrictEqual(cycles.calls, [], 'no cycle touched the stored-report table');
 	cycles.restore();
 	assert.deepStrictEqual(keys(stored.primaryStore), []);
+	if (variant !== 'history') return;
+	const found = [];
+	for await (const row of await get('restart-probe', { startTime: 0 })) found.push(row.path);
+	assert.deepStrictEqual(found, ['before-restart', 'after-restart'], 'both processes’ cycles are read from the store');
+	// awaited, and issued after the cycle's writes, so a row a cycle wrote would be committed and listed too
+	const marker = [getNextMonotonicTime(), 0];
+	await getDatabases().system.hdb_analytics.put(marker, { metric: 'restart-marker' });
+	assert.deepStrictEqual(aggregateKeys(), [marker], 'no cycle of either process wrote a row');
 }
 
 // analytics.aggregatePeriod is 0 in this root: no cycle will run, so a report is passed on and not kept.

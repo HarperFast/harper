@@ -1,6 +1,7 @@
 /**
  * harper#5438: with `analytics.history` on, get_analytics, list_metrics and describe_metric read the node's tiered
- * history store, and the part of a window before the store's first record still comes from hdb_analytics. The node
+ * history store, and the part of a window before the store's first record still comes from hdb_analytics, which gets
+ * no row once the setting is on. The node
  * runs first with the setting off (table rows only, no store directory), then restarts with it on.
  *
  *   npm run build && npm run test:integration -- "integrationTests/server/analytics-history.test.ts"
@@ -95,6 +96,24 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 
 	test('opens the store under the storage root once the setting is on', () => {
 		ok(existsSync(join(storePath(), 'CURRENT')), storePath());
+	});
+
+	test('adds no row to hdb_analytics once the setting is on', async () => {
+		const search = (conditions: unknown[]) =>
+			sendOperation(ctx.harper, {
+				operation: 'search_by_conditions',
+				database: 'system',
+				table: 'hdb_analytics',
+				get_attributes: ['id', 'metric'],
+				conditions,
+			});
+		const before = await search([{ search_attribute: 'id', search_type: 'less_than', search_value: [enabledAt] }]);
+		ok(before.length >= 2, `${before.length} rows from before the restart`);
+		// the periods the store already serves, system gauges included, left nothing in the table
+		const since = await search([
+			{ search_attribute: 'id', search_type: 'greater_than_equal', search_value: [enabledAt] },
+		]);
+		deepStrictEqual(since, []);
 	});
 
 	test('returns flat rows of the same shape as the table did, from the store', async () => {

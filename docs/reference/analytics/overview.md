@@ -21,13 +21,13 @@ Analytics data is stored in one system table in the `system` database:
 | --------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `hdb_analytics` | Aggregate entries recorded once per aggregation period (a minute by default), summarizing what every thread reported in it. |
 
-The table requires `superuser` permission to query. Before v5.5.0 a second table, `hdb_raw_analytics`, held per-second entries; see [Per-thread reports](#per-thread-reports).
+The table requires `superuser` permission to query. With [`analytics.history`](#analyticshistory) in effect, the aggregate entries go to the node's history store and this table gets no new rows. Before v5.5.0 a second table, `hdb_raw_analytics`, held per-second entries; see [Per-thread reports](#per-thread-reports).
 
 ## Per-Thread Reports
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report to the current aggregation period in memory, and when the period ends it writes the period's rows to `hdb_analytics`. The reports themselves are not stored, so the finest stored resolution is one row per series per [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
+Each thread reports its activity to the main thread about once per second, when there is any. The main thread adds each report to the current aggregation period in memory, and when the period ends it writes the period's rows to `hdb_analytics` (or, with [`analytics.history`](#analyticshistory) in effect, to the history store only). The reports themselves are not stored, so the finest stored resolution is one row per series per [`analytics.aggregatePeriod`](#analyticsaggregateperiod).
 
 Before v5.5.0, every report was written to the `hdb_raw_analytics` table, kept for an hour, and read back by the aggregation. From v5.5.0:
 
@@ -41,7 +41,7 @@ A thread reports the samples of a sampled metric (a duration, a size) as counts 
 
 ## Aggregate Analytics (`hdb_analytics`)
 
-Aggregate entries are recorded once per minute, combining what all threads reported in the period into one row for each series. Use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
+Aggregate entries are recorded once per minute, combining what all threads reported in the period into one row for each series. While [`analytics.history`](#analyticshistory) is in effect the table gets no new rows, so read with [`get_analytics`](./operations.md#get_analytics) there. Otherwise, use `search_by_conditions` on the `hdb_analytics` table with a broader time range:
 
 ```http
 POST http://localhost:9925
@@ -480,7 +480,15 @@ Type: `boolean`
 
 Default: `false`
 
-Also keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate. `hdb_analytics` is still written. The setting takes effect on restart and is ignored unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source). On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
+Keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate. The setting takes effect on restart and is ignored unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before).
+
+While the setting is in effect, the store is the only place an aggregation period is kept:
+
+- **`hdb_analytics` gets no new rows.** The rows already in it stay, answer the time before the store's first record, and expire as before (after a year by default). Anything that reads the table directly (`search_by_conditions`, SQL, an exporter) sees nothing newer: read with [`get_analytics`](./operations.md#get_analytics), which needs permission for that operation.
+- **A period the store does not take is not stored.** That is a period whose write to the store fails, or one that ends while the store cannot be opened (the open is tried again a minute later, and logged). It is not written to the table instead. This includes periods before the store's first successful write.
+- **Turning the setting off again** sends the read operations back to `hdb_analytics`, which has no rows for the time the setting was on, so that time reads as empty. The store is kept on disk: with the setting back on, that time is read again, as far as each tier's retention reaches, and the time the setting was off is a gap.
+- **Backups.** The store is not in a database backup, so a node restored from one, or a replacement node, has no analytics for the time the setting was on.
+- **After a restart**, the first aggregation waits out the period that was running, counted from the store's newest record. On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
 
 ### `analytics.historyTiers`
 
