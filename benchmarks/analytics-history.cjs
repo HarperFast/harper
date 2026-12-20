@@ -205,7 +205,6 @@ describe('analytics history store against hdb_analytics', function () {
 				const tier1PerCycle = tier1Writing / (2 * 24 * 60);
 				await store.db.flush();
 				const tier1EntryBytes = (directorySize(directory) - emptyStoreBytes) / (2 * 24 * 60);
-				// tiers 2 and 3: folded entries through the rollup's writer
 				for (const [tierIndex, span, rowsPerEntry] of [
 					[1, 30 * DAY, 10],
 					[2, 365 * DAY, 60],
