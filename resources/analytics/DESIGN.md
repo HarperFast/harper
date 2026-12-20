@@ -216,7 +216,8 @@ reports use, so declaring before recording reaches main before the first report 
 rendering (`formatSample`): folding stays in recorded units, and `le` strings are exact decimal shifts of the powers of
 four (`shiftDecimal`), never float quotients, so alert rules can match them. Each `response_<status>` keeps its own
 dictionary and cap and feeds the reserved `harper_response` family; a response histogram row is ignored, since a family
-has one kind. Built-in families' unit-suffixed names (core's `BUILT_IN`, Pro's `describeBuiltInAnalytics`) are reserved
+has one kind. Built-in families' unit-suffixed names (core's `BUILT_IN`, Pro's `describeBuiltInAnalytics`), and the
+unitless `UNITLESS_HISTOGRAMS`' names, are reserved
 (`ownerOf`) unless `/metrics` already reports the metric: the histogram's names, or the count and sum counters', as the
 built-in records (`shapeOf`, whose other shape is refused, so a component's row cannot fix a built-in's kind), and each
 measure's counter names, which cover its gauge's, since a measure's kind is known only from its rows (only core's table
