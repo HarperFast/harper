@@ -360,10 +360,12 @@ jobs:
     needs: [plan, npm]
     if: ${{ !cancelled() && needs.npm.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The registry wait below, then at most three main packages' last probe and read-back after it.
+    timeout-minutes: 45
     environment: release-npm
     permissions:
       contents: read
+      id-token: write
     concurrency:
       group: release-npm-tags
       cancel-in-progress: false
@@ -393,6 +395,17 @@ jobs:
           check-latest: true
           package-manager-cache: false
           registry-url: 'https://registry.npmjs.org'
+      # Older npm skips the OIDC exchange for dist-tag and sends setup-node's placeholder token instead.
+      - name: Check that npm moves dist-tags through trusted publishing
+        run: |
+          npmVersion=$(npm --version)
+          if ! NODE_AUTH_TOKEN='' npx --yes semver@7.8.5 --range '^11.21.0 || >=12.2.0' "$npmVersion" > /dev/null; then
+            echo "::error::npm $npmVersion cannot move dist-tags through trusted publishing, which needs npm ^11.21.0 or >=12.2.0"
+            exit 1
+          fi
+      # Every archive was published before this job started, so the registry catches up on them together.
+      - name: Give the registry 30 minutes to serve this release
+        run: echo "RELEASE_NPM_SERVE_DEADLINE=$(($(date +%s) + 1800))" >> "$GITHUB_ENV"
       - name: Platform packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -402,17 +415,11 @@ jobs:
             .github/scripts/release-npm.sh promote "@harperfast/harper-$target" "$VERSION"
           done
       - id: harper
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote harper "$VERSION"
       - id: alias
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote @harperfast/harper "$VERSION"
       - id: pro
         if: env.HAS_PRO == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote @harperfast/harper-pro "$VERSION"
 
   core-image:

@@ -6,17 +6,26 @@
 #   release-npm.sh preflight <name> <version> <archive>   report what publishing would do; fails on a version
 #                                                         already published with other contents (DRY_RUN=true: warns)
 #   release-npm.sh publish <name> <version> <archive>     publish <version> once, under the throwaway tag only
-#   release-npm.sh promote <name> <version>               point the moving tag it takes at it, then drop the
-#                                                         throwaway tag (release.yaml runs this one release at a time)
+#   release-npm.sh promote <name> <version>               once the registry serves <version>, point the moving tag
+#                                                         it takes at it, then drop the throwaway tag (release.yaml
+#                                                         runs this one release at a time)
 #   release-npm.sh image-aliases <version>                which floating image tags this release moves: latest,
 #                                                         major and minor
 #
 # Results go to GITHUB_OUTPUT when it is set. Registry reads fail the script explicitly rather than through
 # `set -e`, which bash switches off inside conditions and command substitutions, where an unread
 # registry would otherwise look like an empty one.
+#
+# The registry serves writes late: v5.5.0-alpha.1's tag writes showed about a minute after npm reported them,
+# and its main packages were listed 11 to 19 minutes after `npm publish` returned. promote therefore waits
+# for its version until RELEASE_NPM_SERVE_DEADLINE (epoch seconds; release.yaml sets one for the whole job,
+# else 30 minutes from now), reading every RELEASE_NPM_POLL_SECONDS, and re-reads its tag write after each
+# of the RELEASE_NPM_READBACK_DELAYS (seconds).
 set -euo pipefail
 
 beforePublish=false
+pollSeconds=${RELEASE_NPM_POLL_SECONDS:-10}
+readBackDelays=${RELEASE_NPM_READBACK_DELAYS:-5 10 15 20 20 20}
 
 fail() {
 	echo "::error::$*" >&2
@@ -71,6 +80,32 @@ readVersions() {
 	versions=${viewed:-'[]'}
 }
 
+# Prints whether versions lists <version>; npm prints a package's only version as a bare string.
+listsVersion() {
+	jq -r --arg version "$2" '(if type == "array" then . else [.] end) | index($version) != null' <<< "$versions" ||
+		fail "unreadable versions of $1: $versions"
+}
+
+# A failed read is no evidence either way, so it is waited through. Every call reads at least once.
+awaitVersion() {
+	local name=$1 version=$2 deadline=${RELEASE_NPM_SERVE_DEADLINE:-$(($(date +%s) + 1800))} listed lastRead
+	[[ "$deadline" =~ ^[0-9]+$ ]] || fail "RELEASE_NPM_SERVE_DEADLINE is not epoch seconds: $deadline"
+	while true; do
+		if viewPackage "$name" versions; then
+			versions=${viewed:-'[]'}
+			listed=$(listsVersion "$name" "$version") || exit 1
+			if [[ "$listed" == true ]]; then return; fi
+			lastRead="its last read lists no $version"
+		else
+			lastRead='its last read failed'
+		fi
+		if (($(date +%s) >= deadline)); then
+			fail "the registry does not serve $name@$version by the deadline for this job ($lastRead); npm publish returns before the registry lists a version, so re-run this job once \`npm view $name@$version version\` prints it"
+		fi
+		sleep "$pollSeconds"
+	done
+}
+
 # <line> is X.Y or X. A stable release compares only with stable ones.
 newestOfLine() {
 	local line=$1 stable=$2 candidates
@@ -118,8 +153,7 @@ selectTag() {
 readState() {
 	local name=$1 version=$2 archive=$3 listed remote localIntegrity
 	readVersions "$name"
-	listed=$(jq -r --arg version "$version" '(if type == "array" then . else [.] end) | index($version) != null' <<< "$versions") ||
-		fail "unreadable versions of $name: $versions"
+	listed=$(listsVersion "$name" "$version") || exit 1
 	if [[ "$listed" != true ]]; then
 		registryState=absent
 		return
@@ -130,13 +164,60 @@ readState() {
 	if [[ "$remote" == "$localIntegrity" ]]; then registryState=published; else registryState=conflict; fi
 }
 
+# Runs `npm dist-tag <args>` with npm's own output shown, keeping its errors in distTagErrors.
+distTag() {
+	local errors status=0
+	errors=$(mktemp)
+	npm dist-tag "$@" 2> "$errors" || status=$?
+	distTagErrors=$(< "$errors")
+	rm -f "$errors"
+	if [[ -n "$distTagErrors" ]]; then printf '%s\n' "$distTagErrors" >&2; fi
+	return "$status"
+}
+
+# Only the package's settings on npmjs.com can grant a refused credential, so the failure says which ones.
+failDistTag() {
+	local what=$1 name=$2 code
+	code=$(grep -oE 'code E40[13]' <<< "$distTagErrors" | head -1) || true
+	if [[ -n "$code" ]]; then
+		fail "npm refused to $what (${code#code }). On npmjs.com, $name's settings must let this job's credential move its dist-tags: with a trusted publisher for HarperFast/harper, workflow release.yaml, environment release-npm, that publisher needs Allow npm dist-tag; without one, NPM_TOKEN must be a valid token that the package's access settings let write to it. Fix that there, then re-run this job."
+	fi
+	fail "could not $what"
+}
+
 dropThrowawayTag() {
 	local name=$1 version=$2 present
 	readDistTags "$name"
 	present=$(jq -r --arg tag "tmp-publish-$version" 'has($tag)' <<< "$distTags") || fail "unreadable dist-tags: $distTags"
-	if [[ "$present" == true ]]; then
-		npm dist-tag rm "$name" "tmp-publish-$version" || fail "could not remove dist-tag tmp-publish-$version from $name"
+	if [[ "$present" == true ]] && ! distTag rm "$name" "tmp-publish-$version"; then
+		# npm reads the tags afresh before removing one, so it can find gone a tag a lagging read still lists.
+		if grep -qF "tmp-publish-$version is not a dist-tag on $name" <<< "$distTagErrors"; then
+			echo "dist-tag tmp-publish-$version of $name was already removed"
+		else
+			failDistTag "remove dist-tag tmp-publish-$version from $name" "$name"
+		fi
 	fi
+}
+
+# Sets current from reads after this run's write: a value ours advances (an older version, none, or an
+# unread registry) is re-read after each delay, and one at ours or newer settles it.
+readBack() {
+	local name=$1 version=$2 tag=$3 delay started=$SECONDS seen=false
+	# shellcheck disable=SC2086 # one word per delay
+	for delay in $readBackDelays ''; do
+		if viewPackage "$name" dist-tags; then
+			distTags=${viewed:-'{}'}
+			current=$(taggedVersion "$tag")
+			seen=true
+			if [[ "$current" == "$version" ]] || ! advances "$version" "$current"; then return; fi
+		fi
+		if [[ -z "$delay" ]]; then break; fi
+		sleep "$delay"
+	done
+	if [[ "$seen" == false ]]; then
+		fail "could not read the dist-tags of $name for $((SECONDS - started)) s after this run set $tag to $version"
+	fi
+	fail "dist-tag $tag of $name is at ${current:-no version} $((SECONDS - started)) s after this run set it to $version"
 }
 
 command=${1:-}
@@ -183,6 +264,7 @@ case "$command" in
 	promote)
 		[[ $# -eq 3 ]] || fail 'usage: release-npm.sh promote <name> <version>'
 		name=$2 version=$3
+		awaitVersion "$name" "$version"
 		onExit() {
 			local status=$?
 			trap - EXIT
@@ -204,12 +286,10 @@ case "$command" in
 			echo "$name's $selectedTag already points at the newer $current; leaving it"
 			exit 0
 		elif [[ "$current" != "$version" ]]; then
-			npm dist-tag add "$name@$version" "$selectedTag"
-			readDistTags "$name"
-			current=$(taggedVersion "$selectedTag")
-			if [[ "$current" != "$version" ]] && advances "$version" "$current"; then
-				fail "dist-tag $selectedTag of $name is at $current after this run set it to $version"
-			elif [[ "$current" != "$version" ]]; then
+			distTag add "$name@$version" "$selectedTag" ||
+				failDistTag "point dist-tag $selectedTag of $name at $version" "$name"
+			readBack "$name" "$version" "$selectedTag"
+			if [[ "$current" != "$version" ]]; then
 				output "tag=no moving tag"
 				echo "$name's $selectedTag moved on to the newer $current right after this run set it"
 				exit 0
