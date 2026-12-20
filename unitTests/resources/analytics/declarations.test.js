@@ -108,25 +108,47 @@ describe('analytics metric declarations', () => {
 		assert.strictEqual(declarations.declare('late', late, metrics), false);
 		assert.strictEqual(warnings.length, 3);
 		assert.match(warnings[2], /after a restart/);
-		await metrics.report(1, [histogram('lag_seconds', [1])], live);
-		for (const [metric, declaration] of [
-			['memory_heapUsed', { unit: 'bytes' }],
-			['process-start-time', { unit: 'seconds' }],
-			['lag', { unit: 'milliseconds' }],
-		])
-			assert.strictEqual(
-				declarations.declare(metric, normalizeDeclaration(metric, declaration), metrics),
-				false,
-				metric
-			);
-		assert.strictEqual(warnings.length, 6);
-		assert.match(warnings[5], /another metric already writes harper_lag_seconds/);
 
 		await metrics.report(1, [histogram('job', [4], { path: 'q' }), { metric: 'late', path: 'a', count: 1 }], live);
 		const families = parse(await scrape(metrics));
 		assert.strictEqual(value(families, 'harper_job_seconds_count', { queue: 'q' }), 2);
 		assert.strictEqual(value(families, 'harper_job_seconds_sum', { queue: 'q' }), 0.008);
 		assert.strictEqual(value(families, 'harper_late_total', { path: 'a' }), 2);
+	});
+
+	it('leaves out a metric whose unit-suffixed name another family writes, warning once', async () => {
+		const warnings = [];
+		const declarations = declared({}, (message) => warnings.push(message));
+		const metrics = new Metrics(live, declarations);
+		await metrics.report(1, [histogram('lag_seconds', [1])], live);
+		const colliding = [
+			['memory_heapUsed', { unit: 'bytes' }, 'harper_memory_heapUsed_bytes'],
+			['process-start-time', { unit: 'seconds' }, 'harper_process_start_time_seconds'],
+			['lag', { unit: 'milliseconds' }, 'harper_lag_seconds'],
+		];
+		for (const [metric, declaration] of colliding)
+			assert.strictEqual(declarations.declare(metric, normalizeDeclaration(metric, declaration), metrics), true);
+		for (let i = 0; i < 2; i++)
+			await metrics.report(
+				1,
+				[...colliding.map(([metric]) => histogram(metric, [2])), histogram('lag_seconds', [1])],
+				live
+			);
+		assert.deepStrictEqual(
+			warnings.map((warning) => warning.match(/writes (\S+)/)[1]),
+			colliding.map(([, , name]) => name)
+		);
+		const text = await scrape(metrics);
+		assert.strictEqual(value(parse(text), 'harper_lag_seconds_count'), 3);
+		assert.doesNotMatch(text, /harper_memory_heapUsed_bytes|harper_process_start_time_seconds_(count|bucket)/);
+
+		// a built-in measure is a counter or a gauge, so it reserves none of a histogram's sample names
+		await metrics.report(1, [{ metric: 'memory_heapUsed_bytes_count', path: 'a', count: 1 }], live);
+		assert.strictEqual(
+			value(parse(await scrape(metrics)), 'harper_memory_heapUsed_bytes_count_total', { path: 'a' }),
+			1
+		);
+		assert.strictEqual(warnings.length, colliding.length);
 	});
 
 	it('renders declared label names, units and descriptions in both text formats', async () => {
@@ -219,7 +241,8 @@ describe('analytics metric declarations', () => {
 		assert.strictEqual(value(families, 'harper_duration_seconds_sum'), 0.008);
 		assert.strictEqual(value(families, 'harper_duration_seconds_count'), 1);
 		assert.strictEqual(value(families, 'harper_job_seconds_count'), 1);
-		assert.strictEqual(value(families, 'harper_lag_seconds_sum'), 0.002);
+		// a custom declaration reserves nothing: lag_seconds was admitted first
+		assert.strictEqual(value(families, 'harper_lag_seconds_sum'), 1);
 		assert.strictEqual(value(families, 'harper_response_total', { path: '(other)', status: '200' }), 1);
 		assert.doesNotMatch(
 			text,

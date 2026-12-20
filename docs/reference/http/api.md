@@ -487,7 +487,7 @@ server.describeAnalytics(metric: string, declaration: {
 }): void
 ```
 
-Call it once per metric when your component loads, before recording. It throws a `TypeError` for an invalid declaration. Harper ignores a declaration, with a logged warning, when the metric was declared differently first, when `/metrics` has already reported it, or when its unit-suffixed name belongs to another metric; `describe_metric` shows the declaration in effect. The recorded values and `get_analytics` rows do not change.
+Call it once per metric when your component loads, before recording. It throws a `TypeError` for an invalid declaration. Harper ignores a declaration, with a logged warning, when the metric was declared differently first or when `/metrics` has already reported it; `describe_metric` shows the declaration in effect. A metric whose name with its unit another metric already writes is left out of `/metrics`, also with a warning. The recorded values and `get_analytics` rows do not change.
 
 The description becomes the metric's `# HELP` text on every `/metrics` route, including the [credential-free listener](../analytics/overview.md#scraping-without-credentials), so keep it static and free of secrets.
 

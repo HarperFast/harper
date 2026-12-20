@@ -9,6 +9,7 @@ import {
 	isResponseMetric,
 	MetricDeclarations,
 	SLOTS,
+	SUFFIXES,
 	UNITS,
 	type MetricDeclaration,
 } from './declarations.ts';
@@ -57,12 +58,6 @@ interface Candidate {
 	family: Family;
 	name?: string;
 }
-
-const SUFFIXES = {
-	histogram: ['', '_bucket', '_count', '_sum', '_created'],
-	counter: ['', '_total', '_created'],
-	gauge: [''],
-};
 
 // Bucket i ends at 4^(i+1). Fold values below 1/64 and above 1048576 into the edge buckets.
 const FIRST = -4;
@@ -235,10 +230,6 @@ export class Metrics {
 		return this.#series.has(metric);
 	}
 
-	published(name: string): boolean {
-		return this.#reserved.has(name);
-	}
-
 	#shapeFor(metric: string): Shape {
 		if (isResponseMetric(metric)) {
 			const status = ',status="' + metric.slice(9) + '"';
@@ -318,8 +309,14 @@ export class Metrics {
 				name = familyName(metric, field, unit);
 				for (const suffix of SUFFIXES[kind]) {
 					const owner = this.#declarations.ownerOf(name + suffix);
-					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix)) return;
-					if (owner !== undefined && owner !== metric + '\0' + field) return;
+					if (
+						this.#reserved.has(name + suffix) ||
+						reserved?.has(name + suffix) ||
+						(owner !== undefined && owner !== metric + '\0' + field)
+					) {
+						this.#declarations.collided(metric, name + suffix);
+						return;
+					}
 				}
 				if (families >= MAX_METRICS) {
 					familyOverflow = true;

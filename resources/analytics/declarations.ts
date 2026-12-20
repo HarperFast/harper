@@ -30,7 +30,12 @@ export const UNITS: Readonly<Record<Unit, { suffix: string; divisor: number }>> 
 };
 
 export const SLOTS: readonly LabelSlot[] = ['path', 'method', 'type'];
-const SAMPLE_SUFFIXES = ['', '_bucket', '_count', '_sum', '_created', '_total'];
+/** The sample names a family of each kind writes, after its family name. */
+export const SUFFIXES = {
+	histogram: ['', '_bucket', '_count', '_sum', '_created'],
+	counter: ['', '_total', '_created'],
+	gauge: [''],
+} as const;
 /** Names `/metrics` writes outside any declaration: the fixed families and the shared HTTP response family. */
 export const FIXED_NAMES = [
 	'harper_build',
@@ -47,7 +52,6 @@ export const FIXED_NAMES = [
 /** What the main thread's `/metrics` accumulator already holds. */
 interface Reported {
 	admitted(metric: string): boolean;
-	published(name: string): boolean;
 }
 
 export function familyName(metric: string, field: string, unit?: { suffix: string }): string {
@@ -219,7 +223,8 @@ const BUILT_IN: Record<string, [AnalyticsDeclaration, Record<string, Unit>?]> = 
  */
 export class MetricDeclarations {
 	#declarations = new Map<string, MetricDeclaration>();
-	// unit-suffixed sample names by the metric and field that own them, so a family admitted first cannot take one
+	// built-in families' unit-suffixed sample names by the metric and field that own them, so another metric admitted
+	// first cannot take one
 	#owners = new Map<string, string>();
 	#warned = new Set<string>();
 	#warn: (message: string) => void;
@@ -227,8 +232,11 @@ export class MetricDeclarations {
 	constructor(warn = (message: string) => harperLogger.forComponent('analytics').warn(message)) {
 		this.#warn = warn;
 		for (const name of FIXED_NAMES) this.#owners.set(name, '');
-		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN))
-			this.#set(metric, normalizeDeclaration(metric, declaration, measures));
+		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN)) {
+			const declared = normalizeDeclaration(metric, declaration, measures);
+			this.#declarations.set(metric, declared);
+			for (const [name, owner] of this.#ownedNames(metric, declared)) this.#owners.set(name, owner);
+		}
 	}
 
 	/** The `metric` and `field`, joined by a NUL, whose unit-suffixed family writes the sample `name`. */
@@ -236,23 +244,19 @@ export class MetricDeclarations {
 		return this.#owners.get(name);
 	}
 
+	// A unit names only the histogram and the sum counter; a measure is a counter or a gauge, whose names a counter's cover.
 	*#ownedNames(metric: string, { unit, measures }: MetricDeclaration): Iterable<[string, string]> {
-		const fields: [string, Unit][] = unit
+		const families: [string, Unit, readonly string[]][] = unit
 			? [
-					['', unit],
-					['sum', unit],
+					['', unit, SUFFIXES.histogram],
+					['sum', unit, SUFFIXES.counter],
 				]
 			: [];
-		for (const field in measures) fields.push([field, measures[field]]);
-		for (const [field, fieldUnit] of fields) {
+		for (const field in measures) families.push([field, measures[field], SUFFIXES.counter]);
+		for (const [field, fieldUnit, suffixes] of families) {
 			const name = familyName(metric, field, UNITS[fieldUnit]);
-			for (const suffix of SAMPLE_SUFFIXES) yield [name + suffix, metric + '\0' + field];
+			for (const suffix of suffixes) yield [name + suffix, metric + '\0' + field];
 		}
-	}
-
-	#set(metric: string, declared: MetricDeclaration) {
-		this.#declarations.set(metric, declared);
-		for (const [name, owner] of this.#ownedNames(metric, declared)) this.#owners.set(name, owner);
 	}
 
 	get(metric: string): MetricDeclaration | undefined {
@@ -274,19 +278,20 @@ export class MetricDeclarations {
 			);
 			return false;
 		}
-		for (const [name, owner] of this.#ownedNames(metric, declaration)) {
-			const existingOwner = this.#owners.get(name);
-			if ((existingOwner !== undefined && existingOwner !== owner) || reported?.published(name)) {
-				this.#warnOnce(metric, `Analytics metric '${metric}' was not declared: another metric already writes ${name}`);
-				return false;
-			}
-		}
 		if (this.#declarations.size >= MAX_DECLARATIONS + Object.keys(BUILT_IN).length) {
 			this.#warnOnce('', `Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' was ignored`);
 			return false;
 		}
-		this.#set(metric, declaration);
+		this.#declarations.set(metric, declaration);
 		return true;
+	}
+
+	/** Logs once that `/metrics` leaves `metric` out, since another family already writes the sample `name`. */
+	collided(metric: string, name: string) {
+		this.#warnOnce(
+			'\0' + metric,
+			`Analytics metric '${metric}' is not on /metrics: another metric already writes ${name}`
+		);
 	}
 
 	#warnOnce(key: string, message: string) {

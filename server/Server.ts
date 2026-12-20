@@ -122,7 +122,7 @@ export interface Server {
 	/**
 	 * Name a metric's label slots, give its unit and describe it, for `/metrics` and `describe_metric`. Throws a
 	 * `TypeError` for an invalid declaration. The first declaration of a metric wins; the main thread logs a warning for
-	 * one it refuses, including one whose unit-suffixed name belongs to another metric.
+	 * one it refuses.
 	 */
 	describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void;
 	nodes: Node[];

@@ -1547,7 +1547,7 @@ const DESCRIBE_ANALYTICS_TYPE = 'analytics-describe';
 /**
  * Declares a metric's label names, unit and description for `/metrics` and `describe_metric`. Throws a `TypeError` for
  * an invalid declaration. The main thread decides, and logs a warning for a declaration it refuses: the metric was
- * declared differently first, `/metrics` already reported it, or its unit-suffixed name belongs to another metric.
+ * declared differently first, or `/metrics` already reported it.
  */
 export function describeAnalytics(metric: string, declaration: AnalyticsDeclaration): void {
 	const normalized = normalizeDeclaration(metric, declaration);

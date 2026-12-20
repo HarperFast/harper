@@ -216,7 +216,9 @@ reports use, so declaring before recording reaches main before the first report 
 rendering (`formatSample`): folding stays in recorded units, and `le` strings are exact decimal shifts of the powers of
 four (`shiftDecimal`), never float quotients, so alert rules can match them. Each `response_<status>` keeps its own
 dictionary and cap and feeds the reserved `harper_response` family; a response histogram row is ignored, since a family
-has one kind. Pinned by `declarations.test.js`.
+has one kind. Built-in families' unit-suffixed names are reserved from the start (`ownerOf`), with only the suffixes their
+kind can write; a custom declaration reserves nothing, so between custom metrics the first admitted keeps a name and the
+other is left out with a warning (`collided`). Pinned by `declarations.test.js`.
 
 ### A credential-free scrape is granted by its listener, never by an address
 
