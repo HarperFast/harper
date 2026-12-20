@@ -231,7 +231,7 @@ readBack() {
 		if viewPackage "$name" dist-tags "${waitedRead[@]}"; then
 			distTags=${viewed:-'{}'}
 			if current=$(jq -er --arg tag "$tag" 'if has($tag) then .[$tag] else "" end | strings |
-				select(. == "" or test("^[0-9]+\\.[0-9]+\\.[0-9]+"))' <<< "$distTags" 2> /dev/null); then
+				select(. == "" or test("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"))' <<< "$distTags" 2> /dev/null); then
 				if [[ "$current" == "$version" ]] || ! advances "$version" "$current"; then return; fi
 				valueRead="it read ${current:-no version}"
 				lastRead=$valueRead
