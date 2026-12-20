@@ -101,9 +101,8 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 		scraping.add(socket);
 		response.writeHead(200, headers);
 		// A response pipelined behind another has no socket yet, so neither its closing nor destroy() can be relied on
-		// to stop the render: the source is destroyed directly.
+		// to stop the render or the queued send: the source and the connection are destroyed directly.
 		const abandon = () => source.destroy();
-		// Closing the connection too, since a response queued behind another would otherwise still be sent later.
 		const deadline = setTimeout(() => {
 			abandon();
 			response.destroy();

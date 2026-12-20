@@ -48,6 +48,12 @@ function send(port, { method = 'GET', path = '/metrics', headers = {}, body } = 
 	});
 }
 
+// Lets a request that fails while a test is still waiting reject without an unhandled rejection; the test awaits it later.
+function observed(request) {
+	request.catch(() => {});
+	return request;
+}
+
 function exchange(port, raw) {
 	return new Promise((resolve, reject) => {
 		const socket = connect(port, '127.0.0.1', () => socket.write(raw));
@@ -277,7 +283,7 @@ describe('metrics listener', function () {
 			const port = await listen(server);
 			try {
 				const running = [];
-				for (let i = 0; i < MAX_CONCURRENT_SCRAPES; i++) running.push(send(port));
+				for (let i = 0; i < MAX_CONCURRENT_SCRAPES; i++) running.push(observed(send(port)));
 				await waitFor(() => source.held.length === MAX_CONCURRENT_SCRAPES && source.held.every((s) => s.nextCalls > 1));
 				const refused = await send(port);
 				assert.strictEqual(refused.status, 503);
@@ -286,7 +292,7 @@ describe('metrics listener', function () {
 				assert.strictEqual(source.held.length, MAX_CONCURRENT_SCRAPES);
 				source.held[0].release();
 				assert.strictEqual((await running[0]).status, 200);
-				const recovered = send(port);
+				const recovered = observed(send(port));
 				await waitFor(() => source.held.length === MAX_CONCURRENT_SCRAPES + 1);
 				source.held[1].release();
 				source.held[2].release();
@@ -323,7 +329,7 @@ describe('metrics listener', function () {
 				}
 				await waitFor(() => endless.state.returned === MAX_CONCURRENT_SCRAPES);
 				const nextCalls = endless.state.nextCalls;
-				const after = send(port);
+				const after = observed(send(port));
 				await waitFor(() => held.held.length === 1);
 				held.held[0].release();
 				assert.strictEqual((await after).status, 200);
@@ -366,9 +372,11 @@ describe('metrics listener', function () {
 			const server = createMetricsListener({ scrape: held.scrape });
 			const port = await listen(server);
 			try {
-				const received = exchange(
-					port,
-					'GET /metrics HTTP/1.1\r\nHost: m\r\n\r\nGET /metrics HTTP/1.1\r\nHost: m\r\nConnection: close\r\n\r\n'
+				const received = observed(
+					exchange(
+						port,
+						'GET /metrics HTTP/1.1\r\nHost: m\r\n\r\nGET /metrics HTTP/1.1\r\nHost: m\r\nConnection: close\r\n\r\n'
+					)
 				);
 				await waitFor(() => held.held.length === 1 && held.held[0].nextCalls > 1);
 				held.held[0].release();
@@ -399,18 +407,17 @@ describe('metrics listener', function () {
 			pipelined.on('error', () => {});
 			pipelined.pause();
 			const requests = [];
-			const observed = (request) => {
-				request.catch(() => {});
+			const tracked = (request) => {
 				requests.push(request);
-				return request;
+				return observed(request);
 			};
 			try {
 				await waitFor(() => endless.state.nextCalls > 0);
-				const holding = observed(send(port));
+				const holding = tracked(send(port));
 				await waitFor(() => held.held.length === 1);
 				pipelined.destroy();
 				await waitFor(() => endless.state.returned === 1);
-				const after = observed(send(port));
+				const after = tracked(send(port));
 				await waitFor(() => held.held.length === 2);
 				held.held[1].release();
 				assert.strictEqual((await after).status, 200);
@@ -458,7 +465,6 @@ describe('metrics listener', function () {
 				const slow = connect(port, '127.0.0.1', () => slow.write('GET /metrics HTTP/1.1\r\nHost: metrics\r\n'));
 				let slowResponse = '';
 				slow.on('data', (chunk) => (slowResponse += chunk));
-				// never reads, so the response backs up
 				const stalled = connect(port, '127.0.0.1', () =>
 					stalled.write('GET /metrics HTTP/1.1\r\nHost: metrics\r\n\r\n')
 				);
