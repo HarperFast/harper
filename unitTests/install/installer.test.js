@@ -835,11 +835,11 @@ describe('install storage.engine resolution', () => {
 			resetFeatureActivationForTests();
 		});
 
-		it('is the installed version, recorded before the install creates its first table', async () => {
+		it('is the installed version from before the first table is created, and recorded once the install cannot roll back', async () => {
 			const stateFile = path.join(tempBaseDir, 'hdb', FEATURE_ACTIVATION_FILE);
 			const seenAtTableCreation = [];
 			const onTable = () =>
-				seenAtTableCreation.push({ recorded: fs.existsSync(stateFile), enabled: openTimeFeature.enabled() });
+				seenAtTableCreation.push({ enabled: openTimeFeature.enabled(), recorded: fs.existsSync(stateFile) });
 			databaseEventsEmitter.on('updateTable', onTable);
 			try {
 				await runInstall();
@@ -848,10 +848,11 @@ describe('install storage.engine resolution', () => {
 			}
 			assert.ok(seenAtTableCreation.length > 0, 'the install must have created tables while this listened');
 			assert.deepStrictEqual(
-				seenAtTableCreation.filter(({ recorded, enabled }) => !recorded || !enabled),
+				seenAtTableCreation.filter(({ enabled }) => !enabled),
 				[],
-				'every table was created with the activated version on disk and the feature already on'
+				'every table was created with the feature already on'
 			);
+			assert.strictEqual(seenAtTableCreation[0].recorded, false, 'no record exists while the install can still fail');
 			assert.deepStrictEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { activatedVersion: installedMinor });
 			assert.strictEqual(openTimeFeature.enabled(), true, 'the installing process serves with the feature on');
 		});
