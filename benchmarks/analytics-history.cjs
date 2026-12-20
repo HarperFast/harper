@@ -191,8 +191,8 @@ describe('analytics history store against hdb_analytics', function () {
 			const now = Math.floor(Date.now() / HOUR) * HOUR;
 			const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harper-history-bench-'));
 			const store = new HistoryStore(directory, DEFAULT_TIERS);
-			const emptyStoreBytes = directorySize(directory);
 			try {
+				const emptyStoreBytes = directorySize(directory);
 				// tier 1: one entry per aggregation cycle, through the cycle writer; timed is the entry write alone, not the
 				// rows' generation, nor the rollup and flush a running node does after it
 				let tier1Writing = 0;

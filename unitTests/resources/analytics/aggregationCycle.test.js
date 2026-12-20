@@ -694,7 +694,7 @@ describe('analytics aggregation cycle', () => {
 		for (const [name] of PERCENTILES) assert.strictEqual(row[name], 1024, name);
 	});
 
-	it('folds the count and mean of a report whose buckets it cannot take, and aggregates what follows', async function () {
+	it('folds the count and mean of a report whose buckets it cannot take, without percentiles, and aggregates what follows', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
 		const first = lastRawKey() + 1;
@@ -731,8 +731,7 @@ describe('analytics aggregation cycle', () => {
 		for (const [name] of PERCENTILES) assert.strictEqual(rows.mixed[name], undefined, name);
 		assert.strictEqual(rows.damaged.count, 6);
 		assert.strictEqual(rows.damaged.mean, (14 + 4) / 6);
-		// the percentiles are those of the one report whose buckets could be taken
-		for (const [name] of PERCENTILES) assert.strictEqual(rows.damaged[name], 1, name);
+		for (const [name] of PERCENTILES) assert.strictEqual(rows.damaged[name], undefined, name);
 		assert.strictEqual(rows.old.count, 4);
 		assert.strictEqual(rows.old.mean, 10);
 		for (const row of Object.values(rows)) {

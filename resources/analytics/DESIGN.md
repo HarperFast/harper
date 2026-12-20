@@ -80,10 +80,10 @@ a report carried ten points and every later stage interpolated, which read high 
   a window that also holds its own entries of that series, throw on every cycle without advancing its cursor. A release
   must therefore not both report this shape and store reports in `hdb_raw_analytics`; `PeriodAggregate.add` takes a
   report as the object a thread sent, not as a row. The other way, a pre-5.5 row left by an upgrade folds its `count`
-  and `mean`, and that series gets no percentiles for the period (`#unbinned`), since buckets for part of a count
-  would rank as all of it.
+  and `mean`, and that series gets no percentiles for the period (`#unbinned`, as for a refused histogram), since
+  buckets for part of a count would rank as all of it.
 - **A report's histogram is taken whole or not at all.** `HistogramSum.add` validates every run before adding a
-  count (`countRuns`), so a damaged report cannot leave half its counts in a sum; its `count` and `mean` still fold.
+  count (`countRuns`), so a damaged report cannot leave half its counts in a sum.
 - **Exact extremes hold on the period row only.** `quantiles` clamps to the merged `min`/`max` there; the history
   record keeps counts, so a rolled-up row reads the bucket's value (a constant 5 reads 5.07).
 - **What is not binned.** Magnitudes beyond 2^-64..2^64 share the edge buckets, and a non-finite value (a number

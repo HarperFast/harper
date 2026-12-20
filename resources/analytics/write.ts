@@ -1131,6 +1131,7 @@ class PeriodAggregate {
 				const latest: Metric = { ...entry, period: this.period, thread: threadId };
 				delete latest.perThread;
 				delete latest.threadId;
+				delete latest.histogram;
 				this.actions.set(key, latest);
 			}
 			return;
@@ -1185,13 +1186,14 @@ class PeriodAggregate {
 				this.#threadsToAverage.push(action);
 			}
 		}
-		// A report from before 5.5, left in the table by an upgrade, carries percentile points, which are not buckets.
-		// Its count and mean fold; percentiles over the rest of the period's reports would not cover that count.
+		// The count and mean of a report fold whether or not its buckets can be added: a report from before 5.5, left in
+		// the table by an upgrade, carries percentile points instead, and a damaged one is refused whole. Percentiles
+		// over the period's other reports would not cover that count, so the series gets none.
 		if (entry.distribution) this.#unbinned.add(key);
 		if (histogram) {
 			let sum = this.#histogramSums.get(key);
 			if (!sum) this.#histogramSums.set(key, (sum = new HistogramSum()));
-			sum.add(histogram);
+			if (!sum.add(histogram)) this.#unbinned.add(key);
 		}
 	}
 

@@ -151,6 +151,8 @@ describe('analytics bucket reports', () => {
 			{ total: 1, min: 1, max: 2 },
 			{ total: 1, min: 1, max: 1, buckets: [[0, 0]] },
 			{ total: 0, min: 0, max: 0, zero: 0 },
+			// more values than a count can hold exactly
+			{ total: 0, min: 0, max: 1, zero: Number.MAX_SAFE_INTEGER, buckets: [[-1, 1]] },
 			// out of order, and overlapping
 			{
 				...good,
