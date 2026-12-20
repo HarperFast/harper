@@ -20,6 +20,8 @@ const AGGREGATE_PERIOD_SECONDS = 2;
 const MAX_WAIT_RETRIES = 10;
 
 suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
+	let start;
+
 	before(async () => {
 		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
 			config: {
@@ -33,13 +35,17 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 				},
 			},
 		});
+		// The profiler captures one and two aggregate periods after a worker starts, and then not for a thousand
+		// (pro/analytics/profile.ts), so all the work a test looks for runs now and not when that test starts.
+		start = Date.now();
+		await Promise.all([triggerCpuWork({ doExpensiveComputation: true }), triggerCpuWork({ spawnChildren: true })]);
 	});
 
 	after(async () => {
 		await teardownHarper(ctx);
 	});
 
-	async function queryAnalytics(start) {
+	async function queryAnalytics() {
 		const response = await fetch(ctx.harper.operationsAPIURL, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -65,14 +71,11 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 	}
 
 	test('can sample user code and record it', async () => {
-		const start = Date.now();
-		await triggerCpuWork({ doExpensiveComputation: true });
-
 		let userUsageRecorded = false;
 		let harperUsageRecorded = false;
 		for (let i = 0; i < MAX_WAIT_RETRIES; i++) {
 			await delay(1000);
-			for (const { path } of await queryAnalytics(start)) {
+			for (const { path } of await queryAnalytics()) {
 				if (path === 'user') userUsageRecorded = true;
 				if (path === 'harper') harperUsageRecorded = true;
 			}
@@ -84,14 +87,11 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 	});
 
 	test('can track child process CPU time', async () => {
-		const start = Date.now();
-		await triggerCpuWork({ spawnChildren: true });
-
 		let childProcessTime = 0;
 		for (let i = 0; i < MAX_WAIT_RETRIES; i++) {
 			await delay(1000);
 			childProcessTime = 0;
-			for (const { method, mean } of await queryAnalytics(start)) {
+			for (const { method, mean } of await queryAnalytics()) {
 				if (method === 'child-processes') childProcessTime += mean;
 			}
 			if (childProcessTime > 0) break;
