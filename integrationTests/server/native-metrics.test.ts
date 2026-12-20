@@ -88,6 +88,9 @@ suite('native analytics scrape with history disabled', (ctx: ContextWithHarper) 
 			.req()
 			.send({ operation: 'get_analytics', metricsFormat: 'openmetrics' });
 		strictEqual(post.status, 400, post.text);
+		const head = await fetch(url, { method: 'HEAD', headers: { authorization, accept: open } });
+		strictEqual(head.status, 200);
+		ok(head.headers.get('content-type')?.startsWith(open), head.headers.get('content-type'));
 		const first = await scrape();
 		match(first, /# EOF\n$/);
 		const compressed = await fetch(url, { headers: { authorization, 'accept': open, 'accept-encoding': 'gzip' } });

@@ -1564,7 +1564,12 @@ function declareMetric(metric: string, declaration: AnalyticsDeclaration, builtI
 	// on the port analytics reports use, so it reaches main before this thread's next report
 	else if (mainThreadReachable())
 		parentPort.postMessage({ type: DESCRIBE_ANALYTICS_TYPE, metric, declaration: normalized.declaration, builtIn });
+	else if (!unreachableLogged) {
+		unreachableLogged = true;
+		log.debug?.(`Analytics declarations from thread ${threadId} do not reach /metrics: main did not start this thread`);
+	}
 }
+let unreachableLogged = false;
 
 function declareOnMain(metric: string, declaration: MetricDeclaration, builtIn: boolean) {
 	metricDeclarations.declare(metric, declaration, activeMetrics, builtIn);

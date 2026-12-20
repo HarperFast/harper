@@ -13,7 +13,6 @@ export interface AnalyticsDeclaration {
 
 export interface MetricDeclaration {
 	readonly declaration: Readonly<AnalyticsDeclaration>;
-	/** Emitted names of the path, method and type slots, in that order. */
 	readonly labelNames: readonly [string, string, string];
 	readonly unit?: Unit;
 	readonly description?: string;
@@ -30,7 +29,6 @@ export const UNITS: Readonly<Record<Unit, { suffix: string; divisor: number }>> 
 };
 
 export const SLOTS: readonly LabelSlot[] = ['path', 'method', 'type'];
-/** The sample names a family of each kind writes, after its family name. */
 export const SUFFIXES = {
 	histogram: ['', '_bucket', '_count', '_sum', '_created'],
 	counter: ['', '_total', '_created'],
@@ -49,7 +47,6 @@ export const FIXED_NAMES = [
 	'harper_response_created',
 ];
 
-/** What the main thread's `/metrics` accumulator already holds. */
 interface Reported {
 	admitted(metric: string): boolean;
 }
@@ -286,18 +283,23 @@ export class MetricDeclarations {
 			return false;
 		}
 		if (this.#declarations.size >= MAX_DECLARATIONS + Object.keys(BUILT_IN).length) {
-			this.#warnOnce('', `Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' was ignored`);
+			this.#warnOnce(
+				'',
+				`Harper keeps at most ${MAX_DECLARATIONS} analytics declarations; '${metric}' and any declared after it were ignored`
+			);
 			return false;
 		}
 		this.#set(metric, declaration, builtIn);
 		return true;
 	}
 
-	/** Logs once that `/metrics` leaves `metric` out, since another family already writes the sample `name`. */
-	collided(metric: string, name: string) {
+	/** Logs once that `/metrics` leaves out `metric`'s `family`, since another family already writes the sample `name`. */
+	collided(metric: string, family: string, name: string) {
+		const key = metric + '\0' + family;
+		if (this.#warned.has(key)) return;
 		this.#warnOnce(
-			'\0' + metric,
-			`Analytics metric '${metric}' is not on /metrics: another metric already writes ${name}`
+			key,
+			`Analytics metric '${metric}' has no ${family} on /metrics: another metric already writes ${name}`
 		);
 	}
 

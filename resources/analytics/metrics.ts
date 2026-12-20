@@ -64,6 +64,9 @@ const FIRST = -4;
 const LAST = 9;
 const OTHER = 'path="' + OVERFLOW_PATH + '"';
 const RESPONSE_FAMILY = 'harper_response';
+// Built-ins whose total is a current count, not an amount to accumulate: `connections` records the open WebSockets,
+// which `ws-connections` reports as a gauge.
+const SNAPSHOT_TOTALS = new Set(['connections']);
 const NON_MEASURES = new Set([
 	...SERIES_ATTRIBUTES,
 	'id',
@@ -118,7 +121,11 @@ function labelsFor(row: Metric, shape: Shape): string {
 /** The metric's unit for its observations and the sum of a count/total row, a built-in measure's own, never a count's. */
 function unitOf(declaration: MetricDeclaration | undefined, field: string, kind: Kind) {
 	const unit =
-		kind === 'histogram' || field === 'sum' ? declaration?.unit : field ? declaration?.measures?.[field] : undefined;
+		kind === 'histogram' || (field === 'sum' && kind === 'counter')
+			? declaration?.unit
+			: field
+				? declaration?.measures?.[field]
+				: undefined;
 	return unit && UNITS[unit];
 }
 
@@ -217,7 +224,6 @@ export class Metrics {
 	#threadGauges = new Map<number, Map<Point, number>>();
 	#knownOperation: (name: string) => boolean;
 	#declarations: MetricDeclarations;
-	// All response_<status> metrics share this family; each keeps its own dictionary and cap.
 	#response?: Family;
 
 	constructor(knownOperation: (name: string) => boolean, declarations = new MetricDeclarations()) {
@@ -314,7 +320,7 @@ export class Metrics {
 						reserved?.has(name + suffix) ||
 						(owner !== undefined && owner !== metric + '\0' + field)
 					) {
-						this.#declarations.collided(metric, name + suffix);
+						this.#declarations.collided(metric, name, name + suffix);
 						return;
 					}
 				}
@@ -356,7 +362,7 @@ export class Metrics {
 			// A count/total row for a histogram metric changes its kind; refuse its sum along with its count.
 			if (series?.fields.get('')?.kind === 'histogram') return;
 			add('', 'counter', count);
-			add('sum', 'counter', total);
+			if (!SNAPSHOT_TOTALS.has(metric)) add('sum', 'counter', total);
 			for (const field in row) {
 				if (!Object.hasOwn(row, field) || NON_MEASURES.has(field) || !field || field.length > MAX_LABEL_LENGTH)
 					continue;

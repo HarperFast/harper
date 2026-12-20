@@ -150,6 +150,11 @@ describe('analytics metric declarations', () => {
 		assert.match(warnings.at(-1), /'cpu_usage_seconds' .* writes harper_cpu_usage_seconds/);
 		warnings.pop();
 
+		// only the family that collides is left out, and the warning names it
+		await metrics.report(1, [{ metric: 'process-start-time_seconds', count: 2, total: 1 }], live);
+		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_process_start_time_seconds_sum_total'), 1);
+		assert.match(warnings.pop(), /'process-start-time_seconds' has no harper_process_start_time_seconds on/);
+
 		// a built-in measure is a counter or a gauge, so it reserves none of a histogram's sample names
 		await metrics.report(1, [{ metric: 'memory_heapUsed_bytes_count', path: 'a', count: 1 }], live);
 		assert.strictEqual(
@@ -157,6 +162,23 @@ describe('analytics metric declarations', () => {
 			1
 		);
 		assert.strictEqual(warnings.length, colliding.length);
+	});
+
+	it('keeps a callback gauge named sum in recorded units, and gives the connections snapshot no sum', async () => {
+		const metrics = new Metrics(live, declared({ wait: { unit: 'milliseconds' } }));
+		const ws = { path: '/ws', method: 'connect', type: 'ws' };
+		await metrics.report(
+			1,
+			[
+				{ metric: 'wait', path: 'p', sum: 1500 },
+				{ metric: 'connections', ...ws, count: 2, total: 7 },
+			],
+			live
+		);
+		const text = await scrape(metrics);
+		assert.strictEqual(value(parse(text), 'harper_wait_sum', { path: 'p' }), 1500);
+		assert.strictEqual(value(parse(text), 'harper_connections_total', ws), 2);
+		assert.doesNotMatch(text, /harper_wait_sum_seconds|harper_connections_sum/);
 	});
 
 	it('renders declared label names, units and descriptions in both text formats', async () => {
