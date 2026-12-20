@@ -82,7 +82,6 @@ export function newestHistoryCycleTime(): number | undefined {
 }
 
 export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
-	// a cycle already running when shutdown begins still writes its entry to a store that is open: nothing else holds it
 	const history = store && !store.closing ? store : getHistoryStore(true);
 	if (!history || history.closing) return;
 	try {

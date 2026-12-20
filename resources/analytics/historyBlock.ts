@@ -438,7 +438,8 @@ class Reader {
 
 // what `totalCount` is when every row that carries `count` also carries `total`
 function defaultTotalCount(state: SeriesState): number {
-	return state.numbers.has('total') ? observations(state) : 0;
+	const total = state.numbers.get('total');
+	return total && !Number.isNaN(storedValue(total)) ? observations(state) : 0;
 }
 
 // what `totalSum` is when every row that carries `total` has a positive `count`: the sum the `total` column holds
