@@ -10,6 +10,8 @@ const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { databases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
 const analytics = require('#src/resources/analytics/write');
+const { HistogramSum, PERCENTILES, binValues } = require('#src/resources/analytics/historyHistogram');
+const { samples, nearestRank, exactShape, shapeOf, SHAPES } = require('./histogramSamples.cjs');
 
 const PERIOD = 300;
 
@@ -29,6 +31,22 @@ function rawReport(id, path) {
 		period: PERIOD,
 		threadId: 1,
 		metrics: [{ metric: 'db-write', path, count: 1, mean: 10 }],
+	};
+}
+
+// A raw report keeps its sampled series apart from its counters and gauges.
+function reportEntries(report) {
+	return [...(report?.metrics ?? []), ...(report?.sampled ?? [])];
+}
+
+// A sampled series as a thread reports it: `values` is what the thread recorded in the period.
+function sampledEntry(fields, values) {
+	const total = values.reduce((sum, value) => sum + value, 0);
+	return {
+		...fields,
+		mean: total / values.length,
+		count: values.length,
+		histogram: binValues(Float32Array.from(values), total),
 	};
 }
 
@@ -99,6 +117,10 @@ function sampleReport(id, threadId, entry) {
 	return { id, time: id, period: PERIOD, threadId, metrics: [entry] };
 }
 
+function sampledReport(id, threadId, ...entries) {
+	return { id, time: id, period: PERIOD, threadId, metrics: [], sampled: entries };
+}
+
 function assertNoNaN(row) {
 	for (const name in row) assert.ok(!Number.isNaN(row[name]), `${row.metric} ${name} is not NaN`);
 }
@@ -131,17 +153,9 @@ function durationReport(id, threadId, path, count, mean) {
 		time: id,
 		period: PERIOD,
 		threadId,
-		metrics: [
-			{
-				metric: 'duration',
-				path,
-				method: 'GET',
-				type: 'cache-hit',
-				count,
-				mean,
-				distribution: [{ value: mean, count }],
-			},
-			{ metric: 'db-write', path, count, mean: 10 },
+		metrics: [{ metric: 'db-write', path, count, mean: 10 }],
+		sampled: [
+			sampledEntry({ metric: 'duration', path, method: 'GET', type: 'cache-hit' }, new Array(count).fill(mean)),
 		],
 	};
 }
@@ -175,7 +189,7 @@ describe('analytics aggregation cycle', () => {
 				const raw = databases.system?.hdb_raw_analytics;
 				if (!raw) return;
 				for (const { key, value } of raw.primaryStore.getRange({ start: false, end: Infinity })) {
-					if (value?.metrics?.some((metric) => metric.path === 'Bootstrap')) return key;
+					if (reportEntries(value).some((metric) => metric.path === 'Bootstrap')) return key;
 				}
 			},
 			{
@@ -192,7 +206,7 @@ describe('analytics aggregation cycle', () => {
 	it('stores the production timer report with table-write version metadata', () => {
 		const entry = databases.system.hdb_raw_analytics.primaryStore.getEntry(bootstrapKey, { uncachedRead: true });
 		assert.ok(entry?.version > 0, 'raw analytics reports must go through the table write path');
-		assert.ok(entry.value.metrics.some((metric) => metric.path === 'Bootstrap'));
+		assert.ok(entry.value.sampled.some((metric) => metric.path === 'Bootstrap'));
 	});
 
 	it('keeps the latest exact cumulative sample per worker and logical index without averaging counters', async function () {
@@ -453,14 +467,9 @@ describe('analytics aggregation cycle', () => {
 		await runCycle();
 		const first = lastRawKey() + 1;
 		const threadSeven = durationReport(first + 1, 7, 'ThreadPath', 30, 6);
-		threadSeven.metrics.push({
-			metric: 'duration',
-			path: 'OtherPath',
-			method: 'POST',
-			count: 10,
-			mean: 2,
-			distribution: [{ value: 2, count: 10 }],
-		});
+		threadSeven.sampled.push(
+			sampledEntry({ metric: 'duration', path: 'OtherPath', method: 'POST' }, new Array(10).fill(2))
+		);
 		await seedRawReports([
 			durationReport(first, 0, 'ThreadPath', 10, 2),
 			threadSeven,
@@ -527,22 +536,22 @@ describe('analytics aggregation cycle', () => {
 		await drainLiveReports();
 		const first = lastRawKey() + 1;
 		await seedRawReports([
-			sampleReport(first, 1, {
-				metric: 'duration',
-				path: 'ThreadPath',
-				method: 'GET',
-				type: 'cache-hit',
-				count: 10,
-				mean: 2,
-				distribution: [{ value: 2, count: 10 }],
-			}),
-			sampleReport(first + 1, 1, {
-				metric: 'duration',
-				method: 'by-thread-ThreadPath-GET-cache-hit-thread-1',
-				count: 7,
-				mean: 1,
-				distribution: [{ value: 1, count: 7 }],
-			}),
+			sampledReport(
+				first,
+				1,
+				sampledEntry(
+					{ metric: 'duration', path: 'ThreadPath', method: 'GET', type: 'cache-hit' },
+					new Array(10).fill(2)
+				)
+			),
+			sampledReport(
+				first + 1,
+				1,
+				sampledEntry(
+					{ metric: 'duration', method: 'by-thread-ThreadPath-GET-cache-hit-thread-1' },
+					new Array(7).fill(1)
+				)
+			),
 		]);
 		await nextPeriod();
 		await runCycle();
@@ -562,6 +571,183 @@ describe('analytics aggregation cycle', () => {
 		);
 		assert.strictEqual(ordinary.count, 7);
 		assert.strictEqual(ordinary.mean, 1);
+	});
+
+	const ROW_FIELDS = ['count', 'id', 'mean', 'metric', 'path', 'period', 'time', ...PERCENTILES.map(([name]) => name)];
+
+	function assertPercentiles(row, values, label) {
+		const sorted = values.map(Math.fround).sort((a, b) => a - b);
+		for (const [name, fraction] of PERCENTILES) {
+			const exact = nearestRank(sorted, fraction);
+			assert.ok(Math.abs(row[name] - exact) <= exact * 0.0217, `${label} ${name}: ${row[name]} for ${exact}`);
+		}
+	}
+
+	for (const shape of SHAPES) {
+		it(`reads ${shape} percentiles within 2.17% from one thread's reports and from threads at different rates`, async function () {
+			this.timeout(30000);
+			await drainLiveReports();
+			const metric = `bucket-${shape}`;
+			const values = samples(shape, 12000, 3, 25);
+			const reports = [];
+			let id = lastRawKey() + 1;
+			for (let from = 0; from < values.length; from += 3000)
+				reports.push(sampledReport(id++, 1, sampledEntry({ metric, path: 'one' }, values.slice(from, from + 3000))));
+			// three threads recording 10, 100 and 1,000 values a report
+			for (let from = 0; from < values.length;) {
+				for (const [threadId, size] of [
+					[2, 10],
+					[3, 100],
+					[4, 1000],
+				]) {
+					const part = values.slice(from, from + size);
+					if (part.length) reports.push(sampledReport(id++, threadId, sampledEntry({ metric, path: 'several' }, part)));
+					from += size;
+				}
+			}
+			await seedRawReports(reports);
+			await nextPeriod();
+			await runCycle();
+			const rows = await waitFor(
+				() => {
+					const stored = aggregatedMetrics(metric, id - 1);
+					return stored.length === 2 && stored;
+				},
+				{ timeout: 10000, message: 'both series were aggregated' }
+			);
+			const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+			for (const row of rows) {
+				assert.deepStrictEqual(Object.keys(row).sort(), [...ROW_FIELDS].sort(), 'the row has the fields it had');
+				assert.strictEqual(row.count, values.length);
+				assert.ok(Math.abs(row.mean - mean) <= mean * 1e-9, `mean ${row.mean}`);
+				assertPercentiles(row, values, row.path);
+			}
+		});
+	}
+
+	it('reports a recorded series as bucket counts, apart from the counters, with its exact extremes', async function () {
+		this.timeout(30000);
+		await drainLiveReports();
+		const values = samples('lognormal', 500, 9, 12);
+		values.push(0, -3);
+		const reported = [];
+		const removeListener = analytics.addAnalyticsListener((metrics) => {
+			for (const entry of metrics) if (entry.metric === 'bucket-live') reported.push(entry);
+		});
+		analytics.setAnalyticsEnabled(true);
+		for (const value of values) analytics.recordAction(value, 'bucket-live', 'p');
+		analytics.recordAction(true, 'bucket-live-counter');
+		const raw = await waitFor(
+			() => {
+				for (const { value } of databases.system.hdb_raw_analytics.primaryStore.getRange({
+					start: false,
+					end: Infinity,
+				}))
+					if (reportEntries(value).some((entry) => entry.metric === 'bucket-live')) return value;
+			},
+			{ timeout: 10000, message: 'the report was stored' }
+		);
+		removeListener();
+		analytics.setAnalyticsEnabled(false);
+		// a listener sees the series beside the counters; the stored report keeps it apart
+		assert.strictEqual(reported.length, 1);
+		assert.ok(raw.metrics.some((entry) => entry.metric === 'bucket-live-counter'));
+		assert.ok(!raw.metrics.some((entry) => entry.metric === 'bucket-live' || entry.histogram));
+		const [entry] = raw.sampled.filter((entry) => entry.metric === 'bucket-live');
+		assert.deepStrictEqual(Object.keys(entry).sort(), [
+			'count',
+			'histogram',
+			'mean',
+			'method',
+			'metric',
+			'path',
+			'type',
+		]);
+		assert.strictEqual(entry.count, values.length);
+		const stored = values.map(Math.fround);
+		const total = values.reduce((sum, value) => sum + value, 0);
+		assert.strictEqual(entry.histogram.min, -3);
+		assert.strictEqual(entry.histogram.max, Math.max(...stored));
+		assert.strictEqual(entry.histogram.total, total);
+		assert.strictEqual(entry.mean, total / values.length);
+		const sum = new HistogramSum();
+		assert.ok(sum.add(entry.histogram));
+		assert.deepStrictEqual(shapeOf(sum.histogram()), exactShape(values));
+
+		await nextPeriod();
+		await runCycle();
+		const row = await waitFor(
+			() => {
+				for (const { value } of databases.system.hdb_analytics.primaryStore.getRange({ start: false, end: Infinity }))
+					if (value?.metric === 'bucket-live') return value;
+			},
+			{ timeout: 10000, message: 'the series was aggregated' }
+		);
+		assert.deepStrictEqual(Object.keys(row).sort(), [...ROW_FIELDS, 'method', 'type'].sort());
+		assertPercentiles(row, values, 'recorded');
+	});
+
+	it('answers a series of equal values with that value at every percentile', async function () {
+		this.timeout(30000);
+		await drainLiveReports();
+		const first = lastRawKey() + 1;
+		await seedRawReports([
+			sampledReport(first, 1, sampledEntry({ metric: 'bucket-equal' }, new Array(40).fill(1024))),
+			sampledReport(first + 1, 2, sampledEntry({ metric: 'bucket-equal' }, [1024])),
+		]);
+		await nextPeriod();
+		await runCycle();
+		const row = await waitForAggregatedMetric('bucket-equal', first + 1);
+		for (const [name] of PERCENTILES) assert.strictEqual(row[name], 1024, name);
+	});
+
+	it('folds the count and mean of a report whose buckets it cannot take, and aggregates what follows', async function () {
+		this.timeout(30000);
+		await drainLiveReports();
+		const first = lastRawKey() + 1;
+		const mixed = { metric: 'bucket-skew', path: 'mixed' };
+		const points = [
+			{ value: 5, count: 2 },
+			{ value: 15, count: 2 },
+		];
+		await seedRawReports([
+			// a sampled series as a release before 5.5 reported it, left in the raw table by an upgrade
+			sampleReport(first, 1, { ...mixed, count: 4, mean: 10, distribution: points }),
+			sampleReport(first + 1, 1, { metric: 'bucket-skew', path: 'old', count: 4, mean: 10, distribution: points }),
+			// a damaged histogram: its run passes the last bucket
+			sampledReport(first + 2, 1, {
+				...sampledEntry(mixed, [7, 7]),
+				histogram: { total: 14, min: 7, max: 7, buckets: [[1023, 1, 1]] },
+			}),
+			sampledReport(first + 3, 2, sampledEntry(mixed, [1, 1, 1, 1])),
+		]);
+		await nextPeriod();
+		await runCycle();
+		const rows = await waitFor(
+			() => {
+				const stored = aggregatedMetrics('bucket-skew', first + 3);
+				return stored.length === 2 && Object.fromEntries(stored.map((row) => [row.path, row]));
+			},
+			{ timeout: 10000, message: 'both series were aggregated' }
+		);
+		assert.strictEqual(rows.mixed.count, 10);
+		assert.strictEqual(rows.mixed.mean, (40 + 14 + 4) / 10);
+		// the percentiles are those of the one report whose buckets could be taken
+		for (const [name] of PERCENTILES) assert.strictEqual(rows.mixed[name], 1, name);
+		assert.strictEqual(rows.old.count, 4);
+		assert.strictEqual(rows.old.mean, 10);
+		for (const row of Object.values(rows)) {
+			assert.ok(!('distribution' in row) && !('histogram' in row), 'neither report shape reaches the row');
+			for (const name in row)
+				assert.ok(name === 'id' || row[name] === null || typeof row[name] !== 'object', `${name} is flat`);
+		}
+		assert.strictEqual(rows.old.median, undefined);
+
+		await seedRawReports([sampledReport(first + 4, 1, sampledEntry({ metric: 'bucket-skew', path: 'next' }, [3]))]);
+		await nextPeriod();
+		await runCycle();
+		const next = await waitForAggregatedMetric('bucket-skew', first + 4);
+		assert.strictEqual(next.median, 3);
 	});
 
 	it('reports the event loop delay of the reporting thread with every flush', async function () {
@@ -643,12 +829,14 @@ describe('analytics aggregation cycle', () => {
 					start: false,
 					end: Infinity,
 				})) {
-					if (value?.metrics?.some((entry) => entry.path === 'ReenableFresh')) return value;
+					if (reportEntries(value).some((entry) => entry.path === 'ReenableFresh')) return value;
 				}
 			},
 			{ timeout: 10000, message: 'the flush after re-enable was recorded' }
 		);
-		const paths = report.metrics.filter((entry) => entry.metric === 'db-write').map((entry) => entry.path);
+		const paths = reportEntries(report)
+			.filter((entry) => entry.metric === 'db-write')
+			.map((entry) => entry.path);
 		assert.deepStrictEqual(paths, ['ReenableFresh']);
 		assert.ok(!flushedPaths.includes('ReenableStale'), 'no flush reported the pre-disable action');
 		assert.ok(report.period <= performance.now() - enabledAt, `period ${report.period} covers only the new window`);
@@ -657,8 +845,10 @@ describe('analytics aggregation cycle', () => {
 	function rawReportPaths(prefix) {
 		const reports = [];
 		for (const { value } of databases.system.hdb_raw_analytics.primaryStore.getRange({ start: false, end: Infinity })) {
-			const paths = value?.metrics?.filter((entry) => entry.path?.startsWith(prefix)).map((entry) => entry.path);
-			if (paths?.length) reports.push(paths);
+			const paths = reportEntries(value)
+				.filter((entry) => entry.path?.startsWith(prefix))
+				.map((entry) => entry.path);
+			if (paths.length) reports.push(paths);
 		}
 		return reports;
 	}

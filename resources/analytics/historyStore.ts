@@ -8,6 +8,7 @@ import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { parseDurationMs } from '../../utility/common_utils.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
+import type { Histogram } from './historyHistogram.ts';
 import {
 	type Block,
 	type DecodedBlock,
@@ -96,7 +97,8 @@ export interface Entry {
 
 interface CycleRow {
 	row: Record<string, any>;
-	distribution?: ArrayLike<any>;
+	// the series' bucket counts for the cycle, which the entry takes over
+	histogram?: Histogram;
 }
 
 export interface Cycle {
@@ -370,7 +372,7 @@ export class HistoryStore {
 			{ series: Map<string, { labels: Labels; state: SeriesState }>; rows: CycleRow[] }
 		>();
 		for (const cycleRow of cycle.rows) {
-			const { row, distribution } = cycleRow;
+			const { row, histogram } = cycleRow;
 			const metric = row.metric;
 			if (typeof metric !== 'string') continue;
 			let forMetric = byMetric.get(metric);
@@ -378,7 +380,7 @@ export class HistoryStore {
 			forMetric.rows.push(cycleRow);
 			const labels = labelsOf(row);
 			const key = seriesKey(labels);
-			const state = stateFromRow(row, distribution);
+			const state = stateFromRow(row, histogram);
 			const existing = forMetric.series.get(key);
 			if (existing) foldState(existing.state, state);
 			else forMetric.series.set(key, { labels, state });
@@ -492,7 +494,7 @@ export class HistoryStore {
 		if (!known.has('id')) add('id', 'object');
 		for (const { row } of rows) {
 			for (const name in row) {
-				if (row[name] != null && name !== 'distribution') add(name, typeof row[name]);
+				if (row[name] != null) add(name, typeof row[name]);
 			}
 			const pause = budget.pause();
 			if (pause) await pause;

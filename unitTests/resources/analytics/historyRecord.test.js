@@ -29,6 +29,16 @@ function assertWithinBucketError(actual, expected, label) {
 	assert.ok(error <= RELATIVE_ERROR + 1e-12, `${label}: ${actual} vs ${expected} is ${error} off`);
 }
 
+// the bucket counts of a series' values, each a value or a `{ value, count }`
+function histogramOf(points) {
+	const histogram = new Histogram();
+	for (const point of points) {
+		if (typeof point === 'number') histogram.record(point);
+		else histogram.record(point.value, point.count);
+	}
+	return histogram;
+}
+
 function fold(rows) {
 	const state = newState();
 	for (const row of rows) foldState(state, stateFromRow(row));
@@ -115,7 +125,7 @@ describe('analytics history blocks', () => {
 				nothing: null,
 				huge: '9007199254740993',
 			},
-			[{ value: 10, count: 3 }, 20]
+			histogramOf([{ value: 10, count: 3 }, 20])
 		);
 		const second = foldState(
 			stateFromRow({ metric: 'duration', path: 'b', count: 2, mean: 3, period: 60000, time: 2000 }),
@@ -145,9 +155,10 @@ describe('analytics history blocks', () => {
 					maxDepth: i,
 					note: i % 2 ? 'odd' : null,
 				},
-				i % 3 ? [{ value: i + 1, count: i + 1 }] : undefined
+				i % 3 ? histogramOf([{ value: i + 1, count: i + 1 }]) : undefined
 			);
-			if (i % 5 === 0) state = foldState(state, stateFromRow({ count: 2, mean: 9, extra: i, period: 30000 }, [9, 10]));
+			if (i % 5 === 0)
+				state = foldState(state, stateFromRow({ count: 2, mean: 9, extra: i, period: 30000 }, histogramOf([9, 10])));
 			states.push(state);
 		}
 		const bytes = encodeBlock({ ids: states.map((_, i) => i + 1), states });
@@ -229,13 +240,13 @@ describe('analytics history fold rules', () => {
 
 	it('keeps a single row as it was stored, ratio and stored percentiles included', () => {
 		const stored = { count: 3, mean: 2, total: 1, ratio: 1 / 3, p90: 7, median: 2, period: 60000, time: 5 };
-		const state = stateFromRow({ metric: 'm', ...stored }, [{ value: 1, count: 2 }, 9]);
+		const state = stateFromRow({ metric: 'm', ...stored }, histogramOf([{ value: 1, count: 2 }, 9]));
 		assert.deepStrictEqual(stateToRow(state, {}), stored);
 	});
 
 	it('recomputes percentiles from the summed histograms once two periods fold', () => {
-		const first = stateFromRow({ count: 3, mean: 1, p90: 100 }, [{ value: 1, count: 3 }]);
-		const second = stateFromRow({ count: 1, mean: 50, p90: 100 }, [50]);
+		const first = stateFromRow({ count: 3, mean: 1, p90: 100 }, histogramOf([{ value: 1, count: 3 }]));
+		const second = stateFromRow({ count: 1, mean: 50, p90: 100 }, histogramOf([50]));
 		const row = stateToRow(foldState(first, second), {});
 		assertWithinBucketError(row.p90, 50, 'p90');
 		assertWithinBucketError(row.median, 1, 'median');
@@ -244,8 +255,8 @@ describe('analytics history fold rules', () => {
 
 	it('weighs a histogram fold against a stored row by observations', () => {
 		const histogramState = foldState(
-			stateFromRow({ count: 2, mean: 1 }, [{ value: 10, count: 2 }]),
-			stateFromRow({ count: 2, mean: 1 }, [{ value: 10, count: 2 }])
+			stateFromRow({ count: 2, mean: 1 }, histogramOf([{ value: 10, count: 2 }])),
+			stateFromRow({ count: 2, mean: 1 }, histogramOf([{ value: 10, count: 2 }]))
 		);
 		const tableRow = stateFromRow({ count: 4, mean: 1, p90: 40 });
 		const row = stateToRow(foldState(histogramState, tableRow), {});
@@ -257,8 +268,14 @@ describe('analytics history fold rules', () => {
 
 	it('merges other series of one period into one series: counts sum, means weigh by count, max takes the max', () => {
 		const other = newState();
-		mergeSeries(other, stateFromRow({ count: 3, mean: 2, maxBytes: 5, total: 3, ratio: 1 }, [{ value: 2, count: 3 }]));
-		mergeSeries(other, stateFromRow({ count: 1, mean: 6, maxBytes: 9, total: 0, ratio: 0 }, [{ value: 6, count: 1 }]));
+		mergeSeries(
+			other,
+			stateFromRow({ count: 3, mean: 2, maxBytes: 5, total: 3, ratio: 1 }, histogramOf([{ value: 2, count: 3 }]))
+		);
+		mergeSeries(
+			other,
+			stateFromRow({ count: 1, mean: 6, maxBytes: 9, total: 0, ratio: 0 }, histogramOf([{ value: 6, count: 1 }]))
+		);
 		const row = stateToRow(other, {});
 		assert.strictEqual(other.rows, 1);
 		assert.strictEqual(row.count, 4);
