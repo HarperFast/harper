@@ -195,17 +195,28 @@ describe('analytics metric declarations', () => {
 			1,
 			[
 				{ metric: 'duration', path: 'a', count: 1, total: 1 },
+				{ metric: 'db-read', path: 't', count: 1, total: 1 },
 				histogram('sampled-time', [5]),
 				{ metric: 'sampled-time', sum: 3 },
+				{ metric: 'sampled-time', count: 1, total: -1, sum: 3 },
 				histogram('sampled_time_seconds', [5]),
 				// a sum built-in also reserves its count
 				{ metric: 'sampled_time', count: 9, total: 9 },
 			],
 			live
 		);
-		await metrics.report(1, [histogram('duration', [2000]), { metric: 'sampled-time', count: 1, total: 1500 }], live);
+		await metrics.report(
+			1,
+			[
+				histogram('duration', [2000]),
+				histogram('db-read', [7], { path: 't' }),
+				{ metric: 'sampled-time', count: 1, total: 1500 },
+			],
+			live
+		);
 		const text = await scrape(metrics);
 		assert.strictEqual(value(parse(text), 'harper_duration_seconds_sum'), 2);
+		assert.strictEqual(value(parse(text), 'harper_db_read_sum', { table: 't' }), 7);
 		assert.strictEqual(value(parse(text), 'harper_sampled_time_total'), 1);
 		assert.strictEqual(value(parse(text), 'harper_sampled_time_sum_seconds_total'), 1.5);
 		// a sum built-in reserves no histogram names
@@ -216,8 +227,14 @@ describe('analytics metric declarations', () => {
 		);
 		assert.deepStrictEqual(
 			warnings.map((warning) => warning.match(/^Analytics metric '([\w-]+)'/)[1]),
-			['duration', 'sampled-time', 'sampled_time']
+			['duration', 'db-read', 'sampled-time', 'sampled_time']
 		);
+
+		// a built-in reserves no family another metric already writes any name of
+		await metrics.report(1, [{ metric: 'busy_seconds', count: 1, total: 1 }], live);
+		declarations.declare('busy', normalizeDeclaration('busy', { unit: 'seconds' }), metrics, 'histogram');
+		await metrics.report(1, [{ metric: 'busy_seconds_count', count: 2, total: 2 }], live);
+		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_busy_seconds_count_total'), 2);
 
 		// a built-in declared after /metrics reported the metric reserves nothing and fixes no shape
 		await metrics.report(1, [{ metric: 'late-time', count: 1, total: 1 }], live);

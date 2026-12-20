@@ -49,6 +49,7 @@ export const FIXED_NAMES = [
 
 interface Reported {
 	admitted(metric: string): boolean;
+	writes(name: string): boolean;
 }
 
 export function familyName(metric: string, field: string, unit?: { suffix: string }): string {
@@ -148,6 +149,8 @@ const MEMORY = bytes('rss', 'heapTotal', 'heapUsed', 'external', 'arrayBuffers')
 const STORAGE_LABELS = { path: 'database', method: 'table', type: 'log' };
 
 // Built-in metrics whose unit is known, and slots that always hold one kind of thing. Harper Pro declares its own.
+// Built-in histograms without a unit: they record a size, or 1 where the size is unknown.
+const UNITLESS_HISTOGRAMS = new Set(['db-read', 'db-write', 'db-message']);
 const BUILT_IN: Record<string, [AnalyticsDeclaration, Record<string, Unit>?]> = {
 	'duration': [{ unit: ms }],
 	[METRIC.REQUEST_TIME]: [{ unit: ms }],
@@ -244,26 +247,33 @@ export class MetricDeclarations {
 		return this.#owners.get(name);
 	}
 
-	/** What the built-in `metric` records under its unit; `/metrics` refuses rows of the other shape. */
+	/** What the built-in `metric` records; `/metrics` refuses rows of the other shape. */
 	shapeOf(metric: string): BuiltInShape | undefined {
 		return this.#shapes.get(metric);
 	}
 
 	// A measure is a counter or a gauge only per row, so it reserves the counter's names, which cover the gauge's.
-	*#ownedNames(metric: string, { unit, measures }: MetricDeclaration, shape: BuiltInShape): Iterable<[string, string]> {
+	*#ownedNames(
+		metric: string,
+		{ unit, measures }: MetricDeclaration,
+		shape: BuiltInShape
+	): Iterable<[string, string][]> {
 		const families: [string, Unit | undefined, readonly string[]][] = [];
 		if (shape === 'sum') families.push(['', undefined, SUFFIXES.counter], ['sum', unit, SUFFIXES.counter]);
 		else if (unit) families.push(['', unit, SUFFIXES.histogram]);
 		for (const field in measures) families.push([field, measures[field], SUFFIXES.counter]);
 		for (const [field, fieldUnit, suffixes] of families) {
 			const name = familyName(metric, field, fieldUnit && UNITS[fieldUnit]);
-			for (const suffix of suffixes) yield [name + suffix, metric + '\0' + field];
+			yield suffixes.map((suffix): [string, string] => [name + suffix, metric + '\0' + field]);
 		}
 	}
 
-	#reserve(metric: string, declared: MetricDeclaration, shape: BuiltInShape) {
-		for (const [name, owner] of this.#ownedNames(metric, declared, shape))
-			if (!this.#owners.has(name)) this.#owners.set(name, owner);
+	// A family another metric already writes stays theirs, so none of its names is reserved.
+	#reserve(metric: string, declared: MetricDeclaration, shape: BuiltInShape, reported?: Reported) {
+		for (const names of this.#ownedNames(metric, declared, shape)) {
+			if (reported && names.some(([name]) => reported.writes(name))) continue;
+			for (const [name, owner] of names) if (!this.#owners.has(name)) this.#owners.set(name, owner);
+		}
 	}
 
 	get(metric: string): MetricDeclaration | undefined {
@@ -313,8 +323,8 @@ export class MetricDeclarations {
 		reported?: Reported
 	) {
 		if (reported?.admitted(metric)) return;
-		if (declared.unit) this.#shapes.set(metric, shape);
-		this.#reserve(metric, effective, shape);
+		if (declared.unit || UNITLESS_HISTOGRAMS.has(metric)) this.#shapes.set(metric, shape);
+		this.#reserve(metric, effective, shape, reported);
 	}
 
 	collided(metric: string, family: string, name: string) {

@@ -235,6 +235,11 @@ export class Metrics {
 		return this.#series.has(metric);
 	}
 
+	/** Whether an admitted family already writes the sample `name`. */
+	writes(name: string): boolean {
+		return this.#reserved.has(name);
+	}
+
 	#shapeFor(metric: string): Shape {
 		if (isResponseMetric(metric)) {
 			const status = ',status="' + metric.slice(9) + '"';
@@ -343,7 +348,7 @@ export class Metrics {
 			builtInShape !==
 				(Array.isArray(distribution)
 					? 'histogram'
-					: Number.isFinite(count) && Number.isFinite(total)
+					: count >= 0 && total >= 0 && Number.isFinite(count + total)
 						? 'sum'
 						: undefined)
 		)
