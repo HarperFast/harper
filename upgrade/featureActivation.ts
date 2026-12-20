@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { isMainThread, workerData } from 'node:worker_threads';
 import * as env from '../utility/environment/environmentManager.ts';
 import { atomicWriteFile, syncFileToStorageSync } from '../config/configUtils.ts';
-import { packageJson } from '../utility/packageUtils.js';
+import { packageJson, PRODUCT_NAME } from '../utility/packageUtils.js';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { ServerError } from '../utility/errors/hdbError.ts';
 import { CONFIG_PARAMS, OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
@@ -16,7 +16,7 @@ export const FEATURE_ACTIVATION_FILE = 'feature-activation.json';
 /** The first release with the gate. A root whose history reaches it without a state file is not a first adoption. */
 const FIRST_GATED_VERSION = '5.5';
 
-type UnknownReason = 'missing' | 'unreadable';
+type UnknownReason = 'missing' | 'unreadable' | 'inaccessible';
 type FeatureState = 'active' | 'waiting' | 'restart-pending' | 'configured';
 
 export interface GatedFeatureDefinition {
@@ -114,9 +114,8 @@ function rootPath(): string | undefined {
 
 interface StateFileRead {
 	activated: number;
+	/** `inaccessible`: the file is there and could not be read, so what it holds is not known. */
 	reason?: UnknownReason;
-	/** The file is there and could not be read, so what it holds is not known. */
-	readFailed?: boolean;
 }
 
 function readStateFile(root: string): StateFileRead {
@@ -127,7 +126,7 @@ function readStateFile(root: string): StateFileRead {
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { activated: 0, reason: 'missing' };
 		harperLogger.error(`Could not read ${filePath}; version-gated features stay off`, error);
-		return { activated: 0, reason: 'unreadable', readFailed: true };
+		return { activated: 0, reason: 'inaccessible' };
 	}
 	const activated = parseStateFile(content);
 	if (activated) return { activated };
@@ -237,6 +236,11 @@ export function registerGatedFeature(definition: GatedFeatureDefinition): GatedF
 	}
 	const entry: FeatureEntry = { name, version, description, restartRequired, configured, packedVersion };
 	features.set(name, entry);
+	if (inherited && restartRequired && !Object.hasOwn(inheritedResolved, name)) {
+		harperLogger.error(
+			`Gated feature '${name}' was not registered on the thread that started this one, so this thread resolves it alone; register it at module load on every thread`
+		);
+	}
 	return Object.freeze({
 		name,
 		version,
@@ -367,7 +371,11 @@ export function logWaitingFeatures(): void {
 	const remedy = `Run the ${OPERATIONS_ENUM.ACTIVATE_FEATURES} operation to turn them on; a version before ${runningVersion} may not read what they write.`;
 	if (activatedVersion === null) {
 		harperLogger.error(
-			`The activated feature version of this node is unknown (${FEATURE_ACTIVATION_FILE} is ${reason}), so ${waiting.length} feature(s) stay off: ${waiting.join(', ')}. ${remedy}`
+			`The activated feature version of this node is unknown (${FEATURE_ACTIVATION_FILE} is ${reason}), so ${waiting.length} feature(s) stay off: ${waiting.join(', ')}. ${
+				reason === 'inaccessible'
+					? `Restore access to the file, or replace it with ${PRODUCT_NAME} stopped; it may record a later version, so ${OPERATIONS_ENUM.ACTIVATE_FEATURES} will not write over it.`
+					: remedy
+			}`
 		);
 	} else {
 		harperLogger.notify(
@@ -404,7 +412,7 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 	// never below what this process already runs with
 	const target = Math.max(previous, running);
 	if (recorded.activated < target) {
-		if (recorded.readFailed) {
+		if (recorded.reason === 'inaccessible') {
 			throw new ServerError(
 				`${FEATURE_ACTIVATION_FILE} could not be read, so it may record a later version and nothing was changed; see the log`,
 				503
@@ -426,8 +434,8 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 					: `The activated version may have been written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
-	} else if (previous < running) {
-		// an earlier attempt's rename landed; make it durable before anything is turned on
+	} else {
+		// the record may be a rename an earlier attempt or the install never synced
 		try {
 			syncFileToStorageSync(join(stateRoot, FEATURE_ACTIVATION_FILE));
 		} catch (error) {

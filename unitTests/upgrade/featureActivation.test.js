@@ -229,13 +229,13 @@ describe('upgrade activation gate', () => {
 			});
 		}
 
-		it('a file that cannot be read at all is unreadable, not missing', () => {
+		it('a file that cannot be read at all is inaccessible, not missing', () => {
 			fs.rmSync(STATE_FILE, { force: true });
 			fs.mkdirSync(STATE_FILE);
 			try {
 				resetFeatureActivationForTests('5.5.0');
 				adoptExistingRoot(['5.4.6']);
-				assert.strictEqual(getFeatureActivationStatus().unknownReason, 'unreadable');
+				assert.strictEqual(getFeatureActivationStatus().unknownReason, 'inaccessible');
 				assert.strictEqual(fs.statSync(STATE_FILE).isDirectory(), true);
 			} finally {
 				fs.rmdirSync(STATE_FILE);

@@ -35,11 +35,12 @@ Some features write data that the previous minor cannot read. Once such a featur
 
 Each node keeps one value, its _activated version_: the newest `major.minor` whose features are on by default.
 
-| Node                                        | Activated version                                    |
-| ------------------------------------------- | ---------------------------------------------------- |
-| New install                                 | The installed version. Nothing waits                 |
-| Upgraded from a version before v5.5.0       | The version it was upgraded from                     |
-| Upgraded again, or rolled back and upgraded | Unchanged. Only `activate_features` raises the value |
+| Node                                          | Activated version                                            |
+| --------------------------------------------- | ------------------------------------------------------------ |
+| New install                                   | The installed version. Nothing waits                         |
+| New install that could not record its version | Unknown. See [The Activation Record](#the-activation-record) |
+| Upgraded from a version before v5.5.0         | The version it was upgraded from                             |
+| Upgraded again, or rolled back and upgraded   | Unchanged. Only `activate_features` raises the value         |
 
 ### Activating
 
@@ -126,7 +127,7 @@ After an in-place upgrade, no feature released behind the gate writes anything u
 
 The activated version is stored in `feature-activation.json` in the root directory. An older Harper ignores the file. Keep it with the root when you move or restore a node: a database backup does not include it.
 
-If the file is missing on a node that has already run v5.5.0 or later, or cannot be read, Harper does not guess. The activated version is reported as `null` with an `unknownReason` of `missing` or `unreadable`, every gated feature stays off unless its configuration turns it on, and the node logs an error at each start while a feature is waiting. There are two ways out:
+If the file is missing on a node that has already run v5.5.0 or later, or cannot be read, Harper does not guess. The activated version is reported as `null` with an `unknownReason` of `missing`, `unreadable` (the content is not a version) or `inaccessible` (Harper is not permitted to read the file), every gated feature stays off unless its configuration turns it on, and the node logs an error at each start while a feature is waiting. There are two ways out:
 
 - Stop Harper, put the node's own file back from a copy of its root, and start it. If you have no copy and know the node was never activated, write the file again: its whole content is one line, such as `{ "activatedVersion": "5.4" }`, naming the version the node was upgraded from. Either keeps the rollback as open as it was. It cannot reopen it: a node that had activated has already written what the previous minor cannot read.
 - Run `activate_features`, which sets the value to the running version and turns the waiting features on. It replaces a missing or malformed file. It refuses, with a `503`, to write over a file that exists but that Harper is not permitted to read, since that file may record a later version: restore access to it, or replace it with Harper stopped.
