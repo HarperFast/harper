@@ -75,14 +75,15 @@ a report carried ten points and every later stage interpolated, which read high 
   `THRESHOLDS`, which are those same fractions) must agree on every float32, or two stages would file one value in two
   buckets. Whole-octave bounds are exact powers of two, so `coarsenBuckets` is a shift. `bucketReports.test.js` checks
   each bound's float32 neighbors against an integer-only oracle.
-- **A stored report must not outlive its version.** A 5.4 aggregator reading a 5.5 report after a confirmed minor
+- **The report is a message, not a storage format.** A 5.4 aggregator reading a 5.5 report after a confirmed minor
   downgrade ([dataLayer/DESIGN.md](../../dataLayer/DESIGN.md)) would copy `histogram` onto `hdb_analytics` rows and, in
-  a window that also holds its own entries of that series, throw on every cycle without advancing its cursor. So this
-  shape is safe only while reports are not written to `hdb_raw_analytics`, and `PeriodAggregate.add` takes a report as
-  the object a thread sent, not as a row. The other way, a pre-5.5 row left by an upgrade folds its `count` and `mean`,
-  and its `distribution` is dropped.
+  a window that also holds its own entries of that series, throw on every cycle without advancing its cursor. A release
+  must therefore not both report this shape and store reports in `hdb_raw_analytics`; `PeriodAggregate.add` takes a
+  report as the object a thread sent, not as a row. The other way, a pre-5.5 row left by an upgrade folds its `count`
+  and `mean`, and that series gets no percentiles for the period (`#unbinned`), since buckets for part of a count
+  would rank as all of it.
 - **A report's histogram is taken whole or not at all.** `HistogramSum.add` validates every run before adding a
-  count (`validRuns`), so a damaged report cannot leave half its counts in a sum; its `count` and `mean` still fold.
+  count (`countRuns`), so a damaged report cannot leave half its counts in a sum; its `count` and `mean` still fold.
 - **Exact extremes hold on the period row only.** `quantiles` clamps to the merged `min`/`max` there; the history
   record keeps counts, so a rolled-up row reads the bucket's value (a constant 5 reads 5.07).
 - **What is not binned.** Magnitudes beyond 2^-64..2^64 share the edge buckets, and a non-finite value (a number

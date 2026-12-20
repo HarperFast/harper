@@ -699,6 +699,7 @@ describe('analytics aggregation cycle', () => {
 		await drainLiveReports();
 		const first = lastRawKey() + 1;
 		const mixed = { metric: 'bucket-skew', path: 'mixed' };
+		const damaged = { metric: 'bucket-skew', path: 'damaged' };
 		const points = [
 			{ value: 5, count: 2 },
 			{ value: 15, count: 2 },
@@ -707,26 +708,31 @@ describe('analytics aggregation cycle', () => {
 			// a sampled series as a release before 5.5 reported it, left in the raw table by an upgrade
 			sampleReport(first, 1, { ...mixed, count: 4, mean: 10, distribution: points }),
 			sampleReport(first + 1, 1, { metric: 'bucket-skew', path: 'old', count: 4, mean: 10, distribution: points }),
+			sampledReport(first + 2, 2, sampledEntry(mixed, [1, 1, 1, 1])),
 			// a damaged histogram: its run passes the last bucket
-			sampledReport(first + 2, 1, {
-				...sampledEntry(mixed, [7, 7]),
+			sampledReport(first + 3, 1, {
+				...sampledEntry(damaged, [7, 7]),
 				histogram: { total: 14, min: 7, max: 7, buckets: [[1023, 1, 1]] },
 			}),
-			sampledReport(first + 3, 2, sampledEntry(mixed, [1, 1, 1, 1])),
+			sampledReport(first + 3.5, 2, sampledEntry(damaged, [1, 1, 1, 1])),
 		]);
 		await nextPeriod();
 		await runCycle();
 		const rows = await waitFor(
 			() => {
-				const stored = aggregatedMetrics('bucket-skew', first + 3);
-				return stored.length === 2 && Object.fromEntries(stored.map((row) => [row.path, row]));
+				const stored = aggregatedMetrics('bucket-skew', first + 3.5);
+				return stored.length === 3 && Object.fromEntries(stored.map((row) => [row.path, row]));
 			},
-			{ timeout: 10000, message: 'both series were aggregated' }
+			{ timeout: 10000, message: 'the three series were aggregated' }
 		);
-		assert.strictEqual(rows.mixed.count, 10);
-		assert.strictEqual(rows.mixed.mean, (40 + 14 + 4) / 10);
+		assert.strictEqual(rows.mixed.count, 8);
+		assert.strictEqual(rows.mixed.mean, (40 + 4) / 8);
+		// buckets for half the count would rank as if they were all of it
+		for (const [name] of PERCENTILES) assert.strictEqual(rows.mixed[name], undefined, name);
+		assert.strictEqual(rows.damaged.count, 6);
+		assert.strictEqual(rows.damaged.mean, (14 + 4) / 6);
 		// the percentiles are those of the one report whose buckets could be taken
-		for (const [name] of PERCENTILES) assert.strictEqual(rows.mixed[name], 1, name);
+		for (const [name] of PERCENTILES) assert.strictEqual(rows.damaged[name], 1, name);
 		assert.strictEqual(rows.old.count, 4);
 		assert.strictEqual(rows.old.mean, 10);
 		for (const row of Object.values(rows)) {
