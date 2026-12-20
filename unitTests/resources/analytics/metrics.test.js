@@ -36,6 +36,7 @@ describe('native metrics', () => {
 					"writer.scrapeMetrics('openmetrics', () => true);",
 					'assert.ok(writer.metricsArmedForTests());',
 					'writer.setAnalyticsEnabled(false);',
+					'assert.ok(writer.metricsArmedForTests());',
 					"writer.scrapeMetrics('prometheus', () => true);",
 					'assert.ok(writer.metricsArmedForTests());',
 					'process.exit(0);',
@@ -140,8 +141,9 @@ describe('native metrics', () => {
 		await metrics.report(1, [row], live);
 		await metrics.report(1, [], live);
 		assert.strictEqual(await read(), 1);
-		await metrics.report(1, [{ ...row, activeHandles: 0 }], live);
+		await metrics.report(1, [{ ...row, activeHandles: 0, closingHandles: 1 }], live);
 		assert.strictEqual(await read(), 0);
+		assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_closingHandles'), 0);
 		await metrics.report(2, [row], live);
 		metrics.removeThread(2);
 		assert.strictEqual(await read(), 0);
@@ -278,8 +280,21 @@ describe('native metrics', () => {
 		}));
 		await metrics.report(1, rows, live);
 		const event = { metric: 'success', path: 'p', count: 4, total: 3 };
+		metrics.collect({ metric: 'disk', database: 'db', size: 100, logSize: 20 });
 		await metrics.report(2, [event, rows[0], event], live);
+		await metrics.report(
+			2,
+			[
+				{ metric: 'final', count: 1 },
+				{ metric: 'final', count: 1, total: 1 },
+			],
+			live
+		);
 		const result = parse(await scrape(metrics));
+		assert.strictEqual(value(result, 'harper_disk_size', { path: '(other)' }), 100);
+		assert.strictEqual(value(result, 'harper_disk_logSize', { path: '(other)' }), 20);
+		assert.strictEqual(value(result, 'harper_final_total'), 2);
+		assert.strictEqual(value(result, 'harper_metrics_dropped_total'), 1);
 		assert.strictEqual(value(result, 'harper_success_total', { path: '(other)' }), 8);
 		assert.strictEqual(value(result, 'harper_success_sum_total', { path: '(other)' }), 6);
 	});
@@ -333,5 +348,15 @@ describe('native metrics', () => {
 			'openmetrics'
 		);
 		assert.throws(() => metricsContentType('application/json,text/plain;q=0'), { statusCode: 406 });
+	});
+
+	it('stops a cancelled iterator without ending another scrape', async () => {
+		await metrics.report(1, [{ metric: 'served', count: 4 }], live);
+		const cancelled = metrics.scrape('openmetrics')[Symbol.asyncIterator]();
+		const other = scrape(metrics);
+		assert.strictEqual((await cancelled.next()).done, false);
+		await cancelled.return();
+		assert.strictEqual((await cancelled.next()).done, true);
+		assert.match(await other, /harper_served_total 4\n# EOF\n$/);
 	});
 });

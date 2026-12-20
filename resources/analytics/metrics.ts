@@ -179,6 +179,11 @@ export class Metrics {
 		// Overflow has its own slot per family and must keep accumulating after either cap.
 		if (labels !== OTHER) {
 			let series = this.#series.get(metric);
+			if (this.#admitted >= MAX_SCRAPE_SERIES && series?.has(labels)) {
+				// A new field cannot move an already pinned identity into another series.
+				this.#dropped++;
+				return;
+			}
 			if (
 				this.#admitted >= MAX_SCRAPE_SERIES ||
 				seriesOverflows(series?.has(labels) ?? false, series?.size ?? 0, MAX_METRIC_SERIES)
@@ -235,14 +240,16 @@ export class Metrics {
 			point.value += sum;
 			return;
 		}
-		// A boolean's numerator and denominator must keep the same labels at the last slot.
-		if (
-			this.#admitted === MAX_SCRAPE_SERIES - 1 &&
-			Number.isFinite(count) &&
-			Number.isFinite(total) &&
-			!this.#series.get(metric)?.has(labels)
-		)
-			labels = OTHER;
+		const entries = Object.entries(row);
+		// Keep a new row's measures together. Only count them when the whole row might not fit.
+		const remaining = MAX_SCRAPE_SERIES - this.#admitted;
+		if (entries.length > remaining && !this.#series.get(metric)?.has(labels)) {
+			let needed = Number(Number.isFinite(count)) + Number(Number.isFinite(total));
+			for (const [field, value] of entries) {
+				if (!NON_MEASURES.has(field) && Number.isFinite(value)) needed++;
+			}
+			if (needed > remaining) labels = OTHER;
+		}
 		const add = (field: string, value: number) => {
 			if (!Number.isFinite(value) || value < 0) return;
 			const point = this.#point(metric, field, 'counter', labels);
@@ -252,7 +259,7 @@ export class Metrics {
 		};
 		add('', count);
 		add('sum', total);
-		for (const [field, value] of Object.entries(row)) {
+		for (const [field, value] of entries) {
 			if (NON_MEASURES.has(field) || !Number.isFinite(value) || !field || field.length > MAX_LABEL_LENGTH) continue;
 			if (counters?.includes(field) || (metric === METRIC.RESOURCE_USAGE && field !== 'cpuUtilization')) {
 				add(field, value);
@@ -260,6 +267,12 @@ export class Metrics {
 			}
 			const point = this.#point(metric, field, 'gauge', labels);
 			if (!point) continue;
+			// The last publication can still include the closing handle's own snapshot.
+			if (metric === METRIC.FULL_TEXT && row.activeHandles === 0 && gauges) {
+				point.threads = 'mean';
+				gauges.set(point, 0);
+				continue;
+			}
 			if (!gauges && row.database != null) point.storageCycle = this.#cycle;
 			if (point.overflowCycle !== undefined) {
 				if (gauges) {
@@ -361,7 +374,24 @@ export class Metrics {
 		this.#record({ ...row, path }, undefined, counters);
 	}
 
-	async *scrape(format: MetricsFormat): AsyncIterable<string> {
+	scrape(format: MetricsFormat): AsyncIterable<string> {
+		const state = { cancelled: false };
+		const iterator = this.#render(format, state);
+		return {
+			[Symbol.asyncIterator]() {
+				return {
+					next: () => iterator.next(),
+					return() {
+						// An async generator queues return() behind the paused next().
+						state.cancelled = true;
+						return iterator.return(undefined);
+					},
+				};
+			},
+		};
+	}
+
+	async *#render(format: MetricsFormat, state: { cancelled: boolean }) {
 		const open = format === 'openmetrics';
 		const budget = new EventLoopBudget();
 		yield fixedMetrics(open, this.#dropped);
@@ -369,7 +399,10 @@ export class Metrics {
 			let prefix = header(name, family, open);
 			for (const [labels, point] of family.points) {
 				const pause = budget.pause();
-				if (pause) await pause;
+				if (pause) {
+					await pause;
+					if (state.cancelled) return;
+				}
 				if (point.storageCycle !== undefined && point.storageCycle < this.#completedCycle) continue;
 				const reading = point.threads
 					? { value: this.#liveGauge(point, family.metric === METRIC.FULL_TEXT ? this.#sparse : this.#threadGauges) }

@@ -188,6 +188,10 @@ points overall, charging each field separately. An extra overflow point per fami
 after both limits. Rejected measurements at the family limit increment one fixed counter.
 Only gauges lose a worker's contribution on exit. Recompute them from live snapshots to avoid
 subtraction error. An overflow gauge peaks over the latest reports or the latest collection.
+Worker snapshots replace ordinary gauges on each report. Sparse full-text readings survive
+intervening windows, zero when no handles are active and clear on disable or worker exit.
+Only a completed storage sweep can hide an absent database, table or log gauge. An omitted
+measurement can mean a failed read as well as removal. The next successful reading restores it.
 A scrape can span reports, but `formatSample` reads a histogram's buckets, count and sum without yielding.
 Pinned by `metrics.test.js` and `native-metrics.test.ts`.
 

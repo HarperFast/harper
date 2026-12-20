@@ -48,10 +48,10 @@ A named measure adds its name after an underscore. Values keep their recorded un
 - If names collide after sanitizing or adding suffixes, the first family keeps the name. Harper reserves the fixed names and keeps up to 4,096 analytics families. Each measurement rejected at that limit increments `harper_metrics_dropped_total`.
 
 Analytics labels are `path`, `method` and `type` when present. Add host and cluster labels in the scraper.
-For database measurements, `path` is the database name followed by the table or log name when present, separated by a dot. Within names, Harper encodes `%` as `%25` and `.` as `%2E`.
+For storage measurements collected on the main thread, `path` is the database name followed by the table or log name when present, separated by a dot. Within names, Harper encodes `%` as `%25` and `.` as `%2E`. Paths already joined by a recorder, including replication paths, retain their original spelling.
 Harper admits up to 1,000 label combinations per metric and 4,096 series across the process. Each named measure counts separately toward the process limit. A histogram counts once, including all its buckets.
 Admitted series keep their labels for the life of the process. Additional series share one extra `path="(other)"` per family.
-Harper admits the count and sum of a Boolean metric together. If only one slot remains, both go to overflow. Traffic can fill the budget before the first storage collection, so check for `(other)` before relying on individual database gauges.
+Harper admits the measures of a new row together. If only one slot remains, a Boolean metric's count and sum both go to overflow. When the budget is full, adding a new field to an existing series increments `harper_metrics_dropped_total` for that field. Traffic can fill the budget before the first storage collection, so check for `(other)` before relying on individual database gauges.
 Unknown operations, unrecognized HTTP methods and sets of labels longer than 256 bytes after escaping also go there.
 An overflow gauge shows the highest reading among grouped identities in the latest collection or across the latest live thread reports.
 
