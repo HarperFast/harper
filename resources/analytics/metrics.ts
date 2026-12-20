@@ -32,6 +32,19 @@ interface Family {
 	points: Map<string, Point>;
 }
 
+interface Candidate {
+	field: string;
+	value: number;
+	family: Family;
+	name?: string;
+}
+
+const SUFFIXES = {
+	histogram: ['', '_bucket', '_count', '_sum', '_created'],
+	counter: ['', '_total', '_created'],
+	gauge: [''],
+};
+
 // Bucket i ends at 4^(i+1). Fold values below 1/64 and above 1048576 into the edge buckets.
 const FIRST = -4;
 const LAST = 9;
@@ -161,64 +174,48 @@ export class Metrics {
 		this.#knownOperation = knownOperation;
 	}
 
-	#point(metric: string, field: string, kind: Kind, labels: string): Point | undefined {
-		const series = this.#series.get(metric)!;
-		let family = series.fields.get(field);
-		if (!family) {
-			if (this.#families.size >= MAX_METRICS) {
-				this.#dropped++;
-				return;
-			}
-			const name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
-			const suffixes =
-				kind === 'histogram'
-					? ['', '_bucket', '_count', '_sum', '_created']
-					: kind === 'counter'
-						? ['', '_total', '_created']
-						: [''];
-			if (suffixes.some((suffix) => this.#reserved.has(name + suffix))) return;
-			for (const suffix of suffixes) this.#reserved.add(name + suffix);
-			this.#families.set(name, (family = { metric, kind, points: new Map() }));
-			series.fields.set(field, family);
-		} else if (family.kind !== kind) return;
-		const existing = family.points.get(labels);
-		if (existing) return existing;
-		// Overflow has its own slot per family and must keep accumulating after either cap.
-		if (labels !== OTHER) {
-			const full = series.closed || this.#admitted >= MAX_SCRAPE_SERIES;
-			const known = series.keys.has(labels);
-			if (full && known) {
-				// A new field cannot move an already pinned identity into another series.
-				this.#dropped++;
-				return;
-			}
-			if (full || seriesOverflows(known, series.keys.size, MAX_METRIC_SERIES)) labels = OTHER;
-			else {
-				series.keys.add(labels);
-				this.#admitted++;
-			}
-		}
-		let point = family.points.get(labels);
-		if (!point) {
-			point = { value: 0 };
-			if (kind === 'gauge' && labels === OTHER) point.overflowCycle = -1;
-			family.points.set(labels, point);
-		}
-		return point;
-	}
-
 	#record(row: Metric, gauges?: Map<Point, number>, counters?: readonly string[]) {
 		const { metric, distribution, count, total } = row;
 		if (typeof metric !== 'string' || !metric || metric.length > MAX_LABEL_LENGTH) return;
 		let series = this.#series.get(metric);
-		if (!series) {
-			if (this.#series.size >= MAX_METRICS) {
-				this.#dropped++;
-				return;
+		let labels = labelsFor(row, this.#knownOperation);
+		const known = series?.keys.has(labels) ?? false;
+		const remaining = MAX_SCRAPE_SERIES - this.#admitted;
+		if ((!known && (!remaining || series?.closed)) || seriesOverflows(known, series?.keys.size ?? 0, MAX_METRIC_SERIES))
+			labels = OTHER;
+
+		// Only missing points need a group decision. Charge names and their derived suffixes
+		// together with the first sample, never for an invalid row or a refused field.
+		let pending: Candidate[] | undefined;
+		let reserved: Set<string> | undefined;
+		let families = this.#families.size;
+		const add = (field: string, kind: Kind, value: number) => {
+			if (!Number.isFinite(value) || (kind === 'counter' && value < 0)) return;
+			let family = series?.fields.get(field);
+			let name: string | undefined;
+			if (family) {
+				if (family.kind !== kind) return;
+				const point = family.points.get(labels);
+				if (point) {
+					this.#update(point, row, field, kind, value, gauges);
+					return;
+				}
+			} else {
+				if (families >= MAX_METRICS) {
+					this.#dropped++;
+					return;
+				}
+				name = 'harper_' + (metric + (field ? '_' + field : '')).replace(/[^a-zA-Z0-9_]/g, '_');
+				for (const suffix of SUFFIXES[kind]) {
+					if (this.#reserved.has(name + suffix) || reserved?.has(name + suffix)) return;
+				}
+				reserved ??= new Set();
+				for (const suffix of SUFFIXES[kind]) reserved.add(name + suffix);
+				family = { metric, kind, points: new Map() };
+				families++;
 			}
-			this.#series.set(metric, (series = { keys: new Set(), fields: new Map(), closed: false }));
-		}
-		const labels = labelsFor(row, this.#knownOperation);
+			(pending ??= []).push({ field, value, family, name });
+		};
 
 		if (Array.isArray(distribution)) {
 			if (!Number.isFinite(row.mean) || !Number.isSafeInteger(count) || count <= 0) return;
@@ -236,82 +233,93 @@ export class Metrics {
 				observations += weight;
 			}
 			if (observations !== count) return;
-			const point = this.#point(metric, '', 'histogram', labels);
-			if (!point) return;
-			if (!Number.isFinite(point.value + sum)) {
+			add('', 'histogram', sum);
+		} else {
+			add('', 'counter', count);
+			add('sum', 'counter', total);
+			for (const field in row) {
+				if (!Object.hasOwn(row, field) || NON_MEASURES.has(field) || !field || field.length > MAX_LABEL_LENGTH)
+					continue;
+				if (field === 'sum' && Number.isFinite(total) && total >= 0) continue;
+				const counter = counters?.includes(field) || (metric === METRIC.RESOURCE_USAGE && field !== 'cpuUtilization');
+				add(field, counter ? 'counter' : 'gauge', row[field]);
+			}
+		}
+
+		if (!pending) return;
+		if (known && pending.length > remaining) {
+			// Pinned fields must not be split across named and overflow labels.
+			this.#dropped += pending.length;
+			return;
+		}
+		if (!series) this.#series.set(metric, (series = { keys: new Set(), fields: new Map(), closed: false }));
+		if (labels !== OTHER) {
+			if (pending.length > remaining) {
+				// A smaller future report must not reclaim a label already sent to overflow.
+				series.closed = true;
+				labels = OTHER;
+			} else {
+				series.keys.add(labels);
+				this.#admitted += pending.length;
+			}
+		}
+		if (reserved) for (const name of reserved) this.#reserved.add(name);
+		for (const { field, value, family, name } of pending) {
+			if (name) {
+				this.#families.set(name, family);
+				series.fields.set(field, family);
+			}
+			// A group that did not fit may already have an overflow point.
+			let point = family.points.get(labels);
+			if (!point) {
+				point = { value: 0 };
+				if (family.kind === 'gauge' && labels === OTHER) point.overflowCycle = -1;
+				family.points.set(labels, point);
+			}
+			this.#update(point, row, field, family.kind, value, gauges);
+		}
+	}
+
+	#update(point: Point, row: Metric, field: string, kind: Kind, value: number, gauges?: Map<Point, number>) {
+		if (kind !== 'gauge') {
+			if (!Number.isFinite(point.value + value)) {
 				this.#dropped++;
 				return;
 			}
-			const buckets = (point.buckets ??= new Buckets());
-			for (const entry of distribution) {
-				const value = typeof entry === 'number' ? entry : entry.value;
-				const index = value <= 0 ? FIRST : Math.max(FIRST, Math.min(LAST + 1, bucketIndex(value, -1)));
-				buckets.record(index, typeof entry === 'number' ? 1 : entry.count);
+			if (kind === 'histogram') {
+				const buckets = (point.buckets ??= new Buckets());
+				for (const entry of row.distribution) {
+					const sample = typeof entry === 'number' ? entry : entry.value;
+					const index = sample <= 0 ? FIRST : Math.max(FIRST, Math.min(LAST + 1, bucketIndex(sample, -1)));
+					buckets.record(index, typeof entry === 'number' ? 1 : entry.count);
+				}
 			}
-			point.value += sum;
+			point.value += value;
 			return;
 		}
-		// Never reopen the last few slots to a smaller version of a row already sent to overflow.
-		const remaining = MAX_SCRAPE_SERIES - this.#admitted;
-		if (remaining && !series.closed && labels !== OTHER) {
-			let needed = 0;
-			for (const field in row) {
-				if (!Object.hasOwn(row, field) || !Number.isFinite(row[field])) continue;
-				if (
-					field !== 'count' &&
-					field !== 'total' &&
-					(NON_MEASURES.has(field) || !field || field.length > MAX_LABEL_LENGTH)
-				)
-					continue;
-				const key = field === 'count' ? '' : field === 'total' ? 'sum' : field;
-				if (!series.fields.get(key)?.points.has(labels) && ++needed > remaining) {
-					series.closed = true;
-					break;
-				}
-			}
+		const metric = row.metric;
+		if (metric === METRIC.FULL_TEXT && row.activeHandles === 0 && gauges) {
+			// A close is conclusive for a named index only. Other indexes in overflow may still be live.
+			point.threads ??= point.overflowCycle === undefined ? 'mean' : 'max';
+			if (point.overflowCycle === undefined) gauges.set(point, -Infinity);
+			return;
 		}
-		const add = (field: string, value: number) => {
-			if (!Number.isFinite(value) || value < 0) return;
-			const point = this.#point(metric, field, 'counter', labels);
-			if (!point) return;
-			if (Number.isFinite(point.value + value)) point.value += value;
-			else this.#dropped++;
-		};
-		add('', count);
-		add('sum', total);
-		for (const field in row) {
-			if (!Object.hasOwn(row, field)) continue;
-			const value = row[field];
-			if (NON_MEASURES.has(field) || !Number.isFinite(value) || !field || field.length > MAX_LABEL_LENGTH) continue;
-			if (counters?.includes(field) || (metric === METRIC.RESOURCE_USAGE && field !== 'cpuUtilization')) {
-				add(field, value);
-				continue;
+		if (!gauges && row.database != null) point.storageCycle = this.#cycle;
+		if (point.overflowCycle !== undefined) {
+			if (gauges) {
+				point.threads = 'max';
+				gauges.set(point, Math.max(gauges.get(point) ?? -Infinity, value));
+			} else {
+				point.value = point.overflowCycle === this.#cycle ? Math.max(point.value, value) : value;
+				point.overflowCycle = this.#cycle;
 			}
-			const point = this.#point(metric, field, 'gauge', labels);
-			if (!point) continue;
-			// The last publication can still include the closing handle's own snapshot.
-			if (metric === METRIC.FULL_TEXT && row.activeHandles === 0 && gauges) {
-				point.threads ??= point.overflowCycle === undefined ? 'mean' : 'max';
-				if (point.overflowCycle === undefined || !gauges.has(point)) gauges.set(point, -Infinity);
-				continue;
-			}
-			if (!gauges && row.database != null) point.storageCycle = this.#cycle;
-			if (point.overflowCycle !== undefined) {
-				if (gauges) {
-					point.threads = 'max';
-					gauges.set(point, Math.max(gauges.get(point) ?? -Infinity, value));
-				} else {
-					point.value = point.overflowCycle === this.#cycle ? Math.max(point.value, value) : value;
-					point.overflowCycle = this.#cycle;
-				}
-			} else if (metric === 'memory' && field === 'rss') {
-				// RSS is process-wide even when process.memoryUsage() is called from a worker.
-				point.value = value;
-			} else if (gauges && (row.byThread || row.perThread || metric === METRIC.UTILIZATION)) {
-				point.threads = row.byThread ? 'sum' : MAX_MEASURE_NAME.test(field) ? 'max' : 'mean';
-				gauges.set(point, value);
-			} else point.value = value;
-		}
+		} else if (metric === 'memory' && field === 'rss') {
+			// RSS is process-wide even when process.memoryUsage() is called from a worker.
+			point.value = value;
+		} else if (gauges && (row.byThread || row.perThread || metric === METRIC.UTILIZATION)) {
+			point.threads = row.byThread ? 'sum' : MAX_MEASURE_NAME.test(field) ? 'max' : 'mean';
+			gauges.set(point, value);
+		} else point.value = value;
 	}
 
 	removeThread(threadId: number) {

@@ -157,10 +157,7 @@ describe('native metrics', () => {
 	it('keeps a live overflow reading when another full-text index closes', async () => {
 		const index = { metric: 'fulltext', perThread: true, activeHandles: 4, path: 'x'.repeat(257) };
 		const closed = { ...index, activeHandles: 0, path: 'y'.repeat(257) };
-		for (const rows of [
-			[index, closed],
-			[closed, index],
-		]) {
+		for (const rows of [[index, closed], [closed, index], [closed]]) {
 			await metrics.report(1, rows, live);
 			assert.strictEqual(value(parse(await scrape(metrics)), 'harper_fulltext_activeHandles', { path: '(other)' }), 4);
 		}
@@ -312,6 +309,78 @@ describe('native metrics', () => {
 		assert.strictEqual(value(result, 'harper_metric0_total', { path: '0' }), 3);
 		assert.strictEqual(value(result, 'harper_success_total', { path: '(other)' }), 10);
 		assert.strictEqual(value(result, 'harper_success_sum_total', { path: '(other)' }), 6);
+	});
+
+	it('reserves no names for invalid, empty or colliding first reports', async () => {
+		const rows = Array.from({ length: MAX_METRICS }, (_, i) => ({
+			metric: 'bad' + i,
+			count: 1,
+			mean: NaN,
+			distribution: [1],
+		}));
+		await metrics.report(1, rows, live);
+		await metrics.report(
+			1,
+			rows.map(({ metric }) => ({ metric, path: 'empty' })),
+			live
+		);
+		await metrics.report(
+			1,
+			[
+				{ metric: 'bad0', count: 1 },
+				{ 'metric': 'bad1', 'a.b': 5, 'a-b': 3 },
+			],
+			live
+		);
+		const result = parse(await scrape(metrics));
+		assert.strictEqual(value(result, 'harper_bad0_total'), 1);
+		assert.strictEqual(value(result, 'harper_bad1_a_b'), 5);
+		assert.strictEqual(value(result, 'harper_metrics_dropped_total'), 0);
+	});
+
+	it('leaves rejected names and family capacity available to other metrics', async () => {
+		const rows = Array.from({ length: MAX_SCRAPE_SERIES }, (_, i) => ({
+			metric: 'hit' + Math.floor(i / MAX_METRIC_SERIES),
+			path: String(i),
+			count: 1,
+		}));
+		await metrics.report(1, rows, live);
+		const fields = Array.from({ length: MAX_METRICS }, (_, i) => ({ metric: 'hit0', path: '0', ['late' + i]: 1 }));
+		await metrics.report(1, fields, live);
+		await metrics.report(
+			2,
+			[
+				{ metric: 'hit0_late0', count: 4 },
+				{ metric: 'other', count: 2 },
+			],
+			live
+		);
+		const result = parse(await scrape(metrics));
+		assert.strictEqual(value(result, 'harper_hit0_late0_total', { path: '(other)' }), 4);
+		assert.strictEqual(value(result, 'harper_other_total', { path: '(other)' }), 2);
+		assert.strictEqual(value(result, 'harper_metrics_dropped_total'), MAX_METRICS);
+	});
+
+	it('uses the last named slot after a per-metric overflow and a refused field group', async () => {
+		const rows = Array.from({ length: MAX_SCRAPE_SERIES - 1 }, (_, i) => ({
+			metric: 'filled' + Math.floor(i / MAX_METRIC_SERIES),
+			path: String(i),
+			count: 1,
+		}));
+		await metrics.report(1, rows, live);
+		await metrics.report(
+			1,
+			[
+				{ metric: 'filled0', path: 'excess', count: 1, total: 1 },
+				{ ...rows[0], extraA: 1, extraB: 1 },
+				{ ...rows[0], 'total': -2, 'a.b': 5, 'a-b': 3 },
+			],
+			live
+		);
+		const result = parse(await scrape(metrics));
+		assert.strictEqual(value(result, 'harper_filled0_sum_total', { path: '(other)' }), 1);
+		assert.strictEqual(value(result, 'harper_filled0_a_b', { path: '0' }), 5);
+		assert.strictEqual(value(result, 'harper_metrics_dropped_total'), 2);
 	});
 
 	it('counts rejected measurements after the family limit without losing existing counters', async () => {

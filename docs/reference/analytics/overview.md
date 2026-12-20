@@ -43,7 +43,7 @@ A named measure adds its name after an underscore. Values keep their recorded un
 
 - Counts become counters ending in `_total`. For a Boolean metric, `harper_success_total` counts reports of success or failure and `harper_success_sum_total` counts the true results.
 - Numeric gauges show the latest reading. For `byThread` gauges such as `harper_memory_heapUsed`, Harper sums the latest reports from live threads. Process RSS is a single reading. For `perThread` gauges and worker utilization, Harper takes the largest reported peak (fields like `maxDelay`) and averages other values across reporting threads.
-- Full-text gauges keep their last reading between full-text samples. Database, table and log gauges disappear when the next completed storage collection omits them. This can happen after a failed read. Their counters stay available.
+- Full-text gauges keep their last reading between samples. A named index contributes zero once its last handle closes. Database, table and log gauges disappear when the next completed storage collection omits them. This can happen after a failed read. Their counters stay available.
 - Period deltas for resource usage and RocksDB counters accumulate. Use `get_analytics` for nonnumeric fields, including the full-text collector's exact decimal strings.
 - If names collide after sanitizing or adding suffixes, the first family keeps the name. Harper reserves the fixed names and keeps up to 4,096 analytics families. Each measurement rejected at that limit increments `harper_metrics_dropped_total`.
 
@@ -54,6 +54,8 @@ Admitted series keep their labels for the life of the process. Additional series
 Harper admits the measures of a new row together. If only one slot remains, a new Boolean metric's count and sum both go to overflow. That metric keeps sending new labels to overflow, even if a later report has fewer measures. Existing series keep their labels. Each new field that cannot fit on an existing series increments `harper_metrics_dropped_total` for that field. Traffic can fill the budget before the first storage collection, so check for `(other)` before relying on individual database gauges.
 Unknown operations, unrecognized HTTP methods and sets of labels longer than 256 bytes after escaping also go there.
 An overflow gauge shows the highest reading among grouped identities in the latest collection or across the latest live thread reports.
+
+Full-text indexes can report at different times. For full-text overflow, Harper uses the latest peak each worker reported for live indexes. A smaller sample can hide a higher reading from another index. Closing one index cannot tell Harper whether all the others closed, so the last peak can remain after they all close. A new live sample replaces it. Disabling full-text telemetry or stopping the worker clears it.
 
 If the main thread falls behind, Harper limits pending work to 65,536 rows including the active report. An idle accumulator always accepts the next report.
 When another report would exceed that budget, Harper skips it for this endpoint and adds its row count to `harper_metrics_dropped_total`.

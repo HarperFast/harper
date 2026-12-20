@@ -185,13 +185,16 @@ directly because its observations already reached the accumulator, or predate th
 A lifetime counter cannot move between paths. `Metrics` uses the history dictionary's `seriesOverflows`
 rule without the saved entry's popularity ranking. The live limits are 1,000 keys per metric and 4,096
 points overall, charging each field separately. An extra overflow point per family can still grow
-after both limits. When a row's new measures cannot all fit, that metric stops admitting points.
-New identities stay in overflow even if a later report has fewer fields. Pinned identities keep their
-points. The drop counter counts new fields rejected on those identities and losses at the family limit.
+after both limits. Only accepted samples reserve families and names. Group missing points after
+validation, suffix collisions and the per-metric overflow check. If a new identity cannot fit as a
+group, that metric stops admitting new identities so narrower reports cannot leave overflow.
+A pinned identity keeps its points and rejects only the additions that cannot fit together.
+The drop counter counts those refusals and losses at the family limit.
 Only gauges lose a worker's contribution on exit. Recompute them from live snapshots to avoid
 subtraction error. An overflow gauge peaks over the latest reports or the latest collection.
 Worker snapshots replace ordinary gauges on each report. Sparse full-text readings survive
-intervening windows, zero when no handles are active and clear on disable or worker exit.
+intervening windows and clear on disable or worker exit. A close retires a named reading.
+In overflow it cannot prove that all peers closed, so retain the last reported live peak.
 Only a completed storage sweep can hide an absent database, table or log gauge. An omitted
 measurement can mean a failed read as well as removal. The next successful reading restores it.
 A scrape can span reports, but `formatSample` reads a histogram's buckets, count and sum without yielding.
