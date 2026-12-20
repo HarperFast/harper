@@ -14,7 +14,6 @@ describe('CRUD operations with the Resource API', () => {
 	const PUBLISHED_MESSAGE_BYTES = 2048;
 	const FLUSH_RACE_BYTES = 987654;
 	let publishIteration = 0;
-	// Every report the main thread recorded, in arrival order.
 	const receivedReports = [];
 	let stopReceiving;
 

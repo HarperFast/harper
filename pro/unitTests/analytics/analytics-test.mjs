@@ -6,7 +6,6 @@ import analytics, { recordAction } from '#src/resources/analytics/write';
 import { spawn } from 'node:child_process';
 
 describe('Analytics profiling user code', () => {
-	// Every report the main thread recorded, in arrival order.
 	const receivedReports = [];
 	let stopReceiving;
 	const reportsSince = (start) => receivedReports.filter((report) => report.time >= start);
