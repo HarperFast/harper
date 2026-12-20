@@ -61,6 +61,32 @@ runs, and the three tables' compactions, uncoordinated, can queue back to back. 
 cleanup run only on the main thread; the model-call writer's timer runs on every worker that loads it,
 so only the worker that owns store maintenance (`ownsStoreMaintenance`) cleans that table.
 
+### Sampled series travel as bucket counts, which only ever add (`historyHistogram.ts`, `write.ts`)
+
+A worker bins a series' values into the scale-4 buckets (`binValues`) and reports the counts; the main thread adds
+them (`HistogramSum`), reads the period row's percentiles from the sum and hands that same `Histogram` to the history
+cycle, whose rollups add again. So binning the union of any sets of values equals the sum of their bucket counts, from
+a report to the coarsest tier, and a percentile is within `RELATIVE_ERROR` (2.17%) of the sample at its rank. Before,
+a report carried ten points and every later stage interpolated, which read high and could not be merged
+(harper#5438). What keeps it true:
+
+- **One definition of a bucket bound.** `lowerBound` is `FRACTIONS[index & 15] * 2 ** (index >> 4)`; `bucketIndex`
+  and the bit-level `binValues` (exponent, a guess from the top mantissa bits, one integer compare against
+  `THRESHOLDS`, which are those same fractions) must agree on every float32, or two stages would file one value in two
+  buckets. Whole-octave bounds are exact powers of two, so `coarsenBuckets` is a shift. `bucketReports.test.js` checks
+  each bound's float32 neighbors against an integer-only oracle.
+- **Sampled entries are in `report.sampled`, not `metrics`.** A confirmed minor downgrade is supported
+  ([dataLayer/DESIGN.md](../../dataLayer/DESIGN.md)), and a 5.4 aggregator walks only `metrics`: there it would copy
+  `histogram` onto `hdb_analytics` rows and, in a window that also holds its own entries of that series, throw on
+  every cycle without advancing its cursor. Listeners still see one `metrics` array; `collectAnalytics` splits it
+  after they ran. A pre-5.5 row left by an upgrade folds its `count` and `mean`, and its `distribution` is dropped.
+- **A report's histogram is taken whole or not at all.** `HistogramSum.add` validates every run before adding a
+  count (`validRuns`), so a damaged report cannot leave half its counts in a sum; its `count` and `mean` still fold.
+- **Exact extremes hold on the period row only.** `quantiles` clamps to the merged `min`/`max` there; the history
+  record keeps counts, so a rolled-up row reads the bucket's value (a constant 5 reads 5.07).
+- **What is not binned.** Magnitudes beyond 2^-64..2^64 share the edge buckets, and a non-finite value (a number
+  past float32 range is stored as `Infinity`) is in `count` and `total` but in no bucket; ranks cover the binned values.
+
 ### Analytics history reads the store alone from its first entry on (`resources/analytics/history*.ts`)
 
 With `analytics.history`, every cycle is also one tier-1 entry of the store (`HistoryStore.writeCycle`), keyed by the

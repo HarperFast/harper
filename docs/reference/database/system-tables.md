@@ -49,14 +49,6 @@ A typical record:
 	"period": 1000.8336279988289,
 	"metrics": [
 		{
-			"metric": "bytes-sent",
-			"path": "search_by_conditions",
-			"type": "operation",
-			"mean": 201,
-			"distribution": [198, { "value": 202, "count": 3 }],
-			"count": 4
-		},
-		{
 			"metric": "memory",
 			"threadId": 2,
 			"rss": 1492664320,
@@ -70,6 +62,16 @@ A typical record:
 			"idle": 138227.52767700003,
 			"active": 70.5066209952347,
 			"utilization": 0.0005098165086230495
+		}
+	],
+	"sampled": [
+		{
+			"metric": "bytes-sent",
+			"path": "search_by_conditions",
+			"type": "operation",
+			"mean": 201,
+			"count": 4,
+			"histogram": { "total": 804, "min": 198, "max": 202, "buckets": [[122, 4]] }
 		}
 	],
 	"threadId": 2,
