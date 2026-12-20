@@ -208,7 +208,7 @@ A note lives in the `DESIGN.md` of the directory that owns the code it describes
 
 ## dataLayer/ — backup/restore, version gate, system tables, legacy SQL
 
-- [Version gate at startup: downgrades prompt, and only the minor direction is confirmable](dataLayer/DESIGN.md#version-gate-at-startup-downgrades-prompt-and-only-the-minor-direction-is-confirmable) — Confirmed via `CONFIRM_DOWNGRADE`.
+- [Version gate at startup: downgrades prompt, and only the minor direction is confirmable](dataLayer/DESIGN.md#version-gate-at-startup-downgrades-prompt-and-only-the-minor-direction-is-confirmable) — `CONFIRM_DOWNGRADE`; the activation gate.
 - [Opening a source LMDB DBI for migration must thread through `compression`](dataLayer/DESIGN.md#opening-a-source-lmdb-dbi-for-migration-must-thread-through-compression) — The persisted per-attribute value, as `databases.ts` passes it.
 - [System table bootstrap: `systemSchema.json` + upgrade directive](dataLayer/DESIGN.md#system-table-bootstrap-systemschemajson--upgrade-directive) — A new system table needs `systemSchema.json`, `SYSTEM_TABLE_NAMES` and an upgrade directive versioned to the first release that ships the dependent code; a new attribute on an existing one needs its release's directive to run `registerSystemSchemaAttributes`.
 - [RocksDB restore: the restore lock + marker protocol (`dataLayer/restoreMarker.ts`)](dataLayer/DESIGN.md#rocksdb-restore-the-restore-lock--marker-protocol-datalayerrestoremarkerts) — Flock, fsynced marker; interrupted restores recover.

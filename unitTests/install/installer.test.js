@@ -808,6 +808,37 @@ describe('install storage.engine resolution', () => {
 		assert.strictEqual(env_manager.getConfigOverrides()?.storage_engine, undefined);
 	});
 
+	it('records the installed version as activated before it opens the first database', async () => {
+		const {
+			FEATURE_ACTIVATION_FILE,
+			registerGatedFeature,
+			resetFeatureActivationForTests,
+		} = require('#js/upgrade/featureActivation');
+		const { packageJson } = require('#js/utility/packageUtils');
+		const installedMinor = packageJson.version.split('.').slice(0, 2).join('.');
+		resetFeatureActivationForTests();
+		const openTimeFeature = registerGatedFeature({
+			name: 'installerOpenTimeFeature',
+			version: installedMinor,
+			description: 'resolves once, as a database-open default does',
+			restartRequired: true,
+		});
+		try {
+			const rootPath = await runInstall();
+			const stateFile = path.join(rootPath, FEATURE_ACTIVATION_FILE);
+			assert.deepStrictEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), { activatedVersion: installedMinor });
+			assert.strictEqual(openTimeFeature.enabled(), true, 'the installing process serves with the feature on');
+			const firstOpen = fs.statSync(path.join(rootPath, 'database', 'system', 'CURRENT')).birthtimeMs;
+			assert.ok(
+				fs.statSync(stateFile).mtimeMs <= firstOpen,
+				'the activated version must be on disk before the system database is created'
+			);
+		} finally {
+			openTimeFeature.unregister();
+			resetFeatureActivationForTests();
+		}
+	});
+
 	it('honours HARPER_SET_CONFIG={"storage":{"engine":"lmdb"}} during install', async () => {
 		process.env.HARPER_SET_CONFIG = JSON.stringify({ storage: { engine: 'lmdb' } });
 		const rootPath = await runInstall();

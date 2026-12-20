@@ -31,6 +31,7 @@ import * as globalSchema from '../globalSchema.ts';
 import { promisify } from 'node:util';
 const pSchemaToGlobal = promisify(globalSchema.setSchemaDataToGlobal);
 import * as keys from '../../security/keys.ts';
+import { seedNewInstall } from '../../upgrade/featureActivation.ts';
 import { closeDatabase, databases, resolveDatabaseStorageRoot } from '../../resources/databases.ts';
 import { resolveConfiguredPath } from '../../config/componentEnvPrepass.ts';
 import * as initPaths from '../../dataLayer/harperBridge/lmdbBridge/lmdbUtility/initializePaths.ts';
@@ -366,6 +367,9 @@ async function install() {
 					if (!rootTemplate) rollbackInstall(configErr);
 					throw configErr;
 				}
+				// Before the first database of the process opens, and only for a store this install creates:
+				// a store that was already there keeps whatever its own history says.
+				if (!systemStoreExistedBeforeInstall) seedNewInstall(hdbRoot);
 			});
 			await createBootPropertiesFile();
 		} catch (error) {

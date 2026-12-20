@@ -22,6 +22,7 @@ import * as hdbUtils from '../utility/common_utils.ts';
 import * as globalSchema from '../utility/globalSchema.ts';
 import * as tableLoader from '../resources/databases.ts';
 import * as directiveManager from '../upgrade/directives/directivesController.ts';
+import { adoptExistingRoot } from '../upgrade/featureActivation.ts';
 let pSetSchemaDataToGlobal = util.promisify(globalSchema.setSchemaDataToGlobal);
 
 let pSearchSearchByValue = search.searchByValue;
@@ -156,32 +157,12 @@ async function getAllHdbInfoRecords() {
 }
 
 /**
- * This method grabs all rows from the hbdInfo table and returns the most recent record
- *
- * @returns {Promise<*>} - the most recent record OR undefined (if no records exist in the table)
+ * Every row of the hdbInfo table, oldest first, so the last is the most recent record. Empty when new
+ * software has been downloaded but harperdb install has not been run, which needs the upgrade for 3.0.
  */
-async function getLatestHdbInfoRecord() {
-	let versionData = await getAllHdbInfoRecords();
-
-	//This scenario means that new software has been downloaded but harperdb install has not been run so
-	// we need to run the upgrade for 3.0
-	if (versionData.length === 0) {
-		return;
-	}
-
-	let currentInfoRecord;
-	// always have a 0 in case the search returned nothing.  That way we will have an entry at 1 if there are no rows returned due to table
-	// not existing (upgrade from old install).
-	let versionMap = new Map();
-	for (const vers of versionData) {
-		versionMap.set(vers.info_id, vers);
-	}
-
-	// get the largest which will be the most recent
-	const latestId = Math.max.apply(null, [...versionMap.keys()]);
-	currentInfoRecord = versionMap.get(latestId);
-
-	return currentInfoRecord;
+async function getHdbInfoRecordsInOrder() {
+	const versionData = await getAllHdbInfoRecords();
+	return versionData.sort((a, b) => a.info_id - b.info_id);
 }
 
 /**
@@ -198,7 +179,11 @@ export async function getVersionUpdateInfo() {
 		if (!upgradeVersion) {
 			throw new Error('Could not find the version number in the package.json file');
 		}
-		const latestInfoRecord = await getLatestHdbInfoRecord();
+		const infoRecords = await getHdbInfoRecordsInOrder();
+		const latestInfoRecord = infoRecords.at(-1);
+		// Before any path below stamps the running version, so a stop between the two writes leaves the
+		// activated version recorded.
+		adoptExistingRoot(infoRecords.map((record) => record.data_version_num));
 
 		let dataVersion;
 
