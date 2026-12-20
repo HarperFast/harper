@@ -146,7 +146,7 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 			conditions: [{ search_attribute: 'id', search_type: 'between', search_value: [enabledAt, Date.now() + 60_000] }],
 		});
 		const reported = raw
-			.flatMap((report) => report.sampled ?? [])
+			.flatMap((report) => report.metrics ?? [])
 			.find((entry) => entry.metric === METRIC && entry.path === 'p');
 		ok(reported, 'the probe is in a raw report');
 		const { histogram } = reported;
@@ -158,7 +158,6 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 		);
 		const counted = histogram.buckets.flatMap((run: number[]) => run.slice(1)).reduce((sum, count) => sum + count, 0);
 		strictEqual(counted, VALUES.length, 'every value is in a bucket');
-		ok(!raw.some((report) => report.metrics.some((entry: any) => entry.histogram)), 'no sampled entry in metrics');
 	});
 
 	test('serves a wide window, and the part of it before the store from the table', async () => {

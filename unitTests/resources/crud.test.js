@@ -186,9 +186,9 @@ describe('CRUD operations with the Resource API', () => {
 					});
 					const recorded = new Set();
 					observed.length = 0;
-					for await (let { sampled } of analyticsResults) {
-						if (!Array.isArray(sampled)) continue;
-						for (const entry of sampled) {
+					for await (let { metrics } of analyticsResults) {
+						if (!Array.isArray(metrics)) continue;
+						for (const entry of metrics) {
 							if (entry?.path !== 'CRUDTable' || !metricNames.includes(entry.metric)) continue;
 							const largest = largestRecordedValue(entry);
 							observed.push(`${entry.metric} max ${largest} (count ${entry.count}, mean ${entry.mean})`);

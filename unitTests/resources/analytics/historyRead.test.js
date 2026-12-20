@@ -348,8 +348,7 @@ describe('analytics history reads', function () {
 				time: id,
 				period: 300,
 				threadId,
-				metrics: [],
-				sampled: [
+				metrics: [
 					{
 						metric: 'history-e2e',
 						path: 'p',

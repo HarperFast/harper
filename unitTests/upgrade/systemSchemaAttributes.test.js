@@ -30,7 +30,7 @@ describe('5.4.0 directive: system-table attributes added after the table was cre
 				start: false,
 				end: Infinity,
 			})) {
-				if (value?.sampled?.some((entry) => entry.metric === metric)) return true;
+				if (value?.metrics?.some((entry) => entry.metric === metric)) return true;
 			}
 			return false;
 		}, 10_000);

@@ -26,10 +26,9 @@ describe('Analytics profiling user code', () => {
 			conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
 		});
 		let userUsageRecorded, harperUsageRecorded;
-		// cpu-usage records a value per sample, so its entries are in a report's `sampled` list
-		for await (let { sampled = [] } of analyticsResults) {
-			userUsageRecorded ??= sampled.find(({ metric, path }) => metric === 'cpu-usage' && path === 'user');
-			harperUsageRecorded ??= sampled.find(({ metric, path }) => metric === 'cpu-usage' && path === 'harper');
+		for await (let { metrics } of analyticsResults) {
+			userUsageRecorded ??= metrics.find(({ metric, path }) => metric === 'cpu-usage' && path === 'user');
+			harperUsageRecorded ??= metrics.find(({ metric, path }) => metric === 'cpu-usage' && path === 'harper');
 		}
 		assert(userUsageRecorded, 'user cpu-usage was recorded in analytics');
 		assert(harperUsageRecorded, 'harper cpu-usage was recorded in analytics');
@@ -51,8 +50,8 @@ describe('Analytics profiling user code', () => {
 			const rows = await rawAnalytics.search({
 				conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
 			});
-			for await (const { metrics, sampled = [] } of rows) {
-				const probeHere = sampled.find(({ metric }) => metric === 'marker-probe');
+			for await (const { metrics } of rows) {
+				const probeHere = metrics.find(({ metric }) => metric === 'marker-probe');
 				if (!probeHere) continue;
 				probe = probeHere;
 				marker = metrics.find(({ metric }) => metric === PROFILER_SAMPLING_METRIC);
@@ -85,8 +84,8 @@ describe('Analytics profiling user code', () => {
 			conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
 		});
 		let childProcessTime = 0;
-		for await (let { sampled = [] } of analyticsResults) {
-			for (let { metric, method, mean } of sampled) {
+		for await (let { metrics } of analyticsResults) {
+			for (let { metric, method, mean } of metrics) {
 				if (metric === 'cpu-usage' && method === 'child-processes') {
 					childProcessTime += mean;
 				}
