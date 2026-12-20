@@ -212,8 +212,9 @@ outside the container is not a loopback peer, and a same-host TCP proxy makes an
 address rule (`isLocalPeerAddress`, an allow-list) would fail open (harper#1879). The listener reads no
 credentials, attaches no user and serves only `/metrics`. `main()` starts it, unawaited, after `startHTTPThreads`
 returns, so every Harper listener, pool-owned ones included, wins a port collision. It closes through a shutdown
-drain, since `closeServers` never sees it. A scrape slot (`MAX_CONCURRENT_SCRAPES`) frees in the `pipeline`
-callback, after the iterator's `return()` settles, and a response deadline bounds how long a slow reader holds one. Pinned by `metricsListener.test.js` and `native-metrics-listener.test.ts`.
+drain, since `closeServers` never sees it. A scrape slot (`MAX_CONCURRENT_SCRAPES`) frees when the source closes,
+after the iterator's `return()` settles, not on the response: a response pipelined behind another has no socket, so
+its close and `destroy()` are unreliable, and the connection's close or the deadline destroys the source directly. Pinned by `metricsListener.test.js` and `native-metrics-listener.test.ts`.
 
 ## A reset ends the window that was being flushed too (`resources/analytics/write.ts`)
 

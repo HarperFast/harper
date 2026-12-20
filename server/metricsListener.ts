@@ -101,16 +101,17 @@ export function createMetricsListener(options: MetricsListenerOptions): Server {
 		}, responseTimeout);
 		socket?.once('close', abandon);
 		let released = false;
-		// The source closes only after the iterator's return() settles, so a slot frees once its render has stopped.
+		// The source closes only after the iterator's return() settles, so a slot frees once its render has stopped. The
+		// deadline stays until the response itself settles, since a rendered tail can still be waiting on a slow reader.
 		const release = () => {
 			if (released) return;
 			released = true;
-			clearTimeout(deadline);
-			socket?.off('close', abandon);
 			scrapes--;
 		};
 		source.once('close', release);
 		const settled = (error: NodeJS.ErrnoException | null) => {
+			clearTimeout(deadline);
+			socket?.off('close', abandon);
 			release();
 			if (error && error.code !== 'ERR_STREAM_PREMATURE_CLOSE') log.warn?.('Metrics scrape failed', error);
 		};
@@ -152,15 +153,19 @@ export async function startMetricsListener(): Promise<Server | undefined> {
 	// Config validation sees only the documented spelling; a key differing in case reaches these settings unchecked.
 	const configuredPort = env.get(CONFIG_PARAMS.ANALYTICS_METRICSPORT);
 	if (configuredPort == null || String(configuredPort).trim() === '') return;
-	const port = /^\d+$/.test(String(configuredPort).trim()) ? Number(configuredPort) : NaN;
+	const port =
+		(typeof configuredPort === 'number' || typeof configuredPort === 'string') &&
+		/^\d+$/.test(String(configuredPort).trim())
+			? Number(configuredPort)
+			: NaN;
 	if (!(port >= 1 && port <= 65535)) {
 		log.error?.('Not serving metrics: analytics.metricsPort must be a TCP port from 1 to 65535');
 		return;
 	}
-	const configuredHost = env.get(CONFIG_PARAMS.ANALYTICS_METRICSHOST);
+	const configuredHost = env.get(CONFIG_PARAMS.ANALYTICS_METRICSHOST) ?? '';
+	const trimmedHost = typeof configuredHost === 'string' ? configuredHost.trim() : configuredHost;
 	// A blank host would make listen() bind every interface.
-	const host =
-		typeof configuredHost === 'string' && configuredHost.trim() ? configuredHost.trim() : DEFAULT_METRICS_HOST;
+	const host = trimmedHost === '' ? DEFAULT_METRICS_HOST : trimmedHost;
 	const violation = bareHostViolation(host);
 	if (violation) {
 		log.error?.(`Not serving metrics: analytics.metricsHost ${violation}`);
@@ -172,30 +177,25 @@ export async function startMetricsListener(): Promise<Server | undefined> {
 	// Main's shutdown runs drains before it closes its servers; this listener is not in SERVERS.
 	const unregister = registerShutdownDrain({ hasWork: () => false, drain: () => closeListener(server) });
 	server.once('close', unregister);
-	const listening = await new Promise<boolean>((resolve) => {
-		const refused = (error: Error) => {
-			server.off('close', drained);
-			unregister();
-			log.error?.(`Unable to serve metrics on ${host}:${port}`, error);
-			resolve(false);
-		};
-		// A drain during the host lookup closes the server before it listens, so the listen callback never runs.
-		// `refused` stays attached in case the lookup still reports an error.
-		const drained = () => resolve(false);
-		server.once('error', refused);
-		server.once('close', drained);
-		server.listen(port, host, () => {
-			server.off('error', refused);
-			server.off('close', drained);
-			resolve(true);
-		});
+	let binding: ((listening: boolean) => void) | undefined;
+	server.on('error', (error) => {
+		if (!binding) return log.error?.('Metrics listener error', error);
+		unregister();
+		log.error?.(`Unable to serve metrics on ${host}:${port}`, error);
+		binding(false);
 	});
+	const listening = await new Promise<boolean>((resolve) => {
+		binding = resolve;
+		// A drain during the host lookup closes the server before it listens, so the listen callback never runs.
+		server.once('close', () => resolve(false));
+		server.listen(port, host, () => resolve(true));
+	});
+	binding = undefined;
 	if (!listening) return;
 	if (isProcessShuttingDown()) {
 		await closeListener(server);
 		return;
 	}
-	server.on('error', (error) => log.error?.('Metrics listener error', error));
 	log.info?.(`Serving GET /metrics without authentication on ${host}:${port}`);
 	return server;
 }

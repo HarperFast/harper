@@ -427,7 +427,7 @@ describe('metrics listener', function () {
 
 		it('opens no socket for a blank or out-of-range port', async () => {
 			const before = listeningServers();
-			for (const port of ['', ' ', 0, -1, 65536, 9927.5, '9927.0', '1e3', 'metrics', true]) {
+			for (const port of ['', ' ', 0, -1, 65536, 9927.5, '9927.0', '1e3', 'metrics', true, [9929]]) {
 				env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, port);
 				assert.strictEqual(await startMetricsListener(), undefined, JSON.stringify(port));
 			}
@@ -437,7 +437,7 @@ describe('metrics listener', function () {
 		it('opens no socket for a host that is not a bare host name or address', async () => {
 			env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSPORT, await freePort());
 			const before = listeningServers();
-			for (const host of ['http://user:secret@10.0.0.5', '10.0.0.5:9929', '[::1]']) {
+			for (const host of ['http://user:secret@10.0.0.5', '10.0.0.5:9929', '[::1]', true, ['127.0.0.1']]) {
 				env.setProperty(CONFIG_PARAMS.ANALYTICS_METRICSHOST, host);
 				assert.strictEqual(await startMetricsListener(), undefined, host);
 			}
