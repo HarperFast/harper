@@ -1310,7 +1310,7 @@ export class WaitingPeriods {
 		}
 	}
 
-	/** Counts a period no row was stored from, once taken or pushed out. */
+	/** Counts a period whose rows were not all stored: pushed out, or taken by a cycle that failed. */
 	drop(period: ReportedPeriod, why: string): void {
 		this.droppedReports += period.reports;
 		this.#warn(
@@ -1365,18 +1365,17 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	aggregationBehind = Boolean(reported?.sealed);
 	let hasUpdates = false;
 	if (reported) {
-		let histograms: Map<string, Histogram>;
+		const aggregateActions = reported.aggregate.actions;
 		try {
-			histograms = reported.aggregate.finish();
+			const histograms = reported.aggregate.finish();
+			for (const [key, value] of aggregateActions) {
+				value.time = reported.last;
+				storeMetric(analyticsTable, value, histograms.get(key));
+				hasUpdates = true;
+			}
 		} catch (error) {
 			waitingPeriods.drop(reported, 'An analytics aggregation cycle failed');
 			throw error;
-		}
-		const aggregateActions = reported.aggregate.actions;
-		for (const [key, value] of aggregateActions) {
-			value.time = reported.last;
-			storeMetric(analyticsTable, value, histograms.get(key));
-			hasUpdates = true;
 		}
 		if (hasUpdates) {
 			for (const listener of analyticsAggregateListeners)
@@ -1525,6 +1524,7 @@ function startScheduledTasks() {
 		const aggregateRetentionMs = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATERETENTIONMS) ?? AGGREGATE_EXPIRATION;
 		setInterval(
 			async () => {
+				if (analyticsExiting) return;
 				try {
 					await runAggregationCycle(analyticsDelay, AGGREGATE_PERIOD);
 				} catch (error) {
@@ -1532,7 +1532,7 @@ function startScheduledTasks() {
 					return;
 				}
 				// 0 means "keep forever" — skip aggregate cleanup, matching storageInterval: 0 convention
-				if (aggregateRetentionMs) {
+				if (aggregateRetentionMs && !analyticsExiting) {
 					await cleanupTable('aggregate', () => cleanupExpiredAnalytics(getAnalyticsTable(), aggregateRetentionMs));
 				}
 			},

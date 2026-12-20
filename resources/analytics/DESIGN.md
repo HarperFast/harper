@@ -18,9 +18,8 @@ produce the same rows, and keep it bounded:
 - **A period closes on a report's arrival time, not on a clock.** The first report later than the period's first
   report plus its length seals the period and opens the next, which is where the stored cursor stopped reading. A
   period keeps the length it opened with. `aggregationCycle.test.js` compares the rows with that path's.
-- **A period is taken once.** A cycle that fails after `take()` loses that period's rows, and one whose `finish()`
-  throws is counted as dropped. Keeping it would store rows twice, since `storeMetric` does not await its writes and
-  some may have landed.
+- **A period is taken once.** A cycle that fails before every row is issued counts the period as dropped. Keeping
+  it would store rows twice, since `storeMetric` does not await its writes and some may have landed.
 - **The fold is synchronous, in the message handler.** A report costs the main thread its rows once, on arrival
   (`PeriodAggregate.add`), instead of a write then and a read and a fold at the cycle. A report that throws partway
   leaves the rows it had folded, which the period's `last` and `reports` already cover.
@@ -31,7 +30,7 @@ produce the same rows, and keep it bounded:
 - **Arrival listeners run after the fold.** `onAnalyticsReport` hands each report on in its own `try`, so a listener
   neither changes what is aggregated nor waits for the period.
 - **A restart loses what waits:** the open period and any sealed ones. The exit flush's reports reach the arrival
-  listeners; a first report at exit starts no scheduler. The cadence marker is seeded from `hdb_analytics`
+  listeners; a first report at exit starts no scheduler, and a tick after exit began runs no cycle. The cadence marker is seeded from `hdb_analytics`
   (`findLastAggregationTime`), never from reports. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
 - **The table stays declared.** `hdb_raw_analytics` remains in `json/systemSchema.json` and
   `NON_REPLICATING_SYSTEM_TABLES`: the flag is applied at catalog load to tables that exist, and a 5.4 node (a peer,
