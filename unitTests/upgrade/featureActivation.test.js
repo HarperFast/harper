@@ -1,0 +1,544 @@
+'use strict';
+
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const testUtils = require('../testUtils.js');
+testUtils.preTestPrep();
+
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS, OPERATIONS_ENUM } = require('#src/utility/hdbTerms');
+const { packageJson } = require('#src/utility/packageUtils');
+const harperLogger = require('#src/utility/logging/harper_logger');
+const featureActivation = require('#src/upgrade/featureActivation');
+const {
+	FEATURE_ACTIVATION_FILE,
+	registerGatedFeature,
+	seedNewInstall,
+	adoptExistingRoot,
+	activateFeatures,
+	getFeatureActivationStatus,
+	featureActivationNeedsRestart,
+	getFeatureActivationWorkerData,
+	logWaitingFeatures,
+	resetFeatureActivationForTests,
+} = featureActivation;
+
+const ROOT = env.get(CONFIG_PARAMS.ROOTPATH);
+const STATE_FILE = path.join(ROOT, FEATURE_ACTIVATION_FILE);
+const SUPER_USER = { hdb_user: { username: 'admin', role: { permission: { super_user: true } } } };
+
+const readStateFile = () => JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+
+/** A process of `runningVersion` starting on the root, with `fileContent` (or no file) as it finds it. */
+function startProcess(runningVersion, fileContent) {
+	if (fileContent === undefined) fs.rmSync(STATE_FILE, { force: true });
+	else fs.writeFileSync(STATE_FILE, typeof fileContent === 'string' ? fileContent : JSON.stringify(fileContent));
+	resetFeatureActivationForTests(runningVersion);
+}
+
+/** The same root after a process restart on `runningVersion`. */
+const restartProcess = (runningVersion) => resetFeatureActivationForTests(runningVersion);
+
+describe('upgrade activation gate', () => {
+	const registered = [];
+	const register = (definition) => {
+		const feature = registerGatedFeature({ description: `test feature ${definition.name}`, ...definition });
+		registered.push(feature);
+		return feature;
+	};
+	const statusOf = (name) => getFeatureActivationStatus().features.find((feature) => feature.name === name);
+
+	before(() => {
+		fs.mkdirSync(ROOT, { recursive: true });
+	});
+
+	afterEach(() => {
+		for (const feature of registered.splice(0)) feature.unregister();
+	});
+
+	after(() => {
+		fs.rmSync(STATE_FILE, { force: true });
+		resetFeatureActivationForTests();
+	});
+
+	describe('where the activated version comes from', () => {
+		it('a new install is activated at the installed version, in the installing process too', () => {
+			startProcess('5.5.2');
+			const atInstalled = register({ name: 'atInstalled', version: '5.5', restartRequired: true });
+			const future = register({ name: 'future', version: '5.6', restartRequired: false });
+			assert.strictEqual(atInstalled.enabled(), false, 'nothing is activated before the root is seeded');
+
+			seedNewInstall(ROOT);
+
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
+			assert.strictEqual(atInstalled.enabled(), true, 'a restart-bound feature asked before the seed takes it');
+			assert.strictEqual(future.enabled(), false);
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.5');
+			assert.strictEqual(statusOf('atInstalled').state, 'active');
+		});
+
+		it('the installer keeps a state file that is already there', () => {
+			startProcess('5.6.0', { activatedVersion: '5.5' });
+			seedNewInstall(ROOT);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.5');
+		});
+
+		it('an in-place upgrade from a version without the value records the version it came from, and the new feature is off', () => {
+			startProcess('5.5.0');
+			const feature = register({ name: 'arrivesIn55', version: '5.5', restartRequired: false });
+			const restartBound = register({ name: 'arrivesIn55AtStart', version: '5.5', restartRequired: true });
+
+			adoptExistingRoot(['5.3.1', '5.4.6']);
+
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.4' });
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4');
+			assert.strictEqual(feature.enabled(), false);
+			assert.strictEqual(restartBound.enabled(), false);
+			assert.strictEqual(statusOf('arrivesIn55').state, 'waiting');
+			assert.strictEqual(featureActivationNeedsRestart(), false);
+		});
+
+		it('takes the latest record, not the highest: a node that went back before the gate adopts where it is', () => {
+			startProcess('5.5.0');
+			adoptExistingRoot(['5.4.6', '5.3.1']);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.3' });
+		});
+
+		it('a second upgrade leaves the value unchanged, and so do a downgrade and a re-upgrade', () => {
+			startProcess('5.5.0');
+			adoptExistingRoot(['5.4.6']);
+			const written = fs.statSync(STATE_FILE).mtimeMs;
+
+			restartProcess('5.6.0');
+			const from55 = register({ name: 'from55', version: '5.5', restartRequired: false });
+			const from56 = register({ name: 'from56', version: '5.6', restartRequired: false });
+			adoptExistingRoot(['5.4.6', '5.5.0']);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.4' });
+			assert.strictEqual(from55.enabled(), false, 'the first upgrade\u2019s feature must not turn on at the second');
+			assert.strictEqual(from56.enabled(), false);
+
+			restartProcess('5.5.0');
+			adoptExistingRoot(['5.4.6', '5.5.0', '5.6.0', '5.5.0']);
+			restartProcess('5.6.0');
+			adoptExistingRoot(['5.4.6', '5.5.0', '5.6.0', '5.5.0', '5.6.0']);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.4' });
+			assert.strictEqual(fs.statSync(STATE_FILE).mtimeMs, written, 'the file was never rewritten');
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4');
+		});
+
+		it('a value above the running version survives: an activated node that went back a minor keeps it', () => {
+			startProcess('5.5.0', { activatedVersion: '5.6' });
+			const from56 = register({ name: 'from56', version: '5.6', restartRequired: false });
+			assert.strictEqual(from56.enabled(), true);
+			const response = activateFeatures(SUPER_USER);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.6' }, 'activation never lowers the value');
+			assert.strictEqual(response.activatedVersion, '5.6');
+			assert.deepStrictEqual(response.activated, []);
+		});
+	});
+
+	describe('missing or unreadable state never activates', () => {
+		const HISTORIES_THAT_REACHED_THE_GATE = {
+			'a lost file after an upgrade that was not activated, then a second upgrade': ['5.4.6', '5.5.0'],
+			'a lost file on the running minor': ['5.4.6', '5.5.0', '5.6.0'],
+			'a new install that lost its file': ['5.6.0'],
+			'a root that ran a pre-release of the first gated minor': ['5.4.6', '5.5.0-alpha.1'],
+		};
+		for (const [title, history] of Object.entries(HISTORIES_THAT_REACHED_THE_GATE)) {
+			it(`${title} stays unknown and off`, () => {
+				startProcess('5.6.0');
+				const from55 = register({ name: 'from55', version: '5.5', restartRequired: false });
+				const from55AtStart = register({ name: 'from55AtStart', version: '5.5', restartRequired: true });
+
+				adoptExistingRoot(history);
+
+				assert.strictEqual(fs.existsSync(STATE_FILE), false, 'history must not be turned into a value');
+				assert.strictEqual(from55.enabled(), false);
+				assert.strictEqual(from55AtStart.enabled(), false);
+				const status = getFeatureActivationStatus();
+				assert.strictEqual(status.activatedVersion, null);
+				assert.strictEqual(status.unknownReason, 'missing');
+			});
+		}
+
+		it('writes nothing for an empty history or one it cannot parse', () => {
+			startProcess('5.5.0');
+			adoptExistingRoot([]);
+			adoptExistingRoot(['5.4.6', undefined]);
+			adoptExistingRoot(['not a version']);
+			assert.strictEqual(fs.existsSync(STATE_FILE), false);
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, null);
+			adoptExistingRoot(['5.4.6']);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.4' }, 'control: a readable history adopts');
+		});
+
+		const UNREADABLE = {
+			'truncated JSON': '{"activatedVersion": "5.',
+			'a patch version': JSON.stringify({ activatedVersion: '5.5.0' }),
+			'a number': JSON.stringify({ activatedVersion: 5.5 }),
+			'no version': '{}',
+			'an out-of-range version': JSON.stringify({ activatedVersion: '0.5' }),
+			'an empty file': '',
+		};
+		for (const [title, content] of Object.entries(UNREADABLE)) {
+			it(`${title} in the file is unreadable: off, and adoption leaves the file alone`, () => {
+				startProcess('5.5.0', content);
+				const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+
+				adoptExistingRoot(['5.4.6']);
+
+				assert.strictEqual(fs.readFileSync(STATE_FILE, 'utf8'), content);
+				assert.strictEqual(feature.enabled(), false);
+				const status = getFeatureActivationStatus();
+				assert.strictEqual(status.activatedVersion, null);
+				assert.strictEqual(status.unknownReason, 'unreadable');
+			});
+		}
+
+		it('a file that cannot be read at all is unreadable, not missing', () => {
+			fs.rmSync(STATE_FILE, { force: true });
+			fs.mkdirSync(STATE_FILE);
+			try {
+				resetFeatureActivationForTests('5.5.0');
+				adoptExistingRoot(['5.4.6']);
+				assert.strictEqual(getFeatureActivationStatus().unknownReason, 'unreadable');
+				assert.strictEqual(fs.statSync(STATE_FILE).isDirectory(), true);
+			} finally {
+				fs.rmdirSync(STATE_FILE);
+			}
+		});
+
+		it('activate_features is the recovery from the unknown state', () => {
+			startProcess('5.6.0', '{"activatedVersion": "5.');
+			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+			const response = activateFeatures(SUPER_USER);
+			assert.strictEqual(response.previousActivatedVersion, null);
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.6' });
+			assert.strictEqual(feature.enabled(), true);
+			assert.strictEqual(getFeatureActivationStatus().unknownReason, undefined);
+		});
+	});
+
+	describe('activate_features', () => {
+		it('activates, lists what it activated and which of them need a restart, and is idempotent', () => {
+			startProcess('5.5.3', { activatedVersion: '5.4' });
+			const liveFeature = register({ name: 'liveFeature', version: '5.5', restartRequired: false });
+			const restartFeature = register({ name: 'restartFeature', version: '5.5', restartRequired: true });
+			const nextMinor = register({ name: 'nextMinor', version: '5.6', restartRequired: false });
+			assert.strictEqual(liveFeature.enabled(), false);
+			assert.strictEqual(restartFeature.enabled(), false);
+
+			const response = activateFeatures(SUPER_USER);
+
+			assert.deepStrictEqual(readStateFile(), { activatedVersion: '5.5' });
+			assert.strictEqual(response.runningVersion, '5.5.3');
+			assert.strictEqual(response.activatedVersion, '5.5');
+			assert.strictEqual(response.previousActivatedVersion, '5.4');
+			assert.deepStrictEqual(
+				response.activated.map(({ name, state, enabled }) => ({ name, state, enabled })),
+				[
+					{ name: 'liveFeature', state: 'active', enabled: true },
+					{ name: 'restartFeature', state: 'restart-pending', enabled: false },
+				]
+			);
+			assert.deepStrictEqual(response.restartRequired, ['restartFeature']);
+			assert.strictEqual(liveFeature.enabled(), true, 'a live feature turns on with the activation');
+			assert.strictEqual(restartFeature.enabled(), false, 'a restart-bound feature keeps its answer');
+			assert.strictEqual(nextMinor.enabled(), false, 'activation stops at the running version');
+			assert.strictEqual(featureActivationNeedsRestart(), true);
+
+			const written = fs.statSync(STATE_FILE).mtimeMs;
+			const again = activateFeatures(SUPER_USER);
+			assert.deepStrictEqual(again.activated, []);
+			assert.deepStrictEqual(again.restartRequired, []);
+			assert.strictEqual(again.activatedVersion, '5.5');
+			assert.strictEqual(again.previousActivatedVersion, '5.5');
+			assert.strictEqual(fs.statSync(STATE_FILE).mtimeMs, written, 'a repeat call writes nothing');
+			assert.strictEqual(featureActivationNeedsRestart(), true, 'the pending restart does not depend on a flag');
+
+			restartProcess('5.5.3');
+			assert.strictEqual(restartFeature.enabled(), true);
+			assert.strictEqual(statusOf('restartFeature').state, 'active');
+			assert.strictEqual(featureActivationNeedsRestart(), false);
+		});
+
+		it('answers a node with nothing to activate with empty lists and no write', () => {
+			startProcess('5.5.0', { activatedVersion: '5.5' });
+			const written = fs.statSync(STATE_FILE).mtimeMs;
+			const response = activateFeatures(SUPER_USER);
+			assert.match(response.message, /Nothing to activate/);
+			assert.deepStrictEqual(response.activated, []);
+			assert.deepStrictEqual(response.restartRequired, []);
+			assert.strictEqual(fs.statSync(STATE_FILE).mtimeMs, written);
+		});
+
+		it('activates nothing when the value cannot be recorded, and a retry succeeds', () => {
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4');
+			fs.rmSync(STATE_FILE);
+			fs.mkdirSync(STATE_FILE);
+			try {
+				assert.throws(
+					() => activateFeatures(SUPER_USER),
+					(error) => {
+						assert.strictEqual(error.statusCode, 500);
+						assert.ok(!error.message.includes(ROOT), 'the response must not carry the root path');
+						return true;
+					}
+				);
+				assert.strictEqual(feature.enabled(), false, 'nothing is published before the value is durable');
+				assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.4');
+			} finally {
+				fs.rmdirSync(STATE_FILE);
+			}
+			assert.strictEqual(activateFeatures(SUPER_USER).activatedVersion, '5.5');
+			assert.strictEqual(feature.enabled(), true);
+		});
+	});
+
+	describe('explicit configuration', () => {
+		it('wins over the gate in both directions', () => {
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			let setting;
+			const feature = register({
+				name: 'liveFeature',
+				version: '5.5',
+				restartRequired: false,
+				configured: () => setting,
+			});
+
+			assert.strictEqual(feature.enabled(), false, 'unset follows the gate');
+			setting = true;
+			assert.strictEqual(feature.enabled(), true, 'configured on before activation');
+			assert.deepStrictEqual(
+				{ state: statusOf('liveFeature').state, enabled: statusOf('liveFeature').enabled },
+				{ state: 'configured', enabled: true }
+			);
+			assert.deepStrictEqual(activateFeatures(SUPER_USER).restartRequired, []);
+			setting = false;
+			assert.strictEqual(feature.enabled(), false, 'configured off after activation');
+			assert.strictEqual(statusOf('liveFeature').state, 'configured');
+			setting = null;
+			assert.strictEqual(feature.enabled(), true, 'null defers to the gate, which is now activated');
+			assert.strictEqual(statusOf('liveFeature').state, 'active');
+		});
+
+		it('a restart-bound feature keeps the setting its process started with', () => {
+			startProcess('5.5.0', { activatedVersion: '5.5' });
+			let setting = false;
+			const feature = register({
+				name: 'restartFeature',
+				version: '5.5',
+				restartRequired: true,
+				configured: () => setting,
+			});
+			assert.strictEqual(feature.enabled(), false);
+
+			setting = undefined;
+			assert.strictEqual(feature.enabled(), false, 'an edit does not reach a running process');
+			assert.strictEqual(statusOf('restartFeature').state, 'restart-pending');
+			assert.strictEqual(featureActivationNeedsRestart(), true);
+
+			restartProcess('5.5.0');
+			assert.strictEqual(feature.enabled(), true);
+			assert.strictEqual(featureActivationNeedsRestart(), false);
+		});
+
+		it('rejects a setting that is not a boolean', () => {
+			startProcess('5.5.0', { activatedVersion: '5.5' });
+			const feature = register({ name: 'codec', version: '5.5', restartRequired: false, configured: () => 'zstd' });
+			assert.throws(() => feature.enabled(), /must return true, false or undefined, not string/);
+		});
+	});
+
+	describe('registry', () => {
+		it('rejects a duplicate name, a patch version, a version before the gate and an incomplete definition', () => {
+			const valid = { name: 'valid', version: '5.5', description: 'a feature', restartRequired: false };
+			registered.push(registerGatedFeature(valid));
+			assert.throws(() => registerGatedFeature(valid), /already registered/);
+			const invalid = [
+				{ ...valid, name: 'patch', version: '5.5.1' },
+				{ ...valid, name: 'beforeTheGate', version: '5.4' },
+				{ ...valid, name: 'numeric', version: 5.5 },
+				{ ...valid, name: 'noDescription', description: '' },
+				{ ...valid, name: 'noRestartFlag', restartRequired: undefined },
+				{ ...valid, name: 'configuredValue', configured: true },
+				{ ...valid, name: '' },
+			];
+			for (const definition of invalid) {
+				assert.throws(() => registerGatedFeature(definition), /Gated feature|gated feature/, definition.name);
+			}
+			assert.deepStrictEqual(
+				getFeatureActivationStatus().features.map(({ name }) => name),
+				['valid'],
+				'a rejected definition is not registered'
+			);
+		});
+
+		it('compares versions as numbers', () => {
+			startProcess('5.10.0', { activatedVersion: '5.9' });
+			const from510 = register({ name: 'from510', version: '5.10', restartRequired: false });
+			const from59 = register({ name: 'from59', version: '5.9', restartRequired: false });
+			assert.strictEqual(from510.enabled(), false, '5.10 is after 5.9');
+			assert.strictEqual(from59.enabled(), true);
+			activateFeatures(SUPER_USER);
+			assert.strictEqual(from510.enabled(), true);
+		});
+
+		it('reports the running version of the package', () => {
+			startProcess(undefined, { activatedVersion: '5.5' });
+			assert.strictEqual(getFeatureActivationStatus().runningVersion, packageJson.version);
+		});
+	});
+
+	describe('the startup log line', () => {
+		const logger = harperLogger.default ?? harperLogger;
+		function linesLogged(run) {
+			const lines = [];
+			const { notify, error } = logger;
+			logger.notify = (...args) => lines.push({ level: 'notify', text: args.join(' ') });
+			logger.error = (...args) => lines.push({ level: 'error', text: args.join(' ') });
+			try {
+				run();
+			} finally {
+				logger.notify = notify;
+				logger.error = error;
+			}
+			return lines.filter(({ text }) => text.includes(OPERATIONS_ENUM.ACTIVATE_FEATURES));
+		}
+
+		it('names the waiting features and the operation, and is absent when nothing is waiting', () => {
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			assert.deepStrictEqual(linesLogged(logWaitingFeatures), [], 'no registered feature, no line');
+
+			register({ name: 'waitingFeature', version: '5.5', restartRequired: true });
+			let configuredOn = true;
+			register({ name: 'configuredFeature', version: '5.5', restartRequired: false, configured: () => configuredOn });
+			const [line, ...others] = linesLogged(logWaitingFeatures);
+			assert.deepStrictEqual(others, []);
+			assert.strictEqual(line.level, 'notify');
+			assert.match(
+				line.text,
+				/^1 feature\(s\) of 5\.5\.0 are waiting on activation \(activated version 5\.4\): waitingFeature\./
+			);
+
+			activateFeatures(SUPER_USER);
+			assert.deepStrictEqual(
+				linesLogged(logWaitingFeatures),
+				[],
+				'a feature waiting on a restart is not waiting on activation'
+			);
+		});
+
+		it('is an error when the activated version is unknown', () => {
+			startProcess('5.6.0');
+			register({ name: 'from55', version: '5.5', restartRequired: false });
+			const [line] = linesLogged(logWaitingFeatures);
+			assert.strictEqual(line.level, 'error');
+			assert.match(line.text, /unknown \(feature-activation\.json is missing\)/);
+		});
+	});
+
+	describe('worker threads', () => {
+		const { startWorker } = require('#src/server/threads/manageThreads');
+		const FIXTURE = path.join(__dirname, 'featureActivationWorker-fixture.cjs');
+		const workers = [];
+
+		function spawn() {
+			return new Promise((resolve, reject) => {
+				const worker = startWorker(FIXTURE, {
+					name: 'feature-activation-test',
+					autoRestart: false,
+					onStarted(spawned) {
+						const nextReport = () =>
+							new Promise((answer) => {
+								const onMessage = ({ type, ...report }) => {
+									if (type !== 'feature-activation-report') return;
+									spawned.off('message', onMessage);
+									answer(report);
+								};
+								spawned.on('message', onMessage);
+							});
+						const ask = () => {
+							const answer = nextReport();
+							spawned.postMessage({ type: 'feature-activation-ask' });
+							return answer;
+						};
+						nextReport().then((report) => resolve({ report, ask }));
+						spawned.once('error', reject);
+					},
+				});
+				workers.push(worker);
+			});
+		}
+
+		afterEach(async () => {
+			for (const worker of workers.splice(0)) {
+				worker.wasShutdown = true;
+				await worker.terminate();
+			}
+		});
+
+		it('agree with the main thread at startup, see an activation live, and keep the startup answer when spawned after it', async function () {
+			this.timeout(30000);
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			const live = register({ name: 'workerLive', version: '5.5', restartRequired: false });
+			const restartBound = register({ name: 'workerRestartBound', version: '5.5', restartRequired: true });
+			let setting;
+			const overridden = register({
+				name: 'workerOverridden',
+				version: '5.5',
+				restartRequired: true,
+				configured: () => setting,
+			});
+			const mainAnswers = () => ({
+				activatedVersion: getFeatureActivationStatus().activatedVersion,
+				workerLive: live.enabled(),
+				workerRestartBound: restartBound.enabled(),
+				workerOverridden: overridden.enabled(),
+			});
+
+			const first = await spawn();
+			assert.deepStrictEqual(first.report, mainAnswers());
+			assert.deepStrictEqual(first.report, {
+				activatedVersion: '5.4',
+				workerLive: false,
+				workerRestartBound: false,
+				workerOverridden: false,
+			});
+
+			activateFeatures(SUPER_USER);
+			// what a worker reading its own configuration at spawn would now see
+			setting = true;
+			const afterActivation = {
+				activatedVersion: '5.5',
+				workerLive: true,
+				workerRestartBound: false,
+				workerOverridden: false,
+			};
+			assert.deepStrictEqual(mainAnswers(), afterActivation);
+			assert.deepStrictEqual(await first.ask(), afterActivation, 'a running worker reads the shared live value');
+
+			const second = await spawn();
+			assert.deepStrictEqual(
+				second.report,
+				afterActivation,
+				'a worker spawned after the activation gets the answers the process started with'
+			);
+		});
+
+		it('hand a worker the answers of the thread that spawns it', () => {
+			startProcess('5.5.0', { activatedVersion: '5.5' });
+			register({ name: 'restartBound', version: '5.5', restartRequired: true });
+			register({ name: 'liveOnly', version: '5.5', restartRequired: false });
+			register({ name: 'broken', version: '5.5', restartRequired: true, configured: () => 'yes' });
+			const data = getFeatureActivationWorkerData();
+			assert.deepStrictEqual(data.resolved, { restartBound: true }, 'a feature that cannot be resolved is left out');
+			assert.ok(data.live instanceof SharedArrayBuffer);
+			assert.strictEqual(new Int32Array(structuredClone(data).live)[0], 5 * 0x10000 + 5);
+		});
+	});
+});

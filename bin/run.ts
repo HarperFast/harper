@@ -41,6 +41,7 @@ import { PACKAGE_ROOT } from '../utility/packageUtils.js';
 import { enableCompileCache } from '../server/threads/compileCache.ts';
 // Its imports register onStartup callbacks that runStartup() below must find already registered.
 import '../server/itc/serverHandlers.ts';
+import { logWaitingFeatures } from '../upgrade/featureActivation.ts';
 
 let pmUtils;
 let cmdArgs;
@@ -271,6 +272,7 @@ async function main(calledByInstall = false) {
 		const isScripted = process.env.IS_SCRIPTED_SERVICE && !cmdArgs.service;
 
 		await startHTTPThreads(configuredHttpThreadCount());
+		logWaitingFeatures();
 		// after main settled interrupted deploys and every pool worker reported what it loaded
 		import('../components/operations.ts').then(
 			({ retryPendingBranchRemovals }) => retryPendingBranchRemovals(),

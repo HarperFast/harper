@@ -2183,6 +2183,7 @@ Operations for restarting Harper and managing system state.
 | `set_status`         | Sets an application-specific status value         | super_user    |
 | `get_status`         | Returns one status value, or the instance summary | super_user    |
 | `clear_status`       | Removes a status entry                            | super_user    |
+| `activate_features`  | Turns on the features waiting since an upgrade    | super_user    |
 
 ### `restart`
 
@@ -2288,14 +2289,15 @@ With an `id`, it returns that one status record:
 { "operation": "get_status" }
 ```
 
-| Field                     | Description                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `systemStatus`            | Every status record: those set with `set_status`, and from v5.5.0 the `clone` record a cloning Harper Pro node keeps about its own progress                                                                                                                                                                                                         |
-| `componentStatus`         | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                         |
-| `componentStatusComplete` | `false` when a worker thread it asks (job workers are not asked; see [Component status](#component-status)) did not answer in time, or the request to the workers failed, so `componentStatus` is missing statuses (v5.5.0)                                                                                                                         |
-| `restartRequired`         | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart |
-| `middlewareChains`        | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                        |
-| `components`              | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                           |
+| Field                     | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `systemStatus`            | Every status record: those set with `set_status`, and from v5.5.0 the `clone` record a cloning Harper Pro node keeps about its own progress                                                                                                                                                                                                                                                                                                                                              |
+| `componentStatus`         | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                                                                                                                                                              |
+| `componentStatusComplete` | `false` when a worker thread it asks (job workers are not asked; see [Component status](#component-status)) did not answer in time, or the request to the workers failed, so `componentStatus` is missing statuses (v5.5.0)                                                                                                                                                                                                                                                              |
+| `restartRequired`         | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart. Also `true` while a feature in `featureActivation` is `restart-pending` (v5.5.0), which only a restart of the Harper process clears |
+| `featureActivation`       | The running version, the node's activated version and every feature that waits on activation (v5.5.0). See [Feature Activation](../configuration/upgrades.md#feature-activation)                                                                                                                                                                                                                                                                                                         |
+| `middlewareChains`        | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                                                                                                                                                             |
+| `components`              | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                                                                                                                                                                |
 
 `restartRequired` is per node: it reports the node that served the request, not the cluster.
 
@@ -2374,6 +2376,18 @@ With `components: true` and no `id`, `get_status` also returns `components`, the
 ```
 
 A node where a key ends has `status`, `message` (the entry's `latestMessage`), `error`, `source`, `lastChecked` and `occurrenceCount`; it has no `abnormalities` or `loadedAt`. A node with keys below it has `children`. The flat `componentStatus` list is returned either way.
+
+### `activate_features`
+
+<VersionBadge version="v5.5.0" />
+
+Raises this node's activated version to the version it is running, which turns on the features that have been waiting since an in-place upgrade. Until it is run, an upgraded node writes nothing the previous minor cannot read. It takes no parameters, acts only on the node that receives it, and can be repeated safely. It needs a `super_user`: a role's `operations` list cannot grant it.
+
+```json
+{ "operation": "activate_features" }
+```
+
+The response lists the features it turned on and which of them need a restart of the Harper process. See [Feature Activation](../configuration/upgrades.md#feature-activation) for the response, for what `get_status` reports before and after, and for what the rollback guarantee covers.
 
 ---
 

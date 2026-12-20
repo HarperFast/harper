@@ -115,6 +115,7 @@ This is just a brief overview of all operations available as CLI commands. Revie
 | `get_status`                     | Get custom status information         | [Status](../operations-api/operations.md#registration--licensing)      | v4.6.0          |
 | `set_status`                     | Set custom status information         | [Status](../operations-api/operations.md#registration--licensing)      | v4.6.0          |
 | `clear_status`                   | Clear custom status information       | [Status](../operations-api/operations.md#registration--licensing)      | v4.6.0          |
+| `activate_features`              | Activate features after an upgrade    | [Upgrades](../configuration/upgrades.md#feature-activation)            | v5.5.0          |
 
 ### Command Aliases
 

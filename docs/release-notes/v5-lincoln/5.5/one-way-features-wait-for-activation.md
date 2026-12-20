@@ -1,0 +1,12 @@
+---
+section: 'Upgrade Notes'
+order: 20
+---
+
+### One-Way Features Wait for Activation After an Upgrade
+
+From this release, a feature that writes data the previous minor cannot read can be released behind an activation gate. A node upgraded in place keeps such features off, so it writes nothing the minor it came from cannot read, until a `super_user` runs the new `activate_features` operation on it. Upgrading and giving up the rollback are now two separate steps, and the second is yours to take. A new install has every feature on from the start.
+
+`get_status` with no `id` now returns `featureActivation`: the running version, the node's activated version and each gated feature with its state. A node with features waiting says so in one log line at every start. `activate_features` acts on the node that receives it, never runs on a timer, and lists what it turned on and what needs a restart of the Harper process. A feature's own configuration setting still wins over activation in both directions.
+
+The guarantee is one minor back, for features released behind the gate. Changes that were on by default before 5.5 are not behind it, so the upgrade notes of each release still apply. No feature of 5.5 is behind the gate yet ([harper#5174](https://github.com/HarperFast/harper/issues/5174), [Upgrades and Rollback](/reference/v5/configuration/upgrades#feature-activation)).

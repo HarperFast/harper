@@ -1,0 +1,384 @@
+/**
+ * The upgrade activation gate: one activated feature version per node, the registry of features
+ * that wait on it, and the operation that raises it. dataLayer/DESIGN.md states the rules.
+ */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isMainThread, workerData } from 'node:worker_threads';
+import * as env from '../utility/environment/environmentManager.ts';
+import { atomicWriteFile } from '../config/configUtils.ts';
+import { packageJson } from '../utility/packageUtils.js';
+import harperLogger from '../utility/logging/harper_logger.ts';
+import { ServerError } from '../utility/errors/hdbError.ts';
+import { CONFIG_PARAMS, OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
+
+export const FEATURE_ACTIVATION_FILE = 'feature-activation.json';
+/** The first release with the gate. A root whose history reaches it without a state file is not a first adoption. */
+export const FIRST_GATED_VERSION = '5.5';
+
+export type UnknownReason = 'missing' | 'unreadable';
+export type FeatureState = 'active' | 'waiting' | 'restart-pending' | 'configured';
+
+export interface GatedFeatureDefinition {
+	/** Unique across the process. */
+	name: string;
+	/** The `major.minor` the feature arrives in. A patch release cannot introduce a gated feature. */
+	version: string;
+	description: string;
+	/** True when the feature resolves once per process, so an activation reaches it at the next process start. */
+	restartRequired: boolean;
+	/** The feature's explicit configuration: `true` or `false` wins over the gate, `undefined` or `null` defers to it. */
+	configured?: () => boolean | undefined | null;
+}
+
+export interface GatedFeature extends Readonly<GatedFeatureDefinition> {
+	/** Whether the feature is on: its explicit configuration when set, otherwise whether its version is activated. */
+	enabled(): boolean;
+	unregister(): void;
+}
+
+export interface FeatureStatus {
+	name: string;
+	version: string;
+	description: string;
+	restartRequired: boolean;
+	enabled: boolean;
+	state: FeatureState;
+}
+
+export interface FeatureActivationStatus {
+	runningVersion: string;
+	activatedVersion: string | null;
+	unknownReason?: UnknownReason;
+	features: FeatureStatus[];
+}
+
+interface FeatureEntry extends GatedFeatureDefinition {
+	packedVersion: number;
+	resolved?: boolean;
+}
+
+interface InheritedState {
+	startup: number;
+	live: SharedArrayBuffer;
+	unknownReason?: UnknownReason;
+	resolved: Record<string, boolean>;
+}
+
+const MAJOR_MINOR = /^(\d{1,5})\.(\d{1,5})$/;
+const LEADING_MAJOR_MINOR = /^(\d{1,5})\.(\d{1,5})(?:\.|$)/;
+
+function pack(match: RegExpMatchArray | null): number {
+	if (!match) return 0;
+	const major = Number(match[1]);
+	const minor = Number(match[2]);
+	return major >= 1 && major <= 0x7fff && minor <= 0xffff ? major * 0x10000 + minor : 0;
+}
+
+/** `major.minor` exactly, as one comparable integer; 0 when it is anything else. */
+function packMajorMinor(version: unknown): number {
+	return typeof version === 'string' ? pack(version.match(MAJOR_MINOR)) : 0;
+}
+
+/** The `major.minor` a full version starts with (`5.5.0-alpha.1` is 5.5); 0 when it has none. */
+function packReleaseVersion(version: unknown): number {
+	return typeof version === 'string' || typeof version === 'number'
+		? pack(String(version).match(LEADING_MAJOR_MINOR))
+		: 0;
+}
+
+function unpack(packed: number): string {
+	return `${packed >>> 16}.${packed & 0xffff}`;
+}
+
+const FIRST_GATED = packMajorMinor(FIRST_GATED_VERSION);
+let runningVersion: string = packageJson.version;
+let running = packReleaseVersion(runningVersion);
+
+const inherited: InheritedState | undefined = workerData?.featureActivation;
+// One word shared by every thread of the process: the activated version, 0 while it is unknown.
+const live = new Int32Array(inherited?.live ?? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+// What the process started with; undefined until this thread has read it.
+let startup: number | undefined = inherited?.startup;
+let unknownReason: UnknownReason | undefined = inherited?.unknownReason;
+let inheritedResolved: Record<string, boolean> = inherited?.resolved ?? {};
+const features = new Map<string, FeatureEntry>();
+
+function rootPath(): string | undefined {
+	return env.get(CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath();
+}
+
+function readStateFile(root: string): { activated: number; reason?: UnknownReason } {
+	const filePath = join(root, FEATURE_ACTIVATION_FILE);
+	let content: string;
+	try {
+		content = readFileSync(filePath, 'utf8');
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { activated: 0, reason: 'missing' };
+		harperLogger.error(`Could not read ${filePath}; version-gated features stay off`, error);
+		return { activated: 0, reason: 'unreadable' };
+	}
+	let activated = 0;
+	try {
+		activated = packMajorMinor(JSON.parse(content)?.activatedVersion);
+	} catch {
+		// reported below with every other malformed content
+	}
+	if (activated) return { activated };
+	harperLogger.error(`${filePath} does not hold an activated version; version-gated features stay off`);
+	return { activated: 0, reason: 'unreadable' };
+}
+
+function writeStateFile(root: string, activated: number): void {
+	atomicWriteFile(join(root, FEATURE_ACTIVATION_FILE), `${JSON.stringify({ activatedVersion: unpack(activated) })}\n`, {
+		durable: true,
+	});
+}
+
+function setActivated(activated: number): void {
+	Atomics.store(live, 0, activated);
+	unknownReason = undefined;
+}
+
+function load(): void {
+	if (startup !== undefined) return;
+	if (!isMainThread) {
+		// A worker that read the file itself could take a value written after its process started.
+		harperLogger.error('This thread was started without the feature activation state; version-gated features stay off');
+		startup = 0;
+		unknownReason = 'missing';
+		return;
+	}
+	const root = rootPath();
+	if (!root) return;
+	const { activated, reason } = readStateFile(root);
+	startup = activated;
+	unknownReason = reason;
+	Atomics.store(live, 0, activated);
+}
+
+function configuredValue(entry: FeatureEntry): boolean | undefined {
+	const configured = entry.configured?.();
+	if (configured === true || configured === false) return configured;
+	if (configured !== undefined && configured !== null) {
+		throw new TypeError(
+			`The configured() of gated feature '${entry.name}' must return true, false or undefined, not ${typeof configured}`
+		);
+	}
+}
+
+function isEnabled(entry: FeatureEntry): boolean {
+	load();
+	if (!entry.restartRequired) return configuredValue(entry) ?? Atomics.load(live, 0) >= entry.packedVersion;
+	if (entry.resolved !== undefined) return entry.resolved;
+	const resolved = inheritedResolved[entry.name] ?? configuredValue(entry) ?? (startup ?? 0) >= entry.packedVersion;
+	if (startup !== undefined) entry.resolved = resolved;
+	return resolved;
+}
+
+/**
+ * Registers a feature that stays off after an in-place upgrade until the operator activates.
+ * Call it at module load, on every thread, from a module that loads at startup: status and the
+ * activation response list what the answering thread has registered.
+ */
+export function registerGatedFeature(definition: GatedFeatureDefinition): GatedFeature {
+	const { name, version, description, restartRequired, configured } = definition;
+	if (typeof name !== 'string' || !name) throw new TypeError('A gated feature needs a name');
+	if (features.has(name)) throw new Error(`Gated feature '${name}' is already registered`);
+	const packedVersion = packMajorMinor(version);
+	if (packedVersion < FIRST_GATED) {
+		throw new RangeError(
+			`Gated feature '${name}' needs a major.minor version of ${FIRST_GATED_VERSION} or later, not '${version}'`
+		);
+	}
+	if (typeof description !== 'string' || !description)
+		throw new TypeError(`Gated feature '${name}' needs a description`);
+	if (typeof restartRequired !== 'boolean') {
+		throw new TypeError(`Gated feature '${name}' must say whether it needs a restart`);
+	}
+	if (configured !== undefined && typeof configured !== 'function') {
+		throw new TypeError(`The configured of gated feature '${name}' must be a function`);
+	}
+	const entry: FeatureEntry = { name, version, description, restartRequired, configured, packedVersion };
+	features.set(name, entry);
+	return Object.freeze({
+		name,
+		version,
+		description,
+		restartRequired,
+		configured,
+		enabled: () => isEnabled(entry),
+		unregister: () => {
+			if (features.get(name) === entry) features.delete(name);
+		},
+	});
+}
+
+/**
+ * The installer's seed for a store it is about to create: the installed version, before the first
+ * database of the process opens. An existing file is kept.
+ */
+export function seedNewInstall(root: string): void {
+	if (readStateFile(root).reason !== 'missing') return;
+	writeStateFile(root, running);
+	startup = running;
+	setActivated(running);
+	// nothing resolved before the root existed was resolved against this node's state
+	for (const entry of features.values()) entry.resolved = undefined;
+}
+
+/**
+ * First start of a gate-aware build on an existing root: records the version the node is upgrading
+ * from, given every version `hdb_info` holds, oldest first. A root that has already been stamped at
+ * {@link FIRST_GATED_VERSION} or later lost its file; it stays unknown, because the history cannot
+ * say whether the operator had activated.
+ */
+export function adoptExistingRoot(recordedVersions: unknown[]): void {
+	load();
+	const root = rootPath();
+	if (!root || startup === undefined || unknownReason !== 'missing' || Atomics.load(live, 0) !== 0) return;
+	const packedVersions = recordedVersions.map(packReleaseVersion);
+	const upgradingFrom = packedVersions.at(-1);
+	if (!upgradingFrom || packedVersions.some((packed) => packed === 0 || packed >= FIRST_GATED)) return;
+	try {
+		writeStateFile(root, upgradingFrom);
+	} catch (error) {
+		harperLogger.error(
+			`Could not record the activated feature version in ${FEATURE_ACTIVATION_FILE}; version-gated features stay off`,
+			error
+		);
+		return;
+	}
+	startup = upgradingFrom;
+	setActivated(upgradingFrom);
+}
+
+/** `workerData.featureActivation` for a worker this thread spawns. */
+export function getFeatureActivationWorkerData(): InheritedState {
+	load();
+	const resolved = { ...inheritedResolved };
+	for (const entry of features.values()) {
+		if (!entry.restartRequired) continue;
+		try {
+			resolved[entry.name] = isEnabled(entry);
+		} catch (error) {
+			harperLogger.error(`Could not resolve gated feature '${entry.name}' for a new thread`, error);
+		}
+	}
+	return { startup: startup ?? 0, live: live.buffer as SharedArrayBuffer, unknownReason, resolved };
+}
+
+function describeFeature(entry: FeatureEntry, activated: number): FeatureStatus {
+	const enabled = isEnabled(entry);
+	const configured = configuredValue(entry);
+	// what a process started now would answer
+	const afterRestart = configured ?? activated >= entry.packedVersion;
+	let state: FeatureState;
+	if (afterRestart !== enabled) state = 'restart-pending';
+	else if (configured !== undefined) state = 'configured';
+	else state = enabled ? 'active' : 'waiting';
+	return {
+		name: entry.name,
+		version: entry.version,
+		description: entry.description,
+		restartRequired: entry.restartRequired,
+		enabled,
+		state,
+	};
+}
+
+export function getFeatureActivationStatus(): FeatureActivationStatus {
+	load();
+	const activated = Atomics.load(live, 0);
+	const status: FeatureActivationStatus = {
+		runningVersion,
+		activatedVersion: activated ? unpack(activated) : null,
+		features: Array.from(features.values(), (entry) => describeFeature(entry, activated)),
+	};
+	if (!activated) status.unknownReason = unknownReason ?? 'missing';
+	return status;
+}
+
+/** Whether some feature's answer in this process differs from the one a restarted process would give. */
+export function featureActivationNeedsRestart(): boolean {
+	return getFeatureActivationStatus().features.some(({ state }) => state === 'restart-pending');
+}
+
+/** The main thread's one line after startup, written only when a feature is waiting. */
+export function logWaitingFeatures(): void {
+	const { activatedVersion, unknownReason: reason, features: statuses } = getFeatureActivationStatus();
+	const waiting = statuses.filter(({ state }) => state === 'waiting').map(({ name }) => name);
+	if (waiting.length === 0) return;
+	const remedy = `Run the ${OPERATIONS_ENUM.ACTIVATE_FEATURES} operation to turn them on; a version before ${runningVersion} may not read what they write.`;
+	if (activatedVersion === null) {
+		harperLogger.error(
+			`The activated feature version of this node is unknown (${FEATURE_ACTIVATION_FILE} is ${reason}), so ${waiting.length} feature(s) stay off: ${waiting.join(', ')}. ${remedy}`
+		);
+	} else {
+		harperLogger.notify(
+			`${waiting.length} feature(s) of ${runningVersion} are waiting on activation (activated version ${activatedVersion}): ${waiting.join(', ')}. ${remedy}`
+		);
+	}
+}
+
+/**
+ * The `activate_features` operation: raises this node's activated version to the running version.
+ * It runs on the main thread (`chooseOperation` forwards it), so the read, the durable write and the
+ * publication to every thread are one step with one writer.
+ */
+export function activateFeatures(request: { hdb_user?: { username?: string } } = {}) {
+	if (!isMainThread) {
+		throw new ServerError(
+			`${OPERATIONS_ENUM.ACTIVATE_FEATURES} runs on the main thread, which this thread did not reach`
+		);
+	}
+	load();
+	const root = rootPath();
+	if (!root || startup === undefined || !running) {
+		throw new ServerError(`${OPERATIONS_ENUM.ACTIVATE_FEATURES} needs an installed root and a release version`);
+	}
+	const previous = Atomics.load(live, 0);
+	if (previous < running) {
+		try {
+			writeStateFile(root, running);
+		} catch (error) {
+			harperLogger.error(`Could not write ${FEATURE_ACTIVATION_FILE}`, error);
+			throw new ServerError(
+				`The activated version could not be recorded, so nothing was activated; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+			);
+		}
+		setActivated(running);
+		harperLogger.notify(
+			`Features activated through ${unpack(running)} by ${request.hdb_user?.username ?? 'an internal caller'} (was ${previous ? unpack(previous) : 'unknown'})`
+		);
+	}
+	const activated = Math.max(previous, running);
+	const raised = Array.from(features.values())
+		.filter((entry) => entry.packedVersion > previous && entry.packedVersion <= running)
+		.map((entry) => describeFeature(entry, activated));
+	return {
+		message:
+			previous >= running
+				? `Nothing to activate: features are already activated through ${unpack(previous)}`
+				: `Activated features through ${unpack(running)}`,
+		runningVersion,
+		activatedVersion: unpack(activated),
+		previousActivatedVersion: previous ? unpack(previous) : null,
+		activated: raised,
+		restartRequired: raised.filter(({ state }) => state === 'restart-pending').map(({ name }) => name),
+	};
+}
+
+/**
+ * Between tests only: forgets what this thread loaded, resolved and inherited, so the next use
+ * reads the root again, optionally as another release.
+ */
+export function resetFeatureActivationForTests(asVersion: string = packageJson.version): void {
+	runningVersion = asVersion;
+	running = packReleaseVersion(asVersion);
+	startup = undefined;
+	unknownReason = undefined;
+	inheritedResolved = {};
+	Atomics.store(live, 0, 0);
+	for (const entry of features.values()) entry.resolved = undefined;
+}

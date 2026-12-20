@@ -2,7 +2,7 @@
 
 Backup and restore, version gating, system-table bootstrap, storage migration and the legacy SQL executor.
 
-**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
+**Read this when:** touching `rocksdbBackup.ts`, `restoreMarker.ts`, `blobBackup.ts`, `restoreArchive.ts`, `archiveStaging.ts`, `restorePull.ts`, `archiveSources/`, `hdbInfoController.ts`, `upgrade/featureActivation.ts`, `bin/copyDb.ts`, `json/systemSchema.json` or `SQLSearch.ts`.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -15,6 +15,20 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 - `CONFIRM_DOWNGRADE` (env var or `--CONFIRM_DOWNGRADE`; argv wins, `assignCMDENVVariables`) answers non-interactively. With no override and no TTY the prompt throws rather than blocking (#2046). `upgradeCertsPrompt()` has the same guard, honoring `GENERATE_CERTS` first. Upgrades never prompt (`bin/upgrade.ts`).
 - Enforced by `integrationTests/upgrade/minor-downgrade.test.ts` against each release in `HARPER_PREVIOUS_MINOR_PATH`. Known exception (#3102): a table created on 5.3.0+ reads as empty on 5.2.x, and rows 5.2.x writes to it vanish on re-upgrade. Before a downgrade from 5.5, [drain replicas](../docs/reference/database/schema.md#replicaexpiration-and-replicarefreshfraction) on each node. Older builds misread the deadline field in their row headers.
 - A suite that sets the override through `process.argv` leaks it to later files in the same mocha process; save and restore it (`unitTests/dataLayer/hdbInfoController.test.js`).
+
+### One-way features wait for activation (`upgrade/featureActivation.ts`)
+
+A feature whose data the previous minor cannot read registers with `registerGatedFeature` and takes its default from the returned handle's `enabled()`. An explicit setting wins in both directions, so every gated feature must tolerate being off over data it already wrote. The node's activated `major.minor` lives in `<rootPath>/feature-activation.json`, not `hdb_info`: it must be readable before the first database opens (the codec is frozen at that open) and the previous minor must ignore it. It has three writers:
+
+- `seedNewInstall`, in `install()`'s `beforeCreateTables` callback, and only when the system store did not exist before the install: a resumed clone runs `install()` over a surviving root.
+- `adoptExistingRoot`, from `getVersionUpdateInfo()` before anything stamps the running version, and only when the file is absent and every `hdb_info` version is below `FIRST_GATED_VERSION`. It records the latest one.
+- `activateFeatures`, on the main thread (`chooseOperation` forwards it), so the read, the durable write and the publication have one writer. Its permission entry has a null API name: no role's `operations` list grants it.
+
+Anything else is unknown and stays off: no file on a root already stamped at 5.5 or later, an unreadable file, a failed write. `hdb_info` never rebuilds the value, because a confirmed downgrade appends the lower version, and 5.4 → 5.5 (not activated) → 5.6 would read as "5.5". `registerGatedFeature` rejects a version below `FIRST_GATED_VERSION`, so an adopted value and "not read yet" answer every feature alike.
+
+A `restartRequired` feature answers once per process: the spawning thread resolves it, override included, and `getFeatureActivationWorkerData` hands a worker that answer with the startup value and the shared live word. A worker never reads the file, which may be newer than its process. `get_status` derives the pending restart (`featureActivationNeedsRestart`): a restart of every worker clears the component restart flag but leaves the startup value. The value is per node, so a feature with a replicated format must not register until a sender can write for the lowest activated version among its peers.
+
+Enforced by `unitTests/upgrade/featureActivation.test.js`, `featureActivationOperation.test.js` and `integrationTests/upgrade/release-gate.test.ts`, which runs against the minor before `package.json`'s: re-pin `HARPER_PREVIOUS_MINOR_PATH` in `.github/workflows/integration-tests.yml` when that minor advances.
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
 
