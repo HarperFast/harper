@@ -185,7 +185,7 @@ export class Metrics {
 				!remaining ||
 				series?.closed ||
 				seriesOverflows(series?.keys.size ?? 0, MAX_METRIC_SERIES) ||
-				// A worker can unregister between sending a report and the main thread folding it.
+				// Only registered operations can claim new labels. Already pinned names survive a worker restart.
 				(row.type === 'operation' && row.path != null && row.path !== '' && !this.#knownOperation(String(row.path)))
 			)
 				labels = OTHER;
