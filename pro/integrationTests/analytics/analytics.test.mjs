@@ -39,7 +39,6 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 		await teardownHarper(ctx);
 	});
 
-	// cpu-usage records a value per sample, so its entries are in a report's `sampled` list
 	async function queryAnalytics(start) {
 		const response = await fetch(ctx.harper.operationsAPIURL, {
 			method: 'POST',
@@ -49,6 +48,7 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 				database: 'system',
 				table: 'hdb_raw_analytics',
 				conditions: [{ attribute: 'id', comparator: 'greater_than_equal', value: start }],
+				get_attributes: ['id', 'metrics'],
 			}),
 		});
 		if (!response.ok) return [];
@@ -79,8 +79,8 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 		for (let i = 0; i < MAX_WAIT_RETRIES; i++) {
 			await delay(1000);
 			const records = await queryAnalytics(start);
-			for (const { sampled = [] } of records) {
-				for (const { metric, path } of sampled) {
+			for (const { metrics = [] } of records) {
+				for (const { metric, path } of metrics) {
 					if (metric === 'cpu-usage' && path === 'user') userUsageRecorded = true;
 					if (metric === 'cpu-usage' && path === 'harper') harperUsageRecorded = true;
 				}
@@ -101,8 +101,8 @@ suite('Analytics profiling user code', { timeout: 60000 }, (ctx) => {
 			await delay(1000);
 			const records = await queryAnalytics(start);
 			childProcessTime = 0;
-			for (const { sampled = [] } of records) {
-				for (const { metric, method, mean } of sampled) {
+			for (const { metrics = [] } of records) {
+				for (const { metric, method, mean } of metrics) {
 					if (metric === 'cpu-usage' && method === 'child-processes') {
 						childProcessTime += mean;
 					}

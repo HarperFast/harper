@@ -317,7 +317,7 @@ async function collectAnalytics(final: boolean) {
 	const eventLoopDelay = readEventLoopDelay();
 	lastFlushAt = performance.now();
 	const metrics: Metric[] = [];
-	const report: { time: number; period: number; threadId: number; metrics: Metric[]; sampled?: Metric[] } = {
+	const report = {
 		time: Date.now(),
 		period,
 		threadId,
@@ -383,13 +383,6 @@ async function collectAnalytics(final: boolean) {
 		listener(metrics, final);
 	}
 	if (generation !== analyticsGeneration) return;
-	// Listeners saw one list. The report keeps histogram entries apart, where an aggregator from before 5.5, reading
-	// this row after a downgrade, does not look: it would rank them against points they do not carry, and throw.
-	const sampled = metrics.filter(hasHistogram);
-	if (sampled.length) {
-		report.sampled = sampled;
-		report.metrics = metrics.filter((entry) => !hasHistogram(entry));
-	}
 	if (parentPort)
 		parentPort.postMessage({
 			type: ANALYTICS_REPORT_TYPE,
@@ -416,10 +409,6 @@ export async function recordHostname() {
 
 export interface Metric {
 	[key: string]: any;
-}
-
-function hasHistogram(entry: Metric): boolean {
-	return entry.histogram != null;
 }
 
 function getHostNodeId(hostname: string) {
@@ -1091,6 +1080,160 @@ export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
 
 const PER_THREAD_METRICS = new Map<string, string>([['duration', METRIC.DURATION_BY_THREAD]]);
 
+/**
+ * One aggregation period being built. A report goes in as the object a thread sent, wherever the caller got it from,
+ * and the period's rows come out.
+ */
+class PeriodAggregate {
+	/** the period's rows so far, by series */
+	actions = new Map<string, any>();
+	period: number;
+	#histogramSums = new Map<string, HistogramSum>();
+	#threadsToAverage = [];
+	// A measure's weight is the count of only the samples that carried it, per action or thread record.
+	#measureCounts = new Map<object, Record<string, number>>();
+
+	constructor(period: number) {
+		this.period = period;
+	}
+
+	add(report: { metrics?: Metric[]; threadId?: number }): void {
+		const { metrics, threadId } = report;
+		for (const entry of metrics || []) {
+			this.#addEntry(entry, threadId);
+			const perThreadMetric = PER_THREAD_METRICS.get(entry.metric);
+			if (perThreadMetric)
+				this.#addEntry({ metric: perThreadMetric, count: entry.count, mean: entry.mean, perThread: true }, threadId);
+		}
+	}
+
+	#addEntry(entry: Metric, threadId: number): void {
+		let {
+			path,
+			method,
+			type,
+			metric,
+			count,
+			total,
+			histogram,
+			threads: _threads,
+			threadId: _threadId,
+			perThread,
+			...measures
+		} = entry;
+		if (!count) count = 1;
+		let key = metric + (path ? '-' + path : '');
+		if (method !== undefined) key += '-' + method;
+		if (type !== undefined) key += '-' + type;
+		// No ordinary key ends in NUL and digits: HTTP methods are token characters, and an operation
+		// key, whose action name a request body chooses, always ends in `-operation`.
+		if (perThread) key += '\0' + threadId;
+		let action = this.actions.get(key);
+		if (entry.cumulative) {
+			if (!action || entry.sampledAt >= action.sampledAt) {
+				const latest: Metric = { ...entry, period: this.period, thread: threadId };
+				delete latest.perThread;
+				delete latest.threadId;
+				this.actions.set(key, latest);
+			}
+			return;
+		}
+		if (action) {
+			const byThread = Boolean(action.byThread);
+			if (byThread) {
+				const actionForThread = action.threads[threadId];
+				if (actionForThread) action = actionForThread;
+				else {
+					action.threads[threadId] = { ...measures };
+					return;
+				}
+			}
+			if (!action.count) action.count = 1;
+			let counts = this.#measureCounts.get(action);
+			if (!counts) {
+				// Until its first fold, a target holds only its first sample.
+				counts = Object.create(null);
+				for (const measureName in action) {
+					if (typeof action[measureName] === 'number') counts[measureName] = action.count;
+				}
+				this.#measureCounts.set(action, counts);
+			}
+			for (const measureName in measures) {
+				const value = measures[measureName];
+				if (typeof value !== 'number') continue;
+				const measureCount = counts[measureName];
+				if (measureCount === undefined) action[measureName] = value;
+				else if (MAX_MEASURE_NAME.test(measureName)) action[measureName] = Math.max(action[measureName], value);
+				else action[measureName] = (action[measureName] * measureCount + value * count) / (measureCount + count);
+				counts[measureName] = (measureCount ?? 0) + count;
+			}
+			action.count += count;
+			// A thread's record is built from measures alone, so it has no total to add to.
+			if (total >= 0 && !byThread) {
+				action.total += total;
+				action.ratio = action.total / action.count;
+			}
+		} else {
+			action = { period: this.period, ...entry };
+			delete action.histogram;
+			// the percentile points a report from before 5.5 carries: its count and mean fold, its points are not buckets
+			delete action.distribution;
+			delete action.threadId;
+			this.actions.set(key, action);
+			if (perThread) {
+				delete action.perThread;
+				action.thread = threadId;
+			} else if (action.byThread) {
+				action.threads = [];
+				action.threads[threadId] = { ...measures };
+				this.#threadsToAverage.push(action);
+			}
+		}
+		if (histogram) {
+			let sum = this.#histogramSums.get(key);
+			if (!sum) this.#histogramSums.set(key, (sum = new HistogramSum()));
+			sum.add(histogram);
+		}
+	}
+
+	/** Settles the rows, and returns each sampled series' summed bucket counts by the key of its row. */
+	finish(): Map<string, Histogram> {
+		// Peak-named measures sum per-thread peaks, which bounds concurrent depth only over intervals that
+		// every relevant thread's samples fully cover; the peaks need not coincide.
+		for (const entry of this.#threadsToAverage) {
+			// eslint-disable-next-line @typescript-eslint/no-unused-vars
+			let { path, method, type, metric, count, total, threads, period, ...measures } = entry;
+			threads = threads.filter((thread) => thread);
+			for (const measureName in measures) {
+				if (typeof entry[measureName] === 'number') entry[measureName] = 0;
+			}
+			// A thread can carry measures the entry's first sample lacked.
+			for (const thread of threads) {
+				for (const measureName in thread) {
+					if (measureName === 'period') continue;
+					const value = thread[measureName];
+					if (typeof value === 'number')
+						entry[measureName] = (typeof entry[measureName] === 'number' ? entry[measureName] : 0) + value;
+				}
+			}
+			entry.count = threads.length;
+			delete entry.threads;
+			delete entry.byThread;
+		}
+		const histograms = new Map<string, Histogram>();
+		for (const [key, sum] of this.#histogramSums) {
+			const histogram = sum.histogram();
+			if (!histogram) continue;
+			histograms.set(key, histogram);
+			const action = this.actions.get(key);
+			// ranked over the values the buckets hold, which leaves out any that were not finite
+			const values = histogram.quantiles(PERCENTILE_FRACTIONS, sum.min, sum.max);
+			for (let i = 0; i < PERCENTILES.length; i++) action[PERCENTILES[i][0]] = values[i];
+		}
+		return histograms;
+	}
+}
+
 async function aggregation(fromPeriod, toPeriod = 60000) {
 	const rawAnalyticsTable = getRawAnalyticsTable();
 	const analyticsTable = getAnalyticsTable();
@@ -1128,11 +1271,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	if (!aggregationBehind && lastForPeriod !== undefined && Date.now() - toPeriod < lastForPeriod) return;
 	historyCycle = historyActive() ? { rows: [], min: undefined } : undefined;
 	let firstForPeriod;
-	const aggregateActions = new Map();
-	const histogramSums = new Map<string, HistogramSum>();
-	const threadsToAverage = [];
-	// A measure's weight is the count of only the samples that carried it, per action or thread record.
-	const measureCounts = new Map<object, Record<string, number>>();
+	const aggregate = new PeriodAggregate(toPeriod);
 	let lastTime: number | undefined;
 	let stoppedAtWindowEdge = false;
 	for (const { key, value } of rawAnalyticsTable.primaryStore.getRange({
@@ -1148,137 +1287,11 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 			}
 		} else firstForPeriod = key;
 		lastTime = key;
-		const { metrics, sampled, threadId } = value;
-		const aggregateEntry = (entry) => {
-			let {
-				path,
-				method,
-				type,
-				metric,
-				count,
-				total,
-				histogram,
-				threads: _threads,
-				threadId: _threadId,
-				perThread,
-				...measures
-			} = entry;
-			if (!count) count = 1;
-			let key = metric + (path ? '-' + path : '');
-			if (method !== undefined) key += '-' + method;
-			if (type !== undefined) key += '-' + type;
-			// No ordinary key ends in NUL and digits: HTTP methods are token characters, and an operation
-			// key, whose action name a request body chooses, always ends in `-operation`.
-			if (perThread) key += '\0' + threadId;
-			let action = aggregateActions.get(key);
-			if (entry.cumulative) {
-				if (!action || entry.sampledAt >= action.sampledAt) {
-					const latest = { ...entry, period: toPeriod, thread: threadId };
-					delete latest.perThread;
-					delete latest.threadId;
-					aggregateActions.set(key, latest);
-				}
-				return;
-			}
-			if (action) {
-				const byThread = Boolean(action.byThread);
-				if (byThread) {
-					const actionForThread = action.threads[threadId];
-					if (actionForThread) action = actionForThread;
-					else {
-						action.threads[threadId] = { ...measures };
-						return;
-					}
-				}
-				if (!action.count) action.count = 1;
-				let counts = measureCounts.get(action);
-				if (!counts) {
-					// Until its first fold, a target holds only its first sample.
-					counts = Object.create(null);
-					for (const measureName in action) {
-						if (typeof action[measureName] === 'number') counts[measureName] = action.count;
-					}
-					measureCounts.set(action, counts);
-				}
-				for (const measureName in measures) {
-					const value = measures[measureName];
-					if (typeof value !== 'number') continue;
-					const measureCount = counts[measureName];
-					if (measureCount === undefined) action[measureName] = value;
-					else if (MAX_MEASURE_NAME.test(measureName)) action[measureName] = Math.max(action[measureName], value);
-					else action[measureName] = (action[measureName] * measureCount + value * count) / (measureCount + count);
-					counts[measureName] = (measureCount ?? 0) + count;
-				}
-				action.count += count;
-				// A thread's record is built from measures alone, so it has no total to add to.
-				if (total >= 0 && !byThread) {
-					action.total += total;
-					action.ratio = action.total / action.count;
-				}
-			} else {
-				action = { period: toPeriod, ...entry };
-				delete action.histogram;
-				// the percentile points a report from before 5.5 carries: its count and mean fold, its points are not buckets
-				delete action.distribution;
-				delete action.threadId;
-				aggregateActions.set(key, action);
-				if (perThread) {
-					delete action.perThread;
-					action.thread = threadId;
-				} else if (action.byThread) {
-					action.threads = [];
-					action.threads[threadId] = { ...measures };
-					threadsToAverage.push(action);
-				}
-			}
-			if (histogram) {
-				let sum = histogramSums.get(key);
-				if (!sum) histogramSums.set(key, (sum = new HistogramSum()));
-				sum.add(histogram);
-			}
-		};
-		for (const entries of [metrics, sampled]) {
-			for (const entry of entries || []) {
-				aggregateEntry(entry);
-				const perThreadMetric = PER_THREAD_METRICS.get(entry.metric);
-				if (perThreadMetric)
-					aggregateEntry({ metric: perThreadMetric, count: entry.count, mean: entry.mean, perThread: true });
-			}
-		}
+		aggregate.add(value);
 		await rest();
 	}
-	// Peak-named measures sum per-thread peaks, which bounds concurrent depth only over intervals that
-	// every relevant thread's samples fully cover; the peaks need not coincide.
-	for (const entry of threadsToAverage) {
-		// eslint-disable-next-line @typescript-eslint/no-unused-vars
-		let { path, method, type, metric, count, total, threads, period, ...measures } = entry;
-		threads = threads.filter((thread) => thread);
-		for (const measureName in measures) {
-			if (typeof entry[measureName] === 'number') entry[measureName] = 0;
-		}
-		// A thread can carry measures the entry's first sample lacked.
-		for (const thread of threads) {
-			for (const measureName in thread) {
-				if (measureName === 'period') continue;
-				const value = thread[measureName];
-				if (typeof value === 'number')
-					entry[measureName] = (typeof entry[measureName] === 'number' ? entry[measureName] : 0) + value;
-			}
-		}
-		entry.count = threads.length;
-		delete entry.threads;
-		delete entry.byThread;
-	}
-	const histograms = new Map<string, Histogram>();
-	for (const [key, sum] of histogramSums) {
-		const histogram = sum.histogram();
-		if (!histogram) continue;
-		histograms.set(key, histogram);
-		const action = aggregateActions.get(key);
-		// ranked over the values the buckets hold, which leaves out any that were not finite
-		const values = histogram.quantiles(PERCENTILE_FRACTIONS, sum.min, sum.max);
-		for (let i = 0; i < PERCENTILES.length; i++) action[PERCENTILES[i][0]] = values[i];
-	}
+	const histograms = aggregate.finish();
+	const aggregateActions = aggregate.actions;
 	let hasUpdates;
 	for (const [key, value] of aggregateActions) {
 		value.time = lastTime;
@@ -1480,11 +1493,11 @@ function recordAnalytics(message, worker?) {
 			continue;
 		}
 		retained?.push(metric);
+		if (metric.metric === 'bytes-sent') {
+			totalBytesProcessed += metric.mean * metric.count;
+		}
 	}
 	if (retained) report.metrics = retained;
-	for (const metric of report.sampled ?? []) {
-		if (metric.metric === 'bytes-sent') totalBytesProcessed += metric.mean * metric.count;
-	}
 	report.totalBytesProcessed = totalBytesProcessed;
 	if (worker && !isBun) {
 		report.metrics.push({

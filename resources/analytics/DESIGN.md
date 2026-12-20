@@ -75,11 +75,12 @@ a report carried ten points and every later stage interpolated, which read high 
   `THRESHOLDS`, which are those same fractions) must agree on every float32, or two stages would file one value in two
   buckets. Whole-octave bounds are exact powers of two, so `coarsenBuckets` is a shift. `bucketReports.test.js` checks
   each bound's float32 neighbors against an integer-only oracle.
-- **Sampled entries are in `report.sampled`, not `metrics`.** A confirmed minor downgrade is supported
-  ([dataLayer/DESIGN.md](../../dataLayer/DESIGN.md)), and a 5.4 aggregator walks only `metrics`: there it would copy
-  `histogram` onto `hdb_analytics` rows and, in a window that also holds its own entries of that series, throw on
-  every cycle without advancing its cursor. Listeners still see one `metrics` array; `collectAnalytics` splits it
-  after they ran. A pre-5.5 row left by an upgrade folds its `count` and `mean`, and its `distribution` is dropped.
+- **A stored report must not outlive its version.** A 5.4 aggregator reading a 5.5 report after a confirmed minor
+  downgrade ([dataLayer/DESIGN.md](../../dataLayer/DESIGN.md)) would copy `histogram` onto `hdb_analytics` rows and, in
+  a window that also holds its own entries of that series, throw on every cycle without advancing its cursor. So this
+  shape is safe only while reports are not written to `hdb_raw_analytics`, and `PeriodAggregate.add` takes a report as
+  the object a thread sent, not as a row. The other way, a pre-5.5 row left by an upgrade folds its `count` and `mean`,
+  and its `distribution` is dropped.
 - **A report's histogram is taken whole or not at all.** `HistogramSum.add` validates every run before adding a
   count (`validRuns`), so a damaged report cannot leave half its counts in a sum; its `count` and `mean` still fold.
 - **Exact extremes hold on the period row only.** `quantiles` clamps to the merged `min`/`max` there; the history

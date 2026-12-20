@@ -54,6 +54,14 @@ Example raw entry:
 	"period": 1000.8336279988289,
 	"metrics": [
 		{
+			"metric": "bytes-sent",
+			"path": "search_by_conditions",
+			"type": "operation",
+			"mean": 201,
+			"count": 4,
+			"histogram": { "total": 804, "min": 198, "max": 202, "buckets": [[122, 4]] }
+		},
+		{
 			"metric": "memory",
 			"threadId": 2,
 			"rss": 1492664320,
@@ -69,16 +77,6 @@ Example raw entry:
 			"utilization": 0.0005098165086230495
 		}
 	],
-	"sampled": [
-		{
-			"metric": "bytes-sent",
-			"path": "search_by_conditions",
-			"type": "operation",
-			"mean": 201,
-			"count": 4,
-			"histogram": { "total": 804, "min": 198, "max": 202, "buckets": [[122, 4]] }
-		}
-	],
 	"threadId": 2,
 	"totalBytesProcessed": 12182820,
 	"id": 1688594390708.6853
@@ -87,7 +85,7 @@ Example raw entry:
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Metrics that record sampled values (a duration, a size) are listed under `sampled`, and every other entry under `metrics`. A sampled entry carries `mean`, `count` and `histogram`, the second's samples counted into fixed buckets:
+Metrics that record sampled values (a duration, a size) carry `mean`, `count` and `histogram`, the second's samples counted into fixed buckets:
 
 - `total` is the sum of the samples, and `min` and `max` are the smallest and largest, exactly.
 - `buckets` is a list of runs of neighboring buckets, in ascending order. A run is a bucket index followed by the count of that bucket and of each bucket after it: `[122, 4]` is four samples in bucket 122, and `[122, 3, 0, 0, 1]` is three in bucket 122 and one in bucket 125. Bucket `i` holds the samples greater than 2<sup>i/16</sup> and at most 2<sup>(i+1)/16</sup>, so there are 16 buckets for each doubling.
@@ -97,7 +95,7 @@ Bucket counts add: the counts of several entries, summed bucket by bucket, are e
 
 Indexes run from -1024 to 1023, covering magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>; a smaller or larger magnitude is counted in the first or last bucket. A sample that is not a finite number is counted in `count` and `total` and in no bucket. An entry holds at most 2,048 buckets for each sign, and no more than it has samples: in Harper's own measurement, 1,000 samples spread over three decades filled about 130.
 
-Before v5.5.0, a sampled entry was listed under `metrics` and carried a `distribution` of at most ten points in place of `histogram`.
+Before v5.5.0, a sampled entry carried a `distribution` of at most ten points in place of `histogram`.
 
 ## Aggregate Analytics (`hdb_analytics`)
 

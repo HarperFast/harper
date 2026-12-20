@@ -34,11 +34,6 @@ function rawReport(id, path) {
 	};
 }
 
-// A raw report keeps its sampled series apart from its counters and gauges.
-function reportEntries(report) {
-	return [...(report?.metrics ?? []), ...(report?.sampled ?? [])];
-}
-
 // A sampled series as a thread reports it: `values` is what the thread recorded in the period.
 function sampledEntry(fields, values) {
 	const total = values.reduce((sum, value) => sum + value, 0);
@@ -118,7 +113,7 @@ function sampleReport(id, threadId, entry) {
 }
 
 function sampledReport(id, threadId, ...entries) {
-	return { id, time: id, period: PERIOD, threadId, metrics: [], sampled: entries };
+	return { id, time: id, period: PERIOD, threadId, metrics: entries };
 }
 
 function assertNoNaN(row) {
@@ -153,8 +148,8 @@ function durationReport(id, threadId, path, count, mean) {
 		time: id,
 		period: PERIOD,
 		threadId,
-		metrics: [{ metric: 'db-write', path, count, mean: 10 }],
-		sampled: [
+		metrics: [
+			{ metric: 'db-write', path, count, mean: 10 },
 			sampledEntry({ metric: 'duration', path, method: 'GET', type: 'cache-hit' }, new Array(count).fill(mean)),
 		],
 	};
@@ -189,7 +184,7 @@ describe('analytics aggregation cycle', () => {
 				const raw = databases.system?.hdb_raw_analytics;
 				if (!raw) return;
 				for (const { key, value } of raw.primaryStore.getRange({ start: false, end: Infinity })) {
-					if (reportEntries(value).some((metric) => metric.path === 'Bootstrap')) return key;
+					if ((value?.metrics ?? []).some((metric) => metric.path === 'Bootstrap')) return key;
 				}
 			},
 			{
@@ -206,7 +201,7 @@ describe('analytics aggregation cycle', () => {
 	it('stores the production timer report with table-write version metadata', () => {
 		const entry = databases.system.hdb_raw_analytics.primaryStore.getEntry(bootstrapKey, { uncachedRead: true });
 		assert.ok(entry?.version > 0, 'raw analytics reports must go through the table write path');
-		assert.ok(entry.value.sampled.some((metric) => metric.path === 'Bootstrap'));
+		assert.ok(entry.value.metrics.some((metric) => metric.path === 'Bootstrap'));
 	});
 
 	it('keeps the latest exact cumulative sample per worker and logical index without averaging counters', async function () {
@@ -467,7 +462,7 @@ describe('analytics aggregation cycle', () => {
 		await runCycle();
 		const first = lastRawKey() + 1;
 		const threadSeven = durationReport(first + 1, 7, 'ThreadPath', 30, 6);
-		threadSeven.sampled.push(
+		threadSeven.metrics.push(
 			sampledEntry({ metric: 'duration', path: 'OtherPath', method: 'POST' }, new Array(10).fill(2))
 		);
 		await seedRawReports([
@@ -625,7 +620,7 @@ describe('analytics aggregation cycle', () => {
 		});
 	}
 
-	it('reports a recorded series as bucket counts, apart from the counters, with its exact extremes', async function () {
+	it('reports a recorded series as bucket counts beside the counters, with its exact extremes', async function () {
 		this.timeout(30000);
 		await drainLiveReports();
 		const values = samples('lognormal', 500, 9, 12);
@@ -643,17 +638,15 @@ describe('analytics aggregation cycle', () => {
 					start: false,
 					end: Infinity,
 				}))
-					if (reportEntries(value).some((entry) => entry.metric === 'bucket-live')) return value;
+					if ((value?.metrics ?? []).some((entry) => entry.metric === 'bucket-live')) return value;
 			},
 			{ timeout: 10000, message: 'the report was stored' }
 		);
 		removeListener();
 		analytics.setAnalyticsEnabled(false);
-		// a listener sees the series beside the counters; the stored report keeps it apart
 		assert.strictEqual(reported.length, 1);
 		assert.ok(raw.metrics.some((entry) => entry.metric === 'bucket-live-counter'));
-		assert.ok(!raw.metrics.some((entry) => entry.metric === 'bucket-live' || entry.histogram));
-		const [entry] = raw.sampled.filter((entry) => entry.metric === 'bucket-live');
+		const [entry] = raw.metrics.filter((entry) => entry.metric === 'bucket-live');
 		assert.deepStrictEqual(Object.keys(entry).sort(), [
 			'count',
 			'histogram',
@@ -829,14 +822,12 @@ describe('analytics aggregation cycle', () => {
 					start: false,
 					end: Infinity,
 				})) {
-					if (reportEntries(value).some((entry) => entry.path === 'ReenableFresh')) return value;
+					if ((value?.metrics ?? []).some((entry) => entry.path === 'ReenableFresh')) return value;
 				}
 			},
 			{ timeout: 10000, message: 'the flush after re-enable was recorded' }
 		);
-		const paths = reportEntries(report)
-			.filter((entry) => entry.metric === 'db-write')
-			.map((entry) => entry.path);
+		const paths = (report?.metrics ?? []).filter((entry) => entry.metric === 'db-write').map((entry) => entry.path);
 		assert.deepStrictEqual(paths, ['ReenableFresh']);
 		assert.ok(!flushedPaths.includes('ReenableStale'), 'no flush reported the pre-disable action');
 		assert.ok(report.period <= performance.now() - enabledAt, `period ${report.period} covers only the new window`);
@@ -845,9 +836,7 @@ describe('analytics aggregation cycle', () => {
 	function rawReportPaths(prefix) {
 		const reports = [];
 		for (const { value } of databases.system.hdb_raw_analytics.primaryStore.getRange({ start: false, end: Infinity })) {
-			const paths = reportEntries(value)
-				.filter((entry) => entry.path?.startsWith(prefix))
-				.map((entry) => entry.path);
+			const paths = (value?.metrics ?? []).filter((entry) => entry.path?.startsWith(prefix)).map((entry) => entry.path);
 			if (paths.length) reports.push(paths);
 		}
 		return reports;
