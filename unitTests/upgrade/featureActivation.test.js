@@ -383,6 +383,24 @@ describe('upgrade activation gate', () => {
 			assert.strictEqual(feature.enabled(), true);
 		});
 
+		it('says the features are already on when a repeat call cannot confirm the record', function () {
+			if (cannotDenyWrites) this.skip();
+			startProcess('5.5.0', { activatedVersion: '5.4' });
+			const feature = register({ name: 'from55', version: '5.5', restartRequired: false });
+			activateFeatures(SUPER_USER);
+			// the record stays readable, but its directory cannot be opened to sync the entry naming it
+			fs.chmodSync(ROOT, 0o111);
+			try {
+				assert.throws(
+					() => activateFeatures(SUPER_USER),
+					(error) => error.statusCode === 500 && /already activated through 5\.5/.test(error.message)
+				);
+			} finally {
+				fs.chmodSync(ROOT, 0o755);
+			}
+			assert.strictEqual(feature.enabled(), true);
+		});
+
 		it('never records less than the process already runs with', () => {
 			startProcess('5.5.0', { activatedVersion: '5.6' });
 			assert.strictEqual(getFeatureActivationStatus().activatedVersion, '5.6');

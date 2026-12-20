@@ -441,7 +441,9 @@ export function activateFeatures(request: { hdb_user?: { username?: string } } =
 		} catch (error) {
 			harperLogger.error(`Could not sync ${FEATURE_ACTIVATION_FILE}`, error);
 			throw new ServerError(
-				`The activated version is written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+				previous >= running
+					? `Features are already activated through ${unpack(previous)}, but the record could not be confirmed on disk; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
+					: `The activated version is written but could not be confirmed on disk, so the features are not on yet and may turn on at the next start; see the log, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again`
 			);
 		}
 	}

@@ -192,7 +192,7 @@ function installFoundExistingStore(...configSources: Array<Record<string, any> |
 	const holdsStore = (dirPath: string) =>
 		fs.readdirSync(dirPath).some((name) => {
 			const entryPath = path.join(dirPath, name);
-			if (isLmdbFile(name)) return isFile(entryPath);
+			if (isLmdbFile(name) && isFile(entryPath)) return true;
 			try {
 				return fs
 					.readdirSync(entryPath)
