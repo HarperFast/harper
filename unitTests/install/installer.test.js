@@ -881,6 +881,17 @@ describe('install storage.engine resolution', () => {
 			assert.strictEqual(openTimeFeature.enabled(), false);
 		});
 
+		it('is not seeded over a RocksDB store whose directory is named like an LMDB file', async () => {
+			const leftBehind = path.join(tempBaseDir, 'hdb', 'database', 'archive.MDB');
+			fs.mkdirSync(leftBehind, { recursive: true });
+			fs.writeFileSync(path.join(leftBehind, 'CURRENT'), 'MANIFEST-000001\n');
+
+			const rootPath = await runInstall();
+
+			assert.strictEqual(fs.existsSync(path.join(rootPath, FEATURE_ACTIVATION_FILE)), false);
+			assert.strictEqual(openTimeFeature.enabled(), false);
+		});
+
 		it('is not seeded when a database directory is a link to a store', async function () {
 			if (process.platform === 'win32') this.skip();
 			const linked = path.join(tempBaseDir, 'linked-store');
