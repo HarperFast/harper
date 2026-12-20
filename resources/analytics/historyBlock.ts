@@ -5,7 +5,7 @@ import { MAX, NEWEST, PER_OBSERVATION, PER_ROW, SERIES_ATTRIBUTES, measureKind }
 // Besides the fold kinds of read.ts: a row's own `ratio`, kept only while a state is one row, since a fold recomputes it
 const RATIO = 4;
 const SERIES_ATTRIBUTE_SET = new Set(SERIES_ATTRIBUTES);
-const NOT_A_MEASURE = new Set(['id', 'node', 'bucketRows', 'distribution']);
+const NOT_A_MEASURE = new Set(['id', 'node', 'bucketRows']);
 
 interface Measure {
 	kind: number;
@@ -30,8 +30,11 @@ export function newState(): SeriesState {
 	return { rows: 0, numbers: new Map(), others: new Map(), cumulative: false, totalCount: 0, totalSum: 0 };
 }
 
-/** A stored row (a cycle's `hdb_analytics` row, or one read back from the table) as one-row state. */
-export function stateFromRow(row: Record<string, any>, distribution?: ArrayLike<any>): SeriesState {
+/**
+ * A stored row (a cycle's `hdb_analytics` row, or one read back from the table) as one-row state. `histogram` is the
+ * cycle's merged bucket counts for the series, which the state takes over.
+ */
+export function stateFromRow(row: Record<string, any>, histogram?: Histogram): SeriesState {
 	const state = newState();
 	state.rows = 1;
 	const count = typeof row.count === 'number' && row.count > 0 ? row.count : 0;
@@ -49,15 +52,7 @@ export function stateFromRow(row: Record<string, any>, distribution?: ArrayLike<
 		state.totalCount = count;
 		state.totalSum = row.total;
 	}
-	if (distribution?.length) {
-		const histogram = new Histogram();
-		for (let i = 0; i < distribution.length; i++) {
-			const point = distribution[i];
-			if (typeof point === 'number') histogram.record(point, 1);
-			else if (point) histogram.record(point.value, point.count);
-		}
-		if (histogram.total > 0) state.histogram = histogram;
-	}
+	if (histogram && histogram.total > 0) state.histogram = histogram;
 	return state;
 }
 

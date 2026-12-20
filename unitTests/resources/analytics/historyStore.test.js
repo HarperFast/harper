@@ -15,7 +15,8 @@ const {
 	nextDouble,
 } = require('#src/resources/analytics/historyStore');
 const { stateToRow } = require('#src/resources/analytics/historyBlock');
-const { RELATIVE_ERROR } = require('#src/resources/analytics/historyHistogram');
+const { Histogram, HistogramSum, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
+const { samples, exactShape, shapeOf, SHAPES } = require('./histogramSamples.cjs');
 
 const TIERS = [
 	{ name: 'tier-1', period: 0, retention: 3600000 },
@@ -35,11 +36,21 @@ async function closeStore(store) {
 	await store.close();
 }
 
-/** A cycle whose first hdb_analytics id is `at`. */
+// the bucket counts of a series' values, each a value or a `{ value, count }`
+function histogramOf(points) {
+	const histogram = new Histogram();
+	for (const point of points) {
+		if (typeof point === 'number') histogram.record(point);
+		else histogram.record(point.value, point.count);
+	}
+	return histogram;
+}
+
+/** A cycle whose first hdb_analytics id is `at`; a row is a row, or `[row, the values it summarizes]`. */
 function cycle(at, rows) {
 	return {
 		min: at,
-		rows: rows.map((row) => (Array.isArray(row) ? { row: row[0], distribution: row[1] } : { row })),
+		rows: rows.map((row) => (Array.isArray(row) ? { row: row[0], histogram: histogramOf(row[1]) } : { row })),
 	};
 }
 
@@ -160,6 +171,46 @@ describe('analytics history store', function () {
 		assert.strictEqual(row.count, 2);
 		assert.ok(Math.abs(row.p90 - 30) <= 30 * RELATIVE_ERROR, `p90 ${row.p90}`);
 		assert.ok(Math.abs(row.median - 20) <= 20 * RELATIVE_ERROR, `median ${row.median}`);
+	});
+
+	it('holds the exact bucket counts of the values behind every tier, through both rollups', async () => {
+		const store = openStore();
+		const cycles = [];
+		// cycles every 500 from 8000 to 14000: six closed tier-2 buckets, and the tier-3 bucket 8000 to 12000
+		for (let i = 0; i <= 12; i++) {
+			const at = 8000 + i * 500;
+			const values = samples(SHAPES[i % SHAPES.length], 200 + i * 40, i + 1, 10);
+			if (i % 4 === 0) values.push(0, -2.5, -700);
+			// two threads' reports, summed as the aggregation sums them
+			const sum = new HistogramSum();
+			for (const part of [values.slice(0, 30), values.slice(30)])
+				sum.add(
+					binValues(
+						Float32Array.from(part),
+						part.reduce((total, value) => total + value, 0)
+					)
+				);
+			await store.writeCycle({
+				min: at,
+				rows: [
+					{
+						row: { metric: 'duration', path: 'a', count: values.length, mean: 1, period: 500, time: at },
+						histogram: sum.histogram(),
+					},
+				],
+			});
+			cycles.push(values);
+		}
+		const stored = (tier) =>
+			entriesOf(store, tier, 'duration').map((entry) => shapeOf(entry.blocks.get('duration').states[0].histogram));
+		assert.deepStrictEqual(stored(0), cycles.map(exactShape));
+		assert.strictEqual(await store.rollup(0), 6);
+		assert.deepStrictEqual(
+			stored(1),
+			[0, 2, 4, 6, 8, 10].map((first) => exactShape([...cycles[first], ...cycles[first + 1]]))
+		);
+		assert.strictEqual(await store.rollup(1), 1);
+		assert.deepStrictEqual(stored(2), [exactShape(cycles.slice(0, 8).flat())]);
 	});
 
 	it('resumes rollups from the newest coarser entry after a restart, without skipping or repeating a bucket', async () => {

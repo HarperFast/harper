@@ -24,8 +24,9 @@ const {
 const { chooseTier, readHistory } = require('#src/resources/analytics/historyRead');
 const { stateFromRow } = require('#src/resources/analytics/historyBlock');
 const { MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore');
-const { RELATIVE_ERROR } = require('#src/resources/analytics/historyHistogram');
+const { Histogram, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
 const analytics = require('#src/resources/analytics/write');
+const { samples, exactShape, shapeOf } = require('./histogramSamples.cjs');
 const { getNextMonotonicTime } = require('#src/utility/lmdb/commonUtility');
 
 const TIERS = [
@@ -82,16 +83,24 @@ describe('analytics history reads', function () {
 	 * One aggregation cycle at `at`: its rows go to hdb_analytics (tagged `table`) and, unless the store write
 	 * "failed", to the store (tagged `store`), keyed by the first id the table rows got.
 	 */
-	async function cycle(at, rows, { table = true, history = true } = {}) {
-		const ids = rows.map((_, i) => at + i * 0.01);
+	// A row's `values` are the values it summarizes: the store gets their bucket counts, the table no such field.
+	async function cycle(at, cycleRows, { table = true, history = true } = {}) {
+		const ids = cycleRows.map((_, i) => at + i * 0.01);
+		const stored = cycleRows.map(({ values: _values, ...row }) => row);
 		if (table)
 			await Promise.all(
-				rows.map((row, i) => databases.system.hdb_analytics.put([ids[i], nodeId], { ...row, src: 'table' }))
+				stored.map((row, i) => databases.system.hdb_analytics.put([ids[i], nodeId], { ...row, src: 'table' }))
 			);
 		if (history)
 			await getHistoryStore().writeCycle({
 				min: ids[0],
-				rows: rows.map((row) => ({ row: { ...row, src: 'store' }, distribution: row.distribution })),
+				rows: stored.map((row, i) => {
+					const { values } = cycleRows[i];
+					if (!values) return { row: { ...row, src: 'store' } };
+					const histogram = new Histogram();
+					for (const value of values) histogram.record(value);
+					return { row: { ...row, src: 'store' }, histogram };
+				}),
 			});
 	}
 
@@ -222,9 +231,7 @@ describe('analytics history reads', function () {
 		const base = Math.floor((now - 300000) / 4000) * 4000;
 		for (let i = 0; i < 25; i++) {
 			const at = base + 100 + i * 250;
-			await cycle(at, [
-				{ metric, path: 'p', count: 2, mean: i, period: 250, time: at, distribution: [{ value: i + 1, count: 2 }] },
-			]);
+			await cycle(at, [{ metric, path: 'p', count: 2, mean: i, period: 250, time: at, values: [i + 1, i + 1] }]);
 		}
 		assert.ok((await store.rollup(0)) >= 6);
 		const result = await collect(get(metric, { startTime: base, endTime: base + 7000 }));
@@ -331,25 +338,30 @@ describe('analytics history reads', function () {
 	});
 
 	it('writes tier 1 from the aggregation cycle with the rows it stores in hdb_analytics', async () => {
-		const id = getNextMonotonicTime();
-		await databases.system.hdb_raw_analytics?.primaryStore.put(id, {
-			id,
-			time: id,
-			period: 300,
-			threadId: 1,
-			metrics: [
-				{
-					metric: 'history-e2e',
-					path: 'p',
-					count: 4,
-					mean: 10,
-					distribution: [
-						{ value: 5, count: 2 },
-						{ value: 15, count: 2 },
-					],
-				},
-			],
-		});
+		// two threads' reports of one period, as each thread bins what it recorded
+		const values = samples('lognormal', 900, 21, 8);
+		const reportOf = (threadId, part) => {
+			const id = getNextMonotonicTime();
+			const total = part.reduce((sum, value) => sum + value, 0);
+			return databases.system.hdb_raw_analytics?.primaryStore.put(id, {
+				id,
+				time: id,
+				period: 300,
+				threadId,
+				metrics: [],
+				sampled: [
+					{
+						metric: 'history-e2e',
+						path: 'p',
+						count: part.length,
+						mean: total / part.length,
+						histogram: binValues(Float32Array.from(part), total),
+					},
+				],
+			});
+		};
+		await reportOf(1, values.slice(0, 100));
+		await reportOf(2, values.slice(100));
 		const stored = () => {
 			for (const entry of getHistoryStore().entries(0, 0, 'history-e2e')) {
 				if (entry.blocks.get('history-e2e')) return entry;
@@ -378,6 +390,9 @@ describe('analytics history reads', function () {
 		const { id: _tableId, ...tableRow } = tableRows.find((row) => row.metric === 'history-e2e');
 		const { id: _id, node: _node, ...historyRow } = fromHistory;
 		assert.deepStrictEqual(historyRow, tableRow);
+		assert.strictEqual(tableRow.count, values.length);
+		// tier 1 holds the bucket counts of the period's values, not a summary of them
+		assert.deepStrictEqual(shapeOf(entry.blocks.get('history-e2e').states[0].histogram), exactShape(values));
 	});
 
 	it('answers 503 rather than the table while a configured store cannot be opened', async () => {

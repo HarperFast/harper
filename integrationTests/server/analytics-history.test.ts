@@ -120,6 +120,47 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 		);
 	});
 
+	test("reads a worker's bucket counts as percentiles within 2.17% of the recorded values, from both sources", async () => {
+		const rank = (fraction: number) => VALUES[Math.max(1, Math.ceil(fraction * VALUES.length)) - 1];
+		const fromTable = (await analytics({ start_time: beforeEnable, end_time: enabledAt - 1 })).find(
+			(row) => row.path === 'p'
+		);
+		const fromStore = (await analytics({ start_time: enabledAt })).find((row) => row.path === 'p');
+		for (const row of [fromTable, fromStore]) {
+			for (const [name, fraction] of [
+				['p10', 0.1],
+				['median', 0.5],
+				['p90', 0.9],
+				['p95', 0.95],
+				['p99', 0.99],
+			] as const) {
+				ok(Math.abs(row[name] / rank(fraction) - 1) <= 0.0217, `${name} ${row[name]} against ${rank(fraction)}`);
+			}
+			strictEqual(row.p1, VALUES[0], 'the smallest value, exactly');
+			strictEqual(row.p999, VALUES[VALUES.length - 1], 'the largest value, exactly');
+		}
+		const raw: any[] = await sendOperation(ctx.harper, {
+			operation: 'search_by_conditions',
+			database: 'system',
+			table: 'hdb_raw_analytics',
+			conditions: [{ search_attribute: 'id', search_type: 'between', search_value: [enabledAt, Date.now() + 60_000] }],
+		});
+		const reported = raw
+			.flatMap((report) => report.sampled ?? [])
+			.find((entry) => entry.metric === METRIC && entry.path === 'p');
+		ok(reported, 'the probe is in a raw report');
+		const { histogram } = reported;
+		strictEqual(histogram.min, VALUES[0]);
+		strictEqual(histogram.max, VALUES[VALUES.length - 1]);
+		strictEqual(
+			histogram.total,
+			VALUES.reduce((sum, value) => sum + value, 0)
+		);
+		const counted = histogram.buckets.flatMap((run: number[]) => run.slice(1)).reduce((sum, count) => sum + count, 0);
+		strictEqual(counted, VALUES.length, 'every value is in a bucket');
+		ok(!raw.some((report) => report.metrics.some((entry: any) => entry.histogram)), 'no sampled entry in metrics');
+	});
+
 	test('serves a wide window, and the part of it before the store from the table', async () => {
 		const wide = await analytics({ start_time: Date.now() - 30 * 24 * 3600_000 });
 		const before = wide.filter((row) => row.path === 'p' && row.id < enabledAt - 1000);

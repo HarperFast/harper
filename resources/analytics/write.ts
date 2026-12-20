@@ -28,6 +28,7 @@ import { contextStorage } from '../transaction.ts';
 import { RocksDatabase, type TransactionLogStats } from '@harperfast/rocksdb-js';
 import { closeHistoryStore, historyActive, writeHistoryCycle } from './history.ts';
 import type { Cycle } from './historyStore.ts';
+import { type Histogram, HistogramSum, PERCENTILES, PERCENTILE_FRACTIONS, binValues } from './historyHistogram.ts';
 
 const log = forComponent('analytics').conditional;
 const isBun = typeof globalThis.Bun !== 'undefined';
@@ -265,8 +266,6 @@ export function flushAnalyticsForExit(): Promise<void> {
 	}));
 }
 
-const IDEAL_PERCENTILES = [0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 1];
-
 /**
  * Periodically send analytics data back to the main thread for storage. Callers arm it through
  * contextStorage.exit(): the first sample of a period comes from some request, but the flush and the
@@ -317,8 +316,8 @@ async function collectAnalytics(final: boolean) {
 	// to the next report.
 	const eventLoopDelay = readEventLoopDelay();
 	lastFlushAt = performance.now();
-	const metrics = [];
-	const report = {
+	const metrics: Metric[] = [];
+	const report: { time: number; period: number; threadId: number; metrics: Metric[]; sampled?: Metric[] } = {
 		time: Date.now(),
 		period,
 		threadId,
@@ -327,35 +326,11 @@ async function collectAnalytics(final: boolean) {
 	for (const [_name, action] of reportingActions) {
 		if (action.values) {
 			const values = action.values.subarray(0, (action.values as any).index);
-			values.sort();
 			const count = values.length;
-			// compute the stats
-			let lastUpperBound = 0;
-			const distribution = [];
-			let lastValue;
-			for (const percentile of IDEAL_PERCENTILES) {
-				const upperBound = Math.floor(count * percentile);
-				const value = values[upperBound - 1];
-				if (upperBound > lastUpperBound) {
-					const count = upperBound - lastUpperBound;
-					if (value === lastValue) {
-						const entry = distribution[distribution.length - 1];
-						if (typeof entry === 'number') distribution[distribution.length - 1] = { value: entry, count: 1 + count };
-						else entry.count += count;
-					} else {
-						distribution.push(count > 1 ? { value, count } : value);
-						lastValue = value;
-					}
-					lastUpperBound = upperBound;
-				}
-			}
-			metrics.push(
-				Object.assign(action.description, {
-					mean: action.total / count,
-					distribution,
-					count,
-				})
-			);
+			const entry: Metric = Object.assign(action.description, { mean: action.total / count, count });
+			const histogram = binValues(values, action.total);
+			if (histogram) entry.histogram = histogram;
+			metrics.push(entry);
 		} else if (action.callback) {
 			metrics.push(Object.assign(action.description, action.callback(action)));
 		} else {
@@ -366,7 +341,7 @@ async function collectAnalytics(final: boolean) {
 				})
 			);
 		}
-		await rest(); // sort's are expensive and we don't want to do two of them in the same event turn
+		await rest(); // a series with many values takes a while to bin, so one series an event turn
 		if (generation !== analyticsGeneration) return;
 	}
 	const memoryUsage = process.memoryUsage();
@@ -408,6 +383,13 @@ async function collectAnalytics(final: boolean) {
 		listener(metrics, final);
 	}
 	if (generation !== analyticsGeneration) return;
+	// Listeners saw one list. The report keeps histogram entries apart, where an aggregator from before 5.5, reading
+	// this row after a downgrade, does not look: it would rank them against points they do not carry, and throw.
+	const sampled = metrics.filter(hasHistogram);
+	if (sampled.length) {
+		report.sampled = sampled;
+		report.metrics = metrics.filter((entry) => !hasHistogram(entry));
+	}
 	if (parentPort)
 		parentPort.postMessage({
 			type: ANALYTICS_REPORT_TYPE,
@@ -436,6 +418,10 @@ export interface Metric {
 	[key: string]: any;
 }
 
+function hasHistogram(entry: Metric): boolean {
+	return entry.histogram != null;
+}
+
 function getHostNodeId(hostname: string) {
 	let nodeId = nodeIds.get(hostname);
 	if (nodeId) {
@@ -448,7 +434,7 @@ function getHostNodeId(hostname: string) {
 	return nodeId;
 }
 
-function storeMetric(table: Table, metric: Metric, distribution?: ArrayLike<unknown>) {
+function storeMetric(table: Table, metric: Metric, histogram?: Histogram) {
 	// Skip writes in read-only mode
 	if (isReadOnlyMode()) return;
 	const nodeId = getHostNodeId(server.hostname);
@@ -459,7 +445,7 @@ function storeMetric(table: Table, metric: Metric, distribution?: ArrayLike<unkn
 	};
 	// the cycle's history entry is keyed by the first id minted here, so the store's cutover splices exactly
 	if (historyCycle) {
-		historyCycle.rows.push({ row: { ...metric }, distribution });
+		historyCycle.rows.push({ row: { ...metric }, histogram });
 		if (!(historyCycle.min <= time)) historyCycle.min = time;
 	}
 	log.trace?.(`storing metric ${JSON.stringify(metricValue)}`);
@@ -1143,7 +1129,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	historyCycle = historyActive() ? { rows: [], min: undefined } : undefined;
 	let firstForPeriod;
 	const aggregateActions = new Map();
-	const distributions = new Map();
+	const histogramSums = new Map<string, HistogramSum>();
 	const threadsToAverage = [];
 	// A measure's weight is the count of only the samples that carried it, per action or thread record.
 	const measureCounts = new Map<object, Record<string, number>>();
@@ -1162,7 +1148,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 			}
 		} else firstForPeriod = key;
 		lastTime = key;
-		const { metrics, threadId } = value;
+		const { metrics, sampled, threadId } = value;
 		const aggregateEntry = (entry) => {
 			let {
 				path,
@@ -1171,7 +1157,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 				metric,
 				count,
 				total,
-				distribution,
+				histogram,
 				threads: _threads,
 				threadId: _threadId,
 				perThread,
@@ -1231,6 +1217,8 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 				}
 			} else {
 				action = { period: toPeriod, ...entry };
+				delete action.histogram;
+				// the percentile points a report from before 5.5 carries: its count and mean fold, its points are not buckets
 				delete action.distribution;
 				delete action.threadId;
 				aggregateActions.set(key, action);
@@ -1243,20 +1231,19 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 					threadsToAverage.push(action);
 				}
 			}
-			if (distribution) {
-				distribution = distribution.map((entry) => (typeof entry === 'number' ? { value: entry, count: 1 } : entry));
-				const existingDistribution = distributions.get(key);
-				if (!existingDistribution) distributions.set(key, distribution);
-				else {
-					existingDistribution.push(...distribution);
-				}
+			if (histogram) {
+				let sum = histogramSums.get(key);
+				if (!sum) histogramSums.set(key, (sum = new HistogramSum()));
+				sum.add(histogram);
 			}
 		};
-		for (const entry of metrics || []) {
-			aggregateEntry(entry);
-			const perThreadMetric = PER_THREAD_METRICS.get(entry.metric);
-			if (perThreadMetric)
-				aggregateEntry({ metric: perThreadMetric, count: entry.count, mean: entry.mean, perThread: true });
+		for (const entries of [metrics, sampled]) {
+			for (const entry of entries || []) {
+				aggregateEntry(entry);
+				const perThreadMetric = PER_THREAD_METRICS.get(entry.metric);
+				if (perThreadMetric)
+					aggregateEntry({ metric: perThreadMetric, count: entry.count, mean: entry.mean, perThread: true });
+			}
 		}
 		await rest();
 	}
@@ -1264,7 +1251,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	// every relevant thread's samples fully cover; the peaks need not coincide.
 	for (const entry of threadsToAverage) {
 		// eslint-disable-next-line @typescript-eslint/no-unused-vars
-		let { path, method, type, metric, count, total, distribution, threads, period, ...measures } = entry;
+		let { path, method, type, metric, count, total, threads, period, ...measures } = entry;
 		threads = threads.filter((thread) => thread);
 		for (const measureName in measures) {
 			if (typeof entry[measureName] === 'number') entry[measureName] = 0;
@@ -1282,34 +1269,20 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 		delete entry.threads;
 		delete entry.byThread;
 	}
-	for (const [key, distribution] of distributions) {
-		// now iterate through the distributions finding the close bin to each percentile and interpolating the position in that bin
+	const histograms = new Map<string, Histogram>();
+	for (const [key, sum] of histogramSums) {
+		const histogram = sum.histogram();
+		if (!histogram) continue;
+		histograms.set(key, histogram);
 		const action = aggregateActions.get(key);
-		distribution.sort((a, b) => (a.value > b.value ? 1 : -1));
-		const count = action.count - 1;
-		const percentiles = [];
-		let countPosition = 0;
-		let index = 0;
-		let bin;
-		for (const percentile of IDEAL_PERCENTILES) {
-			const nextTargetCount = count * percentile;
-			while (countPosition < nextTargetCount) {
-				bin = distribution[index++];
-				countPosition += bin.count;
-				// we decrement these counts so we are skipping the minimum value in our interpolation
-				if (index === 1) countPosition--;
-			}
-			const previousBin = distribution[index > 1 ? index - 2 : 0];
-			if (!bin) bin = distribution[0];
-			percentiles.push(bin.value - ((bin.value - previousBin.value) * (countPosition - nextTargetCount)) / bin.count);
-		}
-		const [p1, p10, p25, median, p75, p90, p95, p99, p999] = percentiles;
-		Object.assign(action, { p1, p10, p25, median, p75, p90, p95, p99, p999 });
+		// ranked over the values the buckets hold, which leaves out any that were not finite
+		const values = histogram.quantiles(PERCENTILE_FRACTIONS, sum.min, sum.max);
+		for (let i = 0; i < PERCENTILES.length; i++) action[PERCENTILES[i][0]] = values[i];
 	}
 	let hasUpdates;
 	for (const [key, value] of aggregateActions) {
 		value.time = lastTime;
-		storeMetric(analyticsTable, value, distributions.get(key));
+		storeMetric(analyticsTable, value, histograms.get(key));
 		hasUpdates = true;
 	}
 	if (hasUpdates) {
@@ -1507,11 +1480,11 @@ function recordAnalytics(message, worker?) {
 			continue;
 		}
 		retained?.push(metric);
-		if (metric.metric === 'bytes-sent') {
-			totalBytesProcessed += metric.mean * metric.count;
-		}
 	}
 	if (retained) report.metrics = retained;
+	for (const metric of report.sampled ?? []) {
+		if (metric.metric === 'bytes-sent') totalBytesProcessed += metric.mean * metric.count;
+	}
 	report.totalBytesProcessed = totalBytesProcessed;
 	if (worker && !isBun) {
 		report.metrics.push({
