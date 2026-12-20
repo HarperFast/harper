@@ -76,7 +76,7 @@ function escapeLabel(value: string): string {
 	return value.toWellFormed().replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n');
 }
 
-function labelsFor(row: Metric, knownOperation: (name: string) => boolean): string {
+function labelsFor(row: Metric): string {
 	if (
 		row.method &&
 		(!row.type || row.type === 'cache-hit' || row.type === 'cache-miss') &&
@@ -90,8 +90,7 @@ function labelsFor(row: Metric, knownOperation: (name: string) => boolean): stri
 		if (value == null || value === '') continue;
 		if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return OTHER;
 		const text = String(value);
-		if (text.length > MAX_LABEL_LENGTH || (key === 'path' && row.type === 'operation' && !knownOperation(text)))
-			return OTHER;
+		if (text.length > MAX_LABEL_LENGTH) return OTHER;
 		if (labels) labels += ',';
 		labels += key + '="' + escapeLabel(text) + '"';
 	}
@@ -178,17 +177,25 @@ export class Metrics {
 		const { metric, distribution, count, total } = row;
 		if (typeof metric !== 'string' || !metric || metric.length > MAX_LABEL_LENGTH) return;
 		let series = this.#series.get(metric);
-		let labels = labelsFor(row, this.#knownOperation);
+		let labels = labelsFor(row);
 		const known = series?.keys.has(labels) ?? false;
 		const remaining = MAX_SCRAPE_SERIES - this.#admitted;
-		if ((!known && (!remaining || series?.closed)) || seriesOverflows(known, series?.keys.size ?? 0, MAX_METRIC_SERIES))
-			labels = OTHER;
+		if (!known && labels !== OTHER) {
+			// A worker can unregister between sending a report and the main thread folding it.
+			if (
+				!remaining ||
+				series?.closed ||
+				seriesOverflows(known, series?.keys.size ?? 0, MAX_METRIC_SERIES) ||
+				(row.type === 'operation' && row.path != null && row.path !== '' && !this.#knownOperation(String(row.path)))
+			)
+				labels = OTHER;
+		}
 
-		// Only missing points need a group decision. Charge names and their derived suffixes
-		// together with the first sample, never for an invalid row or a refused field.
+		// A refused field must never own a name or any of its derived suffixes.
 		let pending: Candidate[] | undefined;
 		let reserved: Set<string> | undefined;
 		let families = this.#families.size;
+		let familyOverflow = false;
 		const add = (field: string, kind: Kind, value: number) => {
 			if (!Number.isFinite(value) || (kind === 'counter' && value < 0)) return;
 			let family = series?.fields.get(field);
@@ -202,6 +209,7 @@ export class Metrics {
 				}
 			} else {
 				if (families >= MAX_METRICS) {
+					familyOverflow = true;
 					this.#dropped++;
 					return;
 				}
@@ -247,8 +255,8 @@ export class Metrics {
 		}
 
 		if (!pending) return;
-		if (known && pending.length > remaining) {
-			// Pinned fields must not be split across named and overflow labels.
+		if (familyOverflow || (known && pending.length > remaining)) {
+			// Keep an admitted count and sum together even at the last family slot.
 			this.#dropped += pending.length;
 			return;
 		}
@@ -269,7 +277,6 @@ export class Metrics {
 				this.#families.set(name, family);
 				series.fields.set(field, family);
 			}
-			// A group that did not fit may already have an overflow point.
 			let point = family.points.get(labels);
 			if (!point) {
 				point = { value: 0 };

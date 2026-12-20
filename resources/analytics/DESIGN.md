@@ -188,7 +188,9 @@ points overall, charging each field separately. An extra overflow point per fami
 after both limits. Only accepted samples reserve families and names. Group missing points after
 validation, suffix collisions and the per-metric overflow check. If a new identity cannot fit as a
 group, that metric stops admitting new identities so narrower reports cannot leave overflow.
-A pinned identity keeps its points and rejects only the additions that cannot fit together.
+Registration is checked only for unseen labels, so worker turnover cannot reroute a pinned counter.
+A pinned identity keeps its points. Reject a whole group of additions if the family budget runs
+out or the group cannot fit on a pinned identity.
 The drop counter counts those refusals and losses at the family limit.
 Only gauges lose a worker's contribution on exit. Recompute them from live snapshots to avoid
 subtraction error. An overflow gauge peaks over the latest reports or the latest collection.

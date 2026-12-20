@@ -311,31 +311,51 @@ describe('native metrics', () => {
 		assert.strictEqual(value(result, 'harper_success_sum_total', { path: '(other)' }), 6);
 	});
 
-	it('reserves no names for invalid, empty or colliding first reports', async () => {
-		const rows = Array.from({ length: MAX_METRICS }, (_, i) => ({
-			metric: 'bad' + i,
-			count: 1,
-			mean: NaN,
-			distribution: [1],
-		}));
+	it('leaves capacity for unrelated metrics after invalid and empty reports', async () => {
+		for (const fields of [{ count: 1, mean: NaN, distribution: [1] }, { path: 'empty' }]) {
+			const fresh = new Metrics(() => true);
+			const rows = Array.from({ length: MAX_METRICS }, (_, i) => ({ metric: 'bad' + i, ...fields }));
+			await fresh.report(1, rows, live);
+			await fresh.report(
+				1,
+				[
+					{ metric: 'unrelated', count: 1 },
+					{ 'metric': 'collisions', 'a.b': 5, 'a-b': 3 },
+				],
+				live
+			);
+			const result = parse(await scrape(fresh));
+			assert.strictEqual(value(result, 'harper_unrelated_total'), 1);
+			assert.strictEqual(value(result, 'harper_collisions_a_b'), 5);
+			assert.strictEqual(value(result, 'harper_metrics_dropped_total'), 0);
+		}
+	});
+
+	it('refuses a new pair together at the last family slot and still updates existing points', async () => {
+		const rows = Array.from({ length: MAX_METRICS - 1 }, (_, i) => ({ metric: 'used' + i, count: 1 }));
 		await metrics.report(1, rows, live);
-		await metrics.report(
-			1,
-			rows.map(({ metric }) => ({ metric, path: 'empty' })),
-			live
-		);
-		await metrics.report(
-			1,
-			[
-				{ metric: 'bad0', count: 1 },
-				{ 'metric': 'bad1', 'a.b': 5, 'a-b': 3 },
-			],
-			live
-		);
-		const result = parse(await scrape(metrics));
-		assert.strictEqual(value(result, 'harper_bad0_total'), 1);
-		assert.strictEqual(value(result, 'harper_bad1_a_b'), 5);
-		assert.strictEqual(value(result, 'harper_metrics_dropped_total'), 0);
+		const pair = { metric: 'success', path: 'p', count: 4, total: 3 };
+		await metrics.report(1, [pair, pair, { metric: 'single', count: 1 }, rows[0]], live);
+		const text = await scrape(metrics);
+		assert.doesNotMatch(text, /harper_success/);
+		assert.match(text, /harper_single_total 1\n/);
+		assert.match(text, /harper_used0_total 2\n/);
+		assert.match(text, /harper_metrics_dropped_total 4\n/);
+	});
+
+	it('keeps admitted operations named across a registration gap during worker replacement', async () => {
+		const registrations = new Set(['serve']);
+		const totals = new Metrics((name) => registrations.has(name));
+		const row = { metric: 'calls', type: 'operation', path: 'serve', count: 1 };
+		await totals.report(1, [row], live);
+		registrations.clear();
+		totals.removeThread(1);
+		await totals.report(1, [row, { ...row, path: 'unknown', count: 5 }], () => true);
+		registrations.add('serve');
+		await totals.report(2, [row], live);
+		const result = parse(await scrape(totals));
+		assert.strictEqual(value(result, 'harper_calls_total', { path: 'serve', type: 'operation' }), 3);
+		assert.strictEqual(value(result, 'harper_calls_total', { path: '(other)' }), 5);
 	});
 
 	it('leaves rejected names and family capacity available to other metrics', async () => {

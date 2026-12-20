@@ -553,7 +553,6 @@ export function chooseOperation(
 	} catch (err) {
 		throw handleHDBError(err, `There was an error when trying to choose an operation path`, 500);
 	}
-	// GET shares get_analytics authorization. Only the trusted dispatch envelope selects the live source.
 	if (scrape)
 		return () =>
 			scrapeMetrics(
