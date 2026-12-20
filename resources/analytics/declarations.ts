@@ -260,7 +260,7 @@ export class MetricDeclarations {
 	): Iterable<[string, string][]> {
 		const families: [string, Unit | undefined, readonly string[]][] = [];
 		if (shape === 'sum') families.push(['', undefined, SUFFIXES.counter], ['sum', unit, SUFFIXES.counter]);
-		else if (unit) families.push(['', unit, SUFFIXES.histogram]);
+		else if (unit || UNITLESS_HISTOGRAMS.has(metric)) families.push(['', unit, SUFFIXES.histogram]);
 		for (const field in measures) families.push([field, measures[field], SUFFIXES.counter]);
 		for (const [field, fieldUnit, suffixes] of families) {
 			const name = familyName(metric, field, fieldUnit && UNITS[fieldUnit]);

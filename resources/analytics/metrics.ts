@@ -348,7 +348,7 @@ export class Metrics {
 			builtInShape !==
 				(Array.isArray(distribution)
 					? 'histogram'
-					: count >= 0 && total >= 0 && Number.isFinite(count + total)
+					: Number.isFinite(count) && Number.isFinite(total) && count >= 0 && total >= 0
 						? 'sum'
 						: undefined)
 		)
