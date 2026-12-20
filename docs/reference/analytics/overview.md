@@ -54,14 +54,6 @@ Example raw entry:
 	"period": 1000.8336279988289,
 	"metrics": [
 		{
-			"metric": "bytes-sent",
-			"path": "search_by_conditions",
-			"type": "operation",
-			"mean": 201,
-			"distribution": [198, { "value": 202, "count": 3 }],
-			"count": 4
-		},
-		{
 			"metric": "memory",
 			"threadId": 2,
 			"rss": 1492664320,
@@ -77,19 +69,35 @@ Example raw entry:
 			"utilization": 0.0005098165086230495
 		}
 	],
+	"sampled": [
+		{
+			"metric": "bytes-sent",
+			"path": "search_by_conditions",
+			"type": "operation",
+			"mean": 201,
+			"count": 4,
+			"histogram": { "total": 804, "min": 198, "max": 202, "buckets": [[122, 4]] }
+		}
+	],
 	"threadId": 2,
 	"totalBytesProcessed": 12182820,
 	"id": 1688594390708.6853
 }
 ```
 
-Metrics that record sampled values carry `mean`, `distribution`, and `count`. `distribution` is a
-percentile-bucket summary of the period's samples rather than every sample: at most ten entries, one
-per percentile boundary (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`, and the
-maximum). An entry is a bare number when its bucket covers a single sample, or
-`{ "value": <sample>, "count": <samples> }` when it covers several, so a consumer reading raw
-entries must handle both shapes. The aggregate table's percentile fields are rolled up from these
-buckets.
+<VersionBadge type="changed" version="v5.5.0" />
+
+Metrics that record sampled values (a duration, a size) are listed under `sampled`, and every other entry under `metrics`. A sampled entry carries `mean`, `count` and `histogram`, the second's samples counted into fixed buckets:
+
+- `total` is the sum of the samples, and `min` and `max` are the smallest and largest, exactly.
+- `buckets` is a list of runs of neighboring buckets, in ascending order. A run is a bucket index followed by the count of that bucket and of each bucket after it: `[122, 4]` is four samples in bucket 122, and `[122, 3, 0, 0, 1]` is three in bucket 122 and one in bucket 125. Bucket `i` holds the samples greater than 2<sup>i/16</sup> and at most 2<sup>(i+1)/16</sup>, so there are 16 buckets for each doubling.
+- `negative` holds the samples below zero in the same form, by magnitude, and `zero` is the number of samples equal to 0. Each of the three is left out when it would be empty.
+
+Bucket counts add: the counts of several entries, summed bucket by bucket, are exactly the counts of all their samples taken together. The aggregate table's percentile fields are read from those sums (see [percentile accuracy](#percentile-accuracy)).
+
+Indexes run from -1024 to 1023, covering magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>; a smaller or larger magnitude is counted in the first or last bucket. A sample that is not a finite number is counted in `count` and `total` and in no bucket. An entry holds at most 2,048 buckets for each sign, and no more than it has samples: in Harper's own measurement, 1,000 samples spread over three decades filled about 130.
+
+Before v5.5.0, a sampled entry was listed under `metrics` and carried a `distribution` of at most ten points in place of `histogram`.
 
 ## Aggregate Analytics (`hdb_analytics`)
 
@@ -139,6 +147,14 @@ Example aggregate entry:
 
 Gauges that each thread reports and aggregation sums across threads (`memory`, `read-transaction-queue-depth`, `write-transaction-queue-depth`, `mqtt-connections`, and `ws-connections`) carry the aggregation `period` on their aggregate rows; before v5.4.0 it read `0`. Aggregate `memory` and queue-depth rows also no longer carry `threadId`, which held the sum of the reporting threads' ids. Raw entries keep their `threadId`.
 
+### Percentile accuracy
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+The percentile fields of an aggregate row (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`, `p999`) are read from the summed [bucket counts](#raw-analytics-hdb_raw_analytics) of every sample that all threads recorded in the period. Each one is the value of the bucket that holds the sample at that rank, kept within the period's smallest and largest sample, so it is within 2.17% of that sample. A series whose samples are all equal reads that value at every percentile. The bound holds for magnitudes from 2<sup>-64</sup> to 2<sup>64</sup>, and the ranks are taken over the finite samples.
+
+Before v5.5.0, each thread reported at most ten points a second and the aggregate interpolated between the points of all reports, which read high: by 10% to 40% at most percentiles in Harper's own measurements of skewed series, and by more at `p1` and at the tail of a heavy-tailed one. The percentile values of an unchanged workload are therefore different from v5.5.0 on, and mostly lower. `mean`, `count` and the field names are unchanged.
+
 ## Standard Metrics
 
 Harper automatically tracks the following metrics for all services. Applications can also define custom metrics via [`server.recordAnalytics()`](../http/api.md#serverrecordanalyticsvalue-metric-path-method-type).
@@ -173,7 +189,7 @@ Harper automatically tracks the following metrics for all services. Applications
 
 <VersionBadge version="v5.4.0" />
 
-`request-time` measures from when Harper dispatches a request to when its response is ready, before the body is sent: the handler time that `duration` records, plus any wait in the HTTP request queue that [`http.requestQueueLimit`](../http/configuration.md#httprequestqueuelimit) bounds. It is recorded only for requests that pass through that queue, which are those with a method other than `GET`, `HEAD`, and `OPTIONS`, and only when analytics is enabled as the request arrives. It does not include the TLS handshake, request parsing, or any wait for the event loop before dispatch; [`event-loop-delay`](#per-thread-metrics) covers that wait. For a request that Node's HTTP server hands to a Fastify route, it also includes the Harper request chain that ran first, such as authentication; a request the uWS backend hands to Fastify records no `request-time`. Raw entries carry `mean` and `distribution` in milliseconds and a `count` of requests, and aggregate rows add percentiles. It is not recorded on Bun.
+`request-time` measures from when Harper dispatches a request to when its response is ready, before the body is sent: the handler time that `duration` records, plus any wait in the HTTP request queue that [`http.requestQueueLimit`](../http/configuration.md#httprequestqueuelimit) bounds. It is recorded only for requests that pass through that queue, which are those with a method other than `GET`, `HEAD`, and `OPTIONS`, and only when analytics is enabled as the request arrives. It does not include the TLS handshake, request parsing, or any wait for the event loop before dispatch; [`event-loop-delay`](#per-thread-metrics) covers that wait. For a request that Node's HTTP server hands to a Fastify route, it also includes the Harper request chain that ran first, such as authentication; a request the uWS backend hands to Fastify records no `request-time`. Raw entries carry `mean` and a `histogram` in milliseconds and a `count` of requests, and aggregate rows add percentiles. It is not recorded on Bun.
 
 ### MQTT / WebSocket Metrics
 
@@ -297,7 +313,7 @@ sample is recorded whether the attempt succeeds or fails, and a transient-confli
 own sample, so `count` can exceed the number of logical writes. A sample is only recorded once an
 attempt settles, so a commit that is still outstanding contributes nothing yet. Raw entries
 (`hdb_raw_analytics`) carry `mean`,
-`distribution`, and `count`; percentiles (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`,
+`histogram`, and `count`; percentiles (`p1`, `p10`, `p25`, `median`, `p75`, `p90`, `p95`, `p99`,
 `p999`) are only available on the aggregate (`hdb_analytics`) once raw entries are rolled up. Query
 the aggregate table for percentile-based alerting. With the default
 [`analytics.aggregatePeriod`](#analyticsaggregateperiod) of 60 seconds, those alerts can observe new
@@ -525,7 +541,7 @@ Type: `boolean`
 
 Default: `false`
 
-Also keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate. `hdb_analytics` and `hdb_raw_analytics` are still written. The setting takes effect on restart and is ignored unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source). On the default tiers the store takes about 60 MB a year at 76 series per aggregation period, and about 540 MB at 764.
+Also keep analytics history in the node's own store, and answer `get_analytics`, `list_metrics` and `describe_metric` from it (see [Analytics history](./operations.md#analytics-history)). The store sits in the storage directory as `` `analytics`/history ``, holds only this node's history, is not replicated and is not part of database backups. It keeps one wide record per aggregation period in three tiers and rolls each tier up into the next, keeping histograms rather than percentiles so rolled-up percentiles stay accurate. `hdb_analytics` and `hdb_raw_analytics` are still written. The setting takes effect on restart and is ignored unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source). On the default tiers the store takes about 90 MB a year at 76 series per aggregation period, and about 830 MB at 764, in a measurement where an eighth of the series are latency series whose values spread over three decades.
 
 ### `analytics.historyTiers`
 

@@ -22,6 +22,12 @@ const { get } = require('#src/resources/analytics/read');
 const { HistoryStore, DEFAULT_TIERS } = require('#src/resources/analytics/historyStore');
 const { readHistory } = require('#src/resources/analytics/historyRead');
 const { stateFromRow, foldState, newState } = require('#src/resources/analytics/historyBlock');
+const {
+	HistogramSum,
+	PERCENTILES,
+	PERCENTILE_FRACTIONS,
+	binValues,
+} = require('#src/resources/analytics/historyHistogram');
 
 const SCALES = (process.env.ANALYTICS_HISTORY_BENCH_SCALES || '76,764').split(',').map(Number);
 const TABLE_HOURS = Number(process.env.ANALYTICS_HISTORY_BENCH_TABLE_HOURS || 24);
@@ -38,7 +44,8 @@ const OTHER_METRICS = [
 	'bench-cache',
 	'bench-tx',
 ];
-const PERCENTILE_POINTS = [0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999, 1];
+// six standard deviations of the logarithm span three decades
+const LOG_SPREAD = Math.log(1000) / 6;
 
 let seed = 1;
 function random() {
@@ -60,7 +67,10 @@ function seriesFor(scale) {
 	return series;
 }
 
-/** One stored row as aggregation() writes it, with the distribution points its percentiles came from. */
+/**
+ * One stored row as aggregation() writes it. A latency row summarizes lognormal values spread over about three
+ * decades, binned as a worker's report bins them, and comes with the merged histogram the cycle hands the store.
+ */
 function rowFor(labels, time) {
 	const count = 1 + Math.floor(random() * 500);
 	if (labels.metric !== LATENCY_METRIC) {
@@ -69,26 +79,27 @@ function rowFor(labels, time) {
 		};
 	}
 	const scale = 1 + random() * 50;
-	const distribution = [];
-	let previous = 0;
-	for (const fraction of PERCENTILE_POINTS) {
-		const upTo = Math.floor(count * fraction);
-		if (upTo > previous)
-			distribution.push({ value: scale * Math.exp(fraction * 3 + random() * 0.2), count: upTo - previous });
-		previous = upTo;
+	const values = new Float32Array(count);
+	let total = 0;
+	for (let i = 0; i < count; i++) {
+		const normal = Math.sqrt(-2 * Math.log(1 - random())) * Math.cos(2 * Math.PI * random());
+		total += values[i] = scale * Math.exp(LOG_SPREAD * normal);
 	}
-	const row = { ...labels, period: MINUTE, count, mean: scale * 4, time };
-	const names = ['p1', 'p10', 'p25', 'median', 'p75', 'p90', 'p95', 'p99', 'p999'];
-	names.forEach((name, i) => (row[name] = distribution[Math.min(i, distribution.length - 1)].value));
-	return { row, distribution };
+	const sum = new HistogramSum();
+	sum.add(binValues(values, total));
+	const histogram = sum.histogram();
+	const row = { ...labels, period: MINUTE, count, mean: total / count, time };
+	const quantiles = histogram.quantiles(PERCENTILE_FRACTIONS, sum.min, sum.max);
+	PERCENTILES.forEach(([name], i) => (row[name] = quantiles[i]));
+	return { row, histogram };
 }
 
 /** A tier-n series state: the fold of `rows` aggregation periods of that series. */
 function foldedState(labels, rows) {
 	const state = newState();
 	for (let i = 0; i < rows; i++) {
-		const { row, distribution } = rowFor(labels, 0);
-		foldState(state, stateFromRow(row, distribution));
+		const { row, histogram } = rowFor(labels, 0);
+		foldState(state, stateFromRow(row, histogram));
 	}
 	return state;
 }
@@ -191,6 +202,8 @@ describe('analytics history store against hdb_analytics', function () {
 					tier1Writing += performance.now() - writeStart;
 				}
 				const tier1PerCycle = tier1Writing / (2 * 24 * 60);
+				await store.db.flush();
+				const tier1EntryBytes = directorySize(directory) / (2 * 24 * 60);
 				// tiers 2 and 3: folded entries through the rollup's writer
 				for (const [tierIndex, span, rowsPerEntry] of [
 					[1, 30 * DAY, 10],
@@ -253,6 +266,7 @@ describe('analytics history store against hdb_analytics', function () {
 					store: {
 						diskMB: mb(diskBytes),
 						tier1EntryWriteMs: ms(tier1PerCycle),
+						tier1EntryBytes: Math.round(tier1EntryBytes),
 						query24h: { elapsed: ms(query24h.elapsed), rows: query24h.rows },
 						query30d: { elapsed: ms(query30d.elapsed), rows: query30d.rows },
 						query1y: { elapsed: ms(query1y.elapsed), rows: query1y.rows },
