@@ -276,6 +276,9 @@ jobs:
           .github/scripts/release-packages.sh check-manifest release/release-packages "$VERSION" "$COMMIT" "$HAS_PRO"
           .github/scripts/release-packages.sh verify release/release-packages "$VERSION" "$HAS_PRO"
           echo "manifest=$(sha256sum release/release-packages/release-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # npm-tags needs it after every name is published, and a re-run there gets the same npm.
+      - name: Check that npm moves dist-tags through trusted publishing
+        run: .github/scripts/release-npm.sh check-npm
       - name: Check the registry
         run: |
           targets=$(.github/scripts/release-packages.sh targets)
@@ -360,8 +363,8 @@ jobs:
     needs: [plan, npm]
     if: ${{ !cancelled() && needs.npm.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
-    # The registry wait below, then at most three main packages' last probe and read-back after it.
-    timeout-minutes: 45
+    # The registry wait below, then a read-back for each of the ten packages after it.
+    timeout-minutes: 60
     environment: release-npm
     permissions:
       contents: read
@@ -395,14 +398,8 @@ jobs:
           check-latest: true
           package-manager-cache: false
           registry-url: 'https://registry.npmjs.org'
-      # Older npm skips the OIDC exchange for dist-tag and sends setup-node's placeholder token instead.
       - name: Check that npm moves dist-tags through trusted publishing
-        run: |
-          npmVersion=$(npm --version)
-          if ! NODE_AUTH_TOKEN='' npx --yes semver@7.8.5 --range '^11.21.0 || >=12.2.0' "$npmVersion" > /dev/null; then
-            echo "::error::npm $npmVersion cannot move dist-tags through trusted publishing, which needs npm ^11.21.0 or >=12.2.0"
-            exit 1
-          fi
+        run: .github/scripts/release-npm.sh check-npm
       # Every archive was published before this job started, so the registry catches up on them together.
       - name: Give the registry 30 minutes to serve this release
         run: echo "RELEASE_NPM_SERVE_DEADLINE=$(($(date +%s) + 1800))" >> "$GITHUB_ENV"

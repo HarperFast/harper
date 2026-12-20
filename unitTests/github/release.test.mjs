@@ -254,8 +254,8 @@ esac
 		// A registry in a JSON file: { name: { versions: { version: integrity }, tags: { tag: version } } }, plus
 		// `fail` naming a command that errors and `publishFails` ('before' or 'after' the version is committed).
 		// A registry that serves writes late: after each write, `lag` views still read `served`, the packages as
-		// they were before it; `served` with `staleReads` starts in that state. `failViews` views fail first, and
-		// `refuse` ({ command, code }) answers one dist-tag command with the registry's refusal.
+		// they were before it; `served` with `staleReads` starts in that state. The next `failViews` views fail
+		// (`failViewsAfterWrite`: from the first write), and `refuse` ({ command, code }) refuses a dist-tag command.
 		function registry(packages, extra = {}) {
 			state = join(dir, 'registry.json');
 			writeFileSync(state, JSON.stringify({ packages, ...extra }));
@@ -277,6 +277,10 @@ const write = () => {
 	if (registry.lag) {
 		registry.served = JSON.parse(JSON.stringify(registry.packages));
 		registry.staleReads = registry.lag;
+	}
+	if (registry.failViewsAfterWrite) {
+		registry.failViews = registry.failViewsAfterWrite;
+		delete registry.failViewsAfterWrite;
 	}
 };
 if (registry.fail === args[0] + ' ' + args.at(-1) || registry.fail === args[0]) {
@@ -556,7 +560,10 @@ if (args[0] === 'view') {
 				publishedUnder({ latest: '5.4.3' }, { racingWriter: '5.4.3' });
 				const result = promote();
 				assert.strictEqual(result.status, 1);
-				assert.match(result.stderr, /dist-tag latest of harper is at 5\.4\.3 \d+ s after this run set it to 5\.5\.0/);
+				assert.match(
+					result.stderr,
+					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it reads 5\.4\.3\)/
+				);
 				assert.strictEqual(readBacks(), 4);
 				assert.ok(!('tmp-publish-5.5.0' in current().harper.tags));
 			});
@@ -593,7 +600,7 @@ if (args[0] === 'view') {
 			});
 
 			it('reads its write again while the registry still serves the tag without it', () => {
-				// As v5.5.0-alpha.1's platform packages did: the tag it sets was absent before.
+				// v5.5.0-alpha.1's platform packages had no `next` before.
 				publishedUnder({}, { lag: 2 });
 				const result = promote();
 				assert.strictEqual(result.status, 0, result.stderr);
@@ -616,25 +623,52 @@ if (args[0] === 'view') {
 				publishedUnder({ latest: '5.4.3' }, { lag: 100 });
 				const result = promote();
 				assert.strictEqual(result.status, 1);
-				assert.match(result.stderr, /dist-tag latest of harper is at 5\.4\.3 \d+ s after this run set it to 5\.5\.0/);
+				assert.match(
+					result.stderr,
+					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it reads 5\.4\.3\)/
+				);
 				assert.strictEqual(readBacks(), 4);
 				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.0' });
 			});
 
-			it('says which npmjs.com setting to fix when the registry refuses a dist-tag write', () => {
-				for (const [command, code, what] of [
-					['dist-tag add', 'E401', 'point dist-tag latest of harper at 5\\.5\\.0'],
-					['dist-tag rm', 'E403', 'remove dist-tag tmp-publish-5\\.5\\.0 from harper'],
+			it('stops re-reading at its time limit even with delays left', () => {
+				publishedUnder({ latest: '5.4.3' }, { lag: 100 });
+				const result = promote({ RELEASE_NPM_READBACK_SECONDS: '0' });
+				assert.strictEqual(result.status, 1);
+				assert.strictEqual(readBacks(), 1);
+			});
+
+			it('reports the last read when the registry stops answering during the re-reads', () => {
+				publishedUnder({ latest: '5.4.3' }, { racingWriter: '5.4.3', failViewsAfterWrite: 10 });
+				const result = promote();
+				assert.strictEqual(result.status, 1);
+				assert.match(result.stderr, /is not at 5\.5\.0 or newer \d+ s after this run set it \(its last read failed\)/);
+			});
+
+			it('says which npmjs.com setting to fix for the credential the step has when the registry refuses a write', () => {
+				for (const [command, code, what, token, setting] of [
+					[
+						'dist-tag add',
+						'E401',
+						'point dist-tag latest of harper at 5\\.5\\.0',
+						'',
+						'authenticates through trusted publishing: on npmjs\\.com, harper needs a trusted publisher .*Allow npm dist-tag',
+					],
+					[
+						'dist-tag rm',
+						'E403',
+						'remove dist-tag tmp-publish-5\\.5\\.0 from harper',
+						'npm-token',
+						'authenticates with NPM_TOKEN: on npmjs\\.com, it must be a valid token that harper',
+					],
 				]) {
 					publishedUnder({ latest: '5.4.3' }, { refuse: { command, code } });
-					const result = promote();
+					const result = promote({ NODE_AUTH_TOKEN: token });
 					assert.strictEqual(result.status, 1, command);
 					assert.match(result.stderr, new RegExp(`npm error code ${code}`), command);
 					assert.match(
 						result.stderr,
-						new RegExp(
-							`npm refused to ${what} \\(${code}\\)\\. On npmjs\\.com, harper's settings .*Allow npm dist-tag.*NPM_TOKEN`
-						),
+						new RegExp(`npm refused to ${what} \\(${code}\\)\\. This step ${setting}`),
 						command
 					);
 				}
@@ -1220,11 +1254,12 @@ done
 			for (const name of ['npm', 'npm-tags']) assert.strictEqual(jobs[name].env.NODE_AUTH_TOKEN, undefined, name);
 		});
 
-		it('tags through trusted publishing only with an npm that exchanges OIDC for dist-tag', () => {
-			const steps = jobs['npm-tags'].steps;
-			const check = steps.find((step) => step.name === 'Check that npm moves dist-tags through trusted publishing');
-			assert.ok(steps.indexOf(check) < steps.findIndex((step) => /release-npm\.sh promote/.test(step.run ?? '')));
-			stub('npx', `#!/bin/sh\nshift 2\nexec "${semver}" "$@"\n`);
+		it('tags through trusted publishing only with an npm that exchanges OIDC for dist-tag, checked before publishing', () => {
+			const checks = (job) => job.steps.findIndex((step) => step.run === '.github/scripts/release-npm.sh check-npm');
+			const firstPromote = jobs['npm-tags'].steps.findIndex((step) => /release-npm\.sh promote/.test(step.run ?? ''));
+			assert.ok(checks(jobs['npm-tags']) >= 0 && checks(jobs['npm-tags']) < firstPromote);
+			assert.ok(checks(jobs.verify) >= 0);
+			assert.ok(jobs.npm.needs.includes('verify'));
 			for (const [npmVersion, supported] of [
 				['11.20.0', false],
 				['11.21.0', true],
@@ -1232,13 +1267,10 @@ done
 				['12.1.0', false],
 				['12.2.0', true],
 				['13.0.0', true],
+				['', false],
 			]) {
 				stub('npm', `#!/bin/sh\necho ${npmVersion}\n`);
-				const result = spawnSync('bash', ['-e', '-c', check.run], {
-					cwd: dir,
-					env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${process.env.PATH}` },
-					encoding: 'utf8',
-				});
+				const result = run('release-npm.sh', ['check-npm']);
 				assert.strictEqual(result.status === 0, supported, `npm ${npmVersion}: ${result.stdout}${result.stderr}`);
 			}
 		});
@@ -1258,7 +1290,11 @@ done
 			const [, deadline] = readFileSync(env, 'utf8').match(/^RELEASE_NPM_SERVE_DEADLINE=(\d+)$/m);
 			const wait = Number(deadline) - before;
 			assert.ok(wait >= 1800 && wait <= 1802, `${wait}`);
-			assert.ok(jobs['npm-tags']['timeout-minutes'] * 60 >= wait + 10 * 60);
+			// After the deadline, each of the seven platform packages and three main ones can still take a full
+			// read-back, plus a minute for its other reads and writes.
+			const script = readFileSync(join(scripts, 'release-npm.sh'), 'utf8');
+			const readBack = Number(script.match(/RELEASE_NPM_READBACK_SECONDS:-(\d+)\}/)[1]);
+			assert.ok(jobs['npm-tags']['timeout-minutes'] * 60 >= wait + 10 * (readBack + 60));
 		});
 
 		it('keeps each image variant to its own digests', () => {

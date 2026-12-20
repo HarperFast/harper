@@ -11,21 +11,22 @@
 #                                                         runs this one release at a time)
 #   release-npm.sh image-aliases <version>                which floating image tags this release moves: latest,
 #                                                         major and minor
+#   release-npm.sh check-npm                              fails unless this npm moves dist-tags through trusted
+#                                                         publishing
 #
 # Results go to GITHUB_OUTPUT when it is set. Registry reads fail the script explicitly rather than through
 # `set -e`, which bash switches off inside conditions and command substitutions, where an unread
 # registry would otherwise look like an empty one.
 #
-# The registry serves writes late: v5.5.0-alpha.1's tag writes showed about a minute after npm reported them,
-# and its main packages were listed 11 to 19 minutes after `npm publish` returned. promote therefore waits
-# for its version until RELEASE_NPM_SERVE_DEADLINE (epoch seconds; release.yaml sets one for the whole job,
-# else 30 minutes from now), reading every RELEASE_NPM_POLL_SECONDS, and re-reads its tag write after each
-# of the RELEASE_NPM_READBACK_DELAYS (seconds).
+# The registry serves writes late (.github/DESIGN.md). promote waits for its version until
+# RELEASE_NPM_SERVE_DEADLINE (epoch seconds; default 30 minutes from now), reading every RELEASE_NPM_POLL_SECONDS,
+# and re-reads its tag write after each of RELEASE_NPM_READBACK_DELAYS for at most RELEASE_NPM_READBACK_SECONDS.
 set -euo pipefail
 
 beforePublish=false
 pollSeconds=${RELEASE_NPM_POLL_SECONDS:-10}
 readBackDelays=${RELEASE_NPM_READBACK_DELAYS:-5 10 15 20 20 20}
+readBackSeconds=${RELEASE_NPM_READBACK_SECONDS:-90}
 
 fail() {
 	echo "::error::$*" >&2
@@ -34,6 +35,15 @@ fail() {
 
 output() {
 	if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
+}
+
+seconds() {
+	[[ "$2" =~ ^[0-9]+$ ]] || fail "$1 is not a whole number of seconds: $2"
+}
+
+# Runs a package fetched from the registry, so it gets neither the npm token nor the job's OIDC grant.
+sortVersions() {
+	env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN NODE_AUTH_TOKEN='' npx --yes semver@7.8.5 "$@"
 }
 
 # Sets viewed to `npm view <name> <field> --json`. Before publishing (preflight, publish), a platform package
@@ -71,7 +81,7 @@ advances() {
 	if [[ -z "$other" ]]; then
 		return 0
 	fi
-	highest=$(NODE_AUTH_TOKEN='' npx --yes semver@7.8.5 "$version" "$other" | tail -1) || fail "could not compare $version with $other"
+	highest=$(sortVersions "$version" "$other" | tail -1) || fail "could not compare $version with $other"
 	[[ "$highest" == "$version" ]]
 }
 
@@ -88,8 +98,9 @@ listsVersion() {
 
 # A failed read is no evidence either way, so it is waited through. Every call reads at least once.
 awaitVersion() {
-	local name=$1 version=$2 deadline=${RELEASE_NPM_SERVE_DEADLINE:-$(($(date +%s) + 1800))} listed lastRead
-	[[ "$deadline" =~ ^[0-9]+$ ]] || fail "RELEASE_NPM_SERVE_DEADLINE is not epoch seconds: $deadline"
+	local name=$1 version=$2 deadline=${RELEASE_NPM_SERVE_DEADLINE:-$(($(date +%s) + 1800))} listed lastRead remaining
+	seconds RELEASE_NPM_SERVE_DEADLINE "$deadline"
+	seconds RELEASE_NPM_POLL_SECONDS "$pollSeconds"
 	while true; do
 		if viewPackage "$name" versions; then
 			versions=${viewed:-'[]'}
@@ -99,10 +110,11 @@ awaitVersion() {
 		else
 			lastRead='its last read failed'
 		fi
-		if (($(date +%s) >= deadline)); then
+		remaining=$((deadline - $(date +%s)))
+		if ((remaining <= 0)); then
 			fail "the registry does not serve $name@$version by the deadline for this job ($lastRead); npm publish returns before the registry lists a version, so re-run this job once \`npm view $name@$version version\` prints it"
 		fi
-		sleep "$pollSeconds"
+		sleep $((pollSeconds < remaining ? pollSeconds : remaining))
 	done
 }
 
@@ -114,7 +126,7 @@ newestOfLine() {
 		fail "unreadable versions: $versions"
 	if [[ -n "$candidates" ]]; then
 		# shellcheck disable=SC2086 # one argument per version
-		NODE_AUTH_TOKEN='' npx --yes semver@7.8.5 $candidates | tail -1 || fail "could not sort the versions of line $line"
+		sortVersions $candidates | tail -1 || fail "could not sort the versions of line $line"
 	fi
 }
 
@@ -164,7 +176,7 @@ readState() {
 	if [[ "$remote" == "$localIntegrity" ]]; then registryState=published; else registryState=conflict; fi
 }
 
-# Runs `npm dist-tag <args>` with npm's own output shown, keeping its errors in distTagErrors.
+# Sets distTagErrors.
 distTag() {
 	local errors status=0
 	errors=$(mktemp)
@@ -175,14 +187,17 @@ distTag() {
 	return "$status"
 }
 
-# Only the package's settings on npmjs.com can grant a refused credential, so the failure says which ones.
+# Only the package's settings on npmjs.com can grant a refused credential, so the failure names them for the
+# credential this step has.
 failDistTag() {
 	local what=$1 name=$2 code
 	code=$(grep -oE 'code E40[13]' <<< "$distTagErrors" | head -1) || true
-	if [[ -n "$code" ]]; then
-		fail "npm refused to $what (${code#code }). On npmjs.com, $name's settings must let this job's credential move its dist-tags: with a trusted publisher for HarperFast/harper, workflow release.yaml, environment release-npm, that publisher needs Allow npm dist-tag; without one, NPM_TOKEN must be a valid token that the package's access settings let write to it. Fix that there, then re-run this job."
+	if [[ -z "$code" ]]; then
+		fail "could not $what"
+	elif [[ -n "${NODE_AUTH_TOKEN:-}" ]]; then
+		fail "npm refused to $what (${code#code }). This step authenticates with NPM_TOKEN: on npmjs.com, it must be a valid token that $name's access settings let write to it, and a trusted publisher on $name, which npm prefers, needs Allow npm dist-tag. Fix that there, then re-run this job."
 	fi
-	fail "could not $what"
+	fail "npm refused to $what (${code#code }). This step authenticates through trusted publishing: on npmjs.com, $name needs a trusted publisher for HarperFast/harper, workflow release.yaml, environment release-npm, with Allow npm dist-tag. Fix that there, then re-run this job."
 }
 
 dropThrowawayTag() {
@@ -199,25 +214,29 @@ dropThrowawayTag() {
 	fi
 }
 
-# Sets current from reads after this run's write: a value ours advances (an older version, none, or an
-# unread registry) is re-read after each delay, and one at ours or newer settles it.
+# Sets current. A read that ours advances (an older version, none, or nothing readable) may be the registry
+# serving this run's write late, so it is read again.
 readBack() {
-	local name=$1 version=$2 tag=$3 delay started=$SECONDS seen=false
+	local name=$1 version=$2 tag=$3 delay started=$SECONDS elapsed lastRead
+	seconds RELEASE_NPM_READBACK_SECONDS "$readBackSeconds"
 	# shellcheck disable=SC2086 # one word per delay
 	for delay in $readBackDelays ''; do
+		lastRead='its last read failed'
 		if viewPackage "$name" dist-tags; then
 			distTags=${viewed:-'{}'}
-			current=$(taggedVersion "$tag")
-			seen=true
-			if [[ "$current" == "$version" ]] || ! advances "$version" "$current"; then return; fi
+			if current=$(jq -r --arg tag "$tag" '.[$tag] // ""' <<< "$distTags" 2> /dev/null); then
+				if [[ "$current" == "$version" ]] || ! advances "$version" "$current"; then return; fi
+				lastRead="it reads ${current:-no version}"
+			else
+				lastRead="its last read was unreadable: $distTags"
+			fi
 		fi
-		if [[ -z "$delay" ]]; then break; fi
-		sleep "$delay"
+		elapsed=$((SECONDS - started))
+		if [[ -z "$delay" ]] || ((elapsed >= readBackSeconds)); then break; fi
+		seconds RELEASE_NPM_READBACK_DELAYS "$delay"
+		sleep $((delay < readBackSeconds - elapsed ? delay : readBackSeconds - elapsed))
 	done
-	if [[ "$seen" == false ]]; then
-		fail "could not read the dist-tags of $name for $((SECONDS - started)) s after this run set $tag to $version"
-	fi
-	fail "dist-tag $tag of $name is at ${current:-no version} $((SECONDS - started)) s after this run set it to $version"
+	fail "dist-tag $tag of $name is not at $version or newer $((SECONDS - started)) s after this run set it ($lastRead)"
 }
 
 command=${1:-}
@@ -299,6 +318,18 @@ case "$command" in
 		echo "$name@$version: dist-tag $selectedTag"
 		;;
 
+	check-npm)
+		[[ $# -eq 1 ]] || fail 'usage: release-npm.sh check-npm'
+		npmVersion=$(npm --version) || fail 'could not run npm --version'
+		IFS=. read -r major minor _ <<< "$npmVersion"
+		# npm/cli#10038: npm exchanges the job's OIDC token for `npm dist-tag` from 11.21.0 and 12.2.0.
+		if ! [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] ||
+			! ((major == 11 && minor >= 21 || major == 12 && minor >= 2 || major > 12)); then
+			fail "npm $npmVersion cannot move dist-tags through trusted publishing, which needs npm ^11.21.0 or >=12.2.0"
+		fi
+		echo "npm $npmVersion moves dist-tags through trusted publishing"
+		;;
+
 	image-aliases)
 		[[ $# -eq 2 ]] || fail 'usage: release-npm.sh image-aliases <version>'
 		latest=false
@@ -324,5 +355,5 @@ case "$command" in
 		echo "$2 moves the image tags latest: $latest, major: $major, minor: $minor"
 		;;
 
-	*) fail 'usage: release-npm.sh dist-tag | preflight | publish | promote | image-aliases ...' ;;
+	*) fail 'usage: release-npm.sh dist-tag | preflight | publish | promote | image-aliases | check-npm ...' ;;
 esac
