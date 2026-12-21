@@ -51,6 +51,7 @@ import { hasProgressingBlobSends, drainBlobSends } from './blobSendDrain.ts';
 import { server } from '../../server/Server.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
+const replicationLog = logger.forComponent('replication').conditional;
 import { verifyCertificate } from '../../security/certificateVerification/index.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
 import {
@@ -253,12 +254,15 @@ export async function start(options) {
 				} else {
 					logger.error(
 						`Incoming client connection from ${request.peerCertificate?.subjectaltname ?? request.ip} did not have valid certificate, you may need turn on enableRootCAs in the config if you are using a publicly signed certificate, or add the CA to the server's trusted CAs`,
-						authorizationError,
-						'certificate issuer',
-						request.peerCertificate.issuer,
-						'did not match any available CAs',
-						Array.from((Array.from(wsServers[0].secureContexts.values())[0] as any).options.availableCAs.keys())
+						authorizationError
 					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							'certificate issuer',
+							request.peerCertificate.issuer,
+							'did not match any available CAs',
+							Array.from((Array.from(wsServers[0].secureContexts.values())[0] as any).options.availableCAs.keys())
+						);
 				}
 			}
 			const hdbNodesStore = getHDBNodeTable().primaryStore;
@@ -312,15 +316,17 @@ export async function start(options) {
 					(request as any)._replicationAuthRejectReason =
 						`no hdb_nodes entry for ${certName}; run add_node from this node specifying the peer URL to register it`;
 					logger.warn(
-						`No node found for certificate common name/SANs: ${hostnames}, available nodes are ${Array.from(
-							hdbNodesStore
-								.getRange({})
-								.filter(({ value }) => value)
-								.map(({ key }) => key)
-						).join(', ')} and routes ${Array.from(routeByHostname.keys()).join(
-							', '
-						)}. Run add_node from this node specifying the peer URL to register it.`
+						`No node found for certificate common name/SANs: ${hostnames}. Run add_node from this node specifying the peer URL to register it.`
 					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							`Known nodes: ${Array.from(
+								hdbNodesStore
+									.getRange({})
+									.filter(({ value }) => value)
+									.map(({ key }) => key)
+							).join(', ')}; routes: ${Array.from(routeByHostname.keys()).join(', ')}`
+						);
 				}
 			} else if (request.ip) {
 				// try by IP address (readNodeForAuth: same decode-then-reconstruct path as the cert lookup)
@@ -331,10 +337,16 @@ export async function start(options) {
 					(request as any)._replicationAuthRejectReason =
 						`no hdb_nodes entry for IP ${request.ip}; run add_node from this node specifying the peer URL to register it`;
 					logger.info(
-						`No node found for IP address ${request.ip}, available nodes are ${Array.from(
-							new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])
-						).join(', ')}. Run add_node from this node specifying the peer URL to register it.`
+						`No node found for IP address ${request.ip}. Run add_node from this node specifying the peer URL to register it.`
 					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							`Known nodes and routes: ${Array.from(new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])).join(', ')}`
+						);
+				} else {
+					// A bare 'Unauthorized' cannot tell a trust problem from a missing registration; credentials on the
+					// request can still authorize it below.
+					(request as any)._replicationAuthRejectReason = certificateRejectReason(authorizationError);
 				}
 			}
 		}
@@ -381,6 +393,25 @@ export async function start(options) {
 	monitorNodeCAs(() => {
 		for (const updateContexts of contextUpdaters) updateContexts();
 	});
+}
+const ISSUER_TRUST_ERROR_CODES = new Set([
+	'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+	'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+	'UNABLE_TO_GET_ISSUER_CERT',
+	'SELF_SIGNED_CERT_IN_CHAIN',
+	'DEPTH_ZERO_SELF_SIGNED_CERT',
+]);
+/**
+ * The close reason for a certificate refused at the TLS handshake. It must fit the 123-byte close-reason cap
+ * whole, so it names no peer: the dialer knows whom it dialed, and this node's log names the certificate.
+ */
+export function certificateRejectReason(authorizationError: string): string {
+	let remedy = "; see the rejecting node's log";
+	if (ISSUER_TRUST_ERROR_CODES.has(authorizationError))
+		remedy = '; the rejecting node must trust its CA or turn on enableRootCAs';
+	else if (authorizationError === 'CERT_HAS_EXPIRED' || authorizationError === 'CERT_NOT_YET_VALID')
+		remedy = '; check its validity dates';
+	return `certificate not accepted (${authorizationError})${remedy}`;
 }
 export function monitorNodeCAs(listener: () => void) {
 	let lastCaCount = 0;
@@ -448,15 +479,8 @@ function assignReplicationSource(options) {
 	forEachReplicatedDatabase(options, (database, databaseName) => {
 		if (!database) {
 			// if no database, then the notification means the database was removed
-			const dbSubscriptions = options.databaseSubscriptions || databaseSubscriptions;
-			for (const [_url, dbConnections] of connections) {
-				const dbConnection = dbConnections.get(databaseName);
-				if (dbConnection) {
-					dbConnection.subscribe([], false);
-					dbConnections.delete(databaseName);
-				}
-			}
-			dbSubscriptions.delete(databaseName);
+			retireDroppedDatabase(databaseName);
+			(options.databaseSubscriptions || databaseSubscriptions).delete(databaseName);
 			releaseRecordLockTransport(databaseName);
 			return;
 		}
@@ -968,6 +992,20 @@ export function iterateReplicatedDatabases(options, callback) {
 	}
 }
 
+// Once its cache entry is gone, nothing else (unsubscribeFromNode included) can reach a link that still has a retry
+// armed and a status entry, so the drop has to cancel both.
+export function retireDroppedDatabase(databaseName: string, connectionsByUrl = connections) {
+	for (const [url, dbConnections] of connectionsByUrl) {
+		const dbConnection = dbConnections.get(databaseName);
+		if (!dbConnection) continue;
+		dbConnections.delete(databaseName);
+		try {
+			dbConnection.unsubscribe();
+		} catch (error) {
+			logger.error('Error unsubscribing from a dropped database', url, databaseName, error);
+		}
+	}
+}
 /**
  * Iterate through all the databases and tables that are replicated, both those that exist now, and future databases that
  * are added or removed, calling the callback for each. Returns a handle whose remove() unsubscribes both watchers — the
