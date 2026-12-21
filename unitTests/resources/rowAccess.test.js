@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert');
+const { runInNewContext } = require('node:vm');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor');
 const { databases, resetDatabases } = require('#src/resources/databases');
@@ -823,8 +824,14 @@ describe('@rowAccess (#5166)', () => {
 				assert.strictEqual(Notes.rowAccessFor(deep).key, bobs);
 				const looped = {};
 				looped.requestContext = { requestContext: looped };
+				// under a deadline, so a walk that never ends fails here rather than holding the run
 				assert.throws(
-					() => Notes.rowAccessFor(looped),
+					() =>
+						runInNewContext(
+							'rowAccessFor(looped)',
+							{ rowAccessFor: (context) => Notes.rowAccessFor(context), looped },
+							{ timeout: 5000 }
+						),
 					(error) => error.statusCode === 400
 				);
 				for (const empty of [{}, { user: null }, { requestContext: { user: null } }]) {
