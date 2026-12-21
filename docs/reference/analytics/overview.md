@@ -138,9 +138,8 @@ The last bucket equals `harper_duration_seconds_count`. `harper_duration_seconds
 
 Use nonnegative observations for histograms. The endpoint skips a histogram row with a negative sum and places nonpositive values in the first bucket of any row it accepts. Skipped histogram rows do not count as capacity losses. For signed custom observations, use `get_analytics` to avoid losing measurements when the reporting window changes.
 
-Bucket counts are approximate. Each thread reports up to ten representative values per period, with the largest value in each group representing the whole group.
-This can place observations in a higher bucket. Use the buckets for approximate quantiles and the count and sum for averages.
-These estimates are part of metrics schema version 1. Switching to exact bucket counts requires a new `schema_version` so you can recheck alert thresholds.
+Bucket counts are exact. Each thread bins every value it records, in 32-bit floating point, and Harper adds the counts. A value counts in the first bucket whose bound it does not exceed.
+`harper_duration_seconds_sum` is the reported mean times the count, so it has the recorder's floating-point rounding.
 
 ## Storage Tables
 

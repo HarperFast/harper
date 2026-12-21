@@ -5,6 +5,7 @@ const { join } = require('node:path');
 const { Worker } = require('node:worker_threads');
 const { parse, samples, value } = require('promtext');
 const { Metrics, MAX_METRIC_SERIES } = require('#src/resources/analytics/metrics');
+const { binValues } = require('#src/resources/analytics/historyHistogram');
 const {
 	MetricDeclarations,
 	metricDeclarations,
@@ -32,13 +33,16 @@ function exactly(families, name, labels) {
 	assert.strictEqual(found.length, 1, JSON.stringify(labels));
 	return found[0].value;
 }
-const histogram = (metric, values, labels) => ({
-	metric,
-	count: values.length,
-	mean: values.reduce((sum, entry) => sum + entry, 0) / values.length,
-	distribution: values,
-	...labels,
-});
+const histogram = (metric, values, labels) => {
+	const total = values.reduce((sum, entry) => sum + entry, 0);
+	return {
+		metric,
+		count: values.length,
+		mean: total / values.length,
+		histogram: binValues(Float32Array.from(values), total),
+		...labels,
+	};
+};
 function declared(entries, warn = () => {}) {
 	const declarations = new MetricDeclarations(warn);
 	for (const [metric, declaration] of Object.entries(entries))

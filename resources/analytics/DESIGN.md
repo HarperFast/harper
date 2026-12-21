@@ -181,8 +181,9 @@ cannot select it.
 `recordAnalytics` offers each new report once, including a period that straddles activation.
 The accumulator folds reports in arrival order even when a fold yields. The first report can always
 run. A busy fold refuses work past 65,536 pending rows and counts the skipped rows without delaying storage.
-`storeCollectedMetric` adds the main thread's own measurements. The raw rollup calls `storeMetric`
-directly because its observations already reached the accumulator, or predate the first scrape.
+`storeCollectedMetric` adds the main thread's own measurements. A cycle's period rows reach `storeMetric`
+directly, because their reports already reached the accumulator or predate the first scrape. A sampled row adds the
+worker's scale-4 bucket counts, regrouped by `coarsenBuckets` into powers of four, which holds them exactly.
 
 A lifetime counter cannot move between paths. `Metrics` uses the history dictionary's `seriesOverflows`
 rule without the saved entry's popularity ranking. The live limits are 1,000 keys per metric and 4,096

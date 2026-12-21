@@ -1,7 +1,7 @@
 import { METHODS } from 'node:http';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { packageJson } from '../../utility/packageUtils.js';
-import { bucketIndex, Buckets } from './historyHistogram.ts';
+import { Buckets, coarsenBuckets, HistogramSum, type ReportedHistogram } from './historyHistogram.ts';
 import {
 	DEFAULT_LABEL_NAMES,
 	familyName,
@@ -62,6 +62,23 @@ interface Candidate {
 // Bucket i ends at 4^(i+1). Fold values below 1/64 and above 1048576 into the edge buckets.
 const FIRST = -4;
 const LAST = 9;
+
+/**
+ * A worker's reported scale-4 buckets as powers of four, which hold them exactly. Zero and negative samples join the
+ * first bucket. Nothing when the report is damaged.
+ */
+function coarsen(reported: ReportedHistogram): Buckets | undefined {
+	const sum = new HistogramSum();
+	if (!sum.add(reported)) return;
+	const histogram = sum.histogram();
+	if (!histogram) return;
+	const coarse = new Buckets();
+	const low = histogram.zero + histogram.negative.total;
+	if (low) coarse.record(FIRST, low);
+	const { indexes, counts } = coarsenBuckets(histogram.positive, -1);
+	for (let i = 0; i < indexes.length; i++) coarse.record(Math.max(FIRST, Math.min(LAST + 1, indexes[i])), counts[i]);
+	return coarse;
+}
 const OTHER = 'path="' + OVERFLOW_PATH + '"';
 const RESPONSE_FAMILY = 'harper_response';
 // Built-ins whose total is a current count, not an amount to accumulate: `connections` records the open WebSockets,
@@ -252,12 +269,13 @@ export class Metrics {
 	}
 
 	#record(row: Metric, gauges?: Map<Point, number>, counters?: readonly string[]) {
-		const { metric, distribution, count, total } = row;
+		const { metric, histogram, count, total } = row;
+		const coarse = histogram === undefined ? undefined : coarsen(histogram);
 		if (typeof metric !== 'string' || !metric || metric.length > MAX_LABEL_LENGTH) return;
 		let series = this.#series.get(metric);
 		const shape = series?.shape ?? this.#shapeFor(metric);
 		// A response family point is a count; a response_<status> histogram has no family to join.
-		if (shape.status && Array.isArray(distribution)) return;
+		if (shape.status && histogram !== undefined) return;
 		const { overflow } = shape;
 		let labels = labelsFor(row, shape);
 		const known = series?.keys.has(labels) ?? false;
@@ -294,7 +312,7 @@ export class Metrics {
 				if (family.kind !== kind) return;
 				const point = family.points.get(labels);
 				if (point) {
-					this.#update(point, row, field, kind, value, gauges);
+					this.#update(point, row, field, kind, value, gauges, coarse);
 					return;
 				}
 			} else if (shape.status) {
@@ -346,29 +364,19 @@ export class Metrics {
 		if (
 			builtInShape &&
 			builtInShape !==
-				(Array.isArray(distribution)
+				(histogram !== undefined
 					? 'histogram'
 					: Number.isFinite(count) && Number.isFinite(total) && count >= 0 && total >= 0
 						? 'sum'
 						: undefined)
 		)
 			return this.#declarations.misshapen(metric, builtInShape);
-		if (Array.isArray(distribution)) {
+		if (histogram !== undefined) {
 			if (!Number.isFinite(row.mean) || !Number.isSafeInteger(count) || count <= 0) return;
 			const sum = row.mean * count;
 			if (!Number.isFinite(sum) || sum < 0) return;
-			let observations = 0;
-			for (const entry of distribution) {
-				const weight = typeof entry === 'number' ? 1 : entry?.count;
-				if (
-					!Number.isFinite(typeof entry === 'number' ? entry : entry?.value) ||
-					!Number.isSafeInteger(weight) ||
-					weight <= 0
-				)
-					return;
-				observations += weight;
-			}
-			if (observations !== count) return;
+			// Every sample is binned, so the +Inf bucket and the count are one number.
+			if (!coarse || coarse.total !== count) return;
 			add('', 'histogram', sum);
 		} else if (shape.status) {
 			// Harper records each response as true; any other row under this name is not a response count.
@@ -417,24 +425,25 @@ export class Metrics {
 				if (family.kind === 'gauge' && labels === overflow) point.overflowCycle = -1;
 				family.points.set(labels, point);
 			}
-			this.#update(point, row, field, family.kind, value, gauges);
+			this.#update(point, row, field, family.kind, value, gauges, coarse);
 		}
 	}
 
-	#update(point: Point, row: Metric, field: string, kind: Kind, value: number, gauges?: Map<Point, number>) {
+	#update(
+		point: Point,
+		row: Metric,
+		field: string,
+		kind: Kind,
+		value: number,
+		gauges?: Map<Point, number>,
+		coarse?: Buckets
+	) {
 		if (kind !== 'gauge') {
 			if (!Number.isFinite(point.value + value)) {
 				this.#dropped++;
 				return;
 			}
-			if (kind === 'histogram') {
-				const buckets = (point.buckets ??= new Buckets());
-				for (const entry of row.distribution) {
-					const sample = typeof entry === 'number' ? entry : entry.value;
-					const index = sample <= 0 ? FIRST : Math.max(FIRST, Math.min(LAST + 1, bucketIndex(sample, -1)));
-					buckets.record(index, typeof entry === 'number' ? 1 : entry.count);
-				}
-			}
+			if (kind === 'histogram' && coarse) (point.buckets ??= new Buckets()).merge(coarse);
 			point.value += value;
 			return;
 		}

@@ -5,6 +5,7 @@ const { execFileSync } = require('node:child_process');
 const { parse, samples, value } = require('promtext');
 const { Metrics, MAX_METRIC_SERIES, MAX_SCRAPE_SERIES, MAX_PENDING_ROWS } = require('#src/resources/analytics/metrics');
 const { MAX_METRICS } = require('#src/resources/analytics/metadata');
+const { binValues } = require('#src/resources/analytics/historyHistogram');
 const { metricsContentType } = require('#src/server/serverHelpers/contentTypes');
 
 async function scrape(metrics, format = 'openmetrics') {
@@ -13,6 +14,12 @@ async function scrape(metrics, format = 'openmetrics') {
 	return text;
 }
 const live = () => false;
+// A worker's sampled row: the recorder's count and mean, and its values binned as it reports them.
+function sampled(fields, values) {
+	const binned = Float32Array.from(values);
+	const total = values.reduce((sum, value) => sum + value, 0);
+	return { ...fields, count: values.length, mean: total / values.length, histogram: binValues(binned, total) };
+}
 
 describe('native metrics', () => {
 	let metrics;
@@ -125,7 +132,7 @@ describe('native metrics', () => {
 		const second = metrics.report(2, new Array(MAX_PENDING_ROWS).fill(row), live);
 		await Promise.all([first, second]);
 		await metrics.report(3, [row], live);
-		const histogram = { metric: 'duration', count: 1, mean: Number.MAX_VALUE, distribution: [1] };
+		const histogram = { ...sampled({ metric: 'duration' }, [1]), mean: Number.MAX_VALUE };
 		await metrics.report(1, [histogram, histogram], live);
 		const text = await scrape(metrics);
 		assert.doesNotMatch(text, / Infinity/);
@@ -193,15 +200,14 @@ describe('native metrics', () => {
 		assert.strictEqual(value(families, cache, { database: 'a', table: 'b.c' }), 3);
 	});
 
-	it('projects weighted millisecond summaries at inclusive powers of four, in exact seconds', async () => {
-		const row = {
-			metric: 'duration',
-			distribution: [0, 1 / 64, { value: 4, count: 3 }, 4.01, 2 ** 20, 2 ** 21],
-			mean: 400000,
-			count: 8,
-		};
+	it('projects reported buckets at inclusive powers of four, in exact seconds', async () => {
+		const row = sampled({ metric: 'duration' }, [0, 1 / 64, 4, 4, 4, 4.01, 2 ** 20, 2 ** 21]);
 		for (const multiple of [1, 2]) {
-			await metrics.report(multiple, [row, { ...row, mean: Infinity }, { ...row, distribution: [NaN] }], live);
+			await metrics.report(
+				multiple,
+				[row, { ...row, mean: Infinity }, { ...row, histogram: { total: 1, min: 1, max: 0 } }],
+				live
+			);
 			const families = parse(await scrape(metrics));
 			const family = families.find((family) => family.name === 'harper_duration_seconds');
 			assert.strictEqual(family.type, 'histogram');
@@ -245,11 +251,11 @@ describe('native metrics', () => {
 		await metrics.report(1, rows, live);
 		await metrics.report(
 			1,
-			rows.map(({ path }) => ({ metric: 'cost', path, count: 1, mean: 1, distribution: [1] })),
+			rows.map(({ path }) => sampled({ metric: 'cost', path }, [1])),
 			live
 		);
 		const late = { metric: 'count', path: 'late', method: 'GET', count: 50 };
-		const elapsed = { metric: 'cost', path: 'late', count: 1, mean: 1, distribution: [1] };
+		const elapsed = sampled({ metric: 'cost', path: 'late' }, [1]);
 		for (const multiple of [1, 2]) {
 			await metrics.report(1, [late, rows[0], elapsed], live);
 			const families = parse(await scrape(metrics));
@@ -316,7 +322,7 @@ describe('native metrics', () => {
 	});
 
 	it('leaves capacity for unrelated metrics after invalid and empty reports', async () => {
-		for (const fields of [{ count: 1, mean: NaN, distribution: [1] }, { path: 'empty' }]) {
+		for (const fields of [{ ...sampled({}, [1]), mean: NaN }, { path: 'empty' }]) {
 			const fresh = new Metrics(() => true);
 			const rows = Array.from({ length: MAX_METRICS }, (_, i) => ({ metric: 'bad' + i, ...fields }));
 			await fresh.report(1, rows, live);
