@@ -13,3 +13,13 @@ export class ActivateFromWorker extends Resource {
 		}
 	}
 }
+
+export class RecordAnalytics extends Resource {
+	static loadAsInstance = false;
+
+	async post(_target, body) {
+		const { metric, path } = await body;
+		server.recordAnalytics(1, metric, path);
+		return { recorded: path };
+	}
+}

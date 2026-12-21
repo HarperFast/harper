@@ -1,10 +1,11 @@
 import { isMainThread } from 'node:worker_threads';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { get as envGet } from '../../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { resolveDatabaseStorageRoot } from '../databases.ts';
-import { HistoryStore, tiersFrom, type Cycle, type Tier } from './historyStore.ts';
+import { DEFAULT_TIERS, HistoryStore, tiersFrom, type Cycle, type Tier } from './historyStore.ts';
 import { historyConfigured } from './historyConfig.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
 
@@ -21,10 +22,29 @@ const REOPEN_DELAY = 60000;
 let store: HistoryStore | undefined;
 let unavailable = false;
 let retryOpenAt = 0;
+// whether the store may hold a cutover, as its files said before this process first opened it
+let mayHoldCutover: boolean | undefined;
+// the first open failed on a node that never stored a cycle: analytics is the table's until the process ends
+let tableOnly = false;
 let tiersOverride: Tier[] | undefined;
 
 export function historyStorePath(): string {
 	return join(resolveDatabaseStorageRoot(HISTORY_DIR), HISTORY_DIR, 'history');
+}
+
+/**
+ * Whether tier 1 may ever have held an entry, asked without opening the store. The first entry is the cutover, and it
+ * creates a log segment; retention can delete every segment, but leaves the log's `txn.state`. Opening a store writes
+ * neither. Only a directory known not to exist counts as no evidence.
+ */
+function hasCutoverEvidence(path: string): boolean {
+	try {
+		return readdirSync(join(path, 'transaction_logs', DEFAULT_TIERS[0].name)).some(
+			(name) => name.endsWith('.txnlog') || name === 'txn.state'
+		);
+	} catch (error) {
+		return error.code !== 'ENOENT' && error.code !== 'ENOTDIR';
+	}
 }
 
 /**
@@ -37,11 +57,18 @@ export function getHistoryStore(retryNow = false): HistoryStore | undefined {
 	if (store) return store;
 	if (!retryNow && Date.now() < retryOpenAt) return undefined;
 	try {
-		store = new HistoryStore(
-			historyStorePath(),
-			tiersOverride ?? tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS))
-		);
+		const path = historyStorePath();
+		mayHoldCutover ??= hasCutoverEvidence(path);
+		store = new HistoryStore(path, tiersOverride ?? tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS)));
 	} catch (error) {
+		if (mayHoldCutover === false) {
+			tableOnly = true;
+			log.warn(
+				'Analytics history could not be opened and this node has stored none yet; analytics stays in the hdb_analytics table until Harper restarts',
+				error
+			);
+			return undefined;
+		}
 		retryOpenAt = Date.now() + REOPEN_DELAY;
 		log.error(
 			'Analytics history could not be opened; the next aggregation, or a read a minute from now, tries again',
@@ -51,20 +78,30 @@ export function getHistoryStore(retryNow = false): HistoryStore | undefined {
 	return store;
 }
 
-/** Whether this thread keeps and reads history: on the main thread, with the setting on, and not shut down. */
-export function historyActive(): boolean {
-	return !unavailable && isMainThread && historyConfigured();
+/** Whether this thread keeps history: on the main thread, configured, not shut down, and not left to the table. */
+function historyActive(): boolean {
+	return !unavailable && !tableOnly && isMainThread && historyConfigured();
 }
 
 /**
- * The store an analytics read uses: undefined when history is off, so the read is the table's. With history on, the
+ * Whether the cycle about to start is the store's. A node that may never have stored one opens the store first, so a
+ * store it cannot open costs no period: that cycle is still the table's.
+ */
+export function historyTakesCycle(): boolean {
+	if (mayHoldCutover !== true) getHistoryStore(true);
+	return historyActive();
+}
+
+/**
+ * The store an analytics read uses: undefined when history is off or left to the table, so the read is the table's. With history on, the
  * table no longer answers the time from the store's first entry on, so a store that cannot be consulted (an open that
  * failed, shutdown, a thread that is not main) is a retryable error rather than a table answer.
  */
 export function historyStoreForRead(): HistoryStore | undefined {
 	if (!historyConfigured()) return undefined;
 	const opened = getHistoryStore();
-	if (!opened) throw new ServerError('Analytics history is not available right now; try again shortly', 503);
+	if (!opened && !tableOnly)
+		throw new ServerError('Analytics history is not available right now; try again shortly', 503);
 	return opened;
 }
 
@@ -121,5 +158,7 @@ export function resetHistoryForTests(tiers?: Tier[]): void {
 	tiersOverride = tiers;
 	unavailable = false;
 	retryOpenAt = 0;
+	mayHoldCutover = undefined;
+	tableOnly = false;
 	store = undefined;
 }

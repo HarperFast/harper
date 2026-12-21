@@ -26,7 +26,7 @@ import {
 import { getTransactionQueueDepths, setCommitLatencyRecorder } from '../DatabaseTransaction.ts';
 import { contextStorage } from '../transaction.ts';
 import { RocksDatabase, type TransactionLogStats } from '@harperfast/rocksdb-js';
-import { closeHistoryStore, historyActive, newestHistoryCycleTime, writeHistoryCycle } from './history.ts';
+import { closeHistoryStore, historyTakesCycle, newestHistoryCycleTime, writeHistoryCycle } from './history.ts';
 import type { Cycle } from './historyStore.ts';
 import { type Histogram, HistogramSum, PERCENTILES, PERCENTILE_FRACTIONS, binValues } from './historyHistogram.ts';
 
@@ -1363,7 +1363,7 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 	}
 	// was the last aggregation too recent to calculate a whole period?
 	if (!aggregationBehind && lastForPeriod !== undefined && Date.now() - toPeriod < lastForPeriod) return;
-	historyCycle = historyActive() ? { rows: [], min: undefined } : undefined;
+	historyCycle = historyTakesCycle() ? { rows: [], min: undefined } : undefined;
 	// Taken once: a cycle that fails after this does not see the period again, so its rows are never stored twice.
 	const reported = waitingPeriods.take();
 	aggregationBehind = Boolean(reported?.sealed);

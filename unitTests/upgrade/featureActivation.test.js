@@ -34,6 +34,7 @@ const SUPER_USER = { hdb_user: { username: 'admin', role: { permission: { super_
 const ENV_LAYERS = ['HARPER_DEFAULT_CONFIG', 'HARPER_CONFIG', 'HARPER_SET_CONFIG'];
 
 describe('rollbackVersion and the features it holds', () => {
+	let originalConfig;
 	let baseConfig;
 	let savedSourceRecord;
 	const savedLayers = {};
@@ -43,7 +44,11 @@ describe('rollbackVersion and the features it holds', () => {
 		registered.push(feature);
 		return feature;
 	};
-	const status = () => getFeatureActivationStatus();
+	// without the running build's own feature, which another module may have registered
+	const status = () => {
+		const { features, ...rest } = getFeatureActivationStatus();
+		return { ...rest, features: features.filter(({ name }) => name !== 'analyticsHistory') };
+	};
 	const statusOf = (name) => status().features.find((feature) => feature.name === name);
 	const settingInFile = () => YAML.parse(fs.readFileSync(CONFIG_FILE, 'utf8')).rollbackVersion;
 
@@ -79,9 +84,17 @@ describe('rollbackVersion and the features it holds', () => {
 			savedLayers[layer] = process.env[layer];
 			delete process.env[layer];
 		}
-		baseConfig = fs.readFileSync(CONFIG_FILE, 'utf8');
+		originalConfig = fs.readFileSync(CONFIG_FILE, 'utf8');
 		savedSourceRecord = readConfigSourceRecord();
-		assert.strictEqual(YAML.parse(baseConfig).rollbackVersion, undefined, 'the test root starts without the setting');
+		assert.strictEqual(
+			YAML.parse(originalConfig).rollbackVersion,
+			undefined,
+			'the test root starts without the setting'
+		);
+		// an explicit setting keeps that feature out of what is held and what an activation turns on
+		const doc = YAML.parseDocument(originalConfig);
+		doc.setIn(['analytics', 'history'], false);
+		baseConfig = String(doc);
 	});
 
 	afterEach(() => {
@@ -91,6 +104,7 @@ describe('rollbackVersion and the features it holds', () => {
 
 	after(() => {
 		for (const layer of ENV_LAYERS) if (savedLayers[layer] !== undefined) process.env[layer] = savedLayers[layer];
+		baseConfig = originalConfig;
 		startProcess(undefined, undefined);
 		writeConfigSourceRecord(savedSourceRecord);
 	});

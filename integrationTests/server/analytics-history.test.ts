@@ -2,7 +2,8 @@
  * harper#5438: with `analytics.history` on, get_analytics, list_metrics and describe_metric read the node's tiered
  * history store, and the part of a window before the store's first record still comes from hdb_analytics, which gets
  * no row once the setting is on. The node
- * runs first with the setting off (table rows only, no store directory), then restarts with it on.
+ * runs first with the setting off (table rows only, no store directory), then restarts with it on. A new install
+ * that does not set it is a second suite: the store from the first cycle on.
  *
  *   npm run build && npm run test:integration -- "integrationTests/server/analytics-history.test.ts"
  */
@@ -70,7 +71,7 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 
 	before(async () => {
 		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
-			config: { threads: { count: 1 }, analytics: { aggregatePeriod: 1 } },
+			config: { threads: { count: 1 }, analytics: { aggregatePeriod: 1, history: false } },
 		});
 		await connect();
 		beforeEnable = Date.now() - 1000;
@@ -216,5 +217,48 @@ suite('analytics history store (harper#5438)', (ctx: ContextWithHarper) => {
 		const names = described.attributes.map((attribute: any) => attribute.name);
 		for (const name of ['node', 'id', 'metric', 'path', 'count', 'mean', 'p90', 'period', 'time'])
 			ok(names.includes(name), `${name} in ${names.join()}`);
+	});
+});
+
+suite('analytics history on a new install that does not set it', (ctx: ContextWithHarper) => {
+	before(async () => {
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
+			config: { threads: { count: 1 }, analytics: { aggregatePeriod: 1 } },
+		});
+	});
+
+	after(async () => {
+		await teardownHarper(ctx);
+	});
+
+	test('answers all three operations from the store, and hdb_analytics never gets a row', async () => {
+		const client = createApiClient(ctx.harper);
+		const response = await fetch(`${client.restURL}/HistoryProbe/`, {
+			method: 'POST',
+			headers: { 'Authorization': client.headers.Authorization as string, 'Content-Type': 'application/json' },
+			body: JSON.stringify({ values: VALUES }),
+		});
+		strictEqual(response.status, 200);
+		const deadline = Date.now() + 60_000;
+		let rows: any[] = [];
+		while (!rows.length) {
+			ok(Date.now() < deadline, 'the aggregate became readable');
+			await sleep(250);
+			rows = await sendOperation(ctx.harper, { operation: 'get_analytics', metric: METRIC, start_time: 1 });
+		}
+		strictEqual(rows.find((row) => row.path === 'p').count, VALUES.length);
+		const metrics = await sendOperation(ctx.harper, { operation: 'list_metrics', metric_types: ['custom'] });
+		ok(metrics.includes(METRIC), metrics.join());
+		const described = await sendOperation(ctx.harper, { operation: 'describe_metric', metric: METRIC });
+		ok(described.attributes.some((attribute: any) => attribute.name === 'p90'));
+		ok(existsSync(join(ctx.harper.dataRootDir, 'database', '`analytics`', 'history', 'CURRENT')));
+		const inTable = await sendOperation(ctx.harper, {
+			operation: 'search_by_conditions',
+			database: 'system',
+			table: 'hdb_analytics',
+			get_attributes: ['id', 'metric'],
+			conditions: [{ search_attribute: 'id', search_type: 'greater_than_equal', search_value: [1] }],
+		});
+		deepStrictEqual(inTable, []);
 	});
 });
