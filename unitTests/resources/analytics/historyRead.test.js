@@ -21,7 +21,8 @@ const {
 	resetHistoryForTests,
 	HISTORY_DIR,
 } = require('#src/resources/analytics/history');
-const { historyConfigured } = require('#src/resources/analytics/historyConfig');
+const { historyConfigured, historyReadable } = require('#src/resources/analytics/historyConfig');
+const { analyticsReplicates } = require('#src/resources/analytics/metadata');
 const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 const { EventLoopBudget } = require('#src/utility/eventLoopBudget');
 const { activateFeatures, resetFeatureActivationForTests } = require('#src/upgrade/featureActivation');
@@ -659,6 +660,14 @@ describe('analytics history reads', function () {
 			]) {
 				await withSetting(name, value, () => assert.strictEqual(historyConfigured(), false, name));
 			}
+		});
+
+		it('follows whether hdb_analytics replicates when analytics.replicate is absent, as a config upgraded from before 4.6 has it', async () => {
+			startAs(undefined);
+			assert.deepStrictEqual([analyticsReplicates(), historyReadable()], [false, true]);
+			await withSetting(CONFIG_PARAMS.ANALYTICS_REPLICATE, undefined, () =>
+				assert.deepStrictEqual([analyticsReplicates(), historyReadable(), historyConfigured()], [true, false, false])
+			);
 		});
 
 		it('held by rollbackVersion, leaves analytics on the table until activate_features, then takes over from the next cycle without a restart', async () => {

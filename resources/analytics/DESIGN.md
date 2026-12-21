@@ -166,7 +166,7 @@ The store is opened and read only on the main thread (`getHistoryStore`); `choos
 operations from a worker, and the bridge streams `get_analytics` rows back over a transferred port
 (`STREAMED_RESULT_OPERATIONS`; the rows are pulled after the request context exits). Reads follow the same rule
 as cycles when the store cannot be consulted (`historyStoreForRead`). It stands aside while `hdb_analytics` replicates
-(`historyReadable`); a node that writes none (`historyConfigured`: read-only, or no aggregation) still reads a store
+(`historyReadable`, asking the `analyticsReplicates` that `databases.ts` asks); a node that writes none (`historyConfigured`: read-only, or no aggregation) still reads a store
 that may hold a cutover, and creates none, and its directory is nested under `` `analytics` `` so no database scan opens it. Pinned by
 `historyRead.test.js`, `historyStore.test.js` and `historyRecord.test.js`.
 

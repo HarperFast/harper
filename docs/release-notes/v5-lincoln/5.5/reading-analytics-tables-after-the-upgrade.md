@@ -5,7 +5,7 @@ order: 25
 
 ### Queries on the Analytics Tables See No New Rows After the Upgrade
 
-From the first start of 5.5, on an upgraded node as on a new one, Harper keeps analytics in the node's own [history store](/reference/v5/analytics/overview#analyticshistory) by default. (Some settings [keep it off](/reference/v5/analytics/overview#analyticshistory), such as `analytics.replicate`.) A query that reads the `system` tables itself (`search_by_conditions` and the other search operations, SQL, or the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter)) gets no error. It sees this:
+From the first start of 5.5, on an upgraded node as on a new one, Harper keeps analytics in the node's own [history store](/reference/v5/analytics/overview#analyticshistory) by default. (Some settings [keep it off](/reference/v5/analytics/overview#analyticshistory). In particular, a node whose configuration does not set `analytics.replicate: false` replicates `hdb_analytics` and keeps writing it as before: check for the key if the node was first installed on 4.5 or earlier.) A query that reads the `system` tables itself (`search_by_conditions` and the other search operations, SQL, or the external [Prometheus exporter](https://github.com/HarperFast/prometheus-exporter)) gets no error. It sees this:
 
 - **`hdb_analytics`** keeps the rows from before the upgrade, until they expire, and gets no new ones.
 - **`hdb_raw_analytics`**, which the exporter's raw-table mode reads, [is no longer written](/reference/v5/analytics/overview#per-thread-reports), and Harper clears its old entries after the start. No setting brings it back. Read per-period values with `get_analytics` instead.
