@@ -683,13 +683,20 @@ function refuseScopedSourceWrite(tableClass: any, context: any): void {
 	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
 }
 
-/** An absent image is not checked. */
 function writeAllowed(matches: (record: any) => boolean, existing: any, next: any): boolean {
 	return (existing == null || matches(existing)) && (next == null || matches(next));
 }
 
-/** A `BigInt` attribute's coerced value, which `JSON.stringify` cannot write. */
-function typedJSONValue(_key: string, value: any): any {
+/**
+ * Coerced values `JSON.stringify` cannot write, or writes alike: a `BigInt`, and a `Date`, which it writes as null when
+ * it is invalid (seen here before its `toJSON`).
+ */
+function typedJSONValue(this: any, key: string, value: any): any {
+	const original = this[key];
+	if (original instanceof Date) {
+		const time = original.getTime();
+		return { date: Number.isNaN(time) ? 'invalid' : time };
+	}
 	return typeof value === 'bigint' ? { bigint: value.toString() } : value;
 }
 
@@ -3689,7 +3696,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		/**
 		 * How `@rowAccess` scopes `context`'s principal (the current request's by default) on this table, for a component
-		 * that checks rows itself. The role's permissions are not part of it.
+		 * that checks rows itself. The role's permissions are not part of it, and with no context every row is allowed.
 		 */
 		static rowAccessFor(context: any = contextStorage.getStore(), kind: 'read' | 'write' = 'read'): RowAccessBinding {
 			if (kind !== 'read' && kind !== 'write')
@@ -3708,7 +3715,15 @@ export function makeTable(options): TableResourceClass {
 				return (unscopedBindings.sourced ??= rowAccessBinding(kind, false));
 			const bindingKey = kind + 'Binding';
 			if (cached[bindingKey]) return cached[bindingKey];
-			const matches = rowPredicateFor(cached, kind, scope, user);
+			let matches: (record: any) => boolean;
+			try {
+				matches = rowPredicateFor(cached, kind, scope, user);
+			} catch (error) {
+				// the coercion error quotes the claim, which a component may log
+				if (error?.statusCode === 400)
+					throw new ClientError("A claim the @rowAccess rules bind cannot be coerced to its attribute's type");
+				throw error;
+			}
 			return (cached[bindingKey] = rowAccessBinding(kind, cached[kind + 'Prepared'], matches));
 		}
 		/**
@@ -15394,7 +15409,10 @@ export function makeTable(options): TableResourceClass {
 			allows,
 			get key() {
 				return (key ??= createHash('sha256')
-					.update(JSON.stringify([databaseName, tableName, kind, prepared], typedJSONValue))
+					.update(
+						// a branch shares its base's database name
+						JSON.stringify([databaseName, isBranch ? databasePath : null, tableName, kind, prepared], typedJSONValue)
+					)
 					.digest('base64url'));
 			},
 		});

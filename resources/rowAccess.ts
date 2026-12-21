@@ -46,7 +46,7 @@ export interface RowAccessBinding {
 	 * neither, a scoped principal is allowed nothing.
 	 */
 	readonly allows: (record: any, next?: any) => boolean;
-	/** The same for every principal the rules bind to the same rows of this table, for the same kind; else another. */
+	/** Names the rows the rules bind the principal to on this table, for this kind: one key, the same rows. */
 	readonly key: string;
 }
 

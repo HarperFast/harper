@@ -285,6 +285,11 @@ describe('@rowAccess (#5166)', () => {
 					id: ID @primaryKey
 					ownerId: String @indexed
 				}
+				type RowAccessRanked @table(database: "row_access_test") @rowAccess(read: "rank==$user.claims.rank") {
+					id: ID @primaryKey
+					rank: Int @indexed
+					since: Date @indexed
+				}
 				type RowAccessLibrary @table(database: "row_access_test") {
 					id: ID @primaryKey
 					shelfId: ID
@@ -644,7 +649,6 @@ describe('@rowAccess (#5166)', () => {
 					],
 					[true, true, true, false, false, false, false]
 				);
-				// the same answers a write gets
 				await Notes.put('bw1', { ownerId: 'bob', shared: false }, { user: bob });
 				await assert.rejects(async () => Notes.put('bw2', { ownerId: 'alice' }, { user: bob }), { statusCode: 403 });
 				await assert.rejects(async () => Notes.put('bw1', { ownerId: 'alice' }, { user: bob }), { statusCode: 403 });
@@ -722,6 +726,19 @@ describe('@rowAccess (#5166)', () => {
 				);
 				assert.strictEqual(Bound.rowAccessFor({ user: bob }).allows(row), true, 'its reads are scoped as before');
 				assert.strictEqual(Bound.rowAccessFor({ user: admin }, 'write').allows(row, row), true);
+			});
+
+			it('refuses a claim it cannot coerce without quoting it, and binds the next principal', () => {
+				const Ranked = databases.row_access_test.RowAccessRanked;
+				assert.throws(
+					() => Ranked.rowAccessFor({ user: principal('r1', { rank: 'private-rank' }) }),
+					(error) => error.statusCode === 400 && !error.message.includes('private-rank') && error.cause === undefined
+				);
+				const ranked = Ranked.rowAccessFor({ user: principal('r2', { rank: 7 }) });
+				assert.deepStrictEqual(
+					[ranked.allows({ id: 'x', rank: 7 }), ranked.allows({ id: 'y', rank: 8 })],
+					[true, false]
+				);
 			});
 		});
 
