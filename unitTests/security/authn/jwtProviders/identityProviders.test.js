@@ -1560,40 +1560,57 @@ describe('identity providers (#5166)', function () {
 					});
 				}
 
-				it('withholds the PUBREL it owes at a reconnect that resets it for a rule change', async () => {
-					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
-					Durable.setRowAccess({ read: 'id==$user.id' });
-					const clientId = `idp-durable-${++sequence}`;
-					let client = await subscribed(clientId, 2);
-					const id = client.session.user.id;
-					const pubrels = () => client.parse().filter((packet) => packet.cmd === 'pubrel');
-					try {
-						await Durable.put(id, { notes: 'held' });
-						const publish = await waitFor(() => client.parse().find((packet) => packet.cmd === 'publish'), {
-							message: 'no PUBLISH',
-						});
-						assert.strictEqual(publish.qos, 2);
-						client.socket.handlers.message(
-							mqttPacket.generate({ cmd: 'pubrec', messageId: publish.messageId }, { protocolVersion: 5 })
-						);
-						await waitFor(() => pubrels().length > 0, { message: 'no PUBREL' });
-						client.socket.handlers.close?.();
-						await client.session.writes;
-						client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
-						await waitFor(() => pubrels().length > 0, { message: 'no PUBREL owed under the same rules' });
-						client.socket.handlers.close?.();
-						await client.session.writes;
-						Durable.setRowAccess({ read: 'id=sw=$user.id' });
-						client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
-						const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
-						await waitFor(disconnect, { message: 'no DISCONNECT after resuming under other rules' });
-						assert.strictEqual(disconnect().reasonCode, 0x98);
-						assert.deepStrictEqual(pubrels(), []);
-						assert.strictEqual(await reconnectsClean(client, clientId), true);
-					} finally {
-						await Durable.delete(id);
-					}
-				});
+				for (const unsubscribes of [false, true]) {
+					it(`discards it before CONNACK when it owes a PUBREL for rows the rules no longer bind it to${unsubscribes ? ', after an UNSUBSCRIBE' : ''}`, async () => {
+						applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+						Durable.setRowAccess({ read: 'id==$user.id' });
+						const clientId = `idp-durable-${++sequence}`;
+						let client = await subscribed(clientId, 2);
+						const id = client.session.user.id;
+						const pubrels = () => client.parse().filter((packet) => packet.cmd === 'pubrel');
+						try {
+							await Durable.put(id, { notes: 'held' });
+							const publish = await waitFor(() => client.parse().find((packet) => packet.cmd === 'publish'), {
+								message: 'no PUBLISH',
+							});
+							assert.strictEqual(publish.qos, 2);
+							const pubrec = mqttPacket.generate(
+								{ cmd: 'pubrec', messageId: publish.messageId },
+								{ protocolVersion: 5 }
+							);
+							client.socket.handlers.message(pubrec);
+							await waitFor(() => pubrels().length > 0, { message: 'no PUBREL' });
+							if (unsubscribes) {
+								client.socket.handlers.message(
+									mqttPacket.generate(
+										{ cmd: 'unsubscribe', messageId: 4, unsubscriptions: ['IdpDurableNotes/#'] },
+										{ protocolVersion: 5 }
+									)
+								);
+								await waitFor(() => client.parse().find((packet) => packet.cmd === 'unsuback'), {
+									message: 'no UNSUBACK',
+								});
+							}
+							client.socket.handlers.close?.();
+							await client.session.writes;
+							client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+							assert.strictEqual(client.connack.sessionPresent, true);
+							await waitFor(() => pubrels().length > 0, { message: 'no PUBREL owed under the same rules' });
+							client.socket.handlers.close?.();
+							await client.session.writes;
+							Durable.setRowAccess({ read: 'id=sw=$user.id' });
+							client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+							assert.strictEqual(client.connack.sessionPresent, false);
+							// a PUBREC sent again for it finds no exchange
+							client.socket.handlers.message(pubrec);
+							const refused = await waitFor(() => pubrels()[0], { message: 'no reply to the repeated PUBREC' });
+							assert.deepStrictEqual([pubrels().length, refused.reasonCode], [1, 0x92]);
+						} finally {
+							client.socket.handlers.close?.();
+							await Durable.delete(id);
+						}
+					});
+				}
 
 				it('resets it when the connection notices any rule change, so the next CONNECT starts clean', async () => {
 					const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');

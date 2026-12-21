@@ -3,7 +3,7 @@ import hdbLogger from '../utility/logging/harper_logger.ts';
 import { coalesceRefresh } from '../utility/coalesceRefresh.ts';
 import { AccessViolation, RowAccessRulesChangedError } from '../utility/errors/hdbError.ts';
 import type { UserChange } from '../security/user.ts';
-import { CLOSES_WHEN_ENDED } from '../resources/IterableEventQueue.ts';
+import { CLOSES_WHEN_ENDED, IterableEventQueue } from '../resources/IterableEventQueue.ts';
 
 /**
  * Continuous re-authorization for live subscriptions (#1414).
@@ -64,7 +64,6 @@ interface LiveSubscription {
 	heapIndex: number;
 	/** Set when re-authorization, rather than its owner, removed it. */
 	revoked?: boolean;
-	/** The error re-authorization ended it with. */
 	revokedWith?: Error;
 }
 
@@ -374,41 +373,14 @@ function untrackOnClose(this: any) {
 	untrack(this[REGISTERED_ENTRY]);
 }
 function endSubscription(subscription: any, error?: Error) {
-	if (error && subscription.close) return closeThenEnd(subscription, error);
+	// Harper's queue delivers the error as its last value, so its consumer learns why it ended; an end() first would
+	// discard it. Its own close listener ends it. Another stream's close() promises neither.
+	if (error && subscription instanceof IterableEventQueue) return subscription.close(error);
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
 	if (subscription.end) return subscription.end();
 	if (subscription.close) return subscription.close();
 	if (subscription.emit) return subscription.emit('close');
 	return subscription.return?.();
-}
-
-const CLOSE_GRACE_MS = 1000;
-/**
- * A queue closed with an error delivers it as its last value, which is how its consumer learns why it ended, so end()
- * waits for the close: run together, an end() that closes the queue first discards that value. end() still runs, for
- * a stream that leaves its teardown to it, once the close settles or after CLOSE_GRACE_MS if it does not.
- */
-async function closeThenEnd(subscription: any, error: Error) {
-	let closing: Promise<unknown>;
-	try {
-		closing = Promise.resolve(subscription.close(error));
-	} catch (failure) {
-		closing = Promise.reject(failure);
-	}
-	let grace: ReturnType<typeof setTimeout>;
-	await Promise.race([
-		closing.then(
-			() => {},
-			() => {}
-		),
-		new Promise<void>((resolve) => {
-			grace = setTimeout(resolve, CLOSE_GRACE_MS);
-			grace.unref?.();
-		}),
-	]);
-	clearTimeout(grace);
-	await subscription.end?.();
-	await closing;
 }
 
 /** Untrack first: a teardown (`revoke`, or ending the subscription) that hangs or fails must not wedge a pass or be re-entered by a later one. */

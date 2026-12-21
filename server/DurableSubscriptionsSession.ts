@@ -72,6 +72,8 @@ function getDurableSession() {
 				},
 				{ name: 'awaitingRelease', type: 'array' },
 				{ name: 'awaitingCompletion', type: 'array' },
+				// [messageId, database, table, rowScope] of a PUBREL owed for a delivery a table scoped
+				{ name: 'owedScopes', type: 'array' },
 				{ name: 'incarnation', type: 'string' },
 			],
 		});
@@ -345,8 +347,15 @@ export async function getSession({
 	if (properties?.sessionExpiryInterval > 0) nonDurable = false;
 	if (sessionId && !nonDurable) {
 		let sessionResource = await getDurableSession().get(sessionId, { returnNonexistent: true });
-		if (sessionResource && !sessionRecordResumable(sessionResource)) {
-			warn(`Resetting MQTT session ${sessionId}: a subscription's position can no longer resume here`);
+		const refusal = !sessionResource
+			? undefined
+			: !sessionRecordResumable(sessionResource)
+				? "a subscription's position can no longer resume here"
+				: owesRescopedRelease(sessionResource, user)
+					? 'it owes a QoS 2 release for rows its @rowAccess rules no longer bind it to'
+					: undefined;
+		if (refusal) {
+			warn(`Resetting MQTT session ${sessionId}: ${refusal}`);
 			try {
 				await getDurableSession().delete(sessionId);
 			} catch (error) {
@@ -1697,6 +1706,25 @@ function commitSaveGroup(group: GroupedSave[]): Promise<unknown> {
  * decides after CONNACK; a checkpoint names origin keys, so one an entry resumes from is checked here whichever
  * node issued it, record topics too. A resource that is not a table is left to its own subscribe.
  */
+/**
+ * A released QoS 2 message is the client's to act on, and the reset a resume under other rules makes cannot recall it,
+ * so a session owing one for rows its table no longer binds the principal to is not resumed.
+ */
+function owesRescopedRelease(record: any, user: any): boolean {
+	if (!record.owedScopes) return false;
+	const owed = new Set(record.awaitingCompletion || []);
+	const context = { user };
+	for (const [messageId, databaseName, tableName, rowScope] of record.owedScopes) {
+		if (!owed.has(messageId)) continue;
+		try {
+			const Table = getDatabases()[databaseName]?.[tableName];
+			if ((Table?._rowScopeKey?.(context) ?? null) !== rowScope) return true;
+		} catch {
+			return true;
+		}
+	}
+	return false;
+}
 function sessionRecordResumable(record: any): boolean {
 	for (const entry of record.subscriptions || []) {
 		const match = resources.getMatch(entry.topic.split('?')[0], 'mqtt');
@@ -1804,6 +1832,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	receiptsReclaimedAt?: number;
 	/** Set while the final save waits for inbound publishes; `sealed` follows once it is taken. */
 	sealing = false;
+	/** The database, table and row scope each owed PUBREL's delivery was bound to, by packet id. */
+	owedScopes: Map<number, [string, string, string | null]> | undefined;
 	fencedTopics: Set<string> | undefined;
 	/** Packet ids of inbound QoS 2 publishes still waiting behind another publish to their topic. */
 	unstarted: Set<number> | undefined;
@@ -1820,6 +1850,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		}
 		for (const messageId of record?.awaitingCompletion || []) {
 			(this.awaitingCompletion ??= new Map()).set(messageId, true);
+		}
+		for (const [messageId, ...scope] of record?.owedScopes || []) {
+			if (this.awaitingCompletion?.has(messageId)) (this.owedScopes ??= new Map()).set(messageId, scope);
 		}
 		for (const entry of record?.subscriptions || []) {
 			const { qos, topic, startTime, databaseGeneration, checkpoint } = entry;
@@ -1864,24 +1897,6 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	}
 	resume() {
 		return this.inOrder(() => this.resumeTopics());
-	}
-	/** Whether a topic's saved row scope is not the one its table binds this principal to now, which resume() refuses. */
-	savedScopeChanged(): boolean {
-		const context = this.createContext();
-		for (const { entry } of this.topics.values()) {
-			if (entry.rowScope === undefined) continue;
-			const searchIndex = entry.topic.indexOf('?');
-			const Resource = resources.getMatch(searchIndex > -1 ? entry.topic.slice(0, searchIndex) : entry.topic, 'mqtt')
-				?.Resource as any;
-			// a resource that is not a table can subscribe any table, so only resume() can tell
-			if (typeof Resource?._rowScopeKey !== 'function') continue;
-			try {
-				if (Resource._rowScopeKey(context) !== entry.rowScope) return true;
-			} catch {
-				return true;
-			}
-		}
-		return false;
 	}
 	async resumeTopics() {
 		if (this.topics.size > 0) this.startCheckpoints();
@@ -2237,6 +2252,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		}
 		if (failed) return true;
 		this.advancePositions(false);
+		const scopedBy = state?.subscription?.rowScopeTable;
+		if (scopedBy) (this.owedScopes ??= new Map()).set(messageId, [...scopedBy, state.subscription.rowScope ?? null]);
 		return this.owePubrel(messageId);
 	}
 	takeResend(messageId: number): { state: TopicState; identity: DeliveryIdentity } | undefined {
@@ -2265,6 +2282,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		return saved;
 	}
 	completed(messageId: number) {
+		this.owedScopes?.delete(messageId);
 		// one not yet saved only has its PUBREL sent again after a reconnect, which the client completes again
 		if (this.awaitingCompletion?.delete(messageId)) {
 			this.dirty = true;
@@ -2686,7 +2704,14 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (exchange.published && !exchange.release) awaitingRelease.push(messageId);
 		}
 		if (awaitingRelease.length > 0) record.awaitingRelease = awaitingRelease;
-		if (this.awaitingCompletion?.size > 0) record.awaitingCompletion = [...this.awaitingCompletion.keys()];
+		if (this.awaitingCompletion?.size > 0) {
+			record.awaitingCompletion = [...this.awaitingCompletion.keys()];
+			const owedScopes = [];
+			for (const [messageId, scope] of this.owedScopes ?? []) {
+				if (this.awaitingCompletion.has(messageId)) owedScopes.push([messageId, ...scope]);
+			}
+			if (owedScopes.length > 0) record.owedScopes = owedScopes;
+		}
 		return record;
 	}
 	persist(): Promise<void> {

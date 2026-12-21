@@ -958,8 +958,11 @@ const SCOPE_PARTS = 9;
 const FILTER_KEY_PART = 8;
 // 5.5.0-alpha.1 appended the digest to the filter key
 const LEGACY_ROW_SCOPE = /(?:^|\|)rowAccess:[\w-]{43}$/;
-/** `scope` without its bound `@rowAccess` read scope, or undefined when it is not a `checkpointScope`. */
-export function scopeWithoutRowAccess(scope: string): string | undefined {
+/**
+ * `scope` without its bound `@rowAccess` read scope, or undefined when it is not a `checkpointScope`. `legacyDigest`
+ * also reads one at the end of a nine-part scope's filter key, which only a request now scoped can have been issued.
+ */
+export function scopeWithoutRowAccess(scope: string, legacyDigest: boolean): string | undefined {
 	let parts: unknown;
 	try {
 		parts = JSON.parse(scope);
@@ -968,7 +971,8 @@ export function scopeWithoutRowAccess(scope: string): string | undefined {
 	}
 	if (!Array.isArray(parts) || (parts.length !== SCOPE_PARTS && parts.length !== SCOPE_PARTS + 1)) return undefined;
 	const filterKey = parts[FILTER_KEY_PART];
-	const legacy = parts.length === SCOPE_PARTS && typeof filterKey === 'string' && LEGACY_ROW_SCOPE.exec(filterKey);
+	const legacy =
+		legacyDigest && parts.length === SCOPE_PARTS && typeof filterKey === 'string' && LEGACY_ROW_SCOPE.exec(filterKey);
 	// with no separator before the digest, there was no application key
 	if (legacy) parts[FILTER_KEY_PART] = legacy[0].startsWith('|') ? filterKey.slice(0, legacy.index) : null;
 	return JSON.stringify(parts.slice(0, SCOPE_PARTS));

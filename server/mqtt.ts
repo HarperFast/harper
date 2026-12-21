@@ -1423,17 +1423,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					});
 					session.setListener(listener);
 					if (session.sessionWasPresent) {
-						const releaseOwed = () => {
-							for (const messageId of session.awaitingCompletion?.keys() ?? [])
-								generateAndSendPacket({ cmd: 'pubrel', messageId, reasonCode: 0 });
-						};
-						// a PUBREL releases a row sent under the saved row scope, which resume() resets the session for if the
-						// rules no longer bind it
-						const scopeChanged = (session.awaitingCompletion?.size ?? 0) > 0 && session.savedScopeChanged?.() === true;
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
-						if (!scopeChanged) releaseOwed();
+						for (const messageId of session.awaitingCompletion?.keys() ?? [])
+							generateAndSendPacket({ cmd: 'pubrel', messageId, reasonCode: 0 });
 						await session.resume();
-						if (scopeChanged && !session.terminated) releaseOwed();
 					}
 					break;
 				case 'subscribe':
@@ -1530,6 +1523,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					const failed = packet.reasonCode >= 0x80;
 					const known = await session.received(packet.messageId, failed);
 					if (failed) break;
+					// a rule change while its save ran resets the session, so the client is not released a row it now excludes
+					if (connection.closing || providerChanged()) break;
 					if (known) {
 						// a successful PUBREL is the same four bytes in every protocol version
 						const pubrel = Buffer.allocUnsafe(4);

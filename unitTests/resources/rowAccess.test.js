@@ -911,11 +911,11 @@ describe('@rowAccess (#5166)', () => {
 			const unbound = (filterKey) =>
 				checkpointScope({ database: 'd', table: 't', target: null, collection: true, filterKey });
 			const digest = `rowAccess:${'A'.repeat(43)}`;
-			for (const filterKey of [undefined, '', 'feed'])
-				assert.strictEqual(
-					scopeWithoutRowAccess(unbound([filterKey, digest].filter((key) => key != null).join('|'))),
-					unbound(filterKey)
-				);
+			for (const filterKey of [undefined, '', 'feed']) {
+				const issued = unbound([filterKey, digest].filter((key) => key != null).join('|'));
+				assert.strictEqual(scopeWithoutRowAccess(issued, true), unbound(filterKey));
+				assert.strictEqual(scopeWithoutRowAccess(issued, false), issued, 'an application key is kept whole');
+			}
 		});
 
 		it('refuses a checkpoint issued under another bound row scope with RowAccessRulesChangedError', async function () {
@@ -966,6 +966,21 @@ describe('@rowAccess (#5166)', () => {
 					(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)
 				);
 			}
+			// an unscoped subscriber's application key that ends the way an alpha.1 digest does is its own
+			const unscoped = Notes.subscribe(
+				{
+					isCollection: true,
+					omitCurrent: true,
+					filterKey: 'feed',
+					resume: tokenFor(undefined, undefined, `feed|${digest(bound)}`),
+				},
+				undefined,
+				{ user: admin }
+			);
+			await assert.rejects(
+				unscoped,
+				(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)
+			);
 		});
 
 		it('sends a scoped subscriber no event without a row, whatever its eventFilter admits', async () => {

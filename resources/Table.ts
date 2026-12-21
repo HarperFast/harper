@@ -11501,7 +11501,8 @@ export function makeTable(options): TableResourceClass {
 				}
 				if (checkpointToken.scope !== scope() && !(rowScopeKey && checkpointToken.scope === scope('legacy'))) {
 					// the same subscription under another bound row scope: rows the client holds may be outside this one
-					if (scopeWithoutRowAccess(checkpointToken.scope) === scope('unbound')) throw new RowAccessRulesChangedError();
+					if (scopeWithoutRowAccess(checkpointToken.scope, Boolean(rowScopeKey)) === scope('unbound'))
+						throw new RowAccessRulesChangedError();
 					throw new ClientError('The checkpoint was issued for a different subscription scope', 409);
 				}
 				// read before the admission, so a change that lands during it is seen at the first recheck
@@ -11645,6 +11646,8 @@ export function makeTable(options): TableResourceClass {
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
 			subscription.rowScope = rowScopeKey ?? null;
+			// what a durable session checks a QoS 2 release it owes against at a reconnect
+			if (isRowScopedUser((this.getContext() as any)?.user)) subscription.rowScopeTable = [databaseName, tableName];
 			if (request.reportProgress && subscription.reportsProgress) {
 				state.reportingProgress = state.closesOnGap = true;
 				trackSubscriptionProgress(
