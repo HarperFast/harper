@@ -4,7 +4,7 @@ import { decode, encode } from 'msgpackr';
 // recordLockTransport first, as every production load order does: it installs recordLockRpc's
 // ownership readers at module scope.
 import '#src/pro/replication/recordLockTransport';
-import '#src/pro/replication/recordLockRpc';
+import { executeDelegate, executeRecall } from '#src/pro/replication/recordLockRpc';
 import { OPERATION_REQUEST, replicateOverWS } from '#src/pro/replication/replicationConnection';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import '#src/server/serverHelpers/serverUtilities';
@@ -61,6 +61,10 @@ describe('operations from a peer whose node row arrived after it connected', fun
 	let sockets;
 
 	before(() => {
+		// recordLockRpc registers these at module scope, which does nothing when an earlier test file
+		// loaded it before serverUtilities installed registerOperation
+		server.registerOperation({ name: 'record_lock_delegate', execute: executeDelegate, httpMethod: 'POST' });
+		server.registerOperation({ name: 'record_lock_recall', execute: executeRecall, httpMethod: 'POST' });
 		previousNodes = server.nodes;
 	});
 	after(() => {
@@ -89,14 +93,14 @@ describe('operations from a peer whose node row arrived after it connected', fun
 			lookups++;
 			return row;
 		});
-		for (const operation of ['record_lock_delegate', 'record_lock_barrier']) {
+		for (const operation of ['record_lock_delegate', 'record_lock_recall']) {
 			const answer = await answerTo(socket, operation);
 			assert.ok(refusedAsNonNode(answer), `${operation} before the row: ${JSON.stringify(answer)}`);
 		}
 		const lookupsBeforeRow = lookups;
 
 		row = { name: PEER, replicates: true };
-		for (const operation of ['record_lock_delegate', 'record_lock_barrier']) {
+		for (const operation of ['record_lock_delegate', 'record_lock_recall']) {
 			const answer = await answerTo(socket, operation);
 			assert.ok(!refusedAsNonNode(answer), `${operation} after the row: ${JSON.stringify(answer)}`);
 			assert.strictEqual(answer.statusCode, 400);
@@ -186,7 +190,7 @@ describe('operations from a peer whose node row arrived after it connected', fun
 		it('shares one pending lookup, and starts another once it outlasts its bound', async () => {
 			const lookups = [];
 			const socket = open(localPrincipal(), () => new Promise((resolve) => lookups.push(resolve)));
-			const stalled = [answerTo(socket, 'record_lock_delegate'), answerTo(socket, 'record_lock_barrier')];
+			const stalled = [answerTo(socket, 'record_lock_delegate'), answerTo(socket, 'record_lock_recall')];
 			for (let turn = 0; turn < 20 && !lookups.length; turn++) await new Promise((resolve) => setImmediate(resolve));
 			assert.strictEqual(lookups.length, 1);
 			for (const answer of await Promise.all(stalled))
