@@ -454,7 +454,7 @@ const ABSENT_ENTRY = Object.freeze({
 });
 const KEEP_STALE = Object.freeze({ allowStaleWhileRevalidate: () => true });
 const sourceInstanceHooks = new WeakMap<object, boolean>();
-// On a source-fill context: itself, the cache table's class and the key being filled.
+// Marks a source-fill context: itself, the cache table's class and the filled key's stored form.
 const SOURCE_FILL = Symbol('sourceFill');
 const SOURCE_FILL_TABLE = Symbol('sourceFillTable');
 const SOURCE_FILL_ID = Symbol('sourceFillId');
@@ -7848,25 +7848,21 @@ export function makeTable(options): TableResourceClass {
 					if (options?.residencyId != undefined) residencyId = options.residencyId;
 					// options/context expiresAt are the most specific overrides, except that a source-applied write
 					// skips the context's: the apply loop shares one context (its first event, or the transaction
-					// event) across the whole source transaction. A source-fill context's expiresAt (or a copy's, unless
-					// the copy sets its own) is the cache record's, so it applies only to a write of the key being
-					// filled. A record @expiresAt field (resolved below, once
-					// recordToStore is merged) overrides the table default in both directions; the table default is
-					// the final fallback. -1 means no expiration.
+					// event) across the whole source transaction. A source-fill context's expiresAt is the cache
+					// record's, so only a write of the filled key takes it; a copy has its own. A record @expiresAt
+					// field (resolved below, once recordToStore is merged) overrides the table default in both
+					// directions; the table default is the final fallback. -1 means no expiration.
 					let expiresAt: number | undefined = options?.expiresAt ?? undefined;
 					if (expiresAt === undefined) {
 						const contextExpiresAt = context?.expiresAt;
-						if (contextExpiresAt != undefined && !options?.isNotification) {
-							const fill = (context as any)[SOURCE_FILL];
-							if (
-								!fill ||
-								// a copy carries the fill's symbols; one that set its own expiresAt keeps it
-								(fill !== context && contextExpiresAt !== fill.expiresAt) ||
+						if (
+							contextExpiresAt != undefined &&
+							!options?.isNotification &&
+							((context as any)[SOURCE_FILL] !== context ||
 								((context as any)[SOURCE_FILL_TABLE] === TableResource &&
-									writeKeyId((context as any)[SOURCE_FILL_ID]) === writeKeyId(id))
-							)
-								expiresAt = contextExpiresAt;
-						}
+									(context as any)[SOURCE_FILL_ID] === writeKeyId(id)))
+						)
+							expiresAt = contextExpiresAt;
 					}
 					let auditExpiresAt: number | undefined;
 					let additionalAuditRefs: Array<{ version: number; nodeId: number }> = []; // track additional audit refs to store
@@ -16819,7 +16815,7 @@ export function makeTable(options): TableResourceClass {
 		const sourceContext = {
 			[SOURCE_FILL]: null as object | null,
 			[SOURCE_FILL_TABLE]: TableResource,
-			[SOURCE_FILL_ID]: id,
+			[SOURCE_FILL_ID]: fillKey,
 			requestContext: context,
 			// provide access to previous data
 			replacingRecord: existingRecord,
@@ -16837,6 +16833,8 @@ export function makeTable(options): TableResourceClass {
 			replicatedConfirmation: 0,
 		};
 		sourceContext[SOURCE_FILL] = sourceContext;
+		// not copied by a spread: a copy's expiresAt is its writer's own
+		Object.defineProperty(sourceContext, 'expiresAt', { enumerable: false });
 		const responseHeaders = (context as any)?.responseHeaders;
 		return new Promise((resolve, reject) => {
 			// we don't want to wait for the transaction because we want to return as fast as possible

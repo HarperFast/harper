@@ -22,8 +22,8 @@ describe('A source fill expires only the cache record it resolves', function () 
 	const explicitDeadlines = new Map();
 
 	before(function () {
-		setupTestDBPath();
 		previousMainIsWorker = getWorkerIndex() === 0;
+		setupTestDBPath();
 		setMainIsWorker(true);
 		const cacheAttributes = [{ name: 'id', isPrimaryKey: true }, { name: 'name' }];
 		Cache = table({
@@ -37,9 +37,15 @@ describe('A source fill expires only the cache record it resolves', function () 
 			table: 'SiblingExpirySourceDeadlineCache',
 			database: 'test',
 			expiration: 3600,
+			eviction: 3600,
 			attributes: cacheAttributes,
 		});
-		SameKeyCache = table({ table: 'SiblingExpirySameKeyCache', database: 'test', attributes: cacheAttributes });
+		SameKeyCache = table({
+			table: 'SiblingExpirySameKeyCache',
+			database: 'test',
+			eviction: 3600,
+			attributes: cacheAttributes,
+		});
 		Permanent = table({
 			table: 'SiblingExpiryPermanent',
 			database: 'test',
@@ -68,7 +74,7 @@ describe('A source fill expires only the cache record it resolves', function () 
 				await Permanent.put(
 					`explicit-${id}`,
 					{ id: `explicit-${id}`, tag: 'explicit' },
-					{ transaction: context.transaction, expiresAt: explicitDeadline }
+					{ ...context, expiresAt: explicitDeadline }
 				);
 				return { id, name: 'name ' + id };
 			},
@@ -82,6 +88,7 @@ describe('A source fill expires only the cache record it resolves', function () 
 				context.expiresAt = deadline;
 				const record = { id, name: 'written by the source' };
 				await SameKeyCache.put(id, record, context);
+				await SameKeyCache.put(`other-${id}`, { id: `other-${id}`, name: 'neighbor' }, context);
 				return record;
 			},
 		});
@@ -150,5 +157,11 @@ describe('A source fill expires only the cache record it resolves', function () 
 		await SameKeyCache.get(id);
 		await waitFor(() => SameKeyCache.primaryStore.getEntry(id)?.expiresAt != undefined);
 		assert.equal(SameKeyCache.primaryStore.getEntry(id).expiresAt, sourceDeadlines.get(id));
+		await waitFor(() => SameKeyCache.primaryStore.getEntry(`other-${id}`));
+		const neighbor = SameKeyCache.primaryStore.getEntry(`other-${id}`);
+		assert.ok(
+			neighbor.expiresAt == undefined || neighbor.expiresAt < 0,
+			'another key of the table takes no source deadline'
+		);
 	});
 });
