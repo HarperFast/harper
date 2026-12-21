@@ -1472,7 +1472,6 @@ describe('identity providers (#5166)', function () {
 				noteRowAccessRulesChanged();
 				ping();
 				await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
-				// Administrative action
 				assert.strictEqual(disconnect().reasonCode, 0x98);
 				assert.match(disconnect().properties?.reasonString ?? '', /@rowAccess rules/);
 			});

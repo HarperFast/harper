@@ -894,7 +894,7 @@ describe('@rowAccess (#5166)', () => {
 			// checkpoints are issued and resumed on RocksDB only
 			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
 			const digest = (scope) => `rowAccess:${createHash('sha256').update(JSON.stringify(scope)).digest('base64url')}`;
-			const tokenFor = (filterKey, table = Notes.tableName) => ({
+			const tokenFor = (rowScope, table = Notes.tableName, filterKey) => ({
 				v: 1,
 				scope: checkpointScope({
 					database: Notes.databaseName,
@@ -903,6 +903,7 @@ describe('@rowAccess (#5166)', () => {
 					target: null,
 					collection: true,
 					filterKey,
+					rowScope,
 				}),
 				time: 10,
 				overlap: 0,
@@ -918,16 +919,19 @@ describe('@rowAccess (#5166)', () => {
 				(error) => error.code !== 'ROW_ACCESS_RULES_CHANGED' && !/different subscription scope/.test(error.message)
 			);
 			const other = { attribute: 'ownerId', comparator: 'equals', value: 'alice' };
-			for (const filterKey of [digest(other), undefined]) {
+			for (const rowScope of [digest(other), undefined]) {
 				await assert.rejects(
-					resume(tokenFor(filterKey)),
+					resume(tokenFor(rowScope)),
 					(error) => error.code === 'ROW_ACCESS_RULES_CHANGED' && error.statusCode === 409
 				);
 			}
-			await assert.rejects(
-				resume(tokenFor(digest(bound), 'AnotherTable')),
-				(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)
-			);
+			// another table, or an application filterKey that only resembles a row scope's digest, is another scope
+			for (const token of [tokenFor(digest(bound), 'AnotherTable'), tokenFor(undefined, undefined, digest(other))]) {
+				await assert.rejects(
+					resume(token),
+					(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)
+				);
+			}
 		});
 
 		it('sends a scoped subscriber no event without a row, whatever its eventFilter admits', async () => {

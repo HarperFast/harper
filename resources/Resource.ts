@@ -1346,6 +1346,7 @@ function registerLiveSubscriptionForContext(
 					if (!current) return false;
 					if (current !== providerPrincipal && context) (context as any).user = current;
 					providerPrincipal = current;
+					if (rowAccessRulesVersion() !== rulesAtAdmission) throw new RowAccessRulesChangedError();
 				}
 				fresh = viewer = providerPrincipal;
 			} else {
@@ -1382,8 +1383,7 @@ function registerLiveSubscriptionForContext(
 			}
 			// Re-run the same operation-level allowRead that granted the subscription.
 			if (!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)))) return false;
-			// read after every await: its scope was bound from the rules it was admitted with, and a principal that lost
-			// access is told so rather than to read again
+			// again after allowRead, which may await: its scope was bound from the rules it was admitted with
 			if (user._identityProvider === true && rowAccessRulesVersion() !== rulesAtAdmission)
 				throw new RowAccessRulesChangedError();
 			if (admittedAttributes === UNWATCHED_ATTRIBUTES) return true;

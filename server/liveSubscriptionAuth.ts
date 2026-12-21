@@ -359,8 +359,9 @@ function untrackOnClose(this: any) {
 }
 /** Returns what the teardown returns, so an async one's rejection is caught rather than left unhandled. */
 function endSubscription(subscription: any, error?: Error) {
-	// a queue closed with an error delivers it as its last value, which is how its consumer learns why it ended
-	if (error && subscription.close) return subscription.close(error);
+	// a queue closed with an error delivers it as its last value, which is how its consumer learns why it ended; end()
+	// still runs after it, for a stream that leaves its teardown to end()
+	if (error && subscription.close) return Promise.all([subscription.close(error), subscription.end?.()]);
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
 	if (subscription.end) return subscription.end();
 	if (subscription.close) return subscription.close();

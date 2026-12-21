@@ -11446,10 +11446,8 @@ export function makeTable(options): TableResourceClass {
 					rawEvents: request.rawEvents,
 					includeSuperseded: request.includeSuperseded ?? request.rawEvents,
 					onlyChildren: request.onlyChildren,
-					filterKey:
-						rowScopeKey && withRowScope
-							? [request.filterKey, rowScopeKey].filter((key) => key != null).join('|')
-							: request.filterKey,
+					filterKey: request.filterKey,
+					rowScope: withRowScope ? rowScopeKey : undefined,
 				});
 			const portable = request.portablePositions === true;
 			if (

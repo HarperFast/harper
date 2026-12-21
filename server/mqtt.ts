@@ -1023,9 +1023,12 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		return rowAccessRulesVersion() === rulesAtAuthentication ? false : 'rules';
 	}
-	/** A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. */
+	/**
+	 * A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. A rule change
+	 * alone is admitted, and its first packet or delivery resets the session (`providerChanged`).
+	 */
 	function admissionLapsed(): boolean {
-		return principalStale() !== false || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
+		return principalStale() === 'principal' || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
 	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);

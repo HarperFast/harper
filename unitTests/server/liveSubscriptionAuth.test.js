@@ -547,7 +547,7 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 				await new Promise((resolveTick) => setImmediate(resolveTick));
 				assert.strictEqual(closedWith.length, 1);
 				assert.ok(closedWith[0] instanceof RowAccessRulesChangedError);
-				assert.strictEqual(ended, 0, 'closed with the error rather than ended');
+				assert.strictEqual(ended, 1, 'end() still runs after the close');
 				assert.strictEqual(_liveSubscriptionCount(), 0);
 				assert.strictEqual(escaped.includes(failure), false, 'the rejected close escaped');
 			} finally {

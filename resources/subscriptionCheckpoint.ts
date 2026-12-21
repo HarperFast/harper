@@ -954,10 +954,8 @@ export function admitCheckpoint(
 	return { startByLog, boundaries, retainsZeroStarts };
 }
 
-/** Canonical scope identity: what a checkpoint's evaluation guarantee is bound to. */
-// the digest of a bound @rowAccess read scope that a row-scoped subscription adds to the end of its filterKey
-const ROW_ACCESS_SCOPE_KEY = /(?:^|\|)rowAccess:[\w-]+$/;
-/** `scope` without a bound `@rowAccess` read scope's digest, or undefined when it is not a `checkpointScope`. */
+const SCOPE_PARTS = 9;
+/** `scope` without its bound `@rowAccess` read scope, or undefined when it is not a `checkpointScope`. */
 export function scopeWithoutRowAccess(scope: string): string | undefined {
 	let parts: unknown;
 	try {
@@ -965,11 +963,11 @@ export function scopeWithoutRowAccess(scope: string): string | undefined {
 	} catch {
 		return undefined;
 	}
-	if (!Array.isArray(parts) || parts.length !== 9) return undefined;
-	if (typeof parts[8] === 'string') parts[8] = parts[8].replace(ROW_ACCESS_SCOPE_KEY, '') || null;
-	return JSON.stringify(parts);
+	if (!Array.isArray(parts) || (parts.length !== SCOPE_PARTS && parts.length !== SCOPE_PARTS + 1)) return undefined;
+	return JSON.stringify(parts.slice(0, SCOPE_PARTS));
 }
 
+/** Canonical scope identity: what a checkpoint's evaluation guarantee is bound to. */
 export function checkpointScope(parts: {
 	database: string;
 	table: string;
@@ -980,8 +978,10 @@ export function checkpointScope(parts: {
 	includeSuperseded?: boolean;
 	onlyChildren?: boolean;
 	filterKey?: string;
+	/** A digest of the principal's bound `@rowAccess` read scope; a scope without one has one part fewer. */
+	rowScope?: string;
 }): string {
-	return JSON.stringify([
+	const scope: unknown[] = [
 		parts.database,
 		parts.table,
 		parts.tableGeneration ?? null,
@@ -991,5 +991,7 @@ export function checkpointScope(parts: {
 		Boolean(parts.includeSuperseded),
 		Boolean(parts.onlyChildren),
 		parts.filterKey ?? null,
-	]);
+	];
+	if (parts.rowScope !== undefined) scope.push(parts.rowScope);
+	return JSON.stringify(scope);
 }
