@@ -79,7 +79,15 @@ describe('MQTT subscription delivery', function () {
 		if (!Resources.resources) Resources.resetResources();
 	});
 	afterEach(() => {
-		while (cleanups.length > 0) cleanups.pop()();
+		const failures = [];
+		while (cleanups.length > 0) {
+			try {
+				cleanups.pop()();
+			} catch (error) {
+				failures.push(error);
+			}
+		}
+		if (failures.length > 0) throw failures[0];
 	});
 
 	async function openSession(options) {
@@ -94,7 +102,6 @@ describe('MQTT subscription delivery', function () {
 		const records = 200;
 		let delivered = 0;
 		let deliveredWhenOtherWorkRan;
-		const sessions = [];
 		for (let i = 0; i < subscribers; i++) {
 			const session = await openSession({ clientId: `pacing-${name}-${i}`, user, clean: true });
 			session.setListener(() => {
@@ -103,7 +110,6 @@ describe('MQTT subscription delivery', function () {
 				return true;
 			});
 			await session.addSubscription({ topic: `${name}/#`, qos: 0, rh: 2 }, false);
-			sessions.push(session);
 		}
 		await transaction({}, async (context) => {
 			for (let i = 0; i < records; i++) await T.put(`r${i}`, { value: i }, context);
@@ -117,7 +123,6 @@ describe('MQTT subscription delivery', function () {
 			deliveredWhenOtherWorkRan <= 1000 + subscribers,
 			`${deliveredWhenOtherWorkRan} of ${subscribers * records} deliveries ran before the event loop turned`
 		);
-		for (const session of sessions) session.disconnect(true);
 	});
 
 	// A producer may reuse one id array across its events, changing its elements, so a topic is not cached by the
@@ -153,7 +158,6 @@ describe('MQTT subscription delivery', function () {
 			() => `expected 2 topics, received ${topics.length}`
 		);
 		assert.deepStrictEqual(topics, [`${name}/a/1`, `${name}/a/2`]);
-		session.disconnect(true);
 	});
 
 	// The budget is per event turn: deliveries in an earlier turn that did not spend it leave none of it spent.
@@ -203,7 +207,6 @@ describe('MQTT subscription delivery', function () {
 			burst = false;
 			assert.strictEqual(deliveredWhenOtherWorkRan, 996, 'the turn yielded on an earlier turn’s count');
 		}
-		for (const session of sessions) session.disconnect(true);
 	});
 
 	// A QoS 2 message's PUBREL waits on the save its PUBREC starts, and PUBRECs are read only between turns, so a turn
@@ -292,7 +295,6 @@ describe('MQTT subscription delivery', function () {
 		let delivered = 0;
 		let deliveredWhenRead;
 		probed.once('data', () => (deliveredWhenRead = delivered));
-		const sessions = [];
 		for (const id of ['a', 'b', 'c', 'd']) {
 			const session = await openSession({ clientId: `poll-${name}-${id}`, user, clean: true });
 			session.setListener(() => {
@@ -300,7 +302,6 @@ describe('MQTT subscription delivery', function () {
 				return true;
 			});
 			await session.addSubscription({ topic: `${name}/#`, qos: 2, rh: 2 }, false);
-			sessions.push(session);
 		}
 		triggered.once('data', () => {
 			for (let i = 0; i < 20; i++)
@@ -413,7 +414,6 @@ describe('MQTT subscription delivery', function () {
 			() => `expected 1 context delivery, received ${seen.length}`
 		);
 		assert.deepStrictEqual(seen, [`${name}/#`]);
-		session.disconnect(true);
 	});
 
 	it('fails a subscription that closes with an error while its delivery waits on the socket', async () => {
@@ -460,7 +460,6 @@ describe('MQTT subscription delivery', function () {
 			() => `the rare subscription got its turn (${received.length} received)`,
 			2000
 		);
-		session.disconnect(true);
 	});
 
 	// Only socket back-pressure holds the whole session: a message waiting on its serialization holds only its own
@@ -497,7 +496,6 @@ describe('MQTT subscription delivery', function () {
 			() => `expected 3 messages sent, got ${sent.length}`
 		);
 		assert.deepStrictEqual(sent.slice(1), [`${slow.name}/first`, `${slow.name}/second`]);
-		session.disconnect(true);
 	});
 
 	// Every received packet re-arms the keepalive timer, so a client sending within 1.5 keepalive intervals stays
@@ -520,7 +518,6 @@ describe('MQTT subscription delivery', function () {
 		session.receivedPacket();
 		await waitFor(() => destroyed.length === 1, { timeout: 2000, message: 'closed once packets stopped' });
 		assert.match(destroyed[0].message, /Keepalive timeout/);
-		session.disconnect(true);
 	});
 
 	// A pull that throws fails its subscription, as a loop over the queue would be rejected; retried, a pull that
@@ -618,7 +615,6 @@ describe('MQTT subscription delivery', function () {
 			() => `wildcard delivered: ${delivered.join(', ')}`
 		);
 		assert.deepStrictEqual(delivered, [`${name}/site/a/temp`, `${name}/site/d/temp`]);
-		session.disconnect(true);
 	});
 
 	for (const protocolVersion of [4, 5]) {
