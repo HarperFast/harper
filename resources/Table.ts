@@ -380,6 +380,7 @@ import {
 	rowAccessRulesVersion,
 	rowAccessPrincipalKey,
 	type BoundRowAccess,
+	type RowAccessBinding,
 	type CompiledRowAccess,
 	type RowAccessDefinition,
 } from './rowAccess.ts';
@@ -680,6 +681,11 @@ export function ignoreAlreadyDropped(error: any): void {
  */
 function refuseScopedSourceWrite(tableClass: any, context: any): void {
 	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
+}
+
+/** Whether a write from `existing` to `next` keeps to the write rule `matches`: an absent image is not checked. */
+function writeAllowed(matches: (record: any) => boolean, existing: any, next: any): boolean {
+	return (existing == null || matches(existing)) && (next == null || matches(next));
 }
 
 /**
@@ -1656,6 +1662,7 @@ interface TableResourceClass {
 	_rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess;
 	_rowPredicate(context: any, kind: 'read' | 'write'): ((record: any) => boolean) | undefined;
 	_rowAccessFor(context: any, kind: 'read' | 'write'): { scope: BoundRowAccess; predicate?: (record: any) => boolean };
+	rowAccessFor(context?: any, kind?: 'read' | 'write'): RowAccessBinding;
 	_rowWriteCheck(context: any): ((existing: any, next: any) => void) | undefined;
 	_refuseScopedRelationships(select: any, context: any): void;
 	_refuseScopedConditionPaths(conditions: any[], sort: any, context: any): void;
@@ -2807,6 +2814,8 @@ export function makeTable(options): TableResourceClass {
 	const enumerableRelationDefs = new Set<any>();
 	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
 	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
+	// what rowAccessFor() returns for a principal the rules do not scope, or one that writes nothing as the table has a source
+	const unscopedBindings: { read?: RowAccessBinding; write?: RowAccessBinding; sourced?: RowAccessBinding } = {};
 	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
 	let guardReachFor: { generation: number; relationships: string[]; reaches: boolean } | undefined;
 	let guardReachVisiting = false;
@@ -3675,6 +3684,25 @@ export function makeTable(options): TableResourceClass {
 			return scope === true ? UNSCOPED : { scope, predicate: rowPredicateFor(cached, kind, scope, user) };
 		}
 		/**
+		 * How `@rowAccess` scopes `context`'s principal (the current request's by default) on this table, for a component
+		 * that checks rows itself. The role's table permissions are not part of it.
+		 */
+		static rowAccessFor(context: any = contextStorage.getStore(), kind: 'read' | 'write' = 'read'): RowAccessBinding {
+			if (kind !== 'read' && kind !== 'write')
+				throw new ClientError(`rowAccessFor() takes 'read' or 'write', not ${JSON.stringify(kind)}`);
+			const rowAccess = this.rowAccess;
+			const user = context?.user;
+			if (!rowAccess || !isRowScopedUser(user)) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
+			const cached = rowAccessCacheFor(user, rowAccess);
+			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
+			if (scope === true) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
+			// as refuseScopedSourceWrite refuses it, checked per call since a source can be attached later
+			if (kind === 'write' && this.source && !context.source)
+				return (unscopedBindings.sourced ??= rowAccessBinding(kind, false));
+			const bindingKey = kind + 'Binding';
+			return (cached[bindingKey] ??= rowAccessBinding(kind, scope, rowPredicateFor(cached, kind, scope, user)));
+		}
+		/**
 		 * Whether a default serialization of this table's records leaves a relationship out anywhere below it, through
 		 * `@enumerable` relationships: a read that should include it has to list it.
 		 */
@@ -3735,8 +3763,7 @@ export function makeTable(options): TableResourceClass {
 			const matches = this._rowPredicate(context, 'write');
 			if (!matches) return undefined;
 			return (existing, next) => {
-				if ((existing != null && !matches(existing)) || (next != null && !matches(next)))
-					throw new AccessViolation(context.user);
+				if (!writeAllowed(matches, existing, next)) throw new AccessViolation(context.user);
 			};
 		}
 		static outputSchemas: { [verb: string]: JsonSchemaFragment } | undefined;
@@ -15336,6 +15363,30 @@ export function makeTable(options): TableResourceClass {
 		const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
 		return (cached[key] = (record) =>
 			record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
+	}
+	/** `matches` is the bound write rule's predicate; `true` and `false` scopes allow every write and none. */
+	function rowAccessBinding(
+		kind: 'read' | 'write',
+		scope: BoundRowAccess,
+		matches?: (record: any) => boolean
+	): RowAccessBinding {
+		const allows =
+			scope === true
+				? () => true
+				: scope === false
+					? () => false
+					: kind === 'read'
+						? matches
+						: (existing: any, next?: any) => writeAllowed(matches, existing, next);
+		let key: string | undefined;
+		return Object.freeze({
+			allows,
+			get key() {
+				return (key ??= createHash('sha256')
+					.update(JSON.stringify([databaseName, tableName, kind, scope]))
+					.digest('base64url'));
+			},
+		});
 	}
 	function rowAccessCacheFor(user: object, rowAccess: any) {
 		const key = rowAccessPrincipalKey(user);

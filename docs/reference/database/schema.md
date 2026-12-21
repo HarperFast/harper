@@ -352,6 +352,24 @@ export const Note = defineTable(
 );
 ```
 
+#### Checking rows in code
+
+`Table.rowAccessFor(context, kind)` binds a table's rules to a principal, for a component that checks rows it already holds, rather than reading them through the table. `context` defaults to the current request's, and `kind` to `'read'`. The result has two members:
+
+- `allows(record)` - for `'read'`, whether the principal may read `record`. For `'write'`, `allows(record, next)` says whether it may write the row from `record` to `next`; each is checked only when given, so `allows(null, next)` checks an insert and `allows(record)` checks a row as it stands. A principal the rules scope writes no row of a table with a source.
+- `key` - a string that is the same for every principal the rules bind to the same rows of the table, for the same kind, and different for any other. A change of rules or of the principal's claims changes it when it changes those rows. Use it to share a cache or a result between principals.
+
+A principal the rules do not scope, or a table without `@rowAccess`, is allowed every row. The role's table permissions are not part of the check: a read or write still needs them.
+
+```javascript
+import { tables } from 'harper';
+
+const readable = tables.Note.rowAccessFor(); // the current request's principal
+const visible = notes.filter((note) => readable.allows(note));
+const writable = tables.Note.rowAccessFor(undefined, 'write');
+const editable = visible.filter((note) => writable.allows(note));
+```
+
 ## Documenting Types and Fields
 
 Harper picks up GraphQL's standard triple-quoted docstrings on type and field definitions. Docstrings flow through to:

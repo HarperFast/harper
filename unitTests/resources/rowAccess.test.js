@@ -278,6 +278,13 @@ describe('@rowAccess (#5166)', () => {
 					id: ID @primaryKey
 					ownerId: String @indexed
 				}
+				type RowAccessBoundSource @table(database: "row_access_test") @rowAccess(
+					read: "ownerId==$user.id",
+					write: "ownerId==$user.id"
+				) {
+					id: ID @primaryKey
+					ownerId: String @indexed
+				}
 				type RowAccessLibrary @table(database: "row_access_test") {
 					id: ID @primaryKey
 					shelfId: ID
@@ -600,6 +607,99 @@ describe('@rowAccess (#5166)', () => {
 				matched.map((shelf) => shelf.id),
 				['alice']
 			);
+		});
+
+		describe('rowAccessFor', () => {
+			const rows = [
+				{ id: 'a1', ownerId: 'alice', shared: false },
+				{ id: 'a2', ownerId: 'alice', shared: true },
+				{ id: 'b1', ownerId: 'bob', shared: false },
+				{ id: 'c1', ownerId: 'carol', shared: true },
+			];
+
+			it('allows a read of the rows a scoped search returns, for every principal', async () => {
+				const nobody = { ...principal(undefined), id: undefined };
+				for (const user of [alice, bob, nobody, admin]) {
+					const searched = (await collect(Notes.search({ conditions: [] }, { user }))).map((row) => row.id).sort();
+					const allowed = (await collect(Notes.search({ conditions: [] }, { user: admin })))
+						.filter((row) => Notes.rowAccessFor({ user }).allows(row))
+						.map((row) => row.id)
+						.sort();
+					assert.deepStrictEqual(allowed, searched, user.username);
+				}
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }).allows(null), false, 'no row to read');
+			});
+
+			it('allows a write from one image to the next only when both keep to the write rule, as a write does', async () => {
+				const writable = Notes.rowAccessFor({ user: bob }, 'write');
+				assert.deepStrictEqual(
+					[
+						writable.allows(null, rows[2]),
+						writable.allows(rows[2]),
+						writable.allows(rows[2], rows[2]),
+						writable.allows(null, rows[0]),
+						writable.allows(rows[2], rows[0]),
+						writable.allows(rows[0], rows[2]),
+						writable.allows(rows[1]),
+					],
+					[true, true, true, false, false, false, false]
+				);
+				// the same answers a write gets
+				await Notes.put('bw1', { ownerId: 'bob', shared: false }, { user: bob });
+				await assert.rejects(async () => Notes.put('bw2', { ownerId: 'alice' }, { user: bob }), { statusCode: 403 });
+				await assert.rejects(async () => Notes.put('bw1', { ownerId: 'alice' }, { user: bob }), { statusCode: 403 });
+				await Notes.delete('bw1', { user: admin });
+				for (const row of rows) assert.strictEqual(Notes.rowAccessFor({ user: admin }, 'write').allows(row, row), true);
+			});
+
+			it('keys a binding by the rows the principal is bound to, its kind and its table', () => {
+				const key = (table, user, kind) => table.rowAccessFor({ user }, kind).key;
+				const otherBob = { ...principal('bob', { tenant: 't9' }), provider: 'other' };
+				assert.strictEqual(key(Notes, otherBob), key(Notes, bob), 'bound to the same rows');
+				assert.notStrictEqual(key(Notes, alice), key(Notes, bob));
+				assert.notStrictEqual(key(Notes, bob, 'write'), key(Notes, bob, 'read'));
+				assert.strictEqual(key(Notes, admin), key(Notes, { username: 'other admin', role: {} }), 'neither is scoped');
+				assert.notStrictEqual(key(Notes, admin), key(Notes, bob));
+				const Bound = databases.row_access_test.RowAccessBoundSource;
+				assert.notStrictEqual(key(Bound, bob), key(Sourced, bob), 'the same rule on another table');
+				const before = key(Notes, bob);
+				Notes.setRowAccess({ read: 'ownerId==$user.id', write: 'ownerId==$user.id' });
+				try {
+					assert.notStrictEqual(key(Notes, bob), before, 'the rules changed');
+				} finally {
+					Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+				}
+				assert.strictEqual(key(Notes, bob), before);
+			});
+
+			it("defaults to the current request's principal and to read", () => {
+				const binding = contextStorage.run({ user: bob }, () => Notes.rowAccessFor());
+				assert.strictEqual(binding.key, Notes.rowAccessFor({ user: bob }, 'read').key);
+				assert.deepStrictEqual(
+					rows.map((row) => binding.allows(row)),
+					[false, true, true, true]
+				);
+				assert.strictEqual(Notes.rowAccessFor(undefined).allows(rows[0]), true, 'no principal is scoped by no rules');
+			});
+
+			it('refuses a kind other than read or write', () => {
+				assert.throws(() => Notes.rowAccessFor({ user: bob }, 'delete'), { statusCode: 400 });
+			});
+
+			it('allows a scoped principal no write to a table with a source, as its writes are refused', async () => {
+				const Bound = databases.row_access_test.RowAccessBoundSource;
+				const row = { id: 'x1', ownerId: 'bob' };
+				assert.strictEqual(Bound.rowAccessFor({ user: bob }, 'write').allows(row, row), true);
+				Bound.sourcedFrom({ get: () => undefined, put() {} });
+				assert.strictEqual(Bound.rowAccessFor({ user: bob }, 'write').allows(row, row), false);
+				await assert.rejects(async () => Bound.put('x1', { ownerId: 'bob' }, { user: bob }), { statusCode: 403 });
+				assert.strictEqual(
+					Bound.rowAccessFor({ user: bob }, 'write').key,
+					Bound.rowAccessFor({ user: alice }, 'write').key
+				);
+				assert.strictEqual(Bound.rowAccessFor({ user: bob }).allows(row), true, 'its reads are scoped as before');
+				assert.strictEqual(Bound.rowAccessFor({ user: admin }, 'write').allows(row, row), true);
+			});
 		});
 
 		it('refuses every scoped write to a table with a source, before the source sees it', async () => {

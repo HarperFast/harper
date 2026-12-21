@@ -38,6 +38,17 @@ export interface CompiledRowAccess {
 /** A bound rule: no restriction, no rows, or a condition in the shape `search()` accepts. */
 export type BoundRowAccess = true | false | Record<string, any>;
 
+/** How a table's `@rowAccess` rules scope one principal, from `Table.rowAccessFor()`. */
+export interface RowAccessBinding {
+	/**
+	 * Read: whether the principal may read `record`. Write: whether it may write a row from `record` to `next`, each
+	 * checked only when given, so `allows(null, row)` checks an insert and `allows(row)` a row as it stands.
+	 */
+	allows(record: any, next?: any): boolean;
+	/** The same for every principal the rules bind to the same rows of this table, for the same kind; else another. */
+	readonly key: string;
+}
+
 const USER_PREFIX = '$user.';
 const CLAIM_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 /** Synchronous, index-friendly comparators; relationship, full-text and vector conditions are not row rules. */
