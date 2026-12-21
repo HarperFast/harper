@@ -1509,6 +1509,7 @@ const slotOf = (key: number, ordinal: number) => key + '/' + ordinal;
 type TopicState = {
 	entry: DurableEntry;
 	subscription?: any;
+	releaseScope?: OwedScope;
 	/** False while a resumed replay awaits its verdict; nothing is checkpointed past the resumed position until then. */
 	verified: boolean;
 	deliveredKey?: number;
@@ -2163,7 +2164,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (update.acknowledge) ackInfo.acknowledge = update.acknowledge;
 		this.awaitingAcks.set(messageId, ackInfo);
 		const state = this.topics.get(topic);
-		if (qos === 2 && state?.entry.rowScopeTable) ackInfo.owedScope = topicScope(state.entry);
+		if (qos === 2 && state?.entry.rowScopeTable) ackInfo.owedScope = state.releaseScope ??= topicScope(state.entry);
 		// scan deliveries are state, not history: their keys follow no transaction order
 		if (state && !update.fromScan && typeof update.localTime === 'number') {
 			const key = update.localTime;

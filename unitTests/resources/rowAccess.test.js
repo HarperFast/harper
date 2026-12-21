@@ -921,7 +921,10 @@ describe('@rowAccess (#5166)', () => {
 		it('refuses a checkpoint issued under another bound row scope with RowAccessRulesChangedError', async function () {
 			// checkpoints are issued and resumed on RocksDB only
 			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip();
-			const digest = (scope) => `rowAccess:${createHash('sha256').update(JSON.stringify(scope)).digest('base64url')}`;
+			const digest = (scope, table = Notes.tableName) =>
+				`rowAccess:${createHash('sha256')
+					.update(JSON.stringify([Notes.databaseName, table, scope]))
+					.digest('base64url')}`;
 			const tokenFor = (rowScope, table = Notes.tableName, filterKey) => ({
 				v: 1,
 				scope: checkpointScope({
@@ -988,6 +991,22 @@ describe('@rowAccess (#5166)', () => {
 				for (const token of [tokenFor(digest(bound)), tokenFor(undefined, undefined, digest(bound))]) {
 					await assert.rejects(resume(token), (error) => error.code === 'ROW_ACCESS_RULES_CHANGED');
 				}
+			} finally {
+				Notes.setRowAccess(rules);
+			}
+		});
+
+		it('refuses a position taken on another table under the same rules', async () => {
+			const Cached = databases.row_access_test.RowAccessCached;
+			const rules = Notes.rowAccess.definition;
+			Notes.setRowAccess({ read: 'ownerId==$user.id' });
+			try {
+				const elsewhere = Cached._rowScopeKey({ user: bob });
+				assert.notStrictEqual(Notes._rowScopeKey({ user: bob }), elsewhere);
+				await assert.rejects(
+					Notes.subscribe({ isCollection: true, omitCurrent: true, rowScope: elsewhere }, undefined, { user: bob }),
+					(error) => error.code === 'ROW_ACCESS_RULES_CHANGED'
+				);
 			} finally {
 				Notes.setRowAccess(rules);
 			}

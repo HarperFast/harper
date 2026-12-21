@@ -2100,11 +2100,16 @@ function cloneConditions(conditions: any[], sqlValue = false): any[] {
 		return copy;
 	});
 }
-/** Hashed, since a bound claim can be longer than a checkpoint may carry; null for a principal the rules do not scope. */
-function rowScopeDigest(readScope: BoundRowAccess): string | null {
+/**
+ * Hashed, since a bound claim can be longer than a checkpoint may carry; null for a principal the rules do not scope.
+ * The table is part of it, so a topic a resource moves to another table under the same rules is not taken as unchanged.
+ */
+function rowScopeDigest(readScope: BoundRowAccess, databaseName: string, tableName: string): string | null {
 	return readScope === true
 		? null
-		: `rowAccess:${createHash('sha256').update(JSON.stringify(readScope)).digest('base64url')}`;
+		: `rowAccess:${createHash('sha256')
+				.update(JSON.stringify([databaseName, tableName, readScope]))
+				.digest('base64url')}`;
 }
 
 function copySelection(select) {
@@ -3656,7 +3661,9 @@ export function makeTable(options): TableResourceClass {
 		}
 		/** The digest a subscription's position is bound to for `context`'s principal (`Subscription.rowScope`). */
 		static _rowScopeKey(context: any): string | null {
-			return TableResource.rowAccess ? rowScopeDigest(TableResource._rowAccessFor(context, 'read').scope) : null;
+			return TableResource.rowAccess
+				? rowScopeDigest(TableResource._rowAccessFor(context, 'read').scope, databaseName, tableName)
+				: null;
 		}
 		/** `context`'s principal's row scope: `true` unless it is an identity-provider principal on a `@rowAccess` table. */
 		static _rowScope(context: any, kind: 'read' | 'write'): BoundRowAccess {
@@ -11444,7 +11451,7 @@ export function makeTable(options): TableResourceClass {
 			const { scope: readScope, predicate: inReadScope } = TableResource.rowAccess
 				? TableResource._rowAccessFor(subContext, 'read')
 				: UNSCOPED;
-			const rowScopeKey = rowScopeDigest(readScope) ?? undefined;
+			const rowScopeKey = rowScopeDigest(readScope, databaseName, tableName) ?? undefined;
 			// a durable consumer's position, taken under another bound row scope, would resume past rows this one excludes
 			if (request.rowScope !== undefined && request.rowScope !== (rowScopeKey ?? null))
 				throw new RowAccessRulesChangedError();
