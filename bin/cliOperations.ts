@@ -753,7 +753,7 @@ function buildRequest(): any {
 			let restStr: any = rest.join('=');
 			rawArgs[first] = restStr;
 
-			if (first === 'rollbackVersion' && restStr === 'null') {
+			if (first === 'rollbackVersion' && restStr.trim() === 'null') {
 				restStr = null;
 			} else if (!RAW_STRING_FIELDS.has(first)) {
 				try {

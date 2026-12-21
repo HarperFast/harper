@@ -49,18 +49,12 @@ const WITH_FIXTURE_FEATURE = {
 const majorMinor = (version: string) => version.split('.').slice(0, 2).map(Number);
 const [currentMajor, currentMinor] = majorMinor(CURRENT_VERSION);
 const RUNNING_MINOR = `${currentMajor}.${currentMinor}`;
-// The minor before an X.0 is the last one of the major before it, which only an install can name.
-const target = previousMinorInstalls
-	.map((install) => ({ ...install, parts: majorMinor(install.version) }))
-	.filter(({ parts: [major, minor] }) =>
-		currentMinor > 0 ? major === currentMajor && minor === currentMinor - 1 : major === currentMajor - 1
-	)
-	.sort((a, b) => b.parts[1] - a.parts[1])[0];
-const PREVIOUS_MINOR = target
-	? target.parts.join('.')
-	: currentMinor > 0
-		? `${currentMajor}.${currentMinor - 1}`
-		: `${currentMajor - 1}.0`;
+// An X.0 has no rollback target: the version gate refuses a downgrade across majors (dataLayer/hdbInfoController.ts).
+const HAS_PREVIOUS_MINOR = currentMinor > 0;
+const PREVIOUS_MINOR = HAS_PREVIOUS_MINOR ? `${currentMajor}.${currentMinor - 1}` : `${currentMajor - 1}.0`;
+const target = previousMinorInstalls.find(
+	({ version }) => HAS_PREVIOUS_MINOR && majorMinor(version).join('.') === PREVIOUS_MINOR
+);
 
 type FeatureStatus = { name: string; version: string; restartRequired: boolean; enabled: boolean; state: string };
 type Status = {
@@ -141,8 +135,10 @@ function gate(ctx: ContextWithHarper) {
 	};
 }
 
-if (!target) {
-	const missing = `HARPER_PREVIOUS_MINOR_PATH names no install of the minor version before ${RUNNING_MINOR}`;
+if (!HAS_PREVIOUS_MINOR) {
+	suite('release gate', { skip: `${RUNNING_MINOR} has no previous minor version to roll back to` }, () => {});
+} else if (!target) {
+	const missing = `HARPER_PREVIOUS_MINOR_PATH names no ${PREVIOUS_MINOR} install`;
 	if (process.env.HARPER_TEST_REQUIRE_PREVIOUS_MINOR === '1' && !skipCrossVersion)
 		test('release gate: the previous minor is installed', () => ok(false, missing));
 	else suite('release gate', { skip: missing }, () => {});

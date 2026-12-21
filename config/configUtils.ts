@@ -1731,13 +1731,15 @@ async function assertRollbackVersionWritable(configFields) {
 	const key = hdbTerms.ROLLBACK_VERSION_CONFIG_KEY;
 	if (!Object.hasOwn(configFields, key)) return;
 	const owner = envLayerOwning(key, env.get(hdbTerms.CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath());
-	if (owner?.pending)
+	// HARPER_DEFAULT_CONFIG included: a write equal to its value changes nothing, so the key would leave with the variable.
+	if (owner) {
 		throw new ClientError(
-			`Cannot set ${key}: a value ${owner.envVar} set at an earlier start has not been cleared, and the next start would restore it. Restart ${PRODUCT_NAME} first.`,
+			owner.pending
+				? `Cannot set ${key}: a value ${owner.envVar} set at an earlier start has not been cleared, and the next start would restore it. Restart ${PRODUCT_NAME} first.`
+				: `Cannot set ${key}: ${owner.envVar} defines it. Change that variable first.`,
 			409
 		);
-	if (owner && owner.envVar !== 'HARPER_DEFAULT_CONFIG')
-		throw new ClientError(`Cannot set ${key}: ${owner.envVar} defines it. Change that variable first.`, 409);
+	}
 	const value = configFields[key];
 	if (value === null) return;
 	// Imported lazily: it imports this module.

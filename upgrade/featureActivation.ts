@@ -104,6 +104,8 @@ let startup: number | undefined = inherited?.startup;
 let settingAtStartup: unknown;
 let inheritedResolved: Record<string, boolean> = inherited?.resolved ?? {};
 let settingForTests: { value: unknown } | undefined;
+// A removal that failed can have replaced the file without reaching storage, so the next attempt confirms it.
+let removalUnconfirmed = false;
 const features = new Map<string, FeatureEntry>();
 
 function load(): void {
@@ -367,7 +369,7 @@ export async function activateFeatures(
 	const notSet = `Nothing to activate: ${ROLLBACK_VERSION_CONFIG_KEY} is not set`;
 	const configFilePath = getRootConfigFilePath();
 	// A node with nothing to activate takes no lock, which needs a writable root.
-	if (Atomics.load(live, 0) === NO_HOLD && !readSettingInFile(configFilePath).present) {
+	if (!removalUnconfirmed && Atomics.load(live, 0) === NO_HOLD && !readSettingInFile(configFilePath).present) {
 		return activationResponse(notSet);
 	}
 	// Imported lazily: the lock's module loads the thread manager, which loads this one.
@@ -375,7 +377,7 @@ export async function activateFeatures(
 	return withRootConfigPublicationLock(async () => {
 		const ceiling = Atomics.load(live, 0);
 		const { configDoc, present } = readSettingInFile(configFilePath);
-		if (ceiling === NO_HOLD && !present) return activationResponse(notSet);
+		if (!removalUnconfirmed && ceiling === NO_HOLD && !present) return activationResponse(notSet);
 		// The env-config state file sits under the root the file itself names, as at boot.
 		const rootPath = configDoc.get('rootPath') ?? env.get(CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath();
 		const owner = envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, rootPath);
@@ -388,6 +390,7 @@ export async function activateFeatures(
 			);
 		}
 		try {
+			removalUnconfirmed = true;
 			if (present) {
 				configDoc.delete(ROLLBACK_VERSION_CONFIG_KEY);
 				atomicWriteFile(configFilePath, String(configDoc), { durable: true, ownerOnly: true });
@@ -395,6 +398,7 @@ export async function activateFeatures(
 				// An earlier attempt can have renamed the file in without the directory sync that failed.
 				syncFileToStorageSync(configFilePath);
 			}
+			removalUnconfirmed = false;
 		} catch (error) {
 			harperLogger.error(`Could not remove ${ROLLBACK_VERSION_CONFIG_KEY} from ${configFilePath}`, error);
 			throw new ServerError(
@@ -434,6 +438,7 @@ export function resetFeatureActivationForTests(
 	startup = undefined;
 	settingAtStartup = undefined;
 	settingForTests = rollbackVersion.length > 0 ? { value: rollbackVersion[0] } : undefined;
+	removalUnconfirmed = false;
 	inheritedResolved = {};
 	Atomics.store(live, 0, HOLD_ALL);
 	for (const entry of features.values()) {

@@ -611,6 +611,30 @@ describe('rollbackVersion and the features it holds', () => {
 			assert.strictEqual(settingInFile(), undefined);
 		});
 
+		it('confirms the file again after a failed removal, even when the key is by then gone and nothing is held', async function () {
+			if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
+			startProcess('5.5.0');
+			writeConfigFile("'5.4'");
+			fs.mkdirSync(componentPreparationLockPaths(CONFIG_FILE).lockRoot, { recursive: true });
+			fs.chmodSync(ROOT, 0o555);
+			try {
+				await assert.rejects(activateFeatures(SUPER_USER), /could not be confirmed removed/);
+			} finally {
+				fs.chmodSync(ROOT, 0o755);
+			}
+			// what a rename that landed before its directory sync failed leaves behind
+			writeConfigFile(undefined);
+
+			assert.match(
+				(await activateFeatures(SUPER_USER)).message,
+				/^Removed rollbackVersion from the configuration file/
+			);
+			assert.strictEqual(
+				(await activateFeatures(SUPER_USER)).message,
+				'Nothing to activate: rollbackVersion is not set'
+			);
+		});
+
 		for (const layer of ENV_LAYERS) {
 			it(`refuses, naming ${layer}, while that variable sets it, and after the variable is gone until a restart clears it`, async () => {
 				writeConfigFile(undefined);
