@@ -212,7 +212,8 @@ metric's declaration (`MetricDeclarations`) only until its first row creates its
 names, the overflow label (`Shape`), the unit and the help text. `declare()` refuses any declaration that differs from
 the first, and one for a metric `admitted()` already. A worker's declaration is a one-way message on the port its
 reports use, so declaring before recording reaches main before the first report folds; a worker main did not spawn
-(`mainThreadReachable`) sends none, since nothing there would apply it. Units convert only when
+(`spawnedByMain`) sends none, since nothing there would apply it; `write.ts` inlines that check because importing
+`registeredOperations.ts` would load config before `analyticsEnabled` is read. Units convert only when
 rendering (`formatSample`): folding stays in recorded units, and `le` strings are exact decimal shifts of the powers of
 four (`shiftDecimal`), never float quotients, so alert rules can match them. Each `response_<status>` keeps its own
 dictionary and cap and feeds the reserved `harper_response` family; a response histogram row is ignored, since a family
