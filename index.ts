@@ -60,7 +60,6 @@ export type { RecordObject } from './resources/RecordEncoder.ts';
 export type { IterableEventQueue } from './resources/IterableEventQueue.ts';
 export type { Table } from './resources/databases.ts';
 export type { Attribute } from './resources/Table.ts';
-export type { RowAccessBinding } from './resources/rowAccess.ts';
 // Code-first schema types: the table handle and field model. Per-verb record shapes are
 // discoverable on the handle itself: (typeof Track)['$record' | '$insert' | '$upsert' | '$patch' | '$query'].
 export type {

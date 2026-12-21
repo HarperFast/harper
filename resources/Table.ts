@@ -683,9 +683,14 @@ function refuseScopedSourceWrite(tableClass: any, context: any): void {
 	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
 }
 
-/** Whether a write from `existing` to `next` keeps to the write rule `matches`: an absent image is not checked. */
+/** An absent image is not checked. */
 function writeAllowed(matches: (record: any) => boolean, existing: any, next: any): boolean {
 	return (existing == null || matches(existing)) && (next == null || matches(next));
+}
+
+/** A `BigInt` attribute's coerced value, which `JSON.stringify` cannot write. */
+function typedJSONValue(_key: string, value: any): any {
+	return typeof value === 'bigint' ? { bigint: value.toString() } : value;
 }
 
 /**
@@ -2814,7 +2819,6 @@ export function makeTable(options): TableResourceClass {
 	const enumerableRelationDefs = new Set<any>();
 	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
 	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
-	// what rowAccessFor() returns for a principal the rules do not scope, or one that writes nothing as the table has a source
 	const unscopedBindings: { read?: RowAccessBinding; write?: RowAccessBinding; sourced?: RowAccessBinding } = {};
 	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
 	let guardReachFor: { generation: number; relationships: string[]; reaches: boolean } | undefined;
@@ -3685,22 +3689,27 @@ export function makeTable(options): TableResourceClass {
 		}
 		/**
 		 * How `@rowAccess` scopes `context`'s principal (the current request's by default) on this table, for a component
-		 * that checks rows itself. The role's table permissions are not part of it.
+		 * that checks rows itself. The role's permissions are not part of it.
 		 */
 		static rowAccessFor(context: any = contextStorage.getStore(), kind: 'read' | 'write' = 'read'): RowAccessBinding {
 			if (kind !== 'read' && kind !== 'write')
-				throw new ClientError(`rowAccessFor() takes 'read' or 'write', not ${JSON.stringify(kind)}`);
+				throw new ClientError("rowAccessFor() takes a kind of 'read' or 'write'");
+			// a principal or a kind in its place would otherwise read as a request with no principal, which nothing scopes
+			if ((context != null && typeof context !== 'object') || context?._identityProvider !== undefined)
+				throw new ClientError('rowAccessFor() takes a request context, such as { user }, as its first argument');
 			const rowAccess = this.rowAccess;
 			const user = context?.user;
 			if (!rowAccess || !isRowScopedUser(user)) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
 			const cached = rowAccessCacheFor(user, rowAccess);
 			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
 			if (scope === true) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
-			// as refuseScopedSourceWrite refuses it, checked per call since a source can be attached later
+			// a source can be attached after declaration
 			if (kind === 'write' && this.source && !context.source)
 				return (unscopedBindings.sourced ??= rowAccessBinding(kind, false));
 			const bindingKey = kind + 'Binding';
-			return (cached[bindingKey] ??= rowAccessBinding(kind, scope, rowPredicateFor(cached, kind, scope, user)));
+			if (cached[bindingKey]) return cached[bindingKey];
+			const matches = rowPredicateFor(cached, kind, scope, user);
+			return (cached[bindingKey] = rowAccessBinding(kind, cached[kind + 'Prepared'], matches));
 		}
 		/**
 		 * Whether a default serialization of this table's records leaves a relationship out anywhere below it, through
@@ -15361,29 +15370,31 @@ export function makeTable(options): TableResourceClass {
 			bindingContext
 		).conditions;
 		const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
+		cached[kind + 'Prepared'] = prepared;
 		return (cached[key] = (record) =>
 			record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
 	}
-	/** `matches` is the bound write rule's predicate; `true` and `false` scopes allow every write and none. */
+	/** `prepared` is the bound scope as coerced to the attributes' types, so the key follows the rows it matches. */
 	function rowAccessBinding(
 		kind: 'read' | 'write',
-		scope: BoundRowAccess,
+		prepared: any,
 		matches?: (record: any) => boolean
 	): RowAccessBinding {
 		const allows =
-			scope === true
+			prepared === true
 				? () => true
-				: scope === false
+				: prepared === false
 					? () => false
 					: kind === 'read'
 						? matches
-						: (existing: any, next?: any) => writeAllowed(matches, existing, next);
+						: (existing: any, next?: any) =>
+								(existing != null || next != null) && writeAllowed(matches, existing, next);
 		let key: string | undefined;
 		return Object.freeze({
 			allows,
 			get key() {
 				return (key ??= createHash('sha256')
-					.update(JSON.stringify([databaseName, tableName, kind, scope]))
+					.update(JSON.stringify([databaseName, tableName, kind, prepared], typedJSONValue))
 					.digest('base64url'));
 			},
 		});

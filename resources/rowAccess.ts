@@ -42,9 +42,10 @@ export type BoundRowAccess = true | false | Record<string, any>;
 export interface RowAccessBinding {
 	/**
 	 * Read: whether the principal may read `record`. Write: whether it may write a row from `record` to `next`, each
-	 * checked only when given, so `allows(null, row)` checks an insert and `allows(row)` a row as it stands.
+	 * checked only when given, so `allows(null, row)` checks an insert and `allows(row)` a row as it stands; with
+	 * neither, a scoped principal is allowed nothing.
 	 */
-	allows(record: any, next?: any): boolean;
+	readonly allows: (record: any, next?: any) => boolean;
 	/** The same for every principal the rules bind to the same rows of this table, for the same kind; else another. */
 	readonly key: string;
 }

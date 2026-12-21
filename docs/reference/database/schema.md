@@ -357,9 +357,9 @@ export const Note = defineTable(
 `Table.rowAccessFor(context, kind)` binds a table's rules to a principal, for a component that checks rows it already holds, rather than reading them through the table. `context` defaults to the current request's, and `kind` to `'read'`. The result has two members:
 
 - `allows(record)` - for `'read'`, whether the principal may read `record`. For `'write'`, `allows(record, next)` says whether it may write the row from `record` to `next`; each is checked only when given, so `allows(null, next)` checks an insert and `allows(record)` checks a row as it stands. A principal the rules scope writes no row of a table with a source.
-- `key` - a string that is the same for every principal the rules bind to the same rows of the table, for the same kind, and different for any other. A change of rules or of the principal's claims changes it when it changes those rows. Use it to share a cache or a result between principals.
+- `key` - a string that is the same for every principal the rules bind to the same rows of the table, for the same kind, and different for any other. A change of rules or of the principal's claims changes it when it changes those rows. Use it to share a list of rows, or which of them a principal may see, between principals.
 
-A principal the rules do not scope, or a table without `@rowAccess`, is allowed every row. The role's table permissions are not part of the check: a read or write still needs them.
+A principal the rules do not scope, or a table without `@rowAccess`, is allowed every row, and so is a call outside a request that is given no context. The role's permissions are not part of the check, so a read or write still needs the table permission, and two principals with one `key` may have roles that show them different attributes: include the role in a cache key when what is cached holds attributes. A claim that cannot be compared with its attribute's type throws, as a scoped read of the table does.
 
 ```javascript
 import { tables } from 'harper';

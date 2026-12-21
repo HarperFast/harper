@@ -672,6 +672,17 @@ describe('@rowAccess (#5166)', () => {
 				assert.strictEqual(key(Notes, bob), before);
 			});
 
+			it('keys a bound value as the attribute holds it, not as the claim spells it', () => {
+				const sharing = (shared) => ({ user: principal('dana', { shared }) });
+				Notes.setRowAccess({ read: 'shared==$user.claims.shared' });
+				try {
+					assert.strictEqual(Notes.rowAccessFor(sharing('true')).key, Notes.rowAccessFor(sharing(true)).key);
+					assert.notStrictEqual(Notes.rowAccessFor(sharing(false)).key, Notes.rowAccessFor(sharing(true)).key);
+				} finally {
+					Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+				}
+			});
+
 			it("defaults to the current request's principal and to read", () => {
 				const binding = contextStorage.run({ user: bob }, () => Notes.rowAccessFor());
 				assert.strictEqual(binding.key, Notes.rowAccessFor({ user: bob }, 'read').key);
@@ -682,8 +693,20 @@ describe('@rowAccess (#5166)', () => {
 				assert.strictEqual(Notes.rowAccessFor(undefined).allows(rows[0]), true, 'no principal is scoped by no rules');
 			});
 
-			it('refuses a kind other than read or write', () => {
-				assert.throws(() => Notes.rowAccessFor({ user: bob }, 'delete'), { statusCode: 400 });
+			it('refuses a kind other than read or write, and a principal or kind in place of the context', () => {
+				for (const call of [
+					() => Notes.rowAccessFor({ user: bob }, 'delete'),
+					() => Notes.rowAccessFor({ user: bob }, 1n),
+					() => Notes.rowAccessFor('write'),
+					() => Notes.rowAccessFor(bob),
+				])
+					assert.throws(call, { statusCode: 400 });
+			});
+
+			it('allows a scoped principal no write that names neither image', () => {
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }, 'write').allows(null, null), false);
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }, 'write').allows(), false);
+				assert.strictEqual(Notes.rowAccessFor({ user: admin }, 'write').allows(), true);
 			});
 
 			it('allows a scoped principal no write to a table with a source, as its writes are refused', async () => {
