@@ -29,7 +29,7 @@ Before rolling back, read the upgrade notes of the release you are leaving. They
 
 <VersionBadge version="v5.5.0" />
 
-Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back to that minor. By default an upgrade turns every feature of the new version on, for an in-place upgrade and a new install alike.
+Some features write data that the previous minor cannot read. Once such a feature has written, the node cannot go back to that minor, or goes back without that data. By default an upgrade turns every feature of the new version on, for an in-place upgrade and a new install alike.
 
 To keep the way back open, tell Harper which version you want to be able to return to, before you upgrade. The top-level `rollbackVersion` setting names it. While it is set, a _gated_ feature (one released behind this setting because it cannot be rolled back) that arrives in a later version stays off:
 
@@ -195,7 +195,7 @@ Use it this way only to stop a feature from writing more while you decide what t
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `analyticsHistory` | Keeps analytics in the node's own tiered store and stops writing the `hdb_analytics` table. Not used while `analytics.replicate` is on | [`analytics.history`](../analytics/overview.md#analyticshistory) | Without a restart | 5.4 runs normally and writes the table again. It has no analytics for the time the feature was on. No other data is affected |
 
-This one does not close the way back: 5.4 starts and runs on a node that has used it, and what it lacks is that time's analytics. Without `rollbackVersion`, analytics history is on from the first start of v5.5.0. From then on a query that reads `hdb_analytics` itself (SQL, a search operation, the Prometheus exporter) returns the rows from before the upgrade and nothing newer; [what to do first](../analytics/overview.md#reading-hdb_analytics-directly).
+This one does not close the way back: 5.4 starts and runs on a node that has used it, and what it lacks is that time's analytics. By default, without `rollbackVersion`, analytics history is on from the first start of v5.5.0. From then on a query that reads `hdb_analytics` itself (SQL, a search operation, the Prometheus exporter) returns the rows from before the upgrade and nothing newer; [what to do first](../analytics/overview.md#reading-hdb_analytics-directly).
 
 ### What Is Guaranteed
 

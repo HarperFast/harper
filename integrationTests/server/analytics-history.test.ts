@@ -298,6 +298,8 @@ suite('analytics history on a node that does not set it', (ctx: ContextWithHarpe
 		strictEqual(await historyState(), 'held');
 		deepStrictEqual(await read(1), []);
 		ok(!(await customMetrics()).includes(METRIC), 'the catalog of the store does not answer');
+		const described = await sendOperation(ctx.harper, { operation: 'describe_metric', metric: METRIC });
+		ok(!described.attributes?.some((attribute: any) => attribute.name === 'p90'), 'nor for describe_metric');
 
 		held = await recordAndRead(1);
 		ok(held[0] >= heldAt, 'only what was recorded while held');
