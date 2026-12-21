@@ -40,8 +40,8 @@ const DB = 'data';
 const TABLE = 'StallTest';
 const CONNECT_TIMEOUT_MS = 60_000;
 const POLL_MS = 500;
-// How long one HTTP probe of the subscriber may run before it is dropped and retried; never less near a deadline.
-const PROBE_FLOOR_MS = 3_000;
+// How long one HTTP request to the subscriber may run.
+const PROBE_TIMEOUT_MS = 3_000;
 // The injector self-resumes a stalled worker after this long (keep in sync with workerStallInjector.mjs). The
 // test does not resume it over HTTP: while a worker is blocked, a reusePort listener cannot reliably route a
 // request onto a responsive sibling (deterministic per-client routing on macOS), so an HTTP resume can hang.
@@ -77,7 +77,7 @@ async function dataSocket(subscriber, signal) {
 // One poll of a wait: a pooled keep-alive socket can land on the stalled worker, and without its own bound only
 // the wait's deadline would end the request. An aborted request's socket is dropped, so the next poll dials anew.
 async function polled(request, signal) {
-	const probe = AbortSignal.any([signal, AbortSignal.timeout(PROBE_FLOOR_MS)]);
+	const probe = AbortSignal.any([signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]);
 	try {
 		return await request(probe);
 	} catch (error) {
@@ -116,7 +116,7 @@ async function waitForReplicated(subscriber, peer, id, timeoutMs, description) {
 // worker serves the request arms the stall on the target whether or not its own HTTP response survives the
 // block. The relocation below is the confirmation that it landed.
 async function stallWorker(subscriber, threadId) {
-	await fetch(`${subscriber.httpURL}/StallWorker/${threadId}`, { signal: AbortSignal.timeout(PROBE_FLOOR_MS) }).catch(
+	await fetch(`${subscriber.httpURL}/StallWorker/${threadId}`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) }).catch(
 		() => {}
 	);
 }
@@ -247,7 +247,8 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		// drains (DESIGN item 10).
 		const fenceDeadline = Date.now() + 5_000;
 		do {
-			const signal = AbortSignal.timeout(Math.max(PROBE_FLOOR_MS, fenceDeadline - Date.now()));
+			// A full probe timeout even near the deadline, so the last probe is not cut short into a false failure.
+			const signal = AbortSignal.timeout(Math.max(PROBE_TIMEOUT_MS, fenceDeadline - Date.now()));
 			const settled = await dataSocket(subscriber, signal).catch((error) => {
 				if (!signal.aborted) throw error;
 				throw new Error('cluster_status did not answer within the fence window', { cause: error });

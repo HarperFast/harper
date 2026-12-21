@@ -2807,8 +2807,7 @@ function recordResourceReport(worker?: any, message?: any) {
  *
  * Wall-clock, and stamped when this thread receives the report: a forward clock step or a stall of this
  * thread longer than the reader's threshold makes every worker read silent at once. A reader acting on
- * silence must discard readings taken right after such a lag, as the replication reconcile does. A backward
- * step only delays detection.
+ * silence must discard readings taken right after such a lag. A backward step only delays detection.
  */
 function sinceLastWorkerReport(worker?: any, now = Date.now()): number | undefined {
 	const since = worker?.resources?.updated ?? worker?.startedAt;

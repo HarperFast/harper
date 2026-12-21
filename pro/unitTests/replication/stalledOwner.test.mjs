@@ -213,12 +213,9 @@ describe('trustWorkerSilence', () => {
 	});
 });
 
-// Report ages are wall-clock and measured at main-thread receipt, so a forward clock
-// step or a main-thread stall of 30s or more makes every healthy worker read silent at once. Both also open a gap
-// past two reconcile intervals between ticks, which is what the consumer refuses to confirm on.
+// Both lags also open a gap past two reconcile intervals between ticks (DESIGN item 10).
 describe('silence tracking across a clock step and a main-thread stall', () => {
 	const INTERVAL = 5_000; // subscriptionManager.ts RECONCILE_INTERVAL_MS
-	// The reconcile's own tracker, driven on cadence; returns the confirmed set after each tick.
 	function tracker() {
 		const tracking = createSilenceTracker();
 		return (liveWorkers, now) => {
@@ -720,13 +717,11 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		}
 	});
 
-	function place(assignment) {
-		const id = ++caseId;
-		// A primary subscription: its node is the peer it dials. A different node would make it a proxied one.
-		const url = `wss://fence-${id}:9933`;
+	// A primary subscription: its node is the peer it dials. A different node would make it a proxied one.
+	function place(assignment, url = `wss://fence-${++caseId}:9933`) {
 		const request = {
 			url,
-			nodes: [{ url, name: `fence-${id}` }],
+			nodes: [{ url, name: url }],
 			database: 'data',
 			assignment,
 		};
@@ -783,9 +778,8 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
 		try {
 			await once(server, 'listening');
-			const connection = place(6);
+			const connection = place(6, `ws://127.0.0.1:${server.address().port}`);
 			try {
-				connection.url = connection.subscriptionUrl = `ws://127.0.0.1:${server.address().port}`;
 				await realConnect.call(connection);
 				const deadline = Date.now() + 2_000;
 				while (!reports.some(({ handler }) => handler === 'connectedToNode')) {
