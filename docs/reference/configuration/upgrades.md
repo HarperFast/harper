@@ -69,7 +69,7 @@ Harper reads the setting once, when its process starts. A change to the file or 
 | The running version or a later one                                           | Holds nothing. The log says so at each start                                                                                                                      |
 | Anything else: a number, a boolean, a list, a map, `'v5.4'`, an empty string | Invalid. Every gated feature is held off, whatever its version, the log reports an error at each start, and `get_status` reports `"invalid"`. Harper still starts |
 
-An invalid value holds everything because Harper cannot tell which version it was meant to protect. Correct it and restart, or run `activate_features` to remove it.
+An invalid value holds everything because Harper cannot tell which version it was meant to protect. Correct it and restart, or run `activate_features` to remove it. Two forms differ when a configuration variable supplies them: an empty map is ignored, and a `$union` that is not a list stops the start ([Limits](#limits)).
 
 ### Activating
 
