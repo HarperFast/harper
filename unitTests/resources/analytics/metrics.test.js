@@ -341,6 +341,14 @@ describe('native metrics', () => {
 		}
 	});
 
+	it('keeps a sampled metric a histogram when one window had no finite value', async () => {
+		await metrics.report(1, [{ metric: 'rate-time', path: 'p', count: 2, mean: NaN }], live);
+		await metrics.report(1, [sampled({ metric: 'rate-time', path: 'p' }, [4])], live);
+		const families = parse(await scrape(metrics));
+		assert.strictEqual(value(families, 'harper_rate_time_count', { path: 'p' }), 1);
+		assert.strictEqual(value(families, 'harper_rate_time_total'), undefined);
+	});
+
 	it('refuses a new pair together at the last family slot and still updates existing points', async () => {
 		const rows = Array.from({ length: MAX_METRICS - 1 }, (_, i) => ({ metric: 'used' + i, count: 1 }));
 		await metrics.report(1, rows, live);

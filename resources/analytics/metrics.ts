@@ -274,7 +274,6 @@ export class Metrics {
 		if (typeof metric !== 'string' || !metric || metric.length > MAX_LABEL_LENGTH) return;
 		let series = this.#series.get(metric);
 		const shape = series?.shape ?? this.#shapeFor(metric);
-		// A response family point is a count; a response_<status> histogram has no family to join.
 		if (shape.status && histogram !== undefined) return;
 		const { overflow } = shape;
 		let labels = labelsFor(row, shape);
@@ -360,6 +359,8 @@ export class Metrics {
 			(pending ??= []).push({ field, value, family, name });
 		};
 
+		// A sampled window whose values were all non-finite reports a mean and a count but no buckets.
+		if (histogram === undefined && typeof row.mean === 'number' && !Number.isFinite(row.mean)) return;
 		const builtInShape = this.#declarations.shapeOf(metric);
 		if (
 			builtInShape &&
@@ -397,7 +398,7 @@ export class Metrics {
 
 		if (!pending) return;
 		if (familyOverflow || (known && pending.length > remaining)) {
-			// Never split a group of additions across named and overflow labels or publish a partial group at capacity.
+			// A group is admitted whole or not at all.
 			this.#dropped += pending.length;
 			return;
 		}

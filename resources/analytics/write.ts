@@ -1684,11 +1684,12 @@ function recordAnalytics(message, worker?) {
 		});
 		lastUtilizations.set(worker, worker.performance.eventLoopUtilization());
 	}
-	addAnalyticsReport(report);
+	// Before the arrival listeners: they cannot change what is counted.
 	if (activeMetrics)
 		void activeMetrics
 			.report(report.threadId, report.metrics, hasThreadExited)
 			.catch((error) => log.warn?.('Unable to update scrape metrics', error));
+	addAnalyticsReport(report);
 	if (LOG_ANALYTICS) lastAppend = logAnalytics(report);
 }
 

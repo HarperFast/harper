@@ -237,7 +237,6 @@ export class MetricDeclarations {
 	constructor(warn = (message: string) => harperLogger.forComponent('analytics').warn(message)) {
 		this.#warn = warn;
 		for (const name of FIXED_NAMES) this.#owners.set(name, '');
-		// #builtIn gives a shape only to those with a unit and to UNITLESS_HISTOGRAMS
 		for (const [metric, [declaration, measures]] of Object.entries(BUILT_IN))
 			this.declare(metric, normalizeDeclaration(metric, declaration, measures), undefined, 'histogram');
 	}
