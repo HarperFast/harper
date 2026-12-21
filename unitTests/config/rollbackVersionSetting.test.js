@@ -1,8 +1,7 @@
 'use strict';
 
 const assert = require('node:assert');
-const { readFileSync, rmSync } = require('node:fs');
-const { join } = require('node:path');
+const { readFileSync } = require('node:fs');
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
@@ -16,19 +15,26 @@ const {
 } = require('#src/config/configUtils');
 const { envLayerNaming } = require('#src/config/harperConfigEnvVars');
 const assignCMDENVVariables = require('#src/utility/assignCmdEnvVariables');
-const env = require('#src/utility/environment/environmentManager');
-const { preserveRootConfig, readRootConfig, setRootConfigEntry } = require('../rootConfigFixture.js');
+const {
+	preserveRootConfig,
+	readConfigSourceRecord,
+	readRootConfig,
+	setRootConfigEntry,
+	writeConfigSourceRecord,
+} = require('../rootConfigFixture.js');
 
 const ENV_LAYERS = ['HARPER_DEFAULT_CONFIG', 'HARPER_CONFIG', 'HARPER_SET_CONFIG'];
 const set = (fields) => setConfiguration({ operation: 'set_configuration', ...fields });
 
 describe('the rollbackVersion config key', () => {
 	const savedLayers = {};
+	let savedSourceRecord;
 	before(() => {
 		for (const layer of ENV_LAYERS) {
 			savedLayers[layer] = process.env[layer];
 			delete process.env[layer];
 		}
+		savedSourceRecord = readConfigSourceRecord();
 	});
 	preserveRootConfig();
 	afterEach(() => {
@@ -38,6 +44,7 @@ describe('the rollbackVersion config key', () => {
 	});
 	after(() => {
 		for (const layer of ENV_LAYERS) if (savedLayers[layer] !== undefined) process.env[layer] = savedLayers[layer];
+		writeConfigSourceRecord(savedSourceRecord);
 	});
 
 	describe('has one source of truth, the composed document', () => {
@@ -71,7 +78,7 @@ describe('the rollbackVersion config key', () => {
 		for (const layer of ENV_LAYERS) {
 			it(`is read from ${layer}, and leaves with it`, () => {
 				// HARPER_DEFAULT_CONFIG gives way to a key the file once held and lost, which earlier tests' edits read as.
-				rmSync(join(env.get(CONFIG_PARAMS.ROOTPATH), 'backup', '.harper-config-state.json'), { force: true });
+				writeConfigSourceRecord(undefined);
 				process.env[layer] = JSON.stringify({ rollbackVersion: '5.4' });
 				initConfig(true);
 				assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });

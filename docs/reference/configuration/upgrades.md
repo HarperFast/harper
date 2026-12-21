@@ -137,6 +137,7 @@ Set `rollbackVersion` in one place, and leave it there from before the upgrade u
 - **`HARPER_DEFAULT_CONFIG` gives way to the file.** It does not replace a value the file holds, and a file edited or regenerated without the key stays without it.
 - **Another Harper process on the same root can rewrite the file.** A local `harper` command or a second start with different variables composes the configuration file again, and can put back a key `activate_features` removed, or remove one you set. Read `get_status` after a change, and after the next start.
 - **A cloned node does not inherit the key.** On Harper Pro, a node cloned from a leader does not copy the leader's `rollbackVersion`. It keeps one from its own configuration file or variables, but its configuration write drops one that only its install template supplied.
+- **A flush is as durable as the filesystem makes it.** `set_configuration` and `activate_features` flush the configuration file and its directory before they answer. Where the platform refuses a flush, as Windows does for a directory, they still succeed, and the change is as durable as that platform makes a rename.
 - **`get_status` reports the moment it answers.** One that overlaps an `activate_features` call can show the state before it.
 
 ### Checking What Is Held

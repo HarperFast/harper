@@ -11,6 +11,7 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const { OPERATIONS_ENUM, CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { readConfigSourceRecord, writeConfigSourceRecord } = require('../rootConfigFixture.js');
 const { packageJson } = require('#src/utility/packageUtils');
 const harperLogger = require('#src/utility/logging/harper_logger');
 const { getConfigPath, getRootConfigFilePath, initConfig } = require('#src/config/configUtils');
@@ -34,6 +35,7 @@ const ENV_LAYERS = ['HARPER_DEFAULT_CONFIG', 'HARPER_CONFIG', 'HARPER_SET_CONFIG
 
 describe('rollbackVersion and the features it holds', () => {
 	let baseConfig;
+	let savedSourceRecord;
 	const savedLayers = {};
 	const registered = [];
 	const register = (definition) => {
@@ -63,7 +65,7 @@ describe('rollbackVersion and the features it holds', () => {
 	 */
 	function startWithOnlyLayer(layer, config) {
 		writeConfigFile(undefined);
-		fs.rmSync(path.join(ROOT, 'backup', '.harper-config-state.json'), { force: true });
+		writeConfigSourceRecord(undefined);
 		process.env[layer] = JSON.stringify(config);
 		restartProcess('5.5.0');
 	}
@@ -78,6 +80,7 @@ describe('rollbackVersion and the features it holds', () => {
 			delete process.env[layer];
 		}
 		baseConfig = fs.readFileSync(CONFIG_FILE, 'utf8');
+		savedSourceRecord = readConfigSourceRecord();
 		assert.strictEqual(YAML.parse(baseConfig).rollbackVersion, undefined, 'the test root starts without the setting');
 	});
 
@@ -89,6 +92,7 @@ describe('rollbackVersion and the features it holds', () => {
 	after(() => {
 		for (const layer of ENV_LAYERS) if (savedLayers[layer] !== undefined) process.env[layer] = savedLayers[layer];
 		startProcess(undefined, undefined);
+		writeConfigSourceRecord(savedSourceRecord);
 	});
 
 	describe('the default', () => {
