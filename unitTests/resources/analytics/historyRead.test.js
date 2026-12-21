@@ -760,10 +760,12 @@ describe('analytics history reads', function () {
 		const childEnv = { ...process.env, ROOTPATH: root };
 		for (const key of ['HARPER_CONFIG', 'HARPER_DEFAULT_CONFIG', 'HARPER_SET_CONFIG']) delete childEnv[key];
 		try {
-			await promisify(execFile)(process.execPath, [require.resolve('../fixtures/analyticsHistoryExit.cjs')], {
-				env: childEnv,
-				timeout: 25_000,
-			});
+			const { stdout } = await promisify(execFile)(
+				process.execPath,
+				[require.resolve('../fixtures/analyticsHistoryExit.cjs')],
+				{ env: childEnv, timeout: 25_000 }
+			);
+			assert.match(stdout, /analytics history exit test passed/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 		}
