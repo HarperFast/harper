@@ -28,6 +28,7 @@ describe('A source fill expires only the cache record it resolves', function () 
 			table: 'SiblingExpiryCache',
 			database: 'test',
 			expiration: CACHE_EXPIRATION_S,
+			eviction: 3600,
 			attributes: cacheAttributes,
 		});
 		SourceDeadlineCache = table({
