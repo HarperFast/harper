@@ -634,12 +634,20 @@ describe('sharding setup authority', function () {
 			logger.warn = originalWarn;
 		}
 	});
-	it('reports a rejected authorization promise as unauthorized', async () => {
+	it('reports a 4xx rejected authorization promise as unauthorized', async () => {
+		const socket = new Socket();
+		sockets.push(socket);
+		const error = Object.assign(new Error('Fixture unauthorized'), { statusCode: 401 });
+		replicateOverWS(socket, {}, Promise.reject(error));
+		await turns();
+		assert.deepStrictEqual(socket.closes, [{ code: 1008, reason: 'Unauthorized' }]);
+	});
+	it('reports a non-4xx rejected authorization promise as a transient authorization fault', async () => {
 		const socket = new Socket();
 		sockets.push(socket);
 		replicateOverWS(socket, {}, Promise.reject(new Error('Fixture authorization failure')));
 		await turns();
-		assert.deepStrictEqual(socket.closes, [{ code: 1008, reason: 'Unauthorized' }]);
+		assert.deepStrictEqual(socket.closes, [{ code: 1011, reason: 'Authorization failed' }]);
 	});
 	it('stops sending requests when the database handshake fails before transport close', async () => {
 		const socket = new Socket();
