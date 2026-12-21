@@ -40,7 +40,7 @@ const DB = 'data';
 const TABLE = 'StallTest';
 const CONNECT_TIMEOUT_MS = 60_000;
 const POLL_MS = 500;
-// The bound on a single HTTP probe of the subscriber, so one that never answers fails rather than hangs.
+// How long one HTTP probe of the subscriber may run before it is dropped and retried; never less near a deadline.
 const PROBE_FLOOR_MS = 3_000;
 // The injector self-resumes a stalled worker after this long (keep in sync with workerStallInjector.mjs). The
 // test does not resume it over HTTP: while a worker is blocked, a reusePort listener cannot reliably route a
@@ -76,14 +76,18 @@ async function dataSocket(subscriber, signal) {
 
 // One poll of a wait: a pooled keep-alive socket can land on the stalled worker, and without its own bound only
 // the wait's deadline would end the request. An aborted request's socket is dropped, so the next poll dials anew.
-async function polledDataSocket(subscriber, signal) {
+async function polled(request, signal) {
 	const probe = AbortSignal.any([signal, AbortSignal.timeout(PROBE_FLOOR_MS)]);
 	try {
-		return await dataSocket(subscriber, probe);
+		return await request(probe);
 	} catch (error) {
 		if (signal.aborted || !probe.aborted) throw error;
 		return undefined;
 	}
+}
+
+function polledDataSocket(subscriber, signal) {
+	return polled((probe) => dataSocket(subscriber, probe), signal);
 }
 
 async function hasRow(node, id, signal) {
@@ -101,7 +105,11 @@ async function insert(node, id) {
 
 async function waitForReplicated(subscriber, peer, id, timeoutMs, description) {
 	await insert(peer, id);
-	await waitForCondition((signal) => hasRow(subscriber, id, signal), { timeoutMs, pollMs: POLL_MS, description });
+	await waitForCondition((signal) => polled((probe) => hasRow(subscriber, id, probe), signal), {
+		timeoutMs,
+		pollMs: POLL_MS,
+		description,
+	});
 }
 
 // Fire the stall exactly once, best-effort: the StallWorker endpoint broadcasts to every thread, so whichever

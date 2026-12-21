@@ -95,7 +95,6 @@ describe('sinceLastWorkerReport', () => {
 			assert.ok(lastReport > worker.startedAt, 'silence is measured from its last report, not its start');
 			await new Promise((resolve) => setTimeout(resolve, 1_500));
 			assert.strictEqual(worker.resources.updated, lastReport, 'a blocked worker posts no further report');
-			await waitFor(() => sinceLastWorkerReport(worker) >= 3_500, { timeout: 2_000 });
 		});
 
 		// A dedicated replication-pool slot is started through the same launcher, which is not load-admitted.

@@ -248,30 +248,19 @@ describe('silence tracking across a clock step and a main-thread stall', () => {
 		assert.deepStrictEqual(tick(pool, stepped + 2 * INTERVAL), [stalled], 'a really stalled worker still confirms');
 	});
 
-	it('confirms no healthy worker after a main-thread stall past the silence threshold', () => {
+	it('confirms no healthy worker after a main-thread stall, even while its reports are still queued', () => {
+		// Main blocks for 40s. The workers keep posting, but the reports sit unreceived, so their stamps stay put
+		// across the late tick and the one after it. Two stale readings in a row would confirm on their own; the
+		// untrusted lag tick restarts the count.
 		const tick = tracker();
 		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
 		assert.deepStrictEqual(tick(healthy, NOW), []);
-		// Main blocks for 40s. The workers keep posting, but the reports sit unreceived, so their stamps stay put,
-		// and the late timer tick can run before the queue drains.
 		const resumed = NOW + 40_000;
 		assert.ok(
 			healthy.every((w) => isWorkerSilent(w, resumed)),
 			'the stall makes healthy workers read silent'
 		);
 		assert.deepStrictEqual(tick(healthy, resumed), [], 'the tick after the stall is not trusted');
-		for (const w of healthy) w.resources.updated = resumed + 10;
-		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
-		assert.deepStrictEqual(tick(healthy, resumed + 2 * INTERVAL), []);
-	});
-
-	it('confirms nothing even when the reports are still stale on the tick after the lag', () => {
-		// Two consecutive stale readings would confirm on their own; the untrusted lag tick restarts the count.
-		const tick = tracker();
-		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
-		assert.deepStrictEqual(tick(healthy, NOW), []);
-		const resumed = NOW + 40_000;
-		assert.deepStrictEqual(tick(healthy, resumed), []);
 		assert.ok(healthy.every((w) => isWorkerSilent(w, resumed + INTERVAL)));
 		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
 		for (const w of healthy) w.resources.updated = resumed + INTERVAL + 10;
