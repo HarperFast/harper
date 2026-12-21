@@ -352,13 +352,14 @@ describe('analytics history store', function () {
 				return sum + count.value * count.weight;
 			}, 0);
 		};
-		// each cycle is over the per-entry cap on its own, with paths of its own, so the rollup is too
+		// each cycle is over the per-entry cap on its own, with paths of its own, so the rollup is too; its overflow series
+		// is the busiest series of the bucket, so the rollup keeps it and adds its own overflow to it
 		for (const [at, prefix] of [
 			[10000, 'a'],
 			[10500, 'b'],
 		]) {
 			const rows = [];
-			for (let n = 0; n < MAX_SERIES_PER_ENTRY + 10; n++) rows.push({ metric: 'wide', path: prefix + n, count: n + 1 });
+			for (let n = 0; n < 2 * MAX_SERIES_PER_ENTRY; n++) rows.push({ metric: 'wide', path: prefix + n, count: 1 });
 			await store.writeCycle(cycle(at, rows));
 		}
 		await store.writeCycle(cycle(11000, [{ metric: 'wide', path: 'a0', count: 1 }]));
@@ -367,7 +368,9 @@ describe('analytics history store', function () {
 		assert.ok(cycles.every((entry) => rowsOf(store, entry, 'wide').some((row) => row.path === OVERFLOW_PATH)));
 		assert.strictEqual(await store.rollup(0), 1);
 		const [rolled] = entriesOf(store, 1, 'wide');
-		assert.strictEqual(rolled.blocks.get('wide').ids.length, MAX_SERIES_PER_ENTRY);
+		const { ids } = rolled.blocks.get('wide');
+		// the 999 busiest, the overflow series among them, which takes in the rest
+		assert.deepStrictEqual([ids.length, new Set(ids).size], [MAX_SERIES_PER_ENTRY - 1, MAX_SERIES_PER_ENTRY - 1]);
 		assert.strictEqual(observations(rolled), observations(cycles[0]) + observations(cycles[1]));
 	});
 
