@@ -683,14 +683,15 @@ function refuseScopedSourceWrite(tableClass: any, context: any): void {
 	if (tableClass.source && !context?.source) throw new AccessViolation(context?.user);
 }
 
+/** The principal a request context carries, or a source callback's context carries for its request. */
+function principalOf(context: any): any {
+	return context?.user ?? context?.requestContext?.user;
+}
 function writeAllowed(matches: (record: any) => boolean, existing: any, next: any): boolean {
 	return (existing == null || matches(existing)) && (next == null || matches(next));
 }
 
-/**
- * Coerced values `JSON.stringify` cannot write, or writes as another: a `BigInt`, a non-finite number, `-0`, and a
- * `Date` (seen here before its `toJSON`), which is null when invalid.
- */
+/** Coerced values `JSON.stringify` cannot write, or writes as another value; a `Date` is read before its `toJSON`. */
 function typedJSONValue(this: any, key: string, value: any): any {
 	const original = this[key];
 	if (original instanceof Date) {
@@ -2828,6 +2829,7 @@ export function makeTable(options): TableResourceClass {
 	const enumerableRelationDefs = new Set<any>();
 	// bound row scopes and predicates by rowAccessPrincipalKey; an entry for another rowAccess is stale
 	const rowAccessCache = new Map<string, { rowAccess: any; [kind: string]: any }>();
+	let attributesEpoch = 0;
 	const unscopedBindings: { read?: RowAccessBinding; write?: RowAccessBinding } = {};
 	const noRowBindings: { read?: RowAccessBinding; write?: RowAccessBinding } = {};
 	let guardedRelationshipsFor: { generation: number; relationships: string[]; guarded?: Set<string> } | undefined;
@@ -3703,14 +3705,18 @@ export function makeTable(options): TableResourceClass {
 		 * binding holds the rules and claims it was bound with.
 		 */
 		static rowAccessFor(context?: any, kind: 'read' | 'write' = 'read'): RowAccessBinding {
-			context ??= contextStorage.getStore();
+			const current = contextStorage.getStore();
+			context ??= current;
 			if (kind !== 'read' && kind !== 'write')
 				throw new ClientError("rowAccessFor() takes a kind of 'read' or 'write'");
 			// a principal or a kind in its place would otherwise read as a request with no principal, which nothing scopes
 			if ((context != null && typeof context !== 'object') || context?._identityProvider !== undefined)
 				throw new ClientError('rowAccessFor() takes a request context, such as { user }, as its first argument');
 			const rowAccess = this.rowAccess;
-			const user = context?.user;
+			const user = principalOf(context);
+			// a context without one would allow every row the request it runs in is scoped out of
+			if (rowAccess && user === undefined && context !== current && isRowScopedUser(principalOf(current)))
+				throw new ClientError('rowAccessFor() was given a context with no principal inside a scoped request');
 			if (!rowAccess || !isRowScopedUser(user)) return (unscopedBindings[kind] ??= rowAccessBinding(kind, true));
 			const cached = rowAccessCacheFor(user, rowAccess);
 			const scope = (cached[kind] ??= bindRowAccess(rowAccess, kind, user));
@@ -13623,6 +13629,7 @@ export function makeTable(options): TableResourceClass {
 			enumerableRelationDefs.clear();
 			enumerableRelationshipNames = [];
 			rowAccessGeneration++;
+			attributesEpoch++;
 			hasSurfacedComputed = false;
 			const resolvedAttributeNames: string[] = [];
 			for (const attribute of attributes) {
@@ -15376,15 +15383,17 @@ export function makeTable(options): TableResourceClass {
 		// the cache outlives the request, so it must not hold the request's context
 		const bindingContext = { user };
 		let prepared: any;
+		let filter: (record: any, entry: any) => boolean;
 		try {
 			prepared = TableResource._prepareQueryConditions(cloneConditions([scope]), 'and', {}, bindingContext).conditions;
+			filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
 		} catch (error) {
-			// the coercion error quotes the claim, which is the principal's own data and may be logged
-			if (error?.statusCode === 400)
+			// the coercion error quotes the claim, which is the principal's own data and may be logged; a key no row can
+			// have, such as a BigInt past a double's range, cannot be encoded
+			if (error?.statusCode === 400 || error instanceof RangeError)
 				throw new ClientError("A claim the @rowAccess rules bind cannot be coerced to its attribute's type");
 			throw error;
 		}
-		const filter = compileConditions(prepared, 'and', TableResource, bindingContext, undefined);
 		cached[kind + 'Prepared'] = prepared;
 		return (cached[key] = (record) =>
 			record != null && Boolean(filter(record, { key: record[primaryKey], value: record })));
@@ -15426,8 +15435,8 @@ export function makeTable(options): TableResourceClass {
 		if (cached) rowAccessCache.delete(key);
 		else if (rowAccessCache.size >= ROW_ACCESS_CACHE_SIZE) rowAccessCache.delete(rowAccessCache.keys().next().value);
 		// an attribute's type, which the bound claims are coerced to, can change under the same rules
-		if (cached?.rowAccess !== rowAccess || cached.generation !== rowAccessGeneration)
-			cached = { rowAccess, generation: rowAccessGeneration };
+		if (cached?.rowAccess !== rowAccess || cached.attributesEpoch !== attributesEpoch)
+			cached = { rowAccess, attributesEpoch };
 		// re-inserted, so the least recently used principal is evicted first
 		rowAccessCache.set(key, cached);
 		return cached;

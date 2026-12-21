@@ -291,6 +291,13 @@ describe('@rowAccess (#5166)', () => {
 					score: Float @indexed
 					since: String @indexed
 				}
+				type RowAccessFilled @table(database: "row_access_test") @rowAccess(read: "ownerId==$user.id") {
+					id: ID @primaryKey
+					ownerId: String @indexed
+				}
+				type RowAccessAccount @table(database: "row_access_test") @rowAccess(read: "id==$user.claims.accountId") {
+					id: BigInt @primaryKey
+				}
 				type RowAccessLibrary @table(database: "row_access_test") {
 					id: ID @primaryKey
 					shelfId: ID
@@ -767,6 +774,44 @@ describe('@rowAccess (#5166)', () => {
 				} finally {
 					Ranked.setRowAccess({ read: 'rank==$user.claims.rank' });
 				}
+			});
+
+			it("binds the request's principal inside a source callback, and refuses a context with none inside a scoped request", async () => {
+				const Filled = databases.row_access_test.RowAccessFilled;
+				const seen = [];
+				Filled.sourcedFrom({
+					get(id, sourceContext) {
+						const ambient = Notes.rowAccessFor();
+						const given = Notes.rowAccessFor(sourceContext);
+						seen.push([ambient.key, given.key, rows.map((row) => given.allows(row))]);
+						return { id, ownerId: 'bob' };
+					},
+				});
+				await Filled.get('f1', { user: bob });
+				const bobs = Notes.rowAccessFor({ user: bob }).key;
+				assert.deepStrictEqual(seen, [[bobs, bobs, [false, true, true, true]]]);
+				assert.throws(
+					() => contextStorage.run({ user: bob }, () => Notes.rowAccessFor({})),
+					(error) => error.statusCode === 400
+				);
+				assert.strictEqual(Notes.rowAccessFor({}).allows(rows[0]), true, 'no request is scoped by no rules');
+			});
+
+			it("keeps a table's bindings across another table's catalog refresh", () => {
+				const binding = Notes.rowAccessFor({ user: bob });
+				Owners.updatedAttributes();
+				assert.strictEqual(Notes.rowAccessFor({ user: bob }), binding);
+			});
+
+			it('refuses a primary-key claim no key can encode without quoting it', () => {
+				const Accounts = databases.row_access_test.RowAccessAccount;
+				const huge = '7' + '0'.repeat(400);
+				assert.throws(
+					() => Accounts.rowAccessFor({ user: principal('k1', { accountId: huge }) }),
+					(error) => error.statusCode === 400 && !error.message.includes(huge.slice(0, 40))
+				);
+				const binding = Accounts.rowAccessFor({ user: principal('k2', { accountId: '5' }) });
+				assert.deepStrictEqual([binding.allows({ id: 5n }), binding.allows({ id: 6n })], [true, false]);
 			});
 
 			it('takes a null context as the current request', () => {
