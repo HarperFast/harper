@@ -86,7 +86,7 @@ import {
 } from './cloneAttempt.ts';
 import { createBackoff } from '../replication/backoff.ts';
 import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
-import { cloneRootEntries, flatCopiedRoots, withInstalledRollbackVersion } from './configEntries.ts';
+import { cloneRootEntries, flatCopiedRoots } from './configEntries.ts';
 import {
 	isExplicitDatabaseSubscription,
 	isReplicatedDatabase as isReplicatedDatabaseUnder,
@@ -1494,11 +1494,7 @@ function cloneConfig(leaderConfigData: Record<string, any>, shard: number | unde
 	if (shard !== undefined) configData[CONFIG_PARAMS.REPLICATION_SHARD] = shard;
 
 	// Write final configuration to file
-	createConfigFile(
-		configData,
-		true,
-		cloneRootEntries(leaderConfigData, withInstalledRollbackVersion(localConfig, readInstalledConfig()))
-	);
+	createConfigFile(configData, true, cloneRootEntries(leaderConfigData, localConfig));
 	return configData;
 }
 
@@ -2289,14 +2285,6 @@ function log(message: string, level: LogLevel = 'notify'): void {
 
 	if (isError) console.error(message);
 	else console.log(message);
-}
-
-function readInstalledConfig(): Record<string, any> | undefined {
-	try {
-		return getConfiguration();
-	} catch (err) {
-		log(`Error reading the installed config file on clone: ${err}`, 'error');
-	}
 }
 
 /**

@@ -51,7 +51,7 @@ The value is a quoted `major.minor`. A full version such as `'5.4.6'` is read as
 Where it can be set:
 
 - **The configuration file**, by hand. A version before v5.5.0 does not know the key and ignores it, so on one you set it here or in one of the variables below.
-- **[`set_configuration`](../operations-api/operations.md#set_configuration)** with `"rollbackVersion": "5.4"`, from v5.5.0. It refuses a value that is not a version, with a `400`, and refuses with a `409` while `HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG` sets the key, or while a value one of them set earlier is still to be cleared by a restart. It writes the file durably before it answers. `"rollbackVersion": null` clears it for the next start.
+- **[`set_configuration`](../operations-api/operations.md#set_configuration)** with `"rollbackVersion": "5.4"`, from v5.5.0. It refuses a value that is not a version, with a `400`. `"rollbackVersion": null` clears it for the next start. It writes only the configuration file: while `HARPER_SET_CONFIG` or `HARPER_CONFIG` also sets the key, the variable's value is the one the next start reads.
 - **`HARPER_SET_CONFIG`, `HARPER_CONFIG` or `HARPER_DEFAULT_CONFIG`**, as `{"rollbackVersion": "5.4"}`. A value from one of these lasts as long as the variable does: [`activate_features` cannot remove it](#when-the-setting-comes-from-an-environment-variable). Prefer `HARPER_SET_CONFIG` or `HARPER_CONFIG`, which put the key back at every start. `HARPER_DEFAULT_CONFIG` yields to the configuration file, so a file edited or regenerated without the key stays without it.
 - **An `HDB_CONFIG` template**, for a new install that should start with the setting.
 
@@ -126,7 +126,18 @@ There is no way to activate one feature and not another through this operation (
 
 Harper writes the values of `HARPER_SET_CONFIG`, `HARPER_CONFIG` and `HARPER_DEFAULT_CONFIG` into the configuration file at each start. If one of them sets `rollbackVersion`, removing the key from the file would last only until the next start. `activate_features` therefore refuses with a `409` that names the variable, and changes nothing. Remove the key from the variable and restart Harper. The restart takes the variable's value back out of the file, so the features are on from that start.
 
-The same `409` is returned after the variable has been changed but before Harper has restarted, because the file still carries the value the variable wrote.
+A change to the variable takes effect when Harper restarts. Until then the same `409` is returned.
+
+#### Limits
+
+Set `rollbackVersion` in one place, and leave it there from before the upgrade until you activate. Harper composes the key from the configuration file and the three variables like any other setting, and does not guard the cases where they disagree or change:
+
+- **Do not move the key between sources in the same restart as an upgrade.** Moving it from `HARPER_SET_CONFIG` or `HARPER_CONFIG` to a lower-precedence variable while the first stays set leaves that one start without the key. A value a variable wrote into the configuration file leaves the file when the variable does, so to keep it, set it in the file again after that restart. A feature that starts without the key can write data the earlier version cannot read.
+- **A variable overrides the file.** `HARPER_SET_CONFIG` and `HARPER_CONFIG` replace the file's value, including with `null`, which is no setting, or with a value that is not a version, which holds every gated feature off. A map from a variable, such as `{"rollbackVersion": {"version": "5.4"}}`, also replaces the file's value, and removing the variable then removes the key altogether. An empty map from a variable is ignored, as it is for any setting.
+- **`HARPER_DEFAULT_CONFIG` gives way to the file.** It does not replace a value the file holds, and a file edited or regenerated without the key stays without it.
+- **Another Harper process on the same root can rewrite the file.** A local `harper` command or a second start with different variables composes the configuration file again, and can put back a key `activate_features` removed, or remove one you set. Read `get_status` after a change, and after the next start.
+- **A cloned node starts without the key.** On Harper Pro, a node cloned from a leader does not copy the leader's `rollbackVersion`, and a clone's configuration write drops one that only its install template supplied.
+- **`get_status` reports the moment it answers.** One that overlaps an `activate_features` call can show the state before it.
 
 ### Checking What Is Held
 

@@ -1,9 +1,7 @@
 'use strict';
 
 const assert = require('node:assert');
-const { readFileSync, rmSync } = require('node:fs');
-const { join } = require('node:path');
-const YAML = require('yaml');
+const { readFileSync } = require('node:fs');
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
@@ -15,9 +13,8 @@ const {
 	initConfig,
 	flattenConfig,
 } = require('#src/config/configUtils');
-const { envLayerOwning, flattenObject } = require('#src/config/harperConfigEnvVars');
+const { envLayerNaming } = require('#src/config/harperConfigEnvVars');
 const assignCMDENVVariables = require('#src/utility/assignCmdEnvVariables');
-const env = require('#src/utility/environment/environmentManager');
 const { preserveRootConfig, readRootConfig, setRootConfigEntry } = require('../rootConfigFixture.js');
 
 const ENV_LAYERS = ['HARPER_DEFAULT_CONFIG', 'HARPER_CONFIG', 'HARPER_SET_CONFIG'];
@@ -69,96 +66,25 @@ describe('the rollbackVersion config key', () => {
 			assert.deepStrictEqual(getComposedRollbackVersion(), { value: undefined });
 		});
 
-		it('reaches the document whole from a JSON layer, whatever the layer puts there', () => {
-			for (const value of [{}, { version: '5.4' }, { $union: ['5.4'] }, { $union: 'not a list' }, '5.4', 5.1]) {
-				assert.deepStrictEqual(flattenObject({ rollbackVersion: value, http: { port: 1 } }), {
-					'rollbackVersion': value,
-					'http.port': 1,
-				});
-				process.env.HARPER_SET_CONFIG = JSON.stringify({ rollbackVersion: value });
-				initConfig(true);
-				assert.deepStrictEqual(getComposedRollbackVersion(), { value }, JSON.stringify(value));
-			}
-		});
-
-		it('carries a dotted key beneath it too, so a mistyped one holds instead of vanishing or stopping the start', () => {
-			for (const value of [{}, { $union: 'not a list' }, '5.4']) {
-				process.env.HARPER_SET_CONFIG = JSON.stringify({ 'rollbackVersion.typo': value });
-				initConfig(true);
-				assert.deepStrictEqual(getComposedRollbackVersion(), { value: { typo: value } }, JSON.stringify(value));
-				assert.strictEqual(
-					envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, env.get(CONFIG_PARAMS.ROOTPATH)).envVar,
-					'HARPER_SET_CONFIG'
-				);
-			}
-		});
-
 		for (const layer of ENV_LAYERS) {
-			it(`keeps the hold the file had through a mistyped dotted key in ${layer}, and after the key is corrected`, () => {
-				const root = env.get(CONFIG_PARAMS.ROOTPATH);
-				rmSync(join(root, 'backup', '.harper-config-state.json'), { force: true });
-				setRootConfigEntry(ROLLBACK_VERSION_CONFIG_KEY, '5.4');
-				const unrelated = { http: { compressionThreshold: 1300 } };
-
-				process.env[layer] = JSON.stringify({ 'rollbackVersion.typo': {}, ...unrelated });
-				initConfig(true);
-				const held = getComposedRollbackVersion().value;
-				assert.ok(held === '5.4' || typeof held === 'object', 'the file value, or a map that holds everything');
-
-				process.env[layer] = JSON.stringify(unrelated);
+			it(`is read from ${layer}, and leaves with it`, () => {
+				process.env[layer] = JSON.stringify({ rollbackVersion: '5.4' });
 				initConfig(true);
 				assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
-				assert.strictEqual(readRootConfig().rollbackVersion, '5.4');
+				assert.strictEqual(envLayerNaming(ROLLBACK_VERSION_CONFIG_KEY), layer);
+
+				delete process.env[layer];
+				initConfig(true);
+				assert.deepStrictEqual(getComposedRollbackVersion(), { value: undefined });
+				assert.strictEqual(envLayerNaming(ROLLBACK_VERSION_CONFIG_KEY), undefined);
 			});
 		}
 
-		it('lets go of a mistyped dotted key when its variable drops it, so a lower variable can set the key', () => {
-			const root = env.get(CONFIG_PARAMS.ROOTPATH);
-			rmSync(join(root, 'backup', '.harper-config-state.json'), { force: true });
-			const unrelated = { http: { compressionThreshold: 1300 } };
-			process.env.HARPER_SET_CONFIG = JSON.stringify({ 'rollbackVersion.typo': {}, ...unrelated });
+		it('reaches the document as the number it is when a JSON layer leaves it unquoted', () => {
+			process.env.HARPER_SET_CONFIG = '{"rollbackVersion":5.10}';
 			initConfig(true);
-			assert.deepStrictEqual(getComposedRollbackVersion(), { value: { typo: {} } });
-
-			process.env.HARPER_SET_CONFIG = JSON.stringify(unrelated);
-			process.env.HARPER_CONFIG = JSON.stringify({ rollbackVersion: '5.4' });
-			initConfig(true);
-			assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
-			assert.deepStrictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root), {
-				envVar: 'HARPER_CONFIG',
-				pending: false,
-			});
-
-			delete process.env.HARPER_CONFIG;
-			initConfig(true);
-			assert.deepStrictEqual(getComposedRollbackVersion(), { value: undefined });
-			assert.strictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root), undefined);
+			assert.deepStrictEqual(getComposedRollbackVersion(), { value: 5.1 });
 		});
-
-		for (const [from, to] of [
-			['HARPER_SET_CONFIG', 'HARPER_CONFIG'],
-			['HARPER_SET_CONFIG', 'HARPER_DEFAULT_CONFIG'],
-			['HARPER_CONFIG', 'HARPER_DEFAULT_CONFIG'],
-		]) {
-			it(`is in force at the start that moves it from ${from} to ${to}, while ${from} stays set`, () => {
-				// Other tests restore the file under a variable's value, which the state records as an operator's removal.
-				rmSync(join(env.get(CONFIG_PARAMS.ROOTPATH), 'backup', '.harper-config-state.json'), { force: true });
-				process.env[from] = JSON.stringify({ rollbackVersion: '5.4', http: { compressionThreshold: 1300 } });
-				initConfig(true);
-				assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
-
-				process.env[from] = JSON.stringify({ http: { compressionThreshold: 1300 } });
-				process.env[to] = JSON.stringify({ rollbackVersion: '5.4' });
-				initConfig(true);
-
-				assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
-				assert.strictEqual(readRootConfig().rollbackVersion, '5.4');
-				assert.deepStrictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, env.get(CONFIG_PARAMS.ROOTPATH)), {
-					envVar: to,
-					pending: false,
-				});
-			});
-		}
 	});
 
 	describe('set_configuration', () => {
@@ -195,65 +121,5 @@ describe('the rollbackVersion config key', () => {
 				assert.strictEqual(readRootConfig()[name], undefined);
 			});
 		}
-
-		for (const layer of ENV_LAYERS) {
-			it(`refuses a write while ${layer} defines the key, which would outlast the write or take the key with it`, async () => {
-				const before = readFileSync(getConfigFilePath(), 'utf8');
-				process.env[layer] = JSON.stringify({ rollbackVersion: '5.4' });
-				try {
-					await assert.rejects(
-						set({ rollbackVersion: null }),
-						(error) => error.statusCode === 409 && error.message.includes(layer)
-					);
-					assert.strictEqual(readFileSync(getConfigFilePath(), 'utf8'), before);
-				} finally {
-					delete process.env[layer];
-				}
-			});
-		}
-
-		it('refuses a write over a value whose variable is gone but which no start has yet cleared', async () => {
-			process.env.HARPER_CONFIG = JSON.stringify({ rollbackVersion: '5.4' });
-			initConfig(true);
-			delete process.env.HARPER_CONFIG;
-			const before = readFileSync(getConfigFilePath(), 'utf8');
-
-			await assert.rejects(
-				set({ rollbackVersion: '5.4' }),
-				(error) => error.statusCode === 409 && /HARPER_CONFIG set at an earlier start/.test(error.message)
-			);
-			assert.strictEqual(readFileSync(getConfigFilePath(), 'utf8'), before);
-		});
-	});
-
-	describe('envLayerOwning', () => {
-		const root = () => env.get(CONFIG_PARAMS.ROOTPATH);
-
-		it('names the variable this process was started with, and one whose removal no start has yet applied', () => {
-			assert.strictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root()), undefined);
-
-			process.env.HARPER_CONFIG = JSON.stringify({ rollbackVersion: '5.4' });
-			initConfig(true);
-			assert.deepStrictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root()), {
-				envVar: 'HARPER_CONFIG',
-				pending: false,
-			});
-
-			delete process.env.HARPER_CONFIG;
-			assert.deepStrictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root()), {
-				envVar: 'HARPER_CONFIG',
-				pending: true,
-			});
-
-			initConfig(true);
-			assert.strictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root()), undefined);
-			assert.strictEqual(YAML.parse(readFileSync(getConfigFilePath(), 'utf8')).rollbackVersion, undefined);
-		});
-
-		it('does not name a variable for a value the operator wrote', () => {
-			setRootConfigEntry(ROLLBACK_VERSION_CONFIG_KEY, '5.4');
-			initConfig(true);
-			assert.strictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, root()), undefined);
-		});
 	});
 });

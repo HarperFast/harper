@@ -3,7 +3,6 @@
  * lists the features it can hold, and `activate_features` removes it. dataLayer/DESIGN.md states the rules.
  */
 import { isMainThread, workerData } from 'node:worker_threads';
-import * as env from '../utility/environment/environmentManager.ts';
 import {
 	atomicWriteFile,
 	getComposedRollbackVersion,
@@ -11,12 +10,12 @@ import {
 	parseYamlDoc,
 	syncFileToStorageSync,
 } from '../config/configUtils.ts';
-import { envLayerOwning } from '../config/harperConfigEnvVars.ts';
+import { envLayerNaming } from '../config/harperConfigEnvVars.ts';
 import { formatConfigParseErrorDetails } from '../config/parseConfigFile.ts';
 import { packageJson, PRODUCT_NAME } from '../utility/packageUtils.js';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
-import { CONFIG_PARAMS, OPERATIONS_ENUM, ROLLBACK_VERSION_CONFIG_KEY } from '../utility/hdbTerms.ts';
+import { OPERATIONS_ENUM, ROLLBACK_VERSION_CONFIG_KEY } from '../utility/hdbTerms.ts';
 
 type FeatureState = 'active' | 'held' | 'restart-pending' | 'configured';
 
@@ -379,14 +378,10 @@ export async function activateFeatures(
 		const ceiling = Atomics.load(live, 0);
 		const { configDoc, present } = readSettingInFile(configFilePath);
 		if (!removalUnconfirmed && ceiling === NO_HOLD && !present) return activationResponse(notSet);
-		// The env-config state file sits under the root the file itself names, as at boot.
-		const rootPath = configDoc.get('rootPath') ?? env.get(CONFIG_PARAMS.ROOTPATH) ?? env.getHdbBasePath();
-		const owner = envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, rootPath);
-		if (owner) {
+		const envVar = envLayerNaming(ROLLBACK_VERSION_CONFIG_KEY);
+		if (envVar) {
 			throw new ClientError(
-				owner.pending
-					? `A ${ROLLBACK_VERSION_CONFIG_KEY} that ${owner.envVar} set at an earlier start has not been cleared, and the next start would restore it, so nothing was changed. Restart ${PRODUCT_NAME}, then run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again.`
-					: `${owner.envVar} sets ${ROLLBACK_VERSION_CONFIG_KEY} and would put it back at the next start, so nothing was changed. Remove it from that variable and restart ${PRODUCT_NAME}; if get_status still reports a ${ROLLBACK_VERSION_CONFIG_KEY} then, run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again.`,
+				`${envVar} sets ${ROLLBACK_VERSION_CONFIG_KEY} and would put it back at the next start, so nothing was changed. Remove it from that variable and restart ${PRODUCT_NAME}; if get_status still reports a ${ROLLBACK_VERSION_CONFIG_KEY} then, run ${OPERATIONS_ENUM.ACTIVATE_FEATURES} again.`,
 				409
 			);
 		}
