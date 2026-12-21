@@ -1,7 +1,7 @@
 import { METHODS } from 'node:http';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { packageJson } from '../../utility/packageUtils.js';
-import { Buckets, coarsenBuckets, HistogramSum, type ReportedHistogram } from './historyHistogram.ts';
+import { Buckets, coarsenBuckets, HistogramSum, type binValues } from './historyHistogram.ts';
 import {
 	DEFAULT_LABEL_NAMES,
 	familyName,
@@ -22,6 +22,9 @@ import {
 	seriesOverflows,
 } from './metadata.ts';
 import type { Metric } from './write.ts';
+
+// the base keeps the reported shape private; binValues returns it
+type ReportedHistogram = NonNullable<ReturnType<typeof binValues>>;
 
 export type MetricsFormat = 'openmetrics' | 'prometheus';
 type Kind = 'counter' | 'gauge' | 'histogram';
