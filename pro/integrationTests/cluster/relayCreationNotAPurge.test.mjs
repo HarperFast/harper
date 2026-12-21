@@ -56,7 +56,15 @@ function chain(ctx, auditRetention, env) {
 	const options = (node) => ({
 		config: {
 			analytics: { aggregatePeriod: -1 },
-			logging: { colors: false, stdStreams: false, console: true, level: 'debug', ...auditRetention },
+			// A suite's retention applies to the relay alone: an origin that purges its own log can force the
+			// relay into a copy, and the copy can append to the relay's own log
+			logging: {
+				colors: false,
+				stdStreams: false,
+				console: true,
+				level: 'debug',
+				...(auditRetention && (node.relay ? auditRetention : { auditRetention: '3d' })),
+			},
 			replication: { port: node.hostname + ':9933', securePort: null, databases: ['data'] },
 			resumeCursorFixture: { package: join(TEST_DIR, 'fixture-resume-cursor') },
 		},
@@ -75,7 +83,7 @@ function chain(ctx, auditRetention, env) {
 	}
 
 	async function create(name) {
-		const node = await start({ hostname: await getNextAvailableLoopbackAddress() });
+		const node = await start({ hostname: await getNextAvailableLoopbackAddress(), relay: name === 'B' });
 		nodes[name] = node;
 		await sendOperation(node, { operation: 'create_table', database: 'data', table: TABLE, primary_key: 'id' });
 		return node;
@@ -143,29 +151,31 @@ function chain(ctx, auditRetention, env) {
 		return { cursorForA, startForB };
 	}
 
-	// C's rows are readable before C stores the cursor that delivered them; a stop in between can restart it into a copy
-	async function followerCursorStored(minSeqId) {
-		const { A, B, C } = nodes;
+	// A copy's rows are readable before the receiver stores the route's full coverage and clears its copy cursor.
+	// Stopping either end sooner leaves it unsettled, so a later connection can copy again and write the receiver's log
+	async function cursorStored(node, source, minSeqId, relayed) {
 		let last;
 		await waitForCondition(
 			async (signal) => {
-				last = await readResumeCursor(C, B, signal);
-				const own = last.nodes?.[B.hostname];
+				last = await readResumeCursor(node, source, signal);
+				const own = last.nodes?.[source.hostname];
 				return (
 					last.seqId >= minSeqId &&
 					!last.copyCursor &&
-					last.nodes?.[A.hostname]?.originLogKey > 0 &&
+					(!relayed || last.nodes?.[relayed.hostname]?.originLogKey > 0) &&
 					own?.partialHistory !== true &&
-					own?.fullCoverage !== false
+					own?.fullCoverage === true
 				);
 			},
 			{
 				timeoutMs: 120_000,
 				description: () =>
-					`${C.hostname} to store a resume cursor for ${B.hostname} at or past ${minSeqId}: ${JSON.stringify(last)}`,
+					`${node.hostname} to store a resume cursor for ${source.hostname} at or past ${minSeqId}: ${JSON.stringify(last)}`,
 			}
 		);
 	}
+
+	const followerCursorStored = (minSeqId) => cursorStored(nodes.C, nodes.B, minSeqId, nodes.A);
 
 	async function restartFollower(id) {
 		const { B, C } = nodes;
@@ -208,6 +218,7 @@ function chain(ctx, auditRetention, env) {
 		const B = await create('B');
 		await addNode(B, A);
 		await arrive(B, ...SEED_ROWS);
+		await cursorStored(B, A, beforeSeed);
 		await stop(A);
 		const C = await create('C');
 		if (joinFollower) {

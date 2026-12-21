@@ -70,7 +70,7 @@ describe('isolated applications (harper#642 tier 2)', () => {
 
 		it("starts a dedicated worker's own uWS mirror but never a global port listener", () => {
 			// The regression this guards: skipping every uWS entry on a dedicated worker (not just the
-			// global-port ones) leaves the isolated application with no ingress at all under HARPER_UWS_UDS.
+			// global-port ones) leaves the isolated application with no ingress at all on a uWS-served mirror.
 			assert.strictEqual(
 				iso().shouldStartUwsListenerHere({ socketPath: '/tmp/app-iso%2Done-9926.sock' }, 'iso-one'),
 				true
@@ -379,7 +379,7 @@ describe('isolated applications (harper#642 tier 2)', () => {
 
 		it('names the application and its hosts, separately from certificate coverage', () => {
 			const yamlPath = path.join(dir, 'app-iso-9926.yaml');
-			http().writeUdsMetadata(yamlPath, 9926, secureServer, undefined, true, {
+			http().writeUdsMetadata(yamlPath, 9926, secureServer, undefined, {
 				application: 'iso one',
 				hosts: ['one.qa.example', 'alt.qa.example'],
 			});
@@ -391,13 +391,13 @@ describe('isolated applications (harper#642 tier 2)', () => {
 
 		it('publishes an empty host list as a list, not as nothing', () => {
 			const yamlPath = path.join(dir, 'app-nohost-9926.yaml');
-			http().writeUdsMetadata(yamlPath, 9926, secureServer, undefined, true, { application: 'nohost', hosts: [] });
+			http().writeUdsMetadata(yamlPath, 9926, secureServer, undefined, { application: 'nohost', hosts: [] });
 			assert.match(fs.readFileSync(yamlPath, 'utf8'), /^applicationHosts: \[\]$/m);
 		});
 
 		it('publishes no route for a pool worker', () => {
 			const yamlPath = path.join(dir, '0-9926.yaml');
-			http().writeUdsMetadata(yamlPath, 9926, secureServer, undefined, true, undefined);
+			http().writeUdsMetadata(yamlPath, 9926, secureServer, undefined, undefined);
 			const yaml = fs.readFileSync(yamlPath, 'utf8');
 			assert.doesNotMatch(yaml, /application/);
 		});

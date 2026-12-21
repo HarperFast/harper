@@ -374,6 +374,11 @@ export function findUnresolvedOrderingRefs(entries: HttpEntry[]): UnresolvedOrde
 	return unresolved;
 }
 
+// loosely, as chains are stored by port key: 9926 and '9926' are one port, so its chain holds both
+function onPort({ port }: HttpEntry, portNum: number | string): boolean {
+	return port === 'all' || String(port) === String(portNum);
+}
+
 /**
  * Builds the complete middleware chain for a given port from the full responders list.
  * Uses a flat linear chain when no sub-routes are present (fast path),
@@ -392,7 +397,7 @@ export function makeCallbackChain(
 	requestArgIndex: number = 0,
 	onUnresolved?: (ref: UnresolvedOrderingRef) => void
 ): Function {
-	const portEntries = responders.filter(({ port }) => port === portNum || port === 'all');
+	const portEntries = responders.filter((entry) => onPort(entry, portNum));
 	const chain = portEntries.some((e) => e.urlPath || e.host)
 		? buildRoutedChain(portEntries, fallback, onCycle, requestArgIndex)
 		: buildLinearChain(topoSort(portEntries, onCycle), fallback);
@@ -425,7 +430,7 @@ export function describeChains(
 ): ResolvedChain[] {
 	// Must use the exact same port selection and routing branch as makeCallbackChain so that, for a
 	// given portNum, the described order equals the order the built chain actually serves.
-	const portEntries = responders.filter(({ port }) => port === portNum || port === 'all');
+	const portEntries = responders.filter((entry) => onPort(entry, portNum));
 	if (portEntries.some((e) => e.urlPath || e.host)) return resolveRoutedChains(portEntries, onCycle);
 	return [{ order: topoSort(portEntries, onCycle) }];
 }

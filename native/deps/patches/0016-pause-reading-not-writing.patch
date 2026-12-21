@@ -1,0 +1,135 @@
+pause() stopped a socket's writes as well as its reads: a response written while its upload was paused
+stayed queued, and a pause made while a write waited for the socket to drain cancelled that wait. Pause
+and resume now turn only reading off and on, through us_socket_set_reading, and isPaused reports
+whether the socket reads. The per-socket record of paused poll events is no longer needed. upgrade()
+resumes a paused read first and closes the socket if it cannot.
+
+--- a/src/AsyncSocket.h
++++ b/src/AsyncSocket.h
+@@ -54,25 +54,10 @@ struct AsyncSocket {
+ 
+ private:
+     /* Helper, do not use directly (todo: move to uSockets or de-crazify) */
++    /* Pausing turns off only reading: queued output keeps draining while the application holds the
++     * request body back */
+     void throttle_helper(int toggle) {
+-        struct us_poll_t *p = (struct us_poll_t *) this;
+-        struct us_loop_t *loop = us_socket_context_loop(SSL, us_socket_context(SSL, (us_socket_t *) this));
+-        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+-
+-        if (toggle) {
+-            /* Pause, adding to what an earlier pause saved: a short write since then polls for
+-             * writable alone */
+-            asyncSocketData->pausedEvents |= us_poll_events(p);
+-            us_poll_change(p, loop, 0);
+-        } else {
+-            /* Resume, keeping any writable interest a failed write added while paused, and keep the
+-             * paused events until a restore takes */
+-            int events = asyncSocketData->pausedEvents | us_poll_events(p);
+-            us_poll_change(p, loop, events);
+-            if (us_poll_events(p) == events) {
+-                asyncSocketData->pausedEvents = 0;
+-            }
+-        }
++        us_socket_set_reading(SSL, (us_socket_t *) this, !toggle);
+     }
+ 
+ protected:
+@@ -101,6 +86,11 @@ protected:
+         us_socket_shutdown(SSL, (us_socket_t *) this);
+     }
+ 
++    /* Whether reading is paused, which is also the case when a pause or resume could not change the poll */
++    bool isPaused() {
++        return !us_socket_is_reading(SSL, (us_socket_t *) this);
++    }
++
+     /* Experimental pause */
+     us_socket_t *pause() {
+         throttle_helper(1);
+--- a/src/AsyncSocketData.h
++++ b/src/AsyncSocketData.h
+@@ -74,8 +74,6 @@ struct AsyncSocketData {
+     /* This will do for now */
+     BackPressure buffer;
+ 
+-    int pausedEvents = 0;
+-
+ #ifdef UWS_REMOTE_ADDRESS_USERSPACE
+     /* Cache for remote address, populated on socket open */
+     char remoteAddress[16];
+--- a/src/HttpResponse.h
++++ b/src/HttpResponse.h
+@@ -267,6 +267,14 @@ public:
+             std::string_view secWebSocketExtensions,
+             struct us_socket_context_t *webSocketContext) {
+ 
++        /* A WebSocket reads from the start, so resume a request read the application paused; one that
++         * still cannot read is closed rather than left a WebSocket that never reads */
++        Super::resume();
++        if (Super::isPaused()) {
++            Super::close();
++            return;
++        }
++
+         /* Extract needed parameters from WebSocketContextData */
+         WebSocketContextData<SSL, UserData> *webSocketContextData = (WebSocketContextData<SSL, UserData> *) us_socket_context_ext(SSL, webSocketContext);
+ 
+@@ -390,14 +398,20 @@ public:
+     using Super::getRemotePort;
+     using Super::getNativeHandle;
+ 
+-    /* Throttle reads and writes */
++    /* Throttle reads; queued output keeps draining */
+     HttpResponse *pause() {
++        if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
++            return this;
++        }
+         Super::pause();
+         Super::timeout(0);
+         return this;
+     }
+ 
+     HttpResponse *resume() {
++        if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
++            return this;
++        }
+         Super::resume();
+         Super::timeout(HTTP_TIMEOUT_S);
+         return this;
+--- a/uSockets/src/libusockets.h
++++ b/uSockets/src/libusockets.h
+@@ -291,6 +291,12 @@ void *us_socket_get_native_handle(int ssl, struct us_socket_t *s);
+  * Set hint msg_more if you have more immediate data to write. */
+ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more);
+ 
++/* Whether the socket polls for input */
++int us_socket_is_reading(int ssl, struct us_socket_t *s);
++
++/* Start or stop polling for input, leaving any polling for writable as it is */
++void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading);
++
+ /* Special path for non-SSL sockets. Used to send header and payload in one go. Works like us_socket_write. */
+ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int header_length, const char *payload, int payload_length);
+ 
+--- a/uSockets/src/socket.c
++++ b/uSockets/src/socket.c
+@@ -170,6 +170,18 @@ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int hea
+     return written < 0 ? 0 : written;
+ }
+ 
++int us_socket_is_reading(int ssl, struct us_socket_t *s) {
++    return (us_poll_events(&s->p) & LIBUS_SOCKET_READABLE) != 0;
++}
++
++void us_socket_set_reading(int ssl, struct us_socket_t *s, int reading) {
++    int events = us_poll_events(&s->p);
++    int wanted = reading ? (events | LIBUS_SOCKET_READABLE) : (events & ~LIBUS_SOCKET_READABLE);
++    if (wanted != events) {
++        us_poll_change(&s->p, s->context->loop, wanted);
++    }
++}
++
+ int us_socket_write(int ssl, struct us_socket_t *s, const char *data, int length, int msg_more) {
+ #ifndef LIBUS_NO_SSL
+     if (ssl) {

@@ -49,6 +49,7 @@ http:
 - `port` — HTTP port; _Default_: `9926`
 - `securePort` — HTTPS port; requires [TLS configuration](../http/tls.md); _Default_: `null`
 - `http2` — Enable HTTP/2; _Default_: `false` (Added in: v4.5.0)
+- `domainSocketServer` <VersionBadge version="v5.5.0" /> — Server for each worker's [Unix domain socket](#tls): `uws` or `node`; see [`http.domainSocketServer`](../http/configuration.md#httpdomainsocketserver); _Default_: `uws`
 - `timeout` — Request timeout (ms); _Default_: `120000`
 - `mtls` — Enable [mTLS authentication](../security/mtls-authentication.md) for incoming connections; sub-options: `user`, `required`, `certificateVerification` (see [Certificate Verification](../security/certificate-verification.md))
 - `logging` — HTTP request logging (disabled by default, Added in: v4.6.0); sub-options: `level`, `path`, `timing`, `headers`, `id`. See [Logging Configuration](../logging/configuration.md)
@@ -137,21 +138,21 @@ When the Harper process receives SIGTERM, SIGINT (Ctrl+C) or SIGQUIT, it shuts d
 
 1. Harper stops accepting new connections.
 2. Requests already in flight get a few seconds to finish (see the first note below).
-3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun or the uWS HTTP server, they are not closed this way. MQTT clients are disconnected earlier, when shutdown starts.
+3. WebSocket connections close with code `1001` as soon as no request is in flight on any thread (or up to 0.25 seconds after the listener's own 5-second close timeout if another thread has not finished), because a request can be waiting on a replication peer's acknowledgement over one of them. With `http2` enabled on a listener, an open HTTP/2 session or WebSocket there delays this by up to 5 seconds. Under Bun, they are not closed this way, and a client that is behind in reading from the uWS HTTP server may see the connection drop instead. MQTT clients are disconnected earlier, when shutdown starts.
 4. Component scopes close. Their [`'close'` listeners](../components/plugin-api.md#cleanup-on-shutdown) run once requests in flight have had a few seconds to finish.
 5. The process exits with code `0`.
 
-`threads.shutdownTimeout` bounds this sequence. If it has not finished in time, Harper logs `Shutdown did not finish within <n> ms (threads.shutdownTimeout)` and exits anyway. A second signal during the shutdown makes Harper exit at once; running `harper stop` again sends one. Under the uWS HTTP server, every exit first lets each worker close its uWS sockets, which adds up to 10 seconds (30 in dev mode) for a busy worker on top of `threads.shutdownTimeout`; a worker still busy after that is stopped anyway, and the process crashes. Otherwise Harper exits with code `0` in all three cases, so a `0` exit status does not mean every `'close'` listener finished.
+`threads.shutdownTimeout` bounds this sequence. If it has not finished in time, Harper logs `Shutdown did not finish within <n> ms (threads.shutdownTimeout)` and exits anyway. A second signal during the shutdown makes Harper exit at once; running `harper stop` again sends one. Harper exits with code `0` in all three cases, so a `0` exit status does not mean every `'close'` listener finished. In v5.4, under the uWS HTTP server, every exit first let each worker close its uWS sockets, which added up to 10 seconds (30 in dev mode) for a busy worker on top of `threads.shutdownTimeout`; a worker still busy after that was stopped anyway, and the process crashed.
 
 ```yaml
 threads:
   shutdownTimeout: 25000 # Kubernetes' default 30-second grace period, no preStop hook
 ```
 
-The environment variable is `THREADS_SHUTDOWNTIMEOUT`. Like other settings, a changed value takes effect when Harper restarts; `harper stop` reads the configuration file, so its wait uses the new value right away. `0` restores the behavior from before v5.4.0: Harper exits when the signal arrives (under the uWS HTTP server, once its workers have closed their uWS sockets), without draining requests or closing scopes.
+The environment variable is `THREADS_SHUTDOWNTIMEOUT`. Like other settings, a changed value takes effect when Harper restarts; `harper stop` reads the configuration file, so its wait uses the new value right away. `0` restores the behavior from before v5.4.0: Harper exits when the signal arrives (in v5.4 under the uWS HTTP server, once its workers have closed their uWS sockets), without draining requests or closing scopes.
 
-- **Requests get a few seconds, not the whole timeout.** After it stops accepting connections, Harper waits a few seconds for requests in flight (about 2.5 seconds on Node.js, 5 on Bun), however high `threads.shutdownTimeout` is set. A request still running then may not finish: on Node.js its connection is closed, and its handler can still be running when `'close'` listeners start. The rest of the timeout is for component cleanup.
-- **Fit it inside your orchestrator's grace period.** A container platform or service manager sends SIGTERM, waits for its grace period, then kills the process. After the shutdown above, Harper closes its databases as the process exits, and `threads.shutdownTimeout` does not limit that step. Set `threads.shutdownTimeout` a few seconds below the grace period to leave time for it. The default of 8 seconds fits Docker's default, except under the uWS HTTP server when a worker is busy, because of the wait above. On Kubernetes, the grace period also covers a `preStop` hook, which runs before SIGTERM, so subtract its time too.
+- **Requests get a few seconds, not the whole timeout.** After it stops accepting connections, Harper waits a few seconds for requests in flight (about 2.5 seconds on Node.js, the uWS HTTP server included, 5 on Bun), however high `threads.shutdownTimeout` is set. A request still running then may not finish: on Node.js its connection is closed, and its handler can still be running when `'close'` listeners start. On the uWS HTTP server, a finished response a slow client is still receiving when the worker exits is cut off. The rest of the timeout is for component cleanup.
+- **Fit it inside your orchestrator's grace period.** A container platform or service manager sends SIGTERM, waits for its grace period, then kills the process. After the shutdown above, Harper closes its databases as the process exits, and `threads.shutdownTimeout` does not limit that step. Set `threads.shutdownTimeout` a few seconds below the grace period to leave time for it. The default of 8 seconds fits Docker's default, except in v5.4 under the uWS HTTP server when a worker is busy, because of the wait above. On Kubernetes, the grace period also covers a `preStop` hook, which runs before SIGTERM, so subtract its time too.
 
 | Platform               | Grace period setting            | Default    |
 | ---------------------- | ------------------------------- | ---------- |
@@ -223,7 +224,7 @@ tls:
 - `certificateAuthority` — Path to CA file; _Default_: `<rootPath>/keys/ca.pem`
 - `privateKey` — Path to private key; _Default_: `<rootPath>/keys/privateKey.pem`
 - `ciphers` — Allowed TLS cipher suites
-- `unixDomainSockets` <VersionBadge version="v5.1.0" /> — `true` makes each HTTP worker thread also listen on a Unix domain socket under `<rootPath>/sockets` for each secure port, for a proxy on the same host to forward to. [Isolated applications](../components/applications.md#isolated-applications) are reachable only this way, so they require it; _Default_: `false`
+- `unixDomainSockets` <VersionBadge version="v5.1.0" /> — `true` makes each HTTP worker thread also listen on a Unix domain socket under `<rootPath>/sockets` for each secure port, for a proxy on the same host to forward to. From v5.5.0 an HTTP port's socket is served by uWebSockets unless [`http.domainSocketServer`](../http/configuration.md#httpdomainsocketserver) is `node`. [Isolated applications](../components/applications.md#isolated-applications) are reachable only this way, so they require it; _Default_: `false`
 
 With `tls` as a single object, put `unixDomainSockets: true` inside it. With an SNI certificate array, put `tls_unixDomainSockets: true` at the root of `harper-config.yaml`, alongside `tls`; placing `unixDomainSockets` inside an array entry does not enable the global setting. On v5.3.0, a standalone `TLS_UNIXDOMAINSOCKETS=true` environment variable does not enable this SNI configuration; use the root YAML setting:
 
@@ -256,6 +257,21 @@ mqtt:
 - `webSocket` — Enable MQTT over WebSocket on HTTP port; _Default_: `true`
 - `requireAuthentication` — Require credentials or mTLS; _Default_: `true`
 - `logging` — MQTT event logging (Added in: v4.6.0); sub-options: `path`, `level`, `tag`, `stdStreams`. See [Logging Configuration](../logging/configuration.md)
+
+---
+
+## `subscriptions`
+
+<VersionBadge version="v5.4.4" />
+
+Real-time subscriptions to tables, over [Server-Sent Events](../rest/server-sent-events.md), [WebSockets](../rest/websockets.md), [MQTT](../mqtt/overview.md) or application code.
+
+```yaml
+subscriptions:
+  maxQueuedEvents: 10000
+```
+
+- `maxQueuedEvents` — Most events a subscriber may fall behind its subscription before Harper disconnects it. A subscriber that stops reading, or reads more slowly than its table is written, has its events held in memory until it takes them; once it falls more than this many events behind, Harper ends that subscription with a `SubscriptionOverflowError` instead of holding more, and other subscribers are unaffected. A subscriber that reads faster than its table is written is not ended, however many events it still has to read. While a subscription is still sending its initial records or a resume, the changes that arrive meanwhile are held for after them, and it is ended once they outnumber what the client has read by this many. How each transport reports it, and how a client resumes, is described in [When a Subscriber Falls Behind](../rest/server-sent-events.md#when-a-subscriber-falls-behind). It is a count of events: the memory it allows grows with the size of the records, and the records themselves are shared by every subscriber that is waiting on them. An integer of at least `1000`. A change applies to subscriptions opened after it takes effect ([`restart_service`](../operations-api/operations.md#restart_service)); _Default_: `10000`
 
 ---
 
@@ -351,6 +367,10 @@ storage:
 - `path` — Database files directory; _Default_: `<rootPath>/database`
 - `backupPath` — Directory for managed database backups (created by [`create_backup`](../backups/operations.md#create_backup)), one subdirectory per database; _Default_: `<rootPath>/backup` (Added in: v5.2.0)
 - `blobPaths` — Blob storage directory or directories; _Default_: `<rootPath>/blobs` (Added in: v4.5.0)
+- `restorePull` <VersionBadge version="v5.5.0" /> — How a [restore pulls an archive from a source](../backups/operations.md#from-a-url-s3-or-azure). Sub-options:
+  - `allowPrivateNetworks` — Fetch from private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`); loopback, link-local and metadata addresses stay refused; _Default_: `false`
+  - `timeout` — The whole fetch, from `1s` to `7d`; _Default_: `6h`
+  - `idleTimeout` — How long a fetch may go with no bytes arriving while the restore is reading, from `1s` to `1h`; _Default_: `60s`
 - `pageSize` — Database page size (bytes); _Default_: OS default
 - `reclamation.threshold` — Free-space ratio below which reclamation begins evicting from caching tables and [demoting local replicas](../database/storage-tuning.md#local-replicas-under-storage-pressure); _Default_: `0.4` (Added in: v4.5.0)
 - `reclamation.interval` — Free-space check interval; _Default_: `1h`
@@ -431,6 +451,60 @@ Set `enabled: false` or remove the block to stop operator collection and export.
 The interval controls periodic live sampling. Successful handle closes also collect final counters, so it does not cap total snapshot or export frequency. Qualify reader churn as well as index count and sampling cadence.
 
 See [Full-text analytics](../analytics/overview.md#full-text-analytics) for fields, cumulative-counter interpretation and collection costs.
+
+---
+
+## `status`
+
+<VersionBadge version="v5.4.0" />
+
+Health checks that report disk, memory and CPU use as the `system.disk`, `system.memory` and `system.cpu` statuses in [`get_status`](../operations-api/operations.md#component-status). They run on the main thread once the shared HTTP listeners and the shared worker threads are ready, which can be before an isolated application finishes loading. Health checks are on by default; add only the settings you want to change:
+
+```yaml
+status:
+  healthChecks:
+    intervalSeconds: 30
+    thresholds:
+      disk:
+        warning: 70
+```
+
+- `healthChecks.enabled` — Run the health checks; _Default_: `true`
+- `healthChecks.intervalSeconds` — Seconds to wait after one round of checks finishes before starting the next, from `1` to `2147483`; _Default_: `60`
+- `healthChecks.thresholds.disk` — Percent used at which `system.disk` becomes `warning` and `error`; _Default_: `warning: 80`, `error: 95`
+- `healthChecks.thresholds.memory` — The same for `system.memory`; _Default_: `warning: 80`, `error: 95`
+- `healthChecks.thresholds.cpu` — The same for `system.cpu`; _Default_: `warning: 85`, `error: 95`
+
+Each threshold must be from `0` to `100`, and `warning` must not be above `error`, counting the default for a side you leave out. A value that breaks either rule is a configuration error, and Harper does not start. Changes take effect on restart.
+
+Each check measures against the limit described below, and its `warning` or `error` message labels the measurement, such as `Disk (quota) at 84.2% utilization`:
+
+| Check    | Measures                                                                                                                                                                                                                                                                                                                                                |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disk`   | Space used where the storage path is, against the storage quota when a current one is reported for that path (`quota`), otherwise against the filesystem (`filesystem`)                                                                                                                                                                                 |
+| `memory` | With a memory limit below the host's memory, the cgroup v2 working set (usage less inactive file cache) against that limit (`cgroup working set`). If that accounting cannot be read, Harper's own resident memory against the limit (`process RSS`). With no limit, used memory against the host's total (`Memory`)                                    |
+| `cpu`    | In a cgroup v2 with a CPU quota or a CPU set smaller than the host, use against the smaller of the two, taking the highest across nested cgroups that have such a limit, each against its own; labelled `CPU (cgroup quota)` when any quota is set and `CPU (cgroup affinity)` otherwise. With neither, or under cgroup v1, host CPU use (`CPU (host)`) |
+
+A status returns to `healthy` at the next check below the warning threshold. A check that cannot read its value, or does not finish within the interval (at most 30 seconds), sets its status to `warning` with the message `Health check unavailable` or `Health check timed out`.
+
+### `status.drainOnLoadFailure`
+
+<VersionBadge version="v5.5.0" />
+
+Type: `boolean`
+
+Default: `false`
+
+```yaml
+status:
+  drainOnLoadFailure: true
+```
+
+When `true`, `get_status` reports the `availability` status as `Unavailable` while a thread that serves requests (an HTTP worker thread, or the main thread with `threads.count: 0`) has a component that failed to load, so a load balancer that routes on `availability` stops sending traffic to a node whose application is answering with its load error. Only failures the component loader records count: a component that throws or times out while loading. Problems reported through `logger.status()`, the disk, memory and CPU health checks, and errors a component reports about itself do not.
+
+An operator's `Unavailable` (`set_status`) always wins. Nothing is written to `hdb_status`: once the component loads successfully the node reads its stored `availability` again. A failure lasts as long as the thread that recorded it, because a thread does not load a component again: it clears once that thread is replaced (for example by `restart_service http_workers`) and the replacement loads the component. A healthy status the component reports in the meantime does not clear it, and a replacement thread that is still loading does not drain the node. An isolated application whose dedicated worker does not start, or that is refused one, counts too. With worker threads, the main thread's own failures do not count, including a failing `startOnMainThread` hook: main runs the same `env:` checks and application loads as the workers but does not serve requests, and it does not reload when the workers restart. With `threads.count: 0` main's failures count, and since Harper does not load a failed application again on such a node, one holds until Harper restarts. An application removed from the components directory stops counting once a deploy or restart reloads components, which retires its status. Each read returns the last result collected from the threads and starts a new collection when that result is more than two seconds old, so a change can take one more read to show. Until the first collection after Harper starts completes, reads of `availability` wait for it, up to five seconds when a thread is slow to answer; `get_status` without an `id` always waits for a collection. A collection that some thread does not answer in time can add failures but clears none, so a thread that is slow to answer does not put the node back into rotation; its failures clear on the next collection every thread answers.
+
+Leave it off, or turn it off, when a fault that fails every node at once (such as a bad deploy) should not take the whole cluster out of rotation.
 
 ---
 

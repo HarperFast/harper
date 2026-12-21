@@ -34,6 +34,60 @@ function attributesOf(bucket, database, table) {
 	return bucket.affected_attributes.get(database).get(table);
 }
 
+// The permission cache is keyed by role id, so each role needs its own.
+function roleReading(...readable) {
+	return {
+		username: `reader-${readable.join('-')}`,
+		role: {
+			id: `reader-${readable.join('-')}`,
+			role: `reader-${readable.join('-')}`,
+			__updatedtime__: 1,
+			permission: {
+				super_user: false,
+				data: {
+					tables: {
+						L: {
+							read: true,
+							insert: false,
+							update: false,
+							delete: false,
+							attribute_permissions: ['id', 'label', 'ssn'].map((attribute_name) => ({
+								attribute_name,
+								read: readable.includes(attribute_name),
+								insert: false,
+								update: false,
+							})),
+						},
+					},
+				},
+			},
+		},
+	};
+}
+
+function checkSelect(sql, user) {
+	return verifyPermsAST(parseSql(sql).statements[0], user, 'select');
+}
+
+function withLSchema(callback) {
+	const priorSchema = global.hdb_schema;
+	global.hdb_schema = {
+		data: {
+			L: {
+				name: 'L',
+				schema: 'data',
+				hash_attribute: 'id',
+				attributes: ['id', 'label', 'ssn'].map((attribute) => ({ attribute })),
+			},
+		},
+	};
+	try {
+		callback();
+	} finally {
+		global.hdb_schema = priorSchema;
+	}
+}
+
 describe('SQL column attribution for attribute permissions', () => {
 	before(() => {
 		_setDatabasesLoader(() => {
@@ -85,54 +139,15 @@ describe('SQL column attribution for attribute permissions', () => {
 		});
 
 		it('refuses a role that may not read the DISTINCT ON column and admits one that may', () => {
-			// The permission cache is keyed by role id, so each role needs its own.
-			const roleReading = (...readable) => ({
-				username: `distinct-on-reader-${readable.join('-')}`,
-				role: {
-					id: `distinct-on-reader-${readable.join('-')}`,
-					role: `distinct-on-reader-${readable.join('-')}`,
-					__updatedtime__: 1,
-					permission: {
-						super_user: false,
-						data: {
-							tables: {
-								L: {
-									read: true,
-									insert: false,
-									update: false,
-									delete: false,
-									attribute_permissions: ['id', 'label', 'ssn'].map((attribute_name) => ({
-										attribute_name,
-										read: readable.includes(attribute_name),
-										insert: false,
-										update: false,
-									})),
-								},
-							},
-						},
-					},
-				},
-			});
-			const check = (sql, user) => verifyPermsAST(parseSql(sql).statements[0], user, 'select');
 			const distinctOnSsn = 'SELECT DISTINCT ON (ssn) label FROM data.L';
-			const priorSchema = global.hdb_schema;
-			global.hdb_schema = {
-				data: {
-					L: {
-						name: 'L',
-						schema: 'data',
-						hash_attribute: 'id',
-						attributes: ['id', 'label', 'ssn'].map((attribute) => ({ attribute })),
-					},
-				},
-			};
-			try {
-				assert.ok(check(distinctOnSsn, roleReading('id', 'label')), 'ssn is not readable');
-				assert.strictEqual(check(distinctOnSsn, roleReading('id', 'label', 'ssn')), null);
-				assert.strictEqual(check('SELECT DISTINCT ON (label) label FROM data.L', roleReading('id', 'label')), null);
-			} finally {
-				global.hdb_schema = priorSchema;
-			}
+			withLSchema(() => {
+				assert.ok(checkSelect(distinctOnSsn, roleReading('id', 'label')), 'ssn is not readable');
+				assert.strictEqual(checkSelect(distinctOnSsn, roleReading('id', 'label', 'ssn')), null);
+				assert.strictEqual(
+					checkSelect('SELECT DISTINCT ON (label) label FROM data.L', roleReading('id', 'label')),
+					null
+				);
+			});
 		});
 
 		it('attributes a qualified DISTINCT ON column to its table and reports an unknown qualifier', () => {
@@ -270,6 +285,16 @@ describe('SQL column attribution for attribute permissions', () => {
 		assert.ok(!attributesOf(nested, 'data', 'L').includes('y'));
 		const wrapped = bucketFor(`SELECT {a: ssn} AS obj FROM data.L WHERE id = 'x'`);
 		assert.ok(attributesOf(wrapped, 'data', 'L').includes('ssn'));
+	});
+
+	it('refuses a role that may not read a column used only inside an ORDER BY expression', () => {
+		withLSchema(() => {
+			for (const order of ['TRIM(ssn)', 'UPPER(TRIM(ssn))', 'ssn * 2', '-ssn']) {
+				const sql = `SELECT id, label FROM data.L ORDER BY ${order} LIMIT 1`;
+				assert.ok(checkSelect(sql, roleReading('id', 'label')), `${order}: ssn is not readable`);
+				assert.strictEqual(checkSelect(sql, roleReading('id', 'label', 'ssn')), null, order);
+			}
+		});
 	});
 
 	it('does not load the registry for a single-table SELECT', () => {

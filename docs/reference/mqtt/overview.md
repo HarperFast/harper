@@ -40,7 +40,7 @@ Harper supports MQTT versions **v3.1.1** and **v5**, with standard publish/subsc
 Harper supports multi-level topics for both publishing and subscribing:
 
 - **Multi-level wildcard (`#`)** — Subscribe to `my-resource/#` to receive notifications for all records in that resource, including nested paths (`my-resource/some-id`, `my-resource/nested/id`).
-- **Single-level wildcard (`+`)** — Added in v4.3.0. Subscribe to `my-resource/+/status` to match any single path segment.
+- **Single-level wildcard (`+`)** — Added in v4.3.0. Subscribe to `my-resource/+/status` to match any single path segment. <VersionBadge type="changed" version="v5.5.0" /> `my-resource/plant/+/+/#` matches `my-resource/plant/a/b` and every record under it, but not `my-resource/plant/a`, which earlier versions also matched.
 
 ### QoS Levels
 
@@ -95,6 +95,12 @@ Durable subscriptions with QoS 1 or 2 explicitly include superseded record versi
 
 **Distributed durable sessions** — Harper does not currently maintain a single logical durable session across multiple cluster nodes; a durable session record lives on the node where it was created. Clients that may reconnect to different nodes (e.g., behind a load balancer with round-robin DNS) should use sticky routing or terminate on a fixed node.
 
+### When a Subscriber Falls Behind
+
+<VersionBadge version="v5.4.4" />
+
+When one of a connection's subscriptions falls more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) messages behind, because the client is not reading or acknowledging them, or reads more slowly than the topic is written, Harper closes the whole connection: MQTT has no way to tell a client that one of its subscriptions ended. An MQTT 5 client is first sent `DISCONNECT` with reason code `0x97` (Quota exceeded), and a reason string unless it asked for no problem information or its maximum packet size leaves no room for one; an MQTT 3.1.1 connection is closed. A connection whose client does not read the `DISCONNECT` is dropped ten seconds later. Other connections are unaffected. A topic with a single-level wildcard before its last level (`sensors/+/alarm`) counts only the changes it matches. On a resource that overrides `subscribe()`, and on every resource before v5.5.0, such a topic is matched as its messages are sent, so every change under its first wildcard's prefix counts toward the limit, including ones the pattern then skips. A durable session keeps its saved position, so when the client reconnects with the same client ID it receives every message after the last one it acknowledged. A subscription still receiving its retained messages resumes from where it subscribed, so the retained messages it had not yet received are not sent again, as after any dropped connection. A clean session's subscriptions end with the connection, so the messages that were waiting are not delivered. See [When a Subscriber Falls Behind](../rest/server-sent-events.md#when-a-subscriber-falls-behind).
+
 ### Last Will
 
 <VersionBadge version="v4.3.0" />
@@ -119,6 +125,8 @@ Harper handles structured data natively. Messages can be published and received 
 
 Harper is designed for distributed, low-latency message delivery. Messages are delivered to subscribers immediately on arrival — Harper does not delay delivery to coordinate consensus across nodes.
 
+The messages one connection publishes to a topic are committed, and delivered to subscribers on the node that received them, in the order the client sent them, as MQTT 5 requires, whether or not the client waits for each acknowledgement before sending the next. Harper starts each publish to a topic once the same connection's previous publish to that topic has been committed or has failed; a failed publish is skipped, not retried. A slow publish therefore delays that connection's later messages to the same topic, but not its messages to other topics or other connections' messages. Topics are compared as exact strings, and messages to different topics, or from different connections, have no order relative to each other. If a durable session's connection ends while messages are still waiting their turn, a QoS 2 message that has not started, and any message to its topic behind it, is not published by the closed connection: the client sends the QoS 2 and QoS 1 messages again when it resumes the session, and they are published then, while a QoS 0 message behind it is dropped. A client that never resumes the session has no acknowledgement for those messages, and they are not delivered. A will is published when the connection ends without a DISCONNECT, so it can arrive before messages the client sends again after resuming. The rules below for retained messages still apply: an ordinary subscription skips a superseded retained value.
+
 In a distributed cluster, messages may arrive out of order due to network topology. The behavior depends on whether the message is retained or non-retained:
 
 - **Retained messages** (published with `retain: true`, or written via PUT/upsert) maintain eventual consistency across the cluster. Harper keeps the message with the latest timestamp as the winning record state. Ordinary subscriptions skip superseded updates. Durable QoS 1/2 subscriptions include superseded versions, so their delivered history can include older updates even though the stored record converges to the most recent state.
@@ -128,14 +136,21 @@ In a distributed cluster, messages may arrive out of order due to network topolo
 
 ## Authentication
 
-MQTT connections support two authentication methods:
+MQTT connections support these authentication methods:
 
 - **Credential-based** — Standard MQTT username/password in the CONNECT packet.
+- **Identity-provider token** — Added in v5.5.0. A JSON Web Token from a trusted [external identity provider](../security/identity-providers.md#mqtt) as the CONNECT password, with any user name. The connection is closed when the token expires.
 - **mTLS** — Added in v4.3.0. Mutual TLS authentication using client certificates. The `CN` (common name) from the client certificate subject is used as the Harper username by default.
 
 On raw-TCP loopback connections, [`authentication.authorizeLocal`](../security/configuration.md#authorizelocal) also permits access without CONNECT credentials, even when `requireAuthentication` is `true`. From v5.4.0, these locally trusted connections run as the built-in [`local` super user](../security/configuration.md#local-request-identity).
 
 Authentication is otherwise required by default (`requireAuthentication: true`). See [MQTT Configuration](./configuration) for details on disabling authentication or configuring mTLS options.
+
+The first packet on a connection must be `CONNECT`, and a connection sends it once. Harper closes a connection that sends any other packet first, or a second `CONNECT`, without a reply and without processing the rest of what it sent.
+
+<VersionBadge type="changed" version="v5.5.0" /> Harper closes the connection after it refuses a `CONNECT` (a `CONNACK` with a failure code), and reads nothing sent behind that `CONNECT`. It also closes a connection that sends more than 4 MiB without completing its `CONNECT` packet, or that sends more than 1,024 packets or 4 MiB behind its `CONNECT` before Harper has answered it.
+
+A client should wait for the `CONNACK` before sending anything else. When the `CONNECT` carries a user name and password, Harper closes a connection that sends another packet while it is still checking them.
 
 ## Server Events API
 

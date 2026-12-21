@@ -1,0 +1,6 @@
+# 5.1 kept an @expiresAt field only in the record; this build also keeps it as the record's expiry.
+type Session @table(database: "expiresatlegacy") @export {
+	id: ID @primaryKey
+	kind: String @indexed
+	expiresAt: Float @expiresAt
+}

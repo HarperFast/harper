@@ -95,6 +95,9 @@ function mqttListener() {
 		socket.pendingAcks = [];
 		socket.pubrecSentAt = new Map();
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
+		socket.removeListener = (event, handler) => {
+			if (socket.handlers[event] === handler) socket.handlers[event] = undefined;
+		};
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
 		const request = { headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user };
 		listener(socket, request, Promise.resolve({ status: 200 }), () => {});
@@ -104,15 +107,9 @@ function mqttListener() {
 
 /** A QoS 1 PUBLISH carries its packet id right after the topic. */
 function packetId(packet) {
+	// Skip the variable-length "remaining length" field: its last byte has the high bit clear.
 	let offset = 1;
-	let multiplier = 1;
-	let remaining = 0;
-	let byte;
-	do {
-		byte = packet[offset++];
-		remaining += (byte & 0x7f) * multiplier;
-		multiplier *= 128;
-	} while (byte & 0x80);
+	while (packet[offset++] & 0x80);
 	const topicLength = packet.readUInt16BE(offset);
 	return packet.readUInt16BE(offset + 2 + topicLength);
 }
