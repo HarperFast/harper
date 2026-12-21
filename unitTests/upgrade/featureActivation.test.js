@@ -3,16 +3,18 @@
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const { Worker } = require('node:worker_threads');
 const YAML = require('yaml');
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
-const { OPERATIONS_ENUM } = require('#src/utility/hdbTerms');
+const { OPERATIONS_ENUM, CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { packageJson } = require('#src/utility/packageUtils');
 const harperLogger = require('#src/utility/logging/harper_logger');
-const { getRootConfigFilePath, initConfig } = require('#src/config/configUtils');
+const { getConfigPath, getRootConfigFilePath, initConfig } = require('#src/config/configUtils');
+const { installApplications } = require('#src/components/Application');
 const { componentPreparationLockPaths } = require('#src/components/componentPreparationLock');
 const {
 	registerGatedFeature,
@@ -50,7 +52,6 @@ describe('rollbackVersion and the features it holds', () => {
 			yamlText === undefined ? baseConfig : `${baseConfig.trimEnd()}\nrollbackVersion: ${yamlText}\n`
 		);
 	}
-	/** A process of `runningVersion` starting on the root as it is now. */
 	function restartProcess(runningVersion) {
 		initConfig(true);
 		resetFeatureActivationForTests(runningVersion);
@@ -205,6 +206,22 @@ describe('rollbackVersion and the features it holds', () => {
 				);
 			});
 		}
+
+		it('is never installed as an application, whatever a malformed value holds', async () => {
+			const packageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harper-rollback-version-package-'));
+			fs.writeFileSync(path.join(packageDir, 'package.json'), '{"name":"not-an-application","version":"1.0.0"}');
+			try {
+				startProcess('5.5.0', `\n  package: ${JSON.stringify(packageDir)}`);
+				await installApplications();
+				assert.strictEqual(
+					fs.existsSync(path.join(getConfigPath(CONFIG_PARAMS.COMPONENTSROOT), 'rollbackVersion')),
+					false
+				);
+				assert.strictEqual(status().rollbackVersion, 'invalid');
+			} finally {
+				fs.rmSync(packageDir, { recursive: true, force: true });
+			}
+		});
 
 		for (const version of ['5.5', '5.5.3', '5.6', '6.0']) {
 			it(`holds nothing when it names ${version}, which is not before the running 5.5`, () => {
@@ -395,7 +412,6 @@ describe('rollbackVersion and the features it holds', () => {
 				version: '5.5',
 				restartRequired: true,
 				configured: () => {
-					// a thrown value is never a setting, whatever it is
 					throw true;
 				},
 			});

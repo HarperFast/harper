@@ -132,6 +132,19 @@ describe('the rollbackVersion config key', () => {
 			});
 		}
 
+		it('refuses a write over a value whose variable is gone but which no start has yet cleared', async () => {
+			process.env.HARPER_CONFIG = JSON.stringify({ rollbackVersion: '5.4' });
+			initConfig(true);
+			delete process.env.HARPER_CONFIG;
+			const before = readFileSync(getConfigFilePath(), 'utf8');
+
+			await assert.rejects(
+				set({ rollbackVersion: '5.4' }),
+				(error) => error.statusCode === 409 && /HARPER_CONFIG set at an earlier start/.test(error.message)
+			);
+			assert.strictEqual(readFileSync(getConfigFilePath(), 'utf8'), before);
+		});
+
 		it('writes over an install default, which yields to an edit', async () => {
 			process.env.HARPER_DEFAULT_CONFIG = JSON.stringify({ rollbackVersion: '5.4' });
 			try {

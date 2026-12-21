@@ -818,7 +818,7 @@ describe('install storage.engine resolution', () => {
 		const { packageJson } = require('#js/utility/packageUtils');
 		const [major, minor] = packageJson.version.split('.').map(Number);
 		const installedMinor = `${major}.${minor}`;
-		const previousMinor = `${major}.${minor - 1}`;
+		const previousMinor = minor > 0 ? `${major}.${minor - 1}` : `${major - 1}.0`;
 		let openTimeFeature;
 
 		beforeEach(() => {
