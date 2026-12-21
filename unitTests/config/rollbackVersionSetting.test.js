@@ -1,7 +1,8 @@
 'use strict';
 
 const assert = require('node:assert');
-const { readFileSync } = require('node:fs');
+const { readFileSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
 const YAML = require('yaml');
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
@@ -79,6 +80,43 @@ describe('the rollbackVersion config key', () => {
 				assert.deepStrictEqual(getComposedRollbackVersion(), { value }, JSON.stringify(value));
 			}
 		});
+
+		it('carries a dotted key beneath it too, so a mistyped one holds instead of vanishing or stopping the start', () => {
+			for (const value of [{}, { $union: 'not a list' }, '5.4']) {
+				process.env.HARPER_SET_CONFIG = JSON.stringify({ 'rollbackVersion.typo': value });
+				initConfig(true);
+				assert.deepStrictEqual(getComposedRollbackVersion(), { value: { typo: value } }, JSON.stringify(value));
+				assert.strictEqual(
+					envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, env.get(CONFIG_PARAMS.ROOTPATH)).envVar,
+					'HARPER_SET_CONFIG'
+				);
+			}
+		});
+
+		for (const [from, to] of [
+			['HARPER_SET_CONFIG', 'HARPER_CONFIG'],
+			['HARPER_SET_CONFIG', 'HARPER_DEFAULT_CONFIG'],
+			['HARPER_CONFIG', 'HARPER_DEFAULT_CONFIG'],
+		]) {
+			it(`is in force at the start that moves it from ${from} to ${to}, while ${from} stays set`, () => {
+				// Other tests restore the file under a variable's value, which the state records as an operator's removal.
+				rmSync(join(env.get(CONFIG_PARAMS.ROOTPATH), 'backup', '.harper-config-state.json'), { force: true });
+				process.env[from] = JSON.stringify({ rollbackVersion: '5.4', http: { compressionThreshold: 1300 } });
+				initConfig(true);
+				assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
+
+				process.env[from] = JSON.stringify({ http: { compressionThreshold: 1300 } });
+				process.env[to] = JSON.stringify({ rollbackVersion: '5.4' });
+				initConfig(true);
+
+				assert.deepStrictEqual(getComposedRollbackVersion(), { value: '5.4' });
+				assert.strictEqual(readRootConfig().rollbackVersion, '5.4');
+				assert.deepStrictEqual(envLayerOwning(ROLLBACK_VERSION_CONFIG_KEY, env.get(CONFIG_PARAMS.ROOTPATH)), {
+					envVar: to,
+					pending: false,
+				});
+			});
+		}
 	});
 
 	describe('set_configuration', () => {
