@@ -193,7 +193,10 @@ jobs:
           mkdir -p /tmp/harper-prev-minor-52 /tmp/harper-prev-minor-53 /tmp/harper-prev-minor-54
           npm install --ignore-scripts --prefix /tmp/harper-prev-minor-52 harper@5.2.15
           npm install --ignore-scripts --prefix /tmp/harper-prev-minor-53 harper@5.3.1
-          npm install --ignore-scripts --prefix /tmp/harper-prev-minor-54 harper@5.4.6
+          # The release gate's target is installed from a checked-in lock, so a red gate is never a
+          # transitive dependency that moved between two runs of one commit.
+          cp integrationTests/upgrade/previous-minor/package.json integrationTests/upgrade/previous-minor/package-lock.json /tmp/harper-prev-minor-54/
+          npm ci --ignore-scripts --prefix /tmp/harper-prev-minor-54
 
       # The SSH deploy-key suite (security/qa581-ssh-deploy-key) starts its own unprivileged sshd with
       # an isolated config on a free loopback port; it only needs the binary. The runner image ships
@@ -219,8 +222,9 @@ jobs:
           HARPER_LEGACY_51_PATH: /tmp/harper-legacy-51/node_modules/harper/dist/bin/harper.js
           HARPER_LEGACY_530_PRERELEASE_PATH: /tmp/harper-legacy-530-prerelease/node_modules/harper/dist/bin/harper.js
           # Pinned releases of earlier minors. The last is the minor before package.json's, the release
-          # gate's target (integrationTests/upgrade/release-gate.test.ts): re-pin when package.json's
-          # minor advances. The gate fails, rather than skips, when that install is missing.
+          # gate's target (integrationTests/upgrade/release-gate.test.ts): re-pin it in
+          # integrationTests/upgrade/previous-minor when package.json's minor advances. The gate fails,
+          # rather than skips, when that install is missing.
           HARPER_PREVIOUS_MINOR_PATH: /tmp/harper-prev-minor-52/node_modules/harper:/tmp/harper-prev-minor-53/node_modules/harper:/tmp/harper-prev-minor-54/node_modules/harper
           HARPER_TEST_REQUIRE_PREVIOUS_MINOR: '1'
           HARPER_INTEGRATION_TEST_INSTALL_SCRIPT: dist/bin/harper.js
