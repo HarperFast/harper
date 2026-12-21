@@ -51,14 +51,16 @@ sortVersions() {
 # Sets viewed to `npm view <name> <field> --json`. Before publishing (preflight, publish), a platform package
 # a release has not created yet reads E404, which leaves viewed empty. Any other package, any other command
 # and any other failure return non-zero: reading an existing package as empty would let a moving tag go backwards.
-# npm 11 prints an object result bare, and npm 12.2 inside a one-element array. Every read goes through here, so
-# the callers see the bare object; an array result, such as versions, has no object to unwrap and stays as it is.
+# npm 11 prints an object result bare, and npm 12.2 inside a one-element array. Every JSON read goes through here,
+# so the callers see the bare object; an array result, such as versions, holds no object and stays as it is, and so
+# does output jq cannot read whole, for the callers to reject.
 viewPackage() {
 	local errors status=0 unwrapped
 	errors=$(mktemp)
 	viewed=$(npm view "$@" --json 2> "$errors") || status=$?
-	unwrapped=$(jq -c 'if type == "array" and length == 1 and (.[0] | type) == "object" then .[0] else empty end' <<< "$viewed" 2> /dev/null) || true
-	if [[ -n "$unwrapped" ]]; then viewed=$unwrapped; fi
+	if unwrapped=$(jq -ce 'if type == "array" and length == 1 and (.[0] | type) == "object" then .[0] else empty end' <<< "$viewed" 2> /dev/null); then
+		viewed=$unwrapped
+	fi
 	if [[ $status -ne 0 ]] && ! [[ "$beforePublish" == true && "$1" =~ ^@harperfast/harper-(darwin|linux|win32)- &&
 		"$(jq -r '.error.code? // empty' <<< "$viewed" 2> /dev/null)" == E404 ]]; then
 		cat "$errors" >&2

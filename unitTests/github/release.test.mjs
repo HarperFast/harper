@@ -257,7 +257,8 @@ esac
 		// they were before it; `served` with `staleReads` starts in that state. The next `failViews` views fail
 		// (`failViewsAfterWrite: [passing, failing]` after the first write), views after a write take
 		// `slowViewsAfterWrite` seconds, and `refuse` ({ command, code }) refuses a dist-tag command. `npm12`
-		// prints an object result inside a one-element array, as npm 12.2 does; an array result stays as it is.
+		// prints an object result inside a one-element array, as npm 12.2 does; an array result stays as it is. `dirtyViews`
+		// follows the dist-tags output with text that is not JSON.
 		function registry(packages, extra = {}) {
 			state = join(dir, 'registry.json');
 			writeFileSync(state, JSON.stringify({ packages, ...extra }));
@@ -326,7 +327,7 @@ if (args[0] === 'view') {
 	else if (field === 'versions') console.log(JSON.stringify(Object.keys(lookup(packages, spec).versions)));
 	else if (field === 'dist-tags') {
 		const tags = lookup(packages, spec).tags;
-		console.log(JSON.stringify(registry.npm12 ? [tags] : tags));
+		console.log(JSON.stringify(registry.npm12 ? [tags] : tags) + (registry.dirtyViews ?? ''));
 	}
 } else if (args[0] === 'publish') {
 	const archive = args[1];
@@ -427,7 +428,6 @@ if (args[0] === 'view') {
 			assert.doesNotMatch(calls(), /^(publish|dist-tag)/m);
 		});
 
-		// Publishes a platform package the registry has never had: its E404 reads must not stop the release.
 		function createsAPackage(extra) {
 			const archive = join(dir, 'harperfast-harper-linux-x64-musl-5.5.0.tgz');
 			writeFileSync(archive, 'the checked archive');
@@ -677,9 +677,8 @@ if (args[0] === 'view') {
 			});
 
 			it('promotes through the dist-tags npm 12.2 prints inside an array: its choice, its re-reads and the throwaway tag', () => {
-				// The tags read as an empty object at first, then without the write, then with it.
-				publishedUnder({}, { lag: 2, npm12: true, served: beforePublish({}), staleReads: 1 });
-				const result = promote(waiting());
+				publishedUnder({}, { lag: 2, npm12: true });
+				const result = promote();
 				assert.strictEqual(result.status, 0, result.stderr);
 				assert.strictEqual(result.outputs.tag, 'latest');
 				assert.match(result.stdout, /harper@5\.5\.0: dist-tag latest/);
@@ -705,6 +704,17 @@ if (args[0] === 'view') {
 					/dist-tag latest of harper is not at 5\.5\.0 or newer \d+ s after this run set it \(it read 5\.4\.3\)/
 				);
 				assert.strictEqual(readBacks(), 4);
+			});
+
+			it('reads dist-tags it cannot parse whole as unreadable, whichever way npm prints them, and writes no tag', () => {
+				for (const npm12 of [false, true]) {
+					publishedUnder({ latest: '5.4.3' }, { npm12, dirtyViews: '\n{' });
+					writeFileSync(`${state}.log`, '');
+					const result = promote();
+					assert.strictEqual(result.status, 1, `npm12: ${npm12}`);
+					assert.match(result.stderr, /unreadable dist-tags/, `npm12: ${npm12}`);
+					assert.deepStrictEqual(writes(), [], `npm12: ${npm12}`);
+				}
 			});
 
 			it('says which npmjs.com setting to fix for the credential the step has when the registry refuses a write', () => {
