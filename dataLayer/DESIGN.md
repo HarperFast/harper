@@ -180,8 +180,10 @@ restored generation is usable.
   no job row before `system` loads, and drops `applying` receipts with no marker (never a restart
   receipt, which is its request). `recoverRestoresAtStartup` runs once, first on the main thread in
   `loadRootComponents` (before secret custody, application install or any component, never from a
-  worker-replacing reload), settling the rest and running restart restores. Without directory fsync
-  (Windows) the evidence says `durability: 'no-directory-fsync'`.
+  worker-replacing reload), settling the rest and running restart restores. In read-only mode
+  (`isReadOnlyMode`), both hooks skip without mutating receipts, markers, pins or staging, and
+  `recoverRestoresOnce` logs one warning naming the pending restores so they run on the next writable
+  boot. Without directory fsync (Windows) the evidence says `durability: 'no-directory-fsync'`.
 
 ### Restart restores (`dataLayer/restoreIntent.ts`)
 

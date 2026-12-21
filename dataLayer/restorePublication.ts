@@ -15,6 +15,7 @@ import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import * as hdbTerms from '../utility/hdbTerms.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { databaseRoots, resetDatabases } from '../resources/databases.ts';
+import { isReadOnlyMode } from '../resources/readOnlyMode.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { pinBackup, readBackupPin, unpinBackup, type BackupPin } from './backupRepository.ts';
@@ -815,6 +816,7 @@ export function interruptedArchiveRestoreJobs(scanned: ScannedReceipt[] = scanRe
  * leave startup refusing a `system` it cannot load.
  */
 export async function finishCommittedRestoresBeforeStartup(roots?: string[]): Promise<void> {
+	if (isReadOnlyMode()) return;
 	for (const { read } of scanRestoreReceipts(roots)) {
 		if (read.kind !== 'valid') continue;
 		try {
@@ -912,7 +914,31 @@ export function recoverRestoresAtStartup(): Promise<Set<string>> {
 	return (startupRecovery ??= recoverRestoresOnce());
 }
 
+function describePendingRestores(scanned: ScannedReceipt[]): string[] {
+	const pending: string[] = [];
+	for (const { file, read } of scanned) {
+		if (read.kind === 'absent') continue;
+		if (read.kind === 'unreadable') pending.push(`${file} (unreadable: ${read.reason})`);
+		else pending.push(`'${read.receipt.database}' (${read.receipt.route}, ${read.receipt.state})`);
+	}
+	return pending;
+}
+
 async function recoverRestoresOnce(): Promise<Set<string>> {
+	if (isReadOnlyMode()) {
+		const scanned = scanRestoreReceipts();
+		const pending = describePendingRestores(scanned);
+		if (pending.length > 0) {
+			logger.warn(
+				`Read-only mode: skipping startup restore recovery for ${pending.join(', ')}; pending restores will run on the next writable boot`
+			);
+		}
+		setEnvironmentData(
+			HELD_AT_BOOT_KEY,
+			scanned.filter(({ read }) => receiptBlocksDiscovery(read)).map(({ file }) => resolve(file))
+		);
+		return jobsOwnedByRestoreReceipts(scanned);
+	}
 	const owned = new Set<string>();
 	let published = false;
 	for (const { file, read } of scanRestoreReceipts()) {
