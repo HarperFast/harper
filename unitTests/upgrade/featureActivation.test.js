@@ -829,7 +829,7 @@ describe('rollbackVersion and the features it holds', () => {
 			assert.strictEqual(linesLogged(logRollbackHold).at(-1).level, 'warn');
 		});
 
-		it('is an error for a malformed value, and never prints a map or a list', () => {
+		it('is an error for a malformed value, and never prints a map, a list or a string', () => {
 			startProcess('5.5.0', '\n  password: sentinel-credential-9c1e');
 			register({ name: 'from55', version: '5.5', restartRequired: false });
 			let lines = linesLogged(logRollbackHold);
@@ -842,6 +842,11 @@ describe('rollbackVersion and the features it holds', () => {
 			startProcess('5.11.0', '5.10');
 			lines = linesLogged(logRollbackHold);
 			assert.match(lines[0].text, /^rollbackVersion is the number 5\.1, not a quoted/, 'what YAML made of 5.10');
+
+			startProcess('5.5.0', "'sentinel-credential-9c1e'");
+			lines = linesLogged(logRollbackHold);
+			assert.match(lines[0].text, /^rollbackVersion is a string that names no version, not a quoted/);
+			assert.ok(!lines[0].text.includes('sentinel'), 'a string is never printed either');
 		});
 	});
 

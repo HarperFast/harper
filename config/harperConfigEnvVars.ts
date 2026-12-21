@@ -835,39 +835,28 @@ function applyConfigLayer(
 const CONFIG_ENV_VARS = ['HARPER_DEFAULT_CONFIG', 'HARPER_CONFIG', 'HARPER_SET_CONFIG'] as const;
 
 /**
- * Handle deletions when keys are removed from env var
+ * Release the paths `sourceName` owns that its env var no longer names. Ownership is read from `state.sources`,
+ * not from the last snapshot: a snapshot nests a dotted key, and flattening it again can name another path
+ * than the one recorded (an opaque leaf's child), which would then never be released.
  */
 function handleDeletions(
 	fileConfig: ConfigObject,
 	state: ConfigState,
-	previousConfig: ConfigObject,
 	currentConfig: ConfigObject,
 	sourceName: ConfigSource
 ): void {
-	const previousPaths = Object.keys(flattenObject(previousConfig));
-	const currentPaths = Object.keys(flattenObject(currentConfig));
-
-	// Find paths that were in previous but not in current
-	const deletedPaths = previousPaths.filter((p) => !currentPaths.includes(p));
-
-	for (const path of deletedPaths) {
-		// Only handle if this path was set by this source
-		if (state.sources[path] === sourceName) {
-			// For all config env vars, restore original value instead of deleting
-			if (
-				(sourceName === 'HARPER_DEFAULT_CONFIG' ||
-					sourceName === 'HARPER_CONFIG' ||
-					sourceName === 'HARPER_SET_CONFIG') &&
-				Object.prototype.hasOwnProperty.call(state.originalValues, path)
-			) {
-				setNestedValue(fileConfig, path, state.originalValues[path]);
-				delete state.originalValues[path];
-			} else {
-				// For other sources or if no original value, delete
-				restorePrunedEmptyAncestor(fileConfig, state, deleteNestedValue(fileConfig, path));
-			}
-			delete state.sources[path];
+	const currentPaths = new Set(Object.keys(flattenObject(currentConfig)));
+	const droppedPaths = Object.keys(state.sources).filter(
+		(path) => state.sources[path] === sourceName && !currentPaths.has(path)
+	);
+	for (const path of droppedPaths) {
+		if (Object.prototype.hasOwnProperty.call(state.originalValues, path)) {
+			setNestedValue(fileConfig, path, state.originalValues[path]);
+			delete state.originalValues[path];
+		} else {
+			restorePrunedEmptyAncestor(fileConfig, state, deleteNestedValue(fileConfig, path));
 		}
+		delete state.sources[path];
 	}
 }
 
@@ -910,7 +899,7 @@ function releaseDroppedPaths(fileConfig: ConfigObject, state: ConfigState, sourc
 	if (!previousSnapshot) return;
 	const parsedConfig = parseConfigEnvVar(process.env[sourceName], sourceName);
 	if (!parsedConfig || hashConfig(parsedConfig) === previousSnapshot.hash) return;
-	handleDeletions(fileConfig, state, previousSnapshot.config, parsedConfig, sourceName);
+	handleDeletions(fileConfig, state, parsedConfig, sourceName);
 }
 
 /**

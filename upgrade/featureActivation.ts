@@ -230,7 +230,6 @@ export function getFeatureActivationWorkerData(): InheritedState {
 function describeFeature(entry: FeatureEntry, ceiling: number): FeatureStatus {
 	const configured = configuredValue(entry);
 	const enabledAfterRestart = configured ?? entry.packedVersion <= ceiling;
-	// a live feature is judged against the one value this report captured
 	const enabled = entry.restartRequired ? isEnabled(entry) : enabledAfterRestart;
 	let state: FeatureState;
 	if (enabledAfterRestart !== enabled) state = 'restart-pending';
@@ -266,9 +265,9 @@ export function featureActivationNeedsRestart(status = getFeatureActivationStatu
 	return status.features.some(({ state }) => state === 'restart-pending');
 }
 
-// Never the value of a map or list: a mis-indented block under the key can hold credentials.
+// Never the text, or the content of a map or list: a template or a mis-indented block can put a secret under the key.
 function describeSetting(value: unknown): string {
-	if (typeof value === 'string') return JSON.stringify(value.length > 32 ? `${value.slice(0, 32)}...` : value);
+	if (typeof value === 'string') return 'a string that names no version';
 	if (typeof value === 'number' || typeof value === 'boolean') return `the ${typeof value} ${value}`;
 	return Array.isArray(value) ? 'a list' : 'a map';
 }
