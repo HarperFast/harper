@@ -1242,6 +1242,7 @@ export function recordUpdater(
 				extendedType |= HAS_EXPIRATION_EXTENDED_TYPE; // we need to record the expiration in the audit log
 			if (options?.originatingOperation) extendedType |= HAS_ORIGINATING_OPERATION;
 			if (options?.copyFrame) extendedType |= COPIED_RECORD;
+			const notificationTarget = options?.transaction ?? options?.committedBy;
 			let releaseBlobs: ReturnType<typeof captureBlobReclamation> | undefined;
 			let retainedFileIds: Set<string> | undefined;
 			if (existingEntry && existingEntry.value && type !== 'message' && existingEntry.metadataFlags & HAS_BLOBS) {
@@ -1257,7 +1258,7 @@ export function recordUpdater(
 						if (fileId) (retainedFileIds ??= new Set()).add(fileId);
 					});
 				}
-				const auditFiles = retainAuditBlobs?.(id, existingEntry, retainedFileIds, options?.transaction);
+				const auditFiles = retainAuditBlobs?.(id, existingEntry, retainedFileIds, notificationTarget);
 				if (auditFiles) for (const fileId of auditFiles) (retainedFileIds ??= new Set()).add(fileId);
 			}
 			const reclaimAfterWrite =
@@ -1265,7 +1266,7 @@ export function recordUpdater(
 				((result: Promise<void>) => {
 					// A failed encode, audit append or storage commit leaves the old row owning these files.
 					const reclaim = () => releaseBlobs(retainedFileIds);
-					if (options?.transaction) (options.transaction.postCommitNotifications ??= new Set()).add(reclaim);
+					if (notificationTarget) (notificationTarget.postCommitNotifications ??= new Set()).add(reclaim);
 					else if (result?.then)
 						result.then(
 							(committed: unknown) => {
@@ -1416,7 +1417,7 @@ function noteStagedAudit(options: any, extendedType: number) {
 	)
 		write.stagedAudit = extendedType & LOCAL_ONLY ? 'local' : 'replicable';
 }
-export function removeEntry(store: any, entry: any, options?: any) {
+export function removeEntry(store: any, entry: any, options?: any, postCommitTarget?: any) {
 	if (!entry) return;
 	const removal = store.remove(entry.key, options);
 	if (entry.value && entry.metadataFlags & HAS_BLOBS) {
@@ -1426,8 +1427,12 @@ export function removeEntry(store: any, entry: any, options?: any) {
 		// conflicted removal — leaving a record that references a now-missing blob and wedges
 		// replication on ENOENT. The removal promise resolves when the write commits (false on
 		// a conditional-version miss; rejects on abort), so gate the unlink on it. See #1364.
-		const deleteOldBlobs = () => deleteBlobsInObject(entry.value);
-		if (removal && typeof removal.then === 'function') {
+		const deleteOldBlobs = postCommitTarget
+			? captureBlobReclamation(entry.value)
+			: () => deleteBlobsInObject(entry.value);
+		if (postCommitTarget) {
+			(postCommitTarget.postCommitNotifications ??= new Set()).add(deleteOldBlobs);
+		} else if (removal && typeof removal.then === 'function') {
 			// Swallow rejections (aborted removal) — leave the blob in place in that case.
 			removal.then(
 				(committed: any) => {

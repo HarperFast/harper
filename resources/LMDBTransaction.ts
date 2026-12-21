@@ -571,6 +571,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 		} finally {
 			try {
 				this.open = TRANSACTION_STATE.CLOSED;
+				this.postCommitNotifications = undefined;
 				this.endScopeOwnership();
 				this.clearWrites();
 				this.releaseContext(!this.timedOut && !this.disconnected);

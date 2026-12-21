@@ -6491,6 +6491,7 @@ export function makeTable(options): TableResourceClass {
 							nodeId: options?.nodeId,
 							viaNodeId: options?.viaNodeId,
 							transaction,
+							committedBy,
 							write,
 							tableToTrack: isCopyApply ? null : tableName,
 							recordVersion: txnTime,
@@ -6626,6 +6627,7 @@ export function makeTable(options): TableResourceClass {
 							viaNodeId: options?.viaNodeId,
 							expiresAt: options.expiresAt,
 							transaction,
+							committedBy,
 							write,
 							recordVersion: txnTime,
 							additionalAuditRefs:
@@ -9155,6 +9157,7 @@ export function makeTable(options): TableResourceClass {
 								viaNodeId: options?.viaNodeId,
 								originatingOperation: (context as any)?.originatingOperation,
 								transaction,
+								committedBy,
 								write,
 								// no per-row db-write analytics for a bulk copy; system tables never track
 								tableToTrack: isCopyApply || databaseName === 'system' ? null : options?.replay ? null : tableName,
@@ -9541,6 +9544,7 @@ export function makeTable(options): TableResourceClass {
 								nodeId: options?.nodeId,
 								viaNodeId: options?.viaNodeId,
 								transaction,
+								committedBy,
 								write,
 								tableToTrack: isCopyApply ? null : tableName,
 								recordVersion: txnTime,
@@ -9561,7 +9565,12 @@ export function makeTable(options): TableResourceClass {
 						if (!audit || isRocksDB) scheduleCleanup();
 					} else {
 						// Only RocksDB's remove() takes an options object; on LMDB the 2nd arg is ifVersion, and its writes already join the batched txn.
-						removeEntry(primaryStore, existingEntry, isRocksDB && transaction ? { transaction } : undefined);
+						removeEntry(
+							primaryStore,
+							existingEntry,
+							isRocksDB && transaction ? { transaction } : undefined,
+							transaction ?? committedBy
+						);
 					}
 					write.stagedEntry = stagedRemoval; // the key holds no record for the rest of this transaction
 					if (write.trackRecordVersion) write.recordVersionApplied = true;
@@ -12539,6 +12548,7 @@ export function makeTable(options): TableResourceClass {
 							nodeId: options?.nodeId,
 							viaNodeId: options?.viaNodeId,
 							transaction,
+							committedBy,
 							write,
 							tableToTrack: tableName,
 							auditLocalOnly: options?.localOnly,
@@ -12614,7 +12624,13 @@ export function makeTable(options): TableResourceClass {
 					store: primaryStore,
 					requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
 					skipReplicationConfirmation: true,
-					commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
+					commit: (
+						txnTime: number,
+						_existingEntry: any,
+						_retry: any,
+						transaction: any,
+						committedBy?: DatabaseTransaction
+					) => {
 						// before the marker is staged, so a subscription that registers after the append samples its key
 						if (isRocksDB) raiseUnresumableThrough(auditStore.rootStore, reservedLocalKey(transaction));
 						return updateRecord(
@@ -12624,7 +12640,13 @@ export function makeTable(options): TableResourceClass {
 							txnTime,
 							0,
 							true, // audit: emit the marker to the transaction log
-							{ nodeId: getThisNodeId(auditStore) ?? 0, transaction, localOnly: true, tableToTrack: null },
+							{
+								nodeId: getThisNodeId(auditStore) ?? 0,
+								transaction,
+								committedBy,
+								localOnly: true,
+								tableToTrack: null,
+							},
 							'reload',
 							false,
 							undefined
@@ -17199,7 +17221,7 @@ export function makeTable(options): TableResourceClass {
 					entry: undefined,
 					reloadCommitBase: true,
 					nodeName: 'source',
-					commit: (_txnTime, existingEntry, _retry, transaction: any) => {
+					commit: (_txnTime, existingEntry, _retry, transaction: any, committedBy?: DatabaseTransaction) => {
 						sourceWrite.skipped = false; // reset on each retry; cleanup happens after commit if still true
 						removedRecordWithBlobs = undefined;
 						const racedVersion = existingEntry?.version;
@@ -17296,6 +17318,7 @@ export function makeTable(options): TableResourceClass {
 									residencyId,
 									residencySlot: residencyPolicy?.byAttribute ? slot : undefined,
 									transaction,
+									committedBy,
 									write: sourceWrite,
 									tableToTrack: tableName,
 									thisNodeId,
@@ -17326,6 +17349,7 @@ export function makeTable(options): TableResourceClass {
 									{
 										user: (sourceContext as any)?.user,
 										transaction,
+										committedBy,
 										write: sourceWrite,
 										tableToTrack: tableName,
 										recordVersion,
@@ -17344,8 +17368,8 @@ export function makeTable(options): TableResourceClass {
 								if (existingEntry.value && existingEntry.metadataFlags & HAS_BLOBS)
 									removedRecordWithBlobs = existingEntry.value;
 							} else {
-								// joins LMDB's conditional batch; its promise gates the blob deletion
-								removeEntry(primaryStore, existingEntry, existingVersion);
+								// joins LMDB's transaction; committedBy defers blob deletion until commit
+								removeEntry(primaryStore, existingEntry, existingVersion, committedBy);
 							}
 						}
 					},
