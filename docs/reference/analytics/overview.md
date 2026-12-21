@@ -486,13 +486,13 @@ Whether history is on:
 
 - **Set to `true` or `false`**, the setting decides, whatever has been activated. Restart Harper after changing it.
 - **Not set**, the node's activation decides, under the name `analyticsHistory` in [`get_status`](../configuration/upgrades.md#checking-what-is-waiting). An upgraded node keeps writing `hdb_analytics`, which 5.4 reads, until you run `activate_features`. That takes effect without a restart: the next aggregation goes to the store.
-- **History is off in any case** unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode.
+- **History is off in any case** unless `analytics.replicate` is `false` (with a replicated `hdb_analytics`, the table holds every node's rows and stays the source, and is written as before), and while `analytics.aggregatePeriod` stores nothing or the node is in read-only mode. `get_status` still reports the feature as `active` then: it shows what was activated or configured, not whether the store is in use.
 
 While history is on, the store is the only place an aggregation period is kept:
 
 - **`hdb_analytics` gets no new rows.** The rows already in it stay, answer the time before the store's first record, and expire as before (after a year by default). Anything that reads the table directly sees nothing newer. See [Reading `hdb_analytics` directly](#reading-hdb_analytics-directly).
 - **A period the store does not take is not stored.** That is a period whose write to the store fails, or, once the store has held a record, one that ends while the store cannot be opened (the open is tried again at each period, and logged). It is not written to the table instead.
-- **A store that cannot be opened and has never held a record** leaves analytics on `hdb_analytics`, written and read as with history off, until Harper restarts. Harper logs one warning. `get_status` still reports the feature as `active`, since it reports what was activated or configured.
+- **A store that cannot be opened and has never held a record** leaves analytics on `hdb_analytics`, written and read as with history off, until Harper restarts. Harper logs one warning.
 - **Turning history off** (`analytics.history: false`) sends the read operations back to `hdb_analytics`, which has no rows for the time history was on, so that time reads as empty. The store is kept on disk: with history back on, that time is read again, as far as each tier's retention reaches, and the time history was off after the store's first record is a gap.
 - **Going back to 5.4** has the same effect: 5.4 writes and reads `hdb_analytics`, shows no analytics for the time history was on, and leaves the store's directory alone.
 - **Backups.** The store is not in a database backup, so a node restored from one, or a replacement node, has no analytics for the time history was on.
