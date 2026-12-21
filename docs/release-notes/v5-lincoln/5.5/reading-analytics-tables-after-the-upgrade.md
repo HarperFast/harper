@@ -11,7 +11,7 @@ From the first start of 5.5, on an upgraded node as on a new one, Harper keeps a
 - **`hdb_raw_analytics`**, which the exporter's raw-table mode reads, [is no longer written](/reference/v5/analytics/overview#per-thread-reports), and Harper clears its old entries after the start. No setting brings it back. Read per-period values with `get_analytics` instead.
 - **Percentiles** (`p90`, `p95` and so on) are more accurate and mostly lower for the same workload, so review alert thresholds.
 
-`get_analytics`, `list_metrics` and `describe_metric` answer from both the table and the store. Once history is older than its finest tier (48 hours by default), a `get_analytics` window that reaches back past it returns rolled-up rows, one for each bucket and not for each aggregation period. If a dashboard adds up or counts rows, read [what such a row holds](/reference/v5/analytics/operations#analytics-history) first.
+`get_analytics`, `list_metrics` and `describe_metric` answer from both the table and the store. For the time the store holds, a `get_analytics` window can return rolled-up rows, one for each bucket and not for each aggregation period, depending on how far back `start_time` is. If a dashboard adds up or counts rows, read [which tier answers and what its rows hold](/reference/v5/analytics/operations#analytics-history) first.
 
 For anything that reads `hdb_analytics` itself, choose one before you upgrade:
 
