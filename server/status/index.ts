@@ -107,6 +107,8 @@ function serializeAbnormalities(
 interface AllStatusSummary {
 	systemStatus: Promise<AsyncIterable<StatusRecord>> | StatusRecord[];
 	componentStatus: AggregatedComponentStatusWithName[];
+	// False when a worker did not answer in time or the request to the workers failed.
+	componentStatusComplete: boolean;
 	components?: Record<string, StatusNode>;
 	restartRequired: boolean;
 	// Only present when the request opts in with `middleware: true`.
@@ -176,9 +178,9 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 	const statusRecords = getStatusTable().search([]);
 
 	const collection = drainOnLoadFailure() ? await refreshLoadFailures() : undefined;
-	const aggregatedStatuses = collection
-		? statusInternal.StatusAggregator.aggregate(collection.statuses)
-		: await statusInternal.query.allThreads();
+	const { statuses: aggregatedStatuses, complete } = collection
+		? { statuses: statusInternal.StatusAggregator.aggregate(collection.statuses), complete: collection.complete }
+		: await statusInternal.query.allThreadsReport();
 	const componentStatusArray: AggregatedComponentStatusWithName[] = Array.from(aggregatedStatuses.entries()).map(
 		([name, status]) => ({
 			name,
@@ -199,6 +201,7 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 			? await systemStatusWithAvailability(statusRecords, failureMessage)
 			: (statusRecords as Promise<AsyncIterable<StatusRecord>>),
 		componentStatus: componentStatusArray,
+		componentStatusComplete: complete,
 		restartRequired,
 	};
 	if (components === true) summary.components = buildHierarchy(aggregatedStatuses);
@@ -241,7 +244,11 @@ async function systemStatusWithAvailability(
 
 const LOAD_FAILURES_TTL_MS = 2000;
 let loadFailures: { failed: string[]; message: string | undefined; at: number } | undefined;
-type LoadFailureCollection = { statuses: Map<string, ComponentStatusSummary>; message: string | undefined };
+type LoadFailureCollection = {
+	statuses: Map<string, ComponentStatusSummary>;
+	message: string | undefined;
+	complete: boolean;
+};
 let loadFailuresRefresh: Promise<LoadFailureCollection> | undefined;
 
 // A collection some thread did not answer cannot show that thread recovered.
@@ -251,7 +258,7 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 		.collectReport(statusInternal.componentStatusRegistry)
 		.then(({ statuses, complete }) => {
 			const collected = statusInternal.failedLoads(statuses, configuredHttpThreadCount() === 0);
-			if (loadFailuresRefresh !== refresh) return { statuses, message: loadFailureMessage(collected) };
+			if (loadFailuresRefresh !== refresh) return { statuses, message: loadFailureMessage(collected), complete };
 			const failed = complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
 			const message = loadFailureMessage(failed);
 			// Until one collection has had an answer from every thread, nothing is known of the threads that
@@ -261,7 +268,7 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 				message,
 				at: complete || failed.length > 0 || Number.isFinite(loadFailures?.at) ? performance.now() : -Infinity,
 			};
-			return { statuses, message };
+			return { statuses, message, complete };
 		})
 		.finally(() => {
 			if (loadFailuresRefresh === refresh) loadFailuresRefresh = undefined;
