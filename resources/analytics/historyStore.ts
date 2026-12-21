@@ -8,6 +8,7 @@ import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { parseDurationMs } from '../../utility/common_utils.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
 import { SERIES_ATTRIBUTES } from './metadata.ts';
+import { fineTier } from './fineTier.ts';
 import type { Histogram } from './historyHistogram.ts';
 import {
 	type Block,
@@ -110,6 +111,19 @@ export interface Cycle {
 	rows: CycleRow[];
 	// the time minted for the cycle's first row, which keys its entry
 	min: number;
+	// fine-tier measurement: milliseconds the main thread spent encoding and appending, and waiting on the commit
+	timing?: CycleTiming;
+}
+
+export interface CycleTiming {
+	encode: number;
+	append: number;
+	commitWait: number;
+	bytes: number;
+	// main-thread time of each tier's rollup, by the index of the tier rolled up
+	rollup?: number[];
+	// elapsed time of the flush and purge
+	maintain?: number;
 }
 
 interface MetricInfo {
@@ -143,6 +157,8 @@ function labelsOf(row: Record<string, any>): Labels {
 export class HistoryStore {
 	readonly path: string;
 	readonly tiers: Tier[];
+	// the tier cycles write and rollups start from; a fine side log sits below it
+	readonly baseTier: number;
 	readonly db: RocksDatabase;
 	closing = false;
 	// shutdown has begun: no new rollup slice starts, though the cycle in flight still writes its entry
@@ -163,9 +179,10 @@ export class HistoryStore {
 	// definitions (series, catalog rows, encoder structures) written but not yet synced; an entry that follows syncs them
 	#syncOwed = false;
 
-	constructor(path: string, tiers: Tier[] = DEFAULT_TIERS) {
+	constructor(path: string, tiers: Tier[] = DEFAULT_TIERS, baseTier = 0) {
 		this.path = path;
 		this.tiers = tiers;
+		this.baseTier = baseTier;
 		const transactionLogOptions = {};
 		for (const tier of tiers)
 			transactionLogOptions[tier.name] = { retention: tier.retention, maxSize: tier.maxSize ?? LOG_MAX_SIZE };
@@ -420,8 +437,16 @@ export class HistoryStore {
 		return newest;
 	}
 
-	async writeCycle(cycle: Cycle): Promise<void> {
+	async writeCycle(cycle: Cycle, tierIndex = this.baseTier): Promise<void> {
 		if (!cycle.rows.length || !(cycle.min > 0)) return;
+		const timing = cycle.timing;
+		let mark = timing ? performance.now() : 0;
+		const lap = () => {
+			if (!timing) return;
+			const now = performance.now();
+			timing.encode += now - mark;
+			mark = now;
+		};
 		const budget = new EventLoopBudget();
 		const byMetric = new Map<
 			string,
@@ -441,7 +466,11 @@ export class HistoryStore {
 			if (existing) foldState(existing.state, state);
 			else forMetric.series.set(key, { labels, state });
 			const pause = budget.pause();
-			if (pause) await pause;
+			if (pause) {
+				lap();
+				await pause;
+				if (timing) mark = performance.now();
+			}
 		}
 		const staged = new Staged();
 		const fields: Record<string, any> = {};
@@ -452,9 +481,14 @@ export class HistoryStore {
 			const block = await this.#prepareBlock(metric, series.values(), staged, cycle.min, budget, periods, rows);
 			if (block) fields[METRIC_KEY_PREFIX + metric] = encodeBlock(block);
 			const pause = budget.pause();
-			if (pause) await pause;
+			if (pause) {
+				lap();
+				await pause;
+				if (timing) mark = performance.now();
+			}
 		}
-		await this.#append(0, cycle.min, fields, staged);
+		lap();
+		await this.#append(tierIndex, cycle.min, fields, staged, timing);
 	}
 
 	async #prepareBlock(
@@ -477,15 +511,16 @@ export class HistoryStore {
 		}
 		let entries = [...series];
 		let overflow: SeriesState | undefined;
-		if (entries.length > MAX_SERIES_PER_ENTRY) {
+		const maxSeries = fineTier().maxSeriesPerEntry ?? MAX_SERIES_PER_ENTRY;
+		if (entries.length > maxSeries) {
 			entries.sort((a, b) => observationsOf(b.state) - observationsOf(a.state));
 			overflow = newState();
-			for (const extra of entries.slice(MAX_SERIES_PER_ENTRY - 1)) {
+			for (const extra of entries.slice(maxSeries - 1)) {
 				mergeSeries(overflow, extra.state, periods);
 				const pause = budget.pause();
 				if (pause) await pause;
 			}
-			entries = entries.slice(0, MAX_SERIES_PER_ENTRY - 1);
+			entries = entries.slice(0, maxSeries - 1);
 		}
 		const ids: number[] = [];
 		const states: SeriesState[] = [];
@@ -570,7 +605,14 @@ export class HistoryStore {
 	 * Definitions first, synced, then the entry: a log entry readable after a crash never references a series or a
 	 * structure that was not durable before it was appended.
 	 */
-	async #append(tierIndex: number, key: number, fields: Record<string, any>, staged: Staged): Promise<number> {
+	async #append(
+		tierIndex: number,
+		key: number,
+		fields: Record<string, any>,
+		staged: Staged,
+		timing?: CycleTiming
+	): Promise<number> {
+		let mark = timing ? performance.now() : 0;
 		const newest = this.newestKey(tierIndex);
 		if (newest !== undefined && key <= newest) {
 			// keys strictly increase within a tier, so a reader can stop at the first one past its window
@@ -593,16 +635,30 @@ export class HistoryStore {
 			}
 			// the encoder reuses its output buffer
 			const encoded = Buffer.from(this.#encoder.encode(record));
+			if (timing) {
+				const now = performance.now();
+				timing.encode += now - mark;
+				timing.bytes += encoded.length;
+				mark = now;
+			}
 			if (this.#syncOwed) {
 				await this.db.syncWal();
 				this.#syncOwed = false;
+				if (timing) mark = performance.now();
 			}
 			this.#applyStaged(staged);
-			await this.db.transaction(async (transaction: any, attempt: number) => {
+			const committed = this.db.transaction(async (transaction: any, attempt: number) => {
 				if (attempt > 1 && transaction.logWritten?.()) return;
 				transaction.setTimestamp(key);
 				transaction.useLog(this.tiers[tierIndex].name).addEntry(encoded);
 			});
+			if (timing) {
+				const now = performance.now();
+				timing.append += now - mark;
+				mark = now;
+			}
+			await committed;
+			if (timing) timing.commitWait += performance.now() - mark;
 		} catch (error) {
 			// in-memory ids and structures may now be ahead of what is durable; take both from the store again
 			this.#load();

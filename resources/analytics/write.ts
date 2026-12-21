@@ -1,6 +1,11 @@
 import { parentPort, threadId } from 'node:worker_threads';
 import { onStartup } from '../../utility/lifecycle.ts';
-import { hasThreadExited, onMessageByType } from '../../server/threads/manageThreads.ts';
+import {
+	getProcessExitDeadline,
+	hasThreadExited,
+	onMessageByType,
+	whenWorkersStoppedForExit,
+} from '../../server/threads/manageThreads.ts';
 import { getDatabases, table, isReadOnlyMode } from '../databases.ts';
 import type { Databases, Table, Tables } from '../databases.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
@@ -27,7 +32,9 @@ import { getTransactionQueueDepths, setCommitLatencyRecorder } from '../Database
 import { contextStorage } from '../transaction.ts';
 import { RocksDatabase, type TransactionLogStats } from '@harperfast/rocksdb-js';
 import { closeHistoryStore, historyTakesCycle, newestHistoryCycleTime, writeHistoryCycle } from './history.ts';
-import type { Cycle } from './historyStore.ts';
+import type { Cycle, CycleTiming } from './historyStore.ts';
+import { type FineTierConfig, fineTier } from './fineTier.ts';
+import { historyConfigured } from './historyConfig.ts';
 import { type Histogram, HistogramSum, PERCENTILES, PERCENTILE_FRACTIONS, binValues } from './historyHistogram.ts';
 
 const log = forComponent('analytics').conditional;
@@ -259,6 +266,7 @@ export function flushAnalyticsForExit(): Promise<void> {
 		await runningAnalyticsFlush?.catch(() => {});
 		if (checkAnalyticsEnabled(false)) await flushAnalytics(true);
 		else for (const listener of [...analyticsListeners]) listener([], true);
+		if (!parentPort && fineTier().exitDrain) await drainWaitingForExit();
 		if (!parentPort) await closeHistoryStore(runningAggregation);
 	}));
 }
@@ -1059,14 +1067,22 @@ let aggregationRunning = false;
 let runningAggregation: Promise<void> | undefined;
 let historyCycle: Cycle | undefined;
 
+// Benchmarks only, on a synthetic clock: `fine` skips the fine cadence guard, `period` the period's and runs its gauges,
+// `key` keys a period entry on that clock.
+interface ForcedCycle {
+	fine?: boolean;
+	period?: boolean;
+	key?: number;
+}
+
 /** The scheduler does not await its callback, and a cycle that started inside another would take
  * the next period before the cadence marker moved. */
-export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
+export async function runAggregationCycle(fromPeriod, toPeriod = 60000, forced: ForcedCycle = {}) {
 	if (aggregationRunning) return;
 	aggregationRunning = true;
-	cyclePeriod = toPeriod;
+	cyclePeriod = activeFine?.mode === 'base' ? activeFine.ms : toPeriod;
 	try {
-		await (runningAggregation = aggregation(fromPeriod, toPeriod));
+		await (runningAggregation = aggregation(fromPeriod, toPeriod, forced));
 	} finally {
 		aggregationRunning = false;
 		runningAggregation = undefined;
@@ -1085,9 +1101,12 @@ export class PeriodAggregate {
 	#threadsToAverage = [];
 	// A measure's weight is the count of only the samples that carried it, per action or thread record.
 	#measureCounts = new Map<object, Record<string, number>>();
+	// fine-tier measurement: every series keeps its reporting thread as a label
+	#threadLabel: boolean;
 
-	constructor(period: number) {
+	constructor(period: number, threadLabel = false) {
 		this.period = period;
+		this.#threadLabel = threadLabel;
 	}
 
 	add(report: { metrics?: Metric[]; threadId?: number }): void {
@@ -1115,6 +1134,7 @@ export class PeriodAggregate {
 			...measures
 		} = entry;
 		if (!count) count = 1;
+		if (this.#threadLabel) perThread = true;
 		let key = metric + (path ? '-' + path : '');
 		if (method !== undefined) key += '-' + method;
 		if (type !== undefined) key += '-' + type;
@@ -1176,6 +1196,7 @@ export class PeriodAggregate {
 			this.actions.set(key, action);
 			if (perThread) {
 				delete action.perThread;
+				delete action.byThread;
 				action.thread = threadId;
 			} else if (action.byThread) {
 				action.threads = [];
@@ -1247,6 +1268,7 @@ interface ReportedPeriod {
  */
 export class WaitingPeriods {
 	droppedReports = 0;
+	threadLabel = false;
 	#sealed: ReportedPeriod[] = [];
 	#sealedRows = 0;
 	#open: ReportedPeriod | undefined;
@@ -1264,7 +1286,7 @@ export class WaitingPeriods {
 			open = undefined;
 		}
 		open ??= this.#open = {
-			aggregate: new PeriodAggregate(period),
+			aggregate: new PeriodAggregate(period, this.threadLabel),
 			first: time,
 			last: time,
 			reports: 0,
@@ -1324,14 +1346,122 @@ const waitingPeriods = new WaitingPeriods();
 // The length of a period of reports: that of the cycles that take them, which the scheduler never varies.
 let cyclePeriod: number | undefined;
 
+// Fine-tier measurement prototype (fineTier.ts): resolved when the scheduler starts, undefined when off.
+let activeFine: FineTierConfig | undefined;
+// `side`: the second fold, into fine windows, beside the period's
+const fineWaiting = new WaitingPeriods();
+let lastFineSideTime: number | undefined;
+let fineSideBehind = false;
+// with the fine tier as the base, gauges, rollups and maintenance keep the aggregation period
+let lastGaugeTime: number | undefined;
+let drainingForExit = false;
+let schedulerPeriod = 60000;
+let fineTimingListener: ((timing: CycleTiming & { kind: string; gauges: boolean }) => void) | undefined;
+
+function resolveFineTier(): FineTierConfig | undefined {
+	const config = fineTier();
+	if (config.mode === 'off' || !historyConfigured()) return undefined;
+	waitingPeriods.threadLabel = fineWaiting.threadLabel = config.threadLabel;
+	return config;
+}
+
+/** Benchmarks only: the timing of every history write the runner makes. */
+export function onFineTierTiming(
+	listener: ((timing: CycleTiming & { kind: string; gauges: boolean }) => void) | undefined
+): void {
+	fineTimingListener = listener;
+}
+
+/** Benchmarks only: the fine-tier config is read again, as the scheduler does when it starts. */
+export function resetFineTierForBenchmarks(periodMs: number): void {
+	activeFine = resolveFineTier();
+	cyclePeriod = activeFine?.mode === 'base' ? activeFine.ms : periodMs;
+	lastGaugeTime = undefined;
+	lastFineSideTime = undefined;
+	lastAggregationTime = undefined;
+	aggregationBehind = false;
+	fineSideBehind = false;
+	while (waitingPeriods.take());
+	while (fineWaiting.take());
+}
+
+function newTiming(): CycleTiming | undefined {
+	return fineTimingListener ? { encode: 0, append: 0, commitWait: 0, bytes: 0 } : undefined;
+}
+
+function reportTiming(cycle: Cycle, kind: string, gauges: boolean): void {
+	if (cycle.timing && fineTimingListener) fineTimingListener({ ...cycle.timing, kind, gauges });
+}
+
+/** `side`: one fine window per fine period, to the log below the store's base tier. */
+async function storeFineSideWindow(fine: FineTierConfig, force: boolean): Promise<void> {
+	if (
+		!force &&
+		!drainingForExit &&
+		!fineSideBehind &&
+		lastFineSideTime !== undefined &&
+		Date.now() - fine.ms < lastFineSideTime
+	)
+		return;
+	const window = fineWaiting.take();
+	fineSideBehind = Boolean(window?.sealed);
+	lastFineSideTime = Date.now();
+	if (!window) return;
+	let cycle: Cycle;
+	try {
+		const histograms = window.aggregate.finish();
+		const rows = [];
+		for (const [key, value] of window.aggregate.actions) {
+			value.time = window.last;
+			rows.push({ row: { ...value }, histogram: histograms.get(key) });
+		}
+		cycle = { rows, min: window.first, timing: newTiming() };
+	} catch (error) {
+		fineWaiting.drop(window, 'An analytics fine window failed');
+		throw error;
+	}
+	await writeHistoryCycle(cycle, { tier: 0, rollup: false, maintain: fine.flushEach });
+	reportTiming(cycle, 'side', false);
+}
+
+/** A clean stop: once the workers' last reports are in, every waiting window is stored before the store closes. */
+async function drainWaitingForExit(): Promise<void> {
+	const deadline = getProcessExitDeadline();
+	if (deadline) {
+		let timer: NodeJS.Timeout;
+		const margin = new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, deadline - Date.now() - 2000))));
+		await Promise.race([whenWorkersStoppedForExit(), margin]).finally(() => clearTimeout(timer));
+	}
+	await runningAggregation?.catch(() => {});
+	drainingForExit = true;
+	try {
+		for (let i = 0; i < 20 && (waitingPeriods.periods > 0 || fineWaiting.periods > 0); i++)
+			await runAggregationCycle(analyticsDelay, schedulerPeriod);
+	} catch (error) {
+		log.warn?.('Storing the analytics waiting at exit failed', error);
+	} finally {
+		drainingForExit = false;
+	}
+}
+
 /** Reports received and not yet taken by a cycle, and those dropped because no cycle took them in time. */
 export function waitingAnalytics(): { periods: number; rows: number; droppedReports: number } {
 	return { periods: waitingPeriods.periods, rows: waitingPeriods.rows, droppedReports: waitingPeriods.droppedReports };
 }
 
-async function aggregation(fromPeriod, toPeriod = 60000) {
+async function aggregation(fromPeriod, toPeriod = 60000, forced: ForcedCycle = {}) {
 	const analyticsTable = getAnalyticsTable();
+	const fine = activeFine;
+	if (fine?.mode === 'side') await storeFineSideWindow(fine, Boolean(forced.fine));
+	const reportCadence = fine?.mode === 'base' ? fine.ms : toPeriod;
+	const forceCadence = fine?.mode === 'base' ? forced.fine || forced.period : forced.period;
+	const gauges =
+		!drainingForExit &&
+		(fine?.mode !== 'base' ||
+			forced.period ||
+			(!forced.fine && (lastGaugeTime === undefined || Date.now() - lastGaugeTime >= toPeriod)));
 	const taskQueueLatency = (async () => {
+		if (!gauges) return 0;
 		const start = performance.now();
 		// measure how long it takes to enqueue and get a callback from a simple/fast task:
 		// The result is discarded — only the round trip is being measured — so a missing file is not a
@@ -1362,11 +1492,21 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 		if (lastForPeriod !== undefined) lastAggregationTime = lastForPeriod;
 	}
 	// was the last aggregation too recent to calculate a whole period?
-	if (!aggregationBehind && lastForPeriod !== undefined && Date.now() - toPeriod < lastForPeriod) return;
-	historyCycle = historyTakesCycle() ? { rows: [], min: undefined } : undefined;
+	if (
+		!forceCadence &&
+		!aggregationBehind &&
+		!drainingForExit &&
+		lastForPeriod !== undefined &&
+		Date.now() - reportCadence < lastForPeriod
+	)
+		return;
+	historyCycle = historyTakesCycle() ? { rows: [], min: undefined, timing: newTiming() } : undefined;
 	// Taken once: a cycle that fails after this does not see the period again, so its rows are never stored twice.
 	const reported = waitingPeriods.take();
 	aggregationBehind = Boolean(reported?.sealed);
+	// a fine entry is keyed by when its reports arrived, as rollups bucket it
+	if (fine?.mode === 'base' && reported && historyCycle) historyCycle.min = reported.first;
+	if (forced.key !== undefined && historyCycle) historyCycle.min ??= forced.key;
 	let hasUpdates = false;
 	if (reported) {
 		const aggregateActions = reported.aggregate.actions;
@@ -1387,6 +1527,17 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 		}
 	}
 	const now = Date.now();
+	if (!gauges) {
+		lastAggregationTime = now;
+		const cycle = historyCycle;
+		historyCycle = undefined;
+		if (cycle) {
+			await writeHistoryCycle(cycle, { rollup: false, maintain: Boolean(fine?.flushEach) && !drainingForExit });
+			reportTiming(cycle, fine ? 'fine' : 'period', false);
+		}
+		return;
+	}
+	lastGaugeTime = now;
 	const { idle, active } = (globalThis as any).Bun
 		? { idle: 0, active: 0 }
 		: (performance as any).eventLoopUtilization();
@@ -1446,7 +1597,10 @@ async function aggregation(fromPeriod, toPeriod = 60000) {
 
 	const cycle = historyCycle;
 	historyCycle = undefined;
-	if (cycle) await writeHistoryCycle(cycle);
+	if (cycle) {
+		await writeHistoryCycle(cycle);
+		reportTiming(cycle, fine?.mode === 'base' ? 'fine' : 'period', true);
+	}
 }
 let lastIdle = 0;
 let lastActive = 0;
@@ -1522,10 +1676,13 @@ function startScheduledTasks() {
 	scheduledTasksRunning = true;
 	nodeStorageInterval = envGet(CONFIG_PARAMS.ANALYTICS_STORAGEINTERVAL) ?? DEFAULT_STORAGE_INTERVAL;
 	const AGGREGATE_PERIOD = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000;
-	cyclePeriod = AGGREGATE_PERIOD;
+	schedulerPeriod = AGGREGATE_PERIOD;
+	activeFine = AGGREGATE_PERIOD > 0 ? resolveFineTier() : undefined;
+	cyclePeriod = activeFine?.mode === 'base' ? activeFine.ms : AGGREGATE_PERIOD;
 	void clearStoredReports();
 	if (AGGREGATE_PERIOD > 0) {
 		const aggregateRetentionMs = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATERETENTIONMS) ?? AGGREGATE_EXPIRATION;
+		let lastCleanup = 0;
 		setInterval(
 			async () => {
 				if (analyticsExiting) return;
@@ -1536,11 +1693,16 @@ function startScheduledTasks() {
 					return;
 				}
 				// 0 means "keep forever" — skip aggregate cleanup, matching storageInterval: 0 convention
-				if (aggregateRetentionMs && !analyticsExiting) {
+				if (
+					aggregateRetentionMs &&
+					!analyticsExiting &&
+					(!activeFine || Date.now() - lastCleanup >= AGGREGATE_PERIOD)
+				) {
+					lastCleanup = Date.now();
 					await cleanupTable('aggregate', () => cleanupExpiredAnalytics(getAnalyticsTable(), aggregateRetentionMs));
 				}
 			},
-			Math.max(0, Math.min(AGGREGATE_PERIOD / 2, MAX_SET_TIMEOUT_MS))
+			Math.max(0, Math.min(Math.min(AGGREGATE_PERIOD, activeFine?.ms ?? Infinity) / 2, MAX_SET_TIMEOUT_MS))
 		).unref();
 	}
 }
@@ -1589,6 +1751,7 @@ export function addAnalyticsReport(
 	try {
 		// With aggregation off no cycle would ever take a period, so nothing is kept for one.
 		if (cyclePeriod > 0) waitingPeriods.add(report, time, cyclePeriod);
+		if (activeFine?.mode === 'side') fineWaiting.add(report, time, activeFine.ms);
 	} catch (error) {
 		log.warn?.('Unable to aggregate an analytics report', error);
 	}

@@ -1,5 +1,6 @@
 import { isMainThread } from 'node:worker_threads';
 import { readdirSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { get as envGet } from '../../utility/environment/environmentManager.ts';
@@ -7,6 +8,7 @@ import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { resolveDatabaseStorageRoot } from '../databases.ts';
 import { HistoryStore, tiersFrom, type Cycle, type Tier } from './historyStore.ts';
 import { historyConfigured } from './historyConfig.ts';
+import { withFineTier } from './fineTier.ts';
 import { ServerError } from '../../utility/errors/hdbError.ts';
 
 const log = harperLogger.forComponent('analytics');
@@ -27,9 +29,10 @@ let mayHoldCutover: boolean | undefined;
 // the first open failed on a node that never stored a cycle: analytics is the table's until the process ends
 let tableOnly = false;
 let tiersOverride: Tier[] | undefined;
+let pathOverride: string | undefined;
 
 export function historyStorePath(): string {
-	return join(resolveDatabaseStorageRoot(HISTORY_DIR), HISTORY_DIR, 'history');
+	return pathOverride ?? join(resolveDatabaseStorageRoot(HISTORY_DIR), HISTORY_DIR, 'history');
 }
 
 /**
@@ -67,7 +70,11 @@ export function getHistoryStore(retryNow = false): HistoryStore | undefined {
 	try {
 		path = historyStorePath();
 		mayHoldCutover ??= hasCutoverEvidence(path);
-		store = new HistoryStore(path, tiersOverride ?? tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS)));
+		const { tiers, baseTier } = withFineTier(
+			tiersOverride ?? tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS)),
+			envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000
+		);
+		store = new HistoryStore(path, tiers, baseTier);
 	} catch (error) {
 		if (mayHoldCutover === false) {
 			tableOnly = true;
@@ -119,35 +126,47 @@ export function historyStoreForRead(): HistoryStore | undefined {
  */
 export function newestHistoryCycleTime(): number | undefined {
 	try {
-		const newest = getHistoryStore()?.newestKey(0);
+		const opened = getHistoryStore();
+		const newest = opened?.newestKey(opened.baseTier);
 		return newest === undefined ? undefined : Math.min(newest, Date.now());
 	} catch (error) {
 		log.warn('Unable to read the newest analytics history entry', error);
 	}
 }
 
-export async function writeHistoryCycle(cycle: Cycle): Promise<void> {
+/** `tier`, `rollup` and `maintain` are the fine-tier prototype's: a fine entry between aggregation periods is written alone. */
+export async function writeHistoryCycle(
+	cycle: Cycle,
+	{ tier, rollup = true, maintain = true }: { tier?: number; rollup?: boolean; maintain?: boolean } = {}
+): Promise<void> {
 	const history = store && !store.closing ? store : getHistoryStore(true);
 	if (!history || history.closing) return;
 	try {
-		await history.writeCycle(cycle);
+		await history.writeCycle(cycle, tier);
 	} catch (error) {
 		log.warn('Writing analytics history failed; this aggregation period is missing from it', error);
 	}
-	for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping; tier++) {
+	if (!maintain) return;
+	const timing = cycle.timing;
+	for (let tier = history.baseTier; rollup && tier < history.tiers.length - 1 && !history.stopping; tier++) {
+		// main-thread time: what the event loop spent outside its wait for I/O, commits included
+		const busy = timing && performance.eventLoopUtilization();
 		try {
 			await history.rollup(tier);
 		} catch (error) {
 			if (!history.closing) log.warn('Rolling up analytics history failed', error);
 		}
+		if (timing) (timing.rollup ??= [])[tier] = performance.eventLoopUtilization(busy).active;
 	}
 	// a tier expires by age whether or not its rollup works
 	if (history.stopping || history.closing) return;
+	const started = timing && performance.now();
 	try {
 		await history.maintain();
 	} catch (error) {
 		if (!history.closing) log.warn('Flushing or purging analytics history failed', error);
 	}
+	if (timing) timing.maintain = performance.now() - started;
 }
 
 /**
@@ -164,8 +183,9 @@ export async function closeHistoryStore(running?: Promise<unknown>): Promise<voi
 	closing.close();
 }
 
-export function resetHistoryForTests(tiers?: Tier[]): void {
+export function resetHistoryForTests(tiers?: Tier[], path?: string): void {
 	tiersOverride = tiers;
+	pathOverride = path;
 	unavailable = false;
 	retryOpenAt = 0;
 	mayHoldCutover = undefined;
