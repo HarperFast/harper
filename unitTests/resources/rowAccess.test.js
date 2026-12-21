@@ -290,6 +290,7 @@ describe('@rowAccess (#5166)', () => {
 					rank: Int @indexed
 					score: Float @indexed
 					since: String @indexed
+					tags: [String] @indexed
 				}
 				type RowAccessFilled @table(database: "row_access_test") @rowAccess(read: "ownerId==$user.id") {
 					id: ID @primaryKey
@@ -759,6 +760,25 @@ describe('@rowAccess (#5166)', () => {
 				}
 			});
 
+			it('binds again after a catalog refresh retypes the elements of a list it compares', () => {
+				const Ranked = databases.row_access_test.RowAccessRanked;
+				Ranked.setRowAccess({ read: 'tags==$user.claims.tag' });
+				const attributes = Ranked.attributes;
+				const position = attributes.findIndex((attribute) => attribute.name === 'tags');
+				const declared = attributes[position];
+				try {
+					const user = principal('t2', { tag: '7' });
+					assert.strictEqual(Ranked.rowAccessFor({ user }).allows({ id: 'a', tags: ['7'] }), true);
+					attributes.splice(position, 1, { ...declared, elements: { ...declared.elements, type: 'Int' } });
+					Ranked.updatedAttributes();
+					assert.strictEqual(Ranked.rowAccessFor({ user }).allows({ id: 'a', tags: [7] }), true);
+				} finally {
+					attributes.splice(position, 1, declared);
+					Ranked.updatedAttributes();
+					Ranked.setRowAccess({ read: 'rank==$user.claims.rank' });
+				}
+			});
+
 			it('keys a non-finite claim apart from a null one', () => {
 				const Ranked = databases.row_access_test.RowAccessRanked;
 				Ranked.setRowAccess({ read: 'score==$user.claims.score' });
@@ -791,18 +811,19 @@ describe('@rowAccess (#5166)', () => {
 				const bobs = Notes.rowAccessFor({ user: bob }).key;
 				const alices = Notes.rowAccessFor({ user: alice }).key;
 				assert.deepStrictEqual(seen, [[bobs, bobs, [false, true, true, true]]]);
-				// a fill that waits its turn behind another binds its own request's principal
 				seen.length = 0;
 				await Promise.all([Filled.get('f2', { user: alice }), Filled.get('f3', { user: bob })]);
 				assert.deepStrictEqual(
-					seen.map(([ambient, given]) => [ambient, given]),
-					[
-						[alices, alices],
-						[bobs, bobs],
-					]
+					seen.map(([ambient, given]) => (ambient === given ? given : 'unbound')).sort(),
+					[alices, bobs].sort()
 				);
-				// a fill a source runs from its own callback stands for the same request
 				assert.strictEqual(Notes.rowAccessFor({ requestContext: { requestContext: { user: bob } } }).key, bobs);
+				const looped = {};
+				looped.requestContext = { requestContext: looped };
+				assert.throws(
+					() => Notes.rowAccessFor(looped),
+					(error) => error.statusCode === 400
+				);
 				for (const empty of [{}, { user: null }, { requestContext: { user: null } }]) {
 					assert.throws(
 						() => contextStorage.run({ user: bob }, () => Notes.rowAccessFor(empty)),

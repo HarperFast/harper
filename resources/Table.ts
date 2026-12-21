@@ -685,9 +685,14 @@ function refuseScopedSourceWrite(tableClass: any, context: any): void {
 
 /** The request a source callback's context, however nested, stands for; any other context is its own. */
 function requestOf(context: any): any {
-	while (context?.user === undefined && context?.requestContext) context = context.requestContext;
+	for (let depth = 0; context?.user === undefined && context?.requestContext; depth++) {
+		// a component can link a context to itself, which would hold the thread
+		if (depth === MAX_CONTEXT_NESTING) throw new ClientError('A context whose requestContext chain does not end');
+		context = context.requestContext;
+	}
 	return context;
 }
+const MAX_CONTEXT_NESTING = 64;
 function writeAllowed(matches: (record: any) => boolean, existing: any, next: any): boolean {
 	return (existing == null || matches(existing)) && (next == null || matches(next));
 }
@@ -13632,8 +13637,13 @@ export function makeTable(options): TableResourceClass {
 			enumerableRelationDefs.clear();
 			enumerableRelationshipNames = [];
 			rowAccessGeneration++;
-			// a bound claim is coerced to its attribute's type; a refresh that changes no type keeps the bindings
-			const attributeTypes = this.attributes.map((attribute) => `${attribute.name}:${attribute.type}`).join();
+			// a bound claim is coerced to its attribute's type, or its elements'; a refresh that changes none keeps the
+			// bindings. No rule names a relationship, whose type need not resolve until every table is defined.
+			const attributeTypes = this.attributes
+				.map((attribute) =>
+					attribute.relationship ? '' : `${attribute.name}:${attribute.type}:${attribute.elements?.type ?? ''}`
+				)
+				.join();
 			if (attributeTypes !== boundAttributeTypes) {
 				boundAttributeTypes = attributeTypes;
 				attributesEpoch++;
@@ -15442,7 +15452,6 @@ export function makeTable(options): TableResourceClass {
 		let cached = rowAccessCache.get(key);
 		if (cached) rowAccessCache.delete(key);
 		else if (rowAccessCache.size >= ROW_ACCESS_CACHE_SIZE) rowAccessCache.delete(rowAccessCache.keys().next().value);
-		// an attribute's type, which the bound claims are coerced to, can change under the same rules
 		if (cached?.rowAccess !== rowAccess || cached.attributesEpoch !== attributesEpoch)
 			cached = { rowAccess, attributesEpoch };
 		// re-inserted, so the least recently used principal is evicted first
