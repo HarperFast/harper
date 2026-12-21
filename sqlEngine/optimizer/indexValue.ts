@@ -61,8 +61,7 @@ export function readBound(value: unknown, attribute: ReadAttribute | undefined, 
 		}
 		case undefined:
 		case 'Any': {
-			// Legacy's `=` on an untyped attribute is strict, a quoted number is only the string; its `!=` and IN are
-			// loose, so `!=` excludes the number too (an IN item seeks it in `inVariants`).
+			// legacy's `=` is strict here, its `!=` loose (IN items: `inVariants`)
 			const n = comparator === 'ne' && typeof value === 'string' ? stringToNumber(value) : Number.NaN;
 			if (n !== n) return [{ comparator, value }];
 			if (isAmbiguousKey(value as string, n)) return WITHHELD;
@@ -144,7 +143,7 @@ interface End {
 // Beyond 2^53 a double is the key of several integers, and a stored bigint near it can sort on either side of it,
 // so the index cannot select what the residual's exact comparison does.
 // so is the double a decimal or exponent spelling rounds to an integer, and text read as an infinity
-function isAmbiguousKey(text: string, n: number): boolean {
+export function isAmbiguousKey(text: string, n: number): boolean {
 	if (n !== n) return false;
 	if (!Number.isFinite(n)) return true;
 	return Number.isInteger(n) && (!Number.isSafeInteger(n) || /[.eE]/.test(text));

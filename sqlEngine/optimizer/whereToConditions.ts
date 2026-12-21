@@ -21,6 +21,7 @@ import { tokenizeLike } from '../expressions/like.ts';
 import { SCALAR_TYPES, WHOLE_NULL } from '../../resources/search.ts';
 import { stringToNumber } from '../expressions/values.ts';
 import {
+	isAmbiguousKey,
 	readBound,
 	readRange,
 	REFUSED,
@@ -336,14 +337,17 @@ function quotedRange(
 
 // `v >= 'a' AND v <= 'b'` on an untyped attribute is one split range, as `v BETWEEN 'a' AND 'b'` is
 function fuseQuotedRanges(conjuncts: ExprNode[], attributes: IndexedAttribute[] | undefined): ExprNode[] {
-	const sides = new Map<string, { lower: ExprNode[]; upper: ExprNode[] }>();
+	if (conjuncts.length < 2) return conjuncts;
+	let sides: Map<string, { lower: ExprNode[]; upper: ExprNode[] }> | undefined;
 	for (const e of conjuncts) {
 		const range = quotedRange(e, attributes);
 		if (!range) continue;
+		sides ??= new Map();
 		const entry = sides.get(range.column) ?? { lower: [], upper: [] };
 		entry[LOWER_COMPARATORS[range.comparator] ? 'lower' : 'upper'].push(e);
 		sides.set(range.column, entry);
 	}
+	if (!sides) return conjuncts;
 	const fused = new Map<ExprNode, ExprNode | undefined>();
 	for (const { lower, upper } of sides.values()) {
 		if (lower.length !== 1 || upper.length !== 1) continue;
@@ -491,10 +495,14 @@ function boundOutcome(
 		if (expr.expr.kind !== 'column' || !Array.isArray(expr.list)) return undefined;
 		name = expr.expr.name;
 		bounds = [];
+		const comparator = expr.negated ? 'ne' : 'equals';
+		const attribute = findAttribute(name, attributes);
 		for (const item of expr.list) {
 			if (item.kind !== 'literal') return undefined;
 			if (item.value == null && typeOfAttribute(name, attributes) === 'BigInt') return { name, outcome: WITHHELD };
-			bounds.push([item.value, 'equals']);
+			const variants = item.value == null ? [item.value] : inVariants(item.value, attribute);
+			if (variants === WITHHELD) return { name, outcome: WITHHELD };
+			for (const variant of variants) bounds.push([variant, comparator]);
 		}
 	} else if (expr.kind === 'between') {
 		if (expr.expr.kind !== 'column' || expr.low.kind !== 'literal' || expr.high.kind !== 'literal') return undefined;
@@ -575,7 +583,9 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 			for (const item of expr.list) {
 				// an item that is NULL makes the membership UNKNOWN, which the residual's three-valued logic answers
 				if (item.kind !== 'literal' || item.value == null) return undefined;
-				for (const variant of inVariants(item.value, info)) {
+				const variants = inVariants(item.value, info);
+				if (variants === WITHHELD) return undefined;
+				for (const variant of variants) {
 					const seeks = seeksOf(readBound(variant, info, comparator));
 					if (!seeks) return undefined;
 					for (const seek of seeks) {
@@ -702,17 +712,20 @@ function typeOfAttribute(name: string, attributes: IndexedAttribute[] | undefine
 	return attribute?.elementType ?? attribute?.type;
 }
 
-// An IN item also matches the other form of a number (legacy AlaSQL's loose `==` membership): `id IN (5)` finds '5'.
-// A quoted number also seeks the number on an untyped attribute, an ID or a list with no element type. A BigInt item is read by BigInt(), and beyond 2^53 the other form spells another integer.
-function inVariants(value: unknown, attribute: IndexedAttribute | undefined): unknown[] {
+// An IN item also matches the other form of a number (legacy AlaSQL's loose `==` membership): `id IN (5)` finds '5',
+// and on an untyped attribute, an ID or a list with no element type `v IN ('5')` finds 5. A BigInt item is read by
+// BigInt(). An item whose other form keys several values (`isAmbiguousKey`) leaves the IN to the residual.
+const NUMERIC_TYPES = new Set(['Int', 'Long', 'Float']);
+function inVariants(value: unknown, attribute: IndexedAttribute | undefined): unknown[] | typeof WITHHELD {
 	const type = attribute?.elementType ?? attribute?.type;
 	if (type === 'BigInt') return [value];
-	if (typeof value === 'number')
-		return Number.isSafeInteger(value) || !Number.isInteger(value) ? [value, String(value)] : [value];
+	if (typeof value === 'number') {
+		if (Number.isSafeInteger(value) || !Number.isInteger(value)) return [value, String(value)];
+		return NUMERIC_TYPES.has(type as string) ? [value] : WITHHELD;
+	}
 	if (typeof value === 'string' && (type === undefined || type === 'Any' || type === 'ID' || type === 'array')) {
 		const n = stringToNumber(value);
-		// beyond 2^53 a double keys several integers, which only the residual tells apart
-		if (n === n && !(Number.isInteger(n) && !Number.isSafeInteger(n))) return [value, n];
+		if (n === n) return isAmbiguousKey(value, n) ? WITHHELD : [value, n];
 	}
 	return [value];
 }

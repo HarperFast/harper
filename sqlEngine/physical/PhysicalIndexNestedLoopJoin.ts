@@ -98,7 +98,10 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 function probeValues(value: unknown, opts: IndexNLJoinOptions): unknown[] | undefined {
 	if (neverEqual(value)) return undefined;
 	if (typeof value === 'object' && !(value instanceof Date)) {
-		if (opts.innerIsPrimaryKey && (value instanceof Uint8Array || (Array.isArray(value) && value.every(isKeyPart))))
+		if (
+			opts.innerIsPrimaryKey &&
+			(value instanceof Uint8Array || (Array.isArray(value) && value.length > 0 && value.every(isKeyPart)))
+		)
 			return [value];
 		throw new EngineRuntimeError(
 			`a join key of "${opts.innerAttribute}" is an array, object or binary value, which its index cannot look up; join on a scalar value`

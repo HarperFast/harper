@@ -242,10 +242,16 @@ describe('SQL v2 reads a pushed literal as SQL, not as URL text', function () {
 		await Big.put({ id: 4, grp: 'g', v: 1n });
 		assert.deepStrictEqual(await big(`v = '1.00000000000000001'`), []);
 		assert.deepStrictEqual(await big(`v BETWEEN '2024-01-01T00:00:00Z' AND '2024-13-01'`), []);
-		await assert.rejects(sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE v > '9007199254740992'`), {
-			name: 'EngineRuntimeError',
-			statusCode: 400,
-		});
+		// an IN item whose number keys several values leaves the IN to the residual
+		assert.deepStrictEqual(await big(`v IN ('9007199254740993')`), [2, 3]);
+		assert.deepStrictEqual(await big(`v IN ('1.00000000000000001')`), []);
+		assert.deepStrictEqual(await big(`v NOT IN ('9007199254740993')`), [1, 4]);
+		assert.deepStrictEqual(await big(`v IN (9007199254740993)`), [1, 3]);
+		for (const where of [`v > '9007199254740992'`, `v IN ('9007199254740993')`, `v NOT IN ('9007199254740993')`])
+			await assert.rejects(sql(`SELECT id FROM test.SqlPushdownLiteralBig WHERE ${where}`, 'new'), {
+				name: 'EngineRuntimeError',
+				statusCode: 400,
+			});
 	});
 
 	it('reads the text of the status a reading returns as text', async () => {
