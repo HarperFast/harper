@@ -1,7 +1,7 @@
 import * as userRuntimeModule from '../security/user.ts';
 import hdbLogger from '../utility/logging/harper_logger.ts';
 import { coalesceRefresh } from '../utility/coalesceRefresh.ts';
-import { AccessViolation } from '../utility/errors/hdbError.ts';
+import { AccessViolation, RowAccessRulesChangedError } from '../utility/errors/hdbError.ts';
 import type { UserChange } from '../security/user.ts';
 import { CLOSES_WHEN_ENDED } from '../resources/IterableEventQueue.ts';
 
@@ -49,7 +49,10 @@ interface LiveSubscription {
 	authExpiresAt?: number;
 	identityOnly: boolean;
 	recordlessRoleId?: unknown;
-	/** Returns true if the principal is still authorized for this subscription. */
+	/**
+	 * Returns true if the principal is still authorized for this subscription. A `RowAccessRulesChangedError` it throws
+	 * ends the subscription with that error.
+	 */
 	recheck: (pass: RecheckPass) => Promise<boolean>;
 	/** The subscription a revocation ends, unless `revoke` tears it down instead. */
 	subscription?: any;
@@ -354,9 +357,11 @@ const REGISTERED_ENTRY = Symbol('liveSubscriptionEntry');
 function untrackOnClose(this: any) {
 	untrack(this[REGISTERED_ENTRY]);
 }
-function endSubscription(subscription: any) {
+function endSubscription(subscription: any, error?: Error) {
+	// a queue closed with an error delivers it as its last value, which is how its consumer learns why it ended
+	if (error && subscription.close) subscription.close(error);
 	// end() removes the subscription from the broadcast loop and closes its iterable queue.
-	if (subscription.end) subscription.end();
+	else if (subscription.end) subscription.end();
 	else if (subscription.close) subscription.close();
 	else subscription.emit?.('close');
 }
@@ -365,7 +370,8 @@ function endSubscription(subscription: any) {
 function terminateEntry(
 	entry: LiveSubscription,
 	reason: string,
-	notice: ((message: string) => void) | undefined = hdbLogger.info
+	notice: ((message: string) => void) | undefined = hdbLogger.info,
+	error?: Error
 ): boolean {
 	if (!untrack(entry)) return false;
 	entry.revoked = true;
@@ -377,7 +383,7 @@ function terminateEntry(
 		);
 	try {
 		// an async teardown's rejection would otherwise surface as an unhandled rejection on the timer's stack
-		Promise.resolve(entry.revoke ? entry.revoke() : endSubscription(entry.subscription)).catch(failed);
+		Promise.resolve(entry.revoke ? entry.revoke() : endSubscription(entry.subscription, error)).catch(failed);
 	} catch (error) {
 		failed(error);
 	}
@@ -423,6 +429,11 @@ async function recheckEntry(pass: Pass, entry: LiveSubscription): Promise<void> 
 	} catch (error) {
 		if (error instanceof AccessViolation) {
 			if (terminateEntry(entry, 'no longer authorized')) pass.countRevocation('no longer authorized');
+			return;
+		}
+		if (error instanceof RowAccessRulesChangedError) {
+			if (terminateEntry(entry, 'row access rules changed', hdbLogger.info, error))
+				pass.countRevocation('row access rules changed');
 			return;
 		}
 		// fail closed: if authorization can't be confirmed, revoke

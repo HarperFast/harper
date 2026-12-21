@@ -1539,8 +1539,11 @@ const NOTHING_UNACKED: TopicState['unacked'] = new SharedEmptyMap();
 /** The `reservedIds` of every session that has reserved none, so most keep no Set of their own. */
 const NO_RESERVED_IDS: Set<number> = new SharedEmptySet<number>();
 
-/** Only pruned history resets a session: a position from another generation resumes unchecked instead. */
-const RESETTING_REFUSALS = new Set(['RESUME_HISTORY_UNAVAILABLE']);
+/**
+ * Only pruned history, or changed `@rowAccess` rules a position was taken under, resets a session: a position from
+ * another generation resumes unchecked instead.
+ */
+const RESETTING_REFUSALS = new Set(['RESUME_HISTORY_UNAVAILABLE', 'ROW_ACCESS_RULES_CHANGED']);
 
 function logKeysPerEntry(topic: string): boolean {
 	const auditStore = resources.getMatch(topic.split('?')[0], 'mqtt')?.Resource?.auditStore;
@@ -2760,6 +2763,12 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			}
 			return;
 		}
+		this.reset(error);
+	}
+	/** Ends the connection with `error` and deletes the stored session, so the client's next CONNECT starts clean. */
+	reset(error) {
+		if (this.discarded || this.terminated) return;
+		this.stopCheckpoints();
 		this.discarded = true;
 		this.terminated = true;
 		warn(`Resetting MQTT session ${this.sessionId}: ${error.message}`);

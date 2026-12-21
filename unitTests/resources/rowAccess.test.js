@@ -842,6 +842,9 @@ describe('@rowAccess (#5166)', () => {
 				// subscription has no recheck to end it
 				await Notes.put('a6', { ownerId: 'alice', shared: false, notes: 'never bob' });
 				await waitFor(() => subscription.closed, { message: 'the subscription outlived its rules' });
+				// typed, so a client can tell it from an ordinary end and read again
+				assert.strictEqual(subscription.closedWith?.code, 'ROW_ACCESS_RULES_CHANGED');
+				assert.strictEqual(subscription.closedWith.statusCode, 409);
 				await Notes.put('a5', { ownerId: 'alice', shared: true, notes: 'no longer shared with bob' });
 				await new Promise((resolve) => setTimeout(resolve, 100));
 				assert.deepStrictEqual(
@@ -852,6 +855,37 @@ describe('@rowAccess (#5166)', () => {
 				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
 				subscription.end?.();
 				await Notes.delete('a6');
+			}
+		});
+
+		it('ends a replay with RowAccessRulesChangedError when the rules change before it sends', async () => {
+			const startTime = Date.now() - 1;
+			await Notes.put('r1', { ownerId: 'bob', shared: false, notes: 'replayed' });
+			await Notes.put('r2', { ownerId: 'bob', shared: false, notes: 'not replayed' });
+			const target = new RequestTarget('/');
+			target.isCollection = true;
+			const resource = await Notes.getResource(target, { user: bob }, { isCollection: true });
+			const events = [];
+			const subscription = await resource.subscribe({
+				isCollection: true,
+				startTime,
+				listener: (event) => {
+					events.push(event);
+					// between two of the replay's sends
+					if (events.length === 1) Notes.setRowAccess({ read: 'ownerId==$user.id', write: 'ownerId==$user.id' });
+				},
+			});
+			try {
+				await waitFor(() => subscription.closed, { message: 'the replay outlived its rules' });
+				assert.deepStrictEqual(
+					events.map((event) => event.code ?? event.id),
+					['r1', 'ROW_ACCESS_RULES_CHANGED']
+				);
+			} finally {
+				Notes.setRowAccess({ read: ['ownerId==$user.id', 'shared==true'], write: 'ownerId==$user.id' });
+				subscription.end?.();
+				await Notes.delete('r1');
+				await Notes.delete('r2');
 			}
 		});
 

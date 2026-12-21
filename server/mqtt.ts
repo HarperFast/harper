@@ -71,6 +71,7 @@ import {
 import {
 	DatabaseGenerationChangedError,
 	ResumeHistoryUnavailableError,
+	RowAccessRulesChangedError,
 	SubscriptionOverflowError,
 } from '../utility/errors/hdbError.ts';
 import { METRIC } from '../resources/analytics/metadata.ts';
@@ -875,6 +876,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const describable =
 					error instanceof DatabaseGenerationChangedError ||
 					error instanceof ResumeHistoryUnavailableError ||
+					error instanceof RowAccessRulesChangedError ||
 					error instanceof SubscriptionOverflowError ||
 					hasClientSafeMessage(error);
 				const reasonString =
@@ -989,35 +991,42 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	// now (a rule change has already ended its table subscriptions). A role is reread after a change notification, and at
 	// most ROLE_RECHECK_MS apart regardless, since an hdb_role that keeps no audit log sends none.
 	function providerChanged(): boolean {
-		if (!principalStale()) return false;
-		if (!connection.closing)
-			closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
+		const stale = principalStale();
+		if (!stale) return false;
+		if (!connection.closing) {
+			if (stale === 'principal')
+				closeConnection(Object.assign(new Error('Identity provider changed'), { mqttReasonCode: 0x87 }));
+			else {
+				// positions taken under the old rules would resume past rows the new rules exclude, which nothing removes
+				const error = new RowAccessRulesChangedError();
+				if (session?.reset) session.reset(error);
+				else closeConnection(error);
+			}
+		}
 		return true;
 	}
-	function principalStale(): boolean {
+	function principalStale(): false | 'principal' | 'rules' {
 		if (!isProviderPrincipal(user)) return false;
-		if (isCurrentProviderPrincipal(user) && rowAccessRulesVersion() === rulesAtAuthentication) {
-			const userChanges = userChangeCount();
-			// monotonic, so a wall-clock step back does not postpone the recheck
-			const now = performance.now();
-			if (userChanges === seenUserChanges && now < nextRoleCheck) return false;
+		if (!isCurrentProviderPrincipal(user)) return 'principal';
+		const userChanges = userChangeCount();
+		// monotonic, so a wall-clock step back does not postpone the recheck
+		const now = performance.now();
+		if (userChanges !== seenUserChanges || now >= nextRoleCheck) {
 			let current: boolean;
 			try {
 				current = isCurrentUser(user);
 			} catch {
 				current = false;
 			}
-			if (current) {
-				seenUserChanges = userChanges;
-				nextRoleCheck = now + ROLE_RECHECK_MS;
-				return false;
-			}
+			if (!current) return 'principal';
+			seenUserChanges = userChanges;
+			nextRoleCheck = now + ROLE_RECHECK_MS;
 		}
-		return true;
+		return rowAccessRulesVersion() === rulesAtAuthentication ? false : 'rules';
 	}
 	/** A CONNECT to refuse with a CONNACK: its provider or role changed, or its token lapsed, while it waited. */
 	function admissionLapsed(): boolean {
-		return principalStale() || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
+		return principalStale() !== false || (isProviderPrincipal(user) && user.authExpiresAt * 1000 <= Date.now());
 	}
 	function armAuthExpiry(expiresAt: number) {
 		clearTimeout(authExpiryTimer);

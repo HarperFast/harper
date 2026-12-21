@@ -1124,25 +1124,88 @@ describe('identity providers (#5166)', function () {
 				try {
 					await databases.system.hdb_role.put({ id: APP_ROLE, role: APP_ROLE, permission: { super_user: false } });
 					await waitFor(() => subscription.closed, { message: 'the subscription kept its old role' });
+					assert.notStrictEqual(
+						subscription.closedWith?.code,
+						'ROW_ACCESS_RULES_CHANGED',
+						'only a rule change says so'
+					);
 				} finally {
 					await databases.system.hdb_role.put({ ...granted });
 				}
 			});
 
-			it('ends it once the table it reads changes its @rowAccess rules', async () => {
+			it('ends it with RowAccessRulesChangedError once the table it reads changes its @rowAccess rules', async () => {
 				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
 				const user = await verify(sign());
 				const subscription = await Notes.subscribe({ omitCurrent: true }, undefined, { user, authorize: true });
+				const values = [];
+				const iterated = (async () => {
+					for await (const value of subscription) values.push(value);
+				})();
 				try {
 					// the same rules declared again leave it open
 					Notes.setRowAccess(undefined);
 					await _sweepNow();
 					assert.ok(!subscription.closed);
+					// with no event to deliver, the recheck the rule change starts is what ends it
 					Notes.setRowAccess({ read: 'id==$user.id' });
 					await waitFor(() => subscription.closed, { message: 'the subscription kept its old row scope' });
+					await iterated;
+					const ended = values.at(-1);
+					assert.strictEqual(ended?.name, 'RowAccessRulesChangedError');
+					assert.strictEqual(ended.code, 'ROW_ACCESS_RULES_CHANGED');
+					assert.strictEqual(ended.statusCode, 409);
+					assert.strictEqual(values.length, 1, 'the error is its only value');
 				} finally {
 					Notes.setRowAccess(undefined);
 				}
+			});
+
+			it("ends its event stream with a harper-error that voids the client's id once the rules change", async () => {
+				require('#src/server/serverHelpers/serverUtilities');
+				const { Resources } = require('#src/resources/Resources');
+				const { handleApplication } = require('#src/server/REST');
+				applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+				const resources = new Resources();
+				let handler;
+				handleApplication({
+					resources,
+					options: { getAll: () => ({ webSocket: false }) },
+					routeFor: () => ({ urlPath: '/idp-live-event-stream' }),
+					server: { http: (listener) => (handler = listener) },
+				});
+				resources.set('IdpLiveNotes', Notes, { rest: true, sse: true });
+				const user = await verify(sign());
+				const headers = { accept: 'text/event-stream' };
+				const request = { method: 'GET', url: '/IdpLiveNotes/', user, headers: new Headers(headers) };
+				request.headers.asObject = headers;
+				const response = await handler(request, () => ({ status: 404 }));
+				let text = '';
+				response.body.on('data', (chunk) => (text += chunk));
+				const ended = new Promise((resolve) => response.body.once('end', resolve));
+				try {
+					Notes.setRowAccess({ read: 'id==$user.id' });
+					await ended;
+				} finally {
+					Notes.setRowAccess(undefined);
+				}
+				const frames = text
+					.split('\n\n')
+					.filter((block) => block.trim())
+					.map((block) => {
+						const frame = {};
+						for (const line of block.split('\n')) {
+							const colon = line.indexOf(':');
+							const value = line.slice(colon + 1).replace(/^ /, '');
+							frame[line.slice(0, colon)] = line.startsWith('data:') ? JSON.parse(value) : value;
+						}
+						return frame;
+					});
+				const last = frames.at(-1);
+				assert.strictEqual(last.event, 'harper-error');
+				assert.strictEqual(last.data.error, 'ROW_ACCESS_RULES_CHANGED');
+				assert.strictEqual(last.data.status, 409);
+				assert.strictEqual(last.id, '', 'the id is void, so a reconnect starts a new subscription');
 			});
 
 			it('ends one whose table changed its @rowAccess rules while it was opening', async () => {
@@ -1164,8 +1227,11 @@ describe('identity providers (#5166)', function () {
 					await waitFor(() => bound, { message: 'the subscription never bound its scope' });
 					Notes.setRowAccess({ read: 'id==$user.id' });
 					release();
-					// refused as it registers, since the scope it bound is the old one
-					await assert.rejects(opening, (error) => error.statusCode === 403);
+					// refused as it registers, since the scope it bound is the old one; the principal may still read
+					await assert.rejects(
+						opening,
+						(error) => error.code === 'ROW_ACCESS_RULES_CHANGED' && error.statusCode === 409
+					);
 				} finally {
 					Notes.prototype.subscribe = subscribe;
 					release();
@@ -1192,7 +1258,13 @@ describe('identity providers (#5166)', function () {
 				listener.mqtt = mqtt;
 			});
 
-			async function connect({ username, password, awaitConnack = true, clientId = `idp-${++sequence}` }) {
+			async function connect({
+				username,
+				password,
+				awaitConnack = true,
+				clientId = `idp-${++sequence}`,
+				clean = true,
+			}) {
 				const socket = { sends: [], handlers: {}, closes: 0, _socket: { remoteAddress: '127.0.0.1' } };
 				socket.close = () => socket.closes++;
 				socket.terminate = () => setImmediate(() => socket.handlers.close?.());
@@ -1224,7 +1296,9 @@ describe('identity providers (#5166)', function () {
 							protocolId: 'MQTT',
 							protocolVersion: 5,
 							clientId,
-							clean: true,
+							clean,
+							// a session that is not clean outlives its connection only with an expiry interval
+							...(clean ? {} : { properties: { sessionExpiryInterval: 300 } }),
 							username,
 							password: password && Buffer.from(password),
 						},
@@ -1397,7 +1471,89 @@ describe('identity providers (#5166)', function () {
 				noteRowAccessRulesChanged();
 				ping();
 				await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
-				assert.strictEqual(disconnect().reasonCode, 0x87);
+				// Administrative action: the principal may still be authorized
+				assert.strictEqual(disconnect().reasonCode, 0x98);
+				assert.match(disconnect().properties?.reasonString ?? '', /@rowAccess rules/);
+			});
+
+			describe('with a durable session subscribed to a table', () => {
+				let Durable;
+				let granted;
+				before(async () => {
+					Durable = table({
+						database: 'idp_live',
+						table: 'IdpDurableNotes',
+						audit: true,
+						attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'notes' }],
+					});
+					Resources.resources.set('IdpDurableNotes', Durable, { mqtt: true });
+					granted = await databases.system.hdb_role.get(APP_ROLE);
+					const read = { read: true, insert: false, update: false, delete: false, attribute_permissions: [] };
+					await databases.system.hdb_role.put({
+						...granted,
+						permission: { ...granted.permission, idp_live: { tables: { IdpDurableNotes: read } } },
+					});
+				});
+				after(async () => {
+					Durable.setRowAccess(undefined);
+					await databases.system.hdb_role.put({ ...granted });
+				});
+
+				async function subscribed(clientId) {
+					const client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+					assert.strictEqual(client.connack.reasonCode, 0);
+					client.socket.handlers.message(
+						mqttPacket.generate(
+							{ cmd: 'subscribe', messageId: 3, subscriptions: [{ topic: 'IdpDurableNotes/#', qos: 1 }] },
+							{ protocolVersion: 5 }
+						)
+					);
+					const suback = await waitFor(() => client.parse().find((packet) => packet.cmd === 'suback'), {
+						message: 'no SUBACK',
+					});
+					assert.deepStrictEqual(suback.granted, [1]);
+					return client;
+				}
+				async function reconnectsClean(client, clientId) {
+					client.socket.handlers.close?.();
+					await client.session.writes;
+					const fresh = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+					fresh.socket.handlers.close?.();
+					return fresh.connack.sessionPresent === false;
+				}
+
+				it('keeps it across a plain disconnect', async () => {
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const clientId = `idp-durable-${++sequence}`;
+					const client = await subscribed(clientId);
+					assert.strictEqual(await reconnectsClean(client, clientId), false);
+				});
+
+				it('resets it when the connection notices any rule change, so the next CONNECT starts clean', async () => {
+					const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const clientId = `idp-durable-${++sequence}`;
+					const client = await subscribed(clientId);
+					const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+					noteRowAccessRulesChanged();
+					client.socket.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }, { protocolVersion: 5 }));
+					await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
+					assert.strictEqual(disconnect().reasonCode, 0x98);
+					assert.strictEqual(await reconnectsClean(client, clientId), true);
+				});
+
+				it('resets it when the rule change ends its subscription first', async () => {
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					const clientId = `idp-durable-${++sequence}`;
+					const client = await subscribed(clientId);
+					const disconnect = () => client.parse().find((packet) => packet.cmd === 'disconnect');
+					// no packet from the client: its subscription's end is what closes the connection
+					Durable.setRowAccess({ read: 'id==$user.id' });
+					await waitFor(disconnect, { message: 'no DISCONNECT after the rules changed' });
+					assert.strictEqual(disconnect().reasonCode, 0x98);
+					assert.match(disconnect().properties?.reasonString ?? '', /@rowAccess rules/);
+					assert.strictEqual(await reconnectsClean(client, clientId), true);
+				});
 			});
 
 			it('is not refused by an hdb_user that shares its provider:id name', async () => {

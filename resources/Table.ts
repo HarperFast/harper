@@ -157,6 +157,7 @@ import {
 	DatabaseDrainTimeoutError,
 	DatabaseGenerationChangedError,
 	ResumeHistoryUnavailableError,
+	RowAccessRulesChangedError,
 	handleHDBError,
 	ClientError,
 	ServerError,
@@ -14201,7 +14202,7 @@ export function makeTable(options): TableResourceClass {
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
 			if (rulesMoved(state, event)) {
-				if (!this.closed) this.close();
+				if (!this.closed) this.close(new RowAccessRulesChangedError());
 				return;
 			}
 			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
@@ -14543,7 +14544,7 @@ export function makeTable(options): TableResourceClass {
 		const { subscription, allowsEvent } = state;
 		if (!isSubscriptionActive(subscription)) return false;
 		if (rulesMoved(state, event)) {
-			if (!subscription.closed) subscription.close();
+			if (!subscription.closed) subscription.close(new RowAccessRulesChangedError());
 			return false;
 		}
 		// Covers the pendingRealTimeQueue drain and the reload re-snapshot (#495) delivery.
