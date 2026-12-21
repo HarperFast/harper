@@ -960,7 +960,8 @@ const FILTER_KEY_PART = 8;
 const LEGACY_ROW_SCOPE = /(?:^|\|)rowAccess:[\w-]{43}$/;
 /**
  * `scope` without its bound `@rowAccess` read scope, or undefined when it is not a `checkpointScope`. `legacyDigest`
- * also reads one at the end of a nine-part scope's filter key, which only a request now scoped can have been issued.
+ * also reads one at the end of a nine-part scope's filter key, where 5.5.0-alpha.1 put it for a principal the rules
+ * can scope.
  */
 export function scopeWithoutRowAccess(scope: string, legacyDigest: boolean): string | undefined {
 	let parts: unknown;

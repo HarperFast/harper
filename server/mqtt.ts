@@ -1423,6 +1423,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					});
 					session.setListener(listener);
 					if (session.sessionWasPresent) {
+						// rules that changed after getSession checked what the session owes reset it before it releases any
+						if (providerChanged()) break;
 						// [MQTT-4.4.0-1] a PUBREL the client never completed is sent again before anything new
 						for (const messageId of session.awaitingCompletion?.keys() ?? [])
 							generateAndSendPacket({ cmd: 'pubrel', messageId, reasonCode: 0 });

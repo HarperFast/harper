@@ -75,9 +75,7 @@ interface LiveSubscriptionHandle {
 	 * pass), and 'closed' when it was never registered or its owner removed it.
 	 */
 	verify: () => Promise<'authorized' | 'revoked' | 'closed'>;
-	/** The error re-authorization ended it with, if any. */
 	revokedWith: () => Error | undefined;
-	/** Ends it with `error` as re-authorization would, unless it has already ended. */
 	terminate: (error: Error) => void;
 }
 

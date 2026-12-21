@@ -941,19 +941,19 @@ describe('@rowAccess (#5166)', () => {
 			const resume = (token) =>
 				Notes.subscribe({ isCollection: true, omitCurrent: true, resume: token }, undefined, { user: bob });
 			const bound = Notes._rowAccessFor({ user: bob }, 'read').scope;
-			// the scope bob binds now passes the scope check, so whatever refuses this token is later; so does it as
-			// 5.5.0-alpha.1 issued it, at the end of filterKey
-			for (const token of [tokenFor(digest(bound)), tokenFor(undefined, undefined, digest(bound))]) {
-				await assert.rejects(
-					resume(token),
-					(error) => error.code !== 'ROW_ACCESS_RULES_CHANGED' && !/different subscription scope/.test(error.message)
-				);
-			}
+			// the scope bob binds now passes the scope check, so whatever refuses this token is later
+			await assert.rejects(
+				resume(tokenFor(digest(bound))),
+				(error) => error.code !== 'ROW_ACCESS_RULES_CHANGED' && !/different subscription scope/.test(error.message)
+			);
 			const other = { attribute: 'ownerId', comparator: 'equals', value: 'alice' };
+			// 5.5.0-alpha.1 put the scope at the end of filterKey, where nothing tells it from an application key, so
+			// even the scope bob binds now is read again
 			for (const token of [
 				tokenFor(digest(other)),
 				tokenFor(undefined),
 				tokenFor(undefined, undefined, digest(other)),
+				tokenFor(undefined, undefined, digest(bound)),
 			]) {
 				await assert.rejects(
 					resume(token),
@@ -981,6 +981,16 @@ describe('@rowAccess (#5166)', () => {
 				unscoped,
 				(error) => error.statusCode === 409 && /different subscription scope/.test(error.message)
 			);
+			// nor is one the rules now leave unscoped resumed past rows it was not sent
+			const rules = Notes.rowAccess.definition;
+			Notes.setRowAccess(undefined);
+			try {
+				for (const token of [tokenFor(digest(bound)), tokenFor(undefined, undefined, digest(bound))]) {
+					await assert.rejects(resume(token), (error) => error.code === 'ROW_ACCESS_RULES_CHANGED');
+				}
+			} finally {
+				Notes.setRowAccess(rules);
+			}
 		});
 
 		it('sends a scoped subscriber no event without a row, whatever its eventFilter admits', async () => {

@@ -1560,8 +1560,19 @@ describe('identity providers (#5166)', function () {
 					});
 				}
 
-				for (const unsubscribes of [false, true]) {
-					it(`discards it before CONNACK when it owes a PUBREL for rows the rules no longer bind it to${unsubscribes ? ', after an UNSUBSCRIBE' : ''}`, async () => {
+				const unsubscribe = (client) => {
+					client.socket.handlers.message(
+						mqttPacket.generate(
+							{ cmd: 'unsubscribe', messageId: 4, unsubscriptions: ['IdpDurableNotes/#'] },
+							{ protocolVersion: 5 }
+						)
+					);
+					return waitFor(() => client.parse().find((packet) => packet.cmd === 'unsuback'), {
+						message: 'no UNSUBACK',
+					});
+				};
+				for (const unsubscribes of [undefined, 'after', 'before']) {
+					it(`discards it before CONNACK when it owes a PUBREL for rows the rules no longer bind it to${unsubscribes ? `, unsubscribed ${unsubscribes} its PUBREC` : ''}`, async () => {
 						applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
 						Durable.setRowAccess({ read: 'id==$user.id' });
 						const clientId = `idp-durable-${++sequence}`;
@@ -1578,19 +1589,10 @@ describe('identity providers (#5166)', function () {
 								{ cmd: 'pubrec', messageId: publish.messageId },
 								{ protocolVersion: 5 }
 							);
+							if (unsubscribes === 'before') await unsubscribe(client);
 							client.socket.handlers.message(pubrec);
 							await waitFor(() => pubrels().length > 0, { message: 'no PUBREL' });
-							if (unsubscribes) {
-								client.socket.handlers.message(
-									mqttPacket.generate(
-										{ cmd: 'unsubscribe', messageId: 4, unsubscriptions: ['IdpDurableNotes/#'] },
-										{ protocolVersion: 5 }
-									)
-								);
-								await waitFor(() => client.parse().find((packet) => packet.cmd === 'unsuback'), {
-									message: 'no UNSUBACK',
-								});
-							}
+							if (unsubscribes === 'after') await unsubscribe(client);
 							client.socket.handlers.close?.();
 							await client.session.writes;
 							client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
@@ -1611,6 +1613,76 @@ describe('identity providers (#5166)', function () {
 						}
 					});
 				}
+
+				it('discards it before CONNACK when a QoS 2 delivery for rows the rules no longer bind it to is in flight', async () => {
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					Durable.setRowAccess({ read: 'id==$user.id' });
+					const clientId = `idp-durable-${++sequence}`;
+					let client = await subscribed(clientId, 2);
+					const id = client.session.user.id;
+					try {
+						await Durable.put(id, { notes: 'held' });
+						const publish = await waitFor(() => client.parse().find((packet) => packet.cmd === 'publish'), {
+							message: 'no PUBLISH',
+						});
+						client.socket.handlers.close?.();
+						await client.session.writes;
+						Durable.setRowAccess({ read: 'id=sw=$user.id' });
+						client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+						assert.strictEqual(client.connack.sessionPresent, false);
+						client.socket.handlers.message(
+							mqttPacket.generate({ cmd: 'pubrec', messageId: publish.messageId }, { protocolVersion: 5 })
+						);
+						const refused = await waitFor(() => client.parse().find((packet) => packet.cmd === 'pubrel'), {
+							message: 'no reply to the PUBREC',
+						});
+						assert.strictEqual(refused.reasonCode, 0x92);
+					} finally {
+						client.socket.handlers.close?.();
+						await Durable.delete(id);
+					}
+				});
+
+				it('resets it before any PUBREL when the rules change while it connects', async () => {
+					applyProviderRows([{ id: 'acme', ...providerDefinition() }], { prefetch: false });
+					Durable.setRowAccess({ read: 'id==$user.id' });
+					const clientId = `idp-durable-${++sequence}`;
+					let client = await subscribed(clientId, 2);
+					const id = client.session.user.id;
+					const packets = (cmd) => client.parse().filter((packet) => packet.cmd === cmd);
+					let watcher;
+					try {
+						await Durable.put(id, { notes: 'held' });
+						const publish = await waitFor(() => packets('publish')[0], { message: 'no PUBLISH' });
+						client.socket.handlers.message(
+							mqttPacket.generate({ cmd: 'pubrec', messageId: publish.messageId }, { protocolVersion: 5 })
+						);
+						await waitFor(() => packets('pubrel').length > 0, { message: 'no PUBREL' });
+						client.socket.handlers.close?.();
+						await client.session.writes;
+						// the takeover's save lands after getSession checked what the session owes, and before its CONNACK
+						let changed = false;
+						watcher = await databases.system.hdb_durable_session.subscribe({
+							id: clientId,
+							omitCurrent: true,
+							crossThreads: false,
+							listener: () => {
+								if (changed) return;
+								changed = true;
+								Durable.setRowAccess({ read: 'id=sw=$user.id' });
+							},
+						});
+						client = await connect({ username: 'acme', password: sign(), clientId, clean: false });
+						assert.strictEqual(changed, true, 'the rules changed after the takeover began');
+						const disconnect = await waitFor(() => packets('disconnect')[0], { message: 'no DISCONNECT' });
+						assert.deepStrictEqual([disconnect.reasonCode, packets('pubrel').length], [0x98, 0]);
+						assert.strictEqual(await reconnectsClean(client, clientId), true);
+					} finally {
+						watcher?.end?.();
+						client.socket.handlers.close?.();
+						await Durable.delete(id);
+					}
+				});
 
 				it('resets it when the connection notices any rule change, so the next CONNECT starts clean', async () => {
 					const { noteRowAccessRulesChanged } = require('#src/resources/rowAccess');
