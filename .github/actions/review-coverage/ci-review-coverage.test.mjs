@@ -520,9 +520,11 @@ test('a completed qualified adjudicator clears historical blocked domain evidenc
 // prepush-policy.mjs, where `codex` and `claude` resolve to themselves).
 const HELPER_LEG_FAMILY = new Map([
 	['codex', 'codex'],
+	['codex2', 'codex'],
 	['claude', 'claude'],
 	['claude(fallback)', 'claude'],
 	['gemini', 'gemini'],
+	['gemini2', 'gemini'],
 	['cursor-grok', 'grok'],
 	['cursor-composer', 'composer'],
 	['cursor-kimi', 'kimi'],
@@ -1694,12 +1696,45 @@ test('an unknown leg in ran= is not counted, and the known legs still meet the f
 	assert.doesNotMatch(r.detail, /counts 0 toward enforcement/);
 });
 
-test('ran=codex2,gemini2,codex counts the Codex family once, with a notice', () => {
-	const r = evaluateCiCoverage(pr({ body: floorFooter('codex2,gemini2,codex') }), { mode: 'enforce' });
+test('ran=codex3,gemini3,codex counts the Codex family once, with a notice', () => {
+	const r = evaluateCiCoverage(pr({ body: floorFooter('codex3,gemini3,codex') }), { mode: 'enforce' });
 	assert.strictEqual(r.count, 1);
 	assert.deepStrictEqual(r.families, ['openai']);
 	assert.strictEqual(r.pass, false);
-	assert.match(r.unknownNotice, /`codex2` in `ran=`, `gemini2` in `ran=`/);
+	assert.match(r.unknownNotice, /`codex3` in `ran=`, `gemini3` in `ran=`/);
+});
+
+test('the second Codex and Gemini passes are known legs of their base families, never an extra one', () => {
+	const both = floorFooter('codex,codex2,gemini,gemini2');
+	assert.strictEqual(coverageFooterProblem(both), '');
+	const r = evaluateCiCoverage(pr({ body: both }), { mode: 'enforce' });
+	assert.strictEqual(r.count, 2);
+	assert.deepStrictEqual(r.families, ['google', 'openai']);
+	assert.strictEqual(r.pass, true);
+	assert.strictEqual(r.unknownNotice, '');
+	const alone = evaluateCiCoverage(pr({ body: floorFooter('codex2,gemini2') }), { mode: 'enforce' });
+	assert.strictEqual(alone.count, 2);
+	const twice = evaluateCiCoverage(pr({ body: floorFooter('codex,codex2') }), { mode: 'enforce' });
+	assert.strictEqual(twice.count, 1);
+	assert.strictEqual(twice.pass, false);
+	for (const [authored, ran] of [
+		['codex', 'codex2,gemini'],
+		['gemini', 'gemini2,codex'],
+	]) {
+		const own = evaluateCiCoverage(pr({ body: covered(ran, authored) }), { mode: 'enforce' });
+		assert.strictEqual(own.count, 1, `${authored} authored: its own second pass is not outside coverage`);
+	}
+	for (const rest of [
+		'late=codex2:adjudicated,gemini2:timeout; ',
+		'blocked=codex2(auth),gemini2(timeout); ',
+		'declined=codex2,gemini2; ',
+	]) {
+		const footer = floorFooter('codex,gemini', rest);
+		assert.strictEqual(coverageFooterProblem(footer), '', rest);
+		const accepted = evaluateCiCoverage(pr({ body: footer }), { mode: 'enforce' });
+		assert.strictEqual(accepted.pass, true, rest);
+		assert.strictEqual(accepted.unknownNotice, '', rest);
+	}
 });
 
 test('an unknown leg adds no family, even one the prose fallback would score', () => {
@@ -1738,14 +1773,14 @@ test('adding unknown legs to any helper-shaped footer changes nothing but the no
 });
 
 test('a footer naming only unknown legs counts 0 and fails as missing coverage, not as a grammar error', () => {
-	const footer = floorFooter('minimax,gemini2');
+	const footer = floorFooter('minimax,gemini3');
 	assert.strictEqual(coverageFooterProblem(footer), '');
 	const r = evaluateCiCoverage(pr({ body: footer }), { mode: 'enforce' });
 	assert.strictEqual(r.count, 0);
 	assert.strictEqual(r.pass, false);
 	assert.strictEqual(r.summary, '0 cross-model reviews reported — policy asks for 2');
 	assert.doesNotMatch(r.detail, /counts 0 toward enforcement|never writes/);
-	assert.match(r.unknownNotice, /`minimax` in `ran=`, `gemini2` in `ran=`/);
+	assert.match(r.unknownNotice, /`minimax` in `ran=`, `gemini3` in `ran=`/);
 });
 
 test('an unknown leg in pending= or late=…:pending does not hold a ready PR', () => {
@@ -1795,7 +1830,7 @@ test('an unknown leg in pending= or late=…:pending does not hold a ready PR', 
 test('unknown legs in declined= and blocked= are ignored; a blocked domain beside them still holds', () => {
 	for (const rest of [
 		'declined=minimax,muse; ',
-		'blocked=minimax(auth),gemini2(timeout); ',
+		'blocked=minimax(auth),gemini3(timeout); ',
 		'blocked=domain(gemini)(timeout); ',
 	]) {
 		const footer = floorFooter('codex,gemini', rest);
@@ -1905,8 +1940,8 @@ test('an unknown segment after the known ones is ignored with a notice; anywhere
 test('the CLI scores the known legs and names the unknown ones in one notice', () => {
 	const sufficient = floorFooter(
 		'codex,gemini,minimax',
-		'late=cursor-grok:adjudicated,gemini2:pending; adjudicated=domain; declined=qwen-coder; ',
-		'; trials=gemini2:pending'
+		'late=cursor-grok:adjudicated,gemini3:pending; adjudicated=domain; declined=qwen-coder; ',
+		'; trials=gemini3:pending'
 	);
 	const dir = mkdtempSync(path.join(tmpdir(), 'rc-unknown-'));
 	const event = path.join(dir, 'event.json');
@@ -1922,7 +1957,7 @@ test('the CLI scores the known legs and names the unknown ones in one notice', (
 		assert.strictEqual(notices.length, 1, ok.stdout);
 		assert.match(
 			notices[0],
-			/^::notice::the `Review-Coverage:` footer names `minimax` in `ran=`, `gemini2` in `late=`, `qwen-coder` in `declined=`, segment `trials=`, which this check does not know/
+			/^::notice::the `Review-Coverage:` footer names `minimax` in `ran=`, `gemini3` in `late=`, `qwen-coder` in `declined=`, segment `trials=`, which this check does not know/
 		);
 		assert.doesNotMatch(ok.stderr, /::(?:error|warning)::/);
 		const text = readFileSync(summary, 'utf8');

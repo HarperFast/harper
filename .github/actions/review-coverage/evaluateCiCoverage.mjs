@@ -9,9 +9,11 @@ import { classifyPullRequest, easyDiffWaiver, isAiAuthored } from './prExemption
 // counts toward nothing and holds nothing, while the legs it knows still count.
 export const COVERAGE_LEGS = new Set([
 	'codex',
+	'codex2',
 	'claude',
 	'claude(fallback)',
 	'gemini',
+	'gemini2',
 	'cursor-grok',
 	'cursor-composer',
 	'cursor-kimi',
